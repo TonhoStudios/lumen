@@ -1,0 +1,29 @@
+# Build artifacts (Rust)
+/target/
+**/*.rs.bk
+*.pdb
+
+# Strategic / local working decision draft (ignored per user request)
+docs/pt/decisoes/0001-estrategia-motor.md
+
+# Security & sensitive files (Zero-Leak Policy)
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+*.db
+*.sqlite
+*.sqlite3
+*.log
+*.jsonl
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
