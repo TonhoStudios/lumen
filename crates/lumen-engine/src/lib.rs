@@ -4,24 +4,34 @@
 
 mod net_loader;
 mod session;
+pub mod wpt;
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use lumen_css::{compute_styles, parse_stylesheet};
+use lumen_css::{
+    compute_styles_with_state, parse_stylesheet, InteractionState as CssInteractionState,
+};
 use lumen_display::{DisplayList, Framebuffer, PaintBackend};
 use lumen_dom::{Document, StylesheetSource};
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_font::Font;
 use lumen_html::parse_html;
 use lumen_ipc::{in_process_pair, ContentToHost, HostToContent, IpcChannel};
-use lumen_layout::{layout_with_images_and_scroll, LayoutImage, LayoutTree, ViewportScroll};
+use lumen_layout::{
+    layout_with_state, LayoutImage, LayoutInteractionState, LayoutTree, ViewportScroll,
+};
 use lumen_limits::ResourceLimits;
 use lumen_raster_cpu::{encode_png, CpuRasterizer};
 
+pub use lumen_layout::{AccessibilityNode, AccessibilityRole, AccessibilityTree};
 pub use net_loader::render_url_to_png;
 pub use session::NavigatorSession;
+pub use wpt::{
+    render_wpt_json, render_wpt_markdown, run_wpt_suite, run_wpt_suite_with_options,
+    WptAreaSummary, WptCaseResult, WptSuiteReport,
+};
 
 static TEST_FONT: OnceLock<Font> = OnceLock::new();
 
@@ -96,6 +106,33 @@ pub(crate) fn render_document_pipeline(
     options: &RenderOptions,
     include_png: bool,
 ) -> Result<(RenderOutput, Document), LumenError> {
+    let css_state = CssInteractionState::default();
+    let layout_state = LayoutInteractionState::default();
+    render_document_pipeline_with_state(
+        html,
+        external_stylesheets,
+        images,
+        extra_warnings,
+        scroll,
+        &css_state,
+        &layout_state,
+        options,
+        include_png,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_document_pipeline_with_state(
+    html: &str,
+    external_stylesheets: &HashMap<String, String>,
+    images: &HashMap<String, LayoutImage>,
+    extra_warnings: &[LumenError],
+    scroll: ViewportScroll,
+    css_state: &CssInteractionState,
+    layout_state: &LayoutInteractionState,
+    options: &RenderOptions,
+    include_png: bool,
+) -> Result<(RenderOutput, Document), LumenError> {
     let start = Instant::now();
 
     let dim_res = options
@@ -165,9 +202,10 @@ pub(crate) fn render_document_pipeline(
         }
     }
 
-    let styles = compute_styles(&html_out.document, &stylesheets, &options.limits)?;
+    let styles =
+        compute_styles_with_state(&html_out.document, &stylesheets, css_state, &options.limits)?;
     let font = cached_builtin_font();
-    let (layout_tree, display_list) = layout_with_images_and_scroll(
+    let (layout_tree, display_list) = layout_with_state(
         &html_out.document,
         &styles,
         font,
@@ -175,6 +213,7 @@ pub(crate) fn render_document_pipeline(
         vp_width,
         vp_height,
         scroll,
+        layout_state,
         &options.limits,
     )?;
 

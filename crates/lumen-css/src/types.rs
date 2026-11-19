@@ -64,7 +64,30 @@ pub enum Display {
     Inline,
     InlineBlock,
     Flex,
+    Grid,
+    Table,
+    TableRow,
+    TableCell,
     None,
+}
+
+/// Supported CSS `position` schemes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Position {
+    Static,
+    Relative,
+    Absolute,
+    Fixed,
+    Sticky,
+}
+
+/// Supported CSS Grid track sizing definitions.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GridTrackSize {
+    Auto,
+    Px(f32),
+    Percent(f32),
+    Fr(f32),
 }
 
 /// Supported CSS `box-sizing` models.
@@ -74,11 +97,13 @@ pub enum BoxSizing {
     BorderBox,
 }
 
-/// Supported CSS `overflow` clipping modes.
+/// Supported CSS `overflow` clipping/scrolling modes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Overflow {
     Visible,
     Hidden,
+    Scroll,
+    Auto,
 }
 
 /// Supported CSS `text-align` alignments.
@@ -249,6 +274,16 @@ pub struct ComputedStyle {
     pub flex_grow: f32,
     pub flex_shrink: f32,
     pub flex_basis: Dimension,
+    pub position: Position,
+    pub top: Dimension,
+    pub right: Dimension,
+    pub bottom: Dimension,
+    pub left: Dimension,
+    pub z_index: i32,
+    pub grid_template_columns: Vec<GridTrackSize>,
+    pub grid_template_rows: Vec<GridTrackSize>,
+    pub grid_column_span: u16,
+    pub grid_row_span: u16,
 }
 
 impl Default for ComputedStyle {
@@ -285,6 +320,16 @@ impl Default for ComputedStyle {
             flex_grow: 0.0,
             flex_shrink: 1.0,
             flex_basis: Dimension::Auto,
+            position: Position::Static,
+            top: Dimension::Auto,
+            right: Dimension::Auto,
+            bottom: Dimension::Auto,
+            left: Dimension::Auto,
+            z_index: 0,
+            grid_template_columns: Vec::new(),
+            grid_template_rows: Vec::new(),
+            grid_column_span: 1,
+            grid_row_span: 1,
         }
     }
 }

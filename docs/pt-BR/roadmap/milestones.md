@@ -11,7 +11,7 @@ O Lumen avança por cinco marcos com escopo rigoroso. Todo marco preserva os inv
 | **M1** (`0.1.0`) | **Entregue** | Núcleo Estático e Pipeline CPU | `InProcessChannel` | `lumen-raster-cpu` | `0` deps externas, `0` unsafe, `0` panics, `lumen-cli` `< 2 MB`, RSS `< 32 MiB`, primeira pintura `< 15 ms` |
 | **M2** (`0.2.0`) | **Entregue** | Janela Nativa, Imagens, Rolagem e Links Locais | `InProcessChannel` | `lumen-raster-cpu` + `lumen-window` | `0` deps externas (apenas `std`), `13/14` crates `#![forbid(unsafe_code)]`, `unsafe` Win32 auditado em `UNSAFE_AUDIT.md`, X11 seguro sobre `UnixStream`, decodificação PNG/JPEG |
 | **M3** (`0.3.0`) | **Entregue** | Rede, TLS Auditado (`rustls`) e Carregamento de Recursos | `InProcessChannel` | `lumen-raster-cpu` + `lumen-window` | `rustls` + `webpki-roots` isolados em `lumen-net`, `14/15` crates `#![forbid(unsafe_code)]`, `14/15` crates com `0` deps externas, `lumen-cli` `< 8 MB`, `0` credenciais vazadas, limites pré-parsing na rede/stream |
-| **M4** | Planejado | Layout Rico, Formulários e Interação | `InProcessChannel` | CPU + futuro `PaintBackend` GPU | `0` panics em fuzzing de layout/hit-test, entrada-até-pintura `< 16 ms`, reflow limitado |
+| **M4** (`0.4.0`) | **Entregue** | Layout Rico, Formulários, Acessibilidade e Medição Automatizada WPT | `InProcessChannel` | `lumen-raster-cpu` + `lumen-window` (pronto para `PaintBackend` GPU) | `0` deps externas extras (`14/15` crates com `0` deps), `14/15` crates `#![forbid(unsafe_code)]`, `0` panics em fuzzing de layout/hit-test/formulários, tetos para Grid/a11y/formulários, medição WPT automatizada (`lumen-cli wpt`, `tests/wpt/dashboard.{json,md}`) |
 | **M5** | Planejado | Isolamento Multi-Processo e Sandbox do SO | `OsIpcChannel` | Backend/GPU Isolado no Host | Zero privilégios ambientais em workers de conteúdo, recuperação de queda sem abortar o host, RSS/aba `< 48 MiB` |
 
 ---
@@ -87,21 +87,25 @@ O Lumen avança por cinco marcos com escopo rigoroso. Todo marco preserva os inv
 
 ---
 
-## M4 — Layout Rico, Formulários, Acessibilidade e Interação
+## M4 — Layout Rico, Formulários, Acessibilidade e Medição Automatizada WPT (`v0.4.0`)
 
-**Status:** Planejado
+**Status:** Entregue (`0.4.0`)
 
-### Escopo
+### Escopo Entregue
 
-- Expansão de cobertura de layout: CSS Grid, elementos posicionados (`relative`, `absolute`, `fixed`, `sticky`), tabelas e contêineres com rolagem (`overflow`).
-- Hit testing determinístico e gerenciamento de foco sobre as caixas em arena.
-- Eventos interativos tipados (ponteiro, teclado, rolagem, foco) trafegando por `lumen-ipc`.
-- Controles básicos de formulário e ganchos de exportação para árvore de acessibilidade no Windows e Linux.
+- **Layout Rico e Cobertura CSS (`lumen-css`, `lumen-layout`):** adicionados CSS Grid (`display: grid`, `grid-template-columns`, `grid-template-rows`, spans de coluna/linha, `GridTrackSize::{Auto, Px, Percent, Fr}` limitado por `max_grid_tracks`), layout `<table>` / `table-row` / `table-cell`, elementos posicionados (`position: static|relative|absolute|fixed|sticky`) com deslocamentos (`top`, `right`, `bottom`, `left`) e ordenação `z-index`, contêineres `overflow: scroll|auto` e suporte expandido a seletores CSS.
+- **Controles Nativos de Formulário e Navegação de Foco:** adicionados layout e renderização de controles de formulário HTML (`<input>`, `<textarea>`, `<button>`, `<label>`), entrada textual limitada (`max_form_text_bytes`), hit-testing determinístico e gerenciamento de teclado/foco sobre nós em arena.
+- **Exportação da Árvore de Acessibilidade (`build_accessibility_tree`):** adicionada construção limitada da árvore semântica de acessibilidade em `lumen-layout` / `lumen-engine` com teto `max_accessibility_nodes` (`ACCESSIBILITY_NODES`) no Windows e no Linux sem FFI `unsafe` específico de plataforma.
+- **IPC Interativo Tipado e Eventos de Janela (`lumen-ipc`, `lumen-window`):** estendido `HostToContent` com `KeyInput`, `TextInput` e `FocusNode`; estendido `lumen-window` com `KeyCode::{Tab, Enter, Space}` e `WindowEvent::{TextInput, FocusChanged}` em `Win32Window` (`WM_SETFOCUS`, `WM_KILLFOCUS`, `WM_CHAR`) e X11 em Rust puro (`FocusIn`/`FocusOut`, `XK_TAB`, `XK_RETURN`, `XK_SPACE`) com `0` novos blocos `unsafe`.
+- **Orçamentos de Recursos do Marco 4 (`lumen-limits`):** adicionados `max_grid_tracks` (`256` padrão / `32` estrito), `max_accessibility_nodes` (`10.000` / `256`) e `max_form_text_bytes` (`4.096` / `256`) juntamente com `LimitKind::{GridTracks, AccessibilityNodes, FormTextBytes}`.
+- **Medição Automatizada de Reftests WPT (`lumen-engine`, `lumen-cli wpt`):** integrados corpus automatizado de reftests Web Platform Tests (WPT) e executor de comparação em `tests/wpt/`, executados via `cargo run -p lumen-cli -- wpt` com geração de relatórios legíveis por máquina e humanos (`tests/wpt/dashboard.json` e `tests/wpt/dashboard.md`).
 
-### Critérios de Aceitação e Metas
+### Critérios de Aceitação e Garantias
 
-- **Estabilidade:** `0` panics e `0` laços de reflow ilimitados (aplicação de `BudgetCounter` sobre `max_layout_steps`).
-- **Responsividade:** latência de entrada até `DisplayList` atualizada `< 16 ms` em documentos interativos de referência.
+- **Zero Dependências Externas Adicionais:** `0` novos crates externos introduzidos na versão `0.4.0`; `14` de `15` crates do workspace mantêm `0` dependências externas (apenas `std`) e `rustls` + `webpki-roots` seguem isolados em `lumen-net` ([`DEPENDENCIES.md`](../../../DEPENDENCIES.md)).
+- **Fronteira `unsafe` Isolada Mantida:** `14` de `15` crates aplicam `#![forbid(unsafe_code)]`; o Marco 4 adiciona `0` novos blocos `unsafe` em todo o workspace ([`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md)).
+- **Estabilidade e Reflow Limitado:** `0` panics e `0` laços ilimitados de reflow/alocação sobre trilhas Grid (`max_grid_tracks`), passos de layout (`max_layout_steps`), buffers de texto de formulário (`max_form_text_bytes`) e snapshots de acessibilidade (`max_accessibility_nodes`).
+- **Medição Reproduzível WPT:** `lumen-cli wpt` executa de forma determinística os reftests em `tests/wpt/` e gera `tests/wpt/dashboard.json` e `tests/wpt/dashboard.md` para acompanhamento contínuo de conformidade com padrões web.
 
 ---
 

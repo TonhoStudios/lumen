@@ -15,6 +15,12 @@ cargo test --workspace
 cargo build --workspace --release
 ```
 
+Ao alterar estágios de layout, CSS, HTML, controles de formulário ou renderização, execute também o executor automatizado de reftests Web Platform Tests (WPT) via `lumen-cli wpt` para avaliar as fixtures em `tests/wpt/` e atualizar/verificar `tests/wpt/dashboard.json` e `tests/wpt/dashboard.md`:
+
+```bash
+cargo run -p lumen-cli -- wpt
+```
+
 ### Política de Integração Contínua (`.github/workflows/ci.yml`)
 
 As execuções manuais de CI (`workflow_dispatch`) rodam em `ubuntu-latest` e `windows-latest`, validando:
@@ -22,14 +28,14 @@ As execuções manuais de CI (`workflow_dispatch`) rodam em `ubuntu-latest` e `w
 1. Formatação (`cargo fmt --check`)
 2. Zero avisos sob `cargo clippy --workspace --all-targets -- -D warnings`
 3. Aprovação nos testes unitários e de integração (`cargo test --workspace`)
-4. **Portão de Isolamento de Dependências do Marco 3:** `cargo metadata --format-version 1 --locked` e `Cargo.lock` verificam que todos os `14` crates não ligados à rede declaram `0` dependências externas diretas, os crates de núcleo/conteúdo/IPC/janela têm `0` dependências externas transitivas e os crates TLS externos (`rustls` e `webpki-roots` com seu grafo transitivo travado) entram estritamente por `lumen-net`.
+4. **Portão de Isolamento de Dependências (M3–M4):** `cargo metadata --format-version 1 --locked` e `Cargo.lock` verificam que todos os `14` crates não ligados à rede declaram `0` dependências externas diretas, os crates de núcleo/conteúdo/IPC/janela têm `0` dependências externas transitivas e os crates TLS externos (`rustls` e `webpki-roots` com seu grafo transitivo travado) entram estritamente por `lumen-net`.
 5. **Portão de Tamanho do Binário Release:** executável de release `lumen-cli` estritamente `< 8 MB` (`8.388.608` bytes) no Linux e no Windows.
 
 ---
 
 ## 2. Padrões de Testes e Registro de Erros
 
-- **Dados de Teste Isolados e Temporários:** Testes nunca devem ler nem depender de diretórios pessoais do usuário ou serviços externos na internet. Testes de rede devem executar estritamente contra listeners locais em loopback ou fixtures determinísticas em memória.
+- **Dados de Teste Isolados e Temporários:** Testes nunca devem ler nem depender de diretórios pessoais do usuário ou serviços externos na internet. Testes de rede devem executar estritamente contra listeners locais em loopback ou fixtures determinísticas em memória. Tanto `tests/reftests/` quanto `tests/wpt/` (`lumen-cli wpt`) operam de forma determinística sobre fixtures locais do repositório sem acesso externo à rede.
 - **Isolamento de Logs de Erro:** Sempre que testar fluxos que emitem registros de `lumen-error`, redirecione os logs da thread para um diretório temporário autolimpante com `lumen_error::ScopedThreadLogDir::new_temp("...")` e utilize `lumen_limits::ResourceLimits::strict_for_tests()` quando aplicável.
 - **Testes de Janela em Modo Headless:** Testes automatizados que exercitam loops de janela no host devem usar `lumen_window::HeadlessWindow` em vez de exigir um servidor gráfico ativo.
 - **Cobertura de Entradas Não Confiáveis:** Toda correção de bug e novo recurso de parser/decodificador/layout/rede/IPC deve incluir testes cobrindo entradas válidas, entradas malformadas e rejeições por limites de recursos.
@@ -57,14 +63,14 @@ As execuções manuais de CI (`workflow_dispatch`) rodam em `ubuntu-latest` e `w
 ## 5. Política de Changelog (A Partir da Versão `0.2.0`)
 
 - **Versão Inicial (`0.1.0`):** A versão `0.1.0` é a entrega inicial e **não possui changelog**.
-- **Versões Posteriores (`0.2.0+`):** Cada versão seguinte mantém sua própria pasta em `changelog/<versao>/` (por exemplo [`changelog/0.3.0/en.md`](../../../changelog/0.3.0/en.md) e [`changelog/0.3.0/pt-BR.md`](../../../changelog/0.3.0/pt-BR.md)) contendo dois arquivos sincronizados:
+- **Versões Posteriores (`0.2.0+`):** Cada versão seguinte mantém sua própria pasta em `changelog/<versao>/` (por exemplo [`changelog/0.4.0/en.md`](../../../changelog/0.4.0/en.md) e [`changelog/0.4.0/pt-BR.md`](../../../changelog/0.4.0/pt-BR.md)) contendo dois arquivos sincronizados:
   - `changelog/<versao>/en.md` (inglês)
   - `changelog/<versao>/pt-BR.md` (português brasileiro)
 - **Ordem Obrigatória das Categorias:**
   - Inglês (`en.md`): `New features`, `Improvements`, `Fixes`
   - Português (`pt-BR.md`): `Novas funcionalidades`, `Melhorias`, `Correções`
 - Omita qualquer categoria que não possua entradas.
-- Mantenha o changelog da versão em desenvolvimento (`changelog/0.3.0/en.md` e `changelog/0.3.0/pt-BR.md`, bem como versões futuras) atualizado nos dois idiomas na mesma alteração sempre que houver mudança visível ao usuário ou correção de bug. Changelogs de versões já lançadas (como `changelog/0.2.0/`) nunca são reescritos.
+- Mantenha o changelog da versão em desenvolvimento ou atual (`changelog/0.4.0/en.md` e `changelog/0.4.0/pt-BR.md`, bem como versões futuras como `0.5.0+`) atualizado nos dois idiomas na mesma alteração sempre que houver mudança visível ao usuário ou correção de bug. Changelogs de versões já lançadas (como `changelog/0.2.0/` e `changelog/0.3.0/`) nunca são reescritos.
 
 ---
 

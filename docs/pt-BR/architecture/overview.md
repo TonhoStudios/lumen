@@ -11,12 +11,12 @@ O Lumen é estruturado como um motor de renderização web modular e seguro por 
                              │  (bytes limitados de HTML, CSS e imagens)
                              ▼
   Bytes HTML   ──▶ [ lumen-html ]  ──▶ DOM em Arena (índices u32) ──┐
-                    (<style> e <link rel="stylesheet">)              ▼
-  Bytes CSS    ──▶ [ lumen-css ]   ──▶ Cascata e Estilo Computado ─┐ │
+                    (<style>, <link>, controles de formulário)       ▼
+  Bytes CSS    ──▶ [ lumen-css ]   ──▶ Cascata, Seletores e Estilo┐ │
                                                                    ▼ ▼
   Bytes Fonte  ──▶ [ lumen-font ]  ──▶ Métricas e Contornos ───────┼─┼─▶ [ lumen-layout ] ──▶ DisplayList
-                                                                   ▲ │    (ViewportScroll,
-  Bytes Imagem ──▶ [ lumen-image ] ──▶ Buffers RGBA8 Decodificados ┘ │     hit-test, DrawImage)
+                                                                   ▲ │    (Block/Flex/Grid/Table/Positioned,
+  Bytes Imagem ──▶ [ lumen-image ] ──▶ Buffers RGBA8 Decodificados ┘ │     z-index, formulários, build_accessibility_tree)
                                                                      │
                                   Fronteira CPU -> GPU / Host        │
                                   (DisplayList tipada e serializável)▼
@@ -25,8 +25,8 @@ O Lumen é estruturado como um motor de renderização web modular e seguro por 
                                                                      │
                                               ┌──────────────────────┴──────────────────────┐
                                               ▼                                             ▼
-                                     PNG / Buffer Headless                          [ lumen-window ]
-                                       (lumen-cli render)                   Win32 Nativo / X11 Seguro / HeadlessWindow
+                                     PNG / Executor Reftest WPT                      [ lumen-window ]
+                                      (lumen-cli render / wpt)               Win32 Nativo / X11 Seguro / HeadlessWindow
                                                                                      (lumen-cli open)
 ```
 
@@ -39,11 +39,11 @@ O Lumen é estruturado como um motor de renderização web modular e seguro por 
    - Impõe isolamento de origem e esquema: origens remotas `http://` e `https://` não podem carregar subrecursos nem navegar para URLs `file://`.
 2. **Ingestão de HTML (`lumen-html` -> `lumen-dom`):**
    - Valida o tamanho em bytes da entrada contra `ResourceLimits::max_html_bytes`.
-   - Tokeniza fluxos HTML5 e constrói uma árvore DOM plana apoiada em arena (`lumen-dom`), coletando blocos `<style>` embutidos, referências externas `<link rel="stylesheet" href="...">` (`StylesheetSource`), elementos `<img>` e links `<a href>`.
+   - Tokeniza fluxos HTML5 e constrói uma árvore DOM plana apoiada em arena (`lumen-dom`), coletando blocos `<style>` embutidos, referências externas `<link rel="stylesheet" href="...">` (`StylesheetSource`), `<img>`, `<a href>`, estruturas `<table>` e controles interativos de formulário (`<input>`, `<textarea>`, `<button>`, `<label>`).
    - Strings (nomes de tags, chaves/valores de atributos e payloads de texto) são deduplicadas por um internador de strings limitado por `max_string_bytes`.
 3. **Estilização e Cascata (`lumen-css`):**
-   - Valida tamanho da folha de estilos (`max_css_bytes`), quantidade de regras (`max_css_rules`), seletores por regra (`max_selectors_per_rule`) e declarações por regra (`max_declarations_per_rule`).
-   - Avalia seletores sobre os nós de `lumen-dom` em folhas `<style>` embutidas e `<link rel="stylesheet">` carregadas em ordem no documento, resolve herança/cascata e produz estilos computados compactos.
+   - Valida tamanho da folha de estilos (`max_css_bytes`), quantidade de regras (`max_css_rules`), seletores por regra (`max_selectors_per_rule`), declarações por regra (`max_declarations_per_rule`) e trilhas CSS Grid (`max_grid_tracks`).
+   - Avalia seletores CSS expandidos sobre os nós de `lumen-dom` em folhas `<style>` embutidas e `<link rel="stylesheet">` carregadas em ordem no documento, resolve herança/cascata e produz estilos computados compactos incluindo `Display` (`Grid`, `Table`, `TableRow`, `TableCell`), `Position` (`Static`, `Relative`, `Absolute`, `Fixed`, `Sticky`), deslocamentos (`top`, `right`, `bottom`, `left`), `z_index`, `Overflow` (`Visible`, `Hidden`, `Scroll`, `Auto`) e regras de trilhas/span CSS Grid (`GridTrackSize::{Auto, Px, Percent, Fr}`).
 4. **Tipografia e Extração de Glifos (`lumen-font`):**
    - Lê tabelas TrueType/OpenType com segurança em Rust puro (`#![forbid(unsafe_code)]`), sem aritmética de ponteiros nem conversões de memória bruta.
    - Impõe tetos para tamanho da fonte (`max_font_bytes`), número de glifos (`max_font_glyphs`), contornos (`max_glyph_contours`), pontos de contorno (`max_glyph_points`) e profundidade de recursão de glifos compostos (`max_composite_glyph_depth`).
@@ -51,9 +51,10 @@ O Lumen é estruturado como um motor de renderização web modular e seguro por 
 5. **Decodificação de Imagens e Descompressão Limitada (`lumen-image`):**
    - Decodifica fluxos PNG (incluindo DEFLATE Huffman fixo e dinâmico) e imagens JPEG baseline em Rust puro e seguro (`#![forbid(unsafe_code)]`, `0` dependências externas), além de expor primitivas limitadas de Zlib/DEFLATE reutilizadas por `lumen-net`.
    - Valida dimensões e orçamentos de bytes de pixels (`max_image_width`, `max_image_height`, `max_image_bytes`) por meio de `ResourceLimits::validate_image_dimensions` antes de alocar buffers RGBA, respeitando também `max_images_per_document`.
-6. **Layout, Rolagem e Hit-Testing (`lumen-layout`):**
-   - Calcula geometria de blocos, fluxo inline, flexbox e elementos substituídos `<img>` a partir do DOM estilizado, métricas de fonte e imagens decodificadas.
-   - Aplica deslocamentos `ViewportScroll` e executa hit-testing sobre caixas interativas de links `<a href>`.
+6. **Layout Rico, Formulários, Rolagem, Hit-Testing e Acessibilidade (`lumen-layout`):**
+   - Calcula geometria de blocos, fluxo inline, flexbox, **CSS Grid** (`grid-template-columns`, `grid-template-rows`, trilhas `fr`/`px`/`%`/`auto` limitadas por `max_grid_tracks`), **`<table>` (`table`, `table-row`, `table-cell`)**, **elementos posicionados (`relative`, `absolute`, `fixed`, `sticky`) com ordenação por `z-index`**, contêineres com rolagem `overflow` (`scroll`/`auto`), elementos substituídos `<img>` e **controles nativos de formulário** (com valores de texto limitados por `max_form_text_bytes`).
+   - Aplica deslocamentos `ViewportScroll` e executa hit-testing determinístico e navegação de foco sobre caixas de links `<a href>` e controles interativos de formulário.
+   - Exporta uma **árvore semântica de acessibilidade (`build_accessibility_tree`)** limitada por `max_accessibility_nodes` para inspeção no host/plataforma sem código `unsafe` específico de plataforma dentro do layout.
    - Limita a geração de caixas (`max_layout_boxes`) e os passos iterativos de layout (`max_layout_steps`) para impedir reflow exponencial ou estouro de pilha em documentos patológicos.
    - Emite uma `DisplayList` plana e resolvida (`lumen-display`).
 7. **Display List e Contrato de Backend (`lumen-display` -> `PaintBackend`):**
@@ -62,11 +63,11 @@ O Lumen é estruturado como um motor de renderização web modular e seguro por 
 8. **Rasterização e Apresentação em Janela no Host (`lumen-raster-cpu`, `lumen-window`):**
    - `lumen-raster-cpu` fornece um rasterizador CPU 2D RGBA8 determinístico e um codificador PNG em Rust puro.
    - Valida largura, altura e tamanho total em bytes do framebuffer (`width * height * 4`) via `ResourceLimits::validate_framebuffer_dimensions`, além das profundidades das pilhas de recorte (`max_clip_stack_depth`) e opacidade (`max_opacity_stack_depth`).
-   - `lumen-window` apresenta framebuffers RGBA8 renderizados na superfície do host via FFI Win32 no **Windows** (auditado em [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md)), cliente X11 em Rust 100% seguro sobre `UnixStream` no **Linux**, ou `HeadlessWindow` determinístico em testes/CI, retornando eventos de redimensionamento, rolagem e ponteiro para o loop do host.
+   - `lumen-window` apresenta framebuffers RGBA8 renderizados na superfície do host via FFI Win32 no **Windows** (auditado em [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md)), cliente X11 em Rust 100% seguro sobre `UnixStream` no **Linux**, ou `HeadlessWindow` determinístico em testes/CI, retornando eventos de redimensionamento, rolagem, ponteiro, teclado (`KeyDown` incluindo `Tab`, `Enter`, `Space`), `TextInput` e `FocusChanged` para o loop do host.
 9. **Orquestração e Ferramentas (`lumen-ipc`, `lumen-engine`, `lumen-cli`):**
-   - `lumen-ipc` define mensagens tipadas (`HostToContent`, `ContentToHost`, `HostToNet`, `NetToHost`) e abstrações de canal separando trabalho de conteúdo, rede e execução do host.
-   - `lumen-engine` (`#![forbid(unsafe_code)]`) orquestra carregamento de documentos, resolução de subrecursos `<link rel="stylesheet">` e `<img>` locais e remotos (limitada por `max_subresources_per_document`), estado de `ViewportScroll`, hit-testing de links e histórico limitado de navegação (`max_history_entries`) sem depender de detalhes internos ou handles de janela do SO.
-   - `lumen-cli` expõe renderização headless para PNG (`render <input.html|url> <output.png>`), benchmarks reproduzíveis (`bench`) e janela nativa interativa (`open <input.html|url>`).
+   - `lumen-ipc` define mensagens tipadas (`HostToContent` incluindo `KeyInput`, `TextInput` e `FocusNode`; `ContentToHost`; `HostToNet`; `NetToHost`) e abstrações de canal separando trabalho de conteúdo, rede e execução do host.
+   - `lumen-engine` (`#![forbid(unsafe_code)]`) orquestra carregamento de documentos, resolução de subrecursos `<link rel="stylesheet">` e `<img>` locais e remotos (limitada por `max_subresources_per_document`), estado de `ViewportScroll`, hit-testing de links, interação com formulários e foco, exportação de árvore de acessibilidade (`build_accessibility_tree`), utilitários de comparação WPT e histórico limitado de navegação (`max_history_entries`) sem depender de detalhes internos ou handles de janela do SO.
+   - `lumen-cli` expõe renderização headless para PNG (`render <input.html|url> <output.png>`), benchmarks reproduzíveis (`bench`), janela nativa interativa (`open <input.html|url>`) e o executor automatizado de reftests Web Platform Tests (`wpt`) avaliando fixtures em `tests/wpt/` e gerando `tests/wpt/dashboard.json` e `tests/wpt/dashboard.md`.
 
 ---
 
@@ -87,15 +88,15 @@ Um invariante fundamental do Lumen é a **separação estrita entre Conteúdo N�
 
 | Camada | Conhecimento Permitido | Conhecimento Proibido |
 | :--- | :--- | :--- |
-| **Núcleo de Conteúdo** (`lumen-dom`, `lumen-html`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-layout`) | Bytes, handles `u32` em arena, `ResourceLimits`, buffers RGBA decodificados, `ViewportScroll`, comandos de `DisplayList` | Sockets, estado TLS, APIs de GPU, handles de janela do SO, contextos de driver, FFI de plataforma |
+| **Núcleo de Conteúdo** (`lumen-dom`, `lumen-html`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-layout`) | Bytes, handles `u32` em arena, `ResourceLimits`, buffers RGBA decodificados, `ViewportScroll`, estado de formulários/foco, snapshots de `build_accessibility_tree`, comandos de `DisplayList` | Sockets, estado TLS, APIs de GPU, handles de janela do SO, contextos de driver, FFI de plataforma |
 | **Fronteira de Rede** (`lumen-net`) | Políticas de URL/origem, enquadramento HTTP/1.1, verificação TLS `rustls` + `webpki-roots`, orçamentos de rede de `ResourceLimits` | Árvores DOM mutáveis, estado de cascata CSS, APIs de GPU, handles de janela do SO |
-| **Contrato de Fronteira e Orquestração Segura** (`lumen-display`, `lumen-ipc`, `lumen-engine`) | `DisplayList` plana, trait `PaintBackend`, quadros IPC limitados (`HostToContent` / `ContentToHost` / `HostToNet` / `NetToHost`), histórico de navegação | Ponteiros DOM brutos, handles de janela do SO, FFI direto de gráfico/janela |
-| **Backend / Apresentação no Host** (`lumen-raster-cpu`, `lumen-window`, futuro `PaintBackend` GPU) | Pixels de framebuffer implementando `PaintBackend`, superfícies Win32/X11, `HeadlessWindow`, eventos de entrada do SO | Estado de parsing HTML/CSS, decodificação de imagem, chaves TLS, árvores DOM mutáveis |
+| **Contrato de Fronteira e Orquestração Segura** (`lumen-display`, `lumen-ipc`, `lumen-engine`) | `DisplayList` plana, trait `PaintBackend`, quadros IPC limitados (`HostToContent` / `ContentToHost` / `HostToNet` / `NetToHost`), histórico de navegação, snapshots de acessibilidade, resultados de comparação WPT | Ponteiros DOM brutos, handles de janela do SO, FFI direto de gráfico/janela |
+| **Backend / Apresentação no Host** (`lumen-raster-cpu`, `lumen-window`, futuro `PaintBackend` GPU) | Pixels de framebuffer implementando `PaintBackend`, superfícies Win32/X11, `HeadlessWindow`, eventos de entrada/foco do SO (`KeyDown`, `TextInput`, `FocusChanged`) | Estado de parsing HTML/CSS, decodificação de imagem, chaves TLS, árvores DOM mutáveis |
 
 Por que essa separação importa:
 
 - **Segurança e Contenção de `unsafe`:** Conteúdo web não confiável (`lumen-html`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-layout`) nunca acessa sockets, criptografia TLS (`ring`), drivers gráficos ou primitivas de janelas do SO; todo código `unsafe` escrito no Lumen fica confinado exclusivamente ao backend Win32 de `lumen-window`, enquanto `ring` permanece isolado atrás de `lumen-net`.
-- **Determinismo e Testabilidade:** Toda alteração de layout ou composição de imagem pode ser verificada inspecionando a `DisplayList` serializada, executando `lumen-raster-cpu` ou dirigindo `HeadlessWindow` em CI headless, sem depender de driver GPU, servidor gráfico ou acesso externo à internet.
+- **Determinismo e Testabilidade:** Toda alteração de layout, formulários, acessibilidade ou composição de imagem pode ser verificada inspecionando a `DisplayList` serializada, executando `lumen-raster-cpu`, dirigindo `HeadlessWindow` ou executando `lumen-cli wpt` sobre `tests/wpt/` em CI headless, sem depender de driver GPU, servidor gráfico ou acesso externo à internet.
 - **Evolução Contínua para GPU Futura:** Adicionar um `PaintBackend` acelerado por GPU exigirá apenas implementar `PaintBackend` na fronteira host/GPU, mantendo `lumen-html`, `lumen-css`, `lumen-image`, `lumen-layout`, `lumen-display`, `lumen-net` e `lumen-engine` intactos.
 
 ---

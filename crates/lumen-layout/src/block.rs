@@ -1,28 +1,37 @@
 #![forbid(unsafe_code)]
 
 //! Block Formatting Context (BFC), CSS box-model resolution, horizontal `auto`
-//! margin centering, vertical sibling margin collapsing, and root tree orchestration.
+//! margin centering, vertical sibling margin collapsing, out-of-flow positioning,
+//! and root tree orchestration.
 
-use lumen_css::{ComputedStyle, Display};
+use lumen_css::{ComputedStyle, Dimension, Display, Position};
+use lumen_display::Rect;
 use lumen_dom::{NodeId, NodeKind};
 
 use crate::flex::{layout_flex_commit, measure_flex_content_height, measure_flex_intrinsic_widths};
+use crate::grid::{layout_grid_commit, measure_grid_content_height, measure_grid_intrinsic_widths};
 use crate::inline::{
     layout_inline_run_commit, measure_inline_run_height, measure_inline_run_intrinsic_widths,
     IntrinsicWidths,
 };
+use crate::table::{
+    layout_table_commit, measure_table_content_height, measure_table_intrinsic_widths,
+};
 use crate::tree::{
     build_box_geometry, clamp_border_size, clamp_content_size, collapse_margins,
-    dimension_to_content, is_body_tag, is_html_tag, is_ignored_node, is_img_tag,
-    is_whitespace_only, resolve_block_level_width_and_h_margins, resolve_border_widths,
-    resolve_dimension, resolve_img_content_size, resolve_img_height_at_content_width,
-    resolve_margins_zero_auto, resolve_padding, BoxContent, BudgetTracker, InternalTree,
-    LayoutReadCtx, MeasuredSize, PaintStyle,
+    dimension_to_content, is_body_tag, is_form_control_tag, is_html_tag, is_ignored_node,
+    is_img_tag, is_out_of_flow, is_whitespace_only, resolve_block_level_width_and_h_margins,
+    resolve_border_widths, resolve_dimension, resolve_form_control_content_size,
+    resolve_img_content_size, resolve_img_height_at_content_width, resolve_margins_zero_auto,
+    resolve_padding, resolve_relative_offset, shift_box_subtree_recursive, BoxContent,
+    BudgetTracker, DeferredPositioned, InternalTree, LayoutQueues, LayoutReadCtx, MeasuredSize,
+    PaintStyle,
 };
 
 #[derive(Debug)]
 enum BlockRun {
     BlockChild(NodeId),
+    OutOfFlow(NodeId),
     InlineRun(Vec<NodeId>),
 }
 
@@ -55,6 +64,8 @@ pub(crate) fn build_root_layout(
 
     let icb_w = ctx.viewport_width;
     let icb_h = Some(ctx.viewport_height);
+    let icb_rect = Rect::new(0.0, 0.0, ctx.viewport_width, ctx.viewport_height);
+    let mut queues = LayoutQueues::default();
 
     // Common case: single root element (`<html>` or single `<div>` in unit tests).
     if visible_children.len() == 1 {
@@ -68,6 +79,22 @@ pub(crate) fn build_root_layout(
             let border = resolve_border_widths(style);
             let h_pad_border = padding.left + padding.right + border.left + border.right;
             let v_pad_border = padding.top + padding.bottom + border.top + border.bottom;
+
+            if is_out_of_flow(style) {
+                let entry = DeferredPositioned {
+                    node_id: only_id,
+                    static_x: 0.0,
+                    static_y: 0.0,
+                };
+                if let Some(root_idx) =
+                    commit_positioned_box_only(ctx, entry, icb_rect, tree, &mut queues, budget)
+                {
+                    tree.root = Some(root_idx);
+                    drain_root_queues(ctx, root_idx, icb_rect, tree, &mut queues, budget);
+                }
+                return;
+            }
+
             let (content_w, ml, mr) = resolve_block_level_width_and_h_margins(
                 ctx,
                 only_id,
@@ -76,6 +103,7 @@ pub(crate) fn build_root_layout(
                 icb_h,
                 h_pad_border,
                 v_pad_border,
+                budget,
             );
             let mt = resolve_dimension(style.margin.top, Some(icb_w)).unwrap_or(0.0);
             let mb = resolve_dimension(style.margin.bottom, Some(icb_w)).unwrap_or(0.0);
@@ -91,10 +119,13 @@ pub(crate) fn build_root_layout(
                 Some(border_w),
                 None,
                 (mt, mr, mb, ml),
+                false,
                 tree,
+                &mut queues,
                 budget,
             ) {
                 tree.root = Some(root_idx);
+                drain_root_queues(ctx, root_idx, icb_rect, tree, &mut queues, budget);
             }
             return;
         }
@@ -126,6 +157,7 @@ pub(crate) fn build_root_layout(
         icb_h,
         false,
         tree,
+        &mut queues,
         budget,
     );
     tree.boxes[root_idx].geometry = build_box_geometry(
@@ -139,6 +171,242 @@ pub(crate) fn build_root_layout(
     );
     tree.boxes[root_idx].children = children;
     tree.internal[root_idx].contents = contents;
+
+    drain_root_queues(ctx, root_idx, icb_rect, tree, &mut queues, budget);
+}
+
+fn drain_root_queues(
+    ctx: &LayoutReadCtx<'_>,
+    root_idx: usize,
+    icb_rect: Rect,
+    tree: &mut InternalTree,
+    queues: &mut LayoutQueues,
+    budget: &mut BudgetTracker,
+) {
+    let abs_pending = std::mem::take(&mut queues.abs_queue);
+    for entry in abs_pending {
+        if budget.is_exhausted() {
+            break;
+        }
+        commit_positioned_entry(ctx, entry, icb_rect, root_idx, tree, queues, budget);
+    }
+
+    while !queues.fixed_queue.is_empty() && !budget.is_exhausted() {
+        if !budget.try_step() {
+            break;
+        }
+        let fixed_pending = std::mem::take(&mut queues.fixed_queue);
+        for entry in fixed_pending {
+            if budget.is_exhausted() {
+                break;
+            }
+            commit_positioned_entry(ctx, entry, icb_rect, root_idx, tree, queues, budget);
+        }
+    }
+}
+
+pub(crate) fn commit_positioned_entry(
+    ctx: &LayoutReadCtx<'_>,
+    entry: DeferredPositioned,
+    cb_rect: Rect,
+    parent_box_idx: usize,
+    tree: &mut InternalTree,
+    queues: &mut LayoutQueues,
+    budget: &mut BudgetTracker,
+) {
+    if let Some(child_idx) = commit_positioned_box_only(ctx, entry, cb_rect, tree, queues, budget) {
+        tree.boxes[parent_box_idx].children.push(child_idx);
+        tree.internal[parent_box_idx]
+            .contents
+            .push(BoxContent::ChildBox(child_idx));
+    }
+}
+
+pub(crate) fn commit_positioned_box_only(
+    ctx: &LayoutReadCtx<'_>,
+    entry: DeferredPositioned,
+    cb_rect: Rect,
+    tree: &mut InternalTree,
+    queues: &mut LayoutQueues,
+    budget: &mut BudgetTracker,
+) -> Option<usize> {
+    if is_ignored_node(ctx, entry.node_id) {
+        return None;
+    }
+    let style = ctx.style_of(entry.node_id);
+    let padding = resolve_padding(style);
+    let border = resolve_border_widths(style);
+    let h_pb = padding.left + padding.right + border.left + border.right;
+    let v_pb = padding.top + padding.bottom + border.top + border.bottom;
+
+    let mt = resolve_dimension(style.margin.top, Some(cb_rect.width)).unwrap_or(0.0);
+    let mr = resolve_dimension(style.margin.right, Some(cb_rect.width)).unwrap_or(0.0);
+    let mb = resolve_dimension(style.margin.bottom, Some(cb_rect.width)).unwrap_or(0.0);
+    let ml = resolve_dimension(style.margin.left, Some(cb_rect.width)).unwrap_or(0.0);
+
+    let left_opt = resolve_dimension(style.left, Some(cb_rect.width));
+    let right_opt = resolve_dimension(style.right, Some(cb_rect.width));
+    let top_opt = resolve_dimension(style.top, Some(cb_rect.height));
+    let bottom_opt = resolve_dimension(style.bottom, Some(cb_rect.height));
+
+    let border_w = if is_img_tag(ctx.doc, entry.node_id) {
+        let (cw, _) = resolve_img_content_size(
+            ctx,
+            entry.node_id,
+            style,
+            Some(cb_rect.width),
+            Some(cb_rect.height),
+            h_pb,
+            v_pb,
+        );
+        cw + h_pb
+    } else if is_form_control_tag(ctx.doc, entry.node_id) {
+        let (cw, _) = resolve_form_control_content_size(
+            ctx,
+            entry.node_id,
+            style,
+            Some(cb_rect.width),
+            Some(cb_rect.height),
+            h_pb,
+            v_pb,
+            budget,
+        );
+        cw + h_pb
+    } else if let Some(w_val) = resolve_dimension(style.width, Some(cb_rect.width)) {
+        let cw = dimension_to_content(w_val, h_pb, style.box_sizing);
+        clamp_border_size(
+            cw + h_pb,
+            style.min_width,
+            style.max_width,
+            Some(cb_rect.width),
+            h_pb,
+            style.box_sizing,
+        )
+    } else if let (Some(l), Some(r)) = (left_opt, right_opt) {
+        let stretched = (cb_rect.width - l - r - ml - mr).max(h_pb);
+        clamp_border_size(
+            stretched,
+            style.min_width,
+            style.max_width,
+            Some(cb_rect.width),
+            h_pb,
+            style.box_sizing,
+        )
+    } else {
+        let intr = measure_node_intrinsic_widths(ctx, entry.node_id, budget);
+        let avail = (cb_rect.width - ml - mr - left_opt.unwrap_or(0.0) - right_opt.unwrap_or(0.0))
+            .max(h_pb);
+        let shrink = intr.max_content.min(avail).max(intr.min_content);
+        clamp_border_size(
+            shrink,
+            style.min_width,
+            style.max_width,
+            Some(cb_rect.width),
+            h_pb,
+            style.box_sizing,
+        )
+    };
+
+    let (final_ml, final_mr, border_x) = if let Some(l) = left_opt {
+        if let Some(r) = right_opt {
+            if style.width != Dimension::Auto
+                && style.margin.left == Dimension::Auto
+                && style.margin.right == Dimension::Auto
+            {
+                let free = (cb_rect.width - l - r - border_w).max(0.0);
+                let half = free * 0.5;
+                (half, half, cb_rect.x + l + half)
+            } else {
+                (ml, mr, cb_rect.x + l + ml)
+            }
+        } else {
+            (ml, mr, cb_rect.x + l + ml)
+        }
+    } else if let Some(r) = right_opt {
+        (ml, mr, cb_rect.x + cb_rect.width - border_w - r - mr)
+    } else {
+        (ml, mr, entry.static_x + ml)
+    };
+
+    let forced_border_h = if is_img_tag(ctx.doc, entry.node_id) {
+        let content_w = (border_w - h_pb).max(0.0);
+        let ch = resolve_img_height_at_content_width(
+            ctx,
+            entry.node_id,
+            style,
+            content_w,
+            Some(cb_rect.height),
+            v_pb,
+        );
+        Some(ch + v_pb)
+    } else if is_form_control_tag(ctx.doc, entry.node_id) {
+        let (_, ch) = resolve_form_control_content_size(
+            ctx,
+            entry.node_id,
+            style,
+            Some(cb_rect.width),
+            Some(cb_rect.height),
+            h_pb,
+            v_pb,
+            budget,
+        );
+        Some(ch + v_pb)
+    } else if let Some(h_val) = resolve_dimension(style.height, Some(cb_rect.height)) {
+        let ch = dimension_to_content(h_val, v_pb, style.box_sizing);
+        Some(clamp_border_size(
+            ch + v_pb,
+            style.min_height,
+            style.max_height,
+            Some(cb_rect.height),
+            v_pb,
+            style.box_sizing,
+        ))
+    } else if let (Some(t), Some(b)) = (top_opt, bottom_opt) {
+        let stretched = (cb_rect.height - t - b - mt - mb).max(v_pb);
+        Some(clamp_border_size(
+            stretched,
+            style.min_height,
+            style.max_height,
+            Some(cb_rect.height),
+            v_pb,
+            style.box_sizing,
+        ))
+    } else if top_opt.is_none() && bottom_opt.is_some() {
+        Some(measure_node_border_height_at_border_width(
+            ctx,
+            entry.node_id,
+            border_w,
+            Some(cb_rect.height),
+            budget,
+        ))
+    } else {
+        None
+    };
+
+    let border_y = if let Some(t) = top_opt {
+        cb_rect.y + t + mt
+    } else if let Some(b) = bottom_opt {
+        let bh = forced_border_h.unwrap_or(0.0);
+        cb_rect.y + cb_rect.height - bh - b - mb
+    } else {
+        entry.static_y + mt
+    };
+
+    layout_box_commit_at_position(
+        ctx,
+        entry.node_id,
+        border_x,
+        border_y,
+        cb_rect.width,
+        Some(cb_rect.height),
+        Some(border_w),
+        forced_border_h,
+        (mt, final_mr, mb, final_ml),
+        false,
+        tree,
+        queues,
+        budget,
+    )
 }
 
 /// Measures `(min_content, max_content)` border-box widths of `node_id`.
@@ -151,8 +419,11 @@ pub(crate) fn measure_node_intrinsic_widths(
         return IntrinsicWidths::default();
     }
     let style = ctx.style_of(node_id);
-    if style.display == Display::Flex {
-        return measure_flex_intrinsic_widths(ctx, node_id, style, budget);
+    match style.display {
+        Display::Flex => return measure_flex_intrinsic_widths(ctx, node_id, style, budget),
+        Display::Grid => return measure_grid_intrinsic_widths(ctx, node_id, style, budget),
+        Display::Table => return measure_table_intrinsic_widths(ctx, node_id, style, budget),
+        _ => {}
     }
 
     let padding = resolve_padding(style);
@@ -163,6 +434,25 @@ pub(crate) fn measure_node_intrinsic_widths(
         let v_pad_border = padding.top + padding.bottom + border.top + border.bottom;
         let (cw, _) =
             resolve_img_content_size(ctx, node_id, style, None, None, h_pad_border, v_pad_border);
+        let border_w = cw + h_pad_border;
+        return IntrinsicWidths {
+            min_content: border_w,
+            max_content: border_w,
+        };
+    }
+
+    if is_form_control_tag(ctx.doc, node_id) {
+        let v_pad_border = padding.top + padding.bottom + border.top + border.bottom;
+        let (cw, _) = resolve_form_control_content_size(
+            ctx,
+            node_id,
+            style,
+            None,
+            None,
+            h_pad_border,
+            v_pad_border,
+            budget,
+        );
         let border_w = cw + h_pad_border;
         return IntrinsicWidths {
             min_content: border_w,
@@ -196,6 +486,7 @@ pub(crate) fn measure_node_intrinsic_widths(
             break;
         }
         match run {
+            BlockRun::OutOfFlow(_) => {}
             BlockRun::InlineRun(nodes) => {
                 let intr = measure_inline_run_intrinsic_widths(ctx, &nodes, budget);
                 min_content = min_content.max(intr.min_content);
@@ -234,7 +525,8 @@ pub(crate) fn measure_node_intrinsic_widths(
     }
 }
 
-/// Measures shrink-to-fit `(border_width, border_height)` for a `Display::InlineBlock`.
+/// Measures shrink-to-fit `(border_width, border_height)` for a `Display::InlineBlock`
+/// or inline-level replaced/grid/table box.
 pub(crate) fn measure_box_for_inline_block(
     ctx: &LayoutReadCtx<'_>,
     node_id: NodeId,
@@ -256,6 +548,24 @@ pub(crate) fn measure_box_for_inline_block(
             None,
             h_pad_border,
             v_pad_border,
+        );
+        return MeasuredSize {
+            border_width: cw + h_pad_border,
+            border_height: ch + v_pad_border,
+        };
+    }
+
+    if is_form_control_tag(ctx.doc, node_id) {
+        let v_pad_border = padding.top + padding.bottom + border.top + border.bottom;
+        let (cw, ch) = resolve_form_control_content_size(
+            ctx,
+            node_id,
+            style,
+            Some(avail_width),
+            None,
+            h_pad_border,
+            v_pad_border,
+            budget,
         );
         return MeasuredSize {
             border_width: cw + h_pad_border,
@@ -327,19 +637,60 @@ pub(crate) fn measure_node_border_height_at_border_width(
         );
         return content_h + v_pad_border;
     }
-    let definite_content_h = resolve_definite_content_height(style, eff_containing_h, v_pad_border);
-
-    if style.display == Display::Flex {
-        let content_h = measure_flex_content_height(
+    if is_form_control_tag(ctx.doc, node_id) {
+        let (_, ch) = resolve_form_control_content_size(
             ctx,
             node_id,
             style,
-            content_w,
-            definite_content_h,
+            Some(content_w),
             eff_containing_h,
+            h_pad_border,
+            v_pad_border,
             budget,
         );
-        return content_h + v_pad_border;
+        return ch + v_pad_border;
+    }
+
+    let definite_content_h = resolve_definite_content_height(style, eff_containing_h, v_pad_border);
+
+    match style.display {
+        Display::Flex => {
+            let content_h = measure_flex_content_height(
+                ctx,
+                node_id,
+                style,
+                content_w,
+                definite_content_h,
+                eff_containing_h,
+                budget,
+            );
+            return content_h + v_pad_border;
+        }
+        Display::Grid => {
+            let content_h = measure_grid_content_height(
+                ctx,
+                node_id,
+                style,
+                content_w,
+                definite_content_h,
+                eff_containing_h,
+                budget,
+            );
+            return content_h + v_pad_border;
+        }
+        Display::Table => {
+            let content_h = measure_table_content_height(
+                ctx,
+                node_id,
+                style,
+                content_w,
+                definite_content_h,
+                eff_containing_h,
+                budget,
+            );
+            return content_h + v_pad_border;
+        }
+        _ => {}
     }
 
     if let Some(ch) = definite_content_h {
@@ -356,6 +707,7 @@ pub(crate) fn measure_node_border_height_at_border_width(
             break;
         }
         match run {
+            BlockRun::OutOfFlow(_) => {}
             BlockRun::InlineRun(nodes) => {
                 let h = measure_inline_run_height(ctx, &nodes, style, content_w, budget);
                 if h > 0.0 {
@@ -372,7 +724,7 @@ pub(crate) fn measure_node_border_height_at_border_width(
                 let c_h_pb = c_pad.left + c_pad.right + c_brd.left + c_brd.right;
                 let c_v_pb = c_pad.top + c_pad.bottom + c_brd.top + c_brd.bottom;
                 let (c_content_w, _, _) = resolve_block_level_width_and_h_margins(
-                    ctx, child_id, c_style, content_w, None, c_h_pb, c_v_pb,
+                    ctx, child_id, c_style, content_w, None, c_h_pb, c_v_pb, budget,
                 );
                 let c_mt = resolve_dimension(c_style.margin.top, Some(content_w)).unwrap_or(0.0);
                 let c_mb = resolve_dimension(c_style.margin.bottom, Some(content_w)).unwrap_or(0.0);
@@ -409,7 +761,7 @@ pub(crate) fn measure_node_border_height_at_border_width(
     content_h + v_pad_border
 }
 
-/// Commits a block, flex, or inline-block box at the specified border-box origin.
+/// Commits a block, flex, grid, table, inline-block, or replaced box at the specified border-box origin.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn layout_box_commit_at_position(
     ctx: &LayoutReadCtx<'_>,
@@ -421,7 +773,9 @@ pub(crate) fn layout_box_commit_at_position(
     forced_border_w: Option<f32>,
     forced_border_h: Option<f32>,
     margins: (f32, f32, f32, f32),
+    is_flex_or_grid_item: bool,
     tree: &mut InternalTree,
+    queues: &mut LayoutQueues,
     budget: &mut BudgetTracker,
 ) -> Option<usize> {
     if is_ignored_node(ctx, node_id) {
@@ -444,6 +798,7 @@ pub(crate) fn layout_box_commit_at_position(
             containing_h,
             h_pad_border,
             v_pad_border,
+            budget,
         );
         cw
     };
@@ -451,8 +806,9 @@ pub(crate) fn layout_box_commit_at_position(
     let eff_containing_h = effective_containing_height(ctx, node_id, containing_h);
     let is_html = is_html_tag(ctx.doc, node_id);
     let is_body = is_body_tag(ctx.doc, node_id);
+    let queue_mark = queues.abs_queue.len();
 
-    if is_img_tag(ctx.doc, node_id) {
+    let box_idx = if is_img_tag(ctx.doc, node_id) {
         let content_x = border_x + border.left + padding.left;
         let content_y = border_y + border.top + padding.top;
         let final_content_h = forced_border_h
@@ -476,83 +832,205 @@ pub(crate) fn layout_box_commit_at_position(
             border,
             margins,
         );
-        let paint =
-            PaintStyle::from_node_computed(ctx.doc, node_id, is_html, is_body, style, margins);
-        return tree.alloc_box(Some(node_id), geom, paint, budget);
-    }
-
-    let definite_content_h = forced_border_h
-        .map(|bh| (bh - v_pad_border).max(0.0))
-        .or_else(|| resolve_definite_content_height(style, eff_containing_h, v_pad_border));
-
-    if style.display == Display::Flex {
-        return layout_flex_commit(
+        let paint = PaintStyle::from_node_with_ctx(
             ctx,
             node_id,
-            style,
             is_html,
             is_body,
-            border_x,
-            border_y,
-            content_w,
-            definite_content_h,
-            eff_containing_h,
+            style,
             margins,
-            tree,
+            is_flex_or_grid_item,
             budget,
         );
+        tree.alloc_box(Some(node_id), geom, paint, budget)?
+    } else if is_form_control_tag(ctx.doc, node_id) {
+        let content_x = border_x + border.left + padding.left;
+        let content_y = border_y + border.top + padding.top;
+        let final_content_h = forced_border_h
+            .map(|bh| (bh - v_pad_border).max(0.0))
+            .unwrap_or_else(|| {
+                resolve_form_control_content_size(
+                    ctx,
+                    node_id,
+                    style,
+                    Some(containing_w),
+                    eff_containing_h,
+                    h_pad_border,
+                    v_pad_border,
+                    budget,
+                )
+                .1
+            });
+        let geom = build_box_geometry(
+            content_x,
+            content_y,
+            content_w,
+            final_content_h,
+            padding,
+            border,
+            margins,
+        );
+        let paint = PaintStyle::from_node_with_ctx(
+            ctx,
+            node_id,
+            is_html,
+            is_body,
+            style,
+            margins,
+            is_flex_or_grid_item,
+            budget,
+        );
+        tree.alloc_box(Some(node_id), geom, paint, budget)?
+    } else {
+        let definite_content_h = forced_border_h
+            .map(|bh| (bh - v_pad_border).max(0.0))
+            .or_else(|| resolve_definite_content_height(style, eff_containing_h, v_pad_border));
+
+        match style.display {
+            Display::Flex => {
+                let idx = layout_flex_commit(
+                    ctx,
+                    node_id,
+                    style,
+                    is_html,
+                    is_body,
+                    border_x,
+                    border_y,
+                    content_w,
+                    definite_content_h,
+                    eff_containing_h,
+                    margins,
+                    tree,
+                    queues,
+                    budget,
+                )?;
+                tree.internal[idx].paint.can_stack_z =
+                    tree.internal[idx].paint.is_positioned || is_flex_or_grid_item;
+                idx
+            }
+            Display::Grid => {
+                let idx = layout_grid_commit(
+                    ctx,
+                    node_id,
+                    style,
+                    is_html,
+                    is_body,
+                    border_x,
+                    border_y,
+                    content_w,
+                    definite_content_h,
+                    eff_containing_h,
+                    margins,
+                    tree,
+                    queues,
+                    budget,
+                )?;
+                tree.internal[idx].paint.can_stack_z =
+                    tree.internal[idx].paint.is_positioned || is_flex_or_grid_item;
+                idx
+            }
+            Display::Table => {
+                let idx = layout_table_commit(
+                    ctx,
+                    node_id,
+                    style,
+                    is_html,
+                    is_body,
+                    border_x,
+                    border_y,
+                    content_w,
+                    definite_content_h,
+                    eff_containing_h,
+                    margins,
+                    tree,
+                    queues,
+                    budget,
+                )?;
+                tree.internal[idx].paint.can_stack_z =
+                    tree.internal[idx].paint.is_positioned || is_flex_or_grid_item;
+                idx
+            }
+            _ => {
+                let content_x = border_x + border.left + padding.left;
+                let content_y = border_y + border.top + padding.top;
+                let initial_h = definite_content_h.unwrap_or(0.0);
+                let initial_geom = build_box_geometry(
+                    content_x, content_y, content_w, initial_h, padding, border, margins,
+                );
+                let paint = PaintStyle::from_node_with_ctx(
+                    ctx,
+                    node_id,
+                    is_html,
+                    is_body,
+                    style,
+                    margins,
+                    is_flex_or_grid_item,
+                    budget,
+                );
+                let idx = tree.alloc_box(Some(node_id), initial_geom, paint, budget)?;
+
+                let raw_children = ctx.doc.children(node_id);
+                let (children_indices, contents, natural_h) = layout_block_children_commit(
+                    ctx,
+                    &raw_children,
+                    style,
+                    content_x,
+                    content_y,
+                    content_w,
+                    definite_content_h,
+                    is_html,
+                    tree,
+                    queues,
+                    budget,
+                );
+
+                let final_content_h = definite_content_h.unwrap_or_else(|| {
+                    clamp_content_size(
+                        natural_h,
+                        style.min_height,
+                        style.max_height,
+                        eff_containing_h,
+                        v_pad_border,
+                        style.box_sizing,
+                    )
+                });
+
+                tree.boxes[idx].geometry = build_box_geometry(
+                    content_x,
+                    content_y,
+                    content_w,
+                    final_content_h,
+                    padding,
+                    border,
+                    margins,
+                );
+                tree.boxes[idx].children = children_indices;
+                tree.internal[idx].contents = contents;
+                idx
+            }
+        }
+    };
+
+    if matches!(style.position, Position::Relative | Position::Sticky) {
+        let (dx, dy) = resolve_relative_offset(style, containing_w, eff_containing_h);
+        shift_box_subtree_recursive(tree, box_idx, dx, dy);
     }
 
-    let content_x = border_x + border.left + padding.left;
-    let content_y = border_y + border.top + padding.top;
-    let initial_h = definite_content_h.unwrap_or(0.0);
-    let initial_geom = build_box_geometry(
-        content_x, content_y, content_w, initial_h, padding, border, margins,
-    );
-    let paint = PaintStyle::from_computed(is_html, is_body, style, margins);
-    let box_idx = tree.alloc_box(Some(node_id), initial_geom, paint, budget)?;
+    if style.position != Position::Static {
+        let pending_abs: Vec<DeferredPositioned> = queues.abs_queue.drain(queue_mark..).collect();
+        let cb_rect = tree.boxes[box_idx].geometry.padding_rect;
+        for entry in pending_abs {
+            if budget.is_exhausted() {
+                break;
+            }
+            commit_positioned_entry(ctx, entry, cb_rect, box_idx, tree, queues, budget);
+        }
+    }
 
-    let raw_children = ctx.doc.children(node_id);
-    let (children_indices, contents, natural_h) = layout_block_children_commit(
-        ctx,
-        &raw_children,
-        style,
-        content_x,
-        content_y,
-        content_w,
-        definite_content_h,
-        is_html,
-        tree,
-        budget,
-    );
-
-    let final_content_h = definite_content_h.unwrap_or_else(|| {
-        clamp_content_size(
-            natural_h,
-            style.min_height,
-            style.max_height,
-            eff_containing_h,
-            v_pad_border,
-            style.box_sizing,
-        )
-    });
-
-    tree.boxes[box_idx].geometry = build_box_geometry(
-        content_x,
-        content_y,
-        content_w,
-        final_content_h,
-        padding,
-        border,
-        margins,
-    );
-    tree.boxes[box_idx].children = children_indices;
-    tree.internal[box_idx].contents = contents;
     Some(box_idx)
 }
 
-/// Commits an anonymous flex item generated from a direct non-whitespace text node
-/// inside a `Display::Flex` container.
+/// Commits an anonymous flex/grid item generated from a direct non-whitespace text node.
 pub(crate) fn layout_anon_text_commit_at_position(
     ctx: &LayoutReadCtx<'_>,
     text_node_id: NodeId,
@@ -571,6 +1049,7 @@ pub(crate) fn layout_anon_text_commit_at_position(
         (0.0, 0.0, 0.0, 0.0),
     );
     let box_idx = tree.alloc_box(None, geom, PaintStyle::default(), budget)?;
+    let mut dummy_queues = LayoutQueues::default();
     let (lines, children, _h) = layout_inline_run_commit(
         ctx,
         &[text_node_id],
@@ -579,6 +1058,7 @@ pub(crate) fn layout_anon_text_commit_at_position(
         rect.y,
         rect.width,
         tree,
+        &mut dummy_queues,
         budget,
     );
     tree.boxes[box_idx].children = children;
@@ -601,6 +1081,7 @@ fn layout_block_children_commit(
     definite_content_h: Option<f32>,
     parent_is_html: bool,
     tree: &mut InternalTree,
+    queues: &mut LayoutQueues,
     budget: &mut BudgetTracker,
 ) -> (Vec<usize>, Vec<BoxContent>, f32) {
     let runs = partition_block_children(ctx, raw_children, budget);
@@ -614,6 +1095,20 @@ fn layout_block_children_commit(
             break;
         }
         match run {
+            BlockRun::OutOfFlow(child_id) => {
+                let static_x = content_x;
+                let static_y = cursor_y + pending_margin.unwrap_or(0.0);
+                let entry = DeferredPositioned {
+                    node_id: child_id,
+                    static_x,
+                    static_y,
+                };
+                if ctx.style_of(child_id).position == Position::Fixed {
+                    queues.fixed_queue.push(entry);
+                } else {
+                    queues.abs_queue.push(entry);
+                }
+            }
             BlockRun::InlineRun(nodes) => {
                 let run_y = cursor_y + pending_margin.unwrap_or(0.0);
                 let (lines, inline_children, run_h) = layout_inline_run_commit(
@@ -624,6 +1119,7 @@ fn layout_block_children_commit(
                     run_y,
                     content_w,
                     tree,
+                    queues,
                     budget,
                 );
                 if !lines.is_empty() || !inline_children.is_empty() {
@@ -649,6 +1145,7 @@ fn layout_block_children_commit(
                     definite_content_h,
                     c_h_pb,
                     c_v_pb,
+                    budget,
                 );
                 let c_mt = resolve_dimension(c_style.margin.top, Some(content_w)).unwrap_or(0.0);
                 let c_mb = resolve_dimension(c_style.margin.bottom, Some(content_w)).unwrap_or(0.0);
@@ -678,7 +1175,9 @@ fn layout_block_children_commit(
                     Some(c_content_w + c_h_pb),
                     None,
                     (c_mt, c_mr, c_mb, c_ml),
+                    false,
                     tree,
+                    queues,
                     budget,
                 ) {
                     let child_border_h = tree.boxes[child_idx].geometry.border_rect.height;
@@ -715,17 +1214,21 @@ fn partition_block_children(
             continue;
         }
         let is_block = is_block_level_node(ctx, child_id);
-        if is_block {
+        let oof = is_element_out_of_flow(ctx, child_id);
+        if is_block && !oof {
             has_any_block = true;
         }
-        visible.push((child_id, is_block));
+        visible.push((child_id, is_block, oof));
     }
 
     let mut runs = Vec::new();
     let mut inline_buf: Vec<NodeId> = Vec::new();
 
-    for (child_id, is_block) in visible {
-        if is_block {
+    for (child_id, is_block, oof) in visible {
+        if oof && is_block {
+            flush_inline_run_buf(ctx, &mut inline_buf, true, &mut runs);
+            runs.push(BlockRun::OutOfFlow(child_id));
+        } else if is_block {
             flush_inline_run_buf(ctx, &mut inline_buf, true, &mut runs);
             runs.push(BlockRun::BlockChild(child_id));
         } else {
@@ -735,6 +1238,13 @@ fn partition_block_children(
     flush_inline_run_buf(ctx, &mut inline_buf, has_any_block, &mut runs);
 
     runs
+}
+
+fn is_element_out_of_flow(ctx: &LayoutReadCtx<'_>, node_id: NodeId) -> bool {
+    matches!(
+        ctx.doc.node(node_id).map(|n| &n.kind),
+        Some(NodeKind::Element(_))
+    ) && is_out_of_flow(ctx.style_of(node_id))
 }
 
 fn flush_inline_run_buf(
@@ -777,7 +1287,7 @@ fn is_block_level_node(ctx: &LayoutReadCtx<'_>, node_id: NodeId) -> bool {
     match &node.kind {
         NodeKind::Element(_) => matches!(
             ctx.style_of(node_id).display,
-            Display::Block | Display::Flex
+            Display::Block | Display::Flex | Display::Grid | Display::Table | Display::TableRow
         ),
         _ => false,
     }

@@ -16,6 +16,9 @@ const HTC_POINTER_EVENT: u8 = 3;
 const HTC_SHUTDOWN: u8 = 4;
 const HTC_NAVIGATE_BACK: u8 = 5;
 const HTC_NAVIGATE_FORWARD: u8 = 6;
+const HTC_KEY_INPUT: u8 = 7;
+const HTC_TEXT_INPUT: u8 = 8;
+const HTC_FOCUS_NODE: u8 = 9;
 
 const CTH_FRAME_READY: u8 = 0;
 const CTH_REQUEST_RESOURCE: u8 = 1;
@@ -53,6 +56,17 @@ pub enum HostToContent {
     Shutdown,
     NavigateBack,
     NavigateForward,
+    KeyInput {
+        key_code: u8,
+        shift: bool,
+        alt: bool,
+    },
+    TextInput {
+        text: String,
+    },
+    FocusNode {
+        node_id: Option<u32>,
+    },
 }
 
 /// Messages sent from a content process back to the browser host process.
@@ -185,6 +199,32 @@ pub fn encode_host_to_content(
         HostToContent::NavigateForward => {
             writer.write_u8(HTC_NAVIGATE_FORWARD)?;
         }
+        HostToContent::KeyInput {
+            key_code,
+            shift,
+            alt,
+        } => {
+            writer.write_u8(HTC_KEY_INPUT)?;
+            writer.write_u8(*key_code)?;
+            writer.write_bool(*shift)?;
+            writer.write_bool(*alt)?;
+        }
+        HostToContent::TextInput { text } => {
+            writer.write_u8(HTC_TEXT_INPUT)?;
+            writer.write_str(text)?;
+        }
+        HostToContent::FocusNode { node_id } => {
+            writer.write_u8(HTC_FOCUS_NODE)?;
+            match node_id {
+                Some(id) => {
+                    writer.write_bool(true)?;
+                    writer.write_u32(*id)?;
+                }
+                None => {
+                    writer.write_bool(false)?;
+                }
+            }
+        }
     }
     encode_frame(&writer.into_vec(), limits)
 }
@@ -218,6 +258,23 @@ pub fn decode_host_to_content(
         HTC_SHUTDOWN => HostToContent::Shutdown,
         HTC_NAVIGATE_BACK => HostToContent::NavigateBack,
         HTC_NAVIGATE_FORWARD => HostToContent::NavigateForward,
+        HTC_KEY_INPUT => HostToContent::KeyInput {
+            key_code: reader.read_u8()?,
+            shift: reader.read_bool()?,
+            alt: reader.read_bool()?,
+        },
+        HTC_TEXT_INPUT => HostToContent::TextInput {
+            text: reader.read_string()?,
+        },
+        HTC_FOCUS_NODE => {
+            let has_id = reader.read_bool()?;
+            let node_id = if has_id {
+                Some(reader.read_u32()?)
+            } else {
+                None
+            };
+            HostToContent::FocusNode { node_id }
+        }
         other => {
             return Err(corrupt_frame(format!("unknown HostToContent tag {other}")));
         }

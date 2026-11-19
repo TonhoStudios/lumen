@@ -71,6 +71,9 @@ pub enum KeyCode {
     End,
     Backspace,
     Escape,
+    Tab,
+    Enter,
+    Space,
 }
 
 /// Input and lifecycle events emitted by a [`WindowBackend`].
@@ -85,6 +88,8 @@ pub enum WindowEvent {
     MouseDown { x: f32, y: f32, button: MouseButton },
     MouseUp { x: f32, y: f32, button: MouseButton },
     KeyDown { key: KeyCode, alt: bool },
+    TextInput { ch: char },
+    FocusChanged { focused: bool },
     NavigateBack,
     NavigateForward,
     CloseRequested,

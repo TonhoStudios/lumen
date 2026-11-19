@@ -17,6 +17,7 @@ pub(crate) trait DomView {
     fn root(&self) -> Self::Id;
     fn node_count(&self) -> usize;
     fn index(id: Self::Id) -> usize;
+    fn resolve_node_id(&self, id: NodeId) -> Option<Self::Id>;
     fn is_document(&self, id: Self::Id) -> bool;
     fn is_element(&self, id: Self::Id) -> bool;
     fn is_text(&self, id: Self::Id) -> bool;
@@ -27,6 +28,11 @@ pub(crate) trait DomView {
     fn has_class(&self, id: Self::Id, class_name: &str) -> bool;
     fn inline_style(&self, id: Self::Id) -> Option<&str>;
     fn descendants(&self, root: Self::Id) -> Vec<Self::Id>;
+    fn first_child_node(&self, id: Self::Id) -> Option<Self::Id>;
+    fn prev_sibling_element(&self, id: Self::Id) -> Option<Self::Id>;
+    fn next_sibling_element(&self, id: Self::Id) -> Option<Self::Id>;
+    fn has_element_or_nonempty_text_children(&self, id: Self::Id) -> bool;
+    fn attr_value(&self, id: Self::Id, name: &str) -> Option<&str>;
 }
 
 impl DomView for Document {
@@ -42,6 +48,10 @@ impl DomView for Document {
 
     fn index(id: NodeId) -> usize {
         id.0 as usize
+    }
+
+    fn resolve_node_id(&self, id: NodeId) -> Option<NodeId> {
+        self.node(id).map(|_| id)
     }
 
     fn is_document(&self, id: NodeId) -> bool {
@@ -92,6 +102,73 @@ impl DomView for Document {
     fn descendants(&self, root: NodeId) -> Vec<NodeId> {
         Document::descendants(self, root)
     }
+
+    fn first_child_node(&self, id: NodeId) -> Option<NodeId> {
+        self.node(id).and_then(|n| n.first_child)
+    }
+
+    fn prev_sibling_element(&self, id: NodeId) -> Option<NodeId> {
+        let mut cursor = self.node(id).and_then(|n| n.prev_sibling);
+        let max_steps = self.node_count();
+        let mut guard = 0usize;
+        while let Some(sib) = cursor {
+            if guard >= max_steps {
+                break;
+            }
+            guard += 1;
+            if self.is_element(sib) {
+                return Some(sib);
+            }
+            cursor = self.node(sib).and_then(|n| n.prev_sibling);
+        }
+        None
+    }
+
+    fn next_sibling_element(&self, id: NodeId) -> Option<NodeId> {
+        let mut cursor = self.node(id).and_then(|n| n.next_sibling);
+        let max_steps = self.node_count();
+        let mut guard = 0usize;
+        while let Some(sib) = cursor {
+            if guard >= max_steps {
+                break;
+            }
+            guard += 1;
+            if self.is_element(sib) {
+                return Some(sib);
+            }
+            cursor = self.node(sib).and_then(|n| n.next_sibling);
+        }
+        None
+    }
+
+    fn has_element_or_nonempty_text_children(&self, id: NodeId) -> bool {
+        let mut cursor = self.first_child_node(id);
+        let max_steps = self.node_count();
+        let mut guard = 0usize;
+        while let Some(child_id) = cursor {
+            if guard >= max_steps {
+                break;
+            }
+            guard += 1;
+            let Some(node) = self.node(child_id) else {
+                break;
+            };
+            match &node.kind {
+                NodeKind::Element(_) => return true,
+                NodeKind::Text(text) if !text.is_empty() => return true,
+                _ => {}
+            }
+            cursor = node.next_sibling;
+        }
+        false
+    }
+
+    fn attr_value(&self, id: NodeId, name: &str) -> Option<&str> {
+        match self.node(id).map(|n| &n.kind) {
+            Some(NodeKind::Element(el)) => el.attr_value(self.interner(), name),
+            _ => None,
+        }
+    }
 }
 
 /// Combinator linking two compound selectors.
@@ -101,6 +178,101 @@ pub enum Combinator {
     Descendant,
     /// Direct child combinator (`A > B`).
     Child,
+    /// Immediately preceding element sibling combinator (`A + B`).
+    NextSibling,
+    /// Any earlier element sibling combinator (`A ~ B`).
+    SubsequentSibling,
+}
+
+/// Match operator for a CSS attribute selector (`[attr op value]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttributeMatchOp {
+    Presence,
+    Exact,
+    WhitespaceWord,
+    Prefix,
+    Suffix,
+    Substring,
+}
+
+/// Parsed CSS attribute selector (`[attr]`, `[attr="val"]`, `[attr*=val]`, etc.).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttributeSelector {
+    pub name: String,
+    pub op: AttributeMatchOp,
+    pub value: String,
+}
+
+/// Supported CSS pseudo-classes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PseudoClass {
+    FirstChild,
+    LastChild,
+    OnlyChild,
+    Empty,
+    Focus,
+    Hover,
+    Checked,
+    Disabled,
+}
+
+/// Interactive DOM state used when matching dynamic pseudo-classes (`:focus`, `:hover`, `:checked`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InteractionState {
+    pub focused_node: Option<NodeId>,
+    pub hovered_node: Option<NodeId>,
+    pub active_checked: Vec<NodeId>,
+    pub active_unchecked: Vec<NodeId>,
+}
+
+impl InteractionState {
+    /// Returns `true` if `id` is currently considered checked given interactive overrides and the
+    /// HTML `checked` attribute.
+    #[must_use]
+    pub fn is_checked(&self, doc: &Document, id: NodeId) -> bool {
+        self.is_checked_view(doc, id)
+    }
+
+    fn is_checked_view<D: DomView>(&self, dom: &D, id: D::Id) -> bool {
+        if !dom.is_element(id) {
+            return false;
+        }
+        let idx = D::index(id);
+        if self.active_checked.iter().any(|n| n.0 as usize == idx) {
+            return true;
+        }
+        if self.active_unchecked.iter().any(|n| n.0 as usize == idx) {
+            return false;
+        }
+        dom.attr_value(id, "checked").is_some()
+    }
+
+    fn is_focused_view<D: DomView>(&self, dom: &D, id: D::Id) -> bool {
+        let Some(focused) = self.focused_node else {
+            return false;
+        };
+        dom.resolve_node_id(focused) == Some(id)
+    }
+
+    fn is_hovered_view<D: DomView>(&self, dom: &D, id: D::Id) -> bool {
+        let Some(hovered) = self.hovered_node else {
+            return false;
+        };
+        let mut curr = dom.resolve_node_id(hovered);
+        let max_steps = dom.node_count().saturating_add(1);
+        let mut guard = 0usize;
+        while let Some(c) = curr {
+            if c == id {
+                return true;
+            }
+            guard += 1;
+            if guard >= max_steps {
+                break;
+            }
+            curr = dom.parent(c);
+        }
+        false
+    }
 }
 
 /// A compound selector matching a single element (e.g. `div.card#hero`).
@@ -110,6 +282,8 @@ pub struct CompoundSelector {
     pub tag: Option<String>,
     pub ids: Vec<String>,
     pub classes: Vec<String>,
+    pub attributes: Vec<AttributeSelector>,
+    pub pseudo_classes: Vec<PseudoClass>,
     pub is_root: bool,
     pub unmatchable: bool,
 }
@@ -119,9 +293,13 @@ impl CompoundSelector {
     #[must_use]
     pub fn specificity(&self) -> Specificity {
         let id_count = u16::try_from(self.ids.len()).unwrap_or(u16::MAX);
+        let attr_count = u16::try_from(self.attributes.len()).unwrap_or(u16::MAX);
+        let pseudo_count = u16::try_from(self.pseudo_classes.len()).unwrap_or(u16::MAX);
         let class_count = u16::try_from(self.classes.len())
             .unwrap_or(u16::MAX)
-            .saturating_add(u16::from(self.is_root));
+            .saturating_add(u16::from(self.is_root))
+            .saturating_add(attr_count)
+            .saturating_add(pseudo_count);
         let tag_count = u16::from(self.tag.is_some());
         Specificity::new(id_count, class_count, tag_count)
     }
@@ -148,18 +326,39 @@ impl Selector {
         self.specificity
     }
 
-    /// Returns `true` if `node_id` in `doc` matches this selector.
+    /// Returns `true` if `node_id` in `doc` matches this selector under default interaction state.
     #[must_use]
     pub fn matches(&self, doc: &Document, node_id: NodeId) -> bool {
-        self.matches_view(doc, node_id)
+        self.matches_with_state(doc, node_id, &InteractionState::default())
     }
 
+    /// Returns `true` if `node_id` in `doc` matches this selector under `state`.
+    #[must_use]
+    pub fn matches_with_state(
+        &self,
+        doc: &Document,
+        node_id: NodeId,
+        state: &InteractionState,
+    ) -> bool {
+        self.matches_view_with_state(doc, node_id, state)
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn matches_view<D: DomView>(&self, dom: &D, node_id: D::Id) -> bool {
+        self.matches_view_with_state(dom, node_id, &InteractionState::default())
+    }
+
+    pub(crate) fn matches_view_with_state<D: DomView>(
+        &self,
+        dom: &D,
+        node_id: D::Id,
+        state: &InteractionState,
+    ) -> bool {
         let Some(last_idx) = self.parts.len().checked_sub(1) else {
             return false;
         };
         let depth_budget = dom.node_count().saturating_add(1);
-        matches_at(dom, node_id, &self.parts, last_idx, depth_budget)
+        matches_at(dom, node_id, &self.parts, last_idx, depth_budget, state)
     }
 }
 
@@ -215,7 +414,6 @@ pub fn parse_selector(input: &str) -> Option<Selector> {
     let mut cursor = SelectorCursor::new(s);
     let mut parts: Vec<SelectorPart> = Vec::new();
     let mut pending_combinator: Option<Combinator> = None;
-    let mut force_unmatchable = false;
 
     loop {
         let had_ws = cursor.skip_whitespace();
@@ -234,13 +432,19 @@ pub fn parse_selector(input: &str) -> Option<Selector> {
                 cursor.advance_char();
                 pending_combinator = Some(Combinator::Child);
             }
-            '+' | '~' => {
+            '+' => {
                 if parts.is_empty() || pending_combinator.is_some() {
                     return None;
                 }
                 cursor.advance_char();
-                force_unmatchable = true;
-                pending_combinator = Some(Combinator::Descendant);
+                pending_combinator = Some(Combinator::NextSibling);
+            }
+            '~' => {
+                if parts.is_empty() || pending_combinator.is_some() {
+                    return None;
+                }
+                cursor.advance_char();
+                pending_combinator = Some(Combinator::SubsequentSibling);
             }
             _ => {
                 let combinator = if parts.is_empty() {
@@ -253,10 +457,7 @@ pub fn parse_selector(input: &str) -> Option<Selector> {
                     return None;
                 };
 
-                let mut compound = cursor.parse_compound()?;
-                if force_unmatchable {
-                    compound.unmatchable = true;
-                }
+                let compound = cursor.parse_compound()?;
                 if parts.len() >= MAX_SELECTOR_PARTS {
                     return None;
                 }
@@ -333,6 +534,142 @@ impl<'a> SelectorCursor<'a> {
         Some(self.src[start..self.pos].to_string())
     }
 
+    fn read_unquoted_attr_value(&mut self) -> Option<String> {
+        let start = self.pos;
+        while let Some(ch) = self.peek_char() {
+            if is_ident_continue(ch) {
+                self.pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            None
+        } else {
+            Some(self.src[start..self.pos].to_string())
+        }
+    }
+
+    fn read_quoted_string(&mut self) -> Option<String> {
+        let quote = self.advance_char()?;
+        if quote != '"' && quote != '\'' {
+            return None;
+        }
+        let mut out = String::new();
+        while let Some(ch) = self.advance_char() {
+            if ch == quote {
+                return Some(out);
+            }
+            if ch == '\\' {
+                let escaped = self.advance_char()?;
+                out.push(escaped);
+            } else {
+                out.push(ch);
+            }
+        }
+        None
+    }
+
+    fn consume_to_closing_bracket(&mut self) -> bool {
+        let mut quote: Option<char> = None;
+        while let Some(ch) = self.advance_char() {
+            if let Some(q) = quote {
+                if ch == '\\' {
+                    let _ = self.advance_char();
+                } else if ch == q {
+                    quote = None;
+                }
+                continue;
+            }
+            if ch == '\'' || ch == '"' {
+                quote = Some(ch);
+            } else if ch == ']' {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn parse_attribute_selector(&mut self, compound: &mut CompoundSelector) -> Option<()> {
+        if self.advance_char() != Some('[') {
+            return None;
+        }
+        self.skip_whitespace();
+        let name = self.read_ident()?.to_ascii_lowercase();
+        self.skip_whitespace();
+
+        let op = match self.peek_char()? {
+            ']' => {
+                self.advance_char();
+                compound.attributes.push(AttributeSelector {
+                    name,
+                    op: AttributeMatchOp::Presence,
+                    value: String::new(),
+                });
+                return Some(());
+            }
+            '=' => {
+                self.advance_char();
+                AttributeMatchOp::Exact
+            }
+            '~' => {
+                self.advance_char();
+                if self.advance_char() != Some('=') {
+                    return None;
+                }
+                AttributeMatchOp::WhitespaceWord
+            }
+            '^' => {
+                self.advance_char();
+                if self.advance_char() != Some('=') {
+                    return None;
+                }
+                AttributeMatchOp::Prefix
+            }
+            '$' => {
+                self.advance_char();
+                if self.advance_char() != Some('=') {
+                    return None;
+                }
+                AttributeMatchOp::Suffix
+            }
+            '*' => {
+                self.advance_char();
+                if self.advance_char() != Some('=') {
+                    return None;
+                }
+                AttributeMatchOp::Substring
+            }
+            '|' => {
+                self.advance_char();
+                if self.advance_char() != Some('=') {
+                    return None;
+                }
+                if !self.consume_to_closing_bracket() {
+                    return None;
+                }
+                compound.unmatchable = true;
+                return Some(());
+            }
+            _ => return None,
+        };
+
+        self.skip_whitespace();
+        let value = match self.peek_char()? {
+            '"' | '\'' => self.read_quoted_string()?,
+            _ => self.read_unquoted_attr_value()?,
+        };
+        self.skip_whitespace();
+        if self.advance_char() != Some(']') {
+            return None;
+        }
+
+        compound
+            .attributes
+            .push(AttributeSelector { name, op, value });
+        Some(())
+    }
+
     fn consume_balanced(&mut self, open: char, close: char) -> bool {
         if self.peek_char() != Some(open) {
             return false;
@@ -407,18 +744,26 @@ impl<'a> SelectorCursor<'a> {
                     if has_parens && !self.consume_balanced('(', ')') {
                         return None;
                     }
-                    if !is_pseudo_element && !has_parens && name.eq_ignore_ascii_case("root") {
-                        compound.is_root = true;
+                    if !is_pseudo_element && !has_parens {
+                        match name.to_ascii_lowercase().as_str() {
+                            "root" => compound.is_root = true,
+                            "first-child" => compound.pseudo_classes.push(PseudoClass::FirstChild),
+                            "last-child" => compound.pseudo_classes.push(PseudoClass::LastChild),
+                            "only-child" => compound.pseudo_classes.push(PseudoClass::OnlyChild),
+                            "empty" => compound.pseudo_classes.push(PseudoClass::Empty),
+                            "focus" => compound.pseudo_classes.push(PseudoClass::Focus),
+                            "hover" => compound.pseudo_classes.push(PseudoClass::Hover),
+                            "checked" => compound.pseudo_classes.push(PseudoClass::Checked),
+                            "disabled" => compound.pseudo_classes.push(PseudoClass::Disabled),
+                            _ => compound.unmatchable = true,
+                        }
                     } else {
                         compound.unmatchable = true;
                     }
                     has_part = true;
                 }
                 '[' => {
-                    if !self.consume_balanced('[', ']') {
-                        return None;
-                    }
-                    compound.unmatchable = true;
+                    self.parse_attribute_selector(&mut compound)?;
                     has_part = true;
                 }
                 _ => return None,
@@ -490,7 +835,56 @@ fn parent_element<D: DomView>(dom: &D, id: D::Id) -> Option<D::Id> {
     }
 }
 
-fn matches_compound<D: DomView>(dom: &D, id: D::Id, compound: &CompoundSelector) -> bool {
+fn matches_attribute<D: DomView>(dom: &D, id: D::Id, attr: &AttributeSelector) -> bool {
+    let Some(actual) = dom.attr_value(id, &attr.name) else {
+        return false;
+    };
+    match attr.op {
+        AttributeMatchOp::Presence => true,
+        AttributeMatchOp::Exact => actual == attr.value,
+        AttributeMatchOp::WhitespaceWord => {
+            !attr.value.is_empty()
+                && !attr.value.chars().any(is_css_whitespace)
+                && actual.split(is_css_whitespace).any(|w| w == attr.value)
+        }
+        AttributeMatchOp::Prefix => !attr.value.is_empty() && actual.starts_with(&attr.value),
+        AttributeMatchOp::Suffix => !attr.value.is_empty() && actual.ends_with(&attr.value),
+        AttributeMatchOp::Substring => !attr.value.is_empty() && actual.contains(&attr.value),
+    }
+}
+
+fn matches_pseudo<D: DomView>(
+    dom: &D,
+    id: D::Id,
+    pseudo: PseudoClass,
+    state: &InteractionState,
+) -> bool {
+    match pseudo {
+        PseudoClass::FirstChild => {
+            parent_element(dom, id).is_some() && dom.prev_sibling_element(id).is_none()
+        }
+        PseudoClass::LastChild => {
+            parent_element(dom, id).is_some() && dom.next_sibling_element(id).is_none()
+        }
+        PseudoClass::OnlyChild => {
+            parent_element(dom, id).is_some()
+                && dom.prev_sibling_element(id).is_none()
+                && dom.next_sibling_element(id).is_none()
+        }
+        PseudoClass::Empty => !dom.has_element_or_nonempty_text_children(id),
+        PseudoClass::Focus => state.is_focused_view(dom, id),
+        PseudoClass::Hover => state.is_hovered_view(dom, id),
+        PseudoClass::Checked => state.is_checked_view(dom, id),
+        PseudoClass::Disabled => dom.attr_value(id, "disabled").is_some(),
+    }
+}
+
+fn matches_compound<D: DomView>(
+    dom: &D,
+    id: D::Id,
+    compound: &CompoundSelector,
+    state: &InteractionState,
+) -> bool {
     if compound.unmatchable || !dom.is_element(id) {
         return false;
     }
@@ -526,6 +920,16 @@ fn matches_compound<D: DomView>(dom: &D, id: D::Id, compound: &CompoundSelector)
             return false;
         }
     }
+    for attr in &compound.attributes {
+        if !matches_attribute(dom, id, attr) {
+            return false;
+        }
+    }
+    for &pseudo in &compound.pseudo_classes {
+        if !matches_pseudo(dom, id, pseudo, state) {
+            return false;
+        }
+    }
     true
 }
 
@@ -535,11 +939,12 @@ fn matches_at<D: DomView>(
     parts: &[SelectorPart],
     idx: usize,
     depth_budget: usize,
+    state: &InteractionState,
 ) -> bool {
     if depth_budget == 0 {
         return false;
     }
-    if !matches_compound(dom, id, &parts[idx].compound) {
+    if !matches_compound(dom, id, &parts[idx].compound, state) {
         return false;
     }
     if idx == 0 {
@@ -551,7 +956,7 @@ fn matches_at<D: DomView>(
             let Some(parent) = parent_element(dom, id) else {
                 return false;
             };
-            matches_at(dom, parent, parts, idx - 1, depth_budget - 1)
+            matches_at(dom, parent, parts, idx - 1, depth_budget - 1, state)
         }
         Some(Combinator::Descendant) => {
             let mut curr = parent_element(dom, id);
@@ -560,10 +965,31 @@ fn matches_at<D: DomView>(
                 if rem == 0 {
                     return false;
                 }
-                if matches_at(dom, anc, parts, idx - 1, rem) {
+                if matches_at(dom, anc, parts, idx - 1, rem, state) {
                     return true;
                 }
                 curr = parent_element(dom, anc);
+                rem -= 1;
+            }
+            false
+        }
+        Some(Combinator::NextSibling) => {
+            let Some(prev) = dom.prev_sibling_element(id) else {
+                return false;
+            };
+            matches_at(dom, prev, parts, idx - 1, depth_budget - 1, state)
+        }
+        Some(Combinator::SubsequentSibling) => {
+            let mut curr = dom.prev_sibling_element(id);
+            let mut rem = depth_budget - 1;
+            while let Some(sib) = curr {
+                if rem == 0 {
+                    return false;
+                }
+                if matches_at(dom, sib, parts, idx - 1, rem, state) {
+                    return true;
+                }
+                curr = dom.prev_sibling_element(sib);
                 rem -= 1;
             }
             false
@@ -574,6 +1000,7 @@ fn matches_at<D: DomView>(
 #[cfg(test)]
 pub(crate) mod test_dom {
     use super::DomView;
+    use lumen_dom::NodeId;
 
     #[derive(Debug, Clone)]
     pub(crate) enum MockKind {
@@ -582,9 +1009,11 @@ pub(crate) mod test_dom {
             tag: String,
             id: Option<String>,
             classes: Vec<String>,
+            attributes: Vec<(String, String)>,
             inline_style: Option<String>,
         },
-        Text,
+        Text(String),
+        Comment,
     }
 
     #[derive(Debug, Clone)]
@@ -620,6 +1049,18 @@ pub(crate) mod test_dom {
             classes: &[&str],
             inline_style: Option<&str>,
         ) -> usize {
+            self.add_element_with_attrs(parent, tag, id, classes, &[], inline_style)
+        }
+
+        pub(crate) fn add_element_with_attrs(
+            &mut self,
+            parent: usize,
+            tag: &str,
+            id: Option<&str>,
+            classes: &[&str],
+            attributes: &[(&str, &str)],
+            inline_style: Option<&str>,
+        ) -> usize {
             let idx = self.nodes.len();
             let depth = self.nodes[parent].depth.saturating_add(1);
             self.nodes.push(MockNode {
@@ -627,6 +1068,10 @@ pub(crate) mod test_dom {
                     tag: tag.to_string(),
                     id: id.map(str::to_string),
                     classes: classes.iter().map(|s| (*s).to_string()).collect(),
+                    attributes: attributes
+                        .iter()
+                        .map(|(k, v)| (k.to_ascii_lowercase(), (*v).to_string()))
+                        .collect(),
                     inline_style: inline_style.map(str::to_string),
                 },
                 parent: Some(parent),
@@ -638,10 +1083,27 @@ pub(crate) mod test_dom {
         }
 
         pub(crate) fn add_text(&mut self, parent: usize) -> usize {
+            self.add_text_str(parent, "text")
+        }
+
+        pub(crate) fn add_text_str(&mut self, parent: usize, text: &str) -> usize {
             let idx = self.nodes.len();
             let depth = self.nodes[parent].depth.saturating_add(1);
             self.nodes.push(MockNode {
-                kind: MockKind::Text,
+                kind: MockKind::Text(text.to_string()),
+                parent: Some(parent),
+                children: Vec::new(),
+                depth,
+            });
+            self.nodes[parent].children.push(idx);
+            idx
+        }
+
+        pub(crate) fn add_comment(&mut self, parent: usize) -> usize {
+            let idx = self.nodes.len();
+            let depth = self.nodes[parent].depth.saturating_add(1);
+            self.nodes.push(MockNode {
+                kind: MockKind::Comment,
                 parent: Some(parent),
                 children: Vec::new(),
                 depth,
@@ -673,6 +1135,15 @@ pub(crate) mod test_dom {
             id
         }
 
+        fn resolve_node_id(&self, id: NodeId) -> Option<usize> {
+            let idx = id.0 as usize;
+            if idx < self.nodes.len() {
+                Some(idx)
+            } else {
+                None
+            }
+        }
+
         fn is_document(&self, id: usize) -> bool {
             matches!(
                 self.nodes.get(id).map(|n| &n.kind),
@@ -688,7 +1159,7 @@ pub(crate) mod test_dom {
         }
 
         fn is_text(&self, id: usize) -> bool {
-            matches!(self.nodes.get(id).map(|n| &n.kind), Some(MockKind::Text))
+            matches!(self.nodes.get(id).map(|n| &n.kind), Some(MockKind::Text(_)))
         }
 
         fn parent(&self, id: usize) -> Option<usize> {
@@ -731,6 +1202,52 @@ pub(crate) mod test_dom {
             let mut out = Vec::new();
             self.collect_descendants(root, &mut out);
             out
+        }
+
+        fn first_child_node(&self, id: usize) -> Option<usize> {
+            self.nodes.get(id).and_then(|n| n.children.first().copied())
+        }
+
+        fn prev_sibling_element(&self, id: usize) -> Option<usize> {
+            let parent = self.parent(id)?;
+            let siblings = &self.nodes.get(parent)?.children;
+            let pos = siblings.iter().position(|&c| c == id)?;
+            siblings[..pos]
+                .iter()
+                .rev()
+                .copied()
+                .find(|&c| self.is_element(c))
+        }
+
+        fn next_sibling_element(&self, id: usize) -> Option<usize> {
+            let parent = self.parent(id)?;
+            let siblings = &self.nodes.get(parent)?.children;
+            let pos = siblings.iter().position(|&c| c == id)?;
+            siblings[pos + 1..]
+                .iter()
+                .copied()
+                .find(|&c| self.is_element(c))
+        }
+
+        fn has_element_or_nonempty_text_children(&self, id: usize) -> bool {
+            let Some(node) = self.nodes.get(id) else {
+                return false;
+            };
+            node.children.iter().any(|&c| match &self.nodes[c].kind {
+                MockKind::Element { .. } => true,
+                MockKind::Text(t) => !t.is_empty(),
+                MockKind::Comment | MockKind::Document => false,
+            })
+        }
+
+        fn attr_value(&self, id: usize, name: &str) -> Option<&str> {
+            match self.nodes.get(id).map(|n| &n.kind) {
+                Some(MockKind::Element { attributes, .. }) => attributes
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                    .map(|(_, v)| v.as_str()),
+                _ => None,
+            }
         }
     }
 }
@@ -803,10 +1320,252 @@ mod tests {
             .matches_view(&dom, p));
         // Backtracking check: inner `.b` parent is `.b` (not `.a`), outer `.b` parent IS `.a`.
         assert!(parse_selector(".a > .b p").unwrap().matches_view(&dom, p));
-        // Unsupported pseudo-classes must never match the element.
+        // Hover does not match without active hover state; unsupported pseudo-classes never match.
         assert!(!parse_selector("p:hover").unwrap().matches_view(&dom, p));
+        assert!(!parse_selector("p:nth-child(2)")
+            .unwrap()
+            .matches_view(&dom, p));
+        assert!(!parse_selector("p::before").unwrap().matches_view(&dom, p));
         // Text nodes must never match element selectors.
         assert!(!parse_selector("*").unwrap().matches_view(&dom, text));
+    }
+
+    #[test]
+    fn parses_and_matches_sibling_combinators_ignoring_text_and_comments() {
+        let mut dom = MockDom::new();
+        let html = dom.add_element(0, "html", None, &[], None);
+        let body = dom.add_element(html, "body", None, &[], None);
+        let h1 = dom.add_element(body, "h1", None, &[], None);
+        let _ws = dom.add_text_str(body, "  ");
+        let _comment = dom.add_comment(body);
+        let p1 = dom.add_element(body, "p", Some("first"), &["lead"], None);
+        let span = dom.add_element(body, "span", None, &[], None);
+        let p2 = dom.add_element(body, "p", Some("second"), &[], None);
+
+        let adj = parse_selector("h1 + p").expect("adjacent sibling");
+        assert_eq!(adj.parts[1].combinator, Some(Combinator::NextSibling));
+        assert_eq!(adj.specificity(), Specificity::new(0, 0, 2));
+        assert!(adj.matches_view(&dom, p1));
+        assert!(!adj.matches_view(&dom, span));
+        assert!(!adj.matches_view(&dom, p2));
+        assert!(!adj.matches_view(&dom, h1));
+
+        let sub = parse_selector("h1~p").expect("subsequent sibling");
+        assert_eq!(sub.parts[1].combinator, Some(Combinator::SubsequentSibling));
+        assert_eq!(sub.specificity(), Specificity::new(0, 0, 2));
+        assert!(sub.matches_view(&dom, p1));
+        assert!(sub.matches_view(&dom, p2));
+        assert!(!sub.matches_view(&dom, span));
+
+        // Reject malformed sibling combinators without panicking.
+        assert!(parse_selector("+ p").is_none());
+        assert!(parse_selector("~ p").is_none());
+        assert!(parse_selector("h1 +").is_none());
+        assert!(parse_selector("h1 ~").is_none());
+        assert!(parse_selector("h1 + + p").is_none());
+        assert!(parse_selector("h1 > ~ p").is_none());
+    }
+
+    #[test]
+    fn parses_and_matches_all_attribute_selectors_and_structural_pseudo_classes() {
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = Document::new(limits);
+        let root = doc.root();
+        let html = doc.create_element("html", &[]).unwrap();
+        let body = doc.create_element("body", &[]).unwrap();
+        let container = doc.create_element("div", &[("id", "box")]).unwrap();
+        let comment_only = doc
+            .create_element("div", &[("class", "empty-box")])
+            .unwrap();
+        let cmt = doc.create_comment("ignored by :empty").unwrap();
+        let empty_text = doc.create_text("").unwrap();
+        let first_link = doc
+            .create_element(
+                "a",
+                &[
+                    ("href", "https://example.com/docs/guide.pdf"),
+                    ("class", "btn primary"),
+                    ("data-role", "nav"),
+                    ("data-empty", ""),
+                    ("title", "hello \"world\""),
+                ],
+            )
+            .unwrap();
+        let between_text = doc.create_text(" spacer ").unwrap();
+        let only_wrap = doc.create_element("section", &[]).unwrap();
+        let only_btn = doc
+            .create_element("button", &[("type", "submit"), ("disabled", "")])
+            .unwrap();
+
+        doc.append_child(root, html).unwrap();
+        doc.append_child(html, body).unwrap();
+        doc.append_child(body, container).unwrap();
+        doc.append_child(container, comment_only).unwrap();
+        doc.append_child(comment_only, cmt).unwrap();
+        doc.append_child(comment_only, empty_text).unwrap();
+        doc.append_child(container, first_link).unwrap();
+        doc.append_child(container, between_text).unwrap();
+        doc.append_child(container, only_wrap).unwrap();
+        doc.append_child(only_wrap, only_btn).unwrap();
+
+        // Attribute selectors and specificity.
+        let s_presence = parse_selector("button[disabled]").unwrap();
+        assert_eq!(s_presence.specificity(), Specificity::new(0, 1, 1));
+        assert!(s_presence.matches(&doc, only_btn));
+        assert!(!s_presence.matches(&doc, first_link));
+
+        assert!(parse_selector("button[type=submit]")
+            .unwrap()
+            .matches(&doc, only_btn));
+        assert!(parse_selector("a[DATA-ROLE='nav']")
+            .unwrap()
+            .matches(&doc, first_link));
+        assert!(parse_selector("a[data-empty=\"\"]")
+            .unwrap()
+            .matches(&doc, first_link));
+        assert!(parse_selector("a[title=\"hello \\\"world\\\"\"]")
+            .unwrap()
+            .matches(&doc, first_link));
+        assert!(parse_selector("a[class~=btn]")
+            .unwrap()
+            .matches(&doc, first_link));
+        assert!(!parse_selector("a[class~=bt]")
+            .unwrap()
+            .matches(&doc, first_link));
+        assert!(!parse_selector("a[class~=\"\"]")
+            .unwrap()
+            .matches(&doc, first_link));
+        assert!(!parse_selector("a[class~=\"btn primary\"]")
+            .unwrap()
+            .matches(&doc, first_link));
+        assert!(parse_selector("a[href^=\"https://\"]")
+            .unwrap()
+            .matches(&doc, first_link));
+        assert!(!parse_selector("a[href^=\"\"]")
+            .unwrap()
+            .matches(&doc, first_link));
+        assert!(parse_selector("a[href$=\".pdf\"]")
+            .unwrap()
+            .matches(&doc, first_link));
+        assert!(!parse_selector("a[href$=\"\"]")
+            .unwrap()
+            .matches(&doc, first_link));
+        assert!(parse_selector("a[href*=example]")
+            .unwrap()
+            .matches(&doc, first_link));
+        assert!(!parse_selector("a[href*=\"\"]")
+            .unwrap()
+            .matches(&doc, first_link));
+
+        // Unsupported `[attr|=val]` keeps compound unmatchable without failing parse.
+        let dash_sel = parse_selector("a[href|=https]").expect("dash-match parses");
+        assert!(dash_sel.parts[0].compound.unmatchable);
+        assert!(!dash_sel.matches(&doc, first_link));
+
+        // Invalid attribute selectors.
+        assert!(parse_selector("a[]").is_none());
+        assert!(parse_selector("a[href=]").is_none());
+        assert!(parse_selector("a[href=\"unclosed]").is_none());
+
+        // Structural pseudo-classes & specificity.
+        let first_sel = parse_selector("div:FIRST-CHILD").unwrap();
+        assert_eq!(first_sel.specificity(), Specificity::new(0, 1, 1));
+        assert!(first_sel.matches(&doc, comment_only));
+        assert!(!parse_selector("html:first-child")
+            .unwrap()
+            .matches(&doc, html));
+
+        assert!(parse_selector("section:Last-Child")
+            .unwrap()
+            .matches(&doc, only_wrap));
+        assert!(!parse_selector("a:last-child")
+            .unwrap()
+            .matches(&doc, first_link));
+
+        assert!(parse_selector("button:only-child")
+            .unwrap()
+            .matches(&doc, only_btn));
+        assert!(!parse_selector("a:only-child")
+            .unwrap()
+            .matches(&doc, first_link));
+
+        assert!(parse_selector("div:empty")
+            .unwrap()
+            .matches(&doc, comment_only));
+        assert!(!parse_selector("div:empty")
+            .unwrap()
+            .matches(&doc, container));
+        assert!(!parse_selector("section:empty")
+            .unwrap()
+            .matches(&doc, only_wrap));
+    }
+
+    #[test]
+    fn matches_interactive_pseudo_classes_with_interaction_state() {
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = Document::new(limits);
+        let root = doc.root();
+        let html = doc.create_element("html", &[]).unwrap();
+        let body = doc.create_element("body", &[]).unwrap();
+        let card = doc.create_element("div", &[("class", "card")]).unwrap();
+        let label = doc.create_element("span", &[]).unwrap();
+        let label_text = doc.create_text("Click").unwrap();
+        let cb_attr = doc
+            .create_element("input", &[("type", "checkbox"), ("checked", "")])
+            .unwrap();
+        let cb_plain = doc
+            .create_element("input", &[("type", "checkbox")])
+            .unwrap();
+        let disabled_btn = doc
+            .create_element("button", &[("disabled", "disabled")])
+            .unwrap();
+
+        doc.append_child(root, html).unwrap();
+        doc.append_child(html, body).unwrap();
+        doc.append_child(body, card).unwrap();
+        doc.append_child(card, label).unwrap();
+        doc.append_child(label, label_text).unwrap();
+        doc.append_child(body, cb_attr).unwrap();
+        doc.append_child(body, cb_plain).unwrap();
+        doc.append_child(body, disabled_btn).unwrap();
+
+        let state = InteractionState {
+            focused_node: Some(cb_plain),
+            hovered_node: Some(label_text),
+            active_checked: vec![cb_plain],
+            active_unchecked: vec![cb_attr],
+        };
+
+        let focus_sel = parse_selector("input:FOCUS").unwrap();
+        assert_eq!(focus_sel.specificity(), Specificity::new(0, 1, 1));
+        assert!(focus_sel.matches_with_state(&doc, cb_plain, &state));
+        assert!(!focus_sel.matches_with_state(&doc, cb_attr, &state));
+        assert!(!focus_sel.matches(&doc, cb_plain));
+
+        // Hover propagates from hovered text node to parent `span` and ancestor `.card`.
+        let hover_span = parse_selector("span:hover").unwrap();
+        let hover_card = parse_selector(".card:Hover").unwrap();
+        let hover_btn = parse_selector("button:hover").unwrap();
+        assert!(hover_span.matches_with_state(&doc, label, &state));
+        assert!(hover_card.matches_with_state(&doc, card, &state));
+        assert!(!hover_btn.matches_with_state(&doc, disabled_btn, &state));
+
+        // `:checked` respects active_checked, active_unchecked, and HTML `checked` attribute.
+        let checked_sel = parse_selector("input[type=\"checkbox\"]:checked").unwrap();
+        assert_eq!(checked_sel.specificity(), Specificity::new(0, 2, 1));
+        assert!(state.is_checked(&doc, cb_plain));
+        assert!(!state.is_checked(&doc, cb_attr));
+        assert!(!state.is_checked(&doc, label_text));
+        assert!(checked_sel.matches_with_state(&doc, cb_plain, &state));
+        assert!(!checked_sel.matches_with_state(&doc, cb_attr, &state));
+        // With default state, `cb_attr` IS checked from HTML attribute and `cb_plain` is NOT.
+        assert!(checked_sel.matches(&doc, cb_attr));
+        assert!(!checked_sel.matches(&doc, cb_plain));
+
+        // `:disabled` matches HTML `disabled` attribute.
+        let disabled_sel = parse_selector("button:disabled").unwrap();
+        assert!(disabled_sel.matches_with_state(&doc, disabled_btn, &state));
+        assert!(!disabled_sel.matches_with_state(&doc, card, &state));
     }
 
     #[test]

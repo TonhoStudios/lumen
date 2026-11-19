@@ -11,7 +11,7 @@ Lumen progresses through five tightly scoped milestones. Every milestone preserv
 | **M1** (`0.1.0`) | **Delivered** | Static Core & CPU Pipeline | `InProcessChannel` | `lumen-raster-cpu` | `0` ext. deps, `0` unsafe, `0` panics, `lumen-cli` `< 2 MB`, RSS `< 32 MiB`, first paint `< 15 ms` |
 | **M2** (`0.2.0`) | **Delivered** | Native Windowing, Images, Scrolling & Local Links | `InProcessChannel` | `lumen-raster-cpu` + `lumen-window` | `0` ext. deps (`std` only), `13/14` crates `#![forbid(unsafe_code)]`, Win32 `unsafe` audited in `UNSAFE_AUDIT.md`, safe X11 over `UnixStream`, PNG/JPEG decoding |
 | **M3** (`0.3.0`) | **Delivered** | Networking, Audited TLS (`rustls`) & Resource Loading | `InProcessChannel` | `lumen-raster-cpu` + `lumen-window` | `rustls` + `webpki-roots` isolated in `lumen-net`, `14/15` crates `#![forbid(unsafe_code)]`, `14/15` crates `0` ext. deps, `lumen-cli` `< 8 MB`, `0` leaked credentials, pre-parse network/stream limits |
-| **M4** | Planned | Rich Layout, Forms & Interaction | `InProcessChannel` | CPU + future GPU `PaintBackend` | `0` panics under layout/hit-test fuzzing, input-to-paint `< 16 ms`, bounded reflow |
+| **M4** (`0.4.0`) | **Delivered** | Rich Layout, Forms, Accessibility & Automated WPT Reftest Measurement | `InProcessChannel` | `lumen-raster-cpu` + `lumen-window` (GPU `PaintBackend`-ready) | `0` extra ext. deps (`14/15` crates `0` deps), `14/15` crates `#![forbid(unsafe_code)]`, `0` panics under layout/hit-test/form fuzzing, bounded Grid/a11y/form ceilings, automated WPT measurement (`lumen-cli wpt`, `tests/wpt/dashboard.{json,md}`) |
 | **M5** | Planned | Multi-Process Isolation & OS Sandbox | `OsIpcChannel` | Isolated Host Backend / GPU | Zero ambient OS rights in content workers, crash recovery without host abort, per-tab RSS `< 48 MiB` |
 
 ---
@@ -87,21 +87,25 @@ Lumen progresses through five tightly scoped milestones. Every milestone preserv
 
 ---
 
-## M4 — Rich Layout, Forms, Accessibility & Interaction
+## M4 — Rich Layout, Forms, Accessibility & Automated WPT Measurement (`v0.4.0`)
 
-**Status:** Planned
+**Status:** Delivered (`0.4.0`)
 
-### Scope
+### Scope Delivered
 
-- Layout coverage expansion: CSS Grid, positioned elements (`relative`, `absolute`, `fixed`, `sticky`), tables, and overflow scrolling containers.
-- Deterministic hit testing and focus management over arena boxes.
-- Typed interactive input events (pointer, keyboard, scroll, focus) sent across `lumen-ipc`.
-- Built-in form controls and platform accessibility tree export hooks on Windows and Linux.
+- **Rich Layout & CSS Coverage (`lumen-css`, `lumen-layout`):** Added CSS Grid (`display: grid`, `grid-template-columns`, `grid-template-rows`, column/row spans, `GridTrackSize::{Auto, Px, Percent, Fr}` bounded by `max_grid_tracks`), `<table>` / `table-row` / `table-cell` layout, positioned elements (`position: static|relative|absolute|fixed|sticky`) with offsets (`top`, `right`, `bottom`, `left`) and `z-index` stacking order, `overflow: scroll|auto` containers, and expanded CSS selector support.
+- **Built-In Form Controls & Focus Navigation:** Added HTML form control layout/rendering (`<input>`, `<textarea>`, `<button>`, `<label>`), bounded text input (`max_form_text_bytes`), deterministic hit-testing, and keyboard/focus management over arena DOM nodes.
+- **Accessibility Tree Export (`build_accessibility_tree`):** Added bounded semantic accessibility tree construction in `lumen-layout` / `lumen-engine` capped by `max_accessibility_nodes` (`ACCESSIBILITY_NODES`) across Windows and Linux without platform-unsafe FFI.
+- **Typed Interactive IPC & Window Events (`lumen-ipc`, `lumen-window`):** Extended `HostToContent` with `KeyInput`, `TextInput`, and `FocusNode`; extended `lumen-window` with `KeyCode::{Tab, Enter, Space}` and `WindowEvent::{TextInput, FocusChanged}` across `Win32Window` (`WM_SETFOCUS`, `WM_KILLFOCUS`, `WM_CHAR`) and pure-Rust X11 (`FocusIn`/`FocusOut`, `XK_TAB`, `XK_RETURN`, `XK_SPACE`) with `0` new `unsafe` blocks.
+- **Milestone 4 Resource Budgets (`lumen-limits`):** Added `max_grid_tracks` (`256` default / `32` strict), `max_accessibility_nodes` (`10,000` / `256`), and `max_form_text_bytes` (`4,096` / `256`) alongside `LimitKind::{GridTracks, AccessibilityNodes, FormTextBytes}`.
+- **Automated WPT Reftest Measurement (`lumen-engine`, `lumen-cli wpt`):** Integrated automated Web Platform Tests (WPT) reftest corpus and comparison runner under `tests/wpt/`, executed via `cargo run -p lumen-cli -- wpt` and generating machine- and human-readable conformance reports (`tests/wpt/dashboard.json` and `tests/wpt/dashboard.md`).
 
-### Acceptance Criteria & Targets
+### Acceptance Criteria & Guarantees
 
-- **Stability:** `0` panics and `0` unbounded reflow loops (`BudgetCounter` enforcement on `max_layout_steps`).
-- **Responsiveness:** Input-to-updated-`DisplayList` latency `< 16 ms` on reference interactive documents.
+- **Zero Additional External Dependencies:** `0` new external crates introduced in `0.4.0`; `14` of `15` workspace crates keep `0` external deps (`std` only) and `rustls` + `webpki-roots` remain isolated in `lumen-net` ([`DEPENDENCIES.md`](../../../DEPENDENCIES.md)).
+- **Isolated `unsafe` Boundary Unchanged:** `14` of `15` crates enforce `#![forbid(unsafe_code)]`; M4 introduces `0` new `unsafe` blocks anywhere in the workspace ([`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md)).
+- **Stability & Bounded Reflow:** `0` panics and `0` unbounded reflow/allocation loops across Grid tracks (`max_grid_tracks`), layout steps (`max_layout_steps`), form text buffers (`max_form_text_bytes`), and accessibility snapshots (`max_accessibility_nodes`).
+- **Automated WPT Measurement:** `lumen-cli wpt` deterministically runs `tests/wpt/` reftests and emits `tests/wpt/dashboard.json` and `tests/wpt/dashboard.md` for ongoing standards-conformance tracking.
 
 ---
 

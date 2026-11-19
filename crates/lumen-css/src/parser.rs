@@ -695,6 +695,22 @@ pub(crate) fn is_known_property(name: &str) -> bool {
             | "flex-grow"
             | "flex-shrink"
             | "flex-basis"
+            | "position"
+            | "top"
+            | "right"
+            | "bottom"
+            | "left"
+            | "inset"
+            | "z-index"
+            | "grid-template-columns"
+            | "grid-template-rows"
+            | "grid-column"
+            | "grid-row"
+            | "grid-column-start"
+            | "grid-column-end"
+            | "grid-row-start"
+            | "grid-row-end"
+            | "border-collapse"
     )
 }
 
@@ -1201,5 +1217,39 @@ mod tests {
         assert_eq!(parse_length("10", false), None);
         assert_eq!(parse_length("NaNpx", false), None);
         assert_eq!(parse_length("infpx", false), None);
+    }
+
+    #[test]
+    fn recognizes_v04_positioning_grid_overflow_and_table_properties_without_warnings() {
+        let scope = ScopedThreadLogDir::new_temp("css_v04_known_props");
+        let limits = ResourceLimits::strict_for_tests();
+
+        let css = r#"
+            .box {
+                position: absolute;
+                top: -12px;
+                right: 10px;
+                bottom: auto;
+                left: 5%;
+                inset: 1px 2px 3px 4px;
+                z-index: 42;
+                grid-template-columns: repeat(3, 1fr) 100px;
+                grid-template-rows: auto 50px;
+                grid-column: 1 / span 2;
+                grid-row: 1 / 3;
+                grid-column-start: 1;
+                grid-column-end: span 2;
+                grid-row-start: 1;
+                grid-row-end: 2;
+                overflow-x: scroll;
+                overflow-y: auto;
+                border-collapse: collapse;
+            }
+        "#;
+
+        let sheet = parse_stylesheet(css, &limits).expect("parse v0.4 properties");
+        assert_eq!(sheet.rules.len(), 1);
+        assert_eq!(sheet.rules[0].declarations.len(), 18);
+        assert!(!scope.path().join("low.jsonl").exists());
     }
 }

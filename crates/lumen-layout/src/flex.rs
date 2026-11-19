@@ -16,9 +16,10 @@ use crate::inline::{
 };
 use crate::tree::{
     build_box_geometry, clamp_border_size, clamp_content_size, dimension_to_content,
-    effective_gaps, img_has_definite_height, img_has_definite_width, is_ignored_node, is_img_tag,
-    is_whitespace_only, resolve_border_widths, resolve_dimension, resolve_padding,
-    sanitize_non_neg, BoxContent, BudgetTracker, InternalTree, LayoutReadCtx, PaintStyle,
+    effective_gaps, img_has_definite_height, img_has_definite_width, is_checkbox_input,
+    is_ignored_node, is_img_tag, is_out_of_flow, is_whitespace_only, resolve_border_widths,
+    resolve_dimension, resolve_padding, sanitize_non_neg, BoxContent, BudgetTracker,
+    DeferredPositioned, InternalTree, LayoutQueues, LayoutReadCtx, PaintStyle,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -117,6 +118,7 @@ struct FlexPlacement {
 struct FlexSolution {
     resolved_content_h: f32,
     placements: Vec<FlexPlacement>,
+    out_of_flow: Vec<NodeId>,
 }
 
 /// Measures the `(min_content, max_content)` border-box widths of a flex container.
@@ -146,7 +148,7 @@ pub(crate) fn measure_flex_intrinsic_widths(
         };
     }
 
-    let sources = collect_flex_sources(ctx, node_id, budget);
+    let (sources, _) = collect_flex_sources(ctx, node_id, budget);
     let (_, col_gap) = effective_gaps(style);
     let is_row = style.flex_direction == FlexDirection::Row;
 
@@ -254,6 +256,7 @@ pub(crate) fn layout_flex_commit(
     containing_h: Option<f32>,
     margins: (f32, f32, f32, f32),
     tree: &mut InternalTree,
+    queues: &mut LayoutQueues,
     budget: &mut BudgetTracker,
 ) -> Option<usize> {
     let padding = resolve_padding(style);
@@ -283,7 +286,9 @@ pub(crate) fn layout_flex_commit(
         border,
         margins,
     );
-    let paint = PaintStyle::from_computed(is_html, is_body, style, margins);
+    let paint = PaintStyle::from_node_with_ctx(
+        ctx, node_id, is_html, is_body, style, margins, false, budget,
+    );
     let box_idx = tree.alloc_box(Some(node_id), geom, paint, budget)?;
 
     let mut children_indices = Vec::with_capacity(solution.placements.len());
@@ -306,7 +311,9 @@ pub(crate) fn layout_flex_commit(
                 Some(placement.border_w),
                 Some(placement.border_h),
                 placement.margins,
+                true,
                 tree,
+                queues,
                 budget,
             ),
             FlexItemSource::AnonText(text_id) => layout_anon_text_commit_at_position(
@@ -328,6 +335,19 @@ pub(crate) fn layout_flex_commit(
         }
     }
 
+    for oof_id in solution.out_of_flow {
+        let entry = DeferredPositioned {
+            node_id: oof_id,
+            static_x: content_x,
+            static_y: content_y,
+        };
+        if ctx.style_of(oof_id).position == lumen_css::Position::Fixed {
+            queues.fixed_queue.push(entry);
+        } else {
+            queues.abs_queue.push(entry);
+        }
+    }
+
     tree.boxes[box_idx].children = children_indices;
     tree.internal[box_idx].contents = contents;
     Some(box_idx)
@@ -337,8 +357,9 @@ fn collect_flex_sources(
     ctx: &LayoutReadCtx<'_>,
     node_id: NodeId,
     budget: &mut BudgetTracker,
-) -> Vec<FlexItemSource> {
+) -> (Vec<FlexItemSource>, Vec<NodeId>) {
     let mut sources = Vec::new();
+    let mut out_of_flow = Vec::new();
     for child_id in ctx.doc.children(node_id) {
         if !budget.try_step() {
             break;
@@ -356,12 +377,16 @@ fn collect_flex_sources(
                 }
             }
             NodeKind::Element(_) => {
-                sources.push(FlexItemSource::Element(child_id));
+                if is_out_of_flow(ctx.style_of(child_id)) {
+                    out_of_flow.push(child_id);
+                } else {
+                    sources.push(FlexItemSource::Element(child_id));
+                }
             }
             NodeKind::Document | NodeKind::Comment(_) => {}
         }
     }
-    sources
+    (sources, out_of_flow)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -387,7 +412,7 @@ fn solve_flex_layout(
         p.top + p.bottom + b.top + b.bottom
     };
 
-    let sources = collect_flex_sources(ctx, node_id, budget);
+    let (sources, out_of_flow) = collect_flex_sources(ctx, node_id, budget);
     if sources.is_empty() {
         let natural_h = 0.0;
         let resolved_h = definite_content_h.unwrap_or_else(|| {
@@ -403,6 +428,7 @@ fn solve_flex_layout(
         return FlexSolution {
             resolved_content_h: resolved_h,
             placements: Vec::new(),
+            out_of_flow,
         };
     }
 
@@ -734,6 +760,7 @@ fn solve_flex_layout(
     FlexSolution {
         resolved_content_h,
         placements,
+        out_of_flow,
     }
 }
 
@@ -896,6 +923,7 @@ fn build_flex_item(
                 !img_has_definite_width(ctx.doc, id, item_style, container_cross_size)
             }
         }
+        FlexItemSource::Element(id) if is_checkbox_input(ctx.doc, id) => false,
         FlexItemSource::Element(_) => resolve_dimension(cross_dim, container_cross_size).is_none(),
     };
 

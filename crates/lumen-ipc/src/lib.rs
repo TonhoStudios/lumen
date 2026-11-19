@@ -78,6 +78,16 @@ mod tests {
             HostToContent::Shutdown,
             HostToContent::NavigateBack,
             HostToContent::NavigateForward,
+            HostToContent::KeyInput {
+                key_code: 9,
+                shift: false,
+                alt: false,
+            },
+            HostToContent::TextInput {
+                text: "Lumen".to_string(),
+            },
+            HostToContent::FocusNode { node_id: Some(7) },
+            HostToContent::FocusNode { node_id: None },
         ];
         for msg in htc_cases {
             let bytes = encode_host_to_content(&msg, &limits).unwrap();

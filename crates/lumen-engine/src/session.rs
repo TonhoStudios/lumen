@@ -5,9 +5,15 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use lumen_dom::Document;
+use lumen_css::InteractionState as CssInteractionState;
+use lumen_dom::{Document, NodeId, NodeKind};
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
-use lumen_layout::{HitTestResult, LayoutImage, ViewportScroll};
+use lumen_ipc::{in_process_pair, ContentToHost, HostToContent, IpcChannel};
+use lumen_layout::{
+    build_accessibility_tree, AccessibilityTree, HitTestResult, LayoutImage,
+    LayoutInteractionState, ViewportScroll,
+};
+use lumen_limits::{check_limit, LimitKind};
 use lumen_net::{CancellationToken, ParsedUrl, UrlScheme};
 use lumen_window::{CursorIcon, KeyCode, MouseButton, WindowBackend, WindowEvent};
 
@@ -15,7 +21,7 @@ use crate::net_loader::{
     has_http_scheme, has_non_http_blocked_scheme, load_assets_for_parsed_url,
     load_assets_from_local_path, resolve_safe_local_path, LoadedPageAssets,
 };
-use crate::{render_document_pipeline, RenderOptions, RenderOutput};
+use crate::{render_document_pipeline_with_state, RenderOptions, RenderOutput};
 
 #[derive(Debug, Clone)]
 struct HistoryEntry {
@@ -28,11 +34,16 @@ struct HistoryEntry {
     images: HashMap<String, LayoutImage>,
     subresource_warnings: Vec<LumenError>,
     scroll: ViewportScroll,
+    focused_node: Option<NodeId>,
+    form_values: HashMap<NodeId, String>,
+    checked_overrides: HashMap<NodeId, bool>,
+    container_scrolls: HashMap<NodeId, ViewportScroll>,
 }
 
 /// Interactive single-tab browsing session supporting local HTML files, HTTP/HTTPS URLs,
 /// virtual pages, external `<link rel="stylesheet">` CSS, embedded images, bounded history
-/// (`back`/`forward`), cooperative load cancellation, scrolling, and link hit-testing.
+/// (`back`/`forward`), cooperative load cancellation, scrolling, form interaction, focus
+/// management, accessibility export, and link hit-testing.
 #[derive(Debug)]
 pub struct NavigatorSession {
     options: RenderOptions,
@@ -47,6 +58,12 @@ pub struct NavigatorSession {
     images: HashMap<String, LayoutImage>,
     subresource_warnings: Vec<LumenError>,
     scroll: ViewportScroll,
+    focused_node: Option<NodeId>,
+    hovered_node: Option<NodeId>,
+    has_hover_rules: bool,
+    form_values: HashMap<NodeId, String>,
+    checked_overrides: HashMap<NodeId, bool>,
+    container_scrolls: HashMap<NodeId, ViewportScroll>,
     cursor: CursorIcon,
     pointer_pos: (f32, f32),
     close_requested: bool,
@@ -76,6 +93,12 @@ impl NavigatorSession {
             images: HashMap::new(),
             subresource_warnings: Vec::new(),
             scroll: ViewportScroll::default(),
+            focused_node: None,
+            hovered_node: None,
+            has_hover_rules: false,
+            form_values: HashMap::new(),
+            checked_overrides: HashMap::new(),
+            container_scrolls: HashMap::new(),
             cursor: CursorIcon::Default,
             pointer_pos: (0.0, 0.0),
             close_requested: false,
@@ -134,6 +157,10 @@ impl NavigatorSession {
                 images,
                 subresource_warnings: Vec::new(),
                 scroll: ViewportScroll::default(),
+                focused_node: None,
+                form_values: HashMap::new(),
+                checked_overrides: HashMap::new(),
+                container_scrolls: HashMap::new(),
             },
             true,
             true,
@@ -194,7 +221,7 @@ impl NavigatorSession {
     }
 
     /// Performs hit-testing at viewport coordinates `(viewport_x, viewport_y)`, updating
-    /// the active [`CursorIcon`] (`Pointer` over `<a href="...">`, `Default` otherwise).
+    /// the active `:hover` node and [`CursorIcon`] (`Pointer` over `<a href="...">`, `Default` otherwise).
     #[must_use]
     pub fn handle_pointer_move(
         &mut self,
@@ -203,6 +230,7 @@ impl NavigatorSession {
     ) -> Option<HitTestResult> {
         self.pointer_pos = (viewport_x, viewport_y);
         let hit = self.hit_test_viewport(viewport_x, viewport_y);
+        self.hovered_node = hit.as_ref().map(|h| h.node_id);
         self.cursor = if hit.as_ref().and_then(|h| h.link_href.as_ref()).is_some() {
             CursorIcon::Pointer
         } else {
@@ -212,16 +240,97 @@ impl NavigatorSession {
     }
 
     /// Handles a primary mouse click at viewport coordinates `(viewport_x, viewport_y)`.
-    /// Navigates and returns `Ok(true)` if a valid `<a href="...">` target was clicked.
+    /// Focuses/toggles interactive form controls or navigates `<a href="...">` links.
     pub fn handle_click(&mut self, viewport_x: f32, viewport_y: f32) -> Result<bool, LumenError> {
         let Some(hit) = self.hit_test_viewport(viewport_x, viewport_y) else {
+            if self.focused_node.take().is_some() {
+                let _ = self.render_current(true)?;
+            }
             return Ok(false);
         };
-        let Some(href) = hit.link_href else {
-            return Ok(false);
+        if let Some(control_id) = self.find_enclosing_focusable_control(hit.node_id) {
+            return self.activate_control_click(control_id, true);
+        }
+        if let Some(href) = hit.link_href {
+            self.navigate_href(&href)?;
+            return Ok(true);
+        }
+        if self.focused_node.take().is_some() {
+            let _ = self.render_current(true)?;
+        }
+        Ok(false)
+    }
+
+    /// Returns the currently focused [`NodeId`], if any.
+    #[must_use]
+    pub const fn focused_node(&self) -> Option<NodeId> {
+        self.focused_node
+    }
+
+    /// Returns the currently hovered [`NodeId`], if any.
+    #[must_use]
+    pub const fn hovered_node(&self) -> Option<NodeId> {
+        self.hovered_node
+    }
+
+    /// Moves focus explicitly to `node_id` (or clears focus when `None`), dispatching
+    /// `HostToContent::FocusNode` over IPC and re-rendering.
+    pub fn focus_node(&mut self, node_id: Option<NodeId>) -> Result<bool, LumenError> {
+        let valid_target = match (node_id, self.current_doc.as_ref()) {
+            (Some(id), Some(doc)) if is_focusable_element(doc, id) => Some(id),
+            (Some(_), _) => return Ok(false),
+            (None, _) => None,
         };
-        self.navigate_href(&href)?;
+        if self.focused_node == valid_target {
+            return Ok(false);
+        }
+        self.dispatch_ipc_control(&HostToContent::FocusNode {
+            node_id: valid_target.map(|id| id.0),
+        })?;
+        self.focused_node = valid_target;
+        let _ = self.render_current(false)?;
         Ok(true)
+    }
+
+    /// Cycles keyboard focus through interactive elements (`<a href>`, `<button>`, `<input>`,
+    /// `<textarea>`) in document order, returning the newly focused [`NodeId`].
+    pub fn cycle_focus(&mut self, backwards: bool) -> Result<Option<NodeId>, LumenError> {
+        let changed = self.cycle_focus_inner(backwards)?;
+        if changed {
+            let _ = self.render_current(false)?;
+        }
+        Ok(self.focused_node)
+    }
+
+    /// Returns the current text value of `<input>` or `<textarea>` `node_id`, if present.
+    #[must_use]
+    pub fn input_value(&self, node_id: NodeId) -> Option<String> {
+        if let Some(val) = self.form_values.get(&node_id) {
+            return Some(val.clone());
+        }
+        let doc = self.current_doc.as_ref()?;
+        initial_control_text(doc, node_id)
+    }
+
+    /// Returns whether checkbox `<input type="checkbox">` `node_id` is currently checked.
+    #[must_use]
+    pub fn is_checkbox_checked(&self, node_id: NodeId) -> bool {
+        if let Some(&override_val) = self.checked_overrides.get(&node_id) {
+            return override_val;
+        }
+        self.current_doc
+            .as_ref()
+            .is_some_and(|doc| CssInteractionState::default().is_checked(doc, node_id))
+    }
+
+    /// Exports a bounded [`AccessibilityTree`] for the currently loaded document and layout.
+    #[must_use]
+    pub fn accessibility_tree(&self) -> AccessibilityTree {
+        let (Some(doc), Some(output)) = (&self.current_doc, &self.last_output) else {
+            return AccessibilityTree::default();
+        };
+        let state = self.layout_interaction_state();
+        build_accessibility_tree(doc, &output.layout_tree, &state, &self.options.limits)
     }
 
     /// Navigates to the previous page in the back stack, returning `Ok(false)` if empty.
@@ -292,19 +401,34 @@ impl NavigatorSession {
                 }
                 WindowEvent::MouseMove { x, y } => {
                     let prev_cursor = self.cursor;
+                    let prev_hover = self.hovered_node;
                     let _ = self.handle_pointer_move(x, y);
                     if self.cursor != prev_cursor {
                         cursor_changed = true;
+                    }
+                    if self.hovered_node != prev_hover && self.has_hover_rules {
+                        needs_rerender = true;
                     }
                 }
                 WindowEvent::MouseDown { x, y, button } => match button {
                     MouseButton::Left => {
                         if let Some(hit) = self.hit_test_viewport(x, y) {
-                            if let Some(href) = hit.link_href {
+                            if let Some(control_id) =
+                                self.find_enclosing_focusable_control(hit.node_id)
+                            {
+                                if self.activate_control_click(control_id, false)? {
+                                    needs_rerender = false;
+                                    dirty_present = true;
+                                }
+                            } else if let Some(href) = hit.link_href {
                                 self.navigate_href_with_png(&href, false)?;
                                 needs_rerender = false;
                                 dirty_present = true;
+                            } else if self.focused_node.take().is_some() {
+                                needs_rerender = true;
                             }
+                        } else if self.focused_node.take().is_some() {
+                            needs_rerender = true;
                         }
                     }
                     MouseButton::Back => {
@@ -384,8 +508,43 @@ impl NavigatorSession {
                                 dirty_present = true;
                             }
                         }
+                        KeyCode::Tab => {
+                            let _ = self.dispatch_ipc_control(&HostToContent::KeyInput {
+                                key_code: 9,
+                                shift: false,
+                                alt,
+                            });
+                            if self.cycle_focus_inner(false)? {
+                                needs_rerender = true;
+                            }
+                        }
+                        KeyCode::Enter => {
+                            let _ = self.dispatch_ipc_control(&HostToContent::KeyInput {
+                                key_code: 13,
+                                shift: false,
+                                alt,
+                            });
+                            if self.activate_focused_control(false, false)? {
+                                needs_rerender = false;
+                                dirty_present = true;
+                            }
+                        }
+                        KeyCode::Space => {
+                            if self.is_focused_editable_text() {
+                                if self.append_text_char(' ') {
+                                    needs_rerender = true;
+                                }
+                            } else if self.activate_focused_control(true, false)? {
+                                needs_rerender = false;
+                                dirty_present = true;
+                            }
+                        }
                         KeyCode::Backspace => {
-                            if self.back_inner(false)? {
+                            if self.is_focused_editable_text() {
+                                if self.backspace_focused_text() {
+                                    needs_rerender = true;
+                                }
+                            } else if self.back_inner(false)? {
                                 needs_rerender = false;
                                 dirty_present = true;
                             }
@@ -393,6 +552,17 @@ impl NavigatorSession {
                         KeyCode::Left | KeyCode::Right | KeyCode::Escape => {}
                     }
                 }
+                WindowEvent::TextInput { ch } => {
+                    if self.is_focused_editable_text() && !ch.is_control() {
+                        let _ = self.dispatch_ipc_control(&HostToContent::TextInput {
+                            text: ch.to_string(),
+                        });
+                        if self.append_text_char(ch) {
+                            needs_rerender = true;
+                        }
+                    }
+                }
+                WindowEvent::FocusChanged { .. } => {}
             }
         }
 
@@ -482,9 +652,9 @@ impl NavigatorSession {
         }
         let doc = self.current_doc.as_ref()?;
         let output = self.last_output.as_ref()?;
-        let page_x = viewport_x + self.scroll.scroll_x;
-        let page_y = viewport_y + self.scroll.scroll_y;
-        output.layout_tree.hit_test(doc, page_x, page_y)
+        output
+            .layout_tree
+            .hit_test_viewport(doc, self.scroll, viewport_x, viewport_y)
     }
 
     fn apply_scroll_delta(&mut self, delta_x: f32, delta_y: f32) -> bool {
@@ -558,6 +728,10 @@ impl NavigatorSession {
                 images,
                 subresource_warnings: Vec::new(),
                 scroll: ViewportScroll::default(),
+                focused_node: None,
+                form_values: HashMap::new(),
+                checked_overrides: HashMap::new(),
+                container_scrolls: HashMap::new(),
             };
             let _ = self.load_entry_internal(entry, true, include_png)?;
             return Ok(());
@@ -688,6 +862,10 @@ impl NavigatorSession {
             images: self.images.clone(),
             subresource_warnings: self.subresource_warnings.clone(),
             scroll: self.scroll,
+            focused_node: self.focused_node,
+            form_values: self.form_values.clone(),
+            checked_overrides: self.checked_overrides.clone(),
+            container_scrolls: self.container_scrolls.clone(),
         })
     }
 
@@ -715,12 +893,22 @@ impl NavigatorSession {
         entry: HistoryEntry,
         include_png: bool,
     ) -> Result<&RenderOutput, LumenError> {
-        let (output, doc) = render_document_pipeline(
+        let css_state =
+            build_css_interaction_state(entry.focused_node, None, &entry.checked_overrides);
+        let layout_state = LayoutInteractionState {
+            focused_node: entry.focused_node,
+            text_values: entry.form_values.clone(),
+            checked_overrides: entry.checked_overrides.clone(),
+            scroll_offsets: entry.container_scrolls.clone(),
+        };
+        let (output, doc) = render_document_pipeline_with_state(
             &entry.html,
             &entry.external_stylesheets,
             &entry.images,
             &entry.subresource_warnings,
             entry.scroll,
+            &css_state,
+            &layout_state,
             &self.options,
             include_png,
         )?;
@@ -728,11 +916,21 @@ impl NavigatorSession {
         self.base_url = entry.base_url;
         self.current_path = entry.file_path;
         self.base_dir = entry.base_dir;
+        self.has_hover_rules = entry.html.contains(":hover")
+            || entry
+                .external_stylesheets
+                .values()
+                .any(|css| css.contains(":hover"));
         self.current_html = entry.html;
         self.external_stylesheets = entry.external_stylesheets;
         self.images = entry.images;
         self.subresource_warnings = entry.subresource_warnings;
         self.scroll = entry.scroll;
+        self.focused_node = entry.focused_node;
+        self.hovered_node = None;
+        self.form_values = entry.form_values;
+        self.checked_overrides = entry.checked_overrides;
+        self.container_scrolls = entry.container_scrolls;
         self.current_doc = Some(doc);
         self.last_output = Some(output);
         self.clamp_scroll();
@@ -751,12 +949,16 @@ impl NavigatorSession {
                 "no document loaded in navigation session",
             ));
         }
-        let (output, doc) = render_document_pipeline(
+        let css_state = self.css_interaction_state();
+        let layout_state = self.layout_interaction_state();
+        let (output, doc) = render_document_pipeline_with_state(
             &self.current_html,
             &self.external_stylesheets,
             &self.images,
             &self.subresource_warnings,
             self.scroll,
+            &css_state,
+            &layout_state,
             &self.options,
             include_png,
         )?;
@@ -767,6 +969,293 @@ impl NavigatorSession {
             .as_ref()
             .expect("last_output was just populated"))
     }
+
+    fn css_interaction_state(&self) -> CssInteractionState {
+        build_css_interaction_state(
+            self.focused_node,
+            self.hovered_node,
+            &self.checked_overrides,
+        )
+    }
+
+    fn layout_interaction_state(&self) -> LayoutInteractionState {
+        LayoutInteractionState {
+            focused_node: self.focused_node,
+            text_values: self.form_values.clone(),
+            checked_overrides: self.checked_overrides.clone(),
+            scroll_offsets: self.container_scrolls.clone(),
+        }
+    }
+
+    fn dispatch_ipc_control(&self, msg: &HostToContent) -> Result<(), LumenError> {
+        let (host, content) = in_process_pair::<HostToContent, ContentToHost>(self.options.limits);
+        host.send(msg)?;
+        let _ = content.recv()?;
+        Ok(())
+    }
+
+    fn find_enclosing_focusable_control(&self, start: NodeId) -> Option<NodeId> {
+        let doc = self.current_doc.as_ref()?;
+        let mut cursor = Some(start);
+        let max_steps = doc.node_count();
+        for _ in 0..=max_steps {
+            let cur = cursor?;
+            if is_form_control_focusable(doc, cur) {
+                return Some(cur);
+            }
+            cursor = doc.node(cur).and_then(|n| n.parent);
+        }
+        None
+    }
+
+    fn activate_control_click(
+        &mut self,
+        control_id: NodeId,
+        include_png: bool,
+    ) -> Result<bool, LumenError> {
+        self.focused_node = Some(control_id);
+        let _ = self.dispatch_ipc_control(&HostToContent::FocusNode {
+            node_id: Some(control_id.0),
+        });
+        if self
+            .current_doc
+            .as_ref()
+            .is_some_and(|doc| is_checkbox_element(doc, control_id))
+        {
+            let next = !self.is_checkbox_checked(control_id);
+            self.checked_overrides.insert(control_id, next);
+        }
+        let _ = self.render_current(include_png)?;
+        Ok(true)
+    }
+
+    fn cycle_focus_inner(&mut self, backwards: bool) -> Result<bool, LumenError> {
+        let Some(doc) = &self.current_doc else {
+            return Ok(false);
+        };
+        let mut candidates = Vec::new();
+        for id in doc.descendants(doc.root()) {
+            if is_focusable_element(doc, id) {
+                candidates.push(id);
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(false);
+        }
+        let next_idx = match self
+            .focused_node
+            .and_then(|cur| candidates.iter().position(|&id| id == cur))
+        {
+            None if backwards => candidates.len() - 1,
+            None => 0,
+            Some(idx) if backwards => idx.checked_sub(1).unwrap_or(candidates.len() - 1),
+            Some(idx) => (idx + 1) % candidates.len(),
+        };
+        let next = Some(candidates[next_idx]);
+        let changed = self.focused_node != next;
+        self.focused_node = next;
+        self.dispatch_ipc_control(&HostToContent::FocusNode {
+            node_id: next.map(|id| id.0),
+        })?;
+        Ok(changed)
+    }
+
+    fn is_focused_editable_text(&self) -> bool {
+        let (Some(doc), Some(focused)) = (&self.current_doc, self.focused_node) else {
+            return false;
+        };
+        is_editable_text_control(doc, focused)
+    }
+
+    fn append_text_char(&mut self, ch: char) -> bool {
+        let (Some(doc), Some(focused)) = (&self.current_doc, self.focused_node) else {
+            return false;
+        };
+        if !is_editable_text_control(doc, focused) {
+            return false;
+        }
+        let entry = self
+            .form_values
+            .entry(focused)
+            .or_insert_with(|| initial_control_text(doc, focused).unwrap_or_default());
+        let next_len = entry.len().saturating_add(ch.len_utf8());
+        if let Err(violation) = check_limit(
+            LimitKind::FormTextBytes,
+            next_len,
+            self.options.limits.max_form_text_bytes,
+        ) {
+            let _ = record(
+                ErrorTier::Medium,
+                Subsystem::Engine,
+                violation.kind.as_str(),
+                violation.to_string(),
+            );
+            return false;
+        }
+        entry.push(ch);
+        true
+    }
+
+    fn backspace_focused_text(&mut self) -> bool {
+        let (Some(doc), Some(focused)) = (&self.current_doc, self.focused_node) else {
+            return false;
+        };
+        if !is_editable_text_control(doc, focused) {
+            return false;
+        }
+        let entry = self
+            .form_values
+            .entry(focused)
+            .or_insert_with(|| initial_control_text(doc, focused).unwrap_or_default());
+        entry.pop().is_some()
+    }
+
+    fn activate_focused_control(
+        &mut self,
+        is_space: bool,
+        include_png: bool,
+    ) -> Result<bool, LumenError> {
+        let (Some(doc), Some(focused)) = (&self.current_doc, self.focused_node) else {
+            return Ok(false);
+        };
+        if is_checkbox_element(doc, focused) {
+            let next = !self.is_checkbox_checked(focused);
+            self.checked_overrides.insert(focused, next);
+            let _ = self.render_current(include_png)?;
+            return Ok(true);
+        }
+        if !is_space {
+            if let Some(href) = link_href_on_element(doc, focused) {
+                self.navigate_href_with_png(&href, include_png)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn build_css_interaction_state(
+    focused_node: Option<NodeId>,
+    hovered_node: Option<NodeId>,
+    checked_overrides: &HashMap<NodeId, bool>,
+) -> CssInteractionState {
+    let mut active_checked = Vec::new();
+    let mut active_unchecked = Vec::new();
+    for (&node_id, &checked) in checked_overrides {
+        if checked {
+            active_checked.push(node_id);
+        } else {
+            active_unchecked.push(node_id);
+        }
+    }
+    CssInteractionState {
+        focused_node,
+        hovered_node,
+        active_checked,
+        active_unchecked,
+    }
+}
+
+fn is_focusable_element(doc: &Document, id: NodeId) -> bool {
+    is_form_control_focusable(doc, id) || link_href_on_element(doc, id).is_some()
+}
+
+fn is_form_control_focusable(doc: &Document, id: NodeId) -> bool {
+    let Some(NodeKind::Element(el)) = doc.node(id).map(|n| &n.kind) else {
+        return false;
+    };
+    if el.attr_value(doc.interner(), "disabled").is_some() {
+        return false;
+    }
+    let Some(tag) = doc.tag_name(id) else {
+        return false;
+    };
+    if tag.eq_ignore_ascii_case("button") || tag.eq_ignore_ascii_case("textarea") {
+        return true;
+    }
+    if tag.eq_ignore_ascii_case("input") {
+        return !el
+            .attr_value(doc.interner(), "type")
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("hidden"));
+    }
+    false
+}
+
+fn is_checkbox_element(doc: &Document, id: NodeId) -> bool {
+    let Some(NodeKind::Element(el)) = doc.node(id).map(|n| &n.kind) else {
+        return false;
+    };
+    doc.tag_name(id)
+        .is_some_and(|t| t.eq_ignore_ascii_case("input"))
+        && el
+            .attr_value(doc.interner(), "type")
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("checkbox"))
+}
+
+fn is_editable_text_control(doc: &Document, id: NodeId) -> bool {
+    let Some(NodeKind::Element(el)) = doc.node(id).map(|n| &n.kind) else {
+        return false;
+    };
+    if el.attr_value(doc.interner(), "disabled").is_some() {
+        return false;
+    }
+    let Some(tag) = doc.tag_name(id) else {
+        return false;
+    };
+    if tag.eq_ignore_ascii_case("textarea") {
+        return true;
+    }
+    if tag.eq_ignore_ascii_case("input") {
+        let kind = el
+            .attr_value(doc.interner(), "type")
+            .map_or("text", str::trim);
+        return !kind.eq_ignore_ascii_case("checkbox")
+            && !kind.eq_ignore_ascii_case("button")
+            && !kind.eq_ignore_ascii_case("submit")
+            && !kind.eq_ignore_ascii_case("reset")
+            && !kind.eq_ignore_ascii_case("hidden");
+    }
+    false
+}
+
+fn link_href_on_element(doc: &Document, id: NodeId) -> Option<String> {
+    let tag = doc.tag_name(id)?;
+    if !tag.eq_ignore_ascii_case("a") {
+        return None;
+    }
+    let NodeKind::Element(el) = &doc.node(id)?.kind else {
+        return None;
+    };
+    let href = el.attr_value(doc.interner(), "href")?;
+    if href.trim().is_empty() {
+        None
+    } else {
+        Some(href.to_owned())
+    }
+}
+
+fn initial_control_text(doc: &Document, id: NodeId) -> Option<String> {
+    let tag = doc.tag_name(id)?;
+    let NodeKind::Element(el) = &doc.node(id)?.kind else {
+        return None;
+    };
+    if tag.eq_ignore_ascii_case("input") {
+        return Some(
+            el.attr_value(doc.interner(), "value")
+                .unwrap_or("")
+                .to_owned(),
+        );
+    }
+    if tag.eq_ignore_ascii_case("textarea") {
+        let mut text = String::new();
+        for child_id in doc.children(id) {
+            if let Some(NodeKind::Text(s)) = doc.node(child_id).map(|n| &n.kind) {
+                text.push_str(s);
+            }
+        }
+        return Some(text);
+    }
+    None
 }
 
 fn entry_from_assets(assets: LoadedPageAssets) -> HistoryEntry {
@@ -780,6 +1269,10 @@ fn entry_from_assets(assets: LoadedPageAssets) -> HistoryEntry {
         images: assets.images,
         subresource_warnings: assets.subresource_warnings,
         scroll: ViewportScroll::default(),
+        focused_node: None,
+        form_values: HashMap::new(),
+        checked_overrides: HashMap::new(),
+        container_scrolls: HashMap::new(),
     }
 }
 

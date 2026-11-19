@@ -2,10 +2,13 @@
 
 //! Deterministic structure-aware and byte-level fuzz smoke suite for Lumen.
 
+use std::collections::HashMap;
+
 use lumen_css::{parse_inline_declarations, parse_stylesheet};
 use lumen_display::{
     BorderRadii, BorderWidths, Color, DisplayItem, DisplayList, PositionedGlyph, Rect,
 };
+use lumen_engine::{NavigatorSession, RenderOptions};
 use lumen_error::ScopedThreadLogDir;
 use lumen_font::Font;
 use lumen_html::parse_html;
@@ -19,6 +22,7 @@ use lumen_ipc::{
 };
 use lumen_limits::ResourceLimits;
 use lumen_net::{parse_http_response_bytes, ParsedUrl};
+use lumen_window::{HeadlessWindow, KeyCode, WindowConfig, WindowEvent};
 
 const FIXED_SEED: u64 = 0x4C55_4D45_4E5F_4655;
 const ITERATIONS: usize = 256;
@@ -425,4 +429,95 @@ fn build_rich_display_list_bytes(limits: &ResourceLimits) -> Vec<u8> {
     let _ = list.push_item(DisplayItem::PopClip, limits);
     list.encode_binary(limits)
         .expect("encode rich display list")
+}
+
+#[test]
+fn fuzz_grid_position_and_a11y_smoke() {
+    let _log_scope = ScopedThreadLogDir::new_temp("fuzz_smoke_grid_a11y");
+    let limits = ResourceLimits::strict_for_tests();
+    let mut rng = XorShift64::new(FIXED_SEED ^ 0xA11C_E400_5400_0004);
+
+    let repeats = [
+        "repeat(2, 1fr)",
+        "repeat(99999, 1fr)",
+        "repeat(0, 10px)",
+        "repeat(-3, auto)",
+        "1fr 50% 40px auto",
+        "minmax(10px, 1fr)",
+    ];
+    let positions = [
+        "static", "relative", "absolute", "fixed", "sticky", "invalid",
+    ];
+    let z_indices = ["-9999", "0", "7", "999999", "auto", "nan"];
+    let overflow_vals = ["visible", "hidden", "scroll", "auto"];
+
+    let mut window = HeadlessWindow::new(WindowConfig {
+        title: "Fuzz Grid & A11y".to_string(),
+        width: 240,
+        height: 180,
+        limits,
+    })
+    .expect("headless window");
+
+    for iter in 0..64 {
+        let rep = repeats[rng.next_usize(repeats.len())];
+        let pos = positions[rng.next_usize(positions.len())];
+        let z = z_indices[rng.next_usize(z_indices.len())];
+        let ov = overflow_vals[rng.next_usize(overflow_vals.len())];
+        let span = (rng.next_u64() % 16) + 1;
+        let top_px = (rng.next_u64() % 120) as i32 - 30;
+        let left_px = (rng.next_u64() % 120) as i32 - 30;
+
+        let html = format!(
+            "<!doctype html><html><head><style>\
+            .g {{ display: grid; grid-template-columns: {rep}; grid-template-rows: repeat(2, 24px); overflow: {ov}; }}\
+            .g > div:first-child + div {{ background: #22c55e; grid-column: span {span}; }}\
+            .p {{ position: {pos}; top: {top_px}px; left: {left_px}px; z-index: {z}; width: 60px; height: 20px; }}\
+            input[data-k^=\"v\"]:focus {{ background: #dbeafe; }}\
+            input:checked ~ button {{ background: #ef4444; }}\
+            input:disabled {{ background: #cbd5e1; }}\
+            </style></head><body>\
+            <div class=\"g\"><div>A</div><div class=\"p\">B</div><div>C</div></div>\
+            <table><tr><th>H1</th><th>H2</th></tr><tr><td>D1</td><td>D2</td></tr></table>\
+            <form>\
+              <input type=\"text\" data-k=\"val-{iter}\" value=\"x\">\
+              <input type=\"checkbox\">\
+              <textarea>note</textarea>\
+              <input type=\"text\" disabled value=\"locked\">\
+              <button>Go</button>\
+            </form>\
+            </body></html>"
+        );
+
+        let options = RenderOptions {
+            width: 240,
+            height: 180,
+            limits,
+        };
+        let mut session = NavigatorSession::new(options);
+        if session.load_html_with_images(&html, HashMap::new()).is_ok() {
+            let _ = session.cycle_focus(iter % 2 == 1);
+            window.push_event(WindowEvent::KeyDown {
+                key: KeyCode::Tab,
+                alt: false,
+            });
+            window.push_event(WindowEvent::TextInput {
+                ch: char::from(b'a' + (rng.next_byte() % 26)),
+            });
+            window.push_event(WindowEvent::KeyDown {
+                key: KeyCode::Space,
+                alt: false,
+            });
+            window.push_event(WindowEvent::KeyDown {
+                key: KeyCode::Backspace,
+                alt: false,
+            });
+            let _ = session.drive_window(&mut window);
+            let a11y = session.accessibility_tree();
+            assert!(
+                a11y.nodes.len() <= limits.max_accessibility_nodes,
+                "accessibility tree exceeded bounded limit"
+            );
+        }
+    }
 }

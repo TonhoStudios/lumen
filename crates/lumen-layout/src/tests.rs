@@ -5,7 +5,7 @@ use std::fs;
 
 use lumen_css::{
     AlignItems, AutoEdges, BoxSizing, ColorRgba, ComputedStyle, CornerRadii, Dimension, Display,
-    Edges, FlexDirection, FlexWrap, JustifyContent, Overflow, TextAlign,
+    Edges, FlexDirection, FlexWrap, GridTrackSize, JustifyContent, Overflow, Position, TextAlign,
 };
 use lumen_display::{Color, DisplayItem, Rect};
 use lumen_dom::{Document, NodeId};
@@ -14,7 +14,8 @@ use lumen_font::Font;
 use lumen_limits::ResourceLimits;
 
 use crate::{
-    layout_and_build_display_list, layout_with_images_and_scroll, HitTestResult, LayoutImage,
+    build_accessibility_tree, layout_and_build_display_list, layout_with_images_and_scroll,
+    layout_with_state, AccessibilityRole, HitTestResult, LayoutImage, LayoutInteractionState,
     LayoutTree, ViewportScroll,
 };
 
@@ -1993,4 +1994,1365 @@ fn hit_test_resolves_z_order_nested_link_elements_empty_href_and_multiline_links
         hit_line2.link_href.as_deref(),
         Some("https://multi.example/page")
     );
+}
+
+#[test]
+fn grid_layout_tracks_fr_percent_px_auto_gaps_spans_and_nesting() {
+    let limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+    let mut b = TestBuilder::new(limits);
+    let root = b.root();
+
+    // 1. Grid with Px(60), Percent(25 of 440 = 110), Auto (80), Fr(1), Fr(2) and 10px column_gap (4 gaps = 40)
+    // Remaining for Fr = 440 - 40 - (60 + 110 + 80) = 150 -> 1fr = 50, 2fr = 100.
+    let grid = b.elem(
+        root,
+        "div",
+        ComputedStyle {
+            display: Display::Grid,
+            width: Dimension::Px(440.0),
+            column_gap: 10.0,
+            row_gap: 8.0,
+            align_items: AlignItems::Center,
+            grid_template_columns: vec![
+                GridTrackSize::Px(60.0),
+                GridTrackSize::Percent(25.0),
+                GridTrackSize::Auto,
+                GridTrackSize::Fr(1.0),
+                GridTrackSize::Fr(2.0),
+            ],
+            grid_template_rows: vec![GridTrackSize::Auto, GridTrackSize::Px(40.0)],
+            ..block_style()
+        },
+    );
+
+    let g1 = b.elem(
+        grid,
+        "div",
+        ComputedStyle {
+            height: Dimension::Px(20.0),
+            ..block_style()
+        },
+    );
+    let g2 = b.elem(
+        grid,
+        "div",
+        ComputedStyle {
+            height: Dimension::Px(30.0),
+            ..block_style()
+        },
+    );
+    let g3 = b.elem(
+        grid,
+        "div",
+        ComputedStyle {
+            width: Dimension::Px(80.0),
+            height: Dimension::Px(20.0),
+            ..block_style()
+        },
+    );
+    let g4 = b.elem(
+        grid,
+        "div",
+        ComputedStyle {
+            height: Dimension::Px(20.0),
+            ..block_style()
+        },
+    );
+    let g5 = b.elem(
+        grid,
+        "div",
+        ComputedStyle {
+            height: Dimension::Px(20.0),
+            ..block_style()
+        },
+    );
+    // Out-of-flow absolute child inside grid must NOT consume a grid cell.
+    let g_abs = b.elem(
+        grid,
+        "div",
+        ComputedStyle {
+            position: Position::Absolute,
+            top: Dimension::Px(2.0),
+            right: Dimension::Px(2.0),
+            width: Dimension::Px(12.0),
+            height: Dimension::Px(12.0),
+            ..block_style()
+        },
+    );
+    // Row 2: item spanning 2 columns (`col 0..2` -> width 60 + 10 + 110 = 180)
+    let g_span = b.elem(
+        grid,
+        "div",
+        ComputedStyle {
+            grid_column_span: 2,
+            height: Dimension::Px(20.0),
+            ..block_style()
+        },
+    );
+
+    // 2. Grid with row_span and auto-advance when col_span doesn't fit remaining cols
+    let span_grid = b.elem(
+        root,
+        "div",
+        ComputedStyle {
+            display: Display::Grid,
+            width: Dimension::Px(200.0),
+            grid_template_columns: vec![GridTrackSize::Fr(1.0), GridTrackSize::Fr(1.0)],
+            ..block_style()
+        },
+    );
+    let sg1 = b.elem(
+        span_grid,
+        "div",
+        ComputedStyle {
+            grid_row_span: 2,
+            height: Dimension::Px(50.0),
+            ..block_style()
+        },
+    );
+    let sg2 = b.elem(
+        span_grid,
+        "div",
+        ComputedStyle {
+            height: Dimension::Px(25.0),
+            ..block_style()
+        },
+    );
+    // sg3 spans 2 cols -> doesn't fit in col 1 of row 1, must advance to row 2 (col 0..2)!
+    let sg3 = b.elem(
+        span_grid,
+        "div",
+        ComputedStyle {
+            grid_column_span: 2,
+            height: Dimension::Px(20.0),
+            ..block_style()
+        },
+    );
+
+    // 3. Grid inside Flex and Inline contexts
+    let flex_wrap = b.elem(
+        root,
+        "div",
+        ComputedStyle {
+            display: Display::Flex,
+            width: Dimension::Px(300.0),
+            ..block_style()
+        },
+    );
+    let nested_grid = b.elem(
+        flex_wrap,
+        "div",
+        ComputedStyle {
+            display: Display::Grid,
+            flex_grow: 1.0,
+            grid_template_columns: vec![GridTrackSize::Fr(1.0), GridTrackSize::Fr(1.0)],
+            ..block_style()
+        },
+    );
+    let ng1 = b.elem(
+        nested_grid,
+        "div",
+        ComputedStyle {
+            height: Dimension::Px(15.0),
+            ..block_style()
+        },
+    );
+    let ng2 = b.elem(
+        nested_grid,
+        "div",
+        ComputedStyle {
+            height: Dimension::Px(15.0),
+            ..block_style()
+        },
+    );
+
+    let p_inline = b.elem(root, "p", block_style());
+    let span_wrap = b.elem(p_inline, "span", ComputedStyle::default());
+    let inline_grid = b.elem(
+        span_wrap,
+        "div",
+        ComputedStyle {
+            display: Display::Grid,
+            grid_template_columns: vec![GridTrackSize::Px(30.0), GridTrackSize::Px(40.0)],
+            ..block_style()
+        },
+    );
+    b.elem(
+        inline_grid,
+        "div",
+        ComputedStyle {
+            height: Dimension::Px(10.0),
+            ..block_style()
+        },
+    );
+    b.elem(
+        inline_grid,
+        "div",
+        ComputedStyle {
+            height: Dimension::Px(10.0),
+            ..block_style()
+        },
+    );
+
+    let (tree, _dl) = layout_and_build_display_list(&b.doc, &b.styles, &font, 800, 600, &limits)
+        .expect("grid layout succeeds");
+
+    let r1 = tree.find_by_node(g1).unwrap().geometry.border_rect;
+    let r2 = tree.find_by_node(g2).unwrap().geometry.border_rect;
+    let r3 = tree.find_by_node(g3).unwrap().geometry.border_rect;
+    let r4 = tree.find_by_node(g4).unwrap().geometry.border_rect;
+    let r5 = tree.find_by_node(g5).unwrap().geometry.border_rect;
+    let r_abs = tree.find_by_node(g_abs).unwrap().geometry.border_rect;
+    let r_span = tree.find_by_node(g_span).unwrap().geometry.border_rect;
+
+    assert!(approx_eq(r1.x, 0.0) && approx_eq(r1.width, 60.0));
+    assert!(approx_eq(r2.x, 70.0) && approx_eq(r2.width, 110.0));
+    assert!(approx_eq(r3.x, 190.0) && approx_eq(r3.width, 80.0));
+    assert!(approx_eq(r4.x, 280.0) && approx_eq(r4.width, 50.0));
+    assert!(approx_eq(r5.x, 340.0) && approx_eq(r5.width, 100.0));
+    // AlignItems::Center in 30px tall row 0 -> r1 (20px) sits at y = 5.0
+    assert!(approx_eq(r1.y, 5.0));
+    assert!(approx_eq(r2.y, 0.0));
+    // Row 1 is at y = 30 + 8 = 38, height = 40, centered 20px item sits at 38 + 10 = 48
+    assert!(approx_eq(r_span.x, 0.0));
+    assert!(approx_eq(r_span.width, 180.0));
+    assert!(approx_eq(r_span.y, 48.0));
+    // Absolute child positioned relative to grid (if grid wasn't positioned, wait: grid is static so ICB 800!)
+    assert!(approx_eq(r_abs.x, 800.0 - 14.0));
+
+    let sg_rect = tree.find_by_node(span_grid).unwrap().geometry.border_rect;
+    let rs1 = tree.find_by_node(sg1).unwrap().geometry.border_rect;
+    let rs2 = tree.find_by_node(sg2).unwrap().geometry.border_rect;
+    let rs3 = tree.find_by_node(sg3).unwrap().geometry.border_rect;
+    assert!(approx_eq(rs1.x, 0.0));
+    assert!(approx_eq(rs2.x, 100.0));
+    assert!(approx_eq(rs3.x, 0.0));
+    assert!(approx_eq(rs3.y - sg_rect.y, 50.0));
+
+    let rng1 = tree.find_by_node(ng1).unwrap().geometry.border_rect;
+    let rng2 = tree.find_by_node(ng2).unwrap().geometry.border_rect;
+    assert!(approx_eq(rng1.width, 150.0));
+    assert!(approx_eq(rng2.x, 150.0));
+    assert!(approx_eq(rng2.width, 150.0));
+
+    let rig = tree.find_by_node(inline_grid).unwrap().geometry.border_rect;
+    assert!(approx_eq(rig.width, 70.0));
+}
+
+#[test]
+fn grid_enforces_max_grid_tracks_with_medium_error_and_safe_fallback() {
+    let log_scope = ScopedThreadLogDir::new_temp("layout_grid_track_limits");
+    let font = Font::builtin_test_font();
+
+    // 1. Breach max_grid_tracks with excessive template columns and huge grid_row_span
+    {
+        let limits = ResourceLimits {
+            max_grid_tracks: 4,
+            ..ResourceLimits::strict_for_tests()
+        };
+        let mut b = TestBuilder::new(limits);
+        let root = b.root();
+        let grid = b.elem(
+            root,
+            "div",
+            ComputedStyle {
+                display: Display::Grid,
+                width: Dimension::Px(400.0),
+                grid_template_columns: vec![GridTrackSize::Fr(1.0); 10],
+                ..block_style()
+            },
+        );
+        let big_span = b.elem(
+            grid,
+            "div",
+            ComputedStyle {
+                grid_row_span: 65_535,
+                height: Dimension::Px(20.0),
+                ..block_style()
+            },
+        );
+
+        let (tree, _dl) =
+            layout_and_build_display_list(&b.doc, &b.styles, &font, 500, 500, &limits)
+                .expect("grid track limit falls back gracefully");
+        let item_rect = tree.find_by_node(big_span).unwrap().geometry.border_rect;
+        // Clamped to 4 columns of 100px each -> item sits in first 100px column
+        assert!(approx_eq(item_rect.width, 100.0));
+    }
+
+    // 2. Zero grid tracks budget falls back without panicking
+    {
+        let zero_limits = ResourceLimits {
+            max_grid_tracks: 0,
+            ..ResourceLimits::strict_for_tests()
+        };
+        let mut b = TestBuilder::new(zero_limits);
+        let root = b.root();
+        let grid = b.elem(
+            root,
+            "div",
+            ComputedStyle {
+                display: Display::Grid,
+                width: Dimension::Px(200.0),
+                ..block_style()
+            },
+        );
+        b.elem(
+            grid,
+            "div",
+            ComputedStyle {
+                height: Dimension::Px(20.0),
+                ..block_style()
+            },
+        );
+        let (tree, _dl) =
+            layout_and_build_display_list(&b.doc, &b.styles, &font, 300, 300, &zero_limits)
+                .expect("zero max_grid_tracks does not panic");
+        assert!(tree.find_by_node(grid).is_some());
+    }
+
+    let medium_log =
+        fs::read_to_string(log_scope.path().join("medium.jsonl")).expect("medium log written");
+    assert!(medium_log.contains("GRID_TRACKS"));
+}
+
+#[test]
+fn table_layout_rows_groups_colspan_uniform_columns_and_row_sync() {
+    let limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+    let mut b = TestBuilder::new(limits);
+    let root = b.root();
+
+    // 1. Explicit width table (300px) with <thead>, <tbody>, <tfoot>, colspan, and row height sync
+    let table = b.elem(
+        root,
+        "table",
+        ComputedStyle {
+            display: Display::Table,
+            width: Dimension::Px(300.0),
+            ..block_style()
+        },
+    );
+    let thead = b.elem(table, "thead", ComputedStyle::default());
+    let head_row = b.elem(
+        thead,
+        "tr",
+        ComputedStyle {
+            display: Display::TableRow,
+            ..ComputedStyle::default()
+        },
+    );
+    let th_span = b.elem_attrs(
+        head_row,
+        "th",
+        &[("colspan", "2")],
+        ComputedStyle {
+            display: Display::TableCell,
+            height: Dimension::Px(24.0),
+            ..ComputedStyle::default()
+        },
+    );
+    b.text(th_span, "Header");
+
+    let tbody = b.elem(table, "tbody", ComputedStyle::default());
+    let body_row = b.elem(
+        tbody,
+        "tr",
+        ComputedStyle {
+            display: Display::TableRow,
+            ..ComputedStyle::default()
+        },
+    );
+    let td1 = b.elem(
+        body_row,
+        "td",
+        ComputedStyle {
+            display: Display::TableCell,
+            width: Dimension::Px(100.0),
+            height: Dimension::Px(60.0),
+            ..ComputedStyle::default()
+        },
+    );
+    let td2 = b.elem(
+        body_row,
+        "td",
+        ComputedStyle {
+            display: Display::TableCell,
+            height: Dimension::Px(20.0),
+            ..ComputedStyle::default()
+        },
+    );
+
+    let tfoot = b.elem(table, "tfoot", ComputedStyle::default());
+    let foot_row = b.elem(
+        tfoot,
+        "tr",
+        ComputedStyle {
+            display: Display::TableRow,
+            ..ComputedStyle::default()
+        },
+    );
+    // Outrageous colspan must be capped safely!
+    let td_foot = b.elem_attrs(
+        foot_row,
+        "td",
+        &[("colspan", "999999")],
+        ComputedStyle {
+            display: Display::TableCell,
+            height: Dimension::Px(20.0),
+            ..ComputedStyle::default()
+        },
+    );
+
+    // 2. Auto-width table with implicit direct TableCell children (no <tr>)
+    let auto_table = b.elem(
+        root,
+        "table",
+        ComputedStyle {
+            display: Display::Table,
+            ..block_style()
+        },
+    );
+    let ac1 = b.elem(
+        auto_table,
+        "td",
+        ComputedStyle {
+            display: Display::TableCell,
+            width: Dimension::Px(70.0),
+            height: Dimension::Px(20.0),
+            ..ComputedStyle::default()
+        },
+    );
+    let ac2 = b.elem(
+        auto_table,
+        "td",
+        ComputedStyle {
+            display: Display::TableCell,
+            width: Dimension::Px(90.0),
+            height: Dimension::Px(20.0),
+            ..ComputedStyle::default()
+        },
+    );
+
+    // 3. Stray TableRow/TableCell outside Table falls back gracefully
+    let stray_cell = b.elem(
+        root,
+        "div",
+        ComputedStyle {
+            display: Display::TableCell,
+            width: Dimension::Px(50.0),
+            height: Dimension::Px(15.0),
+            ..ComputedStyle::default()
+        },
+    );
+
+    let (tree, _dl) = layout_and_build_display_list(&b.doc, &b.styles, &font, 800, 600, &limits)
+        .expect("table layout succeeds");
+
+    let t_rect = tree.find_by_node(table).unwrap().geometry.border_rect;
+    assert!(approx_eq(t_rect.width, 300.0));
+    assert!(approx_eq(t_rect.height, 24.0 + 60.0 + 20.0));
+
+    let th_rect = tree.find_by_node(th_span).unwrap().geometry.border_rect;
+    assert!(approx_eq(th_rect.width, 300.0));
+
+    let td1_rect = tree.find_by_node(td1).unwrap().geometry.border_rect;
+    let td2_rect = tree.find_by_node(td2).unwrap().geometry.border_rect;
+    // td1 fixed at 100px, td2 absorbs remaining 200px; both share row height 60px!
+    assert!(approx_eq(td1_rect.width, 100.0));
+    assert!(approx_eq(td2_rect.x, 100.0));
+    assert!(approx_eq(td2_rect.width, 200.0));
+    assert!(approx_eq(td1_rect.height, 60.0));
+    assert!(approx_eq(td2_rect.height, 60.0));
+
+    let foot_rect = tree.find_by_node(td_foot).unwrap().geometry.border_rect;
+    assert!(approx_eq(foot_rect.width, 300.0));
+
+    let at_rect = tree.find_by_node(auto_table).unwrap().geometry.border_rect;
+    let ac1_rect = tree.find_by_node(ac1).unwrap().geometry.border_rect;
+    let ac2_rect = tree.find_by_node(ac2).unwrap().geometry.border_rect;
+    assert!(approx_eq(at_rect.width, 160.0));
+    assert!(approx_eq(ac1_rect.width, 70.0));
+    assert!(approx_eq(ac2_rect.x, 70.0));
+    assert!(approx_eq(ac2_rect.width, 90.0));
+
+    assert!(tree.find_by_node(stray_cell).is_some());
+}
+
+#[test]
+fn positioning_relative_absolute_fixed_overflow_scroll_and_z_index() {
+    let limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+    let mut b = TestBuilder::new(limits);
+    let root = b.root();
+
+    let page = b.elem(
+        root,
+        "div",
+        ComputedStyle {
+            width: Dimension::Px(400.0),
+            ..block_style()
+        },
+    );
+
+    // 1. Relative box preserves flow space for next sibling, shifts itself + child
+    let rel_box = b.elem(
+        page,
+        "div",
+        ComputedStyle {
+            box_sizing: BoxSizing::BorderBox,
+            position: Position::Relative,
+            left: Dimension::Px(15.0),
+            top: Dimension::Px(10.0),
+            width: Dimension::Px(200.0),
+            height: Dimension::Px(100.0),
+            padding: Edges::all(5.0),
+            ..block_style()
+        },
+    );
+    let rel_child = b.elem(
+        rel_box,
+        "div",
+        ComputedStyle {
+            width: Dimension::Px(40.0),
+            height: Dimension::Px(20.0),
+            ..block_style()
+        },
+    );
+    // Static intermediate wrapper inside rel_box containing an Absolute badge
+    let static_wrap = b.elem(rel_box, "div", block_style());
+    let abs_badge = b.elem(
+        static_wrap,
+        "div",
+        ComputedStyle {
+            position: Position::Absolute,
+            right: Dimension::Px(5.0),
+            bottom: Dimension::Px(5.0),
+            width: Dimension::Px(30.0),
+            height: Dimension::Px(15.0),
+            ..block_style()
+        },
+    );
+
+    // Next sibling after rel_box must start at y = 100 (NOT 110)
+    let after_rel = b.elem(
+        page,
+        "div",
+        ComputedStyle {
+            width: Dimension::Px(200.0),
+            height: Dimension::Px(40.0),
+            ..block_style()
+        },
+    );
+
+    // 2. Z-index overlapping boxes inside positioned container
+    let stack_parent = b.elem(
+        page,
+        "div",
+        ComputedStyle {
+            position: Position::Relative,
+            width: Dimension::Px(200.0),
+            height: Dimension::Px(100.0),
+            ..block_style()
+        },
+    );
+    let z_top = b.elem(
+        stack_parent,
+        "div",
+        ComputedStyle {
+            position: Position::Absolute,
+            left: Dimension::Px(10.0),
+            top: Dimension::Px(10.0),
+            width: Dimension::Px(80.0),
+            height: Dimension::Px(80.0),
+            z_index: 10,
+            background_color: ColorRgba::rgb(255, 0, 0),
+            ..block_style()
+        },
+    );
+    let _z_mid = b.elem(
+        stack_parent,
+        "div",
+        ComputedStyle {
+            position: Position::Absolute,
+            left: Dimension::Px(10.0),
+            top: Dimension::Px(10.0),
+            width: Dimension::Px(80.0),
+            height: Dimension::Px(80.0),
+            z_index: 2,
+            background_color: ColorRgba::rgb(0, 255, 0),
+            ..block_style()
+        },
+    );
+    let _z_back = b.elem(
+        stack_parent,
+        "div",
+        ComputedStyle {
+            position: Position::Absolute,
+            left: Dimension::Px(10.0),
+            top: Dimension::Px(10.0),
+            width: Dimension::Px(80.0),
+            height: Dimension::Px(80.0),
+            z_index: -1,
+            background_color: ColorRgba::rgb(0, 0, 255),
+            ..block_style()
+        },
+    );
+
+    // 3. Overflow::Scroll container with scrolled child
+    let scroller = b.elem(
+        page,
+        "div",
+        ComputedStyle {
+            overflow: Overflow::Scroll,
+            width: Dimension::Px(150.0),
+            height: Dimension::Px(50.0),
+            ..block_style()
+        },
+    );
+    let scroll_item_top = b.elem(
+        scroller,
+        "div",
+        ComputedStyle {
+            height: Dimension::Px(50.0),
+            background_color: ColorRgba::rgb(11, 22, 33),
+            ..block_style()
+        },
+    );
+    let scroll_item_bot = b.elem(
+        scroller,
+        "div",
+        ComputedStyle {
+            height: Dimension::Px(50.0),
+            background_color: ColorRgba::rgb(44, 55, 66),
+            ..block_style()
+        },
+    );
+
+    // 4. Fixed header pinned to viewport
+    let fixed_hdr = b.elem(
+        page,
+        "header",
+        ComputedStyle {
+            position: Position::Fixed,
+            top: Dimension::Px(0.0),
+            left: Dimension::Px(0.0),
+            width: Dimension::Px(400.0),
+            height: Dimension::Px(30.0),
+            z_index: 50,
+            background_color: ColorRgba::rgb(250, 250, 250),
+            ..block_style()
+        },
+    );
+    let fixed_link = b.elem_attrs(
+        fixed_hdr,
+        "a",
+        &[("href", "https://fixed.example")],
+        ComputedStyle::default(),
+    );
+    b.text(fixed_link, "Nav");
+
+    let mut state = LayoutInteractionState::default();
+    state.scroll_offsets.insert(
+        scroller,
+        ViewportScroll {
+            scroll_x: 0.0,
+            scroll_y: 50.0,
+        },
+    );
+
+    let (tree, dl) = layout_with_state(
+        &b.doc,
+        &b.styles,
+        &font,
+        &HashMap::new(),
+        400,
+        300,
+        ViewportScroll {
+            scroll_x: 0.0,
+            scroll_y: 200.0,
+        },
+        &state,
+        &limits,
+    )
+    .expect("positioning layout succeeds");
+
+    // Relative shift preserved flow space for `after_rel`
+    let rel_rect = tree.find_by_node(rel_box).unwrap().geometry.border_rect;
+    let rel_child_rect = tree.find_by_node(rel_child).unwrap().geometry.border_rect;
+    let after_rect = tree.find_by_node(after_rel).unwrap().geometry.border_rect;
+    assert!(approx_eq(rel_rect.x, 15.0));
+    assert!(approx_eq(rel_rect.y, 10.0));
+    assert!(approx_eq(rel_child_rect.x, 20.0)); // 15 + 5 padding
+    assert!(approx_eq(rel_child_rect.y, 15.0)); // 10 + 5 padding
+    assert!(approx_eq(after_rect.y, 100.0));
+
+    // Absolute child inside static wrapper resolved against shifted `rel_box.padding_rect`!
+    // rel_box.padding_rect = (15, 10, 200, 100) -> right:5, bottom:5 -> x=15+200-30-5=180, y=10+100-15-5=90
+    let badge_rect = tree.find_by_node(abs_badge).unwrap().geometry.border_rect;
+    assert!(approx_eq(badge_rect.x, 180.0));
+    assert!(approx_eq(badge_rect.y, 90.0));
+
+    // Z-index paint order: z_back (-1, blue) -> z_mid (2, green) -> z_top (10, red)
+    let stack_rect = tree
+        .find_by_node(stack_parent)
+        .unwrap()
+        .geometry
+        .border_rect;
+    let hit_stack = tree
+        .hit_test(&b.doc, stack_rect.x + 20.0, stack_rect.y + 20.0)
+        .expect("hits highest z_index");
+    assert_eq!(hit_stack.node_id, z_top);
+
+    // Verify DisplayList fill order matches z-index (-1, then 2, then 10) at scroll=0
+    let (_tree0, dl0) = layout_with_state(
+        &b.doc,
+        &b.styles,
+        &font,
+        &HashMap::new(),
+        400,
+        400,
+        ViewportScroll::default(),
+        &state,
+        &limits,
+    )
+    .expect("scroll 0 succeeds");
+    let fill_colors: Vec<Color> = dl0
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            DisplayItem::FillRect { color, .. } => Some(*color),
+            _ => None,
+        })
+        .collect();
+    let idx_blue = fill_colors
+        .iter()
+        .position(|&c| c == Color::rgba(0, 0, 255, 255))
+        .unwrap();
+    let idx_green = fill_colors
+        .iter()
+        .position(|&c| c == Color::rgba(0, 255, 0, 255))
+        .unwrap();
+    let idx_red = fill_colors
+        .iter()
+        .position(|&c| c == Color::rgba(255, 0, 0, 255))
+        .unwrap();
+    assert!(idx_blue < idx_green && idx_green < idx_red);
+
+    // Overflow::Scroll shifted `scroll_item_bot` into view at scroller.y (240)
+    let scroller_rect = tree.find_by_node(scroller).unwrap().geometry.border_rect;
+    assert!(dl0.items.iter().any(|it| matches!(
+        it,
+        DisplayItem::FillRect { rect, color, .. }
+            if *color == Color::rgba(44, 55, 66, 255) && approx_eq(rect.y, scroller_rect.y)
+    )));
+    // Clipped top item must NOT be hit inside scroller at scroll_y = 50
+    let hit_scrolled = tree
+        .hit_test_viewport(
+            &b.doc,
+            ViewportScroll::default(),
+            scroller_rect.x + 10.0,
+            scroller_rect.y + 10.0,
+        )
+        .expect("hits scrolled second item");
+    assert_eq!(hit_scrolled.node_id, scroll_item_bot);
+
+    // Fixed header remains at y=0 in DisplayList even when page scroll_y = 200!
+    assert!(dl.items.iter().any(|it| matches!(
+        it,
+        DisplayItem::FillRect { rect, color, .. }
+            if *color == Color::rgba(250, 250, 250, 255) && approx_eq(rect.y, 0.0)
+    )));
+    // And hit_test_viewport at (5, 10) while scrolled by 200 hits the fixed link!
+    let hit_fixed = tree
+        .hit_test_viewport(
+            &b.doc,
+            ViewportScroll {
+                scroll_x: 0.0,
+                scroll_y: 200.0,
+            },
+            5.0,
+            10.0,
+        )
+        .expect("hits fixed header link during scroll");
+    assert_eq!(hit_fixed.link_node_id, Some(fixed_link));
+    assert_eq!(
+        hit_fixed.link_href.as_deref(),
+        Some("https://fixed.example")
+    );
+    let _ = scroll_item_top;
+}
+
+#[test]
+fn form_controls_intrinsic_sizing_state_overrides_and_focus_ring() {
+    let log_scope = ScopedThreadLogDir::new_temp("layout_form_controls");
+    let limits = ResourceLimits {
+        max_form_text_bytes: 8,
+        ..ResourceLimits::strict_for_tests()
+    };
+    let font = Font::builtin_test_font();
+    let mut b = TestBuilder::new(limits);
+    let root = b.root();
+
+    let form = b.elem(
+        root,
+        "div",
+        ComputedStyle {
+            width: Dimension::Px(400.0),
+            ..block_style()
+        },
+    );
+
+    let hidden = b.elem_attrs(
+        form,
+        "input",
+        &[("type", "hidden"), ("value", "secret")],
+        ComputedStyle::default(),
+    );
+    let cb = b.elem_attrs(
+        form,
+        "input",
+        &[("type", "checkbox")],
+        ComputedStyle::default(),
+    );
+    let text_in = b.elem_attrs(
+        form,
+        "input",
+        &[("type", "text"), ("placeholder", "Type")],
+        ComputedStyle::default(),
+    );
+    let ta = b.elem(form, "textarea", ComputedStyle::default());
+    b.text(ta, "TooLongValueHere");
+    let btn = b.elem(form, "button", ComputedStyle::default());
+    b.text(btn, "Send");
+
+    let mut state = LayoutInteractionState {
+        focused_node: Some(text_in),
+        ..Default::default()
+    };
+    state.checked_overrides.insert(cb, true);
+    state.text_values.insert(text_in, "Hello".to_string());
+
+    let (tree, dl) = layout_with_state(
+        &b.doc,
+        &b.styles,
+        &font,
+        &HashMap::new(),
+        500,
+        400,
+        ViewportScroll::default(),
+        &state,
+        &limits,
+    )
+    .expect("form control layout succeeds");
+
+    assert!(tree.find_by_node(hidden).is_none());
+
+    let cb_rect = tree.find_by_node(cb).unwrap().geometry.border_rect;
+    let in_rect = tree.find_by_node(text_in).unwrap().geometry.border_rect;
+    let ta_rect = tree.find_by_node(ta).unwrap().geometry.border_rect;
+    let btn_rect = tree.find_by_node(btn).unwrap().geometry.border_rect;
+
+    assert!(approx_eq(cb_rect.width, 16.0) && approx_eq(cb_rect.height, 16.0));
+    assert!(approx_eq(in_rect.width, 160.0) && approx_eq(in_rect.height, 26.0));
+    assert!(approx_eq(ta_rect.width, 200.0) && approx_eq(ta_rect.height, 68.0));
+    assert!(btn_rect.height >= 26.0);
+    assert!(btn_rect.width >= font.measure_text("Send", 16.0));
+
+    // Checkbox checked fill (#0284c7) emitted
+    assert!(dl.items.iter().any(|it| matches!(
+        it,
+        DisplayItem::FillRect { color, .. } if *color == Color::rgba(2, 132, 199, 255)
+    )));
+    // Focus ring (#2563eb, 2px) emitted around focused `text_in`
+    let expected_focus_rect = Rect::new(
+        in_rect.x - 2.0,
+        in_rect.y - 2.0,
+        in_rect.width + 4.0,
+        in_rect.height + 4.0,
+    );
+    assert!(dl.items.iter().any(|it| matches!(
+        it,
+        DisplayItem::StrokeBorder { rect, widths, color, .. }
+            if *rect == expected_focus_rect
+                && approx_eq(widths.top, 2.0)
+                && *color == Color::rgba(37, 99, 235, 255)
+    )));
+
+    // Textarea value ("TooLongValueHere" -> clamped to 8 bytes "TooLongV")
+    let rendered_chars: String = dl.glyphs.iter().map(|g| g.codepoint).collect();
+    assert!(rendered_chars.contains("Hello"));
+    assert!(rendered_chars.contains("TooLongV"));
+    assert!(!rendered_chars.contains("ValueHere"));
+    assert!(rendered_chars.contains("Send"));
+
+    let medium_log =
+        fs::read_to_string(log_scope.path().join("medium.jsonl")).expect("medium log written");
+    assert!(medium_log.contains("FORM_TEXT_BYTES"));
+}
+
+#[test]
+fn accessibility_tree_export_roles_state_and_node_limit_truncation() {
+    let log_scope = ScopedThreadLogDir::new_temp("layout_a11y_limits");
+    let limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+    let mut b = TestBuilder::new(limits);
+    let root = b.root();
+
+    let body = b.elem(root, "body", block_style());
+    let h1 = b.elem(body, "h1", block_style());
+    b.text(h1, "Dashboard");
+    let p = b.elem(body, "p", block_style());
+    let link = b.elem_attrs(
+        p,
+        "a",
+        &[("href", "https://lumen.dev")],
+        ComputedStyle::default(),
+    );
+    b.text(link, "Docs");
+    let img = b.elem_attrs(
+        body,
+        "img",
+        &[("src", "missing.png"), ("alt", "Logo")],
+        ComputedStyle {
+            display: Display::InlineBlock,
+            width: Dimension::Px(32.0),
+            height: Dimension::Px(32.0),
+            ..ComputedStyle::default()
+        },
+    );
+    let lbl = b.elem_attrs(body, "label", &[("for", "user")], ComputedStyle::default());
+    b.text(lbl, "Username");
+    let input = b.elem_attrs(
+        body,
+        "input",
+        &[("id", "user"), ("type", "text")],
+        ComputedStyle::default(),
+    );
+    let cb = b.elem_attrs(
+        body,
+        "input",
+        &[("type", "checkbox"), ("checked", "")],
+        ComputedStyle::default(),
+    );
+    let btn = b.elem(body, "button", ComputedStyle::default());
+    b.text(btn, "Save");
+    let tbl = b.elem(
+        body,
+        "table",
+        ComputedStyle {
+            display: Display::Table,
+            ..block_style()
+        },
+    );
+    let tr = b.elem(
+        tbl,
+        "tr",
+        ComputedStyle {
+            display: Display::TableRow,
+            ..ComputedStyle::default()
+        },
+    );
+    let td = b.elem(
+        tr,
+        "td",
+        ComputedStyle {
+            display: Display::TableCell,
+            ..ComputedStyle::default()
+        },
+    );
+    b.text(td, "Cell 1");
+
+    let mut state = LayoutInteractionState {
+        focused_node: Some(input),
+        ..Default::default()
+    };
+    state.text_values.insert(input, "alice".to_string());
+
+    let (tree, _dl) = layout_with_state(
+        &b.doc,
+        &b.styles,
+        &font,
+        &HashMap::new(),
+        800,
+        600,
+        ViewportScroll::default(),
+        &state,
+        &limits,
+    )
+    .expect("layout succeeds");
+
+    let a11y = build_accessibility_tree(&b.doc, &tree, &state, &limits);
+    let root_idx = a11y.root.expect("a11y root exists");
+    assert_eq!(a11y.nodes[root_idx].role, AccessibilityRole::Document);
+
+    let find_role = |nid: NodeId| a11y.nodes.iter().find(|n| n.node_id == nid).unwrap();
+    assert_eq!(find_role(body).role, AccessibilityRole::Generic);
+    assert_eq!(find_role(h1).role, AccessibilityRole::Heading);
+    assert_eq!(find_role(h1).name, "Dashboard");
+    assert_eq!(find_role(p).role, AccessibilityRole::Paragraph);
+    assert_eq!(find_role(link).role, AccessibilityRole::Link);
+    assert_eq!(find_role(link).name, "Docs");
+    assert_eq!(find_role(img).role, AccessibilityRole::Image);
+    assert_eq!(find_role(img).name, "Logo");
+
+    let in_a11y = find_role(input);
+    assert_eq!(in_a11y.role, AccessibilityRole::TextInput);
+    assert_eq!(in_a11y.name, "Username");
+    assert_eq!(in_a11y.value.as_deref(), Some("alice"));
+    assert!(in_a11y.focused);
+    assert_eq!(
+        in_a11y.bounds,
+        tree.find_by_node(input).unwrap().geometry.border_rect
+    );
+
+    let cb_a11y = find_role(cb);
+    assert_eq!(cb_a11y.role, AccessibilityRole::Checkbox);
+    assert_eq!(cb_a11y.checked, Some(true));
+
+    let btn_a11y = find_role(btn);
+    assert_eq!(btn_a11y.role, AccessibilityRole::Button);
+    assert_eq!(btn_a11y.name, "Save");
+
+    assert_eq!(find_role(tbl).role, AccessibilityRole::Table);
+    assert_eq!(find_role(tr).role, AccessibilityRole::Row);
+    assert_eq!(find_role(td).role, AccessibilityRole::Cell);
+    assert_eq!(find_role(td).name, "Cell 1");
+
+    // Verify max_accessibility_nodes limit truncation & Medium log
+    let tight_limits = ResourceLimits {
+        max_accessibility_nodes: 4,
+        ..limits
+    };
+    let truncated = build_accessibility_tree(&b.doc, &tree, &state, &tight_limits);
+    assert_eq!(truncated.nodes.len(), 4);
+
+    let zero_limits = ResourceLimits {
+        max_accessibility_nodes: 0,
+        ..limits
+    };
+    let empty_a11y = build_accessibility_tree(&b.doc, &tree, &state, &zero_limits);
+    assert!(empty_a11y.nodes.is_empty());
+    assert_eq!(empty_a11y.root, None);
+
+    let medium_log =
+        fs::read_to_string(log_scope.path().join("medium.jsonl")).expect("medium log written");
+    assert!(medium_log.contains("ACCESSIBILITY_NODES"));
+}
+
+#[test]
+fn grid_rows_fr_justify_content_and_positioned_grid_container() {
+    let limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+    let mut b = TestBuilder::new(limits);
+    let root = b.root();
+
+    // Grid with Position::Relative, fixed column tracks < container width centered via JustifyContent::Center,
+    // and row tracks Fr(1.0) / Fr(2.0) in 310px height with 10px row_gap -> 100px / 200px rows.
+    let grid = b.elem(
+        root,
+        "div",
+        ComputedStyle {
+            display: Display::Grid,
+            position: Position::Relative,
+            width: Dimension::Px(300.0),
+            height: Dimension::Px(310.0),
+            row_gap: 10.0,
+            justify_content: JustifyContent::Center,
+            grid_template_columns: vec![GridTrackSize::Px(80.0), GridTrackSize::Px(80.0)],
+            grid_template_rows: vec![GridTrackSize::Fr(1.0), GridTrackSize::Fr(2.0)],
+            ..block_style()
+        },
+    );
+    let c1 = b.elem(grid, "div", block_style());
+    let c2 = b.elem(grid, "div", block_style());
+    let c3 = b.elem(grid, "div", block_style());
+    let abs_in_grid = b.elem(
+        grid,
+        "div",
+        ComputedStyle {
+            position: Position::Absolute,
+            bottom: Dimension::Px(10.0),
+            right: Dimension::Px(10.0),
+            width: Dimension::Px(20.0),
+            height: Dimension::Px(20.0),
+            ..block_style()
+        },
+    );
+
+    let (tree, _dl) = layout_and_build_display_list(&b.doc, &b.styles, &font, 500, 500, &limits)
+        .expect("grid layout succeeds");
+
+    let r1 = tree.find_by_node(c1).unwrap().geometry.border_rect;
+    let r2 = tree.find_by_node(c2).unwrap().geometry.border_rect;
+    let r3 = tree.find_by_node(c3).unwrap().geometry.border_rect;
+    let r_abs = tree.find_by_node(abs_in_grid).unwrap().geometry.border_rect;
+
+    // 160px of tracks centered in 300px -> starts at x = 70
+    assert!(approx_eq(r1.x, 70.0) && approx_eq(r1.height, 100.0));
+    assert!(approx_eq(r2.x, 150.0) && approx_eq(r2.height, 100.0));
+    assert!(approx_eq(r3.y, 110.0) && approx_eq(r3.height, 200.0));
+    // Absolute child resolves against positioned grid's padding_rect (0, 0, 300, 310)
+    assert!(approx_eq(r_abs.x, 270.0) && approx_eq(r_abs.y, 280.0));
+}
+
+#[test]
+fn sticky_negative_offsets_stacking_context_isolation_and_overflow_auto() {
+    let limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+    let mut b = TestBuilder::new(limits);
+    let root = b.root();
+
+    let page = b.elem(
+        root,
+        "div",
+        ComputedStyle {
+            width: Dimension::Px(300.0),
+            ..block_style()
+        },
+    );
+
+    // 1. Sticky element with right/bottom negative shift + nested Fixed child (must stay viewport-pinned!)
+    let sticky = b.elem(
+        page,
+        "div",
+        ComputedStyle {
+            position: Position::Sticky,
+            right: Dimension::Px(12.0),
+            bottom: Dimension::Px(8.0),
+            width: Dimension::Px(100.0),
+            height: Dimension::Px(40.0),
+            ..block_style()
+        },
+    );
+    let fixed_inside = b.elem(
+        sticky,
+        "div",
+        ComputedStyle {
+            position: Position::Fixed,
+            top: Dimension::Px(5.0),
+            left: Dimension::Px(5.0),
+            width: Dimension::Px(25.0),
+            height: Dimension::Px(25.0),
+            ..block_style()
+        },
+    );
+
+    // 2. Stacking context isolation: parent_a (z=1) has child (z=999), parent_b (z=2) must win!
+    let sc_wrap = b.elem(
+        page,
+        "div",
+        ComputedStyle {
+            position: Position::Relative,
+            width: Dimension::Px(100.0),
+            height: Dimension::Px(100.0),
+            ..block_style()
+        },
+    );
+    let parent_a = b.elem(
+        sc_wrap,
+        "div",
+        ComputedStyle {
+            position: Position::Absolute,
+            top: Dimension::Px(0.0),
+            left: Dimension::Px(0.0),
+            width: Dimension::Px(80.0),
+            height: Dimension::Px(80.0),
+            z_index: 1,
+            ..block_style()
+        },
+    );
+    let _child_high_z = b.elem(
+        parent_a,
+        "div",
+        ComputedStyle {
+            position: Position::Absolute,
+            top: Dimension::Px(0.0),
+            left: Dimension::Px(0.0),
+            width: Dimension::Px(80.0),
+            height: Dimension::Px(80.0),
+            z_index: 999,
+            ..block_style()
+        },
+    );
+    let parent_b = b.elem(
+        sc_wrap,
+        "div",
+        ComputedStyle {
+            position: Position::Absolute,
+            top: Dimension::Px(0.0),
+            left: Dimension::Px(0.0),
+            width: Dimension::Px(80.0),
+            height: Dimension::Px(80.0),
+            z_index: 2,
+            ..block_style()
+        },
+    );
+
+    // 3. Overflow::Auto clips and scrolls via state.scroll_offsets
+    let auto_scroller = b.elem(
+        page,
+        "div",
+        ComputedStyle {
+            overflow: Overflow::Auto,
+            width: Dimension::Px(120.0),
+            height: Dimension::Px(40.0),
+            ..block_style()
+        },
+    );
+    b.elem(
+        auto_scroller,
+        "div",
+        ComputedStyle {
+            height: Dimension::Px(40.0),
+            ..block_style()
+        },
+    );
+    let item2 = b.elem(
+        auto_scroller,
+        "div",
+        ComputedStyle {
+            height: Dimension::Px(40.0),
+            background_color: ColorRgba::rgb(90, 80, 70),
+            ..block_style()
+        },
+    );
+
+    let mut state = LayoutInteractionState::default();
+    state.scroll_offsets.insert(
+        auto_scroller,
+        ViewportScroll {
+            scroll_x: 0.0,
+            scroll_y: 40.0,
+        },
+    );
+
+    let (tree, dl) = layout_with_state(
+        &b.doc,
+        &b.styles,
+        &font,
+        &HashMap::new(),
+        400,
+        400,
+        ViewportScroll::default(),
+        &state,
+        &limits,
+    )
+    .expect("layout succeeds");
+
+    let sticky_r = tree.find_by_node(sticky).unwrap().geometry.border_rect;
+    let fixed_r = tree
+        .find_by_node(fixed_inside)
+        .unwrap()
+        .geometry
+        .border_rect;
+    assert!(approx_eq(sticky_r.x, -12.0));
+    assert!(approx_eq(sticky_r.y, -8.0));
+    // Fixed inside sticky was NOT shifted by (-12, -8)
+    assert!(approx_eq(fixed_r.x, 5.0) && approx_eq(fixed_r.y, 5.0));
+
+    let sc_r = tree.find_by_node(sc_wrap).unwrap().geometry.border_rect;
+    let hit = tree
+        .hit_test(&b.doc, sc_r.x + 20.0, sc_r.y + 20.0)
+        .expect("hits isolated stacking context parent_b");
+    assert_eq!(hit.node_id, parent_b);
+
+    let as_r = tree
+        .find_by_node(auto_scroller)
+        .unwrap()
+        .geometry
+        .border_rect;
+    assert!(dl.items.iter().any(|it| matches!(
+        it,
+        DisplayItem::FillRect { rect, color, .. }
+            if *color == Color::rgba(90, 80, 70, 255) && approx_eq(rect.y, as_r.y)
+    )));
+    let hit_item2 = tree
+        .hit_test_viewport(
+            &b.doc,
+            ViewportScroll::default(),
+            as_r.x + 10.0,
+            as_r.y + 10.0,
+        )
+        .expect("hits scrolled item2");
+    assert_eq!(hit_item2.node_id, item2);
+}
+
+#[test]
+fn form_password_mask_submit_button_and_fragment_a11y() {
+    let limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+    let mut b = TestBuilder::new(limits);
+    let root = b.root();
+
+    // Multiple root elements -> Fragment anonymous root box
+    let pwd = b.elem_attrs(
+        root,
+        "input",
+        &[("type", "password"), ("value", "abc")],
+        ComputedStyle::default(),
+    );
+    let submit = b.elem_attrs(
+        root,
+        "input",
+        &[("type", "submit"), ("value", "Go")],
+        ComputedStyle::default(),
+    );
+    let link = b.elem_attrs(
+        root,
+        "a",
+        &[("href", "https://example.org")],
+        ComputedStyle::default(),
+    );
+    b.text(link, "Home");
+
+    let state = LayoutInteractionState {
+        focused_node: Some(link),
+        ..Default::default()
+    };
+
+    let (tree, dl) = layout_with_state(
+        &b.doc,
+        &b.styles,
+        &font,
+        &HashMap::new(),
+        400,
+        300,
+        ViewportScroll::default(),
+        &state,
+        &limits,
+    )
+    .expect("fragment form layout succeeds");
+
+    let chars: String = dl.glyphs.iter().map(|g| g.codepoint).collect();
+    assert!(chars.contains("***"));
+    assert!(!chars.contains("abc"));
+    assert!(chars.contains("Go"));
+    assert!(chars.contains("Home"));
+
+    // Focused inline <a> link emits 2px focus ring
+    assert!(dl.items.iter().any(|it| matches!(
+        it,
+        DisplayItem::StrokeBorder { widths, color, .. }
+            if approx_eq(widths.top, 2.0) && *color == Color::rgba(37, 99, 235, 255)
+    )));
+
+    let a11y = build_accessibility_tree(&b.doc, &tree, &state, &limits);
+    let a11y_root = a11y.root.expect("a11y root");
+    assert_eq!(a11y.nodes[a11y_root].role, AccessibilityRole::Document);
+    // Anonymous fragment box flattened cleanly -> Document directly owns pwd, submit, link
+    assert!(a11y.nodes[a11y_root].children.len() >= 3);
+    assert!(a11y
+        .nodes
+        .iter()
+        .any(|n| n.node_id == pwd && n.role == AccessibilityRole::TextInput));
+    assert!(a11y
+        .nodes
+        .iter()
+        .any(|n| n.node_id == submit && n.role == AccessibilityRole::Button && n.name == "Go"));
+    assert!(a11y
+        .nodes
+        .iter()
+        .any(|n| n.node_id == link && n.role == AccessibilityRole::Link && n.focused));
 }

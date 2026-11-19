@@ -1,11 +1,15 @@
 #![forbid(unsafe_code)]
 
-//! Block, inline, and flexbox layout engine emitting DisplayLists for Lumen.
+//! Block, inline, flexbox, grid, and table layout engine emitting DisplayLists
+//! and AccessibilityTrees for Lumen.
 
+mod a11y;
 mod block;
 mod flex;
+mod grid;
 mod inline;
 mod paint;
+mod table;
 mod tree;
 
 #[cfg(test)]
@@ -20,9 +24,16 @@ use lumen_error::LumenError;
 use lumen_font::Font;
 use lumen_limits::ResourceLimits;
 
+pub use a11y::{build_accessibility_tree, AccessibilityNode, AccessibilityRole, AccessibilityTree};
+
 use crate::block::build_root_layout;
-use crate::paint::{compute_tree_content_extents, emit_display_list};
-use crate::tree::{determine_canvas_background, BudgetTracker, InternalTree, LayoutReadCtx};
+use crate::paint::{
+    compute_clip_metadata, compute_fixed_flags, compute_paint_order, compute_scroll_offsets,
+    compute_tree_content_extents, emit_display_list,
+};
+use crate::tree::{
+    determine_canvas_background, sanitize_finite, BudgetTracker, InternalTree, LayoutReadCtx,
+};
 
 /// Decoded RGBA8 image asset supplied to layout for `<img>` sizing and painting.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +48,15 @@ pub struct LayoutImage {
 pub struct ViewportScroll {
     pub scroll_x: f32,
     pub scroll_y: f32,
+}
+
+/// Interactive state (focus, form values, checkboxes, container scroll) supplied to layout.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LayoutInteractionState {
+    pub focused_node: Option<NodeId>,
+    pub text_values: HashMap<NodeId, String>,
+    pub checked_overrides: HashMap<NodeId, bool>,
+    pub scroll_offsets: HashMap<NodeId, ViewportScroll>,
 }
 
 /// Result of hit-testing a point in page coordinates against [`LayoutTree`].
@@ -72,6 +92,16 @@ pub struct LayoutTree {
     pub root: Option<usize>,
     pub content_width: f32,
     pub content_height: f32,
+    #[doc(hidden)]
+    pub paint_order: Vec<usize>,
+    #[doc(hidden)]
+    pub fixed_boxes: Vec<bool>,
+    #[doc(hidden)]
+    pub box_scroll_offsets: Vec<(f32, f32)>,
+    #[doc(hidden)]
+    pub parent_boxes: Vec<Option<usize>>,
+    #[doc(hidden)]
+    pub clip_boxes: Vec<bool>,
 }
 
 impl LayoutTree {
@@ -79,6 +109,12 @@ impl LayoutTree {
     #[must_use]
     pub fn box_count(&self) -> usize {
         self.boxes.len()
+    }
+
+    /// Returns box indices in front-to-back-sorted paint order (back-to-front).
+    #[must_use]
+    pub fn paint_order(&self) -> &[usize] {
+        &self.paint_order
     }
 
     /// Finds the first [`LayoutBox`] associated with `node_id`, if present.
@@ -94,7 +130,17 @@ impl LayoutTree {
         if !page_x.is_finite() || !page_y.is_finite() {
             return None;
         }
-        for (box_index, lbox) in self.boxes.iter().enumerate().rev() {
+        let use_paint_order = self.paint_order.len() == self.boxes.len();
+        let total = self.boxes.len();
+        for pos in (0..total).rev() {
+            let box_index = if use_paint_order {
+                self.paint_order[pos]
+            } else {
+                pos
+            };
+            let Some(lbox) = self.boxes.get(box_index) else {
+                continue;
+            };
             let Some(node_id) = lbox.node_id else {
                 continue;
             };
@@ -105,6 +151,7 @@ impl LayoutTree {
                 && page_x < r.x + r.width
                 && page_y >= r.y
                 && page_y < r.y + r.height
+                && self.within_clip_ancestors(box_index, 0.0, 0.0, page_x, page_y, false)
             {
                 let (link_node_id, link_href) = find_enclosing_link(doc, node_id);
                 return Some(HitTestResult {
@@ -116,6 +163,116 @@ impl LayoutTree {
             }
         }
         None
+    }
+
+    /// Hit-tests `(vp_x, vp_y)` in viewport coordinates with `scroll` applied,
+    /// properly keeping `Position::Fixed` boxes pinned to viewport coordinates
+    /// while translating page-space boxes by `scroll`.
+    #[must_use]
+    pub fn hit_test_viewport(
+        &self,
+        doc: &Document,
+        scroll: ViewportScroll,
+        vp_x: f32,
+        vp_y: f32,
+    ) -> Option<HitTestResult> {
+        if !vp_x.is_finite() || !vp_y.is_finite() {
+            return None;
+        }
+        let sx = sanitize_finite(scroll.scroll_x);
+        let sy = sanitize_finite(scroll.scroll_y);
+        let use_paint_order = self.paint_order.len() == self.boxes.len();
+        let total = self.boxes.len();
+        for pos in (0..total).rev() {
+            let box_index = if use_paint_order {
+                self.paint_order[pos]
+            } else {
+                pos
+            };
+            let Some(lbox) = self.boxes.get(box_index) else {
+                continue;
+            };
+            let Some(node_id) = lbox.node_id else {
+                continue;
+            };
+            let is_fixed = self.fixed_boxes.get(box_index).copied().unwrap_or(false);
+            let (ox, oy) = self
+                .box_scroll_offsets
+                .get(box_index)
+                .copied()
+                .unwrap_or((0.0, 0.0));
+            let test_x = if is_fixed { vp_x + ox } else { vp_x + sx + ox };
+            let test_y = if is_fixed { vp_y + oy } else { vp_y + sy + oy };
+            let r = lbox.geometry.border_rect;
+            if r.width > 0.0
+                && r.height > 0.0
+                && test_x >= r.x
+                && test_x < r.x + r.width
+                && test_y >= r.y
+                && test_y < r.y + r.height
+                && self.within_clip_ancestors(box_index, sx, sy, vp_x, vp_y, true)
+            {
+                let (link_node_id, link_href) = find_enclosing_link(doc, node_id);
+                return Some(HitTestResult {
+                    node_id,
+                    box_index,
+                    link_node_id,
+                    link_href,
+                });
+            }
+        }
+        None
+    }
+
+    fn within_clip_ancestors(
+        &self,
+        box_index: usize,
+        sx: f32,
+        sy: f32,
+        coord_x: f32,
+        coord_y: f32,
+        is_viewport_coords: bool,
+    ) -> bool {
+        let mut cur = self.parent_boxes.get(box_index).copied().flatten();
+        let mut steps = 0usize;
+        let max_steps = self.boxes.len();
+        while let Some(anc_idx) = cur {
+            if steps >= max_steps {
+                break;
+            }
+            steps += 1;
+            if self.clip_boxes.get(anc_idx).copied().unwrap_or(false) {
+                if let Some(anc_box) = self.boxes.get(anc_idx) {
+                    let is_fixed = self.fixed_boxes.get(anc_idx).copied().unwrap_or(false);
+                    let (ox, oy) = self
+                        .box_scroll_offsets
+                        .get(anc_idx)
+                        .copied()
+                        .unwrap_or((0.0, 0.0));
+                    let (tx, ty) = if is_viewport_coords {
+                        if is_fixed {
+                            (coord_x + ox, coord_y + oy)
+                        } else {
+                            (coord_x + sx + ox, coord_y + sy + oy)
+                        }
+                    } else {
+                        (coord_x, coord_y)
+                    };
+                    let clip_r = anc_box.geometry.padding_rect;
+                    if clip_r.width <= 0.0
+                        || clip_r.height <= 0.0
+                        || tx < clip_r.x
+                        || tx >= clip_r.x + clip_r.width
+                        || ty < clip_r.y
+                        || ty >= clip_r.y + clip_r.height
+                    {
+                        return false;
+                    }
+                }
+            }
+            cur = self.parent_boxes.get(anc_idx).copied().flatten();
+        }
+        true
     }
 }
 
@@ -181,6 +338,34 @@ pub fn layout_with_images_and_scroll(
     scroll: ViewportScroll,
     limits: &ResourceLimits,
 ) -> Result<(LayoutTree, DisplayList), LumenError> {
+    let default_state = LayoutInteractionState::default();
+    layout_with_state(
+        doc,
+        styles,
+        font,
+        images,
+        viewport_width,
+        viewport_height,
+        scroll,
+        &default_state,
+        limits,
+    )
+}
+
+/// Computes layout for `doc` with decoded `images`, `scroll` offset, and interactive
+/// [`LayoutInteractionState`], producing a [`LayoutTree`] and [`DisplayList`].
+#[allow(clippy::too_many_arguments)]
+pub fn layout_with_state(
+    doc: &Document,
+    styles: &[ComputedStyle],
+    font: &Font,
+    images: &HashMap<String, LayoutImage>,
+    viewport_width: u32,
+    viewport_height: u32,
+    scroll: ViewportScroll,
+    state: &LayoutInteractionState,
+    limits: &ResourceLimits,
+) -> Result<(LayoutTree, DisplayList), LumenError> {
     let ctx = LayoutReadCtx {
         doc,
         styles,
@@ -188,6 +373,7 @@ pub fn layout_with_images_and_scroll(
         images,
         viewport_width: viewport_width as f32,
         viewport_height: viewport_height as f32,
+        state,
     };
 
     let canvas_bg = determine_canvas_background(&ctx);
@@ -197,6 +383,10 @@ pub fn layout_with_images_and_scroll(
     build_root_layout(&ctx, &mut internal_tree, &mut budget);
 
     let (content_width, content_height) = compute_tree_content_extents(&internal_tree);
+    let paint_order = compute_paint_order(&internal_tree);
+    let fixed_boxes = compute_fixed_flags(&internal_tree);
+    let box_scroll_offsets = compute_scroll_offsets(&internal_tree);
+    let (parent_boxes, clip_boxes) = compute_clip_metadata(&internal_tree);
     let display_list = emit_display_list(
         &internal_tree,
         font,
@@ -213,6 +403,11 @@ pub fn layout_with_images_and_scroll(
         root: internal_tree.root,
         content_width,
         content_height,
+        paint_order,
+        fixed_boxes,
+        box_scroll_offsets,
+        parent_boxes,
+        clip_boxes,
     };
 
     Ok((layout_tree, display_list))

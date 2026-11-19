@@ -3,18 +3,20 @@
 //! Inline Formatting Context (IFC): whitespace normalization, line wrapping,
 //! horizontal alignment, inline spans, inline-blocks, and baseline positioning.
 
-use lumen_css::{ComputedStyle, Display, Edges, TextAlign};
+use lumen_css::{ComputedStyle, Display, Edges, Position, TextAlign};
 use lumen_display::{BorderRadii, BorderWidths, Color, Rect};
 use lumen_dom::{NodeId, NodeKind};
 
 use crate::block::{
-    layout_box_commit_at_position, measure_box_for_inline_block, measure_node_intrinsic_widths,
+    commit_positioned_box_only, layout_box_commit_at_position, measure_box_for_inline_block,
+    measure_node_intrinsic_widths,
 };
 use crate::tree::{
-    build_box_geometry, is_br_tag, is_ignored_node, is_img_tag, resolve_border_radii,
-    resolve_border_widths, resolve_dimension, resolve_margins_zero_auto, resolve_padding,
-    sanitize_non_neg, to_display_color, BudgetTracker, InlineLine, InternalTree, LayoutReadCtx,
-    LineCommand, PaintStyle,
+    build_box_geometry, is_br_tag, is_form_control_tag, is_ignored_node, is_img_tag,
+    is_out_of_flow, resolve_border_radii, resolve_border_widths, resolve_dimension,
+    resolve_margins_zero_auto, resolve_padding, resolve_relative_offset, sanitize_non_neg,
+    to_display_color, BudgetTracker, DeferredPositioned, InlineLine, InternalTree, LayoutQueues,
+    LayoutReadCtx, LineCommand, PaintStyle,
 };
 
 /// Intrinsic width bounds of an inline run or node.
@@ -37,8 +39,13 @@ struct SpanInfo {
     border_color: Color,
     opacity: f32,
     is_visible_chrome: bool,
+    focused: bool,
+    is_positioned: bool,
+    rel_dx: f32,
+    rel_dy: f32,
     children_boxes: Vec<usize>,
     content_union: Option<Rect>,
+    deferred_abs: Vec<DeferredPositioned>,
 }
 
 impl SpanInfo {
@@ -82,6 +89,9 @@ enum InlineAtomKind {
     HardBreak {
         line_height: f32,
     },
+    OutOfFlow {
+        node_id: NodeId,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -97,7 +107,7 @@ impl InlineAtom {
             | InlineAtomKind::Space { width, .. }
             | InlineAtomKind::SpanEdge { width, .. } => *width,
             InlineAtomKind::InlineBlock { outer_width, .. } => *outer_width,
-            InlineAtomKind::HardBreak { .. } => 0.0,
+            InlineAtomKind::HardBreak { .. } | InlineAtomKind::OutOfFlow { .. } => 0.0,
         }
     }
 
@@ -108,6 +118,7 @@ impl InlineAtom {
             | InlineAtomKind::SpanEdge { line_height, .. }
             | InlineAtomKind::HardBreak { line_height } => *line_height,
             InlineAtomKind::InlineBlock { outer_height, .. } => *outer_height,
+            InlineAtomKind::OutOfFlow { .. } => 0.0,
         }
     }
 
@@ -121,6 +132,10 @@ impl InlineAtom {
 
     fn is_inline_block(&self) -> bool {
         matches!(self.kind, InlineAtomKind::InlineBlock { .. })
+    }
+
+    fn is_out_of_flow_atom(&self) -> bool {
+        matches!(self.kind, InlineAtomKind::OutOfFlow { .. })
     }
 }
 
@@ -142,6 +157,7 @@ enum WrapChunk {
     Space(InlineAtom),
     HardBreak(InlineAtom),
     InlineBlock(InlineAtom),
+    OutOfFlow(InlineAtom),
     Cluster(Vec<InlineAtom>),
 }
 
@@ -185,6 +201,7 @@ pub(crate) fn measure_inline_run_intrinsic_widths(
                 }
                 pending_space_w = 0.0;
             }
+            WrapChunk::OutOfFlow(_) => {}
             WrapChunk::Cluster(atoms) => {
                 let w: f32 = atoms.iter().map(InlineAtom::width).sum();
                 min_w = min_w.max(w);
@@ -231,6 +248,7 @@ pub(crate) fn layout_inline_run_commit(
     origin_y: f32,
     avail_width: f32,
     tree: &mut InternalTree,
+    queues: &mut LayoutQueues,
     budget: &mut BudgetTracker,
 ) -> (Vec<InlineLine>, Vec<usize>, f32) {
     let mut collector = InlineCollector::new(ctx, avail_width, true, budget);
@@ -245,7 +263,16 @@ pub(crate) fn layout_inline_run_commit(
     for (idx, span) in spans.iter().enumerate() {
         let margins = (0.0, span.margin_right, 0.0, span.margin_left);
         let style = ctx.style_of(span.node_id);
-        let paint = PaintStyle::from_computed(false, false, style, margins);
+        let paint = PaintStyle::from_node_with_ctx(
+            ctx,
+            span.node_id,
+            false,
+            false,
+            style,
+            margins,
+            false,
+            budget,
+        );
         if let Some(box_idx) = tree.alloc_box(
             Some(span.node_id),
             crate::BoxGeometry::default(),
@@ -282,6 +309,7 @@ pub(crate) fn layout_inline_run_commit(
             avail_width,
             &mut spans,
             tree,
+            queues,
             budget,
         );
         out_lines.push(InlineLine { commands });
@@ -295,7 +323,7 @@ pub(crate) fn layout_inline_run_commit(
         };
         let content_rect = span
             .content_union
-            .unwrap_or_else(|| Rect::new(origin_x, origin_y, 0.0, 0.0));
+            .unwrap_or_else(|| Rect::new(origin_x + span.rel_dx, origin_y + span.rel_dy, 0.0, 0.0));
         let margins = (0.0, span.margin_right, 0.0, span.margin_left);
         let geom = build_box_geometry(
             content_rect.x,
@@ -308,6 +336,45 @@ pub(crate) fn layout_inline_run_commit(
         );
         tree.boxes[box_idx].geometry = geom;
         tree.boxes[box_idx].children = span.children_boxes.clone();
+
+        if span.focused && geom.border_rect.width > 0.0 && geom.border_rect.height > 0.0 {
+            let focus_rect = Rect::new(
+                geom.border_rect.x - 2.0,
+                geom.border_rect.y - 2.0,
+                geom.border_rect.width + 4.0,
+                geom.border_rect.height + 4.0,
+            );
+            if let Some(last_line) = out_lines.last_mut() {
+                last_line.commands.push(LineCommand::StrokeBorder {
+                    rect: focus_rect,
+                    widths: BorderWidths::uniform(2.0),
+                    color: Color::rgba(37, 99, 235, 255),
+                    radii: span.radii,
+                });
+            }
+        }
+    }
+
+    for (idx, span) in spans.iter_mut().enumerate() {
+        let Some(box_idx) = span_box_ids[idx] else {
+            continue;
+        };
+        if span.is_positioned && !span.deferred_abs.is_empty() {
+            let cb_rect = tree.boxes[box_idx].geometry.padding_rect;
+            for entry in std::mem::take(&mut span.deferred_abs) {
+                if let Some(abs_idx) =
+                    commit_positioned_box_only(ctx, entry, cb_rect, tree, queues, budget)
+                {
+                    tree.boxes[box_idx].children.push(abs_idx);
+                    if out_lines.is_empty() {
+                        out_lines.push(InlineLine::default());
+                    }
+                    if let Some(last_line) = out_lines.last_mut() {
+                        last_line.commands.push(LineCommand::InlineBox(abs_idx));
+                    }
+                }
+            }
+        }
     }
 
     let mut top_level_children = Vec::new();
@@ -408,10 +475,22 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
                 if style.display == Display::None {
                     return;
                 }
+                if is_out_of_flow(style) {
+                    self.atoms.push(InlineAtom {
+                        kind: InlineAtomKind::OutOfFlow { node_id },
+                        span_stack: self.span_stack.clone(),
+                    });
+                    return;
+                }
                 if is_img_tag(self.ctx.doc, node_id)
+                    || is_form_control_tag(self.ctx.doc, node_id)
                     || matches!(
                         style.display,
-                        Display::InlineBlock | Display::Block | Display::Flex
+                        Display::InlineBlock
+                            | Display::Block
+                            | Display::Flex
+                            | Display::Grid
+                            | Display::Table
                     )
                 {
                     self.push_inline_block_atom(node_id, style);
@@ -483,6 +562,21 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
 
         let span_idx = self.spans.len();
         let parent_span = self.span_stack.last().copied();
+        let focused = self.ctx.state.focused_node == Some(node_id);
+        let is_positioned = style.position != Position::Static;
+        let (rel_dx, rel_dy) = if matches!(style.position, Position::Relative | Position::Sticky) {
+            resolve_relative_offset(
+                style,
+                if self.measure_inline_blocks {
+                    self.avail_width
+                } else {
+                    0.0
+                },
+                None,
+            )
+        } else {
+            (0.0, 0.0)
+        };
         let span = SpanInfo {
             node_id,
             parent_span,
@@ -495,8 +589,13 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
             border_color,
             opacity,
             is_visible_chrome,
+            focused,
+            is_positioned,
+            rel_dx,
+            rel_dy,
             children_boxes: Vec::new(),
             content_union: None,
+            deferred_abs: Vec::new(),
         };
         let left_chrome = span.left_chrome();
         let right_chrome = span.right_chrome();
@@ -619,6 +718,11 @@ fn build_wrap_chunks(atoms: &[InlineAtom]) -> Vec<WrapChunk> {
                 chunks.push(WrapChunk::Cluster(std::mem::take(&mut cur_cluster)));
             }
             chunks.push(WrapChunk::InlineBlock(atom.clone()));
+        } else if atom.is_out_of_flow_atom() {
+            if !cur_cluster.is_empty() {
+                chunks.push(WrapChunk::Cluster(std::mem::take(&mut cur_cluster)));
+            }
+            chunks.push(WrapChunk::OutOfFlow(atom.clone()));
         } else {
             cur_cluster.push(atom.clone());
         }
@@ -661,9 +765,15 @@ fn break_lines(
                 has_text_or_br = false;
             }
             WrapChunk::Space(sp) => {
-                if !cur_items.is_empty() {
+                if cur_items.iter().any(|it| !it.atom.is_out_of_flow_atom()) {
                     pending_space = Some(sp);
                 }
+            }
+            WrapChunk::OutOfFlow(oof) => {
+                cur_items.push(PositionedItem {
+                    x_rel: cur_x,
+                    atom: oof,
+                });
             }
             WrapChunk::InlineBlock(ib) => {
                 let ib_w = ib.width();
@@ -802,6 +912,7 @@ fn emit_line_commands(
     avail_width: f32,
     spans: &mut [SpanInfo],
     tree: &mut InternalTree,
+    queues: &mut LayoutQueues,
     budget: &mut BudgetTracker,
 ) -> Vec<LineCommand> {
     let mut commands = Vec::new();
@@ -809,6 +920,9 @@ fn emit_line_commands(
     // 1. Compute horizontal content span bounds on this line for every inline span present.
     let mut span_ranges: Vec<(usize, f32, f32)> = Vec::new();
     for item in &line.items {
+        if item.atom.is_out_of_flow_atom() {
+            continue;
+        }
         let item_x0 = line_x + item.x_rel;
         let item_x1 = item_x0 + item.atom.width();
 
@@ -842,8 +956,14 @@ fn emit_line_commands(
 
     // Record span unions and emit span background/border decorations behind text.
     for &(span_idx, x0, x1) in &span_ranges {
+        let (rel_dx, rel_dy) = span_cumulative_offset(span_idx, spans);
         let span = &mut spans[span_idx];
-        let content_rect = Rect::new(x0, line_top_y, (x1 - x0).max(0.0), line.line_height);
+        let content_rect = Rect::new(
+            x0 + rel_dx,
+            line_top_y + rel_dy,
+            (x1 - x0).max(0.0),
+            line.line_height,
+        );
         span.content_union = Some(match span.content_union {
             Some(prev) => union_rect(prev, content_rect),
             None => content_rect,
@@ -898,11 +1018,12 @@ fn emit_line_commands(
     }
 
     // 2. Emit merged text runs and inline-blocks in left-to-right order.
-    let mut pending_run: Option<(f32, String, f32, Color, f32)> = None;
+    let mut pending_run: Option<(f32, f32, String, f32, Color, f32)> = None;
 
     for item in &line.items {
         let item_x = line_x + item.x_rel;
         let item_opacity = effective_span_opacity(&item.atom.span_stack, spans);
+        let (rel_dx, rel_dy) = effective_span_rel_offset(&item.atom.span_stack, spans);
 
         match &item.atom.kind {
             InlineAtomKind::Word {
@@ -911,35 +1032,77 @@ fn emit_line_commands(
                 color,
                 ..
             } => {
-                let can_merge = pending_run.as_ref().is_some_and(|(_, _, fs, col, op)| {
-                    (*fs - *font_size).abs() < 1e-5
-                        && *col == *color
-                        && (*op - item_opacity).abs() < 1e-5
-                });
+                let target_baseline = baseline_y + rel_dy;
+                let can_merge = pending_run
+                    .as_ref()
+                    .is_some_and(|(_, b_y, _, fs, col, op)| {
+                        (*b_y - target_baseline).abs() < 1e-5
+                            && (*fs - *font_size).abs() < 1e-5
+                            && *col == *color
+                            && (*op - item_opacity).abs() < 1e-5
+                    });
                 if can_merge {
-                    if let Some((_, buf, _, _, _)) = &mut pending_run {
+                    if let Some((_, _, buf, _, _, _)) = &mut pending_run {
                         buf.push_str(text);
                     }
                 } else {
-                    flush_text_run(&mut pending_run, baseline_y, &mut commands);
-                    pending_run = Some((item_x, text.clone(), *font_size, *color, item_opacity));
+                    flush_text_run(&mut pending_run, &mut commands);
+                    pending_run = Some((
+                        item_x + rel_dx,
+                        target_baseline,
+                        text.clone(),
+                        *font_size,
+                        *color,
+                        item_opacity,
+                    ));
                 }
             }
             InlineAtomKind::Space {
                 font_size, color, ..
             } => {
-                let can_merge = pending_run.as_ref().is_some_and(|(_, _, fs, col, op)| {
-                    (*fs - *font_size).abs() < 1e-5
-                        && *col == *color
-                        && (*op - item_opacity).abs() < 1e-5
-                });
+                let target_baseline = baseline_y + rel_dy;
+                let can_merge = pending_run
+                    .as_ref()
+                    .is_some_and(|(_, b_y, _, fs, col, op)| {
+                        (*b_y - target_baseline).abs() < 1e-5
+                            && (*fs - *font_size).abs() < 1e-5
+                            && *col == *color
+                            && (*op - item_opacity).abs() < 1e-5
+                    });
                 if can_merge {
-                    if let Some((_, buf, _, _, _)) = &mut pending_run {
+                    if let Some((_, _, buf, _, _, _)) = &mut pending_run {
                         buf.push(' ');
                     }
                 } else {
-                    flush_text_run(&mut pending_run, baseline_y, &mut commands);
-                    pending_run = Some((item_x, " ".to_owned(), *font_size, *color, item_opacity));
+                    flush_text_run(&mut pending_run, &mut commands);
+                    pending_run = Some((
+                        item_x + rel_dx,
+                        target_baseline,
+                        " ".to_owned(),
+                        *font_size,
+                        *color,
+                        item_opacity,
+                    ));
+                }
+            }
+            InlineAtomKind::OutOfFlow { node_id } => {
+                let entry = DeferredPositioned {
+                    node_id: *node_id,
+                    static_x: item_x + rel_dx,
+                    static_y: line_top_y + rel_dy,
+                };
+                if ctx.style_of(*node_id).position == Position::Fixed {
+                    queues.fixed_queue.push(entry);
+                } else if let Some(&pos_span_idx) = item
+                    .atom
+                    .span_stack
+                    .iter()
+                    .rev()
+                    .find(|&&idx| spans[idx].is_positioned)
+                {
+                    spans[pos_span_idx].deferred_abs.push(entry);
+                } else {
+                    queues.abs_queue.push(entry);
                 }
             }
             InlineAtomKind::InlineBlock {
@@ -949,12 +1112,12 @@ fn emit_line_commands(
                 border_height,
                 ..
             } => {
-                flush_text_run(&mut pending_run, baseline_y, &mut commands);
+                flush_text_run(&mut pending_run, &mut commands);
                 let style = ctx.style_of(*node_id);
                 let margins = resolve_margins_zero_auto(style, avail_width);
                 let ib_margin_y = line_top_y + (line.line_height - *outer_height).max(0.0);
-                let ib_border_x = item_x + margins.3;
-                let ib_border_y = ib_margin_y + margins.0;
+                let ib_border_x = item_x + margins.3 + rel_dx;
+                let ib_border_y = ib_margin_y + margins.0 + rel_dy;
                 if let Some(ib_box_idx) = layout_box_commit_at_position(
                     ctx,
                     *node_id,
@@ -965,7 +1128,9 @@ fn emit_line_commands(
                     Some(*border_width),
                     Some(*border_height),
                     margins,
+                    false,
                     tree,
+                    queues,
                     budget,
                 ) {
                     if let Some(&parent_span_idx) = item.atom.span_stack.last() {
@@ -983,17 +1148,16 @@ fn emit_line_commands(
             InlineAtomKind::SpanEdge { .. } | InlineAtomKind::HardBreak { .. } => {}
         }
     }
-    flush_text_run(&mut pending_run, baseline_y, &mut commands);
+    flush_text_run(&mut pending_run, &mut commands);
 
     commands
 }
 
 fn flush_text_run(
-    pending: &mut Option<(f32, String, f32, Color, f32)>,
-    baseline_y: f32,
+    pending: &mut Option<(f32, f32, String, f32, Color, f32)>,
     commands: &mut Vec<LineCommand>,
 ) {
-    let Some((x, text, font_size, color, opacity)) = pending.take() else {
+    let Some((x, baseline_y, text, font_size, color, opacity)) = pending.take() else {
         return;
     };
     if text.trim().is_empty() {
@@ -1013,6 +1177,33 @@ fn flush_text_run(
     if needs_opacity {
         commands.push(LineCommand::PopOpacity);
     }
+}
+
+fn effective_span_rel_offset(span_stack: &[usize], spans: &[SpanInfo]) -> (f32, f32) {
+    let mut dx = 0.0_f32;
+    let mut dy = 0.0_f32;
+    for &idx in span_stack {
+        dx += spans[idx].rel_dx;
+        dy += spans[idx].rel_dy;
+    }
+    (dx, dy)
+}
+
+fn span_cumulative_offset(span_idx: usize, spans: &[SpanInfo]) -> (f32, f32) {
+    let mut dx = 0.0_f32;
+    let mut dy = 0.0_f32;
+    let mut cursor = Some(span_idx);
+    let mut guard = 0usize;
+    while let Some(idx) = cursor {
+        if guard > spans.len() {
+            break;
+        }
+        guard += 1;
+        dx += spans[idx].rel_dx;
+        dy += spans[idx].rel_dy;
+        cursor = spans[idx].parent_span;
+    }
+    (dx, dy)
 }
 
 fn effective_span_opacity(span_stack: &[usize], spans: &[SpanInfo]) -> f32 {

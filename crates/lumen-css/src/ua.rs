@@ -100,6 +100,47 @@ hr {
 strong, b {
     font-weight: 700;
 }
+
+table {
+    display: table;
+}
+
+tr {
+    display: table-row;
+}
+
+td, th {
+    display: table-cell;
+    padding: 4px;
+}
+
+th {
+    font-weight: 700;
+}
+
+button {
+    display: inline-block;
+    padding: 4px 10px;
+    border: 1px solid #64748b;
+    background-color: #e2e8f0;
+    color: #0f172a;
+}
+
+input {
+    display: inline-block;
+    padding: 3px 6px;
+    border: 1px solid #94a3b8;
+    background-color: #ffffff;
+    color: #0f172a;
+}
+
+textarea {
+    display: inline-block;
+    padding: 4px 6px;
+    border: 1px solid #94a3b8;
+    background-color: #ffffff;
+    color: #0f172a;
+}
 "#;
 
 static UA_STYLESHEET: OnceLock<Stylesheet> = OnceLock::new();
@@ -117,7 +158,7 @@ pub fn default_ua_stylesheet() -> &'static Stylesheet {
 mod tests {
     use super::*;
     use crate::cascade::compute_styles;
-    use crate::types::{ColorRgba, Display};
+    use crate::types::{ColorRgba, Display, Edges};
     use lumen_dom::Document;
 
     #[test]
@@ -173,5 +214,89 @@ mod tests {
         let overridden = compute_styles(&doc, &[author], &limits).unwrap();
         assert_eq!(overridden[link.0 as usize].color, ColorRgba::rgb(255, 0, 0));
         assert_eq!(overridden[img.0 as usize].display, Display::Block);
+    }
+
+    #[test]
+    fn default_ua_rules_style_tables_and_form_controls() {
+        let _log_scope = lumen_error::ScopedThreadLogDir::new_temp("css_ua_tables_forms");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = Document::new(limits);
+        let root = doc.root();
+        let body = doc.create_element("body", &[]).unwrap();
+        let table = doc.create_element("table", &[]).unwrap();
+        let tr = doc.create_element("tr", &[]).unwrap();
+        let th = doc.create_element("th", &[]).unwrap();
+        let td = doc.create_element("td", &[]).unwrap();
+        let button = doc.create_element("button", &[]).unwrap();
+        let input = doc.create_element("input", &[]).unwrap();
+        let textarea = doc.create_element("textarea", &[]).unwrap();
+
+        doc.append_child(root, body).unwrap();
+        doc.append_child(body, table).unwrap();
+        doc.append_child(table, tr).unwrap();
+        doc.append_child(tr, th).unwrap();
+        doc.append_child(tr, td).unwrap();
+        doc.append_child(body, button).unwrap();
+        doc.append_child(body, input).unwrap();
+        doc.append_child(body, textarea).unwrap();
+
+        let styles = compute_styles(&doc, &[], &limits).unwrap();
+
+        assert_eq!(styles[table.0 as usize].display, Display::Table);
+        assert_eq!(styles[tr.0 as usize].display, Display::TableRow);
+        assert_eq!(styles[th.0 as usize].display, Display::TableCell);
+        assert_eq!(styles[th.0 as usize].padding, Edges::all(4.0));
+        assert_eq!(styles[th.0 as usize].font_weight, 700);
+        assert_eq!(styles[td.0 as usize].display, Display::TableCell);
+        assert_eq!(styles[td.0 as usize].padding, Edges::all(4.0));
+        assert_eq!(styles[td.0 as usize].font_weight, 400);
+
+        let btn_s = &styles[button.0 as usize];
+        assert_eq!(btn_s.display, Display::InlineBlock);
+        assert_eq!(
+            btn_s.padding,
+            Edges {
+                top: 4.0,
+                right: 10.0,
+                bottom: 4.0,
+                left: 10.0
+            }
+        );
+        assert_eq!(btn_s.border_width, Edges::all(1.0));
+        assert_eq!(btn_s.border_color, ColorRgba::rgb(0x64, 0x74, 0x8b));
+        assert_eq!(btn_s.background_color, ColorRgba::rgb(0xe2, 0xe8, 0xf0));
+        assert_eq!(btn_s.color, ColorRgba::rgb(0x0f, 0x17, 0x2a));
+
+        let input_s = &styles[input.0 as usize];
+        assert_eq!(input_s.display, Display::InlineBlock);
+        assert_eq!(
+            input_s.padding,
+            Edges {
+                top: 3.0,
+                right: 6.0,
+                bottom: 3.0,
+                left: 6.0
+            }
+        );
+        assert_eq!(input_s.border_width, Edges::all(1.0));
+        assert_eq!(input_s.border_color, ColorRgba::rgb(0x94, 0xa3, 0xb8));
+        assert_eq!(input_s.background_color, ColorRgba::WHITE);
+        assert_eq!(input_s.color, ColorRgba::rgb(0x0f, 0x17, 0x2a));
+
+        let ta_s = &styles[textarea.0 as usize];
+        assert_eq!(ta_s.display, Display::InlineBlock);
+        assert_eq!(
+            ta_s.padding,
+            Edges {
+                top: 4.0,
+                right: 6.0,
+                bottom: 4.0,
+                left: 6.0
+            }
+        );
+        assert_eq!(ta_s.border_width, Edges::all(1.0));
+        assert_eq!(ta_s.border_color, ColorRgba::rgb(0x94, 0xa3, 0xb8));
+        assert_eq!(ta_s.background_color, ColorRgba::WHITE);
+        assert_eq!(ta_s.color, ColorRgba::rgb(0x0f, 0x17, 0x2a));
     }
 }

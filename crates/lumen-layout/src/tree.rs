@@ -1,18 +1,18 @@
 #![forbid(unsafe_code)]
 
 //! Internal layout tree representation, resource budget tracking, DOM filtering,
-//! and CSS box-model resolution helpers.
+//! form control helpers, positioning queues, and CSS box-model resolution.
 
 use std::collections::HashMap;
 
-use lumen_css::{BoxSizing, ColorRgba, ComputedStyle, Dimension, Edges};
+use lumen_css::{BoxSizing, ColorRgba, ComputedStyle, Dimension, Edges, Overflow, Position};
 use lumen_display::{BorderRadii, BorderWidths, Color, Rect};
 use lumen_dom::{Document, NodeId, NodeKind};
 use lumen_error::{ErrorTier, Subsystem};
 use lumen_font::Font;
-use lumen_limits::{BudgetCounter, LimitKind, ResourceLimits};
+use lumen_limits::{check_limit, BudgetCounter, LimitKind, ResourceLimits};
 
-use crate::{BoxGeometry, LayoutBox, LayoutImage};
+use crate::{BoxGeometry, LayoutBox, LayoutImage, LayoutInteractionState};
 
 /// Shared read-only context passed across layout passes.
 #[derive(Clone, Copy)]
@@ -23,6 +23,7 @@ pub(crate) struct LayoutReadCtx<'a> {
     pub images: &'a HashMap<String, LayoutImage>,
     pub viewport_width: f32,
     pub viewport_height: f32,
+    pub state: &'a LayoutInteractionState,
 }
 
 impl<'a> LayoutReadCtx<'a> {
@@ -46,7 +47,7 @@ impl<'a> LayoutReadCtx<'a> {
             background_color: ColorRgba::TRANSPARENT,
             color: ColorRgba::BLACK,
             opacity: 1.0,
-            overflow: lumen_css::Overflow::Visible,
+            overflow: Overflow::Visible,
             font_size: 16.0,
             line_height: 20.0,
             font_weight: 400,
@@ -61,6 +62,16 @@ impl<'a> LayoutReadCtx<'a> {
             flex_grow: 0.0,
             flex_shrink: 1.0,
             flex_basis: Dimension::Auto,
+            position: Position::Static,
+            top: Dimension::Auto,
+            right: Dimension::Auto,
+            bottom: Dimension::Auto,
+            left: Dimension::Auto,
+            z_index: 0,
+            grid_template_columns: Vec::new(),
+            grid_template_rows: Vec::new(),
+            grid_column_span: 1,
+            grid_row_span: 1,
         };
         self.styles
             .get(node_id.0 as usize)
@@ -68,14 +79,19 @@ impl<'a> LayoutReadCtx<'a> {
     }
 }
 
-/// Tracks `max_layout_boxes` and `max_layout_steps` budgets and records at most
-/// one `ErrorTier::Medium` log per breached limit.
+/// Tracks `max_layout_boxes`, `max_layout_steps`, `max_grid_tracks`, and
+/// `max_form_text_bytes` budgets, recording at most one `ErrorTier::Medium` log
+/// per breached limit.
 #[derive(Debug)]
 pub(crate) struct BudgetTracker {
     boxes: BudgetCounter,
     steps: BudgetCounter,
+    max_grid_tracks: usize,
+    max_form_text_bytes: usize,
     boxes_exhausted: bool,
     steps_exhausted: bool,
+    grid_tracks_logged: bool,
+    form_text_logged: bool,
 }
 
 impl BudgetTracker {
@@ -83,8 +99,12 @@ impl BudgetTracker {
         Self {
             boxes: BudgetCounter::new(LimitKind::LayoutBoxes, limits.max_layout_boxes),
             steps: BudgetCounter::new(LimitKind::LayoutSteps, limits.max_layout_steps),
+            max_grid_tracks: limits.max_grid_tracks,
+            max_form_text_bytes: limits.max_form_text_bytes,
             boxes_exhausted: false,
             steps_exhausted: false,
+            grid_tracks_logged: false,
+            form_text_logged: false,
         }
     }
 
@@ -125,6 +145,73 @@ impl BudgetTracker {
     pub fn is_exhausted(&self) -> bool {
         self.boxes_exhausted || self.steps_exhausted
     }
+
+    pub fn max_grid_tracks(&self) -> usize {
+        self.max_grid_tracks
+    }
+
+    /// Validates `requested` track count against `max_grid_tracks` via [`BudgetCounter`],
+    /// recording `ErrorTier::Medium` `LimitKind::GridTracks` once and clamping to the limit.
+    pub fn check_grid_tracks(&mut self, requested: usize) -> usize {
+        let mut counter = BudgetCounter::new(LimitKind::GridTracks, self.max_grid_tracks);
+        if let Err(violation) = counter.consume(requested) {
+            if !self.grid_tracks_logged {
+                self.grid_tracks_logged = true;
+                let _ = lumen_error::record(
+                    ErrorTier::Medium,
+                    Subsystem::Layout,
+                    violation.kind.as_str(),
+                    violation.to_string(),
+                );
+            }
+            self.max_grid_tracks
+        } else {
+            requested
+        }
+    }
+
+    /// Clamps `text` to `max_form_text_bytes` on a UTF-8 boundary, recording
+    /// `ErrorTier::Medium` `LimitKind::FormTextBytes` once on overflow.
+    pub fn clamp_form_text<'a>(&mut self, text: &'a str) -> &'a str {
+        if let Err(violation) = check_limit(
+            LimitKind::FormTextBytes,
+            text.len(),
+            self.max_form_text_bytes,
+        ) {
+            if !self.form_text_logged {
+                self.form_text_logged = true;
+                let _ = lumen_error::record(
+                    ErrorTier::Medium,
+                    Subsystem::Layout,
+                    violation.kind.as_str(),
+                    violation.to_string(),
+                );
+            }
+            truncate_utf8_bytes(text, self.max_form_text_bytes)
+        } else {
+            text
+        }
+    }
+}
+
+/// Interactive form control kind painted by `paint.rs`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum FormControlKind {
+    TextInput,
+    TextArea,
+    Button,
+    Checkbox { checked: bool },
+}
+
+/// Resolved paint payload for a form control box (`<input>`, `<textarea>`, `<button>`).
+#[derive(Debug, Clone)]
+pub(crate) struct FormControlPaint {
+    pub kind: FormControlKind,
+    pub display_text: String,
+    pub is_placeholder: bool,
+    pub font_size: f32,
+    pub line_height: f32,
+    pub text_color: Color,
 }
 
 /// Paint metadata retained alongside each [`LayoutBox`] for display-list emission.
@@ -137,9 +224,16 @@ pub(crate) struct PaintStyle {
     pub border_widths: BorderWidths,
     pub border_radii: BorderRadii,
     pub opacity: f32,
-    pub overflow_hidden: bool,
+    pub overflow_clips: bool,
+    pub scroll_offset: (f32, f32),
     pub has_nonzero_margin: bool,
     pub image_src: Option<String>,
+    pub z_index: i32,
+    pub is_positioned: bool,
+    pub can_stack_z: bool,
+    pub fixed_to_viewport: bool,
+    pub focused: bool,
+    pub form_control: Option<FormControlPaint>,
 }
 
 impl Default for PaintStyle {
@@ -152,45 +246,78 @@ impl Default for PaintStyle {
             border_widths: BorderWidths::ZERO,
             border_radii: BorderRadii::ZERO,
             opacity: 1.0,
-            overflow_hidden: false,
+            overflow_clips: false,
+            scroll_offset: (0.0, 0.0),
             has_nonzero_margin: false,
             image_src: None,
+            z_index: 0,
+            is_positioned: false,
+            can_stack_z: false,
+            fixed_to_viewport: false,
+            focused: false,
+            form_control: None,
         }
     }
 }
 
 impl PaintStyle {
-    pub fn from_computed(
-        is_html: bool,
-        is_body: bool,
-        style: &ComputedStyle,
-        margins: (f32, f32, f32, f32),
-    ) -> Self {
-        Self::with_image(is_html, is_body, style, margins, None)
-    }
-
-    pub fn from_node_computed(
-        doc: &Document,
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_node_with_ctx(
+        ctx: &LayoutReadCtx<'_>,
         node_id: NodeId,
         is_html: bool,
         is_body: bool,
         style: &ComputedStyle,
         margins: (f32, f32, f32, f32),
+        is_flex_or_grid_item: bool,
+        budget: &mut BudgetTracker,
     ) -> Self {
-        let image_src = if is_img_tag(doc, node_id) {
-            img_src_and_attrs(doc, node_id).0.map(str::to_owned)
+        let image_src = if is_img_tag(ctx.doc, node_id) {
+            img_src_and_attrs(ctx.doc, node_id).0.map(str::to_owned)
         } else {
             None
         };
-        Self::with_image(is_html, is_body, style, margins, image_src)
+        let focused = ctx.state.focused_node == Some(node_id);
+        let scroll_offset = if matches!(style.overflow, Overflow::Scroll | Overflow::Auto) {
+            ctx.state
+                .scroll_offsets
+                .get(&node_id)
+                .map_or((0.0, 0.0), |s| {
+                    (sanitize_finite(s.scroll_x), sanitize_finite(s.scroll_y))
+                })
+        } else {
+            (0.0, 0.0)
+        };
+        let form_control = if is_form_control_tag(ctx.doc, node_id) {
+            Some(build_form_control_paint(ctx, node_id, style, budget))
+        } else {
+            None
+        };
+
+        Self::build(
+            is_html,
+            is_body,
+            style,
+            margins,
+            image_src,
+            is_flex_or_grid_item,
+            focused,
+            scroll_offset,
+            form_control,
+        )
     }
 
-    fn with_image(
+    #[allow(clippy::too_many_arguments)]
+    fn build(
         is_html: bool,
         is_body: bool,
         style: &ComputedStyle,
         margins: (f32, f32, f32, f32),
         image_src: Option<String>,
+        is_flex_or_grid_item: bool,
+        focused: bool,
+        scroll_offset: (f32, f32),
+        form_control: Option<FormControlPaint>,
     ) -> Self {
         let bw = resolve_border_widths(style);
         let radii = resolve_border_radii(style);
@@ -203,6 +330,11 @@ impl PaintStyle {
             || margins.1.abs() > 1e-6
             || margins.2.abs() > 1e-6
             || margins.3.abs() > 1e-6;
+        let is_positioned = style.position != Position::Static;
+        let overflow_clips = matches!(
+            style.overflow,
+            Overflow::Hidden | Overflow::Scroll | Overflow::Auto
+        );
 
         Self {
             is_html,
@@ -217,11 +349,34 @@ impl PaintStyle {
             },
             border_radii: radii,
             opacity,
-            overflow_hidden: style.overflow == lumen_css::Overflow::Hidden,
+            overflow_clips,
+            scroll_offset,
             has_nonzero_margin,
             image_src,
+            z_index: style.z_index,
+            is_positioned,
+            can_stack_z: is_positioned || is_flex_or_grid_item,
+            fixed_to_viewport: style.position == Position::Fixed,
+            focused,
+            form_control,
         }
     }
+}
+
+/// Deferred out-of-flow (`Position::Absolute` / `Position::Fixed`) element awaiting
+/// its containing block's final `padding_rect` or the viewport rect.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DeferredPositioned {
+    pub node_id: NodeId,
+    pub static_x: f32,
+    pub static_y: f32,
+}
+
+/// Queues accumulating deferred out-of-flow elements during tree layout.
+#[derive(Debug, Default)]
+pub(crate) struct LayoutQueues {
+    pub abs_queue: Vec<DeferredPositioned>,
+    pub fixed_queue: Vec<DeferredPositioned>,
 }
 
 /// A single atomic painting instruction inside a laid-out inline line.
@@ -256,7 +411,7 @@ pub(crate) struct InlineLine {
     pub commands: Vec<LineCommand>,
 }
 
-/// Ordered contents owned by a block or flex container box.
+/// Ordered contents owned by a block, flex, grid, or table container box.
 #[derive(Debug, Clone)]
 pub(crate) enum BoxContent {
     ChildBox(usize),
@@ -333,6 +488,114 @@ pub(crate) fn sanitize_non_neg(v: f32) -> f32 {
         v.max(0.0)
     } else {
         0.0
+    }
+}
+
+/// Truncates `s` to at most `max_bytes` on a valid UTF-8 boundary.
+#[must_use]
+pub(crate) fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Returns `true` if `style.position` takes the element out of normal flow.
+#[must_use]
+pub(crate) fn is_out_of_flow(style: &ComputedStyle) -> bool {
+    matches!(style.position, Position::Absolute | Position::Fixed)
+}
+
+/// Resolves relative/sticky `(dx, dy)` offset from `left`/`right`/`top`/`bottom`.
+#[must_use]
+pub(crate) fn resolve_relative_offset(
+    style: &ComputedStyle,
+    cb_w: f32,
+    cb_h: Option<f32>,
+) -> (f32, f32) {
+    let dx = if let Some(l) = resolve_dimension(style.left, Some(cb_w)) {
+        l
+    } else if let Some(r) = resolve_dimension(style.right, Some(cb_w)) {
+        -r
+    } else {
+        0.0
+    };
+    let dy = if let Some(t) = resolve_dimension(style.top, cb_h) {
+        t
+    } else if let Some(b) = resolve_dimension(style.bottom, cb_h) {
+        -b
+    } else {
+        0.0
+    };
+    (dx, dy)
+}
+
+#[inline]
+fn shift_rect(rect: &mut Rect, dx: f32, dy: f32) {
+    rect.x += dx;
+    rect.y += dy;
+}
+
+/// Recursively shifts `box_idx` and its non-fixed subtree by `(dx, dy)`.
+pub(crate) fn shift_box_subtree_recursive(
+    tree: &mut InternalTree,
+    box_idx: usize,
+    dx: f32,
+    dy: f32,
+) {
+    if dx.abs() < 1e-6 && dy.abs() < 1e-6 {
+        return;
+    }
+    let max_visits = tree.boxes.len();
+    let mut stack = vec![(box_idx, true)];
+    let mut visited = 0usize;
+
+    while let Some((idx, is_root_shift)) = stack.pop() {
+        if visited >= max_visits {
+            break;
+        }
+        visited += 1;
+        let Some(internal) = tree.internal.get_mut(idx) else {
+            continue;
+        };
+        if !is_root_shift && internal.paint.fixed_to_viewport {
+            continue;
+        }
+        for content in &mut internal.contents {
+            if let BoxContent::InlineLines(lines) = content {
+                for line in lines {
+                    for cmd in &mut line.commands {
+                        match cmd {
+                            LineCommand::FillRect { rect, .. }
+                            | LineCommand::StrokeBorder { rect, .. } => {
+                                shift_rect(rect, dx, dy);
+                            }
+                            LineCommand::TextRun { x, baseline_y, .. } => {
+                                *x += dx;
+                                *baseline_y += dy;
+                            }
+                            LineCommand::PushOpacity(_)
+                            | LineCommand::PopOpacity
+                            | LineCommand::InlineBox(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+        let Some(lbox) = tree.boxes.get_mut(idx) else {
+            continue;
+        };
+        shift_rect(&mut lbox.geometry.content_rect, dx, dy);
+        shift_rect(&mut lbox.geometry.padding_rect, dx, dy);
+        shift_rect(&mut lbox.geometry.border_rect, dx, dy);
+        shift_rect(&mut lbox.geometry.margin_rect, dx, dy);
+        for &child_idx in &lbox.children {
+            stack.push((child_idx, false));
+        }
     }
 }
 
@@ -479,7 +742,7 @@ pub(crate) fn resolve_block_width_and_h_margins(
 }
 
 /// Resolves block-level content width and horizontal margins, accounting for
-/// replaced `<img>` intrinsic/attribute sizing when `node_id` is an `<img>`.
+/// replaced `<img>`, form controls, and shrink-to-fit `Display::Table`.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_block_level_width_and_h_margins(
@@ -490,6 +753,7 @@ pub(crate) fn resolve_block_level_width_and_h_margins(
     containing_h: Option<f32>,
     h_pad_border: f32,
     v_pad_border: f32,
+    budget: &mut BudgetTracker,
 ) -> (f32, f32, f32) {
     if is_img_tag(ctx.doc, node_id) {
         let (content_w, _) = resolve_img_content_size(
@@ -502,13 +766,34 @@ pub(crate) fn resolve_block_level_width_and_h_margins(
             v_pad_border,
         );
         distribute_block_h_margins(style, avail_width, content_w, h_pad_border, true)
+    } else if is_form_control_tag(ctx.doc, node_id) {
+        let (content_w, _) = resolve_form_control_content_size(
+            ctx,
+            node_id,
+            style,
+            Some(avail_width),
+            containing_h,
+            h_pad_border,
+            v_pad_border,
+            budget,
+        );
+        distribute_block_h_margins(style, avail_width, content_w, h_pad_border, true)
+    } else if style.display == lumen_css::Display::Table {
+        crate::table::resolve_table_width_and_h_margins(
+            ctx,
+            node_id,
+            style,
+            avail_width,
+            h_pad_border,
+            budget,
+        )
     } else {
         resolve_block_width_and_h_margins(style, avail_width, h_pad_border)
     }
 }
 
 #[must_use]
-fn distribute_block_h_margins(
+pub(crate) fn distribute_block_h_margins(
     style: &ComputedStyle,
     avail_width: f32,
     content_w: f32,
@@ -621,7 +906,7 @@ pub(crate) fn effective_gaps(style: &ComputedStyle) -> (f32, f32) {
 }
 
 /// Returns `true` if `node_id` must be completely skipped during layout
-/// (`Display::None`, comments, and non-rendered metadata/script elements).
+/// (`Display::None`, comments, `<input type="hidden">`, and non-rendered metadata/script elements).
 #[must_use]
 pub(crate) fn is_ignored_node(ctx: &LayoutReadCtx<'_>, node_id: NodeId) -> bool {
     let Some(node) = ctx.doc.node(node_id) else {
@@ -633,6 +918,9 @@ pub(crate) fn is_ignored_node(ctx: &LayoutReadCtx<'_>, node_id: NodeId) -> bool 
         NodeKind::Text(_) => false,
         NodeKind::Element(_) => {
             if ctx.style_of(node_id).display == lumen_css::Display::None {
+                return true;
+            }
+            if is_hidden_input(ctx.doc, node_id) {
                 return true;
             }
             if let Some(tag) = ctx.doc.tag_name(node_id) {
@@ -676,6 +964,349 @@ pub(crate) fn is_body_tag(doc: &Document, node_id: NodeId) -> bool {
 pub(crate) fn is_img_tag(doc: &Document, node_id: NodeId) -> bool {
     doc.tag_name(node_id)
         .is_some_and(|tag| tag.eq_ignore_ascii_case("img"))
+}
+
+#[must_use]
+pub(crate) fn is_form_control_tag(doc: &Document, node_id: NodeId) -> bool {
+    doc.tag_name(node_id).is_some_and(|tag| {
+        tag.eq_ignore_ascii_case("input")
+            || tag.eq_ignore_ascii_case("textarea")
+            || tag.eq_ignore_ascii_case("button")
+    })
+}
+
+fn input_type_attr(doc: &Document, node_id: NodeId) -> Option<&str> {
+    let Some(NodeKind::Element(ref data)) = doc.node(node_id).map(|n| &n.kind) else {
+        return None;
+    };
+    data.attr_value(doc.interner(), "type")
+}
+
+#[must_use]
+pub(crate) fn is_hidden_input(doc: &Document, node_id: NodeId) -> bool {
+    doc.tag_name(node_id)
+        .is_some_and(|tag| tag.eq_ignore_ascii_case("input"))
+        && input_type_attr(doc, node_id).is_some_and(|t| t.trim().eq_ignore_ascii_case("hidden"))
+}
+
+#[must_use]
+pub(crate) fn is_checkbox_input(doc: &Document, node_id: NodeId) -> bool {
+    doc.tag_name(node_id)
+        .is_some_and(|tag| tag.eq_ignore_ascii_case("input"))
+        && input_type_attr(doc, node_id).is_some_and(|t| t.trim().eq_ignore_ascii_case("checkbox"))
+}
+
+#[must_use]
+pub(crate) fn is_button_like_control(doc: &Document, node_id: NodeId) -> bool {
+    let Some(tag) = doc.tag_name(node_id) else {
+        return false;
+    };
+    if tag.eq_ignore_ascii_case("button") {
+        return true;
+    }
+    if tag.eq_ignore_ascii_case("input") {
+        if let Some(t) = input_type_attr(doc, node_id) {
+            let trimmed = t.trim();
+            return trimmed.eq_ignore_ascii_case("submit")
+                || trimmed.eq_ignore_ascii_case("button")
+                || trimmed.eq_ignore_ascii_case("reset");
+        }
+    }
+    false
+}
+
+#[must_use]
+pub(crate) fn is_password_input(doc: &Document, node_id: NodeId) -> bool {
+    doc.tag_name(node_id)
+        .is_some_and(|tag| tag.eq_ignore_ascii_case("input"))
+        && input_type_attr(doc, node_id).is_some_and(|t| t.trim().eq_ignore_ascii_case("password"))
+}
+
+#[must_use]
+pub(crate) fn checkbox_is_checked(
+    doc: &Document,
+    node_id: NodeId,
+    state: &LayoutInteractionState,
+) -> bool {
+    if let Some(&override_val) = state.checked_overrides.get(&node_id) {
+        return override_val;
+    }
+    let Some(NodeKind::Element(ref data)) = doc.node(node_id).map(|n| &n.kind) else {
+        return false;
+    };
+    data.attr_value(doc.interner(), "checked")
+        .is_some_and(|v| !v.trim().eq_ignore_ascii_case("false"))
+}
+
+/// Collects normalized descendant text inside `root` without unbounded recursion.
+#[must_use]
+pub(crate) fn collect_descendant_text(doc: &Document, root: NodeId) -> String {
+    let mut out = String::new();
+    for id in doc.descendants(root) {
+        if let Some(NodeKind::Text(t)) = doc.node(id).map(|n| &n.kind) {
+            for word in t.split_whitespace() {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(word);
+            }
+        }
+    }
+    out
+}
+
+fn resolve_form_control_text(
+    ctx: &LayoutReadCtx<'_>,
+    node_id: NodeId,
+    budget: &mut BudgetTracker,
+) -> (String, bool) {
+    let tag = ctx.doc.tag_name(node_id).unwrap_or("");
+    let elem_data = match ctx.doc.node(node_id).map(|n| &n.kind) {
+        Some(NodeKind::Element(data)) => Some(data),
+        _ => None,
+    };
+    let interner = ctx.doc.interner();
+
+    if is_button_like_control(ctx.doc, node_id) {
+        let raw = if let Some(val) = ctx.state.text_values.get(&node_id) {
+            val.clone()
+        } else if tag.eq_ignore_ascii_case("button") {
+            let desc = collect_descendant_text(ctx.doc, node_id);
+            if !desc.is_empty() {
+                desc
+            } else {
+                elem_data
+                    .and_then(|d| d.attr_value(interner, "value"))
+                    .unwrap_or("")
+                    .to_owned()
+            }
+        } else {
+            elem_data
+                .and_then(|d| d.attr_value(interner, "value"))
+                .unwrap_or("")
+                .to_owned()
+        };
+        let clamped = budget.clamp_form_text(&raw).to_owned();
+        return (clamped, false);
+    }
+
+    // <input> (non-button, non-checkbox) or <textarea>
+    let override_val = ctx.state.text_values.get(&node_id).map(String::as_str);
+    let dom_val = if tag.eq_ignore_ascii_case("textarea") {
+        let desc = collect_descendant_text(ctx.doc, node_id);
+        if desc.is_empty() {
+            elem_data
+                .and_then(|d| d.attr_value(interner, "value"))
+                .map(str::to_owned)
+        } else {
+            Some(desc)
+        }
+    } else {
+        elem_data
+            .and_then(|d| d.attr_value(interner, "value"))
+            .map(str::to_owned)
+    };
+
+    let active_text = match override_val {
+        Some(s) => Some(s.to_owned()),
+        None => dom_val,
+    };
+
+    if let Some(txt) = active_text {
+        if !txt.is_empty() {
+            let clamped = budget.clamp_form_text(&txt);
+            let final_txt = if is_password_input(ctx.doc, node_id) {
+                "*".repeat(clamped.chars().count())
+            } else {
+                clamped.to_owned()
+            };
+            return (final_txt, false);
+        }
+    }
+
+    if let Some(ph) = elem_data.and_then(|d| d.attr_value(interner, "placeholder")) {
+        if !ph.is_empty() {
+            let clamped = budget.clamp_form_text(ph).to_owned();
+            return (clamped, true);
+        }
+    }
+
+    (String::new(), false)
+}
+
+fn build_form_control_paint(
+    ctx: &LayoutReadCtx<'_>,
+    node_id: NodeId,
+    style: &ComputedStyle,
+    budget: &mut BudgetTracker,
+) -> FormControlPaint {
+    let font_size = if style.font_size.is_finite() && style.font_size > 0.0 {
+        style.font_size
+    } else {
+        16.0
+    };
+    let line_height = {
+        let lh = sanitize_non_neg(style.line_height);
+        if lh > 0.0 {
+            lh
+        } else {
+            font_size * 1.25
+        }
+    };
+    let text_color = to_display_color(style.color);
+
+    if is_checkbox_input(ctx.doc, node_id) {
+        let checked = checkbox_is_checked(ctx.doc, node_id, ctx.state);
+        return FormControlPaint {
+            kind: FormControlKind::Checkbox { checked },
+            display_text: String::new(),
+            is_placeholder: false,
+            font_size,
+            line_height,
+            text_color,
+        };
+    }
+
+    let (display_text, is_placeholder) = resolve_form_control_text(ctx, node_id, budget);
+    let kind = if is_button_like_control(ctx.doc, node_id) {
+        FormControlKind::Button
+    } else if ctx
+        .doc
+        .tag_name(node_id)
+        .is_some_and(|t| t.eq_ignore_ascii_case("textarea"))
+    {
+        FormControlKind::TextArea
+    } else {
+        FormControlKind::TextInput
+    };
+
+    FormControlPaint {
+        kind,
+        display_text,
+        is_placeholder,
+        font_size,
+        line_height,
+        text_color,
+    }
+}
+
+/// Computes intrinsic border-box `(width, height)` for `<input>`, `<textarea>`, `<button>`.
+#[must_use]
+pub(crate) fn resolve_form_control_intrinsic_border_size(
+    ctx: &LayoutReadCtx<'_>,
+    node_id: NodeId,
+    style: &ComputedStyle,
+    budget: &mut BudgetTracker,
+) -> (f32, f32) {
+    let padding = resolve_padding(style);
+    let border = resolve_border_widths(style);
+    let h_pb = padding.left + padding.right + border.left + border.right;
+    let v_pb = padding.top + padding.bottom + border.top + border.bottom;
+
+    if is_checkbox_input(ctx.doc, node_id) {
+        return (16.0_f32.max(h_pb), 16.0_f32.max(v_pb));
+    }
+    if ctx
+        .doc
+        .tag_name(node_id)
+        .is_some_and(|t| t.eq_ignore_ascii_case("textarea"))
+    {
+        return (200.0_f32.max(h_pb), 68.0_f32.max(v_pb));
+    }
+    if is_button_like_control(ctx.doc, node_id) {
+        let (label, _) = resolve_form_control_text(ctx, node_id, budget);
+        let font_size = if style.font_size.is_finite() && style.font_size > 0.0 {
+            style.font_size
+        } else {
+            16.0
+        };
+        let line_h = {
+            let lh = sanitize_non_neg(style.line_height);
+            if lh > 0.0 {
+                lh
+            } else {
+                font_size * 1.25
+            }
+        };
+        let label_w = ctx.font.measure_text(&label, font_size);
+        let default_h_pad = if padding.left + padding.right == 0.0 {
+            16.0
+        } else {
+            0.0
+        };
+        let default_v_pad = if padding.top + padding.bottom == 0.0 {
+            6.0
+        } else {
+            0.0
+        };
+        let w = (label_w + h_pb + default_h_pad).max(32.0).max(h_pb);
+        let h = (line_h + v_pb + default_v_pad).max(26.0).max(v_pb);
+        return (w, h);
+    }
+
+    (160.0_f32.max(h_pb), 26.0_f32.max(v_pb))
+}
+
+/// Resolves `(content_w, content_h)` for a form control honoring explicit CSS width/height.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_form_control_content_size(
+    ctx: &LayoutReadCtx<'_>,
+    node_id: NodeId,
+    style: &ComputedStyle,
+    containing_w: Option<f32>,
+    containing_h: Option<f32>,
+    h_pad_border: f32,
+    v_pad_border: f32,
+    budget: &mut BudgetTracker,
+) -> (f32, f32) {
+    let (intr_bw, intr_bh) =
+        resolve_form_control_intrinsic_border_size(ctx, node_id, style, budget);
+
+    let raw_cw = match resolve_dimension(style.width, containing_w) {
+        Some(w) => dimension_to_content(w, h_pad_border, style.box_sizing),
+        None => (intr_bw - h_pad_border).max(0.0),
+    };
+    let cw = clamp_content_size(
+        raw_cw,
+        style.min_width,
+        style.max_width,
+        containing_w,
+        h_pad_border,
+        style.box_sizing,
+    );
+
+    let raw_ch = match resolve_dimension(style.height, containing_h) {
+        Some(h) => dimension_to_content(h, v_pad_border, style.box_sizing),
+        None => (intr_bh - v_pad_border).max(0.0),
+    };
+    let ch = clamp_content_size(
+        raw_ch,
+        style.min_height,
+        style.max_height,
+        containing_h,
+        v_pad_border,
+        style.box_sizing,
+    );
+
+    (cw, ch)
+}
+
+/// Parses HTML `colspan` attribute (`>= 1`), safely capped by `max_cap`.
+#[must_use]
+pub(crate) fn parse_colspan_attr(doc: &Document, node_id: NodeId, max_cap: usize) -> usize {
+    let cap = max_cap.max(1);
+    let Some(NodeKind::Element(ref data)) = doc.node(node_id).map(|n| &n.kind) else {
+        return 1;
+    };
+    let Some(raw) = data.attr_value(doc.interner(), "colspan") else {
+        return 1;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return 1;
+    }
+    trimmed.parse::<usize>().ok().unwrap_or(1).clamp(1, cap)
 }
 
 /// Parses a positive integer HTML dimension attribute (e.g. `"120"` or `"120px"`).
@@ -930,8 +1561,7 @@ fn find_first_element_by_tag(doc: &Document, tag: &str) -> Option<NodeId> {
     doc.elements_by_tag_name(tag).into_iter().next()
 }
 
-/// Normalizes ASCII whitespace runs inside `text` into single `' '` spaces and
-/// returns `None` if `text.trim().is_empty()` when only checking empty status.
+/// Returns `true` if `text` contains only whitespace.
 #[must_use]
 pub(crate) fn is_whitespace_only(text: &str) -> bool {
     text.trim().is_empty()

@@ -60,10 +60,14 @@ Lumen treats all document inputs, stylesheets, fonts, images, network responses,
 | `max_subresources_per_document` | `SUBRESOURCES_PER_DOCUMENT` | `128` | `16` |
 | `net_connect_timeout_ms` | *— (timeout)* | `5,000` ms | `500` ms |
 | `net_read_timeout_ms` | *— (timeout)* | `10,000` ms | `500` ms |
+| `max_grid_tracks` | `GRID_TRACKS` | `256` | `32` |
+| `max_accessibility_nodes` | `ACCESSIBILITY_NODES` | `10,000` | `256` |
+| `max_form_text_bytes` | `FORM_TEXT_BYTES` | `4,096` | `256` |
 
 - `ResourceLimits::validate_framebuffer_dimensions(width, height)` uses checked multiplication (`checked_mul`) before checking `max_framebuffer_bytes` so crafted dimensions cannot wrap `usize`.
 - `ResourceLimits::validate_image_dimensions(width, height)` rejects zero-sized dimensions (`ImageWidth` / `ImageHeight`), checks `max_image_width` and `max_image_height`, and validates `width * height * 4` via `checked_mul` against `max_image_bytes` before allocating RGBA image pixel buffers.
-- `BudgetCounter` tracks incremental usage (such as `LayoutSteps`, HTTP response headers/bodies, and document subresources) with `saturating_add`, returning a `LimitViolation` without overflowing or mutating state past the cap.
+- `BudgetCounter` tracks incremental usage (such as `LayoutSteps`, `GridTracks`, `AccessibilityNodes`, HTTP response headers/bodies, and document subresources) with `saturating_add`, returning a `LimitViolation` without overflowing or mutating state past the cap.
+- `max_grid_tracks` bounds CSS Grid track definitions per axis (`grid-template-columns` / `grid-template-rows`), `max_accessibility_nodes` caps semantic nodes exported by `build_accessibility_tree`, and `max_form_text_bytes` caps UTF-8 text buffers in interactive form controls and `HostToContent::TextInput` edits.
 - `max_http_body_bytes` caps both raw compressed HTTP response payloads and `gzip`/`deflate`-decompressed output bytes in `lumen-net`.
 
 ---

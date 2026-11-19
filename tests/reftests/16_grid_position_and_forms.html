@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  body {
+    margin: 0;
+    padding: 0;
+    background-color: #f8fafc;
+    font-family: sans-serif;
+  }
+  .fixed-header {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 400px;
+    height: 30px;
+    background-color: #0f172a;
+    color: #ffffff;
+    z-index: 10;
+  }
+  .page {
+    padding: 40px 20px 20px 20px;
+  }
+  .grid-box {
+    display: grid;
+    width: 320px;
+    grid-template-columns: repeat(2, 1fr) 80px;
+    column-gap: 10px;
+    row-gap: 10px;
+  }
+  .g-a {
+    grid-column: span 2;
+    height: 30px;
+    background-color: #0ea5e9;
+  }
+  .g-a + .g-b {
+    height: 30px;
+    background-color: #22c55e;
+  }
+  .g-c {
+    height: 30px;
+    background-color: #f59e0b;
+  }
+  .stage {
+    position: relative;
+    width: 120px;
+    height: 50px;
+    margin-top: 10px;
+  }
+  .z-low {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 80px;
+    height: 40px;
+    z-index: 2;
+    background-color: #1d4ed8;
+  }
+  .z-high {
+    position: absolute;
+    top: 10px;
+    left: 20px;
+    width: 60px;
+    height: 30px;
+    z-index: 5;
+    background-color: #ef4444;
+  }
+  .data-table {
+    margin-top: 10px;
+    width: 240px;
+    background-color: #e2e8f0;
+  }
+  .controls {
+    margin-top: 10px;
+  }
+  input[type="text"] {
+    width: 140px;
+    height: 24px;
+    background-color: #ffffff;
+    color: #0f172a;
+  }
+  input[type="text"]:focus {
+    background-color: #dbeafe;
+  }
+  .spacer {
+    height: 220px;
+    background-color: #f8fafc;
+  }
+</style>
+</head>
+<body>
+  <div class="fixed-header">Lumen Fixed Header</div>
+  <div class="page">
+    <div class="grid-box">
+      <div class="g-a">Span 2</div>
+      <div class="g-b">Track 3</div>
+      <div class="g-c">Row 2</div>
+    </div>
+    <div class="stage">
+      <div class="z-low"></div>
+      <div class="z-high"></div>
+    </div>
+    <table class="data-table">
+      <tr><th>Metric</th><th>Value</th></tr>
+      <tr><td>Score</td><td>100</td></tr>
+    </table>
+    <form class="controls">
+      <input id="name" type="text" placeholder="Name">
+      <input id="agree" type="checkbox">
+      <button id="submit-btn">Send</button>
+    </form>
+    <div class="spacer"></div>
+  </div>
+</body>
+</html>

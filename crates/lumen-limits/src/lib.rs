@@ -83,6 +83,12 @@ pub struct ResourceLimits {
     pub net_connect_timeout_ms: u64,
     /// Socket read/total transfer timeout in milliseconds.
     pub net_read_timeout_ms: u64,
+    /// Maximum number of CSS Grid track definitions parsed or laid out per axis.
+    pub max_grid_tracks: usize,
+    /// Maximum number of nodes exported in an accessibility tree snapshot.
+    pub max_accessibility_nodes: usize,
+    /// Maximum UTF-8 byte length stored in any interactive form control value.
+    pub max_form_text_bytes: usize,
 }
 
 impl Default for ResourceLimits {
@@ -125,6 +131,9 @@ impl Default for ResourceLimits {
             max_subresources_per_document: 128,
             net_connect_timeout_ms: 5_000,
             net_read_timeout_ms: 10_000,
+            max_grid_tracks: 256,
+            max_accessibility_nodes: 10_000,
+            max_form_text_bytes: 4_096,
         }
     }
 }
@@ -171,6 +180,9 @@ impl ResourceLimits {
             max_subresources_per_document: 16,
             net_connect_timeout_ms: 500,
             net_read_timeout_ms: 500,
+            max_grid_tracks: 32,
+            max_accessibility_nodes: 256,
+            max_form_text_bytes: 256,
         }
     }
 
@@ -295,6 +307,9 @@ pub enum LimitKind {
     HttpBodyBytes,
     HttpRedirects,
     SubresourcesPerDocument,
+    GridTracks,
+    AccessibilityNodes,
+    FormTextBytes,
 }
 
 impl LimitKind {
@@ -337,6 +352,9 @@ impl LimitKind {
             Self::HttpBodyBytes => "HTTP_BODY_BYTES",
             Self::HttpRedirects => "HTTP_REDIRECTS",
             Self::SubresourcesPerDocument => "SUBRESOURCES_PER_DOCUMENT",
+            Self::GridTracks => "GRID_TRACKS",
+            Self::AccessibilityNodes => "ACCESSIBILITY_NODES",
+            Self::FormTextBytes => "FORM_TEXT_BYTES",
         }
     }
 }
@@ -553,6 +571,9 @@ mod tests {
             LimitKind::HttpBodyBytes,
             LimitKind::HttpRedirects,
             LimitKind::SubresourcesPerDocument,
+            LimitKind::GridTracks,
+            LimitKind::AccessibilityNodes,
+            LimitKind::FormTextBytes,
         ];
         for kind in kinds {
             assert!(!kind.as_str().is_empty());

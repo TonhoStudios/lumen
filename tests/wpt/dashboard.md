@@ -1,0 +1,44 @@
+# Lumen WPT Non-JS Reftest Conformance Dashboard (`v0.4.0`)
+
+- **Overall Pass Rate:** `25/25` (`100.00%`)
+- **Viewport:** `400x300` RGBA8 deterministic CPU rasterization
+
+## Pass Rate by Specification Area
+
+| Area | Passed | Total | Pass Rate |
+| :--- | ---: | ---: | ---: |
+| `html/syntax` | 5 | 5 | `100.00%` |
+| `css/css-box` | 5 | 5 | `100.00%` |
+| `css/css-flexbox` | 5 | 5 | `100.00%` |
+| `css/css-grid` | 5 | 5 | `100.00%` |
+| `css/selectors` | 5 | 5 | `100.00%` |
+
+## Individual Cases
+
+| Area | Case | Status | Diff Pixels | Test FNV-1a | Ref FNV-1a |
+| :--- | :--- | :---: | ---: | :--- | :--- |
+| `html/syntax` | `01-implicit-p-close` | PASS | 0 / 120000 | `0x169339f6be50fa25` | `0x169339f6be50fa25` |
+| `html/syntax` | `02-character-entities` | PASS | 0 / 120000 | `0x96cf27a937b18607` | `0x96cf27a937b18607` |
+| `html/syntax` | `03-fragment-implicit-body` | PASS | 0 / 120000 | `0x663ce2f88cf4aa25` | `0x663ce2f88cf4aa25` |
+| `html/syntax` | `04-table-cell-implicit-close` | PASS | 0 / 120000 | `0x04c4928a0c87afe5` | `0x04c4928a0c87afe5` |
+| `html/syntax` | `05-comment-and-script-ignored` | PASS | 0 / 120000 | `0xd655ce90319c9525` | `0xd655ce90319c9525` |
+| `css/css-box` | `01-border-box-sizing` | PASS | 0 / 120000 | `0x6fcbd595e0cf1925` | `0x6fcbd595e0cf1925` |
+| `css/css-box` | `02-margin-collapse` | PASS | 0 / 120000 | `0x9cea81144b490ae5` | `0x9cea81144b490ae5` |
+| `css/css-box` | `03-percent-width` | PASS | 0 / 120000 | `0xaadd3cc1e78bc3b5` | `0xaadd3cc1e78bc3b5` |
+| `css/css-box` | `04-overflow-hidden-clip` | PASS | 0 / 120000 | `0x4bdff84123e5d325` | `0x4bdff84123e5d325` |
+| `css/css-box` | `05-relative-position` | PASS | 0 / 120000 | `0x56cfa6d2e19dfcd5` | `0x56cfa6d2e19dfcd5` |
+| `css/css-flexbox` | `01-flex-row-gap` | PASS | 0 / 120000 | `0xbedacbe44388a725` | `0xbedacbe44388a725` |
+| `css/css-flexbox` | `02-flex-grow-ratio` | PASS | 0 / 120000 | `0x3217930f65616b75` | `0x3217930f65616b75` |
+| `css/css-flexbox` | `03-flex-justify-center` | PASS | 0 / 120000 | `0x1cd38cae70040b25` | `0x1cd38cae70040b25` |
+| `css/css-flexbox` | `04-flex-align-end` | PASS | 0 / 120000 | `0x819cffe465046c65` | `0x819cffe465046c65` |
+| `css/css-flexbox` | `05-flex-wrap-lines` | PASS | 0 / 120000 | `0x7d1e35578e33b525` | `0x7d1e35578e33b525` |
+| `css/css-grid` | `01-grid-repeat-fr-columns` | PASS | 0 / 120000 | `0x256c640efe62ad25` | `0x256c640efe62ad25` |
+| `css/css-grid` | `02-grid-mixed-px-fr-gap` | PASS | 0 / 120000 | `0x6fb680938c141715` | `0x6fb680938c141715` |
+| `css/css-grid` | `03-grid-column-span` | PASS | 0 / 120000 | `0xf779a1d4ec92e445` | `0xf779a1d4ec92e445` |
+| `css/css-grid` | `04-grid-explicit-row-tracks` | PASS | 0 / 120000 | `0x2ddd8d307e046e25` | `0x2ddd8d307e046e25` |
+| `css/css-grid` | `05-grid-percent-tracks` | PASS | 0 / 120000 | `0x03e9400a467490e5` | `0x03e9400a467490e5` |
+| `css/selectors` | `01-next-sibling-combinator` | PASS | 0 / 120000 | `0x843308e0366b6425` | `0x843308e0366b6425` |
+| `css/selectors` | `02-subsequent-sibling-combinator` | PASS | 0 / 120000 | `0xbf747d90066b8c25` | `0xbf747d90066b8c25` |
+| `css/selectors` | `03-attribute-selectors` | PASS | 0 / 120000 | `0xf535f9c11a1557e5` | `0xf535f9c11a1557e5` |
+| `css/selectors` | `04-structural-pseudo-classes` | PASS | 0 / 120000 | `0x11eea27293934462` | `0x11eea27293934462` |
+| `css/selectors` | `05-specificity-and-z-index` | PASS | 0 / 120000 | `0x5cf4d7ffffe9f6a5` | `0x5cf4d7ffffe9f6a5` |

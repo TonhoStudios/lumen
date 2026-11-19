@@ -26,6 +26,8 @@ const MOD1_MASK: u16 = 1 << 3;
 const SCROLL_STEP_PX: f32 = 40.0;
 
 const XK_BACKSPACE: u32 = 0xFF08;
+const XK_TAB: u32 = 0xFF09;
+const XK_RETURN: u32 = 0xFF0D;
 const XK_ESCAPE: u32 = 0xFF1B;
 const XK_HOME: u32 = 0xFF50;
 const XK_LEFT: u32 = 0xFF51;
@@ -35,7 +37,9 @@ const XK_DOWN: u32 = 0xFF54;
 const XK_PRIOR: u32 = 0xFF55;
 const XK_NEXT: u32 = 0xFF56;
 const XK_END: u32 = 0xFF57;
+const XK_SPACE: u32 = 0x0020;
 
+const XK_KP_ENTER: u32 = 0xFF8D;
 const XK_KP_HOME: u32 = 0xFF95;
 const XK_KP_LEFT: u32 = 0xFF96;
 const XK_KP_UP: u32 = 0xFF97;
@@ -906,6 +910,9 @@ pub(crate) fn decode_x11_packet(
                 DecodedX11Packet::Ignored
             }
         }
+        // FocusIn (9) / FocusOut (10)
+        9 => DecodedX11Packet::Event(WindowEvent::FocusChanged { focused: true }),
+        10 => DecodedX11Packet::Event(WindowEvent::FocusChanged { focused: false }),
         // ClientMessage
         33 => {
             let format = pkt[1];
@@ -991,8 +998,33 @@ fn translate_keysym(keysym: u32, alt: bool) -> Option<WindowEvent> {
             key: KeyCode::Backspace,
             alt,
         }),
+        XK_TAB => Some(WindowEvent::KeyDown {
+            key: KeyCode::Tab,
+            alt,
+        }),
+        XK_RETURN | XK_KP_ENTER => Some(WindowEvent::KeyDown {
+            key: KeyCode::Enter,
+            alt,
+        }),
+        XK_SPACE => Some(WindowEvent::KeyDown {
+            key: KeyCode::Space,
+            alt,
+        }),
         XK_ESCAPE => Some(WindowEvent::CloseRequested),
+        other if !alt => keysym_to_printable_char(other).map(|ch| WindowEvent::TextInput { ch }),
         _ => None,
+    }
+}
+
+fn keysym_to_printable_char(keysym: u32) -> Option<char> {
+    if matches!(keysym, 0x0021..=0x007E | 0x00A0..=0x00FF) {
+        char::from_u32(keysym)
+    } else if (0x0100_0100..=0x0110_FFFF).contains(&keysym) {
+        let cp = keysym - 0x0100_0000;
+        let ch = char::from_u32(cp)?;
+        (!ch.is_control()).then_some(ch)
+    } else {
+        None
     }
 }
 
@@ -1370,6 +1402,45 @@ mod tests {
                 width: 1024,
                 height: 768,
             })
+        );
+
+        // FocusIn (9) & FocusOut (10)
+        pkt = [0u8; 32];
+        pkt[0] = 9;
+        assert_eq!(
+            decode_x11_event(&pkt, &keymap, wm_protocols, wm_delete),
+            Some(WindowEvent::FocusChanged { focused: true })
+        );
+        pkt[0] = 10;
+        assert_eq!(
+            decode_x11_event(&pkt, &keymap, wm_protocols, wm_delete),
+            Some(WindowEvent::FocusChanged { focused: false })
+        );
+
+        assert_eq!(
+            translate_keysym(XK_TAB, false),
+            Some(WindowEvent::KeyDown {
+                key: KeyCode::Tab,
+                alt: false
+            })
+        );
+        assert_eq!(
+            translate_keysym(XK_RETURN, false),
+            Some(WindowEvent::KeyDown {
+                key: KeyCode::Enter,
+                alt: false
+            })
+        );
+        assert_eq!(
+            translate_keysym(XK_SPACE, false),
+            Some(WindowEvent::KeyDown {
+                key: KeyCode::Space,
+                alt: false
+            })
+        );
+        assert_eq!(
+            translate_keysym(u32::from(b'a'), false),
+            Some(WindowEvent::TextInput { ch: 'a' })
         );
 
         // ClientMessage WM_DELETE_WINDOW with SendEvent bit (0x80 | 33)

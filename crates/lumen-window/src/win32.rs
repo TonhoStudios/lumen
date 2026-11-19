@@ -50,6 +50,8 @@ const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
 
 const WM_DESTROY: u32 = 0x0002;
 const WM_SIZE: u32 = 0x0005;
+const WM_SETFOCUS: u32 = 0x0007;
+const WM_KILLFOCUS: u32 = 0x0008;
 const WM_PAINT: u32 = 0x000F;
 const WM_CLOSE: u32 = 0x0010;
 const WM_ERASEBKGND: u32 = 0x0014;
@@ -57,6 +59,7 @@ const WM_SETCURSOR: u32 = 0x0020;
 const WM_NCCREATE: u32 = 0x0081;
 const WM_NCDESTROY: u32 = 0x0082;
 const WM_KEYDOWN: u32 = 0x0100;
+const WM_CHAR: u32 = 0x0102;
 const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
@@ -74,8 +77,11 @@ const XBUTTON1: u16 = 0x0001;
 const XBUTTON2: u16 = 0x0002;
 
 const VK_BACK: usize = 0x08;
+const VK_TAB: usize = 0x09;
+const VK_RETURN: usize = 0x0D;
 const VK_MENU: i32 = 0x12;
 const VK_ESCAPE: usize = 0x1B;
+const VK_SPACE: usize = 0x20;
 const VK_PRIOR: usize = 0x21;
 const VK_NEXT: usize = 0x22;
 const VK_END: usize = 0x23;
@@ -862,6 +868,14 @@ fn wnd_proc_inner(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRES
             }
             1
         }
+        WM_SETFOCUS => {
+            push_event_for_hwnd(hwnd, WindowEvent::FocusChanged { focused: true });
+            0
+        }
+        WM_KILLFOCUS => {
+            push_event_for_hwnd(hwnd, WindowEvent::FocusChanged { focused: false });
+            0
+        }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             // SAFETY: `GetKeyState` queries the current thread's keyboard state without pointers.
             let alt = (lparam & (1 << 29)) != 0 || unsafe { GetKeyState(VK_MENU) } < 0;
@@ -872,6 +886,12 @@ fn wnd_proc_inner(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRES
                 // SAFETY: Unhandled system/key messages (such as Alt+F4) must pass to `DefWindowProcW`.
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
+        }
+        WM_CHAR => {
+            if let Some(ev) = translate_wm_char(wparam) {
+                push_event_for_hwnd(hwnd, ev);
+            }
+            0
         }
         WM_SETCURSOR => {
             let hit_test = (lparam & 0xFFFF) as u16;
@@ -1116,9 +1136,34 @@ fn translate_virtual_key(vk: WPARAM, alt: bool) -> Option<WindowEvent> {
             key: KeyCode::Backspace,
             alt,
         }),
+        VK_TAB => Some(WindowEvent::KeyDown {
+            key: KeyCode::Tab,
+            alt,
+        }),
+        VK_RETURN => Some(WindowEvent::KeyDown {
+            key: KeyCode::Enter,
+            alt,
+        }),
+        VK_SPACE => Some(WindowEvent::KeyDown {
+            key: KeyCode::Space,
+            alt,
+        }),
         VK_ESCAPE => Some(WindowEvent::CloseRequested),
         _ => None,
     }
+}
+
+#[must_use]
+fn translate_wm_char(wparam: WPARAM) -> Option<WindowEvent> {
+    let code = u32::try_from(wparam).ok()?;
+    if code <= 0x20 {
+        return None;
+    }
+    let ch = char::from_u32(code)?;
+    if ch.is_control() {
+        return None;
+    }
+    Some(WindowEvent::TextInput { ch })
 }
 
 #[must_use]
@@ -1221,6 +1266,60 @@ mod tests {
                 alt: false,
             })
         );
+        assert_eq!(
+            translate_virtual_key(VK_TAB, false),
+            Some(WindowEvent::KeyDown {
+                key: KeyCode::Tab,
+                alt: false,
+            })
+        );
+        assert_eq!(
+            translate_virtual_key(VK_RETURN, false),
+            Some(WindowEvent::KeyDown {
+                key: KeyCode::Enter,
+                alt: false,
+            })
+        );
+        assert_eq!(
+            translate_virtual_key(VK_SPACE, false),
+            Some(WindowEvent::KeyDown {
+                key: KeyCode::Space,
+                alt: false,
+            })
+        );
+        assert_eq!(
+            translate_wm_char(b'A' as WPARAM),
+            Some(WindowEvent::TextInput { ch: 'A' })
+        );
+        assert_eq!(translate_wm_char(b' ' as WPARAM), None);
+        assert_eq!(translate_wm_char(0x08), None);
+        assert_eq!(
+            translate_virtual_key(VK_TAB, false),
+            Some(WindowEvent::KeyDown {
+                key: KeyCode::Tab,
+                alt: false,
+            })
+        );
+        assert_eq!(
+            translate_virtual_key(VK_RETURN, false),
+            Some(WindowEvent::KeyDown {
+                key: KeyCode::Enter,
+                alt: false,
+            })
+        );
+        assert_eq!(
+            translate_virtual_key(VK_SPACE, false),
+            Some(WindowEvent::KeyDown {
+                key: KeyCode::Space,
+                alt: false,
+            })
+        );
+        assert_eq!(
+            translate_wm_char(b'A' as WPARAM),
+            Some(WindowEvent::TextInput { ch: 'A' })
+        );
+        assert_eq!(translate_wm_char(b' ' as WPARAM), None);
+        assert_eq!(translate_wm_char(0x08), None);
         assert_eq!(translate_virtual_key(0x73 /* VK_F4 */, true), None);
     }
 

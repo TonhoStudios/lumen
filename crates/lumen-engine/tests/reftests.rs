@@ -7,14 +7,15 @@ use std::env;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::path::Path;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lumen_display::{Color, DisplayItem, Framebuffer};
 use lumen_dom::NodeKind;
 use lumen_engine::{
-    fnv1a_64, render_html_to_png, render_html_with_assets, render_url_to_png, NavigatorSession,
-    RenderOptions, RenderOutput,
+    fnv1a_64, render_html_to_png, render_html_with_assets, render_url_to_png, run_wpt_suite,
+    AccessibilityRole, NavigatorSession, RenderOptions, RenderOutput,
 };
 use lumen_error::{ErrorTier, ScopedThreadLogDir};
 use lumen_html::parse_html;
@@ -26,7 +27,7 @@ use lumen_layout::{LayoutImage, ViewportScroll};
 use lumen_limits::LimitKind;
 use lumen_raster_cpu::decode_png_basic;
 use lumen_window::{
-    CursorIcon, HeadlessWindow, MouseButton, WindowBackend, WindowConfig, WindowEvent,
+    CursorIcon, HeadlessWindow, KeyCode, MouseButton, WindowBackend, WindowConfig, WindowEvent,
 };
 
 const HTML_01: &str = include_str!("../../../tests/reftests/01_box_model.html");
@@ -44,6 +45,7 @@ const HTML_12: &str = include_str!("../../../tests/reftests/12_limit_stress_10k_
 const HTML_13: &str = include_str!("../../../tests/reftests/13_image_rendering.html");
 const HTML_14: &str = include_str!("../../../tests/reftests/14_scroll_and_links.html");
 const HTML_15: &str = include_str!("../../../tests/reftests/15_external_subresources.html");
+const HTML_16: &str = include_str!("../../../tests/reftests/16_grid_position_and_forms.html");
 
 fn render_verified_deterministic(name: &str, html: &str) -> RenderOutput {
     let options = RenderOptions::default();
@@ -828,4 +830,195 @@ fn reftest_15_external_subresources_over_http_and_origin_policy() {
     let stop_url = index_url.replace("/index.html", "/__stop");
     let _ = render_url_to_png(&stop_url, &options);
     let _ = server_handle.join();
+}
+
+#[test]
+fn reftest_16_grid_position_tables_forms_and_wpt_suite() {
+    let _log_guard = ScopedThreadLogDir::new_temp("reftest_16");
+    let options = RenderOptions {
+        width: 400,
+        height: 300,
+        ..RenderOptions::default()
+    };
+
+    let mut session = NavigatorSession::new(options);
+    let initial = session
+        .load_html_with_images(HTML_16, HashMap::new())
+        .expect("render 16_grid_position_and_forms");
+
+    // 1. Fixed header (#0f172a), CSS Grid tracks + sibling (+) selector, and z-index layering.
+    assert_eq!(
+        initial.framebuffer.pixel(350, 15),
+        Some([0x0f, 0x17, 0x2a, 255])
+    );
+    assert_eq!(
+        initial.framebuffer.pixel(60, 55),
+        Some([0x0e, 0xa5, 0xe9, 255])
+    );
+    assert_eq!(
+        initial.framebuffer.pixel(300, 55),
+        Some([0x22, 0xc5, 0x5e, 255])
+    );
+    assert_eq!(
+        initial.framebuffer.pixel(60, 95),
+        Some([0xf5, 0x9e, 0x0b, 255])
+    );
+    assert_eq!(
+        initial.framebuffer.pixel(25, 125),
+        Some([0x1d, 0x4e, 0xd8, 255])
+    );
+    assert_eq!(
+        initial.framebuffer.pixel(50, 140),
+        Some([0xef, 0x44, 0x44, 255])
+    );
+
+    // 2. Scroll by 100px: position: fixed header remains pinned at (350, 15), while flow scrolls.
+    let scrolled = session.scroll_by(0.0, 100.0).expect("scroll_by");
+    assert_eq!(
+        scrolled.framebuffer.pixel(350, 15),
+        Some([0x0f, 0x17, 0x2a, 255])
+    );
+    assert_ne!(
+        scrolled.framebuffer.pixel(60, 55),
+        Some([0x0e, 0xa5, 0xe9, 255])
+    );
+    let _ = session.scroll_by(0.0, -100.0).expect("reset scroll");
+
+    // 3. Accessibility tree contains table structure and interactive form controls.
+    let a11y_initial = session.accessibility_tree();
+    assert!(a11y_initial
+        .nodes
+        .iter()
+        .any(|n| n.role == AccessibilityRole::Table));
+    assert!(a11y_initial
+        .nodes
+        .iter()
+        .any(|n| n.role == AccessibilityRole::Row));
+    assert!(a11y_initial
+        .nodes
+        .iter()
+        .any(|n| n.role == AccessibilityRole::Cell));
+    let input_node = a11y_initial
+        .nodes
+        .iter()
+        .find(|n| n.role == AccessibilityRole::TextInput)
+        .expect("text input a11y node")
+        .clone();
+    let checkbox_node = a11y_initial
+        .nodes
+        .iter()
+        .find(|n| n.role == AccessibilityRole::Checkbox)
+        .expect("checkbox a11y node")
+        .clone();
+    assert!(a11y_initial
+        .nodes
+        .iter()
+        .any(|n| n.role == AccessibilityRole::Button));
+
+    // Unfocused text input uses #ffffff background.
+    let sample_x = (input_node.bounds.x + input_node.bounds.width - 10.0) as u32;
+    let sample_y = (input_node.bounds.y + 6.0) as u32;
+    let unfocused = session.last_output().expect("last output");
+    assert_eq!(
+        unfocused.framebuffer.pixel(sample_x, sample_y),
+        Some([0xff, 0xff, 0xff, 255])
+    );
+
+    // 4. Drive HeadlessWindow interaction: Tab -> type "Lumen" + Backspace -> Tab + Space.
+    let mut window = HeadlessWindow::new(WindowConfig {
+        title: "M4 Forms".to_string(),
+        width: 400,
+        height: 300,
+        limits: options.limits,
+    })
+    .expect("headless window");
+
+    // Step 4a: Tab focuses the text input and applies :focus (#dbeafe).
+    window.push_event(WindowEvent::KeyDown {
+        key: KeyCode::Tab,
+        alt: false,
+    });
+    let t_tab = Instant::now();
+    session.drive_window(&mut window).expect("drive Tab");
+    let tab_elapsed = t_tab.elapsed();
+    assert!(
+        tab_elapsed < Duration::from_millis(16),
+        "Tab focus-to-display-list latency exceeded 16ms: {tab_elapsed:?}"
+    );
+    let focused_output = session.last_output().expect("focused output");
+    assert_eq!(
+        focused_output.framebuffer.pixel(sample_x, sample_y),
+        Some([0xdb, 0xea, 0xfe, 255])
+    );
+
+    // Step 4b: Type "Lumen" then Backspace -> "Lume".
+    for ch in "Lumen".chars() {
+        window.push_event(WindowEvent::TextInput { ch });
+    }
+    window.push_event(WindowEvent::KeyDown {
+        key: KeyCode::Backspace,
+        alt: false,
+    });
+    let t_type = Instant::now();
+    session.drive_window(&mut window).expect("drive text input");
+    let type_elapsed = t_type.elapsed();
+    assert!(
+        type_elapsed < Duration::from_millis(16),
+        "Typing latency exceeded 16ms: {type_elapsed:?}"
+    );
+    assert_eq!(
+        session.input_value(input_node.node_id).as_deref(),
+        Some("Lume")
+    );
+
+    // Step 4c: Tab to checkbox and Space to toggle checked state.
+    window.push_event(WindowEvent::KeyDown {
+        key: KeyCode::Tab,
+        alt: false,
+    });
+    window.push_event(WindowEvent::KeyDown {
+        key: KeyCode::Space,
+        alt: false,
+    });
+    let t_check = Instant::now();
+    session
+        .drive_window(&mut window)
+        .expect("drive checkbox toggle");
+    let check_elapsed = t_check.elapsed();
+    assert!(
+        check_elapsed < Duration::from_millis(16),
+        "Checkbox toggle latency exceeded 16ms: {check_elapsed:?}"
+    );
+    assert!(session.is_checkbox_checked(checkbox_node.node_id));
+
+    let a11y_updated = session.accessibility_tree();
+    let updated_input = a11y_updated
+        .nodes
+        .iter()
+        .find(|n| n.node_id == input_node.node_id)
+        .expect("updated input a11y");
+    assert_eq!(updated_input.value.as_deref(), Some("Lume"));
+    let updated_checkbox = a11y_updated
+        .nodes
+        .iter()
+        .find(|n| n.node_id == checkbox_node.node_id)
+        .expect("updated checkbox a11y");
+    assert!(updated_checkbox.focused);
+    assert_eq!(updated_checkbox.checked, Some(true));
+
+    // 5. Run the complete offline WPT non-JS reftest suite (25/25 pairs).
+    let suites_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/wpt/suites");
+    let report = run_wpt_suite(&suites_dir).expect("run offline WPT suite");
+    assert_eq!(report.total_cases, 25);
+    assert_eq!(
+        report.total_passed,
+        25,
+        "failing WPT cases: {:?}",
+        report
+            .cases
+            .iter()
+            .filter(|c| !c.passed)
+            .map(|c| (&c.area, &c.name, c.diff_pixels, &c.error))
+            .collect::<Vec<_>>()
+    );
 }

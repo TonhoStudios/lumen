@@ -5,12 +5,14 @@
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
+use std::path::Path;
 use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use lumen_engine::{
-    fnv1a_64, render_html_to_png, render_url_to_png, NavigatorSession, RenderOptions,
+    fnv1a_64, render_html_to_png, render_url_to_png, render_wpt_json, render_wpt_markdown,
+    run_wpt_suite, NavigatorSession, RenderOptions,
 };
 use lumen_error::{install_panic_hook, record, ErrorTier, ScopedThreadLogDir, Subsystem};
 use lumen_limits::ResourceLimits;
@@ -40,6 +42,12 @@ enum CliCommand {
         iterations: usize,
         width: u32,
         height: u32,
+    },
+    Wpt {
+        suite_dir: String,
+        output_json: Option<String>,
+        output_md: Option<String>,
+        strict: bool,
     },
 }
 
@@ -81,6 +89,17 @@ fn run(args: &[String]) -> Result<(), String> {
             width,
             height,
         } => run_bench(iterations, width, height),
+        CliCommand::Wpt {
+            suite_dir,
+            output_json,
+            output_md,
+            strict,
+        } => run_wpt(
+            &suite_dir,
+            output_json.as_deref(),
+            output_md.as_deref(),
+            strict,
+        ),
     }
 }
 
@@ -95,6 +114,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
         "render" => parse_render_args(&args[1..]),
         "open" => parse_open_args(&args[1..]),
         "bench" => parse_bench_args(&args[1..]),
+        "wpt" => parse_wpt_args(&args[1..]),
         other => Err(format!("unknown subcommand '{other}' (see --help)")),
     }
 }
@@ -229,6 +249,63 @@ fn parse_bench_args(args: &[String]) -> Result<CliCommand, String> {
         iterations,
         width,
         height,
+    })
+}
+
+fn parse_wpt_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut suite_dir = "tests/wpt/suites".to_string();
+    let mut output_json: Option<String> = None;
+    let mut output_md: Option<String> = None;
+    let mut strict = false;
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg == "--help" || arg == "-h" {
+            return Ok(CliCommand::Help);
+        }
+        if arg == "--suite" {
+            suite_dir = args
+                .get(idx + 1)
+                .ok_or("missing value for --suite")?
+                .clone();
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--suite=") {
+            suite_dir = val.to_string();
+            idx += 1;
+        } else if arg == "--output-json" {
+            output_json = Some(
+                args.get(idx + 1)
+                    .ok_or("missing value for --output-json")?
+                    .clone(),
+            );
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--output-json=") {
+            output_json = Some(val.to_string());
+            idx += 1;
+        } else if arg == "--output-md" {
+            output_md = Some(
+                args.get(idx + 1)
+                    .ok_or("missing value for --output-md")?
+                    .clone(),
+            );
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--output-md=") {
+            output_md = Some(val.to_string());
+            idx += 1;
+        } else if arg == "--strict" {
+            strict = true;
+            idx += 1;
+        } else {
+            return Err(format!("unknown argument '{arg}' for 'wpt'"));
+        }
+    }
+
+    Ok(CliCommand::Wpt {
+        suite_dir,
+        output_json,
+        output_md,
+        strict,
     })
 }
 
@@ -448,6 +525,60 @@ fn run_bench(iterations: usize, width: u32, height: u32) -> Result<(), String> {
     println!("  rss:               {rss}");
 
     Ok(())
+}
+
+fn run_wpt(
+    suite_dir: &str,
+    output_json: Option<&str>,
+    output_md: Option<&str>,
+    strict: bool,
+) -> Result<(), String> {
+    let report = run_wpt_suite(Path::new(suite_dir))?;
+    println!(
+        "Lumen WPT Non-JS Reftest Suite (v{}, {}x{}): {}/{} passed ({:.2}%)",
+        report.engine_version,
+        report.viewport_width,
+        report.viewport_height,
+        report.total_passed,
+        report.total_cases,
+        report.overall_pass_rate_percent
+    );
+    for area in &report.areas {
+        println!(
+            "  {:<16} {}/{} ({:.2}%)",
+            area.area, area.passed, area.total, area.pass_rate_percent
+        );
+    }
+
+    if let Some(json_path) = output_json {
+        write_wpt_report_file(json_path, &render_wpt_json(&report))?;
+        println!("Wrote JSON dashboard -> {json_path}");
+    }
+    if let Some(md_path) = output_md {
+        write_wpt_report_file(md_path, &render_wpt_markdown(&report))?;
+        println!("Wrote Markdown dashboard -> {md_path}");
+    }
+
+    if strict && report.total_passed != report.total_cases {
+        return Err(format!(
+            "WPT strict check failed: {}/{} passed",
+            report.total_passed, report.total_cases
+        ));
+    }
+    Ok(())
+}
+
+fn write_wpt_report_file(path: &str, contents: &str) -> Result<(), String> {
+    let p = Path::new(path);
+    if let Some(parent) = p.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|err| {
+            format!(
+                "cannot create parent directory '{}': {err}",
+                parent.display()
+            )
+        })?;
+    }
+    fs::write(p, contents).map_err(|err| format!("cannot write '{}': {err}", p.display()))
 }
 
 fn compute_median_ms(sorted_micros: &[u128]) -> f64 {
@@ -745,6 +876,7 @@ USAGE:
   lumen-cli render <input.html|url> <output.png> [--width <W>] [--height <H>]
   lumen-cli open <input.html|url> [--width <W>] [--height <H>]
   lumen-cli bench [--iterations <N>] [--width <W>] [--height <H>]
+  lumen-cli wpt [--suite <dir>] [--output-json <path>] [--output-md <path>] [--strict]
   lumen-cli --help | -h
   lumen-cli --version | -V"
     );
@@ -809,6 +941,26 @@ mod tests {
         assert!(looks_like_url("file:///tmp/a.html"));
         assert!(!looks_like_url("tests/reftests/01_box_model.html"));
         assert!(!looks_like_url(r"C:\webmotor\index.html"));
+
+        let wpt_args = vec_args(&[
+            "wpt",
+            "--suite",
+            "tests/wpt/suites",
+            "--output-json=tests/wpt/dashboard.json",
+            "--output-md",
+            "tests/wpt/dashboard.md",
+            "--strict",
+        ]);
+        assert_eq!(
+            parse_cli_args(&wpt_args),
+            Ok(CliCommand::Wpt {
+                suite_dir: "tests/wpt/suites".to_string(),
+                output_json: Some("tests/wpt/dashboard.json".to_string()),
+                output_md: Some("tests/wpt/dashboard.md".to_string()),
+                strict: true,
+            })
+        );
+        assert!(parse_cli_args(&vec_args(&["wpt", "--output-json"])).is_err());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # `unsafe` Code Audit
 
-Lumen isolates memory-unsafe system boundaries from all parsing, styling, layout, rasterization, networking policy, and IPC logic. Across the **15** workspace crates, **14 crates enforce `#![forbid(unsafe_code)]`**, and all repository-authored `unsafe` code resides exclusively inside **`crates/lumen-window/src/win32.rs`** (compiled only under `#[cfg(target_os = "windows")]`). External TLS cryptographic primitives (`ring`) introduced in Milestone 3 are confined strictly behind the `lumen-net` network boundary and are never linked into core content parsers.
+Lumen isolates memory-unsafe system boundaries from all parsing, styling, layout, form handling, accessibility export, rasterization, networking policy, WPT testing, and IPC logic. Across the **15** workspace crates, **14 crates enforce `#![forbid(unsafe_code)]`**, and all repository-authored `unsafe` code resides exclusively inside **`crates/lumen-window/src/win32.rs`** (compiled only under `#[cfg(target_os = "windows")]`). External TLS cryptographic primitives (`ring`) introduced in Milestone 3 are confined strictly behind the `lumen-net` network boundary and are never linked into core content parsers. Milestone 4 (`v0.4.0`) introduces **`0` new `unsafe` blocks** and **`0` new FFI declarations** across the entire workspace.
 
 ---
 
@@ -8,31 +8,31 @@ Lumen isolates memory-unsafe system boundaries from all parsing, styling, layout
 
 | Crate | `unsafe` Policy | `unsafe` Blocks | Notes |
 | :--- | :--- | :---: | :--- |
-| `lumen-limits` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Hard resource ceilings and checked integer bounds |
+| `lumen-limits` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Hard resource ceilings (`max_grid_tracks`, `max_accessibility_nodes`, `max_form_text_bytes`, etc.) and checked integer bounds |
 | `lumen-error` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Four-tier JSONL logging and credential redaction |
 | `lumen-dom` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Flat `u32` arena DOM and string interning |
 | `lumen-html` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | HTML5 tokenizer and tree builder |
-| `lumen-css` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | CSS tokenizer, selector matcher, cascade |
+| `lumen-css` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | CSS tokenizer, expanded selector matcher, cascade, Grid/table/positioning styles |
 | `lumen-font` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Pure-Rust bounds-checked TrueType/OpenType parser |
-| `lumen-layout` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Block, inline, and flexbox layout engine |
+| `lumen-layout` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Block, inline, flexbox, CSS Grid, `<table>`, positioned/`z-index`, form controls, and accessibility tree layout engine (`0` `unsafe` in M4) |
 | `lumen-display` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Flat `DisplayList`, binary codec, and `Framebuffer` |
 | `lumen-raster-cpu` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Deterministic CPU 2D RGBA8 rasterizer and PNG encoder |
-| `lumen-ipc` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Typed bounded IPC framing and `InProcessChannel` |
+| `lumen-ipc` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Typed bounded IPC framing (including `KeyInput`, `TextInput`, `FocusNode`) and `InProcessChannel` |
 | `lumen-image` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Bounded image decoding and Zlib/DEFLATE inflation |
 | `lumen-net` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Bounded HTTP/1.1 + `rustls` TLS transport and URL/origin policy; all Lumen-authored Rust code has `0` `unsafe` blocks (external `ring` crypto lives behind this boundary; see Section 5) |
-| `lumen-engine` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | End-to-end document pipeline orchestration |
-| `lumen-cli` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | CLI driver and benchmarks |
-| `lumen-window` | `#![deny(unsafe_code)]` at crate root; isolated in `win32.rs` | Win32 only | See module breakdown below |
+| `lumen-engine` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | End-to-end document pipeline orchestration, form/focus session handling, accessibility export, and WPT reftest comparison |
+| `lumen-cli` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | CLI driver (`render`, `open`, `bench`, and WPT reftest runner `wpt`) |
+| `lumen-window` | `#![deny(unsafe_code)]` at crate root; isolated in `win32.rs` | Win32 only | See module breakdown below; M4 focus/text/key extensions add `0` `unsafe` blocks |
 
 ### `lumen-window` Module Breakdown
 
 | Module | `unsafe` Policy | `unsafe` Blocks | Purpose |
 | :--- | :--- | :---: | :--- |
-| `crates/lumen-window/src/lib.rs` | `#![deny(unsafe_code)]` | `0` | Public traits/types, `NativeWindow` dispatch, framebuffer validation |
+| `crates/lumen-window/src/lib.rs` | `#![deny(unsafe_code)]` | `0` | Public traits/types (`KeyCode`, `WindowEvent` including `TextInput` and `FocusChanged`), `NativeWindow` dispatch, framebuffer validation |
 | `crates/lumen-window/src/headless.rs` | `#![forbid(unsafe_code)]` | `0` | In-memory headless window backend for tests |
-| `crates/lumen-window/src/x11_proto.rs` | `#![forbid(unsafe_code)]` | `0` | Pure-Rust X11 wire-protocol parser, encoder, and event decoder |
+| `crates/lumen-window/src/x11_proto.rs` | `#![forbid(unsafe_code)]` | `0` | Pure-Rust X11 wire-protocol parser, encoder, and event decoder (including `FocusIn`/`FocusOut` and keyboard/printable character translation) |
 | `crates/lumen-window/src/x11.rs` | `#![forbid(unsafe_code)]` | `0` | Linux X11 client directly over `std::os::unix::net::UnixStream` |
-| `crates/lumen-window/src/win32.rs` | `#![allow(unsafe_code)]` (`#[cfg(target_os = "windows")]`) | Audited below | Windows Win32 `HWND` windowing and GDI `StretchDIBits` blitting |
+| `crates/lumen-window/src/win32.rs` | `#![allow(unsafe_code)]` (`#[cfg(target_os = "windows")]`) | Audited below | Windows Win32 `HWND` windowing and GDI `StretchDIBits` blitting; M4 `WM_SETFOCUS`/`WM_KILLFOCUS`/`WM_CHAR` and `VK_TAB`/`VK_RETURN`/`VK_SPACE` handlers are 100% safe Rust (`0` new `unsafe` blocks or FFI imports) |
 
 ---
 
