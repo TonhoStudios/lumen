@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Reftest 01: Box Model (content-box vs border-box)</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background-color: #ffffff;
+    }
+    .content-box {
+      box-sizing: content-box;
+      width: 100px;
+      height: 60px;
+      padding: 10px;
+      border: 10px solid #0000ff;
+      background-color: #ff0000;
+      margin: 0;
+    }
+    .border-box {
+      box-sizing: border-box;
+      width: 100px;
+      height: 60px;
+      padding: 10px;
+      border: 10px solid #008000;
+      background-color: #ffff00;
+      margin: 0;
+    }
+  </style>
+</head>
+<body>
+  <div id="cb" class="content-box"></div>
+  <div id="bb" class="border-box"></div>
+</body>
+</html>

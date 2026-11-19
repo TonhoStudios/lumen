@@ -1,0 +1,689 @@
+#![forbid(unsafe_code)]
+
+//! Command-line interface for Lumen headless rendering and benchmarks.
+
+use std::env;
+use std::fmt::Write as _;
+use std::fs;
+use std::process::ExitCode;
+use std::time::Instant;
+
+use lumen_engine::{fnv1a_64, render_html_to_png, RenderOptions};
+use lumen_error::{install_panic_hook, record, ErrorTier, ScopedThreadLogDir, Subsystem};
+use lumen_limits::ResourceLimits;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const DEFAULT_WARMUPS: usize = 3;
+const DEFAULT_ITERATIONS: usize = 20;
+const TARGET_MEDIAN_MS: f64 = 15.0;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CliCommand {
+    Help,
+    Version,
+    Render {
+        input: String,
+        output: String,
+        width: u32,
+        height: u32,
+    },
+    Bench {
+        iterations: usize,
+        width: u32,
+        height: u32,
+    },
+}
+
+fn main() -> ExitCode {
+    install_panic_hook();
+    let args: Vec<String> = env::args().collect();
+    match run(&args[1..]) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    match parse_cli_args(args)? {
+        CliCommand::Help => {
+            print_help();
+            Ok(())
+        }
+        CliCommand::Version => {
+            println!("lumen-cli {VERSION}");
+            Ok(())
+        }
+        CliCommand::Render {
+            input,
+            output,
+            width,
+            height,
+        } => run_render(&input, &output, width, height),
+        CliCommand::Bench {
+            iterations,
+            width,
+            height,
+        } => run_bench(iterations, width, height),
+    }
+}
+
+fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
+    let Some(first) = args.first() else {
+        return Err("missing subcommand; run 'lumen-cli --help' for usage".to_string());
+    };
+
+    match first.as_str() {
+        "--help" | "-h" | "help" => Ok(CliCommand::Help),
+        "--version" | "-V" => Ok(CliCommand::Version),
+        "render" => parse_render_args(&args[1..]),
+        "bench" => parse_bench_args(&args[1..]),
+        other => Err(format!("unknown subcommand '{other}' (see --help)")),
+    }
+}
+
+fn parse_render_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut width = 800u32;
+    let mut height = 600u32;
+    let mut positional: Vec<String> = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg == "--help" || arg == "-h" {
+            return Ok(CliCommand::Help);
+        }
+        if arg == "--width" {
+            let val = args.get(idx + 1).ok_or("missing value for --width")?;
+            width = parse_positive_u32(val, "--width")?;
+            idx += 2;
+        } else if arg == "--height" {
+            let val = args.get(idx + 1).ok_or("missing value for --height")?;
+            height = parse_positive_u32(val, "--height")?;
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--width=") {
+            width = parse_positive_u32(val, "--width")?;
+            idx += 1;
+        } else if let Some(val) = arg.strip_prefix("--height=") {
+            height = parse_positive_u32(val, "--height")?;
+            idx += 1;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag '{arg}' for 'render'"));
+        } else {
+            positional.push(arg.clone());
+            idx += 1;
+        }
+    }
+
+    if positional.len() != 2 {
+        return Err("render requires <input.html> <output.png> (see --help)".to_string());
+    }
+
+    Ok(CliCommand::Render {
+        input: positional.remove(0),
+        output: positional.remove(0),
+        width,
+        height,
+    })
+}
+
+fn parse_bench_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut iterations = DEFAULT_ITERATIONS;
+    let mut width = 800u32;
+    let mut height = 600u32;
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg == "--help" || arg == "-h" {
+            return Ok(CliCommand::Help);
+        }
+        if arg == "--iterations" {
+            let val = args.get(idx + 1).ok_or("missing value for --iterations")?;
+            iterations = parse_positive_usize(val, "--iterations")?;
+            idx += 2;
+        } else if arg == "--width" {
+            let val = args.get(idx + 1).ok_or("missing value for --width")?;
+            width = parse_positive_u32(val, "--width")?;
+            idx += 2;
+        } else if arg == "--height" {
+            let val = args.get(idx + 1).ok_or("missing value for --height")?;
+            height = parse_positive_u32(val, "--height")?;
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--iterations=") {
+            iterations = parse_positive_usize(val, "--iterations")?;
+            idx += 1;
+        } else if let Some(val) = arg.strip_prefix("--width=") {
+            width = parse_positive_u32(val, "--width")?;
+            idx += 1;
+        } else if let Some(val) = arg.strip_prefix("--height=") {
+            height = parse_positive_u32(val, "--height")?;
+            idx += 1;
+        } else {
+            return Err(format!("unknown argument '{arg}' for 'bench'"));
+        }
+    }
+
+    Ok(CliCommand::Bench {
+        iterations,
+        width,
+        height,
+    })
+}
+
+fn parse_positive_u32(raw: &str, flag: &str) -> Result<u32, String> {
+    let val = raw
+        .parse::<u32>()
+        .map_err(|_| format!("invalid integer '{raw}' for {flag}"))?;
+    if val == 0 {
+        return Err(format!("{flag} must be greater than zero"));
+    }
+    Ok(val)
+}
+
+fn parse_positive_usize(raw: &str, flag: &str) -> Result<usize, String> {
+    let val = raw
+        .parse::<usize>()
+        .map_err(|_| format!("invalid positive integer '{raw}' for {flag}"))?;
+    if val == 0 {
+        return Err(format!("{flag} must be greater than zero"));
+    }
+    Ok(val)
+}
+
+fn run_render(input: &str, output: &str, width: u32, height: u32) -> Result<(), String> {
+    let html = match fs::read_to_string(input) {
+        Ok(text) => text,
+        Err(err) => {
+            let recorded = record(
+                ErrorTier::Medium,
+                Subsystem::Cli,
+                "CLI_READ_FAILED",
+                format!("failed to read input HTML: {err}"),
+            );
+            return Err(format!("cannot read '{input}': {recorded}"));
+        }
+    };
+
+    let options = RenderOptions {
+        width,
+        height,
+        limits: ResourceLimits::default(),
+    };
+    let rendered = match render_html_to_png(&html, &options) {
+        Ok(out) => out,
+        Err(err) => return Err(format!("failed to render '{input}': {err}")),
+    };
+
+    if let Err(err) = fs::write(output, &rendered.png_data) {
+        let recorded = record(
+            ErrorTier::Medium,
+            Subsystem::Cli,
+            "CLI_WRITE_FAILED",
+            format!("failed to write output PNG: {err}"),
+        );
+        return Err(format!("cannot write '{output}': {recorded}"));
+    }
+
+    let ms = rendered.metrics.elapsed_micros as f64 / 1000.0;
+    let nodes = rendered.metrics.dom_nodes;
+    let boxes = rendered.metrics.layout_boxes;
+    let png_bytes = rendered.metrics.png_bytes;
+    println!(
+        "Rendered {input} -> {output} \
+         ({width}x{height}, {ms:.3} ms, {nodes} nodes, {boxes} boxes, {png_bytes} bytes)"
+    );
+    if !rendered.warnings.is_empty() {
+        println!("Warnings: {}", rendered.warnings.len());
+    }
+    Ok(())
+}
+
+fn run_bench(iterations: usize, width: u32, height: u32) -> Result<(), String> {
+    let _log_scope = ScopedThreadLogDir::new_temp("lumen_cli_bench");
+    let html = build_benchmark_html();
+    let options = RenderOptions {
+        width,
+        height,
+        limits: ResourceLimits::default(),
+    };
+
+    for _ in 0..DEFAULT_WARMUPS {
+        if let Err(err) = render_html_to_png(&html, &options) {
+            return Err(format!("benchmark warmup failed: {err}"));
+        }
+    }
+
+    let mut timings_micros = Vec::with_capacity(iterations);
+    let mut reference_hash = None;
+    let mut last_metrics = None;
+    let mut last_fb_bytes = 0usize;
+    let mut warning_count = 0usize;
+
+    for run_idx in 0..iterations {
+        let start = Instant::now();
+        let out = match render_html_to_png(&html, &options) {
+            Ok(out) => out,
+            Err(err) => return Err(format!("benchmark iteration {} failed: {err}", run_idx + 1)),
+        };
+        let elapsed = start.elapsed().as_micros();
+        let hash = fnv1a_64(&out.png_data);
+        if let Some(expected) = reference_hash {
+            if hash != expected {
+                let run_num = run_idx + 1;
+                return Err(format!(
+                    "non-deterministic PNG hash at iteration {run_num}: \
+                     0x{hash:016x} != 0x{expected:016x}"
+                ));
+            }
+        } else {
+            reference_hash = Some(hash);
+        }
+        timings_micros.push(elapsed);
+        last_metrics = Some(out.metrics);
+        last_fb_bytes = out.framebuffer.pixels.len();
+        warning_count = out.warnings.len();
+    }
+
+    let html_len = html.len();
+    println!(
+        "Lumen Benchmark ({width}x{height}, {html_len} bytes HTML+CSS, \
+         {DEFAULT_WARMUPS} warmups, {iterations} runs)"
+    );
+    for (idx, micros) in timings_micros.iter().enumerate() {
+        let ms = *micros as f64 / 1000.0;
+        let run_num = idx + 1;
+        println!("  run {run_num:>2}: {ms:.3} ms");
+    }
+
+    let mut sorted = timings_micros;
+    sorted.sort_unstable();
+    let min_ms = sorted[0] as f64 / 1000.0;
+    let max_ms = sorted[sorted.len() - 1] as f64 / 1000.0;
+    let median_ms = compute_median_ms(&sorted);
+    let total_micros: u128 = sorted.iter().sum();
+    let avg_ms = (total_micros as f64) / (iterations as f64) / 1000.0;
+    let metrics = last_metrics.unwrap_or_default();
+    let hash = reference_hash.unwrap_or(0);
+    let rss = read_rss_summary();
+    let budget_status = if median_ms < TARGET_MEDIAN_MS {
+        "PASS"
+    } else {
+        "OVER_BUDGET"
+    };
+
+    println!("Summary:");
+    println!("  min:    {min_ms:.3} ms");
+    println!("  median: {median_ms:.3} ms");
+    println!("  avg:    {avg_ms:.3} ms");
+    println!("  max:    {max_ms:.3} ms");
+    println!("  target (< {TARGET_MEDIAN_MS:.1} ms): {budget_status}");
+    println!("Metrics:");
+    println!("  dom_nodes:         {}", metrics.dom_nodes);
+    println!("  layout_boxes:      {}", metrics.layout_boxes);
+    println!("  display_items:     {}", metrics.display_items);
+    println!("  positioned_glyphs: {}", metrics.positioned_glyphs);
+    println!("  ipc_frame_bytes:   {}", metrics.ipc_frame_bytes);
+    println!("  framebuffer_bytes: {last_fb_bytes}");
+    println!("  png_bytes:         {}", metrics.png_bytes);
+    println!("  warnings:          {warning_count}");
+    println!("  png_fnv1a_64:      0x{hash:016x}");
+    println!("  rss:               {rss}");
+
+    Ok(())
+}
+
+fn compute_median_ms(sorted_micros: &[u128]) -> f64 {
+    let n = sorted_micros.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n.is_multiple_of(2) {
+        let sum = sorted_micros[n / 2 - 1] + sorted_micros[n / 2];
+        (sum as f64) / 2000.0
+    } else {
+        (sorted_micros[n / 2] as f64) / 1000.0
+    }
+}
+
+fn build_benchmark_html() -> String {
+    let mut html = String::with_capacity(32 * 1024);
+    html.push_str(
+        r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Lumen Engine Reference Benchmark</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    background-color: #f1f5f9;
+    color: #0f172a;
+    font-size: 14px;
+    line-height: 20px;
+  }
+  .site-header {
+    display: flex;
+    flex-direction: row;
+    justify-content: space-between;
+    align-items: center;
+    padding: 12px 20px;
+    background-color: #0f172a;
+    color: #f8fafc;
+    border-bottom: 2px solid #1e293b;
+  }
+  .brand-group {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 10px;
+  }
+  .brand-mark {
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    background-color: #38bdf8;
+  }
+  .brand-title {
+    font-size: 18px;
+    font-weight: 700;
+    color: #f8fafc;
+  }
+  .main-nav {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 12px;
+  }
+  .nav-link {
+    padding: 4px 10px;
+    border-radius: 6px;
+    background-color: #1e293b;
+    color: #e2e8f0;
+    font-size: 12px;
+  }
+  .nav-link-active {
+    background-color: #0284c7;
+    color: #ffffff;
+    font-weight: 700;
+  }
+  .hero-banner {
+    margin: 12px 20px;
+    padding: 14px 18px;
+    border-radius: 10px;
+    border: 1px solid #cbd5e1;
+    background-color: #ffffff;
+  }
+  .hero-heading {
+    margin: 0 0 6px 0;
+    font-size: 20px;
+    font-weight: 700;
+    color: #0f172a;
+  }
+  .hero-copy {
+    margin: 0;
+    font-size: 13px;
+    line-height: 19px;
+    color: #475569;
+  }
+  .card-grid {
+    display: flex;
+    flex-direction: row;
+    flex-wrap: wrap;
+    gap: 12px;
+    padding: 0 20px 16px 20px;
+  }
+  .card {
+    box-sizing: border-box;
+    width: 244px;
+    padding: 12px;
+    border-radius: 8px;
+    border: 1px solid #cbd5e1;
+    background-color: #ffffff;
+  }
+  .card-muted {
+    opacity: 0.88;
+  }
+  .card-head {
+    display: flex;
+    flex-direction: row;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 6px;
+  }
+  .badge {
+    padding: 2px 8px;
+    border-radius: 4px;
+    background-color: #dbeafe;
+    color: #1d4ed8;
+    font-size: 11px;
+    font-weight: 700;
+  }
+  .code-pill {
+    font-size: 11px;
+    color: #64748b;
+  }
+  .card-title {
+    margin: 0 0 4px 0;
+    font-size: 15px;
+    font-weight: 700;
+    color: #0f172a;
+  }
+  .card-body {
+    margin: 0 0 8px 0;
+    font-size: 12px;
+    line-height: 17px;
+    color: #475569;
+  }
+  .card-foot {
+    display: flex;
+    flex-direction: row;
+    justify-content: space-between;
+    font-size: 11px;
+    color: #64748b;
+    opacity: 0.85;
+  }
+  .site-footer {
+    padding: 12px 20px;
+    background-color: #e2e8f0;
+    color: #334155;
+    font-size: 12px;
+    text-align: center;
+    opacity: 0.92;
+  }
+</style>
+</head>
+<body>
+  <header class="site-header">
+    <div class="brand-group">
+      <div class="brand-mark"></div>
+      <div class="brand-title">Lumen Renderer</div>
+    </div>
+    <nav class="main-nav">
+      <span class="nav-link nav-link-active">Overview</span>
+      <span class="nav-link">Layout</span>
+      <span class="nav-link">Cascade</span>
+      <span class="nav-link">Raster</span>
+      <span class="nav-link">Security</span>
+    </nav>
+  </header>
+  <section class="hero-banner">
+    <h1 class="hero-heading">Deterministic Safe Web Rendering Pipeline</h1>
+    <p class="hero-copy">
+      Measuring bounded DOM construction, CSS cascade, glyph shaping, flexbox wrapping,
+      rounded borders, alpha blending, and PNG encoding across repeated frames.
+    </p>
+  </section>
+  <main class="card-grid">
+"#,
+    );
+
+    const MODULES: [(&str, &str, &str); 6] = [
+        (
+            "DOM",
+            "Arena Node Storage",
+            "Contiguous u32-indexed DOM nodes prevent recursive drop stack overflow.",
+        ),
+        (
+            "CSS",
+            "Cascade Resolution",
+            "Specificity rules, inheritance chains, and shorthands compute styles.",
+        ),
+        (
+            "FONT",
+            "TrueType Metrics",
+            "Bounds-checked SFNT tables provide glyph advances and coverage masks.",
+        ),
+        (
+            "LAYOUT",
+            "Flexbox Geometry",
+            "Block flow, margin collapsing, and flex-wrap lines compute exact boxes.",
+        ),
+        (
+            "IPC",
+            "Framed Transport",
+            "Length-prefixed LIPC envelopes isolate host rendering from content.",
+        ),
+        (
+            "RASTER",
+            "RGBA8 Compositor",
+            "Clip stacks, rounded corners, opacity layers, and PNG stay deterministic.",
+        ),
+    ];
+
+    for idx in 0..54usize {
+        let (badge, title, desc) = MODULES[idx % MODULES.len()];
+        let muted = if idx.is_multiple_of(4) {
+            " card-muted"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            html,
+            "    <article class=\"card{muted}\" id=\"module-{idx:02}\" \
+             data-subsystem=\"{badge}\" data-slot=\"{idx}\">\
+             <div class=\"card-head\"><span class=\"badge\">{badge}</span>\
+             <span class=\"code-pill\">MOD-{idx:02}</span></div>\
+             <h3 class=\"card-title\">{title} #{idx:02}</h3>\
+             <p class=\"card-body\">{desc} Iteration check confirms bounded execution \
+             under strict resource limits.</p>\
+             <div class=\"card-foot\"><span>Tier: Safe</span><span>Budget: Enforced</span></div>\
+             </article>"
+        );
+    }
+
+    html.push_str(
+        r#"  </main>
+  <footer class="site-footer">
+    Lumen Engine Milestone 1 Benchmark Fixture — Pure Rust, Zero Unsafe, Deterministic Output
+  </footer>
+</body>
+</html>
+"#,
+    );
+    html
+}
+
+#[cfg(target_os = "linux")]
+fn read_rss_summary() -> String {
+    let Ok(status) = fs::read_to_string("/proc/self/status") else {
+        return "unavailable".to_string();
+    };
+    let mut vm_rss = None;
+    let mut vm_hwm = None;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            vm_rss = parse_proc_kib(rest);
+        } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+            vm_hwm = parse_proc_kib(rest);
+        }
+    }
+    match (vm_rss, vm_hwm) {
+        (Some(rss), Some(hwm)) => format!(
+            "{:.2} MiB (peak {:.2} MiB)",
+            rss as f64 / 1024.0,
+            hwm as f64 / 1024.0
+        ),
+        (Some(rss), None) => format!("{:.2} MiB", rss as f64 / 1024.0),
+        _ => "unavailable".to_string(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_kib(raw: &str) -> Option<u64> {
+    raw.split_whitespace().next()?.parse::<u64>().ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_rss_summary() -> String {
+    "N/A (std-only build on this OS)".to_string()
+}
+
+fn print_help() {
+    println!(
+        "lumen-cli {VERSION} — Headless Lumen rendering & benchmark tool
+
+USAGE:
+  lumen-cli render <input.html> <output.png> [--width <W>] [--height <H>]
+  lumen-cli bench [--iterations <N>] [--width <W>] [--height <H>]
+  lumen-cli --help | -h
+  lumen-cli --version | -V"
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vec_args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn parses_render_and_bench_cli_arguments() {
+        let render_args = vec_args(&["render", "in.html", "out.png", "--width", "1024"]);
+        let render_cmd = parse_cli_args(&render_args).expect("valid render args");
+        assert_eq!(
+            render_cmd,
+            CliCommand::Render {
+                input: "in.html".to_string(),
+                output: "out.png".to_string(),
+                width: 1024,
+                height: 600,
+            }
+        );
+
+        let bench_args = vec_args(&["bench", "--iterations=10", "--height", "480"]);
+        let bench_cmd = parse_cli_args(&bench_args).expect("valid bench args");
+        assert_eq!(
+            bench_cmd,
+            CliCommand::Bench {
+                iterations: 10,
+                width: 800,
+                height: 480,
+            }
+        );
+
+        assert_eq!(parse_cli_args(&vec_args(&["--help"])), Ok(CliCommand::Help));
+        let ver_args = vec_args(&["--version"]);
+        assert_eq!(parse_cli_args(&ver_args), Ok(CliCommand::Version));
+        assert!(parse_cli_args(&vec_args(&["render", "only_one.html"])).is_err());
+        assert!(parse_cli_args(&vec_args(&["bench", "--iterations", "0"])).is_err());
+        let bad_w = vec_args(&["render", "a.html", "b.png", "--width", "0"]);
+        assert!(parse_cli_args(&bad_w).is_err());
+    }
+
+    #[test]
+    fn benchmark_html_meets_target_size_and_renders_cleanly() {
+        let _log_scope = ScopedThreadLogDir::new_temp("cli_bench_fixture");
+        let html = build_benchmark_html();
+        assert!((20_000..=50_000).contains(&html.len()));
+
+        let out = render_html_to_png(&html, &RenderOptions::default()).expect("bench fixture");
+        assert!(out.warnings.is_empty());
+        assert!(!out.png_data.is_empty());
+    }
+}

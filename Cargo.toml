@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lumen-limits",
+    "crates/lumen-error",
+    "crates/lumen-dom",
+    "crates/lumen-html",
+    "crates/lumen-css",
+    "crates/lumen-font",
+    "crates/lumen-layout",
+    "crates/lumen-display",
+    "crates/lumen-raster-cpu",
+    "crates/lumen-ipc",
+    "crates/lumen-engine",
+    "crates/lumen-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -3,8 +3,11 @@
 **/*.rs.bk
 *.pdb
 
-# Strategic / local working decision draft (ignored per user request)
-docs/pt/decisoes/0001-estrategia-motor.md
+# Strategic / local working decision documents (ignored per user request)
+docs/pt/
+docs/en/decisions/
+docs/pt-BR/decisions/
+docs/pt-BR/decisoes/
 
 # Security & sensitive files (Zero-Leak Policy)
 .env

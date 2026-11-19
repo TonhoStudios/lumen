@@ -1,0 +1,13 @@
+[package]
+name = "lumen-ipc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lumen-limits = { path = "../lumen-limits" }
+lumen-error = { path = "../lumen-error" }
+lumen-display = { path = "../lumen-display" }
+
+[lints]
+workspace = true

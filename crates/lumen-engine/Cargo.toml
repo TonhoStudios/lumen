@@ -1,0 +1,20 @@
+[package]
+name = "lumen-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lumen-limits = { path = "../lumen-limits" }
+lumen-error = { path = "../lumen-error" }
+lumen-dom = { path = "../lumen-dom" }
+lumen-html = { path = "../lumen-html" }
+lumen-css = { path = "../lumen-css" }
+lumen-font = { path = "../lumen-font" }
+lumen-layout = { path = "../lumen-layout" }
+lumen-display = { path = "../lumen-display" }
+lumen-raster-cpu = { path = "../lumen-raster-cpu" }
+lumen-ipc = { path = "../lumen-ipc" }
+
+[lints]
+workspace = true

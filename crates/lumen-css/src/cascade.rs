@@ -1,0 +1,2393 @@
+#![forbid(unsafe_code)]
+
+//! CSS cascade, specificity, `!important`, unit resolution, shorthands, and inheritance.
+
+use lumen_dom::Document;
+use lumen_error::{ErrorTier, LumenError, Subsystem};
+use lumen_limits::{check_limit, LimitKind, LimitViolation, ResourceLimits};
+
+use crate::parser::{
+    parse_color, parse_f32_finite, parse_inline_declarations, parse_length,
+    record_unknown_property, split_top_level_whitespace, ColorValue, CssLength,
+};
+use crate::selectors::DomView;
+use crate::types::{
+    AlignItems, AutoEdges, BoxSizing, ColorRgba, ComputedStyle, CornerRadii, Declaration,
+    Dimension, Display, Edges, FlexDirection, FlexWrap, JustifyContent, Overflow, Specificity,
+    Stylesheet, TextAlign,
+};
+use crate::ua::default_ua_stylesheet;
+
+const PROP_COUNT: usize = 47;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CascadeOrigin {
+    UaNormal = 0,
+    AuthorNormal = 1,
+    InlineNormal = 2,
+    AuthorImportant = 3,
+    InlineImportant = 4,
+    UaImportant = 5,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Priority {
+    origin: CascadeOrigin,
+    specificity: Specificity,
+    order: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+enum PropertyId {
+    Display = 0,
+    BoxSizing,
+    Width,
+    Height,
+    MinWidth,
+    MinHeight,
+    MaxWidth,
+    MaxHeight,
+    MarginTop,
+    MarginRight,
+    MarginBottom,
+    MarginLeft,
+    PaddingTop,
+    PaddingRight,
+    PaddingBottom,
+    PaddingLeft,
+    BorderTopWidth,
+    BorderRightWidth,
+    BorderBottomWidth,
+    BorderLeftWidth,
+    BorderTopStyle,
+    BorderRightStyle,
+    BorderBottomStyle,
+    BorderLeftStyle,
+    BorderColor,
+    BorderTopLeftRadius,
+    BorderTopRightRadius,
+    BorderBottomRightRadius,
+    BorderBottomLeftRadius,
+    BackgroundColor,
+    Color,
+    Opacity,
+    Overflow,
+    FontSize,
+    LineHeight,
+    FontWeight,
+    TextAlign,
+    FlexDirection,
+    FlexWrap,
+    JustifyContent,
+    AlignItems,
+    RowGap,
+    ColumnGap,
+    GapSummary,
+    FlexGrow,
+    FlexShrink,
+    FlexBasis,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BorderStyleKind {
+    None,
+    Visible,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum CascadedValue {
+    Inherit,
+    Initial,
+    Display(Display),
+    BoxSizing(BoxSizing),
+    Length(CssLength),
+    Color(ColorValue),
+    BorderStyle(BorderStyleKind),
+    Number(f32),
+    Percent(f32),
+    NormalKeyword,
+    FontSizeKeyword(f32),
+    FontSizeRelative(f32),
+    FontWeight(u16),
+    FontWeightRelative(i16),
+    Overflow(Overflow),
+    TextAlign(TextAlign),
+    FlexDirection(FlexDirection),
+    FlexWrap(FlexWrap),
+    JustifyContent(JustifyContent),
+    AlignItems(AlignItems),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LineHeightSpec {
+    Normal,
+    Number(f32),
+    FixedPx(f32),
+}
+
+impl LineHeightSpec {
+    fn resolve(self, font_size: f32) -> f32 {
+        match self {
+            Self::Normal => 1.25 * font_size,
+            Self::Number(factor) => factor * font_size,
+            Self::FixedPx(px) => px,
+        }
+    }
+}
+
+type Winners = [Option<(Priority, CascadedValue)>; PROP_COUNT];
+
+fn set_winner(winners: &mut Winners, prop: PropertyId, priority: Priority, value: CascadedValue) {
+    let slot = &mut winners[prop as usize];
+    let should_replace = match slot {
+        Some((existing_prio, _)) => priority >= *existing_prio,
+        None => true,
+    };
+    if should_replace {
+        *slot = Some((priority, value));
+    }
+}
+
+fn limit_error(violation: LimitViolation) -> LumenError {
+    lumen_error::record(
+        ErrorTier::Medium,
+        Subsystem::Css,
+        violation.kind.as_str(),
+        violation.to_string(),
+    )
+}
+
+/// Computes fully cascaded and inherited styles for every node in `doc`.
+///
+/// The returned `Vec<ComputedStyle>` has length `doc.node_count()` and is indexed by
+/// `NodeId.0 as usize`.
+pub fn compute_styles(
+    doc: &Document,
+    stylesheets: &[Stylesheet],
+    limits: &ResourceLimits,
+) -> Result<Vec<ComputedStyle>, LumenError> {
+    compute_styles_view(doc, stylesheets, limits)
+}
+
+pub(crate) fn compute_styles_view<D: DomView>(
+    dom: &D,
+    stylesheets: &[Stylesheet],
+    limits: &ResourceLimits,
+) -> Result<Vec<ComputedStyle>, LumenError> {
+    let node_count = dom.node_count();
+    if let Err(v) = check_limit(LimitKind::DomNodes, node_count, limits.max_dom_nodes) {
+        return Err(limit_error(v));
+    }
+    if node_count == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut styles = vec![ComputedStyle::default(); node_count];
+    let mut lh_specs = vec![LineHeightSpec::Normal; node_count];
+
+    let order = build_top_down_order(dom, node_count);
+    let ua_sheet = default_ua_stylesheet();
+    let mut root_font_size = 16.0_f32;
+
+    for node_id in order {
+        let idx = D::index(node_id);
+        if idx >= node_count {
+            continue;
+        }
+
+        if dom.is_text(node_id) {
+            if let Some(parent_id) = dom.parent(node_id) {
+                let p_idx = D::index(parent_id);
+                if p_idx < node_count {
+                    let color = styles[p_idx].color;
+                    let font_size = styles[p_idx].font_size;
+                    let line_height = styles[p_idx].line_height;
+                    let font_weight = styles[p_idx].font_weight;
+                    let text_align = styles[p_idx].text_align;
+                    styles[idx].color = color;
+                    styles[idx].font_size = font_size;
+                    styles[idx].line_height = line_height;
+                    styles[idx].font_weight = font_weight;
+                    styles[idx].text_align = text_align;
+                    lh_specs[idx] = lh_specs[p_idx];
+                }
+            }
+            continue;
+        }
+
+        if !dom.is_element(node_id) {
+            continue;
+        }
+
+        let (parent_style, parent_lh) = match dom.parent(node_id) {
+            Some(pid) if D::index(pid) < node_count => {
+                let p_idx = D::index(pid);
+                (styles[p_idx].clone(), lh_specs[p_idx])
+            }
+            _ => (ComputedStyle::default(), LineHeightSpec::Normal),
+        };
+
+        let mut winners: Winners = [None; PROP_COUNT];
+        let mut decl_seq = 0_u64;
+
+        apply_stylesheet_rules(dom, node_id, ua_sheet, true, &mut winners, &mut decl_seq);
+
+        for sheet in stylesheets {
+            apply_stylesheet_rules(dom, node_id, sheet, false, &mut winners, &mut decl_seq);
+        }
+
+        if let Some(inline_css) = dom.inline_style(node_id) {
+            let inline_decls = parse_inline_declarations(inline_css, limits)?;
+            for decl in &inline_decls {
+                let origin = if decl.important {
+                    CascadeOrigin::InlineImportant
+                } else {
+                    CascadeOrigin::InlineNormal
+                };
+                decl_seq += 1;
+                let priority = Priority {
+                    origin,
+                    specificity: Specificity::ZERO,
+                    order: decl_seq,
+                };
+                apply_declaration(decl, priority, &mut winners);
+            }
+        }
+
+        let (computed, resolved_lh) =
+            resolve_element_style(&winners, &parent_style, parent_lh, root_font_size);
+
+        if dom
+            .tag_name(node_id)
+            .is_some_and(|t| t.eq_ignore_ascii_case("html"))
+        {
+            root_font_size = computed.font_size;
+        }
+
+        styles[idx] = computed;
+        lh_specs[idx] = resolved_lh;
+    }
+
+    Ok(styles)
+}
+
+fn build_top_down_order<D: DomView>(dom: &D, node_count: usize) -> Vec<D::Id> {
+    let mut visited = vec![false; node_count];
+    let mut order = Vec::with_capacity(node_count);
+
+    let root = dom.root();
+    let root_idx = D::index(root);
+    if root_idx < node_count {
+        visited[root_idx] = true;
+        order.push(root);
+    }
+
+    for id in dom.descendants(root) {
+        let idx = D::index(id);
+        if idx < node_count && !visited[idx] {
+            visited[idx] = true;
+            order.push(id);
+        }
+    }
+
+    // Stable sort by tree depth guarantees every parent is processed before its children.
+    order.sort_by_key(|&id| dom.depth(id));
+    order
+}
+
+fn apply_stylesheet_rules<D: DomView>(
+    dom: &D,
+    node_id: D::Id,
+    stylesheet: &Stylesheet,
+    is_ua: bool,
+    winners: &mut Winners,
+    decl_seq: &mut u64,
+) {
+    let (normal_origin, important_origin) = if is_ua {
+        (CascadeOrigin::UaNormal, CascadeOrigin::UaImportant)
+    } else {
+        (CascadeOrigin::AuthorNormal, CascadeOrigin::AuthorImportant)
+    };
+
+    for rule in &stylesheet.rules {
+        let mut best_spec: Option<Specificity> = None;
+        for sel in &rule.selectors {
+            if sel.matches_view(dom, node_id) {
+                let spec = sel.specificity();
+                best_spec = Some(match best_spec {
+                    Some(prev) if prev >= spec => prev,
+                    _ => spec,
+                });
+            }
+        }
+
+        let Some(specificity) = best_spec else {
+            continue;
+        };
+
+        for decl in &rule.declarations {
+            let origin = if decl.important {
+                important_origin
+            } else {
+                normal_origin
+            };
+            *decl_seq += 1;
+            let priority = Priority {
+                origin,
+                specificity,
+                order: *decl_seq,
+            };
+            apply_declaration(decl, priority, winners);
+        }
+    }
+}
+
+fn resolve_element_style(
+    winners: &Winners,
+    parent: &ComputedStyle,
+    parent_lh: LineHeightSpec,
+    root_font_size: f32,
+) -> (ComputedStyle, LineHeightSpec) {
+    let default = ComputedStyle::default();
+    let mut style = ComputedStyle {
+        color: parent.color,
+        font_size: parent.font_size,
+        font_weight: parent.font_weight,
+        text_align: parent.text_align,
+        ..default
+    };
+
+    // 1. Resolve `font_size` first (`em` and `%` on `font-size` refer to parent's font-size).
+    style.font_size = match winners[PropertyId::FontSize as usize] {
+        Some((_, CascadedValue::Initial)) => default.font_size,
+        Some((_, CascadedValue::FontSizeKeyword(px))) => px,
+        Some((_, CascadedValue::FontSizeRelative(factor))) => parent.font_size * factor,
+        Some((_, CascadedValue::Length(len))) => match len {
+            CssLength::Px(px) => px,
+            CssLength::Em(em) => em * parent.font_size,
+            CssLength::Rem(rem) => rem * root_font_size,
+            CssLength::Percent(pct) => (pct / 100.0) * parent.font_size,
+            CssLength::Auto => parent.font_size,
+        },
+        _ => parent.font_size,
+    };
+
+    let self_fs = style.font_size;
+
+    // 2. Resolve `color` next (needed for `currentcolor` on `border-color` / `background-color`).
+    style.color = match winners[PropertyId::Color as usize] {
+        Some((_, CascadedValue::Initial)) => default.color,
+        Some((_, CascadedValue::Color(ColorValue::Rgba(c)))) => c,
+        _ => parent.color,
+    };
+
+    let self_color = style.color;
+
+    // 3. Resolve inherited text & line-height properties.
+    let lh_spec = match winners[PropertyId::LineHeight as usize] {
+        Some((_, CascadedValue::Inherit)) => parent_lh,
+        Some((_, CascadedValue::Initial | CascadedValue::NormalKeyword)) => LineHeightSpec::Normal,
+        Some((_, CascadedValue::Number(factor))) => LineHeightSpec::Number(factor),
+        Some((_, CascadedValue::Length(len))) => match len {
+            CssLength::Px(px) => LineHeightSpec::FixedPx(px),
+            CssLength::Em(em) => LineHeightSpec::FixedPx(em * self_fs),
+            CssLength::Rem(rem) => LineHeightSpec::FixedPx(rem * root_font_size),
+            CssLength::Percent(pct) => LineHeightSpec::FixedPx((pct / 100.0) * self_fs),
+            CssLength::Auto => LineHeightSpec::Normal,
+        },
+        _ => parent_lh,
+    };
+    style.line_height = lh_spec.resolve(self_fs);
+
+    style.font_weight = match winners[PropertyId::FontWeight as usize] {
+        Some((_, CascadedValue::Inherit)) => parent.font_weight,
+        Some((_, CascadedValue::Initial)) => default.font_weight,
+        Some((_, CascadedValue::FontWeight(w))) => w,
+        Some((_, CascadedValue::FontWeightRelative(delta))) => {
+            resolve_relative_weight(parent.font_weight, delta)
+        }
+        _ => parent.font_weight,
+    };
+
+    style.text_align = match winners[PropertyId::TextAlign as usize] {
+        Some((_, CascadedValue::Inherit)) => parent.text_align,
+        Some((_, CascadedValue::Initial)) => default.text_align,
+        Some((_, CascadedValue::TextAlign(v))) => v,
+        _ => parent.text_align,
+    };
+
+    // 4. Resolve non-inherited layout & visual properties.
+    style.display = match winners[PropertyId::Display as usize] {
+        Some((_, CascadedValue::Inherit)) => parent.display,
+        Some((_, CascadedValue::Initial)) => default.display,
+        Some((_, CascadedValue::Display(v))) => v,
+        _ => default.display,
+    };
+
+    style.box_sizing = match winners[PropertyId::BoxSizing as usize] {
+        Some((_, CascadedValue::Inherit)) => parent.box_sizing,
+        Some((_, CascadedValue::Initial)) => default.box_sizing,
+        Some((_, CascadedValue::BoxSizing(v))) => v,
+        _ => default.box_sizing,
+    };
+
+    style.width = resolve_dimension_slot(
+        winners[PropertyId::Width as usize],
+        parent.width,
+        default.width,
+        self_fs,
+        root_font_size,
+    );
+    style.height = resolve_dimension_slot(
+        winners[PropertyId::Height as usize],
+        parent.height,
+        default.height,
+        self_fs,
+        root_font_size,
+    );
+    style.min_width = resolve_dimension_slot(
+        winners[PropertyId::MinWidth as usize],
+        parent.min_width,
+        default.min_width,
+        self_fs,
+        root_font_size,
+    );
+    style.min_height = resolve_dimension_slot(
+        winners[PropertyId::MinHeight as usize],
+        parent.min_height,
+        default.min_height,
+        self_fs,
+        root_font_size,
+    );
+    style.max_width = resolve_dimension_slot(
+        winners[PropertyId::MaxWidth as usize],
+        parent.max_width,
+        default.max_width,
+        self_fs,
+        root_font_size,
+    );
+    style.max_height = resolve_dimension_slot(
+        winners[PropertyId::MaxHeight as usize],
+        parent.max_height,
+        default.max_height,
+        self_fs,
+        root_font_size,
+    );
+
+    style.margin = AutoEdges {
+        top: resolve_dimension_slot(
+            winners[PropertyId::MarginTop as usize],
+            parent.margin.top,
+            default.margin.top,
+            self_fs,
+            root_font_size,
+        ),
+        right: resolve_dimension_slot(
+            winners[PropertyId::MarginRight as usize],
+            parent.margin.right,
+            default.margin.right,
+            self_fs,
+            root_font_size,
+        ),
+        bottom: resolve_dimension_slot(
+            winners[PropertyId::MarginBottom as usize],
+            parent.margin.bottom,
+            default.margin.bottom,
+            self_fs,
+            root_font_size,
+        ),
+        left: resolve_dimension_slot(
+            winners[PropertyId::MarginLeft as usize],
+            parent.margin.left,
+            default.margin.left,
+            self_fs,
+            root_font_size,
+        ),
+    };
+
+    style.padding = Edges {
+        top: resolve_px_slot(
+            winners[PropertyId::PaddingTop as usize],
+            parent.padding.top,
+            default.padding.top,
+            self_fs,
+            root_font_size,
+        ),
+        right: resolve_px_slot(
+            winners[PropertyId::PaddingRight as usize],
+            parent.padding.right,
+            default.padding.right,
+            self_fs,
+            root_font_size,
+        ),
+        bottom: resolve_px_slot(
+            winners[PropertyId::PaddingBottom as usize],
+            parent.padding.bottom,
+            default.padding.bottom,
+            self_fs,
+            root_font_size,
+        ),
+        left: resolve_px_slot(
+            winners[PropertyId::PaddingLeft as usize],
+            parent.padding.left,
+            default.padding.left,
+            self_fs,
+            root_font_size,
+        ),
+    };
+
+    style.border_width = Edges {
+        top: resolve_border_side(
+            winners[PropertyId::BorderTopWidth as usize],
+            winners[PropertyId::BorderTopStyle as usize],
+            parent.border_width.top,
+            self_fs,
+            root_font_size,
+        ),
+        right: resolve_border_side(
+            winners[PropertyId::BorderRightWidth as usize],
+            winners[PropertyId::BorderRightStyle as usize],
+            parent.border_width.right,
+            self_fs,
+            root_font_size,
+        ),
+        bottom: resolve_border_side(
+            winners[PropertyId::BorderBottomWidth as usize],
+            winners[PropertyId::BorderBottomStyle as usize],
+            parent.border_width.bottom,
+            self_fs,
+            root_font_size,
+        ),
+        left: resolve_border_side(
+            winners[PropertyId::BorderLeftWidth as usize],
+            winners[PropertyId::BorderLeftStyle as usize],
+            parent.border_width.left,
+            self_fs,
+            root_font_size,
+        ),
+    };
+
+    style.border_color = match winners[PropertyId::BorderColor as usize] {
+        Some((_, CascadedValue::Inherit)) => parent.border_color,
+        Some((_, CascadedValue::Color(ColorValue::Rgba(c)))) => c,
+        _ => self_color,
+    };
+
+    style.border_radius = CornerRadii {
+        top_left: resolve_px_slot(
+            winners[PropertyId::BorderTopLeftRadius as usize],
+            parent.border_radius.top_left,
+            default.border_radius.top_left,
+            self_fs,
+            root_font_size,
+        ),
+        top_right: resolve_px_slot(
+            winners[PropertyId::BorderTopRightRadius as usize],
+            parent.border_radius.top_right,
+            default.border_radius.top_right,
+            self_fs,
+            root_font_size,
+        ),
+        bottom_right: resolve_px_slot(
+            winners[PropertyId::BorderBottomRightRadius as usize],
+            parent.border_radius.bottom_right,
+            default.border_radius.bottom_right,
+            self_fs,
+            root_font_size,
+        ),
+        bottom_left: resolve_px_slot(
+            winners[PropertyId::BorderBottomLeftRadius as usize],
+            parent.border_radius.bottom_left,
+            default.border_radius.bottom_left,
+            self_fs,
+            root_font_size,
+        ),
+    };
+
+    style.background_color = match winners[PropertyId::BackgroundColor as usize] {
+        Some((_, CascadedValue::Inherit)) => parent.background_color,
+        Some((_, CascadedValue::Initial)) => default.background_color,
+        Some((_, CascadedValue::Color(ColorValue::Rgba(c)))) => c,
+        Some((_, CascadedValue::Color(ColorValue::CurrentColor))) => self_color,
+        _ => default.background_color,
+    };
+
+    style.opacity = match winners[PropertyId::Opacity as usize] {
+        Some((_, CascadedValue::Inherit)) => parent.opacity,
+        Some((_, CascadedValue::Initial)) => default.opacity,
+        Some((_, CascadedValue::Number(v))) => v.clamp(0.0, 1.0),
+        Some((_, CascadedValue::Percent(pct))) => (pct / 100.0).clamp(0.0, 1.0),
+        _ => default.opacity,
+    };
+
+    style.overflow = match winners[PropertyId::Overflow as usize] {
+        Some((_, CascadedValue::Inherit)) => parent.overflow,
+        Some((_, CascadedValue::Initial)) => default.overflow,
+        Some((_, CascadedValue::Overflow(v))) => v,
+        _ => default.overflow,
+    };
+
+    style.flex_direction = match winners[PropertyId::FlexDirection as usize] {
+        Some((_, CascadedValue::Inherit)) => parent.flex_direction,
+        Some((_, CascadedValue::Initial)) => default.flex_direction,
+        Some((_, CascadedValue::FlexDirection(v))) => v,
+        _ => default.flex_direction,
+    };
+
+    style.flex_wrap = match winners[PropertyId::FlexWrap as usize] {
+        Some((_, CascadedValue::Inherit)) => parent.flex_wrap,
+        Some((_, CascadedValue::Initial)) => default.flex_wrap,
+        Some((_, CascadedValue::FlexWrap(v))) => v,
+        _ => default.flex_wrap,
+    };
+
+    style.justify_content = match winners[PropertyId::JustifyContent as usize] {
+        Some((_, CascadedValue::Inherit)) => parent.justify_content,
+        Some((_, CascadedValue::Initial)) => default.justify_content,
+        Some((_, CascadedValue::JustifyContent(v))) => v,
+        _ => default.justify_content,
+    };
+
+    style.align_items = match winners[PropertyId::AlignItems as usize] {
+        Some((_, CascadedValue::Inherit)) => parent.align_items,
+        Some((_, CascadedValue::Initial)) => default.align_items,
+        Some((_, CascadedValue::AlignItems(v))) => v,
+        _ => default.align_items,
+    };
+
+    style.row_gap = resolve_px_slot(
+        winners[PropertyId::RowGap as usize],
+        parent.row_gap,
+        default.row_gap,
+        self_fs,
+        root_font_size,
+    );
+    style.column_gap = resolve_px_slot(
+        winners[PropertyId::ColumnGap as usize],
+        parent.column_gap,
+        default.column_gap,
+        self_fs,
+        root_font_size,
+    );
+    style.gap = resolve_px_slot(
+        winners[PropertyId::GapSummary as usize],
+        parent.gap,
+        default.gap,
+        self_fs,
+        root_font_size,
+    );
+
+    style.flex_grow = match winners[PropertyId::FlexGrow as usize] {
+        Some((_, CascadedValue::Inherit)) => parent.flex_grow,
+        Some((_, CascadedValue::Initial)) => default.flex_grow,
+        Some((_, CascadedValue::Number(v))) => v,
+        _ => default.flex_grow,
+    };
+
+    style.flex_shrink = match winners[PropertyId::FlexShrink as usize] {
+        Some((_, CascadedValue::Inherit)) => parent.flex_shrink,
+        Some((_, CascadedValue::Initial)) => default.flex_shrink,
+        Some((_, CascadedValue::Number(v))) => v,
+        _ => default.flex_shrink,
+    };
+
+    style.flex_basis = resolve_dimension_slot(
+        winners[PropertyId::FlexBasis as usize],
+        parent.flex_basis,
+        default.flex_basis,
+        self_fs,
+        root_font_size,
+    );
+
+    (style, lh_spec)
+}
+
+fn resolve_dimension_slot(
+    slot: Option<(Priority, CascadedValue)>,
+    parent_val: Dimension,
+    initial_val: Dimension,
+    self_font_size: f32,
+    root_font_size: f32,
+) -> Dimension {
+    match slot {
+        Some((_, CascadedValue::Inherit)) => parent_val,
+        Some((_, CascadedValue::Initial)) => initial_val,
+        Some((_, CascadedValue::Length(len))) => match len {
+            CssLength::Auto => Dimension::Auto,
+            CssLength::Px(px) => Dimension::Px(px),
+            CssLength::Em(em) => Dimension::Px(em * self_font_size),
+            CssLength::Rem(rem) => Dimension::Px(rem * root_font_size),
+            CssLength::Percent(pct) => Dimension::Percent(pct),
+        },
+        _ => initial_val,
+    }
+}
+
+fn resolve_px_slot(
+    slot: Option<(Priority, CascadedValue)>,
+    parent_val: f32,
+    initial_val: f32,
+    self_font_size: f32,
+    root_font_size: f32,
+) -> f32 {
+    match slot {
+        Some((_, CascadedValue::Inherit)) => parent_val,
+        Some((_, CascadedValue::Initial)) => initial_val,
+        Some((_, CascadedValue::Length(len))) => match len {
+            CssLength::Px(px) => px,
+            CssLength::Em(em) => em * self_font_size,
+            CssLength::Rem(rem) => rem * root_font_size,
+            CssLength::Auto | CssLength::Percent(_) => initial_val,
+        },
+        _ => initial_val,
+    }
+}
+
+fn resolve_border_side(
+    width_slot: Option<(Priority, CascadedValue)>,
+    style_slot: Option<(Priority, CascadedValue)>,
+    parent_width: f32,
+    self_font_size: f32,
+    root_font_size: f32,
+) -> f32 {
+    let style_is_none = matches!(
+        style_slot,
+        Some((_, CascadedValue::BorderStyle(BorderStyleKind::None)))
+    );
+    if style_is_none {
+        return 0.0;
+    }
+    resolve_px_slot(
+        width_slot,
+        parent_width,
+        0.0,
+        self_font_size,
+        root_font_size,
+    )
+}
+
+const fn resolve_relative_weight(parent: u16, delta: i16) -> u16 {
+    if delta > 0 {
+        if parent < 350 {
+            400
+        } else if parent < 550 {
+            700
+        } else {
+            900
+        }
+    } else if parent > 750 {
+        700
+    } else if parent > 550 {
+        400
+    } else {
+        100
+    }
+}
+
+fn apply_declaration(decl: &Declaration, priority: Priority, winners: &mut Winners) {
+    let prop_owned;
+    let prop = if decl.property.bytes().any(|b| b.is_ascii_uppercase()) {
+        prop_owned = decl.property.to_ascii_lowercase();
+        prop_owned.as_str()
+    } else {
+        decl.property.as_str()
+    };
+    let val = decl.value.trim();
+    if val.is_empty() {
+        return;
+    }
+
+    if val.eq_ignore_ascii_case("inherit") {
+        apply_keyword_to_property(prop, CascadedValue::Inherit, priority, winners);
+        return;
+    }
+    if val.eq_ignore_ascii_case("initial") {
+        apply_keyword_to_property(prop, CascadedValue::Initial, priority, winners);
+        return;
+    }
+    if val.eq_ignore_ascii_case("unset") {
+        let kw = if is_inherited_property(prop) {
+            CascadedValue::Inherit
+        } else {
+            CascadedValue::Initial
+        };
+        apply_keyword_to_property(prop, kw, priority, winners);
+        return;
+    }
+
+    let lower = val.to_ascii_lowercase();
+    match prop {
+        "display" => {
+            let parsed = match lower.as_str() {
+                "block" => Some(Display::Block),
+                "inline" => Some(Display::Inline),
+                "inline-block" => Some(Display::InlineBlock),
+                "flex" => Some(Display::Flex),
+                "none" => Some(Display::None),
+                _ => None,
+            };
+            if let Some(d) = parsed {
+                set_winner(
+                    winners,
+                    PropertyId::Display,
+                    priority,
+                    CascadedValue::Display(d),
+                );
+            }
+        }
+        "box-sizing" => {
+            let parsed = match lower.as_str() {
+                "content-box" => Some(BoxSizing::ContentBox),
+                "border-box" => Some(BoxSizing::BorderBox),
+                _ => None,
+            };
+            if let Some(bs) = parsed {
+                set_winner(
+                    winners,
+                    PropertyId::BoxSizing,
+                    priority,
+                    CascadedValue::BoxSizing(bs),
+                );
+            }
+        }
+        "width" | "height" | "min-width" | "min-height" => {
+            if let Some(len) = parse_non_negative_length(val, true) {
+                let target = match prop {
+                    "width" => PropertyId::Width,
+                    "height" => PropertyId::Height,
+                    "min-width" => PropertyId::MinWidth,
+                    _ => PropertyId::MinHeight,
+                };
+                set_winner(winners, target, priority, CascadedValue::Length(len));
+            }
+        }
+        "max-width" | "max-height" => {
+            let len = if lower == "none" {
+                Some(CssLength::Auto)
+            } else {
+                parse_non_negative_length(val, true)
+            };
+            if let Some(l) = len {
+                let target = if prop == "max-width" {
+                    PropertyId::MaxWidth
+                } else {
+                    PropertyId::MaxHeight
+                };
+                set_winner(winners, target, priority, CascadedValue::Length(l));
+            }
+        }
+        "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => {
+            if let Some(len) = parse_length(val, true) {
+                let target = match prop {
+                    "margin-top" => PropertyId::MarginTop,
+                    "margin-right" => PropertyId::MarginRight,
+                    "margin-bottom" => PropertyId::MarginBottom,
+                    _ => PropertyId::MarginLeft,
+                };
+                set_winner(winners, target, priority, CascadedValue::Length(len));
+            }
+        }
+        "margin" => {
+            if let Some([t, r, b, l]) = parse_four_sides(val, |tok| parse_length(tok, true)) {
+                set_winner(
+                    winners,
+                    PropertyId::MarginTop,
+                    priority,
+                    CascadedValue::Length(t),
+                );
+                set_winner(
+                    winners,
+                    PropertyId::MarginRight,
+                    priority,
+                    CascadedValue::Length(r),
+                );
+                set_winner(
+                    winners,
+                    PropertyId::MarginBottom,
+                    priority,
+                    CascadedValue::Length(b),
+                );
+                set_winner(
+                    winners,
+                    PropertyId::MarginLeft,
+                    priority,
+                    CascadedValue::Length(l),
+                );
+            }
+        }
+        "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => {
+            if let Some(len) = parse_non_negative_px_length(val) {
+                let target = match prop {
+                    "padding-top" => PropertyId::PaddingTop,
+                    "padding-right" => PropertyId::PaddingRight,
+                    "padding-bottom" => PropertyId::PaddingBottom,
+                    _ => PropertyId::PaddingLeft,
+                };
+                set_winner(winners, target, priority, CascadedValue::Length(len));
+            }
+        }
+        "padding" => {
+            if let Some([t, r, b, l]) = parse_four_sides(val, parse_non_negative_px_length) {
+                set_winner(
+                    winners,
+                    PropertyId::PaddingTop,
+                    priority,
+                    CascadedValue::Length(t),
+                );
+                set_winner(
+                    winners,
+                    PropertyId::PaddingRight,
+                    priority,
+                    CascadedValue::Length(r),
+                );
+                set_winner(
+                    winners,
+                    PropertyId::PaddingBottom,
+                    priority,
+                    CascadedValue::Length(b),
+                );
+                set_winner(
+                    winners,
+                    PropertyId::PaddingLeft,
+                    priority,
+                    CascadedValue::Length(l),
+                );
+            }
+        }
+        "border-top-width" | "border-right-width" | "border-bottom-width" | "border-left-width" => {
+            if let Some(len) = parse_border_width_token(val) {
+                let target = match prop {
+                    "border-top-width" => PropertyId::BorderTopWidth,
+                    "border-right-width" => PropertyId::BorderRightWidth,
+                    "border-bottom-width" => PropertyId::BorderBottomWidth,
+                    _ => PropertyId::BorderLeftWidth,
+                };
+                set_winner(winners, target, priority, CascadedValue::Length(len));
+            }
+        }
+        "border-width" => {
+            if let Some(sides) = parse_four_sides(val, parse_border_width_token) {
+                let props = [
+                    PropertyId::BorderTopWidth,
+                    PropertyId::BorderRightWidth,
+                    PropertyId::BorderBottomWidth,
+                    PropertyId::BorderLeftWidth,
+                ];
+                for (target, side_len) in props.into_iter().zip(sides) {
+                    set_winner(winners, target, priority, CascadedValue::Length(side_len));
+                }
+            }
+        }
+        "border-top-style" | "border-right-style" | "border-bottom-style" | "border-left-style" => {
+            if let Some(st) = parse_border_style_token(val) {
+                let target = match prop {
+                    "border-top-style" => PropertyId::BorderTopStyle,
+                    "border-right-style" => PropertyId::BorderRightStyle,
+                    "border-bottom-style" => PropertyId::BorderBottomStyle,
+                    _ => PropertyId::BorderLeftStyle,
+                };
+                set_winner(winners, target, priority, CascadedValue::BorderStyle(st));
+            }
+        }
+        "border-style" => {
+            if let Some(sides) = parse_four_sides(val, parse_border_style_token) {
+                let props = [
+                    PropertyId::BorderTopStyle,
+                    PropertyId::BorderRightStyle,
+                    PropertyId::BorderBottomStyle,
+                    PropertyId::BorderLeftStyle,
+                ];
+                for (target, side_style) in props.into_iter().zip(sides) {
+                    set_winner(
+                        winners,
+                        target,
+                        priority,
+                        CascadedValue::BorderStyle(side_style),
+                    );
+                }
+            }
+        }
+        "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color" => {
+            if let Some(c) = parse_color(val) {
+                set_winner(
+                    winners,
+                    PropertyId::BorderColor,
+                    priority,
+                    CascadedValue::Color(c),
+                );
+            }
+        }
+        "border-color" => {
+            if let Some([top_c, _, _, _]) = parse_four_sides(val, parse_color) {
+                set_winner(
+                    winners,
+                    PropertyId::BorderColor,
+                    priority,
+                    CascadedValue::Color(top_c),
+                );
+            }
+        }
+        "border" => apply_border_shorthand(val, priority, winners, None),
+        "border-top" => apply_border_shorthand(val, priority, winners, Some(0)),
+        "border-right" => apply_border_shorthand(val, priority, winners, Some(1)),
+        "border-bottom" => apply_border_shorthand(val, priority, winners, Some(2)),
+        "border-left" => apply_border_shorthand(val, priority, winners, Some(3)),
+        "border-top-left-radius"
+        | "border-top-right-radius"
+        | "border-bottom-right-radius"
+        | "border-bottom-left-radius" => {
+            let first = val.split('/').next().unwrap_or(val).trim();
+            if let Some(len) = parse_non_negative_px_length(first) {
+                let target = match prop {
+                    "border-top-left-radius" => PropertyId::BorderTopLeftRadius,
+                    "border-top-right-radius" => PropertyId::BorderTopRightRadius,
+                    "border-bottom-right-radius" => PropertyId::BorderBottomRightRadius,
+                    _ => PropertyId::BorderBottomLeftRadius,
+                };
+                set_winner(winners, target, priority, CascadedValue::Length(len));
+            }
+        }
+        "border-radius" => {
+            let horiz = val.split('/').next().unwrap_or(val).trim();
+            if let Some([tl, tr, br, bl]) = parse_four_sides(horiz, parse_non_negative_px_length) {
+                set_winner(
+                    winners,
+                    PropertyId::BorderTopLeftRadius,
+                    priority,
+                    CascadedValue::Length(tl),
+                );
+                set_winner(
+                    winners,
+                    PropertyId::BorderTopRightRadius,
+                    priority,
+                    CascadedValue::Length(tr),
+                );
+                set_winner(
+                    winners,
+                    PropertyId::BorderBottomRightRadius,
+                    priority,
+                    CascadedValue::Length(br),
+                );
+                set_winner(
+                    winners,
+                    PropertyId::BorderBottomLeftRadius,
+                    priority,
+                    CascadedValue::Length(bl),
+                );
+            }
+        }
+        "background-color" => {
+            if let Some(c) = parse_color(val) {
+                set_winner(
+                    winners,
+                    PropertyId::BackgroundColor,
+                    priority,
+                    CascadedValue::Color(c),
+                );
+            }
+        }
+        "background" => apply_background_shorthand(val, priority, winners),
+        "color" => {
+            if let Some(c) = parse_color(val) {
+                set_winner(
+                    winners,
+                    PropertyId::Color,
+                    priority,
+                    CascadedValue::Color(c),
+                );
+            }
+        }
+        "opacity" => {
+            if let Some(pct_str) = lower.strip_suffix('%') {
+                if let Some(pct) = parse_f32_finite(pct_str) {
+                    set_winner(
+                        winners,
+                        PropertyId::Opacity,
+                        priority,
+                        CascadedValue::Percent(pct),
+                    );
+                }
+            } else if let Some(num) = parse_f32_finite(&lower) {
+                set_winner(
+                    winners,
+                    PropertyId::Opacity,
+                    priority,
+                    CascadedValue::Number(num),
+                );
+            }
+        }
+        "overflow" | "overflow-x" | "overflow-y" => {
+            let parsed = match lower.as_str() {
+                "visible" => Some(Overflow::Visible),
+                "hidden" | "clip" => Some(Overflow::Hidden),
+                _ => None,
+            };
+            if let Some(ov) = parsed {
+                set_winner(
+                    winners,
+                    PropertyId::Overflow,
+                    priority,
+                    CascadedValue::Overflow(ov),
+                );
+            }
+        }
+        "font-size" => apply_font_size(val, &lower, priority, winners),
+        "line-height" => apply_line_height(val, &lower, priority, winners),
+        "font-weight" => apply_font_weight(&lower, priority, winners),
+        "text-align" => {
+            let parsed = match lower.as_str() {
+                "left" | "start" => Some(TextAlign::Left),
+                "center" => Some(TextAlign::Center),
+                "right" | "end" => Some(TextAlign::Right),
+                _ => None,
+            };
+            if let Some(ta) = parsed {
+                set_winner(
+                    winners,
+                    PropertyId::TextAlign,
+                    priority,
+                    CascadedValue::TextAlign(ta),
+                );
+            }
+        }
+        "flex-direction" => {
+            let parsed = match lower.as_str() {
+                "row" => Some(FlexDirection::Row),
+                "column" => Some(FlexDirection::Column),
+                _ => None,
+            };
+            if let Some(fd) = parsed {
+                set_winner(
+                    winners,
+                    PropertyId::FlexDirection,
+                    priority,
+                    CascadedValue::FlexDirection(fd),
+                );
+            }
+        }
+        "flex-wrap" => {
+            let parsed = match lower.as_str() {
+                "nowrap" => Some(FlexWrap::NoWrap),
+                "wrap" => Some(FlexWrap::Wrap),
+                _ => None,
+            };
+            if let Some(fw) = parsed {
+                set_winner(
+                    winners,
+                    PropertyId::FlexWrap,
+                    priority,
+                    CascadedValue::FlexWrap(fw),
+                );
+            }
+        }
+        "justify-content" => {
+            let parsed = match lower.as_str() {
+                "flex-start" | "start" => Some(JustifyContent::FlexStart),
+                "center" => Some(JustifyContent::Center),
+                "flex-end" | "end" => Some(JustifyContent::FlexEnd),
+                "space-between" => Some(JustifyContent::SpaceBetween),
+                "space-around" => Some(JustifyContent::SpaceAround),
+                _ => None,
+            };
+            if let Some(jc) = parsed {
+                set_winner(
+                    winners,
+                    PropertyId::JustifyContent,
+                    priority,
+                    CascadedValue::JustifyContent(jc),
+                );
+            }
+        }
+        "align-items" => {
+            let parsed = match lower.as_str() {
+                "stretch" => Some(AlignItems::Stretch),
+                "flex-start" | "start" => Some(AlignItems::FlexStart),
+                "center" => Some(AlignItems::Center),
+                "flex-end" | "end" => Some(AlignItems::FlexEnd),
+                _ => None,
+            };
+            if let Some(ai) = parsed {
+                set_winner(
+                    winners,
+                    PropertyId::AlignItems,
+                    priority,
+                    CascadedValue::AlignItems(ai),
+                );
+            }
+        }
+        "row-gap" | "column-gap" => {
+            let len = if lower == "normal" {
+                Some(CssLength::Px(0.0))
+            } else {
+                parse_non_negative_px_length(val)
+            };
+            if let Some(l) = len {
+                let target = if prop == "row-gap" {
+                    PropertyId::RowGap
+                } else {
+                    PropertyId::ColumnGap
+                };
+                set_winner(winners, target, priority, CascadedValue::Length(l));
+            }
+        }
+        "gap" => apply_gap_shorthand(val, priority, winners),
+        "flex-grow" => {
+            if let Some(num) = parse_non_negative_number(val) {
+                set_winner(
+                    winners,
+                    PropertyId::FlexGrow,
+                    priority,
+                    CascadedValue::Number(num),
+                );
+            }
+        }
+        "flex-shrink" => {
+            if let Some(num) = parse_non_negative_number(val) {
+                set_winner(
+                    winners,
+                    PropertyId::FlexShrink,
+                    priority,
+                    CascadedValue::Number(num),
+                );
+            }
+        }
+        "flex-basis" => {
+            let len = if lower == "content" {
+                Some(CssLength::Auto)
+            } else {
+                parse_non_negative_length(val, true)
+            };
+            if let Some(l) = len {
+                set_winner(
+                    winners,
+                    PropertyId::FlexBasis,
+                    priority,
+                    CascadedValue::Length(l),
+                );
+            }
+        }
+        "flex" => apply_flex_shorthand(val, &lower, priority, winners),
+        other => {
+            record_unknown_property(other, None);
+        }
+    }
+}
+
+fn is_inherited_property(prop: &str) -> bool {
+    matches!(
+        prop,
+        "color" | "font-size" | "line-height" | "font-weight" | "text-align"
+    )
+}
+
+fn apply_keyword_to_property(
+    prop: &str,
+    kw: CascadedValue,
+    priority: Priority,
+    winners: &mut Winners,
+) {
+    match prop {
+        "display" => set_winner(winners, PropertyId::Display, priority, kw),
+        "box-sizing" => set_winner(winners, PropertyId::BoxSizing, priority, kw),
+        "width" => set_winner(winners, PropertyId::Width, priority, kw),
+        "height" => set_winner(winners, PropertyId::Height, priority, kw),
+        "min-width" => set_winner(winners, PropertyId::MinWidth, priority, kw),
+        "min-height" => set_winner(winners, PropertyId::MinHeight, priority, kw),
+        "max-width" => set_winner(winners, PropertyId::MaxWidth, priority, kw),
+        "max-height" => set_winner(winners, PropertyId::MaxHeight, priority, kw),
+        "margin-top" => set_winner(winners, PropertyId::MarginTop, priority, kw),
+        "margin-right" => set_winner(winners, PropertyId::MarginRight, priority, kw),
+        "margin-bottom" => set_winner(winners, PropertyId::MarginBottom, priority, kw),
+        "margin-left" => set_winner(winners, PropertyId::MarginLeft, priority, kw),
+        "margin" => {
+            for p in [
+                PropertyId::MarginTop,
+                PropertyId::MarginRight,
+                PropertyId::MarginBottom,
+                PropertyId::MarginLeft,
+            ] {
+                set_winner(winners, p, priority, kw);
+            }
+        }
+        "padding-top" => set_winner(winners, PropertyId::PaddingTop, priority, kw),
+        "padding-right" => set_winner(winners, PropertyId::PaddingRight, priority, kw),
+        "padding-bottom" => set_winner(winners, PropertyId::PaddingBottom, priority, kw),
+        "padding-left" => set_winner(winners, PropertyId::PaddingLeft, priority, kw),
+        "padding" => {
+            for p in [
+                PropertyId::PaddingTop,
+                PropertyId::PaddingRight,
+                PropertyId::PaddingBottom,
+                PropertyId::PaddingLeft,
+            ] {
+                set_winner(winners, p, priority, kw);
+            }
+        }
+        "border-top-width" => set_winner(winners, PropertyId::BorderTopWidth, priority, kw),
+        "border-right-width" => set_winner(winners, PropertyId::BorderRightWidth, priority, kw),
+        "border-bottom-width" => set_winner(winners, PropertyId::BorderBottomWidth, priority, kw),
+        "border-left-width" => set_winner(winners, PropertyId::BorderLeftWidth, priority, kw),
+        "border-width" => {
+            for p in [
+                PropertyId::BorderTopWidth,
+                PropertyId::BorderRightWidth,
+                PropertyId::BorderBottomWidth,
+                PropertyId::BorderLeftWidth,
+            ] {
+                set_winner(winners, p, priority, kw);
+            }
+        }
+        "border-top-style" => set_winner(winners, PropertyId::BorderTopStyle, priority, kw),
+        "border-right-style" => set_winner(winners, PropertyId::BorderRightStyle, priority, kw),
+        "border-bottom-style" => set_winner(winners, PropertyId::BorderBottomStyle, priority, kw),
+        "border-left-style" => set_winner(winners, PropertyId::BorderLeftStyle, priority, kw),
+        "border-style" => {
+            for p in [
+                PropertyId::BorderTopStyle,
+                PropertyId::BorderRightStyle,
+                PropertyId::BorderBottomStyle,
+                PropertyId::BorderLeftStyle,
+            ] {
+                set_winner(winners, p, priority, kw);
+            }
+        }
+        "border-color"
+        | "border-top-color"
+        | "border-right-color"
+        | "border-bottom-color"
+        | "border-left-color" => set_winner(winners, PropertyId::BorderColor, priority, kw),
+        "border" => {
+            for p in [
+                PropertyId::BorderTopWidth,
+                PropertyId::BorderRightWidth,
+                PropertyId::BorderBottomWidth,
+                PropertyId::BorderLeftWidth,
+                PropertyId::BorderTopStyle,
+                PropertyId::BorderRightStyle,
+                PropertyId::BorderBottomStyle,
+                PropertyId::BorderLeftStyle,
+                PropertyId::BorderColor,
+            ] {
+                set_winner(winners, p, priority, kw);
+            }
+        }
+        "border-top" => {
+            set_winner(winners, PropertyId::BorderTopWidth, priority, kw);
+            set_winner(winners, PropertyId::BorderTopStyle, priority, kw);
+            set_winner(winners, PropertyId::BorderColor, priority, kw);
+        }
+        "border-right" => {
+            set_winner(winners, PropertyId::BorderRightWidth, priority, kw);
+            set_winner(winners, PropertyId::BorderRightStyle, priority, kw);
+            set_winner(winners, PropertyId::BorderColor, priority, kw);
+        }
+        "border-bottom" => {
+            set_winner(winners, PropertyId::BorderBottomWidth, priority, kw);
+            set_winner(winners, PropertyId::BorderBottomStyle, priority, kw);
+            set_winner(winners, PropertyId::BorderColor, priority, kw);
+        }
+        "border-left" => {
+            set_winner(winners, PropertyId::BorderLeftWidth, priority, kw);
+            set_winner(winners, PropertyId::BorderLeftStyle, priority, kw);
+            set_winner(winners, PropertyId::BorderColor, priority, kw);
+        }
+        "border-top-left-radius" => {
+            set_winner(winners, PropertyId::BorderTopLeftRadius, priority, kw);
+        }
+        "border-top-right-radius" => {
+            set_winner(winners, PropertyId::BorderTopRightRadius, priority, kw);
+        }
+        "border-bottom-right-radius" => {
+            set_winner(winners, PropertyId::BorderBottomRightRadius, priority, kw);
+        }
+        "border-bottom-left-radius" => {
+            set_winner(winners, PropertyId::BorderBottomLeftRadius, priority, kw);
+        }
+        "border-radius" => {
+            for p in [
+                PropertyId::BorderTopLeftRadius,
+                PropertyId::BorderTopRightRadius,
+                PropertyId::BorderBottomRightRadius,
+                PropertyId::BorderBottomLeftRadius,
+            ] {
+                set_winner(winners, p, priority, kw);
+            }
+        }
+        "background" | "background-color" => {
+            set_winner(winners, PropertyId::BackgroundColor, priority, kw);
+        }
+        "color" => set_winner(winners, PropertyId::Color, priority, kw),
+        "opacity" => set_winner(winners, PropertyId::Opacity, priority, kw),
+        "overflow" | "overflow-x" | "overflow-y" => {
+            set_winner(winners, PropertyId::Overflow, priority, kw);
+        }
+        "font-size" => set_winner(winners, PropertyId::FontSize, priority, kw),
+        "line-height" => set_winner(winners, PropertyId::LineHeight, priority, kw),
+        "font-weight" => set_winner(winners, PropertyId::FontWeight, priority, kw),
+        "text-align" => set_winner(winners, PropertyId::TextAlign, priority, kw),
+        "flex-direction" => set_winner(winners, PropertyId::FlexDirection, priority, kw),
+        "flex-wrap" => set_winner(winners, PropertyId::FlexWrap, priority, kw),
+        "justify-content" => set_winner(winners, PropertyId::JustifyContent, priority, kw),
+        "align-items" => set_winner(winners, PropertyId::AlignItems, priority, kw),
+        "row-gap" => set_winner(winners, PropertyId::RowGap, priority, kw),
+        "column-gap" => set_winner(winners, PropertyId::ColumnGap, priority, kw),
+        "gap" => {
+            set_winner(winners, PropertyId::RowGap, priority, kw);
+            set_winner(winners, PropertyId::ColumnGap, priority, kw);
+            set_winner(winners, PropertyId::GapSummary, priority, kw);
+        }
+        "flex-grow" => set_winner(winners, PropertyId::FlexGrow, priority, kw),
+        "flex-shrink" => set_winner(winners, PropertyId::FlexShrink, priority, kw),
+        "flex-basis" => set_winner(winners, PropertyId::FlexBasis, priority, kw),
+        "flex" => {
+            set_winner(winners, PropertyId::FlexGrow, priority, kw);
+            set_winner(winners, PropertyId::FlexShrink, priority, kw);
+            set_winner(winners, PropertyId::FlexBasis, priority, kw);
+        }
+        _ => {}
+    }
+}
+
+fn parse_non_negative_number(input: &str) -> Option<f32> {
+    let v = parse_f32_finite(input)?;
+    if v >= 0.0 {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+fn parse_non_negative_length(input: &str, allow_auto: bool) -> Option<CssLength> {
+    let len = parse_length(input, allow_auto)?;
+    let valid = match len {
+        CssLength::Auto => true,
+        CssLength::Px(v) | CssLength::Em(v) | CssLength::Rem(v) | CssLength::Percent(v) => v >= 0.0,
+    };
+    if valid {
+        Some(len)
+    } else {
+        None
+    }
+}
+
+fn parse_non_negative_px_length(input: &str) -> Option<CssLength> {
+    let len = parse_length(input, false)?;
+    match len {
+        CssLength::Px(v) | CssLength::Em(v) | CssLength::Rem(v) if v >= 0.0 => Some(len),
+        _ => None,
+    }
+}
+
+fn parse_border_width_token(input: &str) -> Option<CssLength> {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "thin" => Some(CssLength::Px(1.0)),
+        "medium" => Some(CssLength::Px(3.0)),
+        "thick" => Some(CssLength::Px(5.0)),
+        _ => parse_non_negative_px_length(input),
+    }
+}
+
+fn parse_border_style_token(input: &str) -> Option<BorderStyleKind> {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "none" | "hidden" => Some(BorderStyleKind::None),
+        "solid" | "dashed" | "dotted" | "double" | "groove" | "ridge" | "inset" | "outset" => {
+            Some(BorderStyleKind::Visible)
+        }
+        _ => None,
+    }
+}
+
+fn parse_four_sides<T: Copy>(input: &str, parse_one: impl Fn(&str) -> Option<T>) -> Option<[T; 4]> {
+    let tokens = split_top_level_whitespace(input);
+    match tokens.len() {
+        1 => {
+            let a = parse_one(tokens[0])?;
+            Some([a, a, a, a])
+        }
+        2 => {
+            let a = parse_one(tokens[0])?;
+            let b = parse_one(tokens[1])?;
+            Some([a, b, a, b])
+        }
+        3 => {
+            let a = parse_one(tokens[0])?;
+            let b = parse_one(tokens[1])?;
+            let c = parse_one(tokens[2])?;
+            Some([a, b, c, b])
+        }
+        4 => {
+            let a = parse_one(tokens[0])?;
+            let b = parse_one(tokens[1])?;
+            let c = parse_one(tokens[2])?;
+            let d = parse_one(tokens[3])?;
+            Some([a, b, c, d])
+        }
+        _ => None,
+    }
+}
+
+fn apply_border_shorthand(
+    val: &str,
+    priority: Priority,
+    winners: &mut Winners,
+    side: Option<usize>,
+) {
+    let tokens = split_top_level_whitespace(val);
+    if tokens.is_empty() || tokens.len() > 3 {
+        return;
+    }
+
+    let mut width: Option<CssLength> = None;
+    let mut style: Option<BorderStyleKind> = None;
+    let mut color: Option<ColorValue> = None;
+
+    for tok in tokens {
+        if let Some(st) = parse_border_style_token(tok) {
+            if style.is_some() {
+                return;
+            }
+            style = Some(st);
+        } else if let Some(w) = parse_border_width_token(tok) {
+            if width.is_some() {
+                return;
+            }
+            width = Some(w);
+        } else if let Some(c) = parse_color(tok) {
+            if color.is_some() {
+                return;
+            }
+            color = Some(c);
+        } else {
+            return;
+        }
+    }
+
+    let resolved_style = style.unwrap_or(BorderStyleKind::Visible);
+    let resolved_width = match width {
+        Some(w) => w,
+        None => {
+            if resolved_style == BorderStyleKind::None {
+                CssLength::Px(0.0)
+            } else {
+                CssLength::Px(3.0)
+            }
+        }
+    };
+    let resolved_color = color.unwrap_or(ColorValue::CurrentColor);
+
+    const WIDTH_PROPS: [PropertyId; 4] = [
+        PropertyId::BorderTopWidth,
+        PropertyId::BorderRightWidth,
+        PropertyId::BorderBottomWidth,
+        PropertyId::BorderLeftWidth,
+    ];
+    const STYLE_PROPS: [PropertyId; 4] = [
+        PropertyId::BorderTopStyle,
+        PropertyId::BorderRightStyle,
+        PropertyId::BorderBottomStyle,
+        PropertyId::BorderLeftStyle,
+    ];
+
+    match side {
+        Some(idx) => {
+            set_winner(
+                winners,
+                WIDTH_PROPS[idx],
+                priority,
+                CascadedValue::Length(resolved_width),
+            );
+            set_winner(
+                winners,
+                STYLE_PROPS[idx],
+                priority,
+                CascadedValue::BorderStyle(resolved_style),
+            );
+        }
+        None => {
+            for idx in 0..4 {
+                set_winner(
+                    winners,
+                    WIDTH_PROPS[idx],
+                    priority,
+                    CascadedValue::Length(resolved_width),
+                );
+                set_winner(
+                    winners,
+                    STYLE_PROPS[idx],
+                    priority,
+                    CascadedValue::BorderStyle(resolved_style),
+                );
+            }
+        }
+    }
+
+    set_winner(
+        winners,
+        PropertyId::BorderColor,
+        priority,
+        CascadedValue::Color(resolved_color),
+    );
+}
+
+fn apply_background_shorthand(val: &str, priority: Priority, winners: &mut Winners) {
+    let lower = val.to_ascii_lowercase();
+    if lower == "none" {
+        set_winner(
+            winners,
+            PropertyId::BackgroundColor,
+            priority,
+            CascadedValue::Color(ColorValue::Rgba(ColorRgba::TRANSPARENT)),
+        );
+        return;
+    }
+
+    if let Some(c) = parse_color(val) {
+        set_winner(
+            winners,
+            PropertyId::BackgroundColor,
+            priority,
+            CascadedValue::Color(c),
+        );
+        return;
+    }
+
+    let tokens = split_top_level_whitespace(val);
+    let mut found_color: Option<ColorValue> = None;
+    for tok in tokens {
+        if let Some(c) = parse_color(tok) {
+            if found_color.is_some() {
+                return;
+            }
+            found_color = Some(c);
+        } else if !matches!(
+            tok.to_ascii_lowercase().as_str(),
+            "none"
+                | "repeat"
+                | "no-repeat"
+                | "repeat-x"
+                | "repeat-y"
+                | "center"
+                | "top"
+                | "bottom"
+                | "left"
+                | "right"
+                | "cover"
+                | "contain"
+                | "fixed"
+                | "scroll"
+                | "local"
+        ) {
+            return;
+        }
+    }
+
+    if let Some(c) = found_color {
+        set_winner(
+            winners,
+            PropertyId::BackgroundColor,
+            priority,
+            CascadedValue::Color(c),
+        );
+    }
+}
+
+fn apply_font_size(val: &str, lower: &str, priority: Priority, winners: &mut Winners) {
+    let kw = match lower {
+        "xx-small" => Some(CascadedValue::FontSizeKeyword(9.0)),
+        "x-small" => Some(CascadedValue::FontSizeKeyword(10.0)),
+        "small" => Some(CascadedValue::FontSizeKeyword(13.0)),
+        "medium" => Some(CascadedValue::FontSizeKeyword(16.0)),
+        "large" => Some(CascadedValue::FontSizeKeyword(18.0)),
+        "x-large" => Some(CascadedValue::FontSizeKeyword(24.0)),
+        "xx-large" => Some(CascadedValue::FontSizeKeyword(32.0)),
+        "smaller" => Some(CascadedValue::FontSizeRelative(1.0 / 1.2)),
+        "larger" => Some(CascadedValue::FontSizeRelative(1.2)),
+        _ => None,
+    };
+    if let Some(cv) = kw {
+        set_winner(winners, PropertyId::FontSize, priority, cv);
+        return;
+    }
+    if let Some(len) = parse_non_negative_length(val, false) {
+        set_winner(
+            winners,
+            PropertyId::FontSize,
+            priority,
+            CascadedValue::Length(len),
+        );
+    }
+}
+
+fn apply_line_height(val: &str, lower: &str, priority: Priority, winners: &mut Winners) {
+    if lower == "normal" {
+        set_winner(
+            winners,
+            PropertyId::LineHeight,
+            priority,
+            CascadedValue::NormalKeyword,
+        );
+        return;
+    }
+    if let Some(num) = parse_non_negative_number(lower) {
+        set_winner(
+            winners,
+            PropertyId::LineHeight,
+            priority,
+            CascadedValue::Number(num),
+        );
+        return;
+    }
+    if let Some(len) = parse_non_negative_length(val, false) {
+        set_winner(
+            winners,
+            PropertyId::LineHeight,
+            priority,
+            CascadedValue::Length(len),
+        );
+    }
+}
+
+fn apply_font_weight(lower: &str, priority: Priority, winners: &mut Winners) {
+    match lower {
+        "normal" => set_winner(
+            winners,
+            PropertyId::FontWeight,
+            priority,
+            CascadedValue::FontWeight(400),
+        ),
+        "bold" => set_winner(
+            winners,
+            PropertyId::FontWeight,
+            priority,
+            CascadedValue::FontWeight(700),
+        ),
+        "bolder" => set_winner(
+            winners,
+            PropertyId::FontWeight,
+            priority,
+            CascadedValue::FontWeightRelative(1),
+        ),
+        "lighter" => set_winner(
+            winners,
+            PropertyId::FontWeight,
+            priority,
+            CascadedValue::FontWeightRelative(-1),
+        ),
+        _ => {
+            if let Some(num) = parse_f32_finite(lower) {
+                if (1.0..=1000.0).contains(&num) {
+                    let rounded = num.round().clamp(1.0, 1000.0) as u16;
+                    set_winner(
+                        winners,
+                        PropertyId::FontWeight,
+                        priority,
+                        CascadedValue::FontWeight(rounded),
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn apply_gap_shorthand(val: &str, priority: Priority, winners: &mut Winners) {
+    let tokens = split_top_level_whitespace(val);
+    let parse_gap_tok = |tok: &str| -> Option<CssLength> {
+        if tok.eq_ignore_ascii_case("normal") {
+            Some(CssLength::Px(0.0))
+        } else {
+            parse_non_negative_px_length(tok)
+        }
+    };
+
+    match tokens.len() {
+        1 => {
+            let Some(a) = parse_gap_tok(tokens[0]) else {
+                return;
+            };
+            set_winner(
+                winners,
+                PropertyId::RowGap,
+                priority,
+                CascadedValue::Length(a),
+            );
+            set_winner(
+                winners,
+                PropertyId::ColumnGap,
+                priority,
+                CascadedValue::Length(a),
+            );
+            set_winner(
+                winners,
+                PropertyId::GapSummary,
+                priority,
+                CascadedValue::Length(a),
+            );
+        }
+        2 => {
+            let (Some(row), Some(col)) = (parse_gap_tok(tokens[0]), parse_gap_tok(tokens[1]))
+            else {
+                return;
+            };
+            set_winner(
+                winners,
+                PropertyId::RowGap,
+                priority,
+                CascadedValue::Length(row),
+            );
+            set_winner(
+                winners,
+                PropertyId::ColumnGap,
+                priority,
+                CascadedValue::Length(col),
+            );
+            set_winner(
+                winners,
+                PropertyId::GapSummary,
+                priority,
+                CascadedValue::Length(row),
+            );
+        }
+        _ => {}
+    }
+}
+
+fn apply_flex_shorthand(val: &str, lower: &str, priority: Priority, winners: &mut Winners) {
+    match lower {
+        "none" => {
+            set_winner(
+                winners,
+                PropertyId::FlexGrow,
+                priority,
+                CascadedValue::Number(0.0),
+            );
+            set_winner(
+                winners,
+                PropertyId::FlexShrink,
+                priority,
+                CascadedValue::Number(0.0),
+            );
+            set_winner(
+                winners,
+                PropertyId::FlexBasis,
+                priority,
+                CascadedValue::Length(CssLength::Auto),
+            );
+            return;
+        }
+        "auto" => {
+            set_winner(
+                winners,
+                PropertyId::FlexGrow,
+                priority,
+                CascadedValue::Number(1.0),
+            );
+            set_winner(
+                winners,
+                PropertyId::FlexShrink,
+                priority,
+                CascadedValue::Number(1.0),
+            );
+            set_winner(
+                winners,
+                PropertyId::FlexBasis,
+                priority,
+                CascadedValue::Length(CssLength::Auto),
+            );
+            return;
+        }
+        "initial" => {
+            set_winner(
+                winners,
+                PropertyId::FlexGrow,
+                priority,
+                CascadedValue::Number(0.0),
+            );
+            set_winner(
+                winners,
+                PropertyId::FlexShrink,
+                priority,
+                CascadedValue::Number(1.0),
+            );
+            set_winner(
+                winners,
+                PropertyId::FlexBasis,
+                priority,
+                CascadedValue::Length(CssLength::Auto),
+            );
+            return;
+        }
+        _ => {}
+    }
+
+    let tokens = split_top_level_whitespace(val);
+    let parse_basis_tok = |tok: &str| -> Option<CssLength> {
+        if tok.eq_ignore_ascii_case("content") {
+            Some(CssLength::Auto)
+        } else {
+            parse_non_negative_length(tok, true)
+        }
+    };
+
+    match tokens.len() {
+        1 => {
+            if let Some(grow) = parse_non_negative_number(tokens[0]) {
+                set_winner(
+                    winners,
+                    PropertyId::FlexGrow,
+                    priority,
+                    CascadedValue::Number(grow),
+                );
+                set_winner(
+                    winners,
+                    PropertyId::FlexShrink,
+                    priority,
+                    CascadedValue::Number(1.0),
+                );
+                set_winner(
+                    winners,
+                    PropertyId::FlexBasis,
+                    priority,
+                    CascadedValue::Length(CssLength::Px(0.0)),
+                );
+            } else if let Some(basis) = parse_basis_tok(tokens[0]) {
+                set_winner(
+                    winners,
+                    PropertyId::FlexGrow,
+                    priority,
+                    CascadedValue::Number(1.0),
+                );
+                set_winner(
+                    winners,
+                    PropertyId::FlexShrink,
+                    priority,
+                    CascadedValue::Number(1.0),
+                );
+                set_winner(
+                    winners,
+                    PropertyId::FlexBasis,
+                    priority,
+                    CascadedValue::Length(basis),
+                );
+            }
+        }
+        2 => {
+            let Some(grow) = parse_non_negative_number(tokens[0]) else {
+                return;
+            };
+            if let Some(shrink) = parse_non_negative_number(tokens[1]) {
+                set_winner(
+                    winners,
+                    PropertyId::FlexGrow,
+                    priority,
+                    CascadedValue::Number(grow),
+                );
+                set_winner(
+                    winners,
+                    PropertyId::FlexShrink,
+                    priority,
+                    CascadedValue::Number(shrink),
+                );
+                set_winner(
+                    winners,
+                    PropertyId::FlexBasis,
+                    priority,
+                    CascadedValue::Length(CssLength::Px(0.0)),
+                );
+            } else if let Some(basis) = parse_basis_tok(tokens[1]) {
+                set_winner(
+                    winners,
+                    PropertyId::FlexGrow,
+                    priority,
+                    CascadedValue::Number(grow),
+                );
+                set_winner(
+                    winners,
+                    PropertyId::FlexShrink,
+                    priority,
+                    CascadedValue::Number(1.0),
+                );
+                set_winner(
+                    winners,
+                    PropertyId::FlexBasis,
+                    priority,
+                    CascadedValue::Length(basis),
+                );
+            }
+        }
+        3 => {
+            let (Some(grow), Some(shrink), Some(basis)) = (
+                parse_non_negative_number(tokens[0]),
+                parse_non_negative_number(tokens[1]),
+                parse_basis_tok(tokens[2]),
+            ) else {
+                return;
+            };
+            set_winner(
+                winners,
+                PropertyId::FlexGrow,
+                priority,
+                CascadedValue::Number(grow),
+            );
+            set_winner(
+                winners,
+                PropertyId::FlexShrink,
+                priority,
+                CascadedValue::Number(shrink),
+            );
+            set_winner(
+                winners,
+                PropertyId::FlexBasis,
+                priority,
+                CascadedValue::Length(basis),
+            );
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_stylesheet;
+    use crate::selectors::test_dom::MockDom;
+    use lumen_error::ScopedThreadLogDir;
+
+    fn assert_approx(actual: f32, expected: f32) {
+        assert!(
+            (actual - expected).abs() < 1e-3,
+            "expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn applies_ua_defaults_and_author_override() {
+        let _log_scope = ScopedThreadLogDir::new_temp("css_ua");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut dom = MockDom::new();
+        let html = dom.add_element(0, "html", None, &[], None);
+        let head = dom.add_element(html, "head", None, &[], None);
+        let script = dom.add_element(head, "script", None, &[], None);
+        let body = dom.add_element(html, "body", None, &[], None);
+        let h1 = dom.add_element(body, "h1", None, &[], None);
+        let h2 = dom.add_element(body, "h2", None, &[], None);
+        let h6 = dom.add_element(body, "h6", None, &[], None);
+        let span = dom.add_element(body, "span", None, &[], None);
+        let hr = dom.add_element(body, "hr", None, &[], None);
+
+        let styles = compute_styles_view(&dom, &[], &limits).unwrap();
+        assert_eq!(styles.len(), dom.node_count());
+        assert_eq!(styles[head].display, Display::None);
+        assert_eq!(styles[script].display, Display::None);
+        assert_eq!(styles[body].display, Display::Block);
+        assert_eq!(styles[body].margin.top, Dimension::Px(8.0));
+        assert_eq!(styles[body].margin.left, Dimension::Px(8.0));
+        assert_eq!(styles[span].display, Display::Inline);
+        assert_eq!(styles[hr].display, Display::Block);
+        assert_eq!(styles[h1].font_weight, 700);
+        assert_approx(styles[h1].font_size, 32.0);
+        assert_approx(styles[h1].line_height, 40.0);
+        assert!(styles[h1].font_size > styles[h2].font_size);
+        assert!(styles[h2].font_size > styles[h6].font_size);
+
+        // Author `* { margin: 0; }` must override UA `body { margin: 8px; }`.
+        let reset = parse_stylesheet("* { margin: 0; }", &limits).unwrap();
+        let styles_reset = compute_styles_view(&dom, &[reset], &limits).unwrap();
+        assert_eq!(styles_reset[body].margin.top, Dimension::Px(0.0));
+    }
+
+    #[test]
+    fn enforces_specificity_inline_important_and_source_order() {
+        let _log_scope = ScopedThreadLogDir::new_temp("css_specificity");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut dom = MockDom::new();
+        let html = dom.add_element(0, "html", None, &[], None);
+        let body = dom.add_element(html, "body", None, &[], None);
+        let card = dom.add_element(
+            body,
+            "div",
+            Some("hero"),
+            &["card"],
+            Some("color: yellow; background-color: orange !important;"),
+        );
+
+        let sheet1 = parse_stylesheet(
+            r#"
+            * { color: gray; background-color: white; }
+            div { color: red; }
+            .card { color: green; }
+            div.card#hero { color: blue; }
+            div.card { background-color: black !important; color: pink !important; }
+            "#,
+            &limits,
+        )
+        .unwrap();
+        let sheet2 = parse_stylesheet(
+            r#"
+            .card { color: cyan !important; }
+            "#,
+            &limits,
+        )
+        .unwrap();
+
+        let styles = compute_styles_view(&dom, &[sheet1, sheet2], &limits).unwrap();
+
+        // For `card`:
+        // - `color`: `sheet1`'s `div.card` has `!important` with spec (0,1,1),
+        //   beating `sheet2`'s `.card !important` with spec (0,1,0) and inline normal `yellow`!
+        assert_eq!(styles[card].color, ColorRgba::rgb(255, 192, 203)); // pink
+                                                                       // - `background-color`: inline `!important` (`orange`) beats author `!important` (`black`)!
+        assert_eq!(styles[card].background_color, ColorRgba::rgb(255, 165, 0));
+
+        // Pure inline normal vs #id selector and source order tie-breaking:
+        let mut dom2 = MockDom::new();
+        let h2 = dom2.add_element(0, "html", None, &[], None);
+        let b2 = dom2.add_element(h2, "body", None, &[], None);
+        let el = dom2.add_element(b2, "div", Some("main"), &[], Some("color: lime;"));
+        let el_no_inline = dom2.add_element(b2, "div", Some("main"), &[], None);
+        let sheet_id =
+            parse_stylesheet("#main { color: red; } #main { color: blue; }", &limits).unwrap();
+        let styles2 = compute_styles_view(&dom2, &[sheet_id], &limits).unwrap();
+        // Inline normal (`lime`) beats `#main` normal (`blue`).
+        assert_eq!(styles2[el].color, ColorRgba::rgb(0, 255, 0));
+        // Without inline, later source order `#main { color: blue; }` wins.
+        assert_eq!(styles2[el_no_inline].color, ColorRgba::rgb(0, 0, 255));
+    }
+
+    #[test]
+    fn resolves_em_rem_and_inheritance_including_text_nodes() {
+        let _log_scope = ScopedThreadLogDir::new_temp("css_units_inherit");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut dom = MockDom::new();
+        let html = dom.add_element(0, "html", None, &[], None);
+        let body = dom.add_element(html, "body", None, &[], None);
+        let parent = dom.add_element(body, "div", None, &["parent"], None);
+        let child = dom.add_element(parent, "p", None, &["child"], None);
+        let text = dom.add_text(child);
+
+        let sheet = parse_stylesheet(
+            r#"
+            html { font-size: 20px; }
+            .parent {
+                font-size: 1.5em;
+                color: #112233;
+                font-weight: bold;
+                text-align: center;
+                line-height: 1.5;
+                background-color: red;
+            }
+            .child {
+                font-size: 2em;
+                width: 2em;
+                height: 3rem;
+            }
+            "#,
+            &limits,
+        )
+        .unwrap();
+
+        let styles = compute_styles_view(&dom, &[sheet], &limits).unwrap();
+        // html = 20px -> parent = 1.5 * 20 = 30px -> child = 2 * 30 = 60px
+        assert_approx(styles[html].font_size, 20.0);
+        assert_approx(styles[parent].font_size, 30.0);
+        assert_approx(styles[parent].line_height, 45.0);
+        assert_approx(styles[child].font_size, 60.0);
+        // Unitless `line-height: 1.5` inherits as factor, resolving against child's 60px -> 90px
+        assert_approx(styles[child].line_height, 90.0);
+        // `width: 2em` on child uses child's own font-size (120px)
+        assert_eq!(styles[child].width, Dimension::Px(120.0));
+        // `height: 3rem` uses root html's font-size (3 * 20 = 60px)
+        assert_eq!(styles[child].height, Dimension::Px(60.0));
+        // Inherited properties
+        assert_eq!(styles[child].color, ColorRgba::rgb(0x11, 0x22, 0x33));
+        assert_eq!(styles[child].font_weight, 700);
+        assert_eq!(styles[child].text_align, TextAlign::Center);
+        // Non-inherited property
+        assert_eq!(styles[child].background_color, ColorRgba::TRANSPARENT);
+
+        // Text node inherits from parent element `child`
+        assert_eq!(styles[text].color, ColorRgba::rgb(0x11, 0x22, 0x33));
+        assert_approx(styles[text].font_size, 60.0);
+        assert_approx(styles[text].line_height, 90.0);
+        assert_eq!(styles[text].font_weight, 700);
+        assert_eq!(styles[text].text_align, TextAlign::Center);
+        assert_eq!(styles[text].display, Display::Inline);
+    }
+
+    #[test]
+    fn resolves_all_shorthands_and_flexbox_properties() {
+        let _log_scope = ScopedThreadLogDir::new_temp("css_shorthands");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut dom = MockDom::new();
+        let html = dom.add_element(0, "html", None, &[], None);
+        let body = dom.add_element(html, "body", None, &[], None);
+        let box_a = dom.add_element(body, "div", Some("a"), &[], None);
+        let box_b = dom.add_element(body, "div", Some("b"), &[], None);
+        let box_c = dom.add_element(body, "div", Some("c"), &[], None);
+
+        let sheet = parse_stylesheet(
+            r#"
+            #a {
+                display: flex;
+                box-sizing: border-box;
+                margin: 10px auto 20px;
+                padding: 4px 8px 12px 16px;
+                border: 2px solid #333;
+                border-radius: 5px 10px;
+                background: rgba(10, 20, 30, 0.5);
+                overflow: hidden;
+                opacity: 0.75;
+                flex-direction: column;
+                flex-wrap: wrap;
+                justify-content: space-between;
+                align-items: center;
+                gap: 8px 16px;
+                flex: 1;
+            }
+            #b {
+                border: 3px red;
+                border-bottom-style: none;
+                flex: none;
+                max-width: none;
+                max-height: 250px;
+            }
+            #c {
+                border-width: 5px;
+                border-style: none;
+                flex: 2 3 50%;
+            }
+            "#,
+            &limits,
+        )
+        .unwrap();
+
+        let styles = compute_styles_view(&dom, &[sheet], &limits).unwrap();
+
+        let a = &styles[box_a];
+        assert_eq!(a.display, Display::Flex);
+        assert_eq!(a.box_sizing, BoxSizing::BorderBox);
+        assert_eq!(a.margin.top, Dimension::Px(10.0));
+        assert_eq!(a.margin.right, Dimension::Auto);
+        assert_eq!(a.margin.bottom, Dimension::Px(20.0));
+        assert_eq!(a.margin.left, Dimension::Auto);
+        assert_eq!(
+            a.padding,
+            Edges {
+                top: 4.0,
+                right: 8.0,
+                bottom: 12.0,
+                left: 16.0
+            }
+        );
+        assert_eq!(a.border_width, Edges::all(2.0));
+        assert_eq!(a.border_color, ColorRgba::rgb(0x33, 0x33, 0x33));
+        assert_eq!(
+            a.border_radius,
+            CornerRadii {
+                top_left: 5.0,
+                top_right: 10.0,
+                bottom_right: 5.0,
+                bottom_left: 10.0
+            }
+        );
+        assert_eq!(a.background_color, ColorRgba::rgba(10, 20, 30, 128));
+        assert_eq!(a.overflow, Overflow::Hidden);
+        assert_approx(a.opacity, 0.75);
+        assert_eq!(a.flex_direction, FlexDirection::Column);
+        assert_eq!(a.flex_wrap, FlexWrap::Wrap);
+        assert_eq!(a.justify_content, JustifyContent::SpaceBetween);
+        assert_eq!(a.align_items, AlignItems::Center);
+        assert_approx(a.row_gap, 8.0);
+        assert_approx(a.column_gap, 16.0);
+        assert_approx(a.gap, 8.0);
+        assert_approx(a.flex_grow, 1.0);
+        assert_approx(a.flex_shrink, 1.0);
+        assert_eq!(a.flex_basis, Dimension::Px(0.0));
+
+        let b = &styles[box_b];
+        assert_approx(b.border_width.top, 3.0);
+        assert_approx(b.border_width.right, 3.0);
+        assert_approx(b.border_width.bottom, 0.0);
+        assert_approx(b.border_width.left, 3.0);
+        assert_eq!(b.border_color, ColorRgba::rgb(255, 0, 0));
+        assert_approx(b.flex_grow, 0.0);
+        assert_approx(b.flex_shrink, 0.0);
+        assert_eq!(b.flex_basis, Dimension::Auto);
+        assert_eq!(b.max_width, Dimension::Auto);
+        assert_eq!(b.max_height, Dimension::Px(250.0));
+
+        let c = &styles[box_c];
+        assert_eq!(c.border_width, Edges::ZERO);
+        assert_approx(c.flex_grow, 2.0);
+        assert_approx(c.flex_shrink, 3.0);
+        assert_eq!(c.flex_basis, Dimension::Percent(50.0));
+    }
+
+    #[test]
+    fn ignores_invalid_declarations_without_clobbering_valid_ones() {
+        let _log_scope = ScopedThreadLogDir::new_temp("css_invalid_val");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut dom = MockDom::new();
+        let html = dom.add_element(0, "html", None, &[], None);
+        let div = dom.add_element(html, "div", None, &[], None);
+
+        let sheet = parse_stylesheet(
+            r#"
+            div {
+                width: 120px;
+                width: -50px;
+                width: invalid;
+                padding: 10px;
+                padding: -5px;
+                color: green;
+                color: #12345;
+            }
+            "#,
+            &limits,
+        )
+        .unwrap();
+
+        let styles = compute_styles_view(&dom, &[sheet], &limits).unwrap();
+        assert_eq!(styles[div].width, Dimension::Px(120.0));
+        assert_eq!(styles[div].padding, Edges::all(10.0));
+        assert_eq!(styles[div].color, ColorRgba::rgb(0, 128, 0));
+    }
+
+    #[test]
+    fn supports_inherit_initial_unset_currentcolor_and_inline_limits() {
+        let _log_scope = ScopedThreadLogDir::new_temp("css_keywords_limits");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut dom = MockDom::new();
+        let html = dom.add_element(0, "html", None, &[], None);
+        let body = dom.add_element(html, "body", None, &[], None);
+        let parent = dom.add_element(
+            body,
+            "div",
+            Some("parent"),
+            &[],
+            Some("padding: 12px; color: teal;"),
+        );
+        let child = dom.add_element(
+            parent,
+            "div",
+            Some("child"),
+            &[],
+            Some("padding: inherit; color: initial; border: 2px solid;"),
+        );
+
+        let styles = compute_styles_view(&dom, &[], &limits).unwrap();
+        assert_eq!(styles[child].padding, Edges::all(12.0));
+        assert_eq!(styles[child].color, ColorRgba::BLACK);
+        assert_eq!(styles[child].border_color, ColorRgba::BLACK);
+        assert_eq!(styles[parent].border_color, ColorRgba::rgb(0, 128, 128));
+
+        let tight_limits = ResourceLimits {
+            max_declarations_per_rule: 1,
+            ..ResourceLimits::strict_for_tests()
+        };
+        let err = compute_styles_view(&dom, &[], &tight_limits).unwrap_err();
+        assert_eq!(err.tier, ErrorTier::Medium);
+        assert_eq!(err.subsystem, Subsystem::Css);
+        assert_eq!(err.code, "DECLARATIONS_PER_RULE");
+    }
+}

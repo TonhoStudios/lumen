@@ -1,0 +1,96 @@
+# Security Model: Resource Limits & Four-Tier Error Logging
+
+Lumen treats all document inputs, stylesheets, fonts, and cross-process frames as untrusted. Security rests on three interlocking pillars: memory safety (`#![forbid(unsafe_code)]`), explicit resource budgets (`lumen-limits`), and sanitized four-tier error persistence (`lumen-error`).
+
+---
+
+## 1. Zero `unsafe` Policy in Core
+
+- `[workspace.lints.rust]` sets `unsafe_code = "forbid"` in `Cargo.toml`.
+- Every core crate also declares `#![forbid(unsafe_code)]` at its crate root.
+- Binary table parsing (`lumen-font`), HTML/CSS tokenization (`lumen-html`, `lumen-css`), arena indexing (`lumen-dom`), rasterization (`lumen-raster-cpu`), and IPC framing (`lumen-ipc`) rely exclusively on bounds-checked safe Rust slices and checked arithmetic.
+
+---
+
+## 2. Hard Native Resource Budgets (`lumen-limits`)
+
+`lumen-limits` prevents memory exhaustion, stack overflow, integer multiplication overflows, and algorithmic denial-of-service by checking every ceiling through `ResourceLimits`, `check_limit`, and `BudgetCounter` before allocating or iterating.
+
+### Configured Ceilings (`ResourceLimits`)
+
+| Field | `LimitKind` Code | Default Ceiling | `strict_for_tests()` |
+| :--- | :--- | ---: | ---: |
+| `max_html_bytes` | `HTML_BYTES` | 4 MiB (`4,194,304`) | 64 KiB (`65,536`) |
+| `max_css_bytes` | `CSS_BYTES` | 2 MiB (`2,097,152`) | 32 KiB (`32,768`) |
+| `max_font_bytes` | `FONT_BYTES` | 8 MiB (`8,388,608`) | 256 KiB (`262,144`) |
+| `max_dom_nodes` | `DOM_NODES` | `10,000` | `256` |
+| `max_dom_depth` | `DOM_DEPTH` | `256` | `32` |
+| `max_attributes_per_element` | `ATTRIBUTES_PER_ELEMENT` | `128` | `16` |
+| `max_string_bytes` | `STRING_BYTES` | `65,536` | `4,096` |
+| `max_css_rules` | `CSS_RULES` | `8,192` | `256` |
+| `max_selectors_per_rule` | `SELECTORS_PER_RULE` | `64` | `16` |
+| `max_declarations_per_rule` | `DECLARATIONS_PER_RULE` | `128` | `32` |
+| `max_font_glyphs` | `FONT_GLYPHS` | `16,384` | `1,024` |
+| `max_glyph_contours` | `GLYPH_CONTOURS` | `128` | `32` |
+| `max_glyph_points` | `GLYPH_POINTS` | `2,048` | `512` |
+| `max_composite_glyph_depth` | `COMPOSITE_GLYPH_DEPTH` | `16` | `4` |
+| `max_layout_boxes` | `LAYOUT_BOXES` | `20,000` | `512` |
+| `max_layout_steps` | `LAYOUT_STEPS` | `100,000` | `4,096` |
+| `max_display_items` | `DISPLAY_ITEMS` | `50,000` | `2,048` |
+| `max_positioned_glyphs` | `POSITIONED_GLYPHS` | `100,000` | `4,096` |
+| `max_framebuffer_width` | `FRAMEBUFFER_WIDTH` | `4,096` px | `1,024` px |
+| `max_framebuffer_height` | `FRAMEBUFFER_HEIGHT` | `4,096` px | `1,024` px |
+| `max_framebuffer_bytes` | `FRAMEBUFFER_BYTES` | 64 MiB (`67,108,864`) | 4 MiB (`4,194,304`) |
+| `max_clip_stack_depth` | `CLIP_STACK_DEPTH` | `64` | `16` |
+| `max_opacity_stack_depth` | `OPACITY_STACK_DEPTH` | `64` | `16` |
+| `max_ipc_frame_bytes` | `IPC_FRAME_BYTES` | 16 MiB (`16,777,216`) | 1 MiB (`1,048,576`) |
+
+- `ResourceLimits::validate_framebuffer_dimensions(width, height)` uses checked multiplication (`checked_mul`) before checking `max_framebuffer_bytes` so crafted dimensions cannot wrap `usize`.
+- `BudgetCounter` tracks incremental usage (such as `LayoutSteps`) with `saturating_add`, returning a `LimitViolation` without overflowing or mutating state past the cap.
+
+---
+
+## 3. Four-Tier Error Logging (`lumen-error`)
+
+Every runtime error, limit breach, subsystem degradation, and unhandled panic is routed through `lumen-error` (`LumenError`, `record`, `report_error`, `install_panic_hook`) and written as JSON Lines (`ErrorLogEntry`) into four severity-separated files.
+
+### Severity Tiers & Files
+
+| `ErrorTier` | Log File | Intended Failures |
+| :--- | :--- | :--- |
+| `Critical` | `critical.jsonl` | Process crashes, unhandled panics (`install_panic_hook`), sandbox/IPC initialization failures, GPU/window initialization failures, unrecoverable startup errors |
+| `High` | `high.jsonl` | Core pipeline failures: corrupted or oversized IPC frames, content-process crash/recovery failure, TLS/security policy violations, critical resource-limit breaches |
+| `Medium` | `medium.jsonl` | Recoverable subsystem degradation: malformed HTML/CSS/font/image rejected by limits, network request timeout, non-fatal rendering fallback |
+| `Low` | `low.jsonl` | Minor non-critical events: ignored unknown CSS properties or rules, optional metadata errors, silent background check failures |
+
+### Storage Locations (`default_log_dir`)
+
+Logs persist under `<app_config_dir>/logs/errors/` with platform-native resolution:
+
+- **Windows:** `%APPDATA%\Lumen\logs\errors\` (fallback: `%USERPROFILE%\AppData\Roaming\Lumen\logs\errors\`)
+- **Linux:** `$XDG_CONFIG_HOME/lumen/logs/errors/` (fallback: `$HOME/.config/lumen/logs/errors/`)
+- **Explicit Override:** `LUMEN_LOG_DIR` environment variable, `set_log_dir_override(...)`, or thread-local `ScopedThreadLogDir::new_temp(...)` for isolated automated tests.
+- **Fallback:** `<system_temp_dir>/lumen/logs/errors/` when no user config directory variable is present.
+
+### JSONL Schema
+
+Each entry written by `ErrorLogger::write_error` is a single JSON object terminated by `\n`:
+
+```json
+{"timestamp_ms":1700000000000,"tier":"high","subsystem":"ipc","code":"IPC_FRAME_BYTES","message":"resource limit IPC_FRAME_BYTES exceeded: attempted 20971520 (limit 16777216)"}
+```
+
+Supported `Subsystem` tags: `limits`, `dom`, `html`, `css`, `font`, `layout`, `display`, `raster_cpu`, `ipc`, `engine`, `cli`.
+
+---
+
+## 4. Mandatory Log Sanitization (`sanitize_message`)
+
+`LumenError::new` and `ErrorLogEntry::to_json_line` always sanitize error text before persistence so secrets and raw user content never reach disk:
+
+1. **Control Character Normalization:** Strips and collapses control characters (`\n`, `\r`, `\t`, etc.) into single spaces, preventing JSONL log injection.
+2. **URL Credential Redaction:** Replaces embedded userinfo in URLs (`scheme://user:pass@host/...`) with `scheme://[REDACTED]@host/...`.
+3. **Bearer Token Redaction:** Redacts `Bearer <token>` payloads into `Bearer [REDACTED]`.
+4. **Sensitive Key-Value Redaction:** Redacts values paired with sensitive keys (`authorization`, `proxy-authorization`, `x-api-key`, `api_key`, `apikey`, `access_token`, `refresh_token`, `auth_token`, `session_id`, `token`, `password`, `passwd`, `secret`, `client_secret`, `private_key`, `access_key`, `credential`, `credentials`, `cookie`, `set-cookie`) to `[REDACTED]`.
+5. **Known Secret Token Shapes:** Redacts token-shaped words (e.g., JWTs starting with `eyJ` or prefixed keys such as `sk_`, `ghp_`, `gho_`) to `[REDACTED]`.
+6. **UTF-8 Length Bounding:** Truncates sanitized messages safely on UTF-8 character boundaries to a maximum of `512` bytes.

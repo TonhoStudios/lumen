@@ -1,0 +1,431 @@
+#![forbid(unsafe_code)]
+
+//! Resource budgets and hard security limits for every subsystem in Lumen.
+
+use std::error::Error;
+use std::fmt;
+
+/// Configurable hard resource limits enforced across parsing, layout,
+/// rasterization, and IPC boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResourceLimits {
+    /// Maximum accepted HTML document byte length.
+    pub max_html_bytes: usize,
+    /// Maximum accepted CSS stylesheet byte length.
+    pub max_css_bytes: usize,
+    /// Maximum accepted TrueType/OpenType font byte length.
+    pub max_font_bytes: usize,
+    /// Maximum number of DOM nodes allocated in a single document.
+    pub max_dom_nodes: usize,
+    /// Maximum tree nesting depth in the DOM.
+    pub max_dom_depth: usize,
+    /// Maximum number of attributes allowed on a single DOM element.
+    pub max_attributes_per_element: usize,
+    /// Maximum byte length of any single interned string or attribute/text payload.
+    pub max_string_bytes: usize,
+    /// Maximum number of CSS rules parsed from a stylesheet.
+    pub max_css_rules: usize,
+    /// Maximum number of selectors in a single CSS rule selector list.
+    pub max_selectors_per_rule: usize,
+    /// Maximum number of declarations in a single CSS rule block.
+    pub max_declarations_per_rule: usize,
+    /// Maximum number of glyphs allowed in a font.
+    pub max_font_glyphs: usize,
+    /// Maximum number of contours allowed in a single glyph.
+    pub max_glyph_contours: usize,
+    /// Maximum number of outline points allowed in a single glyph.
+    pub max_glyph_points: usize,
+    /// Maximum recursion depth when resolving composite TrueType glyphs.
+    pub max_composite_glyph_depth: usize,
+    /// Maximum number of layout boxes generated for a document.
+    pub max_layout_boxes: usize,
+    /// Maximum number of iterative layout steps allowed per layout pass.
+    pub max_layout_steps: usize,
+    /// Maximum number of items emitted in a single display list.
+    pub max_display_items: usize,
+    /// Maximum number of positioned glyphs emitted in a single display list.
+    pub max_positioned_glyphs: usize,
+    /// Maximum framebuffer width in pixels.
+    pub max_framebuffer_width: u32,
+    /// Maximum framebuffer height in pixels.
+    pub max_framebuffer_height: u32,
+    /// Maximum framebuffer byte size (`width * height * 4`).
+    pub max_framebuffer_bytes: usize,
+    /// Maximum nested clip stack depth in the rasterizer.
+    pub max_clip_stack_depth: usize,
+    /// Maximum nested opacity stack depth in the rasterizer.
+    pub max_opacity_stack_depth: usize,
+    /// Maximum serialized IPC frame size in bytes.
+    pub max_ipc_frame_bytes: usize,
+}
+
+impl Default for ResourceLimits {
+    fn default() -> Self {
+        Self {
+            max_html_bytes: 4 * 1024 * 1024,
+            max_css_bytes: 2 * 1024 * 1024,
+            max_font_bytes: 8 * 1024 * 1024,
+            max_dom_nodes: 10_000,
+            max_dom_depth: 256,
+            max_attributes_per_element: 128,
+            max_string_bytes: 65_536,
+            max_css_rules: 8_192,
+            max_selectors_per_rule: 64,
+            max_declarations_per_rule: 128,
+            max_font_glyphs: 16_384,
+            max_glyph_contours: 128,
+            max_glyph_points: 2_048,
+            max_composite_glyph_depth: 16,
+            max_layout_boxes: 20_000,
+            max_layout_steps: 100_000,
+            max_display_items: 50_000,
+            max_positioned_glyphs: 100_000,
+            max_framebuffer_width: 4096,
+            max_framebuffer_height: 4096,
+            max_framebuffer_bytes: 64 * 1024 * 1024,
+            max_clip_stack_depth: 64,
+            max_opacity_stack_depth: 64,
+            max_ipc_frame_bytes: 16 * 1024 * 1024,
+        }
+    }
+}
+
+impl ResourceLimits {
+    /// Returns a compact limit configuration suitable for unit tests and fuzzing.
+    #[must_use]
+    pub fn strict_for_tests() -> Self {
+        Self {
+            max_html_bytes: 64 * 1024,
+            max_css_bytes: 32 * 1024,
+            max_font_bytes: 256 * 1024,
+            max_dom_nodes: 256,
+            max_dom_depth: 32,
+            max_attributes_per_element: 16,
+            max_string_bytes: 4_096,
+            max_css_rules: 256,
+            max_selectors_per_rule: 16,
+            max_declarations_per_rule: 32,
+            max_font_glyphs: 1_024,
+            max_glyph_contours: 32,
+            max_glyph_points: 512,
+            max_composite_glyph_depth: 4,
+            max_layout_boxes: 512,
+            max_layout_steps: 4_096,
+            max_display_items: 2_048,
+            max_positioned_glyphs: 4_096,
+            max_framebuffer_width: 1024,
+            max_framebuffer_height: 1024,
+            max_framebuffer_bytes: 4 * 1024 * 1024,
+            max_clip_stack_depth: 16,
+            max_opacity_stack_depth: 16,
+            max_ipc_frame_bytes: 1024 * 1024,
+        }
+    }
+
+    /// Validates framebuffer dimensions and returns the total RGBA byte size.
+    pub fn validate_framebuffer_dimensions(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Result<usize, LimitViolation> {
+        check_limit(
+            LimitKind::FramebufferWidth,
+            width as usize,
+            self.max_framebuffer_width as usize,
+        )?;
+        check_limit(
+            LimitKind::FramebufferHeight,
+            height as usize,
+            self.max_framebuffer_height as usize,
+        )?;
+        let pixel_count = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or(LimitViolation {
+                kind: LimitKind::FramebufferBytes,
+                limit: self.max_framebuffer_bytes,
+                attempted: usize::MAX,
+            })?;
+        let byte_len = pixel_count.checked_mul(4).ok_or(LimitViolation {
+            kind: LimitKind::FramebufferBytes,
+            limit: self.max_framebuffer_bytes,
+            attempted: usize::MAX,
+        })?;
+        check_limit(
+            LimitKind::FramebufferBytes,
+            byte_len,
+            self.max_framebuffer_bytes,
+        )?;
+        Ok(byte_len)
+    }
+}
+
+/// Identifies which resource limit was exceeded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LimitKind {
+    HtmlBytes,
+    CssBytes,
+    FontBytes,
+    DomNodes,
+    DomDepth,
+    AttributesPerElement,
+    StringBytes,
+    CssRules,
+    SelectorsPerRule,
+    DeclarationsPerRule,
+    FontGlyphs,
+    GlyphContours,
+    GlyphPoints,
+    CompositeGlyphDepth,
+    LayoutBoxes,
+    LayoutSteps,
+    DisplayItems,
+    PositionedGlyphs,
+    FramebufferWidth,
+    FramebufferHeight,
+    FramebufferBytes,
+    ClipStackDepth,
+    OpacityStackDepth,
+    IpcFrameBytes,
+}
+
+impl LimitKind {
+    /// Returns a stable uppercase identifier for error codes and logs.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HtmlBytes => "HTML_BYTES",
+            Self::CssBytes => "CSS_BYTES",
+            Self::FontBytes => "FONT_BYTES",
+            Self::DomNodes => "DOM_NODES",
+            Self::DomDepth => "DOM_DEPTH",
+            Self::AttributesPerElement => "ATTRIBUTES_PER_ELEMENT",
+            Self::StringBytes => "STRING_BYTES",
+            Self::CssRules => "CSS_RULES",
+            Self::SelectorsPerRule => "SELECTORS_PER_RULE",
+            Self::DeclarationsPerRule => "DECLARATIONS_PER_RULE",
+            Self::FontGlyphs => "FONT_GLYPHS",
+            Self::GlyphContours => "GLYPH_CONTOURS",
+            Self::GlyphPoints => "GLYPH_POINTS",
+            Self::CompositeGlyphDepth => "COMPOSITE_GLYPH_DEPTH",
+            Self::LayoutBoxes => "LAYOUT_BOXES",
+            Self::LayoutSteps => "LAYOUT_STEPS",
+            Self::DisplayItems => "DISPLAY_ITEMS",
+            Self::PositionedGlyphs => "POSITIONED_GLYPHS",
+            Self::FramebufferWidth => "FRAMEBUFFER_WIDTH",
+            Self::FramebufferHeight => "FRAMEBUFFER_HEIGHT",
+            Self::FramebufferBytes => "FRAMEBUFFER_BYTES",
+            Self::ClipStackDepth => "CLIP_STACK_DEPTH",
+            Self::OpacityStackDepth => "OPACITY_STACK_DEPTH",
+            Self::IpcFrameBytes => "IPC_FRAME_BYTES",
+        }
+    }
+}
+
+impl fmt::Display for LimitKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Describes a limit breach with the configured ceiling and attempted value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LimitViolation {
+    pub kind: LimitKind,
+    pub limit: usize,
+    pub attempted: usize,
+}
+
+impl fmt::Display for LimitViolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "resource limit {} exceeded: attempted {} (limit {})",
+            self.kind, self.attempted, self.limit
+        )
+    }
+}
+
+impl Error for LimitViolation {}
+
+/// Checks whether `attempted` fits within `max`.
+pub const fn check_limit(
+    kind: LimitKind,
+    attempted: usize,
+    max: usize,
+) -> Result<(), LimitViolation> {
+    if attempted > max {
+        Err(LimitViolation {
+            kind,
+            limit: max,
+            attempted,
+        })
+    } else {
+        Ok(())
+    }
+}
+
+/// Tracks incremental resource usage against a single configured ceiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BudgetCounter {
+    kind: LimitKind,
+    limit: usize,
+    used: usize,
+}
+
+impl BudgetCounter {
+    /// Creates a new counter starting at zero usage.
+    #[must_use]
+    pub const fn new(kind: LimitKind, limit: usize) -> Self {
+        Self {
+            kind,
+            limit,
+            used: 0,
+        }
+    }
+
+    /// Attempts to consume `amount` units from the budget.
+    pub fn consume(&mut self, amount: usize) -> Result<(), LimitViolation> {
+        let next = self.used.saturating_add(amount);
+        check_limit(self.kind, next, self.limit)?;
+        self.used = next;
+        Ok(())
+    }
+
+    /// Consumes a single unit from the budget.
+    pub fn step(&mut self) -> Result<(), LimitViolation> {
+        self.consume(1)
+    }
+
+    /// Returns the total units consumed so far.
+    #[must_use]
+    pub const fn used(&self) -> usize {
+        self.used
+    }
+
+    /// Returns the configured limit.
+    #[must_use]
+    pub const fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Returns the remaining units before the limit is reached.
+    #[must_use]
+    pub const fn remaining(&self) -> usize {
+        self.limit.saturating_sub(self.used)
+    }
+
+    /// Returns the kind of limit tracked by this counter.
+    #[must_use]
+    pub const fn kind(&self) -> LimitKind {
+        self.kind
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_limits_have_expected_values() {
+        let limits = ResourceLimits::default();
+        assert_eq!(limits.max_html_bytes, 4 * 1024 * 1024);
+        assert_eq!(limits.max_css_bytes, 2 * 1024 * 1024);
+        assert_eq!(limits.max_font_bytes, 8 * 1024 * 1024);
+        assert_eq!(limits.max_dom_nodes, 10_000);
+        assert_eq!(limits.max_dom_depth, 256);
+        assert_eq!(limits.max_ipc_frame_bytes, 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn check_limit_boundary_and_violation() {
+        assert!(check_limit(LimitKind::DomNodes, 100, 100).is_ok());
+        assert!(check_limit(LimitKind::DomNodes, 0, 100).is_ok());
+
+        let err = check_limit(LimitKind::DomNodes, 101, 100).expect_err("must reject overflow");
+        assert_eq!(err.kind, LimitKind::DomNodes);
+        assert_eq!(err.limit, 100);
+        assert_eq!(err.attempted, 101);
+        assert!(err.to_string().contains("DOM_NODES"));
+    }
+
+    #[test]
+    fn budget_counter_tracks_consumption_and_rejects_overflow() {
+        let mut budget = BudgetCounter::new(LimitKind::LayoutSteps, 3);
+        assert_eq!(budget.remaining(), 3);
+        assert!(budget.step().is_ok());
+        assert!(budget.consume(2).is_ok());
+        assert_eq!(budget.used(), 3);
+        assert_eq!(budget.remaining(), 0);
+
+        let err = budget.step().expect_err("fourth step must fail");
+        assert_eq!(err.kind, LimitKind::LayoutSteps);
+        assert_eq!(err.attempted, 4);
+        assert_eq!(budget.used(), 3);
+
+        let err_sat = budget
+            .consume(usize::MAX)
+            .expect_err("saturating add must fail");
+        assert_eq!(err_sat.attempted, usize::MAX);
+    }
+
+    #[test]
+    fn validate_framebuffer_dimensions_checks_bounds_and_bytes() {
+        let limits = ResourceLimits {
+            max_framebuffer_width: 100,
+            max_framebuffer_height: 100,
+            max_framebuffer_bytes: 1600,
+            ..ResourceLimits::default()
+        };
+
+        assert_eq!(limits.validate_framebuffer_dimensions(20, 20), Ok(1600));
+
+        let err_w = limits
+            .validate_framebuffer_dimensions(101, 1)
+            .expect_err("width must fail");
+        assert_eq!(err_w.kind, LimitKind::FramebufferWidth);
+
+        let err_h = limits
+            .validate_framebuffer_dimensions(1, 101)
+            .expect_err("height must fail");
+        assert_eq!(err_h.kind, LimitKind::FramebufferHeight);
+
+        let err_b = limits
+            .validate_framebuffer_dimensions(21, 20)
+            .expect_err("byte budget must fail");
+        assert_eq!(err_b.kind, LimitKind::FramebufferBytes);
+    }
+
+    #[test]
+    fn all_limit_kinds_have_non_empty_labels() {
+        let kinds = [
+            LimitKind::HtmlBytes,
+            LimitKind::CssBytes,
+            LimitKind::FontBytes,
+            LimitKind::DomNodes,
+            LimitKind::DomDepth,
+            LimitKind::AttributesPerElement,
+            LimitKind::StringBytes,
+            LimitKind::CssRules,
+            LimitKind::SelectorsPerRule,
+            LimitKind::DeclarationsPerRule,
+            LimitKind::FontGlyphs,
+            LimitKind::GlyphContours,
+            LimitKind::GlyphPoints,
+            LimitKind::CompositeGlyphDepth,
+            LimitKind::LayoutBoxes,
+            LimitKind::LayoutSteps,
+            LimitKind::DisplayItems,
+            LimitKind::PositionedGlyphs,
+            LimitKind::FramebufferWidth,
+            LimitKind::FramebufferHeight,
+            LimitKind::FramebufferBytes,
+            LimitKind::ClipStackDepth,
+            LimitKind::OpacityStackDepth,
+            LimitKind::IpcFrameBytes,
+        ];
+        for kind in kinds {
+            assert!(!kind.as_str().is_empty());
+            assert_eq!(kind.to_string(), kind.as_str());
+        }
+    }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "lumen-error"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lumen-limits = { path = "../lumen-limits" }
+
+[lints]
+workspace = true

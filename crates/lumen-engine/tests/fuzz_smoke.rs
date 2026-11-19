@@ -1,0 +1,344 @@
+#![forbid(unsafe_code)]
+
+//! Deterministic structure-aware and byte-level fuzz smoke suite for Lumen.
+
+use lumen_css::{parse_inline_declarations, parse_stylesheet};
+use lumen_display::{
+    BorderRadii, BorderWidths, Color, DisplayItem, DisplayList, PositionedGlyph, Rect,
+};
+use lumen_error::ScopedThreadLogDir;
+use lumen_font::Font;
+use lumen_html::parse_html;
+use lumen_ipc::{
+    decode_content_to_host, decode_host_to_content, encode_content_to_host, encode_host_to_content,
+    ContentToHost, HostToContent,
+};
+use lumen_limits::ResourceLimits;
+
+const FIXED_SEED: u64 = 0x4C55_4D45_4E5F_4655;
+const ITERATIONS: usize = 256;
+
+const SEED_HTML_BASIC: &[u8] = include_bytes!("../../../fuzz/corpus/html/seed_basic.html");
+const SEED_HTML_BAD: &[u8] = include_bytes!("../../../fuzz/corpus/html/seed_malformed.html");
+const SEED_CSS_BASIC: &[u8] = include_bytes!("../../../fuzz/corpus/css/seed_basic.css");
+const SEED_CSS_BAD: &[u8] = include_bytes!("../../../fuzz/corpus/css/seed_malformed.css");
+const SEED_FONT_SFNT: &[u8] = include_bytes!("../../../fuzz/corpus/font/seed_sfnt.bin");
+const SEED_DISPLAY_BIN: &[u8] = include_bytes!("../../../fuzz/corpus/display/seed_display.bin");
+const SEED_IPC_HTC: &[u8] = include_bytes!("../../../fuzz/corpus/ipc/seed_host_to_content.bin");
+const SEED_IPC_CTH: &[u8] = include_bytes!("../../../fuzz/corpus/ipc/seed_content_to_host.bin");
+
+struct XorShift64 {
+    state: u64,
+}
+
+impl XorShift64 {
+    const fn new(seed: u64) -> Self {
+        Self {
+            state: if seed == 0 { 1 } else { seed },
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state = x;
+        x
+    }
+
+    fn next_usize(&mut self, upper_exclusive: usize) -> usize {
+        if upper_exclusive <= 1 {
+            return 0;
+        }
+        (self.next_u64() as usize) % upper_exclusive
+    }
+
+    fn next_byte(&mut self) -> u8 {
+        (self.next_u64() & 0xFF) as u8
+    }
+
+    fn random_bytes(&mut self, max_len: usize) -> Vec<u8> {
+        let len = self.next_usize(max_len.saturating_add(1));
+        let mut buf = Vec::with_capacity(len);
+        for _ in 0..len {
+            buf.push(self.next_byte());
+        }
+        buf
+    }
+
+    fn mutate_bytes(&mut self, seed: &[u8], max_len: usize) -> Vec<u8> {
+        if seed.is_empty() || self.next_usize(8) == 0 {
+            return self.random_bytes(max_len);
+        }
+
+        let mut buf = seed.to_vec();
+        let edits = 1 + self.next_usize(6);
+        for _ in 0..edits {
+            match self.next_usize(5) {
+                0 if !buf.is_empty() => {
+                    let pos = self.next_usize(buf.len());
+                    let bit = 1u8 << self.next_usize(8);
+                    buf[pos] ^= bit;
+                }
+                1 if !buf.is_empty() => {
+                    let pos = self.next_usize(buf.len());
+                    buf[pos] = self.next_byte();
+                }
+                2 if buf.len() < max_len => {
+                    let pos = self.next_usize(buf.len() + 1);
+                    let byte = self.next_byte();
+                    buf.insert(pos, byte);
+                }
+                3 if buf.len() > 1 => {
+                    let new_len = self.next_usize(buf.len());
+                    buf.truncate(new_len);
+                }
+                _ if !buf.is_empty() && buf.len() < max_len => {
+                    let start = self.next_usize(buf.len());
+                    let avail = (buf.len() - start).min(max_len - buf.len());
+                    let chunk_len = 1 + self.next_usize(avail.max(1));
+                    let end = (start + chunk_len).min(buf.len());
+                    let slice = buf[start..end].to_vec();
+                    buf.extend_from_slice(&slice);
+                }
+                _ => {}
+            }
+        }
+        if buf.len() > max_len {
+            buf.truncate(max_len);
+        }
+        buf
+    }
+}
+
+#[test]
+fn fuzz_html_parse_smoke() {
+    let _log_scope = ScopedThreadLogDir::new_temp("fuzz_smoke_html");
+    let limits = ResourceLimits::strict_for_tests();
+
+    let basic_str = std::str::from_utf8(SEED_HTML_BASIC).expect("basic seed utf8");
+    let malformed_str = std::str::from_utf8(SEED_HTML_BAD).expect("malformed seed utf8");
+    assert!(parse_html(basic_str, &limits).is_ok());
+    assert!(parse_html(malformed_str, &limits).is_ok());
+
+    let mut rng = XorShift64::new(FIXED_SEED);
+    for iter in 0..ITERATIONS {
+        let seed = if iter.is_multiple_of(2) {
+            SEED_HTML_BASIC
+        } else {
+            SEED_HTML_BAD
+        };
+        let mutated = rng.mutate_bytes(seed, 8192);
+        let lossy = String::from_utf8_lossy(&mutated);
+        let _ = parse_html(&lossy, &limits);
+
+        match iter % 4 {
+            0 => {
+                let repeat = 1 + rng.next_usize(128);
+                let unclosed = "<div><p><span><b>".repeat(repeat);
+                let _ = parse_html(&unclosed, &limits);
+            }
+            1 => {
+                let attr_len = 1 + rng.next_usize(6000);
+                let huge_attr = format!(
+                    "<div id=\"x\" data-big=\"{}\" style=\"color:red\">txt</div>",
+                    "A".repeat(attr_len)
+                );
+                let _ = parse_html(&huge_attr, &limits);
+            }
+            2 => {
+                let depth = 1 + rng.next_usize(96);
+                let nested = format!("{}{}", "<div>".repeat(depth), "</div>".repeat(depth));
+                let _ = parse_html(&nested, &limits);
+            }
+            _ => {
+                let raw = rng.random_bytes(512);
+                let raw_lossy = String::from_utf8_lossy(&raw);
+                let _ = parse_html(&raw_lossy, &limits);
+            }
+        }
+    }
+}
+
+#[test]
+fn fuzz_css_parse_smoke() {
+    let _log_scope = ScopedThreadLogDir::new_temp("fuzz_smoke_css");
+    let limits = ResourceLimits::strict_for_tests();
+
+    let basic_css = std::str::from_utf8(SEED_CSS_BASIC).expect("basic css utf8");
+    let malformed_css = std::str::from_utf8(SEED_CSS_BAD).expect("malformed css utf8");
+    assert!(parse_stylesheet(basic_css, &limits).is_ok());
+    let _ = parse_stylesheet(malformed_css, &limits);
+
+    let mut rng = XorShift64::new(FIXED_SEED ^ 0x1111_2222_3333_4444);
+    for iter in 0..ITERATIONS {
+        let seed = if iter.is_multiple_of(2) {
+            SEED_CSS_BASIC
+        } else {
+            SEED_CSS_BAD
+        };
+        let mutated = rng.mutate_bytes(seed, 8192);
+        let lossy = String::from_utf8_lossy(&mutated);
+        let _ = parse_stylesheet(&lossy, &limits);
+        let _ = parse_inline_declarations(&lossy, &limits);
+
+        match iter % 3 {
+            0 => {
+                let braces = 1 + rng.next_usize(64);
+                let nested = format!(
+                    "{} div {{ color: #123456; width: 10px; }} {}",
+                    "@media screen { ".repeat(braces),
+                    "}".repeat(braces)
+                );
+                let _ = parse_stylesheet(&nested, &limits);
+            }
+            1 => {
+                let sel_len = 1 + rng.next_usize(5000);
+                let huge_sel = format!(".{} {{ opacity: 0.5; }}", "s".repeat(sel_len));
+                let _ = parse_stylesheet(&huge_sel, &limits);
+            }
+            _ => {
+                let raw = rng.random_bytes(512);
+                let raw_lossy = String::from_utf8_lossy(&raw);
+                let _ = parse_stylesheet(&raw_lossy, &limits);
+            }
+        }
+    }
+}
+
+#[test]
+fn fuzz_font_ttf_smoke() {
+    let _log_scope = ScopedThreadLogDir::new_temp("fuzz_smoke_font");
+    let limits = ResourceLimits::strict_for_tests();
+    let builtin_bytes = Font::builtin_test_font_bytes();
+    assert!(Font::from_ttf_bytes(&builtin_bytes, &limits).is_ok());
+    assert!(Font::from_ttf_bytes(SEED_FONT_SFNT, &limits).is_err());
+
+    let mut rng = XorShift64::new(FIXED_SEED ^ 0x5555_6666_7777_8888);
+    for iter in 0..ITERATIONS {
+        let input = match iter % 3 {
+            0 => rng.mutate_bytes(&builtin_bytes, builtin_bytes.len() + 256),
+            1 => rng.mutate_bytes(SEED_FONT_SFNT, 2048),
+            _ => rng.random_bytes(2048),
+        };
+        if let Ok(font) = Font::from_ttf_bytes(&input, &limits) {
+            let _ = font.glyph_id_for_char('A');
+            let _ = font.measure_text("Lumen", 16.0);
+        }
+    }
+}
+
+#[test]
+fn fuzz_display_decode_smoke() {
+    let _log_scope = ScopedThreadLogDir::new_temp("fuzz_smoke_display");
+    let limits = ResourceLimits::strict_for_tests();
+    assert!(DisplayList::decode_binary(SEED_DISPLAY_BIN, &limits).is_ok());
+
+    let rich_bytes = build_rich_display_list_bytes(&limits);
+    assert!(DisplayList::decode_binary(&rich_bytes, &limits).is_ok());
+
+    let mut rng = XorShift64::new(FIXED_SEED ^ 0x9999_AAAA_BBBB_CCCC);
+    for iter in 0..ITERATIONS {
+        let input = match iter % 3 {
+            0 => rng.mutate_bytes(SEED_DISPLAY_BIN, 4096),
+            1 => rng.mutate_bytes(&rich_bytes, 4096),
+            _ => rng.random_bytes(1024),
+        };
+        let _ = DisplayList::decode_binary(&input, &limits);
+    }
+}
+
+#[test]
+fn fuzz_ipc_decode_smoke() {
+    let _log_scope = ScopedThreadLogDir::new_temp("fuzz_smoke_ipc");
+    let limits = ResourceLimits::strict_for_tests();
+    assert!(decode_host_to_content(SEED_IPC_HTC, &limits).is_ok());
+    assert!(decode_content_to_host(SEED_IPC_CTH, &limits).is_ok());
+
+    let resize_msg = HostToContent::Resize {
+        width: 640,
+        height: 480,
+    };
+    let htc_resize = encode_host_to_content(&resize_msg, &limits).expect("encode resize");
+    let err_msg = ContentToHost::ErrorEvent {
+        tier: lumen_error::ErrorTier::Medium,
+        code: "TEST_CODE".to_string(),
+        message: "test message".to_string(),
+    };
+    let cth_err = encode_content_to_host(&err_msg, &limits).expect("encode error event");
+
+    let mut rng = XorShift64::new(FIXED_SEED ^ 0xDDDD_EEEE_FFFF_0001);
+    for iter in 0..ITERATIONS {
+        let htc_input = match iter % 3 {
+            0 => rng.mutate_bytes(SEED_IPC_HTC, 4096),
+            1 => rng.mutate_bytes(&htc_resize, 4096),
+            _ => rng.random_bytes(1024),
+        };
+        let _ = decode_host_to_content(&htc_input, &limits);
+
+        let cth_input = match iter % 3 {
+            0 => rng.mutate_bytes(SEED_IPC_CTH, 4096),
+            1 => rng.mutate_bytes(&cth_err, 4096),
+            _ => rng.random_bytes(1024),
+        };
+        let _ = decode_content_to_host(&cth_input, &limits);
+    }
+}
+
+fn build_rich_display_list_bytes(limits: &ResourceLimits) -> Vec<u8> {
+    let mut list = DisplayList::new(120, 80, Color::WHITE);
+    let _ = list.push_glyph(
+        PositionedGlyph {
+            glyph_id: 1,
+            codepoint: 'L',
+            x: 10.0,
+            y: 24.0,
+            font_size_px: 16.0,
+            width: 2,
+            height: 2,
+            bearing_x: 1,
+            bearing_y: 12,
+            coverage: vec![255, 128, 64, 255],
+        },
+        limits,
+    );
+    let _ = list.push_item(
+        DisplayItem::PushClip {
+            rect: Rect::new(0.0, 0.0, 100.0, 60.0),
+            radii: BorderRadii::uniform(6.0),
+        },
+        limits,
+    );
+    let _ = list.push_item(DisplayItem::PushOpacity { opacity: 0.5 }, limits);
+    let _ = list.push_item(
+        DisplayItem::StrokeBorder {
+            rect: Rect::new(2.0, 2.0, 80.0, 40.0),
+            widths: BorderWidths::uniform(2.0),
+            color: Color::BLACK,
+            radii: BorderRadii::uniform(4.0),
+        },
+        limits,
+    );
+    let _ = list.push_item(
+        DisplayItem::DrawGlyphRun {
+            glyph_start: 0,
+            glyph_count: 1,
+            color: Color::BLACK,
+        },
+        limits,
+    );
+    let _ = list.push_item(
+        DisplayItem::DrawImage {
+            rect: Rect::new(20.0, 20.0, 2.0, 2.0),
+            width: 2,
+            height: 2,
+            rgba_pixels: vec![255; 16],
+        },
+        limits,
+    );
+    let _ = list.push_item(DisplayItem::PopOpacity, limits);
+    let _ = list.push_item(DisplayItem::PopClip, limits);
+    list.encode_binary(limits)
+        .expect("encode rich display list")
+}

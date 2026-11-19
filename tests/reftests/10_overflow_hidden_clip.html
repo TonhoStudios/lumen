@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Reftest 10: Overflow Hidden Clipping</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background-color: #ffffff;
+    }
+    .clip-parent {
+      width: 100px;
+      height: 100px;
+      overflow: hidden;
+      background-color: #ffffff;
+    }
+    .big-child {
+      width: 200px;
+      height: 200px;
+      background-color: #ff0000;
+    }
+  </style>
+</head>
+<body>
+  <div class="clip-parent"><div class="big-child"></div></div>
+</body>
+</html>

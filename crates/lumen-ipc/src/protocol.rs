@@ -1,0 +1,568 @@
+#![forbid(unsafe_code)]
+
+//! Typed IPC message definitions and bounded `LIPC` frame codec.
+
+use lumen_display::DisplayList;
+use lumen_error::{record, ErrorTier, LumenError, Subsystem};
+use lumen_limits::{LimitKind, ResourceLimits};
+
+const FRAME_MAGIC: [u8; 4] = *b"LIPC";
+const FRAME_HEADER_BYTES: usize = 8;
+
+const HTC_LOAD_DOCUMENT: u8 = 0;
+const HTC_RESIZE: u8 = 1;
+const HTC_SCROLL: u8 = 2;
+const HTC_POINTER_EVENT: u8 = 3;
+const HTC_SHUTDOWN: u8 = 4;
+
+const CTH_FRAME_READY: u8 = 0;
+const CTH_REQUEST_RESOURCE: u8 = 1;
+const CTH_NAVIGATE: u8 = 2;
+const CTH_ERROR_EVENT: u8 = 3;
+
+const HTN_FETCH: u8 = 0;
+
+const NTH_RESPONSE_CHUNK: u8 = 0;
+const NTH_RESPONSE_END: u8 = 1;
+
+/// Commands sent from the browser host process to an isolated content process.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HostToContent {
+    LoadDocument {
+        html: String,
+        viewport_width: u32,
+        viewport_height: u32,
+    },
+    Resize {
+        width: u32,
+        height: u32,
+    },
+    Scroll {
+        delta_x: f32,
+        delta_y: f32,
+    },
+    PointerEvent {
+        x: f32,
+        y: f32,
+        pressed: bool,
+    },
+    Shutdown,
+}
+
+/// Messages sent from a content process back to the browser host process.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ContentToHost {
+    FrameReady(DisplayList),
+    RequestResource {
+        url: String,
+    },
+    Navigate {
+        url: String,
+    },
+    ErrorEvent {
+        tier: ErrorTier,
+        code: String,
+        message: String,
+    },
+}
+
+/// Requests sent from the browser host process to the network process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostToNet {
+    Fetch { request_id: u64, url: String },
+}
+
+/// Responses sent from the network process back to the browser host process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetToHost {
+    ResponseChunk { request_id: u64, data: Vec<u8> },
+    ResponseEnd { request_id: u64, status: u16 },
+}
+
+/// Wraps `payload` in a length-prefixed `LIPC` frame envelope while enforcing `max_ipc_frame_bytes`.
+pub fn encode_frame(payload: &[u8], limits: &ResourceLimits) -> Result<Vec<u8>, LumenError> {
+    let payload_len =
+        u32::try_from(payload.len()).map_err(|_| frame_too_large(payload.len(), limits))?;
+    let total_len = FRAME_HEADER_BYTES
+        .checked_add(payload.len())
+        .filter(|&total| total <= limits.max_ipc_frame_bytes)
+        .ok_or_else(|| frame_too_large(FRAME_HEADER_BYTES.saturating_add(payload.len()), limits))?;
+
+    let mut frame = Vec::with_capacity(total_len);
+    frame.extend_from_slice(&FRAME_MAGIC);
+    frame.extend_from_slice(&payload_len.to_le_bytes());
+    frame.extend_from_slice(payload);
+    Ok(frame)
+}
+
+/// Validates a `LIPC` frame envelope (magic, declared length, exact bounds, and `max_ipc_frame_bytes`)
+/// and returns the inner payload slice.
+pub fn decode_frame<'a>(frame: &'a [u8], limits: &ResourceLimits) -> Result<&'a [u8], LumenError> {
+    if frame.len() > limits.max_ipc_frame_bytes {
+        return Err(corrupt_frame(format!(
+            "frame size {} exceeds limit {}",
+            frame.len(),
+            limits.max_ipc_frame_bytes
+        )));
+    }
+    if frame.len() < FRAME_HEADER_BYTES {
+        return Err(corrupt_frame("frame shorter than 8-byte LIPC header"));
+    }
+    if frame[0..4] != FRAME_MAGIC {
+        return Err(corrupt_frame("invalid LIPC frame magic bytes"));
+    }
+
+    let declared_len = u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]) as usize;
+    let expected_total = FRAME_HEADER_BYTES.checked_add(declared_len);
+    if expected_total != Some(frame.len()) {
+        return Err(corrupt_frame(format!(
+            "frame length mismatch: declared payload {declared_len}, total buffer {}",
+            frame.len()
+        )));
+    }
+
+    Ok(&frame[FRAME_HEADER_BYTES..])
+}
+
+/// Serializes a [`HostToContent`] message into a `LIPC` frame.
+pub fn encode_host_to_content(
+    msg: &HostToContent,
+    limits: &ResourceLimits,
+) -> Result<Vec<u8>, LumenError> {
+    let mut writer = PayloadWriter::new(limits)?;
+    match msg {
+        HostToContent::LoadDocument {
+            html,
+            viewport_width,
+            viewport_height,
+        } => {
+            writer.write_u8(HTC_LOAD_DOCUMENT)?;
+            writer.write_str(html)?;
+            writer.write_u32(*viewport_width)?;
+            writer.write_u32(*viewport_height)?;
+        }
+        HostToContent::Resize { width, height } => {
+            writer.write_u8(HTC_RESIZE)?;
+            writer.write_u32(*width)?;
+            writer.write_u32(*height)?;
+        }
+        HostToContent::Scroll { delta_x, delta_y } => {
+            writer.write_u8(HTC_SCROLL)?;
+            writer.write_f32(*delta_x)?;
+            writer.write_f32(*delta_y)?;
+        }
+        HostToContent::PointerEvent { x, y, pressed } => {
+            writer.write_u8(HTC_POINTER_EVENT)?;
+            writer.write_f32(*x)?;
+            writer.write_f32(*y)?;
+            writer.write_bool(*pressed)?;
+        }
+        HostToContent::Shutdown => {
+            writer.write_u8(HTC_SHUTDOWN)?;
+        }
+    }
+    encode_frame(&writer.into_vec(), limits)
+}
+
+/// Deserializes a [`HostToContent`] message from a `LIPC` frame.
+pub fn decode_host_to_content(
+    frame: &[u8],
+    limits: &ResourceLimits,
+) -> Result<HostToContent, LumenError> {
+    let payload = decode_frame(frame, limits)?;
+    let mut reader = PayloadReader::new(payload);
+    let msg = match reader.read_u8()? {
+        HTC_LOAD_DOCUMENT => HostToContent::LoadDocument {
+            html: reader.read_string()?,
+            viewport_width: reader.read_u32()?,
+            viewport_height: reader.read_u32()?,
+        },
+        HTC_RESIZE => HostToContent::Resize {
+            width: reader.read_u32()?,
+            height: reader.read_u32()?,
+        },
+        HTC_SCROLL => HostToContent::Scroll {
+            delta_x: reader.read_f32()?,
+            delta_y: reader.read_f32()?,
+        },
+        HTC_POINTER_EVENT => HostToContent::PointerEvent {
+            x: reader.read_f32()?,
+            y: reader.read_f32()?,
+            pressed: reader.read_bool()?,
+        },
+        HTC_SHUTDOWN => HostToContent::Shutdown,
+        other => {
+            return Err(corrupt_frame(format!("unknown HostToContent tag {other}")));
+        }
+    };
+    reader.ensure_eof()?;
+    Ok(msg)
+}
+
+/// Serializes a [`ContentToHost`] message into a `LIPC` frame.
+pub fn encode_content_to_host(
+    msg: &ContentToHost,
+    limits: &ResourceLimits,
+) -> Result<Vec<u8>, LumenError> {
+    let mut writer = PayloadWriter::new(limits)?;
+    match msg {
+        ContentToHost::FrameReady(list) => {
+            let encoded_list = list.encode_binary(limits).map_err(|err| {
+                if err.code == LimitKind::IpcFrameBytes.as_str() {
+                    frame_too_large(limits.max_ipc_frame_bytes.saturating_add(1), limits)
+                } else {
+                    err
+                }
+            })?;
+            writer.write_u8(CTH_FRAME_READY)?;
+            writer.write_bytes_with_len(&encoded_list)?;
+        }
+        ContentToHost::RequestResource { url } => {
+            writer.write_u8(CTH_REQUEST_RESOURCE)?;
+            writer.write_str(url)?;
+        }
+        ContentToHost::Navigate { url } => {
+            writer.write_u8(CTH_NAVIGATE)?;
+            writer.write_str(url)?;
+        }
+        ContentToHost::ErrorEvent {
+            tier,
+            code,
+            message,
+        } => {
+            writer.write_u8(CTH_ERROR_EVENT)?;
+            writer.write_u8(encode_tier(*tier))?;
+            writer.write_str(code)?;
+            writer.write_str(message)?;
+        }
+    }
+    encode_frame(&writer.into_vec(), limits)
+}
+
+/// Deserializes a [`ContentToHost`] message from a `LIPC` frame.
+pub fn decode_content_to_host(
+    frame: &[u8],
+    limits: &ResourceLimits,
+) -> Result<ContentToHost, LumenError> {
+    let payload = decode_frame(frame, limits)?;
+    let mut reader = PayloadReader::new(payload);
+    let msg = match reader.read_u8()? {
+        CTH_FRAME_READY => {
+            let list_bytes = reader.read_bytes_with_len()?;
+            let list = DisplayList::decode_binary(list_bytes, limits).map_err(|err| {
+                corrupt_frame(format!(
+                    "invalid DisplayList in FrameReady: {}",
+                    err.message
+                ))
+            })?;
+            ContentToHost::FrameReady(list)
+        }
+        CTH_REQUEST_RESOURCE => ContentToHost::RequestResource {
+            url: reader.read_string()?,
+        },
+        CTH_NAVIGATE => ContentToHost::Navigate {
+            url: reader.read_string()?,
+        },
+        CTH_ERROR_EVENT => ContentToHost::ErrorEvent {
+            tier: decode_tier(reader.read_u8()?)?,
+            code: reader.read_string()?,
+            message: reader.read_string()?,
+        },
+        other => {
+            return Err(corrupt_frame(format!("unknown ContentToHost tag {other}")));
+        }
+    };
+    reader.ensure_eof()?;
+    Ok(msg)
+}
+
+/// Serializes a [`HostToNet`] message into a `LIPC` frame.
+pub fn encode_host_to_net(msg: &HostToNet, limits: &ResourceLimits) -> Result<Vec<u8>, LumenError> {
+    let mut writer = PayloadWriter::new(limits)?;
+    match msg {
+        HostToNet::Fetch { request_id, url } => {
+            writer.write_u8(HTN_FETCH)?;
+            writer.write_u64(*request_id)?;
+            writer.write_str(url)?;
+        }
+    }
+    encode_frame(&writer.into_vec(), limits)
+}
+
+/// Deserializes a [`HostToNet`] message from a `LIPC` frame.
+pub fn decode_host_to_net(frame: &[u8], limits: &ResourceLimits) -> Result<HostToNet, LumenError> {
+    let payload = decode_frame(frame, limits)?;
+    let mut reader = PayloadReader::new(payload);
+    let msg = match reader.read_u8()? {
+        HTN_FETCH => HostToNet::Fetch {
+            request_id: reader.read_u64()?,
+            url: reader.read_string()?,
+        },
+        other => {
+            return Err(corrupt_frame(format!("unknown HostToNet tag {other}")));
+        }
+    };
+    reader.ensure_eof()?;
+    Ok(msg)
+}
+
+/// Serializes a [`NetToHost`] message into a `LIPC` frame.
+pub fn encode_net_to_host(msg: &NetToHost, limits: &ResourceLimits) -> Result<Vec<u8>, LumenError> {
+    let mut writer = PayloadWriter::new(limits)?;
+    match msg {
+        NetToHost::ResponseChunk { request_id, data } => {
+            writer.write_u8(NTH_RESPONSE_CHUNK)?;
+            writer.write_u64(*request_id)?;
+            writer.write_bytes_with_len(data)?;
+        }
+        NetToHost::ResponseEnd { request_id, status } => {
+            writer.write_u8(NTH_RESPONSE_END)?;
+            writer.write_u64(*request_id)?;
+            writer.write_u16(*status)?;
+        }
+    }
+    encode_frame(&writer.into_vec(), limits)
+}
+
+/// Deserializes a [`NetToHost`] message from a `LIPC` frame.
+pub fn decode_net_to_host(frame: &[u8], limits: &ResourceLimits) -> Result<NetToHost, LumenError> {
+    let payload = decode_frame(frame, limits)?;
+    let mut reader = PayloadReader::new(payload);
+    let msg = match reader.read_u8()? {
+        NTH_RESPONSE_CHUNK => NetToHost::ResponseChunk {
+            request_id: reader.read_u64()?,
+            data: reader.read_bytes_with_len()?.to_vec(),
+        },
+        NTH_RESPONSE_END => NetToHost::ResponseEnd {
+            request_id: reader.read_u64()?,
+            status: reader.read_u16()?,
+        },
+        other => {
+            return Err(corrupt_frame(format!("unknown NetToHost tag {other}")));
+        }
+    };
+    reader.ensure_eof()?;
+    Ok(msg)
+}
+
+fn encode_tier(tier: ErrorTier) -> u8 {
+    match tier {
+        ErrorTier::Critical => 0,
+        ErrorTier::High => 1,
+        ErrorTier::Medium => 2,
+        ErrorTier::Low => 3,
+    }
+}
+
+fn decode_tier(raw: u8) -> Result<ErrorTier, LumenError> {
+    match raw {
+        0 => Ok(ErrorTier::Critical),
+        1 => Ok(ErrorTier::High),
+        2 => Ok(ErrorTier::Medium),
+        3 => Ok(ErrorTier::Low),
+        _ => Err(corrupt_frame(format!(
+            "invalid ErrorTier discriminant {raw}"
+        ))),
+    }
+}
+
+fn frame_too_large(attempted: usize, limits: &ResourceLimits) -> LumenError {
+    record(
+        ErrorTier::High,
+        Subsystem::Ipc,
+        "IPC_FRAME_TOO_LARGE",
+        format!(
+            "IPC frame size {attempted} exceeds max_ipc_frame_bytes {}",
+            limits.max_ipc_frame_bytes
+        ),
+    )
+}
+
+fn corrupt_frame(detail: impl AsRef<str>) -> LumenError {
+    record(ErrorTier::High, Subsystem::Ipc, "IPC_CORRUPT_FRAME", detail)
+}
+
+struct PayloadWriter {
+    buf: Vec<u8>,
+    max_payload_bytes: usize,
+    max_frame_bytes: usize,
+}
+
+impl PayloadWriter {
+    fn new(limits: &ResourceLimits) -> Result<Self, LumenError> {
+        let Some(max_payload_bytes) = limits.max_ipc_frame_bytes.checked_sub(FRAME_HEADER_BYTES)
+        else {
+            return Err(frame_too_large(FRAME_HEADER_BYTES, limits));
+        };
+        Ok(Self {
+            buf: Vec::new(),
+            max_payload_bytes,
+            max_frame_bytes: limits.max_ipc_frame_bytes,
+        })
+    }
+
+    fn ensure_capacity(&self, additional: usize) -> Result<(), LumenError> {
+        let next = self.buf.len().checked_add(additional);
+        match next {
+            Some(len) if len <= self.max_payload_bytes => Ok(()),
+            _ => {
+                let attempted = FRAME_HEADER_BYTES
+                    .saturating_add(self.buf.len())
+                    .saturating_add(additional);
+                Err(record(
+                    ErrorTier::High,
+                    Subsystem::Ipc,
+                    "IPC_FRAME_TOO_LARGE",
+                    format!(
+                        "IPC frame size {attempted} exceeds max_ipc_frame_bytes {}",
+                        self.max_frame_bytes
+                    ),
+                ))
+            }
+        }
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), LumenError> {
+        self.ensure_capacity(bytes.len())?;
+        self.buf.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn write_u8(&mut self, v: u8) -> Result<(), LumenError> {
+        self.ensure_capacity(1)?;
+        self.buf.push(v);
+        Ok(())
+    }
+
+    fn write_bool(&mut self, v: bool) -> Result<(), LumenError> {
+        self.write_u8(u8::from(v))
+    }
+
+    fn write_u16(&mut self, v: u16) -> Result<(), LumenError> {
+        self.write_bytes(&v.to_le_bytes())
+    }
+
+    fn write_u32(&mut self, v: u32) -> Result<(), LumenError> {
+        self.write_bytes(&v.to_le_bytes())
+    }
+
+    fn write_u64(&mut self, v: u64) -> Result<(), LumenError> {
+        self.write_bytes(&v.to_le_bytes())
+    }
+
+    fn write_f32(&mut self, v: f32) -> Result<(), LumenError> {
+        self.write_bytes(&v.to_le_bytes())
+    }
+
+    fn write_bytes_with_len(&mut self, bytes: &[u8]) -> Result<(), LumenError> {
+        let len = u32::try_from(bytes.len()).map_err(|_| {
+            record(
+                ErrorTier::High,
+                Subsystem::Ipc,
+                "IPC_FRAME_TOO_LARGE",
+                "IPC field length overflows u32",
+            )
+        })?;
+        let needed = 4usize.saturating_add(bytes.len());
+        self.ensure_capacity(needed)?;
+        self.buf.extend_from_slice(&len.to_le_bytes());
+        self.buf.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn write_str(&mut self, s: &str) -> Result<(), LumenError> {
+        self.write_bytes_with_len(s.as_bytes())
+    }
+
+    fn into_vec(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+struct PayloadReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> PayloadReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
+    fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], LumenError> {
+        let Some(end) = self.pos.checked_add(len) else {
+            return Err(corrupt_frame("IPC payload offset overflow"));
+        };
+        let Some(slice) = self.data.get(self.pos..end) else {
+            return Err(corrupt_frame("unexpected end of IPC payload"));
+        };
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_array<const N: usize>(&mut self) -> Result<[u8; N], LumenError> {
+        let slice = self.read_bytes(N)?;
+        let mut arr = [0u8; N];
+        arr.copy_from_slice(slice);
+        Ok(arr)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, LumenError> {
+        Ok(self.read_array::<1>()?[0])
+    }
+
+    fn read_bool(&mut self) -> Result<bool, LumenError> {
+        match self.read_u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(corrupt_frame(format!("invalid boolean byte {other}"))),
+        }
+    }
+
+    fn read_u16(&mut self) -> Result<u16, LumenError> {
+        Ok(u16::from_le_bytes(self.read_array::<2>()?))
+    }
+
+    fn read_u32(&mut self) -> Result<u32, LumenError> {
+        Ok(u32::from_le_bytes(self.read_array::<4>()?))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, LumenError> {
+        Ok(u64::from_le_bytes(self.read_array::<8>()?))
+    }
+
+    fn read_f32(&mut self) -> Result<f32, LumenError> {
+        Ok(f32::from_le_bytes(self.read_array::<4>()?))
+    }
+
+    fn read_bytes_with_len(&mut self) -> Result<&'a [u8], LumenError> {
+        let len = self.read_u32()? as usize;
+        if len > self.remaining() {
+            return Err(corrupt_frame(
+                "IPC field byte length exceeds remaining payload",
+            ));
+        }
+        self.read_bytes(len)
+    }
+
+    fn read_string(&mut self) -> Result<String, LumenError> {
+        let bytes = self.read_bytes_with_len()?;
+        let s = std::str::from_utf8(bytes)
+            .map_err(|_| corrupt_frame("invalid UTF-8 sequence in IPC string"))?;
+        Ok(s.to_string())
+    }
+
+    fn ensure_eof(&self) -> Result<(), LumenError> {
+        if self.remaining() != 0 {
+            return Err(corrupt_frame(format!(
+                "trailing {} bytes in IPC payload",
+                self.remaining()
+            )));
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,95 @@
+name: Lumen CI
+
+on:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Build, Lint, Test & Policy (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain (rustfmt, clippy)
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt clippy
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Check formatting (cargo fmt)
+        shell: bash
+        run: cargo fmt --check
+
+      - name: Run Clippy lints
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests
+        shell: bash
+        run: cargo test --workspace
+
+      - name: Verify zero external dependencies (Milestone 1 policy)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if grep -Eq '^(source|checksum)[[:space:]]*=' Cargo.lock; then
+            echo "ERROR: External dependency detected in Cargo.lock (M1 requires 0 external dependencies)."
+            grep -En '^(name|source|checksum)[[:space:]]*=' Cargo.lock
+            exit 1
+          fi
+
+          NON_LUMEN=$(awk -F'"' '/^name = "/ { if ($2 !~ /^lumen-/) print $2 }' Cargo.lock)
+          if [ -n "${NON_LUMEN}" ]; then
+            echo "ERROR: Non-workspace package detected in Cargo.lock: ${NON_LUMEN}"
+            exit 1
+          fi
+
+          METADATA_JSON=$(cargo metadata --format-version 1 --locked)
+          if printf '%s' "${METADATA_JSON}" | grep -Eq '"source"[[:space:]]*:[[:space:]]*"'; then
+            echo "ERROR: External dependencies reported by cargo metadata."
+            exit 1
+          fi
+
+          echo "Verified 0 external dependencies in Cargo.lock and cargo metadata."
+
+      - name: Build workspace in release mode
+        shell: bash
+        run: cargo build --workspace --release
+
+      - name: Verify lumen-cli release binary size (< 2 MB)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            BIN_PATH="target/release/lumen-cli.exe"
+          else
+            BIN_PATH="target/release/lumen-cli"
+          fi
+
+          if [ ! -f "${BIN_PATH}" ]; then
+            echo "ERROR: Expected release binary not found at ${BIN_PATH}"
+            exit 1
+          fi
+
+          SIZE_BYTES=$(wc -c < "${BIN_PATH}" | tr -d '[:space:]')
+          MAX_BYTES=2097152
+          echo "lumen-cli release binary size (${RUNNER_OS}): ${SIZE_BYTES} bytes (limit: < ${MAX_BYTES} bytes)"
+
+          if [ "${SIZE_BYTES}" -ge "${MAX_BYTES}" ]; then
+            echo "ERROR: lumen-cli binary size (${SIZE_BYTES} bytes) exceeds 2 MB (${MAX_BYTES} bytes) limit."
+            exit 1
+          fi

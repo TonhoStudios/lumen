@@ -1,0 +1,293 @@
+#![forbid(unsafe_code)]
+
+//! High-level embedding API orchestrating Lumen content and host pipelines.
+
+use std::sync::OnceLock;
+use std::time::Instant;
+
+use lumen_css::{compute_styles, parse_stylesheet};
+use lumen_display::{DisplayList, Framebuffer, PaintBackend};
+use lumen_error::{record, ErrorTier, LumenError, Subsystem};
+use lumen_font::Font;
+use lumen_html::parse_html;
+use lumen_ipc::{in_process_pair, ContentToHost, HostToContent, IpcChannel};
+use lumen_layout::{layout_and_build_display_list, LayoutTree};
+use lumen_limits::ResourceLimits;
+use lumen_raster_cpu::{encode_png, CpuRasterizer};
+
+static TEST_FONT: OnceLock<Font> = OnceLock::new();
+
+/// Viewport dimensions and resource limits passed to [`render_html_to_png`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenderOptions {
+    pub width: u32,
+    pub height: u32,
+    pub limits: ResourceLimits,
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self {
+            width: 800,
+            height: 600,
+            limits: ResourceLimits::default(),
+        }
+    }
+}
+
+/// Telemetry counters collected during a single end-to-end render pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RenderMetrics {
+    pub elapsed_micros: u128,
+    pub dom_nodes: usize,
+    pub layout_boxes: usize,
+    pub display_items: usize,
+    pub positioned_glyphs: usize,
+    pub ipc_frame_bytes: usize,
+    pub png_bytes: usize,
+}
+
+/// Complete artifacts, metrics, and non-fatal warnings from [`render_html_to_png`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderOutput {
+    pub layout_tree: LayoutTree,
+    pub display_list: DisplayList,
+    pub framebuffer: Framebuffer,
+    pub png_data: Vec<u8>,
+    pub metrics: RenderMetrics,
+    pub warnings: Vec<LumenError>,
+}
+
+/// Renders an HTML5 document into a deterministic RGBA8 framebuffer and PNG byte stream
+/// using Lumen's bounded in-process host/content IPC pipeline.
+pub fn render_html_to_png(html: &str, options: &RenderOptions) -> Result<RenderOutput, LumenError> {
+    let start = Instant::now();
+
+    let dim_res = options
+        .limits
+        .validate_framebuffer_dimensions(options.width, options.height);
+    if let Err(violation) = dim_res {
+        return Err(record(
+            ErrorTier::Medium,
+            Subsystem::Engine,
+            violation.kind.as_str(),
+            violation.to_string(),
+        ));
+    }
+    if options.width == 0 || options.height == 0 {
+        return Err(record(
+            ErrorTier::Medium,
+            Subsystem::Engine,
+            "INVALID_VIEWPORT_DIMENSIONS",
+            format!(
+                "viewport dimensions must be non-zero, got {}x{}",
+                options.width, options.height
+            ),
+        ));
+    }
+
+    let (host, content) = in_process_pair::<HostToContent, ContentToHost>(options.limits);
+    host.send(&HostToContent::LoadDocument {
+        html: html.to_string(),
+        viewport_width: options.width,
+        viewport_height: options.height,
+    })?;
+
+    let (doc_html, vp_width, vp_height) = match content.recv()? {
+        HostToContent::LoadDocument {
+            html,
+            viewport_width,
+            viewport_height,
+        } => (html, viewport_width, viewport_height),
+        _ => {
+            return Err(record(
+                ErrorTier::High,
+                Subsystem::Engine,
+                "UNEXPECTED_IPC_MESSAGE",
+                "content endpoint expected LoadDocument message",
+            ));
+        }
+    };
+
+    let html_out = parse_html(&doc_html, &options.limits)?;
+    let dom_nodes = html_out.document.node_count();
+    let mut warnings = html_out.warnings;
+
+    let mut stylesheets = Vec::with_capacity(html_out.stylesheets.len());
+    for css_src in &html_out.stylesheets {
+        match parse_stylesheet(css_src, &options.limits) {
+            Ok(sheet) => stylesheets.push(sheet),
+            Err(err) => warnings.push(err),
+        }
+    }
+
+    let styles = compute_styles(&html_out.document, &stylesheets, &options.limits)?;
+    let font = cached_builtin_font();
+    let (layout_tree, display_list) = layout_and_build_display_list(
+        &html_out.document,
+        &styles,
+        font,
+        vp_width,
+        vp_height,
+        &options.limits,
+    )?;
+
+    let layout_boxes = layout_tree.box_count();
+    let display_items = display_list.items.len();
+    let positioned_glyphs = display_list.glyphs.len();
+
+    let ipc_frame_bytes = content.send(&ContentToHost::FrameReady(display_list))?;
+    let display_list = match host.recv()? {
+        ContentToHost::FrameReady(list) => list,
+        _ => {
+            return Err(record(
+                ErrorTier::High,
+                Subsystem::Engine,
+                "UNEXPECTED_IPC_MESSAGE",
+                "host endpoint expected FrameReady message",
+            ));
+        }
+    };
+
+    let mut rasterizer = CpuRasterizer::new();
+    let framebuffer = rasterizer.paint(&display_list, &options.limits)?;
+    let png_data = encode_png(&framebuffer)?;
+    let png_bytes = png_data.len();
+
+    Ok(RenderOutput {
+        layout_tree,
+        display_list,
+        framebuffer,
+        png_data,
+        metrics: RenderMetrics {
+            elapsed_micros: start.elapsed().as_micros(),
+            dom_nodes,
+            layout_boxes,
+            display_items,
+            positioned_glyphs,
+            ipc_frame_bytes,
+            png_bytes,
+        },
+        warnings,
+    })
+}
+
+/// Computes the deterministic 64-bit FNV-1a hash of `bytes`.
+#[must_use]
+pub fn fnv1a_64(bytes: &[u8]) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash = OFFSET_BASIS;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    hash
+}
+
+fn cached_builtin_font() -> &'static Font {
+    TEST_FONT.get_or_init(Font::builtin_test_font)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lumen_error::ScopedThreadLogDir;
+    use lumen_limits::LimitKind;
+    use lumen_raster_cpu::decode_png_basic;
+
+    #[test]
+    fn fnv1a_64_is_deterministic_and_sensitive_to_changes() {
+        assert_eq!(fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
+        let h1 = fnv1a_64(b"lumen-engine");
+        let h2 = fnv1a_64(b"lumen-engine");
+        let h3 = fnv1a_64(b"Lumen-engine");
+        assert_eq!(h1, h2);
+        assert_ne!(h1, h3);
+    }
+
+    #[test]
+    fn default_render_options_match_800x600_and_default_limits() {
+        let opts = RenderOptions::default();
+        assert_eq!(opts.width, 800);
+        assert_eq!(opts.height, 600);
+        assert_eq!(opts.limits, ResourceLimits::default());
+    }
+
+    #[test]
+    fn validates_viewport_dimensions_before_pipeline_runs() {
+        let _log_scope = ScopedThreadLogDir::new_temp("engine_dim_check");
+        let zero_opts = RenderOptions {
+            width: 0,
+            height: 100,
+            limits: ResourceLimits::strict_for_tests(),
+        };
+        let res_zero = render_html_to_png("<div>hi</div>", &zero_opts);
+        let err_zero = res_zero.expect_err("zero width must fail");
+        assert_eq!(err_zero.tier, ErrorTier::Medium);
+        assert_eq!(err_zero.subsystem, Subsystem::Engine);
+
+        let huge_opts = RenderOptions {
+            width: 8192,
+            height: 8192,
+            limits: ResourceLimits::strict_for_tests(),
+        };
+        let res_huge = render_html_to_png("<div>hi</div>", &huge_opts);
+        let err_huge = res_huge.expect_err("oversized dimensions must fail");
+        assert_eq!(err_huge.code, LimitKind::FramebufferWidth.as_str());
+    }
+
+    #[test]
+    fn renders_html_deterministically_and_collects_oversized_css_warnings() {
+        let _log_scope = ScopedThreadLogDir::new_temp("engine_determinism");
+        let html = concat!(
+            "<!DOCTYPE html><html><head><style>",
+            "html, body { margin: 0; padding: 0; background-color: #ffffff; }",
+            ".box { width: 80px; height: 40px; background-color: #112233; }",
+            "</style></head><body><div class=\"box\">Hi</div></body></html>"
+        );
+        let opts = RenderOptions {
+            width: 200,
+            height: 120,
+            limits: ResourceLimits::default(),
+        };
+        let out_a = render_html_to_png(html, &opts).expect("first render");
+        let out_b = render_html_to_png(html, &opts).expect("second render");
+
+        assert_eq!(out_a.png_data, out_b.png_data);
+        assert_eq!(fnv1a_64(&out_a.png_data), fnv1a_64(&out_b.png_data));
+        assert_eq!(
+            out_a.framebuffer.pixel(20, 20),
+            Some([0x11, 0x22, 0x33, 255])
+        );
+        assert_eq!(out_a.framebuffer.pixel(150, 20), Some([255, 255, 255, 255]));
+        assert!(out_a.metrics.dom_nodes > 0);
+        assert!(out_a.metrics.layout_boxes > 0);
+        assert!(out_a.metrics.display_items > 0);
+        assert!(out_a.metrics.ipc_frame_bytes > 0);
+        assert_eq!(out_a.metrics.png_bytes, out_a.png_data.len());
+
+        let decoded = decode_png_basic(&out_a.png_data, &opts.limits).expect("decode png");
+        assert_eq!(decoded, out_a.framebuffer);
+
+        // Oversized stylesheet triggers a non-fatal warning while rendering continues.
+        let css_limit_opts = RenderOptions {
+            width: 120,
+            height: 80,
+            limits: ResourceLimits {
+                max_css_bytes: 16,
+                ..ResourceLimits::strict_for_tests()
+            },
+        };
+        let html_big_css = concat!(
+            "<style>body { background-color: #ff0000; color: #000000; }</style>",
+            "<div style=\"width:8px;\"></div>"
+        );
+        let warned_res = render_html_to_png(html_big_css, &css_limit_opts);
+        let warned = warned_res.expect("oversized stylesheet must warn without aborting render");
+        assert!(warned
+            .warnings
+            .iter()
+            .any(|w| w.code == LimitKind::CssBytes.as_str()));
+    }
+}

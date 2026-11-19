@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Reftest 04: CSS Cascade Specificity and !important</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background-color: #ffffff;
+    }
+    div {
+      width: 100px;
+      height: 40px;
+      margin: 0;
+      padding: 0;
+    }
+    .cls {
+      background-color: #00ff00;
+    }
+    div {
+      background-color: #ff0000;
+    }
+    #id-win {
+      background-color: #0000ff;
+    }
+    .cls.cls-two {
+      background-color: #00ff00;
+    }
+    #inline-norm {
+      background-color: #0000ff;
+    }
+    #imp-win {
+      background-color: #ff00ff !important;
+    }
+    #inline-imp {
+      background-color: #ff00ff !important;
+    }
+  </style>
+</head>
+<body>
+  <div></div>
+  <div class="cls"></div>
+  <div id="id-win" class="cls cls-two"></div>
+  <div id="inline-norm" class="cls" style="background-color: #ffff00;"></div>
+  <div id="imp-win" class="cls" style="background-color: #ffff00;"></div>
+  <div id="inline-imp" class="cls" style="background-color: #00ffff !important;"></div>
+</body>
+</html>

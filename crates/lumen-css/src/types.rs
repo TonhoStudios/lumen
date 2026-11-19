@@ -1,0 +1,350 @@
+#![forbid(unsafe_code)]
+
+//! Core CSS computed style types, AST definitions, and measurement primitives.
+
+use crate::selectors::Selector;
+
+/// An 8-bit per channel RGBA color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColorRgba {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl ColorRgba {
+    /// Fully transparent black (`rgba(0, 0, 0, 0)`).
+    pub const TRANSPARENT: Self = Self {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 0,
+    };
+
+    /// Opaque black (`#000000`).
+    pub const BLACK: Self = Self {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 255,
+    };
+
+    /// Opaque white (`#ffffff`).
+    pub const WHITE: Self = Self {
+        r: 255,
+        g: 255,
+        b: 255,
+        a: 255,
+    };
+
+    /// Constructs an opaque RGB color.
+    #[must_use]
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b, a: 255 }
+    }
+
+    /// Constructs an RGBA color.
+    #[must_use]
+    pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+}
+
+impl Default for ColorRgba {
+    fn default() -> Self {
+        Self::TRANSPARENT
+    }
+}
+
+/// Supported CSS `display` layout modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Display {
+    Block,
+    Inline,
+    InlineBlock,
+    Flex,
+    None,
+}
+
+/// Supported CSS `box-sizing` models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoxSizing {
+    ContentBox,
+    BorderBox,
+}
+
+/// Supported CSS `overflow` clipping modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Overflow {
+    Visible,
+    Hidden,
+}
+
+/// Supported CSS `text-align` alignments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+}
+
+/// Supported CSS `flex-direction` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlexDirection {
+    Row,
+    Column,
+}
+
+/// Supported CSS `flex-wrap` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlexWrap {
+    NoWrap,
+    Wrap,
+}
+
+/// Supported CSS `justify-content` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JustifyContent {
+    FlexStart,
+    Center,
+    FlexEnd,
+    SpaceBetween,
+    SpaceAround,
+}
+
+/// Supported CSS `align-items` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlignItems {
+    Stretch,
+    FlexStart,
+    Center,
+    FlexEnd,
+}
+
+/// A resolved or percentage CSS dimension.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Dimension {
+    Auto,
+    Px(f32),
+    Percent(f32),
+}
+
+/// Four-sided pixel distances used for padding and border widths.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Edges {
+    pub top: f32,
+    pub right: f32,
+    pub bottom: f32,
+    pub left: f32,
+}
+
+impl Edges {
+    /// Zero distances on all four edges.
+    pub const ZERO: Self = Self {
+        top: 0.0,
+        right: 0.0,
+        bottom: 0.0,
+        left: 0.0,
+    };
+
+    /// Uniform distances on all four edges.
+    #[must_use]
+    pub const fn all(value: f32) -> Self {
+        Self {
+            top: value,
+            right: value,
+            bottom: value,
+            left: value,
+        }
+    }
+}
+
+/// Four-sided dimensions used for margins (supports `auto`, `px`, `%`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AutoEdges {
+    pub top: Dimension,
+    pub right: Dimension,
+    pub bottom: Dimension,
+    pub left: Dimension,
+}
+
+impl AutoEdges {
+    /// Zero pixel dimensions on all four edges.
+    pub const ZERO: Self = Self {
+        top: Dimension::Px(0.0),
+        right: Dimension::Px(0.0),
+        bottom: Dimension::Px(0.0),
+        left: Dimension::Px(0.0),
+    };
+}
+
+impl Default for AutoEdges {
+    fn default() -> Self {
+        Self::ZERO
+    }
+}
+
+/// Four-corner radii in pixels used for `border-radius`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CornerRadii {
+    pub top_left: f32,
+    pub top_right: f32,
+    pub bottom_right: f32,
+    pub bottom_left: f32,
+}
+
+impl CornerRadii {
+    /// Zero radius on all four corners.
+    pub const ZERO: Self = Self {
+        top_left: 0.0,
+        top_right: 0.0,
+        bottom_right: 0.0,
+        bottom_left: 0.0,
+    };
+
+    /// Uniform radius on all four corners.
+    #[must_use]
+    pub const fn all(value: f32) -> Self {
+        Self {
+            top_left: value,
+            top_right: value,
+            bottom_right: value,
+            bottom_left: value,
+        }
+    }
+}
+
+/// Fully cascaded and resolved computed style for a DOM node.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComputedStyle {
+    pub display: Display,
+    pub box_sizing: BoxSizing,
+    pub width: Dimension,
+    pub height: Dimension,
+    pub min_width: Dimension,
+    pub min_height: Dimension,
+    pub max_width: Dimension,
+    pub max_height: Dimension,
+    pub margin: AutoEdges,
+    pub padding: Edges,
+    pub border_width: Edges,
+    pub border_color: ColorRgba,
+    pub border_radius: CornerRadii,
+    pub background_color: ColorRgba,
+    pub color: ColorRgba,
+    pub opacity: f32,
+    pub overflow: Overflow,
+    pub font_size: f32,
+    pub line_height: f32,
+    pub font_weight: u16,
+    pub text_align: TextAlign,
+    pub flex_direction: FlexDirection,
+    pub flex_wrap: FlexWrap,
+    pub justify_content: JustifyContent,
+    pub align_items: AlignItems,
+    pub gap: f32,
+    pub row_gap: f32,
+    pub column_gap: f32,
+    pub flex_grow: f32,
+    pub flex_shrink: f32,
+    pub flex_basis: Dimension,
+}
+
+impl Default for ComputedStyle {
+    fn default() -> Self {
+        Self {
+            display: Display::Inline,
+            box_sizing: BoxSizing::ContentBox,
+            width: Dimension::Auto,
+            height: Dimension::Auto,
+            min_width: Dimension::Auto,
+            min_height: Dimension::Auto,
+            max_width: Dimension::Auto,
+            max_height: Dimension::Auto,
+            margin: AutoEdges::default(),
+            padding: Edges::default(),
+            border_width: Edges::default(),
+            border_color: ColorRgba::BLACK,
+            border_radius: CornerRadii::default(),
+            background_color: ColorRgba::TRANSPARENT,
+            color: ColorRgba::BLACK,
+            opacity: 1.0,
+            overflow: Overflow::Visible,
+            font_size: 16.0,
+            line_height: 20.0,
+            font_weight: 400,
+            text_align: TextAlign::Left,
+            flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::NoWrap,
+            justify_content: JustifyContent::FlexStart,
+            align_items: AlignItems::Stretch,
+            gap: 0.0,
+            row_gap: 0.0,
+            column_gap: 0.0,
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            flex_basis: Dimension::Auto,
+        }
+    }
+}
+
+/// CSS selector specificity ordered as `(id, class, tag)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub struct Specificity {
+    pub id: u16,
+    pub class: u16,
+    pub tag: u16,
+}
+
+impl Specificity {
+    /// Zero specificity (`(0, 0, 0)`).
+    pub const ZERO: Self = Self {
+        id: 0,
+        class: 0,
+        tag: 0,
+    };
+
+    /// Constructs a specificity tuple `(id, class, tag)`.
+    #[must_use]
+    pub const fn new(id: u16, class: u16, tag: u16) -> Self {
+        Self { id, class, tag }
+    }
+
+    /// Returns specificity as a `(id, class, tag)` tuple.
+    #[must_use]
+    pub const fn as_tuple(self) -> (u16, u16, u16) {
+        (self.id, self.class, self.tag)
+    }
+
+    /// Combines two specificities with saturating addition.
+    #[must_use]
+    pub const fn saturating_add(self, other: Self) -> Self {
+        Self {
+            id: self.id.saturating_add(other.id),
+            class: self.class.saturating_add(other.class),
+            tag: self.tag.saturating_add(other.tag),
+        }
+    }
+}
+
+/// A parsed CSS property declaration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Declaration {
+    pub property: String,
+    pub value: String,
+    pub important: bool,
+}
+
+/// A CSS rule pairing a selector list with declarations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rule {
+    pub selectors: Vec<Selector>,
+    pub declarations: Vec<Declaration>,
+}
+
+/// A parsed CSS stylesheet containing ordered rules.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Stylesheet {
+    pub rules: Vec<Rule>,
+}

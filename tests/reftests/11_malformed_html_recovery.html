@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Reftest 11: Malformed HTML Recovery and Entities</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background-color: #ffffff;
+    }
+    .recovered {
+      width: 240px;
+      height: 40px;
+      background-color: #ffcccc;
+      color: #000000;
+      font-size: 16px;
+      line-height: 24px;
+    }
+    .entities {
+      width: 240px;
+      height: 40px;
+      background-color: #00cc00;
+      color: #000000;
+      font-size: 16px;
+      line-height: 24px;
+    }
+  </style>
+</head>
+<body>
+  <div class="recovered"><p style="margin: 0;">Texto <b>negrito</div></span></section>
+  <div class="entities">&amp; &lt; &gt; &copy;</div>
+</body>
+</html>

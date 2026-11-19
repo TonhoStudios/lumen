@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Reftest 07: Flexbox Column Grow and Flex Wrap</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background-color: #ffffff;
+    }
+    .col {
+      display: flex;
+      flex-direction: column;
+      width: 200px;
+      height: 200px;
+      background-color: #eeeeee;
+    }
+    .c1 {
+      width: 200px;
+      height: 40px;
+      background-color: #ff0000;
+    }
+    .c2 {
+      width: 200px;
+      flex-grow: 1;
+      background-color: #00ff00;
+    }
+    .c3 {
+      width: 200px;
+      height: 40px;
+      background-color: #0000ff;
+    }
+    .wrap {
+      display: flex;
+      flex-direction: row;
+      flex-wrap: wrap;
+      width: 200px;
+      height: 100px;
+      background-color: #dddddd;
+    }
+    .w {
+      width: 90px;
+      height: 50px;
+      flex-shrink: 0;
+    }
+    .w1 {
+      background-color: #ff8000;
+    }
+    .w2 {
+      background-color: #8000ff;
+    }
+    .w3 {
+      background-color: #00ffff;
+    }
+  </style>
+</head>
+<body>
+  <div class="col">
+    <div class="c1"></div>
+    <div class="c2"></div>
+    <div class="c3"></div>
+  </div>
+  <div class="wrap">
+    <div class="w w1"></div>
+    <div class="w w2"></div>
+    <div class="w w3"></div>
+  </div>
+</body>
+</html>

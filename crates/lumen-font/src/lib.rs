@@ -1,0 +1,1236 @@
+#![forbid(unsafe_code)]
+
+//! Safe TrueType/OpenType font reader, authorial `LumenTestSans` typeface,
+//! and deterministic analytical/supersampled glyph rasterizer for Lumen.
+
+mod builtin_font;
+mod rasterizer;
+mod ttf;
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+
+use lumen_error::{ErrorTier, LumenError, Subsystem};
+use lumen_limits::ResourceLimits;
+
+use crate::builtin_font::lumen_test_sans_bytes;
+use crate::rasterizer::rasterize_contours;
+use crate::ttf::{font_error, parse_ttf, ParsedFontData};
+
+const MAX_RASTER_CACHE_ENTRIES: usize = 4096;
+
+/// Scaled horizontal metrics and unscaled TrueType bounding box for a single glyph.
+///
+/// `advance_width` and `left_side_bearing` are expressed in CSS/device pixels for
+/// the requested `font_size_px`. `bounds_xmin`, `bounds_ymin`, `bounds_xmax`, and
+/// `bounds_ymax` are the unscaled `glyf` header bounds in TrueType font units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlyphMetrics {
+    pub glyph_id: u16,
+    pub advance_width: f32,
+    pub left_side_bearing: f32,
+    pub bounds_xmin: i16,
+    pub bounds_ymin: i16,
+    pub bounds_xmax: i16,
+    pub bounds_ymax: i16,
+}
+
+/// Anti-aliased 8-bit grayscale glyph bitmap positioned relative to the pen origin
+/// and baseline.
+///
+/// When blitting onto a top-down framebuffer at `(pen_x, baseline_y)`:
+/// - `dst_x = pen_x + bearing_x`
+/// - `dst_y = baseline_y - bearing_y`
+///
+/// `coverage` has length `width * height` in row-major top-to-bottom order, with
+/// `0` representing transparent background and `255` representing full coverage.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RasterizedGlyph {
+    pub width: u32,
+    pub height: u32,
+    pub bearing_x: i32,
+    pub bearing_y: i32,
+    pub advance_x: f32,
+    pub coverage: Vec<u8>,
+}
+
+#[derive(Debug, Default)]
+struct RasterCache {
+    entries: HashMap<(u16, u32), RasterizedGlyph>,
+    order: VecDeque<(u16, u32)>,
+}
+
+impl RasterCache {
+    fn get(&self, key: (u16, u32)) -> Option<RasterizedGlyph> {
+        self.entries.get(&key).cloned()
+    }
+
+    fn insert(&mut self, key: (u16, u32), value: RasterizedGlyph) {
+        if self.entries.contains_key(&key) {
+            return;
+        }
+        while self.entries.len() >= MAX_RASTER_CACHE_ENTRIES {
+            if let Some(evicted) = self.order.pop_front() {
+                self.entries.remove(&evicted);
+            } else {
+                self.entries.clear();
+                break;
+            }
+        }
+        self.order.push_back(key);
+        self.entries.insert(key, value);
+    }
+}
+
+#[derive(Debug)]
+struct FontInner {
+    data: ParsedFontData,
+    limits: ResourceLimits,
+    cache: Mutex<RasterCache>,
+}
+
+/// Thread-safe (`Send + Sync`), cheaply cloneable parsed TrueType font with an
+/// internal bounded glyph rasterization cache.
+#[derive(Debug, Clone)]
+pub struct Font {
+    inner: Arc<FontInner>,
+}
+
+impl Font {
+    /// Parses a TrueType (`.ttf`) byte slice while enforcing `limits`.
+    ///
+    /// Corrupt tables, truncated streams, cycles in composite glyphs, or
+    /// resource limit violations are recorded via `lumen-error` at
+    /// `ErrorTier::Medium` under `Subsystem::Font`.
+    pub fn from_ttf_bytes(bytes: &[u8], limits: &ResourceLimits) -> Result<Self, LumenError> {
+        let data = parse_ttf(bytes, limits)?;
+        Ok(Self {
+            inner: Arc::new(FontInner {
+                data,
+                limits: *limits,
+                cache: Mutex::new(RasterCache::default()),
+            }),
+        })
+    }
+
+    /// Loads the built-in authorial `LumenTestSans` geometric sans-serif font
+    /// (Apache-2.0) through the standard `from_ttf_bytes` parser.
+    #[must_use]
+    pub fn builtin_test_font() -> Self {
+        let bytes = Self::builtin_test_font_bytes();
+        Self::from_ttf_bytes(&bytes, &ResourceLimits::default())
+            .expect("built-in LumenTestSans TTF must always be valid")
+    }
+
+    /// Returns valid TrueType (`.ttf`) binary bytes for `LumenTestSans`
+    /// containing `head`, `hhea`, `maxp`, `cmap` (format 4), `hmtx`, `loca`,
+    /// `glyf`, and `name` tables for printable ASCII (`0x20..=0x7E`) and
+    /// common Latin-1 accented characters (`áéíóúãõçÁÉÍÓÚÃÕÇ`, etc.).
+    #[must_use]
+    pub fn builtin_test_font_bytes() -> Vec<u8> {
+        lumen_test_sans_bytes()
+    }
+
+    /// Returns the font's `unitsPerEm` value from the `head` table.
+    #[must_use]
+    pub fn units_per_em(&self) -> u16 {
+        self.inner.data.units_per_em
+    }
+
+    /// Returns the scaled typographic ascender in pixels (positive above baseline).
+    #[must_use]
+    pub fn ascender(&self, font_size_px: f32) -> f32 {
+        (self.inner.data.ascender as f32) * self.scale_for(font_size_px)
+    }
+
+    /// Returns the scaled typographic descender in pixels (typically negative below baseline).
+    #[must_use]
+    pub fn descender(&self, font_size_px: f32) -> f32 {
+        (self.inner.data.descender as f32) * self.scale_for(font_size_px)
+    }
+
+    /// Returns the scaled recommended line gap in pixels.
+    #[must_use]
+    pub fn line_gap(&self, font_size_px: f32) -> f32 {
+        (self.inner.data.line_gap as f32) * self.scale_for(font_size_px)
+    }
+
+    /// Resolves a Unicode character to its TrueType glyph ID (`0` = `.notdef` if unmapped).
+    #[must_use]
+    pub fn glyph_id_for_char(&self, ch: char) -> u16 {
+        let num_glyphs = self.inner.data.glyphs.len() as u16;
+        self.inner.data.cmap.lookup(ch, num_glyphs)
+    }
+
+    /// Returns the scaled horizontal advance width in pixels for `ch`.
+    #[must_use]
+    pub fn glyph_advance(&self, ch: char, font_size_px: f32) -> f32 {
+        let gid = self.glyph_id_for_char(ch);
+        self.advance_for_glyph(gid, font_size_px)
+    }
+
+    /// Returns scaled horizontal metrics and unscaled glyph bounds for `glyph_id`.
+    #[must_use]
+    pub fn glyph_metrics(&self, glyph_id: u16, font_size_px: f32) -> Option<GlyphMetrics> {
+        let idx = glyph_id as usize;
+        let glyph = self.inner.data.glyphs.get(idx)?;
+        let hm = self.inner.data.hmetrics.get(idx)?;
+        let scale = self.scale_for(font_size_px);
+
+        Some(GlyphMetrics {
+            glyph_id,
+            advance_width: (hm.advance_width as f32) * scale,
+            left_side_bearing: (hm.left_side_bearing as f32) * scale,
+            bounds_xmin: glyph.bounds.xmin,
+            bounds_ymin: glyph.bounds.ymin,
+            bounds_xmax: glyph.bounds.xmax,
+            bounds_ymax: glyph.bounds.ymax,
+        })
+    }
+
+    /// Sums the horizontal pixel advance across all characters in `text`.
+    #[must_use]
+    pub fn measure_text(&self, text: &str, font_size_px: f32) -> f32 {
+        let scale = self.scale_for(font_size_px);
+        if scale == 0.0 {
+            return 0.0;
+        }
+        let num_glyphs = self.inner.data.glyphs.len() as u16;
+        let mut total = 0.0f32;
+        for ch in text.chars() {
+            let gid = self.inner.data.cmap.lookup(ch, num_glyphs);
+            let adv = self
+                .inner
+                .data
+                .hmetrics
+                .get(gid as usize)
+                .map_or(0, |m| m.advance_width);
+            total += (adv as f32) * scale;
+        }
+        total
+    }
+
+    /// Rasterizes `glyph_id` at `font_size_px` using deterministic 8x8 supersampling,
+    /// caching the result inside the font's internal thread-safe cache.
+    pub fn rasterize_glyph(
+        &self,
+        glyph_id: u16,
+        font_size_px: f32,
+    ) -> Result<RasterizedGlyph, LumenError> {
+        if !font_size_px.is_finite() || font_size_px < 0.0 {
+            return Err(font_error(
+                "INVALID_FONT_SIZE",
+                format!("font_size_px must be finite and non-negative, got {font_size_px}"),
+            ));
+        }
+
+        let idx = glyph_id as usize;
+        let glyph = self.inner.data.glyphs.get(idx).ok_or_else(|| {
+            lumen_error::record(
+                ErrorTier::Medium,
+                Subsystem::Font,
+                "INVALID_GLYPH_ID",
+                format!(
+                    "glyph_id {glyph_id} out of range (numGlyphs = {})",
+                    self.inner.data.glyphs.len()
+                ),
+            )
+        })?;
+
+        if font_size_px == 0.0 {
+            return Ok(RasterizedGlyph {
+                width: 0,
+                height: 0,
+                bearing_x: 0,
+                bearing_y: 0,
+                advance_x: 0.0,
+                coverage: Vec::new(),
+            });
+        }
+
+        let cache_key = (glyph_id, canonical_px_bits(font_size_px));
+        {
+            let guard = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.get(cache_key) {
+                return Ok(cached);
+            }
+        }
+
+        let scale = font_size_px / (self.inner.data.units_per_em as f32);
+        let advance_x = self.advance_for_glyph(glyph_id, font_size_px);
+        let rasterized = rasterize_contours(&glyph.contours, scale, advance_x, &self.inner.limits)?;
+
+        {
+            let mut guard = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.insert(cache_key, rasterized.clone());
+        }
+
+        Ok(rasterized)
+    }
+
+    /// Resolves `ch` to its glyph ID and rasterizes it at `font_size_px`.
+    pub fn rasterize_char(
+        &self,
+        ch: char,
+        font_size_px: f32,
+    ) -> Result<RasterizedGlyph, LumenError> {
+        let gid = self.glyph_id_for_char(ch);
+        self.rasterize_glyph(gid, font_size_px)
+    }
+
+    fn scale_for(&self, font_size_px: f32) -> f32 {
+        if !font_size_px.is_finite() || font_size_px <= 0.0 {
+            return 0.0;
+        }
+        font_size_px / (self.inner.data.units_per_em as f32)
+    }
+
+    fn advance_for_glyph(&self, glyph_id: u16, font_size_px: f32) -> f32 {
+        let scale = self.scale_for(font_size_px);
+        if scale == 0.0 {
+            return 0.0;
+        }
+        self.inner
+            .data
+            .hmetrics
+            .get(glyph_id as usize)
+            .map_or(0.0, |m| (m.advance_width as f32) * scale)
+    }
+}
+
+fn canonical_px_bits(px: f32) -> u32 {
+    if px == 0.0 {
+        0.0_f32.to_bits()
+    } else {
+        px.to_bits()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::Path;
+
+    fn write_u16(out: &mut Vec<u8>, v: u16) {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+
+    fn write_i16(out: &mut Vec<u8>, v: i16) {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+
+    fn write_u32(out: &mut Vec<u8>, v: u32) {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+
+    fn assemble_sfnt(mut tables: Vec<([u8; 4], Vec<u8>)>) -> Vec<u8> {
+        tables.sort_by_key(|(tag, _)| *tag);
+        let num_tables = tables.len() as u16;
+        let entry_selector = num_tables.ilog2() as u16;
+        let search_range = (1u16 << entry_selector) * 16;
+        let range_shift = num_tables * 16 - search_range;
+
+        let mut out = Vec::new();
+        write_u32(&mut out, 0x0001_0000);
+        write_u16(&mut out, num_tables);
+        write_u16(&mut out, search_range);
+        write_u16(&mut out, entry_selector);
+        write_u16(&mut out, range_shift);
+        let dir_end = 12 + tables.len() * 16;
+        out.resize(dir_end, 0);
+
+        let mut dir_pos = 12usize;
+        for (tag, mut data) in tables {
+            let unpadded = data.len() as u32;
+            while data.len() % 4 != 0 {
+                data.push(0);
+            }
+            let offset = out.len() as u32;
+            out.extend_from_slice(&data);
+            out[dir_pos..dir_pos + 4].copy_from_slice(&tag);
+            out[dir_pos + 4..dir_pos + 8].copy_from_slice(&0u32.to_be_bytes());
+            out[dir_pos + 8..dir_pos + 12].copy_from_slice(&offset.to_be_bytes());
+            out[dir_pos + 12..dir_pos + 16].copy_from_slice(&unpadded.to_be_bytes());
+            dir_pos += 16;
+        }
+        out
+    }
+
+    fn make_head(units_per_em: u16, index_to_loc_format: i16) -> Vec<u8> {
+        let mut head = vec![0u8; 54];
+        head[0..2].copy_from_slice(&1u16.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+        head[18..20].copy_from_slice(&units_per_em.to_be_bytes());
+        head[50..52].copy_from_slice(&index_to_loc_format.to_be_bytes());
+        head
+    }
+
+    fn make_hhea(asc: i16, desc: i16, gap: i16, num_h_metrics: u16) -> Vec<u8> {
+        let mut hhea = vec![0u8; 36];
+        hhea[0..2].copy_from_slice(&1u16.to_be_bytes());
+        hhea[4..6].copy_from_slice(&asc.to_be_bytes());
+        hhea[6..8].copy_from_slice(&desc.to_be_bytes());
+        hhea[8..10].copy_from_slice(&gap.to_be_bytes());
+        hhea[34..36].copy_from_slice(&num_h_metrics.to_be_bytes());
+        hhea
+    }
+
+    fn make_maxp(num_glyphs: u16) -> Vec<u8> {
+        let mut maxp = Vec::with_capacity(6);
+        write_u32(&mut maxp, 0x0000_5000);
+        write_u16(&mut maxp, num_glyphs);
+        maxp
+    }
+
+    fn encode_simple_square_glyph(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<u8> {
+        let mut g = Vec::new();
+        write_i16(&mut g, 1); // 1 contour
+        write_i16(&mut g, x0);
+        write_i16(&mut g, y0);
+        write_i16(&mut g, x1);
+        write_i16(&mut g, y1);
+        write_u16(&mut g, 3); // endPtsOfContours[0]
+        write_u16(&mut g, 0); // instructionLength
+                              // flags: 1 byte repeat or 4x on-curve (0x01)
+        g.push(0x01 | 0x08); // on-curve + repeat
+        g.push(3); // repeat 3 more times => 4 points
+                   // x deltas (CW): (x0,y0) -> (x0,y1) -> (x1,y1) -> (x1,y0)
+        write_i16(&mut g, x0);
+        write_i16(&mut g, 0);
+        write_i16(&mut g, x1 - x0);
+        write_i16(&mut g, 0);
+        // y deltas
+        write_i16(&mut g, y0);
+        write_i16(&mut g, y1 - y0);
+        write_i16(&mut g, 0);
+        write_i16(&mut g, y0 - y1);
+        while g.len() % 4 != 0 {
+            g.push(0);
+        }
+        g
+    }
+
+    fn read_medium_logs(dir: &Path) -> String {
+        let path = dir.join("medium.jsonl");
+        fs::read_to_string(path).unwrap_or_default()
+    }
+
+    #[test]
+    fn font_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Font>();
+    }
+
+    #[test]
+    fn builtin_test_font_parses_under_default_and_strict_limits() {
+        let bytes = Font::builtin_test_font_bytes();
+        assert!(bytes.len() > 1000);
+
+        let default_font = Font::from_ttf_bytes(&bytes, &ResourceLimits::default())
+            .expect("must parse with default limits");
+        let strict_font = Font::from_ttf_bytes(&bytes, &ResourceLimits::strict_for_tests())
+            .expect("must parse with strict test limits");
+
+        assert_eq!(default_font.units_per_em(), 1000);
+        assert_eq!(strict_font.units_per_em(), 1000);
+        assert!((default_font.ascender(20.0) - 16.0).abs() < 1e-5);
+        assert!((default_font.descender(20.0) - (-4.0)).abs() < 1e-5);
+        assert!((default_font.line_gap(20.0) - 4.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn builtin_font_maps_ascii_and_latin1_characters() {
+        let font = Font::builtin_test_font();
+
+        for code in 0x20u8..=0x7Eu8 {
+            let ch = code as char;
+            let gid = font.glyph_id_for_char(ch);
+            assert_ne!(gid, 0, "ASCII char {ch:?} (0x{code:02X}) mapped to .notdef");
+            assert!(font.glyph_advance(ch, 16.0) > 0.0);
+        }
+
+        for ch in "áéíóúãõçÁÉÍÓÚÃÕÇàâêôüñÀÂÊÔÜÑ".chars() {
+            let gid = font.glyph_id_for_char(ch);
+            assert_ne!(gid, 0, "Latin-1 char {ch:?} mapped to .notdef");
+            let glyph = font
+                .rasterize_char(ch, 24.0)
+                .expect("accented char must rasterize");
+            assert!(glyph.width > 0 && glyph.height > 0);
+            assert!(glyph.coverage.iter().any(|&v| v > 200));
+        }
+
+        // Unmapped non-Latin character falls back cleanly to .notdef (gid 0)
+        assert_eq!(font.glyph_id_for_char('漢'), 0);
+    }
+
+    #[test]
+    fn metrics_and_measure_text_behave_accurately() {
+        let font = Font::builtin_test_font();
+        let px = 20.0;
+
+        let gid_h = font.glyph_id_for_char('H');
+        let metrics_h = font
+            .glyph_metrics(gid_h, px)
+            .expect("metrics for H must exist");
+        assert_eq!(metrics_h.glyph_id, gid_h);
+        assert!((metrics_h.advance_width - font.glyph_advance('H', px)).abs() < 1e-5);
+        assert!(metrics_h.bounds_ymax > 650);
+        assert!(font.glyph_metrics(u16::MAX, px).is_none());
+
+        let w_hello = font.measure_text("Hello World", px);
+        let w_sum: f32 = "Hello World"
+            .chars()
+            .map(|c| font.glyph_advance(c, px))
+            .sum();
+        assert!((w_hello - w_sum).abs() < 1e-4);
+        assert!(w_hello > 0.0);
+
+        // Edge font sizes for metrics
+        assert_eq!(font.ascender(0.0), 0.0);
+        assert_eq!(font.descender(-10.0), 0.0);
+        assert_eq!(font.measure_text("Hello", f32::NAN), 0.0);
+    }
+
+    #[test]
+    fn rasterizer_produces_clean_holes_and_baseline_bearings() {
+        let font = Font::builtin_test_font();
+        let px = 48.0;
+
+        // Space is empty with positive advance_x
+        let space = font.rasterize_char(' ', px).expect("space rasterizes");
+        assert_eq!(space.width, 0);
+        assert_eq!(space.height, 0);
+        assert!(space.coverage.is_empty());
+        assert!(space.advance_x > 0.0);
+
+        // 'O': outer clockwise ring + inner counter-clockwise hole
+        let glyph_o = font.rasterize_char('O', px).expect("O rasterizes");
+        assert!(glyph_o.width >= 20 && glyph_o.height >= 28);
+        assert!(glyph_o.bearing_x > 0);
+        assert!(glyph_o.bearing_y > 30);
+        let cx = (glyph_o.width / 2) as usize;
+        let cy = (glyph_o.height / 2) as usize;
+        let w = glyph_o.width as usize;
+        // Center of 'O' must be completely empty (0 coverage)
+        assert_eq!(glyph_o.coverage[cy * w + cx], 0);
+        // Top, bottom, left, right walls of 'O' must be solidly filled
+        assert!(glyph_o.coverage[2 * w + cx] > 200);
+        assert!(glyph_o.coverage[(glyph_o.height as usize - 3) * w + cx] > 200);
+        assert!(glyph_o.coverage[cy * w + 2] > 200);
+        assert!(glyph_o.coverage[cy * w + (w - 3)] > 200);
+
+        // '8': two holes (upper & lower) separated by filled center waist
+        let glyph_8 = font.rasterize_char('8', px).expect("8 rasterizes");
+        let w8 = glyph_8.width as usize;
+        let cx8 = w8 / 2;
+        let h8 = glyph_8.height as usize;
+        assert_eq!(glyph_8.coverage[(h8 / 4) * w8 + cx8], 0);
+        assert_eq!(glyph_8.coverage[((3 * h8) / 4) * w8 + cx8], 0);
+        assert!(glyph_8.coverage[(h8 / 2) * w8 + cx8] > 200);
+
+        // 'A': open counter triangle + solid crossbar
+        let glyph_a = font.rasterize_char('A', px).expect("A rasterizes");
+        assert!(glyph_a.coverage.iter().any(|&v| v > 220));
+        let wa = glyph_a.width as usize;
+        let ha = glyph_a.height as usize;
+        assert_eq!(glyph_a.coverage[(ha / 2) * wa + (wa / 2)], 0);
+
+        // 'g': descender extends below baseline => height > bearing_y
+        let glyph_g = font.rasterize_char('g', px).expect("g rasterizes");
+        assert!((glyph_g.height as i32) > glyph_g.bearing_y);
+        assert!(glyph_g.coverage.iter().any(|&v| v > 200));
+
+        // 'H' and 'l': sit on baseline => bearing_y roughly matches height
+        let glyph_h = font.rasterize_char('H', px).expect("H rasterizes");
+        let glyph_l = font.rasterize_char('l', px).expect("l rasterizes");
+        assert!((glyph_h.height as i32 - glyph_h.bearing_y).abs() <= 1);
+        assert!((glyph_l.height as i32 - glyph_l.bearing_y).abs() <= 1);
+        assert!(glyph_h.coverage.contains(&255));
+        assert!(glyph_l.coverage.contains(&255));
+
+        // Check every printable ASCII glyph renders non-empty (except space)
+        for code in 0x21u8..=0x7Eu8 {
+            let ch = code as char;
+            let g = font.rasterize_char(ch, 32.0).expect("must rasterize");
+            assert!(
+                g.width > 0 && g.height > 0 && g.coverage.iter().any(|&c| c > 150),
+                "glyph {ch:?} produced insufficient pixels"
+            );
+        }
+    }
+
+    #[test]
+    fn raster_cache_returns_identical_results_and_handles_eviction() {
+        let font = Font::builtin_test_font();
+        let g1 = font.rasterize_char('R', 24.0).expect("first rasterize");
+        let g2 = font.rasterize_char('R', 24.0).expect("cached rasterize");
+        assert_eq!(g1, g2);
+
+        // Negative zero canonicalizes cleanly with +0.0
+        let z1 = font.rasterize_char('A', 0.0).expect("zero size");
+        let z2 = font.rasterize_char('A', -0.0).expect("neg zero size");
+        assert_eq!(z1, z2);
+        assert_eq!(z1.width, 0);
+
+        // Clone shares cache across threads
+        let font_clone = font.clone();
+        let handle = std::thread::spawn(move || {
+            font_clone
+                .rasterize_char('O', 30.0)
+                .expect("cross-thread rasterize")
+        });
+        let thread_o = handle.join().expect("thread join");
+        let main_o = font.rasterize_char('O', 30.0).expect("main rasterize");
+        assert_eq!(thread_o, main_o);
+    }
+
+    #[test]
+    fn parses_cmap_format0_short_loca_and_shared_hmtx_advance() {
+        // Build minimal font with:
+        // - cmap format 0 (Mac Roman) mapping 'A' (0x41) -> gid 1, 'B' (0x42) -> gid 2
+        // - indexToLocFormat = 0 (short u16*2)
+        // - numberOfHMetrics = 1 (gid 1 and gid 2 inherit advance from gid 0!)
+        let mut cmap = Vec::new();
+        write_u16(&mut cmap, 0); // version
+        write_u16(&mut cmap, 1); // numTables
+        write_u16(&mut cmap, 1); // Mac
+        write_u16(&mut cmap, 0); // Roman
+        write_u32(&mut cmap, 12); // offset
+        write_u16(&mut cmap, 0); // format 0
+        write_u16(&mut cmap, 262); // length
+        write_u16(&mut cmap, 0); // language
+        let mut map = [0u8; 256];
+        map[0x41] = 1;
+        map[0x42] = 2;
+        cmap.extend_from_slice(&map);
+
+        let g1 = encode_simple_square_glyph(100, 0, 500, 700);
+        let g2 = encode_simple_square_glyph(50, 0, 450, 700);
+        let mut glyf = Vec::new();
+        let off0 = 0u16;
+        let off1 = (glyf.len() / 2) as u16;
+        glyf.extend_from_slice(&g1);
+        let off2 = (glyf.len() / 2) as u16;
+        glyf.extend_from_slice(&g2);
+        let off3 = (glyf.len() / 2) as u16;
+
+        let mut loca = Vec::new();
+        write_u16(&mut loca, off0); // gid 0 empty (0..0)
+        write_u16(&mut loca, off1);
+        write_u16(&mut loca, off2);
+        write_u16(&mut loca, off3);
+
+        let mut hmtx = Vec::new();
+        write_u16(&mut hmtx, 600); // gid 0 advance
+        write_i16(&mut hmtx, 0); // gid 0 lsb
+        write_i16(&mut hmtx, 100); // gid 1 lsb (inherits advance 600)
+        write_i16(&mut hmtx, 50); // gid 2 lsb (inherits advance 600)
+
+        let bytes = assemble_sfnt(vec![
+            (*b"head", make_head(1000, 0)),
+            (*b"hhea", make_hhea(800, -200, 0, 1)),
+            (*b"maxp", make_maxp(3)),
+            (*b"cmap", cmap),
+            (*b"hmtx", hmtx),
+            (*b"loca", loca),
+            (*b"glyf", glyf),
+        ]);
+
+        let font = Font::from_ttf_bytes(&bytes, &ResourceLimits::default())
+            .expect("format 0 + short loca font must parse");
+        assert_eq!(font.glyph_id_for_char('A'), 1);
+        assert_eq!(font.glyph_id_for_char('B'), 2);
+        assert_eq!(font.glyph_id_for_char('𝄞'), 0);
+        assert!((font.glyph_advance('A', 20.0) - 12.0).abs() < 1e-5);
+        assert!((font.glyph_advance('B', 20.0) - 12.0).abs() < 1e-5);
+        let m2 = font.glyph_metrics(2, 20.0).expect("gid 2 metrics");
+        assert!((m2.left_side_bearing - 1.0).abs() < 1e-5);
+
+        let rast = font
+            .rasterize_char('A', 20.0)
+            .expect("square glyph rasterizes");
+        assert_eq!(rast.width, 8);
+        assert_eq!(rast.height, 14);
+        assert!(rast.coverage.iter().all(|&c| c == 255));
+    }
+
+    #[test]
+    fn parses_cmap_format12_and_all_off_curve_contour() {
+        // cmap format 12 mapping U+1F680 ('🚀') -> gid 1 (4-point all-off-curve diamond/circle)
+        let mut cmap = Vec::new();
+        write_u16(&mut cmap, 0);
+        write_u16(&mut cmap, 1);
+        write_u16(&mut cmap, 3);
+        write_u16(&mut cmap, 10);
+        write_u32(&mut cmap, 12);
+        // Format 12 subtable:
+        write_u16(&mut cmap, 12);
+        write_u16(&mut cmap, 0);
+        write_u32(&mut cmap, 28); // length = 16 + 1*12
+        write_u32(&mut cmap, 0);
+        write_u32(&mut cmap, 1); // numGroups
+        write_u32(&mut cmap, 0x1F680);
+        write_u32(&mut cmap, 0x1F680);
+        write_u32(&mut cmap, 1);
+
+        // Glyph 1: 4 off-curve points forming a smooth blob
+        let mut g1 = Vec::new();
+        write_i16(&mut g1, 1);
+        write_i16(&mut g1, 100);
+        write_i16(&mut g1, 100);
+        write_i16(&mut g1, 700);
+        write_i16(&mut g1, 700);
+        write_u16(&mut g1, 3);
+        write_u16(&mut g1, 0);
+        g1.extend_from_slice(&[0, 0, 0, 0]); // all off-curve!
+        write_i16(&mut g1, 100);
+        write_i16(&mut g1, 0);
+        write_i16(&mut g1, 600);
+        write_i16(&mut g1, 0);
+        write_i16(&mut g1, 100);
+        write_i16(&mut g1, 600);
+        write_i16(&mut g1, 0);
+        write_i16(&mut g1, -600);
+
+        let mut loca = Vec::new();
+        write_u32(&mut loca, 0);
+        write_u32(&mut loca, 0);
+        write_u32(&mut loca, g1.len() as u32);
+
+        let mut hmtx = Vec::new();
+        write_u16(&mut hmtx, 800);
+        write_i16(&mut hmtx, 0);
+        write_u16(&mut hmtx, 800);
+        write_i16(&mut hmtx, 100);
+
+        let bytes = assemble_sfnt(vec![
+            (*b"head", make_head(1000, 1)),
+            (*b"hhea", make_hhea(800, -200, 0, 2)),
+            (*b"maxp", make_maxp(2)),
+            (*b"cmap", cmap),
+            (*b"hmtx", hmtx),
+            (*b"loca", loca),
+            (*b"glyf", g1),
+        ]);
+
+        let font = Font::from_ttf_bytes(&bytes, &ResourceLimits::default())
+            .expect("format 12 font must parse");
+        assert_eq!(font.glyph_id_for_char('🚀'), 1);
+        let rast = font
+            .rasterize_char('🚀', 32.0)
+            .expect("all-off-curve contour must rasterize");
+        assert!(rast.width > 8 && rast.height > 8);
+        assert!(rast.coverage.contains(&255));
+    }
+
+    #[test]
+    fn parses_cmap_format4_with_id_range_offset_table() {
+        let mut cmap = Vec::new();
+        write_u16(&mut cmap, 0);
+        write_u16(&mut cmap, 1);
+        write_u16(&mut cmap, 3);
+        write_u16(&mut cmap, 1);
+        write_u32(&mut cmap, 12);
+
+        // 2 segments: [0x41..=0x42] using idRangeOffset, plus sentinel 0xFFFF
+        // Subtable header (16) + 2*8 (16) + glyphIdArray (4) = 36 bytes
+        write_u16(&mut cmap, 4); // format
+        write_u16(&mut cmap, 36); // length
+        write_u16(&mut cmap, 0); // language
+        write_u16(&mut cmap, 4); // segCountX2
+        write_u16(&mut cmap, 4); // searchRange
+        write_u16(&mut cmap, 1); // entrySelector
+        write_u16(&mut cmap, 0); // rangeShift
+                                 // endCode
+        write_u16(&mut cmap, 0x0042);
+        write_u16(&mut cmap, 0xFFFF);
+        write_u16(&mut cmap, 0); // reservedPad
+                                 // startCode
+        write_u16(&mut cmap, 0x0041);
+        write_u16(&mut cmap, 0xFFFF);
+        // idDelta
+        write_i16(&mut cmap, 0);
+        write_i16(&mut cmap, 1);
+        // idRangeOffset: at seg 0, distance to glyphIdArray[0] is 2 entries = 4 bytes
+        write_u16(&mut cmap, 4);
+        write_u16(&mut cmap, 0);
+        // glyphIdArray: 'A' -> 1, 'B' -> 0 (missing!)
+        write_u16(&mut cmap, 1);
+        write_u16(&mut cmap, 0);
+
+        let g1 = encode_simple_square_glyph(0, 0, 400, 400);
+        let mut loca = Vec::new();
+        write_u32(&mut loca, 0);
+        write_u32(&mut loca, 0);
+        write_u32(&mut loca, g1.len() as u32);
+
+        let mut hmtx = Vec::new();
+        write_u16(&mut hmtx, 500);
+        write_i16(&mut hmtx, 0);
+        write_u16(&mut hmtx, 500);
+        write_i16(&mut hmtx, 0);
+
+        let bytes = assemble_sfnt(vec![
+            (*b"head", make_head(1000, 1)),
+            (*b"hhea", make_hhea(800, -200, 0, 2)),
+            (*b"maxp", make_maxp(2)),
+            (*b"cmap", cmap),
+            (*b"hmtx", hmtx),
+            (*b"loca", loca),
+            (*b"glyf", g1),
+        ]);
+
+        let font = Font::from_ttf_bytes(&bytes, &ResourceLimits::default())
+            .expect("format 4 idRangeOffset font must parse");
+        assert_eq!(font.glyph_id_for_char('A'), 1);
+        assert_eq!(font.glyph_id_for_char('B'), 0);
+    }
+
+    #[test]
+    fn rejects_corrupted_truncated_and_limit_violating_fonts_and_logs_medium_tier() {
+        let log_scope = lumen_error::ScopedThreadLogDir::new_temp("font_errors");
+        let valid = Font::builtin_test_font_bytes();
+
+        // 1. Truncated prefixes
+        for len in [0usize, 4, 12, 32, 64, 128, valid.len() / 2] {
+            let err = Font::from_ttf_bytes(&valid[..len], &ResourceLimits::default())
+                .expect_err("truncated TTF must fail");
+            assert_eq!(err.tier, ErrorTier::Medium);
+            assert_eq!(err.subsystem, Subsystem::Font);
+        }
+
+        // 2. Arbitrary non-TTF garbage
+        let garbage = b"<html><body>not a font</body></html>";
+        let err = Font::from_ttf_bytes(garbage, &ResourceLimits::default())
+            .expect_err("garbage must fail");
+        assert_eq!(err.tier, ErrorTier::Medium);
+        assert_eq!(err.subsystem, Subsystem::Font);
+
+        // 3. Exceeded max_font_bytes
+        let tiny_byte_limit = ResourceLimits {
+            max_font_bytes: 512,
+            ..ResourceLimits::default()
+        };
+        let err = Font::from_ttf_bytes(&valid, &tiny_byte_limit)
+            .expect_err("must enforce max_font_bytes");
+        assert_eq!(err.code, "FONT_BYTES");
+
+        // 4. Exceeded max_font_glyphs
+        let tiny_glyph_limit = ResourceLimits {
+            max_font_glyphs: 10,
+            ..ResourceLimits::default()
+        };
+        let err = Font::from_ttf_bytes(&valid, &tiny_glyph_limit)
+            .expect_err("must enforce max_font_glyphs");
+        assert_eq!(err.code, "FONT_GLYPHS");
+
+        // 5. Exceeded max_glyph_contours & max_glyph_points
+        let tiny_contour_limit = ResourceLimits {
+            max_glyph_contours: 1,
+            ..ResourceLimits::default()
+        };
+        let err = Font::from_ttf_bytes(&valid, &tiny_contour_limit)
+            .expect_err("must enforce max_glyph_contours");
+        assert_eq!(err.code, "GLYPH_CONTOURS");
+
+        let tiny_point_limit = ResourceLimits {
+            max_glyph_points: 5,
+            ..ResourceLimits::default()
+        };
+        let err = Font::from_ttf_bytes(&valid, &tiny_point_limit)
+            .expect_err("must enforce max_glyph_points");
+        assert_eq!(err.code, "GLYPH_POINTS");
+
+        // 6. Zero unitsPerEm
+        let mut zero_upem = valid.clone();
+        // Find 'head' table offset in directory and zero unitsPerEm
+        let mut idx = 12usize;
+        let num_tables = u16::from_be_bytes([zero_upem[4], zero_upem[5]]) as usize;
+        for _ in 0..num_tables {
+            if &zero_upem[idx..idx + 4] == b"head" {
+                let off = u32::from_be_bytes([
+                    zero_upem[idx + 8],
+                    zero_upem[idx + 9],
+                    zero_upem[idx + 10],
+                    zero_upem[idx + 11],
+                ]) as usize;
+                zero_upem[off + 18] = 0;
+                zero_upem[off + 19] = 0;
+                break;
+            }
+            idx += 16;
+        }
+        let err = Font::from_ttf_bytes(&zero_upem, &ResourceLimits::default())
+            .expect_err("zero unitsPerEm must fail");
+        assert_eq!(err.code, "TTF_ZERO_UNITS_PER_EM");
+
+        // 7. Giant table offset
+        let mut giant_off = valid.clone();
+        giant_off[12 + 8..12 + 12].copy_from_slice(&0x7FFF_FFFFu32.to_be_bytes());
+        let err = Font::from_ttf_bytes(&giant_off, &ResourceLimits::default())
+            .expect_err("giant table offset must fail");
+        assert_eq!(err.code, "TTF_TABLE_OUT_OF_BOUNDS");
+
+        // Verify medium.jsonl actually recorded these errors
+        let logs = read_medium_logs(log_scope.path());
+        assert!(logs.contains("TTF_ZERO_UNITS_PER_EM"));
+        assert!(logs.contains("FONT_BYTES"));
+        assert!(logs.contains("\"subsystem\":\"font\""));
+    }
+
+    #[test]
+    fn rejects_composite_glyph_cycles_and_excessive_depth() {
+        let _log_scope = lumen_error::ScopedThreadLogDir::new_temp("composite_cycle");
+
+        // Build a synthetic font with 3 glyphs:
+        // gid 0: empty, gid 1 -> composite pointing to gid 2, gid 2 -> composite pointing to gid 1
+        let mut cmap = Vec::new();
+        write_u16(&mut cmap, 0);
+        write_u16(&mut cmap, 1);
+        write_u16(&mut cmap, 1);
+        write_u16(&mut cmap, 0);
+        write_u32(&mut cmap, 12);
+        write_u16(&mut cmap, 0);
+        write_u16(&mut cmap, 262);
+        write_u16(&mut cmap, 0);
+        cmap.extend_from_slice(&[0u8; 256]);
+
+        let make_comp = |target_gid: u16| -> Vec<u8> {
+            let mut g = Vec::new();
+            write_i16(&mut g, -1); // composite
+            write_i16(&mut g, 0);
+            write_i16(&mut g, 0);
+            write_i16(&mut g, 100);
+            write_i16(&mut g, 100);
+            write_u16(&mut g, 0x0001 | 0x0002); // words + xy, no MORE_COMPONENTS
+            write_u16(&mut g, target_gid);
+            write_i16(&mut g, 0);
+            write_i16(&mut g, 0);
+            g
+        };
+
+        let c1 = make_comp(2);
+        let c2 = make_comp(1);
+        let mut glyf = Vec::new();
+        let off1 = 0u32;
+        glyf.extend_from_slice(&c1);
+        let off2 = glyf.len() as u32;
+        glyf.extend_from_slice(&c2);
+        let off3 = glyf.len() as u32;
+
+        let mut loca = Vec::new();
+        write_u32(&mut loca, 0);
+        write_u32(&mut loca, off1);
+        write_u32(&mut loca, off2);
+        write_u32(&mut loca, off3);
+
+        let mut hmtx = Vec::new();
+        for _ in 0..3 {
+            write_u16(&mut hmtx, 500);
+            write_i16(&mut hmtx, 0);
+        }
+
+        let cycle_ttf = assemble_sfnt(vec![
+            (*b"head", make_head(1000, 1)),
+            (*b"hhea", make_hhea(800, -200, 0, 3)),
+            (*b"maxp", make_maxp(3)),
+            (*b"cmap", cmap.clone()),
+            (*b"hmtx", hmtx.clone()),
+            (*b"loca", loca),
+            (*b"glyf", glyf),
+        ]);
+
+        let err = Font::from_ttf_bytes(&cycle_ttf, &ResourceLimits::default())
+            .expect_err("composite cycle must fail");
+        assert_eq!(err.code, "TTF_COMPOSITE_CYCLE");
+
+        // Now test valid depth chain: gid 1 -> gid 2 -> gid 3 (simple square), depth 2
+        let sq = encode_simple_square_glyph(0, 0, 200, 200);
+        let c_to_2 = make_comp(2);
+        let c_to_3 = make_comp(3);
+        let mut glyf2 = Vec::new();
+        let o1 = 0u32;
+        glyf2.extend_from_slice(&c_to_2);
+        let o2 = glyf2.len() as u32;
+        glyf2.extend_from_slice(&c_to_3);
+        let o3 = glyf2.len() as u32;
+        glyf2.extend_from_slice(&sq);
+        let o4 = glyf2.len() as u32;
+
+        let mut loca2 = Vec::new();
+        write_u32(&mut loca2, 0);
+        write_u32(&mut loca2, o1);
+        write_u32(&mut loca2, o2);
+        write_u32(&mut loca2, o3);
+        write_u32(&mut loca2, o4);
+
+        let mut hmtx2 = Vec::new();
+        for _ in 0..4 {
+            write_u16(&mut hmtx2, 500);
+            write_i16(&mut hmtx2, 0);
+        }
+
+        let deep_ttf = assemble_sfnt(vec![
+            (*b"head", make_head(1000, 1)),
+            (*b"hhea", make_hhea(800, -200, 0, 4)),
+            (*b"maxp", make_maxp(4)),
+            (*b"cmap", cmap),
+            (*b"hmtx", hmtx2),
+            (*b"loca", loca2),
+            (*b"glyf", glyf2),
+        ]);
+
+        assert!(Font::from_ttf_bytes(&deep_ttf, &ResourceLimits::default()).is_ok());
+
+        let depth_1_limit = ResourceLimits {
+            max_composite_glyph_depth: 1,
+            ..ResourceLimits::default()
+        };
+        let err = Font::from_ttf_bytes(&deep_ttf, &depth_1_limit)
+            .expect_err("depth 2 must fail when limit is 1");
+        assert_eq!(err.code, "COMPOSITE_GLYPH_DEPTH");
+    }
+
+    #[test]
+    fn rejects_invalid_rasterization_arguments_safely() {
+        let _log_scope = lumen_error::ScopedThreadLogDir::new_temp("raster_errors");
+        let font = Font::builtin_test_font();
+
+        let err = font
+            .rasterize_glyph(u16::MAX, 16.0)
+            .expect_err("invalid glyph id must fail");
+        assert_eq!(err.code, "INVALID_GLYPH_ID");
+
+        let err = font
+            .rasterize_char('A', -5.0)
+            .expect_err("negative font size must fail");
+        assert_eq!(err.code, "INVALID_FONT_SIZE");
+
+        let err = font
+            .rasterize_char('A', f32::NAN)
+            .expect_err("NaN font size must fail");
+        assert_eq!(err.code, "INVALID_FONT_SIZE");
+
+        // Enormous font size bounded by framebuffer limit instead of OOM
+        let err = font
+            .rasterize_char('M', 50_000.0)
+            .expect_err("oversized glyph bitmap must fail");
+        assert_eq!(err.tier, ErrorTier::Medium);
+        assert_eq!(err.subsystem, Subsystem::Font);
+    }
+
+    #[test]
+    fn all_counter_hole_glyphs_have_hollow_interiors() {
+        let font = Font::builtin_test_font();
+        let px = 48.0;
+
+        // Single-hole glyphs centered or horizontally centered in their counter
+        for (ch, frac_x, frac_y) in [
+            ('O', 0.50, 0.50),
+            ('D', 0.50, 0.50),
+            ('P', 0.50, 0.28),
+            ('R', 0.50, 0.28),
+            ('Q', 0.50, 0.48),
+            ('A', 0.50, 0.55),
+            ('a', 0.48, 0.50),
+            ('b', 0.52, 0.68),
+            ('d', 0.48, 0.68),
+            ('e', 0.50, 0.30),
+            ('g', 0.48, 0.35),
+            ('o', 0.50, 0.50),
+            ('p', 0.52, 0.35),
+            ('q', 0.48, 0.35),
+            ('0', 0.50, 0.50),
+            ('4', 0.55, 0.52),
+            ('6', 0.50, 0.68),
+            ('9', 0.50, 0.32),
+        ] {
+            let g = font.rasterize_char(ch, px).expect("rasterize hole glyph");
+            let x = ((g.width as f32) * frac_x) as usize;
+            let y = ((g.height as f32) * frac_y) as usize;
+            let cov = g.coverage[y * (g.width as usize) + x];
+            assert_eq!(
+                cov, 0,
+                "expected hollow counter at ({x},{y}) for glyph '{ch}' ({}x{})",
+                g.width, g.height
+            );
+        }
+
+        // 'B' has upper and lower bowl holes
+        let gb = font.rasterize_char('B', px).expect("rasterize B");
+        let wb = gb.width as usize;
+        let hb = gb.height as usize;
+        assert_eq!(gb.coverage[(hb / 4) * wb + (wb / 2)], 0);
+        assert_eq!(gb.coverage[((3 * hb) / 4) * wb + (wb / 2)], 0);
+    }
+
+    #[test]
+    fn parses_composite_glyph_transforms_and_point_matching() {
+        let mut cmap = Vec::new();
+        write_u16(&mut cmap, 0);
+        write_u16(&mut cmap, 1);
+        write_u16(&mut cmap, 3);
+        write_u16(&mut cmap, 1);
+        write_u32(&mut cmap, 12);
+        // Format 4 mapping 'A'->1 (base), 'B'->2 (scaled composite), 'C'->3 (point-matched composite)
+        write_u16(&mut cmap, 4);
+        write_u16(&mut cmap, 32);
+        write_u16(&mut cmap, 0);
+        write_u16(&mut cmap, 4);
+        write_u16(&mut cmap, 4);
+        write_u16(&mut cmap, 1);
+        write_u16(&mut cmap, 0);
+        write_u16(&mut cmap, 0x0043);
+        write_u16(&mut cmap, 0xFFFF);
+        write_u16(&mut cmap, 0);
+        write_u16(&mut cmap, 0x0041);
+        write_u16(&mut cmap, 0xFFFF);
+        write_i16(&mut cmap, 1 - 0x0041);
+        write_i16(&mut cmap, 1);
+        write_u16(&mut cmap, 0);
+        write_u16(&mut cmap, 0);
+
+        let g1 = encode_simple_square_glyph(0, 0, 200, 200);
+
+        // gid 2: composite referencing gid 1 with WE_HAVE_AN_X_AND_Y_SCALE (2.0x, 1.5x) + offset (100, 50)
+        // Note: F2Dot14 max < 2.0, so use 0.5x (8192) and 1.0x (16384)
+        let mut g2 = Vec::new();
+        write_i16(&mut g2, -1);
+        write_i16(&mut g2, 100);
+        write_i16(&mut g2, 50);
+        write_i16(&mut g2, 200);
+        write_i16(&mut g2, 250);
+        // ARG_1_AND_2_ARE_WORDS (1) | ARGS_ARE_XY_VALUES (2) | WE_HAVE_AN_X_AND_Y_SCALE (0x40)
+        write_u16(&mut g2, 0x0001 | 0x0002 | 0x0040);
+        write_u16(&mut g2, 1);
+        write_i16(&mut g2, 100);
+        write_i16(&mut g2, 50);
+        write_i16(&mut g2, 8192); // xscale = 0.5 => width 100
+        write_i16(&mut g2, 16384); // yscale = 1.0 => height 200
+        while g2.len() % 4 != 0 {
+            g2.push(0);
+        }
+
+        // gid 3: composite with two components, second anchored by point matching + 2x2 matrix
+        let mut g3 = Vec::new();
+        write_i16(&mut g3, -1);
+        write_i16(&mut g3, 0);
+        write_i16(&mut g3, 0);
+        write_i16(&mut g3, 400);
+        write_i16(&mut g3, 400);
+        // Comp 1: MORE_COMPONENTS | WORDS | XY
+        write_u16(&mut g3, 0x0001 | 0x0002 | 0x0020);
+        write_u16(&mut g3, 1);
+        write_i16(&mut g3, 0);
+        write_i16(&mut g3, 0);
+        // Comp 2: point matching (no ARGS_ARE_XY_VALUES) + WE_HAVE_A_TWO_BY_TWO (0x80)
+        // Match parent point 2 (200, 200) to component point 0 (0, 0) => shifts comp 2 by (+200, +200)
+        write_u16(&mut g3, 0x0080);
+        write_u16(&mut g3, 1);
+        g3.push(2); // arg1: parent point index 2
+        g3.push(0); // arg2: component point index 0
+        write_i16(&mut g3, 16384); // xscale = 1.0
+        write_i16(&mut g3, 0);
+        write_i16(&mut g3, 0);
+        write_i16(&mut g3, 16384); // yscale = 1.0
+        while g3.len() % 4 != 0 {
+            g3.push(0);
+        }
+
+        let mut glyf = Vec::new();
+        let o1 = 0u32;
+        glyf.extend_from_slice(&g1);
+        let o2 = glyf.len() as u32;
+        glyf.extend_from_slice(&g2);
+        let o3 = glyf.len() as u32;
+        glyf.extend_from_slice(&g3);
+        let o4 = glyf.len() as u32;
+
+        let mut loca = Vec::new();
+        write_u32(&mut loca, 0);
+        write_u32(&mut loca, o1);
+        write_u32(&mut loca, o2);
+        write_u32(&mut loca, o3);
+        write_u32(&mut loca, o4);
+
+        let mut hmtx = Vec::new();
+        for _ in 0..4 {
+            write_u16(&mut hmtx, 500);
+            write_i16(&mut hmtx, 0);
+        }
+
+        let bytes = assemble_sfnt(vec![
+            (*b"head", make_head(1000, 1)),
+            (*b"hhea", make_hhea(800, -200, 0, 4)),
+            (*b"maxp", make_maxp(4)),
+            (*b"cmap", cmap),
+            (*b"hmtx", hmtx),
+            (*b"loca", loca),
+            (*b"glyf", glyf),
+        ]);
+
+        let font = Font::from_ttf_bytes(&bytes, &ResourceLimits::default())
+            .expect("composite transforms font must parse");
+        // At 100px (scale 0.1): gid 2 has x: 100..200 (10px..20px), y: 50..250 (5px..25px)
+        let r2 = font
+            .rasterize_char('B', 100.0)
+            .expect("rasterize scaled composite");
+        assert_eq!(r2.width, 10);
+        assert_eq!(r2.height, 20);
+        assert_eq!(r2.bearing_x, 10);
+        assert_eq!(r2.bearing_y, 25);
+
+        // gid 3 spans (0..400) at 50px (scale 0.05) => 20x20 bounding box
+        let r3 = font
+            .rasterize_char('C', 50.0)
+            .expect("rasterize point-matched composite");
+        assert_eq!(r3.width, 20);
+        assert_eq!(r3.height, 20);
+        assert_eq!(r3.coverage[0], 0); // top-left corner belongs to empty upper-left quadrant
+        assert_eq!(r3.coverage[19 * 20], 255); // bottom-left quadrant is comp 1
+        assert_eq!(r3.coverage[19], 255); // top-right quadrant is comp 2
+    }
+
+    #[test]
+    fn validates_bad_tables_and_cache_eviction_deterministically() {
+        let _log_scope = lumen_error::ScopedThreadLogDir::new_temp("table_validation");
+
+        // CFF OTTO font cleanly rejected
+        let mut otto = Font::builtin_test_font_bytes();
+        otto[0..4].copy_from_slice(b"OTTO");
+        let err = Font::from_ttf_bytes(&otto, &ResourceLimits::default())
+            .expect_err("OTTO must be rejected");
+        assert_eq!(err.code, "TTF_UNSUPPORTED_CFF");
+
+        // Decreasing loca offsets rejected
+        let mut loca_bad = Vec::new();
+        write_u32(&mut loca_bad, 16);
+        write_u32(&mut loca_bad, 8);
+        let bad_ttf = assemble_sfnt(vec![
+            (*b"head", make_head(1000, 1)),
+            (*b"hhea", make_hhea(800, -200, 0, 1)),
+            (*b"maxp", make_maxp(1)),
+            (*b"cmap", vec![0, 0, 0, 0]),
+            (*b"hmtx", vec![0, 100, 0, 0]),
+            (*b"loca", loca_bad),
+            (*b"glyf", vec![0; 32]),
+        ]);
+        let err = Font::from_ttf_bytes(&bad_ttf, &ResourceLimits::default())
+            .expect_err("empty cmap or bad loca must fail");
+        assert_eq!(err.tier, ErrorTier::Medium);
+
+        // Cache eviction past MAX_RASTER_CACHE_ENTRIES + determinism check
+        let font = Font::builtin_test_font();
+        let gid_a = font.glyph_id_for_char('A');
+        let baseline = font.rasterize_glyph(gid_a, 24.0).expect("baseline raster");
+        for i in 1..=(MAX_RASTER_CACHE_ENTRIES + 32) {
+            let size = 10.0 + (i as f32) * 0.001;
+            let _ = font.rasterize_glyph(gid_a, size).expect("eviction raster");
+        }
+        let after_evict = font
+            .rasterize_glyph(gid_a, 24.0)
+            .expect("re-raster after evict");
+        assert_eq!(baseline, after_evict);
+    }
+}

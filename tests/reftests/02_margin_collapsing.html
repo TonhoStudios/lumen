@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Reftest 02: Margin Collapsing</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background-color: #ffffff;
+    }
+    .first {
+      width: 120px;
+      height: 40px;
+      margin: 0 0 30px 0;
+      background-color: #ff0000;
+    }
+    .second {
+      width: 120px;
+      height: 40px;
+      margin: 20px 0 0 0;
+      background-color: #0000ff;
+    }
+  </style>
+</head>
+<body>
+  <div id="first" class="first"></div>
+  <div id="second" class="second"></div>
+</body>
+</html>

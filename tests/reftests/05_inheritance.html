@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Reftest 05: CSS Property Inheritance</title>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background-color: #ffffff;
+    }
+    .parent {
+      color: #0000ff;
+      font-size: 24px;
+      line-height: 36px;
+      width: 400px;
+      margin: 0;
+      padding: 0;
+    }
+    p {
+      margin: 0;
+      padding: 0;
+    }
+  </style>
+</head>
+<body>
+  <div class="parent">
+    <p>Inherited <span>style</span></p>
+  </div>
+</body>
+</html>

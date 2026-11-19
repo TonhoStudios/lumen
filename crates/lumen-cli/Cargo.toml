@@ -1,0 +1,15 @@
+[package]
+name = "lumen-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lumen-limits = { path = "../lumen-limits" }
+lumen-error = { path = "../lumen-error" }
+lumen-engine = { path = "../lumen-engine" }
+lumen-display = { path = "../lumen-display" }
+lumen-raster-cpu = { path = "../lumen-raster-cpu" }
+
+[lints]
+workspace = true

@@ -1,0 +1,1033 @@
+#![forbid(unsafe_code)]
+
+//! Inline Formatting Context (IFC): whitespace normalization, line wrapping,
+//! horizontal alignment, inline spans, inline-blocks, and baseline positioning.
+
+use lumen_css::{ComputedStyle, Display, Edges, TextAlign};
+use lumen_display::{BorderRadii, BorderWidths, Color, Rect};
+use lumen_dom::{NodeId, NodeKind};
+
+use crate::block::{
+    layout_box_commit_at_position, measure_box_for_inline_block, measure_node_intrinsic_widths,
+};
+use crate::tree::{
+    build_box_geometry, is_br_tag, is_ignored_node, resolve_border_radii, resolve_border_widths,
+    resolve_dimension, resolve_margins_zero_auto, resolve_padding, sanitize_non_neg,
+    to_display_color, BudgetTracker, InlineLine, InternalTree, LayoutReadCtx, LineCommand,
+    PaintStyle,
+};
+
+/// Intrinsic width bounds of an inline run or node.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct IntrinsicWidths {
+    pub min_content: f32,
+    pub max_content: f32,
+}
+
+#[derive(Debug, Clone)]
+struct SpanInfo {
+    node_id: NodeId,
+    parent_span: Option<usize>,
+    padding: Edges,
+    border: Edges,
+    margin_left: f32,
+    margin_right: f32,
+    radii: BorderRadii,
+    bg_color: Color,
+    border_color: Color,
+    opacity: f32,
+    is_visible_chrome: bool,
+    children_boxes: Vec<usize>,
+    content_union: Option<Rect>,
+}
+
+impl SpanInfo {
+    fn left_chrome(&self) -> f32 {
+        self.margin_left + self.border.left + self.padding.left
+    }
+
+    fn right_chrome(&self) -> f32 {
+        self.padding.right + self.border.right + self.margin_right
+    }
+}
+
+#[derive(Debug, Clone)]
+enum InlineAtomKind {
+    Word {
+        text: String,
+        width: f32,
+        font_size: f32,
+        line_height: f32,
+        color: Color,
+    },
+    Space {
+        width: f32,
+        font_size: f32,
+        line_height: f32,
+        color: Color,
+    },
+    SpanEdge {
+        span_idx: usize,
+        width: f32,
+        is_start: bool,
+        line_height: f32,
+    },
+    InlineBlock {
+        node_id: NodeId,
+        outer_width: f32,
+        outer_height: f32,
+        border_width: f32,
+        border_height: f32,
+    },
+    HardBreak {
+        line_height: f32,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct InlineAtom {
+    kind: InlineAtomKind,
+    span_stack: Vec<usize>,
+}
+
+impl InlineAtom {
+    fn width(&self) -> f32 {
+        match &self.kind {
+            InlineAtomKind::Word { width, .. }
+            | InlineAtomKind::Space { width, .. }
+            | InlineAtomKind::SpanEdge { width, .. } => *width,
+            InlineAtomKind::InlineBlock { outer_width, .. } => *outer_width,
+            InlineAtomKind::HardBreak { .. } => 0.0,
+        }
+    }
+
+    fn line_height(&self) -> f32 {
+        match &self.kind {
+            InlineAtomKind::Word { line_height, .. }
+            | InlineAtomKind::Space { line_height, .. }
+            | InlineAtomKind::SpanEdge { line_height, .. }
+            | InlineAtomKind::HardBreak { line_height } => *line_height,
+            InlineAtomKind::InlineBlock { outer_height, .. } => *outer_height,
+        }
+    }
+
+    fn is_space(&self) -> bool {
+        matches!(self.kind, InlineAtomKind::Space { .. })
+    }
+
+    fn is_hard_break(&self) -> bool {
+        matches!(self.kind, InlineAtomKind::HardBreak { .. })
+    }
+
+    fn is_inline_block(&self) -> bool {
+        matches!(self.kind, InlineAtomKind::InlineBlock { .. })
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PositionedLine {
+    items: Vec<PositionedItem>,
+    line_width: f32,
+    line_height: f32,
+}
+
+#[derive(Debug, Clone)]
+struct PositionedItem {
+    x_rel: f32,
+    atom: InlineAtom,
+}
+
+#[derive(Debug, Clone)]
+enum WrapChunk {
+    Space(InlineAtom),
+    HardBreak(InlineAtom),
+    InlineBlock(InlineAtom),
+    Cluster(Vec<InlineAtom>),
+}
+
+/// Measures the `(min_content, max_content)` intrinsic widths of an inline slice.
+pub(crate) fn measure_inline_run_intrinsic_widths(
+    ctx: &LayoutReadCtx<'_>,
+    nodes: &[NodeId],
+    budget: &mut BudgetTracker,
+) -> IntrinsicWidths {
+    let mut collector = InlineCollector::new(ctx, 0.0, false, budget);
+    collector.collect_nodes(nodes);
+
+    let chunks = build_wrap_chunks(&collector.atoms);
+    let mut max_w = 0.0_f32;
+    let mut min_w = 0.0_f32;
+    let mut cur_line_w = 0.0_f32;
+    let mut pending_space_w = 0.0_f32;
+    let mut line_started = false;
+
+    for chunk in chunks {
+        match chunk {
+            WrapChunk::HardBreak(_) => {
+                max_w = max_w.max(cur_line_w);
+                cur_line_w = 0.0;
+                pending_space_w = 0.0;
+                line_started = false;
+            }
+            WrapChunk::Space(atom) => {
+                if line_started {
+                    pending_space_w = atom.width();
+                }
+            }
+            WrapChunk::InlineBlock(atom) => {
+                let w = atom.width();
+                min_w = min_w.max(w);
+                if line_started {
+                    cur_line_w += pending_space_w + w;
+                } else {
+                    cur_line_w = w;
+                    line_started = true;
+                }
+                pending_space_w = 0.0;
+            }
+            WrapChunk::Cluster(atoms) => {
+                let w: f32 = atoms.iter().map(InlineAtom::width).sum();
+                min_w = min_w.max(w);
+                if line_started {
+                    cur_line_w += pending_space_w + w;
+                } else {
+                    cur_line_w = w;
+                    line_started = true;
+                }
+                pending_space_w = 0.0;
+            }
+        }
+    }
+    max_w = max_w.max(cur_line_w);
+
+    IntrinsicWidths {
+        min_content: min_w,
+        max_content: max_w.max(min_w),
+    }
+}
+
+/// Measures the total height required by an inline run inside `avail_width`.
+pub(crate) fn measure_inline_run_height(
+    ctx: &LayoutReadCtx<'_>,
+    nodes: &[NodeId],
+    container_style: &ComputedStyle,
+    avail_width: f32,
+    budget: &mut BudgetTracker,
+) -> f32 {
+    let mut collector = InlineCollector::new(ctx, avail_width, true, budget);
+    collector.collect_nodes(nodes);
+    let lines = break_lines(&collector.atoms, avail_width, container_style, budget);
+    lines.iter().map(|l| l.line_height).sum()
+}
+
+/// Lays out an inline run, committing inline `<span>` and `inline-block` boxes
+/// into `tree`, and returning `(lines, child_box_indices, total_height)`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn layout_inline_run_commit(
+    ctx: &LayoutReadCtx<'_>,
+    nodes: &[NodeId],
+    container_style: &ComputedStyle,
+    origin_x: f32,
+    origin_y: f32,
+    avail_width: f32,
+    tree: &mut InternalTree,
+    budget: &mut BudgetTracker,
+) -> (Vec<InlineLine>, Vec<usize>, f32) {
+    let mut collector = InlineCollector::new(ctx, avail_width, true, budget);
+    collector.collect_nodes(nodes);
+
+    let mut spans = collector.spans;
+    let lines = break_lines(&collector.atoms, avail_width, container_style, budget);
+
+    let mut out_lines = Vec::with_capacity(lines.len());
+    let mut cur_y = origin_y;
+
+    for line in &lines {
+        if !budget.try_step() {
+            break;
+        }
+        let align_dx = match container_style.text_align {
+            TextAlign::Left => 0.0,
+            TextAlign::Center => ((avail_width - line.line_width) * 0.5).max(0.0),
+            TextAlign::Right => (avail_width - line.line_width).max(0.0),
+        };
+        let line_x = origin_x + align_dx;
+        let baseline_y = compute_line_baseline(ctx, cur_y, line.line_height, line, container_style);
+
+        let commands = emit_line_commands(
+            ctx,
+            line,
+            line_x,
+            cur_y,
+            baseline_y,
+            avail_width,
+            &mut spans,
+            tree,
+            budget,
+        );
+        out_lines.push(InlineLine { commands });
+        cur_y += line.line_height;
+    }
+
+    // Allocate LayoutBoxes for spans and link parent/child span hierarchy.
+    let mut span_box_ids: Vec<Option<usize>> = vec![None; spans.len()];
+    for (idx, span) in spans.iter().enumerate() {
+        let content_rect = span
+            .content_union
+            .unwrap_or_else(|| Rect::new(origin_x, origin_y, 0.0, 0.0));
+        let margins = (0.0, span.margin_right, 0.0, span.margin_left);
+        let geom = build_box_geometry(
+            content_rect.x,
+            content_rect.y,
+            content_rect.width,
+            content_rect.height,
+            span.padding,
+            span.border,
+            margins,
+        );
+        let style = ctx.style_of(span.node_id);
+        let paint = PaintStyle::from_computed(false, false, style, margins);
+        if let Some(box_idx) = tree.alloc_box(Some(span.node_id), geom, paint, budget) {
+            tree.boxes[box_idx].children = span.children_boxes.clone();
+            span_box_ids[idx] = Some(box_idx);
+        } else {
+            break;
+        }
+    }
+
+    let mut top_level_children = Vec::new();
+    for (idx, span) in spans.iter().enumerate() {
+        let Some(box_idx) = span_box_ids[idx] else {
+            continue;
+        };
+        if let Some(parent_span_idx) = span.parent_span {
+            if let Some(parent_box_idx) = span_box_ids[parent_span_idx] {
+                tree.boxes[parent_box_idx].children.push(box_idx);
+                continue;
+            }
+        }
+        top_level_children.push(box_idx);
+    }
+
+    // Attach top-level inline-blocks (those not nested inside any span) to the parent block.
+    for line in &out_lines {
+        for cmd in &line.commands {
+            if let LineCommand::InlineBox(ib_idx) = *cmd {
+                let inside_any_span = spans.iter().any(|sp| sp.children_boxes.contains(&ib_idx));
+                if !inside_any_span {
+                    top_level_children.push(ib_idx);
+                }
+            }
+        }
+    }
+
+    let total_height = (cur_y - origin_y).max(0.0);
+    (out_lines, top_level_children, total_height)
+}
+
+struct InlineCollector<'a, 'b> {
+    ctx: &'a LayoutReadCtx<'a>,
+    avail_width: f32,
+    measure_inline_blocks: bool,
+    budget: &'b mut BudgetTracker,
+    atoms: Vec<InlineAtom>,
+    spans: Vec<SpanInfo>,
+    span_stack: Vec<usize>,
+    last_was_space: bool,
+}
+
+impl<'a, 'b> InlineCollector<'a, 'b> {
+    fn new(
+        ctx: &'a LayoutReadCtx<'a>,
+        avail_width: f32,
+        measure_inline_blocks: bool,
+        budget: &'b mut BudgetTracker,
+    ) -> Self {
+        Self {
+            ctx,
+            avail_width,
+            measure_inline_blocks,
+            budget,
+            atoms: Vec::new(),
+            spans: Vec::new(),
+            span_stack: Vec::new(),
+            last_was_space: false,
+        }
+    }
+
+    fn collect_nodes(&mut self, nodes: &[NodeId]) {
+        for &node_id in nodes {
+            if self.budget.is_exhausted() {
+                break;
+            }
+            self.collect_node(node_id);
+        }
+    }
+
+    fn collect_node(&mut self, node_id: NodeId) {
+        if !self.budget.try_step() || is_ignored_node(self.ctx, node_id) {
+            return;
+        }
+        let Some(node) = self.ctx.doc.node(node_id) else {
+            return;
+        };
+
+        match &node.kind {
+            NodeKind::Text(text) => {
+                let style = self.ctx.style_of(node_id);
+                self.push_text(text, style);
+            }
+            NodeKind::Element(_) => {
+                if is_br_tag(self.ctx.doc, node_id) {
+                    let style = self.ctx.style_of(node_id);
+                    let lh = sanitize_line_height(style);
+                    self.atoms.push(InlineAtom {
+                        kind: InlineAtomKind::HardBreak { line_height: lh },
+                        span_stack: self.span_stack.clone(),
+                    });
+                    self.last_was_space = true;
+                    return;
+                }
+
+                let style = self.ctx.style_of(node_id);
+                match style.display {
+                    Display::None => {}
+                    Display::InlineBlock => {
+                        let ref_w = if self.measure_inline_blocks {
+                            self.avail_width
+                        } else {
+                            0.0
+                        };
+                        let margins = resolve_margins_zero_auto(style, ref_w);
+                        let (border_w, border_h) = if self.measure_inline_blocks {
+                            let measured = measure_box_for_inline_block(
+                                self.ctx,
+                                node_id,
+                                self.avail_width,
+                                self.budget,
+                            );
+                            (measured.border_width, measured.border_height)
+                        } else {
+                            let intr =
+                                measure_node_intrinsic_widths(self.ctx, node_id, self.budget);
+                            (intr.max_content, sanitize_line_height(style))
+                        };
+                        let outer_w = (border_w + margins.1 + margins.3).max(0.0);
+                        let outer_h = (border_h + margins.0 + margins.2).max(0.0);
+                        self.atoms.push(InlineAtom {
+                            kind: InlineAtomKind::InlineBlock {
+                                node_id,
+                                outer_width: outer_w,
+                                outer_height: outer_h,
+                                border_width: border_w,
+                                border_height: border_h,
+                            },
+                            span_stack: self.span_stack.clone(),
+                        });
+                        self.last_was_space = false;
+                    }
+                    Display::Inline | Display::Block | Display::Flex => {
+                        self.collect_inline_element(node_id, style);
+                    }
+                }
+            }
+            NodeKind::Document | NodeKind::Comment(_) => {}
+        }
+    }
+
+    fn collect_inline_element(&mut self, node_id: NodeId, style: &ComputedStyle) {
+        let padding = resolve_padding(style);
+        let border = resolve_border_widths(style);
+        let ref_w = if self.measure_inline_blocks {
+            Some(self.avail_width)
+        } else {
+            None
+        };
+        let ml = resolve_dimension(style.margin.left, ref_w).unwrap_or(0.0);
+        let mr = resolve_dimension(style.margin.right, ref_w).unwrap_or(0.0);
+        let bg_color = to_display_color(style.background_color);
+        let border_color = to_display_color(style.border_color);
+        let opacity = if style.opacity.is_finite() {
+            style.opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let is_visible_chrome = bg_color.a > 0
+            || (border_color.a > 0
+                && (border.top > 0.0
+                    || border.right > 0.0
+                    || border.bottom > 0.0
+                    || border.left > 0.0))
+            || padding.left > 0.0
+            || padding.right > 0.0
+            || ml != 0.0
+            || mr != 0.0;
+
+        let span_idx = self.spans.len();
+        let parent_span = self.span_stack.last().copied();
+        let span = SpanInfo {
+            node_id,
+            parent_span,
+            padding,
+            border,
+            margin_left: ml,
+            margin_right: mr,
+            radii: resolve_border_radii(style),
+            bg_color,
+            border_color,
+            opacity,
+            is_visible_chrome,
+            children_boxes: Vec::new(),
+            content_union: None,
+        };
+        let left_chrome = span.left_chrome();
+        let right_chrome = span.right_chrome();
+        let lh = sanitize_line_height(style);
+        self.spans.push(span);
+
+        self.span_stack.push(span_idx);
+        let atoms_before = self.atoms.len();
+        if left_chrome > 0.0 {
+            self.atoms.push(InlineAtom {
+                kind: InlineAtomKind::SpanEdge {
+                    span_idx,
+                    width: left_chrome,
+                    is_start: true,
+                    line_height: lh,
+                },
+                span_stack: self.span_stack.clone(),
+            });
+            self.last_was_space = false;
+        }
+
+        let children = self.ctx.doc.children(node_id);
+        for child_id in children {
+            if self.budget.is_exhausted() {
+                break;
+            }
+            self.collect_node(child_id);
+        }
+
+        if right_chrome > 0.0 || (is_visible_chrome && self.atoms.len() == atoms_before) {
+            self.atoms.push(InlineAtom {
+                kind: InlineAtomKind::SpanEdge {
+                    span_idx,
+                    width: right_chrome,
+                    is_start: false,
+                    line_height: lh,
+                },
+                span_stack: self.span_stack.clone(),
+            });
+            self.last_was_space = false;
+        }
+        self.span_stack.pop();
+    }
+
+    fn push_text(&mut self, text: &str, style: &ComputedStyle) {
+        let font_size = sanitize_font_size(style.font_size);
+        let line_height = sanitize_line_height(style);
+        let color = to_display_color(style.color);
+
+        let mut word_buf = String::new();
+        for ch in text.chars() {
+            if ch.is_ascii_whitespace() {
+                if !word_buf.is_empty() {
+                    let w = self.ctx.font.measure_text(&word_buf, font_size);
+                    self.atoms.push(InlineAtom {
+                        kind: InlineAtomKind::Word {
+                            text: std::mem::take(&mut word_buf),
+                            width: w,
+                            font_size,
+                            line_height,
+                            color,
+                        },
+                        span_stack: self.span_stack.clone(),
+                    });
+                    self.last_was_space = false;
+                }
+                if !self.last_was_space {
+                    let space_w = self.ctx.font.glyph_advance(' ', font_size);
+                    self.atoms.push(InlineAtom {
+                        kind: InlineAtomKind::Space {
+                            width: space_w,
+                            font_size,
+                            line_height,
+                            color,
+                        },
+                        span_stack: self.span_stack.clone(),
+                    });
+                    self.last_was_space = true;
+                }
+            } else {
+                word_buf.push(ch);
+                self.last_was_space = false;
+            }
+        }
+
+        if !word_buf.is_empty() {
+            let w = self.ctx.font.measure_text(&word_buf, font_size);
+            self.atoms.push(InlineAtom {
+                kind: InlineAtomKind::Word {
+                    text: word_buf,
+                    width: w,
+                    font_size,
+                    line_height,
+                    color,
+                },
+                span_stack: self.span_stack.clone(),
+            });
+            self.last_was_space = false;
+        }
+    }
+}
+
+fn build_wrap_chunks(atoms: &[InlineAtom]) -> Vec<WrapChunk> {
+    let mut chunks = Vec::new();
+    let mut cur_cluster: Vec<InlineAtom> = Vec::new();
+
+    for atom in atoms {
+        if atom.is_hard_break() {
+            if !cur_cluster.is_empty() {
+                chunks.push(WrapChunk::Cluster(std::mem::take(&mut cur_cluster)));
+            }
+            chunks.push(WrapChunk::HardBreak(atom.clone()));
+        } else if atom.is_space() {
+            if !cur_cluster.is_empty() {
+                chunks.push(WrapChunk::Cluster(std::mem::take(&mut cur_cluster)));
+            }
+            chunks.push(WrapChunk::Space(atom.clone()));
+        } else if atom.is_inline_block() {
+            if !cur_cluster.is_empty() {
+                chunks.push(WrapChunk::Cluster(std::mem::take(&mut cur_cluster)));
+            }
+            chunks.push(WrapChunk::InlineBlock(atom.clone()));
+        } else {
+            cur_cluster.push(atom.clone());
+        }
+    }
+    if !cur_cluster.is_empty() {
+        chunks.push(WrapChunk::Cluster(cur_cluster));
+    }
+    chunks
+}
+
+fn break_lines(
+    atoms: &[InlineAtom],
+    avail_width: f32,
+    container_style: &ComputedStyle,
+    budget: &mut BudgetTracker,
+) -> Vec<PositionedLine> {
+    let chunks = build_wrap_chunks(atoms);
+    let mut lines = Vec::new();
+    let mut cur_items: Vec<PositionedItem> = Vec::new();
+    let mut cur_x = 0.0_f32;
+    let mut pending_space: Option<InlineAtom> = None;
+    let mut has_text_or_br = false;
+
+    for chunk in chunks {
+        if !budget.try_step() {
+            break;
+        }
+        match chunk {
+            WrapChunk::HardBreak(br) => {
+                let mut line =
+                    finalize_line(std::mem::take(&mut cur_items), cur_x, true, container_style);
+                if line.items.is_empty() {
+                    line.line_height = br.line_height().max(sanitize_line_height(container_style));
+                } else {
+                    line.line_height = line.line_height.max(br.line_height());
+                }
+                lines.push(line);
+                cur_x = 0.0;
+                pending_space = None;
+                has_text_or_br = false;
+            }
+            WrapChunk::Space(sp) => {
+                if !cur_items.is_empty() {
+                    pending_space = Some(sp);
+                }
+            }
+            WrapChunk::InlineBlock(ib) => {
+                let ib_w = ib.width();
+                let space_w = pending_space.as_ref().map_or(0.0, InlineAtom::width);
+                if !cur_items.is_empty() && cur_x + space_w + ib_w > avail_width + 1e-3 {
+                    lines.push(finalize_line(
+                        std::mem::take(&mut cur_items),
+                        cur_x,
+                        has_text_or_br,
+                        container_style,
+                    ));
+                    cur_x = 0.0;
+                    pending_space = None;
+                    has_text_or_br = false;
+                } else if let Some(sp) = pending_space.take() {
+                    cur_items.push(PositionedItem {
+                        x_rel: cur_x,
+                        atom: sp,
+                    });
+                    cur_x += space_w;
+                    has_text_or_br = true;
+                }
+                cur_items.push(PositionedItem {
+                    x_rel: cur_x,
+                    atom: ib,
+                });
+                cur_x += ib_w;
+            }
+            WrapChunk::Cluster(cluster) => {
+                let cluster_w: f32 = cluster.iter().map(InlineAtom::width).sum();
+                let space_w = pending_space.as_ref().map_or(0.0, InlineAtom::width);
+                if !cur_items.is_empty() && cur_x + space_w + cluster_w > avail_width + 1e-3 {
+                    lines.push(finalize_line(
+                        std::mem::take(&mut cur_items),
+                        cur_x,
+                        has_text_or_br,
+                        container_style,
+                    ));
+                    cur_x = 0.0;
+                    pending_space = None;
+                } else if let Some(sp) = pending_space.take() {
+                    cur_items.push(PositionedItem {
+                        x_rel: cur_x,
+                        atom: sp,
+                    });
+                    cur_x += space_w;
+                }
+                has_text_or_br = true;
+                for atom in cluster {
+                    let w = atom.width();
+                    cur_items.push(PositionedItem { x_rel: cur_x, atom });
+                    cur_x += w;
+                }
+            }
+        }
+    }
+
+    if !cur_items.is_empty() {
+        lines.push(finalize_line(
+            cur_items,
+            cur_x,
+            has_text_or_br,
+            container_style,
+        ));
+    }
+
+    lines
+}
+
+fn finalize_line(
+    items: Vec<PositionedItem>,
+    line_width: f32,
+    has_text_or_br: bool,
+    container_style: &ComputedStyle,
+) -> PositionedLine {
+    let mut line_height = if has_text_or_br {
+        sanitize_line_height(container_style)
+    } else {
+        0.0
+    };
+    for item in &items {
+        line_height = line_height.max(item.atom.line_height());
+    }
+    PositionedLine {
+        items,
+        line_width,
+        line_height,
+    }
+}
+
+fn compute_line_baseline(
+    ctx: &LayoutReadCtx<'_>,
+    line_top_y: f32,
+    line_height: f32,
+    line: &PositionedLine,
+    container_style: &ComputedStyle,
+) -> f32 {
+    let mut max_baseline_offset = {
+        let fs = sanitize_font_size(container_style.font_size);
+        let asc = ctx.font.ascender(fs);
+        let desc = ctx.font.descender(fs);
+        let half_leading = (line_height - (asc - desc)) * 0.5;
+        half_leading + asc
+    };
+
+    let mut saw_text = false;
+    for item in &line.items {
+        let fs = match item.atom.kind {
+            InlineAtomKind::Word { font_size, .. } | InlineAtomKind::Space { font_size, .. } => {
+                font_size
+            }
+            _ => continue,
+        };
+        let asc = ctx.font.ascender(fs);
+        let desc = ctx.font.descender(fs);
+        let half_leading = (line_height - (asc - desc)) * 0.5;
+        let offset = half_leading + asc;
+        if !saw_text {
+            max_baseline_offset = offset;
+            saw_text = true;
+        } else {
+            max_baseline_offset = max_baseline_offset.max(offset);
+        }
+    }
+
+    line_top_y + max_baseline_offset
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_line_commands(
+    ctx: &LayoutReadCtx<'_>,
+    line: &PositionedLine,
+    line_x: f32,
+    line_top_y: f32,
+    baseline_y: f32,
+    avail_width: f32,
+    spans: &mut [SpanInfo],
+    tree: &mut InternalTree,
+    budget: &mut BudgetTracker,
+) -> Vec<LineCommand> {
+    let mut commands = Vec::new();
+
+    // 1. Compute horizontal content span bounds on this line for every inline span present.
+    let mut span_ranges: Vec<(usize, f32, f32)> = Vec::new();
+    for item in &line.items {
+        let item_x0 = line_x + item.x_rel;
+        let item_x1 = item_x0 + item.atom.width();
+
+        for &span_idx in &item.atom.span_stack {
+            let mut inner_x0 = item_x0;
+            let mut inner_x1 = item_x1;
+            if let InlineAtomKind::SpanEdge {
+                span_idx: edge_span,
+                is_start,
+                ..
+            } = item.atom.kind
+            {
+                if edge_span == span_idx {
+                    if is_start {
+                        inner_x0 = item_x1;
+                    } else {
+                        inner_x1 = item_x0;
+                    }
+                }
+            }
+            if let Some((_, min_x, max_x)) =
+                span_ranges.iter_mut().find(|(id, _, _)| *id == span_idx)
+            {
+                *min_x = min_x.min(inner_x0);
+                *max_x = max_x.max(inner_x1);
+            } else {
+                span_ranges.push((span_idx, inner_x0, inner_x1));
+            }
+        }
+    }
+
+    // Record span unions and emit span background/border decorations behind text.
+    for &(span_idx, x0, x1) in &span_ranges {
+        let span = &mut spans[span_idx];
+        let content_rect = Rect::new(x0, line_top_y, (x1 - x0).max(0.0), line.line_height);
+        span.content_union = Some(match span.content_union {
+            Some(prev) => union_rect(prev, content_rect),
+            None => content_rect,
+        });
+
+        if span.is_visible_chrome {
+            let geom = build_box_geometry(
+                content_rect.x,
+                content_rect.y,
+                content_rect.width,
+                content_rect.height,
+                span.padding,
+                span.border,
+                (0.0, 0.0, 0.0, 0.0),
+            );
+            let needs_opacity = span.opacity < 1.0 - 1e-6;
+            if needs_opacity {
+                commands.push(LineCommand::PushOpacity(span.opacity));
+            }
+            if span.bg_color.a > 0 && geom.border_rect.width > 0.0 && geom.border_rect.height > 0.0
+            {
+                commands.push(LineCommand::FillRect {
+                    rect: geom.border_rect,
+                    color: span.bg_color,
+                    radii: span.radii,
+                });
+            }
+            if span.border_color.a > 0
+                && (span.border.top > 0.0
+                    || span.border.right > 0.0
+                    || span.border.bottom > 0.0
+                    || span.border.left > 0.0)
+                && geom.border_rect.width > 0.0
+                && geom.border_rect.height > 0.0
+            {
+                commands.push(LineCommand::StrokeBorder {
+                    rect: geom.border_rect,
+                    widths: BorderWidths {
+                        top: span.border.top,
+                        right: span.border.right,
+                        bottom: span.border.bottom,
+                        left: span.border.left,
+                    },
+                    color: span.border_color,
+                    radii: span.radii,
+                });
+            }
+            if needs_opacity {
+                commands.push(LineCommand::PopOpacity);
+            }
+        }
+    }
+
+    // 2. Emit merged text runs and inline-blocks in left-to-right order.
+    let mut pending_run: Option<(f32, String, f32, Color, f32)> = None;
+
+    for item in &line.items {
+        let item_x = line_x + item.x_rel;
+        let item_opacity = effective_span_opacity(&item.atom.span_stack, spans);
+
+        match &item.atom.kind {
+            InlineAtomKind::Word {
+                text,
+                font_size,
+                color,
+                ..
+            } => {
+                let can_merge = pending_run.as_ref().is_some_and(|(_, _, fs, col, op)| {
+                    (*fs - *font_size).abs() < 1e-5
+                        && *col == *color
+                        && (*op - item_opacity).abs() < 1e-5
+                });
+                if can_merge {
+                    if let Some((_, buf, _, _, _)) = &mut pending_run {
+                        buf.push_str(text);
+                    }
+                } else {
+                    flush_text_run(&mut pending_run, baseline_y, &mut commands);
+                    pending_run = Some((item_x, text.clone(), *font_size, *color, item_opacity));
+                }
+            }
+            InlineAtomKind::Space {
+                font_size, color, ..
+            } => {
+                let can_merge = pending_run.as_ref().is_some_and(|(_, _, fs, col, op)| {
+                    (*fs - *font_size).abs() < 1e-5
+                        && *col == *color
+                        && (*op - item_opacity).abs() < 1e-5
+                });
+                if can_merge {
+                    if let Some((_, buf, _, _, _)) = &mut pending_run {
+                        buf.push(' ');
+                    }
+                } else {
+                    flush_text_run(&mut pending_run, baseline_y, &mut commands);
+                    pending_run = Some((item_x, " ".to_owned(), *font_size, *color, item_opacity));
+                }
+            }
+            InlineAtomKind::InlineBlock {
+                node_id,
+                outer_height,
+                border_width,
+                border_height,
+                ..
+            } => {
+                flush_text_run(&mut pending_run, baseline_y, &mut commands);
+                let style = ctx.style_of(*node_id);
+                let margins = resolve_margins_zero_auto(style, avail_width);
+                let ib_margin_y = line_top_y + (line.line_height - *outer_height).max(0.0);
+                let ib_border_x = item_x + margins.3;
+                let ib_border_y = ib_margin_y + margins.0;
+                if let Some(ib_box_idx) = layout_box_commit_at_position(
+                    ctx,
+                    *node_id,
+                    ib_border_x,
+                    ib_border_y,
+                    avail_width,
+                    None,
+                    Some(*border_width),
+                    Some(*border_height),
+                    margins,
+                    tree,
+                    budget,
+                ) {
+                    if let Some(&parent_span_idx) = item.atom.span_stack.last() {
+                        spans[parent_span_idx].children_boxes.push(ib_box_idx);
+                    }
+                    if item_opacity < 1.0 - 1e-6 {
+                        commands.push(LineCommand::PushOpacity(item_opacity));
+                        commands.push(LineCommand::InlineBox(ib_box_idx));
+                        commands.push(LineCommand::PopOpacity);
+                    } else {
+                        commands.push(LineCommand::InlineBox(ib_box_idx));
+                    }
+                }
+            }
+            InlineAtomKind::SpanEdge { .. } | InlineAtomKind::HardBreak { .. } => {}
+        }
+    }
+    flush_text_run(&mut pending_run, baseline_y, &mut commands);
+
+    commands
+}
+
+fn flush_text_run(
+    pending: &mut Option<(f32, String, f32, Color, f32)>,
+    baseline_y: f32,
+    commands: &mut Vec<LineCommand>,
+) {
+    let Some((x, text, font_size, color, opacity)) = pending.take() else {
+        return;
+    };
+    if text.trim().is_empty() {
+        return;
+    }
+    let needs_opacity = opacity < 1.0 - 1e-6;
+    if needs_opacity {
+        commands.push(LineCommand::PushOpacity(opacity));
+    }
+    commands.push(LineCommand::TextRun {
+        x,
+        baseline_y,
+        text,
+        font_size,
+        color,
+    });
+    if needs_opacity {
+        commands.push(LineCommand::PopOpacity);
+    }
+}
+
+fn effective_span_opacity(span_stack: &[usize], spans: &[SpanInfo]) -> f32 {
+    let mut op = 1.0_f32;
+    for &idx in span_stack {
+        op *= spans[idx].opacity;
+    }
+    op.clamp(0.0, 1.0)
+}
+
+fn union_rect(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = (a.x + a.width).max(b.x + b.width);
+    let y1 = (a.y + a.height).max(b.y + b.height);
+    Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+}
+
+#[must_use]
+pub(crate) fn sanitize_font_size(font_size: f32) -> f32 {
+    if font_size.is_finite() && font_size >= 0.0 {
+        font_size
+    } else {
+        16.0
+    }
+}
+
+#[must_use]
+pub(crate) fn sanitize_line_height(style: &ComputedStyle) -> f32 {
+    let lh = sanitize_non_neg(style.line_height);
+    if lh > 0.0 {
+        lh
+    } else {
+        sanitize_font_size(style.font_size) * 1.25
+    }
+}
