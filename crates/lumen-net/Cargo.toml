@@ -1,0 +1,15 @@
+[package]
+name = "lumen-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+lumen-limits = { path = "../lumen-limits" }
+lumen-error = { path = "../lumen-error" }
+lumen-image = { path = "../lumen-image" }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1.0.11"

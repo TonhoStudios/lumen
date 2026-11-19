@@ -22,33 +22,33 @@ Manual CI runs (`workflow_dispatch`) execute on both `ubuntu-latest` and `window
 1. Formatting (`cargo fmt --check`)
 2. Zero warnings under `cargo clippy --workspace --all-targets -- -D warnings`
 3. Passing unit and integration tests (`cargo test --workspace`)
-4. **Zero External Dependencies Gate (M1 & M2):** `0` external dependencies in `Cargo.lock` and `cargo metadata --format-version 1 --locked`
-5. **Release Binary Size Gate:** `lumen-cli` release executable strictly `< 2 MB` (`2,097,152` bytes) on both Linux and Windows
+4. **Milestone 3 Dependency Isolation Gate:** `cargo metadata --format-version 1 --locked` and `Cargo.lock` verify that all `14` non-network workspace crates declare `0` direct external dependencies, core/content/IPC/window crates have `0` transitive external dependencies, and external TLS crates (`rustls` and `webpki-roots` plus their locked transitive graph) enter strictly through `lumen-net`.
+5. **Release Binary Size Gate:** `lumen-cli` release executable strictly `< 8 MB` (`8,388,608` bytes) on both Linux and Windows.
 
 ---
 
 ## 2. Testing & Error-Logging Standards
 
-- **Isolated Temporary Test Data:** Tests must never read or depend on personal user directories, home directories, or external network services.
+- **Isolated Temporary Test Data:** Tests must never read or depend on personal user directories, home directories, or external internet services. Network tests must run strictly against isolated local loopback listeners or deterministic byte fixtures.
 - **Error Log Isolation:** Whenever testing code paths that emit `lumen-error` records, redirect thread-local logs to a self-cleaning temporary directory using `lumen_error::ScopedThreadLogDir::new_temp("...")` and use `lumen_limits::ResourceLimits::strict_for_tests()` where appropriate.
 - **Headless Window Testing:** Automated tests exercising host window loops should target `lumen_window::HeadlessWindow` rather than requiring a live desktop display server.
-- **Untrusted Input Coverage:** Every bug fix and parser/decoder/layout/IPC feature must include unit tests covering valid inputs, malformed inputs, and resource-limit rejections.
-- **Compliance with Four-Tier Logging:** All new or modified error paths must record failures through `lumen-error` at the appropriate `ErrorTier` (`Critical`, `High`, `Medium`, `Low`) and `Subsystem` (including `Image` and `Window`) with zero unsanitized secrets.
+- **Untrusted Input Coverage:** Every bug fix and parser/decoder/layout/network/IPC feature must include unit tests covering valid inputs, malformed inputs, and resource-limit rejections.
+- **Compliance with Four-Tier Logging:** All new or modified error paths must record failures through `lumen-error` at the appropriate `ErrorTier` (`Critical`, `High`, `Medium`, `Low`) and `Subsystem` (including `Image`, `Window`, and `Net`) with zero unsanitized secrets, tokens, cookies, or URL credentials.
 
 ---
 
 ## 3. Code Organization, `unsafe` Audit & Cross-Platform Compatibility
 
 - Keep the repository root clean; place implementation modules inside dedicated crates under `crates/`.
-- Enforce `#![forbid(unsafe_code)]` across all `13` safe workspace crates (`lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-html`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-layout`, `lumen-display`, `lumen-raster-cpu`, `lumen-ipc`, `lumen-engine`, and `lumen-cli`).
-- **Mandatory `UNSAFE_AUDIT.md` Registration:** Any OS-boundary `unsafe` block (currently confined strictly to the **Win32 FFI backend of `lumen-window`**, which sets `#![deny(unsafe_code)]` at the crate root) must have a local safety justification comment and be registered and audited in [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md) in the same change. Linux X11 windowing must remain 100% safe Rust over `UnixStream`.
-- Keep **Windows** and **Linux** compatibility intact across path handling, environment resolution, and conditional `#[cfg(...)]` blocks.
+- Enforce `#![forbid(unsafe_code)]` across all `14` safe workspace crates (`lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-html`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-layout`, `lumen-display`, `lumen-raster-cpu`, `lumen-ipc`, `lumen-net`, `lumen-engine`, and `lumen-cli`).
+- **Mandatory `UNSAFE_AUDIT.md` Registration:** Any Lumen-authored OS-boundary `unsafe` block (currently confined strictly to the **Win32 FFI backend of `lumen-window`**, which sets `#![deny(unsafe_code)]` at the crate root) must have a local safety justification comment and be registered and audited in [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md) in the same change. Linux X11 windowing must remain 100% safe Rust over `UnixStream`, and external cryptographic primitives (`ring`) must remain isolated behind `lumen-net` and audited in [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md) & [`DEPENDENCIES.md`](../../../DEPENDENCIES.md).
+- Keep **Windows** and **Linux** compatibility intact across path handling, socket timeouts, environment resolution, and conditional `#[cfg(...)]` blocks.
 
 ---
 
 ## 4. Bilingual Documentation Standard
 
-- **Primary Language:** All official English documentation resides under `docs/en/` (plus root `README.md` and `DEPENDENCIES.md`).
+- **Primary Language:** All official English documentation resides under `docs/en/` (plus root `README.md`, `DEPENDENCIES.md`, and `UNSAFE_AUDIT.md`).
 - **Exact Portuguese Mirror (`pt-BR`):** Every file under `docs/en/` must have a synchronized Brazilian Portuguese translation under `docs/pt-BR/` using the exact same folder and file names.
 - Never dump all documentation into a single monolithic file; keep topics modular by domain (`architecture/`, `roadmap/`, `security/`, `contributing/`).
 
@@ -57,18 +57,18 @@ Manual CI runs (`workflow_dispatch`) execute on both `ubuntu-latest` and `window
 ## 5. Changelog Policy (From Version `0.2.0` Onward)
 
 - **Initial Release (`0.1.0`):** Version `0.1.0` is the initial release and **has no changelog**.
-- **Later Releases (`0.2.0+`):** Every subsequent version maintains its own folder under `changelog/<version>/` (for the current release: [`changelog/0.2.0/en.md`](../../../changelog/0.2.0/en.md) and [`changelog/0.2.0/pt-BR.md`](../../../changelog/0.2.0/pt-BR.md)) containing two synchronized files:
+- **Later Releases (`0.2.0+`):** Every subsequent version maintains its own folder under `changelog/<version>/` (for example [`changelog/0.3.0/en.md`](../../../changelog/0.3.0/en.md) and [`changelog/0.3.0/pt-BR.md`](../../../changelog/0.3.0/pt-BR.md)) containing two synchronized files:
   - `changelog/<version>/en.md` (English)
   - `changelog/<version>/pt-BR.md` (Brazilian Portuguese)
 - **Required Category Order:**
   - English (`en.md`): `New features`, `Improvements`, `Fixes`
   - Portuguese (`pt-BR.md`): `Novas funcionalidades`, `Melhorias`, `Correções`
 - Omit any category that has no entries.
-- Keep [`changelog/0.2.0/en.md`](../../../changelog/0.2.0/en.md) and [`changelog/0.2.0/pt-BR.md`](../../../changelog/0.2.0/pt-BR.md) (and future in-progress versions) updated in both languages within the same change whenever introducing user-visible behavior or fixes. Never rewrite changelogs of already-released versions.
+- Keep the in-progress release changelog (`changelog/0.3.0/en.md` and `changelog/0.3.0/pt-BR.md`, plus future versions) updated in both languages within the same change whenever introducing user-visible behavior or fixes. Never rewrite changelogs of already-released versions (such as `changelog/0.2.0/`).
 
 ---
 
 ## 6. Third-Party Attribution & Zero-Leak Verification
 
-- **Strict Dependency & Reference Discipline:** Follow [`DEPENDENCIES.md`](../../../DEPENDENCIES.md). Never cite, list, or reference un-adopted third-party libraries, engines, tools, or assets in docs, comments, or code. Any adopted dependency must carry full author credits, license identifiers, and copyright notices.
+- **Strict Dependency & Reference Discipline:** Follow [`DEPENDENCIES.md`](../../../DEPENDENCIES.md). Never cite, list, or reference un-adopted third-party libraries, engines, tools, or assets in docs, comments, or code. Any adopted dependency must carry full author credits, version, SPDX license identifier, and verbatim copyright notices.
 - **Zero-Leak Pre-Commit Check:** Never stage or commit `.env`, `.env.*`, keys (`*.pem`, `*.key`, `*.p12`, `*.pfx`), local databases (`*.db`, `*.sqlite`), or log files (`*.log`, `*.jsonl`). Before any commit, inspect `git status`, `git diff`, and `.gitignore`.

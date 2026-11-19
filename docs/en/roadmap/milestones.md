@@ -10,7 +10,7 @@ Lumen progresses through five tightly scoped milestones. Every milestone preserv
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **M1** (`0.1.0`) | **Delivered** | Static Core & CPU Pipeline | `InProcessChannel` | `lumen-raster-cpu` | `0` ext. deps, `0` unsafe, `0` panics, `lumen-cli` `< 2 MB`, RSS `< 32 MiB`, first paint `< 15 ms` |
 | **M2** (`0.2.0`) | **Delivered** | Native Windowing, Images, Scrolling & Local Links | `InProcessChannel` | `lumen-raster-cpu` + `lumen-window` | `0` ext. deps (`std` only), `13/14` crates `#![forbid(unsafe_code)]`, Win32 `unsafe` audited in `UNSAFE_AUDIT.md`, safe X11 over `UnixStream`, PNG/JPEG decoding |
-| **M3** | Planned | Networking, TLS & Resource Loading | `InProcessChannel` | CPU + future GPU `PaintBackend` | Audited TLS, `0` leaked credentials in logs, pre-decode resource budget enforcement |
+| **M3** (`0.3.0`) | **Delivered** | Networking, Audited TLS (`rustls`) & Resource Loading | `InProcessChannel` | `lumen-raster-cpu` + `lumen-window` | `rustls` + `webpki-roots` isolated in `lumen-net`, `14/15` crates `#![forbid(unsafe_code)]`, `14/15` crates `0` ext. deps, `lumen-cli` `< 8 MB`, `0` leaked credentials, pre-parse network/stream limits |
 | **M4** | Planned | Rich Layout, Forms & Interaction | `InProcessChannel` | CPU + future GPU `PaintBackend` | `0` panics under layout/hit-test fuzzing, input-to-paint `< 16 ms`, bounded reflow |
 | **M5** | Planned | Multi-Process Isolation & OS Sandbox | `OsIpcChannel` | Isolated Host Backend / GPU | Zero ambient OS rights in content workers, crash recovery without host abort, per-tab RSS `< 48 MiB` |
 
@@ -64,22 +64,26 @@ Lumen progresses through five tightly scoped milestones. Every milestone preserv
 
 ---
 
-## M3 — Networking, Audited TLS & Resource Loading
+## M3 — Networking, Audited TLS & Resource Loading (`v0.3.0`)
 
-**Status:** Planned
+**Status:** Delivered (`0.3.0`)
 
-### Scope
+### Scope Delivered
 
-- Privileged host-side HTTP/HTTPS transport and resource loader.
-- Integration of audited TLS cryptography evaluated and recorded in [`DEPENDENCIES.md`](../../../DEPENDENCIES.md) upon adoption, with strict certificate validation enabled by default.
-- Streaming byte and decompression limits enforced via `lumen-limits` prior to content ingestion.
-- Subresource loading pipeline (external stylesheets, web fonts, and decoded images bounded by framebuffer/pixel limits).
+- **`lumen-net` (`#![forbid(unsafe_code)]`):** Bounded HTTP/1.1 + fail-closed TLS 1.2/1.3 client (`rustls` `0.23.46` + `webpki-roots` `1.0.11`) with strict certificate validation enabled by default, bounded `gzip`/`deflate` response inflation (`lumen-image::inflate_zlib_bounded` / `inflate_raw_deflate_bounded`), redirect limits (`max_redirects`), connect/read timeouts, and URL/origin isolation (blocking `file://` fetches and redirects from `http://`/`https://` origins).
+- **Network Budgets (`lumen-limits`):** Added `max_url_bytes`, `max_http_header_bytes`, `max_http_headers`, `max_http_body_bytes`, `max_redirects`, `max_subresources_per_document`, `net_connect_timeout_ms`, and `net_read_timeout_ms` alongside matching `LimitKind` variants.
+- **Network Observability (`lumen-error`):** Added `Subsystem::Net` (`"net"`) with mandatory sanitization of URL userinfo, auth/cookie headers, and bearer/secret tokens.
+- **IPC Extensions (`lumen-ipc`):** Added `HostToNet::CancelFetch` and `NetToHost::FetchError` with bounded `LIPC` frame serialization and roundtrip tests.
+- **Subresource & CLI Integration:** Added `<link rel="stylesheet">` extraction (`StylesheetSource` in `lumen-dom` / `lumen-html`), remote stylesheet and `<img src>` subresource loading in `lumen-engine` capped by `max_subresources_per_document`, and `http://`/`https://` URL support in `lumen-cli render` and `lumen-cli open`.
+- **Attribution, Audit & CI Gates:** Documented all direct, transitive, and build-time locked packages in [`DEPENDENCIES.md`](../../../DEPENDENCIES.md), updated [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md) (`14` of `15` crates `#![forbid(unsafe_code)]`), and updated CI checks (`.github/workflows/ci.yml`) for `lumen-net`-isolated external dependencies and `< 8 MB` release binary size.
 
-### Acceptance Criteria & Targets
+### Acceptance Criteria & Guarantees
 
+- **Boundary-Isolated Dependencies:** All `14` other workspace crates declare `0` external dependencies; core/content/IPC/window crates have `0` transitive external dependencies, and external TLS crates enter strictly through `lumen-net`.
 - **Credential Hygiene:** `0` leaked tokens, cookies, authorization headers, or URL credentials in any `lumen-error` log tier.
-- **Pre-Parse Budgeting:** Oversized or malformed network payloads rejected at the stream boundary before DOM/CSS/font/image allocation.
-- **Fail-Closed TLS:** Untrusted or invalid certificates rejected and recorded at `ErrorTier::High`.
+- **Pre-Parse Budgeting:** Oversized or malformed network payloads, headers, redirects, and compressed bodies are rejected at the stream boundary before DOM/CSS/image allocation.
+- **Fail-Closed TLS:** Untrusted, expired, or mismatched certificates are rejected cleanly and recorded at `ErrorTier::High` (`Subsystem::Net`).
+- **Release Binary Size:** `lumen-cli` release executable strictly `< 8 MB` (`8,388,608` bytes) on both Windows and Linux.
 
 ---
 
@@ -107,7 +111,7 @@ Lumen progresses through five tightly scoped milestones. Every milestone preserv
 
 ### Scope
 
-- Replace `InProcessChannel` with `OsIpcChannel` backed by native OS pipes/sockets/shared memory between the privileged host/GPU process and isolated content worker processes.
+- Replace `InProcessChannel` with `OsIpcChannel` backed by native OS pipes/sockets/shared memory between the privileged host/GPU process, isolated content worker processes, and the dedicated network process.
 - OS-level process sandboxing on **Linux** and **Windows** stripping filesystem, network, and direct GPU/window handles from content workers.
 - Process supervision and crash recovery: content worker crashes record `ErrorTier::Critical` / `ErrorTier::High` diagnostics and recover cleanly without crashing the host window.
 

@@ -67,6 +67,15 @@ pub struct Node {
     pub depth: u16,
 }
 
+/// Stylesheet origin discovered in a DOM tree in document order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StylesheetSource {
+    /// Inline CSS content inside a `<style>` element.
+    Inline(String),
+    /// External CSS URL reference inside `<link rel="stylesheet" href="...">`.
+    ExternalHref(String),
+}
+
 /// Arena-backed DOM document enforcing [`ResourceLimits`] without recursive drops.
 #[derive(Debug, Clone)]
 pub struct Document {
@@ -398,29 +407,99 @@ impl Document {
         result
     }
 
+    /// Collects all inline `<style>` blocks and external `<link rel="stylesheet" href="...">`
+    /// references in document order.
+    #[must_use]
+    pub fn collect_stylesheet_sources(&self) -> Vec<StylesheetSource> {
+        let mut sources = Vec::new();
+        for id in self.descendants(self.root) {
+            let Some(Node {
+                kind: NodeKind::Element(data),
+                ..
+            }) = self.node(id)
+            else {
+                continue;
+            };
+            let tag = self.interner.resolve(data.tag_name);
+            if tag.eq_ignore_ascii_case("style") {
+                let css = self.collect_text_children(id);
+                if !css.is_empty() {
+                    sources.push(StylesheetSource::Inline(css));
+                }
+            } else if tag.eq_ignore_ascii_case("link") {
+                let is_stylesheet = data.attr_value(&self.interner, "rel").is_some_and(|rel| {
+                    rel.split_whitespace()
+                        .any(|token| token.eq_ignore_ascii_case("stylesheet"))
+                });
+                if !is_stylesheet {
+                    continue;
+                }
+                if let Some(href) = data
+                    .attr_value(&self.interner, "href")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    sources.push(StylesheetSource::ExternalHref(href.to_string()));
+                }
+            }
+        }
+        sources
+    }
+
     /// Collects the concatenated text contents of every `<style>` element in document order.
     #[must_use]
     pub fn collect_style_texts(&self) -> Vec<String> {
-        let mut styles = Vec::new();
+        self.collect_stylesheet_sources()
+            .into_iter()
+            .filter_map(|source| match source {
+                StylesheetSource::Inline(css) => Some(css),
+                StylesheetSource::ExternalHref(_) => None,
+            })
+            .collect()
+    }
+
+    /// Collects non-empty trimmed `src` attribute values from `<img>` elements in document order.
+    #[must_use]
+    pub fn collect_image_srcs(&self) -> Vec<String> {
+        let mut srcs = Vec::new();
         for id in self.descendants(self.root) {
-            if self.tag_name(id) != Some("style") {
+            let Some(Node {
+                kind: NodeKind::Element(data),
+                ..
+            }) = self.node(id)
+            else {
+                continue;
+            };
+            if !self
+                .interner
+                .resolve(data.tag_name)
+                .eq_ignore_ascii_case("img")
+            {
                 continue;
             }
-            let mut css = String::new();
-            for child_id in self.children(id) {
-                if let Some(Node {
-                    kind: NodeKind::Text(text),
-                    ..
-                }) = self.node(child_id)
-                {
-                    css.push_str(text);
-                }
-            }
-            if !css.is_empty() {
-                styles.push(css);
+            if let Some(src) = data
+                .attr_value(&self.interner, "src")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                srcs.push(src.to_string());
             }
         }
-        styles
+        srcs
+    }
+
+    fn collect_text_children(&self, id: NodeId) -> String {
+        let mut text_buf = String::new();
+        for child_id in self.children(id) {
+            if let Some(Node {
+                kind: NodeKind::Text(text),
+                ..
+            }) = self.node(child_id)
+            {
+                text_buf.push_str(text);
+            }
+        }
+        text_buf
     }
 
     /// Returns the total number of allocated nodes in this document (including the root).
@@ -858,5 +937,143 @@ mod tests {
         let all = doc.descendants(doc.root());
         assert_eq!(all.len(), 10_500);
         assert_eq!(doc.node(parent).expect("leaf").depth, 10_500);
+    }
+
+    #[test]
+    fn collect_stylesheet_sources_preserves_order_and_filters_links() {
+        let mut doc = Document::new(ResourceLimits::strict_for_tests());
+        let root = doc.root();
+        let head = doc.create_element("head", &[]).expect("head");
+        let body = doc.create_element("body", &[]).expect("body");
+
+        let link_icon = doc
+            .create_element("link", &[("rel", "icon"), ("href", "favicon.ico")])
+            .expect("icon");
+        let link_first = doc
+            .create_element("link", &[("rel", "stylesheet"), ("href", "reset.css")])
+            .expect("link_first");
+        let style_one = doc.create_element("STYLE", &[]).expect("style_one");
+        let style_one_text = doc.create_text("body { margin: 0; }").expect("t1");
+        let link_alt_sheet = doc
+            .create_element(
+                "LINK",
+                &[("REL", "alternate StyleSheet"), ("HREF", "  /dark.css \t")],
+            )
+            .expect("link_alt_sheet");
+        let link_alt_only = doc
+            .create_element("link", &[("rel", "alternate"), ("href", "alt.html")])
+            .expect("link_alt_only");
+        let link_substring_rel = doc
+            .create_element("link", &[("rel", "stylesheets"), ("href", "bad.css")])
+            .expect("link_substring_rel");
+        let link_missing_href = doc
+            .create_element("link", &[("rel", "stylesheet")])
+            .expect("link_missing_href");
+        let link_empty_href = doc
+            .create_element("link", &[("rel", "stylesheet"), ("href", "  \n ")])
+            .expect("link_empty_href");
+        let link_missing_rel = doc
+            .create_element("link", &[("href", "norel.css")])
+            .expect("link_missing_rel");
+
+        let style_empty = doc.create_element("style", &[]).expect("style_empty");
+        let style_two = doc.create_element("style", &[]).expect("style_two");
+        let style_two_a = doc.create_text("p { ").expect("t2a");
+        let style_two_b = doc.create_text("color: red; }").expect("t2b");
+        let link_in_body = doc
+            .create_element(
+                "link",
+                &[("rel", "stylesheet alternate"), ("href", "body.css")],
+            )
+            .expect("link_in_body");
+
+        doc.append_child(root, head).expect("append head");
+        doc.append_child(head, link_icon).expect("append icon");
+        doc.append_child(head, link_first)
+            .expect("append link_first");
+        doc.append_child(head, style_one).expect("append style_one");
+        doc.append_child(style_one, style_one_text).expect("t1");
+        doc.append_child(head, link_alt_sheet)
+            .expect("append link_alt_sheet");
+        doc.append_child(head, link_alt_only)
+            .expect("append link_alt_only");
+        doc.append_child(head, link_substring_rel)
+            .expect("append link_substring_rel");
+        doc.append_child(head, link_missing_href)
+            .expect("append link_missing_href");
+        doc.append_child(head, link_empty_href)
+            .expect("append link_empty_href");
+        doc.append_child(head, link_missing_rel)
+            .expect("append link_missing_rel");
+
+        doc.append_child(root, body).expect("append body");
+        doc.append_child(body, style_empty)
+            .expect("append style_empty");
+        doc.append_child(body, style_two).expect("append style_two");
+        doc.append_child(style_two, style_two_a).expect("t2a");
+        doc.append_child(style_two, style_two_b).expect("t2b");
+        doc.append_child(body, link_in_body)
+            .expect("append link_in_body");
+
+        assert_eq!(
+            doc.collect_stylesheet_sources(),
+            vec![
+                StylesheetSource::ExternalHref("reset.css".to_string()),
+                StylesheetSource::Inline("body { margin: 0; }".to_string()),
+                StylesheetSource::ExternalHref("/dark.css".to_string()),
+                StylesheetSource::Inline("p { color: red; }".to_string()),
+                StylesheetSource::ExternalHref("body.css".to_string()),
+            ]
+        );
+        assert_eq!(
+            doc.collect_style_texts(),
+            vec![
+                "body { margin: 0; }".to_string(),
+                "p { color: red; }".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn collect_image_srcs_extracts_trimmed_non_empty_src_in_order() {
+        let mut doc = Document::new(ResourceLimits::strict_for_tests());
+        let root = doc.root();
+        let body = doc.create_element("body", &[]).expect("body");
+        let div = doc
+            .create_element("div", &[("src", "ignored-div.png")])
+            .expect("div");
+        let img1 = doc
+            .create_element("img", &[("src", "hero.png")])
+            .expect("img1");
+        let img_missing = doc
+            .create_element("img", &[("alt", "no src")])
+            .expect("img_missing");
+        let img_empty = doc
+            .create_element("img", &[("src", "   \t\n")])
+            .expect("img_empty");
+        let img2 = doc
+            .create_element("IMG", &[("SRC", "  /assets/Banner.SVG  ")])
+            .expect("img2");
+        let img3 = doc
+            .create_element("img", &[("src", "footer.webp")])
+            .expect("img3");
+
+        doc.append_child(root, body).expect("append body");
+        doc.append_child(body, img1).expect("append img1");
+        doc.append_child(body, div).expect("append div");
+        doc.append_child(div, img_missing)
+            .expect("append img_missing");
+        doc.append_child(div, img_empty).expect("append img_empty");
+        doc.append_child(div, img2).expect("append img2");
+        doc.append_child(body, img3).expect("append img3");
+
+        assert_eq!(
+            doc.collect_image_srcs(),
+            vec![
+                "hero.png".to_string(),
+                "/assets/Banner.SVG".to_string(),
+                "footer.webp".to_string(),
+            ]
+        );
     }
 }

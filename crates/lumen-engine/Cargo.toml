@@ -16,6 +16,7 @@ lumen-display = { path = "../lumen-display" }
 lumen-raster-cpu = { path = "../lumen-raster-cpu" }
 lumen-ipc = { path = "../lumen-ipc" }
 lumen-image = { path = "../lumen-image" }
+lumen-net = { path = "../lumen-net" }
 lumen-window = { path = "../lumen-window" }
 
 [lints]

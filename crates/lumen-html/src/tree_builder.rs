@@ -2,7 +2,7 @@
 
 //! HTML5 tree builder producing a bounded [`Document`] with graceful error recovery.
 
-use lumen_dom::{Document, NodeId};
+use lumen_dom::{Document, NodeId, StylesheetSource};
 use lumen_error::{ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 
@@ -36,10 +36,18 @@ pub(crate) fn build_tree(html: &str, limits: &ResourceLimits) -> HtmlParseOutput
 
     builder.finalize();
 
-    let stylesheets = builder.document.collect_style_texts();
+    let stylesheet_sources = builder.document.collect_stylesheet_sources();
+    let stylesheets = stylesheet_sources
+        .iter()
+        .filter_map(|source| match source {
+            StylesheetSource::Inline(css) => Some(css.clone()),
+            StylesheetSource::ExternalHref(_) => None,
+        })
+        .collect();
     HtmlParseOutput {
         document: builder.document,
         stylesheets,
+        stylesheet_sources,
         warnings: builder.warnings,
     }
 }

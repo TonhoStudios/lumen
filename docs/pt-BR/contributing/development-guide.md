@@ -22,33 +22,33 @@ As execuções manuais de CI (`workflow_dispatch`) rodam em `ubuntu-latest` e `w
 1. Formatação (`cargo fmt --check`)
 2. Zero avisos sob `cargo clippy --workspace --all-targets -- -D warnings`
 3. Aprovação nos testes unitários e de integração (`cargo test --workspace`)
-4. **Portão de Zero Dependências Externas (M1 e M2):** `0` dependências externas em `Cargo.lock` e `cargo metadata --format-version 1 --locked`
-5. **Portão de Tamanho do Binário Release:** executável de release `lumen-cli` estritamente `< 2 MB` (`2.097.152` bytes) no Linux e no Windows
+4. **Portão de Isolamento de Dependências do Marco 3:** `cargo metadata --format-version 1 --locked` e `Cargo.lock` verificam que todos os `14` crates não ligados à rede declaram `0` dependências externas diretas, os crates de núcleo/conteúdo/IPC/janela têm `0` dependências externas transitivas e os crates TLS externos (`rustls` e `webpki-roots` com seu grafo transitivo travado) entram estritamente por `lumen-net`.
+5. **Portão de Tamanho do Binário Release:** executável de release `lumen-cli` estritamente `< 8 MB` (`8.388.608` bytes) no Linux e no Windows.
 
 ---
 
 ## 2. Padrões de Testes e Registro de Erros
 
-- **Dados de Teste Isolados e Temporários:** Testes nunca devem ler nem depender de diretórios pessoais do usuário ou serviços externos de rede.
+- **Dados de Teste Isolados e Temporários:** Testes nunca devem ler nem depender de diretórios pessoais do usuário ou serviços externos na internet. Testes de rede devem executar estritamente contra listeners locais em loopback ou fixtures determinísticas em memória.
 - **Isolamento de Logs de Erro:** Sempre que testar fluxos que emitem registros de `lumen-error`, redirecione os logs da thread para um diretório temporário autolimpante com `lumen_error::ScopedThreadLogDir::new_temp("...")` e utilize `lumen_limits::ResourceLimits::strict_for_tests()` quando aplicável.
 - **Testes de Janela em Modo Headless:** Testes automatizados que exercitam loops de janela no host devem usar `lumen_window::HeadlessWindow` em vez de exigir um servidor gráfico ativo.
-- **Cobertura de Entradas Não Confiáveis:** Toda correção de bug e novo recurso de parser/decodificador/layout/IPC deve incluir testes cobrindo entradas válidas, entradas malformadas e rejeições por limites de recursos.
-- **Conformidade com Log em Quatro Níveis:** Todo caminho de erro novo ou modificado deve registrar falhas via `lumen-error` no `ErrorTier` (`Critical`, `High`, `Medium`, `Low`) e `Subsystem` apropriados (incluindo `Image` e `Window`), sem expor segredos não sanitizados.
+- **Cobertura de Entradas Não Confiáveis:** Toda correção de bug e novo recurso de parser/decodificador/layout/rede/IPC deve incluir testes cobrindo entradas válidas, entradas malformadas e rejeições por limites de recursos.
+- **Conformidade com Log em Quatro Níveis:** Todo caminho de erro novo ou modificado deve registrar falhas via `lumen-error` no `ErrorTier` (`Critical`, `High`, `Medium`, `Low`) e `Subsystem` apropriados (incluindo `Image`, `Window` e `Net`), sem expor segredos, tokens, cookies ou credenciais de URL não sanitizados.
 
 ---
 
 ## 3. Organização de Código, Auditoria de `unsafe` e Compatibilidade Multiplataforma
 
 - Mantenha a raiz do repositório limpa; organize os módulos de implementação dentro dos crates dedicados em `crates/`.
-- Aplique `#![forbid(unsafe_code)]` em todos os `13` crates seguros do workspace (`lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-html`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-layout`, `lumen-display`, `lumen-raster-cpu`, `lumen-ipc`, `lumen-engine` e `lumen-cli`).
-- **Registro Obrigatório em `UNSAFE_AUDIT.md`:** Qualquer bloco `unsafe` necessário em fronteira de sistema operacional (atualmente confinado estritamente ao **backend FFI Win32 de `lumen-window`**, que define `#![deny(unsafe_code)]` na raiz do crate) deve possuir justificativa de segurança local e ser registrado e auditado em [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md) na mesma alteração. A implementação X11 no Linux deve permanecer 100% em Rust seguro sobre `UnixStream`.
-- Preserve compatibilidade contínua entre **Windows** e **Linux** na manipulação de caminhos, resolução de variáveis de ambiente e blocos condicionais `#[cfg(...)]`.
+- Aplique `#![forbid(unsafe_code)]` em todos os `14` crates seguros do workspace (`lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-html`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-layout`, `lumen-display`, `lumen-raster-cpu`, `lumen-ipc`, `lumen-net`, `lumen-engine` e `lumen-cli`).
+- **Registro Obrigatório em `UNSAFE_AUDIT.md`:** Qualquer bloco `unsafe` escrito no repositório em fronteira de sistema operacional (atualmente confinado estritamente ao **backend FFI Win32 de `lumen-window`**, que define `#![deny(unsafe_code)]` na raiz do crate) deve possuir justificativa de segurança local e ser registrado e auditado em [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md) na mesma alteração. A implementação X11 no Linux deve permanecer 100% em Rust seguro sobre `UnixStream`, e as primitivas criptográficas externas (`ring`) devem permanecer isoladas atrás de `lumen-net` e auditadas em [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md) e [`DEPENDENCIES.md`](../../../DEPENDENCIES.md).
+- Preserve compatibilidade contínua entre **Windows** e **Linux** na manipulação de caminhos, timeouts de socket, resolução de variáveis de ambiente e blocos condicionais `#[cfg(...)]`.
 
 ---
 
 ## 4. Padrão de Documentação Bilíngue
 
-- **Idioma Primário:** Toda documentação oficial em inglês fica em `docs/en/` (além de `README.md` e `DEPENDENCIES.md` na raiz).
+- **Idioma Primário:** Toda documentação oficial em inglês fica em `docs/en/` (além de `README.md`, `DEPENDENCIES.md` e `UNSAFE_AUDIT.md` na raiz).
 - **Espelho Exato em Português (`pt-BR`):** Todo arquivo em `docs/en/` deve possuir uma tradução sincronizada em português brasileiro em `docs/pt-BR/`, espelhando exatamente a mesma estrutura de pastas e nomes de arquivos.
 - Nunca concentre toda a documentação em um arquivo monolítico; mantenha os tópicos modulares por domínio (`architecture/`, `roadmap/`, `security/`, `contributing/`).
 
@@ -57,18 +57,18 @@ As execuções manuais de CI (`workflow_dispatch`) rodam em `ubuntu-latest` e `w
 ## 5. Política de Changelog (A Partir da Versão `0.2.0`)
 
 - **Versão Inicial (`0.1.0`):** A versão `0.1.0` é a entrega inicial e **não possui changelog**.
-- **Versões Posteriores (`0.2.0+`):** Cada versão seguinte mantém sua própria pasta em `changelog/<versao>/` (para a versão atual: [`changelog/0.2.0/en.md`](../../../changelog/0.2.0/en.md) e [`changelog/0.2.0/pt-BR.md`](../../../changelog/0.2.0/pt-BR.md)) contendo dois arquivos sincronizados:
+- **Versões Posteriores (`0.2.0+`):** Cada versão seguinte mantém sua própria pasta em `changelog/<versao>/` (por exemplo [`changelog/0.3.0/en.md`](../../../changelog/0.3.0/en.md) e [`changelog/0.3.0/pt-BR.md`](../../../changelog/0.3.0/pt-BR.md)) contendo dois arquivos sincronizados:
   - `changelog/<versao>/en.md` (inglês)
   - `changelog/<versao>/pt-BR.md` (português brasileiro)
 - **Ordem Obrigatória das Categorias:**
   - Inglês (`en.md`): `New features`, `Improvements`, `Fixes`
   - Português (`pt-BR.md`): `Novas funcionalidades`, `Melhorias`, `Correções`
 - Omita qualquer categoria que não possua entradas.
-- Mantenha [`changelog/0.2.0/en.md`](../../../changelog/0.2.0/en.md) e [`changelog/0.2.0/pt-BR.md`](../../../changelog/0.2.0/pt-BR.md) (bem como versões futuras em desenvolvimento) atualizados nos dois idiomas na mesma alteração sempre que houver mudança visível ao usuário ou correção de bug. Changelogs de versões já lançadas nunca são reescritos.
+- Mantenha o changelog da versão em desenvolvimento (`changelog/0.3.0/en.md` e `changelog/0.3.0/pt-BR.md`, bem como versões futuras) atualizado nos dois idiomas na mesma alteração sempre que houver mudança visível ao usuário ou correção de bug. Changelogs de versões já lançadas (como `changelog/0.2.0/`) nunca são reescritos.
 
 ---
 
 ## 6. Atribuição de Terceiros e Verificação Zero-Leak
 
-- **Disciplina Estrita de Dependências e Citações:** Siga [`DEPENDENCIES.md`](../../../DEPENDENCIES.md). Nunca cite, liste ou referencie bibliotecas, motores, ferramentas ou assets de terceiros não adotados em documentação, comentários ou código. Qualquer dependência adotada deve incluir créditos exatos aos autores, licença e avisos de copyright.
+- **Disciplina Estrita de Dependências e Citações:** Siga [`DEPENDENCIES.md`](../../../DEPENDENCIES.md). Nunca cite, liste ou referencie bibliotecas, motores, ferramentas ou assets de terceiros não adotados em documentação, comentários ou código. Qualquer dependência adotada deve incluir créditos exatos aos autores, versão, identificador SPDX de licença e avisos literais de copyright.
 - **Verificação Final Zero-Leak:** Nunca prepare ou faça commit de `.env`, `.env.*`, chaves (`*.pem`, `*.key`, `*.p12`, `*.pfx`), bancos locais (`*.db`, `*.sqlite`) ou arquivos de log (`*.log`, `*.jsonl`). Antes de qualquer commit, verifique `git status`, `git diff` e `.gitignore`.

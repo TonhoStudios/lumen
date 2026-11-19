@@ -6,4 +6,4 @@ mod interner;
 mod tree;
 
 pub use interner::{Atom, StringInterner};
-pub use tree::{Attribute, Document, ElementData, Node, NodeId, NodeKind};
+pub use tree::{Attribute, Document, ElementData, Node, NodeId, NodeKind, StylesheetSource};

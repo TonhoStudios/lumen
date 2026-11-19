@@ -41,36 +41,145 @@ jobs:
         shell: bash
         run: cargo test --workspace
 
-      - name: Verify zero external dependencies (Milestone 1 policy)
+      - name: Verify Milestone 3 dependency isolation policy
         shell: bash
         run: |
           set -euo pipefail
 
-          if grep -Eq '^(source|checksum)[[:space:]]*=' Cargo.lock; then
-            echo "ERROR: External dependency detected in Cargo.lock (M1 requires 0 external dependencies)."
-            grep -En '^(name|source|checksum)[[:space:]]*=' Cargo.lock
+          if command -v python3 >/dev/null 2>&1; then
+            PYTHON_BIN="python3"
+          elif command -v python >/dev/null 2>&1; then
+            PYTHON_BIN="python"
+          else
+            echo "ERROR: Python is required to inspect cargo metadata."
             exit 1
           fi
 
-          NON_LUMEN=$(awk -F'"' '/^name = "/ { if ($2 !~ /^lumen-/) print $2 }' Cargo.lock)
-          if [ -n "${NON_LUMEN}" ]; then
-            echo "ERROR: Non-workspace package detected in Cargo.lock: ${NON_LUMEN}"
-            exit 1
-          fi
+          cargo metadata --format-version 1 --locked | "${PYTHON_BIN}" - << 'PY'
+          import json
+          import sys
 
-          METADATA_JSON=$(cargo metadata --format-version 1 --locked)
-          if printf '%s' "${METADATA_JSON}" | grep -Eq '"source"[[:space:]]*:[[:space:]]*"'; then
-            echo "ERROR: External dependencies reported by cargo metadata."
-            exit 1
-          fi
+          metadata = json.load(sys.stdin)
+          packages = {pkg["id"]: pkg for pkg in metadata["packages"]}
+          resolve_nodes = {
+              node["id"]: node["dependencies"]
+              for node in metadata["resolve"]["nodes"]
+          }
+          workspace_ids = set(metadata["workspace_members"])
 
-          echo "Verified 0 external dependencies in Cargo.lock and cargo metadata."
+          NET_CRATE = "lumen-net"
+          ALLOWED_NET_DIRECT_EXTERNAL = {"rustls", "webpki-roots"}
+          STRICT_ISOLATED_CRATES = {
+              "lumen-limits",
+              "lumen-error",
+              "lumen-dom",
+              "lumen-html",
+              "lumen-css",
+              "lumen-font",
+              "lumen-image",
+              "lumen-layout",
+              "lumen-display",
+              "lumen-raster-cpu",
+              "lumen-ipc",
+              "lumen-window",
+          }
+
+          def walk_deps(root_id, stop_at_net=False):
+              visited = set()
+              stack = [root_id]
+              while stack:
+                  cur = stack.pop()
+                  if cur in visited:
+                      continue
+                  visited.add(cur)
+                  if stop_at_net and cur != root_id and packages[cur]["name"] == NET_CRATE:
+                      continue
+                  for dep_id in resolve_nodes.get(cur, []):
+                      stack.append(dep_id)
+              return visited
+
+          found_names = set()
+          net_id = None
+
+          for wid in sorted(workspace_ids):
+              pkg = packages[wid]
+              name = pkg["name"]
+              found_names.add(name)
+              direct_ext = sorted(
+                  packages[d]["name"]
+                  for d in resolve_nodes[wid]
+                  if packages[d]["source"] is not None
+              )
+
+              if name == NET_CRATE:
+                  net_id = wid
+                  unexpected = sorted(set(direct_ext) - ALLOWED_NET_DIRECT_EXTERNAL)
+                  if unexpected:
+                      sys.exit(
+                          f"ERROR: {NET_CRATE} has unapproved direct external deps: {unexpected}"
+                      )
+              else:
+                  if direct_ext:
+                      sys.exit(
+                          f"ERROR: Workspace crate {name} must have 0 direct external deps, found: {direct_ext}"
+                      )
+                  no_net_closure = walk_deps(wid, stop_at_net=True)
+                  leaked_ext = sorted(
+                      f"{packages[d]['name']}@{packages[d]['version']}"
+                      for d in no_net_closure
+                      if packages[d]["source"] is not None
+                  )
+                  if leaked_ext:
+                      sys.exit(
+                          f"ERROR: Workspace crate {name} reaches external deps outside {NET_CRATE}: {leaked_ext}"
+                      )
+                  if name in STRICT_ISOLATED_CRATES:
+                      full_closure = walk_deps(wid, stop_at_net=False)
+                      if any(packages[d]["name"] == NET_CRATE for d in full_closure):
+                          sys.exit(
+                              f"ERROR: Core/content crate {name} must not depend on {NET_CRATE}."
+                          )
+                      ext_in_core = sorted(
+                          f"{packages[d]['name']}@{packages[d]['version']}"
+                          for d in full_closure
+                          if packages[d]["source"] is not None
+                      )
+                      if ext_in_core:
+                          sys.exit(
+                              f"ERROR: Core/content crate {name} has external deps: {ext_in_core}"
+                          )
+
+          missing_core = sorted(STRICT_ISOLATED_CRATES - found_names)
+          if missing_core:
+              sys.exit(f"ERROR: Expected workspace crates missing: {missing_core}")
+
+          if net_id is None:
+              sys.exit(f"ERROR: Expected workspace crate {NET_CRATE} not found.")
+
+          net_reachable = walk_deps(net_id, stop_at_net=False)
+          all_external = {
+              pid for pid, pkg in packages.items() if pkg["source"] is not None
+          }
+          orphaned_ext = sorted(
+              f"{packages[pid]['name']}@{packages[pid]['version']}"
+              for pid in (all_external - net_reachable)
+          )
+          if orphaned_ext:
+              sys.exit(
+                  f"ERROR: External crates in Cargo.lock not introduced via {NET_CRATE}: {orphaned_ext}"
+              )
+
+          print(
+              f"Verified M3 dependency isolation across {len(workspace_ids)} workspace crates "
+              f"({len(all_external)} locked external crates enter exclusively via {NET_CRATE})."
+          )
+          PY
 
       - name: Build workspace in release mode
         shell: bash
         run: cargo build --workspace --release
 
-      - name: Verify lumen-cli release binary size (< 2 MB)
+      - name: Verify lumen-cli release binary size (< 8 MB)
         shell: bash
         run: |
           set -euo pipefail
@@ -86,10 +195,10 @@ jobs:
           fi
 
           SIZE_BYTES=$(wc -c < "${BIN_PATH}" | tr -d '[:space:]')
-          MAX_BYTES=2097152
+          MAX_BYTES=8388608
           echo "lumen-cli release binary size (${RUNNER_OS}): ${SIZE_BYTES} bytes (limit: < ${MAX_BYTES} bytes)"
 
           if [ "${SIZE_BYTES}" -ge "${MAX_BYTES}" ]; then
-            echo "ERROR: lumen-cli binary size (${SIZE_BYTES} bytes) exceeds 2 MB (${MAX_BYTES} bytes) limit."
+            echo "ERROR: lumen-cli binary size (${SIZE_BYTES} bytes) exceeds 8 MB (${MAX_BYTES} bytes) limit."
             exit 1
           fi

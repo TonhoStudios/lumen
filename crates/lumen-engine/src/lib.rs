@@ -2,6 +2,7 @@
 
 //! High-level embedding API orchestrating Lumen content and host pipelines.
 
+mod net_loader;
 mod session;
 
 use std::collections::HashMap;
@@ -10,7 +11,7 @@ use std::time::Instant;
 
 use lumen_css::{compute_styles, parse_stylesheet};
 use lumen_display::{DisplayList, Framebuffer, PaintBackend};
-use lumen_dom::Document;
+use lumen_dom::{Document, StylesheetSource};
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_font::Font;
 use lumen_html::parse_html;
@@ -19,6 +20,7 @@ use lumen_layout::{layout_with_images_and_scroll, LayoutImage, LayoutTree, Viewp
 use lumen_limits::ResourceLimits;
 use lumen_raster_cpu::{encode_png, CpuRasterizer};
 
+pub use net_loader::render_url_to_png;
 pub use session::NavigatorSession;
 
 static TEST_FONT: OnceLock<Font> = OnceLock::new();
@@ -79,13 +81,17 @@ pub fn render_html_with_assets(
     scroll: ViewportScroll,
     options: &RenderOptions,
 ) -> Result<RenderOutput, LumenError> {
-    let (output, _doc) = render_document_pipeline(html, images, scroll, options, true)?;
+    let empty_styles = HashMap::new();
+    let (output, _doc) =
+        render_document_pipeline(html, &empty_styles, images, &[], scroll, options, true)?;
     Ok(output)
 }
 
 pub(crate) fn render_document_pipeline(
     html: &str,
+    external_stylesheets: &HashMap<String, String>,
     images: &HashMap<String, LayoutImage>,
+    extra_warnings: &[LumenError],
     scroll: ViewportScroll,
     options: &RenderOptions,
     include_png: bool,
@@ -141,12 +147,21 @@ pub(crate) fn render_document_pipeline(
     let html_out = parse_html(&doc_html, &options.limits)?;
     let dom_nodes = html_out.document.node_count();
     let mut warnings = html_out.warnings;
+    warnings.extend(extra_warnings.iter().cloned());
 
-    let mut stylesheets = Vec::with_capacity(html_out.stylesheets.len());
-    for css_src in &html_out.stylesheets {
-        match parse_stylesheet(css_src, &options.limits) {
-            Ok(sheet) => stylesheets.push(sheet),
-            Err(err) => warnings.push(err),
+    let mut stylesheets = Vec::with_capacity(html_out.stylesheet_sources.len());
+    for source in &html_out.stylesheet_sources {
+        let css_opt = match source {
+            StylesheetSource::Inline(css_src) => Some(css_src.as_str()),
+            StylesheetSource::ExternalHref(href) => {
+                external_stylesheets.get(href).map(String::as_str)
+            }
+        };
+        if let Some(css_src) = css_opt {
+            match parse_stylesheet(css_src, &options.limits) {
+                Ok(sheet) => stylesheets.push(sheet),
+                Err(err) => warnings.push(err),
+            }
         }
     }
 
@@ -231,6 +246,7 @@ mod tests {
     use super::*;
     use lumen_error::ScopedThreadLogDir;
     use lumen_limits::LimitKind;
+    use lumen_net::CancellationToken;
     use lumen_raster_cpu::decode_png_basic;
     use lumen_window::{HeadlessWindow, MouseButton, WindowBackend, WindowConfig, WindowEvent};
 
@@ -391,14 +407,68 @@ mod tests {
             Some([0x22, 0xaa, 0x44, 255])
         );
 
-        // Blocked scheme check.
-        let blocked_html = r#"<html><body style="margin:0"><a href="https://example.com"><div style="width:100px;height:50px">x</div></a></body></html>"#;
+        // Blocked unsafe/unsupported scheme check.
+        let blocked_html = r#"<html><body style="margin:0"><a href="javascript:alert(1)"><div style="width:100px;height:50px">x</div></a></body></html>"#;
         session
             .load_html_with_images(blocked_html, HashMap::new())
             .expect("load blocked test");
         let click_err = session
             .handle_click(10.0, 10.0)
-            .expect_err("must block https");
+            .expect_err("must block javascript: scheme");
         assert_eq!(click_err.code, "NAVIGATION_SCHEME_BLOCKED");
+    }
+
+    #[test]
+    fn session_tracks_active_cancellation_token_and_loads_local_external_css() {
+        let _log_scope = ScopedThreadLogDir::new_temp("session_cancel_and_local_css");
+        let opts = RenderOptions {
+            width: 200,
+            height: 120,
+            limits: ResourceLimits::strict_for_tests(),
+        };
+        let mut session = NavigatorSession::new(opts);
+        let first_tok = session.active_cancellation_token();
+        assert!(!first_tok.is_cancelled());
+        session.cancel_active_loads();
+        assert!(first_tok.is_cancelled());
+
+        let pre_cancelled = CancellationToken::new();
+        pre_cancelled.cancel();
+        let cancelled_err = session
+            .load_url_with_cancel("http://127.0.0.1:9/never", &pre_cancelled)
+            .expect_err("pre-cancelled token must abort immediately");
+        assert_eq!(cancelled_err.code, "FETCH_CANCELLED");
+
+        let second_tok = session.active_cancellation_token();
+        assert!(second_tok.is_cancelled());
+
+        // Local file load must resolve relative <link rel="stylesheet"> while ignoring parent escape.
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!(
+            "lumen_local_css_test_{}_{}",
+            std::process::id(),
+            stamp
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::write(
+            dir.join("theme.css"),
+            "html, body { margin: 0; background-color: #228855; }",
+        )
+        .expect("write theme.css");
+        let html_path = dir.join("index.html");
+        std::fs::write(
+            &html_path,
+            "<!DOCTYPE html><html><head><link rel=\"stylesheet\" href=\"theme.css\"></head><body>Hi</body></html>",
+        )
+        .expect("write index.html");
+
+        let out = session.load_file(&html_path).expect("load local html+css");
+        assert_eq!(
+            out.framebuffer.pixel(150, 80),
+            Some([0x22, 0x88, 0x55, 255])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

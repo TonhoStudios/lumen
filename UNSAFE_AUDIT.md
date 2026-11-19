@@ -1,6 +1,6 @@
 # `unsafe` Code Audit
 
-Lumen isolates memory-unsafe system boundaries from all parsing, styling, layout, rasterization, and IPC logic. Across the **14** workspace crates, **13 crates enforce `#![forbid(unsafe_code)]`**, and all `unsafe` code in the entire repository resides exclusively inside **`crates/lumen-window/src/win32.rs`** (compiled only under `#[cfg(target_os = "windows")]`).
+Lumen isolates memory-unsafe system boundaries from all parsing, styling, layout, rasterization, networking policy, and IPC logic. Across the **15** workspace crates, **14 crates enforce `#![forbid(unsafe_code)]`**, and all repository-authored `unsafe` code resides exclusively inside **`crates/lumen-window/src/win32.rs`** (compiled only under `#[cfg(target_os = "windows")]`). External TLS cryptographic primitives (`ring`) introduced in Milestone 3 are confined strictly behind the `lumen-net` network boundary and are never linked into core content parsers.
 
 ---
 
@@ -18,7 +18,8 @@ Lumen isolates memory-unsafe system boundaries from all parsing, styling, layout
 | `lumen-display` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Flat `DisplayList`, binary codec, and `Framebuffer` |
 | `lumen-raster-cpu` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Deterministic CPU 2D RGBA8 rasterizer and PNG encoder |
 | `lumen-ipc` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Typed bounded IPC framing and `InProcessChannel` |
-| `lumen-image` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Bounded image decoding |
+| `lumen-image` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Bounded image decoding and Zlib/DEFLATE inflation |
+| `lumen-net` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Bounded HTTP/1.1 + `rustls` TLS transport and URL/origin policy; all Lumen-authored Rust code has `0` `unsafe` blocks (external `ring` crypto lives behind this boundary; see Section 5) |
 | `lumen-engine` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | End-to-end document pipeline orchestration |
 | `lumen-cli` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | CLI driver and benchmarks |
 | `lumen-window` | `#![deny(unsafe_code)]` at crate root; isolated in `win32.rs` | Win32 only | See module breakdown below |
@@ -95,3 +96,11 @@ To avoid use-after-free, double-free, and `&mut` aliasing across Win32 message c
 | `set_window_user_data` / `get_window_user_data` | `SetWindowLongPtrW` / `GetWindowLongPtrW` (`64-bit`), `SetWindowLongW` / `GetWindowLongW` (`32-bit`) | Valid `hwnd` with `GWLP_USERDATA` slot storing pointer-sized `Win32State` address. |
 | `cursor_in_client_area` | `GetCursorPos`, `ScreenToClient`, `GetClientRect` | Valid stack-allocated `POINT` and `RECT` out-parameters and active `hwnd`. |
 | `blit_bgra_to_hdc` | `StretchDIBits(...)` | `fb` dimensions are checked against `ResourceLimits` and `i32::try_from`; `bgra.len() == src_w * src_h * 4` is verified immediately before passing `bgra.as_ptr()` with negative `bi_height` top-down `BITMAPINFO`. |
+
+---
+
+## 5. External Network Cryptography Boundary (`lumen-net` / `rustls` / `ring`)
+
+- **100% Safe Lumen Network Code:** `crates/lumen-net` enforces `#![forbid(unsafe_code)]` via both `[workspace.lints.rust]` and its crate root. Lumen's own URL parsing, origin/scheme enforcement, HTTP/1.1 framing, redirect limiting, header/body budget checks, timeout handling, and `rustls` session integration contain **`0` `unsafe` blocks**.
+- **Isolated Cryptographic Primitives (`ring`):** `lumen-net` enables `rustls` (`0.23.46`) with `default-features = false, features = ["ring", "std", "tls12"]` and `webpki-roots` (`1.0.11`). Low-level assembly/C/FFI cryptographic routines inside transitive crate `ring` (`0.17.14`) and its OS entropy/platform bindings (`libc`, `windows-sys`) reside **exclusively behind the `lumen-net` network boundary**.
+- **Zero Exposure in Content Parsers:** Core untrusted-content crates (`lumen-html`, `lumen-dom`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-layout`) as well as `lumen-limits`, `lumen-error`, `lumen-display`, `lumen-raster-cpu`, `lumen-ipc`, and `lumen-window` never depend on `lumen-net`, `rustls`, or `ring` — verified on CI via `cargo metadata --format-version 1 --locked`. See [`DEPENDENCIES.md`](DEPENDENCIES.md) for the complete locked package and license inventory.

@@ -1,0 +1,1317 @@
+#![forbid(unsafe_code)]
+
+//! Bounded HTTP/1.1 client, response parser, chunked transfer decoder, and gzip/deflate decoding.
+
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lumen_error::{record, ErrorTier, LumenError, Subsystem};
+use lumen_image::{inflate_raw_deflate_bounded, inflate_zlib_bounded};
+use lumen_limits::{check_limit, BudgetCounter, LimitKind, ResourceLimits};
+
+use crate::tls::connect_tls;
+use crate::url::{ParsedUrl, UrlScheme};
+
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const GZIP_FLAG_FTEXT: u8 = 0x01;
+const GZIP_FLAG_FHCRC: u8 = 0x02;
+const GZIP_FLAG_FEXTRA: u8 = 0x04;
+const GZIP_FLAG_FNAME: u8 = 0x08;
+const GZIP_FLAG_FCOMMENT: u8 = 0x10;
+const GZIP_FLAG_RESERVED_MASK: u8 = 0xE0;
+
+/// Cooperative cancellation token checked across connect, TLS handshake, header, and body reads.
+#[derive(Debug, Clone, Default)]
+pub struct CancellationToken {
+    cancelled: Arc<AtomicBool>,
+}
+
+impl CancellationToken {
+    /// Creates a new uncancelled token.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Signals cancellation to any active request observing this token.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` if [`CancellationToken::cancel`] has been called.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+/// Decoded HTTP/1.1 response returned by [`HttpClient`] and response parsers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpResponse {
+    pub final_url: ParsedUrl,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    /// Returns the first header value matching `name` (ASCII case-insensitive).
+    #[must_use]
+    pub fn header(&self, name: &str) -> Option<&str> {
+        find_header(&self.headers, name)
+    }
+
+    /// Returns the `Content-Type` header value, if present.
+    #[must_use]
+    pub fn content_type(&self) -> Option<&str> {
+        self.header("content-type")
+    }
+}
+
+/// Bounded HTTP/1.1 + fail-closed HTTPS client enforcing [`ResourceLimits`].
+#[derive(Debug, Clone)]
+pub struct HttpClient {
+    limits: ResourceLimits,
+}
+
+impl HttpClient {
+    /// Constructs a new client configured with `limits`.
+    #[must_use]
+    pub const fn new(limits: ResourceLimits) -> Self {
+        Self { limits }
+    }
+
+    /// Returns the resource limits enforced by this client.
+    #[must_use]
+    pub const fn limits(&self) -> &ResourceLimits {
+        &self.limits
+    }
+
+    /// Fetches `url` over HTTP or HTTPS with redirect following and limit enforcement.
+    pub fn get(&self, url: &str) -> Result<HttpResponse, LumenError> {
+        self.get_with_cancel(url, None)
+    }
+
+    /// Fetches `url` over HTTP or HTTPS while observing an optional [`CancellationToken`].
+    pub fn get_with_cancel(
+        &self,
+        url: &str,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<HttpResponse, LumenError> {
+        check_cancelled(cancel)?;
+        let parsed = ParsedUrl::parse(url, &self.limits)?;
+        self.get_parsed(&parsed, cancel)
+    }
+
+    /// Fetches an already-parsed HTTP or HTTPS URL while observing an optional [`CancellationToken`].
+    pub fn get_parsed(
+        &self,
+        url: &ParsedUrl,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<HttpResponse, LumenError> {
+        let mut current_url = url.clone();
+        let mut redirects_followed = 0usize;
+
+        loop {
+            check_cancelled(cancel)?;
+            if current_url.scheme() == UrlScheme::File {
+                return Err(net_error(
+                    ErrorTier::Medium,
+                    "FILE_URL_REQUIRES_LOCAL_READER",
+                    "file:// URLs must be opened by the local file reader, not HttpClient",
+                ));
+            }
+
+            match self.fetch_once(&current_url, cancel)? {
+                FetchOutcome::Complete(resp) => return Ok(resp),
+                FetchOutcome::Redirect(location) => {
+                    if redirects_followed >= self.limits.max_redirects {
+                        return Err(limit_error(
+                            LimitKind::HttpRedirects,
+                            redirects_followed + 1,
+                            self.limits.max_redirects,
+                        ));
+                    }
+                    let next_url = current_url.resolve(&location, &self.limits)?;
+                    current_url.validate_redirect_target(&next_url)?;
+                    current_url = next_url;
+                    redirects_followed += 1;
+                }
+            }
+        }
+    }
+
+    fn fetch_once(
+        &self,
+        url: &ParsedUrl,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<FetchOutcome, LumenError> {
+        let stream = connect_tcp_bounded(url, &self.limits, cancel)?;
+        let transfer_timeout = Duration::from_millis(self.limits.net_read_timeout_ms);
+        let deadline = Instant::now() + transfer_timeout;
+
+        let initial_io_timeout = transfer_timeout.max(Duration::from_millis(1));
+        let _ = stream.set_read_timeout(Some(initial_io_timeout));
+        let _ = stream.set_write_timeout(Some(initial_io_timeout));
+
+        match url.scheme() {
+            UrlScheme::Http => self.execute_http_exchange(stream, url, deadline, cancel),
+            UrlScheme::Https => {
+                let tls_stream = connect_tls(stream, url.host())?;
+                check_cancelled(cancel)?;
+                self.execute_http_exchange(tls_stream, url, deadline, cancel)
+            }
+            UrlScheme::File => Err(net_error(
+                ErrorTier::Medium,
+                "FILE_URL_REQUIRES_LOCAL_READER",
+                "file:// URLs must be opened by the local file reader, not HttpClient",
+            )),
+        }
+    }
+
+    fn execute_http_exchange<S: Read + Write + TimeoutControl>(
+        &self,
+        mut stream: S,
+        url: &ParsedUrl,
+        deadline: Instant,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<FetchOutcome, LumenError> {
+        write_http_get_request(&mut stream, url, deadline, cancel)?;
+
+        let mut timed = TimedCancelStream {
+            inner: stream,
+            deadline,
+            cancel,
+        };
+        let head = parse_http_headers_from_stream(&mut timed, &self.limits, cancel)?;
+
+        if is_redirect_status(head.status) {
+            if let Some(location) = find_header(&head.headers, "location") {
+                if location.is_empty() {
+                    return Err(net_error(
+                        ErrorTier::Medium,
+                        "HTTP_MALFORMED_RESPONSE",
+                        "HTTP redirect response has empty Location header",
+                    ));
+                }
+                return Ok(FetchOutcome::Redirect(location.to_string()));
+            }
+        }
+
+        let response =
+            finish_http_response_body(&mut timed, url.clone(), head, &self.limits, cancel)?;
+        Ok(FetchOutcome::Complete(response))
+    }
+}
+
+enum FetchOutcome {
+    Complete(HttpResponse),
+    Redirect(String),
+}
+
+/// Parses a complete bounded HTTP/1.1 response from an arbitrary [`Read`] stream.
+pub fn parse_http_response_stream<R: Read>(
+    reader: R,
+    final_url: ParsedUrl,
+    limits: &ResourceLimits,
+) -> Result<HttpResponse, LumenError> {
+    parse_http_response_stream_with_cancel(reader, final_url, limits, None)
+}
+
+/// Parses a complete bounded HTTP/1.1 response from `reader` while checking `cancel`.
+pub fn parse_http_response_stream_with_cancel<R: Read>(
+    mut reader: R,
+    final_url: ParsedUrl,
+    limits: &ResourceLimits,
+    cancel: Option<&CancellationToken>,
+) -> Result<HttpResponse, LumenError> {
+    let head = parse_http_headers_from_stream(&mut reader, limits, cancel)?;
+    finish_http_response_body(&mut reader, final_url, head, limits, cancel)
+}
+
+/// Parses a complete bounded HTTP/1.1 response from an in-memory byte slice.
+pub fn parse_http_response_bytes(
+    bytes: &[u8],
+    final_url: ParsedUrl,
+    limits: &ResourceLimits,
+) -> Result<HttpResponse, LumenError> {
+    parse_http_response_stream(bytes, final_url, limits)
+}
+
+/// Decompresses an RFC 1952 gzip payload while enforcing `max_output` against gzip bombs.
+pub fn decode_gzip_bounded(compressed: &[u8], max_output: usize) -> Result<Vec<u8>, LumenError> {
+    if compressed.len() < 18 {
+        return Err(net_error(
+            ErrorTier::Medium,
+            "GZIP_INVALID",
+            "gzip stream is shorter than minimum 18-byte RFC 1952 envelope",
+        ));
+    }
+    if compressed[0] != 0x1F || compressed[1] != 0x8B {
+        return Err(net_error(
+            ErrorTier::Medium,
+            "GZIP_INVALID",
+            "invalid gzip magic header bytes",
+        ));
+    }
+    if compressed[2] != 8 {
+        return Err(net_error(
+            ErrorTier::Medium,
+            "GZIP_INVALID",
+            format!("unsupported gzip compression method {}", compressed[2]),
+        ));
+    }
+
+    let flags = compressed[3];
+    if (flags & GZIP_FLAG_RESERVED_MASK) != 0 {
+        return Err(net_error(
+            ErrorTier::Medium,
+            "GZIP_INVALID",
+            "invalid reserved gzip header flags set",
+        ));
+    }
+
+    let _ftext = (flags & GZIP_FLAG_FTEXT) != 0;
+    let trailer_start = compressed.len() - 8;
+    let mut pos = 10usize;
+
+    if (flags & GZIP_FLAG_FEXTRA) != 0 {
+        if pos + 2 > trailer_start {
+            return Err(net_error(
+                ErrorTier::Medium,
+                "GZIP_INVALID",
+                "truncated gzip FEXTRA length",
+            ));
+        }
+        let xlen = u16::from_le_bytes([compressed[pos], compressed[pos + 1]]) as usize;
+        pos += 2;
+        let Some(next) = pos.checked_add(xlen) else {
+            return Err(net_error(
+                ErrorTier::Medium,
+                "GZIP_INVALID",
+                "gzip FEXTRA length overflow",
+            ));
+        };
+        if next > trailer_start {
+            return Err(net_error(
+                ErrorTier::Medium,
+                "GZIP_INVALID",
+                "truncated gzip FEXTRA payload",
+            ));
+        }
+        pos = next;
+    }
+
+    if (flags & GZIP_FLAG_FNAME) != 0 {
+        pos = skip_gzip_c_string(compressed, pos, trailer_start, "FNAME")?;
+    }
+
+    if (flags & GZIP_FLAG_FCOMMENT) != 0 {
+        pos = skip_gzip_c_string(compressed, pos, trailer_start, "FCOMMENT")?;
+    }
+
+    if (flags & GZIP_FLAG_FHCRC) != 0 {
+        if pos + 2 > trailer_start {
+            return Err(net_error(
+                ErrorTier::Medium,
+                "GZIP_INVALID",
+                "truncated gzip FHCRC field",
+            ));
+        }
+        let expected_hcrc = u16::from_le_bytes([compressed[pos], compressed[pos + 1]]);
+        let actual_hcrc = (ieee_crc32(&compressed[..pos]) & 0xFFFF) as u16;
+        if actual_hcrc != expected_hcrc {
+            return Err(net_error(
+                ErrorTier::Medium,
+                "GZIP_INVALID",
+                format!(
+                    "gzip header CRC16 mismatch: expected 0x{expected_hcrc:04x}, got 0x{actual_hcrc:04x}"
+                ),
+            ));
+        }
+        pos += 2;
+    }
+
+    let deflate_payload = &compressed[pos..trailer_start];
+    let decompressed = inflate_raw_deflate_bounded(deflate_payload, max_output).map_err(|err| {
+        if err.code == "DEFLATE_BOMB_GUARD" {
+            net_error(
+                ErrorTier::Medium,
+                LimitKind::HttpBodyBytes.as_str(),
+                format!("decompressed gzip body exceeds HTTP body limit ({max_output} bytes)"),
+            )
+        } else {
+            net_error(
+                ErrorTier::Medium,
+                "GZIP_DEFLATE_FAILED",
+                format!("gzip DEFLATE stream failed: {}", err.message),
+            )
+        }
+    })?;
+
+    let expected_crc = u32::from_le_bytes([
+        compressed[trailer_start],
+        compressed[trailer_start + 1],
+        compressed[trailer_start + 2],
+        compressed[trailer_start + 3],
+    ]);
+    let actual_crc = ieee_crc32(&decompressed);
+    if actual_crc != expected_crc {
+        return Err(net_error(
+            ErrorTier::Medium,
+            "GZIP_CRC_MISMATCH",
+            format!("gzip CRC32 mismatch: expected 0x{expected_crc:08x}, got 0x{actual_crc:08x}"),
+        ));
+    }
+
+    let expected_isize = u32::from_le_bytes([
+        compressed[trailer_start + 4],
+        compressed[trailer_start + 5],
+        compressed[trailer_start + 6],
+        compressed[trailer_start + 7],
+    ]);
+    let actual_isize = (decompressed.len() & 0xFFFF_FFFF) as u32;
+    if actual_isize != expected_isize {
+        return Err(net_error(
+            ErrorTier::Medium,
+            "GZIP_ISIZE_MISMATCH",
+            format!("gzip ISIZE mismatch: expected {expected_isize}, got {actual_isize}"),
+        ));
+    }
+
+    Ok(decompressed)
+}
+
+fn skip_gzip_c_string(
+    data: &[u8],
+    start: usize,
+    limit: usize,
+    field: &'static str,
+) -> Result<usize, LumenError> {
+    let slice = &data[start..limit];
+    let Some(nul_rel) = slice.iter().position(|&b| b == 0) else {
+        return Err(net_error(
+            ErrorTier::Medium,
+            "GZIP_INVALID",
+            format!("unterminated gzip {field} header string"),
+        ));
+    };
+    Ok(start + nul_rel + 1)
+}
+
+fn decode_deflate_bounded(compressed: &[u8], max_output: usize) -> Result<Vec<u8>, LumenError> {
+    match inflate_zlib_bounded(compressed, max_output) {
+        Ok(out) => Ok(out),
+        Err(zlib_err) if zlib_err.code == "DEFLATE_BOMB_GUARD" => Err(net_error(
+            ErrorTier::Medium,
+            LimitKind::HttpBodyBytes.as_str(),
+            format!("decompressed deflate body exceeds HTTP body limit ({max_output} bytes)"),
+        )),
+        Err(_) => inflate_raw_deflate_bounded(compressed, max_output).map_err(|raw_err| {
+            if raw_err.code == "DEFLATE_BOMB_GUARD" {
+                net_error(
+                    ErrorTier::Medium,
+                    LimitKind::HttpBodyBytes.as_str(),
+                    format!(
+                        "decompressed deflate body exceeds HTTP body limit ({max_output} bytes)"
+                    ),
+                )
+            } else {
+                net_error(
+                    ErrorTier::Medium,
+                    "DEFLATE_ERROR",
+                    format!("HTTP deflate decompression failed: {}", raw_err.message),
+                )
+            }
+        }),
+    }
+}
+
+fn ieee_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+trait TimeoutControl {
+    fn set_io_timeouts(&mut self, read: Option<Duration>, write: Option<Duration>);
+}
+
+impl TimeoutControl for TcpStream {
+    fn set_io_timeouts(&mut self, read: Option<Duration>, write: Option<Duration>) {
+        let _ = TcpStream::set_read_timeout(self, read);
+        let _ = TcpStream::set_write_timeout(self, write);
+    }
+}
+
+impl TimeoutControl for rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
+    fn set_io_timeouts(&mut self, read: Option<Duration>, write: Option<Duration>) {
+        let _ = self.sock.set_read_timeout(read);
+        let _ = self.sock.set_write_timeout(write);
+    }
+}
+
+struct TimedCancelStream<'a, S> {
+    inner: S,
+    deadline: Instant,
+    cancel: Option<&'a CancellationToken>,
+}
+
+impl<S: Read + TimeoutControl> Read for TimedCancelStream<'_, S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(std::io::Error::new(
+                    ErrorKind::ConnectionAborted,
+                    "fetch cancelled",
+                ));
+            }
+
+            let now = Instant::now();
+            if now >= self.deadline {
+                return Err(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    "transfer deadline exceeded",
+                ));
+            }
+
+            let remaining = self.deadline.saturating_duration_since(now);
+            let slice = if self.cancel.is_some() {
+                remaining.min(CANCEL_POLL_INTERVAL)
+            } else {
+                remaining
+            };
+            let timeout = slice.max(Duration::from_millis(1));
+            self.inner.set_io_timeouts(Some(timeout), None);
+
+            match self.inner.read(buf) {
+                Ok(n) => {
+                    if self.cancel.is_some_and(CancellationToken::is_cancelled) {
+                        return Err(std::io::Error::new(
+                            ErrorKind::ConnectionAborted,
+                            "fetch cancelled",
+                        ));
+                    }
+                    if Instant::now() >= self.deadline {
+                        return Err(std::io::Error::new(
+                            ErrorKind::TimedOut,
+                            "transfer deadline exceeded",
+                        ));
+                    }
+                    return Ok(n);
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+}
+
+fn connect_tcp_bounded(
+    url: &ParsedUrl,
+    limits: &ResourceLimits,
+    cancel: Option<&CancellationToken>,
+) -> Result<TcpStream, LumenError> {
+    check_cancelled(cancel)?;
+    let port = url.effective_port().ok_or_else(|| {
+        net_error(
+            ErrorTier::Medium,
+            "FILE_URL_REQUIRES_LOCAL_READER",
+            "network fetch requires an HTTP or HTTPS port",
+        )
+    })?;
+
+    let addrs: Vec<SocketAddr> = (url.socket_host(), port)
+        .to_socket_addrs()
+        .map_err(|err| {
+            net_error(
+                ErrorTier::Medium,
+                "NET_DNS_FAILED",
+                format!("DNS resolution failed for '{}': {err}", url.host()),
+            )
+        })?
+        .collect();
+
+    if addrs.is_empty() {
+        return Err(net_error(
+            ErrorTier::Medium,
+            "NET_DNS_FAILED",
+            format!("DNS resolution returned no addresses for '{}'", url.host()),
+        ));
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(limits.net_connect_timeout_ms);
+    let mut saw_timeout = false;
+    let mut last_err = None;
+
+    for addr in addrs {
+        check_cancelled(cancel)?;
+        let now = Instant::now();
+        if now >= deadline {
+            saw_timeout = true;
+            break;
+        }
+        let remaining = deadline
+            .saturating_duration_since(now)
+            .max(Duration::from_millis(1));
+        match TcpStream::connect_timeout(&addr, remaining) {
+            Ok(stream) => {
+                check_cancelled(cancel)?;
+                return Ok(stream);
+            }
+            Err(err) => {
+                if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                    saw_timeout = true;
+                }
+                last_err = Some(err);
+            }
+        }
+    }
+
+    check_cancelled(cancel)?;
+    if saw_timeout {
+        return Err(net_error(
+            ErrorTier::Medium,
+            "NET_TIMEOUT",
+            format!("TCP connection timed out for '{}'", url.host()),
+        ));
+    }
+
+    let detail = last_err
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "no reachable address".to_string());
+    Err(net_error(
+        ErrorTier::Medium,
+        "NET_CONNECT_FAILED",
+        format!("TCP connection failed for '{}': {detail}", url.host()),
+    ))
+}
+
+fn write_http_get_request<S: Write + TimeoutControl>(
+    stream: &mut S,
+    url: &ParsedUrl,
+    deadline: Instant,
+    cancel: Option<&CancellationToken>,
+) -> Result<(), LumenError> {
+    check_cancelled(cancel)?;
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(net_error(
+            ErrorTier::Medium,
+            "NET_TIMEOUT",
+            "HTTP request deadline exceeded before sending request",
+        ));
+    }
+    let remaining = deadline
+        .saturating_duration_since(now)
+        .max(Duration::from_millis(1));
+    stream.set_io_timeouts(None, Some(remaining));
+
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Lumen/0.3.0\r\nAccept: */*\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n",
+        url.path_and_query(),
+        url.http_host_header()
+    );
+
+    let write_res = stream
+        .write_all(request.as_bytes())
+        .and_then(|()| stream.flush());
+    if let Err(err) = write_res {
+        check_cancelled(cancel)?;
+        if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+            return Err(net_error(
+                ErrorTier::Medium,
+                "NET_TIMEOUT",
+                "HTTP request write timed out",
+            ));
+        }
+        return Err(net_error(
+            ErrorTier::Medium,
+            "NET_WRITE_FAILED",
+            format!("failed writing HTTP request: {err}"),
+        ));
+    }
+
+    check_cancelled(cancel)?;
+    Ok(())
+}
+
+struct ParsedHead {
+    status: u16,
+    headers: Vec<(String, String)>,
+    leftover: Vec<u8>,
+}
+
+fn parse_http_headers_from_stream<R: Read>(
+    reader: &mut R,
+    limits: &ResourceLimits,
+    cancel: Option<&CancellationToken>,
+) -> Result<ParsedHead, LumenError> {
+    let max_header_bytes = limits.max_http_header_bytes;
+    let mut buf = Vec::with_capacity(max_header_bytes.min(4096));
+    let mut scratch = [0u8; 4096];
+
+    let (head_end, header_bytes_used) = loop {
+        check_cancelled(cancel)?;
+        if let Some(pos) = find_crlf_crlf(&buf) {
+            let total_head_bytes = pos + 4;
+            if total_head_bytes > max_header_bytes {
+                return Err(limit_error(
+                    LimitKind::HttpHeaderBytes,
+                    total_head_bytes,
+                    max_header_bytes,
+                ));
+            }
+            break (pos, total_head_bytes);
+        }
+
+        if buf.len() > max_header_bytes {
+            return Err(limit_error(
+                LimitKind::HttpHeaderBytes,
+                buf.len(),
+                max_header_bytes,
+            ));
+        }
+
+        let to_read = (max_header_bytes + 1)
+            .saturating_sub(buf.len())
+            .min(scratch.len())
+            .max(1);
+        let n = read_stream_chunk(reader, &mut scratch[..to_read], cancel)?;
+        if n == 0 {
+            return Err(net_error(
+                ErrorTier::Medium,
+                "HTTP_MALFORMED_RESPONSE",
+                "unexpected EOF while reading HTTP response headers",
+            ));
+        }
+        buf.extend_from_slice(&scratch[..n]);
+    };
+
+    let leftover = buf.split_off(header_bytes_used);
+    buf.truncate(head_end);
+
+    let head_str = std::str::from_utf8(&buf).map_err(|_| {
+        net_error(
+            ErrorTier::Medium,
+            "HTTP_MALFORMED_RESPONSE",
+            "HTTP response headers are not valid UTF-8",
+        )
+    })?;
+
+    let mut lines = head_str.split("\r\n");
+    let status_line = lines.next().ok_or_else(|| {
+        net_error(
+            ErrorTier::Medium,
+            "HTTP_MALFORMED_RESPONSE",
+            "missing HTTP status line",
+        )
+    })?;
+    let status = parse_status_line(status_line)?;
+
+    let mut header_count = BudgetCounter::new(LimitKind::HttpHeaders, limits.max_http_headers);
+    let mut headers = Vec::new();
+    for line in lines {
+        header_count.step().map_err(|violation| {
+            record(
+                ErrorTier::Medium,
+                Subsystem::Net,
+                violation.kind.as_str(),
+                violation.to_string(),
+            )
+        })?;
+        let (name, value) = parse_header_line(line)?;
+        headers.push((name, value));
+    }
+
+    Ok(ParsedHead {
+        status,
+        headers,
+        leftover,
+    })
+}
+
+fn find_crlf_crlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn parse_status_line(line: &str) -> Result<u16, LumenError> {
+    let rest = line
+        .strip_prefix("HTTP/1.1 ")
+        .or_else(|| line.strip_prefix("HTTP/1.0 "))
+        .ok_or_else(|| {
+            net_error(
+                ErrorTier::Medium,
+                "HTTP_MALFORMED_RESPONSE",
+                "invalid or unsupported HTTP response version",
+            )
+        })?;
+
+    let code_str = rest.split(' ').next().unwrap_or("");
+    if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(net_error(
+            ErrorTier::Medium,
+            "HTTP_MALFORMED_RESPONSE",
+            "invalid HTTP status code",
+        ));
+    }
+
+    let status: u16 = code_str.parse().map_err(|_| {
+        net_error(
+            ErrorTier::Medium,
+            "HTTP_MALFORMED_RESPONSE",
+            "failed to parse HTTP status code",
+        )
+    })?;
+    if !(100..=599).contains(&status) {
+        return Err(net_error(
+            ErrorTier::Medium,
+            "HTTP_MALFORMED_RESPONSE",
+            format!("HTTP status code {status} out of range"),
+        ));
+    }
+    Ok(status)
+}
+
+fn parse_header_line(line: &str) -> Result<(String, String), LumenError> {
+    let Some((raw_name, raw_value)) = line.split_once(':') else {
+        return Err(net_error(
+            ErrorTier::Medium,
+            "HTTP_MALFORMED_RESPONSE",
+            "malformed HTTP header line missing ':'",
+        ));
+    };
+
+    if raw_name.is_empty() || !raw_name.bytes().all(is_valid_header_name_byte) {
+        return Err(net_error(
+            ErrorTier::Medium,
+            "HTTP_MALFORMED_RESPONSE",
+            "invalid HTTP header name",
+        ));
+    }
+
+    let value = raw_value.trim_matches(|c| c == ' ' || c == '\t');
+    if value.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+        let label = if is_sensitive_header(raw_name) {
+            format!("{raw_name}: [REDACTED]")
+        } else {
+            raw_name.to_string()
+        };
+        return Err(net_error(
+            ErrorTier::Medium,
+            "HTTP_MALFORMED_RESPONSE",
+            format!("invalid control byte in HTTP header '{label}'"),
+        ));
+    }
+
+    Ok((raw_name.to_string(), value.to_string()))
+}
+
+const fn is_valid_header_name_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn is_sensitive_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("cookie")
+        || name.eq_ignore_ascii_case("set-cookie")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+}
+
+fn finish_http_response_body<R: Read>(
+    reader: &mut R,
+    final_url: ParsedUrl,
+    head: ParsedHead,
+    limits: &ResourceLimits,
+    cancel: Option<&CancellationToken>,
+) -> Result<HttpResponse, LumenError> {
+    let body_encoding = determine_body_framing(head.status, &head.headers, limits)?;
+    let mut body_reader = BufferedBodyReader {
+        buf: head.leftover,
+        pos: 0,
+        reader,
+        cancel,
+    };
+
+    let raw_body = match body_encoding {
+        BodyFraming::Empty => {
+            return Ok(HttpResponse {
+                final_url,
+                status: head.status,
+                headers: head.headers,
+                body: Vec::new(),
+            });
+        }
+        BodyFraming::Chunked => read_chunked_body(&mut body_reader, limits, head.headers.len())?,
+        BodyFraming::ContentLength(len) => body_reader.read_exact_bounded(len)?,
+        BodyFraming::UntilEof => body_reader.read_to_end_bounded(limits.max_http_body_bytes)?,
+    };
+
+    let decoded_body = apply_content_encoding(&head.headers, raw_body, limits.max_http_body_bytes)?;
+
+    Ok(HttpResponse {
+        final_url,
+        status: head.status,
+        headers: head.headers,
+        body: decoded_body,
+    })
+}
+
+enum BodyFraming {
+    Empty,
+    Chunked,
+    ContentLength(usize),
+    UntilEof,
+}
+
+fn determine_body_framing(
+    status: u16,
+    headers: &[(String, String)],
+    limits: &ResourceLimits,
+) -> Result<BodyFraming, LumenError> {
+    if status == 204 || status == 304 || (100..=199).contains(&status) {
+        return Ok(BodyFraming::Empty);
+    }
+
+    let mut is_chunked = false;
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            let codings: Vec<&str> = value
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if codings.len() != 1 || !codings[0].eq_ignore_ascii_case("chunked") {
+                return Err(net_error(
+                    ErrorTier::Medium,
+                    "HTTP_UNSUPPORTED_TRANSFER_ENCODING",
+                    "unsupported HTTP Transfer-Encoding",
+                ));
+            }
+            is_chunked = true;
+        }
+    }
+
+    if is_chunked {
+        return Ok(BodyFraming::Chunked);
+    }
+
+    let mut content_length: Option<usize> = None;
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("content-length") {
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(net_error(
+                    ErrorTier::Medium,
+                    "HTTP_MALFORMED_RESPONSE",
+                    "invalid Content-Length header",
+                ));
+            }
+            let parsed = value.parse::<usize>().map_err(|_| {
+                limit_error(
+                    LimitKind::HttpBodyBytes,
+                    usize::MAX,
+                    limits.max_http_body_bytes,
+                )
+            })?;
+            if let Some(prev) = content_length {
+                if prev != parsed {
+                    return Err(net_error(
+                        ErrorTier::Medium,
+                        "HTTP_MALFORMED_RESPONSE",
+                        "conflicting Content-Length headers in response",
+                    ));
+                }
+            }
+            content_length = Some(parsed);
+        }
+    }
+
+    if let Some(len) = content_length {
+        check_limit(LimitKind::HttpBodyBytes, len, limits.max_http_body_bytes).map_err(
+            |violation| {
+                record(
+                    ErrorTier::Medium,
+                    Subsystem::Net,
+                    violation.kind.as_str(),
+                    violation.to_string(),
+                )
+            },
+        )?;
+        return Ok(BodyFraming::ContentLength(len));
+    }
+
+    Ok(BodyFraming::UntilEof)
+}
+
+fn read_chunked_body<R: Read>(
+    reader: &mut BufferedBodyReader<'_, R>,
+    limits: &ResourceLimits,
+    initial_header_count: usize,
+) -> Result<Vec<u8>, LumenError> {
+    let mut body = Vec::new();
+    let mut body_budget = BudgetCounter::new(LimitKind::HttpBodyBytes, limits.max_http_body_bytes);
+    let max_line_bytes = limits.max_http_header_bytes.min(4096);
+
+    loop {
+        check_cancelled(reader.cancel)?;
+        let size_line = reader.read_crlf_line_bounded(max_line_bytes)?;
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(net_error(
+                ErrorTier::Medium,
+                "HTTP_MALFORMED_CHUNK",
+                "invalid HTTP chunk size line",
+            ));
+        }
+        let chunk_size = usize::from_str_radix(hex_part, 16).map_err(|_| {
+            limit_error(
+                LimitKind::HttpBodyBytes,
+                usize::MAX,
+                limits.max_http_body_bytes,
+            )
+        })?;
+
+        if chunk_size == 0 {
+            let mut trailer_bytes = 0usize;
+            let mut trailer_count = initial_header_count;
+            loop {
+                check_cancelled(reader.cancel)?;
+                let remaining_bytes = limits.max_http_header_bytes.saturating_sub(trailer_bytes);
+                let line = reader
+                    .read_crlf_line_bounded(remaining_bytes)
+                    .map_err(|err| {
+                        if err.code == "HTTP_MALFORMED_CHUNK" {
+                            limit_error(
+                                LimitKind::HttpHeaderBytes,
+                                limits.max_http_header_bytes.saturating_add(1),
+                                limits.max_http_header_bytes,
+                            )
+                        } else {
+                            err
+                        }
+                    })?;
+                if line.is_empty() {
+                    break;
+                }
+                trailer_bytes = trailer_bytes.saturating_add(line.len() + 2);
+                if trailer_bytes > limits.max_http_header_bytes {
+                    return Err(limit_error(
+                        LimitKind::HttpHeaderBytes,
+                        trailer_bytes,
+                        limits.max_http_header_bytes,
+                    ));
+                }
+                trailer_count += 1;
+                if trailer_count > limits.max_http_headers {
+                    return Err(limit_error(
+                        LimitKind::HttpHeaders,
+                        trailer_count,
+                        limits.max_http_headers,
+                    ));
+                }
+                let _ = parse_header_line(&line)?;
+            }
+            break;
+        }
+
+        body_budget.consume(chunk_size).map_err(|violation| {
+            record(
+                ErrorTier::Medium,
+                Subsystem::Net,
+                violation.kind.as_str(),
+                violation.to_string(),
+            )
+        })?;
+
+        reader.append_exact_into(&mut body, chunk_size)?;
+        reader.expect_crlf()?;
+    }
+
+    Ok(body)
+}
+
+fn apply_content_encoding(
+    headers: &[(String, String)],
+    mut data: Vec<u8>,
+    max_body_bytes: usize,
+) -> Result<Vec<u8>, LumenError> {
+    let mut encodings = Vec::new();
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("content-encoding") {
+            for part in value.split(',') {
+                let token = part.trim().to_ascii_lowercase();
+                if !token.is_empty() && token != "identity" {
+                    encodings.push(token);
+                }
+            }
+        }
+    }
+
+    for enc in encodings.into_iter().rev() {
+        data = match enc.as_str() {
+            "gzip" | "x-gzip" => decode_gzip_bounded(&data, max_body_bytes)?,
+            "deflate" => decode_deflate_bounded(&data, max_body_bytes)?,
+            other => {
+                return Err(net_error(
+                    ErrorTier::Medium,
+                    "UNSUPPORTED_CONTENT_ENCODING",
+                    format!("unsupported Content-Encoding '{other}'"),
+                ));
+            }
+        };
+    }
+
+    Ok(data)
+}
+
+struct BufferedBodyReader<'a, R> {
+    buf: Vec<u8>,
+    pos: usize,
+    reader: &'a mut R,
+    cancel: Option<&'a CancellationToken>,
+}
+
+impl<R: Read> BufferedBodyReader<'_, R> {
+    fn remaining_buffered(&self) -> &[u8] {
+        &self.buf[self.pos..]
+    }
+
+    fn read_exact_bounded(&mut self, len: usize) -> Result<Vec<u8>, LumenError> {
+        let mut out = Vec::with_capacity(len.min(64 * 1024));
+        self.append_exact_into(&mut out, len)?;
+        Ok(out)
+    }
+
+    fn append_exact_into(
+        &mut self,
+        dst: &mut Vec<u8>,
+        mut needed: usize,
+    ) -> Result<(), LumenError> {
+        let avail = self.remaining_buffered().len();
+        if avail > 0 {
+            let take = avail.min(needed);
+            dst.extend_from_slice(&self.buf[self.pos..self.pos + take]);
+            self.pos += take;
+            needed -= take;
+        }
+
+        let mut scratch = [0u8; 8192];
+        while needed > 0 {
+            check_cancelled(self.cancel)?;
+            let want = needed.min(scratch.len());
+            let n = read_stream_chunk(self.reader, &mut scratch[..want], self.cancel)?;
+            if n == 0 {
+                return Err(net_error(
+                    ErrorTier::Medium,
+                    "HTTP_TRUNCATED_BODY",
+                    "unexpected EOF before receiving full HTTP body",
+                ));
+            }
+            dst.extend_from_slice(&scratch[..n]);
+            needed -= n;
+        }
+        Ok(())
+    }
+
+    fn read_to_end_bounded(&mut self, max_bytes: usize) -> Result<Vec<u8>, LumenError> {
+        let buffered = self.remaining_buffered();
+        if buffered.len() > max_bytes {
+            return Err(limit_error(
+                LimitKind::HttpBodyBytes,
+                buffered.len(),
+                max_bytes,
+            ));
+        }
+
+        let mut out = Vec::with_capacity(buffered.len().min(64 * 1024));
+        out.extend_from_slice(buffered);
+        self.pos = self.buf.len();
+
+        let mut scratch = [0u8; 8192];
+        loop {
+            check_cancelled(self.cancel)?;
+            let n = read_stream_chunk(self.reader, &mut scratch, self.cancel)?;
+            if n == 0 {
+                break;
+            }
+            let next_len = out.len().saturating_add(n);
+            if next_len > max_bytes {
+                return Err(limit_error(LimitKind::HttpBodyBytes, next_len, max_bytes));
+            }
+            out.extend_from_slice(&scratch[..n]);
+        }
+
+        Ok(out)
+    }
+
+    fn read_crlf_line_bounded(&mut self, max_line_bytes: usize) -> Result<String, LumenError> {
+        let mut scratch = [0u8; 1024];
+        loop {
+            check_cancelled(self.cancel)?;
+            let slice = self.remaining_buffered();
+            if let Some(crlf_rel) = slice.windows(2).position(|w| w == b"\r\n") {
+                if crlf_rel > max_line_bytes {
+                    return Err(net_error(
+                        ErrorTier::Medium,
+                        "HTTP_MALFORMED_CHUNK",
+                        "HTTP chunk line exceeds maximum bound",
+                    ));
+                }
+                let line_bytes = &self.buf[self.pos..self.pos + crlf_rel];
+                let line = std::str::from_utf8(line_bytes)
+                    .map_err(|_| {
+                        net_error(
+                            ErrorTier::Medium,
+                            "HTTP_MALFORMED_CHUNK",
+                            "HTTP chunk line is not valid UTF-8",
+                        )
+                    })?
+                    .to_string();
+                self.pos += crlf_rel + 2;
+                return Ok(line);
+            }
+
+            if slice.len() > max_line_bytes {
+                return Err(net_error(
+                    ErrorTier::Medium,
+                    "HTTP_MALFORMED_CHUNK",
+                    "HTTP chunk line exceeds maximum bound",
+                ));
+            }
+
+            if self.pos > 0 {
+                self.buf.drain(..self.pos);
+                self.pos = 0;
+            }
+
+            let max_read = (max_line_bytes + 2)
+                .saturating_sub(self.buf.len())
+                .min(scratch.len())
+                .max(1);
+            let n = read_stream_chunk(self.reader, &mut scratch[..max_read], self.cancel)?;
+            if n == 0 {
+                return Err(net_error(
+                    ErrorTier::Medium,
+                    "HTTP_TRUNCATED_BODY",
+                    "unexpected EOF inside chunked HTTP body",
+                ));
+            }
+            self.buf.extend_from_slice(&scratch[..n]);
+        }
+    }
+
+    fn expect_crlf(&mut self) -> Result<(), LumenError> {
+        let mut crlf = Vec::with_capacity(2);
+        self.append_exact_into(&mut crlf, 2)?;
+        if crlf.as_slice() != b"\r\n" {
+            return Err(net_error(
+                ErrorTier::Medium,
+                "HTTP_MALFORMED_CHUNK",
+                "missing CRLF terminator after HTTP chunk payload",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn read_stream_chunk<R: Read>(
+    reader: &mut R,
+    buf: &mut [u8],
+    cancel: Option<&CancellationToken>,
+) -> Result<usize, LumenError> {
+    loop {
+        check_cancelled(cancel)?;
+        match reader.read(buf) {
+            Ok(n) => {
+                check_cancelled(cancel)?;
+                return Ok(n);
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => {
+                check_cancelled(cancel)?;
+                if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                    return Err(net_error(
+                        ErrorTier::Medium,
+                        "NET_TIMEOUT",
+                        "HTTP response read timed out",
+                    ));
+                }
+                return Err(net_error(
+                    ErrorTier::Medium,
+                    "HTTP_READ_FAILED",
+                    format!("HTTP response stream read failed: {err}"),
+                ));
+            }
+        }
+    }
+}
+
+fn check_cancelled(cancel: Option<&CancellationToken>) -> Result<(), LumenError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(net_error(
+            ErrorTier::Medium,
+            "FETCH_CANCELLED",
+            "HTTP fetch cancelled via cancellation token",
+        ));
+    }
+    Ok(())
+}
+
+fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+const fn is_redirect_status(status: u16) -> bool {
+    matches!(status, 301 | 302 | 303 | 307 | 308)
+}
+
+fn net_error(tier: ErrorTier, code: &'static str, detail: impl AsRef<str>) -> LumenError {
+    record(tier, Subsystem::Net, code, detail)
+}
+
+fn limit_error(kind: LimitKind, attempted: usize, limit: usize) -> LumenError {
+    record(
+        ErrorTier::Medium,
+        Subsystem::Net,
+        kind.as_str(),
+        format!("resource limit {kind} exceeded: attempted {attempted} (limit {limit})"),
+    )
+}

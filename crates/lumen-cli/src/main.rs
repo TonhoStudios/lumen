@@ -9,7 +9,9 @@ use std::process::ExitCode;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use lumen_engine::{fnv1a_64, render_html_to_png, NavigatorSession, RenderOptions};
+use lumen_engine::{
+    fnv1a_64, render_html_to_png, render_url_to_png, NavigatorSession, RenderOptions,
+};
 use lumen_error::{install_panic_hook, record, ErrorTier, ScopedThreadLogDir, Subsystem};
 use lumen_limits::ResourceLimits;
 use lumen_window::{NativeWindow, WindowBackend, WindowConfig};
@@ -250,28 +252,36 @@ fn parse_positive_usize(raw: &str, flag: &str) -> Result<usize, String> {
     Ok(val)
 }
 
-fn run_render(input: &str, output: &str, width: u32, height: u32) -> Result<(), String> {
-    let html = match fs::read_to_string(input) {
-        Ok(text) => text,
-        Err(err) => {
-            let recorded = record(
-                ErrorTier::Medium,
-                Subsystem::Cli,
-                "CLI_READ_FAILED",
-                format!("failed to read input HTML: {err}"),
-            );
-            return Err(format!("cannot read '{input}': {recorded}"));
-        }
-    };
+fn looks_like_url(input: &str) -> bool {
+    let lower = input.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("file://")
+}
 
+fn run_render(input: &str, output: &str, width: u32, height: u32) -> Result<(), String> {
     let options = RenderOptions {
         width,
         height,
         limits: ResourceLimits::default(),
     };
-    let rendered = match render_html_to_png(&html, &options) {
-        Ok(out) => out,
-        Err(err) => return Err(format!("failed to render '{input}': {err}")),
+    let rendered = if looks_like_url(input) {
+        render_url_to_png(input, &options)
+            .map_err(|err| format!("failed to render '{input}': {err}"))?
+    } else {
+        let html = match fs::read_to_string(input) {
+            Ok(text) => text,
+            Err(err) => {
+                let recorded = record(
+                    ErrorTier::Medium,
+                    Subsystem::Cli,
+                    "CLI_READ_FAILED",
+                    format!("failed to read input HTML: {err}"),
+                );
+                return Err(format!("cannot read '{input}': {recorded}"));
+            }
+        };
+
+        render_html_to_png(&html, &options)
+            .map_err(|err| format!("failed to render '{input}': {err}"))?
     };
 
     if let Err(err) = fs::write(output, &rendered.png_data) {
@@ -306,10 +316,17 @@ fn run_open(input: &str, width: u32, height: u32) -> Result<(), String> {
         limits,
     };
     let mut session = NavigatorSession::new(options);
-    let initial = session
-        .load_file(input)
-        .map_err(|err| format!("failed to open '{input}': {err}"))?
-        .clone();
+    let initial = if looks_like_url(input) {
+        session
+            .load_url(input)
+            .map_err(|err| format!("failed to open '{input}': {err}"))?
+            .clone()
+    } else {
+        session
+            .load_file(input)
+            .map_err(|err| format!("failed to open '{input}': {err}"))?
+            .clone()
+    };
 
     let mut window = NativeWindow::open(WindowConfig {
         title: format!("Lumen — {}", session.current_label()),
@@ -725,8 +742,8 @@ fn print_help() {
         "lumen-cli {VERSION} — Lumen rendering, window viewer & benchmark tool
 
 USAGE:
-  lumen-cli render <input.html> <output.png> [--width <W>] [--height <H>]
-  lumen-cli open <input.html> [--width <W>] [--height <H>]
+  lumen-cli render <input.html|url> <output.png> [--width <W>] [--height <H>]
+  lumen-cli open <input.html|url> [--width <W>] [--height <H>]
   lumen-cli bench [--iterations <N>] [--width <W>] [--height <H>]
   lumen-cli --help | -h
   lumen-cli --version | -V"
@@ -785,6 +802,13 @@ mod tests {
         );
         assert!(parse_cli_args(&vec_args(&["open"])).is_err());
         assert!(parse_cli_args(&vec_args(&["open", "a.html", "--unknown"])).is_err());
+
+        assert!(looks_like_url("https://example.com/a.html"));
+        assert!(looks_like_url("http://127.0.0.1:8080/"));
+        assert!(looks_like_url("HTTP://localhost/index.html"));
+        assert!(looks_like_url("file:///tmp/a.html"));
+        assert!(!looks_like_url("tests/reftests/01_box_model.html"));
+        assert!(!looks_like_url(r"C:\webmotor\index.html"));
     }
 
     #[test]

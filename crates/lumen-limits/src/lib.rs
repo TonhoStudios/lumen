@@ -67,6 +67,22 @@ pub struct ResourceLimits {
     pub max_images_per_document: usize,
     /// Maximum number of navigation history entries stored per session.
     pub max_history_entries: usize,
+    /// Maximum URL byte length accepted by the parser and network client.
+    pub max_url_bytes: usize,
+    /// Maximum cumulative HTTP response header bytes accepted per response.
+    pub max_http_header_bytes: usize,
+    /// Maximum number of HTTP response header lines accepted per response.
+    pub max_http_headers: usize,
+    /// Maximum HTTP response body bytes (compressed and decompressed) accepted per fetch.
+    pub max_http_body_bytes: usize,
+    /// Maximum number of HTTP redirects followed for a single request.
+    pub max_redirects: usize,
+    /// Maximum number of external subresources (stylesheets, images) loaded per document.
+    pub max_subresources_per_document: usize,
+    /// TCP/TLS connection establishment timeout in milliseconds.
+    pub net_connect_timeout_ms: u64,
+    /// Socket read/total transfer timeout in milliseconds.
+    pub net_read_timeout_ms: u64,
 }
 
 impl Default for ResourceLimits {
@@ -101,6 +117,14 @@ impl Default for ResourceLimits {
             max_image_bytes: 64 * 1024 * 1024,
             max_images_per_document: 128,
             max_history_entries: 64,
+            max_url_bytes: 4_096,
+            max_http_header_bytes: 64 * 1024,
+            max_http_headers: 128,
+            max_http_body_bytes: 8 * 1024 * 1024,
+            max_redirects: 5,
+            max_subresources_per_document: 128,
+            net_connect_timeout_ms: 5_000,
+            net_read_timeout_ms: 10_000,
         }
     }
 }
@@ -139,6 +163,14 @@ impl ResourceLimits {
             max_image_bytes: 4 * 1024 * 1024,
             max_images_per_document: 16,
             max_history_entries: 16,
+            max_url_bytes: 512,
+            max_http_header_bytes: 8 * 1024,
+            max_http_headers: 32,
+            max_http_body_bytes: 128 * 1024,
+            max_redirects: 3,
+            max_subresources_per_document: 16,
+            net_connect_timeout_ms: 500,
+            net_read_timeout_ms: 500,
         }
     }
 
@@ -257,6 +289,12 @@ pub enum LimitKind {
     ImageBytes,
     ImagesPerDocument,
     HistoryEntries,
+    UrlBytes,
+    HttpHeaderBytes,
+    HttpHeaders,
+    HttpBodyBytes,
+    HttpRedirects,
+    SubresourcesPerDocument,
 }
 
 impl LimitKind {
@@ -293,6 +331,12 @@ impl LimitKind {
             Self::ImageBytes => "IMAGE_BYTES",
             Self::ImagesPerDocument => "IMAGES_PER_DOCUMENT",
             Self::HistoryEntries => "HISTORY_ENTRIES",
+            Self::UrlBytes => "URL_BYTES",
+            Self::HttpHeaderBytes => "HTTP_HEADER_BYTES",
+            Self::HttpHeaders => "HTTP_HEADERS",
+            Self::HttpBodyBytes => "HTTP_BODY_BYTES",
+            Self::HttpRedirects => "HTTP_REDIRECTS",
+            Self::SubresourcesPerDocument => "SUBRESOURCES_PER_DOCUMENT",
         }
     }
 }
@@ -503,6 +547,12 @@ mod tests {
             LimitKind::ImageBytes,
             LimitKind::ImagesPerDocument,
             LimitKind::HistoryEntries,
+            LimitKind::UrlBytes,
+            LimitKind::HttpHeaderBytes,
+            LimitKind::HttpHeaders,
+            LimitKind::HttpBodyBytes,
+            LimitKind::HttpRedirects,
+            LimitKind::SubresourcesPerDocument,
         ];
         for kind in kinds {
             assert!(!kind.as_str().is_empty());

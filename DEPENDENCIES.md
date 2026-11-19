@@ -4,50 +4,152 @@
 
 Lumen enforces a minimalist, security-audited dependency policy across all workspace crates:
 
-1. **Zero External Dependencies in Milestone 1 (M1) & Milestone 2 (M2):** The entire `0.1.0` and `0.2.0` stack — HTML parsing, DOM, CSS cascade, TrueType/OpenType font parsing, PNG (fixed/dynamic DEFLATE) and baseline JPEG decoding (`lumen-image`), layout, display list serialization, CPU 2D rasterization, PNG encoding, IPC framing, resource limits, error logging, and cross-platform native windowing (`lumen-window` over Win32 FFI on Windows and safe X11 over `UnixStream` on Linux) — is implemented solely on top of the Rust standard library (`std`).
-2. **CI Verification:** On-demand CI runs (`workflow_dispatch`) verify `Cargo.lock` and `cargo metadata` to ensure `0` external packages are introduced during Milestones 1 and 2.
-3. **Reference Only What Is Used:** Documentation, code comments, and manifest files never cite, list, or promote third-party libraries, tools, engines, or assets that are not actually adopted by Lumen.
-4. **Criteria for Future Milestones (M3–M5):** External crates may only be considered in future milestones when strictly justified (for example, audited TLS cryptography for network transport in **M3** or minimal OS sandboxing and GPU bindings in **M5** and future GPU work), and must remain isolated from `#![forbid(unsafe_code)]` core content crates whenever possible.
-5. **Mandatory Attribution & Licensing:** Whenever a third-party dependency, source file, font, dataset, or asset is adopted in a future milestone, this file (`DEPENDENCIES.md`) and any required `NOTICE` / license notices must be updated in the same change with exact author credits, version, license identifier, and copyright notices.
+1. **Zero External Dependencies in Milestones 1 & 2 (`0.1.0` & `0.2.0`) — Preserved Across `14` of `15` Crates in Milestone 3 (`0.3.0`):**
+   - All `14` non-network workspace crates (`lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-html`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-display`, `lumen-layout`, `lumen-raster-cpu`, `lumen-ipc`, `lumen-window`, `lumen-engine`, and `lumen-cli`) still declare **`0` external dependencies**.
+   - Every core/content/IPC/window crate (`lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-html`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-layout`, `lumen-display`, `lumen-raster-cpu`, `lumen-ipc`, `lumen-window`) operates purely on Rust `std` with **`0` direct or transitive external crates** in its dependency graph.
+2. **Boundary-Isolated TLS Adoption in Milestone 3 (`v0.3.0`):**
+   - Only **`lumen-net`** (`0.3.0`) adopts external dependencies (`rustls` and `webpki-roots`), keeping audited TLS 1.2/1.3 cryptography and Mozilla CA root certificates isolated strictly behind the network boundary and out of untrusted HTML, CSS, font, image, and layout parsers.
+   - `rustls` is configured minimally with `default-features = false, features = ["ring", "std", "tls12"]`.
+3. **CI Verification:** On-demand CI runs (`workflow_dispatch`) execute `cargo metadata --format-version 1 --locked` across both `ubuntu-latest` and `windows-latest` to prove that all `14` other workspace crates declare `0` external dependencies, all core/content/IPC/window crates have `0` transitive external dependencies, and external packages in `Cargo.lock` enter exclusively through `lumen-net`.
+4. **Reference Only What Is Used:** Documentation, manifests, and code comments reference **only** third-party crates actually adopted and locked in `Cargo.lock`.
+5. **Mandatory Attribution & Licensing:** Every adopted direct, transitive, and build-time dependency locked in `Cargo.lock` is listed below with its exact version, authors/maintainers, SPDX license identifier, and copyright/attribution notices from its upstream license files.
 
 ---
 
-## Current Dependencies — Milestone 1 (`0.1.0`) & Milestone 2 (`0.2.0`)
+## Dependency Overview — Milestone 3 (`0.3.0`)
 
-| Scope | External Crates | Runtime Dependency | Notes |
-| :--- | :---: | :--- | :--- |
-| Entire Workspace (`14` `lumen-*` crates) | **0** | Rust `std` only | Verified by CI via `Cargo.lock` and `cargo metadata --format-version 1 --locked` |
-
-### `unsafe` Isolation & Audit
-
-- `13` of the `14` workspace crates enforce `#![forbid(unsafe_code)]` (`0` `unsafe` blocks).
-- All `unsafe` code is isolated strictly in the **Win32 FFI backend of `lumen-window`** and documented/audited in [`UNSAFE_AUDIT.md`](UNSAFE_AUDIT.md).
-- On Linux, `lumen-window`'s X11 backend communicates directly over `std::os::unix::net::UnixStream` in **100% safe Rust** (`0` `unsafe` blocks, `0` external crates).
-
-### Internal Workspace Crates (`0` external transitive dependencies)
-
-- `lumen-limits` (`0.2.0`) — `std` only
-- `lumen-error` (`0.2.0`) — `lumen-limits`
-- `lumen-dom` (`0.2.0`) — `lumen-limits`, `lumen-error`
-- `lumen-html` (`0.2.0`) — `lumen-limits`, `lumen-error`, `lumen-dom`
-- `lumen-css` (`0.2.0`) — `lumen-limits`, `lumen-error`, `lumen-dom`
-- `lumen-font` (`0.2.0`) — `lumen-limits`, `lumen-error`
-- `lumen-image` (`0.2.0`) — `lumen-limits`, `lumen-error`
-- `lumen-display` (`0.2.0`) — `lumen-limits`, `lumen-error`
-- `lumen-layout` (`0.2.0`) — `lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-css`, `lumen-font`, `lumen-display`
-- `lumen-raster-cpu` (`0.2.0`) — `lumen-limits`, `lumen-error`, `lumen-display`, `lumen-font`
-- `lumen-ipc` (`0.2.0`) — `lumen-limits`, `lumen-error`, `lumen-display`
-- `lumen-window` (`0.2.0`) — `lumen-limits`, `lumen-error`, `lumen-display` (plus direct OS platform interface: Win32 FFI on Windows, X11 over `UnixStream` on Linux)
-- `lumen-engine` (`0.2.0`) — core `lumen-*` pipeline crates (decoupled from `lumen-window`)
-- `lumen-cli` (`0.2.0`) — `lumen-limits`, `lumen-error`, `lumen-engine`, `lumen-display`, `lumen-raster-cpu`, `lumen-window`
+| Scope | Direct External Crates | Transitive / Build External Crates | Notes |
+| :--- | :---: | :---: | :--- |
+| `14` Other Workspace Crates (`lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-html`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-display`, `lumen-layout`, `lumen-raster-cpu`, `lumen-ipc`, `lumen-window`, `lumen-engine`, `lumen-cli`) | **0** | **0** (core/content/IPC/window crates) | `std` only; OS windowing (`Win32` FFI and safe X11 over `UnixStream`) uses zero external crates |
+| `lumen-net` (`0.3.0`) | **2** (`rustls`, `webpki-roots`) | **24** (locked in `Cargo.lock`: `21` runtime/target + `3` build-time) | Audited TLS 1.2/1.3 (`rustls` + `ring`) and CCADB CA root anchors (`webpki-roots`), isolated from content crates |
 
 ---
 
-## Future Evaluation Policy (M3–M5)
+## Direct External Dependencies (`crates/lumen-net`)
 
-When later milestones evaluate adopting external components (such as audited TLS in **M3** or OS sandboxing bindings in **M5**), each candidate must pass:
+| Crate | Version | Authors / Maintainers | SPDX License | Repository | Purpose in `lumen-net` |
+| :--- | :---: | :--- | :--- | :--- | :--- |
+| `rustls` | `0.23.46` | Joseph Birr-Pixton and `rustls` Contributors | `Apache-2.0 OR ISC OR MIT` | `https://github.com/rustls/rustls` | Modern TLS 1.2 / 1.3 client transport (`default-features = false, features = ["ring", "std", "tls12"]`) with strict fail-closed certificate validation |
+| `webpki-roots` | `1.0.11` | `rustls` Project Contributors (data derived from Mozilla / Common CA Database) | `CDLA-Permissive-2.0` | `https://github.com/rustls/webpki-roots` | Compiled Mozilla CA trust anchor certificate store for Web PKI verification |
+
+---
+
+## Transitive Runtime & Target Dependencies (Locked via `lumen-net`)
+
+All transitive runtime and platform-conditional crates below enter `Cargo.lock` strictly through `lumen-net` (`rustls` + `webpki-roots`):
+
+| Crate | Version | Authors / Maintainers | SPDX License | Repository | Role in Dependency Graph |
+| :--- | :---: | :--- | :--- | :--- | :--- |
+| `rustls-webpki` | `0.103.16` | Brian Smith and `rustls/webpki` Contributors | `ISC` | `https://github.com/rustls/webpki` | X.509 certificate path building and DNS/IP validation for `rustls` |
+| `rustls-pki-types` | `1.15.1` | Dirkjan Ochtman and `rustls` Contributors | `MIT OR Apache-2.0` | `https://github.com/rustls/pki-types` | Shared DER/PEM certificate and PKI trust-anchor types |
+| `ring` | `0.17.14` | Brian Smith and `*ring*` Contributors | `Apache-2.0 AND ISC` | `https://github.com/briansmith/ring` | TLS cryptographic primitives (AEAD, ECDHE, RSA, ECDSA, SHA, HKDF, HMAC) |
+| `untrusted` | `0.9.0` | Brian Smith | `ISC` | `https://github.com/briansmith/untrusted` | Zero-panic bounded input reader used by `ring` and `rustls-webpki` |
+| `subtle` | `2.6.1` | Isis Agora Lovecruft, Henry de Valence | `BSD-3-Clause` | `https://github.com/dalek-cryptography/subtle` | Constant-time equality and conditional selection traits used by `rustls` |
+| `zeroize` | `1.9.1` | The RustCrypto Project Developers | `Apache-2.0 OR MIT` | `https://github.com/RustCrypto/utils` | Memory zeroing on drop for TLS key material in `rustls` and `rustls-pki-types` |
+| `once_cell` | `1.21.4` | Aleksey Kladov | `MIT OR Apache-2.0` | `https://github.com/matklad/once_cell` | Lazy initialization helper used by `rustls` |
+| `getrandom` | `0.2.17` | The Rand Project Developers | `MIT OR Apache-2.0` | `https://github.com/rust-random/getrandom` | OS entropy interface used by `ring` |
+| `cfg-if` | `1.0.5` | Alex Crichton | `MIT OR Apache-2.0` | `https://github.com/rust-lang/cfg-if` | Conditional compilation helper used by `ring` and `getrandom` |
+| `libc` | `0.2.191` | The Rust Project Developers | `MIT OR Apache-2.0` | `https://github.com/rust-lang/libc` | POSIX/Unix C ABI constants and syscalls used by `ring` and `getrandom` on Unix targets |
+| `wasi` | `0.11.1+wasi-snapshot-preview1` | The Cranelift Project Developers | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | `https://github.com/bytecodealliance/wasi` | Target-conditional dependency of `getrandom` (unused on Windows/Linux native builds) |
+| `windows-sys` | `0.52.0` | Microsoft Corporation | `MIT OR Apache-2.0` | `https://github.com/microsoft/windows-rs` | Windows RNG/platform bindings used by `ring` on Windows targets |
+| `windows-targets` | `0.52.6` | Microsoft Corporation | `MIT OR Apache-2.0` | `https://github.com/microsoft/windows-rs` | Windows import-library selector for `windows-sys` |
+| `windows_aarch64_gnullvm` | `0.52.6` | Microsoft Corporation | `MIT OR Apache-2.0` | `https://github.com/microsoft/windows-rs` | Windows `aarch64-pc-windows-gnullvm` import library |
+| `windows_aarch64_msvc` | `0.52.6` | Microsoft Corporation | `MIT OR Apache-2.0` | `https://github.com/microsoft/windows-rs` | Windows `aarch64-pc-windows-msvc` import library |
+| `windows_i686_gnu` | `0.52.6` | Microsoft Corporation | `MIT OR Apache-2.0` | `https://github.com/microsoft/windows-rs` | Windows `i686-pc-windows-gnu` import library |
+| `windows_i686_gnullvm` | `0.52.6` | Microsoft Corporation | `MIT OR Apache-2.0` | `https://github.com/microsoft/windows-rs` | Windows `i686-pc-windows-gnullvm` import library |
+| `windows_i686_msvc` | `0.52.6` | Microsoft Corporation | `MIT OR Apache-2.0` | `https://github.com/microsoft/windows-rs` | Windows `i686-pc-windows-msvc` import library |
+| `windows_x86_64_gnu` | `0.52.6` | Microsoft Corporation | `MIT OR Apache-2.0` | `https://github.com/microsoft/windows-rs` | Windows `x86_64-pc-windows-gnu` import library |
+| `windows_x86_64_gnullvm` | `0.52.6` | Microsoft Corporation | `MIT OR Apache-2.0` | `https://github.com/microsoft/windows-rs` | Windows `x86_64-pc-windows-gnullvm` import library |
+| `windows_x86_64_msvc` | `0.52.6` | Microsoft Corporation | `MIT OR Apache-2.0` | `https://github.com/microsoft/windows-rs` | Windows `x86_64-pc-windows-msvc` import library |
+
+---
+
+## Build-Time Helper Dependencies (Invoked Only by `ring`'s `build.rs`)
+
+These crates execute strictly during compilation to assemble/compile `ring`'s C and assembly primitives and are **not** linked into Lumen runtime binaries:
+
+| Crate | Version | Authors / Maintainers | SPDX License | Repository | Build-Time Role |
+| :--- | :---: | :--- | :--- | :--- | :--- |
+| `cc` | `1.11.1` | Alex Crichton and `cc-rs` Contributors | `MIT OR Apache-2.0` | `https://github.com/rust-lang/cc-rs` | Invokes the host C compiler/assembler for `ring` |
+| `find-msvc-tools` | `0.1.15` | Alex Crichton and `cc-rs` Contributors | `MIT OR Apache-2.0` | `https://github.com/rust-lang/cc-rs` | Discovers MSVC toolchain executables for `cc` on Windows |
+| `shlex` | `2.0.1` | Nicholas Allegra (comex), Fenhl, Adrian Taylor, Alex Touchet, Daniel Parks, Garrett Berg | `MIT OR Apache-2.0` | `https://github.com/comex/rust-shlex` | Shell-style argument splitting helper used by `cc` |
+
+---
+
+## Third-Party Copyright & License Notices
+
+All adopted third-party crates use permissive licenses compatible with Lumen's `Apache-2.0` license (`Apache-2.0`, `MIT`, `ISC`, `BSD-3-Clause`, `CDLA-Permissive-2.0`, and `Apache-2.0 WITH LLVM-exception`). Verbatim upstream attribution and copyright notices preserved from each package's license files:
+
+- **`rustls` (`0.23.46`) — `Apache-2.0 OR ISC OR MIT`**
+  - `Copyright (c) 2016, Joseph Birr-Pixton <jpixton@gmail.com>` (`LICENSE-ISC`, `LICENSE-MIT`, `LICENSE-APACHE`).
+- **`webpki-roots` (`1.0.11`) — `CDLA-Permissive-2.0`**
+  - Licensed under the **Community Data License Agreement – Permissive – Version 2.0** (`LICENSE`). Derived work of **Common CA Database (CCADB)** root certificate data provided under CCADB Data Usage Terms (`README.md`).
+- **`rustls-webpki` (`0.103.16`) — `ISC`**
+  - `Copyright 2015 Brian Smith.` (`LICENSE`, ISC-style terms).
+- **`rustls-pki-types` (`1.15.1`) — `MIT OR Apache-2.0`**
+  - `Copyright (c) 2023 Dirkjan Ochtman <dirkjan@ochtman.nl>` (`LICENSE-MIT`, `LICENSE-APACHE`).
+- **`ring` (`0.17.14`) — `Apache-2.0 AND ISC`**
+  - Original `*ring*` code (`LICENSE-other-bits`): `Copyright 2015-2025 Brian Smith.` (ISC license).
+  - BoringSSL-derived C/assembly code (`LICENSE-BoringSSL`): licensed under `Apache-2.0` and `ISC` (including non-compiled test support notices for `Copyright (c) 2009 The Go Authors. All rights reserved.` and `Copyright 2015 The Chromium Authors. All rights reserved.`).
+  - `third_party/fiat/LICENSE`: `Copyright 2015-2020 the fiat-crypto authors` (`Apache-2.0`).
+  - `src/polyfill/once_cell/LICENSE-{APACHE,MIT}`: `Apache-2.0 OR MIT`.
+- **`untrusted` (`0.9.0`) — `ISC`**
+  - `Copyright 2015-2016 Brian Smith.` (`LICENSE.txt`).
+- **`subtle` (`2.6.1`) — `BSD-3-Clause`**
+  - `Copyright (c) 2016-2017 Isis Agora Lovecruft, Henry de Valence. All rights reserved.`
+  - `Copyright (c) 2016-2024 Isis Agora Lovecruft. All rights reserved.` (`LICENSE`).
+- **`zeroize` (`1.9.1`) — `Apache-2.0 OR MIT`**
+  - `Copyright (c) 2018-2026 The RustCrypto Project Developers` (`LICENSE-MIT`, `LICENSE-APACHE`).
+- **`once_cell` (`1.21.4`) — `MIT OR Apache-2.0`**
+  - Authored by `Aleksey Kladov <aleksey.kladov@gmail.com>`; dual-licensed under `MIT` and `Apache-2.0` (`LICENSE-MIT`, `LICENSE-APACHE`).
+- **`getrandom` (`0.2.17`) — `MIT OR Apache-2.0`**
+  - `Copyright (c) 2018-2024 The rust-random Project Developers`
+  - `Copyright (c) 2014 The Rust Project Developers` (`LICENSE-MIT`, `LICENSE-APACHE`).
+- **`cfg-if` (`1.0.5`) — `MIT OR Apache-2.0`**
+  - `Copyright (c) 2014 Alex Crichton` (`LICENSE-MIT`, `LICENSE-APACHE`).
+- **`libc` (`0.2.191`) — `MIT OR Apache-2.0`**
+  - `Copyright (c) The Rust Project Developers` (`LICENSE-MIT`, `LICENSE-APACHE`).
+- **`wasi` (`0.11.1+wasi-snapshot-preview1`) — `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT`**
+  - Authored by `The Cranelift Project Developers`; licensed under `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` (`LICENSE-Apache-2.0_WITH_LLVM-exception`, `LICENSE-APACHE`, `LICENSE-MIT`).
+- **`windows-sys` (`0.52.0`), `windows-targets` (`0.52.6`), and `windows_*` (`0.52.6`) — `MIT OR Apache-2.0`**
+  - `Copyright (c) Microsoft Corporation.` (`license-mit`, `license-apache-2.0`).
+- **`cc` (`1.11.1`) and `find-msvc-tools` (`0.1.15`) — `MIT OR Apache-2.0`**
+  - `Copyright (c) 2014 Alex Crichton` (`LICENSE-MIT`, `LICENSE-APACHE`).
+- **`shlex` (`2.0.1`) — `MIT OR Apache-2.0`**
+  - `Copyright (c) 2015 Nicholas Allegra (comex).` (`LICENSE-APACHE`, `LICENSE-MIT`).
+
+---
+
+## Internal Workspace Crates (`0.3.0`)
+
+### `14` Workspace Crates with `0` External Dependencies
+
+- `lumen-limits` (`0.3.0`) — `std` only (`0` external crates)
+- `lumen-error` (`0.3.0`) — `lumen-limits` (`0` external crates)
+- `lumen-dom` (`0.3.0`) — `lumen-limits`, `lumen-error` (`0` external crates)
+- `lumen-html` (`0.3.0`) — `lumen-limits`, `lumen-error`, `lumen-dom` (`0` external crates)
+- `lumen-css` (`0.3.0`) — `lumen-limits`, `lumen-error`, `lumen-dom` (`0` external crates)
+- `lumen-font` (`0.3.0`) — `lumen-limits`, `lumen-error` (`0` external crates)
+- `lumen-image` (`0.3.0`) — `lumen-limits`, `lumen-error` (`0` external crates)
+- `lumen-display` (`0.3.0`) — `lumen-limits`, `lumen-error` (`0` external crates)
+- `lumen-layout` (`0.3.0`) — `lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-css`, `lumen-font`, `lumen-display` (`0` external crates)
+- `lumen-raster-cpu` (`0.3.0`) — `lumen-limits`, `lumen-error`, `lumen-display`, `lumen-font` (`0` external crates)
+- `lumen-ipc` (`0.3.0`) — `lumen-limits`, `lumen-error`, `lumen-display` (`0` external crates)
+- `lumen-window` (`0.3.0`) — `lumen-limits`, `lumen-error`, `lumen-display` (`0` external crates; direct OS interfaces via Win32 FFI on Windows and safe X11 over `UnixStream` on Linux)
+- `lumen-engine` (`0.3.0`) — internal `lumen-*` pipeline crates (`0` direct external crates)
+- `lumen-cli` (`0.3.0`) — internal `lumen-*` host/CLI crates (`0` direct external crates)
+
+### Network Boundary Crate (`2` Audited External Dependencies)
+
+- `lumen-net` (`0.3.0`) — `lumen-limits`, `lumen-error`, `lumen-image`, `rustls` (`0.23.46`), `webpki-roots` (`1.0.11`)
+
+---
+
+## Future Evaluation Policy (M4–M5)
+
+When later milestones evaluate adopting any additional external components (for example, OS sandboxing bindings in **M5** or future GPU backend bindings), each candidate must pass:
 
 - **License Compatibility:** Compatible with `Apache-2.0` without conflicting copyleft obligations on core crates.
 - **Minimal Attack Surface:** Small transitive dependency tree, active maintenance, and explicit audit of any `unsafe` usage in [`UNSAFE_AUDIT.md`](UNSAFE_AUDIT.md).
-- **Process Boundary Isolation:** Any component requiring OS bindings, graphics driver handles, or TLS/network I/O lives in host/network/sandbox boundary crates rather than untrusted content parsing crates.
-- **Immediate Registration:** Before merging any adopted dependency, its exact crate name, version, license, copyright notice, and architectural justification are recorded here in `DEPENDENCIES.md`.
+- **Process Boundary Isolation:** Any component requiring OS bindings, graphics driver handles, or TLS/network I/O lives in dedicated host/network/sandbox boundary crates rather than untrusted content parsing crates.
+- **Immediate Registration:** Before merging any adopted dependency, its exact crate name, version, authors, license, copyright notice, and architectural justification are recorded here in `DEPENDENCIES.md`.

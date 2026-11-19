@@ -378,6 +378,33 @@ pub(crate) fn decompress_zlib(
 
     let trailer_pos = zlib.len() - 4;
     let deflate_bytes = &zlib[2..trailer_pos];
+    let out = decompress_deflate_raw(deflate_bytes, max_decompressed_bytes)?;
+
+    let expected_adler = u32::from_be_bytes([
+        zlib[trailer_pos],
+        zlib[trailer_pos + 1],
+        zlib[trailer_pos + 2],
+        zlib[trailer_pos + 3],
+    ]);
+    let actual_adler = adler32(&out);
+    if actual_adler != expected_adler {
+        return Err(image_error(
+            "ZLIB_BAD_ADLER32",
+            format!(
+                "zlib Adler-32 mismatch: expected 0x{expected_adler:08x}, got 0x{actual_adler:08x}"
+            ),
+        ));
+    }
+
+    Ok(out)
+}
+
+/// Decompresses a raw RFC 1951 DEFLATE stream (`stored`, `fixed Huffman`, `dynamic Huffman`),
+/// enforcing `max_decompressed_bytes` before every output insertion to prevent decompression bombs.
+pub(crate) fn decompress_deflate_raw(
+    deflate_bytes: &[u8],
+    max_decompressed_bytes: usize,
+) -> Result<Vec<u8>, LumenError> {
     let mut reader = BitReader::new(deflate_bytes);
 
     let initial_cap = deflate_bytes
@@ -430,22 +457,6 @@ pub(crate) fn decompress_zlib(
         return Err(image_error(
             "DEFLATE_TRAILING_DATA",
             "unexpected trailing bytes after final DEFLATE block",
-        ));
-    }
-
-    let expected_adler = u32::from_be_bytes([
-        zlib[trailer_pos],
-        zlib[trailer_pos + 1],
-        zlib[trailer_pos + 2],
-        zlib[trailer_pos + 3],
-    ]);
-    let actual_adler = adler32(&out);
-    if actual_adler != expected_adler {
-        return Err(image_error(
-            "ZLIB_BAD_ADLER32",
-            format!(
-                "zlib Adler-32 mismatch: expected 0x{expected_adler:08x}, got 0x{actual_adler:08x}"
-            ),
         ));
     }
 
@@ -948,16 +959,29 @@ fn build_limited_code_lengths(freqs: &[u64], max_bits: usize) -> Vec<u8> {
     lengths
 }
 
+/// Compresses `data` into a raw RFC 1951 DEFLATE stream using fixed Huffman (`BTYPE=01`).
+pub(crate) fn compress_raw_deflate_fixed(data: &[u8]) -> Vec<u8> {
+    let mut bw = BitWriter::new(data.len() + 32);
+    write_fixed_deflate_payload(&mut bw, data);
+    bw.out
+}
+
 /// Compresses `data` into a valid Zlib stream using a fixed Huffman DEFLATE block (`BTYPE=01`).
 pub(crate) fn compress_zlib_fixed_huffman(data: &[u8]) -> Vec<u8> {
+    let mut bw = BitWriter::new(data.len() + 38);
+    bw.out.push(0x78);
+    bw.out.push(0x9C);
+    write_fixed_deflate_payload(&mut bw, data);
+    bw.out.extend_from_slice(&adler32(data).to_be_bytes());
+    bw.out
+}
+
+fn write_fixed_deflate_payload(bw: &mut BitWriter, data: &[u8]) {
     let (lit_lengths, dist_lengths) = fixed_huffman_lengths();
     let lit_codes = canonical_codes_from_lengths(&lit_lengths);
     let dist_codes = canonical_codes_from_lengths(&dist_lengths);
     let tokens = tokenize_lz77(data);
 
-    let mut bw = BitWriter::new(data.len() + 32);
-    bw.out.push(0x78);
-    bw.out.push(0x9C);
     bw.write_bits_lsb(1, 1); // BFINAL = 1
     bw.write_bits_lsb(1, 2); // BTYPE = 01 (fixed Huffman)
 
@@ -981,8 +1005,6 @@ pub(crate) fn compress_zlib_fixed_huffman(data: &[u8]) -> Vec<u8> {
 
     bw.write_huffman_msb(lit_codes[256], lit_lengths[256]);
     bw.finish_byte();
-    bw.out.extend_from_slice(&adler32(data).to_be_bytes());
-    bw.out
 }
 
 /// Compresses `data` into a valid Zlib stream using a dynamic Huffman DEFLATE block (`BTYPE=10`).

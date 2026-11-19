@@ -10,7 +10,7 @@ O Lumen avança por cinco marcos com escopo rigoroso. Todo marco preserva os inv
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **M1** (`0.1.0`) | **Entregue** | Núcleo Estático e Pipeline CPU | `InProcessChannel` | `lumen-raster-cpu` | `0` deps externas, `0` unsafe, `0` panics, `lumen-cli` `< 2 MB`, RSS `< 32 MiB`, primeira pintura `< 15 ms` |
 | **M2** (`0.2.0`) | **Entregue** | Janela Nativa, Imagens, Rolagem e Links Locais | `InProcessChannel` | `lumen-raster-cpu` + `lumen-window` | `0` deps externas (apenas `std`), `13/14` crates `#![forbid(unsafe_code)]`, `unsafe` Win32 auditado em `UNSAFE_AUDIT.md`, X11 seguro sobre `UnixStream`, decodificação PNG/JPEG |
-| **M3** | Planejado | Rede, TLS e Carregamento de Recursos | `InProcessChannel` | CPU + futuro `PaintBackend` GPU | TLS auditado, `0` credenciais vazadas em logs, limites aplicados antes da decodificação |
+| **M3** (`0.3.0`) | **Entregue** | Rede, TLS Auditado (`rustls`) e Carregamento de Recursos | `InProcessChannel` | `lumen-raster-cpu` + `lumen-window` | `rustls` + `webpki-roots` isolados em `lumen-net`, `14/15` crates `#![forbid(unsafe_code)]`, `14/15` crates com `0` deps externas, `lumen-cli` `< 8 MB`, `0` credenciais vazadas, limites pré-parsing na rede/stream |
 | **M4** | Planejado | Layout Rico, Formulários e Interação | `InProcessChannel` | CPU + futuro `PaintBackend` GPU | `0` panics em fuzzing de layout/hit-test, entrada-até-pintura `< 16 ms`, reflow limitado |
 | **M5** | Planejado | Isolamento Multi-Processo e Sandbox do SO | `OsIpcChannel` | Backend/GPU Isolado no Host | Zero privilégios ambientais em workers de conteúdo, recuperação de queda sem abortar o host, RSS/aba `< 48 MiB` |
 
@@ -64,22 +64,26 @@ O Lumen avança por cinco marcos com escopo rigoroso. Todo marco preserva os inv
 
 ---
 
-## M3 — Rede, TLS Auditado e Carregamento de Recursos
+## M3 — Rede, TLS Auditado e Carregamento de Recursos (`v0.3.0`)
 
-**Status:** Planejado
+**Status:** Entregue (`0.3.0`)
 
-### Escopo
+### Escopo Entregue
 
-- Transporte HTTP/HTTPS e carregador de recursos no lado privilegiado do host.
-- Adoção de criptografia TLS auditada, avaliada e registrada em [`DEPENDENCIES.md`](../../../DEPENDENCIES.md) quando incorporada, com validação estrita de certificados habilitada por padrão.
-- Limites de bytes em streaming e descompressão aplicados via `lumen-limits` antes da ingestão pelo conteúdo.
-- Pipeline de carregamento de subrecursos (folhas de estilos externas, fontes web e imagens decodificadas limitadas por tetos de framebuffer/pixels).
+- **`lumen-net` (`#![forbid(unsafe_code)]`):** cliente HTTP/1.1 + TLS 1.2/1.3 fail-closed (`rustls` `0.23.46` + `webpki-roots` `1.0.11`) com validação estrita de certificados habilitada por padrão, descompressão limitada de respostas `gzip`/`deflate` (`lumen-image::inflate_zlib_bounded` / `inflate_raw_deflate_bounded`), limite de redirecionamentos (`max_redirects`), timeouts de conexão/leitura e isolamento de URL/origem (bloqueando buscas e redirecionamentos `file://` a partir de origens `http://`/`https://`).
+- **Orçamentos de Rede (`lumen-limits`):** adicionados `max_url_bytes`, `max_http_header_bytes`, `max_http_headers`, `max_http_body_bytes`, `max_redirects`, `max_subresources_per_document`, `net_connect_timeout_ms` e `net_read_timeout_ms` com as respectivas variantes de `LimitKind`.
+- **Observabilidade de Rede (`lumen-error`):** adicionada a variante `Subsystem::Net` (`"net"`) com sanitização obrigatória de userinfo em URL, cabeçalhos de autorização/cookie e tokens secretos.
+- **Extensões de IPC (`lumen-ipc`):** adicionados `HostToNet::CancelFetch` e `NetToHost::FetchError` com serialização limitada em quadros `LIPC` e testes de roundtrip.
+- **Integração de Subrecursos e CLI:** adicionada extração de `<link rel="stylesheet">` (`StylesheetSource` em `lumen-dom` / `lumen-html`), carregamento remoto de folhas de estilo e `<img src>` em `lumen-engine` limitado por `max_subresources_per_document`, e suporte a URLs `http://`/`https://` em `lumen-cli render` e `lumen-cli open`.
+- **Atribuição, Auditoria e Portões de CI:** registrados todos os pacotes diretos, transitivos e de build em [`DEPENDENCIES.md`](../../../DEPENDENCIES.md), atualizado [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md) (`14` de `15` crates com `#![forbid(unsafe_code)]`) e atualizados os portões de CI (`.github/workflows/ci.yml`) para isolamento de dependências em `lumen-net` e binário release `< 8 MB`.
 
-### Critérios de Aceitação e Metas
+### Critérios de Aceitação e Garantias
 
+- **Dependências Isoladas na Fronteira:** todos os outros `14` crates do workspace declaram `0` dependências externas; os crates de núcleo/conteúdo/IPC/janela têm `0` dependências externas transitivas, e crates TLS externos entram estritamente por `lumen-net`.
 - **Higiene de Credenciais:** `0` vazamentos de tokens, cookies, cabeçalhos de autorização ou credenciais em URLs em qualquer nível de log de `lumen-error`.
-- **Orçamento Pré-Parsing:** payloads de rede acima do limite ou malformados rejeitados na fronteira de stream antes de alocar DOM/CSS/fontes/imagens.
-- **TLS Fail-Closed:** certificados não confiáveis ou inválidos rejeitados e registrados em `ErrorTier::High`.
+- **Orçamento Pré-Parsing:** payloads de rede, cabeçalhos, redirecionamentos e corpos comprimidos acima do limite ou malformados são rejeitados na fronteira de stream antes de alocar DOM/CSS/imagens.
+- **TLS Fail-Closed:** certificados não confiáveis, expirados ou divergentes são rejeitados com segurança e registrados em `ErrorTier::High` (`Subsystem::Net`).
+- **Tamanho do Binário Release:** executável de release `lumen-cli` estritamente `< 8 MB` (`8.388.608` bytes) no Windows e no Linux.
 
 ---
 
@@ -107,7 +111,7 @@ O Lumen avança por cinco marcos com escopo rigoroso. Todo marco preserva os inv
 
 ### Escopo
 
-- Substituir `InProcessChannel` por `OsIpcChannel` apoiado em pipes, sockets ou memória compartilhada nativos do SO entre o processo privilegiado host/GPU e processos trabalhadores de conteúdo isolados.
+- Substituir `InProcessChannel` por `OsIpcChannel` apoiado em pipes, sockets ou memória compartilhada nativos do SO entre o processo privilegiado host/GPU, processos trabalhadores de conteúdo isolados e o processo dedicado de rede.
 - Sandboxing em nível de sistema operacional no **Linux** e no **Windows**, removendo acesso a sistema de arquivos, rede e handles diretos de GPU/janela dos workers de conteúdo.
 - Supervisão de processos e recuperação de falhas: quedas de workers de conteúdo registram diagnósticos `ErrorTier::Critical` / `ErrorTier::High` e são recuperadas com limpeza sem derrubar a janela do host.
 

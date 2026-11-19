@@ -76,6 +76,7 @@ pub enum Subsystem {
     Ipc,
     Image,
     Window,
+    Net,
     Engine,
     Cli,
 }
@@ -96,6 +97,7 @@ impl Subsystem {
             Self::Ipc => "ipc",
             Self::Image => "image",
             Self::Window => "window",
+            Self::Net => "net",
             Self::Engine => "engine",
             Self::Cli => "cli",
         }

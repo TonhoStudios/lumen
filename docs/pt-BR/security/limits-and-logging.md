@@ -1,22 +1,23 @@
 # Modelo de Segurança: Limites de Recursos e Log de Erros em Quatro Níveis
 
-O Lumen trata todas as entradas de documentos, folhas de estilos, fontes, imagens e quadros entre processos como não confiáveis. A segurança apoia-se em três pilares integrados: segurança de memória com `unsafe` estritamente isolado na fronteira do SO (`13` de `14` crates com `#![forbid(unsafe_code)]`, auditado em [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md)), orçamentos explícitos de recursos (`lumen-limits`) e persistência sanitizada de erros em quatro níveis (`lumen-error`).
+O Lumen trata todas as entradas de documentos, folhas de estilos, fontes, imagens, respostas de rede e quadros entre processos como não confiáveis. A segurança apoia-se em três pilares integrados: segurança de memória com `unsafe` estritamente isolado na fronteira do SO (`14` de `15` crates com `#![forbid(unsafe_code)]`, auditado em [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md)), orçamentos explícitos de recursos (`lumen-limits`) e persistência sanitizada de erros em quatro níveis (`lumen-error`).
 
 ---
 
 ## 1. Política de Isolamento de `unsafe` e `UNSAFE_AUDIT.md`
 
 - `[workspace.lints.rust]` define `unsafe_code = "forbid"` em `Cargo.toml`.
-- **`13` dos `14` crates do workspace** aplicam `#![forbid(unsafe_code)]` na raiz do crate: `lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-html`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-layout`, `lumen-display`, `lumen-raster-cpu`, `lumen-ipc`, `lumen-engine` e `lumen-cli`.
-- Leitura de tabelas binárias (`lumen-font`), decodificação de imagens (`lumen-image`), tokenização HTML/CSS (`lumen-html`, `lumen-css`), indexação em arena (`lumen-dom`), rasterização (`lumen-raster-cpu`) e enquadramento IPC (`lumen-ipc`) utilizam exclusivamente slices seguros verificados em limites e aritmética checada.
-- Todo código `unsafe` no repositório fica confinado exclusivamente ao **backend FFI Win32 de `lumen-window`** (que define `#![deny(unsafe_code)]` na raiz do crate e exige comentários explícitos de segurança em cada bloco), sendo registrado e auditado em [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md).
+- **`14` dos `15` crates do workspace** aplicam `#![forbid(unsafe_code)]` na raiz do crate: `lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-html`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-layout`, `lumen-display`, `lumen-raster-cpu`, `lumen-ipc`, `lumen-net`, `lumen-engine` e `lumen-cli`.
+- Leitura de tabelas binárias (`lumen-font`), decodificação de imagens (`lumen-image`), tokenização HTML/CSS (`lumen-html`, `lumen-css`), indexação em arena (`lumen-dom`), rasterização (`lumen-raster-cpu`), enquadramento HTTP/1.1 e política de URL/origem (`lumen-net`) e enquadramento IPC (`lumen-ipc`) utilizam exclusivamente slices seguros verificados em limites e aritmética checada.
+- Todo código `unsafe` escrito no repositório pelo Lumen fica confinado exclusivamente ao **backend FFI Win32 de `lumen-window`** (que define `#![deny(unsafe_code)]` na raiz do crate e exige comentários explícitos de segurança em cada bloco), sendo registrado e auditado em [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md).
 - No Linux, o backend X11 de `lumen-window` comunica-se por `std::os::unix::net::UnixStream` em **Rust 100% seguro** (`0` blocos `unsafe`), assim como `HeadlessWindow` também é 100% Rust seguro.
+- Primitivas criptográficas TLS externas (`ring` via `rustls` e `webpki-roots`) permanecem estritamente atrás da fronteira de rede de `lumen-net` e nunca são vinculadas aos crates centrais de conteúdo (`lumen-html`, `lumen-dom`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-layout`).
 
 ---
 
 ## 2. Orçamentos Nativos Rígidos (`lumen-limits`)
 
-`lumen-limits` previne exaustão de memória, estouro de pilha, overflow em multiplicação de inteiros e negação de serviço algorítmica verificando cada teto com `ResourceLimits`, `check_limit` e `BudgetCounter` antes de alocar ou iterar.
+`lumen-limits` previne exaustão de memória, estouro de pilha, overflow em multiplicação de inteiros, bombas de descompressão, travamentos por leitura lenta ou redirecionamento infinito e negação de serviço algorítmica verificando cada teto com `ResourceLimits`, `check_limit` e `BudgetCounter` antes de alocar, conectar ou iterar.
 
 ### Tetos Configurados (`ResourceLimits`)
 
@@ -51,10 +52,19 @@ O Lumen trata todas as entradas de documentos, folhas de estilos, fontes, imagen
 | `max_image_bytes` | `IMAGE_BYTES` | 64 MiB (`67.108.864`) | 4 MiB (`4.194.304`) |
 | `max_images_per_document` | `IMAGES_PER_DOCUMENT` | `128` | `16` |
 | `max_history_entries` | `HISTORY_ENTRIES` | `64` | `16` |
+| `max_url_bytes` | `URL_BYTES` | `4.096` | `512` |
+| `max_http_header_bytes` | `HTTP_HEADER_BYTES` | 64 KiB (`65.536`) | 8 KiB (`8.192`) |
+| `max_http_headers` | `HTTP_HEADERS` | `128` | `32` |
+| `max_http_body_bytes` | `HTTP_BODY_BYTES` | 8 MiB (`8.388.608`) | 128 KiB (`131.072`) |
+| `max_redirects` | `HTTP_REDIRECTS` | `5` | `3` |
+| `max_subresources_per_document` | `SUBRESOURCES_PER_DOCUMENT` | `128` | `16` |
+| `net_connect_timeout_ms` | *— (timeout)* | `5.000` ms | `500` ms |
+| `net_read_timeout_ms` | *— (timeout)* | `10.000` ms | `500` ms |
 
 - `ResourceLimits::validate_framebuffer_dimensions(width, height)` usa multiplicação verificada (`checked_mul`) antes de validar `max_framebuffer_bytes`, evitando que dimensões forjadas causem overflow em `usize`.
 - `ResourceLimits::validate_image_dimensions(width, height)` rejeita dimensões nulas (`ImageWidth` / `ImageHeight`), valida contra `max_image_width` e `max_image_height` e checa `width * height * 4` via `checked_mul` contra `max_image_bytes` antes de alocar buffers RGBA de imagem.
-- `BudgetCounter` rastreia o consumo incremental (como `LayoutSteps`) com `saturating_add`, retornando `LimitViolation` sem overflow e sem avançar o estado além do teto.
+- `BudgetCounter` rastreia o consumo incremental (como `LayoutSteps`, cabeçalhos/corpos HTTP e subrecursos de documento) com `saturating_add`, retornando `LimitViolation` sem overflow e sem avançar o estado além do teto.
+- `max_http_body_bytes` limita tanto payloads HTTP comprimidos brutos quanto os bytes descomprimidos via `gzip`/`deflate` em `lumen-net`.
 
 ---
 
@@ -67,8 +77,8 @@ Todo erro em tempo de execução, violação de limite, degradação de subsiste
 | `ErrorTier` | Arquivo de Log | Falhas Esperadas |
 | :--- | :--- | :--- |
 | `Critical` | `critical.jsonl` | Quedas de processo, panics não tratados (`install_panic_hook`), falhas de inicialização de sandbox/IPC, falhas de inicialização de GPU/janela (`window`), erros irrecuperáveis de inicialização |
-| `High` | `high.jsonl` | Falhas centrais de pipeline: quadros IPC corrompidos ou acima do limite, falha de recuperação de queda de processo de conteúdo, violações de política TLS/segurança, violações críticas de limite de recurso |
-| `Medium` | `medium.jsonl` | Degradação recuperável de subsistema: HTML/CSS/fonte/imagem malformado rejeitado pelos limites (`image`), degradação de apresentação/eventos de janela (`window`), timeout de requisição de rede, fallback não fatal de renderização |
+| `High` | `high.jsonl` | Falhas centrais de pipeline: quadros IPC corrompidos ou acima do limite (`ipc`), falha de recuperação de queda de processo de conteúdo, violações de política de certificado TLS ou de origem (`net`), violações críticas de limite de recurso |
+| `Medium` | `medium.jsonl` | Degradação recuperável de subsistema: HTML/CSS/fonte/imagem malformado rejeitado pelos limites (`image`), degradação de apresentação/eventos de janela (`window`), timeout HTTP, teto de redirecionamentos ou rejeição por orçamento de cabeçalho/corpo (`net`), fallback não fatal de renderização |
 | `Low` | `low.jsonl` | Eventos menores não críticos: propriedades ou regras CSS desconhecidas ignoradas, falha em metadados opcionais, falha silenciosa em verificação em segundo plano |
 
 ### Locais de Armazenamento (`default_log_dir`)
@@ -88,13 +98,13 @@ Cada registro escrito por `ErrorLogger::write_error` é um objeto JSON compacto 
 {"timestamp_ms":1700000000000,"tier":"high","subsystem":"ipc","code":"IPC_FRAME_BYTES","message":"resource limit IPC_FRAME_BYTES exceeded: attempted 20971520 (limit 16777216)"}
 ```
 
-Identificadores válidos de `Subsystem`: `limits`, `dom`, `html`, `css`, `font`, `layout`, `display`, `raster_cpu`, `ipc`, `image`, `window`, `engine`, `cli`.
+Identificadores válidos de `Subsystem`: `limits`, `dom`, `html`, `css`, `font`, `layout`, `display`, `raster_cpu`, `ipc`, `image`, `window`, `net`, `engine`, `cli`.
 
 ---
 
-## 4. Sanitização Obrigatória de Logs (`sanitize_message`)
+## 4. Sanitização Obrigatória de Logs e Higiene de Credenciais de Rede (`sanitize_message`)
 
-`LumenError::new` e `ErrorLogEntry::to_json_line` sempre sanitizam o texto de erro antes da gravação para impedir que segredos ou conteúdo bruto do usuário cheguem ao disco:
+`LumenError::new` e `ErrorLogEntry::to_json_line` sempre sanitizam o texto de erro antes da gravação — incluindo todo diagnóstico de `Subsystem::Net` e payload `NetToHost::FetchError` — para impedir que segredos, cabeçalhos HTTP ou conteúdo bruto do usuário cheguem ao disco:
 
 1. **Normalização de Caracteres de Controle:** Converte e colapsa caracteres de controle (`\n`, `\r`, `\t`, etc.) em espaços simples, prevenindo injeção de linhas no JSONL.
 2. **Redação de Credenciais em URL:** Substitui userinfo embutido em URLs (`esquema://usuario:senha@host/...`) por `esquema://[REDACTED]@host/...`.

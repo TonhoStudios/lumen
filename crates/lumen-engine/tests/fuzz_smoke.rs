@@ -18,6 +18,7 @@ use lumen_ipc::{
     ContentToHost, HostToContent,
 };
 use lumen_limits::ResourceLimits;
+use lumen_net::{parse_http_response_bytes, ParsedUrl};
 
 const FIXED_SEED: u64 = 0x4C55_4D45_4E5F_4655;
 const ITERATIONS: usize = 256;
@@ -327,6 +328,45 @@ fn fuzz_image_png_and_jpeg_smoke() {
         };
         let _ = decode_jpeg(&jpeg_input, &limits);
         let _ = decode_image(&jpeg_input, &limits);
+    }
+}
+
+#[test]
+fn fuzz_url_and_http_response_smoke() {
+    let _log_scope = ScopedThreadLogDir::new_temp("fuzz_smoke_net");
+    let limits = ResourceLimits::strict_for_tests();
+
+    let base_url = ParsedUrl::parse("https://example.com:8443/articles/intro.html?v=1", &limits)
+        .expect("seed url");
+    let seed_urls: [&[u8]; 4] = [
+        b"https://example.com/assets/style.css?ver=2#top",
+        b"http://[::1]:8080/nested/../ok.html",
+        b"https://user:secret_pass_fuzz@example.com/private",
+        b"file:///etc/passwd",
+    ];
+    let seed_http_responses: [&[u8]; 3] = [
+        b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5\r\n\r\nHello",
+        b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nLumen\r\n0\r\n\r\n",
+        b"HTTP/1.1 302 Found\r\nLocation: /redirected\r\nContent-Length: 0\r\n\r\n",
+    ];
+
+    let mut rng = XorShift64::new(FIXED_SEED ^ 0x1234_5678_9ABC_DEF0);
+    for iter in 0..ITERATIONS {
+        let seed_u = seed_urls[iter % seed_urls.len()];
+        let mutated_u = rng.mutate_bytes(seed_u, 1024);
+        let raw_u = String::from_utf8_lossy(&mutated_u);
+        let _ = ParsedUrl::parse(&raw_u, &limits);
+        let _ = base_url.resolve(&raw_u, &limits);
+
+        let raw_rand_u = rng.random_bytes(600);
+        let rand_u_str = String::from_utf8_lossy(&raw_rand_u);
+        let _ = ParsedUrl::parse(&rand_u_str, &limits);
+
+        let http_input = match iter % 4 {
+            0..=2 => rng.mutate_bytes(seed_http_responses[iter % seed_http_responses.len()], 4096),
+            _ => rng.random_bytes(2048),
+        };
+        let _ = parse_http_response_bytes(&http_input, base_url.clone(), &limits);
     }
 }
 

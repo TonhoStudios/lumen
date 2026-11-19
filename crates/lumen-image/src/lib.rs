@@ -80,6 +80,25 @@ pub fn encode_test_jpeg(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
     jpeg::encode_test_jpeg(width, height, rgba)
 }
 
+/// Decompresses a Zlib (RFC 1950) byte stream with a hard upper bound on output size.
+pub fn inflate_zlib_bounded(zlib: &[u8], max_output: usize) -> Result<Vec<u8>, LumenError> {
+    deflate::decompress_zlib(zlib, max_output)
+}
+
+/// Decompresses a raw RFC 1951 DEFLATE byte stream with a hard upper bound on output size.
+pub fn inflate_raw_deflate_bounded(
+    deflate_bytes: &[u8],
+    max_output: usize,
+) -> Result<Vec<u8>, LumenError> {
+    deflate::decompress_deflate_raw(deflate_bytes, max_output)
+}
+
+/// Compresses `raw` bytes into a raw RFC 1951 DEFLATE stream using fixed Huffman (`BTYPE=01`).
+#[must_use]
+pub fn compress_raw_deflate_fixed(raw: &[u8]) -> Vec<u8> {
+    deflate::compress_raw_deflate_fixed(raw)
+}
+
 pub(crate) fn image_error(code: &'static str, detail: impl AsRef<str>) -> LumenError {
     record(ErrorTier::Medium, Subsystem::Image, code, detail)
 }

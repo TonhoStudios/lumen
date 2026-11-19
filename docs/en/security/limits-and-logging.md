@@ -1,22 +1,23 @@
 # Security Model: Resource Limits & Four-Tier Error Logging
 
-Lumen treats all document inputs, stylesheets, fonts, images, and cross-process frames as untrusted. Security rests on three interlocking pillars: memory safety with strictly isolated OS-boundary `unsafe` (`13` of `14` crates `#![forbid(unsafe_code)]`, audited in [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md)), explicit resource budgets (`lumen-limits`), and sanitized four-tier error persistence (`lumen-error`).
+Lumen treats all document inputs, stylesheets, fonts, images, network responses, and cross-process frames as untrusted. Security rests on three interlocking pillars: memory safety with strictly isolated OS-boundary `unsafe` (`14` of `15` crates `#![forbid(unsafe_code)]`, audited in [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md)), explicit resource budgets (`lumen-limits`), and sanitized four-tier error persistence (`lumen-error`).
 
 ---
 
 ## 1. Isolated `unsafe` Policy & `UNSAFE_AUDIT.md`
 
 - `[workspace.lints.rust]` sets `unsafe_code = "forbid"` in `Cargo.toml`.
-- **`13` of the `14` workspace crates** enforce `#![forbid(unsafe_code)]` at their crate root: `lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-html`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-layout`, `lumen-display`, `lumen-raster-cpu`, `lumen-ipc`, `lumen-engine`, and `lumen-cli`.
-- Binary table parsing (`lumen-font`), image decoding (`lumen-image`), HTML/CSS tokenization (`lumen-html`, `lumen-css`), arena indexing (`lumen-dom`), rasterization (`lumen-raster-cpu`), and IPC framing (`lumen-ipc`) rely exclusively on bounds-checked safe Rust slices and checked arithmetic.
-- All `unsafe` code in the repository is confined exclusively to the **Win32 FFI backend of `lumen-window`** (which sets `#![deny(unsafe_code)]` at the crate root and requires explicit safety comments on every block) and is tracked in [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md).
+- **`14` of the `15` workspace crates** enforce `#![forbid(unsafe_code)]` at their crate root: `lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-html`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-layout`, `lumen-display`, `lumen-raster-cpu`, `lumen-ipc`, `lumen-net`, `lumen-engine`, and `lumen-cli`.
+- Binary table parsing (`lumen-font`), image decoding (`lumen-image`), HTML/CSS tokenization (`lumen-html`, `lumen-css`), arena indexing (`lumen-dom`), rasterization (`lumen-raster-cpu`), HTTP/1.1 framing and URL/origin policy (`lumen-net`), and IPC framing (`lumen-ipc`) rely exclusively on bounds-checked safe Rust slices and checked arithmetic.
+- All Lumen-authored `unsafe` code in the repository is confined exclusively to the **Win32 FFI backend of `lumen-window`** (which sets `#![deny(unsafe_code)]` at the crate root and requires explicit safety comments on every block) and is tracked in [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md).
 - On Linux, `lumen-window`'s X11 backend communicates over `std::os::unix::net::UnixStream` in **100% safe Rust** (`0` `unsafe` blocks), and `HeadlessWindow` is likewise 100% safe Rust.
+- External TLS cryptographic primitives (`ring` via `rustls` and `webpki-roots`) reside strictly behind the `lumen-net` network boundary and are never linked into core content crates (`lumen-html`, `lumen-dom`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-layout`).
 
 ---
 
 ## 2. Hard Native Resource Budgets (`lumen-limits`)
 
-`lumen-limits` prevents memory exhaustion, stack overflow, integer multiplication overflows, and algorithmic denial-of-service by checking every ceiling through `ResourceLimits`, `check_limit`, and `BudgetCounter` before allocating or iterating.
+`lumen-limits` prevents memory exhaustion, stack overflow, integer multiplication overflows, decompression bombs, slow-read/redirect stalls, and algorithmic denial-of-service by checking every ceiling through `ResourceLimits`, `check_limit`, and `BudgetCounter` before allocating, connecting, or iterating.
 
 ### Configured Ceilings (`ResourceLimits`)
 
@@ -51,10 +52,19 @@ Lumen treats all document inputs, stylesheets, fonts, images, and cross-process 
 | `max_image_bytes` | `IMAGE_BYTES` | 64 MiB (`67,108,864`) | 4 MiB (`4,194,304`) |
 | `max_images_per_document` | `IMAGES_PER_DOCUMENT` | `128` | `16` |
 | `max_history_entries` | `HISTORY_ENTRIES` | `64` | `16` |
+| `max_url_bytes` | `URL_BYTES` | `4,096` | `512` |
+| `max_http_header_bytes` | `HTTP_HEADER_BYTES` | 64 KiB (`65,536`) | 8 KiB (`8,192`) |
+| `max_http_headers` | `HTTP_HEADERS` | `128` | `32` |
+| `max_http_body_bytes` | `HTTP_BODY_BYTES` | 8 MiB (`8,388,608`) | 128 KiB (`131,072`) |
+| `max_redirects` | `HTTP_REDIRECTS` | `5` | `3` |
+| `max_subresources_per_document` | `SUBRESOURCES_PER_DOCUMENT` | `128` | `16` |
+| `net_connect_timeout_ms` | *— (timeout)* | `5,000` ms | `500` ms |
+| `net_read_timeout_ms` | *— (timeout)* | `10,000` ms | `500` ms |
 
 - `ResourceLimits::validate_framebuffer_dimensions(width, height)` uses checked multiplication (`checked_mul`) before checking `max_framebuffer_bytes` so crafted dimensions cannot wrap `usize`.
 - `ResourceLimits::validate_image_dimensions(width, height)` rejects zero-sized dimensions (`ImageWidth` / `ImageHeight`), checks `max_image_width` and `max_image_height`, and validates `width * height * 4` via `checked_mul` against `max_image_bytes` before allocating RGBA image pixel buffers.
-- `BudgetCounter` tracks incremental usage (such as `LayoutSteps`) with `saturating_add`, returning a `LimitViolation` without overflowing or mutating state past the cap.
+- `BudgetCounter` tracks incremental usage (such as `LayoutSteps`, HTTP response headers/bodies, and document subresources) with `saturating_add`, returning a `LimitViolation` without overflowing or mutating state past the cap.
+- `max_http_body_bytes` caps both raw compressed HTTP response payloads and `gzip`/`deflate`-decompressed output bytes in `lumen-net`.
 
 ---
 
@@ -67,8 +77,8 @@ Every runtime error, limit breach, subsystem degradation, and unhandled panic is
 | `ErrorTier` | Log File | Intended Failures |
 | :--- | :--- | :--- |
 | `Critical` | `critical.jsonl` | Process crashes, unhandled panics (`install_panic_hook`), sandbox/IPC initialization failures, GPU/window initialization failures (`window`), unrecoverable startup errors |
-| `High` | `high.jsonl` | Core pipeline failures: corrupted or oversized IPC frames, content-process crash/recovery failure, TLS/security policy violations, critical resource-limit breaches |
-| `Medium` | `medium.jsonl` | Recoverable subsystem degradation: malformed HTML/CSS/font/image rejected by limits (`image`), window presentation/event degradation (`window`), network request timeout, non-fatal rendering fallback |
+| `High` | `high.jsonl` | Core pipeline failures: corrupted or oversized IPC frames (`ipc`), content-process crash/recovery failure, TLS certificate or origin-policy security violations (`net`), critical resource-limit breaches |
+| `Medium` | `medium.jsonl` | Recoverable subsystem degradation: malformed HTML/CSS/font/image rejected by limits (`image`), window presentation/event degradation (`window`), HTTP request timeout, redirect cap, or body/header budget rejection (`net`), non-fatal rendering fallback |
 | `Low` | `low.jsonl` | Minor non-critical events: ignored unknown CSS properties or rules, optional metadata errors, silent background check failures |
 
 ### Storage Locations (`default_log_dir`)
@@ -88,13 +98,13 @@ Each entry written by `ErrorLogger::write_error` is a single JSON object termina
 {"timestamp_ms":1700000000000,"tier":"high","subsystem":"ipc","code":"IPC_FRAME_BYTES","message":"resource limit IPC_FRAME_BYTES exceeded: attempted 20971520 (limit 16777216)"}
 ```
 
-Supported `Subsystem` tags: `limits`, `dom`, `html`, `css`, `font`, `layout`, `display`, `raster_cpu`, `ipc`, `image`, `window`, `engine`, `cli`.
+Supported `Subsystem` tags: `limits`, `dom`, `html`, `css`, `font`, `layout`, `display`, `raster_cpu`, `ipc`, `image`, `window`, `net`, `engine`, `cli`.
 
 ---
 
-## 4. Mandatory Log Sanitization (`sanitize_message`)
+## 4. Mandatory Log Sanitization & Zero-Credential Network Logging (`sanitize_message`)
 
-`LumenError::new` and `ErrorLogEntry::to_json_line` always sanitize error text before persistence so secrets and raw user content never reach disk:
+`LumenError::new` and `ErrorLogEntry::to_json_line` always sanitize error text before persistence — including every `Subsystem::Net` diagnostic and `NetToHost::FetchError` payload — so secrets, HTTP headers, and raw user content never reach disk:
 
 1. **Control Character Normalization:** Strips and collapses control characters (`\n`, `\r`, `\t`, etc.) into single spaces, preventing JSONL log injection.
 2. **URL Credential Redaction:** Replaces embedded userinfo in URLs (`scheme://user:pass@host/...`) with `scheme://[REDACTED]@host/...`.

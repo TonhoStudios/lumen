@@ -4,19 +4,21 @@ Lumen designs process isolation into its architecture from Milestone 1 through t
 
 ---
 
-## 1. Architectural Boundary: Content vs. Host (`lumen-engine` vs. `lumen-window`)
+## 1. Architectural Boundary: Content, Network, and Host
 
-Lumen divides responsibilities across two distinct trust domains:
+Lumen divides responsibilities across three distinct trust domains:
 
-- **Untrusted Content Domain:** Parses raw HTML, CSS, font, and image payloads (`lumen-image`), builds the DOM, runs cascade and layout (applying `ViewportScroll` and hit-testing `<a href>` boxes), and emits a validated `DisplayList`.
-- **Privileged Host Domain:** Owns OS resources — native window surfaces and input loops via `lumen-window` (Win32 FFI on Windows, 100% safe X11 over `UnixStream` on Linux, or `HeadlessWindow`), `PaintBackend` rasterizer/output files, persistent configuration/log storage, local file resolution, and future M3 network transport.
+- **Untrusted Content Domain:** Parses raw HTML, CSS, font, and image payloads (`lumen-image`), builds the DOM, runs cascade and layout (applying `ViewportScroll` and hit-testing `<a href>` boxes), and emits a validated `DisplayList`. Content crates (`lumen-html`, `lumen-dom`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-layout`) never touch sockets, TLS credentials, or OS window handles.
+- **Network Domain (`lumen-net`, Milestone 3):** Isolates TCP/DNS sockets, HTTP/1.1 framing, fail-closed TLS (`rustls` + `webpki-roots`), bounded `gzip`/`deflate` inflation, redirect budgets, and origin/scheme policy (`http://` and `https://` pages are forbidden from fetching or navigating to `file://`). All network payloads are validated against `lumen-limits` before reaching content parsers.
+- **Privileged Host Domain:** Owns OS resources — native window surfaces and input loops via `lumen-window` (Win32 FFI on Windows, 100% safe X11 over `UnixStream` on Linux, or `HeadlessWindow`), `PaintBackend` rasterizer/output files, persistent configuration/log storage, local file resolution, and coordination between Content and Network domains.
 
-A key Milestone 2 boundary enforces strict separation between **`lumen-engine`** and **`lumen-window`**:
+Strict crate boundaries reinforce this separation:
 
-- **`lumen-engine` (`#![forbid(unsafe_code)]`)** has zero dependency on `lumen-window` or OS window handles. It coordinates the content pipeline, bounded navigation history (`max_history_entries`), local `<a href>` resolution, and `ViewportScroll` state via `lumen-ipc`.
-- **`lumen-window`** lives exclusively on the host presentation side (used by `lumen-cli open` or host embedders), receives rendered RGBA8 `Framebuffer` pixels, and translates OS window resize, scroll, pointer, and history navigation events into typed requests without touching DOM or parsing internals.
+- **`lumen-engine` (`#![forbid(unsafe_code)]`)** stays decoupled from `lumen-window` OS handles and raw `rustls` sockets; it coordinates document loading, subresource loading (`<link rel="stylesheet">` and `<img>`), bounded navigation history (`max_history_entries`), and `ViewportScroll` state.
+- **`lumen-net` (`#![forbid(unsafe_code)]`)** isolates external TLS dependencies (`rustls` and `webpki-roots`) strictly away from content parsing crates and host windowing.
+- **`lumen-window`** lives exclusively on the host presentation side (used by `lumen-cli open` or host embedders), receives rendered RGBA8 `Framebuffer` pixels, and translates OS window resize, scroll, pointer, and history navigation events into typed requests without touching DOM, CSS, or TLS internals.
 
-No internal DOM pointer, stylesheet object, or raw file descriptor ever crosses the boundary. All cross-domain interaction travels as explicit, length-bounded, typed messages defined in `lumen-ipc`.
+No internal DOM pointer, stylesheet object, TLS key, or raw file descriptor ever crosses the boundary. All cross-domain interaction travels as explicit, length-bounded, typed messages defined in `lumen-ipc`.
 
 ---
 
@@ -26,10 +28,15 @@ Every message sent through `lumen-ipc` follows strict invariants:
 
 1. **Bounded Frame Size:** Every serialized frame is checked against `ResourceLimits::max_ipc_frame_bytes` (default: `16 MiB`; `1 MiB` in `ResourceLimits::strict_for_tests()`) before allocation or decoding.
 2. **Typed Message Variants:** Communication uses explicitly tagged enum variants rather than arbitrary unstructured blobs:
-   - **`HostToContent`:** `LoadDocument`, `Resize`, `Scroll`, `PointerEvent`, **`NavigateBack`**, **`NavigateForward`**, and `Shutdown`.
+   - **`HostToContent`:** `LoadDocument`, `Resize`, `Scroll`, `PointerEvent`, `Shutdown`, `NavigateBack`, and `NavigateForward`.
    - **`ContentToHost`:** `FrameReady(DisplayList)`, `RequestResource { url }`, `Navigate { url }`, and `ErrorEvent { tier, code, message }`.
-   - **`HostToNet` / `NetToHost` (reserved for M3 networking):** `Fetch`, `ResponseChunk`, and `ResponseEnd`.
-   - In Milestone 2, `Scroll` updates `ViewportScroll` offsets, `PointerEvent` triggers hit-testing over `<a href>` links (emitting `ContentToHost::Navigate` back to the host), and `NavigateBack` / `NavigateForward` traverse bounded session history (`ResourceLimits::max_history_entries`).
+   - **`HostToNet` (Milestone 3 Network Separation):**
+     - `Fetch { request_id, url }` — requests a bounded HTTP/HTTPS fetch from the network domain.
+     - **`CancelFetch { request_id }`** — cancels an in-flight or queued fetch cleanly when navigating away, closing a session, or exceeding subresource limits.
+   - **`NetToHost` (Milestone 3 Network Separation):**
+     - `ResponseChunk { request_id, data }` — streams bounded response bytes back to the host.
+     - `ResponseEnd { request_id, status }` — signals clean response completion with HTTP status code.
+     - **`FetchError { request_id, tier, code, message }`** — reports sanitized TLS, origin-policy, timeout, redirect, or HTTP budget failures across IPC with structured `ErrorTier` (`High` for TLS/security policy violations, `Medium` for timeouts and limit rejections).
 3. **Fail-Closed Decoding:** Corrupted headers, truncated payloads, out-of-range enum discriminants, or oversized frames are rejected cleanly and logged via `lumen-error` at `ErrorTier::High` (`Subsystem::Ipc`), never triggering panics or unbounded allocations.
 
 ---
@@ -41,19 +48,19 @@ Every message sent through `lumen-ipc` follows strict invariants:
 ### Milestones M1–M4: `InProcessChannel`
 
 - Operates over safe in-memory queues (`std::sync::mpsc`) within a single process.
-- Preserves the exact same serialization, validation, and `max_ipc_frame_bytes` framing checks as cross-process transport, ensuring serialization bugs and budget violations are caught immediately in unit tests and CI.
-- Enables deterministic headless execution (`lumen-cli render`, `HeadlessWindow`) and interactive local browsing (`lumen-cli open`) with zero OS IPC setup overhead.
+- Preserves the exact same serialization, validation, and `max_ipc_frame_bytes` framing checks across `HostToContent`, `ContentToHost`, `HostToNet` (including `CancelFetch`), and `NetToHost` (including `FetchError`), ensuring serialization bugs and budget violations are caught immediately in unit tests and CI.
+- Enables deterministic headless execution (`lumen-cli render`, `HeadlessWindow`) and interactive local/remote browsing (`lumen-cli open`) with zero OS IPC setup overhead.
 
 ### Milestone M5: `OsIpcChannel` & OS Sandboxing
 
-- Replaces `InProcessChannel` at runtime between the privileged host process and isolated content worker processes with `OsIpcChannel`, backed by OS-native IPC primitives (pipes, domain sockets, or shared-memory rings) on **Windows** and **Linux**.
+- Replaces `InProcessChannel` at runtime between the privileged host process, isolated content worker processes, and the dedicated network process with `OsIpcChannel`, backed by OS-native IPC primitives (pipes, domain sockets, or shared-memory rings) on **Windows** and **Linux**.
 - Content worker processes drop ambient OS privileges (filesystem, network, and direct GPU/window handles) inside an OS sandbox before parsing any untrusted bytes.
-- Because `lumen-engine`, `lumen-layout`, `lumen-image`, and `lumen-display` already speak strictly in typed `lumen-ipc` messages and `DisplayList` frames, migrating from `InProcessChannel` to `OsIpcChannel` requires no rewrite of HTML, CSS, font, image, or layout logic.
+- Because `lumen-engine`, `lumen-layout`, `lumen-image`, `lumen-net`, and `lumen-display` already speak strictly in typed `lumen-ipc` messages (`HostToContent`, `ContentToHost`, `HostToNet`, `NetToHost`) and `DisplayList` frames, migrating from `InProcessChannel` to `OsIpcChannel` requires no rewrite of HTML, CSS, font, image, layout, or network logic.
 
 ---
 
 ## 4. Crash & Recovery Semantics
 
-- **Unhandled Panic or Worker Crash:** If an isolated content process aborts or fails sandbox/IPC initialization, the host records an `ErrorTier::Critical` entry (`critical.jsonl`) and isolates the failure to the affected document session instead of crashing the host application.
+- **Unhandled Panic or Worker Crash:** If an isolated content or network process aborts or fails sandbox/IPC initialization, the host records an `ErrorTier::Critical` entry (`critical.jsonl`) and isolates the failure to the affected document session instead of crashing the host application.
 - **Corrupted Frame:** A malformed or oversized IPC frame triggers `ErrorTier::High` (`high.jsonl`), terminates the untrusted channel/session safely, and preserves host stability.
-- **Sanitized Diagnostics:** Error payloads exchanged across IPC pass through `lumen-error::sanitize_message` before persistence so untrusted content cannot forge log lines or leak credentials.
+- **Sanitized Diagnostics:** Error payloads exchanged across IPC (`ContentToHost::ErrorEvent` and `NetToHost::FetchError`) pass through `lumen-error::sanitize_message` before persistence so untrusted content or remote servers cannot forge log lines or leak credentials.

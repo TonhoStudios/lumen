@@ -7,6 +7,7 @@ mod tokenizer;
 mod tree_builder;
 
 use lumen_dom::Document;
+pub use lumen_dom::StylesheetSource;
 use lumen_error::{ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 
@@ -17,6 +18,8 @@ pub struct HtmlParseOutput {
     pub document: Document,
     /// CSS source strings extracted from `<style>` elements in document order.
     pub stylesheets: Vec<String>,
+    /// Stylesheet sources (`<style>` inline blocks and `<link rel="stylesheet" href="...">` links) in document order.
+    pub stylesheet_sources: Vec<StylesheetSource>,
     /// Non-fatal medium-tier errors (such as DOM truncation or oversized attribute truncation).
     pub warnings: Vec<LumenError>,
 }
@@ -270,5 +273,64 @@ mod tests {
         assert_eq!(default_out.document.node_count(), 10_000);
         assert_eq!(default_out.warnings.len(), 1);
         assert_eq!(default_out.warnings[0].code, LimitKind::DomNodes.as_str());
+    }
+
+    #[test]
+    fn collects_ordered_stylesheet_sources_images_and_preserves_stylesheets_compat() {
+        let html = concat!(
+            "<!DOCTYPE html>\n",
+            "<html>\n",
+            "  <head>\n",
+            "    <link rel=\"icon\" href=\"favicon.ico\">\n",
+            "    <link rel=\"stylesheet\" href=\"reset.css\">\n",
+            "    <style>body { margin: 0; }</style>\n",
+            "    <link rel=\"alternate stylesheet\" href=\"  dark.css \">\n",
+            "    <link rel=\"preload\" href=\"font.woff2\">\n",
+            "    <link rel=\"stylesheets\" href=\"typo.css\">\n",
+            "    <link rel=\"stylesheet\">\n",
+            "    <link rel=\"stylesheet\" href=\"   \">\n",
+            "  </head>\n",
+            "  <body>\n",
+            "    <img src=\"  /img/hero.png \">\n",
+            "    <style>.card { padding: 12px; }</style>\n",
+            "    <link rel=\"StyleSheet alternate\" href=\"theme.css?a=1&amp;b=2\">\n",
+            "    <img alt=\"no-src\">\n",
+            "    <img src=\"\">\n",
+            "    <div><img src=\"nested.webp\" /></div>\n",
+            "  </body>\n",
+            "</html>\n",
+        );
+
+        let out = parse_html(html, &ResourceLimits::default()).expect("parse html");
+        assert!(out.warnings.is_empty());
+
+        assert_eq!(
+            out.stylesheet_sources,
+            vec![
+                StylesheetSource::ExternalHref("reset.css".to_string()),
+                StylesheetSource::Inline("body { margin: 0; }".to_string()),
+                StylesheetSource::ExternalHref("dark.css".to_string()),
+                StylesheetSource::Inline(".card { padding: 12px; }".to_string()),
+                StylesheetSource::ExternalHref("theme.css?a=1&b=2".to_string()),
+            ]
+        );
+        assert_eq!(
+            out.document.collect_stylesheet_sources(),
+            out.stylesheet_sources
+        );
+
+        assert_eq!(
+            out.stylesheets,
+            vec![
+                "body { margin: 0; }".to_string(),
+                ".card { padding: 12px; }".to_string(),
+            ]
+        );
+        assert_eq!(out.document.collect_style_texts(), out.stylesheets);
+
+        assert_eq!(
+            out.document.collect_image_srcs(),
+            vec!["/img/hero.png".to_string(), "nested.webp".to_string()]
+        );
     }
 }

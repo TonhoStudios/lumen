@@ -3,45 +3,55 @@
 //! Stateful navigation, local asset resolution, scrolling, and window event driving.
 
 use std::collections::HashMap;
-use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
-use lumen_dom::{Document, NodeKind};
+use lumen_dom::Document;
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
-use lumen_html::parse_html;
-use lumen_image::decode_image;
 use lumen_layout::{HitTestResult, LayoutImage, ViewportScroll};
-use lumen_limits::{check_limit, LimitKind};
+use lumen_net::{CancellationToken, ParsedUrl, UrlScheme};
 use lumen_window::{CursorIcon, KeyCode, MouseButton, WindowBackend, WindowEvent};
 
+use crate::net_loader::{
+    has_http_scheme, has_non_http_blocked_scheme, load_assets_for_parsed_url,
+    load_assets_from_local_path, resolve_safe_local_path, LoadedPageAssets,
+};
 use crate::{render_document_pipeline, RenderOptions, RenderOutput};
 
 #[derive(Debug, Clone)]
 struct HistoryEntry {
     label: String,
+    base_url: Option<ParsedUrl>,
     file_path: Option<PathBuf>,
     base_dir: Option<PathBuf>,
     html: String,
+    external_stylesheets: HashMap<String, String>,
     images: HashMap<String, LayoutImage>,
+    subresource_warnings: Vec<LumenError>,
     scroll: ViewportScroll,
 }
 
-/// Interactive single-tab browsing session supporting local HTML files, virtual pages,
-/// embedded images, bounded history (`back`/`forward`), scrolling, and link hit-testing.
+/// Interactive single-tab browsing session supporting local HTML files, HTTP/HTTPS URLs,
+/// virtual pages, external `<link rel="stylesheet">` CSS, embedded images, bounded history
+/// (`back`/`forward`), cooperative load cancellation, scrolling, and link hit-testing.
 #[derive(Debug)]
 pub struct NavigatorSession {
     options: RenderOptions,
     root_dir: Option<PathBuf>,
     base_dir: Option<PathBuf>,
+    base_url: Option<ParsedUrl>,
     current_path: Option<PathBuf>,
     current_label: String,
     current_html: String,
     current_doc: Option<Document>,
+    external_stylesheets: HashMap<String, String>,
     images: HashMap<String, LayoutImage>,
+    subresource_warnings: Vec<LumenError>,
     scroll: ViewportScroll,
     cursor: CursorIcon,
     pointer_pos: (f32, f32),
     close_requested: bool,
+    active_cancel: CancellationToken,
+    next_request_id: u64,
     virtual_pages: HashMap<String, String>,
     virtual_images: HashMap<String, HashMap<String, LayoutImage>>,
     back_stack: Vec<HistoryEntry>,
@@ -57,21 +67,39 @@ impl NavigatorSession {
             options,
             root_dir: None,
             base_dir: None,
+            base_url: None,
             current_path: None,
             current_label: String::new(),
             current_html: String::new(),
             current_doc: None,
+            external_stylesheets: HashMap::new(),
             images: HashMap::new(),
+            subresource_warnings: Vec::new(),
             scroll: ViewportScroll::default(),
             cursor: CursorIcon::Default,
             pointer_pos: (0.0, 0.0),
             close_requested: false,
+            active_cancel: CancellationToken::new(),
+            next_request_id: 1,
             virtual_pages: HashMap::new(),
             virtual_images: HashMap::new(),
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
             last_output: None,
         }
+    }
+
+    /// Returns a clone of the cooperative cancellation token associated with the active load.
+    #[must_use]
+    pub fn active_cancellation_token(&self) -> CancellationToken {
+        self.active_cancel.clone()
+    }
+
+    /// Cancels any active navigation or subresource fetches and rotates the session token
+    /// so subsequent loads start uncancelled.
+    pub fn cancel_active_loads(&mut self) {
+        self.active_cancel.cancel();
+        self.active_cancel = CancellationToken::new();
     }
 
     /// Registers an in-memory HTML document reachable by `href` during link navigation.
@@ -94,13 +122,17 @@ impl NavigatorSession {
         html: &str,
         images: HashMap<String, LayoutImage>,
     ) -> Result<&RenderOutput, LumenError> {
+        self.cancel_active_loads();
         self.load_entry_internal(
             HistoryEntry {
                 label: "memory://document".to_string(),
+                base_url: None,
                 file_path: None,
                 base_dir: None,
                 html: html.to_string(),
+                external_stylesheets: HashMap::new(),
                 images,
+                subresource_warnings: Vec::new(),
                 scroll: ViewportScroll::default(),
             },
             true,
@@ -108,46 +140,44 @@ impl NavigatorSession {
         )
     }
 
-    /// Loads a local HTML file from disk, resolves relative `<img>` assets within the
-    /// allowed directory subtree, and renders the initial frame.
+    /// Loads a local HTML file from disk, resolves relative `<link rel="stylesheet">` CSS
+    /// and `<img>` assets within the allowed directory subtree, and renders the initial frame.
     pub fn load_file(&mut self, path: impl AsRef<Path>) -> Result<&RenderOutput, LumenError> {
-        let canonical = resolve_readable_file(path.as_ref())?;
-        let html = fs::read_to_string(&canonical).map_err(|err| {
-            record(
-                ErrorTier::Medium,
-                Subsystem::Engine,
-                "FILE_READ_FAILED",
-                format!("failed to read HTML file: {err}"),
-            )
-        })?;
-        let base_dir = canonical.parent().map(Path::to_path_buf);
-        if self.root_dir.is_none() {
-            self.root_dir = base_dir.clone();
-        }
-        let images = load_local_images(
-            &html,
-            base_dir.as_deref(),
+        self.cancel_active_loads();
+        let cancel = self.active_cancel.clone();
+        let assets = load_assets_from_local_path(
+            path.as_ref(),
             self.root_dir.as_deref(),
+            &cancel,
+            &mut self.next_request_id,
             &self.options,
-        );
-        let label = canonical
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("local.html")
-            .to_string();
+        )?;
+        if self.root_dir.is_none() {
+            self.root_dir = assets.base_dir.clone();
+        }
+        let entry = entry_from_assets(assets);
+        self.load_entry_internal(entry, true, true)
+    }
 
-        self.load_entry_internal(
-            HistoryEntry {
-                label,
-                file_path: Some(canonical),
-                base_dir,
-                html,
-                images,
-                scroll: ViewportScroll::default(),
-            },
-            true,
-            true,
-        )
+    /// Navigates the session to an `http://`, `https://`, or `file://` URL, loading ordered
+    /// `<link rel="stylesheet">` CSS and `<img>` subresources over `HostToNet`/`NetToHost` IPC.
+    pub fn load_url(&mut self, url: &str) -> Result<&RenderOutput, LumenError> {
+        self.cancel_active_loads();
+        let cancel = self.active_cancel.clone();
+        let parsed = ParsedUrl::parse(url, &self.options.limits)?;
+        self.load_parsed_url_internal(&parsed, &cancel, true, true)
+    }
+
+    /// Navigates the session to `url` while observing a caller-provided [`CancellationToken`].
+    pub fn load_url_with_cancel(
+        &mut self,
+        url: &str,
+        cancel: &CancellationToken,
+    ) -> Result<&RenderOutput, LumenError> {
+        self.active_cancel.cancel();
+        self.active_cancel = cancel.clone();
+        let parsed = ParsedUrl::parse(url, &self.options.limits)?;
+        self.load_parsed_url_internal(&parsed, cancel, true, true)
     }
 
     /// Scrolls the viewport by `(delta_x, delta_y)` clamped to document bounds and re-renders.
@@ -510,6 +540,8 @@ impl NavigatorSession {
             return Ok(());
         }
 
+        self.cancel_active_loads();
+
         if let Some(html) = self.virtual_pages.get(trimmed).cloned() {
             let images = self
                 .virtual_images
@@ -518,22 +550,48 @@ impl NavigatorSession {
                 .unwrap_or_default();
             let entry = HistoryEntry {
                 label: trimmed.to_string(),
+                base_url: None,
                 file_path: None,
                 base_dir: self.base_dir.clone(),
                 html,
+                external_stylesheets: HashMap::new(),
                 images,
+                subresource_warnings: Vec::new(),
                 scroll: ViewportScroll::default(),
             };
             let _ = self.load_entry_internal(entry, true, include_png)?;
             return Ok(());
         }
 
-        if has_blocked_scheme(trimmed) {
+        if has_non_http_blocked_scheme(trimmed) {
             return Err(record(
                 ErrorTier::Medium,
                 Subsystem::Engine,
                 "NAVIGATION_SCHEME_BLOCKED",
-                "remote or unsupported link scheme blocked in Milestone 2 local navigator",
+                "unsupported link scheme blocked by navigation policy",
+            ));
+        }
+
+        if let Some(base_url) = self.base_url.clone() {
+            let target = base_url.resolve(trimmed, &self.options.limits)?;
+            let cancel = self.active_cancel.clone();
+            let _ = self.load_parsed_url_internal(&target, &cancel, true, include_png)?;
+            return Ok(());
+        }
+
+        if has_http_scheme(trimmed) {
+            let target = ParsedUrl::parse(trimmed, &self.options.limits)?;
+            let cancel = self.active_cancel.clone();
+            let _ = self.load_parsed_url_internal(&target, &cancel, true, include_png)?;
+            return Ok(());
+        }
+
+        if trimmed.to_ascii_lowercase().starts_with("file://") {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Engine,
+                "NAVIGATION_SCHEME_BLOCKED",
+                "file:// link target blocked outside local file context",
             ));
         }
 
@@ -547,40 +605,47 @@ impl NavigatorSession {
         };
 
         let target_path = resolve_safe_local_path(&base_dir, self.root_dir.as_deref(), trimmed)?;
-        let html = fs::read_to_string(&target_path).map_err(|err| {
-            record(
-                ErrorTier::Medium,
-                Subsystem::Engine,
-                "NAVIGATION_READ_FAILED",
-                format!("failed to read link target: {err}"),
-            )
-        })?;
-        let new_base = target_path.parent().map(Path::to_path_buf);
-        let images = load_local_images(
-            &html,
-            new_base.as_deref(),
+        let cancel = self.active_cancel.clone();
+        let assets = load_assets_from_local_path(
+            &target_path,
             self.root_dir.as_deref(),
+            &cancel,
+            &mut self.next_request_id,
             &self.options,
-        );
-        let label = target_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("local.html")
-            .to_string();
-
-        let entry = HistoryEntry {
-            label,
-            file_path: Some(target_path),
-            base_dir: new_base,
-            html,
-            images,
-            scroll: ViewportScroll::default(),
-        };
+        )?;
+        let entry = entry_from_assets(assets);
         let _ = self.load_entry_internal(entry, true, include_png)?;
         Ok(())
     }
 
+    fn load_parsed_url_internal(
+        &mut self,
+        target: &ParsedUrl,
+        cancel: &CancellationToken,
+        record_history: bool,
+        include_png: bool,
+    ) -> Result<&RenderOutput, LumenError> {
+        let root_guard = if target.scheme() == UrlScheme::File {
+            self.root_dir.as_deref()
+        } else {
+            None
+        };
+        let assets = load_assets_for_parsed_url(
+            target,
+            root_guard,
+            cancel,
+            &mut self.next_request_id,
+            &self.options,
+        )?;
+        if target.scheme() == UrlScheme::File && self.root_dir.is_none() {
+            self.root_dir = assets.base_dir.clone();
+        }
+        let entry = entry_from_assets(assets);
+        self.load_entry_internal(entry, record_history, include_png)
+    }
+
     fn back_inner(&mut self, include_png: bool) -> Result<bool, LumenError> {
+        self.cancel_active_loads();
         let Some(target) = self.back_stack.pop() else {
             return Ok(false);
         };
@@ -596,6 +661,7 @@ impl NavigatorSession {
     }
 
     fn forward_inner(&mut self, include_png: bool) -> Result<bool, LumenError> {
+        self.cancel_active_loads();
         let Some(target) = self.forward_stack.pop() else {
             return Ok(false);
         };
@@ -614,10 +680,13 @@ impl NavigatorSession {
         self.last_output.as_ref()?;
         Some(HistoryEntry {
             label: self.current_label.clone(),
+            base_url: self.base_url.clone(),
             file_path: self.current_path.clone(),
             base_dir: self.base_dir.clone(),
             html: self.current_html.clone(),
+            external_stylesheets: self.external_stylesheets.clone(),
             images: self.images.clone(),
+            subresource_warnings: self.subresource_warnings.clone(),
             scroll: self.scroll,
         })
     }
@@ -648,16 +717,21 @@ impl NavigatorSession {
     ) -> Result<&RenderOutput, LumenError> {
         let (output, doc) = render_document_pipeline(
             &entry.html,
+            &entry.external_stylesheets,
             &entry.images,
+            &entry.subresource_warnings,
             entry.scroll,
             &self.options,
             include_png,
         )?;
         self.current_label = entry.label;
+        self.base_url = entry.base_url;
         self.current_path = entry.file_path;
         self.base_dir = entry.base_dir;
         self.current_html = entry.html;
+        self.external_stylesheets = entry.external_stylesheets;
         self.images = entry.images;
+        self.subresource_warnings = entry.subresource_warnings;
         self.scroll = entry.scroll;
         self.current_doc = Some(doc);
         self.last_output = Some(output);
@@ -679,7 +753,9 @@ impl NavigatorSession {
         }
         let (output, doc) = render_document_pipeline(
             &self.current_html,
+            &self.external_stylesheets,
             &self.images,
+            &self.subresource_warnings,
             self.scroll,
             &self.options,
             include_png,
@@ -693,6 +769,20 @@ impl NavigatorSession {
     }
 }
 
+fn entry_from_assets(assets: LoadedPageAssets) -> HistoryEntry {
+    HistoryEntry {
+        label: assets.label,
+        base_url: assets.base_url,
+        file_path: assets.file_path,
+        base_dir: assets.base_dir,
+        html: assets.html,
+        external_stylesheets: assets.external_stylesheets,
+        images: assets.images,
+        subresource_warnings: assets.subresource_warnings,
+        scroll: ViewportScroll::default(),
+    }
+}
+
 fn push_bounded_history(stack: &mut Vec<HistoryEntry>, entry: HistoryEntry, max_entries: usize) {
     if max_entries == 0 {
         return;
@@ -701,186 +791,4 @@ fn push_bounded_history(stack: &mut Vec<HistoryEntry>, entry: HistoryEntry, max_
         stack.remove(0);
     }
     stack.push(entry);
-}
-
-fn has_blocked_scheme(href: &str) -> bool {
-    let lower = href.to_ascii_lowercase();
-    lower.starts_with("//")
-        || lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("javascript:")
-        || lower.starts_with("data:")
-        || lower.starts_with("ftp:")
-        || lower.starts_with("mailto:")
-}
-
-fn resolve_readable_file(path: &Path) -> Result<PathBuf, LumenError> {
-    fs::canonicalize(path).map_err(|err| {
-        record(
-            ErrorTier::Medium,
-            Subsystem::Engine,
-            "FILE_NOT_FOUND",
-            format!("cannot resolve local HTML path: {err}"),
-        )
-    })
-}
-
-fn resolve_safe_local_path(
-    base_dir: &Path,
-    root_dir: Option<&Path>,
-    raw_rel: &str,
-) -> Result<PathBuf, LumenError> {
-    let clean = raw_rel.split(['#', '?']).next().unwrap_or("").trim();
-    if clean.is_empty() || has_blocked_scheme(clean) {
-        return Err(record(
-            ErrorTier::Medium,
-            Subsystem::Engine,
-            "INVALID_LOCAL_PATH",
-            "empty or unsupported target path",
-        ));
-    }
-
-    let rel_path = Path::new(clean);
-    if rel_path.is_absolute() {
-        return Err(record(
-            ErrorTier::Medium,
-            Subsystem::Engine,
-            "PATH_TRAVERSAL_BLOCKED",
-            "absolute path reference blocked in local navigation",
-        ));
-    }
-
-    for comp in rel_path.components() {
-        if matches!(comp, Component::Prefix(_) | Component::RootDir) {
-            return Err(record(
-                ErrorTier::Medium,
-                Subsystem::Engine,
-                "PATH_TRAVERSAL_BLOCKED",
-                "invalid path prefix blocked in local navigation",
-            ));
-        }
-    }
-
-    let joined = base_dir.join(rel_path);
-    let canonical = fs::canonicalize(&joined).map_err(|err| {
-        record(
-            ErrorTier::Medium,
-            Subsystem::Engine,
-            "ASSET_NOT_FOUND",
-            format!("cannot resolve local asset: {err}"),
-        )
-    })?;
-
-    if let Some(root) = root_dir {
-        if let Ok(canon_root) = fs::canonicalize(root) {
-            if !canonical.starts_with(&canon_root) {
-                return Err(record(
-                    ErrorTier::Medium,
-                    Subsystem::Engine,
-                    "PATH_TRAVERSAL_BLOCKED",
-                    "relative path escapes allowed document root directory",
-                ));
-            }
-        }
-    }
-
-    Ok(canonical)
-}
-
-fn load_local_images(
-    html: &str,
-    base_dir: Option<&Path>,
-    root_dir: Option<&Path>,
-    options: &RenderOptions,
-) -> HashMap<String, LayoutImage> {
-    let mut map = HashMap::new();
-    let Some(base) = base_dir else {
-        return map;
-    };
-    let Ok(parsed) = parse_html(html, &options.limits) else {
-        return map;
-    };
-
-    let doc = &parsed.document;
-    let img_nodes = doc.elements_by_tag_name("img");
-    let mut loaded_count = 0usize;
-
-    for node_id in img_nodes {
-        let Some(node) = doc.node(node_id) else {
-            continue;
-        };
-        let NodeKind::Element(el) = &node.kind else {
-            continue;
-        };
-        let Some(src) = el.attr_value(doc.interner(), "src") else {
-            continue;
-        };
-        let src_trimmed = src.trim();
-        if src_trimmed.is_empty() || map.contains_key(src_trimmed) {
-            continue;
-        }
-
-        if let Err(violation) = check_limit(
-            LimitKind::ImagesPerDocument,
-            loaded_count.saturating_add(1),
-            options.limits.max_images_per_document,
-        ) {
-            let _ = record(
-                ErrorTier::Medium,
-                Subsystem::Engine,
-                violation.kind.as_str(),
-                violation.to_string(),
-            );
-            break;
-        }
-
-        let Ok(resolved) = resolve_safe_local_path(base, root_dir, src_trimmed) else {
-            continue;
-        };
-        let Ok(meta) = fs::metadata(&resolved) else {
-            let _ = record(
-                ErrorTier::Medium,
-                Subsystem::Engine,
-                "IMAGE_READ_FAILED",
-                "failed to stat local image file",
-            );
-            continue;
-        };
-        if meta.len() as usize > options.limits.max_image_bytes {
-            let _ = record(
-                ErrorTier::Medium,
-                Subsystem::Image,
-                LimitKind::ImageBytes.as_str(),
-                format!(
-                    "image file byte size {} exceeds max_image_bytes {}",
-                    meta.len(),
-                    options.limits.max_image_bytes
-                ),
-            );
-            continue;
-        }
-
-        let Ok(bytes) = fs::read(&resolved) else {
-            let _ = record(
-                ErrorTier::Medium,
-                Subsystem::Engine,
-                "IMAGE_READ_FAILED",
-                "failed to read local image file",
-            );
-            continue;
-        };
-        if let Ok(decoded) = decode_image(&bytes, &options.limits) {
-            map.insert(
-                src_trimmed.to_string(),
-                LayoutImage {
-                    width: decoded.width,
-                    height: decoded.height,
-                    rgba_pixels: decoded.rgba_pixels,
-                },
-            );
-            loaded_count += 1;
-        }
-    }
-
-    map
 }

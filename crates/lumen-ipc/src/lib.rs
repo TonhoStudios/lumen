@@ -122,6 +122,10 @@ mod tests {
         let fetch_bytes = encode_host_to_net(&fetch, &limits).unwrap();
         assert_eq!(decode_host_to_net(&fetch_bytes, &limits).unwrap(), fetch);
 
+        let cancel = HostToNet::CancelFetch { request_id: 99 };
+        let cancel_bytes = encode_host_to_net(&cancel, &limits).unwrap();
+        assert_eq!(decode_host_to_net(&cancel_bytes, &limits).unwrap(), cancel);
+
         let chunk = NetToHost::ResponseChunk {
             request_id: 99,
             data: vec![1, 2, 3, 4],
@@ -135,6 +139,15 @@ mod tests {
         };
         let end_bytes = encode_net_to_host(&end, &limits).unwrap();
         assert_eq!(decode_net_to_host(&end_bytes, &limits).unwrap(), end);
+
+        let fetch_err = NetToHost::FetchError {
+            request_id: 99,
+            tier: ErrorTier::High,
+            code: "TLS_HANDSHAKE_FAILED".to_string(),
+            message: "certificate expired".to_string(),
+        };
+        let err_bytes = encode_net_to_host(&fetch_err, &limits).unwrap();
+        assert_eq!(decode_net_to_host(&err_bytes, &limits).unwrap(), fetch_err);
     }
 
     #[test]

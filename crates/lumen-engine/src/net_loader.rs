@@ -1,0 +1,875 @@
+#![forbid(unsafe_code)]
+
+//! Bounded subresource loading (`<link rel="stylesheet">` and `<img>`) over local files and
+//! `HostToNet`/`NetToHost` IPC framing with strict origin scheme enforcement.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use lumen_dom::StylesheetSource;
+use lumen_error::{record, ErrorTier, LumenError, Subsystem};
+use lumen_html::parse_html;
+use lumen_image::decode_image;
+use lumen_ipc::{in_process_pair, HostToNet, IpcChannel, NetToHost};
+use lumen_layout::{LayoutImage, ViewportScroll};
+use lumen_limits::{check_limit, LimitKind, ResourceLimits};
+use lumen_net::{CancellationToken, HttpClient, HttpResponse, ParsedUrl, UrlScheme};
+
+use crate::{render_document_pipeline, RenderOptions, RenderOutput};
+
+type LoadedSubresources = (
+    HashMap<String, String>,
+    HashMap<String, LayoutImage>,
+    Vec<LumenError>,
+);
+
+pub(crate) struct LoadedPageAssets {
+    pub(crate) label: String,
+    pub(crate) base_url: Option<ParsedUrl>,
+    pub(crate) file_path: Option<PathBuf>,
+    pub(crate) base_dir: Option<PathBuf>,
+    pub(crate) html: String,
+    pub(crate) external_stylesheets: HashMap<String, String>,
+    pub(crate) images: HashMap<String, LayoutImage>,
+    pub(crate) subresource_warnings: Vec<LumenError>,
+}
+
+/// Fetches an HTTP, HTTPS, or `file://` URL (including external CSS stylesheets and images)
+/// and renders it into a deterministic RGBA8 framebuffer and PNG byte stream.
+pub fn render_url_to_png(url: &str, options: &RenderOptions) -> Result<RenderOutput, LumenError> {
+    let parsed = ParsedUrl::parse(url, &options.limits)?;
+    let mut request_id = 1u64;
+    let cancel = CancellationToken::new();
+    let assets = load_assets_for_parsed_url(&parsed, None, &cancel, &mut request_id, options)?;
+    let (output, _doc) = render_document_pipeline(
+        &assets.html,
+        &assets.external_stylesheets,
+        &assets.images,
+        &assets.subresource_warnings,
+        ViewportScroll::default(),
+        options,
+        true,
+    )?;
+    Ok(output)
+}
+
+pub(crate) fn load_assets_for_parsed_url(
+    url: &ParsedUrl,
+    root_dir: Option<&Path>,
+    cancel: &CancellationToken,
+    next_request_id: &mut u64,
+    options: &RenderOptions,
+) -> Result<LoadedPageAssets, LumenError> {
+    if cancel.is_cancelled() {
+        return Err(record(
+            ErrorTier::Medium,
+            Subsystem::Net,
+            "FETCH_CANCELLED",
+            "navigation request cancelled before start",
+        ));
+    }
+
+    match url.scheme() {
+        UrlScheme::File => {
+            let Some(file_path) = url.to_file_path() else {
+                return Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Engine,
+                    "INVALID_LOCAL_PATH",
+                    "cannot convert file:// URL to local path",
+                ));
+            };
+            load_assets_from_local_path(&file_path, root_dir, cancel, next_request_id, options)
+        }
+        UrlScheme::Http | UrlScheme::Https => {
+            let req_id = allocate_request_id(next_request_id);
+            let resp = fetch_url_via_ipc(req_id, url, Some(cancel), &options.limits)?;
+            if resp.status >= 400 {
+                return Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Net,
+                    "HTTP_ERROR_STATUS",
+                    format!("HTTP request failed with status {}", resp.status),
+                ));
+            }
+            if let Err(violation) = check_limit(
+                LimitKind::HtmlBytes,
+                resp.body.len(),
+                options.limits.max_html_bytes,
+            ) {
+                return Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Html,
+                    violation.kind.as_str(),
+                    violation.to_string(),
+                ));
+            }
+
+            let html = decode_utf8_html(&resp.body);
+            let final_url = resp.final_url;
+            let (external_stylesheets, images, subresource_warnings) =
+                load_network_subresources(&html, &final_url, cancel, next_request_id, options)?;
+            let label = format_url_label(&final_url);
+
+            Ok(LoadedPageAssets {
+                label,
+                base_url: Some(final_url),
+                file_path: None,
+                base_dir: None,
+                html,
+                external_stylesheets,
+                images,
+                subresource_warnings,
+            })
+        }
+    }
+}
+
+pub(crate) fn load_assets_from_local_path(
+    path: &Path,
+    root_dir: Option<&Path>,
+    cancel: &CancellationToken,
+    next_request_id: &mut u64,
+    options: &RenderOptions,
+) -> Result<LoadedPageAssets, LumenError> {
+    let canonical = resolve_readable_file(path)?;
+    if let Some(root) = root_dir {
+        if let Ok(canon_root) = fs::canonicalize(root) {
+            if !canonical.starts_with(&canon_root) {
+                return Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Engine,
+                    "PATH_TRAVERSAL_BLOCKED",
+                    "local file reference escapes allowed root directory",
+                ));
+            }
+        }
+    }
+
+    let meta = fs::metadata(&canonical).map_err(|err| {
+        record(
+            ErrorTier::Medium,
+            Subsystem::Engine,
+            "FILE_READ_FAILED",
+            format!("failed to inspect HTML file: {err}"),
+        )
+    })?;
+    if meta.len() as usize > options.limits.max_html_bytes {
+        return Err(record(
+            ErrorTier::Medium,
+            Subsystem::Html,
+            LimitKind::HtmlBytes.as_str(),
+            format!(
+                "HTML file size {} exceeds max_html_bytes {}",
+                meta.len(),
+                options.limits.max_html_bytes
+            ),
+        ));
+    }
+
+    let html = fs::read_to_string(&canonical).map_err(|err| {
+        record(
+            ErrorTier::Medium,
+            Subsystem::Engine,
+            "FILE_READ_FAILED",
+            format!("failed to read HTML file: {err}"),
+        )
+    })?;
+    let base_dir = canonical.parent().map(Path::to_path_buf);
+    let effective_root = root_dir.or(base_dir.as_deref());
+    let (external_stylesheets, images, subresource_warnings) = load_local_subresources(
+        &html,
+        base_dir.as_deref(),
+        effective_root,
+        cancel,
+        next_request_id,
+        options,
+    )?;
+    let label = canonical
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("local.html")
+        .to_string();
+
+    Ok(LoadedPageAssets {
+        label,
+        base_url: None,
+        file_path: Some(canonical),
+        base_dir,
+        html,
+        external_stylesheets,
+        images,
+        subresource_warnings,
+    })
+}
+
+/// Executes an HTTP/HTTPS fetch across `HostToNet` / `NetToHost` IPC framing, preserving
+/// cancellation propagation and per-chunk frame size bounds.
+pub(crate) fn fetch_url_via_ipc(
+    request_id: u64,
+    url: &ParsedUrl,
+    cancel: Option<&CancellationToken>,
+    limits: &ResourceLimits,
+) -> Result<HttpResponse, LumenError> {
+    let (host, net) = in_process_pair::<HostToNet, NetToHost>(*limits);
+
+    host.send(&HostToNet::Fetch {
+        request_id,
+        url: url.as_str().to_string(),
+    })?;
+
+    let (req_id, req_url_str) = match net.recv()? {
+        HostToNet::Fetch { request_id, url } => (request_id, url),
+        HostToNet::CancelFetch { .. } => {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Net,
+                "FETCH_CANCELLED",
+                "fetch cancelled before network dispatch",
+            ));
+        }
+    };
+
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        let _ = host.send(&HostToNet::CancelFetch { request_id: req_id });
+        let _ = net.try_recv();
+        let err = record(
+            ErrorTier::Medium,
+            Subsystem::Net,
+            "FETCH_CANCELLED",
+            "fetch cancelled by host",
+        );
+        let _ = net.send(&NetToHost::FetchError {
+            request_id: req_id,
+            tier: err.tier,
+            code: err.code.to_string(),
+            message: err.message.clone(),
+        });
+        let _ = host.try_recv();
+        return Err(err);
+    }
+
+    let parsed = ParsedUrl::parse(&req_url_str, limits)?;
+    let response = match HttpClient::new(*limits).get_parsed(&parsed, cancel) {
+        Ok(resp) => resp,
+        Err(err) => {
+            let _ = net.send(&NetToHost::FetchError {
+                request_id: req_id,
+                tier: err.tier,
+                code: err.code.to_string(),
+                message: err.message.clone(),
+            });
+            let _ = host.try_recv();
+            return Err(err);
+        }
+    };
+
+    if let Err(violation) = check_limit(
+        LimitKind::HttpBodyBytes,
+        response.body.len(),
+        limits.max_http_body_bytes,
+    ) {
+        let err = record(
+            ErrorTier::Medium,
+            Subsystem::Net,
+            violation.kind.as_str(),
+            violation.to_string(),
+        );
+        let _ = net.send(&NetToHost::FetchError {
+            request_id: req_id,
+            tier: err.tier,
+            code: err.code.to_string(),
+            message: err.message.clone(),
+        });
+        let _ = host.try_recv();
+        return Err(err);
+    }
+
+    let max_chunk = limits
+        .max_ipc_frame_bytes
+        .saturating_sub(32)
+        .clamp(1, 256 * 1024);
+    let mut reassembled = Vec::with_capacity(response.body.len());
+
+    for chunk in response.body.chunks(max_chunk) {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            let _ = host.send(&HostToNet::CancelFetch { request_id: req_id });
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Net,
+                "FETCH_CANCELLED",
+                "fetch cancelled while streaming IPC chunks",
+            ));
+        }
+        net.send(&NetToHost::ResponseChunk {
+            request_id: req_id,
+            data: chunk.to_vec(),
+        })?;
+        match host.recv()? {
+            NetToHost::ResponseChunk { data, .. } => reassembled.extend_from_slice(&data),
+            NetToHost::FetchError {
+                tier,
+                code,
+                message,
+                ..
+            } => {
+                return Err(record(
+                    tier,
+                    Subsystem::Net,
+                    "IPC_NET_ERROR",
+                    format!("{code}: {message}"),
+                ));
+            }
+            NetToHost::ResponseEnd { .. } => break,
+        }
+    }
+
+    net.send(&NetToHost::ResponseEnd {
+        request_id: req_id,
+        status: response.status,
+    })?;
+    match host.recv()? {
+        NetToHost::ResponseEnd { status, .. } => Ok(HttpResponse {
+            final_url: response.final_url,
+            status,
+            headers: response.headers,
+            body: reassembled,
+        }),
+        NetToHost::FetchError {
+            tier,
+            code,
+            message,
+            ..
+        } => Err(record(
+            tier,
+            Subsystem::Net,
+            "IPC_NET_ERROR",
+            format!("{code}: {message}"),
+        )),
+        NetToHost::ResponseChunk { .. } => Err(record(
+            ErrorTier::High,
+            Subsystem::Ipc,
+            "UNEXPECTED_IPC_MESSAGE",
+            "expected ResponseEnd from network endpoint",
+        )),
+    }
+}
+
+fn load_network_subresources(
+    html: &str,
+    base_url: &ParsedUrl,
+    cancel: &CancellationToken,
+    next_request_id: &mut u64,
+    options: &RenderOptions,
+) -> Result<LoadedSubresources, LumenError> {
+    let mut external_stylesheets = HashMap::new();
+    let mut images = HashMap::new();
+    let mut warnings = Vec::new();
+    let Ok(parsed) = parse_html(html, &options.limits) else {
+        return Ok((external_stylesheets, images, warnings));
+    };
+
+    let mut subresource_count = 0usize;
+    let mut seen_css = HashSet::new();
+
+    for source in &parsed.stylesheet_sources {
+        let StylesheetSource::ExternalHref(href) = source else {
+            continue;
+        };
+        if cancel.is_cancelled() {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Net,
+                "FETCH_CANCELLED",
+                "subresource stylesheet loading cancelled",
+            ));
+        }
+        if !seen_css.insert(href.clone()) {
+            continue;
+        }
+        if !consume_subresource_slot(&mut subresource_count, &options.limits, &mut warnings) {
+            return Ok((external_stylesheets, images, warnings));
+        }
+
+        let target = match base_url.resolve(href, &options.limits) {
+            Ok(url) => url,
+            Err(err) => {
+                warnings.push(err);
+                continue;
+            }
+        };
+        if matches!(target.scheme(), UrlScheme::File) {
+            if let Err(err) = base_url.validate_subresource_access(&target) {
+                warnings.push(err);
+            }
+            continue;
+        }
+
+        let req_id = allocate_request_id(next_request_id);
+        match fetch_url_via_ipc(req_id, &target, Some(cancel), &options.limits) {
+            Ok(resp) => {
+                if !(200..300).contains(&resp.status) {
+                    warnings.push(record(
+                        ErrorTier::Medium,
+                        Subsystem::Net,
+                        "SUBRESOURCE_HTTP_STATUS",
+                        format!("stylesheet fetch returned HTTP status {}", resp.status),
+                    ));
+                    continue;
+                }
+                if let Err(violation) = check_limit(
+                    LimitKind::CssBytes,
+                    resp.body.len(),
+                    options.limits.max_css_bytes,
+                ) {
+                    warnings.push(record(
+                        ErrorTier::Medium,
+                        Subsystem::Css,
+                        violation.kind.as_str(),
+                        violation.to_string(),
+                    ));
+                    continue;
+                }
+                external_stylesheets.insert(href.clone(), decode_utf8_html(&resp.body));
+            }
+            Err(err) => {
+                if err.code == "FETCH_CANCELLED" {
+                    return Err(err);
+                }
+                warnings.push(err);
+            }
+        }
+    }
+
+    let mut image_count = 0usize;
+    for src in parsed.document.collect_image_srcs() {
+        if cancel.is_cancelled() {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Net,
+                "FETCH_CANCELLED",
+                "subresource image loading cancelled",
+            ));
+        }
+        if images.contains_key(&src) {
+            continue;
+        }
+        if let Err(violation) = check_limit(
+            LimitKind::ImagesPerDocument,
+            image_count.saturating_add(1),
+            options.limits.max_images_per_document,
+        ) {
+            warnings.push(record(
+                ErrorTier::Medium,
+                Subsystem::Engine,
+                violation.kind.as_str(),
+                violation.to_string(),
+            ));
+            break;
+        }
+        if !consume_subresource_slot(&mut subresource_count, &options.limits, &mut warnings) {
+            break;
+        }
+
+        let target = match base_url.resolve(&src, &options.limits) {
+            Ok(url) => url,
+            Err(err) => {
+                warnings.push(err);
+                continue;
+            }
+        };
+        if matches!(target.scheme(), UrlScheme::File) {
+            if let Err(err) = base_url.validate_subresource_access(&target) {
+                warnings.push(err);
+            }
+            continue;
+        }
+
+        let req_id = allocate_request_id(next_request_id);
+        match fetch_url_via_ipc(req_id, &target, Some(cancel), &options.limits) {
+            Ok(resp) => {
+                if !(200..300).contains(&resp.status) {
+                    warnings.push(record(
+                        ErrorTier::Medium,
+                        Subsystem::Net,
+                        "SUBRESOURCE_HTTP_STATUS",
+                        format!("image fetch returned HTTP status {}", resp.status),
+                    ));
+                    continue;
+                }
+                if resp.body.len() > options.limits.max_image_bytes {
+                    warnings.push(record(
+                        ErrorTier::Medium,
+                        Subsystem::Image,
+                        LimitKind::ImageBytes.as_str(),
+                        format!(
+                            "image payload {} exceeds max_image_bytes {}",
+                            resp.body.len(),
+                            options.limits.max_image_bytes
+                        ),
+                    ));
+                    continue;
+                }
+                match decode_image(&resp.body, &options.limits) {
+                    Ok(decoded) => {
+                        images.insert(
+                            src,
+                            LayoutImage {
+                                width: decoded.width,
+                                height: decoded.height,
+                                rgba_pixels: decoded.rgba_pixels,
+                            },
+                        );
+                        image_count += 1;
+                    }
+                    Err(err) => warnings.push(err),
+                }
+            }
+            Err(err) => {
+                if err.code == "FETCH_CANCELLED" {
+                    return Err(err);
+                }
+                warnings.push(err);
+            }
+        }
+    }
+
+    Ok((external_stylesheets, images, warnings))
+}
+
+pub(crate) fn load_local_subresources(
+    html: &str,
+    base_dir: Option<&Path>,
+    root_dir: Option<&Path>,
+    cancel: &CancellationToken,
+    next_request_id: &mut u64,
+    options: &RenderOptions,
+) -> Result<LoadedSubresources, LumenError> {
+    let mut external_stylesheets = HashMap::new();
+    let mut images = HashMap::new();
+    let mut warnings = Vec::new();
+    let Some(base) = base_dir else {
+        return Ok((external_stylesheets, images, warnings));
+    };
+    let Ok(parsed) = parse_html(html, &options.limits) else {
+        return Ok((external_stylesheets, images, warnings));
+    };
+
+    let mut subresource_count = 0usize;
+    let mut seen_css = HashSet::new();
+
+    for source in &parsed.stylesheet_sources {
+        let StylesheetSource::ExternalHref(href) = source else {
+            continue;
+        };
+        if cancel.is_cancelled() {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Net,
+                "FETCH_CANCELLED",
+                "local stylesheet loading cancelled",
+            ));
+        }
+        if !seen_css.insert(href.clone()) {
+            continue;
+        }
+        if !consume_subresource_slot(&mut subresource_count, &options.limits, &mut warnings) {
+            return Ok((external_stylesheets, images, warnings));
+        }
+
+        let lower = href.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            let Ok(target) = ParsedUrl::parse(href, &options.limits) else {
+                continue;
+            };
+            let req_id = allocate_request_id(next_request_id);
+            match fetch_url_via_ipc(req_id, &target, Some(cancel), &options.limits) {
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    if resp.body.len() <= options.limits.max_css_bytes {
+                        external_stylesheets.insert(href.clone(), decode_utf8_html(&resp.body));
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    if err.code == "FETCH_CANCELLED" {
+                        return Err(err);
+                    }
+                    warnings.push(err);
+                }
+            }
+            continue;
+        }
+
+        let Ok(resolved) = resolve_safe_local_path(base, root_dir, href) else {
+            continue;
+        };
+        let Ok(meta) = fs::metadata(&resolved) else {
+            warnings.push(record(
+                ErrorTier::Medium,
+                Subsystem::Engine,
+                "STYLESHEET_READ_FAILED",
+                "failed to inspect local stylesheet file",
+            ));
+            continue;
+        };
+        if meta.len() as usize > options.limits.max_css_bytes {
+            warnings.push(record(
+                ErrorTier::Medium,
+                Subsystem::Css,
+                LimitKind::CssBytes.as_str(),
+                format!(
+                    "stylesheet file size {} exceeds max_css_bytes {}",
+                    meta.len(),
+                    options.limits.max_css_bytes
+                ),
+            ));
+            continue;
+        }
+        if let Ok(css) = fs::read_to_string(&resolved) {
+            external_stylesheets.insert(href.clone(), css);
+        }
+    }
+
+    let mut image_count = 0usize;
+    for src_trimmed in parsed.document.collect_image_srcs() {
+        if cancel.is_cancelled() {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Net,
+                "FETCH_CANCELLED",
+                "local image loading cancelled",
+            ));
+        }
+        if images.contains_key(&src_trimmed) {
+            continue;
+        }
+        if let Err(violation) = check_limit(
+            LimitKind::ImagesPerDocument,
+            image_count.saturating_add(1),
+            options.limits.max_images_per_document,
+        ) {
+            warnings.push(record(
+                ErrorTier::Medium,
+                Subsystem::Engine,
+                violation.kind.as_str(),
+                violation.to_string(),
+            ));
+            break;
+        }
+        if !consume_subresource_slot(&mut subresource_count, &options.limits, &mut warnings) {
+            break;
+        }
+
+        let lower = src_trimmed.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
+            let Ok(target) = ParsedUrl::parse(&src_trimmed, &options.limits) else {
+                continue;
+            };
+            let req_id = allocate_request_id(next_request_id);
+            match fetch_url_via_ipc(req_id, &target, Some(cancel), &options.limits) {
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    if resp.body.len() <= options.limits.max_image_bytes {
+                        if let Ok(decoded) = decode_image(&resp.body, &options.limits) {
+                            images.insert(
+                                src_trimmed,
+                                LayoutImage {
+                                    width: decoded.width,
+                                    height: decoded.height,
+                                    rgba_pixels: decoded.rgba_pixels,
+                                },
+                            );
+                            image_count += 1;
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    if err.code == "FETCH_CANCELLED" {
+                        return Err(err);
+                    }
+                    warnings.push(err);
+                }
+            }
+            continue;
+        }
+
+        let Ok(resolved) = resolve_safe_local_path(base, root_dir, &src_trimmed) else {
+            continue;
+        };
+        let Ok(meta) = fs::metadata(&resolved) else {
+            let _ = record(
+                ErrorTier::Medium,
+                Subsystem::Engine,
+                "IMAGE_READ_FAILED",
+                "failed to stat local image file",
+            );
+            continue;
+        };
+        if meta.len() as usize > options.limits.max_image_bytes {
+            let _ = record(
+                ErrorTier::Medium,
+                Subsystem::Image,
+                LimitKind::ImageBytes.as_str(),
+                format!(
+                    "image file byte size {} exceeds max_image_bytes {}",
+                    meta.len(),
+                    options.limits.max_image_bytes
+                ),
+            );
+            continue;
+        }
+        let Ok(bytes) = fs::read(&resolved) else {
+            let _ = record(
+                ErrorTier::Medium,
+                Subsystem::Engine,
+                "IMAGE_READ_FAILED",
+                "failed to read local image file",
+            );
+            continue;
+        };
+        if let Ok(decoded) = decode_image(&bytes, &options.limits) {
+            images.insert(
+                src_trimmed,
+                LayoutImage {
+                    width: decoded.width,
+                    height: decoded.height,
+                    rgba_pixels: decoded.rgba_pixels,
+                },
+            );
+            image_count += 1;
+        }
+    }
+
+    Ok((external_stylesheets, images, warnings))
+}
+
+fn consume_subresource_slot(
+    count: &mut usize,
+    limits: &ResourceLimits,
+    warnings: &mut Vec<LumenError>,
+) -> bool {
+    let next = count.saturating_add(1);
+    if let Err(violation) = check_limit(
+        LimitKind::SubresourcesPerDocument,
+        next,
+        limits.max_subresources_per_document,
+    ) {
+        warnings.push(record(
+            ErrorTier::Medium,
+            Subsystem::Engine,
+            violation.kind.as_str(),
+            violation.to_string(),
+        ));
+        return false;
+    }
+    *count = next;
+    true
+}
+
+fn allocate_request_id(counter: &mut u64) -> u64 {
+    let id = *counter;
+    *counter = counter.saturating_add(1);
+    id
+}
+
+fn decode_utf8_html(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn format_url_label(url: &ParsedUrl) -> String {
+    match url.effective_port() {
+        Some(port) if Some(port) != url.scheme().default_port() => {
+            format!("{}:{port}{}", url.host(), url.path())
+        }
+        _ => format!("{}{}", url.host(), url.path()),
+    }
+}
+
+pub(crate) fn resolve_readable_file(path: &Path) -> Result<PathBuf, LumenError> {
+    fs::canonicalize(path).map_err(|err| {
+        record(
+            ErrorTier::Medium,
+            Subsystem::Engine,
+            "FILE_NOT_FOUND",
+            format!("cannot resolve local HTML path: {err}"),
+        )
+    })
+}
+
+pub(crate) fn resolve_safe_local_path(
+    base_dir: &Path,
+    root_dir: Option<&Path>,
+    raw_rel: &str,
+) -> Result<PathBuf, LumenError> {
+    let clean = raw_rel.split(['#', '?']).next().unwrap_or("").trim();
+    if clean.is_empty() || has_non_http_blocked_scheme(clean) || has_http_scheme(clean) {
+        return Err(record(
+            ErrorTier::Medium,
+            Subsystem::Engine,
+            "INVALID_LOCAL_PATH",
+            "empty or unsupported target path",
+        ));
+    }
+
+    let rel_path = Path::new(clean);
+    if rel_path.is_absolute() {
+        return Err(record(
+            ErrorTier::Medium,
+            Subsystem::Engine,
+            "PATH_TRAVERSAL_BLOCKED",
+            "absolute path reference blocked in local navigation",
+        ));
+    }
+
+    for comp in rel_path.components() {
+        if matches!(comp, Component::Prefix(_) | Component::RootDir) {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Engine,
+                "PATH_TRAVERSAL_BLOCKED",
+                "invalid path prefix blocked in local navigation",
+            ));
+        }
+    }
+
+    let joined = base_dir.join(rel_path);
+    let canonical = fs::canonicalize(&joined).map_err(|err| {
+        record(
+            ErrorTier::Medium,
+            Subsystem::Engine,
+            "ASSET_NOT_FOUND",
+            format!("cannot resolve local asset: {err}"),
+        )
+    })?;
+
+    if let Some(root) = root_dir {
+        if let Ok(canon_root) = fs::canonicalize(root) {
+            if !canonical.starts_with(&canon_root) {
+                return Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Engine,
+                    "PATH_TRAVERSAL_BLOCKED",
+                    "relative path escapes allowed document root directory",
+                ));
+            }
+        }
+    }
+
+    Ok(canonical)
+}
+
+pub(crate) fn has_http_scheme(href: &str) -> bool {
+    let lower = href.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+pub(crate) fn has_non_http_blocked_scheme(href: &str) -> bool {
+    let lower = href.to_ascii_lowercase();
+    lower.starts_with("javascript:")
+        || lower.starts_with("data:")
+        || lower.starts_with("ftp:")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("about:")
+        || lower.starts_with("blob:")
+}

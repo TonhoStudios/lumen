@@ -23,9 +23,11 @@ const CTH_NAVIGATE: u8 = 2;
 const CTH_ERROR_EVENT: u8 = 3;
 
 const HTN_FETCH: u8 = 0;
+const HTN_CANCEL_FETCH: u8 = 1;
 
 const NTH_RESPONSE_CHUNK: u8 = 0;
 const NTH_RESPONSE_END: u8 = 1;
+const NTH_FETCH_ERROR: u8 = 2;
 
 /// Commands sent from the browser host process to an isolated content process.
 #[derive(Debug, Clone, PartialEq)]
@@ -74,13 +76,26 @@ pub enum ContentToHost {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostToNet {
     Fetch { request_id: u64, url: String },
+    CancelFetch { request_id: u64 },
 }
 
 /// Responses sent from the network process back to the browser host process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetToHost {
-    ResponseChunk { request_id: u64, data: Vec<u8> },
-    ResponseEnd { request_id: u64, status: u16 },
+    ResponseChunk {
+        request_id: u64,
+        data: Vec<u8>,
+    },
+    ResponseEnd {
+        request_id: u64,
+        status: u16,
+    },
+    FetchError {
+        request_id: u64,
+        tier: ErrorTier,
+        code: String,
+        message: String,
+    },
 }
 
 /// Wraps `payload` in a length-prefixed `LIPC` frame envelope while enforcing `max_ipc_frame_bytes`.
@@ -297,6 +312,10 @@ pub fn encode_host_to_net(msg: &HostToNet, limits: &ResourceLimits) -> Result<Ve
             writer.write_u64(*request_id)?;
             writer.write_str(url)?;
         }
+        HostToNet::CancelFetch { request_id } => {
+            writer.write_u8(HTN_CANCEL_FETCH)?;
+            writer.write_u64(*request_id)?;
+        }
     }
     encode_frame(&writer.into_vec(), limits)
 }
@@ -309,6 +328,9 @@ pub fn decode_host_to_net(frame: &[u8], limits: &ResourceLimits) -> Result<HostT
         HTN_FETCH => HostToNet::Fetch {
             request_id: reader.read_u64()?,
             url: reader.read_string()?,
+        },
+        HTN_CANCEL_FETCH => HostToNet::CancelFetch {
+            request_id: reader.read_u64()?,
         },
         other => {
             return Err(corrupt_frame(format!("unknown HostToNet tag {other}")));
@@ -332,6 +354,18 @@ pub fn encode_net_to_host(msg: &NetToHost, limits: &ResourceLimits) -> Result<Ve
             writer.write_u64(*request_id)?;
             writer.write_u16(*status)?;
         }
+        NetToHost::FetchError {
+            request_id,
+            tier,
+            code,
+            message,
+        } => {
+            writer.write_u8(NTH_FETCH_ERROR)?;
+            writer.write_u64(*request_id)?;
+            writer.write_u8(encode_tier(*tier))?;
+            writer.write_str(code)?;
+            writer.write_str(message)?;
+        }
     }
     encode_frame(&writer.into_vec(), limits)
 }
@@ -348,6 +382,12 @@ pub fn decode_net_to_host(frame: &[u8], limits: &ResourceLimits) -> Result<NetTo
         NTH_RESPONSE_END => NetToHost::ResponseEnd {
             request_id: reader.read_u64()?,
             status: reader.read_u16()?,
+        },
+        NTH_FETCH_ERROR => NetToHost::FetchError {
+            request_id: reader.read_u64()?,
+            tier: decode_tier(reader.read_u8()?)?,
+            code: reader.read_string()?,
+            message: reader.read_string()?,
         },
         other => {
             return Err(corrupt_frame(format!("unknown NetToHost tag {other}")));

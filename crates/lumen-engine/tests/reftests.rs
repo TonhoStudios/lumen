@@ -5,17 +5,23 @@
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lumen_display::{Color, DisplayItem, Framebuffer};
 use lumen_dom::NodeKind;
 use lumen_engine::{
-    fnv1a_64, render_html_to_png, render_html_with_assets, NavigatorSession, RenderOptions,
-    RenderOutput,
+    fnv1a_64, render_html_to_png, render_html_with_assets, render_url_to_png, NavigatorSession,
+    RenderOptions, RenderOutput,
 };
 use lumen_error::{ErrorTier, ScopedThreadLogDir};
 use lumen_html::parse_html;
-use lumen_image::{decode_image, encode_test_jpeg, encode_test_png_dynamic_huffman};
+use lumen_image::{
+    compress_raw_deflate_fixed, decode_image, encode_test_jpeg, encode_test_png_dynamic_huffman,
+    encode_test_png_fixed_huffman,
+};
 use lumen_layout::{LayoutImage, ViewportScroll};
 use lumen_limits::LimitKind;
 use lumen_raster_cpu::decode_png_basic;
@@ -37,6 +43,7 @@ const HTML_11: &str = include_str!("../../../tests/reftests/11_malformed_html_re
 const HTML_12: &str = include_str!("../../../tests/reftests/12_limit_stress_10k_nodes.html");
 const HTML_13: &str = include_str!("../../../tests/reftests/13_image_rendering.html");
 const HTML_14: &str = include_str!("../../../tests/reftests/14_scroll_and_links.html");
+const HTML_15: &str = include_str!("../../../tests/reftests/15_external_subresources.html");
 
 fn render_verified_deterministic(name: &str, html: &str) -> RenderOutput {
     let options = RenderOptions::default();
@@ -625,4 +632,200 @@ fn reftest_14_scroll_links_and_hundred_navigations() {
         assert!(session.back_len() <= options.limits.max_history_entries);
         assert!(session.forward_len() <= options.limits.max_history_entries);
     }
+}
+
+fn build_gzip_bytes_for_test(raw: &[u8]) -> Vec<u8> {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &byte in raw {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    let crc = !crc;
+    let isize_le = (raw.len() as u32).to_le_bytes();
+
+    let mut out = Vec::with_capacity(10 + raw.len() + 24);
+    out.extend_from_slice(&[0x1F, 0x8B, 8, 0, 0, 0, 0, 0, 0, 255]);
+    out.extend_from_slice(&compress_raw_deflate_fixed(raw));
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&isize_le);
+    out
+}
+
+fn spawn_reftest_15_http_server(badge_png: Vec<u8>) -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
+    let addr = listener.local_addr().expect("local addr");
+    listener
+        .set_nonblocking(false)
+        .expect("blocking accept loop");
+
+    let base_css = b"html, body { margin: 0; padding: 0; background-color: #f8fafc; }\n\
+                     .stage-a { display: block; width: 180px; height: 40px; background-color: #111111; }\n\
+                     .stage-b { display: block; width: 180px; height: 40px; background-color: #111111; }\n\
+                     img { display: block; }\n"
+        .to_vec();
+    let override_css = build_gzip_bytes_for_test(b".stage-b { background-color: #2255dd; }\n");
+    let page2_html = concat!(
+        "<!DOCTYPE html><html><head><style>",
+        "html, body { margin: 0; padding: 0; background-color: #441166; }",
+        "</style></head><body><p>HTTP Page 2</p></body></html>"
+    )
+    .as_bytes()
+    .to_vec();
+
+    let handle = thread::spawn(move || {
+        let mut served = 0usize;
+        while served < 32 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(2000)));
+            let mut req_buf = [0u8; 2048];
+            let Ok(n) = stream.read(&mut req_buf) else {
+                continue;
+            };
+            if n == 0 {
+                continue;
+            }
+            let req_line = String::from_utf8_lossy(&req_buf[..n]);
+            let path = req_line
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+
+            if path == "/__stop" {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                break;
+            }
+            served += 1;
+
+            match path {
+                "/index.html" => {
+                    let body = HTML_15.as_bytes();
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+                "/base.css" => {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        base_css.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&base_css);
+                }
+                "/override.css" => {
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                    let _ = stream.write_all(head.as_bytes());
+                    let split = override_css.len() / 2;
+                    for part in [&override_css[..split], &override_css[split..]] {
+                        let chunk_hdr = format!("{:x}\r\n", part.len());
+                        let _ = stream.write_all(chunk_hdr.as_bytes());
+                        let _ = stream.write_all(part);
+                        let _ = stream.write_all(b"\r\n");
+                    }
+                    let _ = stream.write_all(b"0\r\n\r\n");
+                }
+                "/badge.png" => {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        badge_png.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&badge_png);
+                }
+                "/page2.html" => {
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        page2_html.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&page2_html);
+                }
+                _ => {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        }
+    });
+
+    (format!("http://{addr}/index.html"), handle)
+}
+
+#[test]
+fn reftest_15_external_subresources_over_http_and_origin_policy() {
+    let log_scope = ScopedThreadLogDir::new_temp("reftest_15");
+    let badge_rgba = [240u8, 160, 20, 255].repeat(48 * 48);
+    let badge_png = encode_test_png_fixed_huffman(48, 48, &badge_rgba);
+    let (index_url, server_handle) = spawn_reftest_15_http_server(badge_png);
+
+    let options = RenderOptions {
+        width: 400,
+        height: 300,
+        ..RenderOptions::default()
+    };
+
+    let out_a = render_url_to_png(&index_url, &options).expect("render_url_to_png first");
+    let out_b = render_url_to_png(&index_url, &options).expect("render_url_to_png second");
+    assert_eq!(out_a.png_data, out_b.png_data);
+    assert_eq!(fnv1a_64(&out_a.png_data), fnv1a_64(&out_b.png_data));
+
+    // Inline <style> (#cc3333) overrides base.css (#111111) on .stage-a (y=0..40).
+    assert_eq!(
+        out_a.framebuffer.pixel(150, 20),
+        Some([0xcc, 0x33, 0x33, 255])
+    );
+    // Subsequent <link rel="stylesheet" href="override.css"> (#2255dd) overrides inline <style> on .stage-b (y=40..80).
+    assert_eq!(
+        out_a.framebuffer.pixel(100, 60),
+        Some([0x22, 0x55, 0xdd, 255])
+    );
+    // Remote <img src="badge.png"> renders 48x48 amber square at y=80..128.
+    assert_eq!(out_a.framebuffer.pixel(24, 104), Some([240, 160, 20, 255]));
+
+    // Origin scheme violation (<link href="file:///etc/passwd"> inside http:// page) must log ErrorTier::High without aborting render.
+    assert!(out_a
+        .warnings
+        .iter()
+        .any(|w| w.tier == ErrorTier::High && w.code == "ORIGIN_SCHEME_VIOLATION"));
+    let high_log =
+        fs::read_to_string(log_scope.path().join("high.jsonl")).expect("read high.jsonl");
+    assert!(high_log.contains("ORIGIN_SCHEME_VIOLATION"));
+
+    // Interactive NavigatorSession over HTTP: click link -> page2.html, then back -> index.html.
+    let mut session = NavigatorSession::new(options);
+    let session_initial = session.load_url(&index_url).expect("session load_url");
+    assert_eq!(session_initial.framebuffer, out_a.framebuffer);
+
+    let navigated = session.handle_click(150.0, 20.0).expect("click page2.html");
+    assert!(navigated);
+    assert_eq!(
+        session
+            .last_output()
+            .and_then(|o| o.framebuffer.pixel(250, 200)),
+        Some([0x44, 0x11, 0x66, 255])
+    );
+
+    assert!(session.back().expect("navigate back over http"));
+    assert_eq!(
+        session
+            .last_output()
+            .and_then(|o| o.framebuffer.pixel(150, 20)),
+        Some([0xcc, 0x33, 0x33, 255])
+    );
+
+    // Explicitly shut down local server loop cleanly.
+    let stop_url = index_url.replace("/index.html", "/__stop");
+    let _ = render_url_to_png(&stop_url, &options);
+    let _ = server_handle.join();
 }

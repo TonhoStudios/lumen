@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>External Subresources</title>
+<link rel="stylesheet" href="base.css">
+<style>
+  .stage-a { background-color: #cc3333; }
+  .stage-b { background-color: #33aa44; }
+</style>
+<link rel="stylesheet" href="override.css">
+<link rel="stylesheet" href="file:///etc/passwd">
+</head>
+<body>
+  <a href="page2.html"><div class="stage-a">Go Next</div></a>
+  <div class="stage-b"></div>
+  <img src="badge.png" width="48" height="48">
+</body>
+</html>
