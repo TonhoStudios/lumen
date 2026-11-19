@@ -1,14 +1,16 @@
 # Modelo de Segurança: Limites de Recursos e Log de Erros em Quatro Níveis
 
-O Lumen trata todas as entradas de documentos, folhas de estilos, fontes e quadros entre processos como não confiáveis. A segurança apoia-se em três pilares integrados: segurança de memória (`#![forbid(unsafe_code)]`), orçamentos explícitos de recursos (`lumen-limits`) e persistência sanitizada de erros em quatro níveis (`lumen-error`).
+O Lumen trata todas as entradas de documentos, folhas de estilos, fontes, imagens e quadros entre processos como não confiáveis. A segurança apoia-se em três pilares integrados: segurança de memória com `unsafe` estritamente isolado na fronteira do SO (`13` de `14` crates com `#![forbid(unsafe_code)]`, auditado em [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md)), orçamentos explícitos de recursos (`lumen-limits`) e persistência sanitizada de erros em quatro níveis (`lumen-error`).
 
 ---
 
-## 1. Política de Zero `unsafe` no Núcleo
+## 1. Política de Isolamento de `unsafe` e `UNSAFE_AUDIT.md`
 
 - `[workspace.lints.rust]` define `unsafe_code = "forbid"` em `Cargo.toml`.
-- Todos os crates centrais também declaram `#![forbid(unsafe_code)]` na raiz do crate.
-- Leitura de tabelas binárias (`lumen-font`), tokenização HTML/CSS (`lumen-html`, `lumen-css`), indexação em arena (`lumen-dom`), rasterização (`lumen-raster-cpu`) e enquadramento IPC (`lumen-ipc`) utilizam exclusivamente slices seguros verificados em limites e aritmética checada.
+- **`13` dos `14` crates do workspace** aplicam `#![forbid(unsafe_code)]` na raiz do crate: `lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-html`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-layout`, `lumen-display`, `lumen-raster-cpu`, `lumen-ipc`, `lumen-engine` e `lumen-cli`.
+- Leitura de tabelas binárias (`lumen-font`), decodificação de imagens (`lumen-image`), tokenização HTML/CSS (`lumen-html`, `lumen-css`), indexação em arena (`lumen-dom`), rasterização (`lumen-raster-cpu`) e enquadramento IPC (`lumen-ipc`) utilizam exclusivamente slices seguros verificados em limites e aritmética checada.
+- Todo código `unsafe` no repositório fica confinado exclusivamente ao **backend FFI Win32 de `lumen-window`** (que define `#![deny(unsafe_code)]` na raiz do crate e exige comentários explícitos de segurança em cada bloco), sendo registrado e auditado em [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md).
+- No Linux, o backend X11 de `lumen-window` comunica-se por `std::os::unix::net::UnixStream` em **Rust 100% seguro** (`0` blocos `unsafe`), assim como `HeadlessWindow` também é 100% Rust seguro.
 
 ---
 
@@ -44,8 +46,14 @@ O Lumen trata todas as entradas de documentos, folhas de estilos, fontes e quadr
 | `max_clip_stack_depth` | `CLIP_STACK_DEPTH` | `64` | `16` |
 | `max_opacity_stack_depth` | `OPACITY_STACK_DEPTH` | `64` | `16` |
 | `max_ipc_frame_bytes` | `IPC_FRAME_BYTES` | 16 MiB (`16.777.216`) | 1 MiB (`1.048.576`) |
+| `max_image_width` | `IMAGE_WIDTH` | `4.096` px | `1.024` px |
+| `max_image_height` | `IMAGE_HEIGHT` | `4.096` px | `1.024` px |
+| `max_image_bytes` | `IMAGE_BYTES` | 64 MiB (`67.108.864`) | 4 MiB (`4.194.304`) |
+| `max_images_per_document` | `IMAGES_PER_DOCUMENT` | `128` | `16` |
+| `max_history_entries` | `HISTORY_ENTRIES` | `64` | `16` |
 
 - `ResourceLimits::validate_framebuffer_dimensions(width, height)` usa multiplicação verificada (`checked_mul`) antes de validar `max_framebuffer_bytes`, evitando que dimensões forjadas causem overflow em `usize`.
+- `ResourceLimits::validate_image_dimensions(width, height)` rejeita dimensões nulas (`ImageWidth` / `ImageHeight`), valida contra `max_image_width` e `max_image_height` e checa `width * height * 4` via `checked_mul` contra `max_image_bytes` antes de alocar buffers RGBA de imagem.
 - `BudgetCounter` rastreia o consumo incremental (como `LayoutSteps`) com `saturating_add`, retornando `LimitViolation` sem overflow e sem avançar o estado além do teto.
 
 ---
@@ -58,9 +66,9 @@ Todo erro em tempo de execução, violação de limite, degradação de subsiste
 
 | `ErrorTier` | Arquivo de Log | Falhas Esperadas |
 | :--- | :--- | :--- |
-| `Critical` | `critical.jsonl` | Quedas de processo, panics não tratados (`install_panic_hook`), falhas de inicialização de sandbox/IPC, falhas de inicialização de GPU/janela, erros irrecuperáveis de inicialização |
+| `Critical` | `critical.jsonl` | Quedas de processo, panics não tratados (`install_panic_hook`), falhas de inicialização de sandbox/IPC, falhas de inicialização de GPU/janela (`window`), erros irrecuperáveis de inicialização |
 | `High` | `high.jsonl` | Falhas centrais de pipeline: quadros IPC corrompidos ou acima do limite, falha de recuperação de queda de processo de conteúdo, violações de política TLS/segurança, violações críticas de limite de recurso |
-| `Medium` | `medium.jsonl` | Degradação recuperável de subsistema: HTML/CSS/fonte/imagem malformado rejeitado pelos limites, timeout de requisição de rede, fallback não fatal de renderização |
+| `Medium` | `medium.jsonl` | Degradação recuperável de subsistema: HTML/CSS/fonte/imagem malformado rejeitado pelos limites (`image`), degradação de apresentação/eventos de janela (`window`), timeout de requisição de rede, fallback não fatal de renderização |
 | `Low` | `low.jsonl` | Eventos menores não críticos: propriedades ou regras CSS desconhecidas ignoradas, falha em metadados opcionais, falha silenciosa em verificação em segundo plano |
 
 ### Locais de Armazenamento (`default_log_dir`)
@@ -80,7 +88,7 @@ Cada registro escrito por `ErrorLogger::write_error` é um objeto JSON compacto 
 {"timestamp_ms":1700000000000,"tier":"high","subsystem":"ipc","code":"IPC_FRAME_BYTES","message":"resource limit IPC_FRAME_BYTES exceeded: attempted 20971520 (limit 16777216)"}
 ```
 
-Identificadores válidos de `Subsystem`: `limits`, `dom`, `html`, `css`, `font`, `layout`, `display`, `raster_cpu`, `ipc`, `engine`, `cli`.
+Identificadores válidos de `Subsystem`: `limits`, `dom`, `html`, `css`, `font`, `layout`, `display`, `raster_cpu`, `ipc`, `image`, `window`, `engine`, `cli`.
 
 ---
 

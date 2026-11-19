@@ -5,22 +5,40 @@
 
 use std::collections::HashMap;
 
-use lumen_display::{BorderRadii, BorderWidths, Color, DisplayItem, DisplayList, PositionedGlyph};
-use lumen_error::LumenError;
+use lumen_display::{
+    BorderRadii, BorderWidths, Color, DisplayItem, DisplayList, PositionedGlyph, Rect,
+};
+use lumen_error::{ErrorTier, LumenError, Subsystem};
 use lumen_font::{Font, RasterizedGlyph};
 use lumen_limits::ResourceLimits;
 
-use crate::tree::{BoxContent, InternalTree, LineCommand, PaintStyle};
-use crate::BoxGeometry;
+use crate::tree::{sanitize_finite, BoxContent, InternalTree, LineCommand, PaintStyle};
+use crate::{BoxGeometry, LayoutImage, ViewportScroll};
 
 type FrameGlyphCache = HashMap<(char, u32), (u16, RasterizedGlyph)>;
 
-/// Builds a [`DisplayList`] from `tree` respecting CSS paint order and `limits`.
+struct PaintCtx<'a> {
+    tree: &'a InternalTree,
+    font: &'a Font,
+    images: &'a HashMap<String, LayoutImage>,
+    canvas_bg: Color,
+    vp_w: f32,
+    vp_h: f32,
+    scroll_x: f32,
+    scroll_y: f32,
+    limits: &'a ResourceLimits,
+}
+
+/// Builds a [`DisplayList`] from `tree` respecting CSS paint order, scroll offset,
+/// decoded `images`, and `limits`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_display_list(
     tree: &InternalTree,
     font: &Font,
+    images: &HashMap<String, LayoutImage>,
     viewport_width: u32,
     viewport_height: u32,
+    scroll: ViewportScroll,
     canvas_bg: Color,
     limits: &ResourceLimits,
 ) -> Result<DisplayList, LumenError> {
@@ -30,24 +48,33 @@ pub(crate) fn emit_display_list(
     };
 
     let mut glyph_cache = FrameGlyphCache::with_capacity(128);
-    let vp_w = viewport_width as f32;
-    let vp_h = viewport_height as f32;
-    paint_box(
+    let ctx = PaintCtx {
         tree,
-        root_idx,
         font,
+        images,
         canvas_bg,
-        vp_w,
-        vp_h,
+        vp_w: viewport_width as f32,
+        vp_h: viewport_height as f32,
+        scroll_x: sanitize_finite(scroll.scroll_x),
+        scroll_y: sanitize_finite(scroll.scroll_y),
         limits,
-        &mut glyph_cache,
-        &mut list,
-    )?;
+    };
+    paint_box(&ctx, root_idx, &mut glyph_cache, &mut list)?;
     Ok(list)
 }
 
 #[inline]
-fn rect_intersects_viewport(rect: lumen_display::Rect, vp_w: f32, vp_h: f32) -> bool {
+fn translate_rect(rect: Rect, scroll_x: f32, scroll_y: f32) -> Rect {
+    Rect::new(
+        rect.x - scroll_x,
+        rect.y - scroll_y,
+        rect.width,
+        rect.height,
+    )
+}
+
+#[inline]
+fn rect_intersects_viewport(rect: Rect, vp_w: f32, vp_h: f32) -> bool {
     rect.width > 0.0
         && rect.height > 0.0
         && rect.x < vp_w
@@ -56,39 +83,34 @@ fn rect_intersects_viewport(rect: lumen_display::Rect, vp_w: f32, vp_h: f32) -> 
         && (rect.y + rect.height) > 0.0
 }
 
-#[allow(clippy::too_many_arguments)]
 fn paint_box(
-    tree: &InternalTree,
+    ctx: &PaintCtx<'_>,
     box_idx: usize,
-    font: &Font,
-    canvas_bg: Color,
-    vp_w: f32,
-    vp_h: f32,
-    limits: &ResourceLimits,
     glyph_cache: &mut FrameGlyphCache,
     list: &mut DisplayList,
 ) -> Result<(), LumenError> {
-    let Some(lbox) = tree.boxes.get(box_idx) else {
+    let Some(lbox) = ctx.tree.boxes.get(box_idx) else {
         return Ok(());
     };
-    let Some(internal) = tree.internal.get(box_idx) else {
+    let Some(internal) = ctx.tree.internal.get(box_idx) else {
         return Ok(());
     };
     let paint = &internal.paint;
     let geom = &lbox.geometry;
+    let border_rect = translate_rect(geom.border_rect, ctx.scroll_x, ctx.scroll_y);
 
-    if paint.overflow_hidden && !rect_intersects_viewport(geom.border_rect, vp_w, vp_h) {
+    if paint.overflow_hidden && !rect_intersects_viewport(border_rect, ctx.vp_w, ctx.vp_h) {
         return Ok(());
     }
 
-    let box_in_viewport = rect_intersects_viewport(geom.border_rect, vp_w, vp_h);
+    let box_in_viewport = rect_intersects_viewport(border_rect, ctx.vp_w, ctx.vp_h);
 
     let pushed_opacity = if paint.opacity < 1.0 - 1e-6 {
         list.push_item(
             DisplayItem::PushOpacity {
                 opacity: paint.opacity.clamp(0.0, 1.0),
             },
-            limits,
+            ctx.limits,
         )?;
         true
     } else {
@@ -97,57 +119,53 @@ fn paint_box(
 
     if box_in_viewport
         && paint.background_color.a > 0
-        && !is_redundant_canvas_fill(paint, canvas_bg)
+        && !is_redundant_canvas_fill(paint, ctx.canvas_bg)
     {
         list.push_item(
             DisplayItem::FillRect {
-                rect: geom.border_rect,
+                rect: border_rect,
                 color: paint.background_color,
                 radii: paint.border_radii,
             },
-            limits,
+            ctx.limits,
         )?;
     }
 
     if box_in_viewport && paint.border_color.a > 0 && has_border(&paint.border_widths) {
         list.push_item(
             DisplayItem::StrokeBorder {
-                rect: geom.border_rect,
+                rect: border_rect,
                 widths: paint.border_widths,
                 color: paint.border_color,
                 radii: paint.border_radii,
             },
-            limits,
+            ctx.limits,
         )?;
     }
 
     let pushed_clip = if paint.overflow_hidden {
         list.push_item(
             DisplayItem::PushClip {
-                rect: geom.padding_rect,
+                rect: translate_rect(geom.padding_rect, ctx.scroll_x, ctx.scroll_y),
                 radii: paint.border_radii,
             },
-            limits,
+            ctx.limits,
         )?;
         true
     } else {
         false
     };
 
+    if let Some(ref src) = paint.image_src {
+        if let Some(img) = ctx.images.get(src) {
+            emit_image_item(ctx, geom.content_rect, img, list)?;
+        }
+    }
+
     for content in &internal.contents {
         match content {
             BoxContent::ChildBox(child_idx) => {
-                paint_box(
-                    tree,
-                    *child_idx,
-                    font,
-                    canvas_bg,
-                    vp_w,
-                    vp_h,
-                    limits,
-                    glyph_cache,
-                    list,
-                )?;
+                paint_box(ctx, *child_idx, glyph_cache, list)?;
             }
             BoxContent::InlineLines(lines) => {
                 for line in lines {
@@ -158,21 +176,22 @@ fn paint_box(
                                     DisplayItem::PushOpacity {
                                         opacity: opacity.clamp(0.0, 1.0),
                                     },
-                                    limits,
+                                    ctx.limits,
                                 )?;
                             }
                             LineCommand::PopOpacity => {
-                                list.push_item(DisplayItem::PopOpacity, limits)?;
+                                list.push_item(DisplayItem::PopOpacity, ctx.limits)?;
                             }
                             LineCommand::FillRect { rect, color, radii } => {
-                                if rect_intersects_viewport(*rect, vp_w, vp_h) {
+                                let translated = translate_rect(*rect, ctx.scroll_x, ctx.scroll_y);
+                                if rect_intersects_viewport(translated, ctx.vp_w, ctx.vp_h) {
                                     list.push_item(
                                         DisplayItem::FillRect {
-                                            rect: *rect,
+                                            rect: translated,
                                             color: *color,
                                             radii: *radii,
                                         },
-                                        limits,
+                                        ctx.limits,
                                     )?;
                                 }
                             }
@@ -182,15 +201,16 @@ fn paint_box(
                                 color,
                                 radii,
                             } => {
-                                if rect_intersects_viewport(*rect, vp_w, vp_h) {
+                                let translated = translate_rect(*rect, ctx.scroll_x, ctx.scroll_y);
+                                if rect_intersects_viewport(translated, ctx.vp_w, ctx.vp_h) {
                                     list.push_item(
                                         DisplayItem::StrokeBorder {
-                                            rect: *rect,
+                                            rect: translated,
                                             widths: *widths,
                                             color: *color,
                                             radii: *radii,
                                         },
-                                        limits,
+                                        ctx.limits,
                                     )?;
                                 }
                             }
@@ -202,31 +222,21 @@ fn paint_box(
                                 color,
                             } => {
                                 emit_glyph_run(
-                                    font,
-                                    *x,
-                                    *baseline_y,
+                                    ctx.font,
+                                    *x - ctx.scroll_x,
+                                    *baseline_y - ctx.scroll_y,
                                     text,
                                     *font_size,
                                     *color,
-                                    vp_w,
-                                    vp_h,
-                                    limits,
+                                    ctx.vp_w,
+                                    ctx.vp_h,
+                                    ctx.limits,
                                     glyph_cache,
                                     list,
                                 )?;
                             }
                             LineCommand::InlineBox(ib_idx) => {
-                                paint_box(
-                                    tree,
-                                    *ib_idx,
-                                    font,
-                                    canvas_bg,
-                                    vp_w,
-                                    vp_h,
-                                    limits,
-                                    glyph_cache,
-                                    list,
-                                )?;
+                                paint_box(ctx, *ib_idx, glyph_cache, list)?;
                             }
                         }
                     }
@@ -236,10 +246,51 @@ fn paint_box(
     }
 
     if pushed_clip {
-        list.push_item(DisplayItem::PopClip, limits)?;
+        list.push_item(DisplayItem::PopClip, ctx.limits)?;
     }
     if pushed_opacity {
-        list.push_item(DisplayItem::PopOpacity, limits)?;
+        list.push_item(DisplayItem::PopOpacity, ctx.limits)?;
+    }
+    Ok(())
+}
+
+fn emit_image_item(
+    ctx: &PaintCtx<'_>,
+    content_rect: Rect,
+    img: &LayoutImage,
+    list: &mut DisplayList,
+) -> Result<(), LumenError> {
+    let expected_len = (img.width as usize)
+        .checked_mul(img.height as usize)
+        .and_then(|px| px.checked_mul(4));
+    if expected_len != Some(img.rgba_pixels.len()) {
+        let _ = lumen_error::record(
+            ErrorTier::Medium,
+            Subsystem::Layout,
+            "INVALID_IMAGE_PIXELS",
+            format!(
+                "image pixel buffer length {} does not match {}x{} RGBA",
+                img.rgba_pixels.len(),
+                img.width,
+                img.height
+            ),
+        );
+        return Ok(());
+    }
+    if img.width == 0 || img.height == 0 {
+        return Ok(());
+    }
+    let translated = translate_rect(content_rect, ctx.scroll_x, ctx.scroll_y);
+    if rect_intersects_viewport(translated, ctx.vp_w, ctx.vp_h) {
+        list.push_item(
+            DisplayItem::DrawImage {
+                rect: translated,
+                width: img.width,
+                height: img.height,
+                rgba_pixels: img.rgba_pixels.clone(),
+            },
+            ctx.limits,
+        )?;
     }
     Ok(())
 }

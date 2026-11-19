@@ -2,18 +2,24 @@
 
 //! High-level embedding API orchestrating Lumen content and host pipelines.
 
+mod session;
+
+use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::Instant;
 
 use lumen_css::{compute_styles, parse_stylesheet};
 use lumen_display::{DisplayList, Framebuffer, PaintBackend};
+use lumen_dom::Document;
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_font::Font;
 use lumen_html::parse_html;
 use lumen_ipc::{in_process_pair, ContentToHost, HostToContent, IpcChannel};
-use lumen_layout::{layout_and_build_display_list, LayoutTree};
+use lumen_layout::{layout_with_images_and_scroll, LayoutImage, LayoutTree, ViewportScroll};
 use lumen_limits::ResourceLimits;
 use lumen_raster_cpu::{encode_png, CpuRasterizer};
+
+pub use session::NavigatorSession;
 
 static TEST_FONT: OnceLock<Font> = OnceLock::new();
 
@@ -47,7 +53,7 @@ pub struct RenderMetrics {
     pub png_bytes: usize,
 }
 
-/// Complete artifacts, metrics, and non-fatal warnings from [`render_html_to_png`].
+/// Complete artifacts, metrics, and non-fatal warnings from rendering.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderOutput {
     pub layout_tree: LayoutTree,
@@ -61,6 +67,29 @@ pub struct RenderOutput {
 /// Renders an HTML5 document into a deterministic RGBA8 framebuffer and PNG byte stream
 /// using Lumen's bounded in-process host/content IPC pipeline.
 pub fn render_html_to_png(html: &str, options: &RenderOptions) -> Result<RenderOutput, LumenError> {
+    let empty_images = HashMap::new();
+    render_html_with_assets(html, &empty_images, ViewportScroll::default(), options)
+}
+
+/// Renders an HTML5 document with pre-decoded `images` and `scroll` offset into a
+/// deterministic RGBA8 framebuffer and PNG byte stream.
+pub fn render_html_with_assets(
+    html: &str,
+    images: &HashMap<String, LayoutImage>,
+    scroll: ViewportScroll,
+    options: &RenderOptions,
+) -> Result<RenderOutput, LumenError> {
+    let (output, _doc) = render_document_pipeline(html, images, scroll, options, true)?;
+    Ok(output)
+}
+
+pub(crate) fn render_document_pipeline(
+    html: &str,
+    images: &HashMap<String, LayoutImage>,
+    scroll: ViewportScroll,
+    options: &RenderOptions,
+    include_png: bool,
+) -> Result<(RenderOutput, Document), LumenError> {
     let start = Instant::now();
 
     let dim_res = options
@@ -123,12 +152,14 @@ pub fn render_html_to_png(html: &str, options: &RenderOptions) -> Result<RenderO
 
     let styles = compute_styles(&html_out.document, &stylesheets, &options.limits)?;
     let font = cached_builtin_font();
-    let (layout_tree, display_list) = layout_and_build_display_list(
+    let (layout_tree, display_list) = layout_with_images_and_scroll(
         &html_out.document,
         &styles,
         font,
+        images,
         vp_width,
         vp_height,
+        scroll,
         &options.limits,
     )?;
 
@@ -151,10 +182,14 @@ pub fn render_html_to_png(html: &str, options: &RenderOptions) -> Result<RenderO
 
     let mut rasterizer = CpuRasterizer::new();
     let framebuffer = rasterizer.paint(&display_list, &options.limits)?;
-    let png_data = encode_png(&framebuffer)?;
+    let png_data = if include_png {
+        encode_png(&framebuffer)?
+    } else {
+        Vec::new()
+    };
     let png_bytes = png_data.len();
 
-    Ok(RenderOutput {
+    let output = RenderOutput {
         layout_tree,
         display_list,
         framebuffer,
@@ -169,7 +204,9 @@ pub fn render_html_to_png(html: &str, options: &RenderOptions) -> Result<RenderO
             png_bytes,
         },
         warnings,
-    })
+    };
+
+    Ok((output, html_out.document))
 }
 
 /// Computes the deterministic 64-bit FNV-1a hash of `bytes`.
@@ -195,6 +232,7 @@ mod tests {
     use lumen_error::ScopedThreadLogDir;
     use lumen_limits::LimitKind;
     use lumen_raster_cpu::decode_png_basic;
+    use lumen_window::{HeadlessWindow, MouseButton, WindowBackend, WindowConfig, WindowEvent};
 
     #[test]
     fn fnv1a_64_is_deterministic_and_sensitive_to_changes() {
@@ -270,7 +308,6 @@ mod tests {
         let decoded = decode_png_basic(&out_a.png_data, &opts.limits).expect("decode png");
         assert_eq!(decoded, out_a.framebuffer);
 
-        // Oversized stylesheet triggers a non-fatal warning while rendering continues.
         let css_limit_opts = RenderOptions {
             width: 120,
             height: 80,
@@ -289,5 +326,79 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.code == LimitKind::CssBytes.as_str()));
+    }
+
+    #[test]
+    fn navigator_session_blocks_remote_and_traversal_links_and_drives_headless_window() {
+        let _log_scope = ScopedThreadLogDir::new_temp("navigator_session_basics");
+        let opts = RenderOptions {
+            width: 320,
+            height: 200,
+            limits: ResourceLimits::strict_for_tests(),
+        };
+        let mut session = NavigatorSession::new(opts);
+        let page1 = r#"
+            <!DOCTYPE html><html><head><style>
+            html, body { margin: 0; padding: 0; background-color: #ffffff; }
+            .btn { display: block; width: 120px; height: 40px; background-color: #22aa44; }
+            .tall { height: 600px; background-color: #eeeeee; }
+            </style></head><body>
+              <a href="page2.html"><span class="btn">Next</span></a>
+              <div class="tall"></div>
+            </body></html>
+        "#;
+        let page2 = r#"
+            <!DOCTYPE html><html><head><style>
+            html, body { margin: 0; padding: 0; background-color: #123456; }
+            </style></head><body><p>Page 2</p></body></html>
+        "#;
+        session.register_virtual_page("page2.html", page2);
+        let initial = session
+            .load_html_with_images(page1, HashMap::new())
+            .expect("load page1")
+            .clone();
+
+        let mut win = HeadlessWindow::new(WindowConfig {
+            title: "Test".to_string(),
+            width: 320,
+            height: 200,
+            limits: opts.limits,
+        })
+        .expect("headless window");
+        win.present(&initial.framebuffer).expect("initial present");
+
+        win.push_events([
+            WindowEvent::MouseMove { x: 20.0, y: 15.0 },
+            WindowEvent::MouseDown {
+                x: 20.0,
+                y: 15.0,
+                button: MouseButton::Left,
+            },
+        ]);
+        let handled = session.drive_window(&mut win).expect("drive click");
+        assert_eq!(handled, 2);
+        assert_eq!(session.back_len(), 1);
+        assert_eq!(
+            win.last_framebuffer().and_then(|fb| fb.pixel(10, 10)),
+            Some([0x12, 0x34, 0x56, 255])
+        );
+
+        win.push_event(WindowEvent::NavigateBack);
+        let _ = session.drive_window(&mut win).expect("drive back");
+        assert_eq!(session.forward_len(), 1);
+        assert_eq!(
+            win.last_framebuffer().and_then(|fb| fb.pixel(20, 15)),
+            Some([0x22, 0xaa, 0x44, 255])
+        );
+
+        // Blocked scheme check.
+        let blocked_html = r#"<html><body style="margin:0"><a href="https://example.com"><div style="width:100px;height:50px">x</div></a></body></html>"#;
+        session
+            .load_html_with_images(blocked_html, HashMap::new())
+            .expect("load blocked test");
+        let click_err = session
+            .handle_click(10.0, 10.0)
+            .expect_err("must block https");
+        assert_eq!(click_err.code, "NAVIGATION_SCHEME_BLOCKED");
     }
 }

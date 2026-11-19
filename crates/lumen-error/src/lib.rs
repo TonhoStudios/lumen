@@ -74,6 +74,8 @@ pub enum Subsystem {
     Display,
     RasterCpu,
     Ipc,
+    Image,
+    Window,
     Engine,
     Cli,
 }
@@ -92,6 +94,8 @@ impl Subsystem {
             Self::Display => "display",
             Self::RasterCpu => "raster_cpu",
             Self::Ipc => "ipc",
+            Self::Image => "image",
+            Self::Window => "window",
             Self::Engine => "engine",
             Self::Cli => "cli",
         }

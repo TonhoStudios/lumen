@@ -10,6 +10,7 @@ lumen-error = { path = "../lumen-error" }
 lumen-engine = { path = "../lumen-engine" }
 lumen-display = { path = "../lumen-display" }
 lumen-raster-cpu = { path = "../lumen-raster-cpu" }
+lumen-window = { path = "../lumen-window" }
 
 [lints]
 workspace = true

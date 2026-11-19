@@ -6,11 +6,13 @@ use std::env;
 use std::fmt::Write as _;
 use std::fs;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
-use lumen_engine::{fnv1a_64, render_html_to_png, RenderOptions};
+use lumen_engine::{fnv1a_64, render_html_to_png, NavigatorSession, RenderOptions};
 use lumen_error::{install_panic_hook, record, ErrorTier, ScopedThreadLogDir, Subsystem};
 use lumen_limits::ResourceLimits;
+use lumen_window::{NativeWindow, WindowBackend, WindowConfig};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_WARMUPS: usize = 3;
@@ -24,6 +26,11 @@ enum CliCommand {
     Render {
         input: String,
         output: String,
+        width: u32,
+        height: u32,
+    },
+    Open {
+        input: String,
         width: u32,
         height: u32,
     },
@@ -62,6 +69,11 @@ fn run(args: &[String]) -> Result<(), String> {
             width,
             height,
         } => run_render(&input, &output, width, height),
+        CliCommand::Open {
+            input,
+            width,
+            height,
+        } => run_open(&input, width, height),
         CliCommand::Bench {
             iterations,
             width,
@@ -79,6 +91,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
         "--help" | "-h" | "help" => Ok(CliCommand::Help),
         "--version" | "-V" => Ok(CliCommand::Version),
         "render" => parse_render_args(&args[1..]),
+        "open" => parse_open_args(&args[1..]),
         "bench" => parse_bench_args(&args[1..]),
         other => Err(format!("unknown subcommand '{other}' (see --help)")),
     }
@@ -124,6 +137,50 @@ fn parse_render_args(args: &[String]) -> Result<CliCommand, String> {
     Ok(CliCommand::Render {
         input: positional.remove(0),
         output: positional.remove(0),
+        width,
+        height,
+    })
+}
+
+fn parse_open_args(args: &[String]) -> Result<CliCommand, String> {
+    let mut width = 800u32;
+    let mut height = 600u32;
+    let mut positional: Vec<String> = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let arg = &args[idx];
+        if arg == "--help" || arg == "-h" {
+            return Ok(CliCommand::Help);
+        }
+        if arg == "--width" {
+            let val = args.get(idx + 1).ok_or("missing value for --width")?;
+            width = parse_positive_u32(val, "--width")?;
+            idx += 2;
+        } else if arg == "--height" {
+            let val = args.get(idx + 1).ok_or("missing value for --height")?;
+            height = parse_positive_u32(val, "--height")?;
+            idx += 2;
+        } else if let Some(val) = arg.strip_prefix("--width=") {
+            width = parse_positive_u32(val, "--width")?;
+            idx += 1;
+        } else if let Some(val) = arg.strip_prefix("--height=") {
+            height = parse_positive_u32(val, "--height")?;
+            idx += 1;
+        } else if arg.starts_with('-') {
+            return Err(format!("unknown flag '{arg}' for 'open'"));
+        } else {
+            positional.push(arg.clone());
+            idx += 1;
+        }
+    }
+
+    if positional.len() != 1 {
+        return Err("open requires <input.html> (see --help)".to_string());
+    }
+
+    Ok(CliCommand::Open {
+        input: positional.remove(0),
         width,
         height,
     })
@@ -238,6 +295,47 @@ fn run_render(input: &str, output: &str, width: u32, height: u32) -> Result<(), 
     if !rendered.warnings.is_empty() {
         println!("Warnings: {}", rendered.warnings.len());
     }
+    Ok(())
+}
+
+fn run_open(input: &str, width: u32, height: u32) -> Result<(), String> {
+    let limits = ResourceLimits::default();
+    let options = RenderOptions {
+        width,
+        height,
+        limits,
+    };
+    let mut session = NavigatorSession::new(options);
+    let initial = session
+        .load_file(input)
+        .map_err(|err| format!("failed to open '{input}': {err}"))?
+        .clone();
+
+    let mut window = NativeWindow::open(WindowConfig {
+        title: format!("Lumen — {}", session.current_label()),
+        width,
+        height,
+        limits,
+    })
+    .map_err(|err| format!("failed to open native window: {err}"))?;
+
+    window
+        .present(&initial.framebuffer)
+        .map_err(|err| format!("failed to present initial frame: {err}"))?;
+
+    while window.is_open() && !session.close_requested() {
+        match session.drive_window(&mut window) {
+            Ok(0) => thread::sleep(Duration::from_millis(8)),
+            Ok(_) => {}
+            Err(err) => {
+                if err.subsystem == Subsystem::Window {
+                    return Err(format!("window error: {err}"));
+                }
+                eprintln!("warning: navigation/render error: {err}");
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -624,10 +722,11 @@ fn read_rss_summary() -> String {
 
 fn print_help() {
     println!(
-        "lumen-cli {VERSION} — Headless Lumen rendering & benchmark tool
+        "lumen-cli {VERSION} — Lumen rendering, window viewer & benchmark tool
 
 USAGE:
   lumen-cli render <input.html> <output.png> [--width <W>] [--height <H>]
+  lumen-cli open <input.html> [--width <W>] [--height <H>]
   lumen-cli bench [--iterations <N>] [--width <W>] [--height <H>]
   lumen-cli --help | -h
   lumen-cli --version | -V"
@@ -674,6 +773,18 @@ mod tests {
         assert!(parse_cli_args(&vec_args(&["bench", "--iterations", "0"])).is_err());
         let bad_w = vec_args(&["render", "a.html", "b.png", "--width", "0"]);
         assert!(parse_cli_args(&bad_w).is_err());
+
+        let open_args = vec_args(&["open", "index.html", "--width=1024", "--height", "720"]);
+        assert_eq!(
+            parse_cli_args(&open_args),
+            Ok(CliCommand::Open {
+                input: "index.html".to_string(),
+                width: 1024,
+                height: 720,
+            })
+        );
+        assert!(parse_cli_args(&vec_args(&["open"])).is_err());
+        assert!(parse_cli_args(&vec_args(&["open", "a.html", "--unknown"])).is_err());
     }
 
     #[test]

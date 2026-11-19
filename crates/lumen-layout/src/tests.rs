@@ -1,18 +1,22 @@
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
 use std::fs;
 
 use lumen_css::{
     AlignItems, AutoEdges, BoxSizing, ColorRgba, ComputedStyle, CornerRadii, Dimension, Display,
     Edges, FlexDirection, FlexWrap, JustifyContent, Overflow, TextAlign,
 };
-use lumen_display::{Color, DisplayItem};
+use lumen_display::{Color, DisplayItem, Rect};
 use lumen_dom::{Document, NodeId};
 use lumen_error::{ErrorTier, ScopedThreadLogDir};
 use lumen_font::Font;
 use lumen_limits::ResourceLimits;
 
-use crate::{layout_and_build_display_list, LayoutTree};
+use crate::{
+    layout_and_build_display_list, layout_with_images_and_scroll, HitTestResult, LayoutImage,
+    LayoutTree, ViewportScroll,
+};
 
 struct TestBuilder {
     doc: Document,
@@ -31,7 +35,17 @@ impl TestBuilder {
     }
 
     fn elem(&mut self, parent: NodeId, tag: &str, style: ComputedStyle) -> NodeId {
-        let id = self.doc.create_element(tag, &[]).expect("create_element");
+        self.elem_attrs(parent, tag, &[], style)
+    }
+
+    fn elem_attrs(
+        &mut self,
+        parent: NodeId,
+        tag: &str,
+        attrs: &[(&str, &str)],
+        style: ComputedStyle,
+    ) -> NodeId {
+        let id = self.doc.create_element(tag, attrs).expect("create_element");
         self.doc.append_child(parent, id).expect("append_child");
         self.ensure_style_slot(id, style);
         id
@@ -1220,4 +1234,763 @@ fn flex_intrinsic_basis_justify_center_align_start_and_display_list_roundtrip() 
     let decoded =
         lumen_display::DisplayList::decode_binary(&encoded, &limits).expect("decode_binary");
     assert_eq!(dl, decoded);
+}
+
+fn solid_image(width: u32, height: u32, rgba: [u8; 4]) -> LayoutImage {
+    let count = (width as usize) * (height as usize);
+    let mut pixels = Vec::with_capacity(count * 4);
+    for _ in 0..count {
+        pixels.extend_from_slice(&rgba);
+    }
+    LayoutImage {
+        width,
+        height,
+        rgba_pixels: pixels,
+    }
+}
+
+#[test]
+fn img_sizing_priority_aspect_ratio_missing_and_invalid_buffers() {
+    let log_scope = ScopedThreadLogDir::new_temp("layout_img_sizing");
+    let limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+
+    let mut images = HashMap::new();
+    images.insert(
+        "logo.png".to_string(),
+        solid_image(120, 60, [255, 0, 0, 255]),
+    );
+    images.insert(
+        "corrupt.png".to_string(),
+        LayoutImage {
+            width: 10,
+            height: 10,
+            rgba_pixels: vec![1, 2, 3],
+        },
+    );
+
+    let mut b = TestBuilder::new(limits);
+    let root = b.root();
+    let p = b.elem(root, "p", block_style());
+
+    // 1. Intrinsic size from LayoutImage (120x60) with InlineBlock
+    let img_intrinsic = b.elem_attrs(
+        p,
+        "img",
+        &[("src", "logo.png")],
+        ComputedStyle {
+            display: Display::InlineBlock,
+            padding: Edges::all(5.0),
+            border_width: Edges::all(2.0),
+            ..ComputedStyle::default()
+        },
+    );
+
+    // 2. HTML width/height override intrinsic (and "px" suffix + invalid attrs ignored)
+    let img_html = b.elem_attrs(
+        p,
+        "img",
+        &[("src", "logo.png"), ("width", "80"), ("height", "30px")],
+        ComputedStyle {
+            display: Display::Inline,
+            ..ComputedStyle::default()
+        },
+    );
+
+    // 3. CSS overrides HTML attributes
+    let img_css = b.elem_attrs(
+        p,
+        "img",
+        &[("src", "logo.png"), ("width", "80"), ("height", "30")],
+        ComputedStyle {
+            display: Display::InlineBlock,
+            width: Dimension::Px(40.0),
+            height: Dimension::Px(50.0),
+            ..ComputedStyle::default()
+        },
+    );
+
+    // 4. Only width specified (HTML) -> height preserves 2:1 aspect ratio (60 -> 30)
+    let img_aspect_w = b.elem_attrs(
+        p,
+        "img",
+        &[("src", "logo.png"), ("width", "60"), ("height", "0")],
+        ComputedStyle {
+            display: Display::InlineBlock,
+            ..ComputedStyle::default()
+        },
+    );
+
+    // 5. Only height specified (CSS) -> width preserves 2:1 aspect ratio (45 -> 90)
+    let img_aspect_h = b.elem_attrs(
+        p,
+        "img",
+        &[("src", "logo.png"), ("width", "-10")],
+        ComputedStyle {
+            display: Display::InlineBlock,
+            height: Dimension::Px(45.0),
+            ..ComputedStyle::default()
+        },
+    );
+
+    // 6. Missing image without explicit dims -> 0x0, with explicit dims -> 50x25
+    let img_missing_zero = b.elem_attrs(
+        p,
+        "img",
+        &[("src", "missing.png")],
+        ComputedStyle {
+            display: Display::InlineBlock,
+            ..ComputedStyle::default()
+        },
+    );
+    let img_missing_sized = b.elem_attrs(
+        p,
+        "img",
+        &[("src", "missing.png"), ("width", "50"), ("height", "25")],
+        ComputedStyle {
+            display: Display::InlineBlock,
+            ..ComputedStyle::default()
+        },
+    );
+
+    // 7. Corrupt pixel buffer -> logs Medium error and does not emit DrawImage or panic
+    let img_corrupt = b.elem_attrs(
+        p,
+        "img",
+        &[("src", "corrupt.png")],
+        ComputedStyle {
+            display: Display::InlineBlock,
+            ..ComputedStyle::default()
+        },
+    );
+
+    let (tree, dl) = layout_with_images_and_scroll(
+        &b.doc,
+        &b.styles,
+        &font,
+        &images,
+        800,
+        600,
+        ViewportScroll::default(),
+        &limits,
+    )
+    .expect("layout with images succeeds");
+
+    let g_intr = tree.find_by_node(img_intrinsic).unwrap().geometry;
+    assert!(approx_eq(g_intr.content_rect.width, 120.0));
+    assert!(approx_eq(g_intr.content_rect.height, 60.0));
+    assert!(approx_eq(g_intr.border_rect.width, 134.0));
+    assert!(approx_eq(g_intr.border_rect.height, 74.0));
+
+    let g_html = tree.find_by_node(img_html).unwrap().geometry.content_rect;
+    assert!(approx_eq(g_html.width, 80.0));
+    assert!(approx_eq(g_html.height, 30.0));
+
+    let g_css = tree.find_by_node(img_css).unwrap().geometry.content_rect;
+    assert!(approx_eq(g_css.width, 40.0));
+    assert!(approx_eq(g_css.height, 50.0));
+
+    let g_aw = tree
+        .find_by_node(img_aspect_w)
+        .unwrap()
+        .geometry
+        .content_rect;
+    assert!(approx_eq(g_aw.width, 60.0));
+    assert!(approx_eq(g_aw.height, 30.0));
+
+    let g_ah = tree
+        .find_by_node(img_aspect_h)
+        .unwrap()
+        .geometry
+        .content_rect;
+    assert!(approx_eq(g_ah.width, 90.0));
+    assert!(approx_eq(g_ah.height, 45.0));
+
+    let g_mz = tree
+        .find_by_node(img_missing_zero)
+        .unwrap()
+        .geometry
+        .content_rect;
+    assert!(approx_eq(g_mz.width, 0.0));
+    assert!(approx_eq(g_mz.height, 0.0));
+
+    let g_ms = tree
+        .find_by_node(img_missing_sized)
+        .unwrap()
+        .geometry
+        .content_rect;
+    assert!(approx_eq(g_ms.width, 50.0));
+    assert!(approx_eq(g_ms.height, 25.0));
+
+    assert!(tree.find_by_node(img_corrupt).is_some());
+
+    // 5 valid images present in `images` (intrinsic, html, css, aw, ah) must emit DrawImage;
+    // missing and corrupt images must not emit DrawImage.
+    let drawn_rects: Vec<Rect> = dl
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            DisplayItem::DrawImage {
+                rect,
+                width,
+                height,
+                ..
+            } => {
+                assert_eq!((*width, *height), (120, 60));
+                Some(*rect)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(drawn_rects.len(), 5);
+    assert!(drawn_rects.contains(&g_intr.content_rect));
+    assert!(drawn_rects.contains(&g_html));
+    assert!(drawn_rects.contains(&g_css));
+    assert!(drawn_rects.contains(&g_aw));
+    assert!(drawn_rects.contains(&g_ah));
+
+    let medium_log =
+        fs::read_to_string(log_scope.path().join("medium.jsonl")).expect("medium log written");
+    assert!(medium_log.contains("INVALID_IMAGE_PIXELS"));
+}
+
+#[test]
+fn img_works_in_block_inline_and_flex_contexts() {
+    let limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+    let mut images = HashMap::new();
+    images.insert(
+        "pic.png".to_string(),
+        solid_image(100, 50, [0, 128, 255, 255]),
+    );
+
+    let mut b = TestBuilder::new(limits);
+    let root = b.root();
+    let container = b.elem(
+        root,
+        "div",
+        ComputedStyle {
+            width: Dimension::Px(400.0),
+            ..block_style()
+        },
+    );
+
+    // 1. Block <img> with margin: 0 auto centers at x = (400 - 100) / 2 = 150
+    let img_block = b.elem_attrs(
+        container,
+        "img",
+        &[("src", "pic.png")],
+        ComputedStyle {
+            display: Display::Block,
+            margin: AutoEdges {
+                top: Dimension::Px(0.0),
+                right: Dimension::Auto,
+                bottom: Dimension::Px(0.0),
+                left: Dimension::Auto,
+            },
+            ..ComputedStyle::default()
+        },
+    );
+
+    // 2. Inline <img> inside <p> next to text
+    let p = b.elem(container, "p", block_style());
+    b.text(p, "Hi ");
+    let img_inline = b.elem_attrs(
+        p,
+        "img",
+        &[("src", "pic.png"), ("width", "40")],
+        ComputedStyle {
+            display: Display::Inline,
+            ..ComputedStyle::default()
+        },
+    );
+
+    // 3. Flex Row & Column children
+    let flex_row = b.elem(
+        container,
+        "div",
+        ComputedStyle {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Row,
+            align_items: AlignItems::Center,
+            height: Dimension::Px(100.0),
+            column_gap: 10.0,
+            ..block_style()
+        },
+    );
+    let img_flex_1 = b.elem_attrs(
+        flex_row,
+        "img",
+        &[("src", "pic.png")],
+        ComputedStyle {
+            display: Display::InlineBlock,
+            ..ComputedStyle::default()
+        },
+    );
+    let img_flex_2 = b.elem_attrs(
+        flex_row,
+        "img",
+        &[("src", "pic.png"), ("width", "60"), ("height", "30")],
+        ComputedStyle {
+            display: Display::InlineBlock,
+            ..ComputedStyle::default()
+        },
+    );
+
+    let flex_col = b.elem(
+        container,
+        "div",
+        ComputedStyle {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            align_items: AlignItems::FlexStart,
+            width: Dimension::Px(200.0),
+            ..block_style()
+        },
+    );
+    let img_col = b.elem_attrs(
+        flex_col,
+        "img",
+        &[("src", "pic.png"), ("height", "40")],
+        ComputedStyle {
+            display: Display::InlineBlock,
+            ..ComputedStyle::default()
+        },
+    );
+
+    let (tree, dl) = layout_with_images_and_scroll(
+        &b.doc,
+        &b.styles,
+        &font,
+        &images,
+        500,
+        500,
+        ViewportScroll::default(),
+        &limits,
+    )
+    .expect("layout succeeds");
+
+    let gb = tree.find_by_node(img_block).unwrap().geometry.border_rect;
+    assert!(approx_eq(gb.x, 150.0));
+    assert!(approx_eq(gb.width, 100.0));
+    assert!(approx_eq(gb.height, 50.0));
+
+    let gi = tree.find_by_node(img_inline).unwrap().geometry.border_rect;
+    let hi_w = font.measure_text("Hi ", 16.0);
+    assert!(approx_eq(gi.x, hi_w));
+    assert!(approx_eq(gi.width, 40.0));
+    assert!(approx_eq(gi.height, 20.0));
+
+    let gf1 = tree.find_by_node(img_flex_1).unwrap().geometry.border_rect;
+    let gf2 = tree.find_by_node(img_flex_2).unwrap().geometry.border_rect;
+    assert!(approx_eq(gf1.x, 0.0));
+    assert!(approx_eq(gf1.width, 100.0));
+    assert!(approx_eq(gf1.height, 50.0));
+    assert!(approx_eq(gf2.x, 110.0));
+    assert!(approx_eq(gf2.width, 60.0));
+    assert!(approx_eq(gf2.height, 30.0));
+
+    let gc = tree.find_by_node(img_col).unwrap().geometry.border_rect;
+    assert!(approx_eq(gc.width, 80.0));
+    assert!(approx_eq(gc.height, 40.0));
+
+    let draw_img_count = dl
+        .items
+        .iter()
+        .filter(|it| matches!(it, DisplayItem::DrawImage { .. }))
+        .count();
+    assert_eq!(draw_img_count, 5);
+}
+
+#[test]
+fn viewport_scroll_translates_display_items_and_updates_culling_while_preserving_page_space() {
+    let limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+    let mut images = HashMap::new();
+    images.insert(
+        "hero.png".to_string(),
+        solid_image(60, 40, [10, 200, 10, 255]),
+    );
+
+    let mut b = TestBuilder::new(limits);
+    let root = b.root();
+    let page = b.elem(root, "div", block_style());
+
+    // Top item at y = 10..50
+    let top_box = b.elem(
+        page,
+        "div",
+        ComputedStyle {
+            margin: AutoEdges {
+                top: Dimension::Px(10.0),
+                ..AutoEdges::ZERO
+            },
+            width: Dimension::Px(120.0),
+            height: Dimension::Px(40.0),
+            background_color: ColorRgba::rgb(255, 0, 0),
+            ..block_style()
+        },
+    );
+    b.text(top_box, "Top");
+
+    // Spacer pushing bottom block down to y = 800
+    b.elem(
+        page,
+        "div",
+        ComputedStyle {
+            height: Dimension::Px(750.0),
+            ..block_style()
+        },
+    );
+
+    // Bottom item at x = 30..230, y = 800..900 (outside 400x600 viewport when scroll_y = 0)
+    let bottom_box = b.elem(
+        page,
+        "div",
+        ComputedStyle {
+            margin: AutoEdges {
+                left: Dimension::Px(30.0),
+                ..AutoEdges::ZERO
+            },
+            width: Dimension::Px(200.0),
+            height: Dimension::Px(100.0),
+            background_color: ColorRgba::rgb(0, 0, 255),
+            border_width: Edges::all(2.0),
+            border_color: ColorRgba::rgb(0, 0, 0),
+            overflow: Overflow::Hidden,
+            ..block_style()
+        },
+    );
+    b.text(bottom_box, "Bottom");
+    let bottom_img = b.elem_attrs(
+        bottom_box,
+        "img",
+        &[("src", "hero.png")],
+        ComputedStyle {
+            display: Display::Block,
+            ..ComputedStyle::default()
+        },
+    );
+
+    // 1. Scroll = (0, 0): top_box visible, bottom_box culled
+    let (tree0, dl0) = layout_with_images_and_scroll(
+        &b.doc,
+        &b.styles,
+        &font,
+        &images,
+        400,
+        600,
+        ViewportScroll::default(),
+        &limits,
+    )
+    .expect("scroll 0");
+
+    let top_geom = tree0.find_by_node(top_box).unwrap().geometry.border_rect;
+    let bot_geom = tree0.find_by_node(bottom_box).unwrap().geometry.border_rect;
+    assert!(approx_eq(top_geom.y, 10.0));
+    assert!(approx_eq(bot_geom.y, 800.0));
+
+    assert!(dl0.items.iter().any(|it| matches!(
+        it,
+        DisplayItem::FillRect { rect, color, .. }
+            if *color == Color::rgba(255, 0, 0, 255) && approx_eq(rect.y, 10.0)
+    )));
+    assert!(!dl0.items.iter().any(|it| matches!(
+        it,
+        DisplayItem::FillRect { color, .. } if *color == Color::rgba(0, 0, 255, 255)
+    )));
+    assert!(!dl0
+        .items
+        .iter()
+        .any(|it| matches!(it, DisplayItem::DrawImage { .. })));
+
+    // 2. Scroll = (20, 400): top_box culled, bottom_box visible at x = 10, y = 400!
+    let (tree400, dl400) = layout_with_images_and_scroll(
+        &b.doc,
+        &b.styles,
+        &font,
+        &images,
+        400,
+        600,
+        ViewportScroll {
+            scroll_x: 20.0,
+            scroll_y: 400.0,
+        },
+        &limits,
+    )
+    .expect("scroll 400");
+
+    // LayoutTree stays in page space!
+    assert_eq!(
+        tree400
+            .find_by_node(bottom_box)
+            .unwrap()
+            .geometry
+            .border_rect,
+        bot_geom
+    );
+
+    // Top box must be culled out.
+    assert!(!dl400.items.iter().any(|it| matches!(
+        it,
+        DisplayItem::FillRect { color, .. } if *color == Color::rgba(255, 0, 0, 255)
+    )));
+    assert!(!dl400.glyphs.iter().any(|g| g.codepoint == 'T'));
+
+    // Bottom box FillRect, StrokeBorder, PushClip, DrawImage, and glyphs all shifted by (-20, -400).
+    assert!(dl400.items.iter().any(|it| matches!(
+        it,
+        DisplayItem::FillRect { rect, color, .. }
+            if *color == Color::rgba(0, 0, 255, 255)
+                && approx_eq(rect.x, 10.0)
+                && approx_eq(rect.y, 400.0)
+    )));
+    assert!(dl400.items.iter().any(|it| matches!(
+        it,
+        DisplayItem::StrokeBorder { rect, .. }
+            if approx_eq(rect.x, 10.0) && approx_eq(rect.y, 400.0)
+    )));
+    assert!(dl400.items.iter().any(|it| matches!(
+        it,
+        DisplayItem::PushClip { rect, .. }
+            if approx_eq(rect.x, 12.0) && approx_eq(rect.y, 402.0)
+    )));
+
+    let img_page_rect = tree400
+        .find_by_node(bottom_img)
+        .unwrap()
+        .geometry
+        .content_rect;
+    assert!(dl400.items.iter().any(|it| matches!(
+        it,
+        DisplayItem::DrawImage { rect, .. }
+            if approx_eq(rect.x, img_page_rect.x - 20.0)
+                && approx_eq(rect.y, img_page_rect.y - 400.0)
+    )));
+
+    let b_glyph_page = dl400.glyphs.iter().find(|g| g.codepoint == 'B').unwrap();
+    // Compare against an un-scrolled render with huge viewport height containing y=800.
+    let (_tree_tall, dl_tall) = layout_with_images_and_scroll(
+        &b.doc,
+        &b.styles,
+        &font,
+        &images,
+        400,
+        1000,
+        ViewportScroll::default(),
+        &limits,
+    )
+    .expect("tall viewport");
+    let b_glyph_tall = dl_tall.glyphs.iter().find(|g| g.codepoint == 'B').unwrap();
+    assert!(approx_eq(b_glyph_page.x, b_glyph_tall.x - 20.0));
+    assert!(approx_eq(b_glyph_page.y, b_glyph_tall.y - 400.0));
+
+    // 3. Non-finite scroll values sanitize safely to 0.0
+    let (_tree_nan, dl_nan) = layout_with_images_and_scroll(
+        &b.doc,
+        &b.styles,
+        &font,
+        &images,
+        400,
+        600,
+        ViewportScroll {
+            scroll_x: f32::NAN,
+            scroll_y: f32::INFINITY,
+        },
+        &limits,
+    )
+    .expect("non-finite scroll sanitized");
+    assert_eq!(dl_nan, dl0);
+}
+
+#[test]
+fn hit_test_resolves_z_order_nested_link_elements_empty_href_and_multiline_links() {
+    let limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+    let mut images = HashMap::new();
+    images.insert(
+        "icon.png".to_string(),
+        solid_image(24, 24, [0, 255, 0, 255]),
+    );
+
+    let mut b = TestBuilder::new(limits);
+    let root = b.root();
+
+    let wrapper = b.elem(
+        root,
+        "div",
+        ComputedStyle {
+            width: Dimension::Px(300.0),
+            ..block_style()
+        },
+    );
+
+    // 1. Plain block child
+    let card = b.elem(
+        wrapper,
+        "div",
+        ComputedStyle {
+            width: Dimension::Px(100.0),
+            height: Dimension::Px(40.0),
+            ..block_style()
+        },
+    );
+    b.text(card, "Card");
+
+    // 2. Link containing plain text, a nested <span>, and a nested <img>
+    let p_links = b.elem(wrapper, "p", block_style());
+    b.text(p_links, "Prefix ");
+    let link = b.elem_attrs(
+        p_links,
+        "a",
+        &[("href", "https://lumen.dev/docs")],
+        ComputedStyle::default(),
+    );
+    b.text(link, "Go ");
+    let inner_span = b.elem(link, "span", ComputedStyle::default());
+    b.text(inner_span, "Now");
+    let inner_img = b.elem_attrs(
+        link,
+        "img",
+        &[("src", "icon.png")],
+        ComputedStyle {
+            display: Display::InlineBlock,
+            ..ComputedStyle::default()
+        },
+    );
+
+    // 3. Link with empty href must NOT resolve as link_href
+    let p_empty = b.elem(wrapper, "p", block_style());
+    let empty_a = b.elem_attrs(p_empty, "a", &[("href", "")], ComputedStyle::default());
+    b.text(empty_a, "NoHref");
+
+    // 4. Multi-line wrapped <a href="..."> inside narrow block
+    let narrow = b.elem(
+        wrapper,
+        "div",
+        ComputedStyle {
+            width: Dimension::Px(70.0),
+            line_height: 20.0,
+            ..block_style()
+        },
+    );
+    let multi_a = b.elem_attrs(
+        narrow,
+        "a",
+        &[("href", "https://multi.example/page")],
+        ComputedStyle::default(),
+    );
+    b.text(multi_a, "Hello World");
+
+    let (tree, _dl) = layout_with_images_and_scroll(
+        &b.doc,
+        &b.styles,
+        &font,
+        &images,
+        500,
+        500,
+        ViewportScroll::default(),
+        &limits,
+    )
+    .expect("layout succeeds");
+
+    // Outside bounds and non-finite coordinates return None
+    assert_eq!(tree.hit_test(&b.doc, -1.0, 5.0), None);
+    assert_eq!(tree.hit_test(&b.doc, 450.0, 5.0), None);
+    assert_eq!(tree.hit_test(&b.doc, f32::NAN, 5.0), None);
+
+    // Hit inside `card` (z-order picks card over wrapper)
+    let card_rect = tree.find_by_node(card).unwrap().geometry.border_rect;
+    let hit_card = tree
+        .hit_test(&b.doc, card_rect.x + 5.0, card_rect.y + 5.0)
+        .expect("hits card");
+    assert_eq!(
+        hit_card,
+        HitTestResult {
+            node_id: card,
+            box_index: hit_card.box_index,
+            link_node_id: None,
+            link_href: None,
+        }
+    );
+    // Half-open right edge falls back to `wrapper` (width 300)
+    let hit_after_card = tree
+        .hit_test(&b.doc, card_rect.x + card_rect.width, card_rect.y + 5.0)
+        .expect("hits wrapper");
+    assert_eq!(hit_after_card.node_id, wrapper);
+    assert_eq!(hit_after_card.link_node_id, None);
+
+    // Direct hit on link text "Go "
+    let link_rect = tree.find_by_node(link).unwrap().geometry.border_rect;
+    assert!(link_rect.width > 0.0 && link_rect.height > 0.0);
+    let hit_link_direct = tree
+        .hit_test(&b.doc, link_rect.x + 2.0, link_rect.y + 5.0)
+        .expect("hits link");
+    assert_eq!(hit_link_direct.node_id, link);
+    assert_eq!(hit_link_direct.link_node_id, Some(link));
+    assert_eq!(
+        hit_link_direct.link_href.as_deref(),
+        Some("https://lumen.dev/docs")
+    );
+
+    // Hit on non-link "Prefix " in same <p> hits p_links without link
+    let prefix_w = font.measure_text("Prefix", 16.0);
+    let hit_prefix = tree
+        .hit_test(&b.doc, prefix_w * 0.5, link_rect.y + 5.0)
+        .expect("hits p_links");
+    assert_eq!(hit_prefix.node_id, p_links);
+    assert_eq!(hit_prefix.link_node_id, None);
+    assert_eq!(hit_prefix.link_href, None);
+
+    // Hit on nested <span> inside <a> returns inner_span with enclosing link
+    let span_rect = tree.find_by_node(inner_span).unwrap().geometry.border_rect;
+    let hit_span = tree
+        .hit_test(&b.doc, span_rect.x + 2.0, span_rect.y + 5.0)
+        .expect("hits inner span");
+    assert_eq!(hit_span.node_id, inner_span);
+    assert_eq!(hit_span.link_node_id, Some(link));
+    assert_eq!(
+        hit_span.link_href.as_deref(),
+        Some("https://lumen.dev/docs")
+    );
+
+    // Hit on nested <img> inside <a> returns inner_img with enclosing link
+    let img_rect = tree.find_by_node(inner_img).unwrap().geometry.border_rect;
+    let hit_img = tree
+        .hit_test(&b.doc, img_rect.x + 4.0, img_rect.y + 4.0)
+        .expect("hits inner img");
+    assert_eq!(hit_img.node_id, inner_img);
+    assert_eq!(hit_img.link_node_id, Some(link));
+    assert_eq!(hit_img.link_href.as_deref(), Some("https://lumen.dev/docs"));
+
+    // Empty href link does NOT resolve as link
+    let empty_rect = tree.find_by_node(empty_a).unwrap().geometry.border_rect;
+    let hit_empty = tree
+        .hit_test(&b.doc, empty_rect.x + 2.0, empty_rect.y + 5.0)
+        .expect("hits empty_a");
+    assert_eq!(hit_empty.node_id, empty_a);
+    assert_eq!(hit_empty.link_node_id, None);
+    assert_eq!(hit_empty.link_href, None);
+
+    // Multi-line wrapped link covers both line 1 and line 2
+    let multi_rect = tree.find_by_node(multi_a).unwrap().geometry.border_rect;
+    assert!(approx_eq(multi_rect.height, 40.0));
+    let hit_line1 = tree
+        .hit_test(&b.doc, multi_rect.x + 5.0, multi_rect.y + 10.0)
+        .expect("hits line 1 of multiline link");
+    let hit_line2 = tree
+        .hit_test(&b.doc, multi_rect.x + 5.0, multi_rect.y + 30.0)
+        .expect("hits line 2 of multiline link");
+    assert_eq!(hit_line1.node_id, multi_a);
+    assert_eq!(hit_line1.link_node_id, Some(multi_a));
+    assert_eq!(
+        hit_line1.link_href.as_deref(),
+        Some("https://multi.example/page")
+    );
+    assert_eq!(hit_line2.node_id, multi_a);
+    assert_eq!(hit_line2.link_node_id, Some(multi_a));
+    assert_eq!(
+        hit_line2.link_href.as_deref(),
+        Some("https://multi.example/page")
+    );
 }

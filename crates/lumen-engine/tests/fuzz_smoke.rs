@@ -9,6 +9,10 @@ use lumen_display::{
 use lumen_error::ScopedThreadLogDir;
 use lumen_font::Font;
 use lumen_html::parse_html;
+use lumen_image::{
+    decode_image, decode_jpeg, decode_png, encode_test_jpeg, encode_test_png_dynamic_huffman,
+    encode_test_png_fixed_huffman,
+};
 use lumen_ipc::{
     decode_content_to_host, decode_host_to_content, encode_content_to_host, encode_host_to_content,
     ContentToHost, HostToContent,
@@ -283,6 +287,46 @@ fn fuzz_ipc_decode_smoke() {
             _ => rng.random_bytes(1024),
         };
         let _ = decode_content_to_host(&cth_input, &limits);
+    }
+}
+
+#[test]
+fn fuzz_image_png_and_jpeg_smoke() {
+    let _log_scope = ScopedThreadLogDir::new_temp("fuzz_smoke_image");
+    let limits = ResourceLimits::strict_for_tests();
+
+    let sample_rgba = vec![
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+    ];
+    let seed_png_fixed = encode_test_png_fixed_huffman(2, 2, &sample_rgba);
+    let seed_png_dyn = encode_test_png_dynamic_huffman(2, 2, &sample_rgba);
+    let seed_jpeg = encode_test_jpeg(2, 2, &sample_rgba);
+
+    // Crafted decompression bomb PNG header claiming 50000x50000 dimensions.
+    let mut bomb_png = seed_png_fixed.clone();
+    if bomb_png.len() > 24 {
+        bomb_png[16..20].copy_from_slice(&50_000u32.to_be_bytes());
+        bomb_png[20..24].copy_from_slice(&50_000u32.to_be_bytes());
+    }
+
+    let mut rng = XorShift64::new(FIXED_SEED ^ 0xEEEE_FFFF_1111_2222);
+    for iter in 0..ITERATIONS {
+        let png_input = match iter % 4 {
+            0 => rng.mutate_bytes(&seed_png_fixed, 8192),
+            1 => rng.mutate_bytes(&seed_png_dyn, 8192),
+            2 => rng.mutate_bytes(&bomb_png, 8192),
+            _ => rng.random_bytes(2048),
+        };
+        let _ = decode_png(&png_input, &limits);
+        let _ = decode_image(&png_input, &limits);
+
+        let jpeg_input = if iter % 3 == 0 {
+            rng.random_bytes(2048)
+        } else {
+            rng.mutate_bytes(&seed_jpeg, 8192)
+        };
+        let _ = decode_jpeg(&jpeg_input, &limits);
+        let _ = decode_image(&jpeg_input, &limits);
     }
 }
 

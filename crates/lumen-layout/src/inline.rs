@@ -11,10 +11,10 @@ use crate::block::{
     layout_box_commit_at_position, measure_box_for_inline_block, measure_node_intrinsic_widths,
 };
 use crate::tree::{
-    build_box_geometry, is_br_tag, is_ignored_node, resolve_border_radii, resolve_border_widths,
-    resolve_dimension, resolve_margins_zero_auto, resolve_padding, sanitize_non_neg,
-    to_display_color, BudgetTracker, InlineLine, InternalTree, LayoutReadCtx, LineCommand,
-    PaintStyle,
+    build_box_geometry, is_br_tag, is_ignored_node, is_img_tag, resolve_border_radii,
+    resolve_border_widths, resolve_dimension, resolve_margins_zero_auto, resolve_padding,
+    sanitize_non_neg, to_display_color, BudgetTracker, InlineLine, InternalTree, LayoutReadCtx,
+    LineCommand, PaintStyle,
 };
 
 /// Intrinsic width bounds of an inline run or node.
@@ -239,6 +239,25 @@ pub(crate) fn layout_inline_run_commit(
     let mut spans = collector.spans;
     let lines = break_lines(&collector.atoms, avail_width, container_style, budget);
 
+    // Pre-allocate span LayoutBoxes before inline-block children so ancestor spans
+    // precede descendant inline-blocks in paint/hit-test box order.
+    let mut span_box_ids: Vec<Option<usize>> = vec![None; spans.len()];
+    for (idx, span) in spans.iter().enumerate() {
+        let margins = (0.0, span.margin_right, 0.0, span.margin_left);
+        let style = ctx.style_of(span.node_id);
+        let paint = PaintStyle::from_computed(false, false, style, margins);
+        if let Some(box_idx) = tree.alloc_box(
+            Some(span.node_id),
+            crate::BoxGeometry::default(),
+            paint,
+            budget,
+        ) {
+            span_box_ids[idx] = Some(box_idx);
+        } else {
+            break;
+        }
+    }
+
     let mut out_lines = Vec::with_capacity(lines.len());
     let mut cur_y = origin_y;
 
@@ -269,9 +288,11 @@ pub(crate) fn layout_inline_run_commit(
         cur_y += line.line_height;
     }
 
-    // Allocate LayoutBoxes for spans and link parent/child span hierarchy.
-    let mut span_box_ids: Vec<Option<usize>> = vec![None; spans.len()];
+    // Finalize geometries for pre-allocated span boxes and link parent/child span hierarchy.
     for (idx, span) in spans.iter().enumerate() {
+        let Some(box_idx) = span_box_ids[idx] else {
+            continue;
+        };
         let content_rect = span
             .content_union
             .unwrap_or_else(|| Rect::new(origin_x, origin_y, 0.0, 0.0));
@@ -285,14 +306,8 @@ pub(crate) fn layout_inline_run_commit(
             span.border,
             margins,
         );
-        let style = ctx.style_of(span.node_id);
-        let paint = PaintStyle::from_computed(false, false, style, margins);
-        if let Some(box_idx) = tree.alloc_box(Some(span.node_id), geom, paint, budget) {
-            tree.boxes[box_idx].children = span.children_boxes.clone();
-            span_box_ids[idx] = Some(box_idx);
-        } else {
-            break;
-        }
+        tree.boxes[box_idx].geometry = geom;
+        tree.boxes[box_idx].children = span.children_boxes.clone();
     }
 
     let mut top_level_children = Vec::new();
@@ -390,49 +405,52 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
                 }
 
                 let style = self.ctx.style_of(node_id);
-                match style.display {
-                    Display::None => {}
-                    Display::InlineBlock => {
-                        let ref_w = if self.measure_inline_blocks {
-                            self.avail_width
-                        } else {
-                            0.0
-                        };
-                        let margins = resolve_margins_zero_auto(style, ref_w);
-                        let (border_w, border_h) = if self.measure_inline_blocks {
-                            let measured = measure_box_for_inline_block(
-                                self.ctx,
-                                node_id,
-                                self.avail_width,
-                                self.budget,
-                            );
-                            (measured.border_width, measured.border_height)
-                        } else {
-                            let intr =
-                                measure_node_intrinsic_widths(self.ctx, node_id, self.budget);
-                            (intr.max_content, sanitize_line_height(style))
-                        };
-                        let outer_w = (border_w + margins.1 + margins.3).max(0.0);
-                        let outer_h = (border_h + margins.0 + margins.2).max(0.0);
-                        self.atoms.push(InlineAtom {
-                            kind: InlineAtomKind::InlineBlock {
-                                node_id,
-                                outer_width: outer_w,
-                                outer_height: outer_h,
-                                border_width: border_w,
-                                border_height: border_h,
-                            },
-                            span_stack: self.span_stack.clone(),
-                        });
-                        self.last_was_space = false;
-                    }
-                    Display::Inline | Display::Block | Display::Flex => {
-                        self.collect_inline_element(node_id, style);
-                    }
+                if style.display == Display::None {
+                    return;
+                }
+                if is_img_tag(self.ctx.doc, node_id)
+                    || matches!(
+                        style.display,
+                        Display::InlineBlock | Display::Block | Display::Flex
+                    )
+                {
+                    self.push_inline_block_atom(node_id, style);
+                } else {
+                    self.collect_inline_element(node_id, style);
                 }
             }
             NodeKind::Document | NodeKind::Comment(_) => {}
         }
+    }
+
+    fn push_inline_block_atom(&mut self, node_id: NodeId, style: &ComputedStyle) {
+        let ref_w = if self.measure_inline_blocks {
+            self.avail_width
+        } else {
+            0.0
+        };
+        let margins = resolve_margins_zero_auto(style, ref_w);
+        let (border_w, border_h) = if self.measure_inline_blocks {
+            let measured =
+                measure_box_for_inline_block(self.ctx, node_id, self.avail_width, self.budget);
+            (measured.border_width, measured.border_height)
+        } else {
+            let intr = measure_node_intrinsic_widths(self.ctx, node_id, self.budget);
+            (intr.max_content, sanitize_line_height(style))
+        };
+        let outer_w = (border_w + margins.1 + margins.3).max(0.0);
+        let outer_h = (border_h + margins.0 + margins.2).max(0.0);
+        self.atoms.push(InlineAtom {
+            kind: InlineAtomKind::InlineBlock {
+                node_id,
+                outer_width: outer_w,
+                outer_height: outer_h,
+                border_width: border_w,
+                border_height: border_h,
+            },
+            span_stack: self.span_stack.clone(),
+        });
+        self.last_was_space = false;
     }
 
     fn collect_inline_element(&mut self, node_id: NodeId, style: &ComputedStyle) {

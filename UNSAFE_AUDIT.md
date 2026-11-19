@@ -1,0 +1,97 @@
+# `unsafe` Code Audit
+
+Lumen isolates memory-unsafe system boundaries from all parsing, styling, layout, rasterization, and IPC logic. Across the **14** workspace crates, **13 crates enforce `#![forbid(unsafe_code)]`**, and all `unsafe` code in the entire repository resides exclusively inside **`crates/lumen-window/src/win32.rs`** (compiled only under `#[cfg(target_os = "windows")]`).
+
+---
+
+## 1. Workspace Crate Isolation Matrix
+
+| Crate | `unsafe` Policy | `unsafe` Blocks | Notes |
+| :--- | :--- | :---: | :--- |
+| `lumen-limits` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Hard resource ceilings and checked integer bounds |
+| `lumen-error` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Four-tier JSONL logging and credential redaction |
+| `lumen-dom` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Flat `u32` arena DOM and string interning |
+| `lumen-html` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | HTML5 tokenizer and tree builder |
+| `lumen-css` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | CSS tokenizer, selector matcher, cascade |
+| `lumen-font` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Pure-Rust bounds-checked TrueType/OpenType parser |
+| `lumen-layout` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Block, inline, and flexbox layout engine |
+| `lumen-display` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Flat `DisplayList`, binary codec, and `Framebuffer` |
+| `lumen-raster-cpu` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Deterministic CPU 2D RGBA8 rasterizer and PNG encoder |
+| `lumen-ipc` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Typed bounded IPC framing and `InProcessChannel` |
+| `lumen-image` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Bounded image decoding |
+| `lumen-engine` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | End-to-end document pipeline orchestration |
+| `lumen-cli` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | CLI driver and benchmarks |
+| `lumen-window` | `#![deny(unsafe_code)]` at crate root; isolated in `win32.rs` | Win32 only | See module breakdown below |
+
+### `lumen-window` Module Breakdown
+
+| Module | `unsafe` Policy | `unsafe` Blocks | Purpose |
+| :--- | :--- | :---: | :--- |
+| `crates/lumen-window/src/lib.rs` | `#![deny(unsafe_code)]` | `0` | Public traits/types, `NativeWindow` dispatch, framebuffer validation |
+| `crates/lumen-window/src/headless.rs` | `#![forbid(unsafe_code)]` | `0` | In-memory headless window backend for tests |
+| `crates/lumen-window/src/x11_proto.rs` | `#![forbid(unsafe_code)]` | `0` | Pure-Rust X11 wire-protocol parser, encoder, and event decoder |
+| `crates/lumen-window/src/x11.rs` | `#![forbid(unsafe_code)]` | `0` | Linux X11 client directly over `std::os::unix::net::UnixStream` |
+| `crates/lumen-window/src/win32.rs` | `#![allow(unsafe_code)]` (`#[cfg(target_os = "windows")]`) | Audited below | Windows Win32 `HWND` windowing and GDI `StretchDIBits` blitting |
+
+---
+
+## 2. Win32 FFI Declarations (`crates/lumen-window/src/win32.rs`)
+
+All foreign symbols are linked directly from standard Windows system libraries (`user32`, `gdi32`, `kernel32`) using the `"system"` ABI and `#[repr(C)]` structs matching the Win32 ABI (`POINT`, `RECT`, `MSG`, `PAINTSTRUCT`, `CREATESTRUCTW`, `WNDCLASSEXW`, `BITMAPINFOHEADER`, `RGBQUAD`, `BITMAPINFO`).
+
+| System Library | Declared Foreign Functions |
+| :--- | :--- |
+| `user32` | `RegisterClassExW`, `CreateWindowExW`, `DestroyWindow`, `DefWindowProcW`, `PeekMessageW`, `TranslateMessage`, `DispatchMessageW`, `ShowWindow`, `SetWindowTextW`, `LoadCursorW`, `SetCursor`, `GetDC`, `ReleaseDC`, `BeginPaint`, `EndPaint`, `AdjustWindowRectEx`, `GetKeyState`, `GetCursorPos`, `ScreenToClient`, `GetClientRect`, `SetWindowLongPtrW`/`GetWindowLongPtrW` (`64-bit`), `SetWindowLongW`/`GetWindowLongW` (`32-bit`) |
+| `gdi32` | `StretchDIBits` |
+| `kernel32` | `GetModuleHandleW`, `GetLastError` |
+
+---
+
+## 3. Window State Ownership & Lifetime Protocol (`Box::into_raw` / `GWLP_USERDATA`)
+
+To avoid use-after-free, double-free, and `&mut` aliasing across Win32 message callbacks:
+
+1. **Allocation (`Win32Window::open`):** State is heap-allocated inside `Box::new(RefCell::new(Win32State { ... }))` and converted via `Box::into_raw`, then passed as `lpParam` to `CreateWindowExW`.
+2. **Association (`WM_NCCREATE`):** `wnd_proc_inner` reads `CREATESTRUCTW::lp_create_params` and stores the pointer in `GWLP_USERDATA`.
+3. **Scoped Access (`with_hwnd_state` + `RefCell`):**
+   - `Win32Window` methods never hold a `Ref` or `RefMut` borrow across any Win32 API call that can re-enter `wnd_proc` (`CreateWindowExW`, `PeekMessageW`, `TranslateMessage`, `DispatchMessageW`, `SetWindowTextW`, `DestroyWindow`).
+   - `wnd_proc_inner` accesses `Win32State` exclusively through `with_hwnd_state` (a closure-scoped lookup that prevents the reference from escaping) and `try_borrow()` / `try_borrow_mut()`.
+4. **Panic Containment (`wnd_proc`):** `unsafe extern "system" fn wnd_proc` wraps `wnd_proc_inner` in `std::panic::catch_unwind` so Rust panics never unwind across the `"system"` FFI boundary (recording `ErrorTier::Critical` if triggered).
+5. **Teardown (`WM_NCDESTROY` & `Win32Window::drop`):**
+   - `WM_NCDESTROY` zeroes `GWLP_USERDATA` (`set_window_user_data(hwnd, 0)`) **without** freeing the `Box`.
+   - If `CreateWindowExW` returns `NULL`, `Win32Window::open` immediately reclaims `Box::from_raw(state_ptr)` once.
+   - Otherwise, `Win32Window::drop` checks `state.destroyed`: if still alive, it calls `DestroyWindow(self.hwnd)` (which synchronously runs `WM_DESTROY` and `WM_NCDESTROY` while `self.state` is still allocated), and only **after** `DestroyWindow` returns does `Drop` reclaim `Box::from_raw(self.state)` and null out both pointers.
+   - `Win32Window` contains raw pointers (`HWND`, `*mut RefCell<Win32State>`), making it `!Send` and `!Sync`, matching Win32 window-thread affinity.
+
+---
+
+## 4. Per-Block `unsafe` Inventory (`crates/lumen-window/src/win32.rs`)
+
+| Location / Function | `unsafe` Construct | Safety Invariants Verified |
+| :--- | :--- | :--- |
+| `WNDPROC` type alias | `unsafe extern "system" fn` signature | Matches Win32 callback ABI required by `WNDCLASSEXW::lpfn_wnd_proc`. |
+| `Win32Window::open` | `GetModuleHandleW(null())` | Null `lpModuleName` is defined by Win32 to return the current module `HINSTANCE`; return checked for null. |
+| `Win32Window::open` | `LoadCursorW(null_mut(), IDC_ARROW / IDC_HAND)` | Null `hInstance` with predefined integer resource IDs loads shared system cursors (never destroyed via `DestroyCursor`). |
+| `Win32Window::open` | `RegisterClassExW(&wnd_class)` | `WNDCLASSEXW::cb_size` is set to `size_of::<WNDCLASSEXW>()`; `lpsz_class_name` points to a valid null-terminated UTF-16 `Vec<u16>`. |
+| `Win32Window::open` | `GetLastError()` (on `RegisterClassExW` / `CreateWindowExW` failure) | Thread-local Win32 error query with no pointer arguments. |
+| `Win32Window::open` | `AdjustWindowRectEx(&mut rect, ...)` | Valid stack-allocated `RECT` mutable reference, `b_menu = 0`. |
+| `Win32Window::open` | `CreateWindowExW(...)` | `class_name` and `title_wide` are null-terminated UTF-16 buffers valid for the entire call; `state_ptr` is uniquely owned from `Box::into_raw`. |
+| `Win32Window::open` | `drop(Box::from_raw(state_ptr))` | Executed only when `CreateWindowExW` returns null; `WM_NCDESTROY` never frees `state_ptr`, preventing double-free. |
+| `Win32Window::open` | `ShowWindow(hwnd, SW_SHOW)` | `hwnd` verified non-null on the creating thread. |
+| `Win32Window::state_cell` | `&*self.state` | `self.state` originates from `Box::into_raw` in `open` and remains allocated until `Drop` finishes `DestroyWindow`. |
+| `Win32Window::poll_events` | `PeekMessageW`, `TranslateMessage`, `DispatchMessageW` | `msg` is a valid stack `MSG`; no `RefCell` borrow is held across message pump or dispatch calls. |
+| `Win32Window::present` | `GetDC(self.hwnd)` / `ReleaseDC(self.hwnd, hdc)` | `self.hwnd` verified non-destroyed; acquired `HDC` is checked non-null and unconditionally released before returning. |
+| `Win32Window::set_cursor` | `SetCursor(hcursor)` | `hcursor` is a valid non-null shared cursor handle from `LoadCursorW`. |
+| `Win32Window::set_title` | `SetWindowTextW(self.hwnd, wide.as_ptr())` | `self.hwnd` verified non-destroyed; `wide` is null-terminated UTF-16; no `RefCell` borrow is held across the call. |
+| `Win32Window::drop` | `DestroyWindow(self.hwnd)` | Invoked only if `!state.destroyed` and `!hwnd.is_null()`, with no active `RefCell` borrow, while `self.state` is still allocated. |
+| `Win32Window::drop` | `drop(Box::from_raw(self.state))` | Invoked only after `DestroyWindow` completes (or `WM_DESTROY` previously marked `destroyed`), ensuring `GWLP_USERDATA` is already zeroed. |
+| `wnd_proc` | `unsafe extern "system" fn` | Invoked only by Win32 on the window thread; body wrapped in `std::panic::catch_unwind` to prevent unwinding across FFI. |
+| `wnd_proc_inner` (`WM_NCCREATE`) | `(*cs).lp_create_params` | Win32 guarantees `lparam` points to a valid `CREATESTRUCTW` during `WM_NCCREATE`; checked non-null before dereferencing. |
+| `wnd_proc_inner` (`WM_NCCREATE`, `WM_NCDESTROY`, `WM_KEYDOWN`, `WM_SYSKEYDOWN`, `WM_SETCURSOR`, `_`) | `DefWindowProcW(hwnd, msg, wparam, lparam)` | Standard Win32 default message handler for valid `hwnd` within active `wnd_proc` invocation. |
+| `wnd_proc_inner` (`WM_PAINT`) | `BeginPaint(hwnd, &mut ps)` / `EndPaint(hwnd, &ps)` | Stack-allocated `PAINTSTRUCT`; `EndPaint` called with matching `ps` only when `BeginPaint` succeeds. |
+| `wnd_proc_inner` (`WM_KEYDOWN` / `WM_SYSKEYDOWN`) | `GetKeyState(VK_MENU)` | Queries thread virtual key state with no pointer arguments. |
+| `wnd_proc_inner` (`WM_SETCURSOR`) | `SetCursor(hcursor)` | `hcursor` is a valid non-null shared cursor handle stored in `Win32State`. |
+| `with_hwnd_state` | `&*ptr` from `GetWindowLongPtrW`/`GetWindowLongW` | Zero check guards null/uninitialized user data; `GWLP_USERDATA` is written only in `WM_NCCREATE` and cleared in `WM_NCDESTROY` before `Drop` frees the box; reference never escapes closure `f`. |
+| `set_window_user_data` / `get_window_user_data` | `SetWindowLongPtrW` / `GetWindowLongPtrW` (`64-bit`), `SetWindowLongW` / `GetWindowLongW` (`32-bit`) | Valid `hwnd` with `GWLP_USERDATA` slot storing pointer-sized `Win32State` address. |
+| `cursor_in_client_area` | `GetCursorPos`, `ScreenToClient`, `GetClientRect` | Valid stack-allocated `POINT` and `RECT` out-parameters and active `hwnd`. |
+| `blit_bgra_to_hdc` | `StretchDIBits(...)` | `fb` dimensions are checked against `ResourceLimits` and `i32::try_from`; `bgra.len() == src_w * src_h * 4` is verified immediately before passing `bgra.as_ptr()` with negative `bi_height` top-down `BITMAPINFO`. |

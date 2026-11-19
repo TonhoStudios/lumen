@@ -2,15 +2,26 @@
 
 //! Visual and structural regression tests (reftests) for Lumen's end-to-end pipeline.
 
+use std::collections::HashMap;
+use std::env;
 use std::fs;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use lumen_display::{Color, DisplayItem, Framebuffer};
 use lumen_dom::NodeKind;
-use lumen_engine::{fnv1a_64, render_html_to_png, RenderOptions, RenderOutput};
+use lumen_engine::{
+    fnv1a_64, render_html_to_png, render_html_with_assets, NavigatorSession, RenderOptions,
+    RenderOutput,
+};
 use lumen_error::{ErrorTier, ScopedThreadLogDir};
 use lumen_html::parse_html;
+use lumen_image::{decode_image, encode_test_jpeg, encode_test_png_dynamic_huffman};
+use lumen_layout::{LayoutImage, ViewportScroll};
 use lumen_limits::LimitKind;
 use lumen_raster_cpu::decode_png_basic;
+use lumen_window::{
+    CursorIcon, HeadlessWindow, MouseButton, WindowBackend, WindowConfig, WindowEvent,
+};
 
 const HTML_01: &str = include_str!("../../../tests/reftests/01_box_model.html");
 const HTML_02: &str = include_str!("../../../tests/reftests/02_margin_collapsing.html");
@@ -24,6 +35,8 @@ const HTML_09: &str = include_str!("../../../tests/reftests/09_opacity_blending.
 const HTML_10: &str = include_str!("../../../tests/reftests/10_overflow_hidden_clip.html");
 const HTML_11: &str = include_str!("../../../tests/reftests/11_malformed_html_recovery.html");
 const HTML_12: &str = include_str!("../../../tests/reftests/12_limit_stress_10k_nodes.html");
+const HTML_13: &str = include_str!("../../../tests/reftests/13_image_rendering.html");
+const HTML_14: &str = include_str!("../../../tests/reftests/14_scroll_and_links.html");
 
 fn render_verified_deterministic(name: &str, html: &str) -> RenderOutput {
     let options = RenderOptions::default();
@@ -390,4 +403,226 @@ fn reftest_12_limit_stress_10k_nodes_and_deep_nesting() {
         .expect("medium.jsonl must exist for limit warnings");
     assert!(medium_log.contains("DOM_NODES"));
     assert!(medium_log.contains("DOM_DEPTH"));
+}
+
+#[test]
+fn reftest_13_image_rendering() {
+    let _log_scope = ScopedThreadLogDir::new_temp("reftest_13");
+    let options = RenderOptions {
+        width: 240,
+        height: 120,
+        ..RenderOptions::default()
+    };
+
+    // 1. Build a 4x4 RGBA PNG using dynamic Huffman DEFLATE and a 48x48 solid blue JPEG.
+    let mut png_rgba = vec![0u8; 4 * 4 * 4];
+    for px in png_rgba.chunks_exact_mut(4) {
+        px.copy_from_slice(&[220, 40, 20, 255]);
+    }
+    let png_bytes = encode_test_png_dynamic_huffman(4, 4, &png_rgba);
+    let decoded_png = decode_image(&png_bytes, &options.limits).expect("decode dynamic png");
+
+    let mut jpg_rgba = vec![0u8; 48 * 48 * 4];
+    for px in jpg_rgba.chunks_exact_mut(4) {
+        px.copy_from_slice(&[20, 80, 220, 255]);
+    }
+    let jpg_bytes = encode_test_jpeg(48, 48, &jpg_rgba);
+    let decoded_jpg = decode_image(&jpg_bytes, &options.limits).expect("decode baseline jpeg");
+
+    let mut images = HashMap::new();
+    images.insert(
+        "badge.png".to_string(),
+        LayoutImage {
+            width: decoded_png.width,
+            height: decoded_png.height,
+            rgba_pixels: decoded_png.rgba_pixels,
+        },
+    );
+    images.insert(
+        "photo.jpg".to_string(),
+        LayoutImage {
+            width: decoded_jpg.width,
+            height: decoded_jpg.height,
+            rgba_pixels: decoded_jpg.rgba_pixels,
+        },
+    );
+
+    let out_a = render_html_with_assets(HTML_13, &images, ViewportScroll::default(), &options)
+        .expect("render images");
+    let out_b = render_html_with_assets(HTML_13, &images, ViewportScroll::default(), &options)
+        .expect("render images repeat");
+    assert_eq!(out_a.png_data, out_b.png_data);
+    assert_eq!(fnv1a_64(&out_a.png_data), fnv1a_64(&out_b.png_data));
+
+    // badge.png scaled to 40x40 starts at (20, 20) -> center (40, 40) is red.
+    assert_eq!(out_a.framebuffer.pixel(40, 40), Some([220, 40, 20, 255]));
+    // photo.jpg (48x48) starts at (80, 20) due to gap: 20px -> center (104, 44) is bluish.
+    let [r, g, b, a] = out_a.framebuffer.pixel(104, 44).expect("jpeg pixel");
+    assert_eq!(a, 255);
+    assert!(
+        b > 180 && r < 60 && g < 120,
+        "unexpected jpeg rgb=({r},{g},{b})"
+    );
+
+    // 2. Also verify loading the HTML and image files from an isolated temp directory on disk.
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(1, |d| d.as_nanos());
+    let temp_dir =
+        env::temp_dir().join(format!("lumen_reftest_13_{}_{}", std::process::id(), stamp));
+    fs::create_dir_all(&temp_dir).expect("create temp dir");
+    let html_path = temp_dir.join("index.html");
+    fs::write(&html_path, HTML_13).expect("write html");
+    fs::write(temp_dir.join("badge.png"), &png_bytes).expect("write badge.png");
+    fs::write(temp_dir.join("photo.jpg"), &jpg_bytes).expect("write photo.jpg");
+
+    let mut session = NavigatorSession::new(options);
+    let file_out = session
+        .load_file(&html_path)
+        .expect("load local file with images");
+    assert_eq!(file_out.framebuffer, out_a.framebuffer);
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn reftest_14_scroll_links_and_hundred_navigations() {
+    let _log_scope = ScopedThreadLogDir::new_temp("reftest_14");
+    let options = RenderOptions {
+        width: 400,
+        height: 300,
+        ..RenderOptions::default()
+    };
+
+    let page_next = concat!(
+        "<!DOCTYPE html><html><head><style>",
+        "html, body { margin: 0; padding: 0; background-color: #ffffff; }",
+        ".banner { display: block; width: 220px; height: 50px; background-color: #1144aa; }",
+        "</style></head><body>",
+        "<a href=\"14_scroll_and_links.html\"><span class=\"banner\">Back Home</span></a>",
+        "</body></html>"
+    );
+    let page_bottom = concat!(
+        "<!DOCTYPE html><html><head><style>",
+        "html, body { margin: 0; padding: 0; background-color: #331155; }",
+        "</style></head><body><p>Bottom Reached</p></body></html>"
+    );
+
+    let mut session = NavigatorSession::new(options);
+    session.register_virtual_page("next.html", page_next);
+    session.register_virtual_page("bottom.html", page_bottom);
+    session.register_virtual_page("14_scroll_and_links.html", HTML_14);
+
+    let initial = session
+        .load_html_with_images(HTML_14, HashMap::new())
+        .expect("load scroll & links")
+        .clone();
+
+    // Verify default UA link text color (#0066cc) exists in top link text area.
+    let mut found_ua_link_blue = false;
+    for y in 16..48 {
+        for x in 16..140 {
+            if let Some([r, g, b, _]) = initial.framebuffer.pixel(x, y) {
+                if b > 160 && r < 80 && g > 60 && g < 160 {
+                    found_ua_link_blue = true;
+                    break;
+                }
+            }
+        }
+        if found_ua_link_blue {
+            break;
+        }
+    }
+    assert!(found_ua_link_blue, "expected #0066cc UA color on <a> link");
+
+    // Hovering over top link sets Pointer cursor; moving to spacer resets to Default.
+    let hit_top = session
+        .handle_pointer_move(120.0, 28.0)
+        .expect("hit top link");
+    assert_eq!(hit_top.link_href.as_deref(), Some("next.html"));
+    assert_eq!(session.cursor(), CursorIcon::Pointer);
+
+    let _ = session.handle_pointer_move(20.0, 120.0);
+    assert_eq!(session.cursor(), CursorIcon::Default);
+
+    // Scroll down to max_scroll_y (756 - 300 = 456); bottom target (page y=700..740)
+    // lands at viewport y=244..284.
+    let scrolled = session
+        .scroll_by(0.0, 500.0)
+        .expect("scroll to bottom link");
+    assert_eq!(scrolled.framebuffer.pixel(40, 260), Some([0, 170, 68, 255]));
+
+    // Hit-test after scroll resolves bottom.html cleanly.
+    let hit_bottom = session
+        .handle_pointer_move(40.0, 260.0)
+        .expect("hit bottom link after scroll");
+    assert_eq!(hit_bottom.link_href.as_deref(), Some("bottom.html"));
+
+    // Drive HeadlessWindow with 60 scroll steps + 100 consecutive navigations (click/back/forward).
+    session.scroll_by(0.0, -500.0).expect("reset scroll");
+    let mut window = HeadlessWindow::new(WindowConfig {
+        title: "Scroll & Nav Stress".to_string(),
+        width: 400,
+        height: 300,
+        limits: options.limits,
+    })
+    .expect("headless window");
+    window
+        .present(&initial.framebuffer)
+        .expect("initial present");
+
+    for _ in 0..30 {
+        window.push_event(WindowEvent::Scroll {
+            delta_x: 0.0,
+            delta_y: 15.0,
+        });
+        session.drive_window(&mut window).expect("scroll down step");
+    }
+    for _ in 0..30 {
+        window.push_event(WindowEvent::Scroll {
+            delta_x: 0.0,
+            delta_y: -15.0,
+        });
+        session.drive_window(&mut window).expect("scroll up step");
+    }
+    assert_eq!(session.scroll(), ViewportScroll::default());
+
+    for step in 0..100usize {
+        if step % 3 == 0 {
+            window.push_events([
+                WindowEvent::MouseMove { x: 120.0, y: 28.0 },
+                WindowEvent::MouseDown {
+                    x: 120.0,
+                    y: 28.0,
+                    button: MouseButton::Left,
+                },
+            ]);
+            session
+                .drive_window(&mut window)
+                .expect("navigate forward link");
+            assert_eq!(
+                window.last_framebuffer().and_then(|fb| fb.pixel(180, 25)),
+                Some([0x11, 0x44, 0xaa, 255])
+            );
+        } else if step % 3 == 1 {
+            window.push_event(WindowEvent::NavigateBack);
+            session.drive_window(&mut window).expect("navigate back");
+            assert_eq!(
+                window.last_framebuffer().and_then(|fb| fb.pixel(10, 120)),
+                Some([0xdd, 0xdd, 0xdd, 255])
+            );
+        } else {
+            window.push_event(WindowEvent::NavigateForward);
+            session.drive_window(&mut window).expect("navigate forward");
+            assert_eq!(
+                window.last_framebuffer().and_then(|fb| fb.pixel(180, 25)),
+                Some([0x11, 0x44, 0xaa, 255])
+            );
+            // Return to index so next iteration's link click at (120, 28) still hits next.html
+            window.push_event(WindowEvent::NavigateBack);
+            session.drive_window(&mut window).expect("return to index");
+        }
+        assert!(session.back_len() <= options.limits.max_history_entries);
+        assert!(session.forward_len() <= options.limits.max_history_entries);
+    }
 }

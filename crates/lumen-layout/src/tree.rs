@@ -3,6 +3,8 @@
 //! Internal layout tree representation, resource budget tracking, DOM filtering,
 //! and CSS box-model resolution helpers.
 
+use std::collections::HashMap;
+
 use lumen_css::{BoxSizing, ColorRgba, ComputedStyle, Dimension, Edges};
 use lumen_display::{BorderRadii, BorderWidths, Color, Rect};
 use lumen_dom::{Document, NodeId, NodeKind};
@@ -10,7 +12,7 @@ use lumen_error::{ErrorTier, Subsystem};
 use lumen_font::Font;
 use lumen_limits::{BudgetCounter, LimitKind, ResourceLimits};
 
-use crate::{BoxGeometry, LayoutBox};
+use crate::{BoxGeometry, LayoutBox, LayoutImage};
 
 /// Shared read-only context passed across layout passes.
 #[derive(Clone, Copy)]
@@ -18,6 +20,7 @@ pub(crate) struct LayoutReadCtx<'a> {
     pub doc: &'a Document,
     pub styles: &'a [ComputedStyle],
     pub font: &'a Font,
+    pub images: &'a HashMap<String, LayoutImage>,
     pub viewport_width: f32,
     pub viewport_height: f32,
 }
@@ -136,6 +139,7 @@ pub(crate) struct PaintStyle {
     pub opacity: f32,
     pub overflow_hidden: bool,
     pub has_nonzero_margin: bool,
+    pub image_src: Option<String>,
 }
 
 impl Default for PaintStyle {
@@ -150,6 +154,7 @@ impl Default for PaintStyle {
             opacity: 1.0,
             overflow_hidden: false,
             has_nonzero_margin: false,
+            image_src: None,
         }
     }
 }
@@ -160,6 +165,32 @@ impl PaintStyle {
         is_body: bool,
         style: &ComputedStyle,
         margins: (f32, f32, f32, f32),
+    ) -> Self {
+        Self::with_image(is_html, is_body, style, margins, None)
+    }
+
+    pub fn from_node_computed(
+        doc: &Document,
+        node_id: NodeId,
+        is_html: bool,
+        is_body: bool,
+        style: &ComputedStyle,
+        margins: (f32, f32, f32, f32),
+    ) -> Self {
+        let image_src = if is_img_tag(doc, node_id) {
+            img_src_and_attrs(doc, node_id).0.map(str::to_owned)
+        } else {
+            None
+        };
+        Self::with_image(is_html, is_body, style, margins, image_src)
+    }
+
+    fn with_image(
+        is_html: bool,
+        is_body: bool,
+        style: &ComputedStyle,
+        margins: (f32, f32, f32, f32),
+        image_src: Option<String>,
     ) -> Self {
         let bw = resolve_border_widths(style);
         let radii = resolve_border_radii(style);
@@ -188,6 +219,7 @@ impl PaintStyle {
             opacity,
             overflow_hidden: style.overflow == lumen_css::Overflow::Hidden,
             has_nonzero_margin,
+            image_src,
         }
     }
 }
@@ -420,8 +452,6 @@ pub(crate) fn resolve_block_width_and_h_margins(
     avail_width: f32,
     h_pad_border: f32,
 ) -> (f32, f32, f32) {
-    let left_auto = style.margin.left == Dimension::Auto;
-    let right_auto = style.margin.right == Dimension::Auto;
     let ml_fixed = resolve_dimension(style.margin.left, Some(avail_width)).unwrap_or(0.0);
     let mr_fixed = resolve_dimension(style.margin.right, Some(avail_width)).unwrap_or(0.0);
 
@@ -439,32 +469,71 @@ pub(crate) fn resolve_block_width_and_h_margins(
         style.box_sizing,
     );
 
+    distribute_block_h_margins(
+        style,
+        avail_width,
+        content_w,
+        h_pad_border,
+        style.width != Dimension::Auto,
+    )
+}
+
+/// Resolves block-level content width and horizontal margins, accounting for
+/// replaced `<img>` intrinsic/attribute sizing when `node_id` is an `<img>`.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_block_level_width_and_h_margins(
+    ctx: &LayoutReadCtx<'_>,
+    node_id: NodeId,
+    style: &ComputedStyle,
+    avail_width: f32,
+    containing_h: Option<f32>,
+    h_pad_border: f32,
+    v_pad_border: f32,
+) -> (f32, f32, f32) {
+    if is_img_tag(ctx.doc, node_id) {
+        let (content_w, _) = resolve_img_content_size(
+            ctx,
+            node_id,
+            style,
+            Some(avail_width),
+            containing_h,
+            h_pad_border,
+            v_pad_border,
+        );
+        distribute_block_h_margins(style, avail_width, content_w, h_pad_border, true)
+    } else {
+        resolve_block_width_and_h_margins(style, avail_width, h_pad_border)
+    }
+}
+
+#[must_use]
+fn distribute_block_h_margins(
+    style: &ComputedStyle,
+    avail_width: f32,
+    content_w: f32,
+    h_pad_border: f32,
+    has_intrinsic_or_definite_width: bool,
+) -> (f32, f32, f32) {
+    let left_auto = style.margin.left == Dimension::Auto;
+    let right_auto = style.margin.right == Dimension::Auto;
+    let ml_fixed = resolve_dimension(style.margin.left, Some(avail_width)).unwrap_or(0.0);
+    let mr_fixed = resolve_dimension(style.margin.right, Some(avail_width)).unwrap_or(0.0);
+
     let border_w = content_w + h_pad_border;
     let free = (avail_width - border_w).max(0.0);
+    let can_distribute = has_intrinsic_or_definite_width || border_w < avail_width - 1e-4;
 
     let (ml, mr) = match (left_auto, right_auto) {
-        (true, true) => {
-            if style.width != Dimension::Auto || border_w < avail_width - 1e-4 {
-                let half = free * 0.5;
-                (half, half)
-            } else {
-                (0.0, 0.0)
-            }
+        (true, true) if can_distribute => {
+            let half = free * 0.5;
+            (half, half)
         }
-        (true, false) => {
-            if style.width != Dimension::Auto || border_w < avail_width - 1e-4 {
-                ((avail_width - border_w - mr_fixed).max(0.0), mr_fixed)
-            } else {
-                (0.0, mr_fixed)
-            }
-        }
-        (false, true) => {
-            if style.width != Dimension::Auto || border_w < avail_width - 1e-4 {
-                (ml_fixed, (avail_width - border_w - ml_fixed).max(0.0))
-            } else {
-                (ml_fixed, 0.0)
-            }
-        }
+        (true, true) => (0.0, 0.0),
+        (true, false) if can_distribute => ((avail_width - border_w - mr_fixed).max(0.0), mr_fixed),
+        (true, false) => (0.0, mr_fixed),
+        (false, true) if can_distribute => (ml_fixed, (avail_width - border_w - ml_fixed).max(0.0)),
+        (false, true) => (ml_fixed, 0.0),
         (false, false) => (ml_fixed, mr_fixed),
     };
 
@@ -601,6 +670,241 @@ pub(crate) fn is_html_tag(doc: &Document, node_id: NodeId) -> bool {
 pub(crate) fn is_body_tag(doc: &Document, node_id: NodeId) -> bool {
     doc.tag_name(node_id)
         .is_some_and(|tag| tag.eq_ignore_ascii_case("body"))
+}
+
+#[must_use]
+pub(crate) fn is_img_tag(doc: &Document, node_id: NodeId) -> bool {
+    doc.tag_name(node_id)
+        .is_some_and(|tag| tag.eq_ignore_ascii_case("img"))
+}
+
+/// Parses a positive integer HTML dimension attribute (e.g. `"120"` or `"120px"`).
+#[must_use]
+pub(crate) fn parse_html_img_dimension(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim();
+    let digits = if trimmed.len() >= 2 && trimmed[trimmed.len() - 2..].eq_ignore_ascii_case("px") {
+        &trimmed[..trimmed.len() - 2]
+    } else {
+        trimmed
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let val = digits.parse::<u32>().ok()?;
+    if val == 0 {
+        return None;
+    }
+    Some(val as f32)
+}
+
+/// Returns `(src, html_width, html_height)` for an element node.
+#[must_use]
+pub(crate) fn img_src_and_attrs(
+    doc: &Document,
+    node_id: NodeId,
+) -> (Option<&str>, Option<f32>, Option<f32>) {
+    let Some(NodeKind::Element(ref data)) = doc.node(node_id).map(|n| &n.kind) else {
+        return (None, None, None);
+    };
+    let interner = doc.interner();
+    let src = data.attr_value(interner, "src");
+    let html_w = data
+        .attr_value(interner, "width")
+        .and_then(parse_html_img_dimension);
+    let html_h = data
+        .attr_value(interner, "height")
+        .and_then(parse_html_img_dimension);
+    (src, html_w, html_h)
+}
+
+#[must_use]
+pub(crate) fn img_has_definite_width(
+    doc: &Document,
+    node_id: NodeId,
+    style: &ComputedStyle,
+    containing_w: Option<f32>,
+) -> bool {
+    resolve_dimension(style.width, containing_w).is_some()
+        || img_src_and_attrs(doc, node_id).1.is_some()
+}
+
+#[must_use]
+pub(crate) fn img_has_definite_height(
+    doc: &Document,
+    node_id: NodeId,
+    style: &ComputedStyle,
+    containing_h: Option<f32>,
+) -> bool {
+    resolve_dimension(style.height, containing_h).is_some()
+        || img_src_and_attrs(doc, node_id).2.is_some()
+}
+
+#[must_use]
+fn aspect_height_for_width(content_w: f32, image: Option<&LayoutImage>) -> f32 {
+    match image {
+        Some(img) if img.width > 0 && img.height > 0 => {
+            if (content_w - img.width as f32).abs() < 1e-5 {
+                img.height as f32
+            } else {
+                content_w * (img.height as f32 / img.width as f32)
+            }
+        }
+        Some(img) => img.height as f32,
+        None => 0.0,
+    }
+}
+
+#[must_use]
+fn aspect_width_for_height(content_h: f32, image: Option<&LayoutImage>) -> f32 {
+    match image {
+        Some(img) if img.width > 0 && img.height > 0 => {
+            if (content_h - img.height as f32).abs() < 1e-5 {
+                img.width as f32
+            } else {
+                content_h * (img.width as f32 / img.height as f32)
+            }
+        }
+        Some(img) => img.width as f32,
+        None => 0.0,
+    }
+}
+
+/// Resolves `(content_width, content_height)` for an `<img>` element following
+/// CSS > HTML attribute > intrinsic `LayoutImage` > aspect-ratio > `0.0` fallback.
+#[must_use]
+pub(crate) fn resolve_img_content_size(
+    ctx: &LayoutReadCtx<'_>,
+    node_id: NodeId,
+    style: &ComputedStyle,
+    containing_w: Option<f32>,
+    containing_h: Option<f32>,
+    h_pad_border: f32,
+    v_pad_border: f32,
+) -> (f32, f32) {
+    let (src_opt, html_w, html_h) = img_src_and_attrs(ctx.doc, node_id);
+    let image = src_opt.and_then(|s| ctx.images.get(s));
+
+    let css_w = resolve_dimension(style.width, containing_w)
+        .map(|v| dimension_to_content(v, h_pad_border, style.box_sizing));
+    let css_h = resolve_dimension(style.height, containing_h)
+        .map(|v| dimension_to_content(v, v_pad_border, style.box_sizing));
+
+    let spec_w = css_w.or(html_w);
+    let spec_h = css_h.or(html_h);
+
+    match (spec_w, spec_h) {
+        (Some(w), Some(h)) => (
+            clamp_content_size(
+                w,
+                style.min_width,
+                style.max_width,
+                containing_w,
+                h_pad_border,
+                style.box_sizing,
+            ),
+            clamp_content_size(
+                h,
+                style.min_height,
+                style.max_height,
+                containing_h,
+                v_pad_border,
+                style.box_sizing,
+            ),
+        ),
+        (Some(w), None) => {
+            let cw = clamp_content_size(
+                w,
+                style.min_width,
+                style.max_width,
+                containing_w,
+                h_pad_border,
+                style.box_sizing,
+            );
+            let raw_h = aspect_height_for_width(cw, image);
+            let ch = clamp_content_size(
+                raw_h,
+                style.min_height,
+                style.max_height,
+                containing_h,
+                v_pad_border,
+                style.box_sizing,
+            );
+            (cw, ch)
+        }
+        (None, Some(h)) => {
+            let ch = clamp_content_size(
+                h,
+                style.min_height,
+                style.max_height,
+                containing_h,
+                v_pad_border,
+                style.box_sizing,
+            );
+            let raw_w = aspect_width_for_height(ch, image);
+            let cw = clamp_content_size(
+                raw_w,
+                style.min_width,
+                style.max_width,
+                containing_w,
+                h_pad_border,
+                style.box_sizing,
+            );
+            (cw, ch)
+        }
+        (None, None) => {
+            let (intr_w, intr_h) =
+                image.map_or((0.0, 0.0), |img| (img.width as f32, img.height as f32));
+            let cw = clamp_content_size(
+                intr_w,
+                style.min_width,
+                style.max_width,
+                containing_w,
+                h_pad_border,
+                style.box_sizing,
+            );
+            let raw_h = if (cw - intr_w).abs() > 1e-4 {
+                aspect_height_for_width(cw, image)
+            } else {
+                intr_h
+            };
+            let ch = clamp_content_size(
+                raw_h,
+                style.min_height,
+                style.max_height,
+                containing_h,
+                v_pad_border,
+                style.box_sizing,
+            );
+            (cw, ch)
+        }
+    }
+}
+
+/// Resolves an `<img>` element's content height given a fixed `content_w`.
+#[must_use]
+pub(crate) fn resolve_img_height_at_content_width(
+    ctx: &LayoutReadCtx<'_>,
+    node_id: NodeId,
+    style: &ComputedStyle,
+    content_w: f32,
+    containing_h: Option<f32>,
+    v_pad_border: f32,
+) -> f32 {
+    let (src_opt, _, html_h) = img_src_and_attrs(ctx.doc, node_id);
+    let image = src_opt.and_then(|s| ctx.images.get(s));
+    let css_h = resolve_dimension(style.height, containing_h)
+        .map(|v| dimension_to_content(v, v_pad_border, style.box_sizing));
+    let raw_h = css_h
+        .or(html_h)
+        .unwrap_or_else(|| aspect_height_for_width(content_w, image));
+    clamp_content_size(
+        raw_h,
+        style.min_height,
+        style.max_height,
+        containing_h,
+        v_pad_border,
+        style.box_sizing,
+    )
 }
 
 /// Determines the canvas background color from `<html>`, falling back to `<body>`,

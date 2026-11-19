@@ -1,14 +1,16 @@
 # Security Model: Resource Limits & Four-Tier Error Logging
 
-Lumen treats all document inputs, stylesheets, fonts, and cross-process frames as untrusted. Security rests on three interlocking pillars: memory safety (`#![forbid(unsafe_code)]`), explicit resource budgets (`lumen-limits`), and sanitized four-tier error persistence (`lumen-error`).
+Lumen treats all document inputs, stylesheets, fonts, images, and cross-process frames as untrusted. Security rests on three interlocking pillars: memory safety with strictly isolated OS-boundary `unsafe` (`13` of `14` crates `#![forbid(unsafe_code)]`, audited in [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md)), explicit resource budgets (`lumen-limits`), and sanitized four-tier error persistence (`lumen-error`).
 
 ---
 
-## 1. Zero `unsafe` Policy in Core
+## 1. Isolated `unsafe` Policy & `UNSAFE_AUDIT.md`
 
 - `[workspace.lints.rust]` sets `unsafe_code = "forbid"` in `Cargo.toml`.
-- Every core crate also declares `#![forbid(unsafe_code)]` at its crate root.
-- Binary table parsing (`lumen-font`), HTML/CSS tokenization (`lumen-html`, `lumen-css`), arena indexing (`lumen-dom`), rasterization (`lumen-raster-cpu`), and IPC framing (`lumen-ipc`) rely exclusively on bounds-checked safe Rust slices and checked arithmetic.
+- **`13` of the `14` workspace crates** enforce `#![forbid(unsafe_code)]` at their crate root: `lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-html`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-layout`, `lumen-display`, `lumen-raster-cpu`, `lumen-ipc`, `lumen-engine`, and `lumen-cli`.
+- Binary table parsing (`lumen-font`), image decoding (`lumen-image`), HTML/CSS tokenization (`lumen-html`, `lumen-css`), arena indexing (`lumen-dom`), rasterization (`lumen-raster-cpu`), and IPC framing (`lumen-ipc`) rely exclusively on bounds-checked safe Rust slices and checked arithmetic.
+- All `unsafe` code in the repository is confined exclusively to the **Win32 FFI backend of `lumen-window`** (which sets `#![deny(unsafe_code)]` at the crate root and requires explicit safety comments on every block) and is tracked in [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md).
+- On Linux, `lumen-window`'s X11 backend communicates over `std::os::unix::net::UnixStream` in **100% safe Rust** (`0` `unsafe` blocks), and `HeadlessWindow` is likewise 100% safe Rust.
 
 ---
 
@@ -44,8 +46,14 @@ Lumen treats all document inputs, stylesheets, fonts, and cross-process frames a
 | `max_clip_stack_depth` | `CLIP_STACK_DEPTH` | `64` | `16` |
 | `max_opacity_stack_depth` | `OPACITY_STACK_DEPTH` | `64` | `16` |
 | `max_ipc_frame_bytes` | `IPC_FRAME_BYTES` | 16 MiB (`16,777,216`) | 1 MiB (`1,048,576`) |
+| `max_image_width` | `IMAGE_WIDTH` | `4,096` px | `1,024` px |
+| `max_image_height` | `IMAGE_HEIGHT` | `4,096` px | `1,024` px |
+| `max_image_bytes` | `IMAGE_BYTES` | 64 MiB (`67,108,864`) | 4 MiB (`4,194,304`) |
+| `max_images_per_document` | `IMAGES_PER_DOCUMENT` | `128` | `16` |
+| `max_history_entries` | `HISTORY_ENTRIES` | `64` | `16` |
 
 - `ResourceLimits::validate_framebuffer_dimensions(width, height)` uses checked multiplication (`checked_mul`) before checking `max_framebuffer_bytes` so crafted dimensions cannot wrap `usize`.
+- `ResourceLimits::validate_image_dimensions(width, height)` rejects zero-sized dimensions (`ImageWidth` / `ImageHeight`), checks `max_image_width` and `max_image_height`, and validates `width * height * 4` via `checked_mul` against `max_image_bytes` before allocating RGBA image pixel buffers.
 - `BudgetCounter` tracks incremental usage (such as `LayoutSteps`) with `saturating_add`, returning a `LimitViolation` without overflowing or mutating state past the cap.
 
 ---
@@ -58,9 +66,9 @@ Every runtime error, limit breach, subsystem degradation, and unhandled panic is
 
 | `ErrorTier` | Log File | Intended Failures |
 | :--- | :--- | :--- |
-| `Critical` | `critical.jsonl` | Process crashes, unhandled panics (`install_panic_hook`), sandbox/IPC initialization failures, GPU/window initialization failures, unrecoverable startup errors |
+| `Critical` | `critical.jsonl` | Process crashes, unhandled panics (`install_panic_hook`), sandbox/IPC initialization failures, GPU/window initialization failures (`window`), unrecoverable startup errors |
 | `High` | `high.jsonl` | Core pipeline failures: corrupted or oversized IPC frames, content-process crash/recovery failure, TLS/security policy violations, critical resource-limit breaches |
-| `Medium` | `medium.jsonl` | Recoverable subsystem degradation: malformed HTML/CSS/font/image rejected by limits, network request timeout, non-fatal rendering fallback |
+| `Medium` | `medium.jsonl` | Recoverable subsystem degradation: malformed HTML/CSS/font/image rejected by limits (`image`), window presentation/event degradation (`window`), network request timeout, non-fatal rendering fallback |
 | `Low` | `low.jsonl` | Minor non-critical events: ignored unknown CSS properties or rules, optional metadata errors, silent background check failures |
 
 ### Storage Locations (`default_log_dir`)
@@ -80,7 +88,7 @@ Each entry written by `ErrorLogger::write_error` is a single JSON object termina
 {"timestamp_ms":1700000000000,"tier":"high","subsystem":"ipc","code":"IPC_FRAME_BYTES","message":"resource limit IPC_FRAME_BYTES exceeded: attempted 20971520 (limit 16777216)"}
 ```
 
-Supported `Subsystem` tags: `limits`, `dom`, `html`, `css`, `font`, `layout`, `display`, `raster_cpu`, `ipc`, `engine`, `cli`.
+Supported `Subsystem` tags: `limits`, `dom`, `html`, `css`, `font`, `layout`, `display`, `raster_cpu`, `ipc`, `image`, `window`, `engine`, `cli`.
 
 ---
 

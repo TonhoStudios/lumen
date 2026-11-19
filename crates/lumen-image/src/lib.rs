@@ -1,0 +1,142 @@
+#![forbid(unsafe_code)]
+
+//! Pure-Rust PNG and baseline JPEG image decoders for Lumen.
+
+mod deflate;
+mod jpeg;
+mod png;
+
+use lumen_error::{record, ErrorTier, LumenError, Subsystem};
+use lumen_limits::{LimitViolation, ResourceLimits};
+
+const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'];
+const JPEG_SOI: [u8; 2] = [0xFF, 0xD8];
+
+/// Supported raster image container formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageFormat {
+    Png,
+    Jpeg,
+}
+
+/// Decoded 8-bit RGBA image buffer in top-down row-major pixel order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedImage {
+    pub width: u32,
+    pub height: u32,
+    pub format: ImageFormat,
+    pub rgba_pixels: Vec<u8>,
+}
+
+/// Inspects the leading magic bytes of `bytes` to identify the image container format.
+#[must_use]
+pub fn detect_format(bytes: &[u8]) -> Option<ImageFormat> {
+    if bytes.starts_with(&PNG_SIGNATURE) {
+        Some(ImageFormat::Png)
+    } else if bytes.starts_with(&JPEG_SOI) {
+        Some(ImageFormat::Jpeg)
+    } else {
+        None
+    }
+}
+
+/// Detects the format from `bytes` and decodes the image while enforcing `limits`.
+pub fn decode_image(bytes: &[u8], limits: &ResourceLimits) -> Result<DecodedImage, LumenError> {
+    match detect_format(bytes) {
+        Some(ImageFormat::Png) => decode_png(bytes, limits),
+        Some(ImageFormat::Jpeg) => decode_jpeg(bytes, limits),
+        None => Err(image_error(
+            "IMAGE_UNSUPPORTED_FORMAT",
+            "unrecognized image format signature",
+        )),
+    }
+}
+
+/// Decodes a PNG byte stream into RGBA8 while enforcing `limits`.
+pub fn decode_png(bytes: &[u8], limits: &ResourceLimits) -> Result<DecodedImage, LumenError> {
+    png::decode_png(bytes, limits)
+}
+
+/// Decodes a baseline JPEG byte stream into RGBA8 while enforcing `limits`.
+pub fn decode_jpeg(bytes: &[u8], limits: &ResourceLimits) -> Result<DecodedImage, LumenError> {
+    jpeg::decode_jpeg(bytes, limits)
+}
+
+/// Encodes an RGBA8 image into a valid PNG using DEFLATE fixed Huffman blocks (`BTYPE=01`).
+#[must_use]
+pub fn encode_test_png_fixed_huffman(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    png::encode_test_png_fixed_huffman(width, height, rgba)
+}
+
+/// Encodes an RGBA8 image into a valid PNG using DEFLATE dynamic Huffman blocks (`BTYPE=10`).
+#[must_use]
+pub fn encode_test_png_dynamic_huffman(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    png::encode_test_png_dynamic_huffman(width, height, rgba)
+}
+
+/// Encodes an RGBA8 image into a valid baseline 4:4:4 JPEG byte stream.
+#[must_use]
+pub fn encode_test_jpeg(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    jpeg::encode_test_jpeg(width, height, rgba)
+}
+
+pub(crate) fn image_error(code: &'static str, detail: impl AsRef<str>) -> LumenError {
+    record(ErrorTier::Medium, Subsystem::Image, code, detail)
+}
+
+pub(crate) fn limit_to_image_error(violation: LimitViolation) -> LumenError {
+    record(
+        ErrorTier::Medium,
+        Subsystem::Image,
+        violation.kind.as_str(),
+        violation.to_string(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lumen_error::ScopedThreadLogDir;
+
+    #[test]
+    fn detect_format_identifies_png_jpeg_and_unknown() {
+        assert_eq!(
+            detect_format(&[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n', 0x00]),
+            Some(ImageFormat::Png)
+        );
+        assert_eq!(
+            detect_format(&[0xFF, 0xD8, 0xFF, 0xE0]),
+            Some(ImageFormat::Jpeg)
+        );
+        assert_eq!(detect_format(b"GIF89a"), None);
+        assert_eq!(detect_format(&[]), None);
+    }
+
+    #[test]
+    fn decode_image_dispatches_and_rejects_unknown_magic() {
+        let _log_scope = ScopedThreadLogDir::new_temp("image_dispatch");
+        let limits = ResourceLimits::strict_for_tests();
+
+        let rgba = vec![
+            10, 20, 30, 255, 40, 50, 60, 200, 70, 80, 90, 128, 1, 2, 3, 255,
+        ];
+        let png_bytes = encode_test_png_fixed_huffman(2, 2, &rgba);
+        let decoded_png = decode_image(&png_bytes, &limits).expect("png decode must succeed");
+        assert_eq!(decoded_png.format, ImageFormat::Png);
+        assert_eq!(decoded_png.width, 2);
+        assert_eq!(decoded_png.height, 2);
+        assert_eq!(decoded_png.rgba_pixels, rgba);
+
+        let jpg_bytes = encode_test_jpeg(2, 2, &rgba);
+        let decoded_jpg = decode_image(&jpg_bytes, &limits).expect("jpeg decode must succeed");
+        assert_eq!(decoded_jpg.format, ImageFormat::Jpeg);
+        assert_eq!(decoded_jpg.width, 2);
+        assert_eq!(decoded_jpg.height, 2);
+        assert_eq!(decoded_jpg.rgba_pixels.len(), 16);
+
+        let err = decode_image(b"RIFF....WEBP", &limits).expect_err("unknown format must fail");
+        assert_eq!(err.tier, ErrorTier::Medium);
+        assert_eq!(err.subsystem, Subsystem::Image);
+        assert_eq!(err.code, "IMAGE_UNSUPPORTED_FORMAT");
+    }
+}

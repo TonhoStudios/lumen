@@ -70,32 +70,17 @@ pub fn encode_png(fb: &Framebuffer) -> Result<Vec<u8>, LumenError> {
         .checked_mul(fb.height as usize)
         .ok_or_else(|| png_error("PNG_INVALID_BUFFER", "PNG scanline buffer overflow"))?;
 
-    let mut raw = Vec::with_capacity(raw_len);
-    for row in fb.pixels.chunks_exact(row_bytes) {
-        raw.push(0); // PNG filter type 0 (None)
-        raw.extend_from_slice(row);
-    }
-
-    let adler = adler32(&raw);
-    let block_count = raw.len().div_ceil(MAX_DEFLATE_STORED_BLOCK).max(1);
-    let zlib_len = 2 + raw.len() + block_count * 5 + 4;
-    let mut zlib = Vec::with_capacity(zlib_len);
-    zlib.push(0x78); // CMF: DEFLATE, 32K window
-    zlib.push(0x01); // FLG: FLEVEL=0, FDICT=0, FCHECK valid ((0x78*256+0x01) % 31 == 0)
-
-    let mut offset = 0usize;
-    while offset < raw.len() {
-        let remaining = raw.len() - offset;
-        let chunk_len = remaining.min(MAX_DEFLATE_STORED_BLOCK);
-        let is_final = offset + chunk_len == raw.len();
-        zlib.push(u8::from(is_final));
-        let len_u16 = chunk_len as u16;
-        zlib.extend_from_slice(&len_u16.to_le_bytes());
-        zlib.extend_from_slice(&(!len_u16).to_le_bytes());
-        zlib.extend_from_slice(&raw[offset..offset + chunk_len]);
-        offset += chunk_len;
-    }
-    zlib.extend_from_slice(&adler.to_be_bytes());
+    let block_count = raw_len.div_ceil(MAX_DEFLATE_STORED_BLOCK).max(1);
+    let block_headers_len = block_count
+        .checked_mul(5)
+        .ok_or_else(|| png_error("PNG_CHUNK_TOO_LARGE", "PNG deflate block count overflow"))?;
+    let zlib_len = 2usize
+        .checked_add(raw_len)
+        .and_then(|v| v.checked_add(block_headers_len))
+        .and_then(|v| v.checked_add(4))
+        .ok_or_else(|| png_error("PNG_CHUNK_TOO_LARGE", "PNG zlib stream size overflow"))?;
+    let idat_len = u32::try_from(zlib_len)
+        .map_err(|_| png_error("PNG_CHUNK_TOO_LARGE", "PNG chunk exceeds u32 length"))?;
 
     let mut ihdr = [0u8; 13];
     ihdr[0..4].copy_from_slice(&fb.width.to_be_bytes());
@@ -106,10 +91,30 @@ pub fn encode_png(fb: &Framebuffer) -> Result<Vec<u8>, LumenError> {
     ihdr[11] = 0; // filter method: standard
     ihdr[12] = 0; // interlace: none
 
-    let mut out = Vec::with_capacity(PNG_SIGNATURE.len() + (12 + 13) + (12 + zlib.len()) + 12);
+    let mut out = Vec::with_capacity(PNG_SIGNATURE.len() + (12 + 13) + (12 + zlib_len) + 12);
     out.extend_from_slice(&PNG_SIGNATURE);
     write_chunk(&mut out, *b"IHDR", &ihdr)?;
-    write_chunk(&mut out, *b"IDAT", &zlib)?;
+
+    // Stream scanlines directly into the IDAT chunk's stored DEFLATE blocks.
+    out.extend_from_slice(&idat_len.to_be_bytes());
+    let idat_type_pos = out.len();
+    out.extend_from_slice(b"IDAT");
+    out.push(0x78); // CMF: DEFLATE, 32K window
+    out.push(0x01); // FLG: FLEVEL=0, FDICT=0, FCHECK valid ((0x78*256+0x01) % 31 == 0)
+
+    let mut adler = Adler32::new();
+    let mut raw_remaining = raw_len;
+    let mut block_remaining = 0usize;
+    for row in fb.pixels.chunks_exact(row_bytes) {
+        adler.update_byte(0); // PNG filter type 0 (None)
+        write_stored_deflate_slice(&mut out, &[0u8], &mut raw_remaining, &mut block_remaining);
+        adler.update(row);
+        write_stored_deflate_slice(&mut out, row, &mut raw_remaining, &mut block_remaining);
+    }
+    out.extend_from_slice(&adler.finish().to_be_bytes());
+    let idat_crc = crc32_slice(&out[idat_type_pos..]);
+    out.extend_from_slice(&idat_crc.to_be_bytes());
+
     write_chunk(&mut out, *b"IEND", &[])?;
     Ok(out)
 }
@@ -488,6 +493,30 @@ fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
+fn write_stored_deflate_slice(
+    out: &mut Vec<u8>,
+    mut data: &[u8],
+    raw_remaining: &mut usize,
+    block_remaining: &mut usize,
+) {
+    while !data.is_empty() {
+        if *block_remaining == 0 {
+            let chunk_len = (*raw_remaining).min(MAX_DEFLATE_STORED_BLOCK);
+            let is_final = chunk_len == *raw_remaining;
+            out.push(u8::from(is_final));
+            let len_u16 = chunk_len as u16;
+            out.extend_from_slice(&len_u16.to_le_bytes());
+            out.extend_from_slice(&(!len_u16).to_le_bytes());
+            *block_remaining = chunk_len;
+        }
+        let take = data.len().min(*block_remaining);
+        out.extend_from_slice(&data[..take]);
+        data = &data[take..];
+        *raw_remaining -= take;
+        *block_remaining -= take;
+    }
+}
+
 fn write_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) -> Result<(), LumenError> {
     let len = u32::try_from(data.len())
         .map_err(|_| png_error("PNG_CHUNK_TOO_LARGE", "PNG chunk exceeds u32 length"))?;
@@ -499,29 +528,64 @@ fn write_chunk(out: &mut Vec<u8>, chunk_type: [u8; 4], data: &[u8]) -> Result<()
     Ok(())
 }
 
+fn crc32_slice(data: &[u8]) -> u32 {
+    !crc32_update(!0u32, data)
+}
+
 fn crc32_chunk(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &b in chunk_type {
-        crc = CRC32_TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
-    }
+    let crc = crc32_update(!0u32, chunk_type);
+    !crc32_update(crc, data)
+}
+
+fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     for &b in data {
         crc = CRC32_TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
     }
-    !crc
+    crc
+}
+
+struct Adler32 {
+    s1: u32,
+    s2: u32,
+}
+
+impl Adler32 {
+    fn new() -> Self {
+        Self { s1: 1, s2: 0 }
+    }
+
+    #[inline]
+    fn update_byte(&mut self, b: u8) {
+        self.s1 += u32::from(b);
+        if self.s1 >= MOD_ADLER {
+            self.s1 -= MOD_ADLER;
+        }
+        self.s2 += self.s1;
+        if self.s2 >= MOD_ADLER {
+            self.s2 -= MOD_ADLER;
+        }
+    }
+
+    fn update(&mut self, data: &[u8]) {
+        for chunk in data.chunks(4096) {
+            for &b in chunk {
+                self.s1 += u32::from(b);
+                self.s2 += self.s1;
+            }
+            self.s1 %= MOD_ADLER;
+            self.s2 %= MOD_ADLER;
+        }
+    }
+
+    fn finish(self) -> u32 {
+        (self.s2 << 16) | self.s1
+    }
 }
 
 fn adler32(data: &[u8]) -> u32 {
-    let mut s1: u32 = 1;
-    let mut s2: u32 = 0;
-    for chunk in data.chunks(4096) {
-        for &b in chunk {
-            s1 += u32::from(b);
-            s2 += s1;
-        }
-        s1 %= MOD_ADLER;
-        s2 %= MOD_ADLER;
-    }
-    (s2 << 16) | s1
+    let mut adler = Adler32::new();
+    adler.update(data);
+    adler.finish()
 }
 
 fn png_error(code: &'static str, detail: impl AsRef<str>) -> LumenError {

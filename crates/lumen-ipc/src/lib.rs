@@ -76,12 +76,26 @@ mod tests {
                 pressed: true,
             },
             HostToContent::Shutdown,
+            HostToContent::NavigateBack,
+            HostToContent::NavigateForward,
         ];
         for msg in htc_cases {
             let bytes = encode_host_to_content(&msg, &limits).unwrap();
             assert_eq!(&bytes[..4], b"LIPC");
+            match msg {
+                HostToContent::NavigateBack => assert_eq!(bytes[8], 5),
+                HostToContent::NavigateForward => assert_eq!(bytes[8], 6),
+                _ => {}
+            }
             assert_eq!(decode_host_to_content(&bytes, &limits).unwrap(), msg);
         }
+
+        // Also verify in_process_pair channel roundtrip for NavigateBack and NavigateForward.
+        let (host, content) = in_process_pair::<HostToContent, ContentToHost>(limits);
+        host.send(&HostToContent::NavigateBack).unwrap();
+        host.send(&HostToContent::NavigateForward).unwrap();
+        assert_eq!(content.recv().unwrap(), HostToContent::NavigateBack);
+        assert_eq!(content.recv().unwrap(), HostToContent::NavigateForward);
 
         let cth_cases = [
             ContentToHost::RequestResource {

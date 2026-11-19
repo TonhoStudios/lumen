@@ -1,22 +1,24 @@
 # Roadmap e Marcos do Lumen (M1–M5)
 
-O Lumen avança por cinco marcos com escopo rigoroso. Todo marco preserva os invariantes centrais (`#![forbid(unsafe_code)]` nos crates de núcleo, `ResourceLimits` explícitos, log em quatro níveis com `lumen-error`, separação CPU -> GPU via `DisplayList` e suporte duplo a Windows e Linux).
+O Lumen avança por cinco marcos com escopo rigoroso. Todo marco preserva os invariantes centrais (`#![forbid(unsafe_code)]` em todos os crates de conteúdo, `ResourceLimits` explícitos, log em quatro níveis com `lumen-error`, separação CPU -> GPU / Host via `DisplayList` e suporte duplo a Windows e Linux).
 
 ---
 
 ## Matriz Geral
 
-| Marco | Foco | Modo IPC | Backend de Pintura | Metas Mensuráveis |
-| :--- | :--- | :--- | :--- | :--- |
-| **M1** (`0.1.0`) | Núcleo Estático e Pipeline CPU | `InProcessChannel` | `lumen-raster-cpu` | `0` deps externas, `0` unsafe, `0` panics, `lumen-cli` `< 2 MB`, RSS `< 32 MiB`, primeira pintura `< 15 ms` |
-| **M2** | Janela Nativa e Backend GPU | `InProcessChannel` | `PaintBackend` GPU | `0` unsafe no núcleo, `60+` FPS (`< 16,6 ms`/quadro), primeira pintura `< 30 ms`, RSS `< 64 MiB` |
-| **M3** | Rede, TLS e Carregamento de Recursos | `InProcessChannel` | `PaintBackend` CPU + GPU | TLS auditado, `0` credenciais vazadas em logs, limites aplicados antes da decodificação |
-| **M4** | Layout Rico, Formulários e Interação | `InProcessChannel` | `PaintBackend` CPU + GPU | `0` panics em fuzzing de layout/hit-test, entrada-até-pintura `< 16 ms`, reflow limitado |
-| **M5** | Isolamento Multi-Processo e Sandbox do SO | `OsIpcChannel` | GPU Isolada no Host | Zero privilégios ambientais em workers de conteúdo, recuperação de queda sem abortar o host, RSS/aba `< 48 MiB` |
+| Marco | Status | Foco | Modo IPC | Pintura e Apresentação | Metas Mensuráveis |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **M1** (`0.1.0`) | **Entregue** | Núcleo Estático e Pipeline CPU | `InProcessChannel` | `lumen-raster-cpu` | `0` deps externas, `0` unsafe, `0` panics, `lumen-cli` `< 2 MB`, RSS `< 32 MiB`, primeira pintura `< 15 ms` |
+| **M2** (`0.2.0`) | **Entregue** | Janela Nativa, Imagens, Rolagem e Links Locais | `InProcessChannel` | `lumen-raster-cpu` + `lumen-window` | `0` deps externas (apenas `std`), `13/14` crates `#![forbid(unsafe_code)]`, `unsafe` Win32 auditado em `UNSAFE_AUDIT.md`, X11 seguro sobre `UnixStream`, decodificação PNG/JPEG |
+| **M3** | Planejado | Rede, TLS e Carregamento de Recursos | `InProcessChannel` | CPU + futuro `PaintBackend` GPU | TLS auditado, `0` credenciais vazadas em logs, limites aplicados antes da decodificação |
+| **M4** | Planejado | Layout Rico, Formulários e Interação | `InProcessChannel` | CPU + futuro `PaintBackend` GPU | `0` panics em fuzzing de layout/hit-test, entrada-até-pintura `< 16 ms`, reflow limitado |
+| **M5** | Planejado | Isolamento Multi-Processo e Sandbox do SO | `OsIpcChannel` | Backend/GPU Isolado no Host | Zero privilégios ambientais em workers de conteúdo, recuperação de queda sem abortar o host, RSS/aba `< 48 MiB` |
 
 ---
 
 ## M1 — Núcleo Estático e Pipeline CPU Determinístico (`v0.1.0`)
+
+**Status:** Entregue (`0.1.0`)
 
 ### Escopo
 
@@ -40,24 +42,31 @@ O Lumen avança por cinco marcos com escopo rigoroso. Todo marco preserva os inv
 
 ---
 
-## M2 — Janela Nativa e `PaintBackend` em GPU
+## M2 — Janela Nativa, Decodificação de Imagens, Rolagem e Navegação Local (`v0.2.0`)
 
-### Escopo
+**Status:** Entregue (`0.2.0`)
 
-- Implementar um `PaintBackend` acelerado por hardware em um crate dedicado na fronteira host/GPU consumindo exatamente o mesmo contrato `DisplayList` de `lumen-display`.
-- Criação de superfície nativa de janela e integração de loop de eventos para **Windows** e **Linux**.
-- Diff incremental de display list / regiões sujas e cache de glifos/superfícies.
-- Quaisquer bindings mínimos de janela do SO ou driver de GPU necessários na fronteira do host são avaliados estritamente conforme [`DEPENDENCIES.md`](../../../DEPENDENCIES.md) e isolados fora dos crates de conteúdo.
+### Escopo Entregue
 
-### Critérios de Aceitação e Metas
+- **`lumen-image` (`#![forbid(unsafe_code)]`, `0` deps externas):** decodificador PNG em Rust puro (suportando DEFLATE Huffman fixo e dinâmico) e decodificador JPEG baseline, com `ResourceLimits::validate_image_dimensions` aplicado antes de alocar buffers de pixels RGBA.
+- **`lumen-window` (`0` deps externas, apenas `std`):** criação de janela nativa multiplataforma, loop de eventos e apresentação de framebuffer para **Windows** (bindings FFI Win32 isolados e auditados em [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md)) e **Linux** (cliente do protocolo X11 em Rust 100% seguro sobre `UnixStream`), além de `HeadlessWindow` determinístico para testes automatizados e CI.
+- **Pipeline de `<img>` Embutido:** suporte em HTML, layout e `DisplayList::DrawImage` para imagens locais PNG e JPEG limitadas por `max_images_per_document`, `max_image_width`, `max_image_height` e `max_image_bytes`.
+- **Rolagem, Links Locais e Histórico:** rolagem limitada de viewport (`ViewportScroll`), hit-testing sobre links locais `<a href>`, histórico limitado de navegação (`max_history_entries`) e mensagens `NavigateBack` / `NavigateForward` em `lumen-ipc`.
+- **CLI e Observabilidade:** subcomando interativo `lumen-cli open <input.html>`, novos limites de imagem/histórico em `lumen-limits` e registros `Subsystem::Image` / `Subsystem::Window` em `lumen-error`.
+- **Separação Motor/Host:** `lumen-engine` permanece `100%` seguro (`#![forbid(unsafe_code)]`) e completamente desacoplado de handles de janela do SO em `lumen-window`.
 
-- **Pureza do Núcleo:** `0` `unsafe` em todos os crates de processamento de conteúdo (`lumen-dom`, `lumen-html`, `lumen-css`, `lumen-font`, `lumen-layout`, `lumen-display`, `lumen-limits`, `lumen-error`).
-- **Ritmo de Quadros:** sustentação `>= 60 FPS` (orçamento `< 16,6 ms` por quadro) em layouts estáticos com rolagem de referência.
-- **Primeira Pintura e Memória:** `< 30 ms` incluindo inicialização de superfície + primeira pintura; RSS de pico no host `< 64 MiB`.
+### Critérios de Aceitação e Garantias de Segurança
+
+- **Zero Dependências Externas:** `0` crates externos nos `14` crates do workspace (apenas `std`, verificado via `Cargo.lock` e `cargo metadata`).
+- **Pureza do Núcleo e `unsafe` Isolado:** `13` de `14` crates aplicam `#![forbid(unsafe_code)]`; todo código `unsafe` fica isolado estritamente no backend Win32 de `lumen-window` e documentado em [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md), enquanto o backend X11 no Linux utiliza Rust 100% seguro.
+- **Navegação Local Interativa:** rolagem fluida de viewport, navegação por `<a href>` local com histórico voltar/avançar e renderização de `<img>` PNG/JPEG no Windows, Linux e `HeadlessWindow`.
+- **Compatibilidade Futura com Backend GPU:** `DisplayList` e `PaintBackend` permanecem inalterados para que um futuro `PaintBackend` acelerado por GPU se integre na fronteira do host sem alterar os crates de conteúdo.
 
 ---
 
 ## M3 — Rede, TLS Auditado e Carregamento de Recursos
+
+**Status:** Planejado
 
 ### Escopo
 
@@ -69,12 +78,14 @@ O Lumen avança por cinco marcos com escopo rigoroso. Todo marco preserva os inv
 ### Critérios de Aceitação e Metas
 
 - **Higiene de Credenciais:** `0` vazamentos de tokens, cookies, cabeçalhos de autorização ou credenciais em URLs em qualquer nível de log de `lumen-error`.
-- **Orçamento Pré-Parsing:** payloads de rede acima do limite ou malformados rejeitados na fronteira de stream antes de alocar DOM/CSS/fontes.
+- **Orçamento Pré-Parsing:** payloads de rede acima do limite ou malformados rejeitados na fronteira de stream antes de alocar DOM/CSS/fontes/imagens.
 - **TLS Fail-Closed:** certificados não confiáveis ou inválidos rejeitados e registrados em `ErrorTier::High`.
 
 ---
 
 ## M4 — Layout Rico, Formulários, Acessibilidade e Interação
+
+**Status:** Planejado
 
 ### Escopo
 
@@ -91,6 +102,8 @@ O Lumen avança por cinco marcos com escopo rigoroso. Todo marco preserva os inv
 ---
 
 ## M5 — Isolamento Multi-Processo (`OsIpcChannel`) e Sandbox do SO
+
+**Status:** Planejado
 
 ### Escopo
 

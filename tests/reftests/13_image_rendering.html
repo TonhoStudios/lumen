@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Reftest 13: Image Rendering</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    background-color: #ffffff;
+  }
+  .row {
+    display: flex;
+    flex-direction: row;
+    gap: 20px;
+    padding: 20px;
+  }
+  #png_badge {
+    display: block;
+    width: 40px;
+    height: 40px;
+  }
+  #jpg_photo {
+    display: block;
+    width: 48px;
+    height: 48px;
+  }
+</style>
+</head>
+<body>
+  <div class="row">
+    <img id="png_badge" src="badge.png" width="40" height="40">
+    <img id="jpg_photo" src="photo.jpg">
+  </div>
+</body>
+</html>

@@ -324,13 +324,11 @@ impl Framebuffer {
                 )
             })?;
 
-        let mut pixels = vec![0u8; byte_len];
-        if fill != Color::TRANSPARENT {
-            let rgba = [fill.r, fill.g, fill.b, fill.a];
-            for px in pixels.chunks_exact_mut(4) {
-                px.copy_from_slice(&rgba);
-            }
-        }
+        let pixels = if fill.r == fill.g && fill.g == fill.b && fill.b == fill.a {
+            vec![fill.r; byte_len]
+        } else {
+            [fill.r, fill.g, fill.b, fill.a].repeat(byte_len / 4)
+        };
 
         Ok(Self {
             width,

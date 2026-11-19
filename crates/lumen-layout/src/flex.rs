@@ -16,9 +16,9 @@ use crate::inline::{
 };
 use crate::tree::{
     build_box_geometry, clamp_border_size, clamp_content_size, dimension_to_content,
-    effective_gaps, is_ignored_node, is_whitespace_only, resolve_border_widths, resolve_dimension,
-    resolve_padding, sanitize_non_neg, BoxContent, BudgetTracker, InternalTree, LayoutReadCtx,
-    PaintStyle,
+    effective_gaps, img_has_definite_height, img_has_definite_width, is_ignored_node, is_img_tag,
+    is_whitespace_only, resolve_border_widths, resolve_dimension, resolve_padding,
+    sanitize_non_neg, BoxContent, BudgetTracker, InternalTree, LayoutReadCtx, PaintStyle,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -887,7 +887,17 @@ fn build_flex_item(
     } else {
         item_style.width
     };
-    let cross_is_auto = resolve_dimension(cross_dim, container_cross_size).is_none();
+    let cross_is_auto = match source {
+        FlexItemSource::AnonText(_) => true,
+        FlexItemSource::Element(id) if is_img_tag(ctx.doc, id) => {
+            if is_row {
+                !img_has_definite_height(ctx.doc, id, item_style, container_cross_size)
+            } else {
+                !img_has_definite_width(ctx.doc, id, item_style, container_cross_size)
+            }
+        }
+        FlexItemSource::Element(_) => resolve_dimension(cross_dim, container_cross_size).is_none(),
+    };
 
     FlexItem {
         source,
@@ -942,6 +952,20 @@ fn compute_column_item_border_width(
         let cw = dimension_to_content(w_val, h_pad_border, item_style.box_sizing);
         return clamp_border_size(
             cw + h_pad_border,
+            item_style.min_width,
+            item_style.max_width,
+            Some(container_content_w),
+            h_pad_border,
+            item_style.box_sizing,
+        );
+    }
+
+    if is_img_tag(ctx.doc, node_id)
+        && img_has_definite_width(ctx.doc, node_id, item_style, Some(container_content_w))
+    {
+        let intr = measure_node_intrinsic_widths(ctx, node_id, budget);
+        return clamp_border_size(
+            intr.max_content,
             item_style.min_width,
             item_style.max_width,
             Some(container_content_w),

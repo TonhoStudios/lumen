@@ -14,6 +14,8 @@ const HTC_RESIZE: u8 = 1;
 const HTC_SCROLL: u8 = 2;
 const HTC_POINTER_EVENT: u8 = 3;
 const HTC_SHUTDOWN: u8 = 4;
+const HTC_NAVIGATE_BACK: u8 = 5;
+const HTC_NAVIGATE_FORWARD: u8 = 6;
 
 const CTH_FRAME_READY: u8 = 0;
 const CTH_REQUEST_RESOURCE: u8 = 1;
@@ -47,6 +49,8 @@ pub enum HostToContent {
         pressed: bool,
     },
     Shutdown,
+    NavigateBack,
+    NavigateForward,
 }
 
 /// Messages sent from a content process back to the browser host process.
@@ -160,6 +164,12 @@ pub fn encode_host_to_content(
         HostToContent::Shutdown => {
             writer.write_u8(HTC_SHUTDOWN)?;
         }
+        HostToContent::NavigateBack => {
+            writer.write_u8(HTC_NAVIGATE_BACK)?;
+        }
+        HostToContent::NavigateForward => {
+            writer.write_u8(HTC_NAVIGATE_FORWARD)?;
+        }
     }
     encode_frame(&writer.into_vec(), limits)
 }
@@ -191,6 +201,8 @@ pub fn decode_host_to_content(
             pressed: reader.read_bool()?,
         },
         HTC_SHUTDOWN => HostToContent::Shutdown,
+        HTC_NAVIGATE_BACK => HostToContent::NavigateBack,
+        HTC_NAVIGATE_FORWARD => HostToContent::NavigateForward,
         other => {
             return Err(corrupt_frame(format!("unknown HostToContent tag {other}")));
         }

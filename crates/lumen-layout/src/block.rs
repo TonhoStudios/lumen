@@ -13,8 +13,9 @@ use crate::inline::{
 };
 use crate::tree::{
     build_box_geometry, clamp_border_size, clamp_content_size, collapse_margins,
-    dimension_to_content, is_body_tag, is_html_tag, is_ignored_node, is_whitespace_only,
-    resolve_block_width_and_h_margins, resolve_border_widths, resolve_dimension,
+    dimension_to_content, is_body_tag, is_html_tag, is_ignored_node, is_img_tag,
+    is_whitespace_only, resolve_block_level_width_and_h_margins, resolve_border_widths,
+    resolve_dimension, resolve_img_content_size, resolve_img_height_at_content_width,
     resolve_margins_zero_auto, resolve_padding, BoxContent, BudgetTracker, InternalTree,
     LayoutReadCtx, MeasuredSize, PaintStyle,
 };
@@ -66,7 +67,16 @@ pub(crate) fn build_root_layout(
             let padding = resolve_padding(style);
             let border = resolve_border_widths(style);
             let h_pad_border = padding.left + padding.right + border.left + border.right;
-            let (content_w, ml, mr) = resolve_block_width_and_h_margins(style, icb_w, h_pad_border);
+            let v_pad_border = padding.top + padding.bottom + border.top + border.bottom;
+            let (content_w, ml, mr) = resolve_block_level_width_and_h_margins(
+                ctx,
+                only_id,
+                style,
+                icb_w,
+                icb_h,
+                h_pad_border,
+                v_pad_border,
+            );
             let mt = resolve_dimension(style.margin.top, Some(icb_w)).unwrap_or(0.0);
             let mb = resolve_dimension(style.margin.bottom, Some(icb_w)).unwrap_or(0.0);
             let border_w = content_w + h_pad_border;
@@ -149,6 +159,17 @@ pub(crate) fn measure_node_intrinsic_widths(
     let border = resolve_border_widths(style);
     let h_pad_border = padding.left + padding.right + border.left + border.right;
 
+    if is_img_tag(ctx.doc, node_id) {
+        let v_pad_border = padding.top + padding.bottom + border.top + border.bottom;
+        let (cw, _) =
+            resolve_img_content_size(ctx, node_id, style, None, None, h_pad_border, v_pad_border);
+        let border_w = cw + h_pad_border;
+        return IntrinsicWidths {
+            min_content: border_w,
+            max_content: border_w,
+        };
+    }
+
     if let Some(w_val) = resolve_dimension(style.width, None) {
         let content_w = dimension_to_content(w_val, h_pad_border, style.box_sizing);
         let border_w = clamp_border_size(
@@ -224,6 +245,24 @@ pub(crate) fn measure_box_for_inline_block(
     let padding = resolve_padding(style);
     let border = resolve_border_widths(style);
     let h_pad_border = padding.left + padding.right + border.left + border.right;
+
+    if is_img_tag(ctx.doc, node_id) {
+        let v_pad_border = padding.top + padding.bottom + border.top + border.bottom;
+        let (cw, ch) = resolve_img_content_size(
+            ctx,
+            node_id,
+            style,
+            Some(avail_width),
+            None,
+            h_pad_border,
+            v_pad_border,
+        );
+        return MeasuredSize {
+            border_width: cw + h_pad_border,
+            border_height: ch + v_pad_border,
+        };
+    }
+
     let margins = resolve_margins_zero_auto(style, avail_width);
 
     let border_w = if let Some(w_val) = resolve_dimension(style.width, Some(avail_width)) {
@@ -277,6 +316,17 @@ pub(crate) fn measure_node_border_height_at_border_width(
     let content_w = (border_w - h_pad_border).max(0.0);
 
     let eff_containing_h = effective_containing_height(ctx, node_id, containing_h);
+    if is_img_tag(ctx.doc, node_id) {
+        let content_h = resolve_img_height_at_content_width(
+            ctx,
+            node_id,
+            style,
+            content_w,
+            eff_containing_h,
+            v_pad_border,
+        );
+        return content_h + v_pad_border;
+    }
     let definite_content_h = resolve_definite_content_height(style, eff_containing_h, v_pad_border);
 
     if style.display == Display::Flex {
@@ -320,8 +370,10 @@ pub(crate) fn measure_node_border_height_at_border_width(
                 let c_pad = resolve_padding(c_style);
                 let c_brd = resolve_border_widths(c_style);
                 let c_h_pb = c_pad.left + c_pad.right + c_brd.left + c_brd.right;
-                let (c_content_w, _, _) =
-                    resolve_block_width_and_h_margins(c_style, content_w, c_h_pb);
+                let c_v_pb = c_pad.top + c_pad.bottom + c_brd.top + c_brd.bottom;
+                let (c_content_w, _, _) = resolve_block_level_width_and_h_margins(
+                    ctx, child_id, c_style, content_w, None, c_h_pb, c_v_pb,
+                );
                 let c_mt = resolve_dimension(c_style.margin.top, Some(content_w)).unwrap_or(0.0);
                 let c_mb = resolve_dimension(c_style.margin.bottom, Some(content_w)).unwrap_or(0.0);
 
@@ -384,17 +436,54 @@ pub(crate) fn layout_box_commit_at_position(
     let content_w = if let Some(bw) = forced_border_w {
         (bw - h_pad_border).max(0.0)
     } else {
-        let (cw, _, _) = resolve_block_width_and_h_margins(style, containing_w, h_pad_border);
+        let (cw, _, _) = resolve_block_level_width_and_h_margins(
+            ctx,
+            node_id,
+            style,
+            containing_w,
+            containing_h,
+            h_pad_border,
+            v_pad_border,
+        );
         cw
     };
 
     let eff_containing_h = effective_containing_height(ctx, node_id, containing_h);
+    let is_html = is_html_tag(ctx.doc, node_id);
+    let is_body = is_body_tag(ctx.doc, node_id);
+
+    if is_img_tag(ctx.doc, node_id) {
+        let content_x = border_x + border.left + padding.left;
+        let content_y = border_y + border.top + padding.top;
+        let final_content_h = forced_border_h
+            .map(|bh| (bh - v_pad_border).max(0.0))
+            .unwrap_or_else(|| {
+                resolve_img_height_at_content_width(
+                    ctx,
+                    node_id,
+                    style,
+                    content_w,
+                    eff_containing_h,
+                    v_pad_border,
+                )
+            });
+        let geom = build_box_geometry(
+            content_x,
+            content_y,
+            content_w,
+            final_content_h,
+            padding,
+            border,
+            margins,
+        );
+        let paint =
+            PaintStyle::from_node_computed(ctx.doc, node_id, is_html, is_body, style, margins);
+        return tree.alloc_box(Some(node_id), geom, paint, budget);
+    }
+
     let definite_content_h = forced_border_h
         .map(|bh| (bh - v_pad_border).max(0.0))
         .or_else(|| resolve_definite_content_height(style, eff_containing_h, v_pad_border));
-
-    let is_html = is_html_tag(ctx.doc, node_id);
-    let is_body = is_body_tag(ctx.doc, node_id);
 
     if style.display == Display::Flex {
         return layout_flex_commit(
@@ -551,8 +640,16 @@ fn layout_block_children_commit(
                 let c_pad = resolve_padding(c_style);
                 let c_brd = resolve_border_widths(c_style);
                 let c_h_pb = c_pad.left + c_pad.right + c_brd.left + c_brd.right;
-                let (c_content_w, c_ml, c_mr) =
-                    resolve_block_width_and_h_margins(c_style, content_w, c_h_pb);
+                let c_v_pb = c_pad.top + c_pad.bottom + c_brd.top + c_brd.bottom;
+                let (c_content_w, c_ml, c_mr) = resolve_block_level_width_and_h_margins(
+                    ctx,
+                    child_id,
+                    c_style,
+                    content_w,
+                    definite_content_h,
+                    c_h_pb,
+                    c_v_pb,
+                );
                 let c_mt = resolve_dimension(c_style.margin.top, Some(content_w)).unwrap_or(0.0);
                 let c_mb = resolve_dimension(c_style.margin.bottom, Some(content_w)).unwrap_or(0.0);
 

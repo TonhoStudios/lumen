@@ -1,32 +1,37 @@
 # Visão Geral da Arquitetura do Lumen
 
-O Lumen é estruturado como um motor de renderização web modular e seguro por construção, escrito em Rust (`Edition 2021`, `Apache-2.0`). Todos os crates aplicam `#![forbid(unsafe_code)]`, limitam alocações por meio de `lumen-limits` e separam o processamento de conteúdo não confiável da renderização privilegiada no host.
+O Lumen é estruturado como um motor de renderização web modular e seguro por construção, escrito em Rust (`Edition 2021`, `Apache-2.0`). Treze dos quatorze crates do workspace aplicam `#![forbid(unsafe_code)]` com `0` dependências externas no M1–M2 (apenas `std`); todo código `unsafe` está isolado estritamente no backend FFI Win32 de `lumen-window` e auditado em [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md) (enquanto o backend X11 no Linux executa em Rust 100% seguro sobre `UnixStream`). Todas as alocações passam pelos limites de `lumen-limits`, mantendo o processamento de conteúdo não confiável estritamente separado da renderização e apresentação privilegiadas no host.
 
 ---
 
 ## 1. Pipeline de Renderização Ponta a Ponta
 
 ```text
-  Bytes HTML  ──▶ [ lumen-html ] ──▶ DOM em Arena (índices u32) ──┐
-                                                                  ▼
-  Bytes CSS   ──▶ [ lumen-css ]  ──▶ Cascata e Estilo Computado ──┼──▶ [ lumen-layout ] ──▶ DisplayList
-                                                                  ▲
-  Bytes Fonte ──▶ [ lumen-font ] ──▶ Métricas e Contornos ────────┘
-                                                                          │
-                                    Fronteira CPU -> GPU / Backend        │
-                                    (DisplayList tipada e serializável)   ▼
-                                                                   PaintBackend
-                                                                 (lumen-raster-cpu)
-                                                                          │
-                                                                          ▼
-                                                                 Framebuffer RGBA8 / PNG
+  Bytes HTML   ──▶ [ lumen-html ]  ──▶ DOM em Arena (índices u32) ──┐
+                                                                    ▼
+  Bytes CSS    ──▶ [ lumen-css ]   ──▶ Cascata e Estilo Computado ─┐ │
+                                                                   ▼ ▼
+  Bytes Fonte  ──▶ [ lumen-font ]  ──▶ Métricas e Contornos ───────┼─┼─▶ [ lumen-layout ] ──▶ DisplayList
+                                                                   ▲ │    (ViewportScroll,
+  Bytes Imagem ──▶ [ lumen-image ] ──▶ Buffers RGBA8 Decodificados ┘ │     hit-test, DrawImage)
+                                                                     │
+                                  Fronteira CPU -> GPU / Host        │
+                                  (DisplayList tipada e serializável)▼
+                                                               PaintBackend
+                                                            (lumen-raster-cpu)
+                                                                     │
+                                              ┌──────────────────────┴──────────────────────┐
+                                              ▼                                             ▼
+                                     PNG / Buffer Headless                          [ lumen-window ]
+                                       (lumen-cli render)                   Win32 Nativo / X11 Seguro / HeadlessWindow
+                                                                                     (lumen-cli open)
 ```
 
 ### Estágios do Pipeline
 
 1. **Ingestão de HTML (`lumen-html` -> `lumen-dom`):**
    - Valida o tamanho em bytes da entrada contra `ResourceLimits::max_html_bytes`.
-   - Tokeniza fluxos HTML5 e constrói uma árvore DOM plana apoiada em arena (`lumen-dom`).
+   - Tokeniza fluxos HTML5 e constrói uma árvore DOM plana apoiada em arena (`lumen-dom`), incluindo elementos `<img>` e `<a href>`.
    - Strings (nomes de tags, chaves/valores de atributos e payloads de texto) são deduplicadas por um internador de strings limitado por `max_string_bytes`.
 2. **Estilização e Cascata (`lumen-css`):**
    - Valida tamanho da folha de estilos (`max_css_bytes`), quantidade de regras (`max_css_rules`), seletores por regra (`max_selectors_per_rule`) e declarações por regra (`max_declarations_per_rule`).
@@ -35,20 +40,25 @@ O Lumen é estruturado como um motor de renderização web modular e seguro por 
    - Lê tabelas TrueType/OpenType com segurança em Rust puro (`#![forbid(unsafe_code)]`), sem aritmética de ponteiros nem conversões de memória bruta.
    - Impõe tetos para tamanho da fonte (`max_font_bytes`), número de glifos (`max_font_glyphs`), contornos (`max_glyph_contours`), pontos de contorno (`max_glyph_points`) e profundidade de recursão de glifos compostos (`max_composite_glyph_depth`).
    - Fornece métricas para o layout e rasterização analítica de glifos para backends em CPU.
-4. **Layout (`lumen-layout`):**
-   - Calcula geometria de blocos, fluxo inline e flexbox a partir do DOM estilizado e das métricas de fonte.
+4. **Decodificação de Imagens (`lumen-image`):**
+   - Decodifica fluxos PNG (incluindo DEFLATE Huffman fixo e dinâmico) e imagens JPEG baseline em Rust puro e seguro (`#![forbid(unsafe_code)]`, `0` dependências externas).
+   - Valida dimensões e orçamentos de bytes de pixels (`max_image_width`, `max_image_height`, `max_image_bytes`) por meio de `ResourceLimits::validate_image_dimensions` antes de alocar buffers RGBA, respeitando também `max_images_per_document`.
+5. **Layout, Rolagem e Hit-Testing (`lumen-layout`):**
+   - Calcula geometria de blocos, fluxo inline, flexbox e elementos substituídos `<img>` a partir do DOM estilizado, métricas de fonte e imagens decodificadas.
+   - Aplica deslocamentos `ViewportScroll` e executa hit-testing sobre caixas interativas de links `<a href>`.
    - Limita a geração de caixas (`max_layout_boxes`) e os passos iterativos de layout (`max_layout_steps`) para impedir reflow exponencial ou estouro de pilha em documentos patológicos.
    - Emite uma `DisplayList` plana e resolvida (`lumen-display`).
-5. **Display List e Contrato de Backend (`lumen-display` -> `PaintBackend`):**
-   - `DisplayList` é uma sequência autocontida e serializável de comandos de desenho (retângulos sólidos, bordas, recortes arredondados, camadas de opacidade, glifos posicionados), limitada por `max_display_items` e `max_positioned_glyphs`.
+6. **Display List e Contrato de Backend (`lumen-display` -> `PaintBackend`):**
+   - `DisplayList` é uma sequência autocontida e serializável de comandos de desenho (retângulos sólidos, bordas, recortes arredondados, camadas de opacidade, glifos posicionados e bitmaps `DrawImage`), limitada por `max_display_items` e `max_positioned_glyphs`.
    - `PaintBackend` define a interface estreita implementada pelos renderizadores.
-6. **Rasterização e Saída (`lumen-raster-cpu`):**
-   - O Marco 1 (M1) fornece um rasterizador CPU 2D RGBA8 determinístico e um codificador PNG em Rust puro.
+7. **Rasterização e Apresentação em Janela no Host (`lumen-raster-cpu`, `lumen-window`):**
+   - `lumen-raster-cpu` fornece um rasterizador CPU 2D RGBA8 determinístico e um codificador PNG em Rust puro.
    - Valida largura, altura e tamanho total em bytes do framebuffer (`width * height * 4`) via `ResourceLimits::validate_framebuffer_dimensions`, além das profundidades das pilhas de recorte (`max_clip_stack_depth`) e opacidade (`max_opacity_stack_depth`).
-7. **Orquestração e Ferramentas (`lumen-ipc`, `lumen-engine`, `lumen-cli`):**
+   - `lumen-window` apresenta framebuffers RGBA8 renderizados na superfície do host via FFI Win32 no **Windows** (auditado em [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md)), cliente X11 em Rust 100% seguro sobre `UnixStream` no **Linux**, ou `HeadlessWindow` determinístico em testes/CI, retornando eventos de redimensionamento, rolagem e ponteiro para o loop do host.
+8. **Orquestração e Ferramentas (`lumen-ipc`, `lumen-engine`, `lumen-cli`):**
    - `lumen-ipc` define mensagens tipadas e abstrações de canal separando o trabalho de conteúdo da execução do host.
-   - `lumen-engine` orquestra o pipeline para integradores.
-   - `lumen-cli` expõe renderização headless (`render <input.html> <output.png>`) e benchmarks reproduzíveis.
+   - `lumen-engine` (`#![forbid(unsafe_code)]`) orquestra carregamento de documentos, decodificação de imagens locais, estado de `ViewportScroll`, hit-testing de links e histórico limitado de navegação (`max_history_entries`) sem depender de `lumen-window`.
+   - `lumen-cli` expõe renderização headless para PNG (`render <input.html> <output.png>`), benchmarks reproduzíveis (`bench`) e janela nativa interativa (`open <input.html>`).
 
 ---
 
@@ -63,25 +73,25 @@ Em vez de árvores baseadas em ponteiros com contagem de referências (`Rc`/`Arc
 
 ---
 
-## 3. Separação Estrita CPU -> GPU
+## 3. Separação Estrita CPU -> GPU / Host
 
-Um invariante fundamental do Lumen é a **fronteira unidirecional CPU -> GPU** ancorada em `lumen-display`:
+Um invariante fundamental do Lumen é a **fronteira unidirecional CPU -> GPU / Host** ancorada em `lumen-display` e `lumen-ipc`:
 
 | Camada | Conhecimento Permitido | Conhecimento Proibido |
 | :--- | :--- | :--- |
-| **Núcleo de Conteúdo** (`lumen-dom`, `lumen-html`, `lumen-css`, `lumen-layout`, `lumen-font`) | Bytes, handles `u32` em arena, `ResourceLimits`, comandos de `DisplayList` | APIs de GPU, handles de janela do SO, contextos de driver, shaders, texturas brutas |
-| **Contrato de Fronteira** (`lumen-display`, `lumen-ipc`) | `DisplayList` plana, trait `PaintBackend`, quadros IPC limitados | Ponteiros DOM, ASTs CSS, handles de arquivo de fonte |
-| **Backend / Host** (`lumen-raster-cpu`, futuro `PaintBackend` GPU no M2) | Pixels de framebuffer ou buffers de comando GPU implementando `PaintBackend` | Estado de parsing HTML/CSS ou árvores DOM mutáveis |
+| **Núcleo de Conteúdo** (`lumen-dom`, `lumen-html`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-layout`) | Bytes, handles `u32` em arena, `ResourceLimits`, buffers RGBA decodificados, `ViewportScroll`, comandos de `DisplayList` | APIs de GPU, handles de janela do SO, contextos de driver, shaders, FFI de plataforma |
+| **Contrato de Fronteira e Orquestração Segura** (`lumen-display`, `lumen-ipc`, `lumen-engine`) | `DisplayList` plana, trait `PaintBackend`, quadros IPC limitados (`HostToContent` / `ContentToHost`), histórico de navegação | Ponteiros DOM, ASTs CSS, handles de janela do SO, FFI direto de gráfico/janela |
+| **Backend / Apresentação no Host** (`lumen-raster-cpu`, `lumen-window`, futuro `PaintBackend` GPU) | Pixels de framebuffer implementando `PaintBackend`, superfícies Win32/X11, `HeadlessWindow`, eventos de entrada do SO | Estado de parsing HTML/CSS, decodificação de imagem, árvores DOM mutáveis |
 
 Por que essa separação importa:
 
-- **Segurança:** Conteúdo web não confiável nunca obtém acesso direto a drivers gráficos ou primitivas de janelas do SO.
-- **Determinismo e Testabilidade:** Toda alteração de layout pode ser verificada inspecionando a `DisplayList` serializada ou renderizando de modo determinístico com `lumen-raster-cpu` em CI headless, sem depender de driver GPU.
-- **Evolução Contínua no M2:** Adicionar renderização acelerada por hardware no Marco 2 exige apenas implementar `PaintBackend` em um processo host/GPU, mantendo `lumen-html`, `lumen-css`, `lumen-layout` e `lumen-display` intactos.
+- **Segurança e Contenção de `unsafe`:** Conteúdo web não confiável (`lumen-html`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-layout`) e `lumen-engine` nunca obtêm acesso direto a drivers gráficos ou primitivas de janelas do SO; todo código `unsafe` Win32 fica confinado exclusivamente a `lumen-window`.
+- **Determinismo e Testabilidade:** Toda alteração de layout ou composição de imagem pode ser verificada inspecionando a `DisplayList` serializada, executando `lumen-raster-cpu` ou dirigindo `HeadlessWindow` em CI headless, sem depender de driver GPU nem servidor gráfico.
+- **Evolução Contínua para GPU Futura:** Adicionar um `PaintBackend` acelerado por GPU exigirá apenas implementar `PaintBackend` na fronteira host/GPU, mantendo `lumen-html`, `lumen-css`, `lumen-image`, `lumen-layout`, `lumen-display` e `lumen-engine` intactos.
 
 ---
 
 ## 4. Crates Transversais de Infraestrutura
 
 - **`lumen-limits`:** Fonte única de verdade para `ResourceLimits`, `LimitKind`, `LimitViolation` e `BudgetCounter`. Cada crate recebe os limites explicitamente em vez de embutir constantes mágicas.
-- **`lumen-error`:** Centraliza o modelo de erro em quatro níveis (`Critical`, `High`, `Medium`, `Low`), sanitização de segredos (`sanitize_message`), instalação de panic hook (`install_panic_hook`) e persistência JSONL (`ErrorLogger`).
+- **`lumen-error`:** Centraliza o modelo de erro em quatro níveis (`Critical`, `High`, `Medium`, `Low`), identificadores `Subsystem` (incluindo `Image` e `Window`), sanitização de segredos (`sanitize_message`), instalação de panic hook (`install_panic_hook`) e persistência JSONL (`ErrorLogger`).

@@ -57,6 +57,16 @@ pub struct ResourceLimits {
     pub max_opacity_stack_depth: usize,
     /// Maximum serialized IPC frame size in bytes.
     pub max_ipc_frame_bytes: usize,
+    /// Maximum decoded image width in pixels.
+    pub max_image_width: u32,
+    /// Maximum decoded image height in pixels.
+    pub max_image_height: u32,
+    /// Maximum decoded image RGBA byte size (`width * height * 4`).
+    pub max_image_bytes: usize,
+    /// Maximum number of embedded images allowed in a single document.
+    pub max_images_per_document: usize,
+    /// Maximum number of navigation history entries stored per session.
+    pub max_history_entries: usize,
 }
 
 impl Default for ResourceLimits {
@@ -86,6 +96,11 @@ impl Default for ResourceLimits {
             max_clip_stack_depth: 64,
             max_opacity_stack_depth: 64,
             max_ipc_frame_bytes: 16 * 1024 * 1024,
+            max_image_width: 4096,
+            max_image_height: 4096,
+            max_image_bytes: 64 * 1024 * 1024,
+            max_images_per_document: 128,
+            max_history_entries: 64,
         }
     }
 }
@@ -119,6 +134,11 @@ impl ResourceLimits {
             max_clip_stack_depth: 16,
             max_opacity_stack_depth: 16,
             max_ipc_frame_bytes: 1024 * 1024,
+            max_image_width: 1024,
+            max_image_height: 1024,
+            max_image_bytes: 4 * 1024 * 1024,
+            max_images_per_document: 16,
+            max_history_entries: 16,
         }
     }
 
@@ -157,6 +177,52 @@ impl ResourceLimits {
         )?;
         Ok(byte_len)
     }
+
+    /// Validates image dimensions before allocating RGBA pixel buffers.
+    pub fn validate_image_dimensions(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Result<usize, LimitViolation> {
+        if width == 0 {
+            return Err(LimitViolation {
+                kind: LimitKind::ImageWidth,
+                limit: self.max_image_width as usize,
+                attempted: 0,
+            });
+        }
+        if height == 0 {
+            return Err(LimitViolation {
+                kind: LimitKind::ImageHeight,
+                limit: self.max_image_height as usize,
+                attempted: 0,
+            });
+        }
+        check_limit(
+            LimitKind::ImageWidth,
+            width as usize,
+            self.max_image_width as usize,
+        )?;
+        check_limit(
+            LimitKind::ImageHeight,
+            height as usize,
+            self.max_image_height as usize,
+        )?;
+        let pixel_count = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or(LimitViolation {
+                kind: LimitKind::ImageBytes,
+                limit: self.max_image_bytes,
+                attempted: usize::MAX,
+            })?;
+        let byte_len = pixel_count.checked_mul(4).ok_or(LimitViolation {
+            kind: LimitKind::ImageBytes,
+            limit: self.max_image_bytes,
+            attempted: usize::MAX,
+        })?;
+        check_limit(LimitKind::ImageBytes, byte_len, self.max_image_bytes)?;
+        Ok(byte_len)
+    }
 }
 
 /// Identifies which resource limit was exceeded.
@@ -186,6 +252,11 @@ pub enum LimitKind {
     ClipStackDepth,
     OpacityStackDepth,
     IpcFrameBytes,
+    ImageWidth,
+    ImageHeight,
+    ImageBytes,
+    ImagesPerDocument,
+    HistoryEntries,
 }
 
 impl LimitKind {
@@ -217,6 +288,11 @@ impl LimitKind {
             Self::ClipStackDepth => "CLIP_STACK_DEPTH",
             Self::OpacityStackDepth => "OPACITY_STACK_DEPTH",
             Self::IpcFrameBytes => "IPC_FRAME_BYTES",
+            Self::ImageWidth => "IMAGE_WIDTH",
+            Self::ImageHeight => "IMAGE_HEIGHT",
+            Self::ImageBytes => "IMAGE_BYTES",
+            Self::ImagesPerDocument => "IMAGES_PER_DOCUMENT",
+            Self::HistoryEntries => "HISTORY_ENTRIES",
         }
     }
 }
@@ -422,10 +498,47 @@ mod tests {
             LimitKind::ClipStackDepth,
             LimitKind::OpacityStackDepth,
             LimitKind::IpcFrameBytes,
+            LimitKind::ImageWidth,
+            LimitKind::ImageHeight,
+            LimitKind::ImageBytes,
+            LimitKind::ImagesPerDocument,
+            LimitKind::HistoryEntries,
         ];
         for kind in kinds {
             assert!(!kind.as_str().is_empty());
             assert_eq!(kind.to_string(), kind.as_str());
         }
+    }
+
+    #[test]
+    fn validate_image_dimensions_rejects_zero_and_oversized_images() {
+        let limits = ResourceLimits {
+            max_image_width: 64,
+            max_image_height: 64,
+            max_image_bytes: 1024,
+            ..ResourceLimits::default()
+        };
+
+        assert_eq!(limits.validate_image_dimensions(16, 16), Ok(1024));
+        assert_eq!(
+            limits.validate_image_dimensions(0, 10).unwrap_err().kind,
+            LimitKind::ImageWidth
+        );
+        assert_eq!(
+            limits.validate_image_dimensions(10, 0).unwrap_err().kind,
+            LimitKind::ImageHeight
+        );
+        assert_eq!(
+            limits.validate_image_dimensions(65, 1).unwrap_err().kind,
+            LimitKind::ImageWidth
+        );
+        assert_eq!(
+            limits.validate_image_dimensions(1, 65).unwrap_err().kind,
+            LimitKind::ImageHeight
+        );
+        assert_eq!(
+            limits.validate_image_dimensions(17, 16).unwrap_err().kind,
+            LimitKind::ImageBytes
+        );
     }
 }
