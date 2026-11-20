@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use lumen_css::InteractionState as CssInteractionState;
 use lumen_dom::{Document, NodeId, NodeKind};
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
-use lumen_ipc::{in_process_pair, ContentToHost, HostToContent, IpcChannel};
+use lumen_ipc::{HostToContent, IpcChannel};
 use lumen_layout::{
     build_accessibility_tree, AccessibilityTree, HitTestResult, LayoutImage,
     LayoutInteractionState, ViewportScroll,
@@ -988,10 +988,11 @@ impl NavigatorSession {
     }
 
     fn dispatch_ipc_control(&self, msg: &HostToContent) -> Result<(), LumenError> {
-        let (host, content) = in_process_pair::<HostToContent, ContentToHost>(self.options.limits);
-        host.send(msg)?;
-        let _ = content.recv()?;
-        Ok(())
+        crate::with_content_os_ipc_pair(self.options.limits, |host, content| {
+            host.send(msg)?;
+            let _ = content.recv()?;
+            Ok(())
+        })
     }
 
     fn find_enclosing_focusable_control(&self, start: NodeId) -> Option<NodeId> {

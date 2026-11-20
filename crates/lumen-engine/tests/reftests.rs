@@ -14,8 +14,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use lumen_display::{Color, DisplayItem, Framebuffer};
 use lumen_dom::NodeKind;
 use lumen_engine::{
-    fnv1a_64, render_html_to_png, render_html_with_assets, render_url_to_png, run_wpt_suite,
-    AccessibilityRole, NavigatorSession, RenderOptions, RenderOutput,
+    fnv1a_64, maybe_run_sandbox_worker_from_env, render_html_to_png, render_html_with_assets,
+    render_url_to_png, run_wpt_suite, AccessibilityRole, NavigatorSession, RenderOptions,
+    RenderOutput, SandboxSupervisor,
 };
 use lumen_error::{ErrorTier, ScopedThreadLogDir};
 use lumen_html::parse_html;
@@ -23,8 +24,9 @@ use lumen_image::{
     compress_raw_deflate_fixed, decode_image, encode_test_jpeg, encode_test_png_dynamic_huffman,
     encode_test_png_fixed_huffman,
 };
+use lumen_ipc::ContentToHost;
 use lumen_layout::{LayoutImage, ViewportScroll};
-use lumen_limits::LimitKind;
+use lumen_limits::{LimitKind, ResourceLimits};
 use lumen_raster_cpu::decode_png_basic;
 use lumen_window::{
     CursorIcon, HeadlessWindow, KeyCode, MouseButton, WindowBackend, WindowConfig, WindowEvent,
@@ -46,6 +48,7 @@ const HTML_13: &str = include_str!("../../../tests/reftests/13_image_rendering.h
 const HTML_14: &str = include_str!("../../../tests/reftests/14_scroll_and_links.html");
 const HTML_15: &str = include_str!("../../../tests/reftests/15_external_subresources.html");
 const HTML_16: &str = include_str!("../../../tests/reftests/16_grid_position_and_forms.html");
+const HTML_17: &str = include_str!("../../../tests/reftests/17_multisandbox_isolation.html");
 
 fn render_verified_deterministic(name: &str, html: &str) -> RenderOutput {
     let options = RenderOptions::default();
@@ -1021,4 +1024,104 @@ fn reftest_16_grid_position_tables_forms_and_wpt_suite() {
             .map(|c| (&c.area, &c.name, c.diff_pixels, &c.error))
             .collect::<Vec<_>>()
     );
+}
+
+#[test]
+fn reftest_17_os_ipc_sandbox_and_crash_recovery() {
+    if maybe_run_sandbox_worker_from_env() {
+        return;
+    }
+
+    let log_scope = ScopedThreadLogDir::new_temp("reftest_17");
+    let options = RenderOptions {
+        width: 400,
+        height: 300,
+        limits: ResourceLimits::strict_for_tests(),
+    };
+
+    let mut supervisor =
+        SandboxSupervisor::spawn_for_test(options, "reftest_17_os_ipc_sandbox_and_crash_recovery")
+            .expect("spawn sandboxed worker");
+    let first_pid = supervisor.worker_pid();
+    assert_ne!(first_pid, std::process::id());
+
+    match supervisor.ping_sandbox().expect("ping sandboxed worker") {
+        ContentToHost::SandboxStatus {
+            pid,
+            sandboxed,
+            fs_blocked,
+            net_blocked,
+            gpu_blocked,
+            estimated_mem_bytes,
+        } => {
+            assert_eq!(pid, first_pid);
+            assert!(sandboxed, "ambient env must be stripped in child worker");
+            assert!(fs_blocked, "filesystem access must be blocked in sandbox");
+            assert!(net_blocked, "network access must be blocked in sandbox");
+            assert!(gpu_blocked, "GPU/window access must be blocked in sandbox");
+            assert!(estimated_mem_bytes < options.limits.max_sandbox_memory_bytes as u64);
+        }
+        other => panic!("unexpected ping response: {other:?}"),
+    }
+
+    let direct_out = render_html_to_png(HTML_17, &options).expect("direct render HTML_17");
+    let sandbox_out = supervisor
+        .render_html(HTML_17)
+        .expect("sandboxed worker render HTML_17");
+    assert_eq!(
+        fnv1a_64(&sandbox_out.png_data),
+        fnv1a_64(&direct_out.png_data)
+    );
+    assert_eq!(
+        sandbox_out.framebuffer.pixel(350, 5),
+        Some([0x0f, 0x17, 0x2a, 255])
+    );
+    assert_eq!(
+        sandbox_out.framebuffer.pixel(150, 170),
+        Some([0x16, 0xa3, 0x4a, 255])
+    );
+    assert_eq!(
+        sandbox_out.framebuffer.pixel(340, 170),
+        Some([0x25, 0x63, 0xeb, 255])
+    );
+    assert_eq!(
+        sandbox_out.framebuffer.pixel(340, 270),
+        Some([0xd9, 0x77, 0x06, 255])
+    );
+
+    // Crash #1: worker terminates abruptly; supervisor logs Critical crash and respawns cleanly.
+    let second_pid = supervisor
+        .simulate_worker_crash()
+        .expect("crash recovery #1");
+    assert_ne!(second_pid, first_pid);
+    assert_eq!(supervisor.crash_count(), 1);
+    assert_eq!(supervisor.restart_count(), 1);
+
+    let critical_log =
+        fs::read_to_string(log_scope.path().join("critical.jsonl")).expect("read critical log");
+    assert!(critical_log.contains("CONTENT_WORKER_CRASHED"));
+
+    let recovered_out = supervisor
+        .render_html(HTML_17)
+        .expect("render HTML_17 after recovery");
+    assert_eq!(
+        fnv1a_64(&recovered_out.png_data),
+        fnv1a_64(&direct_out.png_data)
+    );
+
+    // Crash #2 hits max_worker_restarts (2); Crash #3 must fail closed with WORKER_RESTARTS.
+    let third_pid = supervisor
+        .simulate_worker_crash()
+        .expect("crash recovery #2");
+    assert_ne!(third_pid, second_pid);
+    assert_eq!(supervisor.restart_count(), 2);
+
+    let err_exhausted = supervisor
+        .simulate_worker_crash()
+        .expect_err("third crash must exceed strict max_worker_restarts (2)");
+    assert_eq!(err_exhausted.code, "WORKER_RESTARTS");
+    assert_eq!(err_exhausted.tier, ErrorTier::High);
+
+    let high_log = fs::read_to_string(log_scope.path().join("high.jsonl")).expect("read high log");
+    assert!(high_log.contains("WORKER_RESTARTS"));
 }

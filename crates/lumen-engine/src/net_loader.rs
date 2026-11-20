@@ -3,6 +3,7 @@
 //! Bounded subresource loading (`<link rel="stylesheet">` and `<img>`) over local files and
 //! `HostToNet`/`NetToHost` IPC framing with strict origin scheme enforcement.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -11,7 +12,7 @@ use lumen_dom::StylesheetSource;
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_html::parse_html;
 use lumen_image::decode_image;
-use lumen_ipc::{in_process_pair, HostToNet, IpcChannel, NetToHost};
+use lumen_ipc::{os_ipc_pair, HostToNet, IpcChannel, NetToHost, OsIpcChannel, OsIpcPair};
 use lumen_layout::{LayoutImage, ViewportScroll};
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 use lumen_net::{CancellationToken, HttpClient, HttpResponse, ParsedUrl, UrlScheme};
@@ -72,6 +73,7 @@ pub(crate) fn load_assets_for_parsed_url(
 
     match url.scheme() {
         UrlScheme::File => {
+            crate::sandbox::enforce_sandbox_filesystem_access("file:// URL resolution")?;
             let Some(file_path) = url.to_file_path() else {
                 return Err(record(
                     ErrorTier::Medium,
@@ -133,6 +135,7 @@ pub(crate) fn load_assets_from_local_path(
     next_request_id: &mut u64,
     options: &RenderOptions,
 ) -> Result<LoadedPageAssets, LumenError> {
+    crate::sandbox::enforce_sandbox_filesystem_access("local file read")?;
     let canonical = resolve_readable_file(path)?;
     if let Some(root) = root_dir {
         if let Ok(canon_root) = fs::canonicalize(root) {
@@ -204,7 +207,33 @@ pub(crate) fn load_assets_from_local_path(
     })
 }
 
-/// Executes an HTTP/HTTPS fetch across `HostToNet` / `NetToHost` IPC framing, preserving
+thread_local! {
+    static NET_IPC_CACHE: RefCell<Option<(ResourceLimits, OsIpcPair<HostToNet, NetToHost>)>> =
+        const { RefCell::new(None) };
+}
+
+fn with_net_os_ipc_pair<T>(
+    limits: ResourceLimits,
+    f: impl FnOnce(
+        &OsIpcChannel<HostToNet, NetToHost>,
+        &OsIpcChannel<NetToHost, HostToNet>,
+    ) -> Result<T, LumenError>,
+) -> Result<T, LumenError> {
+    let cached = NET_IPC_CACHE.with(|cell| cell.borrow_mut().take());
+    let (host, net) = match cached {
+        Some((cached_limits, pair)) if cached_limits == limits => pair,
+        _ => os_ipc_pair::<HostToNet, NetToHost>(limits)?,
+    };
+    let result = f(&host, &net);
+    if result.is_ok() {
+        NET_IPC_CACHE.with(|cell| {
+            *cell.borrow_mut() = Some((limits, (host, net)));
+        });
+    }
+    result
+}
+
+/// Executes an HTTP/HTTPS fetch across `HostToNet` / `NetToHost` OS IPC framing, preserving
 /// cancellation propagation and per-chunk frame size bounds.
 pub(crate) fn fetch_url_via_ipc(
     request_id: u64,
@@ -212,8 +241,20 @@ pub(crate) fn fetch_url_via_ipc(
     cancel: Option<&CancellationToken>,
     limits: &ResourceLimits,
 ) -> Result<HttpResponse, LumenError> {
-    let (host, net) = in_process_pair::<HostToNet, NetToHost>(*limits);
+    crate::sandbox::enforce_sandbox_network_access("HTTP/HTTPS network fetch")?;
+    with_net_os_ipc_pair(*limits, |host, net| {
+        fetch_url_over_channel(host, net, request_id, url, cancel, limits)
+    })
+}
 
+fn fetch_url_over_channel(
+    host: &OsIpcChannel<HostToNet, NetToHost>,
+    net: &OsIpcChannel<NetToHost, HostToNet>,
+    request_id: u64,
+    url: &ParsedUrl,
+    cancel: Option<&CancellationToken>,
+    limits: &ResourceLimits,
+) -> Result<HttpResponse, LumenError> {
     host.send(&HostToNet::Fetch {
         request_id,
         url: url.as_str().to_string(),

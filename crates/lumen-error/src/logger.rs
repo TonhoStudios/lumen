@@ -8,7 +8,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::panic::{self, PanicHookInfo};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, Once};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,8 +16,22 @@ use crate::{sanitize_message, ErrorTier, LumenError, Subsystem};
 
 static GLOBAL_LOG_DIR_OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
 static LOG_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static SANDBOX_LOG_SINK_ENABLED: AtomicBool = AtomicBool::new(true);
 static PANIC_HOOK_ONCE: Once = Once::new();
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Controls whether diagnostics passed to [`report_error`] / [`record`] are written directly to disk.
+///
+/// Sandboxed content workers disable this sink and forward sanitized errors over IPC to the host.
+pub fn set_sandbox_log_sink_enabled(enabled: bool) {
+    SANDBOX_LOG_SINK_ENABLED.store(enabled, Ordering::SeqCst);
+}
+
+/// Returns whether direct error log file persistence is enabled for the current process.
+#[must_use]
+pub fn is_sandbox_log_sink_enabled() -> bool {
+    SANDBOX_LOG_SINK_ENABLED.load(Ordering::SeqCst)
+}
 
 thread_local! {
     static THREAD_LOG_DIR_OVERRIDE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
@@ -204,6 +218,9 @@ fn resolve_active_log_dir() -> PathBuf {
 
 /// Persists an existing [`LumenError`] through the active logger without panicking on I/O errors.
 pub fn report_error(err: &LumenError) {
+    if !is_sandbox_log_sink_enabled() {
+        return;
+    }
     let _ = ErrorLogger::current().write_error(err);
 }
 
@@ -278,8 +295,11 @@ fn escape_json(input: &str) -> String {
 mod tests {
     use super::*;
 
+    static SINK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn writes_four_separate_jsonl_tier_files_in_isolated_temp_dir() {
+        let _sync = SINK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let scope = ScopedThreadLogDir::new_temp("four_tiers");
 
         let _ = record(
@@ -325,6 +345,7 @@ mod tests {
 
     #[test]
     fn scoped_thread_log_dir_cleans_up_on_drop() {
+        let _sync = SINK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let captured_path = {
             let scope = ScopedThreadLogDir::new_temp("cleanup");
             let p = scope.path().to_path_buf();
@@ -333,6 +354,37 @@ mod tests {
             p
         };
         assert!(!captured_path.exists());
+    }
+
+    #[test]
+    fn sandbox_log_sink_disable_suppresses_disk_writes_and_reenables_cleanly() {
+        let _sync = SINK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let scope = ScopedThreadLogDir::new_temp("sandbox_sink");
+
+        set_sandbox_log_sink_enabled(false);
+        assert!(!is_sandbox_log_sink_enabled());
+        let suppressed = record(
+            ErrorTier::High,
+            Subsystem::Engine,
+            "SANDBOX_FS_BLOCKED",
+            "blocked access with Bearer secret_val_999",
+        );
+        assert_eq!(suppressed.code, "SANDBOX_FS_BLOCKED");
+        assert!(!suppressed.message.contains("secret_val_999"));
+        assert!(suppressed.message.contains("[REDACTED]"));
+        assert!(!scope.path().join("high.jsonl").exists());
+
+        set_sandbox_log_sink_enabled(true);
+        assert!(is_sandbox_log_sink_enabled());
+        let _ = record(
+            ErrorTier::High,
+            Subsystem::Engine,
+            "SINK_RESTORED",
+            "host log persistence restored",
+        );
+        let content = fs::read_to_string(scope.path().join("high.jsonl")).expect("read high log");
+        assert!(content.contains("SINK_RESTORED"));
+        assert!(!content.contains("SANDBOX_FS_BLOCKED"));
     }
 
     #[test]

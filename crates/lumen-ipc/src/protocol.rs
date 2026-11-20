@@ -19,11 +19,14 @@ const HTC_NAVIGATE_FORWARD: u8 = 6;
 const HTC_KEY_INPUT: u8 = 7;
 const HTC_TEXT_INPUT: u8 = 8;
 const HTC_FOCUS_NODE: u8 = 9;
+const HTC_PING_SANDBOX: u8 = 10;
+const HTC_SIMULATE_CRASH: u8 = 11;
 
 const CTH_FRAME_READY: u8 = 0;
 const CTH_REQUEST_RESOURCE: u8 = 1;
 const CTH_NAVIGATE: u8 = 2;
 const CTH_ERROR_EVENT: u8 = 3;
+const CTH_SANDBOX_STATUS: u8 = 4;
 
 const HTN_FETCH: u8 = 0;
 const HTN_CANCEL_FETCH: u8 = 1;
@@ -67,6 +70,8 @@ pub enum HostToContent {
     FocusNode {
         node_id: Option<u32>,
     },
+    PingSandbox,
+    SimulateCrash,
 }
 
 /// Messages sent from a content process back to the browser host process.
@@ -83,6 +88,14 @@ pub enum ContentToHost {
         tier: ErrorTier,
         code: String,
         message: String,
+    },
+    SandboxStatus {
+        pid: u32,
+        sandboxed: bool,
+        fs_blocked: bool,
+        net_blocked: bool,
+        gpu_blocked: bool,
+        estimated_mem_bytes: u64,
     },
 }
 
@@ -225,6 +238,12 @@ pub fn encode_host_to_content(
                 }
             }
         }
+        HostToContent::PingSandbox => {
+            writer.write_u8(HTC_PING_SANDBOX)?;
+        }
+        HostToContent::SimulateCrash => {
+            writer.write_u8(HTC_SIMULATE_CRASH)?;
+        }
     }
     encode_frame(&writer.into_vec(), limits)
 }
@@ -275,6 +294,8 @@ pub fn decode_host_to_content(
             };
             HostToContent::FocusNode { node_id }
         }
+        HTC_PING_SANDBOX => HostToContent::PingSandbox,
+        HTC_SIMULATE_CRASH => HostToContent::SimulateCrash,
         other => {
             return Err(corrupt_frame(format!("unknown HostToContent tag {other}")));
         }
@@ -319,6 +340,22 @@ pub fn encode_content_to_host(
             writer.write_str(code)?;
             writer.write_str(message)?;
         }
+        ContentToHost::SandboxStatus {
+            pid,
+            sandboxed,
+            fs_blocked,
+            net_blocked,
+            gpu_blocked,
+            estimated_mem_bytes,
+        } => {
+            writer.write_u8(CTH_SANDBOX_STATUS)?;
+            writer.write_u32(*pid)?;
+            writer.write_bool(*sandboxed)?;
+            writer.write_bool(*fs_blocked)?;
+            writer.write_bool(*net_blocked)?;
+            writer.write_bool(*gpu_blocked)?;
+            writer.write_u64(*estimated_mem_bytes)?;
+        }
     }
     encode_frame(&writer.into_vec(), limits)
 }
@@ -351,6 +388,14 @@ pub fn decode_content_to_host(
             tier: decode_tier(reader.read_u8()?)?,
             code: reader.read_string()?,
             message: reader.read_string()?,
+        },
+        CTH_SANDBOX_STATUS => ContentToHost::SandboxStatus {
+            pid: reader.read_u32()?,
+            sandboxed: reader.read_bool()?,
+            fs_blocked: reader.read_bool()?,
+            net_blocked: reader.read_bool()?,
+            gpu_blocked: reader.read_bool()?,
+            estimated_mem_bytes: reader.read_u64()?,
         },
         other => {
             return Err(corrupt_frame(format!("unknown ContentToHost tag {other}")));

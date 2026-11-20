@@ -63,11 +63,15 @@ O Lumen trata todas as entradas de documentos, folhas de estilos, fontes, imagen
 | `max_grid_tracks` | `GRID_TRACKS` | `256` | `32` |
 | `max_accessibility_nodes` | `ACCESSIBILITY_NODES` | `10.000` | `256` |
 | `max_form_text_bytes` | `FORM_TEXT_BYTES` | `4.096` | `256` |
+| `max_worker_restarts` | `WORKER_RESTARTS` | `4` | `2` |
+| `worker_timeout_ms` | *— (timeout)* | `5.000` ms | `1.000` ms |
+| `max_sandbox_memory_bytes` | `SANDBOX_MEMORY_BYTES` | 48 MiB (`50.331.648`) | 8 MiB (`8.388.608`) |
 
 - `ResourceLimits::validate_framebuffer_dimensions(width, height)` usa multiplicação verificada (`checked_mul`) antes de validar `max_framebuffer_bytes`, evitando que dimensões forjadas causem overflow em `usize`.
 - `ResourceLimits::validate_image_dimensions(width, height)` rejeita dimensões nulas (`ImageWidth` / `ImageHeight`), valida contra `max_image_width` e `max_image_height` e checa `width * height * 4` via `checked_mul` contra `max_image_bytes` antes de alocar buffers RGBA de imagem.
 - `BudgetCounter` rastreia o consumo incremental (como `LayoutSteps`, `GridTracks`, `AccessibilityNodes`, cabeçalhos/corpos HTTP e subrecursos de documento) com `saturating_add`, retornando `LimitViolation` sem overflow e sem avançar o estado além do teto.
 - `max_grid_tracks` limita definições de trilhas CSS Grid por eixo (`grid-template-columns` / `grid-template-rows`), `max_accessibility_nodes` limita os nós semânticos exportados por `build_accessibility_tree` e `max_form_text_bytes` limita buffers UTF-8 em controles interativos de formulário e edições via `HostToContent::TextInput`.
+- `max_worker_restarts` limita reinicializações automáticas de workers em sandbox após quedas no `SandboxSupervisor`, `worker_timeout_ms` limita inicialização e espera de quadros IPC e `max_sandbox_memory_bytes` limita os orçamentos dos workers isolados em conjunto com `set_sandbox_log_sink_enabled(false)`.
 - `max_http_body_bytes` limita tanto payloads HTTP comprimidos brutos quanto os bytes descomprimidos via `gzip`/`deflate` em `lumen-net`.
 
 ---

@@ -3,9 +3,11 @@
 //! Typed IPC protocol and channel abstraction for Lumen processes.
 
 pub mod channel;
+pub mod os_channel;
 pub mod protocol;
 
 pub use channel::{in_process_pair, InProcessEndpoint, IpcChannel, IpcMessage};
+pub use os_channel::{os_ipc_pair, read_lipc_frame, write_lipc_frame, OsIpcChannel, OsIpcPair};
 pub use protocol::{
     decode_content_to_host, decode_frame, decode_host_to_content, decode_host_to_net,
     decode_net_to_host, encode_content_to_host, encode_frame, encode_host_to_content,
@@ -88,6 +90,8 @@ mod tests {
             },
             HostToContent::FocusNode { node_id: Some(7) },
             HostToContent::FocusNode { node_id: None },
+            HostToContent::PingSandbox,
+            HostToContent::SimulateCrash,
         ];
         for msg in htc_cases {
             let bytes = encode_host_to_content(&msg, &limits).unwrap();
@@ -118,6 +122,14 @@ mod tests {
                 tier: ErrorTier::Medium,
                 code: "HTML_TRUNCATED".to_string(),
                 message: "node budget reached".to_string(),
+            },
+            ContentToHost::SandboxStatus {
+                pid: 4242,
+                sandboxed: true,
+                fs_blocked: true,
+                net_blocked: true,
+                gpu_blocked: true,
+                estimated_mem_bytes: 1_048_576,
             },
         ];
         for msg in cth_cases {
@@ -231,5 +243,63 @@ mod tests {
         let high_log = std::fs::read_to_string(scope.path().join("high.jsonl")).unwrap();
         assert!(high_log.contains("IPC_FRAME_TOO_LARGE"));
         assert!(high_log.contains("IPC_CORRUPT_FRAME"));
+    }
+
+    #[test]
+    fn os_ipc_pair_roundtrips_and_enforces_header_bounds_without_spurious_teardown_errors() {
+        use std::io::Cursor;
+
+        let scope = ScopedThreadLogDir::new_temp("os_ipc_channel");
+        let limits = ResourceLimits::strict_for_tests();
+
+        {
+            let (host, content) =
+                os_ipc_pair::<HostToContent, ContentToHost>(limits).expect("create OS IPC pair");
+
+            host.send(&HostToContent::PingSandbox).unwrap();
+            assert_eq!(content.recv().unwrap(), HostToContent::PingSandbox);
+
+            let status = ContentToHost::SandboxStatus {
+                pid: 1337,
+                sandboxed: true,
+                fs_blocked: true,
+                net_blocked: true,
+                gpu_blocked: true,
+                estimated_mem_bytes: 512_000,
+            };
+            content.send(&status).unwrap();
+            assert_eq!(host.recv().unwrap(), status);
+
+            host.send(&HostToContent::SimulateCrash).unwrap();
+            assert_eq!(content.recv().unwrap(), HostToContent::SimulateCrash);
+        }
+
+        // Dropping an idle OsIpcChannel pair cleanly must not log spurious IPC_CHANNEL_CLOSED.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!scope.path().join("high.jsonl").exists());
+
+        // Malicious 4 GiB LIPC header must be rejected before attempting payload allocation.
+        let mut huge_header = Vec::from(*b"LIPC");
+        huge_header.extend_from_slice(&u32::MAX.to_le_bytes());
+        let mut cursor = Cursor::new(huge_header);
+        let err_large = read_lipc_frame(&mut cursor, &limits).unwrap_err();
+        assert_eq!(err_large.tier, ErrorTier::High);
+        assert_eq!(err_large.code, "IPC_FRAME_TOO_LARGE");
+
+        // Invalid magic header must fail immediately with IPC_CORRUPT_FRAME.
+        let mut bad_magic = Cursor::new(Vec::from(*b"NOPE1234"));
+        let err_magic = read_lipc_frame(&mut bad_magic, &limits).unwrap_err();
+        assert_eq!(err_magic.tier, ErrorTier::High);
+        assert_eq!(err_magic.code, "IPC_CORRUPT_FRAME");
+
+        // Poll after remote OS stream closes reports IPC_CHANNEL_CLOSED.
+        let (peer_closed_tx, _dummy_rx) = {
+            let (a, b) = os_ipc_pair::<HostToContent, ContentToHost>(limits).unwrap();
+            drop(b);
+            (a, ())
+        };
+        let err_closed = peer_closed_tx.recv().unwrap_err();
+        assert_eq!(err_closed.tier, ErrorTier::High);
+        assert_eq!(err_closed.code, "IPC_CHANNEL_CLOSED");
     }
 }

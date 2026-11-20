@@ -43,7 +43,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "lumen-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "lumen-display",
  "lumen-engine",
@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-css"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "lumen-dom",
  "lumen-error",
@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-display"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "lumen-error",
  "lumen-limits",
@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-dom"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "lumen-error",
  "lumen-limits",
@@ -80,7 +80,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-engine"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "lumen-css",
  "lumen-display",
@@ -99,14 +99,14 @@ dependencies = [
 
 [[package]]
 name = "lumen-error"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "lumen-limits",
 ]
 
 [[package]]
 name = "lumen-font"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "lumen-error",
  "lumen-limits",
@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-html"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "lumen-dom",
  "lumen-error",
@@ -123,7 +123,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-image"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "lumen-error",
  "lumen-limits",
@@ -131,7 +131,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-ipc"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "lumen-display",
  "lumen-error",
@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-layout"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "lumen-css",
  "lumen-display",
@@ -152,11 +152,11 @@ dependencies = [
 
 [[package]]
 name = "lumen-limits"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "lumen-net"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "lumen-error",
  "lumen-image",
@@ -167,7 +167,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-raster-cpu"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "lumen-display",
  "lumen-error",
@@ -177,7 +177,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-window"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "lumen-display",
  "lumen-error",

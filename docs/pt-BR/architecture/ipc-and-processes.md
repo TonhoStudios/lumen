@@ -1,6 +1,6 @@
 # Protocolo IPC e Arquitetura de Processos
 
-O Lumen incorpora o isolamento de processos desde o Marco 1 por meio do crate `lumen-ipc`, mesmo enquanto os Marcos 1 a 4 executam em um único processo do sistema operacional para validação rápida e determinística.
+O Lumen incorpora o isolamento de processos desde o Marco 1 por meio do crate `lumen-ipc`, migrando no Marco 5 (`v0.5.0`) para IPC em streaming apoiado pelo SO (`OsIpcChannel`), processos trabalhadores de conteúdo em sandbox (`SandboxSupervisor`) e contenção de falhas.
 
 ---
 
@@ -30,11 +30,12 @@ Toda mensagem enviada por `lumen-ipc` segue invariantes estritos:
 2. **Variantes Tipadas de Mensagem:** A comunicação utiliza variantes de enum explicitamente marcadas em vez de blobs arbitrários sem estrutura:
    - **`HostToContent`:**
      - Núcleo e navegação (M1–M3): `LoadDocument`, `Resize`, `Scroll`, `PointerEvent`, `Shutdown`, `NavigateBack` e `NavigateForward`.
-     - Extensões de entrada e foco (Marco 4):
+     - Extensões de entrada, foco e sandbox (Marcos 4–5):
        - **`KeyInput { key_code, shift, alt }`** — despacha entrada tipada de controle por teclado (como navegação por `Tab`, `Enter`, `Space`, setas e teclas de edição) através da fronteira de IPC.
        - **`TextInput { text }`** — entrega entrada textual UTF-8 (originada de `WindowEvent::TextInput { ch }`) ao controle de formulário em foco, limitada por `max_form_text_bytes` e `max_ipc_frame_bytes`.
        - **`FocusNode { node_id }`** (`Option<u32>`) — foca explicitamente um nó alvo na arena do DOM (`Some(id)`) ou limpa o foco ativo (`None`), sincronizando com transições de foco no host (`WindowEvent::FocusChanged`).
-   - **`ContentToHost`:** `FrameReady(DisplayList)`, `RequestResource { url }`, `Navigate { url }` e `ErrorEvent { tier, code, message }`.
+       - **`PingSandbox` / `SimulateCrash`** (Marco 5) — consulta o isolamento de privilégios do worker (`SandboxStatus`) ou provoca encerramento controlado do worker em testes de recuperação.
+   - **`ContentToHost`:** `FrameReady(DisplayList)`, `RequestResource { url }`, `Navigate { url }`, `ErrorEvent { tier, code, message }` e **`SandboxStatus { pid, sandboxed, fs_blocked, net_blocked, gpu_blocked, estimated_mem_bytes }`** (Marco 5).
    - **`HostToNet` (Separação de Rede do Marco 3):**
      - `Fetch { request_id, url }` — solicita uma busca HTTP/HTTPS limitada ao domínio de rede.
      - **`CancelFetch { request_id }`** — cancela com segurança uma busca em andamento ou na fila ao navegar para outra página, encerrar uma sessão ou atingir limites de subrecursos.
@@ -56,11 +57,12 @@ Toda mensagem enviada por `lumen-ipc` segue invariantes estritos:
 - Preserva exatamente as mesmas etapas de serialização, validação e verificação de `max_ipc_frame_bytes` para `HostToContent` (incluindo `KeyInput`, `TextInput` e `FocusNode`), `ContentToHost`, `HostToNet` (incluindo `CancelFetch`) e `NetToHost` (incluindo `FetchError`), garantindo que falhas de serialização e violações de orçamento sejam detectadas já nos testes unitários e no CI.
 - Permite execução headless determinística (`lumen-cli render`, `HeadlessWindow`) e navegação interativa local/remota (`lumen-cli open`) sem sobrecarga de inicialização de IPC do SO.
 
-### Marco M5: `OsIpcChannel` e Sandbox do SO
+### Marco M5 (Entregue em `0.5.0`): `OsIpcChannel` e Sandbox do SO
 
-- Substitui `InProcessChannel` em tempo de execução entre o processo host privilegiado, processos trabalhadores de conteúdo isolados e o processo dedicado de rede por `OsIpcChannel`, apoiado em primitivas nativas de IPC do SO (pipes, sockets de domínio ou anéis de memória compartilhada) no **Windows** e no **Linux**.
-- Processos trabalhadores de conteúdo descartam privilégios ambientais do SO (sistema de arquivos, rede e acesso direto a GPU/janelas) dentro de um sandbox do SO antes de processar qualquer byte não confiável.
-- Como `lumen-engine`, `lumen-layout`, `lumen-image`, `lumen-net` e `lumen-display` já se comunicam estritamente por mensagens tipadas de `lumen-ipc` (`HostToContent`, `ContentToHost`, `HostToNet`, `NetToHost`) e quadros `DisplayList`, migrar de `InProcessChannel` para `OsIpcChannel` não exige reescrever a lógica de HTML, CSS, fontes, imagens, layout ou rede.
+- Migra os pipelines em `lumen-engine` (`render_document_pipeline_with_state`, `NavigatorSession::dispatch_ipc_control`, `fetch_url_via_ipc`) para endpoints **`OsIpcChannel`** (`os_ipc_pair`) em cache apoiados em sockets do SO (`std::os::unix::net::UnixStream::pair` em Unix/Linux e `TcpStream` em loopback `127.0.0.1` no Windows).
+- `read_lipc_frame` valida o cabeçalho mágico de 8 bytes `"LIPC"` e `max_ipc_frame_bytes` **antes** de alocar qualquer buffer de payload, eliminando picos de alocação em cabeçalhos forjados.
+- `SandboxSupervisor` inicializa processos filhos isolados de conteúdo (`lumen-cli worker` / `maybe_run_sandbox_worker_from_env`) com `.env_clear()` (removendo `HOME`, `USERPROFILE`, `APPDATA`, `DISPLAY`, `WAYLAND_DISPLAY`, `XAUTHORITY`), diretório jail temporário vazio somente leitura como `current_dir`, gravação direta de logs em disco desativada (`set_sandbox_log_sink_enabled(false)`) e portões `SandboxPolicy` fail-closed bloqueando acesso ambiental a sistema de arquivos, rede e GPU/janela.
+- Ao detectar encerramento do worker (`SimulateCrash` ou `IPC_CHANNEL_CLOSED` inesperado), `SandboxSupervisor` registra `ErrorTier::Critical` (`"CONTENT_WORKER_CRASHED"`) e reinicia automaticamente um novo worker isolado até o teto `ResourceLimits::max_worker_restarts` (`ErrorTier::High` `"WORKER_RESTARTS"` ao esgotar o limite).
 
 ---
 

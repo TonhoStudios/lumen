@@ -11,8 +11,9 @@ use std::fmt;
 use lumen_limits::LimitViolation;
 
 pub use logger::{
-    default_log_dir, install_panic_hook, record, report_error, set_log_dir_override,
-    set_thread_log_dir_override, ErrorLogEntry, ErrorLogger, ScopedThreadLogDir,
+    default_log_dir, install_panic_hook, is_sandbox_log_sink_enabled, record, report_error,
+    set_log_dir_override, set_sandbox_log_sink_enabled, set_thread_log_dir_override, ErrorLogEntry,
+    ErrorLogger, ScopedThreadLogDir,
 };
 pub use sanitize::sanitize_message;
 

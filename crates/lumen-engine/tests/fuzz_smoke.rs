@@ -8,8 +8,12 @@ use lumen_css::{parse_inline_declarations, parse_stylesheet};
 use lumen_display::{
     BorderRadii, BorderWidths, Color, DisplayItem, DisplayList, PositionedGlyph, Rect,
 };
-use lumen_engine::{NavigatorSession, RenderOptions};
-use lumen_error::ScopedThreadLogDir;
+use lumen_engine::{
+    enforce_sandbox_filesystem_access, enforce_sandbox_gpu_window_access,
+    enforce_sandbox_network_access, render_url_to_png, NavigatorSession, RenderOptions,
+    SandboxPolicy, ScopedSandboxGuard,
+};
+use lumen_error::{ErrorTier, ScopedThreadLogDir};
 use lumen_font::Font;
 use lumen_html::parse_html;
 use lumen_image::{
@@ -18,7 +22,7 @@ use lumen_image::{
 };
 use lumen_ipc::{
     decode_content_to_host, decode_host_to_content, encode_content_to_host, encode_host_to_content,
-    ContentToHost, HostToContent,
+    read_lipc_frame, ContentToHost, HostToContent, IpcChannel, OsIpcChannel,
 };
 use lumen_limits::ResourceLimits;
 use lumen_net::{parse_http_response_bytes, ParsedUrl};
@@ -520,4 +524,98 @@ fn fuzz_grid_position_and_a11y_smoke() {
             );
         }
     }
+}
+
+#[test]
+fn fuzz_os_ipc_stream_and_sandbox_smoke() {
+    use std::io::Cursor;
+
+    let _log_scope = ScopedThreadLogDir::new_temp("fuzz_smoke_os_ipc_sandbox");
+    let limits = ResourceLimits::strict_for_tests();
+    let mut rng = XorShift64::new(FIXED_SEED ^ 0x5A1D_B005_F005_0005);
+
+    for iter in 0..ITERATIONS {
+        let mut raw = match iter % 4 {
+            0 => {
+                // Craft valid "LIPC" magic followed by oversized length (up to u32::MAX).
+                let mut v = Vec::from(*b"LIPC");
+                let huge_len = (rng.next_u64() as u32) | 0x8000_0000;
+                v.extend_from_slice(&huge_len.to_le_bytes());
+                v.resize(24, rng.next_byte());
+                v
+            }
+            1 => {
+                // Truncated LIPC header or truncated payload.
+                let mut v = Vec::from(*b"LIPC");
+                v.extend_from_slice(&256u32.to_le_bytes());
+                v.resize(12 + rng.next_usize(32), rng.next_byte());
+                v
+            }
+            2 => {
+                // Valid framed LIPC envelope with fuzzed/unknown tag bytes inside.
+                let payload_len = rng.next_usize(64).max(1);
+                let mut v = Vec::from(*b"LIPC");
+                v.extend_from_slice(&(payload_len as u32).to_le_bytes());
+                for i in 0..payload_len {
+                    if i == 0 {
+                        v.push(0x80 | (rng.next_byte() & 0x7F));
+                    } else {
+                        v.push(rng.next_byte());
+                    }
+                }
+                v
+            }
+            _ => {
+                // Arbitrary fuzzed bytes.
+                let len = rng.next_usize(96);
+                let mut v = Vec::with_capacity(len);
+                for _ in 0..len {
+                    v.push(rng.next_byte());
+                }
+                v
+            }
+        };
+
+        // Ensure read_lipc_frame never panics or performs unbounded allocations.
+        let mut direct_cursor = Cursor::new(raw.clone());
+        if let Ok(frame) = read_lipc_frame(&mut direct_cursor, &limits) {
+            let _ = decode_content_to_host(&frame, &limits);
+            let _ = decode_host_to_content(&frame, &limits);
+        }
+
+        // Feed mutated stream into OsIpcChannel::from_streams and verify fail-closed Err.
+        if raw.is_empty() {
+            raw.push(0xFF);
+        }
+        let chan: OsIpcChannel<HostToContent, ContentToHost> =
+            OsIpcChannel::from_streams(Cursor::new(raw), Vec::<u8>::new(), limits);
+        assert!(chan.recv().is_err());
+    }
+
+    // Verify ScopedSandboxGuard blocks FS, Network, and GPU/window paths fail-closed.
+    let _sandbox = ScopedSandboxGuard::new(SandboxPolicy::strict_content(&limits));
+    let fs_err = enforce_sandbox_filesystem_access("fuzz probe").expect_err("must block FS");
+    assert_eq!(fs_err.tier, ErrorTier::High);
+    assert_eq!(fs_err.code, "SANDBOX_FILESYSTEM_DENIED");
+
+    let net_err = enforce_sandbox_network_access("fuzz probe").expect_err("must block NET");
+    assert_eq!(net_err.tier, ErrorTier::High);
+    assert_eq!(net_err.code, "SANDBOX_NETWORK_DENIED");
+
+    let gpu_err = enforce_sandbox_gpu_window_access("fuzz probe").expect_err("must block GPU");
+    assert_eq!(gpu_err.tier, ErrorTier::Critical);
+    assert_eq!(gpu_err.code, "SANDBOX_WINDOW_DENIED");
+
+    let opts = RenderOptions {
+        width: 120,
+        height: 80,
+        limits,
+    };
+    let file_url_err =
+        render_url_to_png("file:///etc/passwd", &opts).expect_err("must block file:// in sandbox");
+    assert_eq!(file_url_err.code, "SANDBOX_FILESYSTEM_DENIED");
+
+    let http_url_err = render_url_to_png("http://127.0.0.1:1/test", &opts)
+        .expect_err("must block http:// in sandbox");
+    assert_eq!(http_url_err.code, "SANDBOX_NETWORK_DENIED");
 }

@@ -28,7 +28,7 @@ Manual CI runs (`workflow_dispatch`) execute on both `ubuntu-latest` and `window
 1. Formatting (`cargo fmt --check`)
 2. Zero warnings under `cargo clippy --workspace --all-targets -- -D warnings`
 3. Passing unit and integration tests (`cargo test --workspace`)
-4. **Dependency Isolation Gate (M3–M4):** `cargo metadata --format-version 1 --locked` and `Cargo.lock` verify that all `14` non-network workspace crates declare `0` direct external dependencies, core/content/IPC/window crates have `0` transitive external dependencies, and external TLS crates (`rustls` and `webpki-roots` plus their locked transitive graph) enter strictly through `lumen-net`.
+4. **Dependency Isolation Gate (M3–M5):** `cargo metadata --format-version 1 --locked` and `Cargo.lock` verify that all `14` non-network workspace crates declare `0` direct external dependencies, core/content/IPC/window crates have `0` transitive external dependencies, and external TLS crates (`rustls` and `webpki-roots` plus their locked transitive graph) enter strictly through `lumen-net`.
 5. **Release Binary Size Gate:** `lumen-cli` release executable strictly `< 8 MB` (`8,388,608` bytes) on both Linux and Windows.
 
 ---
@@ -63,14 +63,14 @@ Manual CI runs (`workflow_dispatch`) execute on both `ubuntu-latest` and `window
 ## 5. Changelog Policy (From Version `0.2.0` Onward)
 
 - **Initial Release (`0.1.0`):** Version `0.1.0` is the initial release and **has no changelog**.
-- **Later Releases (`0.2.0+`):** Every subsequent version maintains its own folder under `changelog/<version>/` (for example [`changelog/0.4.0/en.md`](../../../changelog/0.4.0/en.md) and [`changelog/0.4.0/pt-BR.md`](../../../changelog/0.4.0/pt-BR.md)) containing two synchronized files:
+- **Later Releases (`0.2.0+`):** Every subsequent version maintains its own folder under `changelog/<version>/` (for example [`changelog/0.5.0/en.md`](../../../changelog/0.5.0/en.md) and [`changelog/0.5.0/pt-BR.md`](../../../changelog/0.5.0/pt-BR.md)) containing two synchronized files:
   - `changelog/<version>/en.md` (English)
   - `changelog/<version>/pt-BR.md` (Brazilian Portuguese)
 - **Required Category Order:**
   - English (`en.md`): `New features`, `Improvements`, `Fixes`
   - Portuguese (`pt-BR.md`): `Novas funcionalidades`, `Melhorias`, `Correções`
 - Omit any category that has no entries.
-- Keep the in-progress or current release changelog (`changelog/0.4.0/en.md` and `changelog/0.4.0/pt-BR.md`, plus future versions such as `0.5.0+`) updated in both languages within the same change whenever introducing user-visible behavior or fixes. Never rewrite changelogs of already-released versions (such as `changelog/0.2.0/` and `changelog/0.3.0/`).
+- Keep the in-progress or current release changelog (`changelog/0.5.0/en.md` and `changelog/0.5.0/pt-BR.md`, plus future releases) updated in both languages within the same change whenever introducing user-visible behavior or fixes. Never rewrite changelogs of already-released versions (such as `changelog/0.2.0/`, `changelog/0.3.0/`, and `changelog/0.4.0/`).
 
 ---
 

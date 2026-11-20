@@ -49,9 +49,13 @@ enum CliCommand {
         output_md: Option<String>,
         strict: bool,
     },
+    Worker,
 }
 
 fn main() -> ExitCode {
+    if lumen_engine::maybe_run_sandbox_worker_from_env() {
+        return ExitCode::SUCCESS;
+    }
     install_panic_hook();
     let args: Vec<String> = env::args().collect();
     match run(&args[1..]) {
@@ -100,6 +104,7 @@ fn run(args: &[String]) -> Result<(), String> {
             output_md.as_deref(),
             strict,
         ),
+        CliCommand::Worker => run_worker(),
     }
 }
 
@@ -115,6 +120,15 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
         "open" => parse_open_args(&args[1..]),
         "bench" => parse_bench_args(&args[1..]),
         "wpt" => parse_wpt_args(&args[1..]),
+        "worker" => {
+            if args.len() > 1 {
+                if args[1] == "--help" || args[1] == "-h" {
+                    return Ok(CliCommand::Help);
+                }
+                return Err(format!("unknown argument '{}' for 'worker'", args[1]));
+            }
+            Ok(CliCommand::Worker)
+        }
         other => Err(format!("unknown subcommand '{other}' (see --help)")),
     }
 }
@@ -581,6 +595,17 @@ fn write_wpt_report_file(path: &str, contents: &str) -> Result<(), String> {
     fs::write(p, contents).map_err(|err| format!("cannot write '{}': {err}", p.display()))
 }
 
+fn run_worker() -> Result<(), String> {
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    lumen_engine::run_content_worker_over_streams(
+        stdin.lock(),
+        stdout.lock(),
+        ResourceLimits::default(),
+    )
+    .map_err(|err| format!("sandbox worker failed: {err}"))
+}
+
 fn compute_median_ms(sorted_micros: &[u128]) -> f64 {
     let n = sorted_micros.len();
     if n == 0 {
@@ -877,6 +902,7 @@ USAGE:
   lumen-cli open <input.html|url> [--width <W>] [--height <H>]
   lumen-cli bench [--iterations <N>] [--width <W>] [--height <H>]
   lumen-cli wpt [--suite <dir>] [--output-json <path>] [--output-md <path>] [--strict]
+  lumen-cli worker
   lumen-cli --help | -h
   lumen-cli --version | -V"
     );
@@ -961,6 +987,11 @@ mod tests {
             })
         );
         assert!(parse_cli_args(&vec_args(&["wpt", "--output-json"])).is_err());
+        assert_eq!(
+            parse_cli_args(&vec_args(&["worker"])),
+            Ok(CliCommand::Worker)
+        );
+        assert!(parse_cli_args(&vec_args(&["worker", "--bad"])).is_err());
     }
 
     #[test]

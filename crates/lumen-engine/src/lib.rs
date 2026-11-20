@@ -3,9 +3,11 @@
 //! High-level embedding API orchestrating Lumen content and host pipelines.
 
 mod net_loader;
+pub mod sandbox;
 mod session;
 pub mod wpt;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::Instant;
@@ -18,7 +20,7 @@ use lumen_dom::{Document, StylesheetSource};
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_font::Font;
 use lumen_html::parse_html;
-use lumen_ipc::{in_process_pair, ContentToHost, HostToContent, IpcChannel};
+use lumen_ipc::{os_ipc_pair, ContentToHost, HostToContent, IpcChannel, OsIpcChannel, OsIpcPair};
 use lumen_layout::{
     layout_with_state, LayoutImage, LayoutInteractionState, LayoutTree, ViewportScroll,
 };
@@ -27,6 +29,12 @@ use lumen_raster_cpu::{encode_png, CpuRasterizer};
 
 pub use lumen_layout::{AccessibilityNode, AccessibilityRole, AccessibilityTree};
 pub use net_loader::render_url_to_png;
+pub use sandbox::{
+    enforce_sandbox_filesystem_access, enforce_sandbox_gpu_window_access,
+    enforce_sandbox_network_access, enter_content_sandbox, is_content_sandbox_active,
+    maybe_run_sandbox_worker_from_env, run_content_worker_over_streams, SandboxPolicy,
+    SandboxSupervisor, ScopedSandboxGuard,
+};
 pub use session::NavigatorSession;
 pub use wpt::{
     render_wpt_json, render_wpt_markdown, run_wpt_suite, run_wpt_suite_with_options,
@@ -34,6 +42,32 @@ pub use wpt::{
 };
 
 static TEST_FONT: OnceLock<Font> = OnceLock::new();
+
+thread_local! {
+    static CONTENT_IPC_CACHE: RefCell<Option<(ResourceLimits, OsIpcPair<HostToContent, ContentToHost>)>> =
+        const { RefCell::new(None) };
+}
+
+pub(crate) fn with_content_os_ipc_pair<T>(
+    limits: ResourceLimits,
+    f: impl FnOnce(
+        &OsIpcChannel<HostToContent, ContentToHost>,
+        &OsIpcChannel<ContentToHost, HostToContent>,
+    ) -> Result<T, LumenError>,
+) -> Result<T, LumenError> {
+    let cached = CONTENT_IPC_CACHE.with(|cell| cell.borrow_mut().take());
+    let (host, content) = match cached {
+        Some((cached_limits, pair)) if cached_limits == limits => pair,
+        _ => os_ipc_pair::<HostToContent, ContentToHost>(limits)?,
+    };
+    let result = f(&host, &content);
+    if result.is_ok() {
+        CONTENT_IPC_CACHE.with(|cell| {
+            *cell.borrow_mut() = Some((limits, (host, content)));
+        });
+    }
+    result
+}
 
 /// Viewport dimensions and resource limits passed to [`render_html_to_png`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,81 +192,107 @@ pub(crate) fn render_document_pipeline_with_state(
         ));
     }
 
-    let (host, content) = in_process_pair::<HostToContent, ContentToHost>(options.limits);
-    host.send(&HostToContent::LoadDocument {
-        html: html.to_string(),
-        viewport_width: options.width,
-        viewport_height: options.height,
-    })?;
-
-    let (doc_html, vp_width, vp_height) = match content.recv()? {
-        HostToContent::LoadDocument {
-            html,
-            viewport_width,
-            viewport_height,
-        } => (html, viewport_width, viewport_height),
-        _ => {
-            return Err(record(
-                ErrorTier::High,
-                Subsystem::Engine,
-                "UNEXPECTED_IPC_MESSAGE",
-                "content endpoint expected LoadDocument message",
-            ));
-        }
-    };
-
-    let html_out = parse_html(&doc_html, &options.limits)?;
-    let dom_nodes = html_out.document.node_count();
-    let mut warnings = html_out.warnings;
-    warnings.extend(extra_warnings.iter().cloned());
-
-    let mut stylesheets = Vec::with_capacity(html_out.stylesheet_sources.len());
-    for source in &html_out.stylesheet_sources {
-        let css_opt = match source {
-            StylesheetSource::Inline(css_src) => Some(css_src.as_str()),
-            StylesheetSource::ExternalHref(href) => {
-                external_stylesheets.get(href).map(String::as_str)
-            }
-        };
-        if let Some(css_src) = css_opt {
-            match parse_stylesheet(css_src, &options.limits) {
-                Ok(sheet) => stylesheets.push(sheet),
-                Err(err) => warnings.push(err),
-            }
-        }
-    }
-
-    let styles =
-        compute_styles_with_state(&html_out.document, &stylesheets, css_state, &options.limits)?;
-    let font = cached_builtin_font();
-    let (layout_tree, display_list) = layout_with_state(
-        &html_out.document,
-        &styles,
-        font,
-        images,
+    let (
+        parsed_doc,
         vp_width,
         vp_height,
-        scroll,
-        layout_state,
-        &options.limits,
-    )?;
+        layout_tree,
+        display_list,
+        dom_nodes,
+        warnings,
+        ipc_frame_bytes,
+    ) = with_content_os_ipc_pair(options.limits, |host, content| {
+        host.send(&HostToContent::LoadDocument {
+            html: html.to_string(),
+            viewport_width: options.width,
+            viewport_height: options.height,
+        })?;
+
+        let (doc_html, vp_width, vp_height) = match content.recv()? {
+            HostToContent::LoadDocument {
+                html,
+                viewport_width,
+                viewport_height,
+            } => (html, viewport_width, viewport_height),
+            _ => {
+                return Err(record(
+                    ErrorTier::High,
+                    Subsystem::Engine,
+                    "UNEXPECTED_IPC_MESSAGE",
+                    "content endpoint expected LoadDocument message",
+                ));
+            }
+        };
+
+        let html_out = parse_html(&doc_html, &options.limits)?;
+        let dom_nodes = html_out.document.node_count();
+        let mut warnings = html_out.warnings;
+        warnings.extend(extra_warnings.iter().cloned());
+
+        let mut stylesheets = Vec::with_capacity(html_out.stylesheet_sources.len());
+        for source in &html_out.stylesheet_sources {
+            let css_opt = match source {
+                StylesheetSource::Inline(css_src) => Some(css_src.as_str()),
+                StylesheetSource::ExternalHref(href) => {
+                    external_stylesheets.get(href).map(String::as_str)
+                }
+            };
+            if let Some(css_src) = css_opt {
+                match parse_stylesheet(css_src, &options.limits) {
+                    Ok(sheet) => stylesheets.push(sheet),
+                    Err(err) => warnings.push(err),
+                }
+            }
+        }
+
+        let styles = compute_styles_with_state(
+            &html_out.document,
+            &stylesheets,
+            css_state,
+            &options.limits,
+        )?;
+        let font = cached_builtin_font();
+        let (layout_tree, display_list) = layout_with_state(
+            &html_out.document,
+            &styles,
+            font,
+            images,
+            vp_width,
+            vp_height,
+            scroll,
+            layout_state,
+            &options.limits,
+        )?;
+
+        let ipc_frame_bytes = content.send(&ContentToHost::FrameReady(display_list))?;
+        let display_list = match host.recv()? {
+            ContentToHost::FrameReady(list) => list,
+            _ => {
+                return Err(record(
+                    ErrorTier::High,
+                    Subsystem::Engine,
+                    "UNEXPECTED_IPC_MESSAGE",
+                    "host endpoint expected FrameReady message",
+                ));
+            }
+        };
+
+        Ok((
+            html_out.document,
+            vp_width,
+            vp_height,
+            layout_tree,
+            display_list,
+            dom_nodes,
+            warnings,
+            ipc_frame_bytes,
+        ))
+    })?;
+    let _ = (vp_width, vp_height);
 
     let layout_boxes = layout_tree.box_count();
     let display_items = display_list.items.len();
     let positioned_glyphs = display_list.glyphs.len();
-
-    let ipc_frame_bytes = content.send(&ContentToHost::FrameReady(display_list))?;
-    let display_list = match host.recv()? {
-        ContentToHost::FrameReady(list) => list,
-        _ => {
-            return Err(record(
-                ErrorTier::High,
-                Subsystem::Engine,
-                "UNEXPECTED_IPC_MESSAGE",
-                "host endpoint expected FrameReady message",
-            ));
-        }
-    };
 
     let mut rasterizer = CpuRasterizer::new();
     let framebuffer = rasterizer.paint(&display_list, &options.limits)?;
@@ -260,7 +320,7 @@ pub(crate) fn render_document_pipeline_with_state(
         warnings,
     };
 
-    Ok((output, html_out.document))
+    Ok((output, parsed_doc))
 }
 
 /// Computes the deterministic 64-bit FNV-1a hash of `bytes`.

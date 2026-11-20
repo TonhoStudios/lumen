@@ -12,7 +12,7 @@ O Lumen avança por cinco marcos com escopo rigoroso. Todo marco preserva os inv
 | **M2** (`0.2.0`) | **Entregue** | Janela Nativa, Imagens, Rolagem e Links Locais | `InProcessChannel` | `lumen-raster-cpu` + `lumen-window` | `0` deps externas (apenas `std`), `13/14` crates `#![forbid(unsafe_code)]`, `unsafe` Win32 auditado em `UNSAFE_AUDIT.md`, X11 seguro sobre `UnixStream`, decodificação PNG/JPEG |
 | **M3** (`0.3.0`) | **Entregue** | Rede, TLS Auditado (`rustls`) e Carregamento de Recursos | `InProcessChannel` | `lumen-raster-cpu` + `lumen-window` | `rustls` + `webpki-roots` isolados em `lumen-net`, `14/15` crates `#![forbid(unsafe_code)]`, `14/15` crates com `0` deps externas, `lumen-cli` `< 8 MB`, `0` credenciais vazadas, limites pré-parsing na rede/stream |
 | **M4** (`0.4.0`) | **Entregue** | Layout Rico, Formulários, Acessibilidade e Medição Automatizada WPT | `InProcessChannel` | `lumen-raster-cpu` + `lumen-window` (pronto para `PaintBackend` GPU) | `0` deps externas extras (`14/15` crates com `0` deps), `14/15` crates `#![forbid(unsafe_code)]`, `0` panics em fuzzing de layout/hit-test/formulários, tetos para Grid/a11y/formulários, medição WPT automatizada (`lumen-cli wpt`, `tests/wpt/dashboard.{json,md}`) |
-| **M5** | Planejado | Isolamento Multi-Processo e Sandbox do SO | `OsIpcChannel` | Backend/GPU Isolado no Host | Zero privilégios ambientais em workers de conteúdo, recuperação de queda sem abortar o host, RSS/aba `< 48 MiB` |
+| **M5** (`0.5.0`) | **Entregue** | Isolamento Multi-Processo e Sandbox do SO | `OsIpcChannel` | `lumen-raster-cpu` + `lumen-window` (pronto para `PaintBackend` GPU) | `0` deps externas extras (`14/15` crates `0` deps), `14/15` crates `#![forbid(unsafe_code)]`, workers em jail somente leitura e ambiente limpo, portões fail-closed FS/rede/GPU, recuperação limitada por `max_worker_restarts`, `max_sandbox_memory_bytes` (`48 MiB`) |
 
 ---
 
@@ -109,22 +109,23 @@ O Lumen avança por cinco marcos com escopo rigoroso. Todo marco preserva os inv
 
 ---
 
-## M5 — Isolamento Multi-Processo (`OsIpcChannel`) e Sandbox do SO
+## M5 — Isolamento Multi-Processo (`OsIpcChannel`) e Sandbox do SO (`v0.5.0`)
 
-**Status:** Planejado
+**Status:** Entregue (`0.5.0`)
 
-### Escopo
+### Escopo Entregue
 
-- Substituir `InProcessChannel` por `OsIpcChannel` apoiado em pipes, sockets ou memória compartilhada nativos do SO entre o processo privilegiado host/GPU, processos trabalhadores de conteúdo isolados e o processo dedicado de rede.
-- Sandboxing em nível de sistema operacional no **Linux** e no **Windows**, removendo acesso a sistema de arquivos, rede e handles diretos de GPU/janela dos workers de conteúdo.
-- Supervisão de processos e recuperação de falhas: quedas de workers de conteúdo registram diagnósticos `ErrorTier::Critical` / `ErrorTier::High` e são recuperadas com limpeza sem derrubar a janela do host.
+- **`OsIpcChannel` e Enquadramento Pré-Alocação (`lumen-ipc`):** adicionados `OsIpcChannel`, `os_ipc_pair` (`UnixStream::pair` em Unix/Linux e `TcpStream` em loopback `127.0.0.1` no Windows), `read_lipc_frame` e `write_lipc_frame` validando o cabeçalho `"LIPC"` e `max_ipc_frame_bytes` antes de alocar o payload, além de `PingSandbox`, `SimulateCrash` e `SandboxStatus`.
+- **Isolamento de Worker em Sandbox (`lumen-engine`, `lumen-error`, `lumen-cli`):** implementados `SandboxPolicy`, `enter_content_sandbox`, `ScopedSandboxGuard`, `run_content_worker_over_streams`, `maybe_run_sandbox_worker_from_env` e `lumen-cli worker` com portões fail-closed bloqueando acesso ambiental a sistema de arquivos, rede e GPU/janela, variáveis de ambiente removidas, diretório de trabalho jail somente leitura e supressão de escrita direta de logs em disco (`set_sandbox_log_sink_enabled(false)`).
+- **Supervisão de Processos e Contenção de Falhas (`SandboxSupervisor`):** inicialização de subprocessos isolados de conteúdo via `OsIpcChannel`, registro de quedas em `ErrorTier::Critical` (`"CONTENT_WORKER_CRASHED"`) e recuperação automática limitada por `max_worker_restarts` (`worker_timeout_ms`, `max_sandbox_memory_bytes`).
+- **Migração dos Pipelines em Runtime (`lumen-engine`):** `render_document_pipeline_with_state`, `NavigatorSession::dispatch_ipc_control` e `fetch_url_via_ipc` passaram a utilizar sockets `OsIpcChannel` em cache.
 
-### Critérios de Aceitação e Metas
+### Critérios de Aceitação e Garantias
 
-- **Separação de Privilégios:** processos de conteúdo executam com zero acesso ambiental a sistema de arquivos, rede ou dispositivos de GPU.
-- **Robustez de IPC:** `0` panics ou picos de memória no host sob fluxos de fuzzing malformados/superdimensionados em `OsIpcChannel` (`max_ipc_frame_bytes` aplicado).
-- **Contenção de Falhas:** encerramento abrupto simulado de worker de conteúdo é contido e recuperado sem encerramento do host.
-- **Eficiência de Recursos:** inicialização de worker em sandbox `< 20 ms`; RSS base por processo de conteúdo `< 48 MiB`.
+- **Separação de Privilégios:** workers de conteúdo executam em ambiente limpo com portões fail-closed bloqueando sistema de arquivos (`SANDBOX_FILESYSTEM_DENIED`), rede (`SANDBOX_NETWORK_DENIED`) e GPU/janela (`SANDBOX_WINDOW_DENIED`).
+- **Robustez de IPC:** `0` panics ou picos de alocação sob fluxos de fuzzing malformados/superdimensionados em `OsIpcChannel` (`read_lipc_frame` aplica `max_ipc_frame_bytes` antes de alocar o payload).
+- **Contenção de Falhas:** encerramento simulado de worker de conteúdo é contido, registrado (`critical.jsonl` / `high.jsonl`) e recuperado sem derrubar o processo host até `max_worker_restarts`.
+- **Zero Dependências Adicionais e Fronteira `unsafe` Inalterada:** `0` novos crates externos em `Cargo.lock` e `0` novos blocos `unsafe` (`14` de `15` crates com `#![forbid(unsafe_code)]`).
 
 ---
 

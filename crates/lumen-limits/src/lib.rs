@@ -89,6 +89,12 @@ pub struct ResourceLimits {
     pub max_accessibility_nodes: usize,
     /// Maximum UTF-8 byte length stored in any interactive form control value.
     pub max_form_text_bytes: usize,
+    /// Maximum automatic restarts of a crashed sandboxed content worker per session.
+    pub max_worker_restarts: usize,
+    /// Timeout in milliseconds for sandboxed worker startup and IPC handshakes.
+    pub worker_timeout_ms: u64,
+    /// Maximum memory budget in bytes enforced for sandboxed content worker allocations.
+    pub max_sandbox_memory_bytes: usize,
 }
 
 impl Default for ResourceLimits {
@@ -134,6 +140,9 @@ impl Default for ResourceLimits {
             max_grid_tracks: 256,
             max_accessibility_nodes: 10_000,
             max_form_text_bytes: 4_096,
+            max_worker_restarts: 4,
+            worker_timeout_ms: 5_000,
+            max_sandbox_memory_bytes: 48 * 1024 * 1024,
         }
     }
 }
@@ -183,6 +192,9 @@ impl ResourceLimits {
             max_grid_tracks: 32,
             max_accessibility_nodes: 256,
             max_form_text_bytes: 256,
+            max_worker_restarts: 2,
+            worker_timeout_ms: 1_000,
+            max_sandbox_memory_bytes: 8 * 1024 * 1024,
         }
     }
 
@@ -310,6 +322,8 @@ pub enum LimitKind {
     GridTracks,
     AccessibilityNodes,
     FormTextBytes,
+    WorkerRestarts,
+    SandboxMemoryBytes,
 }
 
 impl LimitKind {
@@ -355,6 +369,8 @@ impl LimitKind {
             Self::GridTracks => "GRID_TRACKS",
             Self::AccessibilityNodes => "ACCESSIBILITY_NODES",
             Self::FormTextBytes => "FORM_TEXT_BYTES",
+            Self::WorkerRestarts => "WORKER_RESTARTS",
+            Self::SandboxMemoryBytes => "SANDBOX_MEMORY_BYTES",
         }
     }
 }
@@ -574,11 +590,26 @@ mod tests {
             LimitKind::GridTracks,
             LimitKind::AccessibilityNodes,
             LimitKind::FormTextBytes,
+            LimitKind::WorkerRestarts,
+            LimitKind::SandboxMemoryBytes,
         ];
         for kind in kinds {
             assert!(!kind.as_str().is_empty());
             assert_eq!(kind.to_string(), kind.as_str());
         }
+    }
+
+    #[test]
+    fn milestone5_sandbox_and_worker_limits_match_contract() {
+        let def = ResourceLimits::default();
+        assert_eq!(def.max_worker_restarts, 4);
+        assert_eq!(def.worker_timeout_ms, 5_000);
+        assert_eq!(def.max_sandbox_memory_bytes, 48 * 1024 * 1024);
+
+        let strict = ResourceLimits::strict_for_tests();
+        assert_eq!(strict.max_worker_restarts, 2);
+        assert_eq!(strict.worker_timeout_ms, 1_000);
+        assert_eq!(strict.max_sandbox_memory_bytes, 8 * 1024 * 1024);
     }
 
     #[test]

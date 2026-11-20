@@ -1,4 +1,4 @@
-# Lumen WPT Non-JS Reftest Conformance Dashboard (`v0.4.0`)
+# Lumen WPT Non-JS Reftest Conformance Dashboard (`v0.5.0`)
 
 - **Overall Pass Rate:** `25/25` (`100.00%`)
 - **Viewport:** `400x300` RGBA8 deterministic CPU rasterization
