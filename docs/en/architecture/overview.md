@@ -1,6 +1,6 @@
 # Lumen Architecture Overview
 
-Lumen is structured as a layered, memory-safe web rendering engine written in Rust (`Edition 2021`, `Apache-2.0`). Fourteen of the fifteen workspace crates enforce `#![forbid(unsafe_code)]`; all `14` non-network workspace crates declare `0` external dependencies, while **`lumen-net`** isolates audited TLS cryptography (`rustls` + `webpki-roots`, fully attributed in [`DEPENDENCIES.md`](../../../DEPENDENCIES.md)) behind the network boundary. All Lumen-authored `unsafe` code is isolated strictly to the Win32 FFI backend of `lumen-window` and audited in [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md) (while the Linux X11 backend runs in 100% safe Rust over `UnixStream`). All allocations are bounded through `lumen-limits`, and untrusted document processing stays strictly separated from privileged host rendering and network transport.
+Lumen is structured as a layered, memory-safe web rendering engine written in Rust (`Edition 2021`, `Apache-2.0`). Fifteen of the sixteen workspace crates enforce `#![forbid(unsafe_code)]`; all `15` non-network workspace crates declare `0` external dependencies, while **`lumen-net`** isolates audited TLS cryptography (`rustls` + `webpki-roots`, fully attributed in [`DEPENDENCIES.md`](../../../DEPENDENCIES.md)) behind the network boundary. All Lumen-authored `unsafe` code is isolated strictly to the Win32 FFI backend of `lumen-window` and audited in [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md) (while the Linux X11 backend runs in 100% safe Rust over `UnixStream`). All allocations are bounded through `lumen-limits`, and untrusted document processing stays strictly separated from privileged host rendering and network transport.
 
 ---
 
@@ -37,9 +37,10 @@ Lumen is structured as a layered, memory-safe web rendering engine written in Ru
    - Enforces URL length (`max_url_bytes`), header line count (`max_http_headers`), cumulative header bytes (`max_http_header_bytes`), body byte caps (`max_http_body_bytes`), redirect depth (`max_redirects`), and connect/read timeouts (`net_connect_timeout_ms`, `net_read_timeout_ms`) before content ingestion.
    - Inflates bounded `gzip` and `deflate` HTTP responses using `lumen-image`'s pure-Rust DEFLATE helpers (`inflate_zlib_bounded`, `inflate_raw_deflate_bounded`) capped by `max_http_body_bytes`.
    - Enforces origin/scheme isolation: remote `http://` and `https://` origins cannot fetch subresources or navigate to `file://` URLs.
-2. **HTML Ingestion (`lumen-html` -> `lumen-dom`):**
+2. **HTML Ingestion & Script Execution (`lumen-html` -> `lumen-dom` -> `lumen-script`):**
    - Validates input byte length against `ResourceLimits::max_html_bytes`.
-   - Tokenizes HTML5 streams and builds a flat, arena-backed DOM tree (`lumen-dom`), collecting inline `<style>` blocks, external `<link rel="stylesheet" href="...">` (`StylesheetSource`) references, `<img>`, `<a href>`, `<table>` structures, and interactive form controls (`<input>`, `<textarea>`, `<button>`, `<label>`).
+   - Tokenizes HTML5 streams and builds a flat, arena-backed DOM tree (`lumen-dom`), collecting inline `<style>` blocks, external `<link rel="stylesheet" href="...">` (`StylesheetSource`) references, inline `<script>` elements, `<img>`, `<a href>`, `<table>` structures, and interactive form controls (`<input>`, `<textarea>`, `<button>`, `<label>`).
+   - Executes inline `<script>` blocks deterministically through `lumen-script` (`#![forbid(unsafe_code)]`, `0` external dependencies) under fuel (`max_script_steps`), byte (`max_script_bytes`), recursion (`max_script_call_depth`), and heap (`max_script_heap_bytes`) ceilings prior to collecting post-mutation stylesheets (`collect_stylesheet_sources`).
    - Strings (tag names, attribute keys/values, text payloads) are deduplicated through an arena string interner bounded by `max_string_bytes`.
 3. **Styling & Cascade (`lumen-css`):**
    - Validates stylesheet byte length (`max_css_bytes`), rule counts (`max_css_rules`), selector list lengths (`max_selectors_per_rule`), declaration counts (`max_declarations_per_rule`), and CSS Grid track definitions (`max_grid_tracks`).
@@ -88,20 +89,20 @@ A foundational invariant of Lumen is the **strict separation between Untrusted C
 
 | Layer | Allowed Knowledge | Forbidden Knowledge |
 | :--- | :--- | :--- |
-| **Content Core** (`lumen-dom`, `lumen-html`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-layout`) | Bytes, `u32` arena handles, `ResourceLimits`, decoded RGBA image buffers, `ViewportScroll`, form/focus state, `build_accessibility_tree` snapshots, `DisplayList` commands | Sockets, TLS state, GPU APIs, OS window handles, driver contexts, platform FFI |
+| **Content Core** (`lumen-dom`, `lumen-html`, `lumen-script`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-layout`) | Bytes, `u32` arena handles, `ResourceLimits`, bounded AST scripts, event listeners, decoded RGBA image buffers, `ViewportScroll`, form/focus state, `build_accessibility_tree` snapshots, `DisplayList` commands | Sockets, TLS state, GPU APIs, OS window handles, driver contexts, platform FFI |
 | **Network Boundary** (`lumen-net`) | URL/origin policies, HTTP/1.1 framing, `rustls` + `webpki-roots` TLS verification, `ResourceLimits` network budgets | Mutable DOM trees, CSS cascade state, GPU APIs, OS window handles |
 | **Boundary & Safe Orchestration** (`lumen-display`, `lumen-ipc`, `lumen-engine`) | Flat `DisplayList`, `PaintBackend` trait, bounded IPC frames (`HostToContent` / `ContentToHost` / `HostToNet` / `NetToHost`), navigation history, accessibility tree snapshots, WPT comparison results | Raw DOM pointers, OS window handles, raw graphics/window FFI |
 | **Backend / Host Presentation** (`lumen-raster-cpu`, `lumen-window`, future GPU `PaintBackend`) | Framebuffer pixels implementing `PaintBackend`, Win32/X11 presentation surfaces, `HeadlessWindow`, OS input/focus events (`KeyDown`, `TextInput`, `FocusChanged`) | HTML/CSS parsing state, image decoding, TLS keys, mutable DOM trees |
 
 Why this separation matters:
 
-- **Security & `unsafe` Containment:** Untrusted web content (`lumen-html`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-layout`) never touches sockets, TLS cryptography (`ring`), OS window handles, or graphics drivers; all Lumen-authored `unsafe` code lives exclusively in `lumen-window`'s Win32 backend, while `ring` remains isolated behind `lumen-net`.
-- **Determinism & Testability:** Every layout, form, accessibility, and image-composition change can be verified by inspecting the serialized `DisplayList`, running `lumen-raster-cpu`, driving `HeadlessWindow`, or executing `lumen-cli wpt` against `tests/wpt/` in headless CI without requiring a GPU driver, display server, or external network access.
-- **Seamless Future GPU Evolution:** Adding a hardware-accelerated GPU `PaintBackend` requires implementing `PaintBackend` at the host/GPU boundary while leaving `lumen-html`, `lumen-css`, `lumen-image`, `lumen-layout`, `lumen-display`, `lumen-net`, and `lumen-engine` unchanged.
+- **Security & `unsafe` Containment:** Untrusted web content (`lumen-html`, `lumen-dom`, `lumen-script`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-layout`) never touches sockets, TLS cryptography (`ring`), OS window handles, or graphics drivers; all Lumen-authored `unsafe` code lives exclusively in `lumen-window`'s Win32 backend, while `ring` remains isolated behind `lumen-net`.
+- **Determinism & Testability:** Every layout, scripting, form, accessibility, and image-composition change can be verified by inspecting the serialized `DisplayList`, running `lumen-raster-cpu`, driving `HeadlessWindow`, or executing `lumen-cli wpt` against `tests/wpt/` in headless CI without requiring a GPU driver, display server, or external network access.
+- **Seamless Future GPU Evolution:** Adding a hardware-accelerated GPU `PaintBackend` requires implementing `PaintBackend` at the host/GPU boundary while leaving `lumen-html`, `lumen-script`, `lumen-css`, `lumen-image`, `lumen-layout`, `lumen-display`, `lumen-net`, and `lumen-engine` unchanged.
 
 ---
 
 ## 4. Cross-Cutting Infrastructure Crates
 
 - **`lumen-limits`:** Central source of truth for `ResourceLimits`, `LimitKind`, `LimitViolation`, and `BudgetCounter`. Every crate accepts limits explicitly rather than hardcoding magic constants.
-- **`lumen-error`:** Centralizes the four-tier error model (`Critical`, `High`, `Medium`, `Low`), `Subsystem` tags (including `Image`, `Window`, and `Net`), secret redaction (`sanitize_message`), panic hook installation (`install_panic_hook`), and JSONL persistence (`ErrorLogger`).
+- **`lumen-error`:** Centralizes the four-tier error model (`Critical`, `High`, `Medium`, `Low`), `Subsystem` tags (including `Image`, `Window`, `Net`, and `Script`), secret redaction (`sanitize_message`), panic hook installation (`install_panic_hook`), and JSONL persistence (`ErrorLogger`).

@@ -95,6 +95,14 @@ pub struct ResourceLimits {
     pub worker_timeout_ms: u64,
     /// Maximum memory budget in bytes enforced for sandboxed content worker allocations.
     pub max_sandbox_memory_bytes: usize,
+    /// Maximum accepted byte length per script block or cumulative document scripts.
+    pub max_script_bytes: usize,
+    /// Maximum execution steps ("fuel") allowed per script evaluation or event dispatch.
+    pub max_script_steps: usize,
+    /// Maximum AST/call stack recursion depth inside the scripting runtime.
+    pub max_script_call_depth: usize,
+    /// Maximum dynamic heap bytes (strings, arrays, objects) inside a scripting context.
+    pub max_script_heap_bytes: usize,
 }
 
 impl Default for ResourceLimits {
@@ -143,6 +151,10 @@ impl Default for ResourceLimits {
             max_worker_restarts: 4,
             worker_timeout_ms: 5_000,
             max_sandbox_memory_bytes: 48 * 1024 * 1024,
+            max_script_bytes: 512 * 1024,
+            max_script_steps: 50_000,
+            max_script_call_depth: 64,
+            max_script_heap_bytes: 8 * 1024 * 1024,
         }
     }
 }
@@ -195,6 +207,10 @@ impl ResourceLimits {
             max_worker_restarts: 2,
             worker_timeout_ms: 1_000,
             max_sandbox_memory_bytes: 8 * 1024 * 1024,
+            max_script_bytes: 16 * 1024,
+            max_script_steps: 4_096,
+            max_script_call_depth: 16,
+            max_script_heap_bytes: 256 * 1024,
         }
     }
 
@@ -324,6 +340,10 @@ pub enum LimitKind {
     FormTextBytes,
     WorkerRestarts,
     SandboxMemoryBytes,
+    ScriptBytes,
+    ScriptSteps,
+    ScriptCallDepth,
+    ScriptHeapBytes,
 }
 
 impl LimitKind {
@@ -371,6 +391,10 @@ impl LimitKind {
             Self::FormTextBytes => "FORM_TEXT_BYTES",
             Self::WorkerRestarts => "WORKER_RESTARTS",
             Self::SandboxMemoryBytes => "SANDBOX_MEMORY_BYTES",
+            Self::ScriptBytes => "SCRIPT_BYTES",
+            Self::ScriptSteps => "SCRIPT_STEPS",
+            Self::ScriptCallDepth => "SCRIPT_CALL_DEPTH",
+            Self::ScriptHeapBytes => "SCRIPT_HEAP_BYTES",
         }
     }
 }
@@ -592,11 +616,30 @@ mod tests {
             LimitKind::FormTextBytes,
             LimitKind::WorkerRestarts,
             LimitKind::SandboxMemoryBytes,
+            LimitKind::ScriptBytes,
+            LimitKind::ScriptSteps,
+            LimitKind::ScriptCallDepth,
+            LimitKind::ScriptHeapBytes,
         ];
         for kind in kinds {
             assert!(!kind.as_str().is_empty());
             assert_eq!(kind.to_string(), kind.as_str());
         }
+    }
+
+    #[test]
+    fn milestone6_script_limits_match_contract() {
+        let def = ResourceLimits::default();
+        assert_eq!(def.max_script_bytes, 512 * 1024);
+        assert_eq!(def.max_script_steps, 50_000);
+        assert_eq!(def.max_script_call_depth, 64);
+        assert_eq!(def.max_script_heap_bytes, 8 * 1024 * 1024);
+
+        let strict = ResourceLimits::strict_for_tests();
+        assert_eq!(strict.max_script_bytes, 16 * 1024);
+        assert_eq!(strict.max_script_steps, 4_096);
+        assert_eq!(strict.max_script_call_depth, 16);
+        assert_eq!(strict.max_script_heap_bytes, 256 * 1024);
     }
 
     #[test]

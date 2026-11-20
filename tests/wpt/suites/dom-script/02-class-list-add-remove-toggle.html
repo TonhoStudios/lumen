@@ -1,0 +1,24 @@
+<!doctype html>
+<html>
+<head>
+  <style>
+    body { margin: 0; background-color: #ffffff; }
+    .card { width: 140px; height: 80px; background-color: #ef4444; color: #ffffff; }
+    .ready { background-color: #2563eb; }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <div id="a" class="card hidden">A</div>
+  <div id="b" class="card">B</div>
+  <script>
+    const a = document.getElementById("a");
+    a.classList.remove("hidden");
+    a.classList.add("ready");
+    const b = document.getElementById("b");
+    if (!b.classList.contains("ready")) {
+      b.classList.toggle("hidden");
+    }
+  </script>
+</body>
+</html>

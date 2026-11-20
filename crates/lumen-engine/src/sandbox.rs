@@ -402,11 +402,16 @@ fn render_worker_display_list(
         ));
     }
 
-    let html_out = parse_html(html, limits)?;
+    let mut html_out = parse_html(html, limits)?;
     let mut warnings = html_out.warnings;
 
-    let mut stylesheets = Vec::with_capacity(html_out.stylesheet_sources.len());
-    for source in &html_out.stylesheet_sources {
+    let (_script_ctx, script_warnings) =
+        lumen_script::execute_document_scripts(&mut html_out.document, limits);
+    warnings.extend(script_warnings);
+
+    let stylesheet_sources = html_out.document.collect_stylesheet_sources();
+    let mut stylesheets = Vec::with_capacity(stylesheet_sources.len());
+    for source in &stylesheet_sources {
         if let StylesheetSource::Inline(css_src) = source {
             match parse_stylesheet(css_src, limits) {
                 Ok(sheet) => stylesheets.push(sheet),

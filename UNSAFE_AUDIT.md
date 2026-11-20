@@ -1,6 +1,6 @@
 # `unsafe` Code Audit
 
-Lumen isolates memory-unsafe system boundaries from all parsing, styling, layout, form handling, accessibility export, rasterization, networking policy, WPT testing, multi-process sandboxing, and IPC logic. Across the **15** workspace crates, **14 crates enforce `#![forbid(unsafe_code)]`**, and all repository-authored `unsafe` code resides exclusively inside **`crates/lumen-window/src/win32.rs`** (compiled only under `#[cfg(target_os = "windows")]`). External TLS cryptographic primitives (`ring`) introduced in Milestone 3 are confined strictly behind the `lumen-net` network boundary and are never linked into core content parsers. Milestone 5 (`v0.5.0`) introduces **`0` new `unsafe` blocks** and **`0` new FFI declarations** across the entire workspace.
+Lumen isolates memory-unsafe system boundaries from all parsing, scripting, styling, layout, form handling, accessibility export, rasterization, networking policy, WPT testing, multi-process sandboxing, and IPC logic. Across the **16** workspace crates, **15 crates enforce `#![forbid(unsafe_code)]`**, and all repository-authored `unsafe` code resides exclusively inside **`crates/lumen-window/src/win32.rs`** (compiled only under `#[cfg(target_os = "windows")]`). External TLS cryptographic primitives (`ring`) introduced in Milestone 3 are confined strictly behind the `lumen-net` network boundary and are never linked into core content parsers. Milestone 6 (`v0.6.0`) introduces **`0` new `unsafe` blocks** and **`0` new FFI declarations** across the entire workspace.
 
 ---
 
@@ -8,11 +8,12 @@ Lumen isolates memory-unsafe system boundaries from all parsing, styling, layout
 
 | Crate | `unsafe` Policy | `unsafe` Blocks | Notes |
 | :--- | :--- | :---: | :--- |
-| `lumen-limits` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Hard resource ceilings (`max_worker_restarts`, `worker_timeout_ms`, `max_sandbox_memory_bytes`, `max_grid_tracks`, `max_accessibility_nodes`, `max_form_text_bytes`, etc.) and checked integer bounds |
-| `lumen-error` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Four-tier JSONL logging, sandbox disk-sink toggle, and credential redaction |
-| `lumen-dom` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Flat `u32` arena DOM and string interning |
+| `lumen-limits` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Hard resource ceilings (`max_script_*`, `max_worker_restarts`, `worker_timeout_ms`, `max_sandbox_memory_bytes`, `max_grid_tracks`, `max_accessibility_nodes`, `max_form_text_bytes`, etc.) and checked integer bounds |
+| `lumen-error` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Four-tier JSONL logging (`Subsystem::Script`, etc.), sandbox disk-sink toggle, and credential redaction |
+| `lumen-dom` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Flat `u32` arena DOM, string interning, and safe mutation helpers (`classList`, inline styles, attributes) |
 | `lumen-html` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | HTML5 tokenizer and tree builder |
 | `lumen-css` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | CSS tokenizer, expanded selector matcher, cascade, Grid/table/positioning styles |
+| `lumen-script` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Safe fuel-, depth-, and heap-bounded AST interpreter, DOM/style/classList bindings, and event bubbling (`0` `unsafe` in M6) |
 | `lumen-font` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Pure-Rust bounds-checked TrueType/OpenType parser |
 | `lumen-layout` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Block, inline, flexbox, CSS Grid, `<table>`, positioned/`z-index`, form controls, and accessibility tree layout engine (`0` `unsafe`) |
 | `lumen-display` | `#![forbid(unsafe_code)]` (workspace lint + crate root) | `0` | Flat `DisplayList`, binary codec, and `Framebuffer` |
@@ -103,4 +104,4 @@ To avoid use-after-free, double-free, and `&mut` aliasing across Win32 message c
 
 - **100% Safe Lumen Network Code:** `crates/lumen-net` enforces `#![forbid(unsafe_code)]` via both `[workspace.lints.rust]` and its crate root. Lumen's own URL parsing, origin/scheme enforcement, HTTP/1.1 framing, redirect limiting, header/body budget checks, timeout handling, and `rustls` session integration contain **`0` `unsafe` blocks**.
 - **Isolated Cryptographic Primitives (`ring`):** `lumen-net` enables `rustls` (`0.23.46`) with `default-features = false, features = ["ring", "std", "tls12"]` and `webpki-roots` (`1.0.11`). Low-level assembly/C/FFI cryptographic routines inside transitive crate `ring` (`0.17.14`) and its OS entropy/platform bindings (`libc`, `windows-sys`) reside **exclusively behind the `lumen-net` network boundary**.
-- **Zero Exposure in Content Parsers:** Core untrusted-content crates (`lumen-html`, `lumen-dom`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-layout`) as well as `lumen-limits`, `lumen-error`, `lumen-display`, `lumen-raster-cpu`, `lumen-ipc`, and `lumen-window` never depend on `lumen-net`, `rustls`, or `ring` — verified on CI via `cargo metadata --format-version 1 --locked`. See [`DEPENDENCIES.md`](DEPENDENCIES.md) for the complete locked package and license inventory.
+- **Zero Exposure in Content Parsers:** Core untrusted-content crates (`lumen-html`, `lumen-dom`, `lumen-css`, `lumen-script`, `lumen-font`, `lumen-image`, `lumen-layout`) as well as `lumen-limits`, `lumen-error`, `lumen-display`, `lumen-raster-cpu`, `lumen-ipc`, and `lumen-window` never depend on `lumen-net`, `rustls`, or `ring` — verified on CI via `cargo metadata --format-version 1 --locked`. See [`DEPENDENCIES.md`](DEPENDENCIES.md) for the complete locked package and license inventory.

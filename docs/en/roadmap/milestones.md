@@ -1,6 +1,6 @@
-# Lumen Roadmap & Milestones (M1–M5)
+# Lumen Roadmap & Milestones (M1–M6)
 
-Lumen progresses through five tightly scoped milestones. Every milestone preserves the core invariants (`#![forbid(unsafe_code)]` across all content crates, explicit `ResourceLimits`, four-tier `lumen-error` logging, CPU -> GPU / Host `DisplayList` separation, and dual Windows/Linux support).
+Lumen progresses through six tightly scoped milestones. Every milestone preserves the core invariants (`#![forbid(unsafe_code)]` across all content and script crates, explicit `ResourceLimits`, four-tier `lumen-error` logging, CPU -> GPU / Host `DisplayList` separation, and dual Windows/Linux support).
 
 ---
 
@@ -13,6 +13,7 @@ Lumen progresses through five tightly scoped milestones. Every milestone preserv
 | **M3** (`0.3.0`) | **Delivered** | Networking, Audited TLS (`rustls`) & Resource Loading | `InProcessChannel` | `lumen-raster-cpu` + `lumen-window` | `rustls` + `webpki-roots` isolated in `lumen-net`, `14/15` crates `#![forbid(unsafe_code)]`, `14/15` crates `0` ext. deps, `lumen-cli` `< 8 MB`, `0` leaked credentials, pre-parse network/stream limits |
 | **M4** (`0.4.0`) | **Delivered** | Rich Layout, Forms, Accessibility & Automated WPT Reftest Measurement | `InProcessChannel` | `lumen-raster-cpu` + `lumen-window` (GPU `PaintBackend`-ready) | `0` extra ext. deps (`14/15` crates `0` deps), `14/15` crates `#![forbid(unsafe_code)]`, `0` panics under layout/hit-test/form fuzzing, bounded Grid/a11y/form ceilings, automated WPT measurement (`lumen-cli wpt`, `tests/wpt/dashboard.{json,md}`) |
 | **M5** (`0.5.0`) | **Delivered** | Multi-Process Isolation & OS Sandboxing | `OsIpcChannel` | `lumen-raster-cpu` + `lumen-window` (GPU `PaintBackend`-ready) | `0` extra ext. deps (`14/15` crates `0` deps), `14/15` crates `#![forbid(unsafe_code)]`, stripped-env read-only jail workers, fail-closed FS/net/GPU gates, crash recovery capped by `max_worker_restarts`, `max_sandbox_memory_bytes` (`48 MiB`) |
+| **M6** (`0.6.0`) | **Delivered** | Isolated Scripting (`lumen-script`), DOM Bindings & Reactive Events | `OsIpcChannel` | `lumen-raster-cpu` + `lumen-window` (GPU `PaintBackend`-ready) | `0` extra ext. deps (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, fuel-bounded VM (`max_script_steps`), recursion & heap caps, reactive click/input/change dispatch, `30/30` WPT cases (including `dom/nodes`) |
 
 ---
 
@@ -129,7 +130,20 @@ Lumen progresses through five tightly scoped milestones. Every milestone preserv
 
 ---
 
-## Post-M5 — Isolated Scripting Layer (Future Evaluation)
+## M6 — Isolated Scripting Layer (`lumen-script`), Safe DOM Bindings & Reactive Event Dispatch (`v0.6.0`)
 
-- Only after **M5** process isolation and OS sandboxing are verified will Lumen evaluate adding an optional scripting layer.
-- Any future scripting subsystem will execute inside a dedicated sandboxed boundary with strict time/memory budgets from `lumen-limits` and typed IPC/DOM messaging, keeping the core rendering pipeline safe and deterministic.
+**Status:** Delivered (`0.6.0`)
+
+### Scope Delivered
+
+- **`lumen-script` (`#![forbid(unsafe_code)]`, `0` external deps):** Implemented a deterministic, fuel-bounded AST VM for a safe JavaScript subset (variables, functions, arrows, closures, arrays, objects, template literals, control flow, and loops) with zero external crates.
+- **Safe DOM Bindings & `Document` Mutation Helpers (`lumen-dom`, `lumen-script`):** Added `collect_script_texts`, `text_content`/`set_text_content`, `get_attribute`/`set_attribute`/`remove_attribute`, `remove_child`, `classList`, and `inline style` helpers on `Document`, exposing `document`, `Element`, `classList`, `style`, `console`, `Math`, and bubbling `event` APIs (`preventDefault`, `stopPropagation`).
+- **Script Resource Limits & Error Diagnostics (`lumen-limits`, `lumen-error`):** Added `max_script_bytes` (`512 KiB` default / `16 KiB` strict), `max_script_steps` (`50,000` / `4,096`), `max_script_call_depth` (`64` / `16`), and `max_script_heap_bytes` (`8 MiB` / `256 KiB`), alongside `LimitKind::Script*` and `Subsystem::Script` (`"script"`).
+- **Reactive Engine Integration & Live Re-rendering (`lumen-engine`):** Wired `<script>` execution into both `render_document_pipeline_with_state` and `sandbox::render_worker_display_list`, preserved live mutated `Document` trees in `NavigatorSession::render_current`, dispatched `click`/`input`/`change`/`focus`/`keydown` events, and exposed `eval_script`, `dispatch_dom_event`, and `console_logs`.
+- **Conformance & Stability Coverage:** Added `dom-script` (`dom/nodes`) WPT tests raising total WPT conformance to `30/30` cases (`tests/wpt/dashboard.{json,md}`), plus Reftest 18 and `fuzz_script_lexer_parser_vm_and_dom_bindings_smoke`.
+
+### Acceptance Criteria & Guarantees
+
+- **Strict Budget Containment:** Infinite loops (`SCRIPT_STEPS`), stack overflows (`SCRIPT_CALL_DEPTH`), oversized scripts (`SCRIPT_BYTES`), and allocation bombs (`SCRIPT_HEAP_BYTES`) fail closed with `ErrorTier::Medium` (`Subsystem::Script`) without crashing the host or sandboxed workers.
+- **Worker Parity:** Sandboxed content workers execute `<script>` and produce bit-for-bit identical PNG outputs compared to the in-process pipeline.
+- **Zero Additional Dependencies & Unchanged `unsafe` Boundary:** `0` new external crates in `Cargo.lock` and `0` new `unsafe` blocks (`15` of `16` crates `#![forbid(unsafe_code)]`).

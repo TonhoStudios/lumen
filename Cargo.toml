@@ -15,11 +15,12 @@ members = [
     "crates/lumen-window",
     "crates/lumen-net",
     "crates/lumen-engine",
+    "crates/lumen-script",
     "crates/lumen-cli",
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
 license = "Apache-2.0"
 

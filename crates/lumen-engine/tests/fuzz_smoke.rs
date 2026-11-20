@@ -10,8 +10,8 @@ use lumen_display::{
 };
 use lumen_engine::{
     enforce_sandbox_filesystem_access, enforce_sandbox_gpu_window_access,
-    enforce_sandbox_network_access, render_url_to_png, NavigatorSession, RenderOptions,
-    SandboxPolicy, ScopedSandboxGuard,
+    enforce_sandbox_network_access, render_html_to_png, render_url_to_png, NavigatorSession,
+    RenderOptions, SandboxPolicy, ScopedSandboxGuard, ScriptEventKind,
 };
 use lumen_error::{ErrorTier, ScopedThreadLogDir};
 use lumen_font::Font;
@@ -618,4 +618,90 @@ fn fuzz_os_ipc_stream_and_sandbox_smoke() {
     let http_url_err = render_url_to_png("http://127.0.0.1:1/test", &opts)
         .expect_err("must block http:// in sandbox");
     assert_eq!(http_url_err.code, "SANDBOX_NETWORK_DENIED");
+}
+
+#[test]
+fn fuzz_script_lexer_parser_vm_and_dom_bindings_smoke() {
+    let _log_scope = ScopedThreadLogDir::new_temp("fuzz_smoke_script");
+    let limits = ResourceLimits::strict_for_tests();
+    let mut rng = XorShift64::new(FIXED_SEED ^ 0x5C41_F700_0000_0006);
+    let opts = RenderOptions {
+        width: 120,
+        height: 80,
+        limits,
+    };
+
+    let base_html = r###"<!doctype html><html><body style="margin:0"><div id="target" class="box">Seed</div></body></html>"###;
+    let mut session = NavigatorSession::new(opts);
+    let _ = session.load_html_with_images(base_html, HashMap::new());
+    let root_id = parse_html(base_html, &limits)
+        .expect("parse base HTML")
+        .document
+        .root();
+
+    for iter in 0..ITERATIONS {
+        let script = match iter % 6 {
+            0 => "while (true) {}".to_string(),
+            1 => "function boom(n) { return boom(n + 1); } boom(0);".to_string(),
+            2 => {
+                // Deeply nested expressions and calls hitting ScriptCallDepth or syntax caps.
+                let depth = 1 + rng.next_usize(48);
+                let mut s = "(".repeat(depth);
+                s.push('1');
+                s.push_str(&")".repeat(depth));
+                s.push(';');
+                s
+            }
+            3 => {
+                // Heap growth stress via repeated string concatenation and array pushes.
+                "let s = \"aaaa\"; let a = []; for (let i = 0; i < 6000; i++) { s = s + s; a.push(s); }"
+                    .to_string()
+            }
+            4 => {
+                // Arbitrary fuzzed tokens mixing script keywords, selectors, and control bytes.
+                const TOKENS: [&str; 12] = [
+                    "let ",
+                    "const ",
+                    "function ",
+                    "=> ",
+                    "document.getElementById(\"target\")",
+                    ".classList.toggle(\"on\")",
+                    ".style.width = \"20px\"",
+                    ";",
+                    "(",
+                    ")",
+                    "{",
+                    "}",
+                ];
+                let count = 4 + rng.next_usize(36);
+                let mut s = String::new();
+                for _ in 0..count {
+                    if rng.next_usize(5) == 0 {
+                        let ch = char::from(32 + (rng.next_byte() % 95));
+                        s.push(ch);
+                    } else {
+                        s.push_str(TOKENS[rng.next_usize(TOKENS.len())]);
+                    }
+                }
+                s
+            }
+            _ => {
+                // Arbitrary pseudo-random script bytes converted lossily into UTF-8.
+                let len = rng.next_usize(180);
+                let mut bytes = Vec::with_capacity(len);
+                for _ in 0..len {
+                    bytes.push(rng.next_byte());
+                }
+                String::from_utf8_lossy(&bytes).into_owned()
+            }
+        };
+
+        let _ = session.eval_script(&script);
+        let _ = session.dispatch_dom_event(root_id, ScriptEventKind::Click, None);
+
+        let wrapped = format!(
+            "<html><body><div id=\"target\" class=\"box\"></div><script>{script}</script></body></html>"
+        );
+        let _ = render_html_to_png(&wrapped, &opts);
+    }
 }

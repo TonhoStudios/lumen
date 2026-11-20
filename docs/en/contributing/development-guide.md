@@ -28,7 +28,7 @@ Manual CI runs (`workflow_dispatch`) execute on both `ubuntu-latest` and `window
 1. Formatting (`cargo fmt --check`)
 2. Zero warnings under `cargo clippy --workspace --all-targets -- -D warnings`
 3. Passing unit and integration tests (`cargo test --workspace`)
-4. **Dependency Isolation Gate (M3–M5):** `cargo metadata --format-version 1 --locked` and `Cargo.lock` verify that all `14` non-network workspace crates declare `0` direct external dependencies, core/content/IPC/window crates have `0` transitive external dependencies, and external TLS crates (`rustls` and `webpki-roots` plus their locked transitive graph) enter strictly through `lumen-net`.
+4. **Dependency Isolation Gate (M3–M6):** `cargo metadata --format-version 1 --locked` and `Cargo.lock` verify that all `15` non-network workspace crates declare `0` direct external dependencies, core/content/script/IPC/window crates have `0` transitive external dependencies, and external TLS crates (`rustls` and `webpki-roots` plus their locked transitive graph) enter strictly through `lumen-net`.
 5. **Release Binary Size Gate:** `lumen-cli` release executable strictly `< 8 MB` (`8,388,608` bytes) on both Linux and Windows.
 
 ---
@@ -39,14 +39,14 @@ Manual CI runs (`workflow_dispatch`) execute on both `ubuntu-latest` and `window
 - **Error Log Isolation:** Whenever testing code paths that emit `lumen-error` records, redirect thread-local logs to a self-cleaning temporary directory using `lumen_error::ScopedThreadLogDir::new_temp("...")` and use `lumen_limits::ResourceLimits::strict_for_tests()` where appropriate.
 - **Headless Window Testing:** Automated tests exercising host window loops should target `lumen_window::HeadlessWindow` rather than requiring a live desktop display server.
 - **Untrusted Input Coverage:** Every bug fix and parser/decoder/layout/network/IPC feature must include unit tests covering valid inputs, malformed inputs, and resource-limit rejections.
-- **Compliance with Four-Tier Logging:** All new or modified error paths must record failures through `lumen-error` at the appropriate `ErrorTier` (`Critical`, `High`, `Medium`, `Low`) and `Subsystem` (including `Image`, `Window`, and `Net`) with zero unsanitized secrets, tokens, cookies, or URL credentials.
+- **Compliance with Four-Tier Logging:** All new or modified error paths must record failures through `lumen-error` at the appropriate `ErrorTier` (`Critical`, `High`, `Medium`, `Low`) and `Subsystem` (including `Image`, `Window`, `Net`, and `Script`) with zero unsanitized secrets, tokens, cookies, or URL credentials.
 
 ---
 
 ## 3. Code Organization, `unsafe` Audit & Cross-Platform Compatibility
 
 - Keep the repository root clean; place implementation modules inside dedicated crates under `crates/`.
-- Enforce `#![forbid(unsafe_code)]` across all `14` safe workspace crates (`lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-html`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-layout`, `lumen-display`, `lumen-raster-cpu`, `lumen-ipc`, `lumen-net`, `lumen-engine`, and `lumen-cli`).
+- Enforce `#![forbid(unsafe_code)]` across all `15` safe workspace crates (`lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-html`, `lumen-css`, `lumen-script`, `lumen-font`, `lumen-image`, `lumen-layout`, `lumen-display`, `lumen-raster-cpu`, `lumen-ipc`, `lumen-net`, `lumen-engine`, and `lumen-cli`).
 - **Mandatory `UNSAFE_AUDIT.md` Registration:** Any Lumen-authored OS-boundary `unsafe` block (currently confined strictly to the **Win32 FFI backend of `lumen-window`**, which sets `#![deny(unsafe_code)]` at the crate root) must have a local safety justification comment and be registered and audited in [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md) in the same change. Linux X11 windowing must remain 100% safe Rust over `UnixStream`, and external cryptographic primitives (`ring`) must remain isolated behind `lumen-net` and audited in [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md) & [`DEPENDENCIES.md`](../../../DEPENDENCIES.md).
 - Keep **Windows** and **Linux** compatibility intact across path handling, socket timeouts, environment resolution, and conditional `#[cfg(...)]` blocks.
 
@@ -63,14 +63,14 @@ Manual CI runs (`workflow_dispatch`) execute on both `ubuntu-latest` and `window
 ## 5. Changelog Policy (From Version `0.2.0` Onward)
 
 - **Initial Release (`0.1.0`):** Version `0.1.0` is the initial release and **has no changelog**.
-- **Later Releases (`0.2.0+`):** Every subsequent version maintains its own folder under `changelog/<version>/` (for example [`changelog/0.5.0/en.md`](../../../changelog/0.5.0/en.md) and [`changelog/0.5.0/pt-BR.md`](../../../changelog/0.5.0/pt-BR.md)) containing two synchronized files:
+- **Later Releases (`0.2.0+`):** Every subsequent version maintains its own folder under `changelog/<version>/` (for example [`changelog/0.6.0/en.md`](../../../changelog/0.6.0/en.md) and [`changelog/0.6.0/pt-BR.md`](../../../changelog/0.6.0/pt-BR.md)) containing two synchronized files:
   - `changelog/<version>/en.md` (English)
   - `changelog/<version>/pt-BR.md` (Brazilian Portuguese)
 - **Required Category Order:**
   - English (`en.md`): `New features`, `Improvements`, `Fixes`
   - Portuguese (`pt-BR.md`): `Novas funcionalidades`, `Melhorias`, `Correções`
 - Omit any category that has no entries.
-- Keep the in-progress or current release changelog (`changelog/0.5.0/en.md` and `changelog/0.5.0/pt-BR.md`, plus future releases) updated in both languages within the same change whenever introducing user-visible behavior or fixes. Never rewrite changelogs of already-released versions (such as `changelog/0.2.0/`, `changelog/0.3.0/`, and `changelog/0.4.0/`).
+- Keep the in-progress or current release changelog (`changelog/0.6.0/en.md` and `changelog/0.6.0/pt-BR.md`, plus future releases) updated in both languages within the same change whenever introducing user-visible behavior or fixes. Never rewrite changelogs of already-released versions (such as `changelog/0.2.0/`, `changelog/0.3.0/`, `changelog/0.4.0/`, and `changelog/0.5.0/`).
 
 ---
 

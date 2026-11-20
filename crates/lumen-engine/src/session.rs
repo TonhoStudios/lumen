@@ -15,13 +15,17 @@ use lumen_layout::{
 };
 use lumen_limits::{check_limit, LimitKind};
 use lumen_net::{CancellationToken, ParsedUrl, UrlScheme};
+use lumen_script::{ScriptContext, ScriptEvent, ScriptEventKind, ScriptValue};
 use lumen_window::{CursorIcon, KeyCode, MouseButton, WindowBackend, WindowEvent};
 
 use crate::net_loader::{
     has_http_scheme, has_non_http_blocked_scheme, load_assets_for_parsed_url,
     load_assets_from_local_path, resolve_safe_local_path, LoadedPageAssets,
 };
-use crate::{render_document_pipeline_with_state, RenderOptions, RenderOutput};
+use crate::{
+    render_document_pipeline_with_state, render_existing_document_with_state, RenderOptions,
+    RenderOutput,
+};
 
 #[derive(Debug, Clone)]
 struct HistoryEntry {
@@ -54,6 +58,8 @@ pub struct NavigatorSession {
     current_label: String,
     current_html: String,
     current_doc: Option<Document>,
+    script_ctx: Option<ScriptContext>,
+    document_warnings: Vec<LumenError>,
     external_stylesheets: HashMap<String, String>,
     images: HashMap<String, LayoutImage>,
     subresource_warnings: Vec<LumenError>,
@@ -89,6 +95,8 @@ impl NavigatorSession {
             current_label: String::new(),
             current_html: String::new(),
             current_doc: None,
+            script_ctx: None,
+            document_warnings: Vec::new(),
             external_stylesheets: HashMap::new(),
             images: HashMap::new(),
             subresource_warnings: Vec::new(),
@@ -240,25 +248,74 @@ impl NavigatorSession {
     }
 
     /// Handles a primary mouse click at viewport coordinates `(viewport_x, viewport_y)`.
-    /// Focuses/toggles interactive form controls or navigates `<a href="...">` links.
+    /// Dispatches a bubbling DOM `click` event, focuses/toggles interactive form controls,
+    /// navigates `<a href="...">` links unless `event.preventDefault()` was called, and re-renders
+    /// when DOM or focus state changes.
     pub fn handle_click(&mut self, viewport_x: f32, viewport_y: f32) -> Result<bool, LumenError> {
-        let Some(hit) = self.hit_test_viewport(viewport_x, viewport_y) else {
-            if self.focused_node.take().is_some() {
-                let _ = self.render_current(true)?;
-            }
-            return Ok(false);
+        self.handle_click_inner(viewport_x, viewport_y, true)
+    }
+
+    /// Executes inline or ad-hoc JavaScript `source` against the live loaded document and
+    /// re-renders when the script mutates DOM structure, attributes, classes, or inline styles.
+    pub fn eval_script(&mut self, source: &str) -> Result<ScriptValue, LumenError> {
+        let (Some(doc), Some(ctx)) = (self.current_doc.as_mut(), self.script_ctx.as_mut()) else {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Engine,
+                "NO_DOCUMENT_LOADED",
+                "no document loaded in navigation session",
+            ));
         };
-        if let Some(control_id) = self.find_enclosing_focusable_control(hit.node_id) {
-            return self.activate_control_click(control_id, true);
+        ctx.clear_dom_mutated();
+        let value = ctx.eval_script(doc, source)?;
+        if source.contains(":hover") {
+            self.has_hover_rules = true;
         }
-        if let Some(href) = hit.link_href {
-            self.navigate_href(&href)?;
-            return Ok(true);
-        }
-        if self.focused_node.take().is_some() {
+        if ctx.dom_mutated() {
+            ctx.clear_dom_mutated();
             let _ = self.render_current(true)?;
         }
-        Ok(false)
+        Ok(value)
+    }
+
+    /// Dispatches a synthetic DOM event of `kind` targeting `target` and re-renders when event
+    /// listeners mutate the live DOM. Returns `true` if `preventDefault()` was not called.
+    pub fn dispatch_dom_event(
+        &mut self,
+        target: NodeId,
+        kind: ScriptEventKind,
+        key: Option<&str>,
+    ) -> Result<bool, LumenError> {
+        let (Some(doc), Some(ctx)) = (self.current_doc.as_mut(), self.script_ctx.as_mut()) else {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Engine,
+                "NO_DOCUMENT_LOADED",
+                "no document loaded in navigation session",
+            ));
+        };
+        ctx.clear_dom_mutated();
+        let event = ScriptEvent {
+            kind,
+            target,
+            key: key.map(str::to_owned),
+            value: None,
+        };
+        let default_prevented = ctx.dispatch_event(doc, &event)?;
+        if ctx.dom_mutated() {
+            ctx.clear_dom_mutated();
+            let _ = self.render_current(true)?;
+        }
+        Ok(!default_prevented)
+    }
+
+    /// Returns messages emitted via `console.log`/`console.warn`/`console.error` in the active
+    /// page's script context.
+    #[must_use]
+    pub fn console_logs(&self) -> &[String] {
+        self.script_ctx
+            .as_ref()
+            .map_or(&[], ScriptContext::console_logs)
     }
 
     /// Returns the currently focused [`NodeId`], if any.
@@ -274,7 +331,7 @@ impl NavigatorSession {
     }
 
     /// Moves focus explicitly to `node_id` (or clears focus when `None`), dispatching
-    /// `HostToContent::FocusNode` over IPC and re-rendering.
+    /// `HostToContent::FocusNode` over IPC, firing DOM `focus` when targeting an element, and re-rendering.
     pub fn focus_node(&mut self, node_id: Option<NodeId>) -> Result<bool, LumenError> {
         let valid_target = match (node_id, self.current_doc.as_ref()) {
             (Some(id), Some(doc)) if is_focusable_element(doc, id) => Some(id),
@@ -288,6 +345,14 @@ impl NavigatorSession {
             node_id: valid_target.map(|id| id.0),
         })?;
         self.focused_node = valid_target;
+        if let Some(target) = valid_target {
+            let _ = self.dispatch_ui_event(&ScriptEvent {
+                kind: ScriptEventKind::Focus,
+                target,
+                key: None,
+                value: None,
+            });
+        }
         let _ = self.render_current(false)?;
         Ok(true)
     }
@@ -412,23 +477,11 @@ impl NavigatorSession {
                 }
                 WindowEvent::MouseDown { x, y, button } => match button {
                     MouseButton::Left => {
-                        if let Some(hit) = self.hit_test_viewport(x, y) {
-                            if let Some(control_id) =
-                                self.find_enclosing_focusable_control(hit.node_id)
-                            {
-                                if self.activate_control_click(control_id, false)? {
-                                    needs_rerender = false;
-                                    dirty_present = true;
-                                }
-                            } else if let Some(href) = hit.link_href {
-                                self.navigate_href_with_png(&href, false)?;
-                                needs_rerender = false;
-                                dirty_present = true;
-                            } else if self.focused_node.take().is_some() {
-                                needs_rerender = true;
-                            }
-                        } else if self.focused_node.take().is_some() {
-                            needs_rerender = true;
+                        let prev_focus = self.focused_node;
+                        if self.handle_click_inner(x, y, false)? || prev_focus != self.focused_node
+                        {
+                            needs_rerender = false;
+                            dirty_present = true;
                         }
                     }
                     MouseButton::Back => {
@@ -459,6 +512,20 @@ impl NavigatorSession {
                     }
                 }
                 WindowEvent::KeyDown { key, alt } => {
+                    if let Some(target) = self
+                        .focused_node
+                        .or_else(|| self.current_doc.as_ref().map(Document::root))
+                    {
+                        let (_, key_mutated) = self.dispatch_ui_event(&ScriptEvent {
+                            kind: ScriptEventKind::KeyDown,
+                            target,
+                            key: Some(key_code_name(key).to_string()),
+                            value: None,
+                        });
+                        if key_mutated {
+                            needs_rerender = true;
+                        }
+                    }
                     let page_step = (self.options.height as f32 * 0.85).max(40.0);
                     match key {
                         KeyCode::Down => {
@@ -700,10 +767,6 @@ impl NavigatorSession {
         self.scroll.scroll_y = self.scroll.scroll_y.clamp(0.0, max_y);
     }
 
-    fn navigate_href(&mut self, href: &str) -> Result<(), LumenError> {
-        self.navigate_href_with_png(href, true)
-    }
-
     fn navigate_href_with_png(&mut self, href: &str, include_png: bool) -> Result<(), LumenError> {
         let trimmed = href.trim();
         if trimmed.is_empty() {
@@ -901,7 +964,7 @@ impl NavigatorSession {
             checked_overrides: entry.checked_overrides.clone(),
             scroll_offsets: entry.container_scrolls.clone(),
         };
-        let (output, doc) = render_document_pipeline_with_state(
+        let (output, doc, script_ctx) = render_document_pipeline_with_state(
             &entry.html,
             &entry.external_stylesheets,
             &entry.images,
@@ -931,7 +994,9 @@ impl NavigatorSession {
         self.form_values = entry.form_values;
         self.checked_overrides = entry.checked_overrides;
         self.container_scrolls = entry.container_scrolls;
+        self.document_warnings = output.warnings.clone();
         self.current_doc = Some(doc);
+        self.script_ctx = Some(script_ctx);
         self.last_output = Some(output);
         self.clamp_scroll();
         Ok(self
@@ -941,28 +1006,27 @@ impl NavigatorSession {
     }
 
     fn render_current(&mut self, include_png: bool) -> Result<&RenderOutput, LumenError> {
-        if self.last_output.is_none() {
+        let Some(doc) = self.current_doc.as_ref() else {
             return Err(record(
                 ErrorTier::Medium,
                 Subsystem::Engine,
                 "NO_DOCUMENT_LOADED",
                 "no document loaded in navigation session",
             ));
-        }
+        };
         let css_state = self.css_interaction_state();
         let layout_state = self.layout_interaction_state();
-        let (output, doc) = render_document_pipeline_with_state(
-            &self.current_html,
+        let output = render_existing_document_with_state(
+            doc,
             &self.external_stylesheets,
             &self.images,
-            &self.subresource_warnings,
+            &self.document_warnings,
             self.scroll,
             &css_state,
             &layout_state,
             &self.options,
             include_png,
         )?;
-        self.current_doc = Some(doc);
         self.last_output = Some(output);
         Ok(self
             .last_output
@@ -1009,25 +1073,106 @@ impl NavigatorSession {
         None
     }
 
+    fn dispatch_ui_event(&mut self, event: &ScriptEvent) -> (bool, bool) {
+        let (Some(doc), Some(ctx)) = (self.current_doc.as_mut(), self.script_ctx.as_mut()) else {
+            return (true, false);
+        };
+        ctx.clear_dom_mutated();
+        let not_prevented = match ctx.dispatch_event(doc, event) {
+            Ok(default_prevented) => !default_prevented,
+            Err(err) => {
+                if self.document_warnings.len() < 256 {
+                    self.document_warnings.push(err);
+                }
+                true
+            }
+        };
+        let mutated = ctx.dom_mutated();
+        ctx.clear_dom_mutated();
+        (not_prevented, mutated)
+    }
+
+    fn handle_click_inner(
+        &mut self,
+        viewport_x: f32,
+        viewport_y: f32,
+        include_png: bool,
+    ) -> Result<bool, LumenError> {
+        let Some(hit) = self.hit_test_viewport(viewport_x, viewport_y) else {
+            if self.focused_node.take().is_some() {
+                let _ = self.render_current(include_png)?;
+            }
+            return Ok(false);
+        };
+        let (not_prevented, dom_mutated) = self.dispatch_ui_event(&ScriptEvent {
+            kind: ScriptEventKind::Click,
+            target: hit.node_id,
+            key: None,
+            value: None,
+        });
+        if let Some(control_id) = self.find_enclosing_focusable_control(hit.node_id) {
+            let activated = self.activate_control_click(control_id, not_prevented, include_png)?;
+            return Ok(activated || dom_mutated);
+        }
+        if not_prevented {
+            if let Some(href) = hit.link_href {
+                self.navigate_href_with_png(&href, include_png)?;
+                return Ok(true);
+            }
+        }
+        if self.focused_node.take().is_some() || dom_mutated {
+            let _ = self.render_current(include_png)?;
+        }
+        Ok(dom_mutated)
+    }
+
     fn activate_control_click(
         &mut self,
         control_id: NodeId,
+        allow_default: bool,
         include_png: bool,
     ) -> Result<bool, LumenError> {
+        let prev_focus = self.focused_node;
         self.focused_node = Some(control_id);
         let _ = self.dispatch_ipc_control(&HostToContent::FocusNode {
             node_id: Some(control_id.0),
         });
-        if self
-            .current_doc
-            .as_ref()
-            .is_some_and(|doc| is_checkbox_element(doc, control_id))
+        if prev_focus != Some(control_id) {
+            let _ = self.dispatch_ui_event(&ScriptEvent {
+                kind: ScriptEventKind::Focus,
+                target: control_id,
+                key: None,
+                value: None,
+            });
+        }
+        if allow_default
+            && self
+                .current_doc
+                .as_ref()
+                .is_some_and(|doc| is_checkbox_element(doc, control_id))
         {
-            let next = !self.is_checkbox_checked(control_id);
-            self.checked_overrides.insert(control_id, next);
+            self.toggle_checkbox_and_notify(control_id);
         }
         let _ = self.render_current(include_png)?;
         Ok(true)
+    }
+
+    fn toggle_checkbox_and_notify(&mut self, control_id: NodeId) {
+        let next = !self.is_checkbox_checked(control_id);
+        self.checked_overrides.insert(control_id, next);
+        if let Some(doc) = self.current_doc.as_mut() {
+            if next {
+                let _ = doc.set_attribute(control_id, "checked", "");
+            } else {
+                let _ = doc.remove_attribute(control_id, "checked");
+            }
+        }
+        let _ = self.dispatch_ui_event(&ScriptEvent {
+            kind: ScriptEventKind::Change,
+            target: control_id,
+            key: None,
+            value: Some(if next { "true" } else { "false" }.to_string()),
+        });
     }
 
     fn cycle_focus_inner(&mut self, backwards: bool) -> Result<bool, LumenError> {
@@ -1058,6 +1203,16 @@ impl NavigatorSession {
         self.dispatch_ipc_control(&HostToContent::FocusNode {
             node_id: next.map(|id| id.0),
         })?;
+        if changed {
+            if let Some(target) = next {
+                let _ = self.dispatch_ui_event(&ScriptEvent {
+                    kind: ScriptEventKind::Focus,
+                    target,
+                    key: None,
+                    value: None,
+                });
+            }
+        }
         Ok(changed)
     }
 
@@ -1066,6 +1221,25 @@ impl NavigatorSession {
             return false;
         };
         is_editable_text_control(doc, focused)
+    }
+
+    fn sync_focused_text_change(&mut self, focused: NodeId, updated: &str) {
+        if let Some(doc) = self.current_doc.as_mut() {
+            if doc
+                .tag_name(focused)
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("textarea"))
+            {
+                let _ = doc.set_text_content(focused, updated);
+            } else {
+                let _ = doc.set_attribute(focused, "value", updated);
+            }
+        }
+        let _ = self.dispatch_ui_event(&ScriptEvent {
+            kind: ScriptEventKind::Input,
+            target: focused,
+            key: None,
+            value: Some(updated.to_string()),
+        });
     }
 
     fn append_text_char(&mut self, ch: char) -> bool {
@@ -1094,6 +1268,8 @@ impl NavigatorSession {
             return false;
         }
         entry.push(ch);
+        let updated = entry.clone();
+        self.sync_focused_text_change(focused, &updated);
         true
     }
 
@@ -1108,7 +1284,13 @@ impl NavigatorSession {
             .form_values
             .entry(focused)
             .or_insert_with(|| initial_control_text(doc, focused).unwrap_or_default());
-        entry.pop().is_some()
+        if entry.pop().is_some() {
+            let updated = entry.clone();
+            self.sync_focused_text_change(focused, &updated);
+            true
+        } else {
+            false
+        }
     }
 
     fn activate_focused_control(
@@ -1120,8 +1302,7 @@ impl NavigatorSession {
             return Ok(false);
         };
         if is_checkbox_element(doc, focused) {
-            let next = !self.is_checkbox_checked(focused);
-            self.checked_overrides.insert(focused, next);
+            self.toggle_checkbox_and_notify(focused);
             let _ = self.render_current(include_png)?;
             return Ok(true);
         }
@@ -1285,4 +1466,22 @@ fn push_bounded_history(stack: &mut Vec<HistoryEntry>, entry: HistoryEntry, max_
         stack.remove(0);
     }
     stack.push(entry);
+}
+
+fn key_code_name(key: KeyCode) -> &'static str {
+    match key {
+        KeyCode::Up => "ArrowUp",
+        KeyCode::Down => "ArrowDown",
+        KeyCode::Left => "ArrowLeft",
+        KeyCode::Right => "ArrowRight",
+        KeyCode::PageUp => "PageUp",
+        KeyCode::PageDown => "PageDown",
+        KeyCode::Home => "Home",
+        KeyCode::End => "End",
+        KeyCode::Tab => "Tab",
+        KeyCode::Enter => "Enter",
+        KeyCode::Space => " ",
+        KeyCode::Backspace => "Backspace",
+        KeyCode::Escape => "Escape",
+    }
 }

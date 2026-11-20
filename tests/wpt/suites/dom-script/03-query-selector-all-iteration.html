@@ -1,0 +1,22 @@
+<!doctype html>
+<html>
+<head>
+  <style>
+    body { margin: 0; background-color: #ffffff; }
+    .tile { width: 60px; height: 50px; background-color: #94a3b8; color: #ffffff; margin-bottom: 10px; }
+  </style>
+</head>
+<body>
+  <div class="tile">1</div>
+  <div class="tile">2</div>
+  <div class="tile">3</div>
+  <script>
+    const tiles = document.querySelectorAll(".tile");
+    const colors = ["#ef4444", "#16a34a", "#2563eb"];
+    for (let i = 0; i < tiles.length; i++) {
+      tiles[i].style.backgroundColor = colors[i];
+      tiles[i].style.width = `${(i + 1) * 80}px`;
+    }
+  </script>
+</body>
+</html>

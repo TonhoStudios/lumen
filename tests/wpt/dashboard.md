@@ -1,6 +1,6 @@
-# Lumen WPT Non-JS Reftest Conformance Dashboard (`v0.5.0`)
+# Lumen WPT Non-JS Reftest Conformance Dashboard (`v0.6.0`)
 
-- **Overall Pass Rate:** `25/25` (`100.00%`)
+- **Overall Pass Rate:** `30/30` (`100.00%`)
 - **Viewport:** `400x300` RGBA8 deterministic CPU rasterization
 
 ## Pass Rate by Specification Area
@@ -12,6 +12,7 @@
 | `css/css-flexbox` | 5 | 5 | `100.00%` |
 | `css/css-grid` | 5 | 5 | `100.00%` |
 | `css/selectors` | 5 | 5 | `100.00%` |
+| `dom/nodes` | 5 | 5 | `100.00%` |
 
 ## Individual Cases
 
@@ -42,3 +43,8 @@
 | `css/selectors` | `03-attribute-selectors` | PASS | 0 / 120000 | `0xf535f9c11a1557e5` | `0xf535f9c11a1557e5` |
 | `css/selectors` | `04-structural-pseudo-classes` | PASS | 0 / 120000 | `0x11eea27293934462` | `0x11eea27293934462` |
 | `css/selectors` | `05-specificity-and-z-index` | PASS | 0 / 120000 | `0x5cf4d7ffffe9f6a5` | `0x5cf4d7ffffe9f6a5` |
+| `dom/nodes` | `01-get-element-by-id-text-and-style` | PASS | 0 / 120000 | `0x54c82743102071d5` | `0x54c82743102071d5` |
+| `dom/nodes` | `02-class-list-add-remove-toggle` | PASS | 0 / 120000 | `0x0782452712be9b25` | `0x0782452712be9b25` |
+| `dom/nodes` | `03-query-selector-all-iteration` | PASS | 0 / 120000 | `0x63307a154c6b41dd` | `0x63307a154c6b41dd` |
+| `dom/nodes` | `04-create-element-and-append-child` | PASS | 0 / 120000 | `0x07334c9a235f1d38` | `0x07334c9a235f1d38` |
+| `dom/nodes` | `05-script-fuel-limit-recovery` | PASS | 0 / 120000 | `0xbf62c1ff8b853e09` | `0xbf62c1ff8b853e09` |

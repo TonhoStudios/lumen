@@ -10,8 +10,8 @@ const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n
 const MAX_DEFLATE_STORED_BLOCK: usize = 65_535;
 const MOD_ADLER: u32 = 65_521;
 
-const CRC32_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
+const CRC32_SLICE8: [[u32; 256]; 8] = {
+    let mut tables = [[0u32; 256]; 8];
     let mut n = 0usize;
     while n < 256 {
         let mut c = n as u32;
@@ -24,10 +24,20 @@ const CRC32_TABLE: [u32; 256] = {
             }
             k += 1;
         }
-        table[n] = c;
+        tables[0][n] = c;
         n += 1;
     }
-    table
+    let mut t = 1usize;
+    while t < 8 {
+        let mut i = 0usize;
+        while i < 256 {
+            let prev = tables[t - 1][i];
+            tables[t][i] = tables[0][(prev & 0xFF) as usize] ^ (prev >> 8);
+            i += 1;
+        }
+        t += 1;
+    }
+    tables
 };
 
 /// Encodes an RGBA8 [`Framebuffer`] into a standard PNG byte stream using
@@ -538,8 +548,20 @@ fn crc32_chunk(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
 }
 
 fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
-    for &b in data {
-        crc = CRC32_TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
+    let mut chunks = data.chunks_exact(8);
+    for chunk in &mut chunks {
+        let c = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        crc = CRC32_SLICE8[7][(c & 0xFF) as usize]
+            ^ CRC32_SLICE8[6][((c >> 8) & 0xFF) as usize]
+            ^ CRC32_SLICE8[5][((c >> 16) & 0xFF) as usize]
+            ^ CRC32_SLICE8[4][(c >> 24) as usize]
+            ^ CRC32_SLICE8[3][usize::from(chunk[4])]
+            ^ CRC32_SLICE8[2][usize::from(chunk[5])]
+            ^ CRC32_SLICE8[1][usize::from(chunk[6])]
+            ^ CRC32_SLICE8[0][usize::from(chunk[7])];
+    }
+    for &b in chunks.remainder() {
+        crc = CRC32_SLICE8[0][((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
     }
     crc
 }

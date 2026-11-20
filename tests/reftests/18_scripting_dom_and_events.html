@@ -1,0 +1,42 @@
+<!doctype html>
+<html>
+<head>
+  <style>
+    body { margin: 0; background-color: #f8fafc; }
+    #row { display: flex; width: 320px; height: 60px; }
+    #banner { width: 220px; height: 60px; background-color: #ef4444; color: #ffffff; }
+    .chip { width: 80px; height: 60px; background-color: #f59e0b; color: #0f172a; }
+    #status-box { width: 220px; height: 60px; background-color: #ef4444; color: #ffffff; }
+    #action-btn { display: block; width: 180px; height: 50px; border: 0; padding: 0; background-color: #0284c7; color: #ffffff; }
+  </style>
+</head>
+<body>
+  <div id="row">
+    <div id="banner">Boot</div>
+  </div>
+  <div id="status-box">Idle</div>
+  <button id="action-btn">Trigger</button>
+  <script>
+    const setTheme = (el, color, label) => {
+      el.style.backgroundColor = color;
+      el.textContent = label;
+    };
+
+    const banner = document.getElementById("banner");
+    setTheme(banner, "#2563eb", "Ready");
+
+    const row = document.getElementById("row");
+    const chip = document.createElement("div");
+    chip.classList.add("chip");
+    chip.appendChild(document.createTextNode("OK"));
+    row.appendChild(chip);
+
+    const status = document.getElementById("status-box");
+    const btn = document.getElementById("action-btn");
+    btn.addEventListener("click", (ev) => {
+      setTheme(status, "#22c55e", `Active:${ev.type}`);
+      console.log("clicked!");
+    });
+  </script>
+</body>
+</html>

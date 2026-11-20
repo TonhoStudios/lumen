@@ -1,17 +1,17 @@
 # Security Model: Resource Limits & Four-Tier Error Logging
 
-Lumen treats all document inputs, stylesheets, fonts, images, network responses, and cross-process frames as untrusted. Security rests on three interlocking pillars: memory safety with strictly isolated OS-boundary `unsafe` (`14` of `15` crates `#![forbid(unsafe_code)]`, audited in [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md)), explicit resource budgets (`lumen-limits`), and sanitized four-tier error persistence (`lumen-error`).
+Lumen treats all document inputs, stylesheets, scripts, fonts, images, network responses, and cross-process frames as untrusted. Security rests on three interlocking pillars: memory safety with strictly isolated OS-boundary `unsafe` (`15` of `16` crates `#![forbid(unsafe_code)]`, audited in [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md)), explicit resource budgets (`lumen-limits`), and sanitized four-tier error persistence (`lumen-error`).
 
 ---
 
 ## 1. Isolated `unsafe` Policy & `UNSAFE_AUDIT.md`
 
 - `[workspace.lints.rust]` sets `unsafe_code = "forbid"` in `Cargo.toml`.
-- **`14` of the `15` workspace crates** enforce `#![forbid(unsafe_code)]` at their crate root: `lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-html`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-layout`, `lumen-display`, `lumen-raster-cpu`, `lumen-ipc`, `lumen-net`, `lumen-engine`, and `lumen-cli`.
-- Binary table parsing (`lumen-font`), image decoding (`lumen-image`), HTML/CSS tokenization (`lumen-html`, `lumen-css`), arena indexing (`lumen-dom`), rasterization (`lumen-raster-cpu`), HTTP/1.1 framing and URL/origin policy (`lumen-net`), and IPC framing (`lumen-ipc`) rely exclusively on bounds-checked safe Rust slices and checked arithmetic.
+- **`15` of the `16` workspace crates** enforce `#![forbid(unsafe_code)]` at their crate root: `lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-html`, `lumen-css`, `lumen-script`, `lumen-font`, `lumen-image`, `lumen-layout`, `lumen-display`, `lumen-raster-cpu`, `lumen-ipc`, `lumen-net`, `lumen-engine`, and `lumen-cli`.
+- Binary table parsing (`lumen-font`), image decoding (`lumen-image`), HTML/CSS tokenization (`lumen-html`, `lumen-css`), bounded script evaluation (`lumen-script`), arena indexing (`lumen-dom`), rasterization (`lumen-raster-cpu`), HTTP/1.1 framing and URL/origin policy (`lumen-net`), and IPC framing (`lumen-ipc`) rely exclusively on bounds-checked safe Rust slices and checked arithmetic.
 - All Lumen-authored `unsafe` code in the repository is confined exclusively to the **Win32 FFI backend of `lumen-window`** (which sets `#![deny(unsafe_code)]` at the crate root and requires explicit safety comments on every block) and is tracked in [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md).
 - On Linux, `lumen-window`'s X11 backend communicates over `std::os::unix::net::UnixStream` in **100% safe Rust** (`0` `unsafe` blocks), and `HeadlessWindow` is likewise 100% safe Rust.
-- External TLS cryptographic primitives (`ring` via `rustls` and `webpki-roots`) reside strictly behind the `lumen-net` network boundary and are never linked into core content crates (`lumen-html`, `lumen-dom`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-layout`).
+- External TLS cryptographic primitives (`ring` via `rustls` and `webpki-roots`) reside strictly behind the `lumen-net` network boundary and are never linked into core content crates (`lumen-html`, `lumen-dom`, `lumen-css`, `lumen-script`, `lumen-font`, `lumen-image`, `lumen-layout`).
 
 ---
 
@@ -66,12 +66,17 @@ Lumen treats all document inputs, stylesheets, fonts, images, network responses,
 | `max_worker_restarts` | `WORKER_RESTARTS` | `4` | `2` |
 | `worker_timeout_ms` | *— (timeout)* | `5,000` ms | `1,000` ms |
 | `max_sandbox_memory_bytes` | `SANDBOX_MEMORY_BYTES` | 48 MiB (`50,331,648`) | 8 MiB (`8,388,608`) |
+| `max_script_bytes` | `SCRIPT_BYTES` | 512 KiB (`524,288`) | 16 KiB (`16,384`) |
+| `max_script_steps` | `SCRIPT_STEPS` | `50,000` | `4,096` |
+| `max_script_call_depth` | `SCRIPT_CALL_DEPTH` | `64` | `16` |
+| `max_script_heap_bytes` | `SCRIPT_HEAP_BYTES` | 8 MiB (`8,388,608`) | 256 KiB (`262,144`) |
 
 - `ResourceLimits::validate_framebuffer_dimensions(width, height)` uses checked multiplication (`checked_mul`) before checking `max_framebuffer_bytes` so crafted dimensions cannot wrap `usize`.
 - `ResourceLimits::validate_image_dimensions(width, height)` rejects zero-sized dimensions (`ImageWidth` / `ImageHeight`), checks `max_image_width` and `max_image_height`, and validates `width * height * 4` via `checked_mul` against `max_image_bytes` before allocating RGBA image pixel buffers.
-- `BudgetCounter` tracks incremental usage (such as `LayoutSteps`, `GridTracks`, `AccessibilityNodes`, HTTP response headers/bodies, and document subresources) with `saturating_add`, returning a `LimitViolation` without overflowing or mutating state past the cap.
+- `BudgetCounter` tracks incremental usage (such as `LayoutSteps`, `GridTracks`, `AccessibilityNodes`, `ScriptSteps`, HTTP response headers/bodies, and document subresources) with `saturating_add`, returning a `LimitViolation` without overflowing or mutating state past the cap.
 - `max_grid_tracks` bounds CSS Grid track definitions per axis (`grid-template-columns` / `grid-template-rows`), `max_accessibility_nodes` caps semantic nodes exported by `build_accessibility_tree`, and `max_form_text_bytes` caps UTF-8 text buffers in interactive form controls and `HostToContent::TextInput` edits.
 - `max_worker_restarts` limits automatic respawns of crashed sandboxed workers in `SandboxSupervisor`, `worker_timeout_ms` bounds worker startup and IPC frame waits, and `max_sandbox_memory_bytes` caps sandboxed content-worker budgets alongside `set_sandbox_log_sink_enabled(false)`.
+- `max_script_bytes`, `max_script_steps`, `max_script_call_depth`, and `max_script_heap_bytes` enforce fail-closed source size, fuel stepping, recursion/AST nesting, and dynamic VM value allocation ceilings inside `lumen-script`.
 - `max_http_body_bytes` caps both raw compressed HTTP response payloads and `gzip`/`deflate`-decompressed output bytes in `lumen-net`.
 
 ---
@@ -86,7 +91,7 @@ Every runtime error, limit breach, subsystem degradation, and unhandled panic is
 | :--- | :--- | :--- |
 | `Critical` | `critical.jsonl` | Process crashes, unhandled panics (`install_panic_hook`), sandbox/IPC initialization failures, GPU/window initialization failures (`window`), unrecoverable startup errors |
 | `High` | `high.jsonl` | Core pipeline failures: corrupted or oversized IPC frames (`ipc`), content-process crash/recovery failure, TLS certificate or origin-policy security violations (`net`), critical resource-limit breaches |
-| `Medium` | `medium.jsonl` | Recoverable subsystem degradation: malformed HTML/CSS/font/image rejected by limits (`image`), window presentation/event degradation (`window`), HTTP request timeout, redirect cap, or body/header budget rejection (`net`), non-fatal rendering fallback |
+| `Medium` | `medium.jsonl` | Recoverable subsystem degradation: malformed HTML/CSS/font/image rejected by limits (`image`), script syntax, runtime, or budget rejections (`script`), window presentation/event degradation (`window`), HTTP request timeout, redirect cap, or body/header budget rejection (`net`), non-fatal rendering fallback |
 | `Low` | `low.jsonl` | Minor non-critical events: ignored unknown CSS properties or rules, optional metadata errors, silent background check failures |
 
 ### Storage Locations (`default_log_dir`)
@@ -106,7 +111,7 @@ Each entry written by `ErrorLogger::write_error` is a single JSON object termina
 {"timestamp_ms":1700000000000,"tier":"high","subsystem":"ipc","code":"IPC_FRAME_BYTES","message":"resource limit IPC_FRAME_BYTES exceeded: attempted 20971520 (limit 16777216)"}
 ```
 
-Supported `Subsystem` tags: `limits`, `dom`, `html`, `css`, `font`, `layout`, `display`, `raster_cpu`, `ipc`, `image`, `window`, `net`, `engine`, `cli`.
+Supported `Subsystem` tags: `limits`, `dom`, `html`, `css`, `script`, `font`, `layout`, `display`, `raster_cpu`, `ipc`, `image`, `window`, `net`, `engine`, `cli`.
 
 ---
 

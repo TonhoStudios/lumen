@@ -1,17 +1,17 @@
 # Modelo de Segurança: Limites de Recursos e Log de Erros em Quatro Níveis
 
-O Lumen trata todas as entradas de documentos, folhas de estilos, fontes, imagens, respostas de rede e quadros entre processos como não confiáveis. A segurança apoia-se em três pilares integrados: segurança de memória com `unsafe` estritamente isolado na fronteira do SO (`14` de `15` crates com `#![forbid(unsafe_code)]`, auditado em [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md)), orçamentos explícitos de recursos (`lumen-limits`) e persistência sanitizada de erros em quatro níveis (`lumen-error`).
+O Lumen trata todas as entradas de documentos, folhas de estilos, scripts, fontes, imagens, respostas de rede e quadros entre processos como não confiáveis. A segurança apoia-se em três pilares integrados: segurança de memória com `unsafe` estritamente isolado na fronteira do SO (`15` de `16` crates com `#![forbid(unsafe_code)]`, auditado em [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md)), orçamentos explícitos de recursos (`lumen-limits`) e persistência sanitizada de erros em quatro níveis (`lumen-error`).
 
 ---
 
 ## 1. Política de Isolamento de `unsafe` e `UNSAFE_AUDIT.md`
 
 - `[workspace.lints.rust]` define `unsafe_code = "forbid"` em `Cargo.toml`.
-- **`14` dos `15` crates do workspace** aplicam `#![forbid(unsafe_code)]` na raiz do crate: `lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-html`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-layout`, `lumen-display`, `lumen-raster-cpu`, `lumen-ipc`, `lumen-net`, `lumen-engine` e `lumen-cli`.
-- Leitura de tabelas binárias (`lumen-font`), decodificação de imagens (`lumen-image`), tokenização HTML/CSS (`lumen-html`, `lumen-css`), indexação em arena (`lumen-dom`), rasterização (`lumen-raster-cpu`), enquadramento HTTP/1.1 e política de URL/origem (`lumen-net`) e enquadramento IPC (`lumen-ipc`) utilizam exclusivamente slices seguros verificados em limites e aritmética checada.
+- **`15` dos `16` crates do workspace** aplicam `#![forbid(unsafe_code)]` na raiz do crate: `lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-html`, `lumen-css`, `lumen-script`, `lumen-font`, `lumen-image`, `lumen-layout`, `lumen-display`, `lumen-raster-cpu`, `lumen-ipc`, `lumen-net`, `lumen-engine` e `lumen-cli`.
+- Leitura de tabelas binárias (`lumen-font`), decodificação de imagens (`lumen-image`), tokenização HTML/CSS (`lumen-html`, `lumen-css`), avaliação limitada de scripts (`lumen-script`), indexação em arena (`lumen-dom`), rasterização (`lumen-raster-cpu`), enquadramento HTTP/1.1 e política de URL/origem (`lumen-net`) e enquadramento IPC (`lumen-ipc`) utilizam exclusivamente slices seguros verificados em limites e aritmética checada.
 - Todo código `unsafe` escrito no repositório pelo Lumen fica confinado exclusivamente ao **backend FFI Win32 de `lumen-window`** (que define `#![deny(unsafe_code)]` na raiz do crate e exige comentários explícitos de segurança em cada bloco), sendo registrado e auditado em [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md).
 - No Linux, o backend X11 de `lumen-window` comunica-se por `std::os::unix::net::UnixStream` em **Rust 100% seguro** (`0` blocos `unsafe`), assim como `HeadlessWindow` também é 100% Rust seguro.
-- Primitivas criptográficas TLS externas (`ring` via `rustls` e `webpki-roots`) permanecem estritamente atrás da fronteira de rede de `lumen-net` e nunca são vinculadas aos crates centrais de conteúdo (`lumen-html`, `lumen-dom`, `lumen-css`, `lumen-font`, `lumen-image`, `lumen-layout`).
+- Primitivas criptográficas TLS externas (`ring` via `rustls` e `webpki-roots`) permanecem estritamente atrás da fronteira de rede de `lumen-net` e nunca são vinculadas aos crates centrais de conteúdo (`lumen-html`, `lumen-dom`, `lumen-css`, `lumen-script`, `lumen-font`, `lumen-image`, `lumen-layout`).
 
 ---
 
@@ -66,12 +66,17 @@ O Lumen trata todas as entradas de documentos, folhas de estilos, fontes, imagen
 | `max_worker_restarts` | `WORKER_RESTARTS` | `4` | `2` |
 | `worker_timeout_ms` | *— (timeout)* | `5.000` ms | `1.000` ms |
 | `max_sandbox_memory_bytes` | `SANDBOX_MEMORY_BYTES` | 48 MiB (`50.331.648`) | 8 MiB (`8.388.608`) |
+| `max_script_bytes` | `SCRIPT_BYTES` | 512 KiB (`524.288`) | 16 KiB (`16.384`) |
+| `max_script_steps` | `SCRIPT_STEPS` | `50.000` | `4.096` |
+| `max_script_call_depth` | `SCRIPT_CALL_DEPTH` | `64` | `16` |
+| `max_script_heap_bytes` | `SCRIPT_HEAP_BYTES` | 8 MiB (`8.388.608`) | 256 KiB (`262.144`) |
 
 - `ResourceLimits::validate_framebuffer_dimensions(width, height)` usa multiplicação verificada (`checked_mul`) antes de validar `max_framebuffer_bytes`, evitando que dimensões forjadas causem overflow em `usize`.
 - `ResourceLimits::validate_image_dimensions(width, height)` rejeita dimensões nulas (`ImageWidth` / `ImageHeight`), valida contra `max_image_width` e `max_image_height` e checa `width * height * 4` via `checked_mul` contra `max_image_bytes` antes de alocar buffers RGBA de imagem.
-- `BudgetCounter` rastreia o consumo incremental (como `LayoutSteps`, `GridTracks`, `AccessibilityNodes`, cabeçalhos/corpos HTTP e subrecursos de documento) com `saturating_add`, retornando `LimitViolation` sem overflow e sem avançar o estado além do teto.
+- `BudgetCounter` rastreia o consumo incremental (como `LayoutSteps`, `GridTracks`, `AccessibilityNodes`, `ScriptSteps`, cabeçalhos/corpos HTTP e subrecursos de documento) com `saturating_add`, retornando `LimitViolation` sem overflow e sem avançar o estado além do teto.
 - `max_grid_tracks` limita definições de trilhas CSS Grid por eixo (`grid-template-columns` / `grid-template-rows`), `max_accessibility_nodes` limita os nós semânticos exportados por `build_accessibility_tree` e `max_form_text_bytes` limita buffers UTF-8 em controles interativos de formulário e edições via `HostToContent::TextInput`.
 - `max_worker_restarts` limita reinicializações automáticas de workers em sandbox após quedas no `SandboxSupervisor`, `worker_timeout_ms` limita inicialização e espera de quadros IPC e `max_sandbox_memory_bytes` limita os orçamentos dos workers isolados em conjunto com `set_sandbox_log_sink_enabled(false)`.
+- `max_script_bytes`, `max_script_steps`, `max_script_call_depth` e `max_script_heap_bytes` impõem tetos fail-closed de tamanho de código-fonte, passos de execução (fuel), profundidade de recursão/AST e alocações dinâmicas da VM em `lumen-script`.
 - `max_http_body_bytes` limita tanto payloads HTTP comprimidos brutos quanto os bytes descomprimidos via `gzip`/`deflate` em `lumen-net`.
 
 ---
@@ -86,7 +91,7 @@ Todo erro em tempo de execução, violação de limite, degradação de subsiste
 | :--- | :--- | :--- |
 | `Critical` | `critical.jsonl` | Quedas de processo, panics não tratados (`install_panic_hook`), falhas de inicialização de sandbox/IPC, falhas de inicialização de GPU/janela (`window`), erros irrecuperáveis de inicialização |
 | `High` | `high.jsonl` | Falhas centrais de pipeline: quadros IPC corrompidos ou acima do limite (`ipc`), falha de recuperação de queda de processo de conteúdo, violações de política de certificado TLS ou de origem (`net`), violações críticas de limite de recurso |
-| `Medium` | `medium.jsonl` | Degradação recuperável de subsistema: HTML/CSS/fonte/imagem malformado rejeitado pelos limites (`image`), degradação de apresentação/eventos de janela (`window`), timeout HTTP, teto de redirecionamentos ou rejeição por orçamento de cabeçalho/corpo (`net`), fallback não fatal de renderização |
+| `Medium` | `medium.jsonl` | Degradação recuperável de subsistema: HTML/CSS/fonte/imagem malformado rejeitado pelos limites (`image`), rejeições de sintaxe, runtime ou orçamento de script (`script`), degradação de apresentação/eventos de janela (`window`), timeout HTTP, teto de redirecionamentos ou rejeição por orçamento de cabeçalho/corpo (`net`), fallback não fatal de renderização |
 | `Low` | `low.jsonl` | Eventos menores não críticos: propriedades ou regras CSS desconhecidas ignoradas, falha em metadados opcionais, falha silenciosa em verificação em segundo plano |
 
 ### Locais de Armazenamento (`default_log_dir`)
@@ -106,7 +111,7 @@ Cada registro escrito por `ErrorLogger::write_error` é um objeto JSON compacto 
 {"timestamp_ms":1700000000000,"tier":"high","subsystem":"ipc","code":"IPC_FRAME_BYTES","message":"resource limit IPC_FRAME_BYTES exceeded: attempted 20971520 (limit 16777216)"}
 ```
 
-Identificadores válidos de `Subsystem`: `limits`, `dom`, `html`, `css`, `font`, `layout`, `display`, `raster_cpu`, `ipc`, `image`, `window`, `net`, `engine`, `cli`.
+Identificadores válidos de `Subsystem`: `limits`, `dom`, `html`, `css`, `script`, `font`, `layout`, `display`, `raster_cpu`, `ipc`, `image`, `window`, `net`, `engine`, `cli`.
 
 ---
 

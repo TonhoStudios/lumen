@@ -18,7 +18,7 @@ use lumen_engine::{
     render_url_to_png, run_wpt_suite, AccessibilityRole, NavigatorSession, RenderOptions,
     RenderOutput, SandboxSupervisor,
 };
-use lumen_error::{ErrorTier, ScopedThreadLogDir};
+use lumen_error::{ErrorTier, ScopedThreadLogDir, Subsystem};
 use lumen_html::parse_html;
 use lumen_image::{
     compress_raw_deflate_fixed, decode_image, encode_test_jpeg, encode_test_png_dynamic_huffman,
@@ -49,6 +49,7 @@ const HTML_14: &str = include_str!("../../../tests/reftests/14_scroll_and_links.
 const HTML_15: &str = include_str!("../../../tests/reftests/15_external_subresources.html");
 const HTML_16: &str = include_str!("../../../tests/reftests/16_grid_position_and_forms.html");
 const HTML_17: &str = include_str!("../../../tests/reftests/17_multisandbox_isolation.html");
+const HTML_18: &str = include_str!("../../../tests/reftests/18_scripting_dom_and_events.html");
 
 fn render_verified_deterministic(name: &str, html: &str) -> RenderOutput {
     let options = RenderOptions::default();
@@ -1009,13 +1010,13 @@ fn reftest_16_grid_position_tables_forms_and_wpt_suite() {
     assert!(updated_checkbox.focused);
     assert_eq!(updated_checkbox.checked, Some(true));
 
-    // 5. Run the complete offline WPT non-JS reftest suite (25/25 pairs).
+    // 5. Run the complete offline WPT conformance reftest suite (30/30 pairs, including dom/nodes).
     let suites_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/wpt/suites");
     let report = run_wpt_suite(&suites_dir).expect("run offline WPT suite");
-    assert_eq!(report.total_cases, 25);
+    assert_eq!(report.total_cases, 30);
     assert_eq!(
         report.total_passed,
-        25,
+        30,
         "failing WPT cases: {:?}",
         report
             .cases
@@ -1124,4 +1125,104 @@ fn reftest_17_os_ipc_sandbox_and_crash_recovery() {
 
     let high_log = fs::read_to_string(log_scope.path().join("high.jsonl")).expect("read high log");
     assert!(high_log.contains("WORKER_RESTARTS"));
+}
+
+#[test]
+fn reftest_18_sandboxed_scripting_dom_mutation_and_click_events() {
+    if maybe_run_sandbox_worker_from_env() {
+        return;
+    }
+
+    let log_scope = ScopedThreadLogDir::new_temp("reftest_18");
+    let options = RenderOptions {
+        width: 400,
+        height: 300,
+        limits: ResourceLimits::strict_for_tests(),
+    };
+
+    let direct_out = render_html_to_png(HTML_18, &options).expect("direct render HTML_18");
+    let mut supervisor = SandboxSupervisor::spawn_for_test(
+        options,
+        "reftest_18_sandboxed_scripting_dom_mutation_and_click_events",
+    )
+    .expect("spawn sandboxed worker for HTML_18");
+    let sandbox_out = supervisor
+        .render_html(HTML_18)
+        .expect("sandboxed worker render HTML_18");
+    assert_eq!(
+        fnv1a_64(&sandbox_out.png_data),
+        fnv1a_64(&direct_out.png_data)
+    );
+
+    // Verify initial <script> mutations executed identically in direct and worker pipelines.
+    assert_eq!(
+        sandbox_out.framebuffer.pixel(200, 30),
+        Some([0x25, 0x63, 0xeb, 255])
+    );
+    assert_eq!(
+        sandbox_out.framebuffer.pixel(280, 30),
+        Some([0xf5, 0x9e, 0x0b, 255])
+    );
+    assert_eq!(
+        sandbox_out.framebuffer.pixel(200, 90),
+        Some([0xef, 0x44, 0x44, 255])
+    );
+    assert_eq!(
+        sandbox_out.framebuffer.pixel(160, 145),
+        Some([0x02, 0x84, 0xc7, 255])
+    );
+
+    // Interactive click event dispatch inside NavigatorSession mutates the live DOM.
+    let mut session = NavigatorSession::new(options);
+    let initial = session
+        .load_html_with_images(HTML_18, HashMap::new())
+        .expect("load HTML_18 into session");
+    assert_eq!(
+        initial.framebuffer.pixel(200, 90),
+        Some([0xef, 0x44, 0x44, 255])
+    );
+
+    let clicked = session.handle_click(90.0, 145.0).expect("click action-btn");
+    assert!(clicked);
+    let after_click = session.last_output().expect("output after click");
+    assert_eq!(
+        after_click.framebuffer.pixel(200, 90),
+        Some([0x22, 0xc5, 0x5e, 255])
+    );
+    assert!(session.console_logs().iter().any(|msg| msg == "clicked!"));
+
+    // Scroll/resize re-renders preserve mutated live DOM state instead of re-parsing HTML.
+    let resized = session.resize(400, 300).expect("resize re-render");
+    assert_eq!(
+        resized.framebuffer.pixel(200, 90),
+        Some([0x22, 0xc5, 0x5e, 255])
+    );
+
+    // Ad-hoc script evaluation updates inline style immediately.
+    let _ = session
+        .eval_script(
+            r###"document.getElementById("status-box").style.backgroundColor = "#7c3aed";"###,
+        )
+        .expect("ad-hoc eval_script");
+    assert_eq!(
+        session
+            .last_output()
+            .expect("output after eval_script")
+            .framebuffer
+            .pixel(200, 90),
+        Some([0x7c, 0x3a, 0xed, 255])
+    );
+
+    // Adversarial infinite loop fails closed with SCRIPT_STEPS and Medium/Script error log.
+    let err = session
+        .eval_script("while (true) {}")
+        .expect_err("infinite loop must exhaust script fuel");
+    assert_eq!(err.code, "SCRIPT_STEPS");
+    assert_eq!(err.tier, ErrorTier::Medium);
+    assert_eq!(err.subsystem, Subsystem::Script);
+
+    let medium_log =
+        fs::read_to_string(log_scope.path().join("medium.jsonl")).expect("read medium log");
+    assert!(medium_log.contains("SCRIPT_STEPS"));
+    assert!(medium_log.contains("\"subsystem\":\"script\""));
 }

@@ -488,6 +488,413 @@ impl Document {
         srcs
     }
 
+    /// Collects executable inline `<script>` source strings in document order, skipping `<script>`
+    /// tags with non-empty `src` attributes or explicit non-JavaScript MIME types.
+    #[must_use]
+    pub fn collect_script_texts(&self) -> Vec<String> {
+        let mut scripts = Vec::new();
+        for id in self.descendants(self.root) {
+            let Some(Node {
+                kind: NodeKind::Element(data),
+                ..
+            }) = self.node(id)
+            else {
+                continue;
+            };
+            if !self
+                .interner
+                .resolve(data.tag_name)
+                .eq_ignore_ascii_case("script")
+            {
+                continue;
+            }
+            if data
+                .attr_value(&self.interner, "src")
+                .is_some_and(|src| !src.trim().is_empty())
+            {
+                continue;
+            }
+            let mime_ok = match data.attr_value(&self.interner, "type") {
+                None => true,
+                Some(raw_type) => {
+                    let trimmed = raw_type.trim();
+                    trimmed.is_empty()
+                        || trimmed.eq_ignore_ascii_case("text/javascript")
+                        || trimmed.eq_ignore_ascii_case("application/javascript")
+                        || trimmed.eq_ignore_ascii_case("javascript")
+                        || trimmed.eq_ignore_ascii_case("module")
+                }
+            };
+            if !mime_ok {
+                continue;
+            }
+            let code = self.collect_text_children(id);
+            if !code.is_empty() {
+                scripts.push(code);
+            }
+        }
+        scripts
+    }
+
+    /// Returns concatenated text contents of `id` (`Text` value or descendant `Text` nodes in
+    /// document order).
+    #[must_use]
+    pub fn text_content(&self, id: NodeId) -> String {
+        let Some(node) = self.node(id) else {
+            return String::new();
+        };
+        if let NodeKind::Text(ref text) = node.kind {
+            return text.clone();
+        }
+        let mut out = String::new();
+        for desc_id in self.descendants(id) {
+            if let Some(Node {
+                kind: NodeKind::Text(ref text),
+                ..
+            }) = self.node(desc_id)
+            {
+                out.push_str(text);
+            }
+        }
+        out
+    }
+
+    /// Replaces the text contents of `id` (`Text` or `Element`) while enforcing `max_string_bytes`
+    /// and reusing an existing direct `Text` child slot when available.
+    pub fn set_text_content(&mut self, id: NodeId, text: &str) -> Result<(), LumenError> {
+        validate_string_len(text, self.limits.max_string_bytes)?;
+        let Some(node) = self.node(id) else {
+            return Err(lumen_error::record(
+                ErrorTier::Medium,
+                Subsystem::Dom,
+                "INVALID_NODE_ID",
+                format!("node {} does not exist", id.0),
+            ));
+        };
+        match node.kind {
+            NodeKind::Text(_) => {
+                if let Some(Node {
+                    kind: NodeKind::Text(ref mut buf),
+                    ..
+                }) = self.node_mut(id)
+                {
+                    *buf = text.to_owned();
+                }
+                Ok(())
+            }
+            NodeKind::Element(_) => {
+                let children = self.children(id);
+                let mut reusable_text_id: Option<NodeId> = None;
+                for child_id in children {
+                    if reusable_text_id.is_none()
+                        && matches!(
+                            self.node(child_id).map(|n| &n.kind),
+                            Some(NodeKind::Text(_))
+                        )
+                    {
+                        reusable_text_id = Some(child_id);
+                    }
+                    self.detach_from_parent(child_id);
+                }
+                if !text.is_empty() {
+                    if let Some(tid) = reusable_text_id {
+                        if let Some(Node {
+                            kind: NodeKind::Text(ref mut buf),
+                            ..
+                        }) = self.node_mut(tid)
+                        {
+                            *buf = text.to_owned();
+                        }
+                        self.append_child(id, tid)?;
+                    } else {
+                        let tid = self.create_text(text)?;
+                        self.append_child(id, tid)?;
+                    }
+                }
+                Ok(())
+            }
+            NodeKind::Document | NodeKind::Comment(_) => Ok(()),
+        }
+    }
+
+    /// Looks up attribute `name` (ASCII case-insensitive) on element `id`.
+    #[must_use]
+    pub fn get_attribute(&self, id: NodeId, name: &str) -> Option<&str> {
+        let Node {
+            kind: NodeKind::Element(data),
+            ..
+        } = self.node(id)?
+        else {
+            return None;
+        };
+        data.attr_value(&self.interner, name)
+    }
+
+    /// Sets or inserts attribute `raw_name` to `value` on element `id`, keeping `id`, `classes`,
+    /// and `inline_style` synchronized while enforcing `max_string_bytes` and
+    /// `max_attributes_per_element`.
+    pub fn set_attribute(
+        &mut self,
+        id: NodeId,
+        raw_name: &str,
+        value: &str,
+    ) -> Result<(), LumenError> {
+        let max_str = self.limits.max_string_bytes;
+        let max_attrs = self.limits.max_attributes_per_element;
+        validate_string_len(raw_name, max_str)?;
+        validate_string_len(value, max_str)?;
+        if !matches!(self.node(id).map(|n| &n.kind), Some(NodeKind::Element(_))) {
+            return Err(lumen_error::record(
+                ErrorTier::Medium,
+                Subsystem::Dom,
+                "INVALID_NODE_KIND",
+                format!("cannot set attribute on non-element node {}", id.0),
+            ));
+        }
+        let name_atom = intern_ascii_lowercase(&mut self.interner, raw_name, max_str)?;
+        let Some(Node {
+            kind: NodeKind::Element(ref mut data),
+            ..
+        }) = self.nodes.get_mut(id.0 as usize)
+        else {
+            return Ok(());
+        };
+        if let Some(existing) = data
+            .attributes
+            .iter_mut()
+            .find(|attr| attr.name == name_atom)
+        {
+            existing.value = value.to_owned();
+        } else {
+            if let Err(violation) = check_limit(
+                LimitKind::AttributesPerElement,
+                data.attributes.len().saturating_add(1),
+                max_attrs,
+            ) {
+                return Err(record_dom_limit(violation));
+            }
+            data.attributes.push(Attribute {
+                name: name_atom,
+                value: value.to_owned(),
+            });
+        }
+        if raw_name.eq_ignore_ascii_case("id") {
+            data.id = if value.is_empty() {
+                None
+            } else {
+                Some(value.to_owned())
+            };
+        } else if raw_name.eq_ignore_ascii_case("class") {
+            data.classes = value.split_whitespace().map(str::to_owned).collect();
+        } else if raw_name.eq_ignore_ascii_case("style") {
+            data.inline_style = Some(value.to_owned());
+        }
+        Ok(())
+    }
+
+    /// Removes attribute `raw_name` (ASCII case-insensitive) from element `id`, synchronizing
+    /// `id`, `classes`, and `inline_style`.
+    pub fn remove_attribute(&mut self, id: NodeId, raw_name: &str) -> Result<bool, LumenError> {
+        let Some(Node {
+            kind: NodeKind::Element(ref mut data),
+            ..
+        }) = self.nodes.get_mut(id.0 as usize)
+        else {
+            return Ok(false);
+        };
+        let interner = &self.interner;
+        let before = data.attributes.len();
+        data.attributes
+            .retain(|attr| !interner.resolve(attr.name).eq_ignore_ascii_case(raw_name));
+        let removed = data.attributes.len() != before;
+        if removed {
+            if raw_name.eq_ignore_ascii_case("id") {
+                data.id = None;
+            } else if raw_name.eq_ignore_ascii_case("class") {
+                data.classes.clear();
+            } else if raw_name.eq_ignore_ascii_case("style") {
+                data.inline_style = None;
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Detaches `child` from `parent` if `parent` is currently its parent, returning `Ok(true)` if
+    /// removed.
+    pub fn remove_child(&mut self, parent: NodeId, child: NodeId) -> Result<bool, LumenError> {
+        if self.node(child).and_then(|n| n.parent) != Some(parent) {
+            return Ok(false);
+        }
+        self.detach_from_parent(child);
+        Ok(true)
+    }
+
+    /// Returns `true` if element `id` has `class_name` in its `class` token list.
+    #[must_use]
+    pub fn has_class(&self, id: NodeId, class_name: &str) -> bool {
+        let Some(Node {
+            kind: NodeKind::Element(data),
+            ..
+        }) = self.node(id)
+        else {
+            return false;
+        };
+        data.has_class(class_name)
+    }
+
+    /// Adds `class_name` to element `id`'s class list if absent, returning `Ok(true)` if modified.
+    pub fn add_class(&mut self, id: NodeId, class_name: &str) -> Result<bool, LumenError> {
+        let trimmed = class_name.trim();
+        if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Ok(false);
+        }
+        let Some(Node {
+            kind: NodeKind::Element(data),
+            ..
+        }) = self.node(id)
+        else {
+            return Ok(false);
+        };
+        if data.has_class(trimmed) {
+            return Ok(false);
+        }
+        let mut next = data.classes.clone();
+        next.push(trimmed.to_owned());
+        let joined = next.join(" ");
+        self.set_attribute(id, "class", &joined)?;
+        Ok(true)
+    }
+
+    /// Removes `class_name` from element `id`'s class list if present, returning `Ok(true)` if
+    /// modified.
+    pub fn remove_class(&mut self, id: NodeId, class_name: &str) -> Result<bool, LumenError> {
+        let trimmed = class_name.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let Some(Node {
+            kind: NodeKind::Element(data),
+            ..
+        }) = self.node(id)
+        else {
+            return Ok(false);
+        };
+        if !data.has_class(trimmed) {
+            return Ok(false);
+        }
+        let next: Vec<String> = data
+            .classes
+            .iter()
+            .filter(|c| c.as_str() != trimmed)
+            .cloned()
+            .collect();
+        if next.is_empty() {
+            let _ = self.remove_attribute(id, "class")?;
+        } else {
+            let joined = next.join(" ");
+            self.set_attribute(id, "class", &joined)?;
+        }
+        Ok(true)
+    }
+
+    /// Toggles `class_name` on element `id`, returning `Ok(true)` if the class is now present.
+    pub fn toggle_class(&mut self, id: NodeId, class_name: &str) -> Result<bool, LumenError> {
+        if self.has_class(id, class_name.trim()) {
+            let _ = self.remove_class(id, class_name)?;
+            Ok(false)
+        } else {
+            self.add_class(id, class_name)
+        }
+    }
+
+    /// Reads inline CSS property `prop` (camelCase or kebab-case) from element `id`.
+    #[must_use]
+    pub fn get_inline_style_property(&self, id: NodeId, prop: &str) -> Option<String> {
+        let Node {
+            kind: NodeKind::Element(data),
+            ..
+        } = self.node(id)?
+        else {
+            return None;
+        };
+        let raw_style = data.inline_style.as_deref()?;
+        let target = camel_to_kebab(prop);
+        let mut found: Option<String> = None;
+        for decl in raw_style.split(';') {
+            let Some((k, v)) = decl.split_once(':') else {
+                continue;
+            };
+            if k.trim().eq_ignore_ascii_case(&target) {
+                found = Some(v.trim().to_owned());
+            }
+        }
+        found
+    }
+
+    /// Sets (or removes if empty) inline CSS property `prop` (camelCase or kebab-case) on element
+    /// `id`, updating both `ElementData::inline_style` and the `"style"` attribute cleanly within
+    /// `max_string_bytes`.
+    pub fn set_inline_style_property(
+        &mut self,
+        id: NodeId,
+        prop: &str,
+        value: &str,
+    ) -> Result<(), LumenError> {
+        let Some(Node {
+            kind: NodeKind::Element(data),
+            ..
+        }) = self.node(id)
+        else {
+            return Ok(());
+        };
+        let target = camel_to_kebab(prop);
+        if target.is_empty() {
+            return Ok(());
+        }
+        let val_trimmed = value.trim();
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        let mut replaced = false;
+
+        if let Some(raw_style) = data.inline_style.as_deref() {
+            for decl in raw_style.split(';') {
+                let Some((k, v)) = decl.split_once(':') else {
+                    continue;
+                };
+                let k_trim = k.trim();
+                let v_trim = v.trim();
+                if k_trim.is_empty() {
+                    continue;
+                }
+                if k_trim.eq_ignore_ascii_case(&target) {
+                    if !val_trimmed.is_empty() && !replaced {
+                        pairs.push((target.clone(), val_trimmed.to_owned()));
+                        replaced = true;
+                    }
+                } else {
+                    pairs.push((k_trim.to_owned(), v_trim.to_owned()));
+                }
+            }
+        }
+        if !replaced && !val_trimmed.is_empty() {
+            pairs.push((target, val_trimmed.to_owned()));
+        }
+
+        if pairs.is_empty() {
+            let _ = self.remove_attribute(id, "style")?;
+            return Ok(());
+        }
+        let mut out = String::new();
+        for (idx, (k, v)) in pairs.into_iter().enumerate() {
+            if idx > 0 {
+                out.push_str("; ");
+            }
+            out.push_str(&k);
+            out.push_str(": ");
+            out.push_str(&v);
+        }
+        self.set_attribute(id, "style", &out)
+    }
+
     fn collect_text_children(&self, id: NodeId) -> String {
         let mut text_buf = String::new();
         for child_id in self.children(id) {
@@ -745,6 +1152,21 @@ fn record_dom_limit(violation: lumen_limits::LimitViolation) -> LumenError {
         violation.kind.as_str(),
         violation.to_string(),
     )
+}
+
+fn camel_to_kebab(prop: &str) -> String {
+    let mut out = String::with_capacity(prop.len() + 4);
+    for ch in prop.trim().chars() {
+        if ch.is_ascii_uppercase() {
+            if !out.is_empty() {
+                out.push('-');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1075,5 +1497,78 @@ mod tests {
                 "footer.webp".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn supports_safe_dom_mutations_classlist_inline_style_and_script_collection() {
+        let mut doc = Document::new(ResourceLimits::strict_for_tests());
+        let root = doc.root();
+        let body = doc.create_element("body", &[]).expect("body");
+        let s1 = doc.create_element("script", &[]).expect("s1");
+        let t1 = doc.create_text("let a = 1;").expect("t1");
+        let s_ext = doc
+            .create_element("script", &[("src", "app.js")])
+            .expect("s_ext");
+        let t_ext = doc.create_text("ignored();").expect("t_ext");
+        let s_json = doc
+            .create_element("script", &[("type", "application/json")])
+            .expect("s_json");
+        let t_json = doc.create_text("{\"a\":1}").expect("t_json");
+        let box_el = doc
+            .create_element("div", &[("id", "card"), ("class", "alpha beta")])
+            .expect("box");
+
+        doc.append_child(root, body).expect("append body");
+        doc.append_child(body, s1).expect("append s1");
+        doc.append_child(s1, t1).expect("append t1");
+        doc.append_child(body, s_ext).expect("append s_ext");
+        doc.append_child(s_ext, t_ext).expect("append t_ext");
+        doc.append_child(body, s_json).expect("append s_json");
+        doc.append_child(s_json, t_json).expect("append t_json");
+        doc.append_child(body, box_el).expect("append box");
+
+        assert_eq!(doc.collect_script_texts(), vec!["let a = 1;".to_string()]);
+
+        let before_nodes = doc.node_count();
+        doc.set_text_content(box_el, "Initial").expect("set text 1");
+        let after_first = doc.node_count();
+        assert_eq!(after_first, before_nodes + 1);
+        doc.set_text_content(box_el, "Updated").expect("set text 2");
+        assert_eq!(
+            doc.node_count(),
+            after_first,
+            "repeated set_text_content should reuse detached text node"
+        );
+        assert_eq!(doc.text_content(box_el), "Updated");
+
+        assert!(doc.has_class(box_el, "alpha"));
+        assert!(doc.add_class(box_el, "gamma").expect("add class"));
+        assert!(!doc.add_class(box_el, "gamma").expect("dup add class"));
+        assert!(doc.remove_class(box_el, "beta").expect("remove class"));
+        assert!(!doc.toggle_class(box_el, "alpha").expect("toggle off"));
+        assert!(doc.toggle_class(box_el, "alpha").expect("toggle on"));
+        assert_eq!(doc.get_attribute(box_el, "CLASS"), Some("gamma alpha"));
+
+        doc.set_inline_style_property(box_el, "backgroundColor", "#16a34a")
+            .expect("set bg");
+        doc.set_inline_style_property(box_el, "font-size", "18px")
+            .expect("set font-size");
+        assert_eq!(
+            doc.get_inline_style_property(box_el, "background-color")
+                .as_deref(),
+            Some("#16a34a")
+        );
+        doc.set_inline_style_property(box_el, "backgroundColor", "")
+            .expect("clear bg");
+        assert_eq!(
+            doc.get_inline_style_property(box_el, "background-color"),
+            None
+        );
+        assert_eq!(doc.get_attribute(box_el, "style"), Some("font-size: 18px"));
+
+        assert!(doc.remove_attribute(box_el, "id").expect("remove id"));
+        assert_eq!(doc.get_element_by_id("card"), None);
+        assert!(doc.remove_child(body, box_el).expect("remove child"));
+        assert!(!doc.children(body).contains(&box_el));
     }
 }

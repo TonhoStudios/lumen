@@ -1,6 +1,6 @@
-# Roadmap e Marcos do Lumen (M1–M5)
+# Roadmap e Marcos do Lumen (M1–M6)
 
-O Lumen avança por cinco marcos com escopo rigoroso. Todo marco preserva os invariantes centrais (`#![forbid(unsafe_code)]` em todos os crates de conteúdo, `ResourceLimits` explícitos, log em quatro níveis com `lumen-error`, separação CPU -> GPU / Host via `DisplayList` e suporte duplo a Windows e Linux).
+O Lumen avança por seis marcos com escopo rigoroso. Todo marco preserva os invariantes centrais (`#![forbid(unsafe_code)]` em todos os crates de conteúdo e scripting, `ResourceLimits` explícitos, log em quatro níveis com `lumen-error`, separação CPU -> GPU / Host via `DisplayList` e suporte duplo a Windows e Linux).
 
 ---
 
@@ -13,6 +13,7 @@ O Lumen avança por cinco marcos com escopo rigoroso. Todo marco preserva os inv
 | **M3** (`0.3.0`) | **Entregue** | Rede, TLS Auditado (`rustls`) e Carregamento de Recursos | `InProcessChannel` | `lumen-raster-cpu` + `lumen-window` | `rustls` + `webpki-roots` isolados em `lumen-net`, `14/15` crates `#![forbid(unsafe_code)]`, `14/15` crates com `0` deps externas, `lumen-cli` `< 8 MB`, `0` credenciais vazadas, limites pré-parsing na rede/stream |
 | **M4** (`0.4.0`) | **Entregue** | Layout Rico, Formulários, Acessibilidade e Medição Automatizada WPT | `InProcessChannel` | `lumen-raster-cpu` + `lumen-window` (pronto para `PaintBackend` GPU) | `0` deps externas extras (`14/15` crates com `0` deps), `14/15` crates `#![forbid(unsafe_code)]`, `0` panics em fuzzing de layout/hit-test/formulários, tetos para Grid/a11y/formulários, medição WPT automatizada (`lumen-cli wpt`, `tests/wpt/dashboard.{json,md}`) |
 | **M5** (`0.5.0`) | **Entregue** | Isolamento Multi-Processo e Sandbox do SO | `OsIpcChannel` | `lumen-raster-cpu` + `lumen-window` (pronto para `PaintBackend` GPU) | `0` deps externas extras (`14/15` crates `0` deps), `14/15` crates `#![forbid(unsafe_code)]`, workers em jail somente leitura e ambiente limpo, portões fail-closed FS/rede/GPU, recuperação limitada por `max_worker_restarts`, `max_sandbox_memory_bytes` (`48 MiB`) |
+| **M6** (`0.6.0`) | **Entregue** | Scripting Isolado (`lumen-script`), DOM Seguro e Eventos Reativos | `OsIpcChannel` | `lumen-raster-cpu` + `lumen-window` (pronto para `PaintBackend` GPU) | `0` deps externas extras (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, VM limitada por passos (`max_script_steps`), tetos de recursão e heap, despacho reativo `click`/`input`/`change`, `30/30` casos WPT (incluindo `dom/nodes`) |
 
 ---
 
@@ -129,7 +130,20 @@ O Lumen avança por cinco marcos com escopo rigoroso. Todo marco preserva os inv
 
 ---
 
-## Pós-M5 — Camada de Scripting Isolada (Avaliação Futura)
+## M6 — Camada de Scripting Isolada (`lumen-script`), Bindings Seguros de DOM e Despacho Reativo (`v0.6.0`)
 
-- Somente após o isolamento multi-processo e o sandboxing de SO do **M5** estarem verificados o Lumen avaliará adicionar uma camada opcional de scripting.
-- Qualquer subsistema futuro de scripting executará dentro de uma fronteira dedicada em sandbox, com orçamentos estritos de tempo e memória via `lumen-limits` e mensagens tipadas de IPC/DOM, mantendo o pipeline central de renderização seguro e determinístico.
+**Status:** Entregue (`0.6.0`)
+
+### Escopo Entregue
+
+- **`lumen-script` (`#![forbid(unsafe_code)]`, `0` deps externas):** implementado um interpretador AST determinístico limitado por combustível (fuel) para um subconjunto seguro de JavaScript (variáveis, funções, arrow functions, closures, arrays, objetos, template literals, controle de fluxo e laços) sem crates externos.
+- **Bindings Seguros de DOM e Helpers de Mutação em `Document` (`lumen-dom`, `lumen-script`):** adicionados `collect_script_texts`, `text_content`/`set_text_content`, `get_attribute`/`set_attribute`/`remove_attribute`, `remove_child`, `classList` e estilos inline em `Document`, expondo APIs de `document`, `Element`, `classList`, `style`, `console`, `Math` e propagação por bubbling de `event` (`preventDefault`, `stopPropagation`).
+- **Orçamentos de Scripting e Diagnóstico de Erros (`lumen-limits`, `lumen-error`):** adicionados `max_script_bytes` (`512 KiB` padrão / `16 KiB` estrito), `max_script_steps` (`50.000` / `4.096`), `max_script_call_depth` (`64` / `16`) e `max_script_heap_bytes` (`8 MiB` / `256 KiB`), além de `LimitKind::Script*` e `Subsystem::Script` (`"script"`).
+- **Integração Reativa no Motor e Re-renderização Viva (`lumen-engine`):** integrada a execução de `<script>` em `render_document_pipeline_with_state` e `sandbox::render_worker_display_list`, preservada a árvore `Document` viva em `NavigatorSession::render_current`, adicionado despacho de eventos `click`/`input`/`change`/`focus`/`keydown` e expostos `eval_script`, `dispatch_dom_event` e `console_logs`.
+- **Cobertura de Conformidade e Estabilidade:** adicionados testes WPT em `dom-script` (`dom/nodes`) elevando a conformidade WPT para `30/30` casos (`tests/wpt/dashboard.{json,md}`), além do Reftest 18 e de `fuzz_script_lexer_parser_vm_and_dom_bindings_smoke`.
+
+### Critérios de Aceitação e Garantias
+
+- **Contenção Estrita de Orçamentos:** laços infinitos (`SCRIPT_STEPS`), estouros de pilha (`SCRIPT_CALL_DEPTH`), scripts acima do limite (`SCRIPT_BYTES`) e bombas de alocação (`SCRIPT_HEAP_BYTES`) falham de modo fail-closed em `ErrorTier::Medium` (`Subsystem::Script`) sem derrubar o host ou workers isolados.
+- **Paridade no Worker:** workers de conteúdo em sandbox executam `<script>` e produzem saídas PNG idênticas bit a bit ao pipeline em processo.
+- **Zero Dependências Adicionais e Fronteira `unsafe` Inalterada:** `0` novos crates externos em `Cargo.lock` e `0` novos blocos `unsafe` (`15` de `16` crates com `#![forbid(unsafe_code)]`).

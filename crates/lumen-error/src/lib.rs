@@ -78,6 +78,7 @@ pub enum Subsystem {
     Image,
     Window,
     Net,
+    Script,
     Engine,
     Cli,
 }
@@ -99,6 +100,7 @@ impl Subsystem {
             Self::Image => "image",
             Self::Window => "window",
             Self::Net => "net",
+            Self::Script => "script",
             Self::Engine => "engine",
             Self::Cli => "cli",
         }

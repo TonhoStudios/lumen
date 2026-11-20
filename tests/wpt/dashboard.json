@@ -1,11 +1,11 @@
 {
-  "engine_version": "0.5.0",
+  "engine_version": "0.6.0",
   "viewport": {
     "width": 400,
     "height": 300
   },
-  "total_passed": 25,
-  "total_cases": 25,
+  "total_passed": 30,
+  "total_cases": 30,
   "overall_pass_rate_percent": 100.00,
   "areas": [
     {
@@ -34,6 +34,12 @@
     },
     {
       "area": "css/selectors",
+      "passed": 5,
+      "total": 5,
+      "pass_rate_percent": 100.00
+    },
+    {
+      "area": "dom/nodes",
       "passed": 5,
       "total": 5,
       "pass_rate_percent": 100.00
@@ -264,6 +270,51 @@
       "total_pixels": 120000,
       "test_hash": "0x5cf4d7ffffe9f6a5",
       "ref_hash": "0x5cf4d7ffffe9f6a5"
+    },
+    {
+      "area": "dom/nodes",
+      "name": "01-get-element-by-id-text-and-style",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0x54c82743102071d5",
+      "ref_hash": "0x54c82743102071d5"
+    },
+    {
+      "area": "dom/nodes",
+      "name": "02-class-list-add-remove-toggle",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0x0782452712be9b25",
+      "ref_hash": "0x0782452712be9b25"
+    },
+    {
+      "area": "dom/nodes",
+      "name": "03-query-selector-all-iteration",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0x63307a154c6b41dd",
+      "ref_hash": "0x63307a154c6b41dd"
+    },
+    {
+      "area": "dom/nodes",
+      "name": "04-create-element-and-append-child",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0x07334c9a235f1d38",
+      "ref_hash": "0x07334c9a235f1d38"
+    },
+    {
+      "area": "dom/nodes",
+      "name": "05-script-fuel-limit-recovery",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0xbf62c1ff8b853e09",
+      "ref_hash": "0xbf62c1ff8b853e09"
     }
   ]
 }

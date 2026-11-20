@@ -28,6 +28,7 @@ use lumen_limits::ResourceLimits;
 use lumen_raster_cpu::{encode_png, CpuRasterizer};
 
 pub use lumen_layout::{AccessibilityNode, AccessibilityRole, AccessibilityTree};
+pub use lumen_script::{ScriptContext, ScriptEvent, ScriptEventKind, ScriptValue};
 pub use net_loader::render_url_to_png;
 pub use sandbox::{
     enforce_sandbox_filesystem_access, enforce_sandbox_gpu_window_access,
@@ -142,7 +143,7 @@ pub(crate) fn render_document_pipeline(
 ) -> Result<(RenderOutput, Document), LumenError> {
     let css_state = CssInteractionState::default();
     let layout_state = LayoutInteractionState::default();
-    render_document_pipeline_with_state(
+    let (output, doc, _ctx) = render_document_pipeline_with_state(
         html,
         external_stylesheets,
         images,
@@ -152,23 +153,11 @@ pub(crate) fn render_document_pipeline(
         &layout_state,
         options,
         include_png,
-    )
+    )?;
+    Ok((output, doc))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn render_document_pipeline_with_state(
-    html: &str,
-    external_stylesheets: &HashMap<String, String>,
-    images: &HashMap<String, LayoutImage>,
-    extra_warnings: &[LumenError],
-    scroll: ViewportScroll,
-    css_state: &CssInteractionState,
-    layout_state: &LayoutInteractionState,
-    options: &RenderOptions,
-    include_png: bool,
-) -> Result<(RenderOutput, Document), LumenError> {
-    let start = Instant::now();
-
+fn validate_render_options(options: &RenderOptions) -> Result<(), LumenError> {
     let dim_res = options
         .limits
         .validate_framebuffer_dimensions(options.width, options.height);
@@ -191,111 +180,99 @@ pub(crate) fn render_document_pipeline_with_state(
             ),
         ));
     }
+    Ok(())
+}
 
-    let (
-        parsed_doc,
-        vp_width,
-        vp_height,
-        layout_tree,
-        display_list,
-        dom_nodes,
-        warnings,
-        ipc_frame_bytes,
-    ) = with_content_os_ipc_pair(options.limits, |host, content| {
-        host.send(&HostToContent::LoadDocument {
-            html: html.to_string(),
-            viewport_width: options.width,
-            viewport_height: options.height,
-        })?;
+struct FramePipelineData {
+    layout_tree: LayoutTree,
+    display_list: DisplayList,
+    dom_nodes: usize,
+    warnings: Vec<LumenError>,
+    ipc_frame_bytes: usize,
+}
 
-        let (doc_html, vp_width, vp_height) = match content.recv()? {
-            HostToContent::LoadDocument {
-                html,
-                viewport_width,
-                viewport_height,
-            } => (html, viewport_width, viewport_height),
-            _ => {
-                return Err(record(
-                    ErrorTier::High,
-                    Subsystem::Engine,
-                    "UNEXPECTED_IPC_MESSAGE",
-                    "content endpoint expected LoadDocument message",
-                ));
+#[allow(clippy::too_many_arguments)]
+fn layout_and_transfer_display_list(
+    doc: &Document,
+    precollected_sources: Option<Vec<StylesheetSource>>,
+    external_stylesheets: &HashMap<String, String>,
+    images: &HashMap<String, LayoutImage>,
+    mut warnings: Vec<LumenError>,
+    scroll: ViewportScroll,
+    css_state: &CssInteractionState,
+    layout_state: &LayoutInteractionState,
+    vp_width: u32,
+    vp_height: u32,
+    options: &RenderOptions,
+    content: &OsIpcChannel<ContentToHost, HostToContent>,
+    host: &OsIpcChannel<HostToContent, ContentToHost>,
+) -> Result<FramePipelineData, LumenError> {
+    let stylesheet_sources =
+        precollected_sources.unwrap_or_else(|| doc.collect_stylesheet_sources());
+    let mut stylesheets = Vec::with_capacity(stylesheet_sources.len());
+    for source in &stylesheet_sources {
+        let css_opt = match source {
+            StylesheetSource::Inline(css_src) => Some(css_src.as_str()),
+            StylesheetSource::ExternalHref(href) => {
+                external_stylesheets.get(href).map(String::as_str)
             }
         };
-
-        let html_out = parse_html(&doc_html, &options.limits)?;
-        let dom_nodes = html_out.document.node_count();
-        let mut warnings = html_out.warnings;
-        warnings.extend(extra_warnings.iter().cloned());
-
-        let mut stylesheets = Vec::with_capacity(html_out.stylesheet_sources.len());
-        for source in &html_out.stylesheet_sources {
-            let css_opt = match source {
-                StylesheetSource::Inline(css_src) => Some(css_src.as_str()),
-                StylesheetSource::ExternalHref(href) => {
-                    external_stylesheets.get(href).map(String::as_str)
-                }
-            };
-            if let Some(css_src) = css_opt {
-                match parse_stylesheet(css_src, &options.limits) {
-                    Ok(sheet) => stylesheets.push(sheet),
-                    Err(err) => warnings.push(err),
-                }
+        if let Some(css_src) = css_opt {
+            match parse_stylesheet(css_src, &options.limits) {
+                Ok(sheet) => stylesheets.push(sheet),
+                Err(err) => warnings.push(err),
             }
         }
+    }
 
-        let styles = compute_styles_with_state(
-            &html_out.document,
-            &stylesheets,
-            css_state,
-            &options.limits,
-        )?;
-        let font = cached_builtin_font();
-        let (layout_tree, display_list) = layout_with_state(
-            &html_out.document,
-            &styles,
-            font,
-            images,
-            vp_width,
-            vp_height,
-            scroll,
-            layout_state,
-            &options.limits,
-        )?;
+    let styles = compute_styles_with_state(doc, &stylesheets, css_state, &options.limits)?;
+    let font = cached_builtin_font();
+    let (layout_tree, display_list) = layout_with_state(
+        doc,
+        &styles,
+        font,
+        images,
+        vp_width,
+        vp_height,
+        scroll,
+        layout_state,
+        &options.limits,
+    )?;
 
-        let ipc_frame_bytes = content.send(&ContentToHost::FrameReady(display_list))?;
-        let display_list = match host.recv()? {
-            ContentToHost::FrameReady(list) => list,
-            _ => {
-                return Err(record(
-                    ErrorTier::High,
-                    Subsystem::Engine,
-                    "UNEXPECTED_IPC_MESSAGE",
-                    "host endpoint expected FrameReady message",
-                ));
-            }
-        };
+    let ipc_frame_bytes = content.send(&ContentToHost::FrameReady(display_list))?;
+    let display_list = match host.recv()? {
+        ContentToHost::FrameReady(list) => list,
+        _ => {
+            return Err(record(
+                ErrorTier::High,
+                Subsystem::Engine,
+                "UNEXPECTED_IPC_MESSAGE",
+                "host endpoint expected FrameReady message",
+            ));
+        }
+    };
 
-        Ok((
-            html_out.document,
-            vp_width,
-            vp_height,
-            layout_tree,
-            display_list,
-            dom_nodes,
-            warnings,
-            ipc_frame_bytes,
-        ))
-    })?;
-    let _ = (vp_width, vp_height);
+    Ok(FramePipelineData {
+        layout_tree,
+        display_list,
+        dom_nodes: doc.node_count(),
+        warnings,
+        ipc_frame_bytes,
+    })
+}
 
-    let layout_boxes = layout_tree.box_count();
-    let display_items = display_list.items.len();
-    let positioned_glyphs = display_list.glyphs.len();
+fn finalize_render_output(
+    start: Instant,
+    frame: FramePipelineData,
+    options: &RenderOptions,
+    include_png: bool,
+) -> Result<RenderOutput, LumenError> {
+    let layout_boxes = frame.layout_tree.box_count();
+    let display_items = frame.display_list.items.len();
+    let positioned_glyphs = frame.display_list.glyphs.len();
 
     let mut rasterizer = CpuRasterizer::new();
-    let framebuffer = rasterizer.paint(&display_list, &options.limits)?;
+    let framebuffer = rasterizer.paint(&frame.display_list, &options.limits)?;
     let png_data = if include_png {
         encode_png(&framebuffer)?
     } else {
@@ -303,24 +280,133 @@ pub(crate) fn render_document_pipeline_with_state(
     };
     let png_bytes = png_data.len();
 
-    let output = RenderOutput {
-        layout_tree,
-        display_list,
+    Ok(RenderOutput {
+        layout_tree: frame.layout_tree,
+        display_list: frame.display_list,
         framebuffer,
         png_data,
         metrics: RenderMetrics {
             elapsed_micros: start.elapsed().as_micros(),
-            dom_nodes,
+            dom_nodes: frame.dom_nodes,
             layout_boxes,
             display_items,
             positioned_glyphs,
-            ipc_frame_bytes,
+            ipc_frame_bytes: frame.ipc_frame_bytes,
             png_bytes,
         },
-        warnings,
-    };
+        warnings: frame.warnings,
+    })
+}
 
-    Ok((output, parsed_doc))
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_document_pipeline_with_state(
+    html: &str,
+    external_stylesheets: &HashMap<String, String>,
+    images: &HashMap<String, LayoutImage>,
+    extra_warnings: &[LumenError],
+    scroll: ViewportScroll,
+    css_state: &CssInteractionState,
+    layout_state: &LayoutInteractionState,
+    options: &RenderOptions,
+    include_png: bool,
+) -> Result<(RenderOutput, Document, ScriptContext), LumenError> {
+    let start = Instant::now();
+    validate_render_options(options)?;
+
+    let (parsed_doc, script_ctx, frame) =
+        with_content_os_ipc_pair(options.limits, |host, content| {
+            host.send(&HostToContent::LoadDocument {
+                html: html.to_string(),
+                viewport_width: options.width,
+                viewport_height: options.height,
+            })?;
+
+            let (doc_html, vp_width, vp_height) = match content.recv()? {
+                HostToContent::LoadDocument {
+                    html,
+                    viewport_width,
+                    viewport_height,
+                } => (html, viewport_width, viewport_height),
+                _ => {
+                    return Err(record(
+                        ErrorTier::High,
+                        Subsystem::Engine,
+                        "UNEXPECTED_IPC_MESSAGE",
+                        "content endpoint expected LoadDocument message",
+                    ));
+                }
+            };
+
+            let mut html_out = parse_html(&doc_html, &options.limits)?;
+            let mut warnings = html_out.warnings;
+            warnings.extend(extra_warnings.iter().cloned());
+
+            let (mut script_ctx, script_warnings) =
+                lumen_script::execute_document_scripts(&mut html_out.document, &options.limits);
+            warnings.extend(script_warnings);
+
+            let precollected_sources =
+                (!script_ctx.dom_mutated()).then_some(html_out.stylesheet_sources);
+            script_ctx.clear_dom_mutated();
+
+            let frame = layout_and_transfer_display_list(
+                &html_out.document,
+                precollected_sources,
+                external_stylesheets,
+                images,
+                warnings,
+                scroll,
+                css_state,
+                layout_state,
+                vp_width,
+                vp_height,
+                options,
+                content,
+                host,
+            )?;
+
+            Ok((html_out.document, script_ctx, frame))
+        })?;
+
+    let output = finalize_render_output(start, frame, options, include_png)?;
+
+    Ok((output, parsed_doc, script_ctx))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_existing_document_with_state(
+    doc: &Document,
+    external_stylesheets: &HashMap<String, String>,
+    images: &HashMap<String, LayoutImage>,
+    base_warnings: &[LumenError],
+    scroll: ViewportScroll,
+    css_state: &CssInteractionState,
+    layout_state: &LayoutInteractionState,
+    options: &RenderOptions,
+    include_png: bool,
+) -> Result<RenderOutput, LumenError> {
+    let start = Instant::now();
+    validate_render_options(options)?;
+
+    let frame = with_content_os_ipc_pair(options.limits, |host, content| {
+        layout_and_transfer_display_list(
+            doc,
+            None,
+            external_stylesheets,
+            images,
+            base_warnings.to_vec(),
+            scroll,
+            css_state,
+            layout_state,
+            options.width,
+            options.height,
+            options,
+            content,
+            host,
+        )
+    })?;
+
+    finalize_render_output(start, frame, options, include_png)
 }
 
 /// Computes the deterministic 64-bit FNV-1a hash of `bytes`.

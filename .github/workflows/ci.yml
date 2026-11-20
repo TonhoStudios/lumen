@@ -82,6 +82,7 @@ jobs:
               "lumen-raster-cpu",
               "lumen-ipc",
               "lumen-window",
+              "lumen-script",
           }
 
           def walk_deps(root_id, stop_at_net=False):

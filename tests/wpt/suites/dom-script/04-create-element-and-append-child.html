@@ -1,0 +1,20 @@
+<!doctype html>
+<html>
+<head>
+  <style>
+    body { margin: 0; background-color: #ffffff; }
+    #root { background-color: #f8fafc; padding: 10px; width: 220px; }
+    .pill { width: 180px; height: 50px; background-color: #16a34a; color: #ffffff; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script>
+    const root = document.getElementById("root");
+    const pill = document.createElement("div");
+    pill.className = "pill";
+    pill.appendChild(document.createTextNode("Dynamic"));
+    root.appendChild(pill);
+  </script>
+</body>
+</html>
