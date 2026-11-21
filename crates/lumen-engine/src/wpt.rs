@@ -12,12 +12,13 @@ use lumen_limits::ResourceLimits;
 use crate::{fnv1a_64, render_html_to_png, RenderOptions};
 
 /// Canonical WPT-compatible test areas tracked by Lumen's conformance dashboard.
-pub const WPT_AREAS: [(&str, &str); 6] = [
+pub const WPT_AREAS: [(&str, &str); 7] = [
     ("html-syntax", "html/syntax"),
     ("css-box", "css/css-box"),
     ("css-flexbox", "css/css-flexbox"),
     ("css-grid", "css/css-grid"),
     ("css-selectors", "css/selectors"),
+    ("css-media-vars", "css/media-vars"),
     ("dom-script", "dom/nodes"),
 ];
 

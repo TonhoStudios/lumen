@@ -63,14 +63,14 @@ As execuções manuais de CI (`workflow_dispatch`) rodam em `ubuntu-latest` e `w
 ## 5. Política de Changelog (A Partir da Versão `0.2.0`)
 
 - **Versão Inicial (`0.1.0`):** A versão `0.1.0` é a entrega inicial e **não possui changelog**.
-- **Versões Posteriores (`0.2.0+`):** Cada versão seguinte mantém sua própria pasta em `changelog/<versao>/` (por exemplo [`changelog/0.6.0/en.md`](../../../changelog/0.6.0/en.md) e [`changelog/0.6.0/pt-BR.md`](../../../changelog/0.6.0/pt-BR.md)) contendo dois arquivos sincronizados:
+- **Versões Posteriores (`0.2.0+`):** Cada versão seguinte mantém sua própria pasta em `changelog/<versao>/` (por exemplo [`changelog/0.7.0/en.md`](../../../changelog/0.7.0/en.md) e [`changelog/0.7.0/pt-BR.md`](../../../changelog/0.7.0/pt-BR.md)) contendo dois arquivos sincronizados:
   - `changelog/<versao>/en.md` (inglês)
   - `changelog/<versao>/pt-BR.md` (português brasileiro)
 - **Ordem Obrigatória das Categorias:**
   - Inglês (`en.md`): `New features`, `Improvements`, `Fixes`
   - Português (`pt-BR.md`): `Novas funcionalidades`, `Melhorias`, `Correções`
 - Omita qualquer categoria que não possua entradas.
-- Mantenha o changelog da versão em desenvolvimento ou atual (`changelog/0.6.0/en.md` e `changelog/0.6.0/pt-BR.md`, bem como versões futuras) atualizado nos dois idiomas na mesma alteração sempre que houver mudança visível ao usuário ou correção de bug. Changelogs de versões já lançadas (como `changelog/0.2.0/`, `changelog/0.3.0/`, `changelog/0.4.0/` e `changelog/0.5.0/`) nunca são reescritos.
+- Mantenha o changelog da versão em desenvolvimento ou atual (`changelog/0.7.0/en.md` e `changelog/0.7.0/pt-BR.md`, bem como versões futuras) atualizado nos dois idiomas na mesma alteração sempre que houver mudança visível ao usuário ou correção de bug. Changelogs de versões já lançadas (como `changelog/0.2.0/`, `changelog/0.3.0/`, `changelog/0.4.0/`, `changelog/0.5.0/` e `changelog/0.6.0/`) nunca são reescritos.
 
 ---
 

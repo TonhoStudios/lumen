@@ -50,6 +50,8 @@ const HTML_15: &str = include_str!("../../../tests/reftests/15_external_subresou
 const HTML_16: &str = include_str!("../../../tests/reftests/16_grid_position_and_forms.html");
 const HTML_17: &str = include_str!("../../../tests/reftests/17_multisandbox_isolation.html");
 const HTML_18: &str = include_str!("../../../tests/reftests/18_scripting_dom_and_events.html");
+const HTML_19: &str =
+    include_str!("../../../tests/reftests/19_compositor_media_vars_and_timers.html");
 
 fn render_verified_deterministic(name: &str, html: &str) -> RenderOutput {
     let options = RenderOptions::default();
@@ -1010,13 +1012,13 @@ fn reftest_16_grid_position_tables_forms_and_wpt_suite() {
     assert!(updated_checkbox.focused);
     assert_eq!(updated_checkbox.checked, Some(true));
 
-    // 5. Run the complete offline WPT conformance reftest suite (30/30 pairs, including dom/nodes).
+    // 5. Run the complete offline WPT conformance reftest suite (35/35 pairs, including css/media-vars & dom/nodes).
     let suites_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/wpt/suites");
     let report = run_wpt_suite(&suites_dir).expect("run offline WPT suite");
-    assert_eq!(report.total_cases, 30);
+    assert_eq!(report.total_cases, 35);
     assert_eq!(
         report.total_passed,
-        30,
+        35,
         "failing WPT cases: {:?}",
         report
             .cases
@@ -1225,4 +1227,111 @@ fn reftest_18_sandboxed_scripting_dom_mutation_and_click_events() {
         fs::read_to_string(log_scope.path().join("medium.jsonl")).expect("read medium log");
     assert!(medium_log.contains("SCRIPT_STEPS"));
     assert!(medium_log.contains("\"subsystem\":\"script\""));
+}
+
+#[test]
+fn reftest_19_tile_compositor_media_queries_css_vars_and_timers() {
+    if maybe_run_sandbox_worker_from_env() {
+        return;
+    }
+
+    let log_scope = ScopedThreadLogDir::new_temp("reftest_19");
+    let options = RenderOptions {
+        width: 400,
+        height: 300,
+        limits: ResourceLimits::strict_for_tests(),
+    };
+
+    // 1. Worker vs direct render parity on @media (narrow), CSS variables, and initial script.
+    let direct_out = render_html_to_png(HTML_19, &options).expect("direct render HTML_19");
+    let mut supervisor = SandboxSupervisor::spawn_for_test(
+        options,
+        "reftest_19_tile_compositor_media_queries_css_vars_and_timers",
+    )
+    .expect("spawn sandboxed worker for HTML_19");
+    let sandbox_out = supervisor
+        .render_html(HTML_19)
+        .expect("sandboxed worker render HTML_19");
+    assert_eq!(
+        fnv1a_64(&sandbox_out.png_data),
+        fnv1a_64(&direct_out.png_data)
+    );
+    assert_eq!(
+        sandbox_out.framebuffer.pixel(160, 25),
+        Some([0xef, 0x44, 0x44, 255])
+    );
+    assert_eq!(
+        sandbox_out.framebuffer.pixel(120, 75),
+        Some([0x16, 0xa3, 0x4a, 255])
+    );
+    assert_eq!(
+        sandbox_out.framebuffer.pixel(140, 125),
+        Some([0xef, 0x44, 0x44, 255])
+    );
+
+    // 2. Drive NavigatorSession: initial frame uses TileCompositor, then timers mutate tiles locally.
+    let mut session = NavigatorSession::new(options);
+    let _ = session
+        .load_html_with_images(HTML_19, HashMap::new())
+        .expect("load HTML_19");
+    assert_eq!(session.pending_timer_count(), 2);
+    let initial_stats = session.compositor_stats();
+    assert_eq!(initial_stats.dirty_tiles, initial_stats.total_tiles);
+
+    // Advance 20ms: fires requestAnimationFrame (16ms), leaving setTimeout(40ms) pending.
+    assert_eq!(session.tick_timers(20).expect("tick 20ms"), 1);
+    assert_eq!(session.pending_timer_count(), 1);
+    assert_eq!(
+        session
+            .last_output()
+            .expect("after raf")
+            .framebuffer
+            .pixel(120, 75),
+        Some([0x02, 0x84, 0xc7, 255])
+    );
+    let stats_after_raf = session.compositor_stats();
+    assert!(stats_after_raf.cached_tiles > 0);
+    assert!(stats_after_raf.dirty_tiles < stats_after_raf.total_tiles);
+
+    // Advance +30ms (total 50ms): fires setTimeout(40ms), turning #timer-box #22c55e while caching clean tiles.
+    assert_eq!(session.tick_timers(30).expect("tick 50ms"), 1);
+    assert_eq!(session.pending_timer_count(), 0);
+    let after_timer = session.last_output().expect("after timeout");
+    assert_eq!(
+        after_timer.framebuffer.pixel(140, 125),
+        Some([0x22, 0xc5, 0x5e, 255])
+    );
+    assert_eq!(
+        after_timer.framebuffer.pixel(320, 75),
+        Some([0x0f, 0x17, 0x2a, 255])
+    );
+    let stats_after_timer = session.compositor_stats();
+    assert!(stats_after_timer.cached_tiles > 0);
+    assert!(stats_after_timer.dirty_tiles < stats_after_timer.total_tiles);
+
+    // 3. Resize to 520x300 activates `@media (min-width: 480px)` on `#media-bar`.
+    let wide = session.resize(520, 300).expect("resize 520x300");
+    assert_eq!(
+        wide.framebuffer.pixel(220, 25),
+        Some([0x25, 0x63, 0xeb, 255])
+    );
+    assert_eq!(
+        wide.framebuffer.pixel(120, 75),
+        Some([0x02, 0x84, 0xc7, 255])
+    );
+    assert_eq!(
+        wide.framebuffer.pixel(140, 125),
+        Some([0x22, 0xc5, 0x5e, 255])
+    );
+
+    // 4. Fail-closed PENDING_TIMERS and CSS_VAR_DEPTH budget enforcement logged cleanly.
+    let err = session
+        .eval_script("for (let i = 0; i < 40; i++) { setTimeout(() => {}, 10); }")
+        .expect_err("excess pending timers must fail closed");
+    assert_eq!(err.code, LimitKind::PendingTimers.as_str());
+    assert_eq!(err.tier, ErrorTier::Medium);
+
+    let medium_log =
+        fs::read_to_string(log_scope.path().join("medium.jsonl")).expect("read medium log");
+    assert!(medium_log.contains("PENDING_TIMERS"));
 }

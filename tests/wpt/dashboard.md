@@ -1,6 +1,6 @@
-# Lumen WPT Non-JS Reftest Conformance Dashboard (`v0.6.0`)
+# Lumen WPT Non-JS Reftest Conformance Dashboard (`v0.7.0`)
 
-- **Overall Pass Rate:** `30/30` (`100.00%`)
+- **Overall Pass Rate:** `35/35` (`100.00%`)
 - **Viewport:** `400x300` RGBA8 deterministic CPU rasterization
 
 ## Pass Rate by Specification Area
@@ -12,6 +12,7 @@
 | `css/css-flexbox` | 5 | 5 | `100.00%` |
 | `css/css-grid` | 5 | 5 | `100.00%` |
 | `css/selectors` | 5 | 5 | `100.00%` |
+| `css/media-vars` | 5 | 5 | `100.00%` |
 | `dom/nodes` | 5 | 5 | `100.00%` |
 
 ## Individual Cases
@@ -43,6 +44,11 @@
 | `css/selectors` | `03-attribute-selectors` | PASS | 0 / 120000 | `0xf535f9c11a1557e5` | `0xf535f9c11a1557e5` |
 | `css/selectors` | `04-structural-pseudo-classes` | PASS | 0 / 120000 | `0x11eea27293934462` | `0x11eea27293934462` |
 | `css/selectors` | `05-specificity-and-z-index` | PASS | 0 / 120000 | `0x5cf4d7ffffe9f6a5` | `0x5cf4d7ffffe9f6a5` |
+| `css/media-vars` | `01-css-variables-root-and-inheritance` | PASS | 0 / 120000 | `0x7d78573091b1b9b0` | `0x7d78573091b1b9b0` |
+| `css/media-vars` | `02-css-variables-fallback-and-nested` | PASS | 0 / 120000 | `0x8eeda5dc046e4227` | `0x8eeda5dc046e4227` |
+| `css/media-vars` | `03-media-query-min-and-max-width` | PASS | 0 / 120000 | `0x7f3a625256f291fc` | `0x7f3a625256f291fc` |
+| `css/media-vars` | `04-media-query-orientation-and-not` | PASS | 0 / 120000 | `0x7666d9eec643a880` | `0x7666d9eec643a880` |
+| `css/media-vars` | `05-script-set-property-and-zero-timeout` | PASS | 0 / 120000 | `0xc529a3374bd19245` | `0xc529a3374bd19245` |
 | `dom/nodes` | `01-get-element-by-id-text-and-style` | PASS | 0 / 120000 | `0x54c82743102071d5` | `0x54c82743102071d5` |
 | `dom/nodes` | `02-class-list-add-remove-toggle` | PASS | 0 / 120000 | `0x0782452712be9b25` | `0x0782452712be9b25` |
 | `dom/nodes` | `03-query-selector-all-iteration` | PASS | 0 / 120000 | `0x63307a154c6b41dd` | `0x63307a154c6b41dd` |

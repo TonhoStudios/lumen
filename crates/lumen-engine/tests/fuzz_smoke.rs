@@ -4,14 +4,16 @@
 
 use std::collections::HashMap;
 
-use lumen_css::{parse_inline_declarations, parse_stylesheet};
+use lumen_css::{
+    parse_inline_declarations, parse_stylesheet, parse_stylesheet_with_media, MediaContext,
+};
 use lumen_display::{
-    BorderRadii, BorderWidths, Color, DisplayItem, DisplayList, PositionedGlyph, Rect,
+    BorderRadii, BorderWidths, Color, DisplayItem, DisplayList, PaintBackend, PositionedGlyph, Rect,
 };
 use lumen_engine::{
     enforce_sandbox_filesystem_access, enforce_sandbox_gpu_window_access,
-    enforce_sandbox_network_access, render_html_to_png, render_url_to_png, NavigatorSession,
-    RenderOptions, SandboxPolicy, ScopedSandboxGuard, ScriptEventKind,
+    enforce_sandbox_network_access, render_html_to_png, render_url_to_png, EngineTileCompositor,
+    NavigatorSession, RenderOptions, SandboxPolicy, ScopedSandboxGuard, ScriptEventKind,
 };
 use lumen_error::{ErrorTier, ScopedThreadLogDir};
 use lumen_font::Font;
@@ -703,5 +705,80 @@ fn fuzz_script_lexer_parser_vm_and_dom_bindings_smoke() {
             "<html><body><div id=\"target\" class=\"box\"></div><script>{script}</script></body></html>"
         );
         let _ = render_html_to_png(&wrapped, &opts);
+    }
+}
+
+#[test]
+fn fuzz_media_queries_css_vars_timers_and_compositor_smoke() {
+    let _log_scope = ScopedThreadLogDir::new_temp("fuzz_smoke_m7");
+    let limits = ResourceLimits::strict_for_tests();
+    let mut rng = XorShift64::new(FIXED_SEED ^ 0x4D37_C0DE_0000_0007);
+    let opts = RenderOptions {
+        width: 240,
+        height: 180,
+        limits,
+    };
+    let mut compositor = EngineTileCompositor::new();
+
+    for iter in 0..ITERATIONS {
+        let vw = 120 + (rng.next_u64() as u32 % 900);
+        let vh = 100 + (rng.next_u64() as u32 % 700);
+        let media = MediaContext {
+            viewport_width: vw,
+            viewport_height: vh,
+            dark_mode: iter % 2 == 0,
+        };
+
+        let css_snippet = match iter % 4 {
+            0 => format!(
+                ":root {{ --a: var(--b); --b: var(--a); }} \
+                 @media (min-width: {vw}px) and (orientation: landscape) {{ \
+                   div {{ width: var(--a, 80px); color: var(--missing, #16a34a); }} \
+                 }}"
+            ),
+            1 => format!(
+                "@media not screen and (max-width: {vh}px), (prefers-color-scheme: dark) {{ \
+                   #x {{ --v0: 10px; background-color: var(--v0, #2563eb); }} \
+                 }}"
+            ),
+            2 => {
+                let mut decls = String::new();
+                for i in 0..48 {
+                    decls.push_str(&format!("--k{i}: var(--k{}, 4px); ", (i + 1) % 48));
+                }
+                format!(":root {{ {decls} }} div {{ width: var(--k0, 20px); }}")
+            }
+            _ => {
+                let len = rng.next_usize(140);
+                let mut bytes = Vec::with_capacity(len);
+                for _ in 0..len {
+                    bytes.push(rng.next_byte());
+                }
+                String::from_utf8_lossy(&bytes).into_owned()
+            }
+        };
+
+        let _ = parse_stylesheet_with_media(&css_snippet, &media, &limits);
+        let _ = parse_inline_declarations(&css_snippet, &limits);
+
+        let html = format!(
+            r###"<!doctype html><html><head><style>{css_snippet}</style></head><body style="margin:0"><div id="x" style="width:60px;height:40px;background-color:#ef4444;">Hi</div><script>setTimeout(() => {{}}, 0); requestAnimationFrame(() => {{}});</script></body></html>"###
+        );
+        if let Ok(out) = render_html_to_png(&html, &opts) {
+            let _ = compositor.paint(&out.display_list, &limits);
+        }
+
+        let mut list = DisplayList::new(240, 180, Color::WHITE);
+        let x = (rng.next_u64() % 200) as f32;
+        let y = (rng.next_u64() % 140) as f32;
+        let _ = list.push_item(
+            DisplayItem::FillRect {
+                rect: Rect::new(x, y, 48.0, 48.0),
+                color: Color::rgba(rng.next_byte(), rng.next_byte(), rng.next_byte(), 255),
+                radii: BorderRadii::uniform(4.0),
+            },
+            &limits,
+        );
+        let _ = compositor.paint(&list, &limits);
     }
 }

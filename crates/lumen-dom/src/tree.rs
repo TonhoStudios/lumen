@@ -1155,8 +1155,12 @@ fn record_dom_limit(violation: lumen_limits::LimitViolation) -> LumenError {
 }
 
 fn camel_to_kebab(prop: &str) -> String {
-    let mut out = String::with_capacity(prop.len() + 4);
-    for ch in prop.trim().chars() {
+    let trimmed = prop.trim();
+    if trimmed.starts_with("--") {
+        return trimmed.to_owned();
+    }
+    let mut out = String::with_capacity(trimmed.len() + 4);
+    for ch in trimmed.chars() {
         if ch.is_ascii_uppercase() {
             if !out.is_empty() {
                 out.push('-');

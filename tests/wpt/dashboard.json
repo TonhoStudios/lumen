@@ -1,11 +1,11 @@
 {
-  "engine_version": "0.6.0",
+  "engine_version": "0.7.0",
   "viewport": {
     "width": 400,
     "height": 300
   },
-  "total_passed": 30,
-  "total_cases": 30,
+  "total_passed": 35,
+  "total_cases": 35,
   "overall_pass_rate_percent": 100.00,
   "areas": [
     {
@@ -34,6 +34,12 @@
     },
     {
       "area": "css/selectors",
+      "passed": 5,
+      "total": 5,
+      "pass_rate_percent": 100.00
+    },
+    {
+      "area": "css/media-vars",
       "passed": 5,
       "total": 5,
       "pass_rate_percent": 100.00
@@ -270,6 +276,51 @@
       "total_pixels": 120000,
       "test_hash": "0x5cf4d7ffffe9f6a5",
       "ref_hash": "0x5cf4d7ffffe9f6a5"
+    },
+    {
+      "area": "css/media-vars",
+      "name": "01-css-variables-root-and-inheritance",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0x7d78573091b1b9b0",
+      "ref_hash": "0x7d78573091b1b9b0"
+    },
+    {
+      "area": "css/media-vars",
+      "name": "02-css-variables-fallback-and-nested",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0x8eeda5dc046e4227",
+      "ref_hash": "0x8eeda5dc046e4227"
+    },
+    {
+      "area": "css/media-vars",
+      "name": "03-media-query-min-and-max-width",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0x7f3a625256f291fc",
+      "ref_hash": "0x7f3a625256f291fc"
+    },
+    {
+      "area": "css/media-vars",
+      "name": "04-media-query-orientation-and-not",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0x7666d9eec643a880",
+      "ref_hash": "0x7666d9eec643a880"
+    },
+    {
+      "area": "css/media-vars",
+      "name": "05-script-set-property-and-zero-timeout",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0xc529a3374bd19245",
+      "ref_hash": "0xc529a3374bd19245"
     },
     {
       "area": "dom/nodes",

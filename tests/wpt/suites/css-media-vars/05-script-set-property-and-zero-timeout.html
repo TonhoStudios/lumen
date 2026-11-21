@@ -1,0 +1,19 @@
+<!doctype html>
+<html>
+<head>
+  <style>
+    body { margin: 0; background-color: #ffffff; }
+    #tile { width: 180px; height: 60px; --tile-bg: #ef4444; background-color: var(--tile-bg); color: #ffffff; }
+  </style>
+</head>
+<body>
+  <div id="tile">Wait</div>
+  <script>
+    const tile = document.getElementById("tile");
+    setTimeout(() => {
+      tile.style.setProperty("--tile-bg", "#16a34a");
+      tile.textContent = "Ready";
+    }, 0);
+  </script>
+</body>
+</html>

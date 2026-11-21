@@ -1,0 +1,25 @@
+<!doctype html>
+<html>
+<head>
+  <style>
+    body { margin: 0; background-color: #ffffff; }
+    :root { --accent: var(--unset-color, #16a34a); }
+    .a {
+      width: 160px;
+      height: 50px;
+      background-color: var(--accent);
+      color: #ffffff;
+    }
+    .b {
+      width: 160px;
+      height: 50px;
+      background-color: var(--missing-a, var(--missing-b, rgb(2, 132, 199)));
+      color: #ffffff;
+    }
+  </style>
+</head>
+<body>
+  <div class="a">A</div>
+  <div class="b">B</div>
+</body>
+</html>

@@ -2,9 +2,11 @@
 
 //! Deterministic CPU 2D RGBA8 rasterizer and pure-Rust PNG encoder for Lumen.
 
+pub mod compositor;
 pub mod png;
 pub mod raster;
 
+pub use compositor::{CompositorStats, TileCompositor, TILE_SIZE};
 pub use png::{decode_png_basic, encode_png};
 pub use raster::CpuRasterizer;
 

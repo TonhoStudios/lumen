@@ -19,7 +19,9 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use lumen_css::{compute_styles_with_state, parse_stylesheet, InteractionState};
+use lumen_css::{
+    compute_styles_with_state, parse_stylesheet_with_media, InteractionState, MediaContext,
+};
 use lumen_display::PaintBackend;
 use lumen_dom::StylesheetSource;
 use lumen_error::{record, set_sandbox_log_sink_enabled, ErrorTier, LumenError, Subsystem};
@@ -409,11 +411,12 @@ fn render_worker_display_list(
         lumen_script::execute_document_scripts(&mut html_out.document, limits);
     warnings.extend(script_warnings);
 
+    let media = MediaContext::new(vp_width, vp_height);
     let stylesheet_sources = html_out.document.collect_stylesheet_sources();
     let mut stylesheets = Vec::with_capacity(stylesheet_sources.len());
     for source in &stylesheet_sources {
         if let StylesheetSource::Inline(css_src) = source {
-            match parse_stylesheet(css_src, limits) {
+            match parse_stylesheet_with_media(css_src, &media, limits) {
                 Ok(sheet) => stylesheets.push(sheet),
                 Err(err) => warnings.push(err),
             }

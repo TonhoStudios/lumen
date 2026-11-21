@@ -103,6 +103,14 @@ pub struct ResourceLimits {
     pub max_script_call_depth: usize,
     /// Maximum dynamic heap bytes (strings, arrays, objects) inside a scripting context.
     pub max_script_heap_bytes: usize,
+    /// Maximum active CSS custom properties (`--*`) tracked per element node.
+    pub max_css_custom_properties: usize,
+    /// Maximum nested `var(...)` resolution depth during CSS cascade.
+    pub max_css_var_depth: usize,
+    /// Maximum simultaneously scheduled script timers (`setTimeout`, `requestAnimationFrame`).
+    pub max_pending_timers: usize,
+    /// Maximum compositor tile grid cells allocated per frame (`ceil(w/64) * ceil(h/64)`).
+    pub max_compositor_tiles: usize,
 }
 
 impl Default for ResourceLimits {
@@ -155,6 +163,10 @@ impl Default for ResourceLimits {
             max_script_steps: 50_000,
             max_script_call_depth: 64,
             max_script_heap_bytes: 8 * 1024 * 1024,
+            max_css_custom_properties: 256,
+            max_css_var_depth: 16,
+            max_pending_timers: 256,
+            max_compositor_tiles: 4_096,
         }
     }
 }
@@ -211,6 +223,10 @@ impl ResourceLimits {
             max_script_steps: 4_096,
             max_script_call_depth: 16,
             max_script_heap_bytes: 256 * 1024,
+            max_css_custom_properties: 32,
+            max_css_var_depth: 8,
+            max_pending_timers: 32,
+            max_compositor_tiles: 256,
         }
     }
 
@@ -344,6 +360,10 @@ pub enum LimitKind {
     ScriptSteps,
     ScriptCallDepth,
     ScriptHeapBytes,
+    CssCustomProperties,
+    CssVarDepth,
+    PendingTimers,
+    CompositorTiles,
 }
 
 impl LimitKind {
@@ -395,6 +415,10 @@ impl LimitKind {
             Self::ScriptSteps => "SCRIPT_STEPS",
             Self::ScriptCallDepth => "SCRIPT_CALL_DEPTH",
             Self::ScriptHeapBytes => "SCRIPT_HEAP_BYTES",
+            Self::CssCustomProperties => "CSS_CUSTOM_PROPERTIES",
+            Self::CssVarDepth => "CSS_VAR_DEPTH",
+            Self::PendingTimers => "PENDING_TIMERS",
+            Self::CompositorTiles => "COMPOSITOR_TILES",
         }
     }
 }
@@ -620,6 +644,10 @@ mod tests {
             LimitKind::ScriptSteps,
             LimitKind::ScriptCallDepth,
             LimitKind::ScriptHeapBytes,
+            LimitKind::CssCustomProperties,
+            LimitKind::CssVarDepth,
+            LimitKind::PendingTimers,
+            LimitKind::CompositorTiles,
         ];
         for kind in kinds {
             assert!(!kind.as_str().is_empty());
@@ -640,6 +668,21 @@ mod tests {
         assert_eq!(strict.max_script_steps, 4_096);
         assert_eq!(strict.max_script_call_depth, 16);
         assert_eq!(strict.max_script_heap_bytes, 256 * 1024);
+    }
+
+    #[test]
+    fn milestone7_css_timer_and_compositor_limits_match_contract() {
+        let def = ResourceLimits::default();
+        assert_eq!(def.max_css_custom_properties, 256);
+        assert_eq!(def.max_css_var_depth, 16);
+        assert_eq!(def.max_pending_timers, 256);
+        assert_eq!(def.max_compositor_tiles, 4_096);
+
+        let strict = ResourceLimits::strict_for_tests();
+        assert_eq!(strict.max_css_custom_properties, 32);
+        assert_eq!(strict.max_css_var_depth, 8);
+        assert_eq!(strict.max_pending_timers, 32);
+        assert_eq!(strict.max_compositor_tiles, 256);
     }
 
     #[test]

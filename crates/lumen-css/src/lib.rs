@@ -9,14 +9,14 @@ pub mod types;
 pub mod ua;
 
 pub use cascade::{compute_styles, compute_styles_with_state};
-pub use parser::{parse_inline_declarations, parse_stylesheet};
+pub use parser::{parse_inline_declarations, parse_stylesheet, parse_stylesheet_with_media};
 pub use selectors::{
     parse_selector, parse_selector_list, AttributeMatchOp, AttributeSelector, Combinator,
     CompoundSelector, InteractionState, PseudoClass, Selector, SelectorPart,
 };
 pub use types::{
     AlignItems, AutoEdges, BoxSizing, ColorRgba, ComputedStyle, CornerRadii, Declaration,
-    Dimension, Display, Edges, FlexDirection, FlexWrap, GridTrackSize, JustifyContent, Overflow,
-    Position, Rule, Specificity, Stylesheet, TextAlign,
+    Dimension, Display, Edges, FlexDirection, FlexWrap, GridTrackSize, JustifyContent,
+    MediaContext, Overflow, Position, Rule, Specificity, Stylesheet, TextAlign,
 };
 pub use ua::{default_ua_stylesheet, DEFAULT_UA_CSS};

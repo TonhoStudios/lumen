@@ -179,175 +179,204 @@ impl SanitizedWidths {
     }
 }
 
+pub(crate) fn validate_display_list_limits(
+    list: &DisplayList,
+    limits: &ResourceLimits,
+) -> Result<(), LumenError> {
+    if let Err(violation) = check_limit(
+        LimitKind::DisplayItems,
+        list.items.len(),
+        limits.max_display_items,
+    ) {
+        return Err(record(
+            ErrorTier::Medium,
+            Subsystem::RasterCpu,
+            violation.kind.as_str(),
+            violation.to_string(),
+        ));
+    }
+
+    if let Err(violation) = check_limit(
+        LimitKind::PositionedGlyphs,
+        list.glyphs.len(),
+        limits.max_positioned_glyphs,
+    ) {
+        return Err(record(
+            ErrorTier::Medium,
+            Subsystem::RasterCpu,
+            violation.kind.as_str(),
+            violation.to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
+pub(crate) fn paint_display_list_region(
+    fb: &mut Framebuffer,
+    list: &DisplayList,
+    limits: &ResourceLimits,
+    region: (u32, u32, u32, u32),
+) -> Result<(), LumenError> {
+    let base_bounds = (
+        region.0.min(fb.width),
+        region.1.min(fb.height),
+        region.2.min(fb.width),
+        region.3.min(fb.height),
+    );
+    if base_bounds.0 >= base_bounds.2 || base_bounds.1 >= base_bounds.3 {
+        return Ok(());
+    }
+
+    let mut clip_stack: Vec<ClipRect> = Vec::new();
+    let mut opacity_stack: Vec<f32> = Vec::new();
+
+    for item in &list.items {
+        let (clip_min_x, clip_min_y, clip_max_x, clip_max_y) = clip_stack
+            .last()
+            .map_or(base_bounds, |c| (c.min_x, c.min_y, c.max_x, c.max_y));
+        let current_opacity = opacity_stack.last().copied().unwrap_or(1.0);
+
+        match item {
+            DisplayItem::PushClip { rect, radii } => {
+                if let Err(violation) = check_limit(
+                    LimitKind::ClipStackDepth,
+                    clip_stack.len().saturating_add(1),
+                    limits.max_clip_stack_depth,
+                ) {
+                    return Err(record(
+                        ErrorTier::Medium,
+                        Subsystem::RasterCpu,
+                        violation.kind.as_str(),
+                        violation.to_string(),
+                    ));
+                }
+
+                let clip = build_clip_rect(
+                    *rect,
+                    *radii,
+                    (clip_min_x, clip_min_y, clip_max_x, clip_max_y),
+                );
+                clip_stack.push(clip);
+            }
+            DisplayItem::PopClip => {
+                if clip_stack.pop().is_none() {
+                    return Err(record(
+                        ErrorTier::Medium,
+                        Subsystem::RasterCpu,
+                        "CLIP_STACK_UNDERFLOW",
+                        "PopClip encountered with empty clip stack",
+                    ));
+                }
+            }
+            DisplayItem::PushOpacity { opacity } => {
+                if let Err(violation) = check_limit(
+                    LimitKind::OpacityStackDepth,
+                    opacity_stack.len().saturating_add(1),
+                    limits.max_opacity_stack_depth,
+                ) {
+                    return Err(record(
+                        ErrorTier::Medium,
+                        Subsystem::RasterCpu,
+                        violation.kind.as_str(),
+                        violation.to_string(),
+                    ));
+                }
+                let clamped = if opacity.is_finite() {
+                    opacity.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                opacity_stack.push(current_opacity * clamped);
+            }
+            DisplayItem::PopOpacity => {
+                if opacity_stack.pop().is_none() {
+                    return Err(record(
+                        ErrorTier::Medium,
+                        Subsystem::RasterCpu,
+                        "OPACITY_STACK_UNDERFLOW",
+                        "PopOpacity encountered with empty opacity stack",
+                    ));
+                }
+            }
+            DisplayItem::FillRect { rect, color, radii } => {
+                fill_rect(
+                    fb,
+                    *rect,
+                    *color,
+                    *radii,
+                    current_opacity,
+                    &clip_stack,
+                    (clip_min_x, clip_min_y, clip_max_x, clip_max_y),
+                );
+            }
+            DisplayItem::StrokeBorder {
+                rect,
+                widths,
+                color,
+                radii,
+            } => {
+                stroke_border(
+                    fb,
+                    *rect,
+                    *widths,
+                    *color,
+                    *radii,
+                    current_opacity,
+                    &clip_stack,
+                    (clip_min_x, clip_min_y, clip_max_x, clip_max_y),
+                );
+            }
+            DisplayItem::DrawGlyphRun {
+                glyph_start,
+                glyph_count,
+                color,
+            } => {
+                draw_glyph_run(
+                    fb,
+                    list,
+                    *glyph_start,
+                    *glyph_count,
+                    *color,
+                    current_opacity,
+                    &clip_stack,
+                    (clip_min_x, clip_min_y, clip_max_x, clip_max_y),
+                )?;
+            }
+            DisplayItem::DrawImage {
+                rect,
+                width,
+                height,
+                rgba_pixels,
+            } => {
+                draw_image(
+                    fb,
+                    *rect,
+                    *width,
+                    *height,
+                    rgba_pixels,
+                    current_opacity,
+                    &clip_stack,
+                    (clip_min_x, clip_min_y, clip_max_x, clip_max_y),
+                )?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
 impl PaintBackend for CpuRasterizer {
     fn paint(
         &mut self,
         list: &DisplayList,
         limits: &ResourceLimits,
     ) -> Result<Framebuffer, LumenError> {
-        if let Err(violation) = check_limit(
-            LimitKind::DisplayItems,
-            list.items.len(),
-            limits.max_display_items,
-        ) {
-            return Err(record(
-                ErrorTier::Medium,
-                Subsystem::RasterCpu,
-                violation.kind.as_str(),
-                violation.to_string(),
-            ));
-        }
-
-        if let Err(violation) = check_limit(
-            LimitKind::PositionedGlyphs,
-            list.glyphs.len(),
-            limits.max_positioned_glyphs,
-        ) {
-            return Err(record(
-                ErrorTier::Medium,
-                Subsystem::RasterCpu,
-                violation.kind.as_str(),
-                violation.to_string(),
-            ));
-        }
-
+        validate_display_list_limits(list, limits)?;
         let mut fb = Framebuffer::new_rgba8(list.width, list.height, list.background, limits)?;
-        let mut clip_stack: Vec<ClipRect> = Vec::new();
-        let mut opacity_stack: Vec<f32> = Vec::new();
-
-        for item in &list.items {
-            let (clip_min_x, clip_min_y, clip_max_x, clip_max_y) =
-                clip_stack.last().map_or((0, 0, fb.width, fb.height), |c| {
-                    (c.min_x, c.min_y, c.max_x, c.max_y)
-                });
-            let current_opacity = opacity_stack.last().copied().unwrap_or(1.0);
-
-            match item {
-                DisplayItem::PushClip { rect, radii } => {
-                    if let Err(violation) = check_limit(
-                        LimitKind::ClipStackDepth,
-                        clip_stack.len().saturating_add(1),
-                        limits.max_clip_stack_depth,
-                    ) {
-                        return Err(record(
-                            ErrorTier::Medium,
-                            Subsystem::RasterCpu,
-                            violation.kind.as_str(),
-                            violation.to_string(),
-                        ));
-                    }
-
-                    let clip = build_clip_rect(
-                        *rect,
-                        *radii,
-                        (clip_min_x, clip_min_y, clip_max_x, clip_max_y),
-                    );
-                    clip_stack.push(clip);
-                }
-                DisplayItem::PopClip => {
-                    if clip_stack.pop().is_none() {
-                        return Err(record(
-                            ErrorTier::Medium,
-                            Subsystem::RasterCpu,
-                            "CLIP_STACK_UNDERFLOW",
-                            "PopClip encountered with empty clip stack",
-                        ));
-                    }
-                }
-                DisplayItem::PushOpacity { opacity } => {
-                    if let Err(violation) = check_limit(
-                        LimitKind::OpacityStackDepth,
-                        opacity_stack.len().saturating_add(1),
-                        limits.max_opacity_stack_depth,
-                    ) {
-                        return Err(record(
-                            ErrorTier::Medium,
-                            Subsystem::RasterCpu,
-                            violation.kind.as_str(),
-                            violation.to_string(),
-                        ));
-                    }
-                    let clamped = if opacity.is_finite() {
-                        opacity.clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    };
-                    opacity_stack.push(current_opacity * clamped);
-                }
-                DisplayItem::PopOpacity => {
-                    if opacity_stack.pop().is_none() {
-                        return Err(record(
-                            ErrorTier::Medium,
-                            Subsystem::RasterCpu,
-                            "OPACITY_STACK_UNDERFLOW",
-                            "PopOpacity encountered with empty opacity stack",
-                        ));
-                    }
-                }
-                DisplayItem::FillRect { rect, color, radii } => {
-                    fill_rect(
-                        &mut fb,
-                        *rect,
-                        *color,
-                        *radii,
-                        current_opacity,
-                        &clip_stack,
-                        (clip_min_x, clip_min_y, clip_max_x, clip_max_y),
-                    );
-                }
-                DisplayItem::StrokeBorder {
-                    rect,
-                    widths,
-                    color,
-                    radii,
-                } => {
-                    stroke_border(
-                        &mut fb,
-                        *rect,
-                        *widths,
-                        *color,
-                        *radii,
-                        current_opacity,
-                        &clip_stack,
-                        (clip_min_x, clip_min_y, clip_max_x, clip_max_y),
-                    );
-                }
-                DisplayItem::DrawGlyphRun {
-                    glyph_start,
-                    glyph_count,
-                    color,
-                } => {
-                    draw_glyph_run(
-                        &mut fb,
-                        list,
-                        *glyph_start,
-                        *glyph_count,
-                        *color,
-                        current_opacity,
-                        &clip_stack,
-                        (clip_min_x, clip_min_y, clip_max_x, clip_max_y),
-                    )?;
-                }
-                DisplayItem::DrawImage {
-                    rect,
-                    width,
-                    height,
-                    rgba_pixels,
-                } => {
-                    draw_image(
-                        &mut fb,
-                        *rect,
-                        *width,
-                        *height,
-                        rgba_pixels,
-                        current_opacity,
-                        &clip_stack,
-                        (clip_min_x, clip_min_y, clip_max_x, clip_max_y),
-                    )?;
-                }
-            }
-        }
-
+        let width = fb.width;
+        let height = fb.height;
+        paint_display_list_region(&mut fb, list, limits, (0, 0, width, height))?;
         Ok(fb)
     }
 }

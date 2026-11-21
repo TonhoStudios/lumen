@@ -23,8 +23,8 @@ use crate::net_loader::{
     load_assets_from_local_path, resolve_safe_local_path, LoadedPageAssets,
 };
 use crate::{
-    render_document_pipeline_with_state, render_existing_document_with_state, RenderOptions,
-    RenderOutput,
+    render_document_pipeline_with_backend, render_existing_document_with_backend, CompositorStats,
+    RenderOptions, RenderOutput, TileCompositor,
 };
 
 #[derive(Debug, Clone)]
@@ -79,6 +79,7 @@ pub struct NavigatorSession {
     virtual_images: HashMap<String, HashMap<String, LayoutImage>>,
     back_stack: Vec<HistoryEntry>,
     forward_stack: Vec<HistoryEntry>,
+    compositor: TileCompositor,
     last_output: Option<RenderOutput>,
 }
 
@@ -116,6 +117,7 @@ impl NavigatorSession {
             virtual_images: HashMap::new(),
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
+            compositor: TileCompositor::new(),
             last_output: None,
         }
     }
@@ -316,6 +318,41 @@ impl NavigatorSession {
         self.script_ctx
             .as_ref()
             .map_or(&[], ScriptContext::console_logs)
+    }
+
+    /// Returns tile cache statistics recorded by [`TileCompositor`] on the most recent render.
+    #[must_use]
+    pub const fn compositor_stats(&self) -> CompositorStats {
+        self.compositor.last_stats()
+    }
+
+    /// Returns the number of queued `setTimeout` / `requestAnimationFrame` callbacks in the active
+    /// page's script context.
+    #[must_use]
+    pub fn pending_timer_count(&self) -> usize {
+        self.script_ctx
+            .as_ref()
+            .map_or(0, ScriptContext::pending_timer_count)
+    }
+
+    /// Advances virtual script timer time by `delta_ms`, executes ready `setTimeout` /
+    /// `requestAnimationFrame` callbacks, and re-renders when the DOM is mutated.
+    pub fn tick_timers(&mut self, delta_ms: u64) -> Result<usize, LumenError> {
+        let (Some(doc), Some(ctx)) = (self.current_doc.as_mut(), self.script_ctx.as_mut()) else {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Engine,
+                "NO_DOCUMENT_LOADED",
+                "no document loaded in navigation session",
+            ));
+        };
+        ctx.clear_dom_mutated();
+        let fired = ctx.tick_timers(doc, delta_ms)?;
+        if ctx.dom_mutated() {
+            ctx.clear_dom_mutated();
+            let _ = self.render_current(true)?;
+        }
+        Ok(fired)
     }
 
     /// Returns the currently focused [`NodeId`], if any.
@@ -630,6 +667,24 @@ impl NavigatorSession {
                     }
                 }
                 WindowEvent::FocusChanged { .. } => {}
+            }
+        }
+
+        if self.pending_timer_count() > 0 {
+            if let (Some(doc), Some(ctx)) = (self.current_doc.as_mut(), self.script_ctx.as_mut()) {
+                ctx.clear_dom_mutated();
+                match ctx.tick_timers(doc, 16) {
+                    Ok(_) => {}
+                    Err(err) => {
+                        if self.document_warnings.len() < 256 {
+                            self.document_warnings.push(err);
+                        }
+                    }
+                }
+                if ctx.dom_mutated() {
+                    ctx.clear_dom_mutated();
+                    needs_rerender = true;
+                }
             }
         }
 
@@ -964,7 +1019,7 @@ impl NavigatorSession {
             checked_overrides: entry.checked_overrides.clone(),
             scroll_offsets: entry.container_scrolls.clone(),
         };
-        let (output, doc, script_ctx) = render_document_pipeline_with_state(
+        let (output, doc, script_ctx) = render_document_pipeline_with_backend(
             &entry.html,
             &entry.external_stylesheets,
             &entry.images,
@@ -974,6 +1029,7 @@ impl NavigatorSession {
             &layout_state,
             &self.options,
             include_png,
+            &mut self.compositor,
         )?;
         self.current_label = entry.label;
         self.base_url = entry.base_url;
@@ -1016,7 +1072,7 @@ impl NavigatorSession {
         };
         let css_state = self.css_interaction_state();
         let layout_state = self.layout_interaction_state();
-        let output = render_existing_document_with_state(
+        let output = render_existing_document_with_backend(
             doc,
             &self.external_stylesheets,
             &self.images,
@@ -1026,6 +1082,7 @@ impl NavigatorSession {
             &layout_state,
             &self.options,
             include_png,
+            &mut self.compositor,
         )?;
         self.last_output = Some(output);
         Ok(self

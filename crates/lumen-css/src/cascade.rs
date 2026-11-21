@@ -2,6 +2,8 @@
 
 //! CSS cascade, specificity, `!important`, unit resolution, shorthands, and inheritance.
 
+use std::collections::HashMap;
+
 use lumen_dom::Document;
 use lumen_error::{ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, LimitKind, LimitViolation, ResourceLimits};
@@ -270,11 +272,14 @@ pub(crate) fn compute_styles_view_with_state<D: DomView>(
 
     let mut styles = vec![ComputedStyle::default(); node_count];
     let mut lh_specs = vec![LineHeightSpec::Normal; node_count];
+    let mut custom_props_per_node: Vec<HashMap<String, String>> = vec![HashMap::new(); node_count];
 
     let order = build_top_down_order(dom, node_count);
     let ua_sheet = default_ua_stylesheet();
     let mut root_font_size = 16.0_f32;
     let mut grid_limit_logged = false;
+    let mut custom_prop_limit_logged = false;
+    let mut var_depth_logged = false;
     let max_span = limits.max_grid_tracks.clamp(1, u16::MAX as usize) as u16;
 
     for node_id in order {
@@ -307,57 +312,104 @@ pub(crate) fn compute_styles_view_with_state<D: DomView>(
             continue;
         }
 
-        let (parent_style, parent_lh) = match dom.parent(node_id) {
+        let (parent_style, parent_lh, inherited_custom) = match dom.parent(node_id) {
             Some(pid) if D::index(pid) < node_count => {
                 let p_idx = D::index(pid);
-                (styles[p_idx].clone(), lh_specs[p_idx])
+                (
+                    styles[p_idx].clone(),
+                    lh_specs[p_idx],
+                    custom_props_per_node[p_idx].clone(),
+                )
             }
-            _ => (ComputedStyle::default(), LineHeightSpec::Normal),
+            _ => (
+                ComputedStyle::default(),
+                LineHeightSpec::Normal,
+                HashMap::new(),
+            ),
+        };
+
+        let inline_decls = if let Some(inline_css) = dom.inline_style(node_id) {
+            parse_inline_declarations(inline_css, limits)?
+        } else {
+            Vec::new()
         };
 
         let mut winners = CascadeWinners::new();
         let mut decl_seq = 0_u64;
+        let mut matched_decls: Vec<(Priority, &Declaration)> = Vec::new();
 
-        apply_stylesheet_rules(
+        collect_stylesheet_declarations(
             dom,
             node_id,
             ua_sheet,
             true,
             state,
-            limits,
-            &mut grid_limit_logged,
-            &mut winners,
             &mut decl_seq,
+            &mut matched_decls,
         );
 
         for sheet in stylesheets {
-            apply_stylesheet_rules(
+            collect_stylesheet_declarations(
                 dom,
                 node_id,
                 sheet,
                 false,
                 state,
-                limits,
-                &mut grid_limit_logged,
-                &mut winners,
                 &mut decl_seq,
+                &mut matched_decls,
             );
         }
+        for decl in &inline_decls {
+            let origin = if decl.important {
+                CascadeOrigin::InlineImportant
+            } else {
+                CascadeOrigin::InlineNormal
+            };
+            decl_seq += 1;
+            let priority = Priority {
+                origin,
+                specificity: Specificity::ZERO,
+                order: decl_seq,
+            };
+            matched_decls.push((priority, decl));
+        }
 
-        if let Some(inline_css) = dom.inline_style(node_id) {
-            let inline_decls = parse_inline_declarations(inline_css, limits)?;
-            for decl in &inline_decls {
-                let origin = if decl.important {
-                    CascadeOrigin::InlineImportant
-                } else {
-                    CascadeOrigin::InlineNormal
-                };
-                decl_seq += 1;
-                let priority = Priority {
-                    origin,
-                    specificity: Specificity::ZERO,
-                    order: decl_seq,
-                };
+        let node_custom = resolve_node_custom_properties(
+            inherited_custom,
+            &matched_decls,
+            limits,
+            &mut custom_prop_limit_logged,
+            &mut var_depth_logged,
+        );
+        custom_props_per_node[idx] = node_custom;
+        let current_custom = &custom_props_per_node[idx];
+
+        for &(priority, decl) in &matched_decls {
+            if decl.property.starts_with("--") {
+                continue;
+            }
+            if contains_var_call(&decl.value) {
+                if let Some(resolved_val) = resolve_css_var_str(
+                    &decl.value,
+                    current_custom,
+                    limits,
+                    0,
+                    &mut var_depth_logged,
+                ) {
+                    let resolved_decl = Declaration {
+                        property: decl.property.clone(),
+                        value: resolved_val,
+                        important: decl.important,
+                    };
+                    apply_declaration(
+                        &resolved_decl,
+                        priority,
+                        &mut winners,
+                        limits,
+                        &mut grid_limit_logged,
+                    );
+                }
+            } else {
                 apply_declaration(decl, priority, &mut winners, limits, &mut grid_limit_logged);
             }
         }
@@ -403,17 +455,14 @@ fn build_top_down_order<D: DomView>(dom: &D, node_count: usize) -> Vec<D::Id> {
     order
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_stylesheet_rules<D: DomView>(
+fn collect_stylesheet_declarations<'a, D: DomView>(
     dom: &D,
     node_id: D::Id,
-    stylesheet: &Stylesheet,
+    stylesheet: &'a Stylesheet,
     is_ua: bool,
     state: &InteractionState,
-    limits: &ResourceLimits,
-    grid_limit_logged: &mut bool,
-    winners: &mut CascadeWinners,
     decl_seq: &mut u64,
+    out: &mut Vec<(Priority, &'a Declaration)>,
 ) {
     let (normal_origin, important_origin) = if is_ua {
         (CascadeOrigin::UaNormal, CascadeOrigin::UaImportant)
@@ -449,9 +498,259 @@ fn apply_stylesheet_rules<D: DomView>(
                 specificity,
                 order: *decl_seq,
             };
-            apply_declaration(decl, priority, winners, limits, grid_limit_logged);
+            out.push((priority, decl));
         }
     }
+}
+
+fn resolve_node_custom_properties(
+    mut current: HashMap<String, String>,
+    matched_decls: &[(Priority, &Declaration)],
+    limits: &ResourceLimits,
+    custom_prop_limit_logged: &mut bool,
+    var_depth_logged: &mut bool,
+) -> HashMap<String, String> {
+    if !matched_decls
+        .iter()
+        .any(|(_, decl)| decl.property.starts_with("--"))
+    {
+        return current;
+    }
+    let mut winners: HashMap<&str, (Priority, &str)> = HashMap::new();
+    for &(priority, decl) in matched_decls {
+        if !decl.property.starts_with("--") {
+            continue;
+        }
+        let replace = winners
+            .get(decl.property.as_str())
+            .is_none_or(|(prev_prio, _)| priority >= *prev_prio);
+        if replace {
+            winners.insert(decl.property.as_str(), (priority, decl.value.as_str()));
+        }
+    }
+
+    if !winners.is_empty() {
+        for (name, (_prio, val)) in winners {
+            let trimmed = val.trim();
+            if trimmed.eq_ignore_ascii_case("initial") || trimmed.eq_ignore_ascii_case("unset") {
+                current.remove(name);
+            } else if trimmed.eq_ignore_ascii_case("inherit") {
+                // Keep parent's inherited value already in `current`.
+            } else if current.contains_key(name) {
+                current.insert(name.to_owned(), trimmed.to_owned());
+            } else if let Err(violation) = check_limit(
+                LimitKind::CssCustomProperties,
+                current.len().saturating_add(1),
+                limits.max_css_custom_properties,
+            ) {
+                if !*custom_prop_limit_logged {
+                    let _ = limit_error(violation);
+                    *custom_prop_limit_logged = true;
+                }
+            } else {
+                current.insert(name.to_owned(), trimmed.to_owned());
+            }
+        }
+
+        if current.values().any(|v| contains_var_call(v)) {
+            let raw_snapshot = current.clone();
+            let keys: Vec<String> = current.keys().cloned().collect();
+            for key in keys {
+                let raw_val = &raw_snapshot[&key];
+                if contains_var_call(raw_val) {
+                    if let Some(resolved) =
+                        resolve_css_var_str(raw_val, &raw_snapshot, limits, 0, var_depth_logged)
+                    {
+                        current.insert(key, resolved);
+                    } else {
+                        current.remove(&key);
+                    }
+                }
+            }
+        }
+    }
+
+    current
+}
+
+fn contains_var_call(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 4 {
+        return false;
+    }
+    for i in 0..=bytes.len() - 4 {
+        if bytes[i].eq_ignore_ascii_case(&b'v')
+            && bytes[i + 1].eq_ignore_ascii_case(&b'a')
+            && bytes[i + 2].eq_ignore_ascii_case(&b'r')
+            && bytes[i + 3] == b'('
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_var_call_start(s: &str, from: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut i = from;
+
+    while i + 3 < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        let boundary_ok = i == 0
+            || (!bytes[i - 1].is_ascii_alphanumeric()
+                && bytes[i - 1] != b'-'
+                && bytes[i - 1] != b'_');
+        if boundary_ok
+            && b.eq_ignore_ascii_case(&b'v')
+            && bytes[i + 1].eq_ignore_ascii_case(&b'a')
+            && bytes[i + 2].eq_ignore_ascii_case(&b'r')
+            && bytes[i + 3] == b'('
+        {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+
+    for (idx, &b) in bytes.iter().enumerate().skip(open_idx) {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn split_first_top_level_comma(input: &str) -> Option<(&str, &str)> {
+    let bytes = input.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+
+    for (idx, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => return Some((&input[..idx], &input[idx + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn resolve_css_var_str(
+    input: &str,
+    vars: &HashMap<String, String>,
+    limits: &ResourceLimits,
+    depth: usize,
+    depth_logged: &mut bool,
+) -> Option<String> {
+    if !contains_var_call(input) {
+        return Some(input.to_owned());
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+
+    while let Some(var_start) = find_var_call_start(input, cursor) {
+        out.push_str(&input[cursor..var_start]);
+        let open_paren = var_start + 3;
+        let close_paren = find_matching_paren(input, open_paren)?;
+        let inner = &input[open_paren + 1..close_paren];
+        let (name_raw, fallback_opt) = match split_first_top_level_comma(inner) {
+            Some((name, fb)) => (name.trim(), Some(fb.trim())),
+            None => (inner.trim(), None),
+        };
+        if !name_raw.starts_with("--") || name_raw.len() <= 2 {
+            return None;
+        }
+
+        if let Err(violation) = check_limit(
+            LimitKind::CssVarDepth,
+            depth.saturating_add(1),
+            limits.max_css_var_depth,
+        ) {
+            if !*depth_logged {
+                let _ = limit_error(violation);
+                *depth_logged = true;
+            }
+            return None;
+        }
+
+        let resolved_var = vars
+            .get(name_raw)
+            .and_then(|val| resolve_css_var_str(val, vars, limits, depth + 1, depth_logged));
+        let replacement = match resolved_var {
+            Some(resolved) => resolved,
+            None => resolve_css_var_str(fallback_opt?, vars, limits, depth + 1, depth_logged)?,
+        };
+
+        let next_len = out.len().saturating_add(replacement.len());
+        if check_limit(LimitKind::StringBytes, next_len, limits.max_string_bytes).is_err() {
+            return None;
+        }
+        out.push_str(&replacement);
+        cursor = close_paren + 1;
+    }
+
+    out.push_str(&input[cursor..]);
+    if check_limit(LimitKind::StringBytes, out.len(), limits.max_string_bytes).is_err() {
+        return None;
+    }
+    Some(out)
 }
 
 fn resolve_element_style(
@@ -3322,5 +3621,85 @@ mod tests {
             styled[cb.0 as usize].background_color,
             ColorRgba::rgb(0x00, 0xaa, 0x44)
         );
+    }
+
+    #[test]
+    fn resolves_css_custom_properties_inheritance_fallbacks_and_cycle_limits() {
+        let scope = ScopedThreadLogDir::new_temp("css_custom_vars");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = Document::new(limits);
+        let root = doc.root();
+        let html = doc.create_element("html", &[]).unwrap();
+        let body = doc.create_element("body", &[]).unwrap();
+        let card = doc
+            .create_element(
+                "div",
+                &[
+                    ("id", "card"),
+                    ("style", "--card-w: 180px; width: var(--card-w);"),
+                ],
+            )
+            .unwrap();
+        let child = doc.create_element("div", &[("id", "child")]).unwrap();
+        let cyclic = doc.create_element("div", &[("id", "cyclic")]).unwrap();
+        let capped = doc.create_element("div", &[("id", "capped")]).unwrap();
+        doc.append_child(root, html).unwrap();
+        doc.append_child(html, body).unwrap();
+        doc.append_child(body, card).unwrap();
+        doc.append_child(card, child).unwrap();
+        doc.append_child(body, cyclic).unwrap();
+        doc.append_child(body, capped).unwrap();
+
+        let mut huge_vars_a = String::new();
+        let mut huge_vars_b = String::new();
+        for i in 0..=limits.max_css_custom_properties {
+            if i < 20 {
+                huge_vars_a.push_str(&format!("--v{i}: 1px; "));
+            } else {
+                huge_vars_b.push_str(&format!("--v{i}: 1px; "));
+            }
+        }
+        let css = format!(
+            r#"
+            :root {{ --theme-bg: #2563eb; --fallback-a: var(--missing, #16a34a); }}
+            #child {{
+                width: var(--card-w);
+                background-color: var(--theme-bg);
+                color: var(--fallback-a);
+            }}
+            #cyclic {{
+                --loop-a: var(--loop-b);
+                --loop-b: var(--loop-a);
+                width: var(--loop-a);
+                background-color: var(--loop-a, #f59e0b);
+            }}
+            #capped {{ {huge_vars_a} }}
+            #capped {{ {huge_vars_b} }}
+            "#
+        );
+
+        let sheet = parse_stylesheet(&css, &limits).unwrap();
+        let styled = compute_styles(&doc, &[sheet], &limits).unwrap();
+
+        assert_eq!(styled[card.0 as usize].width, Dimension::Px(180.0));
+        assert_eq!(styled[child.0 as usize].width, Dimension::Px(180.0));
+        assert_eq!(
+            styled[child.0 as usize].background_color,
+            ColorRgba::rgb(0x25, 0x63, 0xeb)
+        );
+        assert_eq!(
+            styled[child.0 as usize].color,
+            ColorRgba::rgb(0x16, 0xa3, 0x4a)
+        );
+        assert_eq!(styled[cyclic.0 as usize].width, Dimension::Auto);
+        assert_eq!(
+            styled[cyclic.0 as usize].background_color,
+            ColorRgba::rgb(0xf5, 0x9e, 0x0b)
+        );
+
+        let medium_log =
+            std::fs::read_to_string(scope.path().join("medium.jsonl")).expect("medium.jsonl");
+        assert!(medium_log.contains("CSS_VAR_DEPTH"));
+        assert!(medium_log.contains("CSS_CUSTOM_PROPERTIES"));
     }
 }

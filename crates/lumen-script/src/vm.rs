@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use lumen_dom::{Document, NodeId};
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
-use lumen_limits::{check_limit, BudgetCounter, LimitKind, ResourceLimits};
+use lumen_limits::{check_limit, BudgetCounter, LimitKind, LimitViolation, ResourceLimits};
 
 use crate::ast::{AssignOp, AssignTarget, BinaryOp, Expr, LogicalOp, Stmt, UnaryOp, UpdateOp};
 use crate::dom_api::{
@@ -168,6 +168,15 @@ struct RegisteredListener {
 }
 
 #[derive(Debug, Clone)]
+struct ScheduledTimer {
+    id: usize,
+    fn_id: usize,
+    due_ms: u64,
+    is_raf: bool,
+    args: Vec<ScriptValue>,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct EventRuntimeState {
     pub(crate) id: usize,
     pub(crate) default_prevented: bool,
@@ -189,11 +198,14 @@ pub struct ScriptContext {
     scopes: Vec<HashMap<String, ScriptValue>>,
     functions: Vec<UserFunction>,
     listeners: Vec<RegisteredListener>,
+    timers: Vec<ScheduledTimer>,
     console_logs: Vec<String>,
     total_script_bytes: usize,
     heap_bytes_used: usize,
     dom_mutated: bool,
     next_event_id: usize,
+    next_timer_id: usize,
+    virtual_time_ms: u64,
 }
 
 impl ScriptContext {
@@ -211,12 +223,71 @@ impl ScriptContext {
             scopes: vec![globals],
             functions: Vec::new(),
             listeners: Vec::new(),
+            timers: Vec::new(),
             console_logs: Vec::new(),
             total_script_bytes: 0,
             heap_bytes_used: 0,
             dom_mutated: false,
             next_event_id: 1,
+            next_timer_id: 1,
+            virtual_time_ms: 0,
         }
+    }
+
+    /// Returns the number of currently queued `setTimeout` / `requestAnimationFrame` callbacks.
+    #[must_use]
+    pub fn pending_timer_count(&self) -> usize {
+        self.timers.len()
+    }
+
+    /// Returns the deterministic virtual clock in milliseconds for timer scheduling.
+    #[must_use]
+    pub const fn virtual_time_ms(&self) -> u64 {
+        self.virtual_time_ms
+    }
+
+    /// Advances virtual timer time by `delta_ms` and executes ready `setTimeout` /
+    /// `requestAnimationFrame` callbacks in due order within fuel and pending-timer limits.
+    pub fn tick_timers(&mut self, doc: &mut Document, delta_ms: u64) -> Result<usize, LumenError> {
+        self.virtual_time_ms = self.virtual_time_ms.saturating_add(delta_ms);
+        let mut fuel = BudgetCounter::new(LimitKind::ScriptSteps, self.limits.max_script_steps);
+        let mut fired = 0usize;
+
+        loop {
+            let next_idx = self
+                .timers
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.due_ms <= self.virtual_time_ms)
+                .min_by_key(|(_, t)| (t.due_ms, t.id))
+                .map(|(i, _)| i);
+            let Some(idx) = next_idx else {
+                break;
+            };
+            if fired >= self.limits.max_pending_timers {
+                let violation = LimitViolation {
+                    kind: LimitKind::PendingTimers,
+                    limit: self.limits.max_pending_timers,
+                    attempted: fired.saturating_add(1),
+                };
+                return Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    violation.kind.as_str(),
+                    violation.to_string(),
+                ));
+            }
+            let timer = self.timers.remove(idx);
+            let call_args = if timer.is_raf {
+                vec![ScriptValue::Number(self.virtual_time_ms as f64)]
+            } else {
+                timer.args
+            };
+            let _ = self.call_user_fn(doc, timer.fn_id, call_args, &mut fuel, 0, None)?;
+            fired += 1;
+        }
+
+        Ok(fired)
     }
 
     /// Returns the [`ResourceLimits`] enforced by this scripting context.
@@ -1396,6 +1467,88 @@ fn call_global_builtin(
         "Boolean" => {
             let b = args.first().is_some_and(ScriptValue::is_truthy);
             Ok(Some(ScriptValue::Bool(b)))
+        }
+        "setTimeout" => {
+            let Some(ScriptValue::Function(fn_id)) = args.first() else {
+                return Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_TYPE_ERROR",
+                    "setTimeout callback must be a function",
+                ));
+            };
+            if let Err(violation) = check_limit(
+                LimitKind::PendingTimers,
+                ctx.timers.len().saturating_add(1),
+                ctx.limits.max_pending_timers,
+            ) {
+                return Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    violation.kind.as_str(),
+                    violation.to_string(),
+                ));
+            }
+            let delay_raw = args.get(1).map_or(0.0, ScriptValue::to_number);
+            let delay_ms = if delay_raw.is_finite() && delay_raw > 0.0 {
+                (delay_raw as u64).min(86_400_000)
+            } else {
+                0
+            };
+            let extra = args.get(2..).unwrap_or(&[]);
+            if !extra.is_empty() {
+                ctx.charge_array_bytes(extra)?;
+            }
+            let id = ctx.next_timer_id;
+            ctx.next_timer_id = ctx.next_timer_id.saturating_add(1);
+            ctx.timers.push(ScheduledTimer {
+                id,
+                fn_id: *fn_id,
+                due_ms: ctx.virtual_time_ms.saturating_add(delay_ms),
+                is_raf: false,
+                args: extra.to_vec(),
+            });
+            Ok(Some(ScriptValue::Number(id as f64)))
+        }
+        "requestAnimationFrame" => {
+            let Some(ScriptValue::Function(fn_id)) = args.first() else {
+                return Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_TYPE_ERROR",
+                    "requestAnimationFrame callback must be a function",
+                ));
+            };
+            if let Err(violation) = check_limit(
+                LimitKind::PendingTimers,
+                ctx.timers.len().saturating_add(1),
+                ctx.limits.max_pending_timers,
+            ) {
+                return Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    violation.kind.as_str(),
+                    violation.to_string(),
+                ));
+            }
+            let id = ctx.next_timer_id;
+            ctx.next_timer_id = ctx.next_timer_id.saturating_add(1);
+            ctx.timers.push(ScheduledTimer {
+                id,
+                fn_id: *fn_id,
+                due_ms: ctx.virtual_time_ms.saturating_add(16),
+                is_raf: true,
+                args: Vec::new(),
+            });
+            Ok(Some(ScriptValue::Number(id as f64)))
+        }
+        "clearTimeout" | "cancelAnimationFrame" => {
+            let target = args.first().map_or(-1.0, ScriptValue::to_number);
+            if target.is_finite() && target >= 1.0 {
+                let target_id = target as usize;
+                ctx.timers.retain(|t| t.id != target_id);
+            }
+            Ok(Some(ScriptValue::Undefined))
         }
         _ => Ok(None),
     }

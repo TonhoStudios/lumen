@@ -393,3 +393,29 @@ pub struct Rule {
 pub struct Stylesheet {
     pub rules: Vec<Rule>,
 }
+
+/// Viewport and environment properties used when evaluating `@media` rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaContext {
+    pub viewport_width: u32,
+    pub viewport_height: u32,
+    pub dark_mode: bool,
+}
+
+impl MediaContext {
+    /// Creates a light-mode media evaluation context for `(viewport_width, viewport_height)`.
+    #[must_use]
+    pub const fn new(viewport_width: u32, viewport_height: u32) -> Self {
+        Self {
+            viewport_width,
+            viewport_height,
+            dark_mode: false,
+        }
+    }
+}
+
+impl Default for MediaContext {
+    fn default() -> Self {
+        Self::new(800, 600)
+    }
+}

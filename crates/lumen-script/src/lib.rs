@@ -38,6 +38,11 @@ pub fn execute_document_scripts(
             warnings.push(err);
         }
     }
+    if ctx.pending_timer_count() > 0 {
+        if let Err(err) = ctx.tick_timers(doc, 0) {
+            warnings.push(err);
+        }
+    }
     (ctx, warnings)
 }
 
@@ -224,5 +229,75 @@ mod tests {
             .eval_script(&mut doc, &big)
             .expect_err("oversized script must fail on SCRIPT_BYTES");
         assert_eq!(err_bytes.code, LimitKind::ScriptBytes.as_str());
+    }
+
+    #[test]
+    fn schedules_and_bounds_set_timeout_and_request_animation_frame() {
+        let _log_scope = ScopedThreadLogDir::new_temp("script_timers");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+
+        ctx.eval_script(
+            &mut doc,
+            r##"
+            const hero = document.getElementById("hero");
+            let order = [];
+            const idCancel = setTimeout(() => { order.push("canceled"); }, 5);
+            clearTimeout(idCancel);
+            setTimeout(() => {
+                order.push("t0");
+                hero.textContent = "T0";
+            }, 0);
+            requestAnimationFrame((ts) => {
+                order.push(`raf:${ts}`);
+                hero.style.setProperty("--bg", "#16a34a");
+            });
+            setTimeout((suffix) => {
+                order.push(`t30:${suffix}`);
+                hero.textContent = "T30";
+            }, 30, "ok");
+            "##,
+        )
+        .expect("schedule timers");
+
+        assert_eq!(ctx.pending_timer_count(), 3);
+        assert_eq!(ctx.tick_timers(&mut doc, 0).expect("tick 0ms"), 1);
+        assert_eq!(
+            doc.text_content(doc.get_element_by_id("hero").unwrap()),
+            "T0"
+        );
+        assert_eq!(ctx.pending_timer_count(), 2);
+
+        assert_eq!(ctx.tick_timers(&mut doc, 16).expect("tick 16ms"), 1);
+        assert_eq!(
+            doc.get_inline_style_property(doc.get_element_by_id("hero").unwrap(), "--bg")
+                .as_deref(),
+            Some("#16a34a")
+        );
+        assert_eq!(ctx.pending_timer_count(), 1);
+
+        assert_eq!(ctx.tick_timers(&mut doc, 20).expect("tick 36ms"), 1);
+        assert_eq!(
+            doc.text_content(doc.get_element_by_id("hero").unwrap()),
+            "T30"
+        );
+        assert_eq!(ctx.pending_timer_count(), 0);
+        let joined = ctx
+            .eval_script(&mut doc, "order.join(',')")
+            .expect("read order");
+        assert_eq!(joined, ScriptValue::String("t0,raf:16,t30:ok".to_string()));
+
+        // Exceeding max_pending_timers fails closed with PENDING_TIMERS.
+        let mut capped_ctx = ScriptContext::new(limits);
+        let err = capped_ctx
+            .eval_script(
+                &mut doc,
+                "for (let i = 0; i <= 40; i++) { setTimeout(() => {}, 10); }",
+            )
+            .expect_err("must reject excess pending timers");
+        assert_eq!(err.tier, ErrorTier::Medium);
+        assert_eq!(err.subsystem, Subsystem::Script);
+        assert_eq!(err.code, LimitKind::PendingTimers.as_str());
     }
 }

@@ -13,7 +13,8 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use lumen_css::{
-    compute_styles_with_state, parse_stylesheet, InteractionState as CssInteractionState,
+    compute_styles_with_state, parse_stylesheet_with_media,
+    InteractionState as CssInteractionState, MediaContext,
 };
 use lumen_display::{DisplayList, Framebuffer, PaintBackend};
 use lumen_dom::{Document, StylesheetSource};
@@ -27,7 +28,12 @@ use lumen_layout::{
 use lumen_limits::ResourceLimits;
 use lumen_raster_cpu::{encode_png, CpuRasterizer};
 
+pub use lumen_css::MediaContext as CssMediaContext;
 pub use lumen_layout::{AccessibilityNode, AccessibilityRole, AccessibilityTree};
+pub(crate) use lumen_raster_cpu::{CompositorStats, TileCompositor};
+pub use lumen_raster_cpu::{
+    CompositorStats as TileCompositorStats, TileCompositor as EngineTileCompositor,
+};
 pub use lumen_script::{ScriptContext, ScriptEvent, ScriptEventKind, ScriptValue};
 pub use net_loader::render_url_to_png;
 pub use sandbox::{
@@ -207,6 +213,7 @@ fn layout_and_transfer_display_list(
     content: &OsIpcChannel<ContentToHost, HostToContent>,
     host: &OsIpcChannel<HostToContent, ContentToHost>,
 ) -> Result<FramePipelineData, LumenError> {
+    let media = MediaContext::new(vp_width, vp_height);
     let stylesheet_sources =
         precollected_sources.unwrap_or_else(|| doc.collect_stylesheet_sources());
     let mut stylesheets = Vec::with_capacity(stylesheet_sources.len());
@@ -218,7 +225,7 @@ fn layout_and_transfer_display_list(
             }
         };
         if let Some(css_src) = css_opt {
-            match parse_stylesheet(css_src, &options.limits) {
+            match parse_stylesheet_with_media(css_src, &media, &options.limits) {
                 Ok(sheet) => stylesheets.push(sheet),
                 Err(err) => warnings.push(err),
             }
@@ -261,18 +268,18 @@ fn layout_and_transfer_display_list(
     })
 }
 
-fn finalize_render_output(
+fn finalize_render_output_with_backend<B: PaintBackend>(
     start: Instant,
     frame: FramePipelineData,
     options: &RenderOptions,
     include_png: bool,
+    backend: &mut B,
 ) -> Result<RenderOutput, LumenError> {
     let layout_boxes = frame.layout_tree.box_count();
     let display_items = frame.display_list.items.len();
     let positioned_glyphs = frame.display_list.glyphs.len();
 
-    let mut rasterizer = CpuRasterizer::new();
-    let framebuffer = rasterizer.paint(&frame.display_list, &options.limits)?;
+    let framebuffer = backend.paint(&frame.display_list, &options.limits)?;
     let png_data = if include_png {
         encode_png(&framebuffer)?
     } else {
@@ -309,6 +316,34 @@ pub(crate) fn render_document_pipeline_with_state(
     layout_state: &LayoutInteractionState,
     options: &RenderOptions,
     include_png: bool,
+) -> Result<(RenderOutput, Document, ScriptContext), LumenError> {
+    let mut rasterizer = CpuRasterizer::new();
+    render_document_pipeline_with_backend(
+        html,
+        external_stylesheets,
+        images,
+        extra_warnings,
+        scroll,
+        css_state,
+        layout_state,
+        options,
+        include_png,
+        &mut rasterizer,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_document_pipeline_with_backend<B: PaintBackend>(
+    html: &str,
+    external_stylesheets: &HashMap<String, String>,
+    images: &HashMap<String, LayoutImage>,
+    extra_warnings: &[LumenError],
+    scroll: ViewportScroll,
+    css_state: &CssInteractionState,
+    layout_state: &LayoutInteractionState,
+    options: &RenderOptions,
+    include_png: bool,
+    backend: &mut B,
 ) -> Result<(RenderOutput, Document, ScriptContext), LumenError> {
     let start = Instant::now();
     validate_render_options(options)?;
@@ -368,13 +403,13 @@ pub(crate) fn render_document_pipeline_with_state(
             Ok((html_out.document, script_ctx, frame))
         })?;
 
-    let output = finalize_render_output(start, frame, options, include_png)?;
+    let output = finalize_render_output_with_backend(start, frame, options, include_png, backend)?;
 
     Ok((output, parsed_doc, script_ctx))
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn render_existing_document_with_state(
+pub(crate) fn render_existing_document_with_backend<B: PaintBackend>(
     doc: &Document,
     external_stylesheets: &HashMap<String, String>,
     images: &HashMap<String, LayoutImage>,
@@ -384,6 +419,7 @@ pub(crate) fn render_existing_document_with_state(
     layout_state: &LayoutInteractionState,
     options: &RenderOptions,
     include_png: bool,
+    backend: &mut B,
 ) -> Result<RenderOutput, LumenError> {
     let start = Instant::now();
     validate_render_options(options)?;
@@ -406,7 +442,7 @@ pub(crate) fn render_existing_document_with_state(
         )
     })?;
 
-    finalize_render_output(start, frame, options, include_png)
+    finalize_render_output_with_backend(start, frame, options, include_png, backend)
 }
 
 /// Computes the deterministic 64-bit FNV-1a hash of `bytes`.

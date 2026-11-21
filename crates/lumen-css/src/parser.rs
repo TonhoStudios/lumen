@@ -8,7 +8,7 @@ use lumen_error::{ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, BudgetCounter, LimitKind, LimitViolation, ResourceLimits};
 
 use crate::selectors::parse_selector_list;
-use crate::types::{ColorRgba, Declaration, Rule, Stylesheet};
+use crate::types::{ColorRgba, Declaration, MediaContext, Rule, Stylesheet};
 
 const MAX_MEDIA_NESTING_DEPTH: usize = 16;
 const MAX_UNKNOWN_LOG_DEDUP: usize = 64;
@@ -57,8 +57,19 @@ pub(crate) fn record_unknown_property(prop: &str, seen: Option<&mut HashSet<Stri
     );
 }
 
-/// Parses a complete CSS stylesheet while enforcing all resource limits.
+/// Parses a complete CSS stylesheet using default [`MediaContext`] (`800x600`, light mode) while
+/// enforcing all resource limits.
 pub fn parse_stylesheet(css: &str, limits: &ResourceLimits) -> Result<Stylesheet, LumenError> {
+    parse_stylesheet_with_media(css, &MediaContext::default(), limits)
+}
+
+/// Parses a complete CSS stylesheet evaluating `@media` rules against `media` while enforcing all
+/// resource limits.
+pub fn parse_stylesheet_with_media(
+    css: &str,
+    media: &MediaContext,
+    limits: &ResourceLimits,
+) -> Result<Stylesheet, LumenError> {
     if let Err(v) = check_limit(LimitKind::CssBytes, css.len(), limits.max_css_bytes) {
         return Err(limit_error(v));
     }
@@ -71,6 +82,7 @@ pub fn parse_stylesheet(css: &str, limits: &ResourceLimits) -> Result<Stylesheet
 
     parse_stylesheet_into(
         &cleaned,
+        media,
         limits,
         &mut rules,
         &mut rule_budget,
@@ -98,6 +110,7 @@ pub fn parse_inline_declarations(
 
 fn parse_stylesheet_into(
     src: &str,
+    media: &MediaContext,
     limits: &ResourceLimits,
     rules: &mut Vec<Rule>,
     rule_budget: &mut BudgetCounter,
@@ -135,10 +148,11 @@ fn parse_stylesheet_into(
 
                 if name.eq_ignore_ascii_case("media")
                     && media_depth < MAX_MEDIA_NESTING_DEPTH
-                    && is_active_media_query(prelude)
+                    && is_active_media_query(prelude, media)
                 {
                     parse_stylesheet_into(
                         block,
+                        media,
                         limits,
                         rules,
                         rule_budget,
@@ -211,7 +225,12 @@ fn parse_declarations_block(
             continue;
         };
 
-        let prop = raw_prop.trim().to_ascii_lowercase();
+        let prop_trimmed = raw_prop.trim();
+        let prop = if prop_trimmed.starts_with("--") {
+            prop_trimmed.to_owned()
+        } else {
+            prop_trimmed.to_ascii_lowercase()
+        };
         if prop.is_empty() {
             continue;
         }
@@ -246,22 +265,138 @@ fn parse_declarations_block(
     Ok(declarations)
 }
 
-fn is_active_media_query(prelude: &str) -> bool {
+fn is_active_media_query(prelude: &str, media: &MediaContext) -> bool {
     let trimmed = prelude.trim();
     if trimmed.is_empty() {
         return true;
     }
-    for part in trimmed.split(',') {
-        let q = part.trim().to_ascii_lowercase();
-        let normalized: String = q.split_whitespace().collect::<Vec<_>>().join(" ");
-        if matches!(
-            normalized.as_str(),
-            "" | "all" | "screen" | "only screen" | "only all"
-        ) {
-            return true;
+    trimmed
+        .split(',')
+        .any(|branch| eval_media_branch(branch.trim(), media))
+}
+
+fn eval_media_branch(branch: &str, media: &MediaContext) -> bool {
+    if branch.is_empty() {
+        return true;
+    }
+    let lower = branch.to_ascii_lowercase();
+    let mut rest = lower.trim();
+    let mut negated = false;
+    if let Some(after_not) = strip_leading_keyword(rest, "not") {
+        negated = true;
+        rest = after_not;
+    } else if let Some(after_only) = strip_leading_keyword(rest, "only") {
+        rest = after_only;
+    }
+
+    let mut matched = true;
+    for term in split_top_level_media_and(rest) {
+        let t = term.trim();
+        if t.is_empty() {
+            matched = false;
+            break;
+        }
+        if t.starts_with('(') && t.ends_with(')') && t.len() >= 2 {
+            if !eval_media_feature(&t[1..t.len() - 1], media) {
+                matched = false;
+                break;
+            }
+        } else {
+            match t {
+                "all" | "screen" => {}
+                _ => {
+                    matched = false;
+                    break;
+                }
+            }
         }
     }
-    false
+
+    if negated {
+        !matched
+    } else {
+        matched
+    }
+}
+
+fn strip_leading_keyword<'a>(input: &'a str, kw: &str) -> Option<&'a str> {
+    let after = input.strip_prefix(kw)?;
+    if after.starts_with(char::is_whitespace) {
+        Some(after.trim_start())
+    } else {
+        None
+    }
+}
+
+fn split_top_level_media_and(input: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut paren_depth = 0usize;
+    let bytes = input.as_bytes();
+    let mut skip_until = 0usize;
+
+    for (i, ch) in input.char_indices() {
+        if i < skip_until {
+            continue;
+        }
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            'a' if paren_depth == 0
+                && input[i..].starts_with("and")
+                && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b')')
+                && input[i + 3..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_whitespace() || c == '(') =>
+            {
+                parts.push(&input[start..i]);
+                skip_until = i + 3;
+                start = skip_until;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&input[start..]);
+    parts
+}
+
+fn eval_media_feature(feature: &str, media: &MediaContext) -> bool {
+    let Some((raw_name, raw_val)) = feature.split_once(':') else {
+        return false;
+    };
+    let name = raw_name.trim();
+    let val = raw_val.trim();
+    let vw = media.viewport_width as f32;
+    let vh = media.viewport_height as f32;
+
+    match name {
+        "min-width" => parse_media_length_px(val).is_some_and(|px| vw >= px),
+        "max-width" => parse_media_length_px(val).is_some_and(|px| vw <= px),
+        "width" => parse_media_length_px(val).is_some_and(|px| (vw - px).abs() < 0.5),
+        "min-height" => parse_media_length_px(val).is_some_and(|px| vh >= px),
+        "max-height" => parse_media_length_px(val).is_some_and(|px| vh <= px),
+        "height" => parse_media_length_px(val).is_some_and(|px| (vh - px).abs() < 0.5),
+        "orientation" => match val {
+            "landscape" => media.viewport_width >= media.viewport_height,
+            "portrait" => media.viewport_height > media.viewport_width,
+            _ => false,
+        },
+        "prefers-color-scheme" => match val {
+            "dark" => media.dark_mode,
+            "light" => !media.dark_mode,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn parse_media_length_px(input: &str) -> Option<f32> {
+    match parse_length(input, false)? {
+        CssLength::Px(px) => Some(px),
+        CssLength::Em(em) | CssLength::Rem(em) => Some(em * 16.0),
+        _ => None,
+    }
 }
 
 /// Strips `/* ... */` comments outside quoted strings, inserting a space when needed to keep
@@ -628,90 +763,91 @@ pub(crate) fn split_top_level_whitespace(input: &str) -> Vec<&str> {
 /// Returns `true` if `name` (already lowercase ASCII) is a recognized CSS property in Lumen.
 #[must_use]
 pub(crate) fn is_known_property(name: &str) -> bool {
-    matches!(
-        name,
-        "display"
-            | "box-sizing"
-            | "width"
-            | "height"
-            | "min-width"
-            | "min-height"
-            | "max-width"
-            | "max-height"
-            | "margin"
-            | "margin-top"
-            | "margin-right"
-            | "margin-bottom"
-            | "margin-left"
-            | "padding"
-            | "padding-top"
-            | "padding-right"
-            | "padding-bottom"
-            | "padding-left"
-            | "border"
-            | "border-top"
-            | "border-right"
-            | "border-bottom"
-            | "border-left"
-            | "border-width"
-            | "border-top-width"
-            | "border-right-width"
-            | "border-bottom-width"
-            | "border-left-width"
-            | "border-style"
-            | "border-top-style"
-            | "border-right-style"
-            | "border-bottom-style"
-            | "border-left-style"
-            | "border-color"
-            | "border-top-color"
-            | "border-right-color"
-            | "border-bottom-color"
-            | "border-left-color"
-            | "border-radius"
-            | "border-top-left-radius"
-            | "border-top-right-radius"
-            | "border-bottom-right-radius"
-            | "border-bottom-left-radius"
-            | "background"
-            | "background-color"
-            | "color"
-            | "opacity"
-            | "overflow"
-            | "overflow-x"
-            | "overflow-y"
-            | "font-size"
-            | "line-height"
-            | "font-weight"
-            | "text-align"
-            | "flex"
-            | "flex-direction"
-            | "flex-wrap"
-            | "justify-content"
-            | "align-items"
-            | "gap"
-            | "row-gap"
-            | "column-gap"
-            | "flex-grow"
-            | "flex-shrink"
-            | "flex-basis"
-            | "position"
-            | "top"
-            | "right"
-            | "bottom"
-            | "left"
-            | "inset"
-            | "z-index"
-            | "grid-template-columns"
-            | "grid-template-rows"
-            | "grid-column"
-            | "grid-row"
-            | "grid-column-start"
-            | "grid-column-end"
-            | "grid-row-start"
-            | "grid-row-end"
-            | "border-collapse"
-    )
+    (name.starts_with("--") && name.len() > 2)
+        || matches!(
+            name,
+            "display"
+                | "box-sizing"
+                | "width"
+                | "height"
+                | "min-width"
+                | "min-height"
+                | "max-width"
+                | "max-height"
+                | "margin"
+                | "margin-top"
+                | "margin-right"
+                | "margin-bottom"
+                | "margin-left"
+                | "padding"
+                | "padding-top"
+                | "padding-right"
+                | "padding-bottom"
+                | "padding-left"
+                | "border"
+                | "border-top"
+                | "border-right"
+                | "border-bottom"
+                | "border-left"
+                | "border-width"
+                | "border-top-width"
+                | "border-right-width"
+                | "border-bottom-width"
+                | "border-left-width"
+                | "border-style"
+                | "border-top-style"
+                | "border-right-style"
+                | "border-bottom-style"
+                | "border-left-style"
+                | "border-color"
+                | "border-top-color"
+                | "border-right-color"
+                | "border-bottom-color"
+                | "border-left-color"
+                | "border-radius"
+                | "border-top-left-radius"
+                | "border-top-right-radius"
+                | "border-bottom-right-radius"
+                | "border-bottom-left-radius"
+                | "background"
+                | "background-color"
+                | "color"
+                | "opacity"
+                | "overflow"
+                | "overflow-x"
+                | "overflow-y"
+                | "font-size"
+                | "line-height"
+                | "font-weight"
+                | "text-align"
+                | "flex"
+                | "flex-direction"
+                | "flex-wrap"
+                | "justify-content"
+                | "align-items"
+                | "gap"
+                | "row-gap"
+                | "column-gap"
+                | "flex-grow"
+                | "flex-shrink"
+                | "flex-basis"
+                | "position"
+                | "top"
+                | "right"
+                | "bottom"
+                | "left"
+                | "inset"
+                | "z-index"
+                | "grid-template-columns"
+                | "grid-template-rows"
+                | "grid-column"
+                | "grid-row"
+                | "grid-column-start"
+                | "grid-column-end"
+                | "grid-row-start"
+                | "grid-row-end"
+                | "border-collapse"
+        )
 }
 
 /// Parses a finite `f32`, rejecting `NaN` and `Infinity`.
@@ -1251,5 +1387,37 @@ mod tests {
         assert_eq!(sheet.rules.len(), 1);
         assert_eq!(sheet.rules[0].declarations.len(), 18);
         assert!(!scope.path().join("low.jsonl").exists());
+    }
+
+    #[test]
+    fn evaluates_responsive_media_queries_and_custom_property_names() {
+        let _scope = ScopedThreadLogDir::new_temp("css_media_queries");
+        let limits = ResourceLimits::strict_for_tests();
+        let css = r#"
+            :root { --AccentColor: #16a34a; --card-w: 120px; }
+            .box { width: var(--card-w); background-color: var(--AccentColor); }
+            @media (min-width: 700px) { .wide { width: 300px; } }
+            @media screen and (max-width: 600px) { .narrow { width: 140px; } }
+            @media (orientation: portrait) { .tall { height: 200px; } }
+            @media not screen and (max-width: 600px) { .desktop-only { opacity: 0.9; } }
+            @media (prefers-color-scheme: dark) { .dark { color: #ffffff; } }
+        "#;
+
+        let desktop =
+            parse_stylesheet_with_media(css, &MediaContext::new(800, 600), &limits).unwrap();
+        assert_eq!(desktop.rules.len(), 4);
+        assert_eq!(desktop.rules[0].declarations[0].property, "--AccentColor");
+
+        let mobile_dark = parse_stylesheet_with_media(
+            css,
+            &MediaContext {
+                viewport_width: 480,
+                viewport_height: 700,
+                dark_mode: true,
+            },
+            &limits,
+        )
+        .unwrap();
+        assert_eq!(mobile_dark.rules.len(), 5);
     }
 }
