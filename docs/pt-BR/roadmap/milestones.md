@@ -1,6 +1,6 @@
-# Roadmap e Marcos do Lumen (M1–M6)
+# Roadmap e Marcos do Lumen (M1–M7)
 
-O Lumen avança por seis marcos com escopo rigoroso. Todo marco preserva os invariantes centrais (`#![forbid(unsafe_code)]` em todos os crates de conteúdo e scripting, `ResourceLimits` explícitos, log em quatro níveis com `lumen-error`, separação CPU -> GPU / Host via `DisplayList` e suporte duplo a Windows e Linux).
+O Lumen avança por sete marcos com escopo rigoroso. Todo marco preserva os invariantes centrais (`#![forbid(unsafe_code)]` em todos os crates de conteúdo e scripting, `ResourceLimits` explícitos, log em quatro níveis com `lumen-error`, separação CPU -> GPU / Host via `DisplayList` e suporte duplo a Windows e Linux).
 
 ---
 
@@ -14,6 +14,7 @@ O Lumen avança por seis marcos com escopo rigoroso. Todo marco preserva os inva
 | **M4** (`0.4.0`) | **Entregue** | Layout Rico, Formulários, Acessibilidade e Medição Automatizada WPT | `InProcessChannel` | `lumen-raster-cpu` + `lumen-window` (pronto para `PaintBackend` GPU) | `0` deps externas extras (`14/15` crates com `0` deps), `14/15` crates `#![forbid(unsafe_code)]`, `0` panics em fuzzing de layout/hit-test/formulários, tetos para Grid/a11y/formulários, medição WPT automatizada (`lumen-cli wpt`, `tests/wpt/dashboard.{json,md}`) |
 | **M5** (`0.5.0`) | **Entregue** | Isolamento Multi-Processo e Sandbox do SO | `OsIpcChannel` | `lumen-raster-cpu` + `lumen-window` (pronto para `PaintBackend` GPU) | `0` deps externas extras (`14/15` crates `0` deps), `14/15` crates `#![forbid(unsafe_code)]`, workers em jail somente leitura e ambiente limpo, portões fail-closed FS/rede/GPU, recuperação limitada por `max_worker_restarts`, `max_sandbox_memory_bytes` (`48 MiB`) |
 | **M6** (`0.6.0`) | **Entregue** | Scripting Isolado (`lumen-script`), DOM Seguro e Eventos Reativos | `OsIpcChannel` | `lumen-raster-cpu` + `lumen-window` (pronto para `PaintBackend` GPU) | `0` deps externas extras (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, VM limitada por passos (`max_script_steps`), tetos de recursão e heap, despacho reativo `click`/`input`/`change`, `30/30` casos WPT (incluindo `dom/nodes`) |
+| **M7** (`0.7.0`) | **Planejado** | Compositor em Tiles, CSS Responsivo (`@media` e Custom Properties) e Timers | `OsIpcChannel` | Compositor `PaintBackend` por Tiles/Camadas + `lumen-window` | Invalidação por regiões sujas em tiles, `var(--*)` + `@media` com limites de ciclo/orçamento, loop de eventos limitado com `setTimeout` / `requestAnimationFrame`, `35/35` casos WPT |
 
 ---
 
@@ -147,3 +148,16 @@ O Lumen avança por seis marcos com escopo rigoroso. Todo marco preserva os inva
 - **Contenção Estrita de Orçamentos:** laços infinitos (`SCRIPT_STEPS`), estouros de pilha (`SCRIPT_CALL_DEPTH`), scripts acima do limite (`SCRIPT_BYTES`) e bombas de alocação (`SCRIPT_HEAP_BYTES`) falham de modo fail-closed em `ErrorTier::Medium` (`Subsystem::Script`) sem derrubar o host ou workers isolados.
 - **Paridade no Worker:** workers de conteúdo em sandbox executam `<script>` e produzem saídas PNG idênticas bit a bit ao pipeline em processo.
 - **Zero Dependências Adicionais e Fronteira `unsafe` Inalterada:** `0` novos crates externos em `Cargo.lock` e `0` novos blocos `unsafe` (`15` de `16` crates com `#![forbid(unsafe_code)]`).
+
+---
+
+## M7 — Compositor em Tiles, CSS Responsivo (`@media` e Custom Properties), Timers Determinísticos e Expansão WPT (`v0.7.0`)
+
+**Status:** Planejado (`0.7.0`)
+
+### Escopo Planejado
+
+- **Compositor de Tiles e Regiões Sujas no `PaintBackend` (`lumen-display`, `lumen-raster-cpu`, `lumen-engine`):** introduzir rastreamento de regiões sujas baseado em tiles e composição de camadas atrás do contrato `PaintBackend`, evitando re-rasterizar áreas inalteradas da viewport durante mutações incrementais via DOM/script e rolagem, mantendo os crates de conteúdo desacoplados de gráficos e janelas do SO.
+- **Queries Responsivas `@media` e CSS Custom Properties (`lumen-css`, `lumen-limits`, `lumen-engine`):** adicionar suporte a `@media` baseado na viewport (`min-width`, `max-width`, preferência de esquema de cores) e variáveis CSS em cascata (`--*` / `var(--nome, fallback)`) com tetos explícitos contra ciclos/recursão e reavaliação automática em redimensionamentos de janela.
+- **Timers Assíncronos Limitados em `lumen-script` e `NavigatorSession`:** implementar filas de `setTimeout`, `clearTimeout` e `requestAnimationFrame` limitadas por tetos explícitos de timers pendentes e profundidade (`lumen-limits`), avançadas de forma determinística no loop de eventos de `NavigatorSession` e `lumen-cli open`.
+- **Expansão WPT e Cobertura Adversarial:** ampliar o corpus offline WPT para `35/35` casos (cobrindo `@media` e variáveis CSS ao lado das suítes atuais), além do Reftest 19 e de cobertura dedicada de fuzzing.

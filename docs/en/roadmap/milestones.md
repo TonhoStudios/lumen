@@ -1,6 +1,6 @@
-# Lumen Roadmap & Milestones (M1–M6)
+# Lumen Roadmap & Milestones (M1–M7)
 
-Lumen progresses through six tightly scoped milestones. Every milestone preserves the core invariants (`#![forbid(unsafe_code)]` across all content and script crates, explicit `ResourceLimits`, four-tier `lumen-error` logging, CPU -> GPU / Host `DisplayList` separation, and dual Windows/Linux support).
+Lumen progresses through seven tightly scoped milestones. Every milestone preserves the core invariants (`#![forbid(unsafe_code)]` across all content and script crates, explicit `ResourceLimits`, four-tier `lumen-error` logging, CPU -> GPU / Host `DisplayList` separation, and dual Windows/Linux support).
 
 ---
 
@@ -14,6 +14,7 @@ Lumen progresses through six tightly scoped milestones. Every milestone preserve
 | **M4** (`0.4.0`) | **Delivered** | Rich Layout, Forms, Accessibility & Automated WPT Reftest Measurement | `InProcessChannel` | `lumen-raster-cpu` + `lumen-window` (GPU `PaintBackend`-ready) | `0` extra ext. deps (`14/15` crates `0` deps), `14/15` crates `#![forbid(unsafe_code)]`, `0` panics under layout/hit-test/form fuzzing, bounded Grid/a11y/form ceilings, automated WPT measurement (`lumen-cli wpt`, `tests/wpt/dashboard.{json,md}`) |
 | **M5** (`0.5.0`) | **Delivered** | Multi-Process Isolation & OS Sandboxing | `OsIpcChannel` | `lumen-raster-cpu` + `lumen-window` (GPU `PaintBackend`-ready) | `0` extra ext. deps (`14/15` crates `0` deps), `14/15` crates `#![forbid(unsafe_code)]`, stripped-env read-only jail workers, fail-closed FS/net/GPU gates, crash recovery capped by `max_worker_restarts`, `max_sandbox_memory_bytes` (`48 MiB`) |
 | **M6** (`0.6.0`) | **Delivered** | Isolated Scripting (`lumen-script`), DOM Bindings & Reactive Events | `OsIpcChannel` | `lumen-raster-cpu` + `lumen-window` (GPU `PaintBackend`-ready) | `0` extra ext. deps (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, fuel-bounded VM (`max_script_steps`), recursion & heap caps, reactive click/input/change dispatch, `30/30` WPT cases (including `dom/nodes`) |
+| **M7** (`0.7.0`) | **Planned** | Tile Compositor, Responsive CSS (`@media` & Custom Properties) & Timers | `OsIpcChannel` | Tile/Layer `PaintBackend` Compositor + `lumen-window` | Dirty-region tile invalidation, `var(--*)` + `@media` queries with cycle/budget limits, bounded `setTimeout` / `requestAnimationFrame` event loop, `35/35` WPT cases |
 
 ---
 
@@ -147,3 +148,16 @@ Lumen progresses through six tightly scoped milestones. Every milestone preserve
 - **Strict Budget Containment:** Infinite loops (`SCRIPT_STEPS`), stack overflows (`SCRIPT_CALL_DEPTH`), oversized scripts (`SCRIPT_BYTES`), and allocation bombs (`SCRIPT_HEAP_BYTES`) fail closed with `ErrorTier::Medium` (`Subsystem::Script`) without crashing the host or sandboxed workers.
 - **Worker Parity:** Sandboxed content workers execute `<script>` and produce bit-for-bit identical PNG outputs compared to the in-process pipeline.
 - **Zero Additional Dependencies & Unchanged `unsafe` Boundary:** `0` new external crates in `Cargo.lock` and `0` new `unsafe` blocks (`15` of `16` crates `#![forbid(unsafe_code)]`).
+
+---
+
+## M7 — Tile Compositor, Responsive CSS (`@media` & Custom Properties), Deterministic Timers & WPT Expansion (`v0.7.0`)
+
+**Status:** Planned (`0.7.0`)
+
+### Planned Scope
+
+- **Tile & Dirty-Region `PaintBackend` Compositor (`lumen-display`, `lumen-raster-cpu`, `lumen-engine`):** Introduce tile-based dirty-region tracking and layer compositing behind `PaintBackend` so incremental DOM/script mutations and scroll updates avoid re-rasterizing unchanged viewport regions while keeping zero graphics/window dependencies in content crates.
+- **Responsive `@media` Queries & CSS Custom Properties (`lumen-css`, `lumen-limits`, `lumen-engine`):** Add `@media` viewport queries (`min-width`, `max-width`, color-scheme matching) and cascaded CSS custom properties (`--*` / `var(--name, fallback)`) with explicit recursion/cycle ceilings and automatic re-evaluation on viewport resize.
+- **Bounded Asynchronous Timers in `lumen-script` & `NavigatorSession`:** Implement `setTimeout`, `clearTimeout`, and `requestAnimationFrame` queues bounded by explicit pending-timer and nesting ceilings (`lumen-limits`), drained deterministically across event-loop ticks in `NavigatorSession` and `lumen-cli open`.
+- **WPT & Adversarial Verification Expansion:** Expand offline WPT conformance coverage to `35/35` cases (covering `@media` and CSS variables alongside existing suites), plus Reftest 19 and dedicated fuzz smoke coverage.
