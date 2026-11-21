@@ -355,6 +355,25 @@ impl NavigatorSession {
         Ok(fired)
     }
 
+    /// Registers an offline or host-fetched response for `fetch(url)` inside the active page's
+    /// sandboxed script context within URL, body, and subresource limits.
+    pub fn register_fetch_response(
+        &mut self,
+        url: &str,
+        status: u16,
+        body: &str,
+    ) -> Result<(), LumenError> {
+        let Some(ctx) = self.script_ctx.as_mut() else {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Engine,
+                "NO_DOCUMENT_LOADED",
+                "no document loaded in navigation session",
+            ));
+        };
+        ctx.register_fetch_response(url, status, body)
+    }
+
     /// Returns the currently focused [`NodeId`], if any.
     #[must_use]
     pub const fn focused_node(&self) -> Option<NodeId> {

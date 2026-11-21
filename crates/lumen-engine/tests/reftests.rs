@@ -52,6 +52,8 @@ const HTML_17: &str = include_str!("../../../tests/reftests/17_multisandbox_isol
 const HTML_18: &str = include_str!("../../../tests/reftests/18_scripting_dom_and_events.html");
 const HTML_19: &str =
     include_str!("../../../tests/reftests/19_compositor_media_vars_and_timers.html");
+const HTML_20: &str =
+    include_str!("../../../tests/reftests/20_canvas_gradients_math_and_fetch.html");
 
 fn render_verified_deterministic(name: &str, html: &str) -> RenderOutput {
     let options = RenderOptions::default();
@@ -1012,13 +1014,13 @@ fn reftest_16_grid_position_tables_forms_and_wpt_suite() {
     assert!(updated_checkbox.focused);
     assert_eq!(updated_checkbox.checked, Some(true));
 
-    // 5. Run the complete offline WPT conformance reftest suite (35/35 pairs, including css/media-vars & dom/nodes).
+    // 5. Run the complete offline WPT conformance reftest suite (40/40 pairs, including css/canvas-math).
     let suites_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/wpt/suites");
     let report = run_wpt_suite(&suites_dir).expect("run offline WPT suite");
-    assert_eq!(report.total_cases, 35);
+    assert_eq!(report.total_cases, 40);
     assert_eq!(
         report.total_passed,
-        35,
+        40,
         "failing WPT cases: {:?}",
         report
             .cases
@@ -1334,4 +1336,124 @@ fn reftest_19_tile_compositor_media_queries_css_vars_and_timers() {
     let medium_log =
         fs::read_to_string(log_scope.path().join("medium.jsonl")).expect("read medium log");
     assert!(medium_log.contains("PENDING_TIMERS"));
+}
+
+#[test]
+fn reftest_20_canvas_2d_css_math_linear_gradients_json_and_fetch() {
+    if maybe_run_sandbox_worker_from_env() {
+        return;
+    }
+
+    let log_scope = ScopedThreadLogDir::new_temp("reftest_20");
+    let out = render_verified_deterministic("20_canvas_gradients_math_and_fetch", HTML_20);
+
+    // 1. Verify horizontal linear-gradient varies from blue (#1d4ed8) on left to cyan (#06b6d4) on right.
+    let grad_left = out
+        .framebuffer
+        .pixel(24, 48)
+        .expect("left banner pixel in viewport");
+    let grad_right = out
+        .framebuffer
+        .pixel(256, 48)
+        .expect("right banner pixel in viewport");
+    assert_ne!(
+        grad_left, grad_right,
+        "linear-gradient banner should transition horizontally"
+    );
+
+    // 2. Verify <canvas> 2D fillRect (#0f172a), strokeRect (#f59e0b), arc/fill (#ef4444) reached final framebuffer.
+    let fb = &out.framebuffer;
+    let mut has_canvas_bg = false;
+    let mut has_stroke_gold = false;
+    let mut has_arc_red = false;
+    for y in 0..fb.height {
+        for x in 0..fb.width {
+            match fb.pixel(x, y) {
+                Some([0x0f, 0x17, 0x2a, 255]) => has_canvas_bg = true,
+                Some([0xf5, 0x9e, 0x0b, 255]) => has_stroke_gold = true,
+                Some([0xef, 0x44, 0x44, 255]) => has_arc_red = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(has_canvas_bg, "canvas fillRect (#0f172a) must render");
+    assert!(has_stroke_gold, "canvas strokeRect (#f59e0b) must render");
+    assert!(has_arc_red, "canvas arc/fill (#ef4444) must render");
+
+    // 3. Verify NavigatorSession offline fetch() + JSON + Math + canvas re-render.
+    let mut session = NavigatorSession::new(RenderOptions::default());
+    session
+        .load_html_with_images(HTML_20, HashMap::new())
+        .expect("load initial M8 document");
+    session
+        .register_fetch_response("/live/stats.json", 200, "{\"w\":44,\"h\":24}")
+        .expect("register fetch response");
+    session
+        .eval_script(
+            r##"
+            fetch("/live/stats.json").then((res) => {
+                const stats = res.json();
+                const ctx = document.getElementById("scene").getContext("2d");
+                ctx.fillStyle = "#22c55e";
+                ctx.fillRect(220, 90, stats.w, stats.h);
+            });
+            "##,
+        )
+        .expect("fetch and canvas redraw");
+
+    let live_fb = &session
+        .last_output()
+        .expect("updated session output")
+        .framebuffer;
+    let mut has_green_bar = false;
+    for y in 0..live_fb.height {
+        for x in 0..live_fb.width {
+            if live_fb.pixel(x, y) == Some([0x22, 0xc5, 0x5e, 255]) {
+                has_green_bar = true;
+                break;
+            }
+        }
+        if has_green_bar {
+            break;
+        }
+    }
+    assert!(
+        has_green_bar,
+        "fetch-driven canvas redraw (#22c55e) must appear in session framebuffer"
+    );
+
+    // 4. Verify CSS_MATH_DEPTH and CANVAS_OPS_PER_FRAME limits enforce cleanly.
+    let mut math_limits = ResourceLimits::strict_for_tests();
+    math_limits.max_css_math_depth = 3;
+    let deep_math_html = "<!doctype html><html><head><style>#a{width:calc(calc(calc(calc(10px))));height:10px;background:#000;}</style></head><body><div id=\"a\"></div></body></html>";
+    let _ = render_html_to_png(
+        deep_math_html,
+        &RenderOptions {
+            limits: math_limits,
+            ..RenderOptions::default()
+        },
+    )
+    .expect("excess math depth degrades cleanly");
+
+    let mut canvas_limits = ResourceLimits::strict_for_tests();
+    canvas_limits.max_canvas_ops_per_frame = 4;
+    let mut capped = NavigatorSession::new(RenderOptions {
+        limits: canvas_limits,
+        ..RenderOptions::default()
+    });
+    capped
+        .load_html_with_images(
+            "<canvas id=\"c\" width=\"40\" height=\"20\"></canvas>",
+            HashMap::new(),
+        )
+        .expect("load canvas limit doc");
+    let ops_err = capped
+        .eval_script("const g = document.getElementById('c').getContext('2d'); for (let i = 0; i < 10; i++) { g.fillRect(0, 0, 5, 5); }")
+        .expect_err("excess canvas ops must fail closed");
+    assert_eq!(ops_err.code, LimitKind::CanvasOpsPerFrame.as_str());
+
+    let medium_log =
+        fs::read_to_string(log_scope.path().join("medium.jsonl")).expect("read medium log");
+    assert!(medium_log.contains("CSS_MATH_DEPTH"));
+    assert!(medium_log.contains("CANVAS_OPS_PER_FRAME"));
 }

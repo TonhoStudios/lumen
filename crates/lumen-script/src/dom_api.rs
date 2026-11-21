@@ -2,10 +2,10 @@
 
 //! Safe arena DOM and CSS selector bindings exposed to `lumen-script`.
 
-use lumen_css::parse_selector_list;
+use lumen_css::{parse_css_color, parse_selector_list};
 use lumen_dom::{Document, NodeId, NodeKind};
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
-use lumen_limits::ResourceLimits;
+use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 
 use crate::vm::{EventRuntimeState, ScriptContext, ScriptValue};
 
@@ -26,9 +26,17 @@ pub(crate) fn make_console_object() -> ScriptValue {
 }
 
 pub(crate) fn make_math_object() -> ScriptValue {
+    ScriptValue::Object(vec![
+        (TAG_KEY.to_string(), ScriptValue::String("math".to_string())),
+        ("PI".to_string(), ScriptValue::Number(std::f64::consts::PI)),
+        ("E".to_string(), ScriptValue::Number(std::f64::consts::E)),
+    ])
+}
+
+pub(crate) fn make_json_object() -> ScriptValue {
     ScriptValue::Object(vec![(
         TAG_KEY.to_string(),
-        ScriptValue::String("math".to_string()),
+        ScriptValue::String("json".to_string()),
     )])
 }
 
@@ -49,6 +57,49 @@ pub(crate) fn make_style_object(node_id: NodeId) -> ScriptValue {
             ScriptValue::String("style".to_string()),
         ),
         ("__lumen_node".to_string(), ScriptValue::Element(node_id)),
+    ])
+}
+
+pub(crate) fn make_canvas2d_object(node_id: NodeId) -> ScriptValue {
+    ScriptValue::Object(vec![
+        (
+            TAG_KEY.to_string(),
+            ScriptValue::String("canvas2d".to_string()),
+        ),
+        ("__lumen_node".to_string(), ScriptValue::Element(node_id)),
+    ])
+}
+
+pub(crate) fn make_fetch_response_object(status: u16, body: String) -> ScriptValue {
+    let ok = (200..300).contains(&status);
+    ScriptValue::Object(vec![
+        (
+            TAG_KEY.to_string(),
+            ScriptValue::String("fetch_response".to_string()),
+        ),
+        ("status".to_string(), ScriptValue::Number(f64::from(status))),
+        ("ok".to_string(), ScriptValue::Bool(ok)),
+        ("__lumen_body".to_string(), ScriptValue::String(body)),
+    ])
+}
+
+pub(crate) fn make_settled_promise(value: ScriptValue) -> ScriptValue {
+    ScriptValue::Object(vec![
+        (
+            TAG_KEY.to_string(),
+            ScriptValue::String("promise".to_string()),
+        ),
+        ("__lumen_value".to_string(), value),
+    ])
+}
+
+pub(crate) fn make_rejected_promise(err_msg: String) -> ScriptValue {
+    ScriptValue::Object(vec![
+        (
+            TAG_KEY.to_string(),
+            ScriptValue::String("promise".to_string()),
+        ),
+        ("__lumen_error".to_string(), ScriptValue::String(err_msg)),
     ])
 }
 
@@ -184,6 +235,38 @@ pub(crate) fn get_element_property(
                 .unwrap_or("")
                 .to_string(),
         )),
+        "width" => {
+            if doc
+                .tag_name(node_id)
+                .is_some_and(|t| t.eq_ignore_ascii_case("canvas"))
+            {
+                Ok(ScriptValue::Number(f64::from(
+                    doc.canvas_dimensions(node_id).0,
+                )))
+            } else {
+                Ok(doc
+                    .get_attribute(node_id, "width")
+                    .map_or(ScriptValue::Undefined, |s| {
+                        ScriptValue::String(s.to_string())
+                    }))
+            }
+        }
+        "height" => {
+            if doc
+                .tag_name(node_id)
+                .is_some_and(|t| t.eq_ignore_ascii_case("canvas"))
+            {
+                Ok(ScriptValue::Number(f64::from(
+                    doc.canvas_dimensions(node_id).1,
+                )))
+            } else {
+                Ok(doc
+                    .get_attribute(node_id, "height")
+                    .map_or(ScriptValue::Undefined, |s| {
+                        ScriptValue::String(s.to_string())
+                    }))
+            }
+        }
         "classList" => Ok(make_classlist_object(node_id)),
         "style" => Ok(make_style_object(node_id)),
         _ => Ok(ScriptValue::Undefined),
@@ -202,6 +285,19 @@ pub(crate) fn set_element_property(
             let s = val.to_js_string();
             doc.set_attribute(node_id, "id", &s)?;
             ctx.mark_dom_mutated();
+        }
+        "width" | "height"
+            if doc
+                .tag_name(node_id)
+                .is_some_and(|t| t.eq_ignore_ascii_case("canvas")) =>
+        {
+            let n = val.to_number();
+            if n.is_finite() && n > 0.0 {
+                let dim = (n.round() as u32).max(1);
+                doc.set_attribute(node_id, prop, &dim.to_string())?;
+                let _ = doc.ensure_canvas_surface(node_id)?;
+                ctx.mark_dom_mutated();
+            }
         }
         "textContent" | "innerText" | "innerHTML" => {
             let s = val.to_js_string();
@@ -323,6 +419,23 @@ pub(crate) fn call_element_method(
             }
             Ok(ScriptValue::Undefined)
         }
+        "getContext" => {
+            let ctx_id = args
+                .first()
+                .map(ScriptValue::to_js_string)
+                .unwrap_or_default();
+            if ctx_id.eq_ignore_ascii_case("2d")
+                && doc
+                    .tag_name(node_id)
+                    .is_some_and(|t| t.eq_ignore_ascii_case("canvas"))
+            {
+                let _ = doc.ensure_canvas_surface(node_id)?;
+                ctx.mark_dom_mutated();
+                Ok(make_canvas2d_object(node_id))
+            } else {
+                Ok(ScriptValue::Null)
+            }
+        }
         "addEventListener" => {
             let event_type = args
                 .first()
@@ -393,6 +506,56 @@ pub(crate) fn get_host_object_property(
                 .unwrap_or_default();
             Ok(Some(ScriptValue::String(val)))
         }
+        "canvas2d" => {
+            let Some(node_id) = host_node_id(pairs) else {
+                return Ok(Some(ScriptValue::Undefined));
+            };
+            let val = match prop {
+                "canvas" => ScriptValue::Element(node_id),
+                "fillStyle" => ScriptValue::String(
+                    doc.canvas_surface(node_id)
+                        .map_or_else(|| "#000000".to_string(), |s| s.fill_style.clone()),
+                ),
+                "strokeStyle" => ScriptValue::String(
+                    doc.canvas_surface(node_id)
+                        .map_or_else(|| "#000000".to_string(), |s| s.stroke_style.clone()),
+                ),
+                "lineWidth" => ScriptValue::Number(
+                    doc.canvas_surface(node_id)
+                        .map_or(1.0, |s| f64::from(s.line_width)),
+                ),
+                _ => return Ok(None),
+            };
+            Ok(Some(val))
+        }
+        "promise" if !prop.starts_with("__lumen_") => {
+            if let Some((_, inner)) = pairs.iter().find(|(k, _)| k == "__lumen_value") {
+                match inner {
+                    ScriptValue::Object(inner_pairs) => {
+                        if let Some(res) = get_host_object_property(doc, inner_pairs, prop)? {
+                            return Ok(Some(res));
+                        }
+                        return Ok(Some(
+                            inner_pairs
+                                .iter()
+                                .find(|(k, _)| k == prop)
+                                .map_or(ScriptValue::Undefined, |(_, v)| v.clone()),
+                        ));
+                    }
+                    ScriptValue::Element(eid) => {
+                        return Ok(Some(get_element_property(doc, *eid, prop)?));
+                    }
+                    ScriptValue::Array(items) if prop == "length" => {
+                        return Ok(Some(ScriptValue::Number(items.len() as f64)));
+                    }
+                    ScriptValue::String(s) if prop == "length" => {
+                        return Ok(Some(ScriptValue::Number(s.chars().count() as f64)));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(None)
+        }
         _ => Ok(None),
     }
 }
@@ -428,6 +591,39 @@ pub(crate) fn set_host_object_property(
             ctx.mark_dom_mutated();
             Ok(true)
         }
+        "canvas2d" => {
+            let Some(node_id) = host_node_id(pairs) else {
+                return Ok(true);
+            };
+            let surface = doc.ensure_canvas_surface(node_id)?;
+            match prop {
+                "fillStyle" => {
+                    let s = val.to_js_string();
+                    if let Some(c) = parse_css_color(&s) {
+                        surface.fill_style = s;
+                        surface.fill_rgba = [c.r, c.g, c.b, c.a];
+                        ctx.mark_dom_mutated();
+                    }
+                }
+                "strokeStyle" => {
+                    let s = val.to_js_string();
+                    if let Some(c) = parse_css_color(&s) {
+                        surface.stroke_style = s;
+                        surface.stroke_rgba = [c.r, c.g, c.b, c.a];
+                        ctx.mark_dom_mutated();
+                    }
+                }
+                "lineWidth" => {
+                    let lw = val.to_number() as f32;
+                    if lw.is_finite() && lw > 0.0 {
+                        surface.line_width = lw.min(64.0);
+                        ctx.mark_dom_mutated();
+                    }
+                }
+                _ => {}
+            }
+            Ok(true)
+        }
         _ => Ok(false),
     }
 }
@@ -461,6 +657,51 @@ pub(crate) fn call_host_object_method(
             };
             let res = call_style_method(ctx, doc, node_id, method, args)?;
             Ok(Some(res))
+        }
+        "canvas2d" => {
+            let Some(node_id) = host_node_id(pairs) else {
+                return Ok(Some(ScriptValue::Undefined));
+            };
+            let res = call_canvas2d_method(ctx, doc, node_id, method, &args)?;
+            Ok(Some(res))
+        }
+        "json" => match method {
+            "parse" => {
+                let raw = args
+                    .first()
+                    .map(ScriptValue::to_js_string)
+                    .unwrap_or_default();
+                let parsed = parse_json_value(ctx, &raw)?;
+                Ok(Some(parsed))
+            }
+            "stringify" => {
+                let target = args.first().unwrap_or(&ScriptValue::Undefined);
+                let out = stringify_json_value(ctx, target)?;
+                Ok(Some(out))
+            }
+            _ => Err(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "SCRIPT_TYPE_ERROR",
+                format!("unknown JSON method '{method}'"),
+            )),
+        },
+        "fetch_response" => {
+            let body = pairs
+                .iter()
+                .find(|(k, _)| k == "__lumen_body")
+                .map_or_else(String::new, |(_, v)| v.to_js_string());
+            match method {
+                "text" => {
+                    ctx.alloc_heap(body.len())?;
+                    Ok(Some(make_settled_promise(ScriptValue::String(body))))
+                }
+                "json" => match parse_json_value(ctx, &body) {
+                    Ok(val) => Ok(Some(make_settled_promise(val))),
+                    Err(err) => Ok(Some(make_rejected_promise(err.message))),
+                },
+                _ => Ok(None),
+            }
         }
         "console" => {
             if matches!(method, "log" | "warn" | "error" | "info") {
@@ -699,6 +940,14 @@ fn call_math_method(method: &str, args: &[ScriptValue]) -> ScriptValue {
         "floor" => ScriptValue::Number(nums.first().copied().unwrap_or(f64::NAN).floor()),
         "ceil" => ScriptValue::Number(nums.first().copied().unwrap_or(f64::NAN).ceil()),
         "round" => ScriptValue::Number(nums.first().copied().unwrap_or(f64::NAN).round()),
+        "sqrt" => ScriptValue::Number(nums.first().copied().unwrap_or(f64::NAN).sqrt()),
+        "sin" => ScriptValue::Number(nums.first().copied().unwrap_or(f64::NAN).sin()),
+        "cos" => ScriptValue::Number(nums.first().copied().unwrap_or(f64::NAN).cos()),
+        "pow" => {
+            let base = nums.first().copied().unwrap_or(f64::NAN);
+            let exp = nums.get(1).copied().unwrap_or(f64::NAN);
+            ScriptValue::Number(base.powf(exp))
+        }
         "min" => {
             let m = nums.iter().copied().fold(f64::INFINITY, f64::min);
             ScriptValue::Number(m)
@@ -709,4 +958,536 @@ fn call_math_method(method: &str, args: &[ScriptValue]) -> ScriptValue {
         }
         _ => ScriptValue::Undefined,
     }
+}
+
+fn call_canvas2d_method(
+    ctx: &mut ScriptContext,
+    doc: &mut Document,
+    node_id: NodeId,
+    method: &str,
+    args: &[ScriptValue],
+) -> Result<ScriptValue, LumenError> {
+    let arg_f32 = |i: usize, def: f32| -> f32 {
+        args.get(i).map_or(def, |v| {
+            let n = v.to_number() as f32;
+            if n.is_finite() {
+                n
+            } else {
+                def
+            }
+        })
+    };
+
+    let surface = doc.step_canvas_op(node_id)?;
+    match method {
+        "clearRect" => {
+            surface.clear_rect(
+                arg_f32(0, 0.0),
+                arg_f32(1, 0.0),
+                arg_f32(2, 0.0),
+                arg_f32(3, 0.0),
+            );
+            ctx.mark_dom_mutated();
+        }
+        "fillRect" => {
+            surface.fill_rect(
+                arg_f32(0, 0.0),
+                arg_f32(1, 0.0),
+                arg_f32(2, 0.0),
+                arg_f32(3, 0.0),
+            );
+            ctx.mark_dom_mutated();
+        }
+        "strokeRect" => {
+            surface.stroke_rect(
+                arg_f32(0, 0.0),
+                arg_f32(1, 0.0),
+                arg_f32(2, 0.0),
+                arg_f32(3, 0.0),
+            );
+            ctx.mark_dom_mutated();
+        }
+        "beginPath" => surface.begin_path(),
+        "moveTo" => surface.move_to(arg_f32(0, 0.0), arg_f32(1, 0.0)),
+        "lineTo" => surface.line_to(arg_f32(0, 0.0), arg_f32(1, 0.0)),
+        "arc" => surface.arc(
+            arg_f32(0, 0.0),
+            arg_f32(1, 0.0),
+            arg_f32(2, 0.0),
+            arg_f32(3, 0.0),
+            arg_f32(4, std::f32::consts::TAU),
+        ),
+        "fill" => {
+            surface.fill_path();
+            ctx.mark_dom_mutated();
+        }
+        "stroke" => {
+            surface.stroke_path();
+            ctx.mark_dom_mutated();
+        }
+        "fillText" => {
+            let text = args
+                .first()
+                .map(ScriptValue::to_js_string)
+                .unwrap_or_default();
+            let x = arg_f32(1, 0.0);
+            let y = arg_f32(2, 0.0);
+            let max_w = args
+                .get(3)
+                .map(|v| v.to_number() as f32)
+                .filter(|w| w.is_finite() && *w > 0.0);
+            surface.fill_text_bars(&text, x, y, max_w);
+            ctx.mark_dom_mutated();
+        }
+        _ => {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "SCRIPT_TYPE_ERROR",
+                format!("unknown Canvas2D method '{method}'"),
+            ));
+        }
+    }
+    Ok(ScriptValue::Undefined)
+}
+
+pub(crate) fn parse_json_value(
+    ctx: &mut ScriptContext,
+    input: &str,
+) -> Result<ScriptValue, LumenError> {
+    let mut parser = JsonParser {
+        src: input,
+        bytes: input.as_bytes(),
+        pos: 0,
+    };
+    let val = parser.parse_value(ctx, 0)?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err(record(
+            ErrorTier::Medium,
+            Subsystem::Script,
+            "JSON_SYNTAX_ERROR",
+            "unexpected trailing tokens in JSON input",
+        ));
+    }
+    Ok(val)
+}
+
+struct JsonParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn syntax_err(msg: &str) -> LumenError {
+        record(
+            ErrorTier::Medium,
+            Subsystem::Script,
+            "JSON_SYNTAX_ERROR",
+            msg,
+        )
+    }
+
+    fn parse_value(
+        &mut self,
+        ctx: &mut ScriptContext,
+        depth: usize,
+    ) -> Result<ScriptValue, LumenError> {
+        self.skip_ws();
+        let &first = self
+            .bytes
+            .get(self.pos)
+            .ok_or_else(|| Self::syntax_err("unexpected end of JSON input"))?;
+        match first {
+            b'{' => self.parse_object(ctx, depth),
+            b'[' => self.parse_array(ctx, depth),
+            b'"' => {
+                let s = self.parse_string(ctx)?;
+                Ok(ScriptValue::String(s))
+            }
+            b't' if self.src[self.pos..].starts_with("true") => {
+                self.pos += 4;
+                Ok(ScriptValue::Bool(true))
+            }
+            b'f' if self.src[self.pos..].starts_with("false") => {
+                self.pos += 5;
+                Ok(ScriptValue::Bool(false))
+            }
+            b'n' if self.src[self.pos..].starts_with("null") => {
+                self.pos += 4;
+                Ok(ScriptValue::Null)
+            }
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            _ => Err(Self::syntax_err("unexpected token in JSON input")),
+        }
+    }
+
+    fn parse_object(
+        &mut self,
+        ctx: &mut ScriptContext,
+        depth: usize,
+    ) -> Result<ScriptValue, LumenError> {
+        let next_depth = depth.saturating_add(1);
+        if let Err(violation) = check_limit(
+            LimitKind::JsonDepth,
+            next_depth,
+            ctx.limits().max_json_depth,
+        ) {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                violation.kind.as_str(),
+                violation.to_string(),
+            ));
+        }
+        self.pos += 1;
+        self.skip_ws();
+        let mut pairs = Vec::new();
+        if self.bytes.get(self.pos) == Some(&b'}') {
+            self.pos += 1;
+            ctx.alloc_heap(24)?;
+            return Ok(ScriptValue::Object(pairs));
+        }
+
+        loop {
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b'"') {
+                return Err(Self::syntax_err("expected string key in JSON object"));
+            }
+            let key = self.parse_string(ctx)?;
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b':') {
+                return Err(Self::syntax_err("expected ':' after JSON object key"));
+            }
+            self.pos += 1;
+            let val = self.parse_value(ctx, next_depth)?;
+            ctx.alloc_heap(key.len().saturating_add(24))?;
+            if let Some((_, existing)) = pairs.iter_mut().find(|(k, _)| *k == key) {
+                *existing = val;
+            } else {
+                pairs.push((key, val));
+            }
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(&b',') => self.pos += 1,
+                Some(&b'}') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err(Self::syntax_err("expected ',' or '}' in JSON object")),
+            }
+        }
+        Ok(ScriptValue::Object(pairs))
+    }
+
+    fn parse_array(
+        &mut self,
+        ctx: &mut ScriptContext,
+        depth: usize,
+    ) -> Result<ScriptValue, LumenError> {
+        let next_depth = depth.saturating_add(1);
+        if let Err(violation) = check_limit(
+            LimitKind::JsonDepth,
+            next_depth,
+            ctx.limits().max_json_depth,
+        ) {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                violation.kind.as_str(),
+                violation.to_string(),
+            ));
+        }
+        self.pos += 1;
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.bytes.get(self.pos) == Some(&b']') {
+            self.pos += 1;
+            ctx.alloc_heap(24)?;
+            return Ok(ScriptValue::Array(items));
+        }
+
+        loop {
+            let val = self.parse_value(ctx, next_depth)?;
+            ctx.alloc_heap(16)?;
+            items.push(val);
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(&b',') => self.pos += 1,
+                Some(&b']') => {
+                    self.pos += 1;
+                    break;
+                }
+                _ => return Err(Self::syntax_err("expected ',' or ']' in JSON array")),
+            }
+        }
+        Ok(ScriptValue::Array(items))
+    }
+
+    fn parse_string(&mut self, ctx: &mut ScriptContext) -> Result<String, LumenError> {
+        self.pos += 1;
+        let mut out = String::new();
+        let max_bytes = ctx.limits().max_string_bytes;
+
+        while self.pos < self.bytes.len() {
+            let Some(ch) = self.src[self.pos..].chars().next() else {
+                break;
+            };
+            self.pos += ch.len_utf8();
+            match ch {
+                '"' => {
+                    if let Err(violation) =
+                        check_limit(LimitKind::StringBytes, out.len(), max_bytes)
+                    {
+                        return Err(record(
+                            ErrorTier::Medium,
+                            Subsystem::Script,
+                            violation.kind.as_str(),
+                            violation.to_string(),
+                        ));
+                    }
+                    ctx.alloc_heap(out.len().saturating_add(16))?;
+                    return Ok(out);
+                }
+                '\\' => {
+                    let Some(esc) = self.src[self.pos..].chars().next() else {
+                        return Err(Self::syntax_err("unterminated JSON string escape"));
+                    };
+                    self.pos += esc.len_utf8();
+                    let decoded = match esc {
+                        '"' => '"',
+                        '\\' => '\\',
+                        '/' => '/',
+                        'b' => '\u{0008}',
+                        'f' => '\u{000c}',
+                        'n' => '\n',
+                        'r' => '\r',
+                        't' => '\t',
+                        'u' => {
+                            let hex = self
+                                .src
+                                .get(self.pos..self.pos + 4)
+                                .ok_or_else(|| Self::syntax_err("short \\uXXXX escape in JSON"))?;
+                            let code = u32::from_str_radix(hex, 16)
+                                .map_err(|_| Self::syntax_err("invalid \\uXXXX escape in JSON"))?;
+                            self.pos += 4;
+                            char::from_u32(code).unwrap_or('\u{FFFD}')
+                        }
+                        _ => {
+                            return Err(Self::syntax_err("invalid escape sequence in JSON string"))
+                        }
+                    };
+                    out.push(decoded);
+                }
+                c if c.is_control() => {
+                    return Err(Self::syntax_err(
+                        "unescaped control character in JSON string",
+                    ));
+                }
+                c => out.push(c),
+            }
+            if out.len() > max_bytes {
+                return Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    LimitKind::StringBytes.as_str(),
+                    format!("JSON string exceeds max_string_bytes ({max_bytes})"),
+                ));
+            }
+        }
+        Err(Self::syntax_err("unterminated JSON string"))
+    }
+
+    fn parse_number(&mut self) -> Result<ScriptValue, LumenError> {
+        let start = self.pos;
+        if self.bytes.get(self.pos) == Some(&b'-') {
+            self.pos += 1;
+        }
+        while self.pos < self.bytes.len()
+            && matches!(
+                self.bytes[self.pos],
+                b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'
+            )
+        {
+            self.pos += 1;
+        }
+        let slice = &self.src[start..self.pos];
+        let num = slice
+            .parse::<f64>()
+            .map_err(|_| Self::syntax_err("invalid JSON number"))?;
+        if !num.is_finite() {
+            return Err(Self::syntax_err("non-finite JSON number"));
+        }
+        Ok(ScriptValue::Number(num))
+    }
+}
+
+pub(crate) fn stringify_json_value(
+    ctx: &mut ScriptContext,
+    val: &ScriptValue,
+) -> Result<ScriptValue, LumenError> {
+    if matches!(val, ScriptValue::Undefined | ScriptValue::Function(_)) {
+        return Ok(ScriptValue::Undefined);
+    }
+    let mut out = String::new();
+    stringify_json_rec(ctx, val, 0, &mut out)?;
+    if let Err(violation) = check_limit(
+        LimitKind::StringBytes,
+        out.len(),
+        ctx.limits().max_string_bytes,
+    ) {
+        return Err(record(
+            ErrorTier::Medium,
+            Subsystem::Script,
+            violation.kind.as_str(),
+            violation.to_string(),
+        ));
+    }
+    ctx.alloc_heap(out.len().saturating_add(16))?;
+    Ok(ScriptValue::String(out))
+}
+
+fn stringify_json_rec(
+    ctx: &ScriptContext,
+    raw_val: &ScriptValue,
+    depth: usize,
+    out: &mut String,
+) -> Result<(), LumenError> {
+    let val = unwrap_promise_value(raw_val);
+    let max_bytes = ctx.limits().max_string_bytes;
+    let check_out_len = |s: &String| -> Result<(), LumenError> {
+        if let Err(violation) = check_limit(LimitKind::StringBytes, s.len(), max_bytes) {
+            Err(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                violation.kind.as_str(),
+                violation.to_string(),
+            ))
+        } else {
+            Ok(())
+        }
+    };
+
+    match val {
+        ScriptValue::Undefined | ScriptValue::Null | ScriptValue::Function(_) => {
+            out.push_str("null");
+        }
+        ScriptValue::Bool(true) => out.push_str("true"),
+        ScriptValue::Bool(false) => out.push_str("false"),
+        ScriptValue::Number(n) => {
+            if n.is_finite() {
+                if n.fract() == 0.0 && n.abs() < 1e15 {
+                    out.push_str(&format!("{}", *n as i64));
+                } else {
+                    out.push_str(&n.to_string());
+                }
+            } else {
+                out.push_str("null");
+            }
+        }
+        ScriptValue::String(s) => push_json_escaped_str(s, out),
+        ScriptValue::Element(_) => out.push_str("{}"),
+        ScriptValue::Array(items) => {
+            let next_depth = depth.saturating_add(1);
+            if let Err(violation) = check_limit(
+                LimitKind::JsonDepth,
+                next_depth,
+                ctx.limits().max_json_depth,
+            ) {
+                return Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    violation.kind.as_str(),
+                    violation.to_string(),
+                ));
+            }
+            out.push('[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                stringify_json_rec(ctx, item, next_depth, out)?;
+                check_out_len(out)?;
+            }
+            out.push(']');
+        }
+        ScriptValue::Object(pairs) => {
+            if host_object_tag(pairs).is_some() {
+                out.push_str("{}");
+            } else {
+                let next_depth = depth.saturating_add(1);
+                if let Err(violation) = check_limit(
+                    LimitKind::JsonDepth,
+                    next_depth,
+                    ctx.limits().max_json_depth,
+                ) {
+                    return Err(record(
+                        ErrorTier::Medium,
+                        Subsystem::Script,
+                        violation.kind.as_str(),
+                        violation.to_string(),
+                    ));
+                }
+                out.push('{');
+                let mut wrote = false;
+                for (k, v) in pairs {
+                    if matches!(v, ScriptValue::Undefined | ScriptValue::Function(_)) {
+                        continue;
+                    }
+                    if wrote {
+                        out.push(',');
+                    }
+                    wrote = true;
+                    push_json_escaped_str(k, out);
+                    out.push(':');
+                    stringify_json_rec(ctx, v, next_depth, out)?;
+                    check_out_len(out)?;
+                }
+                out.push('}');
+            }
+        }
+    }
+    check_out_len(out)
+}
+
+fn unwrap_promise_value(mut val: &ScriptValue) -> &ScriptValue {
+    for _ in 0..8 {
+        if let ScriptValue::Object(pairs) = val {
+            if host_object_tag(pairs) == Some("promise") {
+                if let Some((_, inner)) = pairs.iter().find(|(k, _)| k == "__lumen_value") {
+                    val = inner;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    val
+}
+
+fn push_json_escaped_str(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
 }

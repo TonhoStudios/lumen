@@ -1,0 +1,24 @@
+<!doctype html>
+<html>
+<head>
+  <style>
+    body { margin: 0; background-color: #ffffff; }
+    canvas { display: block; }
+  </style>
+</head>
+<body>
+  <canvas id="c" width="160" height="80"></canvas>
+  <script>
+    const c = document.getElementById("c");
+    const ctx = c.getContext("2d");
+    ctx.fillStyle = "#1d4ed8";
+    ctx.fillRect(0, 0, 160, 80);
+    ctx.clearRect(80, 20, 40, 40);
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = "#f59e0b";
+    ctx.strokeRect(11, 11, 28, 18);
+    ctx.fillStyle = "#16a34a";
+    ctx.fillRect(100, 30, 30, 30);
+  </script>
+</body>
+</html>

@@ -300,4 +300,106 @@ mod tests {
         assert_eq!(err.subsystem, Subsystem::Script);
         assert_eq!(err.code, LimitKind::PendingTimers.as_str());
     }
+
+    #[test]
+    fn supports_canvas_2d_math_json_limits_and_bounded_fetch() {
+        let log_guard = ScopedThreadLogDir::new_temp("m8_script_canvas_json_fetch");
+        let limits = ResourceLimits::default();
+        let mut doc = Document::new(limits);
+        let root = doc.root();
+        let html = doc.create_element("html", &[]).unwrap();
+        let body = doc.create_element("body", &[]).unwrap();
+        let canvas = doc
+            .create_element(
+                "canvas",
+                &[("id", "chart"), ("width", "80"), ("height", "40")],
+            )
+            .unwrap();
+        let out = doc.create_element("div", &[("id", "out")]).unwrap();
+        doc.append_child(root, html).unwrap();
+        doc.append_child(html, body).unwrap();
+        doc.append_child(body, canvas).unwrap();
+        doc.append_child(body, out).unwrap();
+
+        let mut ctx = ScriptContext::new(limits);
+        ctx.register_fetch_response("/api/metrics.json", 200, "{\"ok\":true,\"bars\":[12,24]}")
+            .unwrap();
+
+        ctx.eval_script(
+            &mut doc,
+            r##"
+            const c = document.getElementById("chart");
+            const g = c.getContext("2d");
+            g.fillStyle = "#102030";
+            g.fillRect(0, 0, 80, 40);
+            g.clearRect(10, 10, 8, 8);
+            g.strokeStyle = "rgb(255, 255, 255)";
+            g.strokeRect(2, 2, 76, 36);
+            g.beginPath();
+            g.arc(40, 20, 8, 0, Math.PI * 2);
+            g.fillStyle = "#e74c3c";
+            g.fill();
+            g.fillStyle = "#ffffff";
+            g.fillText("OK", 8, 28);
+
+            const calc = Math.round(Math.sqrt(144) + Math.pow(2, 3));
+            let fetchedData = "";
+            fetch("data:application/json,%7B%22n%22%3A7%7D").then((r) => {
+                const parsed = r.json();
+                fetchedData = String(parsed.n) + ":" + String(calc);
+            });
+
+            let fetchedCb = "";
+            fetch("/api/metrics.json", (r) => {
+                if (r.ok && r.status === 200) {
+                    const m = r.json();
+                    fetchedCb = JSON.stringify({ len: m.bars.length, ok: m.ok });
+                }
+            });
+
+            let denied = "";
+            fetch("file:///etc/passwd").catch((err) => {
+                denied = err;
+            });
+
+            document.getElementById("out").textContent = fetchedData + "|" + fetchedCb + "|" + denied;
+            "##,
+        )
+        .expect("canvas, math, json and fetch script must succeed");
+
+        let out_text = doc.text_content(out);
+        assert!(
+            out_text.starts_with("7:20|{\"len\":2,\"ok\":true}|FETCH_ORIGIN_DENIED"),
+            "unexpected output text: {out_text}"
+        );
+        let surface = doc
+            .canvas_surface(canvas)
+            .expect("canvas surface should be allocated");
+        assert_eq!(surface.width, 80);
+        assert_eq!(surface.height, 40);
+        assert!(
+            surface.rgba_pixels.chunks_exact(4).any(|px| px[3] > 0),
+            "canvas should contain non-transparent drawn pixels"
+        );
+        // Spot check clearRect hole at (14, 14) is cleared to transparent black.
+        let hole_off = (14 * 80 + 14) * 4;
+        assert_eq!(&surface.rgba_pixels[hole_off..hole_off + 4], &[0, 0, 0, 0]);
+        // Spot check center of red arc circle at (40, 20).
+        let center_off = (20 * 80 + 40) * 4;
+        assert_eq!(surface.rgba_pixels[center_off], 0xe7);
+
+        let medium_log = std::fs::read_to_string(log_guard.path().join("medium.jsonl"))
+            .expect("FETCH_ORIGIN_DENIED should be recorded in medium.jsonl");
+        assert!(medium_log.contains("FETCH_ORIGIN_DENIED"));
+
+        // Enforce JSON depth limit cleanly.
+        let mut tight = ResourceLimits::strict_for_tests();
+        tight.max_json_depth = 3;
+        let mut tight_doc = Document::new(tight);
+        let mut tight_ctx = ScriptContext::new(tight);
+        let json_err = tight_ctx
+            .eval_script(&mut tight_doc, "JSON.parse('[[[[1]]]]');")
+            .expect_err("deep JSON must exceed max_json_depth");
+        assert_eq!(json_err.code, LimitKind::JsonDepth.as_str());
+    }
 }

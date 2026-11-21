@@ -782,3 +782,74 @@ fn fuzz_media_queries_css_vars_timers_and_compositor_smoke() {
         let _ = compositor.paint(&list, &limits);
     }
 }
+
+#[test]
+fn fuzz_css_math_gradients_canvas_json_and_fetch_smoke() {
+    let _log_guard = ScopedThreadLogDir::new_temp("fuzz_m8_canvas_math_json");
+    let mut rng = XorShift64::new(FIXED_SEED ^ 0x0808_0808);
+    let mut limits = ResourceLimits::strict_for_tests();
+    limits.max_css_math_depth = 8;
+    limits.max_canvas_elements = 8;
+    limits.max_canvas_ops_per_frame = 256;
+    limits.max_json_depth = 8;
+    let opts = RenderOptions {
+        width: 240,
+        height: 160,
+        limits,
+    };
+    let media = MediaContext::new(240, 160);
+
+    for idx in 0..ITERATIONS {
+        let mut css_expr = String::from("calc(10px + 20px)");
+        if idx % 7 == 0 {
+            css_expr = "calc(".repeat(18) + "1px" + &")".repeat(18);
+        } else if idx % 3 == 0 {
+            css_expr = format!(
+                "clamp(4px, {}px + {}px, 120px)",
+                rng.next_u64() % 80,
+                idx % 30
+            );
+        }
+        let css_snippet = format!(
+            "#box {{ width: {css_expr}; height: min(80px, 64px); background: linear-gradient(to right, #ef4444, #3b82f6); }}"
+        );
+        let _ = parse_stylesheet_with_media(&css_snippet, &media, &limits);
+        let _ = parse_inline_declarations(&css_snippet, &limits);
+
+        let depth = (idx % 12) + 1;
+        let json_payload = "[".repeat(depth) + "1" + &"]".repeat(depth);
+        let fetch_url = match idx % 4 {
+            0 => "file:///etc/passwd",
+            1 => "javascript:alert(1)",
+            2 => "data:application/json,%7B%22n%22%3A7%7D",
+            _ => "/unregistered/item.json",
+        };
+        let html = format!(
+            r##"<!doctype html><html><head><style>{css_snippet}</style></head><body style="margin:0"><div id="box"></div><canvas id="cv" width="48" height="24"></canvas><script>
+            try {{ JSON.parse("{json_payload}"); }} catch (e) {{}}
+            const cv = document.getElementById("cv");
+            const ctx = cv.getContext("2d");
+            ctx.fillStyle = "#2563eb";
+            ctx.fillRect(0, 0, {w}, {h});
+            ctx.clearRect(2, 2, 8, 8);
+            ctx.fillText("fuzz", 4, 16);
+            fetch("{fetch_url}").catch(() => {{}});
+            </script></body></html>"##,
+            w = (rng.next_u64() % 64) + 1,
+            h = (rng.next_u64() % 32) + 1,
+        );
+        let _ = render_html_to_png(&html, &opts);
+    }
+
+    // Mutate raw HTML/CSS corpus seeds combined with calc/gradient/JSON/canvas grammar.
+    for seed in [SEED_HTML_BASIC, SEED_HTML_BAD, SEED_CSS_BASIC, SEED_CSS_BAD] {
+        let mut buf = seed.to_vec();
+        let half = buf.len() / 2;
+        if let Some(slot) = buf.get_mut(half) {
+            *slot ^= rng.next_byte();
+        }
+        let lossy = String::from_utf8_lossy(&buf);
+        let _ = parse_html(&lossy, &limits);
+        let _ = parse_stylesheet(&lossy, &limits);
+    }
+}

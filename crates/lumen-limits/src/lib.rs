@@ -111,6 +111,14 @@ pub struct ResourceLimits {
     pub max_pending_timers: usize,
     /// Maximum compositor tile grid cells allocated per frame (`ceil(w/64) * ceil(h/64)`).
     pub max_compositor_tiles: usize,
+    /// Maximum nesting depth allowed in CSS math functions (`calc()`, `min()`, `max()`, `clamp()`).
+    pub max_css_math_depth: usize,
+    /// Maximum `<canvas>` elements allowed to allocate backing surfaces per document.
+    pub max_canvas_elements: usize,
+    /// Maximum 2D drawing operations executed per canvas surface per frame.
+    pub max_canvas_ops_per_frame: usize,
+    /// Maximum nesting depth allowed in `JSON.parse()` and `JSON.stringify()`.
+    pub max_json_depth: usize,
 }
 
 impl Default for ResourceLimits {
@@ -167,6 +175,10 @@ impl Default for ResourceLimits {
             max_css_var_depth: 16,
             max_pending_timers: 256,
             max_compositor_tiles: 4_096,
+            max_css_math_depth: 16,
+            max_canvas_elements: 64,
+            max_canvas_ops_per_frame: 10_000,
+            max_json_depth: 32,
         }
     }
 }
@@ -227,6 +239,10 @@ impl ResourceLimits {
             max_css_var_depth: 8,
             max_pending_timers: 32,
             max_compositor_tiles: 256,
+            max_css_math_depth: 8,
+            max_canvas_elements: 8,
+            max_canvas_ops_per_frame: 512,
+            max_json_depth: 8,
         }
     }
 
@@ -364,6 +380,10 @@ pub enum LimitKind {
     CssVarDepth,
     PendingTimers,
     CompositorTiles,
+    CssMathDepth,
+    CanvasElements,
+    CanvasOpsPerFrame,
+    JsonDepth,
 }
 
 impl LimitKind {
@@ -419,6 +439,10 @@ impl LimitKind {
             Self::CssVarDepth => "CSS_VAR_DEPTH",
             Self::PendingTimers => "PENDING_TIMERS",
             Self::CompositorTiles => "COMPOSITOR_TILES",
+            Self::CssMathDepth => "CSS_MATH_DEPTH",
+            Self::CanvasElements => "CANVAS_ELEMENTS",
+            Self::CanvasOpsPerFrame => "CANVAS_OPS_PER_FRAME",
+            Self::JsonDepth => "JSON_DEPTH",
         }
     }
 }
@@ -648,11 +672,30 @@ mod tests {
             LimitKind::CssVarDepth,
             LimitKind::PendingTimers,
             LimitKind::CompositorTiles,
+            LimitKind::CssMathDepth,
+            LimitKind::CanvasElements,
+            LimitKind::CanvasOpsPerFrame,
+            LimitKind::JsonDepth,
         ];
         for kind in kinds {
             assert!(!kind.as_str().is_empty());
             assert_eq!(kind.to_string(), kind.as_str());
         }
+    }
+
+    #[test]
+    fn milestone8_math_canvas_and_json_limits_match_contract() {
+        let def = ResourceLimits::default();
+        assert_eq!(def.max_css_math_depth, 16);
+        assert_eq!(def.max_canvas_elements, 64);
+        assert_eq!(def.max_canvas_ops_per_frame, 10_000);
+        assert_eq!(def.max_json_depth, 32);
+
+        let strict = ResourceLimits::strict_for_tests();
+        assert_eq!(strict.max_css_math_depth, 8);
+        assert_eq!(strict.max_canvas_elements, 8);
+        assert_eq!(strict.max_canvas_ops_per_frame, 512);
+        assert_eq!(strict.max_json_depth, 8);
     }
 
     #[test]

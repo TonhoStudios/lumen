@@ -1,6 +1,6 @@
-# Roadmap e Marcos do Lumen (M1–M7)
+# Roadmap e Marcos do Lumen (M1–M8)
 
-O Lumen avança por sete marcos com escopo rigoroso. Todo marco preserva os invariantes centrais (`#![forbid(unsafe_code)]` em todos os crates de conteúdo e scripting, `ResourceLimits` explícitos, log em quatro níveis com `lumen-error`, separação CPU -> GPU / Host via `DisplayList` e suporte duplo a Windows e Linux).
+O Lumen avança por oito marcos com escopo rigoroso. Todo marco preserva os invariantes centrais (`#![forbid(unsafe_code)]` em todos os crates de conteúdo e scripting, `ResourceLimits` explícitos, log em quatro níveis com `lumen-error`, separação CPU -> GPU / Host via `DisplayList` e suporte duplo a Windows e Linux).
 
 ---
 
@@ -15,6 +15,7 @@ O Lumen avança por sete marcos com escopo rigoroso. Todo marco preserva os inva
 | **M5** (`0.5.0`) | **Entregue** | Isolamento Multi-Processo e Sandbox do SO | `OsIpcChannel` | `lumen-raster-cpu` + `lumen-window` (pronto para `PaintBackend` GPU) | `0` deps externas extras (`14/15` crates `0` deps), `14/15` crates `#![forbid(unsafe_code)]`, workers em jail somente leitura e ambiente limpo, portões fail-closed FS/rede/GPU, recuperação limitada por `max_worker_restarts`, `max_sandbox_memory_bytes` (`48 MiB`) |
 | **M6** (`0.6.0`) | **Entregue** | Scripting Isolado (`lumen-script`), DOM Seguro e Eventos Reativos | `OsIpcChannel` | `lumen-raster-cpu` + `lumen-window` (pronto para `PaintBackend` GPU) | `0` deps externas extras (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, VM limitada por passos (`max_script_steps`), tetos de recursão e heap, despacho reativo `click`/`input`/`change`, `30/30` casos WPT (incluindo `dom/nodes`) |
 | **M7** (`0.7.0`) | **Entregue** | Compositor em Tiles, CSS Responsivo (`@media` e Custom Properties) e Timers | `OsIpcChannel` | `TileCompositor` (`PaintBackend`) + `lumen-window` | `0` deps externas extras (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, cache de tiles `64x64` sujos (`max_compositor_tiles`), `var(--*)` + `@media` com limites de ciclo/orçamento, loop de eventos limitado com `setTimeout` / `requestAnimationFrame`, `35/35` casos WPT, Reftest 19 |
+| **M8** (`0.8.0`) | **Entregue** | Canvas 2D, Matemática e Gradientes CSS, `JSON` e `fetch()` Limitado | `OsIpcChannel` | `TileCompositor` + `DrawImage` `<canvas>`/`linear-gradient()` | `0` deps externas extras (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, `calc()`/`min()`/`max()`/`clamp()`, `<canvas>` 2D (`CanvasSurface`), `JSON.{parse,stringify}`, `Math` estendido, `fetch()` offline isolado por origem, `40/40` casos WPT, Reftest 20 |
 
 ---
 
@@ -166,4 +167,23 @@ O Lumen avança por sete marcos com escopo rigoroso. Todo marco preserva os inva
 
 - **Contenção Estrita de Orçamentos CSS e de Compositor:** excesso de custom properties (`CSS_CUSTOM_PROPERTIES`), ciclos/cadeias profundas de `var()` (`CSS_VAR_DEPTH`), enxurradas de timers (`PENDING_TIMERS`) e grades de tiles acima do limite (`COMPOSITOR_TILES`) falham de modo controlado via `lumen-error` sem panics ou alocações ilimitadas.
 - **Paridade Bit a Bit do Compositor e do Worker:** `TileCompositor` produz saída idêntica bit a bit à rasterização completa por `CpuRasterizer` mantendo cache de tiles limpos, e workers em sandbox correspondem exatamente ao pipeline em processo para `@media`, `var()` e timers.
+- **Zero Dependências Adicionais e Fronteira `unsafe` Inalterada:** `0` novos crates externos em `Cargo.lock` e `0` novos blocos `unsafe` (`15` de `16` crates com `#![forbid(unsafe_code)]`).
+
+---
+
+## M8 — Renderização `<canvas>` 2D, Matemática e Gradientes CSS, `JSON`, `Math` Estendido e `fetch()` Offline Limitado (`v0.8.0`)
+
+**Status:** Entregue (`0.8.0`)
+
+### Escopo Entregue
+
+- **Superfícies Bitmap Canvas 2D e Emissão de Layout (`lumen-dom`, `lumen-layout`, `lumen-limits`, `lumen-script`):** adicionada `CanvasSurface` (`fillRect`, `strokeRect`, `clearRect`, `beginPath`, `moveTo`, `lineTo`, `arc`, `fill`, `stroke`, `fillText`) em `lumen-dom::Document` protegida por `max_canvas_elements` (`64` padrão / `8` estrito), `max_canvas_ops_per_frame` (`10.000` / `512`) e `validate_image_dimensions`, dimensionamento intrínseco de `<canvas>` + emissão `DrawImage` na display list em `lumen-layout` e bindings `<canvas>` / `getContext("2d")` em `lumen-script`.
+- **Expressões Matemáticas CSS e Gradientes Lineares (`lumen-css`, `lumen-layout`, `lumen-limits`):** implementada avaliação limitada de `calc()`, `min()`, `max()` e `clamp()` (`CssLength::Calc`, limitada por `max_css_math_depth`: `16` / `8`), leitura e cascata de `linear-gradient(...)` (`GradientStop`, `LinearGradient`, `ComputedStyle::background_gradient`, `background-image`, shorthand `background`), exportação de `parse_css_color`, regra UA `img, canvas { display: inline-block; }` e emissão `DrawImage` rasterizada em `lumen-layout`.
+- **Biblioteca Padrão de Script Estendida e `fetch()` Limitado (`lumen-script`, `lumen-engine`, `lumen-limits`):** estendido `Math` (`PI`, `E`, `sin`, `cos`, `sqrt`, `pow`), adicionados `JSON.parse`/`JSON.stringify` com teto de profundidade (`max_json_depth`: `32` / `8`, `StringBytes`) e implementado `fetch()` offline limitado (decodificação `data:` UTF-8/%XX/base64 mais respostas registradas no host via `NavigatorSession::register_fetch_response`) retornando promises `.then()`/`.catch()` e bloqueando esquemas inseguros (`file:`, `javascript:`, `ftp:`, `vbscript:` ou segmentos `..`) com logs sanitizados `FETCH_ORIGIN_DENIED`.
+- **Expansão WPT e Cobertura Adversarial:** adicionada a área `canvas-css-math` (`css/canvas-math`, `5` pares HTML+referência em `tests/wpt/suites/canvas-css-math/`), elevando a conformidade WPT verificada para `40/40` casos, além do Reftest 20 (`20_canvas_gradients_math_and_fetch.html`) e de `fuzz_css_math_gradients_canvas_json_and_fetch_smoke`.
+
+### Critérios de Aceitação e Garantias
+
+- **Contenção Estrita de Matemática, Canvas, JSON e Fetch:** expressões `calc()`/`min()`/`max()`/`clamp()` acima de `CSS_MATH_DEPTH`, JSON profundo acima de `JSON_DEPTH`, excesso de elementos `<canvas>` (`CANVAS_ELEMENTS`) ou operações por quadro (`CANVAS_OPS_PER_FRAME`), payloads excessivos (`HttpBodyBytes`/`UrlBytes`) e esquemas bloqueados em `fetch()` (`FETCH_ORIGIN_DENIED`) falham de modo controlado via `lumen-error` sem panics ou vazamento de segredos.
+- **Paridade Pixel-Exact em WPT e Determinismo de Renderização:** todos os `40/40` pares offline WPT coincidem com `0` pixels divergentes e os workers em sandbox preservam saídas PNG idênticas.
 - **Zero Dependências Adicionais e Fronteira `unsafe` Inalterada:** `0` novos crates externos em `Cargo.lock` e `0` novos blocos `unsafe` (`15` de `16` crates com `#![forbid(unsafe_code)]`).

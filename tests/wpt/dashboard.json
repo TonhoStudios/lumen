@@ -1,11 +1,11 @@
 {
-  "engine_version": "0.7.0",
+  "engine_version": "0.8.0",
   "viewport": {
     "width": 400,
     "height": 300
   },
-  "total_passed": 35,
-  "total_cases": 35,
+  "total_passed": 40,
+  "total_cases": 40,
   "overall_pass_rate_percent": 100.00,
   "areas": [
     {
@@ -46,6 +46,12 @@
     },
     {
       "area": "dom/nodes",
+      "passed": 5,
+      "total": 5,
+      "pass_rate_percent": 100.00
+    },
+    {
+      "area": "css/canvas-math",
       "passed": 5,
       "total": 5,
       "pass_rate_percent": 100.00
@@ -366,6 +372,51 @@
       "total_pixels": 120000,
       "test_hash": "0xbf62c1ff8b853e09",
       "ref_hash": "0xbf62c1ff8b853e09"
+    },
+    {
+      "area": "css/canvas-math",
+      "name": "01-css-calc-and-min-max-clamp",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0xc31b4b19e28067a5",
+      "ref_hash": "0xc31b4b19e28067a5"
+    },
+    {
+      "area": "css/canvas-math",
+      "name": "02-css-linear-gradient-horizontal-and-vertical",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0x1aa615a19a564345",
+      "ref_hash": "0x1aa615a19a564345"
+    },
+    {
+      "area": "css/canvas-math",
+      "name": "03-canvas-2d-fill-stroke-and-clear-rect",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0xc1b2c74319f9fe9d",
+      "ref_hash": "0xc1b2c74319f9fe9d"
+    },
+    {
+      "area": "css/canvas-math",
+      "name": "04-json-parse-stringify-and-dom-render",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0xc6515c050228f485",
+      "ref_hash": "0xc6515c050228f485"
+    },
+    {
+      "area": "css/canvas-math",
+      "name": "05-fetch-data-json-and-canvas-bars",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0xfb638b2bc8123fc5",
+      "ref_hash": "0xfb638b2bc8123fc5"
     }
   ]
 }

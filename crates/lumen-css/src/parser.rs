@@ -8,7 +8,9 @@ use lumen_error::{ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, BudgetCounter, LimitKind, LimitViolation, ResourceLimits};
 
 use crate::selectors::parse_selector_list;
-use crate::types::{ColorRgba, Declaration, MediaContext, Rule, Stylesheet};
+use crate::types::{
+    ColorRgba, Declaration, GradientStop, LinearGradient, MediaContext, Rule, Stylesheet,
+};
 
 const MAX_MEDIA_NESTING_DEPTH: usize = 16;
 const MAX_UNKNOWN_LOG_DEDUP: usize = 64;
@@ -28,6 +30,25 @@ pub(crate) enum CssLength {
     Em(f32),
     Rem(f32),
     Percent(f32),
+    Calc { px: f32, em: f32, rem: f32 },
+}
+
+impl CssLength {
+    #[must_use]
+    pub(crate) fn resolve_px(self, em_base: f32, rem_base: f32) -> Option<f32> {
+        let val = match self {
+            Self::Auto | Self::Percent(_) => return None,
+            Self::Px(px) => px,
+            Self::Em(em) => em * em_base,
+            Self::Rem(rem) => rem * rem_base,
+            Self::Calc { px, em, rem } => px + em * em_base + rem * rem_base,
+        };
+        if val.is_finite() {
+            Some(val)
+        } else {
+            None
+        }
+    }
 }
 
 fn limit_error(violation: LimitViolation) -> LumenError {
@@ -811,6 +832,7 @@ pub(crate) fn is_known_property(name: &str) -> bool {
                 | "border-bottom-left-radius"
                 | "background"
                 | "background-color"
+                | "background-image"
                 | "color"
                 | "opacity"
                 | "overflow"
@@ -860,7 +882,65 @@ pub(crate) fn parse_f32_finite(input: &str) -> Option<f32> {
     }
 }
 
-/// Parses a CSS length or percentage (`px`, `em`, `rem`, `%`, `pt`, unitless `0`, or `auto`).
+/// Returns `true` when CSS math function nesting (`calc`, `min`, `max`, `clamp`) stays within `max_depth`.
+#[must_use]
+pub(crate) fn check_css_math_depth(input: &str, max_depth: usize) -> bool {
+    if !input.bytes().any(|b| b == b'(') {
+        return true;
+    }
+    let lower = input.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut stack: Vec<bool> = Vec::new();
+    let mut math_depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b'(' => {
+                let prefix = lower[..i].trim_end();
+                let ident_start = prefix
+                    .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+                    .map_or(0, |p| p + 1);
+                let fn_name = &prefix[ident_start..];
+                let is_math_fn = matches!(fn_name, "calc" | "min" | "max" | "clamp")
+                    || (math_depth > 0 && fn_name.is_empty());
+                if is_math_fn {
+                    math_depth += 1;
+                    if math_depth > max_depth {
+                        return false;
+                    }
+                    stack.push(true);
+                } else {
+                    stack.push(false);
+                }
+            }
+            b')' if stack.pop() == Some(true) => {
+                math_depth = math_depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Parses a CSS length, percentage (`px`, `em`, `rem`, `%`, `pt`, `0`, `auto`), or math
+/// function (`calc()`, `min()`, `max()`, `clamp()`).
 pub(crate) fn parse_length(input: &str, allow_auto: bool) -> Option<CssLength> {
     let lower = input.trim().to_ascii_lowercase();
     if lower.is_empty() {
@@ -868,6 +948,9 @@ pub(crate) fn parse_length(input: &str, allow_auto: bool) -> Option<CssLength> {
     }
     if allow_auto && lower == "auto" {
         return Some(CssLength::Auto);
+    }
+    if is_css_math_expr(&lower) {
+        return parse_css_math_length(&lower);
     }
     if let Some(num) = lower.strip_suffix("px") {
         return Some(CssLength::Px(parse_f32_finite(num)?));
@@ -887,6 +970,591 @@ pub(crate) fn parse_length(input: &str, allow_auto: bool) -> Option<CssLength> {
     let val = parse_f32_finite(&lower)?;
     if val == 0.0 {
         Some(CssLength::Px(0.0))
+    } else {
+        None
+    }
+}
+
+fn is_css_math_expr(lower: &str) -> bool {
+    ["calc", "min", "max", "clamp"].iter().any(|kw| {
+        lower
+            .strip_prefix(kw)
+            .is_some_and(|rest| rest.trim_start().starts_with('('))
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum MathUnitKind {
+    Number(f32),
+    Percent(f32),
+    Length { px: f32, em: f32, rem: f32 },
+}
+
+impl MathUnitKind {
+    fn from_unit(val: f32, unit: &str) -> Option<Self> {
+        if !val.is_finite() {
+            return None;
+        }
+        match unit {
+            "" => Some(Self::Number(val)),
+            "%" => Some(Self::Percent(val)),
+            "px" => Some(Self::Length {
+                px: val,
+                em: 0.0,
+                rem: 0.0,
+            }),
+            "em" => Some(Self::Length {
+                px: 0.0,
+                em: val,
+                rem: 0.0,
+            }),
+            "rem" => Some(Self::Length {
+                px: 0.0,
+                em: 0.0,
+                rem: val,
+            }),
+            "pt" => Some(Self::Length {
+                px: val * (96.0 / 72.0),
+                em: 0.0,
+                rem: 0.0,
+            }),
+            _ => None,
+        }
+    }
+
+    fn is_finite(self) -> bool {
+        match self {
+            Self::Number(v) | Self::Percent(v) => v.is_finite(),
+            Self::Length { px, em, rem } => px.is_finite() && em.is_finite() && rem.is_finite(),
+        }
+    }
+
+    fn negate(self) -> Self {
+        match self {
+            Self::Number(v) => Self::Number(-v),
+            Self::Percent(p) => Self::Percent(-p),
+            Self::Length { px, em, rem } => Self::Length {
+                px: -px,
+                em: -em,
+                rem: -rem,
+            },
+        }
+    }
+
+    fn add(self, rhs: Self, sign: f32) -> Option<Self> {
+        let out = match (self, rhs) {
+            (Self::Number(a), Self::Number(b)) => Self::Number(a + sign * b),
+            (Self::Percent(a), Self::Percent(b)) => Self::Percent(a + sign * b),
+            (
+                Self::Length {
+                    px: p1,
+                    em: e1,
+                    rem: r1,
+                },
+                Self::Length {
+                    px: p2,
+                    em: e2,
+                    rem: r2,
+                },
+            ) => Self::Length {
+                px: p1 + sign * p2,
+                em: e1 + sign * e2,
+                rem: r1 + sign * r2,
+            },
+            _ => return None,
+        };
+        if out.is_finite() {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    fn mul(self, rhs: Self) -> Option<Self> {
+        let (k, target) = match (self, rhs) {
+            (Self::Number(a), b) => (a, b),
+            (a, Self::Number(b)) => (b, a),
+            _ => return None,
+        };
+        let out = match target {
+            Self::Number(v) => Self::Number(v * k),
+            Self::Percent(p) => Self::Percent(p * k),
+            Self::Length { px, em, rem } => Self::Length {
+                px: px * k,
+                em: em * k,
+                rem: rem * k,
+            },
+        };
+        if out.is_finite() {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    fn div(self, rhs: Self) -> Option<Self> {
+        let Self::Number(d) = rhs else {
+            return None;
+        };
+        if d == 0.0 || !d.is_finite() {
+            return None;
+        }
+        let out = match self {
+            Self::Number(v) => Self::Number(v / d),
+            Self::Percent(p) => Self::Percent(p / d),
+            Self::Length { px, em, rem } => Self::Length {
+                px: px / d,
+                em: em / d,
+                rem: rem / d,
+            },
+        };
+        if out.is_finite() {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    fn cmp_key(self, other: Self) -> Option<std::cmp::Ordering> {
+        let score = |v: Self| -> Option<(u8, f32)> {
+            match v {
+                Self::Number(n) => Some((0, n)),
+                Self::Percent(p) => Some((1, p)),
+                Self::Length { px, em, rem } => Some((2, px + em * 16.0 + rem * 16.0)),
+            }
+        };
+        let (k1, s1) = score(self)?;
+        let (k2, s2) = score(other)?;
+        if k1 != k2 {
+            return None;
+        }
+        s1.partial_cmp(&s2)
+    }
+
+    fn into_css_length(self) -> Option<CssLength> {
+        if !self.is_finite() {
+            return None;
+        }
+        match self {
+            Self::Percent(p) => Some(CssLength::Percent(p)),
+            Self::Number(0.0) => Some(CssLength::Px(0.0)),
+            Self::Number(_) => None,
+            Self::Length { px, em, rem } => {
+                if em == 0.0 && rem == 0.0 {
+                    Some(CssLength::Px(px))
+                } else if px == 0.0 && rem == 0.0 {
+                    Some(CssLength::Em(em))
+                } else if px == 0.0 && em == 0.0 {
+                    Some(CssLength::Rem(rem))
+                } else {
+                    Some(CssLength::Calc { px, em, rem })
+                }
+            }
+        }
+    }
+}
+
+struct MathParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> MathParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn consume_char(&mut self, expected: u8) -> bool {
+        self.skip_ws();
+        if self.peek() == Some(expected) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_func_call(&mut self, depth: usize) -> Option<MathUnitKind> {
+        if depth > 64 {
+            return None;
+        }
+        self.skip_ws();
+        let name_start = self.pos;
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_alphabetic() {
+            self.pos += 1;
+        }
+        let name = &self.src[name_start..self.pos];
+        if !self.consume_char(b'(') {
+            return None;
+        }
+
+        match name {
+            "calc" => {
+                let val = self.parse_sum(depth + 1)?;
+                if !self.consume_char(b')') {
+                    return None;
+                }
+                Some(val)
+            }
+            "min" | "max" => {
+                let args = self.parse_comma_args(depth + 1)?;
+                let is_min = name == "min";
+                let mut best = *args.first()?;
+                for &arg in &args[1..] {
+                    let ord = arg.cmp_key(best)?;
+                    let take = if is_min {
+                        ord == std::cmp::Ordering::Less
+                    } else {
+                        ord == std::cmp::Ordering::Greater
+                    };
+                    if take {
+                        best = arg;
+                    }
+                }
+                Some(best)
+            }
+            "clamp" => {
+                let args = self.parse_comma_args(depth + 1)?;
+                if args.len() != 3 {
+                    return None;
+                }
+                let low = args[0];
+                let val = args[1];
+                let high = args[2];
+                let clamped_high = if val.cmp_key(high)? == std::cmp::Ordering::Greater {
+                    high
+                } else {
+                    val
+                };
+                if clamped_high.cmp_key(low)? == std::cmp::Ordering::Less {
+                    Some(low)
+                } else {
+                    Some(clamped_high)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_comma_args(&mut self, depth: usize) -> Option<Vec<MathUnitKind>> {
+        if depth > 64 {
+            return None;
+        }
+        let mut args = Vec::new();
+        loop {
+            if args.len() >= 64 {
+                return None;
+            }
+            args.push(self.parse_sum(depth)?);
+            self.skip_ws();
+            if self.peek() == Some(b',') {
+                self.pos += 1;
+                continue;
+            }
+            if self.peek() == Some(b')') {
+                self.pos += 1;
+                break;
+            }
+            return None;
+        }
+        Some(args)
+    }
+
+    fn parse_sum(&mut self, depth: usize) -> Option<MathUnitKind> {
+        if depth > 64 {
+            return None;
+        }
+        let mut acc = self.parse_product(depth)?;
+        loop {
+            self.skip_ws();
+            let op = match self.peek() {
+                Some(b'+') => 1.0_f32,
+                Some(b'-') => -1.0_f32,
+                _ => break,
+            };
+            self.pos += 1;
+            let rhs = self.parse_product(depth)?;
+            acc = acc.add(rhs, op)?;
+        }
+        Some(acc)
+    }
+
+    fn parse_product(&mut self, depth: usize) -> Option<MathUnitKind> {
+        let mut acc = self.parse_unary(depth)?;
+        loop {
+            self.skip_ws();
+            let Some(op) = self.peek().filter(|b| *b == b'*' || *b == b'/') else {
+                break;
+            };
+            self.pos += 1;
+            let rhs = self.parse_unary(depth)?;
+            acc = if op == b'*' {
+                acc.mul(rhs)?
+            } else {
+                acc.div(rhs)?
+            };
+        }
+        Some(acc)
+    }
+
+    fn parse_unary(&mut self, depth: usize) -> Option<MathUnitKind> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'+') => {
+                self.pos += 1;
+                self.parse_unary(depth)
+            }
+            Some(b'-') => {
+                self.pos += 1;
+                Some(self.parse_unary(depth)?.negate())
+            }
+            _ => self.parse_primary(depth),
+        }
+    }
+
+    fn parse_primary(&mut self, depth: usize) -> Option<MathUnitKind> {
+        if depth > 64 {
+            return None;
+        }
+        self.skip_ws();
+        match self.peek()? {
+            b'(' => {
+                self.pos += 1;
+                let inner = self.parse_sum(depth + 1)?;
+                if !self.consume_char(b')') {
+                    return None;
+                }
+                Some(inner)
+            }
+            b'a'..=b'z' => self.parse_func_call(depth),
+            b'0'..=b'9' | b'.' => self.parse_number_or_dimension(),
+            _ => None,
+        }
+    }
+
+    fn parse_number_or_dimension(&mut self) -> Option<MathUnitKind> {
+        let num_start = self.pos;
+        let mut saw_digit = false;
+        let mut saw_dot = false;
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b'0'..=b'9' => {
+                    saw_digit = true;
+                    self.pos += 1;
+                }
+                b'.' if !saw_dot => {
+                    saw_dot = true;
+                    self.pos += 1;
+                }
+                _ => break,
+            }
+        }
+        if !saw_digit {
+            return None;
+        }
+        let val = parse_f32_finite(&self.src[num_start..self.pos])?;
+        let unit_start = self.pos;
+        if self.peek() == Some(b'%') {
+            self.pos += 1;
+        } else {
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_alphabetic() {
+                self.pos += 1;
+            }
+        }
+        MathUnitKind::from_unit(val, &self.src[unit_start..self.pos])
+    }
+}
+
+fn parse_css_math_length(lower: &str) -> Option<CssLength> {
+    let mut parser = MathParser::new(lower);
+    let evaluated = parser.parse_func_call(0)?;
+    parser.skip_ws();
+    if parser.pos != lower.len() {
+        return None;
+    }
+    evaluated.into_css_length()
+}
+
+/// Parses a standalone CSS color string (`#rgb`, `rgb()`, `rgba()`, or named keyword).
+#[must_use]
+pub fn parse_css_color(input: &str) -> Option<ColorRgba> {
+    match parse_color(input)? {
+        ColorValue::Rgba(c) => Some(c),
+        ColorValue::CurrentColor => Some(ColorRgba::BLACK),
+    }
+}
+
+/// Parses a CSS `linear-gradient(...)` value resolving `currentcolor` against `self_color`.
+#[must_use]
+pub(crate) fn parse_linear_gradient(input: &str, self_color: ColorRgba) -> Option<LinearGradient> {
+    let trimmed = input.trim();
+    let head = trimmed.get(..15)?;
+    if !head.eq_ignore_ascii_case("linear-gradient") {
+        return None;
+    }
+    let after_name = trimmed[15..].trim_start();
+    let inner = after_name.strip_prefix('(')?.strip_suffix(')')?;
+    let parts = split_top_level_commas(inner);
+    if parts.len() < 2 {
+        return None;
+    }
+
+    let (angle_deg, raw_stops) = if let Some(angle) = parse_gradient_direction(parts[0]) {
+        (angle, &parts[1..])
+    } else {
+        (180.0, &parts[..])
+    };
+
+    if !(2..=32).contains(&raw_stops.len()) {
+        return None;
+    }
+
+    let mut colors = Vec::with_capacity(raw_stops.len());
+    let mut positions: Vec<Option<f32>> = Vec::with_capacity(raw_stops.len());
+
+    for stop_raw in raw_stops {
+        let tokens = split_top_level_whitespace(stop_raw.trim());
+        if tokens.is_empty() || tokens.len() > 2 {
+            return None;
+        }
+        let color = match parse_color(tokens[0])? {
+            ColorValue::Rgba(c) => c,
+            ColorValue::CurrentColor => self_color,
+        };
+        let pos = if tokens.len() == 2 {
+            Some(parse_gradient_stop_position(tokens[1])?)
+        } else {
+            None
+        };
+        colors.push(color);
+        positions.push(pos);
+    }
+
+    if positions[0].is_none() {
+        positions[0] = Some(0.0);
+    }
+    let last_idx = positions.len() - 1;
+    if positions[last_idx].is_none() {
+        positions[last_idx] = Some(1.0);
+    }
+
+    let mut max_seen = 0.0_f32;
+    for pos in positions.iter_mut().flatten() {
+        if *pos < max_seen {
+            *pos = max_seen;
+        } else {
+            max_seen = *pos;
+        }
+    }
+
+    let mut idx = 0usize;
+    while idx < positions.len() {
+        if let Some(start_pos) = positions[idx] {
+            let mut next = idx + 1;
+            while next < positions.len() && positions[next].is_none() {
+                next += 1;
+            }
+            if next > idx + 1 && next < positions.len() {
+                let end_pos = positions[next].unwrap_or(1.0);
+                let span = (next - idx) as f32;
+                for (offset, slot) in positions[(idx + 1)..next].iter_mut().enumerate() {
+                    let t = (offset + 1) as f32 / span;
+                    *slot = Some(start_pos + (end_pos - start_pos) * t);
+                }
+            }
+            idx = next;
+        } else {
+            idx += 1;
+        }
+    }
+
+    let stops = colors
+        .into_iter()
+        .zip(positions)
+        .map(|(color, pos)| GradientStop {
+            color,
+            position: pos.unwrap_or(1.0).clamp(0.0, 1.0),
+        })
+        .collect();
+
+    Some(LinearGradient { angle_deg, stops })
+}
+
+fn split_top_level_commas(input: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut paren_depth = 0usize;
+    for (idx, ch) in input.char_indices() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => paren_depth = paren_depth.saturating_sub(1),
+            ',' if paren_depth == 0 => {
+                parts.push(&input[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&input[start..]);
+    parts
+}
+
+fn parse_gradient_direction(raw: &str) -> Option<f32> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if let Some(num) = lower.strip_suffix("deg") {
+        return parse_f32_finite(num);
+    }
+    if let Some(num) = lower.strip_suffix("rad") {
+        return Some(parse_f32_finite(num)? * (180.0 / std::f32::consts::PI));
+    }
+    if let Some(num) = lower.strip_suffix("turn") {
+        return Some(parse_f32_finite(num)? * 360.0);
+    }
+    if let Some(num) = lower.strip_suffix("grad") {
+        return Some(parse_f32_finite(num)? * 0.9);
+    }
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    if words.first().copied() != Some("to") {
+        return None;
+    }
+    match words.get(1..) {
+        Some(["top"]) => Some(0.0),
+        Some(["right"]) => Some(90.0),
+        Some(["bottom"]) => Some(180.0),
+        Some(["left"]) => Some(270.0),
+        Some(["top", "right"]) | Some(["right", "top"]) => Some(45.0),
+        Some(["bottom", "right"]) | Some(["right", "bottom"]) => Some(135.0),
+        Some(["bottom", "left"]) | Some(["left", "bottom"]) => Some(225.0),
+        Some(["top", "left"]) | Some(["left", "top"]) => Some(315.0),
+        _ => None,
+    }
+}
+
+fn parse_gradient_stop_position(token: &str) -> Option<f32> {
+    let lower = token.trim().to_ascii_lowercase();
+    if let Some(num) = lower.strip_suffix('%') {
+        let pct = parse_f32_finite(num)?;
+        Some((pct / 100.0).clamp(0.0, 1.0))
+    } else if let Some(num) = lower.strip_suffix("px") {
+        let px = parse_f32_finite(num)?;
+        Some((px / 100.0).clamp(0.0, 1.0))
+    } else if parse_f32_finite(&lower) == Some(0.0) {
+        Some(0.0)
     } else {
         None
     }

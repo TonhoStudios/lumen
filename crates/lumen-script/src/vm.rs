@@ -12,7 +12,8 @@ use crate::ast::{AssignOp, AssignTarget, BinaryOp, Expr, LogicalOp, Stmt, UnaryO
 use crate::dom_api::{
     call_element_method, call_host_object_method, get_element_property, get_host_object_property,
     host_object_tag, make_console_object, make_document_object, make_event_object,
-    make_math_object, set_element_property, set_host_object_property,
+    make_fetch_response_object, make_json_object, make_math_object, make_rejected_promise,
+    make_settled_promise, set_element_property, set_host_object_property,
 };
 use crate::lexer::tokenize;
 use crate::parser::parse_program;
@@ -199,6 +200,7 @@ pub struct ScriptContext {
     functions: Vec<UserFunction>,
     listeners: Vec<RegisteredListener>,
     timers: Vec<ScheduledTimer>,
+    fetch_resources: HashMap<String, (u16, String)>,
     console_logs: Vec<String>,
     total_script_bytes: usize,
     heap_bytes_used: usize,
@@ -210,13 +212,14 @@ pub struct ScriptContext {
 
 impl ScriptContext {
     /// Creates an empty sandboxed scripting context initialized with built-in globals (`document`,
-    /// `console`, `Math`).
+    /// `console`, `Math`, `JSON`).
     #[must_use]
     pub fn new(limits: ResourceLimits) -> Self {
         let mut globals = HashMap::new();
         globals.insert("document".to_string(), make_document_object());
         globals.insert("console".to_string(), make_console_object());
         globals.insert("Math".to_string(), make_math_object());
+        globals.insert("JSON".to_string(), make_json_object());
 
         Self {
             limits,
@@ -224,6 +227,7 @@ impl ScriptContext {
             functions: Vec::new(),
             listeners: Vec::new(),
             timers: Vec::new(),
+            fetch_resources: HashMap::new(),
             console_logs: Vec::new(),
             total_script_bytes: 0,
             heap_bytes_used: 0,
@@ -232,6 +236,58 @@ impl ScriptContext {
             next_timer_id: 1,
             virtual_time_ms: 0,
         }
+    }
+
+    /// Registers an offline or host-fetched response for `fetch(url)` inside the sandboxed VM
+    /// within URL, HTTP body, and per-document subresource budgets.
+    pub fn register_fetch_response(
+        &mut self,
+        url: &str,
+        status: u16,
+        body: &str,
+    ) -> Result<(), LumenError> {
+        let trimmed = url.trim();
+        if let Err(violation) = check_limit(
+            LimitKind::UrlBytes,
+            trimmed.len(),
+            self.limits.max_url_bytes,
+        ) {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                violation.kind.as_str(),
+                violation.to_string(),
+            ));
+        }
+        if let Err(violation) = check_limit(
+            LimitKind::HttpBodyBytes,
+            body.len(),
+            self.limits.max_http_body_bytes,
+        ) {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                violation.kind.as_str(),
+                violation.to_string(),
+            ));
+        }
+        if !self.fetch_resources.contains_key(trimmed) {
+            if let Err(violation) = check_limit(
+                LimitKind::SubresourcesPerDocument,
+                self.fetch_resources.len().saturating_add(1),
+                self.limits.max_subresources_per_document,
+            ) {
+                return Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    violation.kind.as_str(),
+                    violation.to_string(),
+                ));
+            }
+        }
+        self.fetch_resources
+            .insert(trimmed.to_owned(), (status, body.to_owned()));
+        Ok(())
     }
 
     /// Returns the number of currently queued `setTimeout` / `requestAnimationFrame` callbacks.
@@ -345,7 +401,7 @@ impl ScriptContext {
         self.alloc_heap(bytes)
     }
 
-    fn alloc_heap(&mut self, bytes: usize) -> Result<(), LumenError> {
+    pub(crate) fn alloc_heap(&mut self, bytes: usize) -> Result<(), LumenError> {
         let next = self.heap_bytes_used.saturating_add(bytes);
         if let Err(violation) = check_limit(
             LimitKind::ScriptHeapBytes,
@@ -824,6 +880,15 @@ impl ScriptContext {
                         Ok(ret)
                     }
                     Expr::Ident(fn_name) => {
+                        if fn_name == "fetch" {
+                            return self.execute_fetch_builtin(
+                                doc,
+                                &arg_vals,
+                                fuel,
+                                call_depth,
+                                event_state,
+                            );
+                        }
                         if let Some(val) = call_global_builtin(self, fn_name, &arg_vals)? {
                             return Ok(val);
                         }
@@ -1166,6 +1231,78 @@ impl ScriptContext {
                 Ok((res, None))
             }
             ScriptValue::Object(pairs) => {
+                if host_object_tag(&pairs) == Some("promise") {
+                    if let Some(err_val) = pairs
+                        .iter()
+                        .find(|(k, _)| k == "__lumen_error")
+                        .map(|(_, v)| v.clone())
+                    {
+                        if method == "catch" {
+                            if let Some(ScriptValue::Function(fn_id)) = args.first() {
+                                let res = self.call_user_fn(
+                                    doc,
+                                    *fn_id,
+                                    vec![err_val],
+                                    fuel,
+                                    call_depth,
+                                    event_state,
+                                )?;
+                                let wrapped = match res {
+                                    ScriptValue::Object(ref p)
+                                        if host_object_tag(p) == Some("promise") =>
+                                    {
+                                        res
+                                    }
+                                    other => make_settled_promise(other),
+                                };
+                                return Ok((wrapped, None));
+                            }
+                        }
+                        return Ok((ScriptValue::Object(pairs), None));
+                    }
+                    if let Some(resolved) = pairs
+                        .iter()
+                        .find(|(k, _)| k == "__lumen_value")
+                        .map(|(_, v)| v.clone())
+                    {
+                        match method {
+                            "then" => {
+                                if let Some(ScriptValue::Function(fn_id)) = args.first() {
+                                    let next = self.call_user_fn(
+                                        doc,
+                                        *fn_id,
+                                        vec![resolved],
+                                        fuel,
+                                        call_depth,
+                                        event_state,
+                                    )?;
+                                    let wrapped = match next {
+                                        ScriptValue::Object(ref p)
+                                            if host_object_tag(p) == Some("promise") =>
+                                        {
+                                            next
+                                        }
+                                        other => make_settled_promise(other),
+                                    };
+                                    return Ok((wrapped, None));
+                                }
+                                return Ok((ScriptValue::Object(pairs), None));
+                            }
+                            "catch" => return Ok((ScriptValue::Object(pairs), None)),
+                            _ => {
+                                return self.call_method(
+                                    doc,
+                                    resolved,
+                                    method,
+                                    args,
+                                    fuel,
+                                    call_depth,
+                                    event_state,
+                                );
+                            }
+                        }
+                    }
+                }
                 if let Some(res) = call_host_object_method(
                     self,
                     doc,
@@ -1425,6 +1562,277 @@ impl ScriptContext {
         if let Some(global_scope) = self.scopes.first_mut() {
             global_scope.insert(name.to_owned(), val);
         }
+    }
+
+    fn execute_fetch_builtin(
+        &mut self,
+        doc: &mut Document,
+        args: &[ScriptValue],
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, LumenError> {
+        let Some(url_val) = args.first() else {
+            let err = record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "FETCH_ORIGIN_DENIED",
+                "fetch() requires a non-empty URL",
+            );
+            return Ok(make_rejected_promise(format!(
+                "FETCH_ORIGIN_DENIED: {}",
+                err.message
+            )));
+        };
+        let raw_url = url_val.to_js_string();
+        let trimmed = raw_url.trim();
+        if let Err(violation) = check_limit(
+            LimitKind::UrlBytes,
+            trimmed.len(),
+            self.limits.max_url_bytes,
+        ) {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                violation.kind.as_str(),
+                violation.to_string(),
+            ));
+        }
+        if trimmed.is_empty() {
+            let err = record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "FETCH_ORIGIN_DENIED",
+                "fetch() URL must not be empty",
+            );
+            return Ok(make_rejected_promise(format!(
+                "FETCH_ORIGIN_DENIED: {}",
+                err.message
+            )));
+        }
+
+        let lower = trimmed.to_ascii_lowercase();
+        let blocked_scheme = ["file:", "javascript:", "ftp:", "vbscript:"]
+            .into_iter()
+            .any(|prefix| lower.starts_with(prefix));
+        let has_dotdot = trimmed.split(['/', '\\']).any(|seg| seg == "..");
+        if blocked_scheme || has_dotdot {
+            let scheme_label = trimmed
+                .split(':')
+                .next()
+                .filter(|_| trimmed.contains(':'))
+                .unwrap_or("relative");
+            let err = record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "FETCH_ORIGIN_DENIED",
+                format!("fetch() blocked unsafe or cross-origin URL ({scheme_label})"),
+            );
+            return Ok(make_rejected_promise(format!(
+                "FETCH_ORIGIN_DENIED: {}",
+                err.message
+            )));
+        }
+
+        let resolved: Result<(u16, String), (&'static str, String)> = if lower.starts_with("data:")
+        {
+            decode_fetch_data_url(trimmed, self.limits.max_http_body_bytes)
+        } else if let Some((status, body)) = self.fetch_resources.get(trimmed) {
+            Ok((*status, body.clone()))
+        } else {
+            Err((
+                "FETCH_NOT_FOUND",
+                "fetch() requested unregistered offline resource".to_owned(),
+            ))
+        };
+
+        let (status, body) = match resolved {
+            Ok(ok) => ok,
+            Err((code, msg)) => {
+                if code == LimitKind::HttpBodyBytes.as_str() {
+                    return Err(record(ErrorTier::Medium, Subsystem::Script, code, msg));
+                }
+                let err = record(ErrorTier::Medium, Subsystem::Script, code, msg);
+                return Ok(make_rejected_promise(format!("{code}: {}", err.message)));
+            }
+        };
+
+        if let Err(violation) = check_limit(
+            LimitKind::HttpBodyBytes,
+            body.len(),
+            self.limits.max_http_body_bytes,
+        ) {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                violation.kind.as_str(),
+                violation.to_string(),
+            ));
+        }
+        self.alloc_heap(body.len().saturating_add(64))?;
+
+        let response = make_fetch_response_object(status, body);
+        if let Some(ScriptValue::Function(cb_id)) = args.get(1) {
+            let _ = self.call_user_fn(
+                doc,
+                *cb_id,
+                vec![response.clone()],
+                fuel,
+                call_depth,
+                event_state,
+            )?;
+        }
+        Ok(make_settled_promise(response))
+    }
+}
+
+fn decode_fetch_data_url(
+    url: &str,
+    max_body_bytes: usize,
+) -> Result<(u16, String), (&'static str, String)> {
+    let rest = url.get(5..).ok_or((
+        "FETCH_INVALID_DATA_URL",
+        "malformed data: URL prefix".to_owned(),
+    ))?;
+    let (meta, payload) = rest.split_once(',').ok_or((
+        "FETCH_INVALID_DATA_URL",
+        "data: URL missing ',' delimiter".to_owned(),
+    ))?;
+    let is_base64 = meta
+        .split(';')
+        .any(|part| part.trim().eq_ignore_ascii_case("base64"));
+    let decoded = if is_base64 {
+        decode_base64_bounded(payload, max_body_bytes)?
+    } else {
+        decode_percent_bounded(payload, max_body_bytes)?
+    };
+    let text = String::from_utf8(decoded).map_err(|_| {
+        (
+            "FETCH_INVALID_DATA_URL",
+            "data: URL payload is not valid UTF-8".to_owned(),
+        )
+    })?;
+    Ok((200, text))
+}
+
+fn decode_percent_bounded(
+    input: &str,
+    max_body_bytes: usize,
+) -> Result<Vec<u8>, (&'static str, String)> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len().min(max_body_bytes));
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        let byte = if bytes[idx] == b'%' {
+            if idx + 2 >= bytes.len() {
+                return Err((
+                    "FETCH_INVALID_DATA_URL",
+                    "truncated percent escape in data: URL".to_owned(),
+                ));
+            }
+            let hi = hex_nibble(bytes[idx + 1]).ok_or((
+                "FETCH_INVALID_DATA_URL",
+                "invalid hex escape in data: URL".to_owned(),
+            ))?;
+            let lo = hex_nibble(bytes[idx + 2]).ok_or((
+                "FETCH_INVALID_DATA_URL",
+                "invalid hex escape in data: URL".to_owned(),
+            ))?;
+            idx += 3;
+            (hi << 4) | lo
+        } else {
+            idx += 1;
+            bytes[idx - 1]
+        };
+        if out.len() >= max_body_bytes {
+            let violation = LimitViolation {
+                kind: LimitKind::HttpBodyBytes,
+                limit: max_body_bytes,
+                attempted: out.len().saturating_add(1),
+            };
+            return Err((LimitKind::HttpBodyBytes.as_str(), violation.to_string()));
+        }
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+fn decode_base64_bounded(
+    input: &str,
+    max_body_bytes: usize,
+) -> Result<Vec<u8>, (&'static str, String)> {
+    let mut cleaned = Vec::new();
+    for &b in input.as_bytes() {
+        if !b.is_ascii_whitespace() {
+            cleaned.push(b);
+        }
+    }
+    if cleaned.len() % 4 != 0 {
+        return Err((
+            "FETCH_INVALID_DATA_URL",
+            "invalid base64 padding length in data: URL".to_owned(),
+        ));
+    }
+    let mut out = Vec::with_capacity((cleaned.len() / 4 * 3).min(max_body_bytes));
+    for chunk in cleaned.chunks_exact(4) {
+        let mut vals = [0u8; 4];
+        let mut pad = 0usize;
+        for (i, &c) in chunk.iter().enumerate() {
+            if c == b'=' {
+                pad += 1;
+                vals[i] = 0;
+            } else if pad > 0 {
+                return Err((
+                    "FETCH_INVALID_DATA_URL",
+                    "unexpected base64 character after padding".to_owned(),
+                ));
+            } else {
+                vals[i] = match c {
+                    b'A'..=b'Z' => c - b'A',
+                    b'a'..=b'z' => c - b'a' + 26,
+                    b'0'..=b'9' => c - b'0' + 52,
+                    b'+' | b'-' => 62,
+                    b'/' | b'_' => 63,
+                    _ => {
+                        return Err((
+                            "FETCH_INVALID_DATA_URL",
+                            "invalid base64 character in data: URL".to_owned(),
+                        ))
+                    }
+                };
+            }
+        }
+        if pad > 2 {
+            return Err((
+                "FETCH_INVALID_DATA_URL",
+                "invalid base64 padding count in data: URL".to_owned(),
+            ));
+        }
+        let emitted = [
+            (vals[0] << 2) | (vals[1] >> 4),
+            (vals[1] << 4) | (vals[2] >> 2),
+            (vals[2] << 6) | vals[3],
+        ];
+        let keep = 3 - pad;
+        if out.len().saturating_add(keep) > max_body_bytes {
+            let violation = LimitViolation {
+                kind: LimitKind::HttpBodyBytes,
+                limit: max_body_bytes,
+                attempted: out.len().saturating_add(keep),
+            };
+            return Err((LimitKind::HttpBodyBytes.as_str(), violation.to_string()));
+        }
+        out.extend_from_slice(&emitted[..keep]);
+    }
+    Ok(out)
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 

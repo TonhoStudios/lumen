@@ -9,8 +9,9 @@ use lumen_error::{ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, LimitKind, LimitViolation, ResourceLimits};
 
 use crate::parser::{
-    parse_color, parse_f32_finite, parse_inline_declarations, parse_length,
-    record_unknown_property, split_top_level_whitespace, ColorValue, CssLength,
+    check_css_math_depth, parse_color, parse_f32_finite, parse_inline_declarations, parse_length,
+    parse_linear_gradient, record_unknown_property, split_top_level_whitespace, ColorValue,
+    CssLength,
 };
 use crate::selectors::{DomView, InteractionState};
 use crate::types::{
@@ -172,12 +173,21 @@ impl LineHeightSpec {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BackgroundGradientValue {
+    Inherit,
+    Initial,
+    None,
+    Gradient(String),
+}
+
 type Winners = [Option<(Priority, CascadedValue)>; PROP_COUNT];
 
 struct CascadeWinners {
     props: Winners,
     grid_template_columns: Option<(Priority, GridTracksValue)>,
     grid_template_rows: Option<(Priority, GridTracksValue)>,
+    background_gradient: Option<(Priority, BackgroundGradientValue)>,
 }
 
 impl CascadeWinners {
@@ -186,7 +196,22 @@ impl CascadeWinners {
             props: [None; PROP_COUNT],
             grid_template_columns: None,
             grid_template_rows: None,
+            background_gradient: None,
         }
+    }
+}
+
+fn set_background_gradient_winner(
+    slot: &mut Option<(Priority, BackgroundGradientValue)>,
+    priority: Priority,
+    value: BackgroundGradientValue,
+) {
+    let should_replace = match slot {
+        Some((existing_prio, _)) => priority >= *existing_prio,
+        None => true,
+    };
+    if should_replace {
+        *slot = Some((priority, value));
     }
 }
 
@@ -280,6 +305,7 @@ pub(crate) fn compute_styles_view_with_state<D: DomView>(
     let mut grid_limit_logged = false;
     let mut custom_prop_limit_logged = false;
     let mut var_depth_logged = false;
+    let mut math_depth_logged = false;
     let max_span = limits.max_grid_tracks.clamp(1, u16::MAX as usize) as u16;
 
     for node_id in order {
@@ -407,10 +433,18 @@ pub(crate) fn compute_styles_view_with_state<D: DomView>(
                         &mut winners,
                         limits,
                         &mut grid_limit_logged,
+                        &mut math_depth_logged,
                     );
                 }
             } else {
-                apply_declaration(decl, priority, &mut winners, limits, &mut grid_limit_logged);
+                apply_declaration(
+                    decl,
+                    priority,
+                    &mut winners,
+                    limits,
+                    &mut grid_limit_logged,
+                    &mut math_depth_logged,
+                );
             }
         }
 
@@ -776,11 +810,11 @@ fn resolve_element_style(
         Some((_, CascadedValue::FontSizeKeyword(px))) => px,
         Some((_, CascadedValue::FontSizeRelative(factor))) => parent.font_size * factor,
         Some((_, CascadedValue::Length(len))) => match len {
-            CssLength::Px(px) => px,
-            CssLength::Em(em) => em * parent.font_size,
-            CssLength::Rem(rem) => rem * root_font_size,
             CssLength::Percent(pct) => (pct / 100.0) * parent.font_size,
             CssLength::Auto => parent.font_size,
+            _ => len
+                .resolve_px(parent.font_size, root_font_size)
+                .unwrap_or(parent.font_size),
         },
         _ => parent.font_size,
     };
@@ -802,11 +836,11 @@ fn resolve_element_style(
         Some((_, CascadedValue::Initial | CascadedValue::NormalKeyword)) => LineHeightSpec::Normal,
         Some((_, CascadedValue::Number(factor))) => LineHeightSpec::Number(factor),
         Some((_, CascadedValue::Length(len))) => match len {
-            CssLength::Px(px) => LineHeightSpec::FixedPx(px),
-            CssLength::Em(em) => LineHeightSpec::FixedPx(em * self_fs),
-            CssLength::Rem(rem) => LineHeightSpec::FixedPx(rem * root_font_size),
             CssLength::Percent(pct) => LineHeightSpec::FixedPx((pct / 100.0) * self_fs),
             CssLength::Auto => LineHeightSpec::Normal,
+            _ => len
+                .resolve_px(self_fs, root_font_size)
+                .map_or(LineHeightSpec::Normal, LineHeightSpec::FixedPx),
         },
         _ => parent_lh,
     };
@@ -1025,6 +1059,12 @@ fn resolve_element_style(
         _ => default.background_color,
     };
 
+    style.background_gradient = match &cascade_winners.background_gradient {
+        Some((_, BackgroundGradientValue::Inherit)) => parent.background_gradient.clone(),
+        Some((_, BackgroundGradientValue::Initial | BackgroundGradientValue::None)) | None => None,
+        Some((_, BackgroundGradientValue::Gradient(raw))) => parse_linear_gradient(raw, self_color),
+    };
+
     style.opacity = match winners[PropertyId::Opacity as usize] {
         Some((_, CascadedValue::Inherit)) => parent.opacity,
         Some((_, CascadedValue::Initial)) => default.opacity,
@@ -1206,10 +1246,10 @@ fn resolve_grid_track(spec: GridTrackSpec, self_fs: f32, root_fs: f32) -> GridTr
         GridTrackSpec::Fr(fr) => GridTrackSize::Fr(fr),
         GridTrackSpec::Length(len) => match len {
             CssLength::Auto => GridTrackSize::Auto,
-            CssLength::Px(px) => GridTrackSize::Px(px),
-            CssLength::Em(em) => GridTrackSize::Px(em * self_fs),
-            CssLength::Rem(rem) => GridTrackSize::Px(rem * root_fs),
             CssLength::Percent(pct) => GridTrackSize::Percent(pct),
+            _ => len
+                .resolve_px(self_fs, root_fs)
+                .map_or(GridTrackSize::Auto, GridTrackSize::Px),
         },
     }
 }
@@ -1259,10 +1299,10 @@ fn resolve_dimension_slot(
         Some((_, CascadedValue::Initial)) => initial_val,
         Some((_, CascadedValue::Length(len))) => match len {
             CssLength::Auto => Dimension::Auto,
-            CssLength::Px(px) => Dimension::Px(px),
-            CssLength::Em(em) => Dimension::Px(em * self_font_size),
-            CssLength::Rem(rem) => Dimension::Px(rem * root_font_size),
             CssLength::Percent(pct) => Dimension::Percent(pct),
+            _ => len
+                .resolve_px(self_font_size, root_font_size)
+                .map_or(initial_val, Dimension::Px),
         },
         _ => initial_val,
     }
@@ -1278,12 +1318,9 @@ fn resolve_px_slot(
     match slot {
         Some((_, CascadedValue::Inherit)) => parent_val,
         Some((_, CascadedValue::Initial)) => initial_val,
-        Some((_, CascadedValue::Length(len))) => match len {
-            CssLength::Px(px) => px,
-            CssLength::Em(em) => em * self_font_size,
-            CssLength::Rem(rem) => rem * root_font_size,
-            CssLength::Auto | CssLength::Percent(_) => initial_val,
-        },
+        Some((_, CascadedValue::Length(len))) => len
+            .resolve_px(self_font_size, root_font_size)
+            .unwrap_or(initial_val),
         _ => initial_val,
     }
 }
@@ -1335,6 +1372,7 @@ fn apply_declaration(
     cascade_winners: &mut CascadeWinners,
     limits: &ResourceLimits,
     grid_limit_logged: &mut bool,
+    math_depth_logged: &mut bool,
 ) {
     let prop_owned;
     let prop = if decl.property.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -1363,6 +1401,19 @@ fn apply_declaration(
             CascadedValue::Initial
         };
         apply_keyword_to_property(prop, kw, priority, cascade_winners);
+        return;
+    }
+
+    if !check_css_math_depth(val, limits.max_css_math_depth) {
+        if !*math_depth_logged {
+            *math_depth_logged = true;
+            let violation = LimitViolation {
+                kind: LimitKind::CssMathDepth,
+                limit: limits.max_css_math_depth,
+                attempted: limits.max_css_math_depth.saturating_add(1),
+            };
+            let _ = limit_error(violation);
+        }
         return;
     }
 
@@ -1643,7 +1694,22 @@ fn apply_declaration(
                 );
             }
         }
-        "background" => apply_background_shorthand(val, priority, winners),
+        "background-image" => {
+            if lower == "none" {
+                set_background_gradient_winner(
+                    &mut cascade_winners.background_gradient,
+                    priority,
+                    BackgroundGradientValue::None,
+                );
+            } else if parse_linear_gradient(val, ColorRgba::BLACK).is_some() {
+                set_background_gradient_winner(
+                    &mut cascade_winners.background_gradient,
+                    priority,
+                    BackgroundGradientValue::Gradient(val.to_string()),
+                );
+            }
+        }
+        "background" => apply_background_shorthand(val, priority, cascade_winners),
         "color" => {
             if let Some(c) = parse_color(val) {
                 set_winner(
@@ -2090,8 +2156,31 @@ fn apply_keyword_to_property(
                 set_winner(winners, p, priority, kw);
             }
         }
-        "background" | "background-color" => {
+        "background" => {
             set_winner(winners, PropertyId::BackgroundColor, priority, kw);
+            let bg_grad = match kw {
+                CascadedValue::Inherit => BackgroundGradientValue::Inherit,
+                _ => BackgroundGradientValue::Initial,
+            };
+            set_background_gradient_winner(
+                &mut cascade_winners.background_gradient,
+                priority,
+                bg_grad,
+            );
+        }
+        "background-color" => {
+            set_winner(winners, PropertyId::BackgroundColor, priority, kw);
+        }
+        "background-image" => {
+            let bg_grad = match kw {
+                CascadedValue::Inherit => BackgroundGradientValue::Inherit,
+                _ => BackgroundGradientValue::Initial,
+            };
+            set_background_gradient_winner(
+                &mut cascade_winners.background_gradient,
+                priority,
+                bg_grad,
+            );
         }
         "color" => set_winner(winners, PropertyId::Color, priority, kw),
         "opacity" => set_winner(winners, PropertyId::Opacity, priority, kw),
@@ -2426,6 +2515,7 @@ fn parse_non_negative_length(input: &str, allow_auto: bool) -> Option<CssLength>
     let valid = match len {
         CssLength::Auto => true,
         CssLength::Px(v) | CssLength::Em(v) | CssLength::Rem(v) | CssLength::Percent(v) => v >= 0.0,
+        CssLength::Calc { .. } => len.resolve_px(16.0, 16.0).is_some_and(|v| v >= 0.0),
     };
     if valid {
         Some(len)
@@ -2438,6 +2528,7 @@ fn parse_non_negative_px_length(input: &str) -> Option<CssLength> {
     let len = parse_length(input, false)?;
     match len {
         CssLength::Px(v) | CssLength::Em(v) | CssLength::Rem(v) if v >= 0.0 => Some(len),
+        CssLength::Calc { .. } if len.resolve_px(16.0, 16.0).is_some_and(|v| v >= 0.0) => Some(len),
         _ => None,
     }
 }
@@ -2593,7 +2684,8 @@ fn apply_border_shorthand(
     );
 }
 
-fn apply_background_shorthand(val: &str, priority: Priority, winners: &mut Winners) {
+fn apply_background_shorthand(val: &str, priority: Priority, cascade_winners: &mut CascadeWinners) {
+    let winners = &mut cascade_winners.props;
     let lower = val.to_ascii_lowercase();
     if lower == "none" {
         set_winner(
@@ -2601,6 +2693,26 @@ fn apply_background_shorthand(val: &str, priority: Priority, winners: &mut Winne
             PropertyId::BackgroundColor,
             priority,
             CascadedValue::Color(ColorValue::Rgba(ColorRgba::TRANSPARENT)),
+        );
+        set_background_gradient_winner(
+            &mut cascade_winners.background_gradient,
+            priority,
+            BackgroundGradientValue::None,
+        );
+        return;
+    }
+
+    if parse_linear_gradient(val, ColorRgba::BLACK).is_some() {
+        set_winner(
+            winners,
+            PropertyId::BackgroundColor,
+            priority,
+            CascadedValue::Color(ColorValue::Rgba(ColorRgba::TRANSPARENT)),
+        );
+        set_background_gradient_winner(
+            &mut cascade_winners.background_gradient,
+            priority,
+            BackgroundGradientValue::Gradient(val.to_string()),
         );
         return;
     }
@@ -2612,13 +2724,24 @@ fn apply_background_shorthand(val: &str, priority: Priority, winners: &mut Winne
             priority,
             CascadedValue::Color(c),
         );
+        set_background_gradient_winner(
+            &mut cascade_winners.background_gradient,
+            priority,
+            BackgroundGradientValue::None,
+        );
         return;
     }
 
     let tokens = split_top_level_whitespace(val);
     let mut found_color: Option<ColorValue> = None;
+    let mut found_gradient: Option<String> = None;
     for tok in tokens {
-        if let Some(c) = parse_color(tok) {
+        if parse_linear_gradient(tok, ColorRgba::BLACK).is_some() {
+            if found_gradient.is_some() {
+                return;
+            }
+            found_gradient = Some(tok.to_string());
+        } else if let Some(c) = parse_color(tok) {
             if found_color.is_some() {
                 return;
             }
@@ -2645,14 +2768,26 @@ fn apply_background_shorthand(val: &str, priority: Priority, winners: &mut Winne
         }
     }
 
-    if let Some(c) = found_color {
-        set_winner(
-            winners,
-            PropertyId::BackgroundColor,
-            priority,
-            CascadedValue::Color(c),
-        );
+    if found_color.is_none() && found_gradient.is_none() {
+        return;
     }
+
+    let final_color = found_color.unwrap_or(ColorValue::Rgba(ColorRgba::TRANSPARENT));
+    set_winner(
+        winners,
+        PropertyId::BackgroundColor,
+        priority,
+        CascadedValue::Color(final_color),
+    );
+    let final_grad = match found_gradient {
+        Some(raw) => BackgroundGradientValue::Gradient(raw),
+        None => BackgroundGradientValue::None,
+    };
+    set_background_gradient_winner(
+        &mut cascade_winners.background_gradient,
+        priority,
+        final_grad,
+    );
 }
 
 fn apply_font_size(val: &str, lower: &str, priority: Priority, winners: &mut Winners) {
@@ -3701,5 +3836,81 @@ mod tests {
             std::fs::read_to_string(scope.path().join("medium.jsonl")).expect("medium.jsonl");
         assert!(medium_log.contains("CSS_VAR_DEPTH"));
         assert!(medium_log.contains("CSS_CUSTOM_PROPERTIES"));
+    }
+
+    #[test]
+    fn resolves_css_math_functions_and_linear_gradients_with_depth_limits() {
+        let scope = ScopedThreadLogDir::new_temp("css_math_gradients");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = Document::new(limits);
+        let root = doc.root();
+        let html = doc.create_element("html", &[]).unwrap();
+        let body = doc.create_element("body", &[]).unwrap();
+        let box_a = doc.create_element("div", &[("id", "a")]).unwrap();
+        let box_b = doc.create_element("div", &[("id", "b")]).unwrap();
+        let deep = doc.create_element("div", &[("id", "deep")]).unwrap();
+        doc.append_child(root, html).unwrap();
+        doc.append_child(html, body).unwrap();
+        doc.append_child(body, box_a).unwrap();
+        doc.append_child(body, box_b).unwrap();
+        doc.append_child(body, deep).unwrap();
+
+        let css = r#"
+            :root { --pad: 12px; font-size: 20px; }
+            #a {
+                width: calc(100px + 2 * var(--pad) + 1rem);
+                height: clamp(30px, 2em + 10px, 60px);
+                margin-left: min(24px, 40px);
+                background: linear-gradient(90deg, #ef4444, #3b82f6);
+            }
+            #b {
+                width: max(25%, 45%);
+                background-image: linear-gradient(to bottom, #16a34a 0%, #eab308 50%, #0284c7 100%);
+            }
+            #deep {
+                width: calc(calc(calc(calc(calc(calc(calc(calc(calc(10px)))))))));
+            }
+        "#;
+
+        let sheet = parse_stylesheet(css, &limits).unwrap();
+        let styled = compute_styles(&doc, &[sheet], &limits).unwrap();
+
+        // 100 + 2*12 + 20 = 144px
+        assert_approx(
+            match styled[box_a.0 as usize].width {
+                Dimension::Px(px) => px,
+                other => panic!("expected Px width, got {other:?}"),
+            },
+            144.0,
+        );
+        // clamp(30px, 2*20 + 10 = 50px, 60px) = 50px
+        assert_approx(
+            match styled[box_a.0 as usize].height {
+                Dimension::Px(px) => px,
+                other => panic!("expected Px height, got {other:?}"),
+            },
+            50.0,
+        );
+        assert_eq!(styled[box_a.0 as usize].margin.left, Dimension::Px(24.0));
+        let grad_a = styled[box_a.0 as usize]
+            .background_gradient
+            .as_ref()
+            .expect("grad a");
+        assert_approx(grad_a.angle_deg, 90.0);
+        assert_eq!(grad_a.stops.len(), 2);
+
+        assert_eq!(styled[box_b.0 as usize].width, Dimension::Percent(45.0));
+        let grad_b = styled[box_b.0 as usize]
+            .background_gradient
+            .as_ref()
+            .expect("grad b");
+        assert_approx(grad_b.angle_deg, 180.0);
+        assert_eq!(grad_b.stops.len(), 3);
+        assert_approx(grad_b.stops[1].position, 0.5);
+
+        assert_eq!(styled[deep.0 as usize].width, Dimension::Auto);
+        let medium_log =
+            std::fs::read_to_string(scope.path().join("medium.jsonl")).expect("medium.jsonl");
+        assert!(medium_log.contains("CSS_MATH_DEPTH"));
     }
 }

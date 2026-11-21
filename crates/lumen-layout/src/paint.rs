@@ -23,6 +23,7 @@ use crate::{BoxGeometry, LayoutImage, ViewportScroll};
 type FrameGlyphCache = HashMap<(char, u32), (u16, RasterizedGlyph)>;
 
 struct PaintCtx<'a> {
+    doc: &'a lumen_dom::Document,
     tree: &'a InternalTree,
     font: &'a Font,
     images: &'a HashMap<String, LayoutImage>,
@@ -249,6 +250,7 @@ fn record_box_order(
 /// form controls, and `limits`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_display_list(
+    doc: &lumen_dom::Document,
     tree: &InternalTree,
     font: &Font,
     images: &HashMap<String, LayoutImage>,
@@ -265,6 +267,7 @@ pub(crate) fn emit_display_list(
 
     let mut glyph_cache = FrameGlyphCache::with_capacity(128);
     let ctx = PaintCtx {
+        doc,
         tree,
         font,
         images,
@@ -369,6 +372,12 @@ fn paint_box(
         )?;
     }
 
+    if box_in_viewport {
+        if let Some(ref grad) = paint.background_gradient {
+            emit_linear_gradient_item(grad, border_rect, paint.border_radii, ctx.limits, list)?;
+        }
+    }
+
     if box_in_viewport && paint.border_color.a > 0 && has_border(&paint.border_widths) {
         list.push_item(
             DisplayItem::StrokeBorder {
@@ -427,14 +436,29 @@ fn paint_box(
         )?;
     }
 
-    if let Some(ref src) = paint.image_src {
-        if let Some(img) = ctx.images.get(src) {
-            emit_image_item(
+    if let Some(canvas_id) = paint.canvas_node {
+        if let Some(surface) = ctx.doc.canvas_surface(canvas_id) {
+            emit_raw_image_item(
                 ctx,
                 geom.content_rect,
                 eff_scroll_x,
                 eff_scroll_y,
-                img,
+                surface.width,
+                surface.height,
+                &surface.rgba_pixels,
+                list,
+            )?;
+        }
+    } else if let Some(ref src) = paint.image_src {
+        if let Some(img) = ctx.images.get(src) {
+            emit_raw_image_item(
+                ctx,
+                geom.content_rect,
+                eff_scroll_x,
+                eff_scroll_y,
+                img.width,
+                img.height,
+                &img.rgba_pixels,
                 list,
             )?;
         }
@@ -830,32 +854,126 @@ fn emit_form_control_text(
     Ok(())
 }
 
-fn emit_image_item(
+fn emit_linear_gradient_item(
+    grad: &lumen_css::LinearGradient,
+    border_rect: Rect,
+    radii: BorderRadii,
+    limits: &ResourceLimits,
+    list: &mut DisplayList,
+) -> Result<(), LumenError> {
+    if border_rect.width <= 0.0 || border_rect.height <= 0.0 || grad.stops.is_empty() {
+        return Ok(());
+    }
+    let rad = grad.angle_deg.to_radians();
+    let dx = rad.sin();
+    let dy = -rad.cos();
+    let raw_w = border_rect.width.ceil().clamp(1.0, 256.0) as u32;
+    let raw_h = border_rect.height.ceil().clamp(1.0, 256.0) as u32;
+    let (img_w, img_h) = if dx.abs() < 1e-4 {
+        (1, (border_rect.height.ceil() as u32).clamp(1, 512))
+    } else if dy.abs() < 1e-4 {
+        ((border_rect.width.ceil() as u32).clamp(1, 512), 1)
+    } else {
+        (raw_w, raw_h)
+    };
+    let total_len = (dx.abs() * border_rect.width + dy.abs() * border_rect.height).max(1e-4);
+    let mut pixels = vec![0u8; (img_w as usize) * (img_h as usize) * 4];
+    for py in 0..img_h {
+        let ry = ((py as f32 + 0.5) / img_h as f32 - 0.5) * border_rect.height;
+        for px in 0..img_w {
+            let rx = ((px as f32 + 0.5) / img_w as f32 - 0.5) * border_rect.width;
+            let proj = rx * dx + ry * dy;
+            let t = (proj / total_len + 0.5).clamp(0.0, 1.0);
+            let c = sample_gradient_stops(&grad.stops, t);
+            let idx = ((py as usize) * (img_w as usize) + (px as usize)) * 4;
+            pixels[idx] = c.r;
+            pixels[idx + 1] = c.g;
+            pixels[idx + 2] = c.b;
+            pixels[idx + 3] = c.a;
+        }
+    }
+
+    let rounded = has_radii(&radii);
+    if rounded {
+        list.push_item(
+            DisplayItem::PushClip {
+                rect: border_rect,
+                radii,
+            },
+            limits,
+        )?;
+    }
+    list.push_item(
+        DisplayItem::DrawImage {
+            rect: border_rect,
+            width: img_w,
+            height: img_h,
+            rgba_pixels: pixels,
+        },
+        limits,
+    )?;
+    if rounded {
+        list.push_item(DisplayItem::PopClip, limits)?;
+    }
+    Ok(())
+}
+
+fn sample_gradient_stops(stops: &[lumen_css::GradientStop], t: f32) -> lumen_css::ColorRgba {
+    let first = stops[0];
+    if t <= first.position {
+        return first.color;
+    }
+    for win in stops.windows(2) {
+        let a = win[0];
+        let b = win[1];
+        if t <= b.position {
+            let span = (b.position - a.position).max(1e-6);
+            let k = ((t - a.position) / span).clamp(0.0, 1.0);
+            let lerp = |u: u8, v: u8| -> u8 {
+                (f32::from(u) + (f32::from(v) - f32::from(u)) * k)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            };
+            return lumen_css::ColorRgba::rgba(
+                lerp(a.color.r, b.color.r),
+                lerp(a.color.g, b.color.g),
+                lerp(a.color.b, b.color.b),
+                lerp(a.color.a, b.color.a),
+            );
+        }
+    }
+    stops.last().map_or(first.color, |s| s.color)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_raw_image_item(
     ctx: &PaintCtx<'_>,
     content_rect: Rect,
     scroll_x: f32,
     scroll_y: f32,
-    img: &LayoutImage,
+    width: u32,
+    height: u32,
+    rgba_pixels: &[u8],
     list: &mut DisplayList,
 ) -> Result<(), LumenError> {
-    let expected_len = (img.width as usize)
-        .checked_mul(img.height as usize)
+    let expected_len = (width as usize)
+        .checked_mul(height as usize)
         .and_then(|px| px.checked_mul(4));
-    if expected_len != Some(img.rgba_pixels.len()) {
+    if expected_len != Some(rgba_pixels.len()) {
         let _ = lumen_error::record(
             ErrorTier::Medium,
             Subsystem::Layout,
             "INVALID_IMAGE_PIXELS",
             format!(
                 "image pixel buffer length {} does not match {}x{} RGBA",
-                img.rgba_pixels.len(),
-                img.width,
-                img.height
+                rgba_pixels.len(),
+                width,
+                height
             ),
         );
         return Ok(());
     }
-    if img.width == 0 || img.height == 0 {
+    if width == 0 || height == 0 {
         return Ok(());
     }
     let translated = translate_rect(content_rect, scroll_x, scroll_y);
@@ -863,9 +981,9 @@ fn emit_image_item(
         list.push_item(
             DisplayItem::DrawImage {
                 rect: translated,
-                width: img.width,
-                height: img.height,
-                rgba_pixels: img.rgba_pixels.clone(),
+                width,
+                height,
+                rgba_pixels: rgba_pixels.to_vec(),
             },
             ctx.limits,
         )?;

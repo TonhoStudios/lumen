@@ -1,0 +1,56 @@
+<!doctype html>
+<html>
+<head>
+  <style>
+    body { margin: 0; background-color: #f8fafc; }
+    #banner {
+      width: calc(200px + 80px);
+      height: clamp(32px, 48px, 64px);
+      background: linear-gradient(to right, #1d4ed8, #06b6d4);
+      color: #ffffff;
+      padding: 8px;
+    }
+    #stage {
+      width: min(320px, 280px);
+      height: max(120px, 140px);
+      margin-top: 8px;
+      background-color: #ffffff;
+      border: 1px solid #cbd5e1;
+    }
+    canvas {
+      display: block;
+    }
+  </style>
+</head>
+<body>
+  <div id="banner">Lumen M8</div>
+  <div id="stage">
+    <canvas id="scene" width="280" height="140"></canvas>
+  </div>
+  <div id="summary">pending</div>
+  <script>
+    const c = document.getElementById("scene");
+    const g = c.getContext("2d");
+    g.fillStyle = "#0f172a";
+    g.fillRect(0, 0, 280, 140);
+    g.clearRect(20, 20, 40, 40);
+    g.strokeStyle = "#f59e0b";
+    g.strokeRect(20, 20, 40, 40);
+    g.beginPath();
+    g.arc(140, 70, 28, 0, Math.PI * 2);
+    g.fillStyle = "#ef4444";
+    g.fill();
+    g.fillStyle = "#ffffff";
+    g.fillText("OK", 210, 40);
+
+    fetch("data:application/json,%7B%22ok%22%3Atrue%2C%22score%22%3A95%7D").then((res) => {
+      const data = res.json();
+      const summary = document.getElementById("summary");
+      summary.textContent = JSON.stringify({
+        ok: data.ok,
+        val: Math.round(data.score + Math.sqrt(25))
+      });
+    });
+  </script>
+</body>
+</html>

@@ -240,6 +240,20 @@ impl CornerRadii {
     }
 }
 
+/// A single color stop along a CSS `linear-gradient(...)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GradientStop {
+    pub color: ColorRgba,
+    pub position: f32,
+}
+
+/// Parsed CSS `linear-gradient(...)` background image specification.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinearGradient {
+    pub angle_deg: f32,
+    pub stops: Vec<GradientStop>,
+}
+
 /// Fully cascaded and resolved computed style for a DOM node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComputedStyle {
@@ -257,6 +271,7 @@ pub struct ComputedStyle {
     pub border_color: ColorRgba,
     pub border_radius: CornerRadii,
     pub background_color: ColorRgba,
+    pub background_gradient: Option<LinearGradient>,
     pub color: ColorRgba,
     pub opacity: f32,
     pub overflow: Overflow,
@@ -303,6 +318,7 @@ impl Default for ComputedStyle {
             border_color: ColorRgba::BLACK,
             border_radius: CornerRadii::default(),
             background_color: ColorRgba::TRANSPARENT,
+            background_gradient: None,
             color: ColorRgba::BLACK,
             opacity: 1.0,
             overflow: Overflow::Visible,

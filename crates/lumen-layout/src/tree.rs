@@ -45,6 +45,7 @@ impl<'a> LayoutReadCtx<'a> {
             border_color: ColorRgba::BLACK,
             border_radius: lumen_css::CornerRadii::ZERO,
             background_color: ColorRgba::TRANSPARENT,
+            background_gradient: None,
             color: ColorRgba::BLACK,
             opacity: 1.0,
             overflow: Overflow::Visible,
@@ -220,6 +221,7 @@ pub(crate) struct PaintStyle {
     pub is_html: bool,
     pub is_body: bool,
     pub background_color: Color,
+    pub background_gradient: Option<lumen_css::LinearGradient>,
     pub border_color: Color,
     pub border_widths: BorderWidths,
     pub border_radii: BorderRadii,
@@ -228,6 +230,7 @@ pub(crate) struct PaintStyle {
     pub scroll_offset: (f32, f32),
     pub has_nonzero_margin: bool,
     pub image_src: Option<String>,
+    pub canvas_node: Option<NodeId>,
     pub z_index: i32,
     pub is_positioned: bool,
     pub can_stack_z: bool,
@@ -242,6 +245,7 @@ impl Default for PaintStyle {
             is_html: false,
             is_body: false,
             background_color: Color::TRANSPARENT,
+            background_gradient: None,
             border_color: Color::BLACK,
             border_widths: BorderWidths::ZERO,
             border_radii: BorderRadii::ZERO,
@@ -250,6 +254,7 @@ impl Default for PaintStyle {
             scroll_offset: (0.0, 0.0),
             has_nonzero_margin: false,
             image_src: None,
+            canvas_node: None,
             z_index: 0,
             is_positioned: false,
             can_stack_z: false,
@@ -272,7 +277,12 @@ impl PaintStyle {
         is_flex_or_grid_item: bool,
         budget: &mut BudgetTracker,
     ) -> Self {
-        let image_src = if is_img_tag(ctx.doc, node_id) {
+        let canvas_node = if is_canvas_tag(ctx.doc, node_id) {
+            Some(node_id)
+        } else {
+            None
+        };
+        let image_src = if canvas_node.is_none() && is_img_tag(ctx.doc, node_id) {
             img_src_and_attrs(ctx.doc, node_id).0.map(str::to_owned)
         } else {
             None
@@ -300,6 +310,7 @@ impl PaintStyle {
             style,
             margins,
             image_src,
+            canvas_node,
             is_flex_or_grid_item,
             focused,
             scroll_offset,
@@ -314,6 +325,7 @@ impl PaintStyle {
         style: &ComputedStyle,
         margins: (f32, f32, f32, f32),
         image_src: Option<String>,
+        canvas_node: Option<NodeId>,
         is_flex_or_grid_item: bool,
         focused: bool,
         scroll_offset: (f32, f32),
@@ -340,6 +352,7 @@ impl PaintStyle {
             is_html,
             is_body,
             background_color: to_display_color(style.background_color),
+            background_gradient: style.background_gradient.clone(),
             border_color: to_display_color(style.border_color),
             border_widths: BorderWidths {
                 top: bw.top,
@@ -353,6 +366,7 @@ impl PaintStyle {
             scroll_offset,
             has_nonzero_margin,
             image_src,
+            canvas_node,
             z_index: style.z_index,
             is_positioned,
             can_stack_z: is_positioned || is_flex_or_grid_item,
@@ -961,9 +975,15 @@ pub(crate) fn is_body_tag(doc: &Document, node_id: NodeId) -> bool {
 }
 
 #[must_use]
+pub(crate) fn is_canvas_tag(doc: &Document, node_id: NodeId) -> bool {
+    doc.tag_name(node_id)
+        .is_some_and(|tag| tag.eq_ignore_ascii_case("canvas"))
+}
+
+#[must_use]
 pub(crate) fn is_img_tag(doc: &Document, node_id: NodeId) -> bool {
     doc.tag_name(node_id)
-        .is_some_and(|tag| tag.eq_ignore_ascii_case("img"))
+        .is_some_and(|tag| tag.eq_ignore_ascii_case("img") || tag.eq_ignore_ascii_case("canvas"))
 }
 
 #[must_use]
@@ -1371,37 +1391,53 @@ pub(crate) fn img_has_definite_height(
 }
 
 #[must_use]
-fn aspect_height_for_width(content_w: f32, image: Option<&LayoutImage>) -> f32 {
-    match image {
-        Some(img) if img.width > 0 && img.height > 0 => {
-            if (content_w - img.width as f32).abs() < 1e-5 {
-                img.height as f32
+fn intrinsic_replaced_size(
+    ctx: &LayoutReadCtx<'_>,
+    node_id: NodeId,
+    src_opt: Option<&str>,
+) -> Option<(f32, f32)> {
+    if is_canvas_tag(ctx.doc, node_id) {
+        let (cw, ch) = ctx.doc.canvas_dimensions(node_id);
+        Some((cw as f32, ch as f32))
+    } else {
+        src_opt
+            .and_then(|s| ctx.images.get(s))
+            .map(|img| (img.width as f32, img.height as f32))
+    }
+}
+
+#[must_use]
+fn aspect_height_for_width(content_w: f32, intrinsic: Option<(f32, f32)>) -> f32 {
+    match intrinsic {
+        Some((iw, ih)) if iw > 0.0 && ih > 0.0 => {
+            if (content_w - iw).abs() < 1e-5 {
+                ih
             } else {
-                content_w * (img.height as f32 / img.width as f32)
+                content_w * (ih / iw)
             }
         }
-        Some(img) => img.height as f32,
+        Some((_, ih)) => ih,
         None => 0.0,
     }
 }
 
 #[must_use]
-fn aspect_width_for_height(content_h: f32, image: Option<&LayoutImage>) -> f32 {
-    match image {
-        Some(img) if img.width > 0 && img.height > 0 => {
-            if (content_h - img.height as f32).abs() < 1e-5 {
-                img.width as f32
+fn aspect_width_for_height(content_h: f32, intrinsic: Option<(f32, f32)>) -> f32 {
+    match intrinsic {
+        Some((iw, ih)) if iw > 0.0 && ih > 0.0 => {
+            if (content_h - ih).abs() < 1e-5 {
+                iw
             } else {
-                content_h * (img.width as f32 / img.height as f32)
+                content_h * (iw / ih)
             }
         }
-        Some(img) => img.width as f32,
+        Some((iw, _)) => iw,
         None => 0.0,
     }
 }
 
-/// Resolves `(content_width, content_height)` for an `<img>` element following
-/// CSS > HTML attribute > intrinsic `LayoutImage` > aspect-ratio > `0.0` fallback.
+/// Resolves `(content_width, content_height)` for an `<img>` or `<canvas>` element following
+/// CSS > HTML attribute > intrinsic size > aspect-ratio > `0.0` fallback.
 #[must_use]
 pub(crate) fn resolve_img_content_size(
     ctx: &LayoutReadCtx<'_>,
@@ -1413,7 +1449,7 @@ pub(crate) fn resolve_img_content_size(
     v_pad_border: f32,
 ) -> (f32, f32) {
     let (src_opt, html_w, html_h) = img_src_and_attrs(ctx.doc, node_id);
-    let image = src_opt.and_then(|s| ctx.images.get(s));
+    let intrinsic = intrinsic_replaced_size(ctx, node_id, src_opt);
 
     let css_w = resolve_dimension(style.width, containing_w)
         .map(|v| dimension_to_content(v, h_pad_border, style.box_sizing));
@@ -1451,7 +1487,7 @@ pub(crate) fn resolve_img_content_size(
                 h_pad_border,
                 style.box_sizing,
             );
-            let raw_h = aspect_height_for_width(cw, image);
+            let raw_h = aspect_height_for_width(cw, intrinsic);
             let ch = clamp_content_size(
                 raw_h,
                 style.min_height,
@@ -1471,7 +1507,7 @@ pub(crate) fn resolve_img_content_size(
                 v_pad_border,
                 style.box_sizing,
             );
-            let raw_w = aspect_width_for_height(ch, image);
+            let raw_w = aspect_width_for_height(ch, intrinsic);
             let cw = clamp_content_size(
                 raw_w,
                 style.min_width,
@@ -1483,8 +1519,7 @@ pub(crate) fn resolve_img_content_size(
             (cw, ch)
         }
         (None, None) => {
-            let (intr_w, intr_h) =
-                image.map_or((0.0, 0.0), |img| (img.width as f32, img.height as f32));
+            let (intr_w, intr_h) = intrinsic.unwrap_or((0.0, 0.0));
             let cw = clamp_content_size(
                 intr_w,
                 style.min_width,
@@ -1494,7 +1529,7 @@ pub(crate) fn resolve_img_content_size(
                 style.box_sizing,
             );
             let raw_h = if (cw - intr_w).abs() > 1e-4 {
-                aspect_height_for_width(cw, image)
+                aspect_height_for_width(cw, intrinsic)
             } else {
                 intr_h
             };
@@ -1511,7 +1546,7 @@ pub(crate) fn resolve_img_content_size(
     }
 }
 
-/// Resolves an `<img>` element's content height given a fixed `content_w`.
+/// Resolves an `<img>` or `<canvas>` element's content height given a fixed `content_w`.
 #[must_use]
 pub(crate) fn resolve_img_height_at_content_width(
     ctx: &LayoutReadCtx<'_>,
@@ -1522,12 +1557,12 @@ pub(crate) fn resolve_img_height_at_content_width(
     v_pad_border: f32,
 ) -> f32 {
     let (src_opt, _, html_h) = img_src_and_attrs(ctx.doc, node_id);
-    let image = src_opt.and_then(|s| ctx.images.get(s));
+    let intrinsic = intrinsic_replaced_size(ctx, node_id, src_opt);
     let css_h = resolve_dimension(style.height, containing_h)
         .map(|v| dimension_to_content(v, v_pad_border, style.box_sizing));
     let raw_h = css_h
         .or(html_h)
-        .unwrap_or_else(|| aspect_height_for_width(content_w, image));
+        .unwrap_or_else(|| aspect_height_for_width(content_w, intrinsic));
     clamp_content_size(
         raw_h,
         style.min_height,

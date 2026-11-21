@@ -1,6 +1,6 @@
-# Lumen Roadmap & Milestones (M1–M7)
+# Lumen Roadmap & Milestones (M1–M8)
 
-Lumen progresses through seven tightly scoped milestones. Every milestone preserves the core invariants (`#![forbid(unsafe_code)]` across all content and script crates, explicit `ResourceLimits`, four-tier `lumen-error` logging, CPU -> GPU / Host `DisplayList` separation, and dual Windows/Linux support).
+Lumen progresses through eight tightly scoped milestones. Every milestone preserves the core invariants (`#![forbid(unsafe_code)]` across all content and script crates, explicit `ResourceLimits`, four-tier `lumen-error` logging, CPU -> GPU / Host `DisplayList` separation, and dual Windows/Linux support).
 
 ---
 
@@ -15,6 +15,7 @@ Lumen progresses through seven tightly scoped milestones. Every milestone preser
 | **M5** (`0.5.0`) | **Delivered** | Multi-Process Isolation & OS Sandboxing | `OsIpcChannel` | `lumen-raster-cpu` + `lumen-window` (GPU `PaintBackend`-ready) | `0` extra ext. deps (`14/15` crates `0` deps), `14/15` crates `#![forbid(unsafe_code)]`, stripped-env read-only jail workers, fail-closed FS/net/GPU gates, crash recovery capped by `max_worker_restarts`, `max_sandbox_memory_bytes` (`48 MiB`) |
 | **M6** (`0.6.0`) | **Delivered** | Isolated Scripting (`lumen-script`), DOM Bindings & Reactive Events | `OsIpcChannel` | `lumen-raster-cpu` + `lumen-window` (GPU `PaintBackend`-ready) | `0` extra ext. deps (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, fuel-bounded VM (`max_script_steps`), recursion & heap caps, reactive click/input/change dispatch, `30/30` WPT cases (including `dom/nodes`) |
 | **M7** (`0.7.0`) | **Delivered** | Tile Compositor, Responsive CSS (`@media` & Custom Properties) & Timers | `OsIpcChannel` | `TileCompositor` (`PaintBackend`) + `lumen-window` | `0` extra ext. deps (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, dirty-region `64x64` tile caching (`max_compositor_tiles`), `var(--*)` + `@media` queries with cycle/budget limits, bounded `setTimeout` / `requestAnimationFrame` event loop, `35/35` WPT cases, Reftest 19 |
+| **M8** (`0.8.0`) | **Delivered** | Canvas 2D, CSS Math & Gradients, `JSON` & Bounded `fetch()` | `OsIpcChannel` | `TileCompositor` + `DrawImage` `<canvas>`/`linear-gradient()` | `0` extra ext. deps (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, `calc()`/`min()`/`max()`/`clamp()`, `<canvas>` 2D (`CanvasSurface`), `JSON.{parse,stringify}`, extended `Math`, offline origin-isolated `fetch()`, `40/40` WPT cases, Reftest 20 |
 
 ---
 
@@ -166,4 +167,23 @@ Lumen progresses through seven tightly scoped milestones. Every milestone preser
 
 - **Strict Compositor & CSS Budgets:** Excess custom properties (`CSS_CUSTOM_PROPERTIES`), cyclic or deep `var()` chains (`CSS_VAR_DEPTH`), queued timer floods (`PENDING_TIMERS`), and oversized tile grids (`COMPOSITOR_TILES`) fail cleanly via `lumen-error` without panicking or leaking unbounded allocations.
 - **Bit-for-Bit Compositor & Worker Parity:** `TileCompositor` matches full-frame `CpuRasterizer` pixels bit-for-bit across incremental mutations while keeping clean tiles cached, and sandboxed workers match in-process `@media` / `var()` / timer rendering deterministically.
+- **Zero Additional Dependencies & Unchanged `unsafe` Boundary:** `0` new external crates in `Cargo.lock` and `0` new `unsafe` blocks (`15` of `16` crates `#![forbid(unsafe_code)]`).
+
+---
+
+## M8 — `<canvas>` 2D Rendering, CSS Math & Gradients, `JSON`, Extended `Math` & Bounded Offline `fetch()` (`v0.8.0`)
+
+**Status:** Delivered (`0.8.0`)
+
+### Scope Delivered
+
+- **Canvas 2D Bitmap Surfaces & Layout Emission (`lumen-dom`, `lumen-layout`, `lumen-limits`, `lumen-script`):** Added `CanvasSurface` (`fillRect`, `strokeRect`, `clearRect`, `beginPath`, `moveTo`, `lineTo`, `arc`, `fill`, `stroke`, `fillText`) on `lumen-dom::Document` guarded by `max_canvas_elements` (`64` default / `8` strict), `max_canvas_ops_per_frame` (`10_000` / `512`), and `validate_image_dimensions`, intrinsic `<canvas>` sizing + `DrawImage` display-list emission in `lumen-layout`, and `<canvas>` / `getContext("2d")` host bindings in `lumen-script`.
+- **CSS Math Expressions & Linear Gradients (`lumen-css`, `lumen-layout`, `lumen-limits`):** Added bounded `calc()`, `min()`, `max()`, and `clamp()` expression evaluation (`CssLength::Calc`, capped by `max_css_math_depth`: `16` / `8`), `linear-gradient(...)` parsing and cascade (`GradientStop`, `LinearGradient`, `ComputedStyle::background_gradient`, `background-image`, `background` shorthand), `parse_css_color` export, `img, canvas { display: inline-block; }` UA rule, and rasterized gradient `DrawImage` items in `lumen-layout`.
+- **Scripting Standard Library Extensions & Bounded `fetch()` (`lumen-script`, `lumen-engine`, `lumen-limits`):** Extended `Math` (`PI`, `E`, `sin`, `cos`, `sqrt`, `pow`), added depth-bounded `JSON.parse`/`JSON.stringify` (`max_json_depth`: `32` / `8`, `StringBytes`), and implemented offline bounded `fetch()` (`data:` UTF-8/%XX/base64 decoding plus host-registered responses via `NavigatorSession::register_fetch_response`) returning `.then()`/`.catch()` promise objects and rejecting unsafe schemes (`file:`, `javascript:`, `ftp:`, `vbscript:`, or `..`) with sanitized `FETCH_ORIGIN_DENIED` logs.
+- **WPT & Adversarial Verification Expansion:** Added `canvas-css-math` (`css/canvas-math`, `5` HTML+reference pairs under `tests/wpt/suites/canvas-css-math/`), raising verified WPT conformance to `40/40` cases, alongside Reftest 20 (`20_canvas_gradients_math_and_fetch.html`) and `fuzz_css_math_gradients_canvas_json_and_fetch_smoke`.
+
+### Acceptance Criteria & Guarantees
+
+- **Strict Math, Canvas, JSON & Fetch Budgets:** Nested `calc()`/`min()`/`max()`/`clamp()` exceeding `CSS_MATH_DEPTH`, deep JSON exceeding `JSON_DEPTH`, excess `<canvas>` elements (`CANVAS_ELEMENTS`) or draw calls (`CANVAS_OPS_PER_FRAME`), oversized payloads (`HttpBodyBytes`/`UrlBytes`), and unsafe `fetch()` schemes (`FETCH_ORIGIN_DENIED`) fail cleanly via `lumen-error` without panicking or leaking secrets.
+- **Pixel-Exact WPT & Deterministic Rendering Parity:** All `40/40` offline WPT reftest pairs match with `0` mismatched pixels and sandboxed workers preserve identical PNG outputs.
 - **Zero Additional Dependencies & Unchanged `unsafe` Boundary:** `0` new external crates in `Cargo.lock` and `0` new `unsafe` blocks (`15` of `16` crates `#![forbid(unsafe_code)]`).

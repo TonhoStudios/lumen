@@ -2,10 +2,346 @@
 
 //! Arena-backed DOM tree representation and iterative traversal helpers.
 
+use std::collections::HashMap;
+
 use lumen_error::{ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 
 use crate::interner::{Atom, StringInterner};
+
+/// 2D RGBA8 pixel backing store and minimal drawing state for an HTML `<canvas>` element.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CanvasSurface {
+    pub width: u32,
+    pub height: u32,
+    pub rgba_pixels: Vec<u8>,
+    pub fill_style: String,
+    pub fill_rgba: [u8; 4],
+    pub stroke_style: String,
+    pub stroke_rgba: [u8; 4],
+    pub line_width: f32,
+    pub ops_count: usize,
+    pub subpaths: Vec<Vec<(f32, f32)>>,
+    pub circles: Vec<(f32, f32, f32)>,
+}
+
+impl CanvasSurface {
+    /// Allocates a transparent RGBA8 surface with `width x height` pixels.
+    #[must_use]
+    pub fn new(width: u32, height: u32, byte_len: usize) -> Self {
+        Self {
+            width,
+            height,
+            rgba_pixels: vec![0; byte_len],
+            fill_style: "#000000".to_string(),
+            fill_rgba: [0, 0, 0, 255],
+            stroke_style: "#000000".to_string(),
+            stroke_rgba: [0, 0, 0, 255],
+            line_width: 1.0,
+            ops_count: 0,
+            subpaths: Vec::new(),
+            circles: Vec::new(),
+        }
+    }
+
+    fn blend_px(&mut self, x: u32, y: u32, color: [u8; 4]) {
+        if x >= self.width || y >= self.height || color[3] == 0 {
+            return;
+        }
+        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+        if idx + 4 > self.rgba_pixels.len() {
+            return;
+        }
+        if color[3] == 255 {
+            self.rgba_pixels[idx..idx + 4].copy_from_slice(&color);
+            return;
+        }
+        let sa = f32::from(color[3]) / 255.0;
+        let inv = 1.0 - sa;
+        let da = f32::from(self.rgba_pixels[idx + 3]) / 255.0;
+        let out_a = sa + da * inv;
+        if out_a <= 1e-6 {
+            self.rgba_pixels[idx..idx + 4].fill(0);
+            return;
+        }
+        for (c, &src_ch) in color.iter().enumerate().take(3) {
+            let src_c = f32::from(src_ch) * sa;
+            let dst_c = f32::from(self.rgba_pixels[idx + c]) * da * inv;
+            self.rgba_pixels[idx + c] = ((src_c + dst_c) / out_a).round().clamp(0.0, 255.0) as u8;
+        }
+        self.rgba_pixels[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+
+    fn normalize_bounds(&self, x: f32, y: f32, w: f32, h: f32) -> Option<(u32, u32, u32, u32)> {
+        if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+            return None;
+        }
+        let x0 = x.min(x + w).floor().max(0.0).min(self.width as f32) as u32;
+        let x1 = x.max(x + w).ceil().max(0.0).min(self.width as f32) as u32;
+        let y0 = y.min(y + h).floor().max(0.0).min(self.height as f32) as u32;
+        let y1 = y.max(y + h).ceil().max(0.0).min(self.height as f32) as u32;
+        if x0 < x1 && y0 < y1 {
+            Some((x0, y0, x1, y1))
+        } else {
+            None
+        }
+    }
+
+    /// Clears a rectangular region to transparent black (`rgba(0, 0, 0, 0)`).
+    pub fn clear_rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        let Some((x0, y0, x1, y1)) = self.normalize_bounds(x, y, w, h) else {
+            return;
+        };
+        let row_bytes = ((x1 - x0) as usize) * 4;
+        for py in y0..y1 {
+            let start = ((py as usize) * (self.width as usize) + (x0 as usize)) * 4;
+            if start + row_bytes <= self.rgba_pixels.len() {
+                self.rgba_pixels[start..start + row_bytes].fill(0);
+            }
+        }
+    }
+
+    /// Fills a rectangle using `fill_rgba`.
+    pub fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        let Some((x0, y0, x1, y1)) = self.normalize_bounds(x, y, w, h) else {
+            return;
+        };
+        let color = self.fill_rgba;
+        for py in y0..y1 {
+            for px in x0..x1 {
+                self.blend_px(px, py, color);
+            }
+        }
+    }
+
+    /// Strokes a rectangular perimeter using `stroke_rgba` and `line_width`.
+    pub fn stroke_rect(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+            return;
+        }
+        let lw = if self.line_width.is_finite() && self.line_width > 0.0 {
+            self.line_width.min(64.0)
+        } else {
+            1.0
+        };
+        let half = lw * 0.5;
+        let rx0 = x.min(x + w);
+        let rx1 = x.max(x + w);
+        let ry0 = y.min(y + h);
+        let ry1 = y.max(y + h);
+        let color = self.stroke_rgba;
+        let mut paint_bar = |bx: f32, by: f32, bw: f32, bh: f32| {
+            if let Some((px0, py0, px1, py1)) = self.normalize_bounds(bx, by, bw, bh) {
+                for py in py0..py1 {
+                    for px in px0..px1 {
+                        self.blend_px(px, py, color);
+                    }
+                }
+            }
+        };
+        paint_bar(rx0 - half, ry0 - half, (rx1 - rx0) + lw, lw);
+        paint_bar(rx0 - half, ry1 - half, (rx1 - rx0) + lw, lw);
+        paint_bar(rx0 - half, ry0 + half, lw, (ry1 - ry0 - lw).max(0.0));
+        paint_bar(rx1 - half, ry0 + half, lw, (ry1 - ry0 - lw).max(0.0));
+    }
+
+    /// Resets the current path and circle lists.
+    pub fn begin_path(&mut self) {
+        self.subpaths.clear();
+        self.circles.clear();
+    }
+
+    /// Starts a new path subpath at `(x, y)`.
+    pub fn move_to(&mut self, x: f32, y: f32) {
+        if x.is_finite() && y.is_finite() && self.subpaths.len() < 1024 {
+            self.subpaths.push(vec![(x, y)]);
+        }
+    }
+
+    /// Connects the active subpath to `(x, y)`.
+    pub fn line_to(&mut self, x: f32, y: f32) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        if let Some(last) = self.subpaths.last_mut() {
+            if last.len() < 2048 {
+                last.push((x, y));
+            }
+        } else {
+            self.move_to(x, y);
+        }
+    }
+
+    /// Appends a circular arc centered at `(cx, cy)` with radius `r`.
+    pub fn arc(&mut self, cx: f32, cy: f32, r: f32, _start_angle: f32, _end_angle: f32) {
+        if cx.is_finite() && cy.is_finite() && r.is_finite() && r > 0.0 && self.circles.len() < 512
+        {
+            self.circles.push((cx, cy, r));
+        }
+    }
+
+    /// Fills all recorded polygon subpaths (even-odd) and circular arcs using `fill_rgba`.
+    pub fn fill_path(&mut self) {
+        let color = self.fill_rgba;
+        let circles = self.circles.clone();
+        for (cx, cy, r) in circles {
+            let Some((x0, y0, x1, y1)) =
+                self.normalize_bounds(cx - r - 1.0, cy - r - 1.0, 2.0 * r + 2.0, 2.0 * r + 2.0)
+            else {
+                continue;
+            };
+            let r_sq = r * r;
+            for py in y0..y1 {
+                let dy = (py as f32 + 0.5) - cy;
+                for px in x0..x1 {
+                    let dx = (px as f32 + 0.5) - cx;
+                    if dx * dx + dy * dy <= r_sq {
+                        self.blend_px(px, py, color);
+                    }
+                }
+            }
+        }
+
+        let subpaths = self.subpaths.clone();
+        for poly in subpaths {
+            if poly.len() < 3 {
+                continue;
+            }
+            let (mut min_x, mut min_y, mut max_x, mut max_y) = (
+                f32::INFINITY,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY,
+            );
+            for &(px, py) in &poly {
+                min_x = min_x.min(px);
+                min_y = min_y.min(py);
+                max_x = max_x.max(px);
+                max_y = max_y.max(py);
+            }
+            let Some((x0, y0, x1, y1)) =
+                self.normalize_bounds(min_x, min_y, max_x - min_x, max_y - min_y)
+            else {
+                continue;
+            };
+            let mut xs = Vec::new();
+            for py in y0..y1 {
+                let sy = py as f32 + 0.5;
+                xs.clear();
+                for i in 0..poly.len() {
+                    let (ax, ay) = poly[i];
+                    let (bx, by) = poly[(i + 1) % poly.len()];
+                    if (ay <= sy && by > sy) || (by <= sy && ay > sy) {
+                        let t = (sy - ay) / (by - ay);
+                        xs.push(ax + t * (bx - ax));
+                    }
+                }
+                xs.sort_by(|a, b| a.total_cmp(b));
+                for pair in xs.chunks_exact(2) {
+                    let sx0 = pair[0].floor().max(x0 as f32).min(x1 as f32) as u32;
+                    let sx1 = pair[1].ceil().max(x0 as f32).min(x1 as f32) as u32;
+                    for px in sx0..sx1 {
+                        self.blend_px(px, py, color);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Strokes all recorded subpaths and circular arcs using `stroke_rgba` and `line_width`.
+    pub fn stroke_path(&mut self) {
+        let color = self.stroke_rgba;
+        let half = (if self.line_width.is_finite() && self.line_width > 0.0 {
+            self.line_width.min(64.0)
+        } else {
+            1.0
+        } * 0.5)
+            .max(0.5);
+
+        let circles = self.circles.clone();
+        for (cx, cy, r) in circles {
+            let inner = (r - half).max(0.0);
+            let outer = r + half;
+            let Some((x0, y0, x1, y1)) = self.normalize_bounds(
+                cx - outer - 1.0,
+                cy - outer - 1.0,
+                2.0 * outer + 2.0,
+                2.0 * outer + 2.0,
+            ) else {
+                continue;
+            };
+            let inner_sq = inner * inner;
+            let outer_sq = outer * outer;
+            for py in y0..y1 {
+                let dy = (py as f32 + 0.5) - cy;
+                for px in x0..x1 {
+                    let dx = (px as f32 + 0.5) - cx;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 >= inner_sq && d2 <= outer_sq {
+                        self.blend_px(px, py, color);
+                    }
+                }
+            }
+        }
+
+        let subpaths = self.subpaths.clone();
+        let half_sq = half * half;
+        for poly in subpaths {
+            for win in poly.windows(2) {
+                let (ax, ay) = win[0];
+                let (bx, by) = win[1];
+                let min_x = ax.min(bx) - half - 1.0;
+                let min_y = ay.min(by) - half - 1.0;
+                let max_x = ax.max(bx) + half + 1.0;
+                let max_y = ay.max(by) + half + 1.0;
+                let Some((x0, y0, x1, y1)) =
+                    self.normalize_bounds(min_x, min_y, max_x - min_x, max_y - min_y)
+                else {
+                    continue;
+                };
+                let vx = bx - ax;
+                let vy = by - ay;
+                let seg_len_sq = vx * vx + vy * vy;
+                for py in y0..y1 {
+                    let sy = py as f32 + 0.5;
+                    for px in x0..x1 {
+                        let sx = px as f32 + 0.5;
+                        let t = if seg_len_sq > 1e-6 {
+                            (((sx - ax) * vx + (sy - ay) * vy) / seg_len_sq).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let dx = sx - (ax + t * vx);
+                        let dy = sy - (ay + t * vy);
+                        if dx * dx + dy * dy <= half_sq {
+                            self.blend_px(px, py, color);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Renders compact deterministic glyph blocks representing `text` near `(x, y)`.
+    pub fn fill_text_bars(&mut self, text: &str, x: f32, y: f32, max_width: Option<f32>) {
+        if !x.is_finite() || !y.is_finite() {
+            return;
+        }
+        let limit_w = max_width
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .unwrap_or(self.width as f32);
+        let mut cursor_x = x;
+        for ch in text.chars() {
+            if cursor_x - x + 5.0 > limit_w {
+                break;
+            }
+            if !ch.is_whitespace() {
+                self.fill_rect(cursor_x, (y - 7.0).max(0.0), 4.0, 7.0);
+            }
+            cursor_x += 6.0;
+        }
+    }
+}
 
 /// Arena index identifying a node within a [`Document`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -83,6 +419,7 @@ pub struct Document {
     interner: StringInterner,
     nodes: Vec<Node>,
     root: NodeId,
+    canvases: HashMap<NodeId, CanvasSurface>,
 }
 
 impl Document {
@@ -105,6 +442,7 @@ impl Document {
             interner: StringInterner::new(),
             nodes: vec![root_node],
             root,
+            canvases: HashMap::new(),
         }
     }
 
@@ -1124,6 +1462,88 @@ impl Document {
                 .and_then(|n| n.prev_sibling);
         }
     }
+
+    /// Returns HTML `(width, height)` attributes for a `<canvas>` element, defaulting to `(300, 150)`.
+    #[must_use]
+    pub fn canvas_dimensions(&self, node_id: NodeId) -> (u32, u32) {
+        let parse_dim = |raw: Option<&str>, fallback: u32| -> u32 {
+            let Some(text) = raw else {
+                return fallback;
+            };
+            let trimmed = text.trim();
+            let digits = if trimmed.len() >= 2
+                && trimmed.is_char_boundary(trimmed.len() - 2)
+                && trimmed[trimmed.len() - 2..].eq_ignore_ascii_case("px")
+            {
+                &trimmed[..trimmed.len() - 2]
+            } else {
+                trimmed
+            };
+            if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return fallback;
+            }
+            digits
+                .parse::<u32>()
+                .ok()
+                .filter(|&v| v > 0)
+                .unwrap_or(fallback)
+        };
+        let w = parse_dim(self.get_attribute(node_id, "width"), 300);
+        let h = parse_dim(self.get_attribute(node_id, "height"), 150);
+        (w, h)
+    }
+
+    /// Returns a read-only reference to the backing RGBA surface for a `<canvas>` element, if allocated.
+    #[must_use]
+    pub fn canvas_surface(&self, node_id: NodeId) -> Option<&CanvasSurface> {
+        self.canvases.get(&node_id)
+    }
+
+    /// Ensures a bounded [`CanvasSurface`] exists (and matches current `<canvas>` width/height attributes).
+    pub fn ensure_canvas_surface(
+        &mut self,
+        node_id: NodeId,
+    ) -> Result<&mut CanvasSurface, LumenError> {
+        let (w, h) = self.canvas_dimensions(node_id);
+        let byte_len = self
+            .limits
+            .validate_image_dimensions(w, h)
+            .map_err(record_dom_limit)?;
+
+        if !self.canvases.contains_key(&node_id) {
+            if let Err(violation) = check_limit(
+                LimitKind::CanvasElements,
+                self.canvases.len().saturating_add(1),
+                self.limits.max_canvas_elements,
+            ) {
+                return Err(record_dom_limit(violation));
+            }
+            self.canvases
+                .insert(node_id, CanvasSurface::new(w, h, byte_len));
+        }
+
+        let surface = self
+            .canvases
+            .get_mut(&node_id)
+            .expect("canvas surface inserted above");
+        if surface.width != w || surface.height != h {
+            *surface = CanvasSurface::new(w, h, byte_len);
+        }
+        Ok(surface)
+    }
+
+    /// Increments the frame drawing operation counter on a `<canvas>` surface within
+    /// `max_canvas_ops_per_frame`.
+    pub fn step_canvas_op(&mut self, node_id: NodeId) -> Result<&mut CanvasSurface, LumenError> {
+        let max_ops = self.limits.max_canvas_ops_per_frame;
+        let surface = self.ensure_canvas_surface(node_id)?;
+        let next = surface.ops_count.saturating_add(1);
+        if let Err(violation) = check_limit(LimitKind::CanvasOpsPerFrame, next, max_ops) {
+            return Err(record_dom_limit(violation));
+        }
+        surface.ops_count = next;
+        Ok(surface)
+    }
 }
 
 fn validate_string_len(s: &str, max_bytes: usize) -> Result<(), LumenError> {
@@ -1574,5 +1994,47 @@ mod tests {
         assert_eq!(doc.get_element_by_id("card"), None);
         assert!(doc.remove_child(body, box_el).expect("remove child"));
         assert!(!doc.children(body).contains(&box_el));
+    }
+
+    #[test]
+    fn supports_canvas_surface_drawing_resizing_and_limits() {
+        let _log_scope = lumen_error::ScopedThreadLogDir::new_temp("dom_canvas_surface");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = Document::new(limits);
+        let canvas = doc
+            .create_element("canvas", &[("width", "40"), ("height", "20")])
+            .expect("canvas");
+        doc.append_child(doc.root(), canvas).expect("append");
+        assert_eq!(doc.canvas_dimensions(canvas), (40, 20));
+
+        {
+            let surf = doc.step_canvas_op(canvas).expect("op 1");
+            surf.fill_rgba = [0x16, 0xa3, 0x4a, 255];
+            surf.fill_rect(2.0, 2.0, 10.0, 10.0);
+            surf.stroke_rgba = [0xff, 0x00, 0x00, 255];
+            surf.line_width = 2.0;
+            surf.stroke_rect(20.0, 4.0, 12.0, 12.0);
+            surf.clear_rect(4.0, 4.0, 4.0, 4.0);
+        }
+        let s = doc.canvas_surface(canvas).expect("surface");
+        let px_filled = &s.rgba_pixels[((2 * 40 + 2) * 4)..((2 * 40 + 2) * 4 + 4)];
+        assert_eq!(px_filled, &[0x16, 0xa3, 0x4a, 255]);
+        let px_cleared = &s.rgba_pixels[((5 * 40 + 5) * 4)..((5 * 40 + 5) * 4 + 4)];
+        assert_eq!(px_cleared, &[0, 0, 0, 0]);
+
+        // Changing canvas width resets surface cleanly.
+        doc.set_attribute(canvas, "width", "24").expect("resize");
+        let resized = doc.ensure_canvas_surface(canvas).expect("ensure resized");
+        assert_eq!(resized.width, 24);
+        assert_eq!(resized.height, 20);
+        assert_eq!(resized.rgba_pixels.len(), 24 * 20 * 4);
+        assert!(resized.rgba_pixels.iter().all(|&b| b == 0));
+
+        // Exceeding max_canvas_ops_per_frame fails closed with CANVAS_OPS_PER_FRAME.
+        for _ in 0..limits.max_canvas_ops_per_frame {
+            doc.step_canvas_op(canvas).expect("within op cap");
+        }
+        let err = doc.step_canvas_op(canvas).expect_err("op cap exceeded");
+        assert_eq!(err.code, LimitKind::CanvasOpsPerFrame.as_str());
     }
 }

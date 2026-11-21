@@ -1,0 +1,25 @@
+<!doctype html>
+<html>
+<head>
+  <style>
+    body { margin: 0; background-color: #ffffff; }
+    #panel {
+      height: 50px;
+      background-color: #ef4444;
+      color: #ffffff;
+    }
+  </style>
+</head>
+<body>
+  <div id="panel">init</div>
+  <script>
+    const raw = JSON.stringify({ w: 96, tag: "JSON:16" });
+    const obj = JSON.parse(raw);
+    const bonus = Math.round(Math.sqrt(49) + Math.pow(3, 2));
+    const el = document.getElementById("panel");
+    el.style.width = String(obj.w + bonus) + "px";
+    el.style.backgroundColor = "#0f766e";
+    el.textContent = obj.tag;
+  </script>
+</body>
+</html>

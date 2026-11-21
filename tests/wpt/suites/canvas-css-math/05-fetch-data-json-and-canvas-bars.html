@@ -1,0 +1,24 @@
+<!doctype html>
+<html>
+<head>
+  <style>
+    body { margin: 0; background-color: #ffffff; }
+    canvas { display: block; }
+  </style>
+</head>
+<body>
+  <canvas id="bars" width="180" height="60"></canvas>
+  <script>
+    const ctx = document.getElementById("bars").getContext("2d");
+    fetch("data:application/json,%7B%22a%22%3A64%2C%22b%22%3A110%7D").then((res) => {
+      const cfg = res.json();
+      ctx.fillStyle = "#e2e8f0";
+      ctx.fillRect(0, 0, 180, 60);
+      ctx.fillStyle = "#2563eb";
+      ctx.fillRect(10, 10, cfg.a, 16);
+      ctx.fillStyle = "#16a34a";
+      ctx.fillRect(10, 34, cfg.b, 16);
+    });
+  </script>
+</body>
+</html>

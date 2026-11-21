@@ -388,6 +388,7 @@ pub fn layout_with_state(
     let box_scroll_offsets = compute_scroll_offsets(&internal_tree);
     let (parent_boxes, clip_boxes) = compute_clip_metadata(&internal_tree);
     let display_list = emit_display_list(
+        doc,
         &internal_tree,
         font,
         images,

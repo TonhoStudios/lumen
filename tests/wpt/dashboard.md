@@ -1,6 +1,6 @@
-# Lumen WPT Non-JS Reftest Conformance Dashboard (`v0.7.0`)
+# Lumen WPT Non-JS Reftest Conformance Dashboard (`v0.8.0`)
 
-- **Overall Pass Rate:** `35/35` (`100.00%`)
+- **Overall Pass Rate:** `40/40` (`100.00%`)
 - **Viewport:** `400x300` RGBA8 deterministic CPU rasterization
 
 ## Pass Rate by Specification Area
@@ -14,6 +14,7 @@
 | `css/selectors` | 5 | 5 | `100.00%` |
 | `css/media-vars` | 5 | 5 | `100.00%` |
 | `dom/nodes` | 5 | 5 | `100.00%` |
+| `css/canvas-math` | 5 | 5 | `100.00%` |
 
 ## Individual Cases
 
@@ -54,3 +55,8 @@
 | `dom/nodes` | `03-query-selector-all-iteration` | PASS | 0 / 120000 | `0x63307a154c6b41dd` | `0x63307a154c6b41dd` |
 | `dom/nodes` | `04-create-element-and-append-child` | PASS | 0 / 120000 | `0x07334c9a235f1d38` | `0x07334c9a235f1d38` |
 | `dom/nodes` | `05-script-fuel-limit-recovery` | PASS | 0 / 120000 | `0xbf62c1ff8b853e09` | `0xbf62c1ff8b853e09` |
+| `css/canvas-math` | `01-css-calc-and-min-max-clamp` | PASS | 0 / 120000 | `0xc31b4b19e28067a5` | `0xc31b4b19e28067a5` |
+| `css/canvas-math` | `02-css-linear-gradient-horizontal-and-vertical` | PASS | 0 / 120000 | `0x1aa615a19a564345` | `0x1aa615a19a564345` |
+| `css/canvas-math` | `03-canvas-2d-fill-stroke-and-clear-rect` | PASS | 0 / 120000 | `0xc1b2c74319f9fe9d` | `0xc1b2c74319f9fe9d` |
+| `css/canvas-math` | `04-json-parse-stringify-and-dom-render` | PASS | 0 / 120000 | `0xc6515c050228f485` | `0xc6515c050228f485` |
+| `css/canvas-math` | `05-fetch-data-json-and-canvas-bars` | PASS | 0 / 120000 | `0xfb638b2bc8123fc5` | `0xfb638b2bc8123fc5` |

@@ -74,14 +74,18 @@ O Lumen trata todas as entradas de documentos, folhas de estilos, scripts, fonte
 | `max_css_var_depth` | `CSS_VAR_DEPTH` | `16` | `8` |
 | `max_pending_timers` | `PENDING_TIMERS` | `256` | `32` |
 | `max_compositor_tiles` | `COMPOSITOR_TILES` | `4.096` | `256` |
+| `max_css_math_depth` | `CSS_MATH_DEPTH` | `16` | `8` |
+| `max_canvas_elements` | `CANVAS_ELEMENTS` | `64` | `8` |
+| `max_canvas_ops_per_frame` | `CANVAS_OPS_PER_FRAME` | `10.000` | `512` |
+| `max_json_depth` | `JSON_DEPTH` | `32` | `8` |
 
 - `ResourceLimits::validate_framebuffer_dimensions(width, height)` usa multiplicação verificada (`checked_mul`) antes de validar `max_framebuffer_bytes`, evitando que dimensões forjadas causem overflow em `usize`.
 - `ResourceLimits::validate_image_dimensions(width, height)` rejeita dimensões nulas (`ImageWidth` / `ImageHeight`), valida contra `max_image_width` e `max_image_height` e checa `width * height * 4` via `checked_mul` contra `max_image_bytes` antes de alocar buffers RGBA de imagem.
 - `BudgetCounter` rastreia o consumo incremental (como `LayoutSteps`, `GridTracks`, `AccessibilityNodes`, `ScriptSteps`, cabeçalhos/corpos HTTP e subrecursos de documento) com `saturating_add`, retornando `LimitViolation` sem overflow e sem avançar o estado além do teto.
 - `max_grid_tracks` limita definições de trilhas CSS Grid por eixo (`grid-template-columns` / `grid-template-rows`), `max_accessibility_nodes` limita os nós semânticos exportados por `build_accessibility_tree` e `max_form_text_bytes` limita buffers UTF-8 em controles interativos de formulário e edições via `HostToContent::TextInput`.
 - `max_worker_restarts` limita reinicializações automáticas de workers em sandbox após quedas no `SandboxSupervisor`, `worker_timeout_ms` limita inicialização e espera de quadros IPC e `max_sandbox_memory_bytes` limita os orçamentos dos workers isolados em conjunto com `set_sandbox_log_sink_enabled(false)`.
-- `max_script_bytes`, `max_script_steps`, `max_script_call_depth`, `max_script_heap_bytes` e `max_pending_timers` impõem tetos fail-closed de tamanho de código-fonte, passos de execução (fuel), profundidade de recursão/AST, alocações dinâmicas da VM e timers pendentes (`setTimeout`/`requestAnimationFrame`) em `lumen-script`.
-- `max_css_custom_properties` e `max_css_var_depth` limitam variáveis `--*` herdadas por elemento e ciclos/profundidade de `var()` em `lumen-css`, enquanto `max_compositor_tiles` limita a grade de tiles `64x64` alocada pelo `TileCompositor` em `lumen-raster-cpu`.
+- `max_script_bytes`, `max_script_steps`, `max_script_call_depth`, `max_script_heap_bytes`, `max_pending_timers` e `max_json_depth` impõem tetos fail-closed de tamanho de código-fonte, passos de execução (fuel), profundidade de recursão/AST, alocações dinâmicas da VM, timers pendentes (`setTimeout`/`requestAnimationFrame`) e profundidade em `JSON.parse`/`JSON.stringify` em `lumen-script`, enquanto `fetch()` em scripts aplica `UrlBytes`, `HttpBodyBytes`, `SubresourcesPerDocument` e isolamento sanitizado de origem/esquema (`FETCH_ORIGIN_DENIED`, `FETCH_NOT_FOUND`, `FETCH_INVALID_DATA_URL`).
+- `max_css_custom_properties`, `max_css_var_depth` e `max_css_math_depth` limitam variáveis `--*` herdadas por elemento, expansão recursiva `var()` e aninhamento de `calc()`/`min()`/`max()`/`clamp()` em `lumen-css`, enquanto `max_canvas_elements` / `max_canvas_ops_per_frame` limitam superfícies `<canvas>` (`CanvasSurface`) e `max_compositor_tiles` limita a grade de tiles `64x64` alocada pelo `TileCompositor` em `lumen-raster-cpu`.
 - `max_http_body_bytes` limita tanto payloads HTTP comprimidos brutos quanto os bytes descomprimidos via `gzip`/`deflate` em `lumen-net`.
 
 ---
