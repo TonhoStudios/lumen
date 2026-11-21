@@ -30,7 +30,7 @@ a {
     color: #0066cc;
 }
 
-img, canvas {
+img, canvas, svg {
     display: inline-block;
 }
 

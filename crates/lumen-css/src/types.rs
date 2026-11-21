@@ -254,6 +254,47 @@ pub struct LinearGradient {
     pub stops: Vec<GradientStop>,
 }
 
+/// A 2D CSS transform representing translation and scaling.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CssTransform2D {
+    pub translate_x: f32,
+    pub translate_y: f32,
+    pub scale_x: f32,
+    pub scale_y: f32,
+}
+
+impl CssTransform2D {
+    /// The identity 2D transform (`translate(0, 0) scale(1, 1)`).
+    pub const IDENTITY: Self = Self {
+        translate_x: 0.0,
+        translate_y: 0.0,
+        scale_x: 1.0,
+        scale_y: 1.0,
+    };
+
+    /// Returns `true` when this transform has no translation or scaling effect.
+    #[must_use]
+    pub fn is_identity(self) -> bool {
+        self.translate_x == 0.0
+            && self.translate_y == 0.0
+            && self.scale_x == 1.0
+            && self.scale_y == 1.0
+    }
+}
+
+impl Default for CssTransform2D {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+/// A parsed CSS `transition` specification for a single property.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CssTransitionSpec {
+    pub property: String,
+    pub duration_ms: u64,
+}
+
 /// Fully cascaded and resolved computed style for a DOM node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComputedStyle {
@@ -299,6 +340,8 @@ pub struct ComputedStyle {
     pub grid_template_rows: Vec<GridTrackSize>,
     pub grid_column_span: u16,
     pub grid_row_span: u16,
+    pub transform: CssTransform2D,
+    pub transitions: Vec<CssTransitionSpec>,
 }
 
 impl Default for ComputedStyle {
@@ -346,6 +389,8 @@ impl Default for ComputedStyle {
             grid_template_rows: Vec::new(),
             grid_column_span: 1,
             grid_row_span: 1,
+            transform: CssTransform2D::IDENTITY,
+            transitions: Vec::new(),
         }
     }
 }

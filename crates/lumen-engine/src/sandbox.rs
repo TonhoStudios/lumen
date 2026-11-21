@@ -407,6 +407,22 @@ fn render_worker_display_list(
     let mut html_out = parse_html(html, limits)?;
     let mut warnings = html_out.warnings;
 
+    let empty_ext = std::collections::HashMap::new();
+    let empty_images = std::collections::HashMap::new();
+    let css_state = InteractionState::default();
+    let layout_state = LayoutInteractionState::default();
+    crate::precompute_layout_rects_if_needed(
+        &mut html_out.document,
+        &empty_ext,
+        &empty_images,
+        scroll,
+        &css_state,
+        &layout_state,
+        vp_width,
+        vp_height,
+        limits,
+    )?;
+
     let (_script_ctx, script_warnings) =
         lumen_script::execute_document_scripts(&mut html_out.document, limits);
     warnings.extend(script_warnings);
@@ -423,11 +439,8 @@ fn render_worker_display_list(
         }
     }
 
-    let css_state = InteractionState::default();
     let styles = compute_styles_with_state(&html_out.document, &stylesheets, &css_state, limits)?;
     let font = cached_builtin_font();
-    let empty_images = std::collections::HashMap::new();
-    let layout_state = LayoutInteractionState::default();
     let (layout_tree, display_list) = layout_with_state(
         &html_out.document,
         &styles,
@@ -439,6 +452,7 @@ fn render_worker_display_list(
         &layout_state,
         limits,
     )?;
+    crate::populate_document_layout_rects(&mut html_out.document, &layout_tree);
 
     let estimated = (html.len()
         + html_out.document.node_count() * 64

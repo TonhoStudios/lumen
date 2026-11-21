@@ -333,4 +333,63 @@ mod tests {
             vec!["/img/hero.png".to_string(), "nested.webp".to_string()]
         );
     }
+
+    #[test]
+    fn parses_inline_svg_shape_elements_as_void_siblings() {
+        let html = concat!(
+            "<svg width=\"100\" height=\"60\">",
+            "<rect width=\"40\" height=\"20\"/>",
+            "<circle cx=\"50\" cy=\"30\" r=\"10\"/>",
+            "<path d=\"M 0 0 L 10 10 Z\"/>",
+            "</svg>",
+            "<svg>",
+            "<rect width=\"10\" height=\"10\"></rect>",
+            "<line x1=\"0\" y1=\"0\" x2=\"10\" y2=\"10\"></line>",
+            "<polyline points=\"0,0 5,5\"></polyline>",
+            "<polygon points=\"0,0 5,0 5,5\"></polygon>",
+            "</svg>",
+            "<p>after</p>",
+        );
+
+        let out = parse_html(html, &ResourceLimits::default()).expect("parse inline svg");
+        assert!(out.warnings.is_empty());
+
+        let body_id = out.document.elements_by_tag_name("body")[0];
+        let body_children = out.document.children(body_id);
+        let body_tags: Vec<Option<&str>> = body_children
+            .iter()
+            .map(|&id| out.document.tag_name(id))
+            .collect();
+        assert_eq!(body_tags, vec![Some("svg"), Some("svg"), Some("p")]);
+
+        let first_svg = body_children[0];
+        let first_children = out.document.children(first_svg);
+        let first_tags: Vec<Option<&str>> = first_children
+            .iter()
+            .map(|&id| out.document.tag_name(id))
+            .collect();
+        assert_eq!(first_tags, vec![Some("rect"), Some("circle"), Some("path")]);
+        for shape_id in first_children {
+            assert!(out.document.children(shape_id).is_empty());
+        }
+
+        let second_svg = body_children[1];
+        let second_children = out.document.children(second_svg);
+        let second_tags: Vec<Option<&str>> = second_children
+            .iter()
+            .map(|&id| out.document.tag_name(id))
+            .collect();
+        assert_eq!(
+            second_tags,
+            vec![
+                Some("rect"),
+                Some("line"),
+                Some("polyline"),
+                Some("polygon"),
+            ]
+        );
+        for shape_id in second_children {
+            assert!(out.document.children(shape_id).is_empty());
+        }
+    }
 }

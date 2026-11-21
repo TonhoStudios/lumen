@@ -1,11 +1,11 @@
 {
-  "engine_version": "0.8.0",
+  "engine_version": "0.9.0",
   "viewport": {
     "width": 400,
     "height": 300
   },
-  "total_passed": 40,
-  "total_cases": 40,
+  "total_passed": 45,
+  "total_cases": 45,
   "overall_pass_rate_percent": 100.00,
   "areas": [
     {
@@ -52,6 +52,12 @@
     },
     {
       "area": "css/canvas-math",
+      "passed": 5,
+      "total": 5,
+      "pass_rate_percent": 100.00
+    },
+    {
+      "area": "svg/transforms-storage",
       "passed": 5,
       "total": 5,
       "pass_rate_percent": 100.00
@@ -417,6 +423,51 @@
       "total_pixels": 120000,
       "test_hash": "0xfb638b2bc8123fc5",
       "ref_hash": "0xfb638b2bc8123fc5"
+    },
+    {
+      "area": "svg/transforms-storage",
+      "name": "01-inline-svg-rect-and-viewbox",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0xb44491f92891ee95",
+      "ref_hash": "0xb44491f92891ee95"
+    },
+    {
+      "area": "svg/transforms-storage",
+      "name": "02-inline-svg-path-and-polygon",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0x910d26b4d16493f5",
+      "ref_hash": "0x910d26b4d16493f5"
+    },
+    {
+      "area": "svg/transforms-storage",
+      "name": "03-css-transform-translate-and-scale",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0x11589f22a9a26145",
+      "ref_hash": "0x11589f22a9a26145"
+    },
+    {
+      "area": "svg/transforms-storage",
+      "name": "04-script-localstorage-and-dataset",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0xcbda0853732fcc65",
+      "ref_hash": "0xcbda0853732fcc65"
+    },
+    {
+      "area": "svg/transforms-storage",
+      "name": "05-script-bounding-client-rect-and-children",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0xc0c6ff9c02c0b595",
+      "ref_hash": "0xc0c6ff9c02c0b595"
     }
   ]
 }

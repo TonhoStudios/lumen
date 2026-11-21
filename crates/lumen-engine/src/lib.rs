@@ -13,8 +13,8 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use lumen_css::{
-    compute_styles_with_state, parse_stylesheet_with_media,
-    InteractionState as CssInteractionState, MediaContext,
+    compute_styles_with_state, parse_stylesheet_with_media, ComputedStyle,
+    InteractionState as CssInteractionState, MediaContext, Stylesheet,
 };
 use lumen_display::{DisplayList, Framebuffer, PaintBackend};
 use lumen_dom::{Document, StylesheetSource};
@@ -197,27 +197,40 @@ struct FramePipelineData {
     ipc_frame_bytes: usize,
 }
 
+/// Records each laid-out box's `border_rect` onto `doc` so DOM geometry queries
+/// (`getBoundingClientRect()`) observe live laid-out coordinates.
+pub(crate) fn populate_document_layout_rects(doc: &mut Document, layout_tree: &LayoutTree) {
+    doc.clear_layout_rects();
+    for lbox in &layout_tree.boxes {
+        if let Some(node_id) = lbox.node_id {
+            let r = lbox.geometry.border_rect;
+            doc.set_layout_rect(node_id, r.x, r.y, r.width, r.height);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn layout_and_transfer_display_list(
+pub(crate) fn compute_document_styles(
     doc: &Document,
-    precollected_sources: Option<Vec<StylesheetSource>>,
+    precollected_sources: Option<&[StylesheetSource]>,
     external_stylesheets: &HashMap<String, String>,
-    images: &HashMap<String, LayoutImage>,
-    mut warnings: Vec<LumenError>,
-    scroll: ViewportScroll,
     css_state: &CssInteractionState,
-    layout_state: &LayoutInteractionState,
     vp_width: u32,
     vp_height: u32,
-    options: &RenderOptions,
-    content: &OsIpcChannel<ContentToHost, HostToContent>,
-    host: &OsIpcChannel<HostToContent, ContentToHost>,
-) -> Result<FramePipelineData, LumenError> {
+    limits: &ResourceLimits,
+    warnings: &mut Vec<LumenError>,
+) -> Result<(Vec<ComputedStyle>, Vec<Stylesheet>), LumenError> {
     let media = MediaContext::new(vp_width, vp_height);
-    let stylesheet_sources =
-        precollected_sources.unwrap_or_else(|| doc.collect_stylesheet_sources());
+    let owned_sources;
+    let stylesheet_sources = match precollected_sources {
+        Some(sources) => sources,
+        None => {
+            owned_sources = doc.collect_stylesheet_sources();
+            &owned_sources
+        }
+    };
     let mut stylesheets = Vec::with_capacity(stylesheet_sources.len());
-    for source in &stylesheet_sources {
+    for source in stylesheet_sources {
         let css_opt = match source {
             StylesheetSource::Inline(css_src) => Some(css_src.as_str()),
             StylesheetSource::ExternalHref(href) => {
@@ -225,18 +238,114 @@ fn layout_and_transfer_display_list(
             }
         };
         if let Some(css_src) = css_opt {
-            match parse_stylesheet_with_media(css_src, &media, &options.limits) {
+            match parse_stylesheet_with_media(css_src, &media, limits) {
                 Ok(sheet) => stylesheets.push(sheet),
                 Err(err) => warnings.push(err),
             }
         }
     }
 
-    let styles = compute_styles_with_state(doc, &stylesheets, css_state, &options.limits)?;
+    let styles = compute_styles_with_state(doc, &stylesheets, css_state, limits)?;
+    Ok((styles, stylesheets))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn precompute_layout_rects_if_needed(
+    doc: &mut Document,
+    external_stylesheets: &HashMap<String, String>,
+    images: &HashMap<String, LayoutImage>,
+    scroll: ViewportScroll,
+    css_state: &CssInteractionState,
+    layout_state: &LayoutInteractionState,
+    vp_width: u32,
+    vp_height: u32,
+    limits: &ResourceLimits,
+) -> Result<(), LumenError> {
+    let scripts = doc.collect_script_texts();
+    if !scripts.iter().any(|s| s.contains("getBoundingClientRect")) {
+        return Ok(());
+    }
+
+    let mut ignored_warnings = Vec::new();
+    let (styles, _stylesheets) = compute_document_styles(
+        doc,
+        None,
+        external_stylesheets,
+        css_state,
+        vp_width,
+        vp_height,
+        limits,
+        &mut ignored_warnings,
+    )?;
+    let font = cached_builtin_font();
+    let (pre_layout, _dl) = layout_with_state(
+        doc,
+        &styles,
+        font,
+        images,
+        vp_width,
+        vp_height,
+        scroll,
+        layout_state,
+        limits,
+    )?;
+    populate_document_layout_rects(doc, &pre_layout);
+    Ok(())
+}
+
+fn execute_document_scripts_with_storage(
+    doc: &mut Document,
+    origin: Option<&str>,
+    local_storage: Option<&HashMap<String, Vec<(String, String)>>>,
+    limits: &ResourceLimits,
+) -> (ScriptContext, Vec<LumenError>) {
+    if origin.is_none() && local_storage.is_none() {
+        return lumen_script::execute_document_scripts(doc, limits);
+    }
+
+    let scripts = doc.collect_script_texts();
+    let mut ctx = ScriptContext::new(*limits);
+    if let Some(orig) = origin {
+        ctx.set_origin(orig);
+    }
+    if let Some(snap) = local_storage {
+        ctx.set_local_storage_snapshot(snap.clone());
+    }
+    if scripts.is_empty() {
+        return (ctx, Vec::new());
+    }
+    let mut warnings = Vec::new();
+    for source in scripts {
+        if let Err(err) = ctx.eval_script(doc, &source) {
+            warnings.push(err);
+        }
+    }
+    if ctx.pending_timer_count() > 0 {
+        if let Err(err) = ctx.tick_timers(doc, 0) {
+            warnings.push(err);
+        }
+    }
+    (ctx, warnings)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn layout_and_transfer_display_list_with_styles(
+    doc: &Document,
+    styles: &[ComputedStyle],
+    images: &HashMap<String, LayoutImage>,
+    warnings: Vec<LumenError>,
+    scroll: ViewportScroll,
+    layout_state: &LayoutInteractionState,
+    vp_width: u32,
+    vp_height: u32,
+    options: &RenderOptions,
+    content: &OsIpcChannel<ContentToHost, HostToContent>,
+    host: &OsIpcChannel<HostToContent, ContentToHost>,
+) -> Result<FramePipelineData, LumenError> {
     let font = cached_builtin_font();
     let (layout_tree, display_list) = layout_with_state(
         doc,
-        &styles,
+        styles,
         font,
         images,
         vp_width,
@@ -332,6 +441,14 @@ pub(crate) fn render_document_pipeline_with_state(
     )
 }
 
+pub(crate) struct PipelineRenderResult {
+    pub output: RenderOutput,
+    pub document: Document,
+    pub script_ctx: ScriptContext,
+    pub styles: Vec<ComputedStyle>,
+    pub stylesheets: Vec<Stylesheet>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_document_pipeline_with_backend<B: PaintBackend>(
     html: &str,
@@ -345,10 +462,42 @@ pub(crate) fn render_document_pipeline_with_backend<B: PaintBackend>(
     include_png: bool,
     backend: &mut B,
 ) -> Result<(RenderOutput, Document, ScriptContext), LumenError> {
+    let res = render_document_pipeline_with_backend_and_storage(
+        html,
+        external_stylesheets,
+        images,
+        extra_warnings,
+        scroll,
+        css_state,
+        layout_state,
+        None,
+        None,
+        options,
+        include_png,
+        backend,
+    )?;
+    Ok((res.output, res.document, res.script_ctx))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_document_pipeline_with_backend_and_storage<B: PaintBackend>(
+    html: &str,
+    external_stylesheets: &HashMap<String, String>,
+    images: &HashMap<String, LayoutImage>,
+    extra_warnings: &[LumenError],
+    scroll: ViewportScroll,
+    css_state: &CssInteractionState,
+    layout_state: &LayoutInteractionState,
+    origin: Option<&str>,
+    local_storage: Option<&HashMap<String, Vec<(String, String)>>>,
+    options: &RenderOptions,
+    include_png: bool,
+    backend: &mut B,
+) -> Result<PipelineRenderResult, LumenError> {
     let start = Instant::now();
     validate_render_options(options)?;
 
-    let (parsed_doc, script_ctx, frame) =
+    let (parsed_doc, script_ctx, frame, styles, stylesheets) =
         with_content_os_ipc_pair(options.limits, |host, content| {
             host.send(&HostToContent::LoadDocument {
                 html: html.to_string(),
@@ -376,22 +525,47 @@ pub(crate) fn render_document_pipeline_with_backend<B: PaintBackend>(
             let mut warnings = html_out.warnings;
             warnings.extend(extra_warnings.iter().cloned());
 
-            let (mut script_ctx, script_warnings) =
-                lumen_script::execute_document_scripts(&mut html_out.document, &options.limits);
+            precompute_layout_rects_if_needed(
+                &mut html_out.document,
+                external_stylesheets,
+                images,
+                scroll,
+                css_state,
+                layout_state,
+                vp_width,
+                vp_height,
+                &options.limits,
+            )?;
+
+            let (mut script_ctx, script_warnings) = execute_document_scripts_with_storage(
+                &mut html_out.document,
+                origin,
+                local_storage,
+                &options.limits,
+            );
             warnings.extend(script_warnings);
 
             let precollected_sources =
                 (!script_ctx.dom_mutated()).then_some(html_out.stylesheet_sources);
             script_ctx.clear_dom_mutated();
 
-            let frame = layout_and_transfer_display_list(
+            let (styles, stylesheets) = compute_document_styles(
                 &html_out.document,
-                precollected_sources,
+                precollected_sources.as_deref(),
                 external_stylesheets,
+                css_state,
+                vp_width,
+                vp_height,
+                &options.limits,
+                &mut warnings,
+            )?;
+
+            let frame = layout_and_transfer_display_list_with_styles(
+                &html_out.document,
+                &styles,
                 images,
                 warnings,
                 scroll,
-                css_state,
                 layout_state,
                 vp_width,
                 vp_height,
@@ -399,16 +573,57 @@ pub(crate) fn render_document_pipeline_with_backend<B: PaintBackend>(
                 content,
                 host,
             )?;
+            populate_document_layout_rects(&mut html_out.document, &frame.layout_tree);
 
-            Ok((html_out.document, script_ctx, frame))
+            Ok((html_out.document, script_ctx, frame, styles, stylesheets))
         })?;
 
     let output = finalize_render_output_with_backend(start, frame, options, include_png, backend)?;
 
-    Ok((output, parsed_doc, script_ctx))
+    Ok(PipelineRenderResult {
+        output,
+        document: parsed_doc,
+        script_ctx,
+        styles,
+        stylesheets,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn render_existing_document_with_backend_and_styles<B: PaintBackend>(
+    doc: &Document,
+    styles: &[ComputedStyle],
+    images: &HashMap<String, LayoutImage>,
+    base_warnings: &[LumenError],
+    scroll: ViewportScroll,
+    layout_state: &LayoutInteractionState,
+    options: &RenderOptions,
+    include_png: bool,
+    backend: &mut B,
+) -> Result<RenderOutput, LumenError> {
+    let start = Instant::now();
+    validate_render_options(options)?;
+
+    let frame = with_content_os_ipc_pair(options.limits, |host, content| {
+        layout_and_transfer_display_list_with_styles(
+            doc,
+            styles,
+            images,
+            base_warnings.to_vec(),
+            scroll,
+            layout_state,
+            options.width,
+            options.height,
+            options,
+            content,
+            host,
+        )
+    })?;
+
+    finalize_render_output_with_backend(start, frame, options, include_png, backend)
+}
+
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) fn render_existing_document_with_backend<B: PaintBackend>(
     doc: &Document,
     external_stylesheets: &HashMap<String, String>,
@@ -421,28 +636,28 @@ pub(crate) fn render_existing_document_with_backend<B: PaintBackend>(
     include_png: bool,
     backend: &mut B,
 ) -> Result<RenderOutput, LumenError> {
-    let start = Instant::now();
-    validate_render_options(options)?;
-
-    let frame = with_content_os_ipc_pair(options.limits, |host, content| {
-        layout_and_transfer_display_list(
-            doc,
-            None,
-            external_stylesheets,
-            images,
-            base_warnings.to_vec(),
-            scroll,
-            css_state,
-            layout_state,
-            options.width,
-            options.height,
-            options,
-            content,
-            host,
-        )
-    })?;
-
-    finalize_render_output_with_backend(start, frame, options, include_png, backend)
+    let mut warnings = base_warnings.to_vec();
+    let (styles, _stylesheets) = compute_document_styles(
+        doc,
+        None,
+        external_stylesheets,
+        css_state,
+        options.width,
+        options.height,
+        &options.limits,
+        &mut warnings,
+    )?;
+    render_existing_document_with_backend_and_styles(
+        doc,
+        &styles,
+        images,
+        &warnings,
+        scroll,
+        layout_state,
+        options,
+        include_png,
+        backend,
+    )
 }
 
 /// Computes the deterministic 64-bit FNV-1a hash of `bytes`.

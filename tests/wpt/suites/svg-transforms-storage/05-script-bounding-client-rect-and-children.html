@@ -1,0 +1,32 @@
+<!doctype html>
+<html>
+<head>
+  <style>
+    body { margin: 0; background-color: #ffffff; }
+    #wrap { width: 240px; padding: 10px; background-color: #f1f5f9; }
+    #first { width: 80px; height: 40px; background-color: #ef4444; }
+    #second { width: 60px; height: 30px; background-color: #0ea5e9; }
+    #probe { position: absolute; background-color: #16a34a; width: 10px; height: 10px; }
+  </style>
+</head>
+<body>
+  <div id="wrap">
+    <div id="first"></div>
+    <div id="second"></div>
+  </div>
+  <div id="probe"></div>
+  <script>
+    const wrap = document.getElementById("wrap");
+    const first = wrap.firstElementChild;
+    const second = wrap.lastElementChild;
+    const probe = document.getElementById("probe");
+    if (wrap.children.length === 2 && first.parentElement === wrap) {
+      const r = second.getBoundingClientRect();
+      probe.style.left = `${r.right + 10}px`;
+      probe.style.top = `${r.top}px`;
+      probe.style.width = `${r.width}px`;
+      probe.style.height = `${r.height}px`;
+    }
+  </script>
+</body>
+</html>

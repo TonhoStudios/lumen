@@ -119,6 +119,16 @@ pub struct ResourceLimits {
     pub max_canvas_ops_per_frame: usize,
     /// Maximum nesting depth allowed in `JSON.parse()` and `JSON.stringify()`.
     pub max_json_depth: usize,
+    /// Maximum inline `<svg>` root elements rasterized per document.
+    pub max_svg_elements: usize,
+    /// Maximum path/shape command segments parsed per inline `<svg>` element.
+    pub max_svg_path_segments: usize,
+    /// Maximum concurrent active CSS transitions tracked by a session.
+    pub max_active_transitions: usize,
+    /// Maximum entries stored per origin in `localStorage` / `sessionStorage`.
+    pub max_storage_entries: usize,
+    /// Maximum cumulative UTF-8 key+value bytes stored per origin in Web Storage.
+    pub max_storage_bytes: usize,
 }
 
 impl Default for ResourceLimits {
@@ -179,6 +189,11 @@ impl Default for ResourceLimits {
             max_canvas_elements: 64,
             max_canvas_ops_per_frame: 10_000,
             max_json_depth: 32,
+            max_svg_elements: 64,
+            max_svg_path_segments: 4_096,
+            max_active_transitions: 128,
+            max_storage_entries: 256,
+            max_storage_bytes: 512 * 1024,
         }
     }
 }
@@ -243,6 +258,11 @@ impl ResourceLimits {
             max_canvas_elements: 8,
             max_canvas_ops_per_frame: 512,
             max_json_depth: 8,
+            max_svg_elements: 8,
+            max_svg_path_segments: 256,
+            max_active_transitions: 16,
+            max_storage_entries: 32,
+            max_storage_bytes: 16 * 1024,
         }
     }
 
@@ -384,6 +404,11 @@ pub enum LimitKind {
     CanvasElements,
     CanvasOpsPerFrame,
     JsonDepth,
+    SvgElements,
+    SvgPathSegments,
+    ActiveTransitions,
+    StorageEntries,
+    StorageBytes,
 }
 
 impl LimitKind {
@@ -443,6 +468,11 @@ impl LimitKind {
             Self::CanvasElements => "CANVAS_ELEMENTS",
             Self::CanvasOpsPerFrame => "CANVAS_OPS_PER_FRAME",
             Self::JsonDepth => "JSON_DEPTH",
+            Self::SvgElements => "SVG_ELEMENTS",
+            Self::SvgPathSegments => "SVG_PATH_SEGMENTS",
+            Self::ActiveTransitions => "ACTIVE_TRANSITIONS",
+            Self::StorageEntries => "STORAGE_ENTRIES",
+            Self::StorageBytes => "STORAGE_BYTES",
         }
     }
 }
@@ -676,11 +706,33 @@ mod tests {
             LimitKind::CanvasElements,
             LimitKind::CanvasOpsPerFrame,
             LimitKind::JsonDepth,
+            LimitKind::SvgElements,
+            LimitKind::SvgPathSegments,
+            LimitKind::ActiveTransitions,
+            LimitKind::StorageEntries,
+            LimitKind::StorageBytes,
         ];
         for kind in kinds {
             assert!(!kind.as_str().is_empty());
             assert_eq!(kind.to_string(), kind.as_str());
         }
+    }
+
+    #[test]
+    fn milestone9_svg_transition_and_storage_limits_match_contract() {
+        let def = ResourceLimits::default();
+        assert_eq!(def.max_svg_elements, 64);
+        assert_eq!(def.max_svg_path_segments, 4_096);
+        assert_eq!(def.max_active_transitions, 128);
+        assert_eq!(def.max_storage_entries, 256);
+        assert_eq!(def.max_storage_bytes, 512 * 1024);
+
+        let strict = ResourceLimits::strict_for_tests();
+        assert_eq!(strict.max_svg_elements, 8);
+        assert_eq!(strict.max_svg_path_segments, 256);
+        assert_eq!(strict.max_active_transitions, 16);
+        assert_eq!(strict.max_storage_entries, 32);
+        assert_eq!(strict.max_storage_bytes, 16 * 1024);
     }
 
     #[test]

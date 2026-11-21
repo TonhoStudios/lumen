@@ -9,15 +9,16 @@ use lumen_error::{ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, LimitKind, LimitViolation, ResourceLimits};
 
 use crate::parser::{
-    check_css_math_depth, parse_color, parse_f32_finite, parse_inline_declarations, parse_length,
-    parse_linear_gradient, record_unknown_property, split_top_level_whitespace, ColorValue,
-    CssLength,
+    check_css_math_depth, find_matching_paren, parse_color, parse_f32_finite,
+    parse_inline_declarations, parse_length, parse_linear_gradient, parse_transform,
+    parse_transition_duration_list, parse_transition_property_list, parse_transition_shorthand,
+    record_unknown_property, split_top_level_whitespace, ColorValue, CssLength, TransformOp,
 };
 use crate::selectors::{DomView, InteractionState};
 use crate::types::{
-    AlignItems, AutoEdges, BoxSizing, ColorRgba, ComputedStyle, CornerRadii, Declaration,
-    Dimension, Display, Edges, FlexDirection, FlexWrap, GridTrackSize, JustifyContent, Overflow,
-    Position, Specificity, Stylesheet, TextAlign,
+    AlignItems, AutoEdges, BoxSizing, ColorRgba, ComputedStyle, CornerRadii, CssTransform2D,
+    CssTransitionSpec, Declaration, Dimension, Display, Edges, FlexDirection, FlexWrap,
+    GridTrackSize, JustifyContent, Overflow, Position, Specificity, Stylesheet, TextAlign,
 };
 use crate::ua::default_ua_stylesheet;
 
@@ -181,6 +182,28 @@ enum BackgroundGradientValue {
     Gradient(String),
 }
 
+#[derive(Debug, Clone, PartialEq)]
+enum TransformValue {
+    Inherit,
+    Initial,
+    Ops(Vec<TransformOp>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TransitionPropertyValue {
+    Inherit,
+    Initial,
+    None,
+    Properties(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TransitionDurationValue {
+    Inherit,
+    Initial,
+    Durations(Vec<u64>),
+}
+
 type Winners = [Option<(Priority, CascadedValue)>; PROP_COUNT];
 
 struct CascadeWinners {
@@ -188,6 +211,9 @@ struct CascadeWinners {
     grid_template_columns: Option<(Priority, GridTracksValue)>,
     grid_template_rows: Option<(Priority, GridTracksValue)>,
     background_gradient: Option<(Priority, BackgroundGradientValue)>,
+    transform: Option<(Priority, TransformValue)>,
+    transition_property: Option<(Priority, TransitionPropertyValue)>,
+    transition_duration: Option<(Priority, TransitionDurationValue)>,
 }
 
 impl CascadeWinners {
@@ -197,7 +223,20 @@ impl CascadeWinners {
             grid_template_columns: None,
             grid_template_rows: None,
             background_gradient: None,
+            transform: None,
+            transition_property: None,
+            transition_duration: None,
         }
+    }
+}
+
+fn set_slot_winner<T>(slot: &mut Option<(Priority, T)>, priority: Priority, value: T) {
+    let should_replace = match slot {
+        Some((existing_prio, _)) => priority >= *existing_prio,
+        None => true,
+    };
+    if should_replace {
+        *slot = Some((priority, value));
     }
 }
 
@@ -206,24 +245,12 @@ fn set_background_gradient_winner(
     priority: Priority,
     value: BackgroundGradientValue,
 ) {
-    let should_replace = match slot {
-        Some((existing_prio, _)) => priority >= *existing_prio,
-        None => true,
-    };
-    if should_replace {
-        *slot = Some((priority, value));
-    }
+    set_slot_winner(slot, priority, value);
 }
 
 fn set_winner(winners: &mut Winners, prop: PropertyId, priority: Priority, value: CascadedValue) {
     let slot = &mut winners[prop as usize];
-    let should_replace = match slot {
-        Some((existing_prio, _)) => priority >= *existing_prio,
-        None => true,
-    };
-    if should_replace {
-        *slot = Some((priority, value));
-    }
+    set_slot_winner(slot, priority, value);
 }
 
 fn set_grid_tracks_winner(
@@ -231,13 +258,7 @@ fn set_grid_tracks_winner(
     priority: Priority,
     value: GridTracksValue,
 ) {
-    let should_replace = match slot {
-        Some((existing_prio, _)) => priority >= *existing_prio,
-        None => true,
-    };
-    if should_replace {
-        *slot = Some((priority, value));
-    }
+    set_slot_winner(slot, priority, value);
 }
 
 fn limit_error(violation: LimitViolation) -> LumenError {
@@ -338,20 +359,24 @@ pub(crate) fn compute_styles_view_with_state<D: DomView>(
             continue;
         }
 
+        let default_parent_style;
         let (parent_style, parent_lh, inherited_custom) = match dom.parent(node_id) {
             Some(pid) if D::index(pid) < node_count => {
                 let p_idx = D::index(pid);
                 (
-                    styles[p_idx].clone(),
+                    &styles[p_idx],
                     lh_specs[p_idx],
                     custom_props_per_node[p_idx].clone(),
                 )
             }
-            _ => (
-                ComputedStyle::default(),
-                LineHeightSpec::Normal,
-                HashMap::new(),
-            ),
+            _ => {
+                default_parent_style = ComputedStyle::default();
+                (
+                    &default_parent_style,
+                    LineHeightSpec::Normal,
+                    HashMap::new(),
+                )
+            }
         };
 
         let inline_decls = if let Some(inline_css) = dom.inline_style(node_id) {
@@ -449,7 +474,7 @@ pub(crate) fn compute_styles_view_with_state<D: DomView>(
         }
 
         let (computed, resolved_lh) =
-            resolve_element_style(&winners, &parent_style, parent_lh, root_font_size, max_span);
+            resolve_element_style(&winners, parent_style, parent_lh, root_font_size, max_span);
 
         if dom
             .tag_name(node_id)
@@ -661,38 +686,6 @@ fn find_var_call_start(s: &str, from: usize) -> Option<usize> {
             return Some(i);
         }
         i += 1;
-    }
-    None
-}
-
-fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut depth = 0usize;
-    let mut quote: Option<u8> = None;
-    let mut escaped = false;
-
-    for (idx, &b) in bytes.iter().enumerate().skip(open_idx) {
-        if let Some(q) = quote {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == q {
-                quote = None;
-            }
-            continue;
-        }
-        match b {
-            b'\'' | b'"' => quote = Some(b),
-            b'(' => depth += 1,
-            b')' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(idx);
-                }
-            }
-            _ => {}
-        }
     }
     None
 }
@@ -1221,7 +1214,118 @@ fn resolve_element_style(
         max_span,
     );
 
+    style.transform = resolve_transform_slot(
+        cascade_winners.transform.as_ref(),
+        parent.transform,
+        self_fs,
+        root_font_size,
+    );
+    style.transitions = resolve_transitions_slot(
+        cascade_winners.transition_property.as_ref(),
+        cascade_winners.transition_duration.as_ref(),
+        &parent.transitions,
+    );
+
     (style, lh_spec)
+}
+
+fn resolve_transform_slot(
+    slot: Option<&(Priority, TransformValue)>,
+    parent_transform: CssTransform2D,
+    self_fs: f32,
+    root_fs: f32,
+) -> CssTransform2D {
+    match slot {
+        Some((_, TransformValue::Inherit)) => parent_transform,
+        Some((_, TransformValue::Initial)) | None => CssTransform2D::IDENTITY,
+        Some((_, TransformValue::Ops(ops))) => {
+            let mut out = CssTransform2D::IDENTITY;
+            for &op in ops {
+                match op {
+                    TransformOp::Translate(lx, ly) => {
+                        let Some(tx) = lx.resolve_px(self_fs, root_fs) else {
+                            return CssTransform2D::IDENTITY;
+                        };
+                        let Some(ty) = ly.resolve_px(self_fs, root_fs) else {
+                            return CssTransform2D::IDENTITY;
+                        };
+                        out.translate_x += tx;
+                        out.translate_y += ty;
+                    }
+                    TransformOp::Scale(sx, sy) => {
+                        out.scale_x *= sx;
+                        out.scale_y *= sy;
+                    }
+                }
+            }
+            if out.translate_x.is_finite()
+                && out.translate_y.is_finite()
+                && out.scale_x.is_finite()
+                && out.scale_y.is_finite()
+            {
+                out
+            } else {
+                CssTransform2D::IDENTITY
+            }
+        }
+    }
+}
+
+fn resolve_transitions_slot(
+    prop_slot: Option<&(Priority, TransitionPropertyValue)>,
+    dur_slot: Option<&(Priority, TransitionDurationValue)>,
+    parent_transitions: &[CssTransitionSpec],
+) -> Vec<CssTransitionSpec> {
+    if prop_slot.is_none() && dur_slot.is_none() {
+        return Vec::new();
+    }
+
+    let props: Vec<String> = match prop_slot {
+        Some((_, TransitionPropertyValue::None)) => return Vec::new(),
+        Some((_, TransitionPropertyValue::Properties(list))) => {
+            if list.is_empty() {
+                return Vec::new();
+            }
+            list.clone()
+        }
+        Some((_, TransitionPropertyValue::Inherit)) => {
+            if parent_transitions.is_empty() {
+                return Vec::new();
+            }
+            parent_transitions
+                .iter()
+                .map(|t| t.property.clone())
+                .collect()
+        }
+        Some((_, TransitionPropertyValue::Initial)) | None => {
+            let has_active_duration = match dur_slot {
+                Some((_, TransitionDurationValue::Durations(_))) => true,
+                Some((_, TransitionDurationValue::Inherit)) => !parent_transitions.is_empty(),
+                _ => false,
+            };
+            if !has_active_duration {
+                return Vec::new();
+            }
+            vec!["all".to_string()]
+        }
+    };
+
+    let durations: Vec<u64> = match dur_slot {
+        Some((_, TransitionDurationValue::Durations(list))) if !list.is_empty() => list.clone(),
+        Some((_, TransitionDurationValue::Inherit)) if !parent_transitions.is_empty() => {
+            parent_transitions.iter().map(|t| t.duration_ms).collect()
+        }
+        _ => vec![0],
+    };
+
+    props
+        .into_iter()
+        .enumerate()
+        .map(|(idx, property)| CssTransitionSpec {
+            property,
+            duration_ms: durations[idx % durations.len()],
+        })
+        .collect()
 }
 
 fn resolve_grid_tracks_slot(
@@ -2009,6 +2113,62 @@ fn apply_declaration(
             }
         }
         "border-collapse" => {}
+        "transform" => {
+            if let Some(ops) = parse_transform(val) {
+                set_slot_winner(
+                    &mut cascade_winners.transform,
+                    priority,
+                    TransformValue::Ops(ops),
+                );
+            }
+        }
+        "transition" => {
+            if let Some(specs) = parse_transition_shorthand(val) {
+                if specs.is_empty() {
+                    set_slot_winner(
+                        &mut cascade_winners.transition_property,
+                        priority,
+                        TransitionPropertyValue::None,
+                    );
+                    set_slot_winner(
+                        &mut cascade_winners.transition_duration,
+                        priority,
+                        TransitionDurationValue::Initial,
+                    );
+                } else {
+                    let props = specs.iter().map(|s| s.property.clone()).collect();
+                    let durs = specs.iter().map(|s| s.duration_ms).collect();
+                    set_slot_winner(
+                        &mut cascade_winners.transition_property,
+                        priority,
+                        TransitionPropertyValue::Properties(props),
+                    );
+                    set_slot_winner(
+                        &mut cascade_winners.transition_duration,
+                        priority,
+                        TransitionDurationValue::Durations(durs),
+                    );
+                }
+            }
+        }
+        "transition-property" => {
+            if let Some(prop_opt) = parse_transition_property_list(val) {
+                let value = match prop_opt {
+                    Some(props) => TransitionPropertyValue::Properties(props),
+                    None => TransitionPropertyValue::None,
+                };
+                set_slot_winner(&mut cascade_winners.transition_property, priority, value);
+            }
+        }
+        "transition-duration" => {
+            if let Some(durs) = parse_transition_duration_list(val) {
+                set_slot_winner(
+                    &mut cascade_winners.transition_duration,
+                    priority,
+                    TransitionDurationValue::Durations(durs),
+                );
+            }
+        }
         other => {
             record_unknown_property(other, None);
         }
@@ -2259,6 +2419,45 @@ fn apply_keyword_to_property(
             set_winner(winners, PropertyId::GridRowEnd, priority, kw);
         }
         "border-collapse" => {}
+        "transform" => {
+            let val = if matches!(kw, CascadedValue::Inherit) {
+                TransformValue::Inherit
+            } else {
+                TransformValue::Initial
+            };
+            set_slot_winner(&mut cascade_winners.transform, priority, val);
+        }
+        "transition" => {
+            let (prop_val, dur_val) = if matches!(kw, CascadedValue::Inherit) {
+                (
+                    TransitionPropertyValue::Inherit,
+                    TransitionDurationValue::Inherit,
+                )
+            } else {
+                (
+                    TransitionPropertyValue::Initial,
+                    TransitionDurationValue::Initial,
+                )
+            };
+            set_slot_winner(&mut cascade_winners.transition_property, priority, prop_val);
+            set_slot_winner(&mut cascade_winners.transition_duration, priority, dur_val);
+        }
+        "transition-property" => {
+            let val = if matches!(kw, CascadedValue::Inherit) {
+                TransitionPropertyValue::Inherit
+            } else {
+                TransitionPropertyValue::Initial
+            };
+            set_slot_winner(&mut cascade_winners.transition_property, priority, val);
+        }
+        "transition-duration" => {
+            let val = if matches!(kw, CascadedValue::Inherit) {
+                TransitionDurationValue::Inherit
+            } else {
+                TransitionDurationValue::Initial
+            };
+            set_slot_winner(&mut cascade_winners.transition_duration, priority, val);
+        }
         _ => {}
     }
 }
@@ -3909,6 +4108,132 @@ mod tests {
         assert_approx(grad_b.stops[1].position, 0.5);
 
         assert_eq!(styled[deep.0 as usize].width, Dimension::Auto);
+        let medium_log =
+            std::fs::read_to_string(scope.path().join("medium.jsonl")).expect("medium.jsonl");
+        assert!(medium_log.contains("CSS_MATH_DEPTH"));
+    }
+
+    #[test]
+    fn resolves_transform_and_transition_cascade_and_math_limits() {
+        let scope = ScopedThreadLogDir::new_temp("css_transform_transition");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = Document::new(limits);
+        let root = doc.root();
+        let html = doc.create_element("html", &[]).unwrap();
+        let body = doc.create_element("body", &[]).unwrap();
+        let parent = doc.create_element("div", &[("id", "parent")]).unwrap();
+        let inherited = doc.create_element("div", &[("id", "inherited")]).unwrap();
+        let reset = doc.create_element("div", &[("id", "reset")]).unwrap();
+        let longhand = doc.create_element("div", &[("id", "longhand")]).unwrap();
+        let svg = doc.create_element("svg", &[]).unwrap();
+        let deep = doc.create_element("div", &[("id", "deep")]).unwrap();
+
+        doc.append_child(root, html).unwrap();
+        doc.append_child(html, body).unwrap();
+        doc.append_child(body, parent).unwrap();
+        doc.append_child(parent, inherited).unwrap();
+        doc.append_child(parent, reset).unwrap();
+        doc.append_child(body, longhand).unwrap();
+        doc.append_child(body, svg).unwrap();
+        doc.append_child(body, deep).unwrap();
+
+        let css = r#"
+            html { font-size: 10px; }
+            #parent {
+                font-size: 20px;
+                transform: translate(1em, 2rem) scale(2) translateX(5px) scaleX(0.5) scaleY(1.5) translateY(-4px);
+                transition: opacity 120ms, width 0.2s, all 100ms;
+            }
+            #inherited {
+                transform: inherit;
+                transition: inherit;
+            }
+            #reset {
+                transform: translateX(10px) scale(2);
+                transform: none;
+                transform: rotate(45deg);
+                transition: opacity 120ms;
+                transition: none;
+            }
+            #longhand {
+                font-size: 20px;
+                transform: translateX(calc(10px + 2em)) translateY(clamp(4px, 1rem, 20px));
+                transition-property: opacity, transform;
+                transition-duration: 150ms;
+            }
+            #deep {
+                transform: translateX(calc(calc(calc(calc(calc(calc(calc(calc(calc(10px))))))))));
+            }
+        "#;
+
+        let sheet = parse_stylesheet(css, &limits).unwrap();
+        let styled = compute_styles(&doc, &[sheet], &limits).unwrap();
+
+        // #parent: font_size=20, root=10
+        // translate_x = 1*20 + 5 = 25, translate_y = 2*10 - 4 = 16
+        // scale_x = 2 * 0.5 = 1.0, scale_y = 2 * 1.5 = 3.0
+        let p_tx = styled[parent.0 as usize].transform;
+        assert_approx(p_tx.translate_x, 25.0);
+        assert_approx(p_tx.translate_y, 16.0);
+        assert_approx(p_tx.scale_x, 1.0);
+        assert_approx(p_tx.scale_y, 3.0);
+        assert!(!p_tx.is_identity());
+        assert_eq!(
+            styled[parent.0 as usize].transitions,
+            vec![
+                CssTransitionSpec {
+                    property: "opacity".to_string(),
+                    duration_ms: 120,
+                },
+                CssTransitionSpec {
+                    property: "width".to_string(),
+                    duration_ms: 200,
+                },
+                CssTransitionSpec {
+                    property: "all".to_string(),
+                    duration_ms: 100,
+                },
+            ]
+        );
+
+        // #inherited: explicit `inherit` picks up parent transform & transitions.
+        assert_eq!(styled[inherited.0 as usize].transform, p_tx);
+        assert_eq!(
+            styled[inherited.0 as usize].transitions,
+            styled[parent.0 as usize].transitions
+        );
+
+        // #reset: `none` resets to identity/empty; invalid `rotate(45deg)` does not clobber.
+        assert_eq!(styled[reset.0 as usize].transform, CssTransform2D::IDENTITY);
+        assert!(styled[reset.0 as usize].transform.is_identity());
+        assert!(styled[reset.0 as usize].transitions.is_empty());
+
+        // #longhand: calc + clamp translate (font_size=20, root=10 -> 10+40=50, clamp(4, 10, 20)=10)
+        // and transition-property + single transition-duration cycling.
+        let l_tx = styled[longhand.0 as usize].transform;
+        assert_approx(l_tx.translate_x, 50.0);
+        assert_approx(l_tx.translate_y, 10.0);
+        assert_approx(l_tx.scale_x, 1.0);
+        assert_approx(l_tx.scale_y, 1.0);
+        assert_eq!(
+            styled[longhand.0 as usize].transitions,
+            vec![
+                CssTransitionSpec {
+                    property: "opacity".to_string(),
+                    duration_ms: 150,
+                },
+                CssTransitionSpec {
+                    property: "transform".to_string(),
+                    duration_ms: 150,
+                },
+            ]
+        );
+
+        // `<svg>` UA default display is `inline-block`.
+        assert_eq!(styled[svg.0 as usize].display, Display::InlineBlock);
+
+        // #deep: exceeds max_css_math_depth -> stays identity and logs CSS_MATH_DEPTH.
+        assert!(styled[deep.0 as usize].transform.is_identity());
         let medium_log =
             std::fs::read_to_string(scope.path().join("medium.jsonl")).expect("medium.jsonl");
         assert!(medium_log.contains("CSS_MATH_DEPTH"));

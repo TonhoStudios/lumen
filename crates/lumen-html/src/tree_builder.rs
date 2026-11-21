@@ -671,6 +671,12 @@ fn is_void_element(tag: &str) -> bool {
             | "source"
             | "track"
             | "wbr"
+            | "rect"
+            | "circle"
+            | "line"
+            | "polyline"
+            | "polygon"
+            | "path"
     )
 }
 

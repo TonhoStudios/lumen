@@ -13,7 +13,7 @@ use crate::dom_api::{
     call_element_method, call_host_object_method, get_element_property, get_host_object_property,
     host_object_tag, make_console_object, make_document_object, make_event_object,
     make_fetch_response_object, make_json_object, make_math_object, make_rejected_promise,
-    make_settled_promise, set_element_property, set_host_object_property,
+    make_settled_promise, make_storage_object, set_element_property, set_host_object_property,
 };
 use crate::lexer::tokenize;
 use crate::parser::parse_program;
@@ -201,6 +201,9 @@ pub struct ScriptContext {
     listeners: Vec<RegisteredListener>,
     timers: Vec<ScheduledTimer>,
     fetch_resources: HashMap<String, (u16, String)>,
+    origin: String,
+    local_storage: HashMap<String, Vec<(String, String)>>,
+    session_storage: HashMap<String, Vec<(String, String)>>,
     console_logs: Vec<String>,
     total_script_bytes: usize,
     heap_bytes_used: usize,
@@ -212,7 +215,7 @@ pub struct ScriptContext {
 
 impl ScriptContext {
     /// Creates an empty sandboxed scripting context initialized with built-in globals (`document`,
-    /// `console`, `Math`, `JSON`).
+    /// `console`, `Math`, `JSON`, `localStorage`, `sessionStorage`).
     #[must_use]
     pub fn new(limits: ResourceLimits) -> Self {
         let mut globals = HashMap::new();
@@ -220,6 +223,8 @@ impl ScriptContext {
         globals.insert("console".to_string(), make_console_object());
         globals.insert("Math".to_string(), make_math_object());
         globals.insert("JSON".to_string(), make_json_object());
+        globals.insert("localStorage".to_string(), make_storage_object("local"));
+        globals.insert("sessionStorage".to_string(), make_storage_object("session"));
 
         Self {
             limits,
@@ -228,6 +233,9 @@ impl ScriptContext {
             listeners: Vec::new(),
             timers: Vec::new(),
             fetch_resources: HashMap::new(),
+            origin: "local://document".to_owned(),
+            local_storage: HashMap::new(),
+            session_storage: HashMap::new(),
             console_logs: Vec::new(),
             total_script_bytes: 0,
             heap_bytes_used: 0,
@@ -236,6 +244,181 @@ impl ScriptContext {
             next_timer_id: 1,
             virtual_time_ms: 0,
         }
+    }
+
+    /// Returns the active Web Storage origin key.
+    #[must_use]
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    /// Returns whether any DOM event listeners are currently registered in this context.
+    #[must_use]
+    pub fn has_listeners(&self) -> bool {
+        !self.listeners.is_empty()
+    }
+
+    /// Sets the active Web Storage origin used to isolate `localStorage` and `sessionStorage`.
+    pub fn set_origin(&mut self, origin: &str) {
+        let trimmed = origin.trim();
+        self.origin = if trimmed.is_empty() {
+            "local://document".to_owned()
+        } else {
+            trimmed.to_owned()
+        };
+    }
+
+    /// Returns a cloned origin-partitioned snapshot of `localStorage` entries.
+    #[must_use]
+    pub fn local_storage_snapshot(&self) -> HashMap<String, Vec<(String, String)>> {
+        self.local_storage.clone()
+    }
+
+    /// Restores `localStorage` entries from a previously captured origin-partitioned snapshot.
+    pub fn set_local_storage_snapshot(&mut self, snapshot: HashMap<String, Vec<(String, String)>>) {
+        self.local_storage = snapshot;
+    }
+
+    fn storage_map(&self, is_local: bool) -> &HashMap<String, Vec<(String, String)>> {
+        if is_local {
+            &self.local_storage
+        } else {
+            &self.session_storage
+        }
+    }
+
+    fn storage_map_mut(&mut self, is_local: bool) -> &mut HashMap<String, Vec<(String, String)>> {
+        if is_local {
+            &mut self.local_storage
+        } else {
+            &mut self.session_storage
+        }
+    }
+
+    pub(crate) fn storage_get(&self, is_local: bool, key: &str) -> Option<String> {
+        self.storage_map(is_local)
+            .get(&self.origin)
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .find(|(k, _)| k == key)
+                    .map(|(_, v)| v.clone())
+            })
+    }
+
+    pub(crate) fn storage_len(&self, is_local: bool) -> usize {
+        self.storage_map(is_local)
+            .get(&self.origin)
+            .map_or(0, Vec::len)
+    }
+
+    pub(crate) fn storage_key(&self, is_local: bool, idx: usize) -> Option<String> {
+        self.storage_map(is_local)
+            .get(&self.origin)
+            .and_then(|entries| entries.get(idx))
+            .map(|(k, _)| k.clone())
+    }
+
+    pub(crate) fn storage_remove(&mut self, is_local: bool, key: &str) {
+        let origin = self.origin.clone();
+        let map = self.storage_map_mut(is_local);
+        if let Some(entries) = map.get_mut(&origin) {
+            entries.retain(|(k, _)| k != key);
+            if entries.is_empty() {
+                map.remove(&origin);
+            }
+        }
+    }
+
+    pub(crate) fn storage_clear(&mut self, is_local: bool) {
+        let origin = self.origin.clone();
+        self.storage_map_mut(is_local).remove(&origin);
+    }
+
+    pub(crate) fn storage_set(
+        &mut self,
+        is_local: bool,
+        key: String,
+        value: String,
+    ) -> Result<(), LumenError> {
+        for len in [key.len(), value.len()] {
+            if let Err(violation) =
+                check_limit(LimitKind::StringBytes, len, self.limits.max_string_bytes)
+            {
+                return Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    violation.kind.as_str(),
+                    violation.to_string(),
+                ));
+            }
+        }
+
+        let origin = self.origin.clone();
+        let max_entries = self.limits.max_storage_entries;
+        let max_bytes = self.limits.max_storage_bytes;
+        let (existing_idx, existing_count, next_bytes) = {
+            let map = self.storage_map(is_local);
+            if let Some(entries) = map.get(&origin) {
+                let idx = entries.iter().position(|(k, _)| k == &key);
+                let total = if let Some(found_idx) = idx {
+                    entries
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (k, v))| {
+                            if i == found_idx {
+                                key.len().saturating_add(value.len())
+                            } else {
+                                k.len().saturating_add(v.len())
+                            }
+                        })
+                        .fold(0usize, usize::saturating_add)
+                } else {
+                    entries
+                        .iter()
+                        .map(|(k, v)| k.len().saturating_add(v.len()))
+                        .fold(0usize, usize::saturating_add)
+                        .saturating_add(key.len())
+                        .saturating_add(value.len())
+                };
+                (idx, entries.len(), total)
+            } else {
+                (None, 0, key.len().saturating_add(value.len()))
+            }
+        };
+
+        if existing_idx.is_none() {
+            if let Err(violation) = check_limit(
+                LimitKind::StorageEntries,
+                existing_count.saturating_add(1),
+                max_entries,
+            ) {
+                return Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    violation.kind.as_str(),
+                    violation.to_string(),
+                ));
+            }
+        }
+
+        if let Err(violation) = check_limit(LimitKind::StorageBytes, next_bytes, max_bytes) {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                violation.kind.as_str(),
+                violation.to_string(),
+            ));
+        }
+
+        self.alloc_heap(key.len().saturating_add(value.len()).saturating_add(24))?;
+        let entries = self.storage_map_mut(is_local).entry(origin).or_default();
+        if let Some(idx) = existing_idx {
+            entries[idx].1 = value;
+        } else {
+            entries.push((key, value));
+        }
+        Ok(())
     }
 
     /// Registers an offline or host-fetched response for `fetch(url)` inside the sandboxed VM
@@ -1138,6 +1321,21 @@ impl ScriptContext {
                             self.assign_existing_or_global(var_name, obj);
                         }
                     }
+                } else if let ScriptValue::Object(mut pairs) = obj {
+                    let key = idx_val.to_js_string();
+                    if !set_host_object_property(self, doc, &pairs, &key, final_val.clone())? {
+                        if let Some((_, slot)) = pairs.iter_mut().find(|(k, _)| k == &key) {
+                            *slot = final_val.clone();
+                        } else {
+                            self.alloc_heap(
+                                key.len().saturating_add(estimate_value_bytes(&final_val)),
+                            )?;
+                            pairs.push((key, final_val.clone()));
+                        }
+                        if let Expr::Ident(var_name) = &**object {
+                            self.assign_existing_or_global(var_name, ScriptValue::Object(pairs));
+                        }
+                    }
                 }
                 Ok(final_val)
             }
@@ -1161,7 +1359,7 @@ impl ScriptContext {
                 _ => Ok(ScriptValue::Undefined),
             },
             ScriptValue::Object(pairs) => {
-                if let Some(host_val) = get_host_object_property(doc, pairs, prop)? {
+                if let Some(host_val) = get_host_object_property(self, doc, pairs, prop)? {
                     return Ok(host_val);
                 }
                 Ok(pairs
@@ -1175,7 +1373,7 @@ impl ScriptContext {
 
     fn get_index_value(
         &self,
-        _doc: &Document,
+        doc: &Document,
         obj: &ScriptValue,
         idx_val: &ScriptValue,
     ) -> Result<ScriptValue, LumenError> {
@@ -1205,6 +1403,9 @@ impl ScriptContext {
             }
             ScriptValue::Object(pairs) => {
                 let key = idx_val.to_js_string();
+                if let Some(host_val) = get_host_object_property(self, doc, pairs, &key)? {
+                    return Ok(host_val);
+                }
                 Ok(pairs
                     .iter()
                     .find(|(k, _)| k == &key)

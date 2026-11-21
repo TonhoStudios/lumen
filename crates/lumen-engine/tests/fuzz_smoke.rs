@@ -853,3 +853,114 @@ fn fuzz_css_math_gradients_canvas_json_and_fetch_smoke() {
         let _ = parse_stylesheet(&lossy, &limits);
     }
 }
+
+#[test]
+fn fuzz_svg_transforms_transitions_and_storage_smoke() {
+    let _log_scope = ScopedThreadLogDir::new_temp("fuzz_m9_svg_transform_storage");
+    let limits = ResourceLimits::strict_for_tests();
+    let mut rng = XorShift64::new(FIXED_SEED ^ 0x0909_5647_5452_0009);
+    let opts = RenderOptions {
+        width: 240,
+        height: 180,
+        limits,
+    };
+
+    let viewboxes = [
+        "0 0 100 100",
+        "0 0 -10 50",
+        "0 0 0 0",
+        "nan inf 10 10",
+        "-50 -50 99999 99999",
+        "1 2 3",
+        "",
+    ];
+    let path_seeds: [&[u8]; 4] = [
+        b"M 0 0 L 50 0 L 50 50 Z",
+        b"M10 10h20v20h-20zm5 5l-10-5 5 10z",
+        b"C 1 2 3 4 5 6 Q 7 8 9 10 A 5 5 0 0 1 20 20",
+        b"M 0 0 L 1 1 L 2 2 ZZZZ @@@",
+    ];
+    let transforms = [
+        "translate(10px, -20px) scale(2, 0.5)",
+        "translateX(99999px) scale(-3)",
+        "scale(0, 0) translate(1em, 2rem)",
+        "none",
+        "skew(30deg) garbage(",
+    ];
+    let transitions = [
+        "all 100ms",
+        "opacity 50ms, width 0ms, background-color 1s",
+        "transform 200ms ease-in-out",
+        "unknown-prop -10ms",
+        "none",
+    ];
+
+    for iter in 0..ITERATIONS {
+        let vb = viewboxes[rng.next_usize(viewboxes.len())];
+        let xf = transforms[rng.next_usize(transforms.len())];
+        let tr = transitions[rng.next_usize(transitions.len())];
+        let mut d_bytes = rng.mutate_bytes(path_seeds[iter % path_seeds.len()], 256);
+        for b in &mut d_bytes {
+            if *b == b'"' || *b == b'<' || *b == b'>' {
+                *b = b' ';
+            }
+        }
+        let d_attr = String::from_utf8_lossy(&d_bytes);
+        let seg_flood = " L 10 10".repeat(if iter % 11 == 0 { 160 } else { 4 });
+
+        let w = (rng.next_u64() % 120) + 1;
+        let h = (rng.next_u64() % 90) + 1;
+        let svg_count = if iter % 13 == 0 { 12 } else { 1 };
+        let extra_svgs =
+            "<svg width=\"16\" height=\"16\"><rect width=\"10\" height=\"10\" fill=\"red\"/></svg>"
+                .repeat(svg_count);
+
+        let html = format!(
+            r##"<!doctype html><html><head><style>
+            body {{ margin: 0; }}
+            #xf {{ width: {w}px; height: {h}px; background: #2563eb; transform: {xf}; transition: {tr}; }}
+            </style></head><body>
+            <svg width="80" height="60" viewBox="{vb}">
+              <defs><rect width="80" height="60" fill="#000"/></defs>
+              <rect x="2" y="2" width="{w}" height="{h}" fill="#16a34a" />
+              <circle cx="30" cy="20" r="10" fill="#ef4444" />
+              <polygon points="0,0 20,0 10,{h}" fill="#f59e0b" />
+              <path d="{d_attr}{seg_flood}" fill="#0ea5e9" stroke="#111827" stroke-width="2" />
+            </svg>
+            {extra_svgs}
+            <div id="xf" data-iter="{iter}" data-camel-key="v{iter}"><span>A</span><span>B</span></div>
+            <script>
+              const el = document.getElementById("xf");
+              const r = el.getBoundingClientRect();
+              el.dataset.rectW = String(r.width);
+              el.dataset.childCount = String(el.children.length);
+              try {{
+                for (let i = 0; i < {store_iters}; i++) {{
+                  localStorage.setItem("k" + i, "val-" + i);
+                  sessionStorage.setItem("s" + i, "sv-" + i);
+                }}
+              }} catch (e) {{}}
+              localStorage.key(-1);
+              localStorage.removeItem("k0");
+              if ({clear_flag}) {{ sessionStorage.clear(); }}
+            </script>
+            </body></html>"##,
+            store_iters = if iter % 9 == 0 { 40 } else { 3 },
+            clear_flag = if iter % 2 == 0 { "true" } else { "false" },
+        );
+
+        let _ = render_html_to_png(&html, &opts);
+
+        if iter % 4 == 0 {
+            let mut session = NavigatorSession::new(opts);
+            if session.load_html_with_images(&html, HashMap::new()).is_ok() {
+                let next_w = (rng.next_u64() % 160) + 10;
+                let _ = session.eval_script(&format!(
+                    "const e = document.getElementById('xf'); e.style.width = '{next_w}px'; e.style.opacity = '0.4'; e.style.transform = 'translate(5px, 5px) scale(1.2)';"
+                ));
+                let _ = session.tick_timers(25);
+                let _ = session.tick_timers(80);
+            }
+        }
+    }
+}

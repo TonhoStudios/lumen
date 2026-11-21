@@ -1,6 +1,6 @@
-# Lumen WPT Non-JS Reftest Conformance Dashboard (`v0.8.0`)
+# Lumen WPT Non-JS Reftest Conformance Dashboard (`v0.9.0`)
 
-- **Overall Pass Rate:** `40/40` (`100.00%`)
+- **Overall Pass Rate:** `45/45` (`100.00%`)
 - **Viewport:** `400x300` RGBA8 deterministic CPU rasterization
 
 ## Pass Rate by Specification Area
@@ -15,6 +15,7 @@
 | `css/media-vars` | 5 | 5 | `100.00%` |
 | `dom/nodes` | 5 | 5 | `100.00%` |
 | `css/canvas-math` | 5 | 5 | `100.00%` |
+| `svg/transforms-storage` | 5 | 5 | `100.00%` |
 
 ## Individual Cases
 
@@ -60,3 +61,8 @@
 | `css/canvas-math` | `03-canvas-2d-fill-stroke-and-clear-rect` | PASS | 0 / 120000 | `0xc1b2c74319f9fe9d` | `0xc1b2c74319f9fe9d` |
 | `css/canvas-math` | `04-json-parse-stringify-and-dom-render` | PASS | 0 / 120000 | `0xc6515c050228f485` | `0xc6515c050228f485` |
 | `css/canvas-math` | `05-fetch-data-json-and-canvas-bars` | PASS | 0 / 120000 | `0xfb638b2bc8123fc5` | `0xfb638b2bc8123fc5` |
+| `svg/transforms-storage` | `01-inline-svg-rect-and-viewbox` | PASS | 0 / 120000 | `0xb44491f92891ee95` | `0xb44491f92891ee95` |
+| `svg/transforms-storage` | `02-inline-svg-path-and-polygon` | PASS | 0 / 120000 | `0x910d26b4d16493f5` | `0x910d26b4d16493f5` |
+| `svg/transforms-storage` | `03-css-transform-translate-and-scale` | PASS | 0 / 120000 | `0x11589f22a9a26145` | `0x11589f22a9a26145` |
+| `svg/transforms-storage` | `04-script-localstorage-and-dataset` | PASS | 0 / 120000 | `0xcbda0853732fcc65` | `0xcbda0853732fcc65` |
+| `svg/transforms-storage` | `05-script-bounding-client-rect-and-children` | PASS | 0 / 120000 | `0xc0c6ff9c02c0b595` | `0xc0c6ff9c02c0b595` |

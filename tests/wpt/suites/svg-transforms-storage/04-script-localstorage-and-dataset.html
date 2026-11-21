@@ -1,0 +1,29 @@
+<!doctype html>
+<html>
+<head>
+  <style>
+    body { margin: 0; background-color: #ffffff; }
+    #a { height: 50px; width: 20px; background-color: #cccccc; }
+    #b { height: 40px; width: 20px; background-color: #cccccc; margin-top: 10px; }
+  </style>
+</head>
+<body>
+  <div id="a" data-color-code="#2563eb" data-box-width="140px"></div>
+  <div id="b"></div>
+  <script>
+    const a = document.getElementById("a");
+    const b = document.getElementById("b");
+    localStorage.setItem("accent", a.dataset.colorCode);
+    localStorage.setItem("temp", "remove-me");
+    localStorage.removeItem("temp");
+    sessionStorage.setItem("w", a.dataset.boxWidth);
+    b.dataset.appliedColor = localStorage.getItem("accent");
+    a.style.backgroundColor = b.dataset.appliedColor;
+    a.style.width = sessionStorage.getItem("w");
+    if (localStorage.length === 1 && localStorage.key(0) === "accent" && localStorage.getItem("temp") === null) {
+      b.style.backgroundColor = "#16a34a";
+      b.style.width = "100px";
+    }
+  </script>
+</body>
+</html>

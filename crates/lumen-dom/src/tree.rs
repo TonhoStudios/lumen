@@ -420,6 +420,7 @@ pub struct Document {
     nodes: Vec<Node>,
     root: NodeId,
     canvases: HashMap<NodeId, CanvasSurface>,
+    layout_rects: HashMap<NodeId, (f32, f32, f32, f32)>,
 }
 
 impl Document {
@@ -443,6 +444,7 @@ impl Document {
             nodes: vec![root_node],
             root,
             canvases: HashMap::new(),
+            layout_rects: HashMap::new(),
         }
     }
 
@@ -722,6 +724,114 @@ impl Document {
             cursor = self.node(child_id).and_then(|n| n.next_sibling);
         }
         out
+    }
+
+    /// Returns direct [`NodeKind::Element`] children of `parent` in document order.
+    #[must_use]
+    pub fn element_children(&self, parent: NodeId) -> Vec<NodeId> {
+        self.children(parent)
+            .into_iter()
+            .filter(|&cid| matches!(self.node(cid).map(|n| &n.kind), Some(NodeKind::Element(_))))
+            .collect()
+    }
+
+    /// Returns the parent [`NodeId`] if `node_id` has a parent that is a [`NodeKind::Element`].
+    #[must_use]
+    pub fn parent_element(&self, node_id: NodeId) -> Option<NodeId> {
+        let parent_id = self.node(node_id)?.parent?;
+        match self.node(parent_id)?.kind {
+            NodeKind::Element(_) => Some(parent_id),
+            _ => None,
+        }
+    }
+
+    /// Clears cached laid-out bounding rectangles before recording a fresh layout pass.
+    pub fn clear_layout_rects(&mut self) {
+        self.layout_rects.clear();
+    }
+
+    /// Records the laid-out `(x, y, width, height)` bounding rectangle for `node_id`.
+    pub fn set_layout_rect(&mut self, node_id: NodeId, x: f32, y: f32, width: f32, height: f32) {
+        let sx = if x.is_finite() { x } else { 0.0 };
+        let sy = if y.is_finite() { y } else { 0.0 };
+        let sw = if width.is_finite() {
+            width.max(0.0)
+        } else {
+            0.0
+        };
+        let sh = if height.is_finite() {
+            height.max(0.0)
+        } else {
+            0.0
+        };
+        self.layout_rects.insert(node_id, (sx, sy, sw, sh));
+    }
+
+    /// Returns the recorded layout bounding rectangle `(x, y, width, height)` for `node_id`, if set.
+    #[must_use]
+    pub fn layout_rect(&self, node_id: NodeId) -> Option<(f32, f32, f32, f32)> {
+        self.layout_rects.get(&node_id).copied()
+    }
+
+    /// Returns the laid-out rectangle for `node_id`, or estimates `(left, top, width, height)`
+    /// from inline style / HTML `width`/`height` attributes when layout has not run yet.
+    #[must_use]
+    pub fn layout_rect_or_estimate(&self, node_id: NodeId) -> (f32, f32, f32, f32) {
+        if let Some(rect) = self.layout_rects.get(&node_id).copied() {
+            return rect;
+        }
+        let Some(NodeKind::Element(ref data)) = self.node(node_id).map(|n| &n.kind) else {
+            return (0.0, 0.0, 0.0, 0.0);
+        };
+        let style = data.inline_style.as_deref().unwrap_or("");
+        let mut left = 0.0f32;
+        let mut top = 0.0f32;
+        let mut width: Option<f32> = None;
+        let mut height: Option<f32> = None;
+
+        for decl in style.split(';') {
+            let Some((raw_prop, raw_val)) = decl.split_once(':') else {
+                continue;
+            };
+            let prop = raw_prop.trim().to_ascii_lowercase();
+            let val = parse_px_or_number_hint(raw_val);
+            match prop.as_str() {
+                "left" => {
+                    if let Some(v) = val {
+                        left = v;
+                    }
+                }
+                "top" => {
+                    if let Some(v) = val {
+                        top = v;
+                    }
+                }
+                "width" => {
+                    if let Some(v) = val {
+                        width = Some(v.max(0.0));
+                    }
+                }
+                "height" => {
+                    if let Some(v) = val {
+                        height = Some(v.max(0.0));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if width.is_none() {
+            if let Some(w_attr) = data.attr_value(&self.interner, "width") {
+                width = parse_px_or_number_hint(w_attr).map(|v| v.max(0.0));
+            }
+        }
+        if height.is_none() {
+            if let Some(h_attr) = data.attr_value(&self.interner, "height") {
+                height = parse_px_or_number_hint(h_attr).map(|v| v.max(0.0));
+            }
+        }
+
+        (left, top, width.unwrap_or(0.0), height.unwrap_or(0.0))
     }
 
     /// Returns all strict descendants of `root` in iterative pre-order traversal.
@@ -1593,6 +1703,27 @@ fn camel_to_kebab(prop: &str) -> String {
     out
 }
 
+fn parse_px_or_number_hint(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let num_str = if trimmed.len() >= 2
+        && trimmed.is_char_boundary(trimmed.len() - 2)
+        && trimmed[trimmed.len() - 2..].eq_ignore_ascii_case("px")
+    {
+        trimmed[..trimmed.len() - 2].trim()
+    } else {
+        trimmed
+    };
+    let val = num_str.parse::<f32>().ok()?;
+    if val.is_finite() {
+        Some(val)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2036,5 +2167,46 @@ mod tests {
         }
         let err = doc.step_canvas_op(canvas).expect_err("op cap exceeded");
         assert_eq!(err.code, LimitKind::CanvasOpsPerFrame.as_str());
+    }
+
+    #[test]
+    fn supports_element_children_parent_element_and_layout_rects() {
+        let mut doc = Document::new(ResourceLimits::strict_for_tests());
+        let root = doc.root();
+        let parent = doc
+            .create_element(
+                "div",
+                &[("style", "left: 12px; top: 8px; width: 100px; height: 40px")],
+            )
+            .expect("parent");
+        let txt = doc.create_text("hi").expect("text");
+        let child_a = doc.create_element("span", &[("width", "30")]).expect("a");
+        let comment = doc.create_comment("skip").expect("comment");
+        let child_b = doc.create_element("svg", &[("height", "25")]).expect("b");
+
+        doc.append_child(root, parent).expect("append parent");
+        doc.append_child(parent, txt).expect("append txt");
+        doc.append_child(parent, child_a).expect("append a");
+        doc.append_child(parent, comment).expect("append comment");
+        doc.append_child(parent, child_b).expect("append b");
+
+        assert_eq!(doc.parent_element(parent), None);
+        assert_eq!(doc.parent_element(child_a), Some(parent));
+        assert_eq!(doc.element_children(parent), vec![child_a, child_b]);
+        assert_eq!(
+            doc.layout_rect_or_estimate(parent),
+            (12.0, 8.0, 100.0, 40.0)
+        );
+        assert_eq!(doc.layout_rect_or_estimate(child_a), (0.0, 0.0, 30.0, 0.0));
+        assert_eq!(doc.layout_rect_or_estimate(child_b), (0.0, 0.0, 0.0, 25.0));
+
+        doc.set_layout_rect(child_a, 15.0, 22.0, 48.0, 18.0);
+        assert_eq!(doc.layout_rect(child_a), Some((15.0, 22.0, 48.0, 18.0)));
+        assert_eq!(
+            doc.layout_rect_or_estimate(child_a),
+            (15.0, 22.0, 48.0, 18.0)
+        );
+        doc.clear_layout_rects();
+        assert_eq!(doc.layout_rect(child_a), None);
     }
 }

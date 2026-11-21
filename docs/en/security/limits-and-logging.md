@@ -78,6 +78,11 @@ Lumen treats all document inputs, stylesheets, scripts, fonts, images, network r
 | `max_canvas_elements` | `CANVAS_ELEMENTS` | `64` | `8` |
 | `max_canvas_ops_per_frame` | `CANVAS_OPS_PER_FRAME` | `10,000` | `512` |
 | `max_json_depth` | `JSON_DEPTH` | `32` | `8` |
+| `max_svg_elements` | `SVG_ELEMENTS` | `64` | `8` |
+| `max_svg_path_segments` | `SVG_PATH_SEGMENTS` | `4,096` | `256` |
+| `max_active_transitions` | `ACTIVE_TRANSITIONS` | `128` | `16` |
+| `max_storage_entries` | `STORAGE_ENTRIES` | `256` | `32` |
+| `max_storage_bytes` | `STORAGE_BYTES` | 512 KiB (`524,288`) | 16 KiB (`16,384`) |
 
 - `ResourceLimits::validate_framebuffer_dimensions(width, height)` uses checked multiplication (`checked_mul`) before checking `max_framebuffer_bytes` so crafted dimensions cannot wrap `usize`.
 - `ResourceLimits::validate_image_dimensions(width, height)` rejects zero-sized dimensions (`ImageWidth` / `ImageHeight`), checks `max_image_width` and `max_image_height`, and validates `width * height * 4` via `checked_mul` against `max_image_bytes` before allocating RGBA image pixel buffers.
@@ -86,6 +91,9 @@ Lumen treats all document inputs, stylesheets, scripts, fonts, images, network r
 - `max_worker_restarts` limits automatic respawns of crashed sandboxed workers in `SandboxSupervisor`, `worker_timeout_ms` bounds worker startup and IPC frame waits, and `max_sandbox_memory_bytes` caps sandboxed content-worker budgets alongside `set_sandbox_log_sink_enabled(false)`.
 - `max_script_bytes`, `max_script_steps`, `max_script_call_depth`, `max_script_heap_bytes`, `max_pending_timers`, and `max_json_depth` enforce fail-closed source size, fuel stepping, recursion/AST nesting, dynamic VM value allocation, queued timer (`setTimeout`/`requestAnimationFrame`), and `JSON.parse`/`JSON.stringify` depth ceilings inside `lumen-script`, while script `fetch()` enforces `UrlBytes`, `HttpBodyBytes`, `SubresourcesPerDocument`, and sanitized origin/scheme isolation (`FETCH_ORIGIN_DENIED`, `FETCH_NOT_FOUND`, `FETCH_INVALID_DATA_URL`).
 - `max_css_custom_properties`, `max_css_var_depth`, and `max_css_math_depth` cap inherited CSS `--*` bindings per element, recursive `var()` expansion, and nested `calc()`/`min()`/`max()`/`clamp()` depth in `lumen-css`, while `max_canvas_elements` / `max_canvas_ops_per_frame` bound `<canvas>` surfaces (`CanvasSurface`) and `max_compositor_tiles` bounds the `64x64` tile grid allocated by `TileCompositor` in `lumen-raster-cpu`.
+- `max_svg_elements` (`SVG_ELEMENTS`) and `max_svg_path_segments` (`SVG_PATH_SEGMENTS`) cap inline `<svg>` root elements per document and parsed vector shape/path command segments (`rect`, `circle`, `line`, `polyline`, `polygon`, `<path d="M L H V Z">`) before bounded rasterization in `lumen-layout`.
+- `max_active_transitions` (`ACTIVE_TRANSITIONS`) limits concurrent active CSS `transition` interpolations (`opacity`, `background-color`, `color`, `width`, `height`, `transform`) driven along the virtual clock (`tick_timers`) in `lumen-engine`.
+- `max_storage_entries` (`STORAGE_ENTRIES`) and `max_storage_bytes` (`STORAGE_BYTES`) cap per-origin `localStorage` and `sessionStorage` entry counts and cumulative UTF-8 key+value byte sizes in memory inside `lumen-script` / `NavigatorSession`, with zero direct disk writes from sandboxed workers.
 - `max_http_body_bytes` caps both raw compressed HTTP response payloads and `gzip`/`deflate`-decompressed output bytes in `lumen-net`.
 
 ---

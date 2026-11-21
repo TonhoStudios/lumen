@@ -1,0 +1,62 @@
+<!doctype html>
+<html>
+<head>
+  <style>
+    body { margin: 0; background-color: #f8fafc; }
+    #scene { display: block; }
+    #xf-stage { width: 240px; height: 70px; }
+    #xf-box {
+      width: 40px;
+      height: 20px;
+      background-color: #7c3aed;
+      transform: translate(40px, 20px) scale(2, 2);
+    }
+    #trans-box {
+      width: 100px;
+      height: 40px;
+      background-color: rgb(200, 0, 0);
+      opacity: 1;
+      transition: width 100ms, background-color 100ms, opacity 100ms;
+    }
+    #dom-panel { width: 240px; padding: 10px; background-color: #e2e8f0; }
+    #child-a { width: 60px; height: 20px; background-color: #0284c7; }
+    #child-b { width: 80px; height: 20px; background-color: #dc2626; }
+    #geo-out { position: absolute; width: 10px; height: 10px; background-color: #10b981; }
+  </style>
+</head>
+<body>
+  <svg id="scene" width="200" height="120" viewBox="0 0 100 60">
+    <rect x="0" y="0" width="100" height="60" fill="#0f172a" />
+    <rect x="5" y="5" width="20" height="20" fill="#2563eb" />
+    <circle cx="45" cy="15" r="10" fill="#ef4444" />
+    <polygon points="65,5 95,5 95,25 65,25" fill="#16a34a" />
+    <path d="M 5 35 H 45 V 55 H 5 Z" fill="#f59e0b" />
+    <line x1="55" y1="45" x2="95" y2="45" stroke="#06b6d4" stroke-width="4" />
+  </svg>
+  <div id="xf-stage">
+    <div id="xf-box"></div>
+  </div>
+  <div id="trans-box"></div>
+  <div id="dom-panel" data-role="summary">
+    <div id="child-a"></div>
+    <div id="child-b"></div>
+  </div>
+  <div id="geo-out"></div>
+  <script>
+    const panel = document.getElementById("dom-panel");
+    const first = panel.firstElementChild;
+    const second = panel.lastElementChild;
+    const geoOut = document.getElementById("geo-out");
+    localStorage.setItem("m9Role", panel.dataset.role);
+    sessionStorage.setItem("m9Kids", String(panel.children.length));
+    panel.dataset.childCount = sessionStorage.getItem("m9Kids");
+    if (panel.children.length === 2 && first.parentElement === panel) {
+      const r = second.getBoundingClientRect();
+      geoOut.style.left = `${r.right + 10}px`;
+      geoOut.style.top = `${r.top}px`;
+      geoOut.style.width = "30px";
+      geoOut.style.height = `${r.height}px`;
+    }
+  </script>
+</body>
+</html>

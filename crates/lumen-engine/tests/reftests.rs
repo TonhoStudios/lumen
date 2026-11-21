@@ -54,6 +54,8 @@ const HTML_19: &str =
     include_str!("../../../tests/reftests/19_compositor_media_vars_and_timers.html");
 const HTML_20: &str =
     include_str!("../../../tests/reftests/20_canvas_gradients_math_and_fetch.html");
+const HTML_21: &str =
+    include_str!("../../../tests/reftests/21_svg_transforms_transitions_and_storage.html");
 
 fn render_verified_deterministic(name: &str, html: &str) -> RenderOutput {
     let options = RenderOptions::default();
@@ -1014,13 +1016,13 @@ fn reftest_16_grid_position_tables_forms_and_wpt_suite() {
     assert!(updated_checkbox.focused);
     assert_eq!(updated_checkbox.checked, Some(true));
 
-    // 5. Run the complete offline WPT conformance reftest suite (40/40 pairs, including css/canvas-math).
+    // 5. Run the complete offline WPT conformance reftest suite (45/45 pairs, including svg/transforms-storage).
     let suites_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/wpt/suites");
     let report = run_wpt_suite(&suites_dir).expect("run offline WPT suite");
-    assert_eq!(report.total_cases, 40);
+    assert_eq!(report.total_cases, 45);
     assert_eq!(
         report.total_passed,
-        40,
+        45,
         "failing WPT cases: {:?}",
         report
             .cases
@@ -1456,4 +1458,375 @@ fn reftest_20_canvas_2d_css_math_linear_gradients_json_and_fetch() {
         fs::read_to_string(log_scope.path().join("medium.jsonl")).expect("read medium log");
     assert!(medium_log.contains("CSS_MATH_DEPTH"));
     assert!(medium_log.contains("CANVAS_OPS_PER_FRAME"));
+}
+
+fn spawn_storage_origin_http_server(
+    pages: Vec<(&'static str, &'static str)>,
+) -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind storage test listener");
+    let addr = listener.local_addr().expect("listener addr");
+    listener.set_nonblocking(false).expect("blocking listener");
+
+    let handle = thread::spawn(move || {
+        for _ in 0..16 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(2000)));
+            let mut buf = [0u8; 2048];
+            let Ok(n) = stream.read(&mut buf) else {
+                continue;
+            };
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            if path == "/__stop" {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+                break;
+            }
+            if let Some((_, body)) = pages.iter().find(|(p, _)| *p == path) {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body.as_bytes());
+            } else {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        }
+    });
+    (format!("http://{addr}"), handle)
+}
+
+#[test]
+fn reftest_21_svg_transforms_transitions_web_storage_and_dom_geometry() {
+    if maybe_run_sandbox_worker_from_env() {
+        return;
+    }
+
+    let log_scope = ScopedThreadLogDir::new_temp("reftest_21");
+
+    // 1. Deterministic PNG + FNV-1a and sandboxed worker parity.
+    let out = render_verified_deterministic("21_svg_transforms_transitions_and_storage", HTML_21);
+
+    let strict_opts = RenderOptions {
+        width: 360,
+        height: 300,
+        limits: ResourceLimits::strict_for_tests(),
+    };
+    let direct_strict = render_html_to_png(HTML_21, &strict_opts).expect("direct strict render");
+    let mut supervisor = SandboxSupervisor::spawn_for_test(
+        strict_opts,
+        "reftest_21_svg_transforms_transitions_web_storage_and_dom_geometry",
+    )
+    .expect("spawn sandboxed worker for HTML_21");
+    let worker_out = supervisor
+        .render_html(HTML_21)
+        .expect("worker render HTML_21");
+    assert_eq!(
+        fnv1a_64(&worker_out.png_data),
+        fnv1a_64(&direct_strict.png_data)
+    );
+
+    // 2. Verify inline <svg> shapes (rect, circle, polygon, path, line) and viewBox scaling.
+    assert_eq!(out.framebuffer.pixel(5, 5), Some([0x0f, 0x17, 0x2a, 255]));
+    assert_eq!(out.framebuffer.pixel(30, 30), Some([0x25, 0x63, 0xeb, 255]));
+    assert_eq!(out.framebuffer.pixel(90, 30), Some([0xef, 0x44, 0x44, 255]));
+    assert_eq!(
+        out.framebuffer.pixel(160, 30),
+        Some([0x16, 0xa3, 0x4a, 255])
+    );
+    assert_eq!(out.framebuffer.pixel(50, 90), Some([0xf5, 0x9e, 0x0b, 255]));
+    assert_eq!(
+        out.framebuffer.pixel(150, 90),
+        Some([0x06, 0xb6, 0xd4, 255])
+    );
+
+    // 3. Verify 2D CSS transform (translate + scale) shifts & scales box off original (0, 120).
+    assert_eq!(
+        out.framebuffer.pixel(20, 130),
+        Some([0xf8, 0xfa, 0xfc, 255])
+    );
+    assert_eq!(
+        out.framebuffer.pixel(100, 160),
+        Some([0x7c, 0x3a, 0xed, 255])
+    );
+
+    // 4. Verify initial getBoundingClientRect() + dataset + children positioned #geo-out (#10b981).
+    assert_eq!(
+        out.framebuffer.pixel(115, 270),
+        Some([0x10, 0xb9, 0x81, 255])
+    );
+
+    // 5. Verify multi-step CSS transition interpolation at 0ms, 50ms midpoint, and 100ms completion.
+    let mut session = NavigatorSession::new(RenderOptions {
+        width: 360,
+        height: 300,
+        limits: ResourceLimits::default(),
+    });
+    session
+        .load_html_with_images(HTML_21, HashMap::new())
+        .expect("load HTML_21 into session");
+
+    let dom_summary = session
+        .eval_script(
+            r#"
+            const panel = document.getElementById("dom-panel");
+            const xf = document.getElementById("xf-box").getBoundingClientRect();
+            const cb = document.getElementById("child-b").getBoundingClientRect();
+            [
+                panel.dataset.role,
+                panel.dataset.childCount,
+                panel.children.length,
+                localStorage.getItem("m9Role"),
+                sessionStorage.getItem("m9Kids"),
+                xf.x,
+                xf.y,
+                xf.width,
+                xf.height,
+                cb.x,
+                cb.y,
+                cb.width,
+                cb.height
+            ];
+            "#,
+        )
+        .expect("read dataset, children, storage, and laid-out rects");
+    assert_eq!(
+        dom_summary,
+        lumen_engine::ScriptValue::Array(vec![
+            lumen_engine::ScriptValue::String("summary".to_string()),
+            lumen_engine::ScriptValue::String("2".to_string()),
+            lumen_engine::ScriptValue::Number(2.0),
+            lumen_engine::ScriptValue::String("summary".to_string()),
+            lumen_engine::ScriptValue::String("2".to_string()),
+            lumen_engine::ScriptValue::Number(40.0),
+            lumen_engine::ScriptValue::Number(140.0),
+            lumen_engine::ScriptValue::Number(80.0),
+            lumen_engine::ScriptValue::Number(40.0),
+            lumen_engine::ScriptValue::Number(10.0),
+            lumen_engine::ScriptValue::Number(260.0),
+            lumen_engine::ScriptValue::Number(80.0),
+            lumen_engine::ScriptValue::Number(20.0),
+        ])
+    );
+
+    session
+        .eval_script(
+            r#"
+            const box = document.getElementById("trans-box");
+            box.style.width = "200px";
+            box.style.backgroundColor = "rgb(0, 200, 0)";
+            box.style.opacity = "0.5";
+            "#,
+        )
+        .expect("trigger CSS transitions");
+    assert_eq!(session.active_transition_count(), 3);
+
+    // 0ms: start values still active (width=100, rgb(200,0,0), opacity=1.0).
+    let fb_0 = &session.last_output().expect("0ms frame").framebuffer;
+    assert_eq!(fb_0.pixel(50, 210), Some([200, 0, 0, 255]));
+    assert_eq!(fb_0.pixel(130, 210), Some([248, 250, 252, 255]));
+
+    // 50ms midpoint: width=150, bg=rgb(100,100,0), opacity=0.75.
+    assert_eq!(session.tick_timers(50).expect("tick 50ms"), 0);
+    assert_eq!(session.active_transition_count(), 3);
+    let fb_50 = &session.last_output().expect("50ms frame").framebuffer;
+    let mid_px = fb_50.pixel(130, 210).expect("midpoint pixel");
+    assert!(
+        (125..=150).contains(&mid_px[0])
+            && (125..=150).contains(&mid_px[1])
+            && (50..=75).contains(&mid_px[2]),
+        "unexpected 50ms interpolated pixel: {mid_px:?}"
+    );
+    let mid_w = session
+        .eval_script("document.getElementById('trans-box').getBoundingClientRect().width")
+        .expect("50ms width rect");
+    assert_eq!(mid_w, lumen_engine::ScriptValue::Number(150.0));
+
+    // 100ms completion: width=200, bg=rgb(0,200,0), opacity=0.5, active transitions pruned.
+    assert_eq!(session.tick_timers(50).expect("tick 100ms"), 0);
+    assert_eq!(session.active_transition_count(), 0);
+    let fb_100 = &session.last_output().expect("100ms frame").framebuffer;
+    let end_px = fb_100.pixel(180, 210).expect("settled end pixel");
+    assert!(
+        (118..=132).contains(&end_px[0])
+            && (218..=232).contains(&end_px[1])
+            && (118..=132).contains(&end_px[2]),
+        "unexpected 100ms settled pixel: {end_px:?}"
+    );
+    let end_w = session
+        .eval_script("document.getElementById('trans-box').getBoundingClientRect().width")
+        .expect("100ms width rect");
+    assert_eq!(end_w, lumen_engine::ScriptValue::Number(200.0));
+
+    // Verify drive_window 16ms ticks advance and finish a 32ms transition.
+    session
+        .eval_script(
+            r#"
+            const box = document.getElementById("trans-box");
+            box.style.transition = "width 32ms";
+            box.style.width = "100px";
+            "#,
+        )
+        .expect("start 32ms transition");
+    assert_eq!(session.active_transition_count(), 1);
+    let mut win = HeadlessWindow::new(WindowConfig {
+        title: "Transitions".to_string(),
+        width: 360,
+        height: 300,
+        limits: ResourceLimits::default(),
+    })
+    .expect("headless window");
+    session.drive_window(&mut win).expect("drive 16ms");
+    assert_eq!(session.active_transition_count(), 1);
+    session.drive_window(&mut win).expect("drive 32ms");
+    assert_eq!(session.active_transition_count(), 0);
+
+    // 6. Verify origin-isolated localStorage persistence & sessionStorage isolation across HTTP origins.
+    let (origin_a, srv_a) = spawn_storage_origin_http_server(vec![
+        (
+            "/page1.html",
+            r#"<!doctype html><html><body><div id="out"></div><script>
+            localStorage.setItem("token", "alpha-1");
+            sessionStorage.setItem("tab", "p1");
+            </script></body></html>"#,
+        ),
+        (
+            "/page2.html",
+            r#"<!doctype html><html><body><div id="out"></div><script>
+            const sameLocal = localStorage.getItem("token");
+            const sameSess = sessionStorage.getItem("tab");
+            document.getElementById("out").textContent = `${sameLocal}|${sameSess}`;
+            </script></body></html>"#,
+        ),
+    ]);
+    let (origin_b, srv_b) = spawn_storage_origin_http_server(vec![(
+        "/other.html",
+        r#"<!doctype html><html><body><div id="out"></div><script>
+        const otherLocal = localStorage.getItem("token");
+        localStorage.setItem("token", "beta-2");
+        document.getElementById("out").textContent = String(otherLocal);
+        </script></body></html>"#,
+    )]);
+
+    let mut net_session = NavigatorSession::new(RenderOptions {
+        width: 200,
+        height: 120,
+        limits: ResourceLimits::default(),
+    });
+    net_session
+        .load_url(&format!("{origin_a}/page1.html"))
+        .expect("load origin A page1");
+    net_session
+        .load_url(&format!("{origin_a}/page2.html"))
+        .expect("load origin A page2");
+    assert_eq!(
+        net_session
+            .eval_script("document.getElementById('out').textContent")
+            .expect("read same-origin storage"),
+        lumen_engine::ScriptValue::String("alpha-1|null".to_string())
+    );
+    net_session
+        .load_url(&format!("{origin_b}/other.html"))
+        .expect("load origin B other");
+    assert_eq!(
+        net_session
+            .eval_script("document.getElementById('out').textContent")
+            .expect("read cross-origin isolation"),
+        lumen_engine::ScriptValue::String("null".to_string())
+    );
+    net_session
+        .load_url(&format!("{origin_a}/page1.html"))
+        .expect("return to origin A");
+    assert_eq!(
+        net_session
+            .eval_script("localStorage.getItem('token')")
+            .expect("origin A value intact"),
+        lumen_engine::ScriptValue::String("alpha-1".to_string())
+    );
+    let _ = render_url_to_png(&format!("{origin_a}/__stop"), &strict_opts);
+    let _ = render_url_to_png(&format!("{origin_b}/__stop"), &strict_opts);
+    let _ = srv_a.join();
+    let _ = srv_b.join();
+
+    // 7. Verify limit enforcement (SVG_ELEMENTS, SVG_PATH_SEGMENTS, ACTIVE_TRANSITIONS, STORAGE_ENTRIES).
+    let svg_limits = ResourceLimits {
+        max_svg_elements: 1,
+        max_svg_path_segments: 2,
+        ..ResourceLimits::strict_for_tests()
+    };
+    let svg_limit_html = r##"<!doctype html><html><body style="margin:0">
+        <svg width="40" height="40"><path d="M 0 0 L 20 0 L 20 20 L 0 20 Z" fill="#ff0000" /></svg>
+        <svg width="40" height="40"><rect x="0" y="0" width="20" height="20" fill="#00ff00" /></svg>
+    </body></html>"##;
+    let _ = render_html_to_png(
+        svg_limit_html,
+        &RenderOptions {
+            width: 120,
+            height: 80,
+            limits: svg_limits,
+        },
+    )
+    .expect("SVG limits degrade cleanly");
+
+    let trans_limits = ResourceLimits {
+        max_active_transitions: 2,
+        ..ResourceLimits::strict_for_tests()
+    };
+    let mut trans_sess = NavigatorSession::new(RenderOptions {
+        width: 200,
+        height: 120,
+        limits: trans_limits,
+    });
+    trans_sess
+        .load_html_with_images(
+            r#"<!doctype html><html><body style="margin:0">
+                <div class="t" style="width:20px;height:10px;transition:width 100ms"></div>
+                <div class="t" style="width:20px;height:10px;transition:width 100ms"></div>
+                <div class="t" style="width:20px;height:10px;transition:width 100ms"></div>
+                <div class="t" style="width:20px;height:10px;transition:width 100ms"></div>
+            </body></html>"#,
+            HashMap::new(),
+        )
+        .expect("load transition limit doc");
+    trans_sess
+        .eval_script("for (let el of document.querySelectorAll('.t')) { el.style.width = '60px'; }")
+        .expect("exceeding max_active_transitions degrades cleanly");
+    assert_eq!(trans_sess.active_transition_count(), 2);
+
+    let storage_limits = ResourceLimits {
+        max_storage_entries: 2,
+        ..ResourceLimits::strict_for_tests()
+    };
+    let mut storage_sess = NavigatorSession::new(RenderOptions {
+        width: 120,
+        height: 80,
+        limits: storage_limits,
+    });
+    storage_sess
+        .load_html_with_images("<html><body></body></html>", HashMap::new())
+        .expect("load storage limit doc");
+    let storage_err = storage_sess
+        .eval_script("localStorage.setItem('k1','v1'); localStorage.setItem('k2','v2'); localStorage.setItem('k3','v3');")
+        .expect_err("exceeding max_storage_entries must fail closed");
+    assert_eq!(storage_err.code, LimitKind::StorageEntries.as_str());
+
+    let medium_log =
+        fs::read_to_string(log_scope.path().join("medium.jsonl")).expect("read medium log");
+    assert!(medium_log.contains("SVG_ELEMENTS"));
+    assert!(medium_log.contains("SVG_PATH_SEGMENTS"));
+    assert!(medium_log.contains("ACTIVE_TRANSITIONS"));
+    assert!(medium_log.contains("STORAGE_ENTRIES"));
 }

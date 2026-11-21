@@ -32,7 +32,8 @@ use crate::paint::{
     compute_tree_content_extents, emit_display_list,
 };
 use crate::tree::{
-    determine_canvas_background, sanitize_finite, BudgetTracker, InternalTree, LayoutReadCtx,
+    apply_css_transforms, determine_canvas_background, sanitize_finite, BudgetTracker,
+    InternalTree, LayoutReadCtx,
 };
 
 /// Decoded RGBA8 image asset supplied to layout for `<img>` sizing and painting.
@@ -381,6 +382,7 @@ pub fn layout_with_state(
     let mut internal_tree = InternalTree::default();
 
     build_root_layout(&ctx, &mut internal_tree, &mut budget);
+    apply_css_transforms(&mut internal_tree);
 
     let (content_width, content_height) = compute_tree_content_extents(&internal_tree);
     let paint_order = compute_paint_order(&internal_tree);

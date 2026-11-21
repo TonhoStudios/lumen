@@ -402,4 +402,283 @@ mod tests {
             .expect_err("deep JSON must exceed max_json_depth");
         assert_eq!(json_err.code, LimitKind::JsonDepth.as_str());
     }
+
+    #[test]
+    fn supports_web_storage_origin_isolation_dataset_and_dom_geometry() {
+        let log_guard = ScopedThreadLogDir::new_temp("m9_script_storage_dataset_geometry");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = Document::new(limits);
+        let root = doc.root();
+        let html = doc.create_element("html", &[]).unwrap();
+        let body = doc.create_element("body", &[]).unwrap();
+        let container = doc.create_element("section", &[("id", "wrap")]).unwrap();
+        let txt = doc.create_text("ignored text").unwrap();
+        let first_child = doc
+            .create_element(
+                "div",
+                &[
+                    ("id", "first"),
+                    ("style", "left: 10px; top: 20px; width: 50px; height: 30px"),
+                    ("data-user-id", "u-7"),
+                ],
+            )
+            .unwrap();
+        let comment = doc.create_comment("ignored comment").unwrap();
+        let last_child = doc.create_element("span", &[("id", "last")]).unwrap();
+        let empty = doc.create_element("div", &[("id", "empty")]).unwrap();
+
+        doc.append_child(root, html).unwrap();
+        doc.append_child(html, body).unwrap();
+        doc.append_child(body, container).unwrap();
+        doc.append_child(container, txt).unwrap();
+        doc.append_child(container, first_child).unwrap();
+        doc.append_child(container, comment).unwrap();
+        doc.append_child(container, last_child).unwrap();
+        doc.append_child(body, empty).unwrap();
+
+        let mut ctx = ScriptContext::new(limits);
+        assert_eq!(ctx.origin(), "local://document");
+        ctx.set_origin("https://a.example");
+        assert_eq!(ctx.origin(), "https://a.example");
+
+        let a_res = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+                localStorage.setItem("theme", "dark");
+                localStorage.setItem("count", 42);
+                localStorage.setItem("theme", "light");
+                sessionStorage.setItem("token", "sess-a");
+                const k0 = localStorage.key(0);
+                const k1 = localStorage.key(1);
+                const kNeg = localStorage.key(-1);
+                const kOut = localStorage.key(99);
+                const kNan = localStorage.key("abc");
+                const missing = localStorage.getItem("missing");
+                localStorage.removeItem("count");
+                [
+                    localStorage.length,
+                    localStorage.getItem("theme"),
+                    localStorage.getItem("count"),
+                    k0,
+                    k1,
+                    kNeg,
+                    kOut,
+                    kNan,
+                    missing,
+                    sessionStorage.length,
+                    sessionStorage.getItem("token")
+                ];
+                "#,
+            )
+            .expect("origin A storage operations");
+        assert_eq!(
+            a_res,
+            ScriptValue::Array(vec![
+                ScriptValue::Number(1.0),
+                ScriptValue::String("light".to_string()),
+                ScriptValue::Null,
+                ScriptValue::String("theme".to_string()),
+                ScriptValue::String("count".to_string()),
+                ScriptValue::Null,
+                ScriptValue::Null,
+                ScriptValue::Null,
+                ScriptValue::Null,
+                ScriptValue::Number(1.0),
+                ScriptValue::String("sess-a".to_string()),
+            ])
+        );
+
+        // Origin B must be completely isolated from origin A.
+        ctx.set_origin("https://b.example");
+        let b_res = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+                const beforeLen = localStorage.length;
+                const beforeTheme = localStorage.getItem("theme");
+                const beforeSess = sessionStorage.length;
+                localStorage.setItem("theme", "b-dark");
+                sessionStorage.setItem("s", "b");
+                sessionStorage.clear();
+                [beforeLen, beforeTheme, beforeSess, localStorage.getItem("theme"), sessionStorage.length];
+                "#,
+            )
+            .expect("origin B storage operations");
+        assert_eq!(
+            b_res,
+            ScriptValue::Array(vec![
+                ScriptValue::Number(0.0),
+                ScriptValue::Null,
+                ScriptValue::Number(0.0),
+                ScriptValue::String("b-dark".to_string()),
+                ScriptValue::Number(0.0),
+            ])
+        );
+
+        // Snapshot persistence preserves localStorage across contexts without leaking sessionStorage.
+        let snapshot = ctx.local_storage_snapshot();
+        let mut restored = ScriptContext::new(limits);
+        restored.set_local_storage_snapshot(snapshot);
+        restored.set_origin("https://a.example");
+        let restored_a = restored
+            .eval_script(
+                &mut doc,
+                "[localStorage.getItem('theme'), sessionStorage.getItem('token')]",
+            )
+            .expect("restored origin A");
+        assert_eq!(
+            restored_a,
+            ScriptValue::Array(vec![
+                ScriptValue::String("light".to_string()),
+                ScriptValue::Null,
+            ])
+        );
+        restored.set_origin("https://b.example");
+        assert_eq!(
+            restored
+                .eval_script(&mut doc, "localStorage.getItem('theme')")
+                .expect("restored origin B"),
+            ScriptValue::String("b-dark".to_string())
+        );
+
+        // Fail-closed StorageEntries limit.
+        let mut tight_entries = limits;
+        tight_entries.max_storage_entries = 2;
+        let mut entries_ctx = ScriptContext::new(tight_entries);
+        entries_ctx
+            .eval_script(
+                &mut doc,
+                "localStorage.setItem('a', '1'); localStorage.setItem('b', '2'); localStorage.setItem('a', 'updated');",
+            )
+            .expect("updating existing key within max_storage_entries must succeed");
+        let entries_err = entries_ctx
+            .eval_script(&mut doc, "localStorage.setItem('c', '3');")
+            .expect_err("exceeding max_storage_entries must fail closed");
+        assert_eq!(entries_err.tier, ErrorTier::Medium);
+        assert_eq!(entries_err.subsystem, Subsystem::Script);
+        assert_eq!(entries_err.code, LimitKind::StorageEntries.as_str());
+
+        // Fail-closed StorageBytes limit.
+        let mut tight_bytes = limits;
+        tight_bytes.max_storage_bytes = 16;
+        let mut bytes_ctx = ScriptContext::new(tight_bytes);
+        bytes_ctx
+            .eval_script(&mut doc, "sessionStorage.setItem('a', '12345');")
+            .expect("6 bytes fits within 16 byte cap");
+        let bytes_err = bytes_ctx
+            .eval_script(&mut doc, "sessionStorage.setItem('b', '1234567890');")
+            .expect_err("17 cumulative bytes must exceed max_storage_bytes");
+        assert_eq!(bytes_err.tier, ErrorTier::Medium);
+        assert_eq!(bytes_err.subsystem, Subsystem::Script);
+        assert_eq!(bytes_err.code, LimitKind::StorageBytes.as_str());
+
+        let medium_log = std::fs::read_to_string(log_guard.path().join("medium.jsonl"))
+            .expect("storage limit breaches must be recorded in medium.jsonl");
+        assert!(medium_log.contains("STORAGE_ENTRIES"));
+        assert!(medium_log.contains("STORAGE_BYTES"));
+
+        // dataset, tree traversal, and getBoundingClientRect() (estimated + laid-out).
+        ctx.clear_dom_mutated();
+        let dom_res = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+                const wrap = document.getElementById("wrap");
+                const first = document.getElementById("first");
+                const last = document.getElementById("last");
+                const empty = document.getElementById("empty");
+                const html = document.documentElement;
+
+                const initialUser = first.dataset.userId;
+                const missingData = first.dataset.notSet;
+                first.dataset.camelCase = "hello";
+                first.dataset.UpperFirst = "ok";
+                first.dataset["bracketProp"] = "yes";
+
+                const rect = first.getBoundingClientRect();
+                [
+                    initialUser,
+                    missingData,
+                    first.dataset.camelCase,
+                    wrap.children.length,
+                    wrap.firstElementChild === first,
+                    wrap.lastElementChild === last,
+                    first.parentElement === wrap,
+                    empty.firstElementChild,
+                    empty.lastElementChild,
+                    html.parentElement,
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                    rect.top,
+                    rect.left,
+                    rect.right,
+                    rect.bottom
+                ];
+                "#,
+            )
+            .expect("dataset, traversal, and estimated rect");
+        assert!(ctx.dom_mutated());
+        assert_eq!(
+            doc.get_attribute(first_child, "data-camel-case"),
+            Some("hello")
+        );
+        assert_eq!(
+            doc.get_attribute(first_child, "data-upper-first"),
+            Some("ok")
+        );
+        assert_eq!(
+            doc.get_attribute(first_child, "data-bracket-prop"),
+            Some("yes")
+        );
+        assert_eq!(
+            dom_res,
+            ScriptValue::Array(vec![
+                ScriptValue::String("u-7".to_string()),
+                ScriptValue::Undefined,
+                ScriptValue::String("hello".to_string()),
+                ScriptValue::Number(2.0),
+                ScriptValue::Bool(true),
+                ScriptValue::Bool(true),
+                ScriptValue::Bool(true),
+                ScriptValue::Null,
+                ScriptValue::Null,
+                ScriptValue::Null,
+                ScriptValue::Number(10.0),
+                ScriptValue::Number(20.0),
+                ScriptValue::Number(50.0),
+                ScriptValue::Number(30.0),
+                ScriptValue::Number(20.0),
+                ScriptValue::Number(10.0),
+                ScriptValue::Number(60.0),
+                ScriptValue::Number(50.0),
+            ])
+        );
+
+        doc.set_layout_rect(first_child, 100.0, 200.0, 120.0, 45.0);
+        let laid_out = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+                const r = document.getElementById("first").getBoundingClientRect();
+                [r.x, r.y, r.width, r.height, r.top, r.left, r.right, r.bottom];
+                "#,
+            )
+            .expect("laid-out rect");
+        assert_eq!(
+            laid_out,
+            ScriptValue::Array(vec![
+                ScriptValue::Number(100.0),
+                ScriptValue::Number(200.0),
+                ScriptValue::Number(120.0),
+                ScriptValue::Number(45.0),
+                ScriptValue::Number(200.0),
+                ScriptValue::Number(100.0),
+                ScriptValue::Number(220.0),
+                ScriptValue::Number(245.0),
+            ])
+        );
+    }
 }

@@ -3356,3 +3356,440 @@ fn form_password_mask_submit_button_and_fragment_a11y() {
         .iter()
         .any(|n| n.node_id == link && n.role == AccessibilityRole::Link && n.focused));
 }
+
+fn rgba_pixel_at(pixels: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
+    let idx = ((y as usize) * (width as usize) + (x as usize)) * 4;
+    [
+        pixels[idx],
+        pixels[idx + 1],
+        pixels[idx + 2],
+        pixels[idx + 3],
+    ]
+}
+
+#[test]
+fn svg_intrinsic_dimensions_and_replaced_layout() {
+    let limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+    let mut b = TestBuilder::new(limits);
+    let root = b.root();
+
+    let body = b.elem(root, "body", block_style());
+    let svg_attrs = b.elem_attrs(
+        body,
+        "svg",
+        &[("width", "120"), ("height", "80")],
+        ComputedStyle::default(),
+    );
+    let inner_rect = b.elem_attrs(
+        svg_attrs,
+        "rect",
+        &[("width", "10"), ("height", "10")],
+        ComputedStyle::default(),
+    );
+    let svg_viewbox = b.elem_attrs(
+        body,
+        "svg",
+        &[("viewBox", "0 0 200 100")],
+        ComputedStyle::default(),
+    );
+    let svg_default = b.elem(body, "svg", ComputedStyle::default());
+    let svg_bad_vb = b.elem_attrs(
+        body,
+        "svg",
+        &[("viewBox", "0 0 -10 50")],
+        ComputedStyle::default(),
+    );
+
+    assert_eq!(
+        crate::tree::svg_intrinsic_dimensions(&b.doc, svg_attrs),
+        (120, 80)
+    );
+    assert_eq!(
+        crate::tree::svg_intrinsic_dimensions(&b.doc, svg_viewbox),
+        (200, 100)
+    );
+    assert_eq!(
+        crate::tree::svg_intrinsic_dimensions(&b.doc, svg_default),
+        (300, 150)
+    );
+    assert_eq!(
+        crate::tree::svg_intrinsic_dimensions(&b.doc, svg_bad_vb),
+        (300, 150)
+    );
+
+    let (tree, dl) = layout_and_build_display_list(&b.doc, &b.styles, &font, 800, 800, &limits)
+        .expect("svg layout succeeds");
+
+    // Internal SVG shape elements must NOT be laid out as separate CSS layout boxes.
+    assert!(tree.find_by_node(inner_rect).is_none());
+
+    let r_attrs = tree.find_by_node(svg_attrs).unwrap().geometry.content_rect;
+    let r_vb = tree
+        .find_by_node(svg_viewbox)
+        .unwrap()
+        .geometry
+        .content_rect;
+    let r_def = tree
+        .find_by_node(svg_default)
+        .unwrap()
+        .geometry
+        .content_rect;
+    assert!(approx_eq(r_attrs.width, 120.0) && approx_eq(r_attrs.height, 80.0));
+    assert!(approx_eq(r_vb.width, 200.0) && approx_eq(r_vb.height, 100.0));
+    assert!(approx_eq(r_def.width, 300.0) && approx_eq(r_def.height, 150.0));
+
+    let image_items: Vec<(u32, u32)> = dl
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            DisplayItem::DrawImage { width, height, .. } => Some((*width, *height)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        image_items,
+        vec![(120, 80), (200, 100), (300, 150), (300, 150)]
+    );
+}
+
+#[test]
+fn svg_rasterizes_shapes_inheritance_viewbox_and_paths() {
+    let limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+    let mut b = TestBuilder::new(limits);
+    let root = b.root();
+
+    let svg = b.elem_attrs(
+        root,
+        "svg",
+        &[("width", "100"), ("height", "80"), ("viewBox", "0 0 50 40")],
+        block_style(),
+    );
+
+    // Non-rendered <defs> must be ignored.
+    let defs = b.elem(svg, "defs", ComputedStyle::default());
+    b.elem_attrs(
+        defs,
+        "rect",
+        &[
+            ("x", "0"),
+            ("y", "0"),
+            ("width", "50"),
+            ("height", "40"),
+            ("fill", "black"),
+        ],
+        ComputedStyle::default(),
+    );
+
+    // Inherited fill + opacity from <g> onto <rect>
+    let grp = b.elem_attrs(
+        svg,
+        "g",
+        &[("fill", "rgb(255, 0, 0)"), ("opacity", "0.5")],
+        ComputedStyle::default(),
+    );
+    b.elem_attrs(
+        grp,
+        "rect",
+        &[("x", "0"), ("y", "0"), ("width", "10"), ("height", "10")],
+        ComputedStyle::default(),
+    );
+
+    // <circle>
+    b.elem_attrs(
+        svg,
+        "circle",
+        &[("cx", "20"), ("cy", "10"), ("r", "5"), ("fill", "#00ff00")],
+        ComputedStyle::default(),
+    );
+
+    // <line>
+    b.elem_attrs(
+        svg,
+        "line",
+        &[
+            ("x1", "0"),
+            ("y1", "25"),
+            ("x2", "20"),
+            ("y2", "25"),
+            ("stroke", "rgb(0, 0, 255)"),
+            ("stroke-width", "2"),
+        ],
+        ComputedStyle::default(),
+    );
+
+    // <polygon>
+    b.elem_attrs(
+        svg,
+        "polygon",
+        &[("points", "30,0 40,0 40,10"), ("fill", "rgb(255, 255, 0)")],
+        ComputedStyle::default(),
+    );
+
+    // <polyline>
+    b.elem_attrs(
+        svg,
+        "polyline",
+        &[
+            ("points", "0,35 10,35"),
+            ("fill", "none"),
+            ("stroke", "#ff00ff"),
+            ("stroke-width", "2"),
+        ],
+        ComputedStyle::default(),
+    );
+
+    // <path> with M, H, V, Z and transparent stroke/none check
+    b.elem_attrs(
+        svg,
+        "path",
+        &[("d", "M30 20H40V30H30Z"), ("fill", "rgb(0, 255, 255)")],
+        ComputedStyle::default(),
+    );
+
+    // <path> with compact negative numbers (-10-5) and implicit repeated relative l
+    b.elem_attrs(
+        svg,
+        "path",
+        &[("d", "M30 35l-10-5 10 0z"), ("fill", "rgb(128, 64, 32)")],
+        ComputedStyle::default(),
+    );
+
+    // <path> with explicit L, relative m/h/v, and fill="transparent"
+    b.elem_attrs(
+        svg,
+        "path",
+        &[
+            ("d", "M 42 2 L 48 2 L 48 8 L 42 8 Z"),
+            ("fill", "rgb(10, 200, 100)"),
+        ],
+        ComputedStyle::default(),
+    );
+    b.elem_attrs(
+        svg,
+        "rect",
+        &[
+            ("x", "42"),
+            ("y", "2"),
+            ("width", "6"),
+            ("height", "6"),
+            ("fill", "transparent"),
+        ],
+        ComputedStyle::default(),
+    );
+
+    let (_tree, dl) = layout_and_build_display_list(&b.doc, &b.styles, &font, 200, 200, &limits)
+        .expect("svg rasterization succeeds");
+
+    let (img_w, img_h, pixels) = dl
+        .items
+        .iter()
+        .find_map(|it| match it {
+            DisplayItem::DrawImage {
+                width,
+                height,
+                rgba_pixels,
+                ..
+            } => Some((*width, *height, rgba_pixels)),
+            _ => None,
+        })
+        .expect("DrawImage emitted for <svg>");
+
+    assert_eq!((img_w, img_h), (100, 80));
+    assert_eq!(rgba_pixel_at(pixels, img_w, 10, 10), [255, 0, 0, 128]);
+    assert_eq!(rgba_pixel_at(pixels, img_w, 40, 20), [0, 255, 0, 255]);
+    assert_eq!(rgba_pixel_at(pixels, img_w, 20, 50), [0, 0, 255, 255]);
+    assert_eq!(rgba_pixel_at(pixels, img_w, 75, 5), [255, 255, 0, 255]);
+    assert_eq!(rgba_pixel_at(pixels, img_w, 10, 70), [255, 0, 255, 255]);
+    assert_eq!(rgba_pixel_at(pixels, img_w, 70, 50), [0, 255, 255, 255]);
+    assert_eq!(rgba_pixel_at(pixels, img_w, 55, 62), [128, 64, 32, 255]);
+    assert_eq!(rgba_pixel_at(pixels, img_w, 90, 10), [10, 200, 100, 255]);
+    // Unpainted area stays transparent
+    assert_eq!(rgba_pixel_at(pixels, img_w, 95, 75), [0, 0, 0, 0]);
+}
+
+#[test]
+fn svg_limits_elements_segments_and_oversized_dimensions_log_medium() {
+    let log_scope = ScopedThreadLogDir::new_temp("layout_svg_limits");
+    let font = Font::builtin_test_font();
+
+    // 1. max_svg_elements exceeded
+    let limits_elem = ResourceLimits {
+        max_svg_elements: 1,
+        ..ResourceLimits::strict_for_tests()
+    };
+    let mut b1 = TestBuilder::new(limits_elem);
+    let body1 = b1.elem(b1.root(), "body", block_style());
+    for _ in 0..2 {
+        let s = b1.elem_attrs(
+            body1,
+            "svg",
+            &[("width", "20"), ("height", "20")],
+            ComputedStyle::default(),
+        );
+        b1.elem_attrs(
+            s,
+            "rect",
+            &[("width", "20"), ("height", "20"), ("fill", "red")],
+            ComputedStyle::default(),
+        );
+    }
+    let (_t1, dl1) =
+        layout_and_build_display_list(&b1.doc, &b1.styles, &font, 200, 200, &limits_elem)
+            .expect("svg element limit degrades cleanly");
+    let svg_draw_count = dl1
+        .items
+        .iter()
+        .filter(|it| matches!(it, DisplayItem::DrawImage { .. }))
+        .count();
+    assert_eq!(svg_draw_count, 1);
+
+    // 2. max_svg_path_segments exceeded
+    let limits_seg = ResourceLimits {
+        max_svg_path_segments: 2,
+        ..ResourceLimits::strict_for_tests()
+    };
+    let mut b2 = TestBuilder::new(limits_seg);
+    let svg2 = b2.elem_attrs(
+        b2.root(),
+        "svg",
+        &[("width", "40"), ("height", "40")],
+        block_style(),
+    );
+    b2.elem_attrs(
+        svg2,
+        "path",
+        &[("d", "M 0 0 L 20 0 L 20 20 L 0 20 Z"), ("fill", "blue")],
+        ComputedStyle::default(),
+    );
+    let (_t2, dl2) =
+        layout_and_build_display_list(&b2.doc, &b2.styles, &font, 200, 200, &limits_seg)
+            .expect("svg segment limit degrades cleanly");
+    assert!(dl2
+        .items
+        .iter()
+        .any(|it| matches!(it, DisplayItem::DrawImage { .. })));
+
+    // 3. Oversized SVG rejected cleanly by validate_image_dimensions
+    let limits_dim = ResourceLimits {
+        max_image_width: 64,
+        ..ResourceLimits::strict_for_tests()
+    };
+    let mut b3 = TestBuilder::new(limits_dim);
+    b3.elem_attrs(
+        b3.root(),
+        "svg",
+        &[("width", "128"), ("height", "32")],
+        block_style(),
+    );
+    let (_t3, dl3) =
+        layout_and_build_display_list(&b3.doc, &b3.styles, &font, 200, 200, &limits_dim)
+            .expect("oversized svg degrades cleanly");
+    assert!(!dl3
+        .items
+        .iter()
+        .any(|it| matches!(it, DisplayItem::DrawImage { .. })));
+
+    let medium_log =
+        fs::read_to_string(log_scope.path().join("medium.jsonl")).expect("medium log written");
+    assert!(medium_log.contains("SVG_ELEMENTS"));
+    assert!(medium_log.contains("SVG_PATH_SEGMENTS"));
+    assert!(medium_log.contains("IMAGE_WIDTH"));
+}
+
+#[test]
+fn css_transform_2d_updates_box_geometry_and_shifts_child_subtrees() {
+    let limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+    let mut b = TestBuilder::new(limits);
+    let root = b.root();
+
+    let transformed = b.elem(
+        root,
+        "div",
+        ComputedStyle {
+            width: Dimension::Px(100.0),
+            height: Dimension::Px(50.0),
+            padding: Edges::all(5.0),
+            border_width: Edges::all(5.0),
+            background_color: ColorRgba::rgb(10, 20, 30),
+            transform: lumen_css::CssTransform2D {
+                translate_x: 20.0,
+                translate_y: 10.0,
+                scale_x: 2.0,
+                scale_y: 1.5,
+            },
+            ..block_style()
+        },
+    );
+    let child = b.elem(
+        transformed,
+        "div",
+        ComputedStyle {
+            width: Dimension::Px(20.0),
+            height: Dimension::Px(10.0),
+            background_color: ColorRgba::rgb(200, 100, 50),
+            ..block_style()
+        },
+    );
+    let fixed_child = b.elem(
+        transformed,
+        "div",
+        ComputedStyle {
+            position: Position::Fixed,
+            top: Dimension::Px(5.0),
+            left: Dimension::Px(5.0),
+            width: Dimension::Px(10.0),
+            height: Dimension::Px(10.0),
+            ..block_style()
+        },
+    );
+
+    let (tree, dl) = layout_and_build_display_list(&b.doc, &b.styles, &font, 400, 400, &limits)
+        .expect("transform layout succeeds");
+
+    let parent_geom = tree.find_by_node(transformed).unwrap().geometry;
+    // Original border_rect: (0, 0, 120, 70), padding_rect: (5, 5, 110, 60), content_rect: (10, 10, 100, 50)
+    // Scaled (2, 1.5) around (0, 0) + translated (20, 10):
+    assert!(approx_eq(parent_geom.border_rect.x, 20.0));
+    assert!(approx_eq(parent_geom.border_rect.y, 10.0));
+    assert!(approx_eq(parent_geom.border_rect.width, 240.0));
+    assert!(approx_eq(parent_geom.border_rect.height, 105.0));
+
+    assert!(approx_eq(parent_geom.padding_rect.x, 30.0));
+    assert!(approx_eq(parent_geom.padding_rect.y, 17.5));
+    assert!(approx_eq(parent_geom.padding_rect.width, 220.0));
+    assert!(approx_eq(parent_geom.padding_rect.height, 90.0));
+
+    assert!(approx_eq(parent_geom.content_rect.x, 40.0));
+    assert!(approx_eq(parent_geom.content_rect.y, 25.0));
+    assert!(approx_eq(parent_geom.content_rect.width, 200.0));
+    assert!(approx_eq(parent_geom.content_rect.height, 75.0));
+
+    // Normal child subtree shifted by (+20, +10) from original (10, 10) -> (30, 20)
+    let child_border = tree.find_by_node(child).unwrap().geometry.border_rect;
+    assert!(approx_eq(child_border.x, 30.0));
+    assert!(approx_eq(child_border.y, 20.0));
+
+    // Fixed child stays viewport-pinned at (5, 5)
+    let fixed_border = tree.find_by_node(fixed_child).unwrap().geometry.border_rect;
+    assert!(approx_eq(fixed_border.x, 5.0));
+    assert!(approx_eq(fixed_border.y, 5.0));
+
+    // Hit-test & DisplayList match transformed geometry
+    let hit = tree
+        .hit_test(&b.doc, 250.0, 110.0)
+        .expect("hits transformed parent box");
+    assert_eq!(hit.node_id, transformed);
+    assert!(tree.content_width >= 260.0 && tree.content_height >= 115.0);
+    assert!(dl.items.iter().any(|it| matches!(
+        it,
+        DisplayItem::FillRect { rect, color, .. }
+            if *color == Color::rgba(10, 20, 30, 255)
+                && approx_eq(rect.x, 20.0)
+                && approx_eq(rect.y, 10.0)
+                && approx_eq(rect.width, 240.0)
+                && approx_eq(rect.height, 105.0)
+    )));
+}

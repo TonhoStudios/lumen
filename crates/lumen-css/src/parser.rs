@@ -9,7 +9,8 @@ use lumen_limits::{check_limit, BudgetCounter, LimitKind, LimitViolation, Resour
 
 use crate::selectors::parse_selector_list;
 use crate::types::{
-    ColorRgba, Declaration, GradientStop, LinearGradient, MediaContext, Rule, Stylesheet,
+    ColorRgba, CssTransitionSpec, Declaration, GradientStop, LinearGradient, MediaContext, Rule,
+    Stylesheet,
 };
 
 const MAX_MEDIA_NESTING_DEPTH: usize = 16;
@@ -869,6 +870,10 @@ pub(crate) fn is_known_property(name: &str) -> bool {
                 | "grid-row-start"
                 | "grid-row-end"
                 | "border-collapse"
+                | "transform"
+                | "transition"
+                | "transition-property"
+                | "transition-duration"
         )
 }
 
@@ -1495,6 +1500,300 @@ pub(crate) fn parse_linear_gradient(input: &str, self_color: ColorRgba) -> Optio
     Some(LinearGradient { angle_deg, stops })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum TransformOp {
+    Translate(CssLength, CssLength),
+    Scale(f32, f32),
+}
+
+/// Finds the byte index of the matching `)` for the `(` at `open_idx`, ignoring quoted strings.
+pub(crate) fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+
+    for (idx, &b) in bytes.iter().enumerate().skip(open_idx) {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_translate_length(raw: &str) -> Option<CssLength> {
+    let len = parse_length(raw, false)?;
+    // Reject percentages while preserving px/em/rem/calc for cascade-time font resolution.
+    len.resolve_px(16.0, 16.0)?;
+    Some(len)
+}
+
+/// Parses a CSS `transform` value (`none` or ordered `translate*` / `scale*` functions).
+pub(crate) fn parse_transform(input: &str) -> Option<Vec<TransformOp>> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Some(Vec::new());
+    }
+
+    let bytes = trimmed.as_bytes();
+    let mut pos = 0usize;
+    let mut ops = Vec::new();
+
+    while pos < bytes.len() {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+
+        let name_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_alphabetic() {
+            pos += 1;
+        }
+        if pos == name_start || bytes.get(pos) != Some(&b'(') {
+            return None;
+        }
+        let fn_name = trimmed[name_start..pos].to_ascii_lowercase();
+        let close_idx = find_matching_paren(trimmed, pos)?;
+        let inner = &trimmed[pos + 1..close_idx];
+        let args = split_top_level_commas(inner);
+
+        let op = match fn_name.as_str() {
+            "translate" => match args.as_slice() {
+                [tx] => TransformOp::Translate(parse_translate_length(tx)?, CssLength::Px(0.0)),
+                [tx, ty] => {
+                    TransformOp::Translate(parse_translate_length(tx)?, parse_translate_length(ty)?)
+                }
+                _ => return None,
+            },
+            "translatex" => match args.as_slice() {
+                [tx] => TransformOp::Translate(parse_translate_length(tx)?, CssLength::Px(0.0)),
+                _ => return None,
+            },
+            "translatey" => match args.as_slice() {
+                [ty] => TransformOp::Translate(CssLength::Px(0.0), parse_translate_length(ty)?),
+                _ => return None,
+            },
+            "scale" => match args.as_slice() {
+                [sx] => {
+                    let s = parse_f32_finite(sx)?;
+                    TransformOp::Scale(s, s)
+                }
+                [sx, sy] => TransformOp::Scale(parse_f32_finite(sx)?, parse_f32_finite(sy)?),
+                _ => return None,
+            },
+            "scalex" => match args.as_slice() {
+                [sx] => TransformOp::Scale(parse_f32_finite(sx)?, 1.0),
+                _ => return None,
+            },
+            "scaley" => match args.as_slice() {
+                [sy] => TransformOp::Scale(1.0, parse_f32_finite(sy)?),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        ops.push(op);
+        pos = close_idx + 1;
+    }
+
+    if ops.is_empty() {
+        None
+    } else {
+        Some(ops)
+    }
+}
+
+/// Parses a CSS time literal (`ms` or `s`) into non-negative whole milliseconds.
+pub(crate) fn parse_duration_ms(input: &str) -> Option<u64> {
+    let lower = input.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let ms = if let Some(num) = lower.strip_suffix("ms") {
+        let val = num.parse::<f64>().ok()?;
+        if !val.is_finite() || val < 0.0 {
+            return None;
+        }
+        val
+    } else {
+        let num = lower.strip_suffix('s')?;
+        let val = num.parse::<f64>().ok()?;
+        if !val.is_finite() || val < 0.0 {
+            return None;
+        }
+        val * 1000.0
+    };
+    if !ms.is_finite() || ms < 0.0 {
+        return None;
+    }
+    Some(ms.round() as u64)
+}
+
+fn is_transition_easing_token(tok: &str) -> bool {
+    let lower = tok.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "linear" | "ease" | "ease-in" | "ease-out" | "ease-in-out" | "step-start" | "step-end"
+    ) || (lower.starts_with("cubic-bezier(") && lower.ends_with(')'))
+        || (lower.starts_with("steps(") && lower.ends_with(')'))
+}
+
+fn parse_transition_property_ident(tok: &str) -> Option<String> {
+    let trimmed = tok.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("--") {
+        if !rest.is_empty()
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Some(trimmed.to_string());
+        }
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "none" | "initial" | "inherit" | "unset" | "default"
+    ) {
+        return None;
+    }
+    let bytes = lower.as_bytes();
+    let valid_start = match bytes.first().copied()? {
+        b'a'..=b'z' | b'_' => true,
+        b'-' => bytes
+            .get(1)
+            .is_some_and(|b| matches!(b, b'a'..=b'z' | b'_')),
+        _ => false,
+    };
+    if !valid_start {
+        return None;
+    }
+    if !bytes
+        .iter()
+        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
+    {
+        return None;
+    }
+    Some(lower)
+}
+
+/// Parses a CSS `transition` shorthand value into ordered [`CssTransitionSpec`] entries.
+pub(crate) fn parse_transition_shorthand(input: &str) -> Option<Vec<CssTransitionSpec>> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Some(Vec::new());
+    }
+
+    let items = split_top_level_commas(trimmed);
+    let mut specs = Vec::with_capacity(items.len());
+    for raw_item in items {
+        let item = raw_item.trim();
+        if item.is_empty() {
+            return None;
+        }
+        let tokens = split_top_level_whitespace(item);
+        if tokens.is_empty() {
+            return None;
+        }
+
+        let mut property: Option<String> = None;
+        let mut duration_ms: Option<u64> = None;
+        let mut delay_seen = false;
+        let mut timing_seen = false;
+
+        for tok in tokens {
+            if let Some(ms) = parse_duration_ms(tok) {
+                if duration_ms.is_none() {
+                    duration_ms = Some(ms);
+                } else if !delay_seen {
+                    delay_seen = true;
+                } else {
+                    return None;
+                }
+            } else if is_transition_easing_token(tok) {
+                if timing_seen {
+                    return None;
+                }
+                timing_seen = true;
+            } else {
+                let ident = parse_transition_property_ident(tok)?;
+                if property.is_some() {
+                    return None;
+                }
+                property = Some(ident);
+            }
+        }
+
+        specs.push(CssTransitionSpec {
+            property: property.unwrap_or_else(|| "all".to_string()),
+            duration_ms: duration_ms.unwrap_or(0),
+        });
+    }
+
+    Some(specs)
+}
+
+/// Parses `transition-property` (`none` -> `Some(None)`, property list -> `Some(Some(vec))`).
+pub(crate) fn parse_transition_property_list(input: &str) -> Option<Option<Vec<String>>> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Some(None);
+    }
+
+    let items = split_top_level_commas(trimmed);
+    let mut props = Vec::with_capacity(items.len());
+    for raw_item in items {
+        let ident = parse_transition_property_ident(raw_item)?;
+        props.push(ident);
+    }
+    Some(Some(props))
+}
+
+/// Parses `transition-duration` comma-separated time values into millisecond durations.
+pub(crate) fn parse_transition_duration_list(input: &str) -> Option<Vec<u64>> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let items = split_top_level_commas(trimmed);
+    let mut durations = Vec::with_capacity(items.len());
+    for raw_item in items {
+        durations.push(parse_duration_ms(raw_item)?);
+    }
+    Some(durations)
+}
+
 fn split_top_level_commas(input: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut start = 0usize;
@@ -2087,5 +2386,60 @@ mod tests {
         )
         .unwrap();
         assert_eq!(mobile_dark.rules.len(), 5);
+    }
+
+    #[test]
+    fn recognizes_and_parses_transform_and_transition_properties_without_warnings() {
+        let scope = ScopedThreadLogDir::new_temp("css_transform_transition_parse");
+        let limits = ResourceLimits::strict_for_tests();
+        let css = r#"
+            .anim {
+                transform: translate(10px, 2em) scale(1.5);
+                transition: opacity 120ms, width 0.2s;
+            }
+            .longhand {
+                transition-property: opacity, transform;
+                transition-duration: 50ms, 1.5s;
+            }
+        "#;
+
+        let sheet = parse_stylesheet(css, &limits).expect("parse transform and transition");
+        assert_eq!(sheet.rules.len(), 2);
+        assert_eq!(sheet.rules[0].declarations.len(), 2);
+        assert_eq!(sheet.rules[1].declarations.len(), 2);
+        assert!(!scope.path().join("low.jsonl").exists());
+
+        assert_eq!(parse_transform("none"), Some(Vec::new()));
+        assert_eq!(
+            parse_transform("translateX(12px) scaleY(2)"),
+            Some(vec![
+                TransformOp::Translate(CssLength::Px(12.0), CssLength::Px(0.0)),
+                TransformOp::Scale(1.0, 2.0),
+            ])
+        );
+        assert_eq!(parse_transform("translateX(50%)"), None);
+        assert_eq!(parse_transform("rotate(45deg)"), None);
+        assert_eq!(parse_transform("scale(NaN)"), None);
+
+        assert_eq!(
+            parse_transition_shorthand("opacity 120ms, width 0.2s, all 100ms"),
+            Some(vec![
+                CssTransitionSpec {
+                    property: "opacity".to_string(),
+                    duration_ms: 120,
+                },
+                CssTransitionSpec {
+                    property: "width".to_string(),
+                    duration_ms: 200,
+                },
+                CssTransitionSpec {
+                    property: "all".to_string(),
+                    duration_ms: 100,
+                },
+            ])
+        );
+        assert_eq!(parse_transition_shorthand("none"), Some(Vec::new()));
+        assert_eq!(parse_transition_shorthand("opacity -10ms"), None);
+        assert_eq!(parse_duration_ms("100 ms"), None);
     }
 }

@@ -17,9 +17,9 @@ pub use selectors::{
     CompoundSelector, InteractionState, PseudoClass, Selector, SelectorPart,
 };
 pub use types::{
-    AlignItems, AutoEdges, BoxSizing, ColorRgba, ComputedStyle, CornerRadii, Declaration,
-    Dimension, Display, Edges, FlexDirection, FlexWrap, GradientStop, GridTrackSize,
-    JustifyContent, LinearGradient, MediaContext, Overflow, Position, Rule, Specificity,
-    Stylesheet, TextAlign,
+    AlignItems, AutoEdges, BoxSizing, ColorRgba, ComputedStyle, CornerRadii, CssTransform2D,
+    CssTransitionSpec, Declaration, Dimension, Display, Edges, FlexDirection, FlexWrap,
+    GradientStop, GridTrackSize, JustifyContent, LinearGradient, MediaContext, Overflow, Position,
+    Rule, Specificity, Stylesheet, TextAlign,
 };
 pub use ua::{default_ua_stylesheet, DEFAULT_UA_CSS};

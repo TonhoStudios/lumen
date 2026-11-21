@@ -1,6 +1,6 @@
-# Lumen Roadmap & Milestones (M1–M8)
+# Lumen Roadmap & Milestones (M1–M9)
 
-Lumen progresses through eight tightly scoped milestones. Every milestone preserves the core invariants (`#![forbid(unsafe_code)]` across all content and script crates, explicit `ResourceLimits`, four-tier `lumen-error` logging, CPU -> GPU / Host `DisplayList` separation, and dual Windows/Linux support).
+Lumen progresses through nine tightly scoped milestones. Every milestone preserves the core invariants (`#![forbid(unsafe_code)]` across all content and script crates, explicit `ResourceLimits`, four-tier `lumen-error` logging, CPU -> GPU / Host `DisplayList` separation, and dual Windows/Linux support).
 
 ---
 
@@ -16,6 +16,7 @@ Lumen progresses through eight tightly scoped milestones. Every milestone preser
 | **M6** (`0.6.0`) | **Delivered** | Isolated Scripting (`lumen-script`), DOM Bindings & Reactive Events | `OsIpcChannel` | `lumen-raster-cpu` + `lumen-window` (GPU `PaintBackend`-ready) | `0` extra ext. deps (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, fuel-bounded VM (`max_script_steps`), recursion & heap caps, reactive click/input/change dispatch, `30/30` WPT cases (including `dom/nodes`) |
 | **M7** (`0.7.0`) | **Delivered** | Tile Compositor, Responsive CSS (`@media` & Custom Properties) & Timers | `OsIpcChannel` | `TileCompositor` (`PaintBackend`) + `lumen-window` | `0` extra ext. deps (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, dirty-region `64x64` tile caching (`max_compositor_tiles`), `var(--*)` + `@media` queries with cycle/budget limits, bounded `setTimeout` / `requestAnimationFrame` event loop, `35/35` WPT cases, Reftest 19 |
 | **M8** (`0.8.0`) | **Delivered** | Canvas 2D, CSS Math & Gradients, `JSON` & Bounded `fetch()` | `OsIpcChannel` | `TileCompositor` + `DrawImage` `<canvas>`/`linear-gradient()` | `0` extra ext. deps (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, `calc()`/`min()`/`max()`/`clamp()`, `<canvas>` 2D (`CanvasSurface`), `JSON.{parse,stringify}`, extended `Math`, offline origin-isolated `fetch()`, `40/40` WPT cases, Reftest 20 |
+| **M9** (`0.9.0`) | **Delivered** | Inline `<svg>`, 2D CSS `transform`/`transition`, Web Storage & DOM Geometry | `OsIpcChannel` | `TileCompositor` + Vector `<svg>` & Transformed Layers | `0` extra ext. deps (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, inline `<svg>` shapes/paths (`max_svg_elements`, `max_svg_path_segments`), 2D `transform` & virtual-clock `transition`, origin-isolated `localStorage`/`sessionStorage`, `getBoundingClientRect()`, `45/45` WPT cases, Reftest 21 |
 
 ---
 
@@ -186,4 +187,23 @@ Lumen progresses through eight tightly scoped milestones. Every milestone preser
 
 - **Strict Math, Canvas, JSON & Fetch Budgets:** Nested `calc()`/`min()`/`max()`/`clamp()` exceeding `CSS_MATH_DEPTH`, deep JSON exceeding `JSON_DEPTH`, excess `<canvas>` elements (`CANVAS_ELEMENTS`) or draw calls (`CANVAS_OPS_PER_FRAME`), oversized payloads (`HttpBodyBytes`/`UrlBytes`), and unsafe `fetch()` schemes (`FETCH_ORIGIN_DENIED`) fail cleanly via `lumen-error` without panicking or leaking secrets.
 - **Pixel-Exact WPT & Deterministic Rendering Parity:** All `40/40` offline WPT reftest pairs match with `0` mismatched pixels and sandboxed workers preserve identical PNG outputs.
+- **Zero Additional Dependencies & Unchanged `unsafe` Boundary:** `0` new external crates in `Cargo.lock` and `0` new `unsafe` blocks (`15` of `16` crates `#![forbid(unsafe_code)]`).
+
+---
+
+## M9 — Inline `<svg>`, 2D CSS `transform` & `transition`, Origin-Isolated Web Storage & DOM Geometry (`v0.9.0`)
+
+**Status:** Delivered (`0.9.0`)
+
+### Scope Delivered
+
+- **Inline Vector `<svg>` Graphics (`lumen-html`, `lumen-css`, `lumen-dom`, `lumen-layout`, `lumen-limits`):** Added inline `<svg width height viewBox>` support with HTML void shape tags (`rect`, `circle`, `line`, `polyline`, `polygon`, `path`) in `lumen-html`, the `svg { display: inline-block; }` UA rule in `lumen-css`, and intrinsic sizing plus bounded SVG rasterization (`fill`, `stroke`, `stroke-width`, `opacity`, `viewBox`, `<path d="M L H V Z">`) in `lumen-layout` bounded by `max_svg_elements` (`64` default / `8` strict) and `max_svg_path_segments` (`4_096` / `256`).
+- **CSS 2D `transform` & Deterministic `transition` (`lumen-css`, `lumen-layout`, `lumen-limits`, `lumen-engine`):** Parsed and applied 2D `transform` functions (`translate(x, y)`, `translateX(x)`, `translateY(y)`, `scale(sx, sy)`, `scaleX(sx)`, `scaleY(sy)`) in layout geometry and display lists, and added deterministic virtual-clock `transition` interpolation (`opacity`, `background-color`, `color`, `width`, `height`, `transform`) integrated with `tick_timers` and capped by `max_active_transitions` (`128` / `16`).
+- **Origin-Isolated Web Storage & DOM Geometry (`lumen-dom`, `lumen-script`, `lumen-limits`, `lumen-engine`):** Exposed in-memory `localStorage` and `sessionStorage` (`getItem`, `setItem`, `removeItem`, `clear`, `length`) partitioned per origin and persisted in `NavigatorSession` (zero direct disk writes from sandboxed workers) under `max_storage_entries` (`256` / `32`) and `max_storage_bytes` (`512 KiB` / `16 KiB`), alongside `element.getBoundingClientRect()` (backed by `Document::layout_rect_or_estimate`), `element.children`, `firstElementChild`, `lastElementChild`, `parentElement`, and `element.dataset` (`camelCase` <-> `data-*`).
+- **WPT & Adversarial Verification Expansion:** Added the `svg-transforms-storage` area (`5` HTML+reference pairs under `tests/wpt/suites/svg-transforms-storage/`) raising total WPT conformance to `45/45` cases (`tests/wpt/dashboard.{json,md}`), plus Reftest 21 (`21_svg_transforms_transitions_and_storage.html`) and `fuzz_svg_transforms_transitions_and_storage_smoke`.
+
+### Acceptance Criteria & Guarantees
+
+- **Strict SVG, Transition & Storage Budgets:** Path segment bombs (`max_svg_path_segments`), excess SVG nodes (`max_svg_elements`), runaway transitions (`max_active_transitions`), and storage floods (`max_storage_entries` / `max_storage_bytes`) fail cleanly via `lumen-error` without panicking or bypassing worker sandboxes.
+- **Deterministic Virtual-Clock Transitions & WPT Parity:** Multi-step transitions advance identically under `tick_timers`, and all `45/45` offline WPT reftest pairs match pixel-for-pixel.
 - **Zero Additional Dependencies & Unchanged `unsafe` Boundary:** `0` new external crates in `Cargo.lock` and `0` new `unsafe` blocks (`15` of `16` crates `#![forbid(unsafe_code)]`).

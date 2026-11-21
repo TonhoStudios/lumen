@@ -73,6 +73,8 @@ impl<'a> LayoutReadCtx<'a> {
             grid_template_rows: Vec::new(),
             grid_column_span: 1,
             grid_row_span: 1,
+            transform: lumen_css::CssTransform2D::IDENTITY,
+            transitions: Vec::new(),
         };
         self.styles
             .get(node_id.0 as usize)
@@ -231,6 +233,8 @@ pub(crate) struct PaintStyle {
     pub has_nonzero_margin: bool,
     pub image_src: Option<String>,
     pub canvas_node: Option<NodeId>,
+    pub svg_node: Option<NodeId>,
+    pub transform: lumen_css::CssTransform2D,
     pub z_index: i32,
     pub is_positioned: bool,
     pub can_stack_z: bool,
@@ -255,6 +259,8 @@ impl Default for PaintStyle {
             has_nonzero_margin: false,
             image_src: None,
             canvas_node: None,
+            svg_node: None,
+            transform: lumen_css::CssTransform2D::IDENTITY,
             z_index: 0,
             is_positioned: false,
             can_stack_z: false,
@@ -282,11 +288,17 @@ impl PaintStyle {
         } else {
             None
         };
-        let image_src = if canvas_node.is_none() && is_img_tag(ctx.doc, node_id) {
-            img_src_and_attrs(ctx.doc, node_id).0.map(str::to_owned)
+        let svg_node = if is_svg_tag(ctx.doc, node_id) {
+            Some(node_id)
         } else {
             None
         };
+        let image_src =
+            if canvas_node.is_none() && svg_node.is_none() && is_img_tag(ctx.doc, node_id) {
+                img_src_and_attrs(ctx.doc, node_id).0.map(str::to_owned)
+            } else {
+                None
+            };
         let focused = ctx.state.focused_node == Some(node_id);
         let scroll_offset = if matches!(style.overflow, Overflow::Scroll | Overflow::Auto) {
             ctx.state
@@ -311,6 +323,7 @@ impl PaintStyle {
             margins,
             image_src,
             canvas_node,
+            svg_node,
             is_flex_or_grid_item,
             focused,
             scroll_offset,
@@ -326,6 +339,7 @@ impl PaintStyle {
         margins: (f32, f32, f32, f32),
         image_src: Option<String>,
         canvas_node: Option<NodeId>,
+        svg_node: Option<NodeId>,
         is_flex_or_grid_item: bool,
         focused: bool,
         scroll_offset: (f32, f32),
@@ -367,9 +381,11 @@ impl PaintStyle {
             has_nonzero_margin,
             image_src,
             canvas_node,
+            svg_node,
+            transform: style.transform,
             z_index: style.z_index,
             is_positioned,
-            can_stack_z: is_positioned || is_flex_or_grid_item,
+            can_stack_z: is_positioned || is_flex_or_grid_item || !style.transform.is_identity(),
             fixed_to_viewport: style.position == Position::Fixed,
             focused,
             form_control,
@@ -610,6 +626,49 @@ pub(crate) fn shift_box_subtree_recursive(
         for &child_idx in &lbox.children {
             stack.push((child_idx, false));
         }
+    }
+}
+
+#[inline]
+fn scale_rect_around(rect: &mut Rect, ox: f32, oy: f32, sx: f32, sy: f32) {
+    rect.x = ox + (rect.x - ox) * sx;
+    rect.y = oy + (rect.y - oy) * sy;
+    rect.width *= sx;
+    rect.height *= sy;
+}
+
+/// Applies 2D CSS `transform` (`translate` / `scale`) to laid-out boxes and their subtrees.
+pub(crate) fn apply_css_transforms(tree: &mut InternalTree) {
+    for idx in 0..tree.boxes.len() {
+        let Some(t) = tree.internal.get(idx).map(|d| d.paint.transform) else {
+            continue;
+        };
+        if t.is_identity() {
+            continue;
+        }
+        let sx = if t.scale_x.is_finite() {
+            t.scale_x.max(0.0)
+        } else {
+            1.0
+        };
+        let sy = if t.scale_y.is_finite() {
+            t.scale_y.max(0.0)
+        } else {
+            1.0
+        };
+        if (sx - 1.0).abs() > 1e-5 || (sy - 1.0).abs() > 1e-5 {
+            if let Some(lbox) = tree.boxes.get_mut(idx) {
+                let ox = lbox.geometry.border_rect.x;
+                let oy = lbox.geometry.border_rect.y;
+                scale_rect_around(&mut lbox.geometry.content_rect, ox, oy, sx, sy);
+                scale_rect_around(&mut lbox.geometry.padding_rect, ox, oy, sx, sy);
+                scale_rect_around(&mut lbox.geometry.border_rect, ox, oy, sx, sy);
+                scale_rect_around(&mut lbox.geometry.margin_rect, ox, oy, sx, sy);
+            }
+        }
+        let dx = sanitize_finite(t.translate_x);
+        let dy = sanitize_finite(t.translate_y);
+        shift_box_subtree_recursive(tree, idx, dx, dy);
     }
 }
 
@@ -981,9 +1040,18 @@ pub(crate) fn is_canvas_tag(doc: &Document, node_id: NodeId) -> bool {
 }
 
 #[must_use]
-pub(crate) fn is_img_tag(doc: &Document, node_id: NodeId) -> bool {
+pub(crate) fn is_svg_tag(doc: &Document, node_id: NodeId) -> bool {
     doc.tag_name(node_id)
-        .is_some_and(|tag| tag.eq_ignore_ascii_case("img") || tag.eq_ignore_ascii_case("canvas"))
+        .is_some_and(|tag| tag.eq_ignore_ascii_case("svg"))
+}
+
+#[must_use]
+pub(crate) fn is_img_tag(doc: &Document, node_id: NodeId) -> bool {
+    doc.tag_name(node_id).is_some_and(|tag| {
+        tag.eq_ignore_ascii_case("img")
+            || tag.eq_ignore_ascii_case("canvas")
+            || tag.eq_ignore_ascii_case("svg")
+    })
 }
 
 #[must_use]
@@ -1333,7 +1401,10 @@ pub(crate) fn parse_colspan_attr(doc: &Document, node_id: NodeId, max_cap: usize
 #[must_use]
 pub(crate) fn parse_html_img_dimension(raw: &str) -> Option<f32> {
     let trimmed = raw.trim();
-    let digits = if trimmed.len() >= 2 && trimmed[trimmed.len() - 2..].eq_ignore_ascii_case("px") {
+    let digits = if trimmed.len() >= 2
+        && trimmed.is_char_boundary(trimmed.len() - 2)
+        && trimmed[trimmed.len() - 2..].eq_ignore_ascii_case("px")
+    {
         &trimmed[..trimmed.len() - 2]
     } else {
         trimmed
@@ -1346,6 +1417,56 @@ pub(crate) fn parse_html_img_dimension(raw: &str) -> Option<f32> {
         return None;
     }
     Some(val as f32)
+}
+
+/// Parses an optional SVG `viewBox="min_x min_y vb_w vb_h"` attribute when `vb_w > 0 && vb_h > 0`.
+#[must_use]
+pub(crate) fn parse_svg_viewbox(doc: &Document, node_id: NodeId) -> Option<(f32, f32, f32, f32)> {
+    let raw = doc.get_attribute(node_id, "viewBox")?;
+    let mut vals = [0.0_f32; 4];
+    let mut count = 0usize;
+    for tok in raw
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+    {
+        if count >= 4 {
+            return None;
+        }
+        let v = tok.parse::<f32>().ok()?;
+        if !v.is_finite() {
+            return None;
+        }
+        vals[count] = v;
+        count += 1;
+    }
+    if count != 4 || vals[2] <= 0.0 || vals[3] <= 0.0 {
+        return None;
+    }
+    Some((vals[0], vals[1], vals[2], vals[3]))
+}
+
+/// Returns intrinsic `(width, height)` for an inline `<svg>` element from its
+/// `width`/`height` attributes, `viewBox` dimensions if positive, or `(300, 150)`.
+#[must_use]
+pub(crate) fn svg_intrinsic_dimensions(doc: &Document, node_id: NodeId) -> (u32, u32) {
+    let attr_w = doc
+        .get_attribute(node_id, "width")
+        .and_then(parse_html_img_dimension);
+    let attr_h = doc
+        .get_attribute(node_id, "height")
+        .and_then(parse_html_img_dimension);
+    let vb = parse_svg_viewbox(doc, node_id);
+    let w = attr_w
+        .or_else(|| vb.map(|(_, _, vw, _)| vw))
+        .unwrap_or(300.0)
+        .round()
+        .max(1.0) as u32;
+    let h = attr_h
+        .or_else(|| vb.map(|(_, _, _, vh)| vh))
+        .unwrap_or(150.0)
+        .round()
+        .max(1.0) as u32;
+    (w, h)
 }
 
 /// Returns `(src, html_width, html_height)` for an element node.
@@ -1399,6 +1520,9 @@ fn intrinsic_replaced_size(
     if is_canvas_tag(ctx.doc, node_id) {
         let (cw, ch) = ctx.doc.canvas_dimensions(node_id);
         Some((cw as f32, ch as f32))
+    } else if is_svg_tag(ctx.doc, node_id) {
+        let (sw, sh) = svg_intrinsic_dimensions(ctx.doc, node_id);
+        Some((sw as f32, sh as f32))
     } else {
         src_opt
             .and_then(|s| ctx.images.get(s))

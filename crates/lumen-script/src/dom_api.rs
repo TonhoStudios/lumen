@@ -60,6 +60,29 @@ pub(crate) fn make_style_object(node_id: NodeId) -> ScriptValue {
     ])
 }
 
+pub(crate) fn make_dataset_object(node_id: NodeId) -> ScriptValue {
+    ScriptValue::Object(vec![
+        (
+            TAG_KEY.to_string(),
+            ScriptValue::String("dataset".to_string()),
+        ),
+        ("__lumen_node".to_string(), ScriptValue::Element(node_id)),
+    ])
+}
+
+pub(crate) fn make_storage_object(kind: &str) -> ScriptValue {
+    ScriptValue::Object(vec![
+        (
+            TAG_KEY.to_string(),
+            ScriptValue::String("storage".to_string()),
+        ),
+        (
+            "__lumen_storage".to_string(),
+            ScriptValue::String(kind.to_string()),
+        ),
+    ])
+}
+
 pub(crate) fn make_canvas2d_object(node_id: NodeId) -> ScriptValue {
     ScriptValue::Object(vec![
         (
@@ -174,6 +197,32 @@ fn host_event_id(pairs: &[(String, ScriptValue)]) -> Option<usize> {
         })
 }
 
+fn host_storage_is_local(pairs: &[(String, ScriptValue)]) -> Option<bool> {
+    pairs
+        .iter()
+        .find(|(k, _)| k == "__lumen_storage")
+        .and_then(|(_, v)| match v {
+            ScriptValue::String(s) if s == "local" => Some(true),
+            ScriptValue::String(s) if s == "session" => Some(false),
+            _ => None,
+        })
+}
+
+fn camel_to_kebab(prop: &str) -> String {
+    let mut out = String::with_capacity(prop.len() + 4);
+    for ch in prop.chars() {
+        if ch.is_ascii_uppercase() {
+            if !out.is_empty() {
+                out.push('-');
+            }
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 pub(crate) fn get_element_property(
     doc: &Document,
     node_id: NodeId,
@@ -210,26 +259,27 @@ pub(crate) fn get_element_property(
         "disabled" => Ok(ScriptValue::Bool(
             doc.get_attribute(node_id, "disabled").is_some(),
         )),
-        "parentElement" | "parentNode" => {
-            let parent = doc.node(node_id).and_then(|n| n.parent);
-            match parent {
-                Some(pid)
-                    if matches!(doc.node(pid).map(|n| &n.kind), Some(NodeKind::Element(_))) =>
-                {
-                    Ok(ScriptValue::Element(pid))
-                }
-                _ => Ok(ScriptValue::Null),
-            }
-        }
+        "parentElement" | "parentNode" => Ok(doc
+            .parent_element(node_id)
+            .map_or(ScriptValue::Null, ScriptValue::Element)),
         "children" => {
             let children = doc
-                .children(node_id)
+                .element_children(node_id)
                 .into_iter()
-                .filter(|&cid| matches!(doc.node(cid).map(|n| &n.kind), Some(NodeKind::Element(_))))
                 .map(ScriptValue::Element)
                 .collect();
             Ok(ScriptValue::Array(children))
         }
+        "firstElementChild" => Ok(doc
+            .element_children(node_id)
+            .into_iter()
+            .next()
+            .map_or(ScriptValue::Null, ScriptValue::Element)),
+        "lastElementChild" => Ok(doc
+            .element_children(node_id)
+            .into_iter()
+            .last()
+            .map_or(ScriptValue::Null, ScriptValue::Element)),
         "className" => Ok(ScriptValue::String(
             doc.get_attribute(node_id, "class")
                 .unwrap_or("")
@@ -269,6 +319,7 @@ pub(crate) fn get_element_property(
         }
         "classList" => Ok(make_classlist_object(node_id)),
         "style" => Ok(make_style_object(node_id)),
+        "dataset" => Ok(make_dataset_object(node_id)),
         _ => Ok(ScriptValue::Undefined),
     }
 }
@@ -455,6 +506,24 @@ pub(crate) fn call_element_method(
             }
             Ok(ScriptValue::Undefined)
         }
+        "getBoundingClientRect" => {
+            let (x, y, w, h) = doc.layout_rect_or_estimate(node_id);
+            let x = f64::from(x);
+            let y = f64::from(y);
+            let width = f64::from(w);
+            let height = f64::from(h);
+            ctx.alloc_heap(24 + 8 * 24)?;
+            Ok(ScriptValue::Object(vec![
+                ("x".to_string(), ScriptValue::Number(x)),
+                ("y".to_string(), ScriptValue::Number(y)),
+                ("width".to_string(), ScriptValue::Number(width)),
+                ("height".to_string(), ScriptValue::Number(height)),
+                ("top".to_string(), ScriptValue::Number(y)),
+                ("left".to_string(), ScriptValue::Number(x)),
+                ("right".to_string(), ScriptValue::Number(x + width)),
+                ("bottom".to_string(), ScriptValue::Number(y + height)),
+            ]))
+        }
         _ => Err(record(
             ErrorTier::Medium,
             Subsystem::Script,
@@ -465,6 +534,7 @@ pub(crate) fn call_element_method(
 }
 
 pub(crate) fn get_host_object_property(
+    ctx: &ScriptContext,
     doc: &Document,
     pairs: &[(String, ScriptValue)],
     prop: &str,
@@ -506,6 +576,35 @@ pub(crate) fn get_host_object_property(
                 .unwrap_or_default();
             Ok(Some(ScriptValue::String(val)))
         }
+        "dataset" => {
+            if prop.starts_with("__lumen_") {
+                return Ok(Some(ScriptValue::Undefined));
+            }
+            let Some(node_id) = host_node_id(pairs) else {
+                return Ok(Some(ScriptValue::Undefined));
+            };
+            let kebab = camel_to_kebab(prop);
+            if kebab.is_empty() {
+                return Ok(Some(ScriptValue::Undefined));
+            }
+            let attr_name = format!("data-{kebab}");
+            Ok(Some(
+                doc.get_attribute(node_id, &attr_name)
+                    .map_or(ScriptValue::Undefined, |s| {
+                        ScriptValue::String(s.to_string())
+                    }),
+            ))
+        }
+        "storage" => {
+            let Some(is_local) = host_storage_is_local(pairs) else {
+                return Ok(Some(ScriptValue::Undefined));
+            };
+            if prop == "length" {
+                Ok(Some(ScriptValue::Number(ctx.storage_len(is_local) as f64)))
+            } else {
+                Ok(Some(ScriptValue::Undefined))
+            }
+        }
         "canvas2d" => {
             let Some(node_id) = host_node_id(pairs) else {
                 return Ok(Some(ScriptValue::Undefined));
@@ -532,7 +631,7 @@ pub(crate) fn get_host_object_property(
             if let Some((_, inner)) = pairs.iter().find(|(k, _)| k == "__lumen_value") {
                 match inner {
                     ScriptValue::Object(inner_pairs) => {
-                        if let Some(res) = get_host_object_property(doc, inner_pairs, prop)? {
+                        if let Some(res) = get_host_object_property(ctx, doc, inner_pairs, prop)? {
                             return Ok(Some(res));
                         }
                         return Ok(Some(
@@ -591,6 +690,30 @@ pub(crate) fn set_host_object_property(
             ctx.mark_dom_mutated();
             Ok(true)
         }
+        "dataset" => {
+            if prop.starts_with("__lumen_") {
+                return Ok(true);
+            }
+            let Some(node_id) = host_node_id(pairs) else {
+                return Ok(true);
+            };
+            let kebab = camel_to_kebab(prop);
+            if kebab.is_empty() {
+                return Ok(true);
+            }
+            let attr_name = format!("data-{kebab}");
+            let val_str = val.to_js_string();
+            ctx.alloc_heap(
+                attr_name
+                    .len()
+                    .saturating_add(val_str.len())
+                    .saturating_add(16),
+            )?;
+            doc.set_attribute(node_id, &attr_name, &val_str)?;
+            ctx.mark_dom_mutated();
+            Ok(true)
+        }
+        "storage" => Ok(true),
         "canvas2d" => {
             let Some(node_id) = host_node_id(pairs) else {
                 return Ok(true);
@@ -656,6 +779,13 @@ pub(crate) fn call_host_object_method(
                 return Ok(Some(ScriptValue::Undefined));
             };
             let res = call_style_method(ctx, doc, node_id, method, args)?;
+            Ok(Some(res))
+        }
+        "storage" => {
+            let Some(is_local) = host_storage_is_local(pairs) else {
+                return Ok(Some(ScriptValue::Undefined));
+            };
+            let res = call_storage_method(ctx, is_local, method, &args)?;
             Ok(Some(res))
         }
         "canvas2d" => {
@@ -930,6 +1060,72 @@ fn call_style_method(
             Ok(ScriptValue::String(prev))
         }
         _ => Ok(ScriptValue::Undefined),
+    }
+}
+
+fn call_storage_method(
+    ctx: &mut ScriptContext,
+    is_local: bool,
+    method: &str,
+    args: &[ScriptValue],
+) -> Result<ScriptValue, LumenError> {
+    match method {
+        "getItem" => {
+            let Some(key) = args.first().map(ScriptValue::to_js_string) else {
+                return Ok(ScriptValue::Null);
+            };
+            match ctx.storage_get(is_local, &key) {
+                Some(val) => {
+                    ctx.alloc_heap(val.len())?;
+                    Ok(ScriptValue::String(val))
+                }
+                None => Ok(ScriptValue::Null),
+            }
+        }
+        "setItem" => {
+            if args.len() < 2 {
+                return Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_TYPE_ERROR",
+                    "storage.setItem expects (key, value)",
+                ));
+            }
+            let key = args[0].to_js_string();
+            let val = args[1].to_js_string();
+            ctx.storage_set(is_local, key, val)?;
+            Ok(ScriptValue::Undefined)
+        }
+        "removeItem" => {
+            if let Some(key) = args.first().map(ScriptValue::to_js_string) {
+                ctx.storage_remove(is_local, &key);
+            }
+            Ok(ScriptValue::Undefined)
+        }
+        "clear" => {
+            ctx.storage_clear(is_local);
+            Ok(ScriptValue::Undefined)
+        }
+        "key" => {
+            let raw = args.first().map_or(f64::NAN, ScriptValue::to_number);
+            if !raw.is_finite() || raw < 0.0 {
+                return Ok(ScriptValue::Null);
+            }
+            let idx = raw as usize;
+            match ctx.storage_key(is_local, idx) {
+                Some(k) => {
+                    ctx.alloc_heap(k.len())?;
+                    Ok(ScriptValue::String(k))
+                }
+                None => Ok(ScriptValue::Null),
+            }
+        }
+        _ => Err(record(
+            ErrorTier::Medium,
+            Subsystem::Script,
+            "SCRIPT_TYPE_ERROR",
+            format!("unknown storage method '{method}'"),
+        )),
     }
 }
 
