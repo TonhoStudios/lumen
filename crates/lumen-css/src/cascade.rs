@@ -9,16 +9,21 @@ use lumen_error::{ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, LimitKind, LimitViolation, ResourceLimits};
 
 use crate::parser::{
-    check_css_math_depth, find_matching_paren, parse_color, parse_f32_finite,
-    parse_inline_declarations, parse_length, parse_linear_gradient, parse_transform,
-    parse_transition_duration_list, parse_transition_property_list, parse_transition_shorthand,
-    record_unknown_property, split_top_level_whitespace, ColorValue, CssLength, TransformOp,
+    check_css_math_depth, find_matching_paren, parse_animation_direction_list,
+    parse_animation_duration_list, parse_animation_iteration_count_list, parse_animation_name_list,
+    parse_animation_shorthand, parse_box_shadow, parse_color, parse_f32_finite,
+    parse_inline_declarations, parse_length, parse_linear_gradient, parse_text_shadow,
+    parse_transform, parse_transition_duration_list, parse_transition_property_list,
+    parse_transition_shorthand, record_unknown_property, split_top_level_whitespace, ColorValue,
+    CssLength, ParsedBoxShadow, ParsedTextShadow, TransformOp,
 };
-use crate::selectors::{DomView, InteractionState};
+use crate::selectors::{DomView, InteractionState, PseudoClass};
 use crate::types::{
-    AlignItems, AutoEdges, BoxSizing, ColorRgba, ComputedStyle, CornerRadii, CssTransform2D,
-    CssTransitionSpec, Declaration, Dimension, Display, Edges, FlexDirection, FlexWrap,
-    GridTrackSize, JustifyContent, Overflow, Position, Specificity, Stylesheet, TextAlign,
+    AlignItems, AnimationDirection, AnimationIterationCount, AutoEdges, BoxShadowSpec, BoxSizing,
+    ColorRgba, ComputedStyle, CornerRadii, CssAnimationSpec, CssTransform2D, CssTransitionSpec,
+    Declaration, Dimension, Display, Edges, FlexDirection, FlexWrap, GridTrackSize, JustifyContent,
+    KeyframeStop, KeyframesRule, Overflow, Position, Specificity, Stylesheet, TextAlign,
+    TextShadowSpec,
 };
 use crate::ua::default_ua_stylesheet;
 
@@ -204,6 +209,51 @@ enum TransitionDurationValue {
     Durations(Vec<u64>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum BoxShadowValue {
+    Inherit,
+    Initial,
+    None,
+    Shadow(ParsedBoxShadow),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TextShadowValue {
+    Inherit,
+    Initial,
+    None,
+    Shadow(ParsedTextShadow),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AnimationNameValue {
+    Inherit,
+    Initial,
+    None,
+    Names(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AnimationDurationValue {
+    Inherit,
+    Initial,
+    Durations(Vec<u64>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum AnimationIterationCountValue {
+    Inherit,
+    Initial,
+    Counts(Vec<AnimationIterationCount>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AnimationDirectionValue {
+    Inherit,
+    Initial,
+    Directions(Vec<AnimationDirection>),
+}
+
 type Winners = [Option<(Priority, CascadedValue)>; PROP_COUNT];
 
 struct CascadeWinners {
@@ -214,6 +264,12 @@ struct CascadeWinners {
     transform: Option<(Priority, TransformValue)>,
     transition_property: Option<(Priority, TransitionPropertyValue)>,
     transition_duration: Option<(Priority, TransitionDurationValue)>,
+    box_shadow: Option<(Priority, BoxShadowValue)>,
+    text_shadow: Option<(Priority, TextShadowValue)>,
+    animation_name: Option<(Priority, AnimationNameValue)>,
+    animation_duration: Option<(Priority, AnimationDurationValue)>,
+    animation_iteration_count: Option<(Priority, AnimationIterationCountValue)>,
+    animation_direction: Option<(Priority, AnimationDirectionValue)>,
 }
 
 impl CascadeWinners {
@@ -226,6 +282,12 @@ impl CascadeWinners {
             transform: None,
             transition_property: None,
             transition_duration: None,
+            box_shadow: None,
+            text_shadow: None,
+            animation_name: None,
+            animation_duration: None,
+            animation_iteration_count: None,
+            animation_direction: None,
         }
     }
 }
@@ -322,11 +384,17 @@ pub(crate) fn compute_styles_view_with_state<D: DomView>(
 
     let order = build_top_down_order(dom, node_count);
     let ua_sheet = default_ua_stylesheet();
+    let sheets_have_custom_props = stylesheets.iter().any(|s| {
+        s.rules
+            .iter()
+            .any(|r| r.declarations.iter().any(|d| d.property.starts_with("--")))
+    });
     let mut root_font_size = 16.0_f32;
     let mut grid_limit_logged = false;
     let mut custom_prop_limit_logged = false;
     let mut var_depth_logged = false;
     let mut math_depth_logged = false;
+    let mut shadow_blur_limit_logged = false;
     let max_span = limits.max_grid_tracks.clamp(1, u16::MAX as usize) as u16;
 
     for node_id in order {
@@ -344,11 +412,13 @@ pub(crate) fn compute_styles_view_with_state<D: DomView>(
                     let line_height = styles[p_idx].line_height;
                     let font_weight = styles[p_idx].font_weight;
                     let text_align = styles[p_idx].text_align;
+                    let text_shadow = styles[p_idx].text_shadow;
                     styles[idx].color = color;
                     styles[idx].font_size = font_size;
                     styles[idx].line_height = line_height;
                     styles[idx].font_weight = font_weight;
                     styles[idx].text_align = text_align;
+                    styles[idx].text_shadow = text_shadow;
                     lh_specs[idx] = lh_specs[p_idx];
                 }
             }
@@ -360,22 +430,14 @@ pub(crate) fn compute_styles_view_with_state<D: DomView>(
         }
 
         let default_parent_style;
-        let (parent_style, parent_lh, inherited_custom) = match dom.parent(node_id) {
+        let (parent_idx, parent_style, parent_lh) = match dom.parent(node_id) {
             Some(pid) if D::index(pid) < node_count => {
                 let p_idx = D::index(pid);
-                (
-                    &styles[p_idx],
-                    lh_specs[p_idx],
-                    custom_props_per_node[p_idx].clone(),
-                )
+                (Some(p_idx), &styles[p_idx], lh_specs[p_idx])
             }
             _ => {
                 default_parent_style = ComputedStyle::default();
-                (
-                    &default_parent_style,
-                    LineHeightSpec::Normal,
-                    HashMap::new(),
-                )
+                (None, &default_parent_style, LineHeightSpec::Normal)
             }
         };
 
@@ -385,96 +447,44 @@ pub(crate) fn compute_styles_view_with_state<D: DomView>(
             Vec::new()
         };
 
-        let mut winners = CascadeWinners::new();
-        let mut decl_seq = 0_u64;
-        let mut matched_decls: Vec<(Priority, &Declaration)> = Vec::new();
+        let mut matched_decls =
+            collect_all_matched_decls(dom, node_id, ua_sheet, stylesheets, state, &inline_decls);
 
-        collect_stylesheet_declarations(
-            dom,
-            node_id,
-            ua_sheet,
-            true,
-            state,
-            &mut decl_seq,
-            &mut matched_decls,
-        );
-
-        for sheet in stylesheets {
-            collect_stylesheet_declarations(
-                dom,
-                node_id,
-                sheet,
-                false,
-                state,
-                &mut decl_seq,
-                &mut matched_decls,
+        let parent_has_custom =
+            parent_idx.is_some_and(|p_idx| !custom_props_per_node[p_idx].is_empty());
+        let inline_has_custom = inline_decls.iter().any(|d| d.property.starts_with("--"));
+        if sheets_have_custom_props || parent_has_custom || inline_has_custom {
+            let inherited_custom =
+                parent_idx.map_or_else(HashMap::new, |p_idx| custom_props_per_node[p_idx].clone());
+            custom_props_per_node[idx] = resolve_node_custom_properties(
+                inherited_custom,
+                &matched_decls,
+                limits,
+                &mut custom_prop_limit_logged,
+                &mut var_depth_logged,
             );
         }
-        for decl in &inline_decls {
-            let origin = if decl.important {
-                CascadeOrigin::InlineImportant
-            } else {
-                CascadeOrigin::InlineNormal
-            };
-            decl_seq += 1;
-            let priority = Priority {
-                origin,
-                specificity: Specificity::ZERO,
-                order: decl_seq,
-            };
-            matched_decls.push((priority, decl));
-        }
-
-        let node_custom = resolve_node_custom_properties(
-            inherited_custom,
-            &matched_decls,
-            limits,
-            &mut custom_prop_limit_logged,
-            &mut var_depth_logged,
-        );
-        custom_props_per_node[idx] = node_custom;
         let current_custom = &custom_props_per_node[idx];
 
-        for &(priority, decl) in &matched_decls {
-            if decl.property.starts_with("--") {
-                continue;
-            }
-            if contains_var_call(&decl.value) {
-                if let Some(resolved_val) = resolve_css_var_str(
-                    &decl.value,
-                    current_custom,
-                    limits,
-                    0,
-                    &mut var_depth_logged,
-                ) {
-                    let resolved_decl = Declaration {
-                        property: decl.property.clone(),
-                        value: resolved_val,
-                        important: decl.important,
-                    };
-                    apply_declaration(
-                        &resolved_decl,
-                        priority,
-                        &mut winners,
-                        limits,
-                        &mut grid_limit_logged,
-                        &mut math_depth_logged,
-                    );
-                }
-            } else {
-                apply_declaration(
-                    decl,
-                    priority,
-                    &mut winners,
-                    limits,
-                    &mut grid_limit_logged,
-                    &mut math_depth_logged,
-                );
-            }
-        }
+        let winners = resolve_cascade_winners(
+            &matched_decls,
+            current_custom,
+            limits,
+            &mut var_depth_logged,
+            &mut grid_limit_logged,
+            &mut math_depth_logged,
+        );
+        matched_decls.clear();
 
-        let (computed, resolved_lh) =
-            resolve_element_style(&winners, parent_style, parent_lh, root_font_size, max_span);
+        let (computed, resolved_lh) = resolve_element_style(
+            &winners,
+            parent_style,
+            parent_lh,
+            root_font_size,
+            max_span,
+            limits,
+            &mut shadow_blur_limit_logged,
+        );
 
         if dom
             .tag_name(node_id)
@@ -488,6 +498,852 @@ pub(crate) fn compute_styles_view_with_state<D: DomView>(
     }
 
     Ok(styles)
+}
+
+/// Incrementally recomputes styles when interactive DOM state (`:focus`, `:hover`, `:checked`)
+/// changes without requiring a full document cascade when rules allow localized updates.
+pub fn recompute_styles_for_state_change(
+    doc: &Document,
+    stylesheets: &[Stylesheet],
+    prev_styles: &[ComputedStyle],
+    prev_state: &InteractionState,
+    new_state: &InteractionState,
+    limits: &ResourceLimits,
+) -> Result<Vec<ComputedStyle>, LumenError> {
+    let node_count = doc.node_count();
+    if prev_styles.len() != node_count {
+        return compute_styles_with_state(doc, stylesheets, new_state, limits);
+    }
+    if prev_state == new_state {
+        return Ok(prev_styles.to_vec());
+    }
+    if let Err(v) = check_limit(LimitKind::DomNodes, node_count, limits.max_dom_nodes) {
+        return Err(limit_error(v));
+    }
+    if node_count == 0 {
+        return Ok(Vec::new());
+    }
+
+    let ua_sheet = default_ua_stylesheet();
+    let requires_full_cascade = std::iter::once(ua_sheet)
+        .chain(stylesheets.iter())
+        .any(|sheet| {
+            sheet.rules.iter().any(|rule| {
+                rule.declarations
+                    .iter()
+                    .any(|decl| decl.property.starts_with("--"))
+                    || rule.selectors.iter().any(|sel| {
+                        let non_terminal = &sel.parts[..sel.parts.len().saturating_sub(1)];
+                        non_terminal.iter().any(|part| {
+                            part.compound.pseudo_classes.iter().any(|p| {
+                                matches!(
+                                    p,
+                                    PseudoClass::Focus | PseudoClass::Hover | PseudoClass::Checked
+                                )
+                            })
+                        })
+                    })
+            })
+        });
+    if requires_full_cascade {
+        return compute_styles_with_state(doc, stylesheets, new_state, limits);
+    }
+
+    let mut seeds = Vec::new();
+    if prev_state.focused_node != new_state.focused_node {
+        if let Some(id) = prev_state.focused_node {
+            seeds.push(id);
+        }
+        if let Some(id) = new_state.focused_node {
+            seeds.push(id);
+        }
+    }
+    if prev_state.hovered_node != new_state.hovered_node {
+        for start in [prev_state.hovered_node, new_state.hovered_node]
+            .into_iter()
+            .flatten()
+        {
+            let mut cursor = Some(start);
+            for _ in 0..node_count {
+                let Some(id) = cursor else {
+                    break;
+                };
+                seeds.push(id);
+                cursor = doc.parent(id);
+            }
+        }
+    }
+    for &id in &prev_state.active_checked {
+        if !new_state.active_checked.contains(&id) {
+            seeds.push(id);
+        }
+    }
+    for &id in &new_state.active_checked {
+        if !prev_state.active_checked.contains(&id) {
+            seeds.push(id);
+        }
+    }
+    for &id in &prev_state.active_unchecked {
+        if !new_state.active_unchecked.contains(&id) {
+            seeds.push(id);
+        }
+    }
+    for &id in &new_state.active_unchecked {
+        if !prev_state.active_unchecked.contains(&id) {
+            seeds.push(id);
+        }
+    }
+
+    let mut dirty = vec![false; node_count];
+    let mut dirty_nodes = Vec::new();
+    for seed in seeds {
+        let s_idx = seed.0 as usize;
+        if s_idx < node_count && !dirty[s_idx] {
+            dirty[s_idx] = true;
+            dirty_nodes.push(seed);
+        }
+        for desc in doc.descendants(seed) {
+            let d_idx = desc.0 as usize;
+            if d_idx < node_count && !dirty[d_idx] {
+                dirty[d_idx] = true;
+                dirty_nodes.push(desc);
+            }
+        }
+    }
+    if dirty_nodes.is_empty() {
+        return Ok(prev_styles.to_vec());
+    }
+    dirty_nodes.sort_by_key(|&id| doc.depth(id));
+
+    let mut styles = prev_styles.to_vec();
+    let mut lh_specs: Vec<Option<LineHeightSpec>> = vec![None; node_count];
+    let empty_custom: HashMap<String, String> = HashMap::new();
+    let mut root_font_size = doc
+        .descendants(doc.root())
+        .into_iter()
+        .find(|&id| {
+            doc.tag_name(id)
+                .is_some_and(|t| t.eq_ignore_ascii_case("html"))
+        })
+        .and_then(|id| prev_styles.get(id.0 as usize))
+        .map_or(16.0_f32, |s| s.font_size);
+
+    let mut grid_limit_logged = false;
+    let mut var_depth_logged = false;
+    let mut math_depth_logged = false;
+    let mut shadow_blur_limit_logged = false;
+    let max_span = limits.max_grid_tracks.clamp(1, u16::MAX as usize) as u16;
+
+    for node_id in dirty_nodes {
+        let idx = node_id.0 as usize;
+        if idx >= node_count {
+            continue;
+        }
+        if doc.is_text(node_id) {
+            if let Some(parent_id) = doc.parent(node_id) {
+                let p_idx = parent_id.0 as usize;
+                if p_idx < node_count {
+                    styles[idx].color = styles[p_idx].color;
+                    styles[idx].font_size = styles[p_idx].font_size;
+                    styles[idx].line_height = styles[p_idx].line_height;
+                    styles[idx].font_weight = styles[p_idx].font_weight;
+                    styles[idx].text_align = styles[p_idx].text_align;
+                    styles[idx].text_shadow = styles[p_idx].text_shadow;
+                    lh_specs[idx] = lh_specs[p_idx];
+                }
+            }
+            continue;
+        }
+        if !doc.is_element(node_id) {
+            continue;
+        }
+
+        let default_parent_style;
+        let (parent_style, parent_lh) = match doc.parent(node_id) {
+            Some(pid) if (pid.0 as usize) < node_count => {
+                let p_idx = pid.0 as usize;
+                let plh =
+                    lh_specs[p_idx].unwrap_or(LineHeightSpec::FixedPx(styles[p_idx].line_height));
+                (&styles[p_idx], plh)
+            }
+            _ => {
+                default_parent_style = ComputedStyle::default();
+                (&default_parent_style, LineHeightSpec::Normal)
+            }
+        };
+
+        let inline_decls = if let Some(inline_css) = doc.inline_style(node_id) {
+            parse_inline_declarations(inline_css, limits)?
+        } else {
+            Vec::new()
+        };
+        if inline_decls.iter().any(|d| d.property.starts_with("--")) {
+            return compute_styles_with_state(doc, stylesheets, new_state, limits);
+        }
+
+        let matched_decls = collect_all_matched_decls(
+            doc,
+            node_id,
+            ua_sheet,
+            stylesheets,
+            new_state,
+            &inline_decls,
+        );
+        let winners = resolve_cascade_winners(
+            &matched_decls,
+            &empty_custom,
+            limits,
+            &mut var_depth_logged,
+            &mut grid_limit_logged,
+            &mut math_depth_logged,
+        );
+        let (computed, resolved_lh) = resolve_element_style(
+            &winners,
+            parent_style,
+            parent_lh,
+            root_font_size,
+            max_span,
+            limits,
+            &mut shadow_blur_limit_logged,
+        );
+        if doc
+            .tag_name(node_id)
+            .is_some_and(|t| t.eq_ignore_ascii_case("html"))
+        {
+            root_font_size = computed.font_size;
+        }
+        styles[idx] = computed;
+        lh_specs[idx] = Some(resolved_lh);
+    }
+
+    Ok(styles)
+}
+
+fn collect_all_matched_decls<'a, D: DomView>(
+    dom: &D,
+    node_id: D::Id,
+    ua_sheet: &'a Stylesheet,
+    stylesheets: &'a [Stylesheet],
+    state: &InteractionState,
+    inline_decls: &'a [Declaration],
+) -> Vec<(Priority, &'a Declaration)> {
+    let mut decl_seq = 0_u64;
+    let mut matched_decls: Vec<(Priority, &'a Declaration)> = Vec::new();
+    collect_stylesheet_declarations(
+        dom,
+        node_id,
+        ua_sheet,
+        true,
+        state,
+        &mut decl_seq,
+        &mut matched_decls,
+    );
+    for sheet in stylesheets {
+        collect_stylesheet_declarations(
+            dom,
+            node_id,
+            sheet,
+            false,
+            state,
+            &mut decl_seq,
+            &mut matched_decls,
+        );
+    }
+    for decl in inline_decls {
+        let origin = if decl.important {
+            CascadeOrigin::InlineImportant
+        } else {
+            CascadeOrigin::InlineNormal
+        };
+        decl_seq += 1;
+        let priority = Priority {
+            origin,
+            specificity: Specificity::ZERO,
+            order: decl_seq,
+        };
+        matched_decls.push((priority, decl));
+    }
+    matched_decls
+}
+
+fn resolve_cascade_winners(
+    matched_decls: &[(Priority, &Declaration)],
+    current_custom: &HashMap<String, String>,
+    limits: &ResourceLimits,
+    var_depth_logged: &mut bool,
+    grid_limit_logged: &mut bool,
+    math_depth_logged: &mut bool,
+) -> CascadeWinners {
+    let mut winners = CascadeWinners::new();
+    for &(priority, decl) in matched_decls {
+        if decl.property.starts_with("--") {
+            continue;
+        }
+        if (!current_custom.is_empty() || decl.value.contains("var("))
+            && contains_var_call(&decl.value)
+        {
+            if let Some(resolved_val) =
+                resolve_css_var_str(&decl.value, current_custom, limits, 0, var_depth_logged)
+            {
+                let resolved_decl = Declaration {
+                    property: decl.property.clone(),
+                    value: resolved_val,
+                    important: decl.important,
+                };
+                apply_declaration(
+                    &resolved_decl,
+                    priority,
+                    &mut winners,
+                    limits,
+                    grid_limit_logged,
+                    math_depth_logged,
+                );
+            }
+        } else {
+            apply_declaration(
+                decl,
+                priority,
+                &mut winners,
+                limits,
+                grid_limit_logged,
+                math_depth_logged,
+            );
+        }
+    }
+    winners
+}
+
+/// Evaluates normalized keyframe progress `(progress_0_to_1, finished)` for `spec` at `elapsed_ms`.
+///
+/// Returns `None` when the animation name is empty/`"none"`, when `iteration_count` is negative,
+/// non-finite, or `0`, or when `duration_ms == 0` with `Infinite` iterations.
+#[must_use]
+pub fn evaluate_animation_progress(
+    spec: &CssAnimationSpec,
+    elapsed_ms: u64,
+) -> Option<(f32, bool)> {
+    if spec.name.is_empty() || spec.name.eq_ignore_ascii_case("none") {
+        return None;
+    }
+
+    let total_iterations: Option<f64> = match spec.iteration_count {
+        AnimationIterationCount::One => Some(1.0),
+        AnimationIterationCount::Count(n) => {
+            if !n.is_finite() || n <= 0.0 {
+                return None;
+            }
+            Some(f64::from(n))
+        }
+        AnimationIterationCount::Infinite => None,
+    };
+
+    if spec.duration_ms == 0 {
+        return total_iterations.map(|_| {
+            let end_progress = match spec.direction {
+                AnimationDirection::Reverse | AnimationDirection::AlternateReverse => 0.0,
+                AnimationDirection::Normal | AnimationDirection::Alternate => 1.0,
+            };
+            (end_progress, true)
+        });
+    }
+
+    let dur = spec.duration_ms as f64;
+    let (iter_idx, local, finished) = match total_iterations {
+        Some(count) if (elapsed_ms as f64) >= count * dur => {
+            if count.fract() == 0.0 {
+                let idx = (count.min(u64::MAX as f64) as u64).saturating_sub(1);
+                (idx, 1.0_f64, true)
+            } else {
+                let idx = count.floor().min(u64::MAX as f64) as u64;
+                (idx, count.fract(), true)
+            }
+        }
+        _ => {
+            let idx = elapsed_ms / spec.duration_ms;
+            let rem = elapsed_ms % spec.duration_ms;
+            (idx, (rem as f64) / dur, false)
+        }
+    };
+
+    let reversed = match spec.direction {
+        AnimationDirection::Normal => false,
+        AnimationDirection::Reverse => true,
+        AnimationDirection::Alternate => iter_idx % 2 == 1,
+        AnimationDirection::AlternateReverse => iter_idx % 2 == 0,
+    };
+    let directed = if reversed { 1.0 - local } else { local };
+    Some(((directed as f32).clamp(0.0, 1.0), finished))
+}
+
+/// Resolves and linearly interpolates `@keyframes` declarations on top of `base_style` at
+/// `progress` (`0.0..=1.0`).
+#[must_use]
+pub fn apply_keyframes_at_progress(
+    base_style: &ComputedStyle,
+    rule: &KeyframesRule,
+    progress: f32,
+    root_font_size: f32,
+    limits: &ResourceLimits,
+) -> ComputedStyle {
+    let mut out = base_style.clone();
+    if rule.stops.is_empty() {
+        return out;
+    }
+
+    let t = if progress.is_finite() {
+        progress.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let mut sorted_stops: Vec<(f32, &KeyframeStop)> = rule
+        .stops
+        .iter()
+        .filter(|s| s.offset.is_finite())
+        .map(|s| (s.offset.clamp(0.0, 1.0), s))
+        .collect();
+    if sorted_stops.is_empty() {
+        return out;
+    }
+    sorted_stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let self_fs = base_style.font_size;
+    let max_blur = limits.max_shadow_blur_px as f32;
+
+    let mut opacity_kf: Vec<(f32, f32)> = Vec::new();
+    let mut width_kf: Vec<(f32, Dimension)> = Vec::new();
+    let mut height_kf: Vec<(f32, Dimension)> = Vec::new();
+    let mut bg_kf: Vec<(f32, ColorRgba)> = Vec::new();
+    let mut color_kf: Vec<(f32, ColorRgba)> = Vec::new();
+    let mut transform_kf: Vec<(f32, CssTransform2D)> = Vec::new();
+    let mut box_shadow_kf: Vec<(f32, Option<BoxShadowSpec>)> = Vec::new();
+    let mut text_shadow_kf: Vec<(f32, Option<TextShadowSpec>)> = Vec::new();
+
+    let mut idx = 0usize;
+    while idx < sorted_stops.len() {
+        let offset = sorted_stops[idx].0;
+        let mut end = idx + 1;
+        while end < sorted_stops.len() && (sorted_stops[end].0 - offset).abs() <= 1e-6 {
+            end += 1;
+        }
+
+        let mut stop_opacity: Option<f32> = None;
+        let mut stop_width: Option<Dimension> = None;
+        let mut stop_height: Option<Dimension> = None;
+        let mut stop_bg: Option<ColorValue> = None;
+        let mut stop_color: Option<ColorRgba> = None;
+        let mut stop_transform: Option<CssTransform2D> = None;
+        let mut stop_box_shadow: Option<Option<ParsedBoxShadow>> = None;
+        let mut stop_text_shadow: Option<Option<ParsedTextShadow>> = None;
+
+        for &(_, stop) in &sorted_stops[idx..end] {
+            for decl in &stop.declarations {
+                let val = decl.value.trim();
+                if val.is_empty() || !check_css_math_depth(val, limits.max_css_math_depth) {
+                    continue;
+                }
+                let lower_prop = decl.property.to_ascii_lowercase();
+                let lower_val = val.to_ascii_lowercase();
+                match lower_prop.as_str() {
+                    "opacity" => {
+                        if lower_val == "inherit" {
+                            stop_opacity = Some(base_style.opacity);
+                        } else if lower_val == "initial" || lower_val == "unset" {
+                            stop_opacity = Some(1.0);
+                        } else if let Some(pct_str) = lower_val.strip_suffix('%') {
+                            if let Some(pct) = parse_f32_finite(pct_str) {
+                                stop_opacity = Some((pct / 100.0).clamp(0.0, 1.0));
+                            }
+                        } else if let Some(num) = parse_f32_finite(&lower_val) {
+                            stop_opacity = Some(num.clamp(0.0, 1.0));
+                        }
+                    }
+                    "width" => {
+                        if let Some(dim) = parse_keyframe_dimension(
+                            val,
+                            &lower_val,
+                            base_style.width,
+                            self_fs,
+                            root_font_size,
+                        ) {
+                            stop_width = Some(dim);
+                        }
+                    }
+                    "height" => {
+                        if let Some(dim) = parse_keyframe_dimension(
+                            val,
+                            &lower_val,
+                            base_style.height,
+                            self_fs,
+                            root_font_size,
+                        ) {
+                            stop_height = Some(dim);
+                        }
+                    }
+                    "color" => {
+                        if lower_val == "inherit" || lower_val == "unset" {
+                            stop_color = Some(base_style.color);
+                        } else if lower_val == "initial" {
+                            stop_color = Some(ColorRgba::BLACK);
+                        } else if let Some(cv) = parse_color(val) {
+                            stop_color = Some(match cv {
+                                ColorValue::Rgba(c) => c,
+                                ColorValue::CurrentColor => base_style.color,
+                            });
+                        }
+                    }
+                    "background-color" => {
+                        if lower_val == "inherit" {
+                            stop_bg = Some(ColorValue::Rgba(base_style.background_color));
+                        } else if lower_val == "initial" || lower_val == "unset" {
+                            stop_bg = Some(ColorValue::Rgba(ColorRgba::TRANSPARENT));
+                        } else if let Some(cv) = parse_color(val) {
+                            stop_bg = Some(cv);
+                        }
+                    }
+                    "transform" => {
+                        if lower_val == "inherit" {
+                            stop_transform = Some(base_style.transform);
+                        } else if lower_val == "initial" || lower_val == "unset" {
+                            stop_transform = Some(CssTransform2D::IDENTITY);
+                        } else if let Some(ops) = parse_transform(val) {
+                            stop_transform =
+                                Some(eval_transform_ops(&ops, self_fs, root_font_size));
+                        }
+                    }
+                    "box-shadow" => {
+                        if lower_val == "inherit" {
+                            if let Some(s) = base_style.box_shadow {
+                                stop_box_shadow = Some(Some(ParsedBoxShadow {
+                                    offset_x: CssLength::Px(s.offset_x),
+                                    offset_y: CssLength::Px(s.offset_y),
+                                    blur_radius: Some(CssLength::Px(s.blur_radius)),
+                                    spread_radius: Some(CssLength::Px(s.spread_radius)),
+                                    color: Some(ColorValue::Rgba(s.color)),
+                                    inset: s.inset,
+                                }));
+                            } else {
+                                stop_box_shadow = Some(None);
+                            }
+                        } else if lower_val == "initial" || lower_val == "unset" {
+                            stop_box_shadow = Some(None);
+                        } else if let Some(parsed) = parse_box_shadow(val) {
+                            stop_box_shadow = Some(parsed);
+                        }
+                    }
+                    "text-shadow" => {
+                        if lower_val == "inherit" || lower_val == "unset" {
+                            if let Some(s) = base_style.text_shadow {
+                                stop_text_shadow = Some(Some(ParsedTextShadow {
+                                    offset_x: CssLength::Px(s.offset_x),
+                                    offset_y: CssLength::Px(s.offset_y),
+                                    blur_radius: Some(CssLength::Px(s.blur_radius)),
+                                    color: Some(ColorValue::Rgba(s.color)),
+                                }));
+                            } else {
+                                stop_text_shadow = Some(None);
+                            }
+                        } else if lower_val == "initial" {
+                            stop_text_shadow = Some(None);
+                        } else if let Some(parsed) = parse_text_shadow(val) {
+                            stop_text_shadow = Some(parsed);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let resolved_stop_color = stop_color.unwrap_or(base_style.color);
+
+        if let Some(op) = stop_opacity {
+            opacity_kf.push((offset, op));
+        }
+        if let Some(w) = stop_width {
+            width_kf.push((offset, w));
+        }
+        if let Some(h) = stop_height {
+            height_kf.push((offset, h));
+        }
+        if let Some(c) = stop_color {
+            color_kf.push((offset, c));
+        }
+        if let Some(cv) = stop_bg {
+            let bg = match cv {
+                ColorValue::Rgba(c) => c,
+                ColorValue::CurrentColor => resolved_stop_color,
+            };
+            bg_kf.push((offset, bg));
+        }
+        if let Some(tx) = stop_transform {
+            transform_kf.push((offset, tx));
+        }
+        if let Some(bs) = stop_box_shadow {
+            let resolved = bs.and_then(|p| {
+                resolve_parsed_box_shadow(
+                    p,
+                    self_fs,
+                    root_font_size,
+                    resolved_stop_color,
+                    limits,
+                    None,
+                )
+            });
+            box_shadow_kf.push((offset, resolved));
+        }
+        if let Some(ts) = stop_text_shadow {
+            let resolved = ts.and_then(|p| {
+                resolve_parsed_text_shadow(
+                    p,
+                    self_fs,
+                    root_font_size,
+                    resolved_stop_color,
+                    limits,
+                    None,
+                )
+            });
+            text_shadow_kf.push((offset, resolved));
+        }
+
+        idx = end;
+    }
+
+    out.opacity = interpolate_track(&opacity_kf, &base_style.opacity, t, |&a, &b, f| {
+        lerp_f32(a, b, f).clamp(0.0, 1.0)
+    });
+    out.width = interpolate_track(&width_kf, &base_style.width, t, |&a, &b, f| {
+        lerp_dimension(a, b, f)
+    });
+    out.height = interpolate_track(&height_kf, &base_style.height, t, |&a, &b, f| {
+        lerp_dimension(a, b, f)
+    });
+    out.color = interpolate_track(&color_kf, &base_style.color, t, |&a, &b, f| {
+        lerp_color(a, b, f)
+    });
+    out.background_color =
+        interpolate_track(&bg_kf, &base_style.background_color, t, |&a, &b, f| {
+            lerp_color(a, b, f)
+        });
+    out.transform = interpolate_track(&transform_kf, &base_style.transform, t, |&a, &b, f| {
+        lerp_transform(a, b, f)
+    });
+    out.box_shadow = interpolate_track(&box_shadow_kf, &base_style.box_shadow, t, |&a, &b, f| {
+        lerp_box_shadow(a, b, f, max_blur)
+    });
+    out.text_shadow =
+        interpolate_track(&text_shadow_kf, &base_style.text_shadow, t, |&a, &b, f| {
+            lerp_text_shadow(a, b, f, max_blur)
+        });
+
+    out
+}
+
+fn parse_keyframe_dimension(
+    val: &str,
+    lower_val: &str,
+    base_dim: Dimension,
+    self_fs: f32,
+    root_fs: f32,
+) -> Option<Dimension> {
+    if lower_val == "inherit" {
+        return Some(base_dim);
+    }
+    if lower_val == "initial" || lower_val == "unset" {
+        return Some(Dimension::Auto);
+    }
+    let len = parse_non_negative_length(val, true)?;
+    match len {
+        CssLength::Auto => Some(Dimension::Auto),
+        CssLength::Percent(pct) => Some(Dimension::Percent(pct)),
+        _ => len.resolve_px(self_fs, root_fs).map(Dimension::Px),
+    }
+}
+
+fn interpolate_track<T: Clone>(
+    keyframes: &[(f32, T)],
+    base_val: &T,
+    progress: f32,
+    lerp: impl Fn(&T, &T, f32) -> T,
+) -> T {
+    if keyframes.is_empty() {
+        return base_val.clone();
+    }
+    let t = progress.clamp(0.0, 1.0);
+    let first = &keyframes[0];
+    let last = &keyframes[keyframes.len() - 1];
+
+    if t < first.0 {
+        let local_t = if first.0 <= 1e-6 {
+            1.0
+        } else {
+            (t / first.0).clamp(0.0, 1.0)
+        };
+        return lerp(base_val, &first.1, local_t);
+    }
+
+    if t > last.0 {
+        let span = 1.0 - last.0;
+        let local_t = if span <= 1e-6 {
+            1.0
+        } else {
+            ((t - last.0) / span).clamp(0.0, 1.0)
+        };
+        return lerp(&last.1, base_val, local_t);
+    }
+
+    for pair in keyframes.windows(2) {
+        let (o0, v0) = &pair[0];
+        let (o1, v1) = &pair[1];
+        if t >= *o0 && t <= *o1 {
+            let span = o1 - o0;
+            if span <= 1e-6 {
+                return v1.clone();
+            }
+            let local_t = ((t - o0) / span).clamp(0.0, 1.0);
+            return lerp(v0, v1, local_t);
+        }
+    }
+
+    last.1.clone()
+}
+
+fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+fn lerp_color(a: ColorRgba, b: ColorRgba, t: f32) -> ColorRgba {
+    let lerp_u8 = |x: u8, y: u8| -> u8 {
+        let v = f32::from(x) + (f32::from(y) - f32::from(x)) * t;
+        v.round().clamp(0.0, 255.0) as u8
+    };
+    ColorRgba::rgba(
+        lerp_u8(a.r, b.r),
+        lerp_u8(a.g, b.g),
+        lerp_u8(a.b, b.b),
+        lerp_u8(a.a, b.a),
+    )
+}
+
+fn lerp_dimension(a: Dimension, b: Dimension, t: f32) -> Dimension {
+    match (a, b) {
+        (Dimension::Px(x), Dimension::Px(y)) => Dimension::Px(lerp_f32(x, y, t).max(0.0)),
+        (Dimension::Percent(x), Dimension::Percent(y)) => {
+            Dimension::Percent(lerp_f32(x, y, t).max(0.0))
+        }
+        _ => {
+            if t < 0.5 {
+                a
+            } else {
+                b
+            }
+        }
+    }
+}
+
+fn lerp_transform(a: CssTransform2D, b: CssTransform2D, t: f32) -> CssTransform2D {
+    CssTransform2D {
+        translate_x: lerp_f32(a.translate_x, b.translate_x, t),
+        translate_y: lerp_f32(a.translate_y, b.translate_y, t),
+        scale_x: lerp_f32(a.scale_x, b.scale_x, t),
+        scale_y: lerp_f32(a.scale_y, b.scale_y, t),
+    }
+}
+
+fn lerp_box_shadow(
+    a: Option<BoxShadowSpec>,
+    b: Option<BoxShadowSpec>,
+    t: f32,
+    max_blur: f32,
+) -> Option<BoxShadowSpec> {
+    let clamp_s = |mut s: BoxShadowSpec| -> BoxShadowSpec {
+        s.blur_radius = s.blur_radius.clamp(0.0, max_blur);
+        s
+    };
+    match (a, b) {
+        (None, None) => None,
+        (Some(sa), Some(sb)) if sa.inset == sb.inset => Some(BoxShadowSpec {
+            offset_x: lerp_f32(sa.offset_x, sb.offset_x, t),
+            offset_y: lerp_f32(sa.offset_y, sb.offset_y, t),
+            blur_radius: lerp_f32(sa.blur_radius, sb.blur_radius, t).clamp(0.0, max_blur),
+            spread_radius: lerp_f32(sa.spread_radius, sb.spread_radius, t),
+            color: lerp_color(sa.color, sb.color, t),
+            inset: sa.inset,
+        }),
+        (Some(sa), Some(sb)) => Some(clamp_s(if t < 0.5 { sa } else { sb })),
+        (Some(sa), None) => {
+            if t >= 1.0 {
+                None
+            } else {
+                let zero = BoxShadowSpec {
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                    blur_radius: 0.0,
+                    spread_radius: 0.0,
+                    color: ColorRgba::rgba(sa.color.r, sa.color.g, sa.color.b, 0),
+                    inset: sa.inset,
+                };
+                lerp_box_shadow(Some(sa), Some(zero), t, max_blur)
+            }
+        }
+        (None, Some(sb)) => {
+            if t <= 0.0 {
+                None
+            } else {
+                let zero = BoxShadowSpec {
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                    blur_radius: 0.0,
+                    spread_radius: 0.0,
+                    color: ColorRgba::rgba(sb.color.r, sb.color.g, sb.color.b, 0),
+                    inset: sb.inset,
+                };
+                lerp_box_shadow(Some(zero), Some(sb), t, max_blur)
+            }
+        }
+    }
+}
+
+fn lerp_text_shadow(
+    a: Option<TextShadowSpec>,
+    b: Option<TextShadowSpec>,
+    t: f32,
+    max_blur: f32,
+) -> Option<TextShadowSpec> {
+    match (a, b) {
+        (None, None) => None,
+        (Some(sa), Some(sb)) => Some(TextShadowSpec {
+            offset_x: lerp_f32(sa.offset_x, sb.offset_x, t),
+            offset_y: lerp_f32(sa.offset_y, sb.offset_y, t),
+            blur_radius: lerp_f32(sa.blur_radius, sb.blur_radius, t).clamp(0.0, max_blur),
+            color: lerp_color(sa.color, sb.color, t),
+        }),
+        (Some(sa), None) => {
+            if t >= 1.0 {
+                None
+            } else {
+                let zero = TextShadowSpec {
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                    blur_radius: 0.0,
+                    color: ColorRgba::rgba(sa.color.r, sa.color.g, sa.color.b, 0),
+                };
+                lerp_text_shadow(Some(sa), Some(zero), t, max_blur)
+            }
+        }
+        (None, Some(sb)) => {
+            if t <= 0.0 {
+                None
+            } else {
+                let zero = TextShadowSpec {
+                    offset_x: 0.0,
+                    offset_y: 0.0,
+                    blur_radius: 0.0,
+                    color: ColorRgba::rgba(sb.color.r, sb.color.g, sb.color.b, 0),
+                };
+                lerp_text_shadow(Some(zero), Some(sb), t, max_blur)
+            }
+        }
+    }
 }
 
 fn build_top_down_order<D: DomView>(dom: &D, node_count: usize) -> Vec<D::Id> {
@@ -786,6 +1642,8 @@ fn resolve_element_style(
     parent_lh: LineHeightSpec,
     root_font_size: f32,
     max_span: u16,
+    limits: &ResourceLimits,
+    shadow_blur_limit_logged: &mut bool,
 ) -> (ComputedStyle, LineHeightSpec) {
     let winners = &cascade_winners.props;
     let default = ComputedStyle::default();
@@ -794,6 +1652,7 @@ fn resolve_element_style(
         font_size: parent.font_size,
         font_weight: parent.font_weight,
         text_align: parent.text_align,
+        text_shadow: parent.text_shadow,
         ..default
     };
 
@@ -1225,8 +2084,64 @@ fn resolve_element_style(
         cascade_winners.transition_duration.as_ref(),
         &parent.transitions,
     );
+    style.box_shadow = resolve_box_shadow_slot(
+        cascade_winners.box_shadow.as_ref(),
+        parent.box_shadow,
+        self_fs,
+        root_font_size,
+        self_color,
+        limits,
+        shadow_blur_limit_logged,
+    );
+    style.text_shadow = resolve_text_shadow_slot(
+        cascade_winners.text_shadow.as_ref(),
+        parent.text_shadow,
+        self_fs,
+        root_font_size,
+        self_color,
+        limits,
+        shadow_blur_limit_logged,
+    );
+    style.animations = resolve_animations_slot(
+        cascade_winners.animation_name.as_ref(),
+        cascade_winners.animation_duration.as_ref(),
+        cascade_winners.animation_iteration_count.as_ref(),
+        cascade_winners.animation_direction.as_ref(),
+        &parent.animations,
+    );
 
     (style, lh_spec)
+}
+
+fn eval_transform_ops(ops: &[TransformOp], self_fs: f32, root_fs: f32) -> CssTransform2D {
+    let mut out = CssTransform2D::IDENTITY;
+    for &op in ops {
+        match op {
+            TransformOp::Translate(lx, ly) => {
+                let Some(tx) = lx.resolve_px(self_fs, root_fs) else {
+                    return CssTransform2D::IDENTITY;
+                };
+                let Some(ty) = ly.resolve_px(self_fs, root_fs) else {
+                    return CssTransform2D::IDENTITY;
+                };
+                out.translate_x += tx;
+                out.translate_y += ty;
+            }
+            TransformOp::Scale(sx, sy) => {
+                out.scale_x *= sx;
+                out.scale_y *= sy;
+            }
+        }
+    }
+    if out.translate_x.is_finite()
+        && out.translate_y.is_finite()
+        && out.scale_x.is_finite()
+        && out.scale_y.is_finite()
+    {
+        out
+    } else {
+        CssTransform2D::IDENTITY
+    }
 }
 
 fn resolve_transform_slot(
@@ -1238,37 +2153,209 @@ fn resolve_transform_slot(
     match slot {
         Some((_, TransformValue::Inherit)) => parent_transform,
         Some((_, TransformValue::Initial)) | None => CssTransform2D::IDENTITY,
-        Some((_, TransformValue::Ops(ops))) => {
-            let mut out = CssTransform2D::IDENTITY;
-            for &op in ops {
-                match op {
-                    TransformOp::Translate(lx, ly) => {
-                        let Some(tx) = lx.resolve_px(self_fs, root_fs) else {
-                            return CssTransform2D::IDENTITY;
-                        };
-                        let Some(ty) = ly.resolve_px(self_fs, root_fs) else {
-                            return CssTransform2D::IDENTITY;
-                        };
-                        out.translate_x += tx;
-                        out.translate_y += ty;
-                    }
-                    TransformOp::Scale(sx, sy) => {
-                        out.scale_x *= sx;
-                        out.scale_y *= sy;
-                    }
-                }
-            }
-            if out.translate_x.is_finite()
-                && out.translate_y.is_finite()
-                && out.scale_x.is_finite()
-                && out.scale_y.is_finite()
-            {
-                out
-            } else {
-                CssTransform2D::IDENTITY
+        Some((_, TransformValue::Ops(ops))) => eval_transform_ops(ops, self_fs, root_fs),
+    }
+}
+
+const DEFAULT_SHADOW_COLOR: ColorRgba = ColorRgba::rgba(0, 0, 0, 128);
+
+fn resolve_shadow_color(color: Option<ColorValue>, self_color: ColorRgba) -> ColorRgba {
+    match color {
+        Some(ColorValue::Rgba(c)) => c,
+        Some(ColorValue::CurrentColor) => self_color,
+        None => DEFAULT_SHADOW_COLOR,
+    }
+}
+
+fn clamp_shadow_blur(blur: f32, limits: &ResourceLimits, logged: Option<&mut bool>) -> f32 {
+    let max_blur = limits.max_shadow_blur_px as f32;
+    if blur > max_blur {
+        if let Some(flag) = logged {
+            if !*flag {
+                *flag = true;
+                let attempted = (blur.ceil().clamp(0.0, usize::MAX as f32) as usize)
+                    .max((limits.max_shadow_blur_px as usize).saturating_add(1));
+                let violation = LimitViolation {
+                    kind: LimitKind::ShadowBlurPx,
+                    limit: limits.max_shadow_blur_px as usize,
+                    attempted,
+                };
+                let _ = limit_error(violation);
             }
         }
+        max_blur
+    } else {
+        blur.max(0.0)
     }
+}
+
+fn resolve_parsed_box_shadow(
+    parsed: ParsedBoxShadow,
+    self_fs: f32,
+    root_fs: f32,
+    self_color: ColorRgba,
+    limits: &ResourceLimits,
+    logged: Option<&mut bool>,
+) -> Option<BoxShadowSpec> {
+    let offset_x = parsed.offset_x.resolve_px(self_fs, root_fs)?;
+    let offset_y = parsed.offset_y.resolve_px(self_fs, root_fs)?;
+    let raw_blur = match parsed.blur_radius {
+        Some(len) => {
+            let b = len.resolve_px(self_fs, root_fs)?;
+            if b < 0.0 {
+                return None;
+            }
+            b
+        }
+        None => 0.0,
+    };
+    let blur_radius = clamp_shadow_blur(raw_blur, limits, logged);
+    let spread_radius = match parsed.spread_radius {
+        Some(len) => len.resolve_px(self_fs, root_fs)?,
+        None => 0.0,
+    };
+    Some(BoxShadowSpec {
+        offset_x,
+        offset_y,
+        blur_radius,
+        spread_radius,
+        color: resolve_shadow_color(parsed.color, self_color),
+        inset: parsed.inset,
+    })
+}
+
+fn resolve_parsed_text_shadow(
+    parsed: ParsedTextShadow,
+    self_fs: f32,
+    root_fs: f32,
+    self_color: ColorRgba,
+    limits: &ResourceLimits,
+    logged: Option<&mut bool>,
+) -> Option<TextShadowSpec> {
+    let offset_x = parsed.offset_x.resolve_px(self_fs, root_fs)?;
+    let offset_y = parsed.offset_y.resolve_px(self_fs, root_fs)?;
+    let raw_blur = match parsed.blur_radius {
+        Some(len) => {
+            let b = len.resolve_px(self_fs, root_fs)?;
+            if b < 0.0 {
+                return None;
+            }
+            b
+        }
+        None => 0.0,
+    };
+    let blur_radius = clamp_shadow_blur(raw_blur, limits, logged);
+    Some(TextShadowSpec {
+        offset_x,
+        offset_y,
+        blur_radius,
+        color: resolve_shadow_color(parsed.color, self_color),
+    })
+}
+
+fn resolve_box_shadow_slot(
+    slot: Option<&(Priority, BoxShadowValue)>,
+    parent_shadow: Option<BoxShadowSpec>,
+    self_fs: f32,
+    root_fs: f32,
+    self_color: ColorRgba,
+    limits: &ResourceLimits,
+    logged: &mut bool,
+) -> Option<BoxShadowSpec> {
+    match slot {
+        Some((_, BoxShadowValue::Inherit)) => parent_shadow,
+        Some((_, BoxShadowValue::Initial | BoxShadowValue::None)) | None => None,
+        Some((_, BoxShadowValue::Shadow(parsed))) => {
+            resolve_parsed_box_shadow(*parsed, self_fs, root_fs, self_color, limits, Some(logged))
+        }
+    }
+}
+
+fn resolve_text_shadow_slot(
+    slot: Option<&(Priority, TextShadowValue)>,
+    parent_shadow: Option<TextShadowSpec>,
+    self_fs: f32,
+    root_fs: f32,
+    self_color: ColorRgba,
+    limits: &ResourceLimits,
+    logged: &mut bool,
+) -> Option<TextShadowSpec> {
+    match slot {
+        Some((_, TextShadowValue::Inherit)) | None => parent_shadow,
+        Some((_, TextShadowValue::Initial | TextShadowValue::None)) => None,
+        Some((_, TextShadowValue::Shadow(parsed))) => {
+            resolve_parsed_text_shadow(*parsed, self_fs, root_fs, self_color, limits, Some(logged))
+        }
+    }
+}
+
+fn resolve_animations_slot(
+    name_slot: Option<&(Priority, AnimationNameValue)>,
+    dur_slot: Option<&(Priority, AnimationDurationValue)>,
+    count_slot: Option<&(Priority, AnimationIterationCountValue)>,
+    dir_slot: Option<&(Priority, AnimationDirectionValue)>,
+    parent_animations: &[CssAnimationSpec],
+) -> Vec<CssAnimationSpec> {
+    let names: Vec<String> = match name_slot {
+        Some((_, AnimationNameValue::None | AnimationNameValue::Initial)) | None => {
+            return Vec::new();
+        }
+        Some((_, AnimationNameValue::Inherit)) => {
+            if parent_animations.is_empty() {
+                return Vec::new();
+            }
+            parent_animations.iter().map(|a| a.name.clone()).collect()
+        }
+        Some((_, AnimationNameValue::Names(list))) => {
+            if list.is_empty() {
+                return Vec::new();
+            }
+            list.clone()
+        }
+    };
+
+    let durations: Vec<u64> = match dur_slot {
+        Some((_, AnimationDurationValue::Durations(list))) if !list.is_empty() => list.clone(),
+        Some((_, AnimationDurationValue::Inherit)) if !parent_animations.is_empty() => {
+            parent_animations.iter().map(|a| a.duration_ms).collect()
+        }
+        _ => vec![0],
+    };
+
+    let counts: Vec<AnimationIterationCount> = match count_slot {
+        Some((_, AnimationIterationCountValue::Counts(list))) if !list.is_empty() => list.clone(),
+        Some((_, AnimationIterationCountValue::Inherit)) if !parent_animations.is_empty() => {
+            parent_animations
+                .iter()
+                .map(|a| a.iteration_count)
+                .collect()
+        }
+        _ => vec![AnimationIterationCount::One],
+    };
+
+    let dirs: Vec<AnimationDirection> = match dir_slot {
+        Some((_, AnimationDirectionValue::Directions(list))) if !list.is_empty() => list.clone(),
+        Some((_, AnimationDirectionValue::Inherit)) if !parent_animations.is_empty() => {
+            parent_animations.iter().map(|a| a.direction).collect()
+        }
+        _ => vec![AnimationDirection::Normal],
+    };
+
+    names
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, name)| {
+            if name.is_empty() || name.eq_ignore_ascii_case("none") {
+                return None;
+            }
+            Some(CssAnimationSpec {
+                name,
+                duration_ms: durations[idx % durations.len()],
+                iteration_count: counts[idx % counts.len()],
+                direction: dirs[idx % dirs.len()],
+            })
+        })
+        .collect()
 }
 
 fn resolve_transitions_slot(
@@ -2169,6 +3256,112 @@ fn apply_declaration(
                 );
             }
         }
+        "box-shadow" => {
+            if let Some(parsed) = parse_box_shadow(val) {
+                let value = match parsed {
+                    Some(shadow) => BoxShadowValue::Shadow(shadow),
+                    None => BoxShadowValue::None,
+                };
+                set_slot_winner(&mut cascade_winners.box_shadow, priority, value);
+            }
+        }
+        "text-shadow" => {
+            if let Some(parsed) = parse_text_shadow(val) {
+                let value = match parsed {
+                    Some(shadow) => TextShadowValue::Shadow(shadow),
+                    None => TextShadowValue::None,
+                };
+                set_slot_winner(&mut cascade_winners.text_shadow, priority, value);
+            }
+        }
+        "animation" => {
+            if let Some(specs) = parse_animation_shorthand(val) {
+                if specs.is_empty() {
+                    set_slot_winner(
+                        &mut cascade_winners.animation_name,
+                        priority,
+                        AnimationNameValue::None,
+                    );
+                    set_slot_winner(
+                        &mut cascade_winners.animation_duration,
+                        priority,
+                        AnimationDurationValue::Initial,
+                    );
+                    set_slot_winner(
+                        &mut cascade_winners.animation_iteration_count,
+                        priority,
+                        AnimationIterationCountValue::Initial,
+                    );
+                    set_slot_winner(
+                        &mut cascade_winners.animation_direction,
+                        priority,
+                        AnimationDirectionValue::Initial,
+                    );
+                } else {
+                    let names = specs.iter().map(|s| s.name.clone()).collect();
+                    let durs = specs.iter().map(|s| s.duration_ms).collect();
+                    let counts = specs.iter().map(|s| s.iteration_count).collect();
+                    let dirs = specs.iter().map(|s| s.direction).collect();
+                    set_slot_winner(
+                        &mut cascade_winners.animation_name,
+                        priority,
+                        AnimationNameValue::Names(names),
+                    );
+                    set_slot_winner(
+                        &mut cascade_winners.animation_duration,
+                        priority,
+                        AnimationDurationValue::Durations(durs),
+                    );
+                    set_slot_winner(
+                        &mut cascade_winners.animation_iteration_count,
+                        priority,
+                        AnimationIterationCountValue::Counts(counts),
+                    );
+                    set_slot_winner(
+                        &mut cascade_winners.animation_direction,
+                        priority,
+                        AnimationDirectionValue::Directions(dirs),
+                    );
+                }
+            }
+        }
+        "animation-name" => {
+            if let Some(names) = parse_animation_name_list(val) {
+                let value = if names.iter().all(|n| n.eq_ignore_ascii_case("none")) {
+                    AnimationNameValue::None
+                } else {
+                    AnimationNameValue::Names(names)
+                };
+                set_slot_winner(&mut cascade_winners.animation_name, priority, value);
+            }
+        }
+        "animation-duration" => {
+            if let Some(durs) = parse_animation_duration_list(val) {
+                set_slot_winner(
+                    &mut cascade_winners.animation_duration,
+                    priority,
+                    AnimationDurationValue::Durations(durs),
+                );
+            }
+        }
+        "animation-iteration-count" => {
+            if let Some(counts) = parse_animation_iteration_count_list(val) {
+                set_slot_winner(
+                    &mut cascade_winners.animation_iteration_count,
+                    priority,
+                    AnimationIterationCountValue::Counts(counts),
+                );
+            }
+        }
+        "animation-direction" => {
+            if let Some(dirs) = parse_animation_direction_list(val) {
+                set_slot_winner(
+                    &mut cascade_winners.animation_direction,
+                    priority,
+                    AnimationDirectionValue::Directions(dirs),
+                );
+            }
+        }
         other => {
             record_unknown_property(other, None);
         }
@@ -2178,7 +3371,7 @@ fn apply_declaration(
 fn is_inherited_property(prop: &str) -> bool {
     matches!(
         prop,
-        "color" | "font-size" | "line-height" | "font-weight" | "text-align"
+        "color" | "font-size" | "line-height" | "font-weight" | "text-align" | "text-shadow"
     )
 }
 
@@ -2457,6 +3650,83 @@ fn apply_keyword_to_property(
                 TransitionDurationValue::Initial
             };
             set_slot_winner(&mut cascade_winners.transition_duration, priority, val);
+        }
+        "box-shadow" => {
+            let val = if matches!(kw, CascadedValue::Inherit) {
+                BoxShadowValue::Inherit
+            } else {
+                BoxShadowValue::Initial
+            };
+            set_slot_winner(&mut cascade_winners.box_shadow, priority, val);
+        }
+        "text-shadow" => {
+            let val = if matches!(kw, CascadedValue::Inherit) {
+                TextShadowValue::Inherit
+            } else {
+                TextShadowValue::Initial
+            };
+            set_slot_winner(&mut cascade_winners.text_shadow, priority, val);
+        }
+        "animation" => {
+            let (name_val, dur_val, count_val, dir_val) = if matches!(kw, CascadedValue::Inherit) {
+                (
+                    AnimationNameValue::Inherit,
+                    AnimationDurationValue::Inherit,
+                    AnimationIterationCountValue::Inherit,
+                    AnimationDirectionValue::Inherit,
+                )
+            } else {
+                (
+                    AnimationNameValue::Initial,
+                    AnimationDurationValue::Initial,
+                    AnimationIterationCountValue::Initial,
+                    AnimationDirectionValue::Initial,
+                )
+            };
+            set_slot_winner(&mut cascade_winners.animation_name, priority, name_val);
+            set_slot_winner(&mut cascade_winners.animation_duration, priority, dur_val);
+            set_slot_winner(
+                &mut cascade_winners.animation_iteration_count,
+                priority,
+                count_val,
+            );
+            set_slot_winner(&mut cascade_winners.animation_direction, priority, dir_val);
+        }
+        "animation-name" => {
+            let val = if matches!(kw, CascadedValue::Inherit) {
+                AnimationNameValue::Inherit
+            } else {
+                AnimationNameValue::Initial
+            };
+            set_slot_winner(&mut cascade_winners.animation_name, priority, val);
+        }
+        "animation-duration" => {
+            let val = if matches!(kw, CascadedValue::Inherit) {
+                AnimationDurationValue::Inherit
+            } else {
+                AnimationDurationValue::Initial
+            };
+            set_slot_winner(&mut cascade_winners.animation_duration, priority, val);
+        }
+        "animation-iteration-count" => {
+            let val = if matches!(kw, CascadedValue::Inherit) {
+                AnimationIterationCountValue::Inherit
+            } else {
+                AnimationIterationCountValue::Initial
+            };
+            set_slot_winner(
+                &mut cascade_winners.animation_iteration_count,
+                priority,
+                val,
+            );
+        }
+        "animation-direction" => {
+            let val = if matches!(kw, CascadedValue::Inherit) {
+                AnimationDirectionValue::Inherit
+            } else {
+                AnimationDirectionValue::Initial
+            };
+            set_slot_winner(&mut cascade_winners.animation_direction, priority, val);
         }
         _ => {}
     }
@@ -4237,5 +5507,332 @@ mod tests {
         let medium_log =
             std::fs::read_to_string(scope.path().join("medium.jsonl")).expect("medium.jsonl");
         assert!(medium_log.contains("CSS_MATH_DEPTH"));
+    }
+
+    #[test]
+    fn resolves_box_shadow_text_shadow_inheritance_and_blur_limit() {
+        let scope = ScopedThreadLogDir::new_temp("css_shadows_cascade");
+        let limits = ResourceLimits::strict_for_tests(); // max_shadow_blur_px = 16
+        let mut doc = Document::new(limits);
+        let root = doc.root();
+        let html = doc.create_element("html", &[]).unwrap();
+        let body = doc.create_element("body", &[]).unwrap();
+        let parent = doc.create_element("div", &[("id", "parent")]).unwrap();
+        let child = doc.create_element("span", &[("id", "child")]).unwrap();
+        let text_node = doc.create_text("hello").unwrap();
+        let clamped = doc.create_element("div", &[("id", "clamped")]).unwrap();
+        let reset = doc.create_element("div", &[("id", "reset")]).unwrap();
+
+        doc.append_child(root, html).unwrap();
+        doc.append_child(html, body).unwrap();
+        doc.append_child(body, parent).unwrap();
+        doc.append_child(parent, child).unwrap();
+        doc.append_child(child, text_node).unwrap();
+        doc.append_child(body, clamped).unwrap();
+        doc.append_child(parent, reset).unwrap();
+
+        let css = r#"
+            html { font-size: 10px; }
+            #parent {
+                font-size: 20px;
+                color: #336699;
+                box-shadow: 0.5em 2rem 8px -2px currentcolor inset;
+                text-shadow: 2px 3px 4px;
+            }
+            #clamped {
+                color: #112233;
+                box-shadow: 1px 2px 50px #ff0000;
+                text-shadow: 0 2px 40px currentcolor;
+            }
+            #reset {
+                box-shadow: 1px 1px 2px #000;
+                box-shadow: none;
+                text-shadow: none;
+            }
+        "#;
+
+        let sheet = parse_stylesheet(css, &limits).unwrap();
+        let styled = compute_styles(&doc, &[sheet], &limits).unwrap();
+
+        // #parent: box_shadow resolves em/rem and currentcolor; non-inherited
+        assert_eq!(
+            styled[parent.0 as usize].box_shadow,
+            Some(BoxShadowSpec {
+                offset_x: 10.0,
+                offset_y: 20.0,
+                blur_radius: 8.0,
+                spread_radius: -2.0,
+                color: ColorRgba::rgb(0x33, 0x66, 0x99),
+                inset: true,
+            })
+        );
+        // Omitted shadow color defaults to rgba(0, 0, 0, 128)
+        let expected_ts = Some(TextShadowSpec {
+            offset_x: 2.0,
+            offset_y: 3.0,
+            blur_radius: 4.0,
+            color: ColorRgba::rgba(0, 0, 0, 128),
+        });
+        assert_eq!(styled[parent.0 as usize].text_shadow, expected_ts);
+
+        // #child: box_shadow is NOT inherited; text_shadow IS inherited onto child & text node
+        assert_eq!(styled[child.0 as usize].box_shadow, None);
+        assert_eq!(styled[child.0 as usize].text_shadow, expected_ts);
+        assert_eq!(styled[text_node.0 as usize].text_shadow, expected_ts);
+
+        // #reset: `none` resets both shadows
+        assert_eq!(styled[reset.0 as usize].box_shadow, None);
+        assert_eq!(styled[reset.0 as usize].text_shadow, None);
+
+        // #clamped: blur clamped to limits.max_shadow_blur_px (16) and logged once per pass
+        assert_eq!(
+            styled[clamped.0 as usize].box_shadow.unwrap().blur_radius,
+            16.0
+        );
+        assert_eq!(
+            styled[clamped.0 as usize].text_shadow.unwrap().blur_radius,
+            16.0
+        );
+        assert_eq!(
+            styled[clamped.0 as usize].text_shadow.unwrap().color,
+            ColorRgba::rgb(0x11, 0x22, 0x33)
+        );
+
+        let medium_log =
+            std::fs::read_to_string(scope.path().join("medium.jsonl")).expect("medium.jsonl");
+        let blur_lines = medium_log
+            .lines()
+            .filter(|line| line.contains("SHADOW_BLUR_PX"))
+            .count();
+        assert_eq!(blur_lines, 1);
+    }
+
+    #[test]
+    fn resolves_animations_cascade_shorthand_and_longhands() {
+        let _scope = ScopedThreadLogDir::new_temp("css_animations_cascade");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = Document::new(limits);
+        let root = doc.root();
+        let html = doc.create_element("html", &[]).unwrap();
+        let body = doc.create_element("body", &[]).unwrap();
+        let a = doc.create_element("div", &[("id", "a")]).unwrap();
+        let b = doc.create_element("div", &[("id", "b")]).unwrap();
+        let c = doc.create_element("div", &[("id", "c")]).unwrap();
+        let d = doc.create_element("div", &[("id", "d")]).unwrap();
+
+        doc.append_child(root, html).unwrap();
+        doc.append_child(html, body).unwrap();
+        doc.append_child(body, a).unwrap();
+        doc.append_child(a, b).unwrap();
+        doc.append_child(body, c).unwrap();
+        doc.append_child(body, d).unwrap();
+
+        let css = r#"
+            #a {
+                animation: fadeIn 400ms alternate 2;
+                animation-direction: alternate-reverse;
+            }
+            #c {
+                animation-name: none, pulse, slide;
+                animation-duration: 100ms, 500ms;
+                animation-iteration-count: infinite;
+                animation-direction: reverse, normal;
+            }
+            #d {
+                animation: spin 1s;
+                animation: none;
+            }
+        "#;
+        let sheet = parse_stylesheet(css, &limits).unwrap();
+        let styled = compute_styles(&doc, &[sheet], &limits).unwrap();
+
+        assert_eq!(
+            styled[a.0 as usize].animations,
+            vec![CssAnimationSpec {
+                name: "fadeIn".to_string(),
+                duration_ms: 400,
+                iteration_count: AnimationIterationCount::Count(2.0),
+                direction: AnimationDirection::AlternateReverse,
+            }]
+        );
+        // Animations are not inherited
+        assert!(styled[b.0 as usize].animations.is_empty());
+
+        // Longhands cycle across indices and skip `none` while preserving index alignment
+        assert_eq!(
+            styled[c.0 as usize].animations,
+            vec![
+                CssAnimationSpec {
+                    name: "pulse".to_string(),
+                    duration_ms: 500,
+                    iteration_count: AnimationIterationCount::Infinite,
+                    direction: AnimationDirection::Normal,
+                },
+                CssAnimationSpec {
+                    name: "slide".to_string(),
+                    duration_ms: 100,
+                    iteration_count: AnimationIterationCount::Infinite,
+                    direction: AnimationDirection::Reverse,
+                },
+            ]
+        );
+        assert!(styled[d.0 as usize].animations.is_empty());
+    }
+
+    #[test]
+    fn evaluates_animation_progress_and_interpolates_keyframes() {
+        let _scope = ScopedThreadLogDir::new_temp("css_eval_keyframes");
+        let limits = ResourceLimits::strict_for_tests(); // max_shadow_blur_px = 16
+
+        let none_spec = CssAnimationSpec {
+            name: "none".to_string(),
+            duration_ms: 1000,
+            iteration_count: AnimationIterationCount::One,
+            direction: AnimationDirection::Normal,
+        };
+        assert_eq!(evaluate_animation_progress(&none_spec, 500), None);
+
+        let zero_dur = CssAnimationSpec {
+            name: "snap".to_string(),
+            duration_ms: 0,
+            iteration_count: AnimationIterationCount::One,
+            direction: AnimationDirection::Normal,
+        };
+        assert_eq!(evaluate_animation_progress(&zero_dur, 0), Some((1.0, true)));
+        let zero_dur_rev = CssAnimationSpec {
+            direction: AnimationDirection::Reverse,
+            ..zero_dur.clone()
+        };
+        assert_eq!(
+            evaluate_animation_progress(&zero_dur_rev, 0),
+            Some((0.0, true))
+        );
+
+        let zero_count = CssAnimationSpec {
+            name: "skip".to_string(),
+            duration_ms: 1000,
+            iteration_count: AnimationIterationCount::Count(0.0),
+            direction: AnimationDirection::Normal,
+        };
+        assert_eq!(evaluate_animation_progress(&zero_count, 100), None);
+
+        let alt_spec = CssAnimationSpec {
+            name: "pulse".to_string(),
+            duration_ms: 1000,
+            iteration_count: AnimationIterationCount::Count(2.5),
+            direction: AnimationDirection::Alternate,
+        };
+        assert_eq!(
+            evaluate_animation_progress(&alt_spec, 250),
+            Some((0.25, false))
+        );
+        assert_eq!(
+            evaluate_animation_progress(&alt_spec, 1250),
+            Some((0.75, false))
+        );
+        assert_eq!(
+            evaluate_animation_progress(&alt_spec, 3000),
+            Some((0.5, true))
+        );
+
+        let inf_alt_rev = CssAnimationSpec {
+            name: "loop".to_string(),
+            duration_ms: 1000,
+            iteration_count: AnimationIterationCount::Infinite,
+            direction: AnimationDirection::AlternateReverse,
+        };
+        assert_eq!(
+            evaluate_animation_progress(&inf_alt_rev, 250),
+            Some((0.75, false))
+        );
+        assert_eq!(
+            evaluate_animation_progress(&inf_alt_rev, 1250),
+            Some((0.25, false))
+        );
+
+        let css = r#"
+            @keyframes hero {
+                50% {
+                    opacity: 0.5;
+                    background-color: #ff0000;
+                    box-shadow: 0 10px 40px #000000;
+                }
+                to {
+                    opacity: 1;
+                    width: 200px;
+                    height: 100px;
+                    color: #0000ff;
+                    transform: translate(40px, 20px) scale(2);
+                    text-shadow: 2px 4px 8px currentcolor;
+                }
+            }
+        "#;
+        let sheet = parse_stylesheet(css, &limits).unwrap();
+        let kf = &sheet.keyframes[0];
+        let base = ComputedStyle {
+            opacity: 0.0,
+            width: Dimension::Px(100.0),
+            height: Dimension::Px(50.0),
+            color: ColorRgba::rgb(255, 0, 0),
+            background_color: ColorRgba::rgb(0, 0, 255),
+            transform: CssTransform2D::IDENTITY,
+            ..ComputedStyle::default()
+        };
+
+        // Missing 0% endpoint uses base_style
+        let at_0 = apply_keyframes_at_progress(&base, kf, 0.0, 16.0, &limits);
+        assert_approx(at_0.opacity, 0.0);
+        assert_eq!(at_0.width, Dimension::Px(100.0));
+        assert_eq!(at_0.background_color, ColorRgba::rgb(0, 0, 255));
+        assert_eq!(at_0.box_shadow, None);
+
+        // At 0.5: opacity=0.5, width/height/transform halfway between base and 100%,
+        // background-color=#ff0000, box-shadow blur clamped to 16px!
+        let at_half = apply_keyframes_at_progress(&base, kf, 0.5, 16.0, &limits);
+        assert_approx(at_half.opacity, 0.5);
+        assert_eq!(at_half.width, Dimension::Px(150.0));
+        assert_eq!(at_half.height, Dimension::Px(75.0));
+        assert_eq!(at_half.background_color, ColorRgba::rgb(255, 0, 0));
+        assert_eq!(at_half.color, ColorRgba::rgb(128, 0, 128));
+        assert_approx(at_half.transform.translate_x, 20.0);
+        assert_approx(at_half.transform.translate_y, 10.0);
+        assert_approx(at_half.transform.scale_x, 1.5);
+        assert_approx(at_half.transform.scale_y, 1.5);
+        assert_eq!(
+            at_half.box_shadow,
+            Some(BoxShadowSpec {
+                offset_x: 0.0,
+                offset_y: 10.0,
+                blur_radius: 16.0,
+                spread_radius: 0.0,
+                color: ColorRgba::BLACK,
+                inset: false,
+            })
+        );
+        assert_eq!(
+            at_half.text_shadow,
+            Some(TextShadowSpec {
+                offset_x: 1.0,
+                offset_y: 2.0,
+                blur_radius: 4.0,
+                color: ColorRgba::rgba(0, 0, 255, 128),
+            })
+        );
+
+        // At 1.0: `background-color` and `box-shadow` omitted at 100% interpolate back to base_style
+        let at_end = apply_keyframes_at_progress(&base, kf, 1.0, 16.0, &limits);
+        assert_approx(at_end.opacity, 1.0);
+        assert_eq!(at_end.width, Dimension::Px(200.0));
+        assert_eq!(at_end.background_color, ColorRgba::rgb(0, 0, 255));
+        assert_eq!(at_end.box_shadow, None);
+        assert_eq!(
+            at_end.text_shadow,
+            Some(TextShadowSpec {
+                offset_x: 2.0,
+                offset_y: 4.0,
+                blur_radius: 8.0,
+                color: ColorRgba::rgb(0, 0, 255),
+            })
+        );
     }
 }

@@ -35,6 +35,7 @@ struct PaintCtx<'a> {
     pub svg_elements_seen: usize,
     pub svg_elements_logged: bool,
     pub svg_segments_logged: bool,
+    pub shadow_blur_logged: bool,
 }
 
 /// Computes back-to-front box paint order across the entire [`InternalTree`]
@@ -286,6 +287,7 @@ pub(crate) fn emit_display_list(
         svg_elements_seen: 0,
         svg_elements_logged: false,
         svg_segments_logged: false,
+        shadow_blur_logged: false,
     };
     let scroll_x = sanitize_finite(scroll.scroll_x);
     let scroll_y = sanitize_finite(scroll.scroll_y);
@@ -369,6 +371,18 @@ fn paint_box(
     } else {
         false
     };
+
+    if let Some(bs) = paint.box_shadow {
+        emit_box_shadow(
+            ctx,
+            geom.border_rect,
+            paint.border_radii,
+            &bs,
+            eff_scroll_x,
+            eff_scroll_y,
+            list,
+        )?;
+    }
 
     if box_in_viewport
         && paint.background_color.a > 0
@@ -490,7 +504,15 @@ fn paint_box(
     if box_in_viewport {
         if let Some(ref fc) = paint.form_control {
             let content_r = translate_rect(geom.content_rect, eff_scroll_x, eff_scroll_y);
-            emit_form_control_text(ctx, fc, border_rect, content_r, glyph_cache, list)?;
+            emit_form_control_text(
+                ctx,
+                fc,
+                paint.text_shadow,
+                border_rect,
+                content_r,
+                glyph_cache,
+                list,
+            )?;
         }
     }
 
@@ -571,16 +593,14 @@ fn paint_box(
                                 font_size,
                                 color,
                             } => {
-                                emit_glyph_run(
-                                    ctx.font,
+                                emit_glyph_run_with_shadow(
+                                    ctx,
                                     *x - child_scroll_x,
                                     *baseline_y - child_scroll_y,
                                     text,
                                     *font_size,
                                     *color,
-                                    ctx.vp_w,
-                                    ctx.vp_h,
-                                    ctx.limits,
+                                    paint.text_shadow,
                                     glyph_cache,
                                     list,
                                 )?;
@@ -735,8 +755,9 @@ fn emit_form_control_chrome(
 }
 
 fn emit_form_control_text(
-    ctx: &PaintCtx<'_>,
+    ctx: &mut PaintCtx<'_>,
     fc: &FormControlPaint,
+    text_shadow: Option<lumen_css::TextShadowSpec>,
     border_rect: Rect,
     content_rect: Rect,
     glyph_cache: &mut FrameGlyphCache,
@@ -783,32 +804,28 @@ fn emit_form_control_text(
             let text_w = ctx.font.measure_text(&fc.display_text, fc.font_size);
             let start_x = border_rect.x + (border_rect.width - text_w) * 0.5;
             let baseline_y = border_rect.y + (border_rect.height - (asc - desc)) * 0.5 + asc;
-            emit_glyph_run(
-                ctx.font,
+            emit_glyph_run_with_shadow(
+                ctx,
                 start_x,
                 baseline_y,
                 &fc.display_text,
                 fc.font_size,
                 text_color,
-                ctx.vp_w,
-                ctx.vp_h,
-                ctx.limits,
+                text_shadow,
                 glyph_cache,
                 list,
             )?;
         }
         FormControlKind::TextInput => {
             let baseline_y = border_rect.y + (border_rect.height - (asc - desc)) * 0.5 + asc;
-            emit_glyph_run(
-                ctx.font,
+            emit_glyph_run_with_shadow(
+                ctx,
                 clip_rect.x,
                 baseline_y,
                 &fc.display_text,
                 fc.font_size,
                 text_color,
-                ctx.vp_w,
-                ctx.vp_h,
-                ctx.limits,
+                text_shadow,
                 glyph_cache,
                 list,
             )?;
@@ -824,16 +841,14 @@ fn emit_form_control_text(
                 let w = ctx.font.measure_text(word, fc.font_size);
                 if !line_buf.is_empty() && line_w + space_w + w > clip_rect.width + 1e-3 {
                     let baseline_y = cur_y + half_leading + asc;
-                    emit_glyph_run(
-                        ctx.font,
+                    emit_glyph_run_with_shadow(
+                        ctx,
                         clip_rect.x,
                         baseline_y,
                         &line_buf,
                         fc.font_size,
                         text_color,
-                        ctx.vp_w,
-                        ctx.vp_h,
-                        ctx.limits,
+                        text_shadow,
                         glyph_cache,
                         list,
                     )?;
@@ -853,16 +868,14 @@ fn emit_form_control_text(
             }
             if !line_buf.is_empty() && cur_y < clip_rect.y + clip_rect.height {
                 let baseline_y = cur_y + half_leading + asc;
-                emit_glyph_run(
-                    ctx.font,
+                emit_glyph_run_with_shadow(
+                    ctx,
                     clip_rect.x,
                     baseline_y,
                     &line_buf,
                     fc.font_size,
                     text_color,
-                    ctx.vp_w,
-                    ctx.vp_h,
-                    ctx.limits,
+                    text_shadow,
                     glyph_cache,
                     list,
                 )?;
@@ -1762,6 +1775,302 @@ fn emit_inline_svg_item(
     )
 }
 
+fn clamp_shadow_blur(ctx: &mut PaintCtx<'_>, blur_radius: f32) -> f32 {
+    let max_blur = ctx.limits.max_shadow_blur_px as f32;
+    if (!blur_radius.is_finite() || blur_radius > max_blur) && !ctx.shadow_blur_logged {
+        ctx.shadow_blur_logged = true;
+        let requested = if blur_radius.is_finite() {
+            blur_radius.max(0.0).ceil() as usize
+        } else {
+            usize::MAX
+        };
+        let msg = match check_limit(
+            LimitKind::ShadowBlurPx,
+            requested,
+            ctx.limits.max_shadow_blur_px as usize,
+        ) {
+            Err(violation) => violation.to_string(),
+            Ok(()) => format!(
+                "limit {} exceeded: requested {blur_radius}, max {}",
+                LimitKind::ShadowBlurPx.as_str(),
+                ctx.limits.max_shadow_blur_px
+            ),
+        };
+        let _ = lumen_error::record(
+            ErrorTier::Medium,
+            Subsystem::Layout,
+            LimitKind::ShadowBlurPx.as_str(),
+            msg,
+        );
+    }
+    if blur_radius.is_nan() {
+        0.0
+    } else {
+        blur_radius.clamp(0.0, max_blur)
+    }
+}
+
+fn shadow_corner_radius(r: f32, spread: f32) -> f32 {
+    if r <= 0.0 || !r.is_finite() {
+        0.0
+    } else {
+        (r + spread).max(0.0)
+    }
+}
+
+fn shadow_radii(radii: BorderRadii, spread: f32) -> BorderRadii {
+    BorderRadii {
+        top_left: shadow_corner_radius(radii.top_left, spread),
+        top_right: shadow_corner_radius(radii.top_right, spread),
+        bottom_right: shadow_corner_radius(radii.bottom_right, spread),
+        bottom_left: shadow_corner_radius(radii.bottom_left, spread),
+    }
+}
+
+fn clamp_rounded_rect_radii(radii: BorderRadii, width: f32, height: f32) -> BorderRadii {
+    if width <= 0.0 || height <= 0.0 {
+        return BorderRadii::ZERO;
+    }
+    let mut tl = radii.top_left.max(0.0);
+    let mut tr = radii.top_right.max(0.0);
+    let mut br = radii.bottom_right.max(0.0);
+    let mut bl = radii.bottom_left.max(0.0);
+
+    let mut scale = 1.0_f32;
+    let top_sum = tl + tr;
+    if top_sum > width && top_sum > 0.0 {
+        scale = scale.min(width / top_sum);
+    }
+    let bottom_sum = bl + br;
+    if bottom_sum > width && bottom_sum > 0.0 {
+        scale = scale.min(width / bottom_sum);
+    }
+    let left_sum = tl + bl;
+    if left_sum > height && left_sum > 0.0 {
+        scale = scale.min(height / left_sum);
+    }
+    let right_sum = tr + br;
+    if right_sum > height && right_sum > 0.0 {
+        scale = scale.min(height / right_sum);
+    }
+    if scale < 1.0 {
+        tl *= scale;
+        tr *= scale;
+        br *= scale;
+        bl *= scale;
+    }
+    BorderRadii {
+        top_left: tl,
+        top_right: tr,
+        bottom_right: br,
+        bottom_left: bl,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn distance_outside_rounded_rect(
+    x: f32,
+    y: f32,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    r: BorderRadii,
+) -> f32 {
+    if x < x0 + r.top_left && y < y0 + r.top_left {
+        ((x - (x0 + r.top_left)).hypot(y - (y0 + r.top_left)) - r.top_left).max(0.0)
+    } else if x > x1 - r.top_right && y < y0 + r.top_right {
+        ((x - (x1 - r.top_right)).hypot(y - (y0 + r.top_right)) - r.top_right).max(0.0)
+    } else if x > x1 - r.bottom_right && y > y1 - r.bottom_right {
+        ((x - (x1 - r.bottom_right)).hypot(y - (y1 - r.bottom_right)) - r.bottom_right).max(0.0)
+    } else if x < x0 + r.bottom_left && y > y1 - r.bottom_left {
+        ((x - (x0 + r.bottom_left)).hypot(y - (y1 - r.bottom_left)) - r.bottom_left).max(0.0)
+    } else {
+        let dx = (x0 - x).max(x - x1).max(0.0);
+        let dy = (y0 - y).max(y - y1).max(0.0);
+        dx.hypot(dy)
+    }
+}
+
+fn emit_box_shadow(
+    ctx: &mut PaintCtx<'_>,
+    page_border_rect: Rect,
+    border_radii: BorderRadii,
+    bs: &lumen_css::BoxShadowSpec,
+    scroll_x: f32,
+    scroll_y: f32,
+    list: &mut DisplayList,
+) -> Result<(), LumenError> {
+    if bs.inset || bs.color.a == 0 {
+        return Ok(());
+    }
+    let blur = clamp_shadow_blur(ctx, bs.blur_radius);
+    let offset_x = sanitize_finite(bs.offset_x);
+    let offset_y = sanitize_finite(bs.offset_y);
+    let spread = sanitize_finite(bs.spread_radius);
+
+    let sx = page_border_rect.x + offset_x - spread;
+    let sy = page_border_rect.y + offset_y - spread;
+    let sw = (page_border_rect.width + 2.0 * spread).max(0.0);
+    let sh = (page_border_rect.height + 2.0 * spread).max(0.0);
+    if sw <= 0.0 || sh <= 0.0 {
+        return Ok(());
+    }
+
+    let s_radii = shadow_radii(border_radii, spread);
+    if blur <= 0.5 {
+        let vp_rect = translate_rect(Rect::new(sx, sy, sw, sh), scroll_x, scroll_y);
+        if rect_intersects_viewport(vp_rect, ctx.vp_w, ctx.vp_h) {
+            list.push_item(
+                DisplayItem::FillRect {
+                    rect: vp_rect,
+                    color: Color::rgba(bs.color.r, bs.color.g, bs.color.b, bs.color.a),
+                    radii: s_radii,
+                },
+                ctx.limits,
+            )?;
+        }
+        return Ok(());
+    }
+
+    let w_f = (sw + 2.0 * blur).ceil().max(1.0);
+    let h_f = (sh + 2.0 * blur).ceil().max(1.0);
+    let w = if w_f.is_finite() && w_f <= u32::MAX as f32 {
+        w_f as u32
+    } else {
+        u32::MAX
+    };
+    let h = if h_f.is_finite() && h_f <= u32::MAX as f32 {
+        h_f as u32
+    } else {
+        u32::MAX
+    };
+    let dest_page_rect = Rect::new(sx - blur, sy - blur, w as f32, h as f32);
+    let dest_vp_rect = translate_rect(dest_page_rect, scroll_x, scroll_y);
+    if !rect_intersects_viewport(dest_vp_rect, ctx.vp_w, ctx.vp_h) {
+        return Ok(());
+    }
+
+    let byte_len = match ctx.limits.validate_image_dimensions(w, h) {
+        Ok(len) => len,
+        Err(violation) => {
+            let _ = lumen_error::record(
+                ErrorTier::Medium,
+                Subsystem::Layout,
+                violation.kind.as_str(),
+                violation.to_string(),
+            );
+            return Ok(());
+        }
+    };
+
+    let clamped_radii = clamp_rounded_rect_radii(s_radii, sw, sh);
+    let mut pixels = vec![0u8; byte_len];
+    for py in 0..h {
+        let y = py as f32 + 0.5;
+        for px in 0..w {
+            let x = px as f32 + 0.5;
+            let d = distance_outside_rounded_rect(
+                x,
+                y,
+                blur,
+                blur,
+                blur + sw,
+                blur + sh,
+                clamped_radii,
+            );
+            let falloff = (1.0 - d / blur).clamp(0.0, 1.0);
+            let alpha = (f32::from(bs.color.a) * falloff * falloff)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            let idx = ((py as usize) * (w as usize) + (px as usize)) * 4;
+            pixels[idx] = bs.color.r;
+            pixels[idx + 1] = bs.color.g;
+            pixels[idx + 2] = bs.color.b;
+            pixels[idx + 3] = alpha;
+        }
+    }
+
+    emit_raw_image_item(ctx, dest_page_rect, scroll_x, scroll_y, w, h, &pixels, list)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_glyph_run_with_shadow(
+    ctx: &mut PaintCtx<'_>,
+    start_x: f32,
+    baseline_y: f32,
+    text: &str,
+    font_size_px: f32,
+    color: Color,
+    text_shadow: Option<lumen_css::TextShadowSpec>,
+    glyph_cache: &mut FrameGlyphCache,
+    list: &mut DisplayList,
+) -> Result<(), LumenError> {
+    if let Some(ts) = text_shadow {
+        if ts.color.a > 0 {
+            let blur = clamp_shadow_blur(ctx, ts.blur_radius);
+            let ox = start_x + sanitize_finite(ts.offset_x);
+            let oy = baseline_y + sanitize_finite(ts.offset_y);
+            if blur <= 0.5 {
+                let shadow_color = Color::rgba(ts.color.r, ts.color.g, ts.color.b, ts.color.a);
+                emit_glyph_run(
+                    ctx.font,
+                    ox,
+                    oy,
+                    text,
+                    font_size_px,
+                    shadow_color,
+                    ctx.vp_w,
+                    ctx.vp_h,
+                    ctx.limits,
+                    glyph_cache,
+                    list,
+                )?;
+            } else {
+                let r = (blur * 0.5).max(1.0);
+                let tap_alpha = ((u16::from(ts.color.a) * 2) / 7).clamp(1, 255) as u8;
+                let tap_color = Color::rgba(ts.color.r, ts.color.g, ts.color.b, tap_alpha);
+                let offsets = [
+                    (ox, oy),
+                    (ox - r, oy),
+                    (ox + r, oy),
+                    (ox, oy - r),
+                    (ox, oy + r),
+                ];
+                for (tx, ty) in offsets {
+                    emit_glyph_run(
+                        ctx.font,
+                        tx,
+                        ty,
+                        text,
+                        font_size_px,
+                        tap_color,
+                        ctx.vp_w,
+                        ctx.vp_h,
+                        ctx.limits,
+                        glyph_cache,
+                        list,
+                    )?;
+                }
+            }
+        }
+    }
+
+    emit_glyph_run(
+        ctx.font,
+        start_x,
+        baseline_y,
+        text,
+        font_size_px,
+        color,
+        ctx.vp_w,
+        ctx.vp_h,
+        ctx.limits,
+        glyph_cache,
+        list,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_glyph_run(
     font: &Font,
@@ -1856,6 +2165,7 @@ fn is_redundant_canvas_fill(paint: &PaintStyle, canvas_bg: Color) -> bool {
     if paint.opacity < 1.0 - 1e-6
         || has_border(&paint.border_widths)
         || has_radii(&paint.border_radii)
+        || paint.box_shadow.is_some()
     {
         return false;
     }

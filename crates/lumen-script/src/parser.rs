@@ -510,58 +510,17 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_postfix(&mut self) -> Result<Expr, LumenError> {
-        let mut expr = self.parse_primary()?;
+        let mut expr = if matches!(self.peek(), TokenKind::New) {
+            self.parse_new()?
+        } else {
+            self.parse_primary()?
+        };
         loop {
             match self.peek() {
-                TokenKind::Dot => {
-                    self.advance();
-                    let prop = match self.advance() {
-                        TokenKind::Ident(s) => s,
-                        TokenKind::For => "for".to_string(),
-                        TokenKind::Of => "of".to_string(),
-                        TokenKind::Let => "let".to_string(),
-                        TokenKind::Const => "const".to_string(),
-                        TokenKind::Var => "var".to_string(),
-                        TokenKind::Function => "function".to_string(),
-                        TokenKind::Return => "return".to_string(),
-                        TokenKind::If => "if".to_string(),
-                        TokenKind::Else => "else".to_string(),
-                        TokenKind::While => "while".to_string(),
-                        TokenKind::Break => "break".to_string(),
-                        TokenKind::Continue => "continue".to_string(),
-                        TokenKind::True => "true".to_string(),
-                        TokenKind::False => "false".to_string(),
-                        TokenKind::Null => "null".to_string(),
-                        TokenKind::Undefined => "undefined".to_string(),
-                        TokenKind::Typeof => "typeof".to_string(),
-                        _ => return Err(self.syntax_err("expected property name after '.'")),
-                    };
-                    expr = Expr::Member {
-                        object: Box::new(expr),
-                        property: prop,
-                    };
-                }
-                TokenKind::LBracket => {
-                    self.advance();
-                    let idx = self.parse_expr()?;
-                    self.expect(&TokenKind::RBracket, "expected ']'")?;
-                    expr = Expr::Index {
-                        object: Box::new(expr),
-                        index: Box::new(idx),
-                    };
-                }
+                TokenKind::Dot => expr = self.parse_dot_member(expr)?,
+                TokenKind::LBracket => expr = self.parse_index_member(expr)?,
                 TokenKind::LParen => {
-                    self.advance();
-                    let mut args = Vec::new();
-                    while !self.at_eof() && !matches!(self.peek(), TokenKind::RParen) {
-                        args.push(self.parse_expr()?);
-                        if matches!(self.peek(), TokenKind::Comma) {
-                            self.advance();
-                        } else {
-                            break;
-                        }
-                    }
-                    self.expect(&TokenKind::RParen, "expected ')' after arguments")?;
+                    let args = self.parse_arg_list()?;
                     expr = Expr::Call {
                         callee: Box::new(expr),
                         args,
@@ -586,6 +545,93 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(expr)
+    }
+
+    fn parse_new(&mut self) -> Result<Expr, LumenError> {
+        self.enter_depth()?;
+        let res = self.parse_new_inner();
+        self.exit_depth();
+        res
+    }
+
+    fn parse_new_inner(&mut self) -> Result<Expr, LumenError> {
+        self.advance(); // 'new'
+        let mut callee = if matches!(self.peek(), TokenKind::New) {
+            self.parse_new()?
+        } else {
+            self.parse_primary()?
+        };
+        loop {
+            match self.peek() {
+                TokenKind::Dot => callee = self.parse_dot_member(callee)?,
+                TokenKind::LBracket => callee = self.parse_index_member(callee)?,
+                _ => break,
+            }
+        }
+        let args = if matches!(self.peek(), TokenKind::LParen) {
+            self.parse_arg_list()?
+        } else {
+            Vec::new()
+        };
+        Ok(Expr::Call {
+            callee: Box::new(callee),
+            args,
+        })
+    }
+
+    fn parse_dot_member(&mut self, object: Expr) -> Result<Expr, LumenError> {
+        self.advance(); // '.'
+        let prop = match self.advance() {
+            TokenKind::Ident(s) => s,
+            TokenKind::For => "for".to_string(),
+            TokenKind::Of => "of".to_string(),
+            TokenKind::Let => "let".to_string(),
+            TokenKind::Const => "const".to_string(),
+            TokenKind::Var => "var".to_string(),
+            TokenKind::Function => "function".to_string(),
+            TokenKind::Return => "return".to_string(),
+            TokenKind::If => "if".to_string(),
+            TokenKind::Else => "else".to_string(),
+            TokenKind::While => "while".to_string(),
+            TokenKind::Break => "break".to_string(),
+            TokenKind::Continue => "continue".to_string(),
+            TokenKind::True => "true".to_string(),
+            TokenKind::False => "false".to_string(),
+            TokenKind::Null => "null".to_string(),
+            TokenKind::Undefined => "undefined".to_string(),
+            TokenKind::Typeof => "typeof".to_string(),
+            TokenKind::New => "new".to_string(),
+            _ => return Err(self.syntax_err("expected property name after '.'")),
+        };
+        Ok(Expr::Member {
+            object: Box::new(object),
+            property: prop,
+        })
+    }
+
+    fn parse_index_member(&mut self, object: Expr) -> Result<Expr, LumenError> {
+        self.advance(); // '['
+        let idx = self.parse_expr()?;
+        self.expect(&TokenKind::RBracket, "expected ']'")?;
+        Ok(Expr::Index {
+            object: Box::new(object),
+            index: Box::new(idx),
+        })
+    }
+
+    fn parse_arg_list(&mut self) -> Result<Vec<Expr>, LumenError> {
+        self.expect(&TokenKind::LParen, "expected '('")?;
+        let mut args = Vec::new();
+        while !self.at_eof() && !matches!(self.peek(), TokenKind::RParen) {
+            args.push(self.parse_expr()?);
+            if matches!(self.peek(), TokenKind::Comma) {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RParen, "expected ')' after arguments")?;
+        Ok(args)
     }
 
     fn parse_primary(&mut self) -> Result<Expr, LumenError> {
@@ -625,6 +671,7 @@ impl<'a> Parser<'a> {
                     let key = match self.advance() {
                         TokenKind::Ident(k) | TokenKind::Str(k) => k,
                         TokenKind::Number(n) => n.to_string(),
+                        TokenKind::New => "new".to_string(),
                         _ => return Err(self.syntax_err("expected object property key")),
                     };
                     self.expect(&TokenKind::Colon, "expected ':' in object literal")?;

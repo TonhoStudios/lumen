@@ -83,6 +83,12 @@ Lumen treats all document inputs, stylesheets, scripts, fonts, images, network r
 | `max_active_transitions` | `ACTIVE_TRANSITIONS` | `128` | `16` |
 | `max_storage_entries` | `STORAGE_ENTRIES` | `256` | `32` |
 | `max_storage_bytes` | `STORAGE_BYTES` | 512 KiB (`524,288`) | 16 KiB (`16,384`) |
+| `max_keyframes_rules` | `KEYFRAMES_RULES` | `64` | `8` |
+| `max_keyframes_stops` | `KEYFRAMES_STOPS` | `16` | `4` |
+| `max_active_animations` | `ACTIVE_ANIMATIONS` | `128` | `16` |
+| `max_shadow_blur_px` | `SHADOW_BLUR_PX` | `64` px | `16` px |
+| `max_mutation_observers` | `MUTATION_OBSERVERS` | `32` | `8` |
+| `max_mutation_records` | `MUTATION_RECORDS` | `256` | `32` |
 
 - `ResourceLimits::validate_framebuffer_dimensions(width, height)` uses checked multiplication (`checked_mul`) before checking `max_framebuffer_bytes` so crafted dimensions cannot wrap `usize`.
 - `ResourceLimits::validate_image_dimensions(width, height)` rejects zero-sized dimensions (`ImageWidth` / `ImageHeight`), checks `max_image_width` and `max_image_height`, and validates `width * height * 4` via `checked_mul` against `max_image_bytes` before allocating RGBA image pixel buffers.
@@ -94,6 +100,8 @@ Lumen treats all document inputs, stylesheets, scripts, fonts, images, network r
 - `max_svg_elements` (`SVG_ELEMENTS`) and `max_svg_path_segments` (`SVG_PATH_SEGMENTS`) cap inline `<svg>` root elements per document and parsed vector shape/path command segments (`rect`, `circle`, `line`, `polyline`, `polygon`, `<path d="M L H V Z">`) before bounded rasterization in `lumen-layout`.
 - `max_active_transitions` (`ACTIVE_TRANSITIONS`) limits concurrent active CSS `transition` interpolations (`opacity`, `background-color`, `color`, `width`, `height`, `transform`) driven along the virtual clock (`tick_timers`) in `lumen-engine`.
 - `max_storage_entries` (`STORAGE_ENTRIES`) and `max_storage_bytes` (`STORAGE_BYTES`) cap per-origin `localStorage` and `sessionStorage` entry counts and cumulative UTF-8 key+value byte sizes in memory inside `lumen-script` / `NavigatorSession`, with zero direct disk writes from sandboxed workers.
+- `max_keyframes_rules` (`KEYFRAMES_RULES`), `max_keyframes_stops` (`KEYFRAMES_STOPS`), `max_active_animations` (`ACTIVE_ANIMATIONS`), and `max_shadow_blur_px` (`SHADOW_BLUR_PX`) cap parsed `@keyframes` at-rules and keyframe stops per stylesheet, concurrent virtual-clock `@keyframes` interpolations (`tick_timers` / `drive_window`), and `box-shadow`/`text-shadow` blur radii before rasterization.
+- `max_mutation_observers` (`MUTATION_OBSERVERS`) and `max_mutation_records` (`MUTATION_RECORDS`) bound live `MutationObserver` instances and queued `MutationRecord` microtask buffers in `lumen-script`, while `URL`/`URLSearchParams` and `window.history` (`pushState`, `replaceState`, `back`, `forward`) enforce sanitized URL validation (`INVALID_URL`) and same-origin isolation (`HISTORY_ORIGIN_DENIED`) recorded under `Subsystem::Script`.
 - `max_http_body_bytes` caps both raw compressed HTTP response payloads and `gzip`/`deflate`-decompressed output bytes in `lumen-net`.
 
 ---

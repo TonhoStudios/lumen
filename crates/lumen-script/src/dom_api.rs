@@ -11,6 +11,135 @@ use crate::vm::{EventRuntimeState, ScriptContext, ScriptValue};
 
 const TAG_KEY: &str = "__lumen_kind";
 
+/// Parsed URL components matching browser `URL` / `location` semantics.
+#[derive(Debug, Clone)]
+pub(crate) struct ParsedUrl {
+    pub(crate) protocol: String,
+    pub(crate) hostname: String,
+    pub(crate) port: String,
+    pub(crate) host: String,
+    pub(crate) origin: String,
+    pub(crate) pathname: String,
+    pub(crate) search: String,
+    pub(crate) hash: String,
+    pub(crate) href: String,
+}
+
+/// Arena entry backing a live `URL` host object.
+#[derive(Debug, Clone)]
+pub(crate) struct UrlState {
+    pub(crate) parsed: ParsedUrl,
+    pub(crate) search_params_id: usize,
+}
+
+/// Arena entry backing a live `URLSearchParams` host object.
+#[derive(Debug, Clone)]
+pub(crate) struct SearchParamsState {
+    pub(crate) entries: Vec<(String, String)>,
+    pub(crate) linked_url_id: Option<usize>,
+}
+
+/// Options passed to `MutationObserver.observe(target, options)`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct MutationObserverOptions {
+    pub(crate) child_list: bool,
+    pub(crate) attributes: bool,
+    pub(crate) character_data: bool,
+    pub(crate) subtree: bool,
+}
+
+/// Registered target + filter options on a `MutationObserver`.
+#[derive(Debug, Clone)]
+pub(crate) struct ObservedTarget {
+    pub(crate) target: NodeId,
+    pub(crate) options: MutationObserverOptions,
+}
+
+/// Kind of recorded DOM mutation.
+#[derive(Debug, Clone)]
+pub(crate) enum MutationKind {
+    ChildList {
+        added_nodes: Vec<NodeId>,
+        removed_nodes: Vec<NodeId>,
+    },
+    Attributes {
+        attribute_name: String,
+    },
+    CharacterData,
+}
+
+/// Queued mutation waiting for microtask delivery or `takeRecords()`.
+#[derive(Debug, Clone)]
+pub(crate) struct QueuedMutationRecord {
+    pub(crate) target: NodeId,
+    pub(crate) kind: MutationKind,
+}
+
+/// Arena entry backing a live `MutationObserver` host object.
+#[derive(Debug, Clone)]
+pub(crate) struct MutationObserverState {
+    pub(crate) callback_fn_id: usize,
+    pub(crate) targets: Vec<ObservedTarget>,
+    pub(crate) records: Vec<QueuedMutationRecord>,
+}
+
+pub(crate) fn make_window_object() -> ScriptValue {
+    ScriptValue::Object(vec![(
+        TAG_KEY.to_string(),
+        ScriptValue::String("window".to_string()),
+    )])
+}
+
+pub(crate) fn make_location_object() -> ScriptValue {
+    ScriptValue::Object(vec![(
+        TAG_KEY.to_string(),
+        ScriptValue::String("location".to_string()),
+    )])
+}
+
+pub(crate) fn make_history_object() -> ScriptValue {
+    ScriptValue::Object(vec![(
+        TAG_KEY.to_string(),
+        ScriptValue::String("history".to_string()),
+    )])
+}
+
+pub(crate) fn make_url_object(url_id: usize) -> ScriptValue {
+    ScriptValue::Object(vec![
+        (TAG_KEY.to_string(), ScriptValue::String("url".to_string())),
+        (
+            "__lumen_url_id".to_string(),
+            ScriptValue::Number(url_id as f64),
+        ),
+    ])
+}
+
+pub(crate) fn make_url_search_params_object(sp_id: usize) -> ScriptValue {
+    ScriptValue::Object(vec![
+        (
+            TAG_KEY.to_string(),
+            ScriptValue::String("url_search_params".to_string()),
+        ),
+        (
+            "__lumen_sp_id".to_string(),
+            ScriptValue::Number(sp_id as f64),
+        ),
+    ])
+}
+
+pub(crate) fn make_mutation_observer_object(obs_id: usize) -> ScriptValue {
+    ScriptValue::Object(vec![
+        (
+            TAG_KEY.to_string(),
+            ScriptValue::String("mutation_observer".to_string()),
+        ),
+        (
+            "__lumen_observer_id".to_string(),
+            ScriptValue::Number(obs_id as f64),
+        ),
+    ])
+}
+
 pub(crate) fn make_document_object() -> ScriptValue {
     ScriptValue::Object(vec![(
         TAG_KEY.to_string(),
@@ -208,6 +337,69 @@ fn host_storage_is_local(pairs: &[(String, ScriptValue)]) -> Option<bool> {
         })
 }
 
+fn host_usize_field(pairs: &[(String, ScriptValue)], field: &str) -> Option<usize> {
+    pairs
+        .iter()
+        .find(|(k, _)| k == field)
+        .and_then(|(_, v)| match v {
+            ScriptValue::Number(n) if *n >= 0.0 && n.is_finite() => Some(*n as usize),
+            _ => None,
+        })
+}
+
+/// Compares identity-bearing host objects (singletons and arena-backed handles) for `===`.
+pub(crate) fn host_object_identity_eq(
+    left: &[(String, ScriptValue)],
+    right: &[(String, ScriptValue)],
+) -> bool {
+    let (Some(lt), Some(rt)) = (host_object_tag(left), host_object_tag(right)) else {
+        return false;
+    };
+    if lt != rt {
+        return false;
+    }
+    match lt {
+        "window" | "document" | "location" | "history" | "console" | "math" | "json" => true,
+        "storage" => host_storage_is_local(left) == host_storage_is_local(right),
+        "url" => {
+            host_usize_field(left, "__lumen_url_id") == host_usize_field(right, "__lumen_url_id")
+        }
+        "url_search_params" => {
+            host_usize_field(left, "__lumen_sp_id") == host_usize_field(right, "__lumen_sp_id")
+        }
+        "mutation_observer" => {
+            host_usize_field(left, "__lumen_observer_id")
+                == host_usize_field(right, "__lumen_observer_id")
+        }
+        "classList" | "style" | "dataset" | "canvas2d" => {
+            host_node_id(left).is_some() && host_node_id(left) == host_node_id(right)
+        }
+        _ => false,
+    }
+}
+
+fn direct_child_nodes(doc: &Document, parent: NodeId) -> Vec<NodeId> {
+    doc.descendants(parent)
+        .into_iter()
+        .filter(|&id| id != parent && doc.node(id).and_then(|n| n.parent) == Some(parent))
+        .collect()
+}
+
+fn record_attr_mutation(
+    ctx: &mut ScriptContext,
+    doc: &Document,
+    node_id: NodeId,
+    attr_name: &str,
+) -> Result<(), LumenError> {
+    ctx.record_mutation(
+        doc,
+        node_id,
+        MutationKind::Attributes {
+            attribute_name: attr_name.to_string(),
+        },
+    )
+}
+
 fn camel_to_kebab(prop: &str) -> String {
     let mut out = String::with_capacity(prop.len() + 4);
     for ch in prop.chars() {
@@ -336,6 +528,7 @@ pub(crate) fn set_element_property(
             let s = val.to_js_string();
             doc.set_attribute(node_id, "id", &s)?;
             ctx.mark_dom_mutated();
+            record_attr_mutation(ctx, doc, node_id, "id")?;
         }
         "width" | "height"
             if doc
@@ -348,12 +541,37 @@ pub(crate) fn set_element_property(
                 doc.set_attribute(node_id, prop, &dim.to_string())?;
                 let _ = doc.ensure_canvas_surface(node_id)?;
                 ctx.mark_dom_mutated();
+                record_attr_mutation(ctx, doc, node_id, prop)?;
             }
         }
         "textContent" | "innerText" | "innerHTML" => {
             let s = val.to_js_string();
+            let is_element = matches!(
+                doc.node(node_id).map(|n| &n.kind),
+                Some(NodeKind::Element(_))
+            );
+            let removed_nodes = if is_element {
+                direct_child_nodes(doc, node_id)
+            } else {
+                Vec::new()
+            };
             doc.set_text_content(node_id, &s)?;
             ctx.mark_dom_mutated();
+            if is_element {
+                let added_nodes = direct_child_nodes(doc, node_id);
+                if !added_nodes.is_empty() || !removed_nodes.is_empty() {
+                    ctx.record_mutation(
+                        doc,
+                        node_id,
+                        MutationKind::ChildList {
+                            added_nodes,
+                            removed_nodes,
+                        },
+                    )?;
+                }
+            } else {
+                ctx.record_mutation(doc, node_id, MutationKind::CharacterData)?;
+            }
         }
         "value" => {
             let s = val.to_js_string();
@@ -365,6 +583,7 @@ pub(crate) fn set_element_property(
                 doc.set_text_content(node_id, &s)?;
             }
             ctx.mark_dom_mutated();
+            record_attr_mutation(ctx, doc, node_id, "value")?;
         }
         "checked" => {
             if val.is_truthy() {
@@ -373,6 +592,7 @@ pub(crate) fn set_element_property(
                 let _ = doc.remove_attribute(node_id, "checked")?;
             }
             ctx.mark_dom_mutated();
+            record_attr_mutation(ctx, doc, node_id, "checked")?;
         }
         "disabled" => {
             if val.is_truthy() {
@@ -381,6 +601,7 @@ pub(crate) fn set_element_property(
                 let _ = doc.remove_attribute(node_id, "disabled")?;
             }
             ctx.mark_dom_mutated();
+            record_attr_mutation(ctx, doc, node_id, "disabled")?;
         }
         "className" => {
             let s = val.to_js_string();
@@ -390,6 +611,7 @@ pub(crate) fn set_element_property(
                 doc.set_attribute(node_id, "class", &s)?;
             }
             ctx.mark_dom_mutated();
+            record_attr_mutation(ctx, doc, node_id, "class")?;
         }
         _ => {}
     }
@@ -419,6 +641,7 @@ pub(crate) fn call_element_method(
                 let value = args[1].to_js_string();
                 doc.set_attribute(node_id, &name, &value)?;
                 ctx.mark_dom_mutated();
+                record_attr_mutation(ctx, doc, node_id, &name)?;
             }
             Ok(ScriptValue::Undefined)
         }
@@ -426,6 +649,7 @@ pub(crate) fn call_element_method(
             if let Some(name) = args.first().map(ScriptValue::to_js_string) {
                 if doc.remove_attribute(node_id, &name)? {
                     ctx.mark_dom_mutated();
+                    record_attr_mutation(ctx, doc, node_id, &name)?;
                 }
             }
             Ok(ScriptValue::Undefined)
@@ -446,8 +670,29 @@ pub(crate) fn call_element_method(
                     "appendChild expects an Element or Node argument",
                 ));
             };
+            let prev_parent = doc.node(child_id).and_then(|n| n.parent);
             doc.append_child(node_id, child_id)?;
             ctx.mark_dom_mutated();
+            if let Some(pp) = prev_parent {
+                if pp != node_id {
+                    ctx.record_mutation(
+                        doc,
+                        pp,
+                        MutationKind::ChildList {
+                            added_nodes: Vec::new(),
+                            removed_nodes: vec![child_id],
+                        },
+                    )?;
+                }
+            }
+            ctx.record_mutation(
+                doc,
+                node_id,
+                MutationKind::ChildList {
+                    added_nodes: vec![child_id],
+                    removed_nodes: Vec::new(),
+                },
+            )?;
             Ok(ScriptValue::Element(child_id))
         }
         "removeChild" => {
@@ -457,6 +702,14 @@ pub(crate) fn call_element_method(
             let removed = doc.remove_child(node_id, child_id)?;
             if removed {
                 ctx.mark_dom_mutated();
+                ctx.record_mutation(
+                    doc,
+                    node_id,
+                    MutationKind::ChildList {
+                        added_nodes: Vec::new(),
+                        removed_nodes: vec![child_id],
+                    },
+                )?;
                 Ok(ScriptValue::Element(child_id))
             } else {
                 Ok(ScriptValue::Null)
@@ -466,6 +719,14 @@ pub(crate) fn call_element_method(
             if let Some(parent) = doc.node(node_id).and_then(|n| n.parent) {
                 if doc.remove_child(parent, node_id)? {
                     ctx.mark_dom_mutated();
+                    ctx.record_mutation(
+                        doc,
+                        parent,
+                        MutationKind::ChildList {
+                            added_nodes: Vec::new(),
+                            removed_nodes: vec![node_id],
+                        },
+                    )?;
                 }
             }
             Ok(ScriptValue::Undefined)
@@ -543,6 +804,92 @@ pub(crate) fn get_host_object_property(
         return Ok(None);
     };
     match tag {
+        "window" => match prop {
+            "window" | "self" => Ok(Some(make_window_object())),
+            "document" => Ok(Some(make_document_object())),
+            "location" => Ok(Some(make_location_object())),
+            "history" => Ok(Some(make_history_object())),
+            "localStorage" => Ok(Some(make_storage_object("local"))),
+            "sessionStorage" => Ok(Some(make_storage_object("session"))),
+            "console" => Ok(Some(make_console_object())),
+            "Math" => Ok(Some(make_math_object())),
+            "JSON" => Ok(Some(make_json_object())),
+            "innerWidth" => Ok(Some(ScriptValue::Number(f64::from(ctx.viewport_size().0)))),
+            "innerHeight" => Ok(Some(ScriptValue::Number(f64::from(ctx.viewport_size().1)))),
+            "URL" => Ok(Some(ScriptValue::Function(ctx.host_fn_ids().url))),
+            "URLSearchParams" => Ok(Some(ScriptValue::Function(
+                ctx.host_fn_ids().url_search_params,
+            ))),
+            "MutationObserver" => Ok(Some(ScriptValue::Function(
+                ctx.host_fn_ids().mutation_observer,
+            ))),
+            "setTimeout" => Ok(Some(ScriptValue::Function(ctx.host_fn_ids().set_timeout))),
+            "clearTimeout" => Ok(Some(ScriptValue::Function(ctx.host_fn_ids().clear_timeout))),
+            "requestAnimationFrame" => Ok(Some(ScriptValue::Function(
+                ctx.host_fn_ids().request_animation_frame,
+            ))),
+            "cancelAnimationFrame" => Ok(Some(ScriptValue::Function(
+                ctx.host_fn_ids().cancel_animation_frame,
+            ))),
+            "fetch" => Ok(Some(ScriptValue::Function(ctx.host_fn_ids().fetch))),
+            _ if prop.starts_with("__lumen_") => Ok(Some(ScriptValue::Undefined)),
+            _ => Ok(Some(ctx.global_var(prop).unwrap_or(ScriptValue::Undefined))),
+        },
+        "location" => {
+            let parsed = parse_location_or_fallback(ctx.location_href());
+            let val = match prop {
+                "href" => ScriptValue::String(ctx.location_href().to_string()),
+                "origin" => ScriptValue::String(parsed.origin),
+                "protocol" => ScriptValue::String(parsed.protocol),
+                "host" => ScriptValue::String(parsed.host),
+                "hostname" => ScriptValue::String(parsed.hostname),
+                "port" => ScriptValue::String(parsed.port),
+                "pathname" => ScriptValue::String(parsed.pathname),
+                "search" => ScriptValue::String(parsed.search),
+                "hash" => ScriptValue::String(parsed.hash),
+                _ => return Ok(None),
+            };
+            Ok(Some(val))
+        }
+        "history" => match prop {
+            "length" => Ok(Some(ScriptValue::Number(ctx.history_length() as f64))),
+            "state" => Ok(Some(ctx.history_state().clone())),
+            _ => Ok(None),
+        },
+        "url" => {
+            let Some(url_id) = host_usize_field(pairs, "__lumen_url_id") else {
+                return Ok(Some(ScriptValue::Undefined));
+            };
+            let Some(state) = ctx.url_state(url_id) else {
+                return Ok(Some(ScriptValue::Undefined));
+            };
+            let val = match prop {
+                "href" => ScriptValue::String(state.parsed.href.clone()),
+                "origin" => ScriptValue::String(state.parsed.origin.clone()),
+                "protocol" => ScriptValue::String(state.parsed.protocol.clone()),
+                "host" => ScriptValue::String(state.parsed.host.clone()),
+                "hostname" => ScriptValue::String(state.parsed.hostname.clone()),
+                "port" => ScriptValue::String(state.parsed.port.clone()),
+                "pathname" => ScriptValue::String(state.parsed.pathname.clone()),
+                "search" => ScriptValue::String(state.parsed.search.clone()),
+                "hash" => ScriptValue::String(state.parsed.hash.clone()),
+                "searchParams" => make_url_search_params_object(state.search_params_id),
+                _ => return Ok(None),
+            };
+            Ok(Some(val))
+        }
+        "url_search_params" => {
+            let Some(sp_id) = host_usize_field(pairs, "__lumen_sp_id") else {
+                return Ok(Some(ScriptValue::Undefined));
+            };
+            if prop == "size" {
+                Ok(Some(ScriptValue::Number(
+                    ctx.search_params_len(sp_id) as f64
+                )))
+            } else {
+                Ok(None)
+            }
+        }
         "document" => match prop {
             "body" => Ok(Some(
                 doc.elements_by_tag_name("body")
@@ -670,6 +1017,43 @@ pub(crate) fn set_host_object_property(
         return Ok(false);
     };
     match tag {
+        "window" => {
+            if prop == "location" {
+                let s = val.to_js_string();
+                set_location_href_checked(ctx, &s)?;
+                return Ok(true);
+            }
+            if !is_protected_window_prop(prop) && !prop.starts_with("__lumen_") {
+                ctx.set_global_var(prop, val)?;
+            }
+            Ok(true)
+        }
+        "location" => {
+            let s = val.to_js_string();
+            match prop {
+                "hash" => set_location_hash(ctx, &s)?,
+                "search" => set_location_search(ctx, &s)?,
+                "pathname" => set_location_pathname(ctx, &s)?,
+                "href" => set_location_href_checked(ctx, &s)?,
+                _ => {}
+            }
+            Ok(true)
+        }
+        "history" | "url_search_params" | "mutation_observer" => Ok(true),
+        "url" => {
+            let Some(url_id) = host_usize_field(pairs, "__lumen_url_id") else {
+                return Ok(true);
+            };
+            let s = val.to_js_string();
+            match prop {
+                "pathname" => set_url_pathname(ctx, url_id, &s)?,
+                "search" => set_url_search(ctx, url_id, &s)?,
+                "hash" => set_url_hash(ctx, url_id, &s)?,
+                "href" => set_url_href(ctx, url_id, &s)?,
+                _ => {}
+            }
+            Ok(true)
+        }
         "document" if prop == "title" => {
             let title_text = val.to_js_string();
             if let Some(tid) = doc.elements_by_tag_name("title").into_iter().next() {
@@ -688,6 +1072,7 @@ pub(crate) fn set_host_object_property(
             let s = val.to_js_string();
             doc.set_inline_style_property(node_id, prop, &s)?;
             ctx.mark_dom_mutated();
+            record_attr_mutation(ctx, doc, node_id, "style")?;
             Ok(true)
         }
         "dataset" => {
@@ -711,6 +1096,7 @@ pub(crate) fn set_host_object_property(
             )?;
             doc.set_attribute(node_id, &attr_name, &val_str)?;
             ctx.mark_dom_mutated();
+            record_attr_mutation(ctx, doc, node_id, &attr_name)?;
             Ok(true)
         }
         "storage" => Ok(true),
@@ -763,6 +1149,41 @@ pub(crate) fn call_host_object_method(
         return Ok(None);
     };
     match tag {
+        "location" => match method {
+            "toString" => Ok(Some(ScriptValue::String(ctx.location_href().to_string()))),
+            _ => Ok(None),
+        },
+        "history" => {
+            let res = call_history_method(ctx, method, &args)?;
+            Ok(Some(res))
+        }
+        "url" => {
+            let Some(url_id) = host_usize_field(pairs, "__lumen_url_id") else {
+                return Ok(Some(ScriptValue::Undefined));
+            };
+            match method {
+                "toString" => Ok(Some(ScriptValue::String(
+                    ctx.url_state(url_id)
+                        .map(|u| u.parsed.href.clone())
+                        .unwrap_or_default(),
+                ))),
+                _ => Ok(None),
+            }
+        }
+        "url_search_params" => {
+            let Some(sp_id) = host_usize_field(pairs, "__lumen_sp_id") else {
+                return Ok(Some(ScriptValue::Undefined));
+            };
+            let res = call_url_search_params_method(ctx, sp_id, method, &args)?;
+            Ok(Some(res))
+        }
+        "mutation_observer" => {
+            let Some(obs_id) = host_usize_field(pairs, "__lumen_observer_id") else {
+                return Ok(Some(ScriptValue::Undefined));
+            };
+            let res = call_mutation_observer_method(ctx, doc, obs_id, method, &args)?;
+            Ok(Some(res))
+        }
         "document" => {
             let val = call_document_method(ctx, doc, method, args)?;
             Ok(Some(val))
@@ -983,18 +1404,28 @@ fn call_classlist_method(
 ) -> Result<ScriptValue, LumenError> {
     match method {
         "add" => {
+            let mut changed = false;
             for arg in args {
                 if doc.add_class(node_id, &arg.to_js_string())? {
                     ctx.mark_dom_mutated();
+                    changed = true;
                 }
+            }
+            if changed {
+                record_attr_mutation(ctx, doc, node_id, "class")?;
             }
             Ok(ScriptValue::Undefined)
         }
         "remove" => {
+            let mut changed = false;
             for arg in args {
                 if doc.remove_class(node_id, &arg.to_js_string())? {
                     ctx.mark_dom_mutated();
+                    changed = true;
                 }
+            }
+            if changed {
+                record_attr_mutation(ctx, doc, node_id, "class")?;
             }
             Ok(ScriptValue::Undefined)
         }
@@ -1005,6 +1436,7 @@ fn call_classlist_method(
                 .unwrap_or_default();
             let now_present = doc.toggle_class(node_id, &cls)?;
             ctx.mark_dom_mutated();
+            record_attr_mutation(ctx, doc, node_id, "class")?;
             Ok(ScriptValue::Bool(now_present))
         }
         "contains" => {
@@ -1034,6 +1466,7 @@ fn call_style_method(
                     &args[1].to_js_string(),
                 )?;
                 ctx.mark_dom_mutated();
+                record_attr_mutation(ctx, doc, node_id, "style")?;
             }
             Ok(ScriptValue::Undefined)
         }
@@ -1057,6 +1490,7 @@ fn call_style_method(
                 .unwrap_or_default();
             doc.set_inline_style_property(node_id, &prop, "")?;
             ctx.mark_dom_mutated();
+            record_attr_mutation(ctx, doc, node_id, "style")?;
             Ok(ScriptValue::String(prev))
         }
         _ => Ok(ScriptValue::Undefined),
@@ -1686,4 +2120,1088 @@ fn push_json_escaped_str(s: &str, out: &mut String) {
         }
     }
     out.push('"');
+}
+
+fn is_protected_window_prop(prop: &str) -> bool {
+    matches!(
+        prop,
+        "window"
+            | "self"
+            | "document"
+            | "location"
+            | "history"
+            | "localStorage"
+            | "sessionStorage"
+            | "console"
+            | "Math"
+            | "JSON"
+            | "innerWidth"
+            | "innerHeight"
+            | "URL"
+            | "URLSearchParams"
+            | "MutationObserver"
+            | "setTimeout"
+            | "clearTimeout"
+            | "requestAnimationFrame"
+            | "cancelAnimationFrame"
+            | "fetch"
+    )
+}
+
+fn invalid_url_error(msg: impl AsRef<str>) -> LumenError {
+    record(ErrorTier::Medium, Subsystem::Script, "INVALID_URL", msg)
+}
+
+fn check_url_bytes_limit(len: usize, max_url_bytes: usize) -> Result<(), LumenError> {
+    if let Err(violation) = check_limit(LimitKind::UrlBytes, len, max_url_bytes) {
+        return Err(record(
+            ErrorTier::Medium,
+            Subsystem::Script,
+            violation.kind.as_str(),
+            violation.to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn check_string_bytes_limit(len: usize, max_string_bytes: usize) -> Result<(), LumenError> {
+    if let Err(violation) = check_limit(LimitKind::StringBytes, len, max_string_bytes) {
+        return Err(record(
+            ErrorTier::Medium,
+            Subsystem::Script,
+            violation.kind.as_str(),
+            violation.to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_url_input(raw: &str, max_url_bytes: usize) -> Result<&str, LumenError> {
+    check_url_bytes_limit(raw.len(), max_url_bytes)?;
+    if raw.chars().any(char::is_control) {
+        return Err(invalid_url_error("URL contains control characters"));
+    }
+    let trimmed = raw.trim_matches(' ');
+    if trimmed.is_empty() {
+        return Err(invalid_url_error("URL must not be empty"));
+    }
+    Ok(trimmed)
+}
+
+fn parse_scheme_prefix(input: &str) -> Option<(&str, &str)> {
+    let bytes = input.as_bytes();
+    let first = *bytes.first()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    let mut idx = 1;
+    while idx < bytes.len() {
+        let b = bytes[idx];
+        if b == b':' {
+            return Some((&input[..idx], &input[idx + 1..]));
+        }
+        if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
+            idx += 1;
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+fn split_path_query_hash(tail: &str) -> (&str, Option<&str>, Option<&str>) {
+    let (before_hash, hash_part) = match tail.find('#') {
+        Some(idx) => (&tail[..idx], Some(&tail[idx + 1..])),
+        None => (tail, None),
+    };
+    let (path_part, query_part) = match before_hash.find('?') {
+        Some(idx) => (&before_hash[..idx], Some(&before_hash[idx + 1..])),
+        None => (before_hash, None),
+    };
+    (path_part, query_part, hash_part)
+}
+
+fn normalize_path(raw: &str) -> String {
+    let mut stack: Vec<&str> = Vec::new();
+    let ends_with_slash = raw == "/"
+        || raw.ends_with('/')
+        || raw.ends_with("/.")
+        || raw.ends_with("/..")
+        || raw == "."
+        || raw == "..";
+    for seg in raw.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            s => stack.push(s),
+        }
+    }
+    if stack.is_empty() {
+        "/".to_string()
+    } else {
+        let mut out = String::new();
+        for s in &stack {
+            out.push('/');
+            out.push_str(s);
+        }
+        if ends_with_slash {
+            out.push('/');
+        }
+        out
+    }
+}
+
+fn parse_authority(auth: &str, scheme: &str) -> Result<(String, String, String), LumenError> {
+    if auth.is_empty() || auth.contains(' ') || auth.contains('\\') {
+        return Err(invalid_url_error("URL authority is empty or malformed"));
+    }
+    let host_port = match auth.rsplit_once('@') {
+        Some((_, hp)) => hp,
+        None => auth,
+    };
+    if host_port.is_empty() {
+        return Err(invalid_url_error("URL host is empty"));
+    }
+    let (hostname, raw_port) = if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some(close_idx) = after_open.find(']') else {
+            return Err(invalid_url_error("unclosed IPv6 host in URL"));
+        };
+        let host_inner = &after_open[..close_idx];
+        if host_inner.is_empty() || host_inner.contains(' ') {
+            return Err(invalid_url_error("invalid IPv6 host in URL"));
+        }
+        let rest = &after_open[close_idx + 1..];
+        let port_str = if rest.is_empty() {
+            ""
+        } else if let Some(p) = rest.strip_prefix(':') {
+            p
+        } else {
+            return Err(invalid_url_error("invalid trailing host characters in URL"));
+        };
+        (format!("[{}]", host_inner.to_ascii_lowercase()), port_str)
+    } else {
+        let (h, p) = match host_port.split_once(':') {
+            Some((h, p)) => (h, p),
+            None => (host_port, ""),
+        };
+        if h.is_empty()
+            || p.contains(':')
+            || h.chars().any(|c| {
+                matches!(
+                    c,
+                    ' ' | '<'
+                        | '>'
+                        | '"'
+                        | '{'
+                        | '}'
+                        | '|'
+                        | '\\'
+                        | '^'
+                        | '`'
+                        | '['
+                        | ']'
+                        | '/'
+                        | '?'
+                        | '#'
+                        | '@'
+                )
+            })
+        {
+            return Err(invalid_url_error("invalid hostname in URL"));
+        }
+        (h.to_ascii_lowercase(), p)
+    };
+
+    let port = if raw_port.is_empty() {
+        String::new()
+    } else {
+        if !raw_port.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(invalid_url_error("invalid port in URL"));
+        }
+        let Ok(port_num) = raw_port.parse::<u16>() else {
+            return Err(invalid_url_error("out-of-range port in URL"));
+        };
+        let is_default =
+            (scheme == "http" && port_num == 80) || (scheme == "https" && port_num == 443);
+        if is_default {
+            String::new()
+        } else {
+            port_num.to_string()
+        }
+    };
+
+    let host = if port.is_empty() {
+        hostname.clone()
+    } else {
+        format!("{hostname}:{port}")
+    };
+    Ok((hostname, port, host))
+}
+
+impl ParsedUrl {
+    pub(crate) fn recompute_href(&mut self) {
+        self.href = if self.protocol == "data:" {
+            format!("data:{}{}{}", self.pathname, self.search, self.hash)
+        } else {
+            format!(
+                "{}//{}{}{}{}",
+                self.protocol, self.host, self.pathname, self.search, self.hash
+            )
+        };
+    }
+
+    fn with_pathname(&self, raw: &str, max_url_bytes: usize) -> Result<Self, LumenError> {
+        if raw.chars().any(char::is_control) {
+            return Err(invalid_url_error("pathname contains control characters"));
+        }
+        if self.protocol == "data:" {
+            return Ok(self.clone());
+        }
+        if raw.contains(' ') {
+            return Err(invalid_url_error("pathname contains invalid whitespace"));
+        }
+        let candidate = if raw.starts_with('/') {
+            raw.to_string()
+        } else {
+            format!("/{raw}")
+        };
+        let mut next = self.clone();
+        next.pathname = normalize_path(&candidate);
+        next.recompute_href();
+        check_url_bytes_limit(next.href.len(), max_url_bytes)?;
+        Ok(next)
+    }
+
+    fn with_search(&self, raw: &str, max_url_bytes: usize) -> Result<Self, LumenError> {
+        if raw.chars().any(char::is_control) {
+            return Err(invalid_url_error("search contains control characters"));
+        }
+        check_url_bytes_limit(raw.len(), max_url_bytes)?;
+        let stripped = raw.strip_prefix('?').unwrap_or(raw);
+        let mut next = self.clone();
+        next.search = if stripped.is_empty() {
+            String::new()
+        } else {
+            format!("?{stripped}")
+        };
+        next.recompute_href();
+        check_url_bytes_limit(next.href.len(), max_url_bytes)?;
+        Ok(next)
+    }
+
+    fn with_hash(&self, raw: &str, max_url_bytes: usize) -> Result<Self, LumenError> {
+        if raw.chars().any(char::is_control) {
+            return Err(invalid_url_error("hash contains control characters"));
+        }
+        check_url_bytes_limit(raw.len(), max_url_bytes)?;
+        let stripped = raw.strip_prefix('#').unwrap_or(raw);
+        let mut next = self.clone();
+        next.hash = if stripped.is_empty() {
+            String::new()
+        } else {
+            format!("#{stripped}")
+        };
+        next.recompute_href();
+        check_url_bytes_limit(next.href.len(), max_url_bytes)?;
+        Ok(next)
+    }
+}
+
+pub(crate) fn parse_absolute_url(raw: &str, max_url_bytes: usize) -> Result<ParsedUrl, LumenError> {
+    let trimmed = validate_url_input(raw, max_url_bytes)?;
+    let Some((scheme_raw, rest)) = parse_scheme_prefix(trimmed) else {
+        return Err(invalid_url_error("URL is missing a valid scheme"));
+    };
+    let scheme = scheme_raw.to_ascii_lowercase();
+    match scheme.as_str() {
+        "data" => {
+            let (path_part, query_part, hash_part) = split_path_query_hash(rest);
+            if path_part.is_empty() {
+                return Err(invalid_url_error("data: URL payload must not be empty"));
+            }
+            let search = match query_part {
+                Some(q) if !q.is_empty() => format!("?{q}"),
+                _ => String::new(),
+            };
+            let hash = match hash_part {
+                Some(h) if !h.is_empty() => format!("#{h}"),
+                _ => String::new(),
+            };
+            let mut parsed = ParsedUrl {
+                protocol: "data:".to_string(),
+                hostname: String::new(),
+                port: String::new(),
+                host: String::new(),
+                origin: "null".to_string(),
+                pathname: path_part.to_string(),
+                search,
+                hash,
+                href: String::new(),
+            };
+            parsed.recompute_href();
+            check_url_bytes_limit(parsed.href.len(), max_url_bytes)?;
+            Ok(parsed)
+        }
+        "http" | "https" | "local" => {
+            let Some(after_slashes) = rest.strip_prefix("//") else {
+                return Err(invalid_url_error("hierarchical URL requires '//'"));
+            };
+            let auth_end = after_slashes
+                .find(['/', '?', '#'])
+                .unwrap_or(after_slashes.len());
+            let (auth, tail) = after_slashes.split_at(auth_end);
+            let (hostname, port, host) = parse_authority(auth, &scheme)?;
+            let (path_raw, query_part, hash_part) = split_path_query_hash(tail);
+            if path_raw.contains(' ') {
+                return Err(invalid_url_error("URL path contains invalid whitespace"));
+            }
+            let pathname = normalize_path(path_raw);
+            let search = match query_part {
+                Some(q) if !q.is_empty() => format!("?{q}"),
+                _ => String::new(),
+            };
+            let hash = match hash_part {
+                Some(h) if !h.is_empty() => format!("#{h}"),
+                _ => String::new(),
+            };
+            let protocol = format!("{scheme}:");
+            let origin = format!("{protocol}//{host}");
+            let mut parsed = ParsedUrl {
+                protocol,
+                hostname,
+                port,
+                host,
+                origin,
+                pathname,
+                search,
+                hash,
+                href: String::new(),
+            };
+            parsed.recompute_href();
+            check_url_bytes_limit(parsed.href.len(), max_url_bytes)?;
+            Ok(parsed)
+        }
+        _ => Err(invalid_url_error(format!(
+            "disallowed or unsupported URL scheme '{scheme}'"
+        ))),
+    }
+}
+
+pub(crate) fn resolve_url(
+    raw_input: &str,
+    base_raw: Option<&str>,
+    fallback_base: &str,
+    max_url_bytes: usize,
+) -> Result<ParsedUrl, LumenError> {
+    let input = validate_url_input(raw_input, max_url_bytes)?;
+    let explicit_base = match base_raw {
+        Some(b) => Some(parse_absolute_url(b, max_url_bytes)?),
+        None => None,
+    };
+    if parse_scheme_prefix(input).is_some() {
+        return parse_absolute_url(input, max_url_bytes);
+    }
+
+    let base = match explicit_base {
+        Some(b) => b,
+        None => parse_absolute_url(fallback_base, max_url_bytes)?,
+    };
+    if base.protocol == "data:" {
+        return Err(invalid_url_error(
+            "cannot resolve relative URL against opaque data: base",
+        ));
+    }
+
+    if input.starts_with("//") {
+        let combined = format!("{}{}", base.protocol, input);
+        check_url_bytes_limit(combined.len(), max_url_bytes)?;
+        return parse_absolute_url(&combined, max_url_bytes);
+    }
+    if let Some(frag) = input.strip_prefix('#') {
+        return base.with_hash(frag, max_url_bytes);
+    }
+    if let Some(rest) = input.strip_prefix('?') {
+        let (q_part, h_part) = match rest.find('#') {
+            Some(idx) => (&rest[..idx], Some(&rest[idx + 1..])),
+            None => (rest, None),
+        };
+        let mut next = base.with_search(q_part, max_url_bytes)?;
+        next = next.with_hash(h_part.unwrap_or(""), max_url_bytes)?;
+        return Ok(next);
+    }
+
+    let (path_raw, query_part, hash_part) = split_path_query_hash(input);
+    if path_raw.contains(' ') || path_raw.starts_with(':') {
+        return Err(invalid_url_error("invalid relative URL syntax"));
+    }
+    let resolved_path = if path_raw.starts_with('/') {
+        normalize_path(path_raw)
+    } else {
+        let dir = match base.pathname.rfind('/') {
+            Some(idx) => &base.pathname[..=idx],
+            None => "/",
+        };
+        let combined = format!("{dir}{path_raw}");
+        normalize_path(&combined)
+    };
+    let mut next = base;
+    next.pathname = resolved_path;
+    next.search = match query_part {
+        Some(q) if !q.is_empty() => format!("?{q}"),
+        _ => String::new(),
+    };
+    next.hash = match hash_part {
+        Some(h) if !h.is_empty() => format!("#{h}"),
+        _ => String::new(),
+    };
+    next.recompute_href();
+    check_url_bytes_limit(next.href.len(), max_url_bytes)?;
+    Ok(next)
+}
+
+fn parse_location_or_fallback(href: &str) -> ParsedUrl {
+    parse_absolute_url(href, usize::MAX).unwrap_or_else(|_| ParsedUrl {
+        protocol: "local:".to_string(),
+        hostname: "document".to_string(),
+        port: String::new(),
+        host: "document".to_string(),
+        origin: "local://document".to_string(),
+        pathname: "/".to_string(),
+        search: String::new(),
+        hash: String::new(),
+        href: "local://document/".to_string(),
+    })
+}
+
+const fn hex_digit_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_plus(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_digit_val(bytes[i + 1]), hex_digit_val(bytes[i + 2]))
+            {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+            out.push(b'%');
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn push_form_urlencoded(input: &str, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for &b in input.as_bytes() {
+        match b {
+            b' ' => out.push('+'),
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => {
+                out.push(b as char);
+            }
+            _ => {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0f) as usize] as char);
+            }
+        }
+    }
+}
+
+pub(crate) fn serialize_query_entries(entries: &[(String, String)]) -> String {
+    let mut out = String::new();
+    for (idx, (k, v)) in entries.iter().enumerate() {
+        if idx > 0 {
+            out.push('&');
+        }
+        push_form_urlencoded(k, &mut out);
+        out.push('=');
+        push_form_urlencoded(v, &mut out);
+    }
+    out
+}
+
+pub(crate) fn parse_query_entries(
+    raw: &str,
+    max_url_bytes: usize,
+    max_string_bytes: usize,
+) -> Result<Vec<(String, String)>, LumenError> {
+    check_url_bytes_limit(raw.len(), max_url_bytes)?;
+    let query = raw.strip_prefix('?').unwrap_or(raw);
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut entries = Vec::new();
+    for part in query.split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        let (raw_k, raw_v) = match part.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (part, ""),
+        };
+        let k = percent_decode_plus(raw_k);
+        let v = percent_decode_plus(raw_v);
+        check_string_bytes_limit(k.len(), max_string_bytes)?;
+        check_string_bytes_limit(v.len(), max_string_bytes)?;
+        entries.push((k, v));
+    }
+    Ok(entries)
+}
+
+pub(crate) fn construct_url(
+    ctx: &mut ScriptContext,
+    args: &[ScriptValue],
+) -> Result<ScriptValue, LumenError> {
+    let Some(first) = args.first() else {
+        return Err(invalid_url_error("URL constructor requires an input URL"));
+    };
+    if matches!(first, ScriptValue::Undefined) {
+        return Err(invalid_url_error("URL input must not be undefined"));
+    }
+    let raw_input = first.to_js_string();
+    let base_str = args
+        .get(1)
+        .filter(|v| !matches!(v, ScriptValue::Undefined))
+        .map(ScriptValue::to_js_string);
+    let parsed = resolve_url(
+        &raw_input,
+        base_str.as_deref(),
+        ctx.location_href(),
+        ctx.limits().max_url_bytes,
+    )?;
+    let entries = parse_query_entries(
+        &parsed.search,
+        ctx.limits().max_url_bytes,
+        ctx.limits().max_string_bytes,
+    )?;
+    let url_id = ctx.alloc_url_state(parsed, entries)?;
+    Ok(make_url_object(url_id))
+}
+
+pub(crate) fn construct_url_search_params(
+    ctx: &mut ScriptContext,
+    args: &[ScriptValue],
+) -> Result<ScriptValue, LumenError> {
+    let max_url = ctx.limits().max_url_bytes;
+    let max_str = ctx.limits().max_string_bytes;
+    let entries = match args.first() {
+        None | Some(ScriptValue::Undefined | ScriptValue::Null) => Vec::new(),
+        Some(ScriptValue::Array(items)) => {
+            let mut parsed = Vec::with_capacity(items.len());
+            let mut total_bytes = 0usize;
+            for item in items {
+                let ScriptValue::Array(pair) = item else {
+                    return Err(record(
+                        ErrorTier::Medium,
+                        Subsystem::Script,
+                        "SCRIPT_TYPE_ERROR",
+                        "URLSearchParams array initializer expects [key, value] pairs",
+                    ));
+                };
+                if pair.len() != 2 {
+                    return Err(record(
+                        ErrorTier::Medium,
+                        Subsystem::Script,
+                        "SCRIPT_TYPE_ERROR",
+                        "URLSearchParams pair must contain exactly 2 elements",
+                    ));
+                }
+                let k = pair[0].to_js_string();
+                let v = pair[1].to_js_string();
+                check_string_bytes_limit(k.len(), max_str)?;
+                check_string_bytes_limit(v.len(), max_str)?;
+                total_bytes = total_bytes
+                    .saturating_add(k.len())
+                    .saturating_add(v.len())
+                    .saturating_add(2);
+                check_url_bytes_limit(total_bytes, max_url)?;
+                parsed.push((k, v));
+            }
+            parsed
+        }
+        Some(ScriptValue::Object(pairs)) => {
+            if host_object_tag(pairs) == Some("url_search_params") {
+                if let Some(other_id) = host_usize_field(pairs, "__lumen_sp_id") {
+                    ctx.search_params_entries(other_id)
+                        .map(<[(String, String)]>::to_vec)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                let mut parsed = Vec::new();
+                let mut total_bytes = 0usize;
+                for (k, v_val) in pairs {
+                    if k.starts_with("__lumen_") {
+                        continue;
+                    }
+                    let v = v_val.to_js_string();
+                    check_string_bytes_limit(k.len(), max_str)?;
+                    check_string_bytes_limit(v.len(), max_str)?;
+                    total_bytes = total_bytes
+                        .saturating_add(k.len())
+                        .saturating_add(v.len())
+                        .saturating_add(2);
+                    check_url_bytes_limit(total_bytes, max_url)?;
+                    parsed.push((k.clone(), v));
+                }
+                parsed
+            }
+        }
+        Some(other) => {
+            let s = other.to_js_string();
+            parse_query_entries(&s, max_url, max_str)?
+        }
+    };
+    let sp_id = ctx.alloc_search_params_state(entries)?;
+    Ok(make_url_search_params_object(sp_id))
+}
+
+fn set_url_pathname(ctx: &mut ScriptContext, url_id: usize, raw: &str) -> Result<(), LumenError> {
+    let Some(cur) = ctx.url_state(url_id) else {
+        return Ok(());
+    };
+    let next = cur.parsed.with_pathname(raw, ctx.limits().max_url_bytes)?;
+    ctx.alloc_heap(next.href.len().saturating_add(16))?;
+    ctx.update_url_parsed(url_id, next);
+    Ok(())
+}
+
+fn set_url_search(ctx: &mut ScriptContext, url_id: usize, raw: &str) -> Result<(), LumenError> {
+    let Some(cur) = ctx.url_state(url_id) else {
+        return Ok(());
+    };
+    let next = cur.parsed.with_search(raw, ctx.limits().max_url_bytes)?;
+    let entries = parse_query_entries(
+        &next.search,
+        ctx.limits().max_url_bytes,
+        ctx.limits().max_string_bytes,
+    )?;
+    let sp_id = cur.search_params_id;
+    ctx.alloc_heap(next.href.len().saturating_add(32))?;
+    ctx.update_url_parsed(url_id, next);
+    ctx.replace_search_params_entries(sp_id, entries);
+    Ok(())
+}
+
+fn set_url_hash(ctx: &mut ScriptContext, url_id: usize, raw: &str) -> Result<(), LumenError> {
+    let Some(cur) = ctx.url_state(url_id) else {
+        return Ok(());
+    };
+    let next = cur.parsed.with_hash(raw, ctx.limits().max_url_bytes)?;
+    ctx.alloc_heap(next.href.len().saturating_add(16))?;
+    ctx.update_url_parsed(url_id, next);
+    Ok(())
+}
+
+fn set_url_href(ctx: &mut ScriptContext, url_id: usize, raw: &str) -> Result<(), LumenError> {
+    let Some(cur) = ctx.url_state(url_id) else {
+        return Ok(());
+    };
+    let sp_id = cur.search_params_id;
+    let next = parse_absolute_url(raw, ctx.limits().max_url_bytes)?;
+    let entries = parse_query_entries(
+        &next.search,
+        ctx.limits().max_url_bytes,
+        ctx.limits().max_string_bytes,
+    )?;
+    ctx.alloc_heap(next.href.len().saturating_add(32))?;
+    ctx.update_url_parsed(url_id, next);
+    ctx.replace_search_params_entries(sp_id, entries);
+    Ok(())
+}
+
+fn set_location_hash(ctx: &mut ScriptContext, raw: &str) -> Result<(), LumenError> {
+    let cur = parse_location_or_fallback(ctx.location_href());
+    let next = cur.with_hash(raw, ctx.limits().max_url_bytes)?;
+    ctx.set_runtime_location_href(next.href);
+    Ok(())
+}
+
+fn set_location_search(ctx: &mut ScriptContext, raw: &str) -> Result<(), LumenError> {
+    let cur = parse_location_or_fallback(ctx.location_href());
+    let next = cur.with_search(raw, ctx.limits().max_url_bytes)?;
+    ctx.set_runtime_location_href(next.href);
+    Ok(())
+}
+
+fn set_location_pathname(ctx: &mut ScriptContext, raw: &str) -> Result<(), LumenError> {
+    let cur = parse_location_or_fallback(ctx.location_href());
+    let next = cur.with_pathname(raw, ctx.limits().max_url_bytes)?;
+    ctx.set_runtime_location_href(next.href);
+    Ok(())
+}
+
+fn set_location_href_checked(ctx: &mut ScriptContext, raw: &str) -> Result<(), LumenError> {
+    let resolved = resolve_url(raw, None, ctx.location_href(), ctx.limits().max_url_bytes)?;
+    if resolved.origin != ctx.origin() {
+        return Err(record(
+            ErrorTier::Medium,
+            Subsystem::Script,
+            "HISTORY_ORIGIN_DENIED",
+            format!(
+                "location.href target origin '{}' does not match active origin '{}'",
+                resolved.origin,
+                ctx.origin()
+            ),
+        ));
+    }
+    ctx.set_runtime_location_href(resolved.href);
+    Ok(())
+}
+
+fn call_url_search_params_method(
+    ctx: &mut ScriptContext,
+    sp_id: usize,
+    method: &str,
+    args: &[ScriptValue],
+) -> Result<ScriptValue, LumenError> {
+    match method {
+        "get" => {
+            let Some(key) = args.first().map(ScriptValue::to_js_string) else {
+                return Ok(ScriptValue::Null);
+            };
+            let val = ctx
+                .search_params_entries(sp_id)
+                .and_then(|entries| entries.iter().find(|(k, _)| k == &key))
+                .map(|(_, v)| v.clone());
+            match val {
+                Some(s) => {
+                    ctx.alloc_heap(s.len())?;
+                    Ok(ScriptValue::String(s))
+                }
+                None => Ok(ScriptValue::Null),
+            }
+        }
+        "getAll" => {
+            let Some(key) = args.first().map(ScriptValue::to_js_string) else {
+                return Ok(ScriptValue::Array(Vec::new()));
+            };
+            let vals: Vec<ScriptValue> = ctx
+                .search_params_entries(sp_id)
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter(|(k, _)| k == &key)
+                        .map(|(_, v)| ScriptValue::String(v.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            ctx.charge_array_bytes(&vals)?;
+            Ok(ScriptValue::Array(vals))
+        }
+        "has" => {
+            let Some(key) = args.first().map(ScriptValue::to_js_string) else {
+                return Ok(ScriptValue::Bool(false));
+            };
+            let val_filter = args
+                .get(1)
+                .filter(|v| !matches!(v, ScriptValue::Undefined))
+                .map(ScriptValue::to_js_string);
+            let found = ctx.search_params_entries(sp_id).is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|(k, v)| k == &key && val_filter.as_ref().is_none_or(|vf| v == vf))
+            });
+            Ok(ScriptValue::Bool(found))
+        }
+        "set" => {
+            if args.len() < 2 {
+                return Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_TYPE_ERROR",
+                    "URLSearchParams.set expects (name, value)",
+                ));
+            }
+            let key = args[0].to_js_string();
+            let val = args[1].to_js_string();
+            check_string_bytes_limit(key.len(), ctx.limits().max_string_bytes)?;
+            check_string_bytes_limit(val.len(), ctx.limits().max_string_bytes)?;
+            ctx.alloc_heap(key.len().saturating_add(val.len()).saturating_add(16))?;
+            ctx.mutate_search_params(sp_id, |entries| {
+                if let Some(first_idx) = entries.iter().position(|(k, _)| k == &key) {
+                    entries[first_idx].1 = val;
+                    let mut idx = 0usize;
+                    entries.retain(|(k, _)| {
+                        let keep = idx == first_idx || k != &key;
+                        idx += 1;
+                        keep
+                    });
+                } else {
+                    entries.push((key, val));
+                }
+            })?;
+            Ok(ScriptValue::Undefined)
+        }
+        "append" => {
+            if args.len() < 2 {
+                return Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_TYPE_ERROR",
+                    "URLSearchParams.append expects (name, value)",
+                ));
+            }
+            let key = args[0].to_js_string();
+            let val = args[1].to_js_string();
+            check_string_bytes_limit(key.len(), ctx.limits().max_string_bytes)?;
+            check_string_bytes_limit(val.len(), ctx.limits().max_string_bytes)?;
+            ctx.alloc_heap(key.len().saturating_add(val.len()).saturating_add(16))?;
+            ctx.mutate_search_params(sp_id, |entries| {
+                entries.push((key, val));
+            })?;
+            Ok(ScriptValue::Undefined)
+        }
+        "delete" => {
+            if let Some(key) = args.first().map(ScriptValue::to_js_string) {
+                let val_filter = args
+                    .get(1)
+                    .filter(|v| !matches!(v, ScriptValue::Undefined))
+                    .map(ScriptValue::to_js_string);
+                ctx.mutate_search_params(sp_id, |entries| {
+                    entries.retain(|(k, v)| {
+                        !(k == &key && val_filter.as_ref().is_none_or(|vf| v == vf))
+                    });
+                })?;
+            }
+            Ok(ScriptValue::Undefined)
+        }
+        "toString" => {
+            let serialized = ctx
+                .search_params_entries(sp_id)
+                .map(serialize_query_entries)
+                .unwrap_or_default();
+            check_string_bytes_limit(serialized.len(), ctx.limits().max_string_bytes)?;
+            ctx.alloc_heap(serialized.len())?;
+            Ok(ScriptValue::String(serialized))
+        }
+        _ => Err(record(
+            ErrorTier::Medium,
+            Subsystem::Script,
+            "SCRIPT_TYPE_ERROR",
+            format!("unknown URLSearchParams method '{method}'"),
+        )),
+    }
+}
+
+fn resolve_history_url(
+    ctx: &ScriptContext,
+    url_arg: Option<&ScriptValue>,
+) -> Result<String, LumenError> {
+    let Some(val) = url_arg else {
+        return Ok(ctx.location_href().to_string());
+    };
+    if matches!(val, ScriptValue::Undefined | ScriptValue::Null) {
+        return Ok(ctx.location_href().to_string());
+    }
+    let raw = val.to_js_string();
+    check_url_bytes_limit(raw.len(), ctx.limits().max_url_bytes)?;
+    if raw.trim_matches(' ').is_empty() {
+        return Ok(ctx.location_href().to_string());
+    }
+    let resolved = resolve_url(&raw, None, ctx.location_href(), ctx.limits().max_url_bytes)?;
+    if resolved.origin != ctx.origin() {
+        return Err(record(
+            ErrorTier::Medium,
+            Subsystem::Script,
+            "HISTORY_ORIGIN_DENIED",
+            format!(
+                "history URL origin '{}' does not match active origin '{}'",
+                resolved.origin,
+                ctx.origin()
+            ),
+        ));
+    }
+    Ok(resolved.href)
+}
+
+fn call_history_method(
+    ctx: &mut ScriptContext,
+    method: &str,
+    args: &[ScriptValue],
+) -> Result<ScriptValue, LumenError> {
+    match method {
+        "pushState" => {
+            let state = match args.first() {
+                None | Some(ScriptValue::Undefined) => ScriptValue::Null,
+                Some(v) => v.clone(),
+            };
+            let next_url = resolve_history_url(ctx, args.get(2))?;
+            ctx.push_history_state(state, next_url)?;
+            Ok(ScriptValue::Undefined)
+        }
+        "replaceState" => {
+            let state = match args.first() {
+                None | Some(ScriptValue::Undefined) => ScriptValue::Null,
+                Some(v) => v.clone(),
+            };
+            let next_url = resolve_history_url(ctx, args.get(2))?;
+            ctx.replace_history_state(state, next_url)?;
+            Ok(ScriptValue::Undefined)
+        }
+        "back" => {
+            ctx.go_history(-1);
+            Ok(ScriptValue::Undefined)
+        }
+        "forward" => {
+            ctx.go_history(1);
+            Ok(ScriptValue::Undefined)
+        }
+        "go" => {
+            let raw = args.first().map_or(0.0, ScriptValue::to_number);
+            let delta = if raw.is_finite() {
+                raw.trunc().clamp(isize::MIN as f64, isize::MAX as f64) as isize
+            } else {
+                0
+            };
+            ctx.go_history(delta);
+            Ok(ScriptValue::Undefined)
+        }
+        _ => Err(record(
+            ErrorTier::Medium,
+            Subsystem::Script,
+            "SCRIPT_TYPE_ERROR",
+            format!("unknown history method '{method}'"),
+        )),
+    }
+}
+
+pub(crate) fn construct_mutation_observer(
+    ctx: &mut ScriptContext,
+    args: &[ScriptValue],
+) -> Result<ScriptValue, LumenError> {
+    let Some(&ScriptValue::Function(fn_id)) = args.first() else {
+        return Err(record(
+            ErrorTier::Medium,
+            Subsystem::Script,
+            "SCRIPT_TYPE_ERROR",
+            "MutationObserver constructor expects a callback function",
+        ));
+    };
+    let obs_id = ctx.alloc_mutation_observer(fn_id)?;
+    Ok(make_mutation_observer_object(obs_id))
+}
+
+fn opt_bool(pairs: &[(String, ScriptValue)], key: &str) -> bool {
+    pairs
+        .iter()
+        .find(|(k, _)| k == key)
+        .is_some_and(|(_, v)| v.is_truthy())
+}
+
+fn call_mutation_observer_method(
+    ctx: &mut ScriptContext,
+    doc: &Document,
+    obs_id: usize,
+    method: &str,
+    args: &[ScriptValue],
+) -> Result<ScriptValue, LumenError> {
+    match method {
+        "observe" => {
+            let target = match args.first() {
+                Some(ScriptValue::Element(id)) => *id,
+                Some(ScriptValue::Object(pairs)) if host_object_tag(pairs) == Some("document") => {
+                    doc.root()
+                }
+                _ => {
+                    return Err(record(
+                        ErrorTier::Medium,
+                        Subsystem::Script,
+                        "SCRIPT_TYPE_ERROR",
+                        "MutationObserver.observe expects a DOM node target",
+                    ));
+                }
+            };
+            let opts_pairs = match args.get(1) {
+                Some(ScriptValue::Object(pairs)) => pairs.as_slice(),
+                _ => &[],
+            };
+            let mut options = MutationObserverOptions {
+                child_list: opt_bool(opts_pairs, "childList"),
+                attributes: opt_bool(opts_pairs, "attributes"),
+                character_data: opt_bool(opts_pairs, "characterData"),
+                subtree: opt_bool(opts_pairs, "subtree"),
+            };
+            if !options.child_list && !options.attributes && !options.character_data {
+                options.child_list = true;
+                options.attributes = true;
+            }
+            ctx.observe_mutation_target(obs_id, target, options)?;
+            Ok(ScriptValue::Undefined)
+        }
+        "disconnect" => {
+            ctx.disconnect_mutation_observer(obs_id);
+            Ok(ScriptValue::Undefined)
+        }
+        "takeRecords" => {
+            let records = ctx.take_mutation_records(obs_id);
+            let vals: Vec<ScriptValue> = records
+                .into_iter()
+                .map(build_mutation_record_object)
+                .collect();
+            ctx.charge_array_bytes(&vals)?;
+            Ok(ScriptValue::Array(vals))
+        }
+        _ => Err(record(
+            ErrorTier::Medium,
+            Subsystem::Script,
+            "SCRIPT_TYPE_ERROR",
+            format!("unknown MutationObserver method '{method}'"),
+        )),
+    }
+}
+
+/// Converts a queued mutation record into the JS `MutationRecord` object shape.
+pub(crate) fn build_mutation_record_object(rec: QueuedMutationRecord) -> ScriptValue {
+    let (kind_str, attr_name, added, removed) = match rec.kind {
+        MutationKind::ChildList {
+            added_nodes,
+            removed_nodes,
+        } => (
+            "childList",
+            ScriptValue::Null,
+            added_nodes.into_iter().map(ScriptValue::Element).collect(),
+            removed_nodes
+                .into_iter()
+                .map(ScriptValue::Element)
+                .collect(),
+        ),
+        MutationKind::Attributes { attribute_name } => (
+            "attributes",
+            ScriptValue::String(attribute_name),
+            Vec::new(),
+            Vec::new(),
+        ),
+        MutationKind::CharacterData => ("characterData", ScriptValue::Null, Vec::new(), Vec::new()),
+    };
+    ScriptValue::Object(vec![
+        (
+            "type".to_string(),
+            ScriptValue::String(kind_str.to_string()),
+        ),
+        ("target".to_string(), ScriptValue::Element(rec.target)),
+        ("attributeName".to_string(), attr_name),
+        ("addedNodes".to_string(), ScriptValue::Array(added)),
+        ("removedNodes".to_string(), ScriptValue::Array(removed)),
+    ])
 }

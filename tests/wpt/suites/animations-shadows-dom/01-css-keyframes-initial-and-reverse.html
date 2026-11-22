@@ -1,0 +1,24 @@
+<!doctype html>
+<html>
+<head>
+  <style>
+    html, body { margin: 0; padding: 0; background-color: #ffffff; }
+    @keyframes boxAnim {
+      from { width: 80px; background-color: #2563eb; }
+      to { width: 180px; background-color: #16a34a; }
+    }
+    @keyframes shiftAnim {
+      0% { transform: translate(10px, 10px); background-color: #f59e0b; }
+      100% { transform: translate(60px, 20px); background-color: #dc2626; }
+    }
+    #fwd { width: 20px; height: 40px; background-color: #000000; animation: boxAnim 200ms; }
+    #rev { width: 20px; height: 40px; margin-top: 10px; background-color: #000000; animation: boxAnim 200ms reverse; }
+    #xf { width: 50px; height: 30px; margin-top: 10px; background-color: #000000; animation: shiftAnim 200ms reverse; }
+  </style>
+</head>
+<body>
+  <div id="fwd"></div>
+  <div id="rev"></div>
+  <div id="xf"></div>
+</body>
+</html>

@@ -9,7 +9,8 @@ use lumen_limits::{check_limit, BudgetCounter, LimitKind, LimitViolation, Resour
 
 use crate::selectors::parse_selector_list;
 use crate::types::{
-    ColorRgba, CssTransitionSpec, Declaration, GradientStop, LinearGradient, MediaContext, Rule,
+    AnimationDirection, AnimationIterationCount, ColorRgba, CssAnimationSpec, CssTransitionSpec,
+    Declaration, GradientStop, KeyframeStop, KeyframesRule, LinearGradient, MediaContext, Rule,
     Stylesheet,
 };
 
@@ -99,7 +100,10 @@ pub fn parse_stylesheet_with_media(
     let trimmed = css.trim_start_matches('\u{feff}');
     let cleaned = strip_css_comments(trimmed);
     let mut rules = Vec::new();
+    let mut keyframes = Vec::new();
     let mut rule_budget = BudgetCounter::new(LimitKind::CssRules, limits.max_css_rules);
+    let mut keyframes_budget =
+        BudgetCounter::new(LimitKind::KeyframesRules, limits.max_keyframes_rules);
     let mut unknown_seen = HashSet::new();
 
     parse_stylesheet_into(
@@ -107,12 +111,14 @@ pub fn parse_stylesheet_with_media(
         media,
         limits,
         &mut rules,
+        &mut keyframes,
         &mut rule_budget,
+        &mut keyframes_budget,
         &mut unknown_seen,
         0,
     )?;
 
-    Ok(Stylesheet { rules })
+    Ok(Stylesheet { rules, keyframes })
 }
 
 /// Parses an inline `style="..."` declaration list while enforcing declaration and size limits.
@@ -130,12 +136,15 @@ pub fn parse_inline_declarations(
     parse_declarations_block(&cleaned, limits, &mut unknown_seen)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_stylesheet_into(
     src: &str,
     media: &MediaContext,
     limits: &ResourceLimits,
     rules: &mut Vec<Rule>,
+    keyframes: &mut Vec<KeyframesRule>,
     rule_budget: &mut BudgetCounter,
+    keyframes_budget: &mut BudgetCounter,
     unknown_seen: &mut HashSet<String>,
     media_depth: usize,
 ) -> Result<(), LumenError> {
@@ -177,10 +186,24 @@ fn parse_stylesheet_into(
                         media,
                         limits,
                         rules,
+                        keyframes,
                         rule_budget,
+                        keyframes_budget,
                         unknown_seen,
                         media_depth + 1,
                     )?;
+                } else if name.eq_ignore_ascii_case("keyframes")
+                    || name.eq_ignore_ascii_case("-webkit-keyframes")
+                {
+                    if let Some(kf_rule) = parse_keyframes_rule(
+                        prelude,
+                        block,
+                        limits,
+                        keyframes_budget,
+                        unknown_seen,
+                    )? {
+                        keyframes.push(kf_rule);
+                    }
                 }
             }
             continue;
@@ -874,6 +897,13 @@ pub(crate) fn is_known_property(name: &str) -> bool {
                 | "transition"
                 | "transition-property"
                 | "transition-duration"
+                | "box-shadow"
+                | "text-shadow"
+                | "animation"
+                | "animation-name"
+                | "animation-duration"
+                | "animation-iteration-count"
+                | "animation-direction"
         )
 }
 
@@ -1794,6 +1824,469 @@ pub(crate) fn parse_transition_duration_list(input: &str) -> Option<Vec<u64>> {
     Some(durations)
 }
 
+/// Parsed `box-shadow` value before resolving font-relative units and `currentcolor`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ParsedBoxShadow {
+    pub offset_x: CssLength,
+    pub offset_y: CssLength,
+    pub blur_radius: Option<CssLength>,
+    pub spread_radius: Option<CssLength>,
+    pub color: Option<ColorValue>,
+    pub inset: bool,
+}
+
+/// Parsed `text-shadow` value before resolving font-relative units and `currentcolor`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ParsedTextShadow {
+    pub offset_x: CssLength,
+    pub offset_y: CssLength,
+    pub blur_radius: Option<CssLength>,
+    pub color: Option<ColorValue>,
+}
+
+fn parse_keyframes_rule(
+    prelude: &str,
+    block: &str,
+    limits: &ResourceLimits,
+    keyframes_budget: &mut BudgetCounter,
+    unknown_seen: &mut HashSet<String>,
+) -> Result<Option<KeyframesRule>, LumenError> {
+    let Some(name) = parse_keyframes_name(prelude, false) else {
+        return Ok(None);
+    };
+    if let Err(v) = check_limit(LimitKind::StringBytes, name.len(), limits.max_string_bytes) {
+        return Err(limit_error(v));
+    }
+    if let Err(v) = keyframes_budget.step() {
+        return Err(limit_error(v));
+    }
+
+    let mut stop_budget = BudgetCounter::new(LimitKind::KeyframesStops, limits.max_keyframes_stops);
+    let mut stops = Vec::new();
+    let mut pos = 0usize;
+    let len = block.len();
+
+    while pos < len {
+        pos = skip_ws_and_semicolons(block, pos);
+        if pos >= len {
+            break;
+        }
+        if block[pos..].starts_with('}') {
+            pos += 1;
+            continue;
+        }
+
+        let (selector_text, sep, after_sel) = read_until_brace_or_semicolon_or_close(block, pos);
+        pos = after_sel;
+
+        match sep {
+            Some('{') => {
+                let (decl_block, after_block) = read_balanced_block(block, pos);
+                pos = after_block;
+
+                let Some(offsets) = parse_keyframe_selector_list(selector_text) else {
+                    continue;
+                };
+                for _ in &offsets {
+                    if let Err(v) = stop_budget.step() {
+                        return Err(limit_error(v));
+                    }
+                }
+                let declarations = parse_declarations_block(decl_block, limits, unknown_seen)?;
+                for offset in offsets {
+                    stops.push(KeyframeStop {
+                        offset,
+                        declarations: declarations.clone(),
+                    });
+                }
+            }
+            Some(';') | Some('}') => {}
+            _ => break,
+        }
+    }
+
+    stops.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+    Ok(Some(KeyframesRule { name, stops }))
+}
+
+fn parse_keyframes_name(raw: &str, allow_none_keyword: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+    {
+        let quote = trimmed.as_bytes()[0] as char;
+        let inner = &trimmed[1..trimmed.len() - 1];
+        if inner.is_empty() || inner.contains(quote) {
+            return None;
+        }
+        return Some(inner.to_string());
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(lower.as_str(), "initial" | "inherit" | "unset" | "default") {
+        return None;
+    }
+    if lower == "none" {
+        return if allow_none_keyword {
+            Some("none".to_string())
+        } else {
+            None
+        };
+    }
+
+    let mut chars = trimmed.chars();
+    let first = chars.next()?;
+    let valid_start = match first {
+        'a'..='z' | 'A'..='Z' | '_' => true,
+        c if !c.is_ascii() => true,
+        '-' => chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_' || c == '-' || !c.is_ascii()),
+        _ => false,
+    };
+    if !valid_start {
+        return None;
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || !c.is_ascii())
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+fn parse_keyframe_offset(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("from") {
+        return Some(0.0);
+    }
+    if trimmed.eq_ignore_ascii_case("to") {
+        return Some(1.0);
+    }
+    let num_str = trimmed.strip_suffix('%')?;
+    if num_str.is_empty() || num_str.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let pct = parse_f32_finite(num_str)?;
+    Some((pct / 100.0).clamp(0.0, 1.0))
+}
+
+fn parse_keyframe_selector_list(raw: &str) -> Option<Vec<f32>> {
+    let mut offsets = Vec::new();
+    for part in raw.split(',') {
+        offsets.push(parse_keyframe_offset(part)?);
+    }
+    if offsets.is_empty() {
+        None
+    } else {
+        Some(offsets)
+    }
+}
+
+fn parse_shadow_length(raw: &str) -> Option<CssLength> {
+    let len = parse_length(raw, false)?;
+    len.resolve_px(16.0, 16.0)?;
+    Some(len)
+}
+
+fn is_non_negative_shadow_length(len: CssLength) -> bool {
+    match len {
+        CssLength::Auto | CssLength::Percent(_) => false,
+        CssLength::Px(v) | CssLength::Em(v) | CssLength::Rem(v) => v >= 0.0,
+        CssLength::Calc { .. } => len.resolve_px(16.0, 16.0).is_some_and(|v| v >= 0.0),
+    }
+}
+
+fn parse_shadow_item(
+    item: &str,
+    allow_inset: bool,
+    max_lengths: usize,
+) -> Option<(Vec<CssLength>, Option<ColorValue>, bool)> {
+    let trimmed = item.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let tokens = split_top_level_whitespace(trimmed);
+    if tokens.is_empty() {
+        return None;
+    }
+
+    let mut lengths = Vec::with_capacity(max_lengths);
+    let mut color: Option<ColorValue> = None;
+    let mut inset = false;
+    let mut seen_lengths = false;
+    let mut lengths_done = false;
+
+    for tok in tokens {
+        if allow_inset && tok.eq_ignore_ascii_case("inset") {
+            if inset {
+                return None;
+            }
+            inset = true;
+            if seen_lengths {
+                lengths_done = true;
+            }
+        } else if let Some(c) = parse_color(tok) {
+            if color.is_some() {
+                return None;
+            }
+            color = Some(c);
+            if seen_lengths {
+                lengths_done = true;
+            }
+        } else {
+            let len = parse_shadow_length(tok)?;
+            if lengths_done || lengths.len() >= max_lengths {
+                return None;
+            }
+            // The 3rd length (blur_radius) must be non-negative.
+            if lengths.len() == 2 && !is_non_negative_shadow_length(len) {
+                return None;
+            }
+            seen_lengths = true;
+            lengths.push(len);
+        }
+    }
+
+    if lengths.len() < 2 {
+        return None;
+    }
+    Some((lengths, color, inset))
+}
+
+fn parse_shadow_list<T>(input: &str, parse_one: impl Fn(&str) -> Option<T>) -> Option<Option<T>> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Some(None);
+    }
+    split_top_level_commas(trimmed)
+        .into_iter()
+        .find_map(parse_one)
+        .map(Some)
+}
+
+/// Parses a CSS `box-shadow` declaration (`none` -> `Some(None)`, valid shadow -> `Some(Some(_))`).
+pub(crate) fn parse_box_shadow(input: &str) -> Option<Option<ParsedBoxShadow>> {
+    parse_shadow_list(input, |item| {
+        let (lengths, color, inset) = parse_shadow_item(item, true, 4)?;
+        Some(ParsedBoxShadow {
+            offset_x: lengths[0],
+            offset_y: lengths[1],
+            blur_radius: lengths.get(2).copied(),
+            spread_radius: lengths.get(3).copied(),
+            color,
+            inset,
+        })
+    })
+}
+
+/// Parses a CSS `text-shadow` declaration (`none` -> `Some(None)`, valid shadow -> `Some(Some(_))`).
+pub(crate) fn parse_text_shadow(input: &str) -> Option<Option<ParsedTextShadow>> {
+    parse_shadow_list(input, |item| {
+        let (lengths, color, _) = parse_shadow_item(item, false, 3)?;
+        Some(ParsedTextShadow {
+            offset_x: lengths[0],
+            offset_y: lengths[1],
+            blur_radius: lengths.get(2).copied(),
+            color,
+        })
+    })
+}
+
+fn parse_animation_iteration_count_token(tok: &str) -> Option<AnimationIterationCount> {
+    let trimmed = tok.trim();
+    if trimmed.eq_ignore_ascii_case("infinite") {
+        return Some(AnimationIterationCount::Infinite);
+    }
+    let count = parse_f32_finite(trimmed)?;
+    if count < 0.0 {
+        return None;
+    }
+    if (count - 1.0).abs() == 0.0 {
+        Some(AnimationIterationCount::One)
+    } else {
+        Some(AnimationIterationCount::Count(count))
+    }
+}
+
+fn parse_animation_direction_token(tok: &str) -> Option<AnimationDirection> {
+    match tok.trim().to_ascii_lowercase().as_str() {
+        "normal" => Some(AnimationDirection::Normal),
+        "reverse" => Some(AnimationDirection::Reverse),
+        "alternate" => Some(AnimationDirection::Alternate),
+        "alternate-reverse" => Some(AnimationDirection::AlternateReverse),
+        _ => None,
+    }
+}
+
+fn is_animation_fill_mode_keyword(tok: &str) -> bool {
+    matches!(
+        tok.trim().to_ascii_lowercase().as_str(),
+        "forwards" | "backwards" | "both"
+    )
+}
+
+fn is_animation_play_state_keyword(tok: &str) -> bool {
+    matches!(
+        tok.trim().to_ascii_lowercase().as_str(),
+        "running" | "paused"
+    )
+}
+
+/// Parses a CSS `animation` shorthand value into ordered [`CssAnimationSpec`] entries.
+pub(crate) fn parse_animation_shorthand(input: &str) -> Option<Vec<CssAnimationSpec>> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("none") {
+        return Some(Vec::new());
+    }
+
+    let items = split_top_level_commas(trimmed);
+    let mut specs = Vec::with_capacity(items.len());
+    for raw_item in items {
+        let item = raw_item.trim();
+        if item.is_empty() {
+            return None;
+        }
+        let tokens = split_top_level_whitespace(item);
+        if tokens.is_empty() {
+            return None;
+        }
+
+        let mut name: Option<String> = None;
+        let mut duration_ms: Option<u64> = None;
+        let mut delay_seen = false;
+        let mut timing_seen = false;
+        let mut iteration_count: Option<AnimationIterationCount> = None;
+        let mut direction: Option<AnimationDirection> = None;
+        let mut fill_mode_seen = false;
+        let mut play_state_seen = false;
+
+        for tok in tokens {
+            if let Some(ms) = parse_duration_ms(tok) {
+                if duration_ms.is_none() {
+                    duration_ms = Some(ms);
+                } else if !delay_seen {
+                    delay_seen = true;
+                } else {
+                    return None;
+                }
+            } else if is_transition_easing_token(tok) {
+                if timing_seen {
+                    return None;
+                }
+                timing_seen = true;
+            } else if let Some(cnt) = parse_animation_iteration_count_token(tok) {
+                if iteration_count.is_some() {
+                    return None;
+                }
+                iteration_count = Some(cnt);
+            } else if let Some(dir) = parse_animation_direction_token(tok) {
+                if direction.is_some() {
+                    return None;
+                }
+                direction = Some(dir);
+            } else if is_animation_fill_mode_keyword(tok) {
+                if fill_mode_seen {
+                    return None;
+                }
+                fill_mode_seen = true;
+            } else if is_animation_play_state_keyword(tok) {
+                if play_state_seen {
+                    return None;
+                }
+                play_state_seen = true;
+            } else if tok.eq_ignore_ascii_case("none") {
+                if name.is_none() {
+                    name = Some("none".to_string());
+                } else if !fill_mode_seen {
+                    fill_mode_seen = true;
+                } else {
+                    return None;
+                }
+            } else {
+                let ident = parse_keyframes_name(tok, false)?;
+                if name.is_some() {
+                    return None;
+                }
+                name = Some(ident);
+            }
+        }
+
+        specs.push(CssAnimationSpec {
+            name: name.unwrap_or_else(|| "none".to_string()),
+            duration_ms: duration_ms.unwrap_or(0),
+            iteration_count: iteration_count.unwrap_or(AnimationIterationCount::One),
+            direction: direction.unwrap_or(AnimationDirection::Normal),
+        });
+    }
+
+    Some(specs)
+}
+
+/// Parses `animation-name` comma-separated values (`none` allowed as layer name).
+pub(crate) fn parse_animation_name_list(input: &str) -> Option<Vec<String>> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let items = split_top_level_commas(trimmed);
+    let mut names = Vec::with_capacity(items.len());
+    for raw_item in items {
+        names.push(parse_keyframes_name(raw_item, true)?);
+    }
+    Some(names)
+}
+
+/// Parses `animation-duration` comma-separated time values into millisecond durations.
+pub(crate) fn parse_animation_duration_list(input: &str) -> Option<Vec<u64>> {
+    parse_transition_duration_list(input)
+}
+
+/// Parses `animation-iteration-count` comma-separated iteration counts (`infinite` or `>= 0`).
+pub(crate) fn parse_animation_iteration_count_list(
+    input: &str,
+) -> Option<Vec<AnimationIterationCount>> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let items = split_top_level_commas(trimmed);
+    let mut counts = Vec::with_capacity(items.len());
+    for raw_item in items {
+        counts.push(parse_animation_iteration_count_token(raw_item)?);
+    }
+    Some(counts)
+}
+
+/// Parses `animation-direction` comma-separated direction keywords.
+pub(crate) fn parse_animation_direction_list(input: &str) -> Option<Vec<AnimationDirection>> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let items = split_top_level_commas(trimmed);
+    let mut dirs = Vec::with_capacity(items.len());
+    for raw_item in items {
+        dirs.push(parse_animation_direction_token(raw_item)?);
+    }
+    Some(dirs)
+}
+
 fn split_top_level_commas(input: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut start = 0usize;
@@ -2175,6 +2668,9 @@ mod tests {
 
         let sheet = parse_stylesheet(css, &ResourceLimits::strict_for_tests()).unwrap();
         assert_eq!(sheet.rules.len(), 3);
+        assert_eq!(sheet.keyframes.len(), 1);
+        assert_eq!(sheet.keyframes[0].name, "spin");
+        assert_eq!(sheet.keyframes[0].stops.len(), 2);
         assert_eq!(sheet.rules[0].declarations[0].property, "margin");
         assert_eq!(sheet.rules[0].declarations[0].value, "10px 20px");
         assert_eq!(sheet.rules[1].declarations[0].property, "background-color");
@@ -2441,5 +2937,155 @@ mod tests {
         assert_eq!(parse_transition_shorthand("none"), Some(Vec::new()));
         assert_eq!(parse_transition_shorthand("opacity -10ms"), None);
         assert_eq!(parse_duration_ms("100 ms"), None);
+    }
+
+    #[test]
+    fn parses_keyframes_webkit_and_enforces_keyframes_limits() {
+        let scope = ScopedThreadLogDir::new_temp("css_keyframes_limits");
+        let limits = ResourceLimits {
+            max_keyframes_rules: 2,
+            max_keyframes_stops: 3,
+            ..ResourceLimits::strict_for_tests()
+        };
+
+        let css = r#"
+            @keyframes fadePulse {
+                to { opacity: 1; }
+                0%, 50% { opacity: 0.25; }
+            }
+            @-webkit-keyframes slideIn {
+                from { transform: translateX(-20px); }
+                to { transform: translateX(0px); }
+            }
+        "#;
+        let sheet = parse_stylesheet(css, &limits).expect("parse valid keyframes");
+        assert_eq!(sheet.keyframes.len(), 2);
+
+        assert_eq!(sheet.keyframes[0].name, "fadePulse");
+        assert_eq!(sheet.keyframes[0].stops.len(), 3);
+        assert!((sheet.keyframes[0].stops[0].offset - 0.0).abs() < 1e-6);
+        assert!((sheet.keyframes[0].stops[1].offset - 0.5).abs() < 1e-6);
+        assert!((sheet.keyframes[0].stops[2].offset - 1.0).abs() < 1e-6);
+        assert_eq!(sheet.keyframes[0].stops[0].declarations[0].value, "0.25");
+
+        assert_eq!(sheet.keyframes[1].name, "slideIn");
+        assert_eq!(sheet.keyframes[1].stops.len(), 2);
+        assert!(!scope.path().join("low.jsonl").exists());
+
+        // Exceed max_keyframes_rules (2)
+        let too_many_rules = "
+            @keyframes a { from { opacity: 0; } }
+            @keyframes b { from { opacity: 0; } }
+            @keyframes c { from { opacity: 0; } }
+        ";
+        let err_rules = parse_stylesheet(too_many_rules, &limits).unwrap_err();
+        assert_eq!(err_rules.tier, ErrorTier::Medium);
+        assert_eq!(err_rules.subsystem, Subsystem::Css);
+        assert_eq!(err_rules.code, "KEYFRAMES_RULES");
+
+        // Exceed max_keyframes_stops (3) via comma-separated selector list
+        let too_many_stops = "
+            @keyframes many {
+                0%, 25%, 75%, 100% { opacity: 1; }
+            }
+        ";
+        let err_stops = parse_stylesheet(too_many_stops, &limits).unwrap_err();
+        assert_eq!(err_stops.tier, ErrorTier::Medium);
+        assert_eq!(err_stops.subsystem, Subsystem::Css);
+        assert_eq!(err_stops.code, "KEYFRAMES_STOPS");
+
+        let medium_log =
+            fs::read_to_string(scope.path().join("medium.jsonl")).expect("medium.jsonl");
+        assert!(medium_log.contains("KEYFRAMES_RULES"));
+        assert!(medium_log.contains("KEYFRAMES_STOPS"));
+    }
+
+    #[test]
+    fn parses_shadows_and_animation_properties_without_unknown_warnings() {
+        let scope = ScopedThreadLogDir::new_temp("css_shadow_anim_parse");
+        let limits = ResourceLimits::strict_for_tests();
+
+        let css = r#"
+            .card {
+                box-shadow: 0 4px 12px -2px rgba(10, 20, 30, 0.5), 0 1px 2px #000;
+                text-shadow: 1px 2px 3px #112233;
+                animation: fadeIn 250ms ease-in-out infinite alternate;
+            }
+            .longhand {
+                animation-name: slideUp, none, bounce;
+                animation-duration: 300ms, 0.5s;
+                animation-iteration-count: 1, 2.5, infinite;
+                animation-direction: normal, reverse, alternate-reverse;
+            }
+        "#;
+        let sheet = parse_stylesheet(css, &limits).expect("parse shadow & animation");
+        assert_eq!(sheet.rules.len(), 2);
+        assert_eq!(sheet.rules[0].declarations.len(), 3);
+        assert_eq!(sheet.rules[1].declarations.len(), 4);
+        assert!(!scope.path().join("low.jsonl").exists());
+
+        assert_eq!(parse_box_shadow("none"), Some(None));
+        assert_eq!(
+            parse_box_shadow("inset #ff0000 2px 4px 6px 1px"),
+            Some(Some(ParsedBoxShadow {
+                offset_x: CssLength::Px(2.0),
+                offset_y: CssLength::Px(4.0),
+                blur_radius: Some(CssLength::Px(6.0)),
+                spread_radius: Some(CssLength::Px(1.0)),
+                color: Some(ColorValue::Rgba(ColorRgba::rgb(255, 0, 0))),
+                inset: true,
+            }))
+        );
+        assert_eq!(
+            parse_box_shadow("bad, 1px 2px currentcolor inset"),
+            Some(Some(ParsedBoxShadow {
+                offset_x: CssLength::Px(1.0),
+                offset_y: CssLength::Px(2.0),
+                blur_radius: None,
+                spread_radius: None,
+                color: Some(ColorValue::CurrentColor),
+                inset: true,
+            }))
+        );
+        assert_eq!(parse_box_shadow("1px 2px -3px #000"), None);
+        assert_eq!(parse_box_shadow("1px"), None);
+        assert_eq!(parse_box_shadow("1px 2px 3px 4px 5px"), None);
+
+        assert_eq!(parse_text_shadow("none"), Some(None));
+        assert_eq!(
+            parse_text_shadow("2px -1px 4px"),
+            Some(Some(ParsedTextShadow {
+                offset_x: CssLength::Px(2.0),
+                offset_y: CssLength::Px(-1.0),
+                blur_radius: Some(CssLength::Px(4.0)),
+                color: None,
+            }))
+        );
+        assert_eq!(parse_text_shadow("inset 1px 2px #000"), None);
+        assert_eq!(parse_text_shadow("1px 2px -1px #000"), None);
+        assert_eq!(parse_text_shadow("1px 2px 3px 4px #000"), None);
+
+        assert_eq!(parse_animation_shorthand("none"), Some(Vec::new()));
+        assert_eq!(
+            parse_animation_shorthand(
+                "fadeIn 200ms 3 alternate-reverse, spin 1.5s linear infinite"
+            ),
+            Some(vec![
+                CssAnimationSpec {
+                    name: "fadeIn".to_string(),
+                    duration_ms: 200,
+                    iteration_count: AnimationIterationCount::Count(3.0),
+                    direction: AnimationDirection::AlternateReverse,
+                },
+                CssAnimationSpec {
+                    name: "spin".to_string(),
+                    duration_ms: 1500,
+                    iteration_count: AnimationIterationCount::Infinite,
+                    direction: AnimationDirection::Normal,
+                },
+            ])
+        );
+        assert_eq!(parse_animation_shorthand("a b 1s"), None);
+        assert_eq!(parse_animation_iteration_count_list("-1"), None);
     }
 }

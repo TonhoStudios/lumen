@@ -129,6 +129,18 @@ pub struct ResourceLimits {
     pub max_storage_entries: usize,
     /// Maximum cumulative UTF-8 key+value bytes stored per origin in Web Storage.
     pub max_storage_bytes: usize,
+    /// Maximum `@keyframes` at-rules parsed per stylesheet.
+    pub max_keyframes_rules: usize,
+    /// Maximum stops parsed inside a single `@keyframes` at-rule.
+    pub max_keyframes_stops: usize,
+    /// Maximum concurrent active `@keyframes` animations tracked by a session.
+    pub max_active_animations: usize,
+    /// Maximum blur radius in pixels permitted for CSS `box-shadow` and `text-shadow`.
+    pub max_shadow_blur_px: u32,
+    /// Maximum live `MutationObserver` instances registered per scripting context.
+    pub max_mutation_observers: usize,
+    /// Maximum queued `MutationRecord` entries across active observers.
+    pub max_mutation_records: usize,
 }
 
 impl Default for ResourceLimits {
@@ -194,6 +206,12 @@ impl Default for ResourceLimits {
             max_active_transitions: 128,
             max_storage_entries: 256,
             max_storage_bytes: 512 * 1024,
+            max_keyframes_rules: 64,
+            max_keyframes_stops: 16,
+            max_active_animations: 128,
+            max_shadow_blur_px: 64,
+            max_mutation_observers: 32,
+            max_mutation_records: 256,
         }
     }
 }
@@ -263,6 +281,12 @@ impl ResourceLimits {
             max_active_transitions: 16,
             max_storage_entries: 32,
             max_storage_bytes: 16 * 1024,
+            max_keyframes_rules: 8,
+            max_keyframes_stops: 4,
+            max_active_animations: 16,
+            max_shadow_blur_px: 16,
+            max_mutation_observers: 8,
+            max_mutation_records: 32,
         }
     }
 
@@ -409,6 +433,12 @@ pub enum LimitKind {
     ActiveTransitions,
     StorageEntries,
     StorageBytes,
+    KeyframesRules,
+    KeyframesStops,
+    ActiveAnimations,
+    ShadowBlurPx,
+    MutationObservers,
+    MutationRecords,
 }
 
 impl LimitKind {
@@ -473,6 +503,12 @@ impl LimitKind {
             Self::ActiveTransitions => "ACTIVE_TRANSITIONS",
             Self::StorageEntries => "STORAGE_ENTRIES",
             Self::StorageBytes => "STORAGE_BYTES",
+            Self::KeyframesRules => "KEYFRAMES_RULES",
+            Self::KeyframesStops => "KEYFRAMES_STOPS",
+            Self::ActiveAnimations => "ACTIVE_ANIMATIONS",
+            Self::ShadowBlurPx => "SHADOW_BLUR_PX",
+            Self::MutationObservers => "MUTATION_OBSERVERS",
+            Self::MutationRecords => "MUTATION_RECORDS",
         }
     }
 }
@@ -711,11 +747,36 @@ mod tests {
             LimitKind::ActiveTransitions,
             LimitKind::StorageEntries,
             LimitKind::StorageBytes,
+            LimitKind::KeyframesRules,
+            LimitKind::KeyframesStops,
+            LimitKind::ActiveAnimations,
+            LimitKind::ShadowBlurPx,
+            LimitKind::MutationObservers,
+            LimitKind::MutationRecords,
         ];
         for kind in kinds {
             assert!(!kind.as_str().is_empty());
             assert_eq!(kind.to_string(), kind.as_str());
         }
+    }
+
+    #[test]
+    fn milestone10_keyframes_shadows_and_mutation_observer_limits_match_contract() {
+        let def = ResourceLimits::default();
+        assert_eq!(def.max_keyframes_rules, 64);
+        assert_eq!(def.max_keyframes_stops, 16);
+        assert_eq!(def.max_active_animations, 128);
+        assert_eq!(def.max_shadow_blur_px, 64);
+        assert_eq!(def.max_mutation_observers, 32);
+        assert_eq!(def.max_mutation_records, 256);
+
+        let strict = ResourceLimits::strict_for_tests();
+        assert_eq!(strict.max_keyframes_rules, 8);
+        assert_eq!(strict.max_keyframes_stops, 4);
+        assert_eq!(strict.max_active_animations, 16);
+        assert_eq!(strict.max_shadow_blur_px, 16);
+        assert_eq!(strict.max_mutation_observers, 8);
+        assert_eq!(strict.max_mutation_records, 32);
     }
 
     #[test]

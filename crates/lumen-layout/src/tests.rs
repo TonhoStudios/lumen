@@ -4,8 +4,9 @@ use std::collections::HashMap;
 use std::fs;
 
 use lumen_css::{
-    AlignItems, AutoEdges, BoxSizing, ColorRgba, ComputedStyle, CornerRadii, Dimension, Display,
-    Edges, FlexDirection, FlexWrap, GridTrackSize, JustifyContent, Overflow, Position, TextAlign,
+    AlignItems, AutoEdges, BoxShadowSpec, BoxSizing, ColorRgba, ComputedStyle, CornerRadii,
+    CssTransform2D, Dimension, Display, Edges, FlexDirection, FlexWrap, GridTrackSize,
+    JustifyContent, Overflow, Position, TextAlign, TextShadowSpec,
 };
 use lumen_display::{Color, DisplayItem, Rect};
 use lumen_dom::{Document, NodeId};
@@ -3792,4 +3793,517 @@ fn css_transform_2d_updates_box_geometry_and_shifts_child_subtrees() {
                 && approx_eq(rect.width, 240.0)
                 && approx_eq(rect.height, 105.0)
     )));
+}
+
+#[test]
+fn box_shadow_sharp_offset_spread_radii_and_paint_order() {
+    let limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+    let mut b = TestBuilder::new(limits);
+    let root = b.root();
+
+    let html = b.elem(root, "html", block_style());
+    // Body matching canvas_bg with box-shadow must NOT skip its own FillRect.
+    let body = b.elem(
+        html,
+        "body",
+        ComputedStyle {
+            background_color: ColorRgba::WHITE,
+            box_shadow: Some(BoxShadowSpec {
+                offset_x: 0.0,
+                offset_y: 2.0,
+                blur_radius: 0.0,
+                spread_radius: 0.0,
+                color: ColorRgba::rgba(0, 0, 0, 128),
+                inset: false,
+            }),
+            ..block_style()
+        },
+    );
+
+    let card = b.elem(
+        body,
+        "div",
+        ComputedStyle {
+            margin: AutoEdges {
+                top: Dimension::Px(30.0),
+                right: Dimension::Px(0.0),
+                bottom: Dimension::Px(0.0),
+                left: Dimension::Px(20.0),
+            },
+            width: Dimension::Px(100.0),
+            height: Dimension::Px(50.0),
+            background_color: ColorRgba::rgb(255, 0, 0),
+            border_radius: CornerRadii {
+                top_left: 4.0,
+                top_right: 0.0,
+                bottom_right: 8.0,
+                bottom_left: 0.0,
+            },
+            transform: CssTransform2D {
+                translate_x: 10.0,
+                translate_y: 5.0,
+                scale_x: 1.0,
+                scale_y: 1.0,
+            },
+            box_shadow: Some(BoxShadowSpec {
+                offset_x: 6.0,
+                offset_y: -4.0,
+                blur_radius: 0.0,
+                spread_radius: 5.0,
+                color: ColorRgba::rgba(10, 20, 30, 200),
+                inset: false,
+            }),
+            ..block_style()
+        },
+    );
+
+    // Inset and transparent shadows must not emit outer FillRects.
+    let _inset = b.elem(
+        body,
+        "div",
+        ComputedStyle {
+            width: Dimension::Px(40.0),
+            height: Dimension::Px(20.0),
+            box_shadow: Some(BoxShadowSpec {
+                offset_x: 2.0,
+                offset_y: 2.0,
+                blur_radius: 0.0,
+                spread_radius: 2.0,
+                color: ColorRgba::rgba(40, 50, 60, 255),
+                inset: true,
+            }),
+            ..block_style()
+        },
+    );
+    let _transparent = b.elem(
+        body,
+        "div",
+        ComputedStyle {
+            width: Dimension::Px(40.0),
+            height: Dimension::Px(20.0),
+            box_shadow: Some(BoxShadowSpec {
+                offset_x: 2.0,
+                offset_y: 2.0,
+                blur_radius: 0.0,
+                spread_radius: 2.0,
+                color: ColorRgba::rgba(70, 80, 90, 0),
+                inset: false,
+            }),
+            ..block_style()
+        },
+    );
+
+    let scroll = ViewportScroll {
+        scroll_x: 5.0,
+        scroll_y: 2.0,
+    };
+    let (tree, dl) = layout_with_images_and_scroll(
+        &b.doc,
+        &b.styles,
+        &font,
+        &HashMap::new(),
+        400,
+        400,
+        scroll,
+        &limits,
+    )
+    .expect("sharp box-shadow layout succeeds");
+
+    let card_r = tree.find_by_node(card).unwrap().geometry.border_rect;
+    assert!(approx_eq(card_r.x, 30.0));
+    assert!(approx_eq(card_r.y, 35.0));
+
+    let shadow_pos = dl
+        .items
+        .iter()
+        .position(|it| {
+            matches!(
+                it,
+                DisplayItem::FillRect { color, .. } if *color == Color::rgba(10, 20, 30, 200)
+            )
+        })
+        .expect("sharp box-shadow FillRect emitted");
+    let bg_pos = dl
+        .items
+        .iter()
+        .position(|it| {
+            matches!(
+                it,
+                DisplayItem::FillRect { color, .. } if *color == Color::rgba(255, 0, 0, 255)
+            )
+        })
+        .expect("card background FillRect emitted");
+    assert!(
+        shadow_pos < bg_pos,
+        "box-shadow must be painted before background fill"
+    );
+
+    match &dl.items[shadow_pos] {
+        DisplayItem::FillRect { rect, radii, .. } => {
+            // (30 - 5) + 6 - 5 = 26.0, (35 - 2) - 4 - 5 = 24.0
+            assert!(approx_eq(rect.x, 26.0));
+            assert!(approx_eq(rect.y, 24.0));
+            assert!(approx_eq(rect.width, 110.0));
+            assert!(approx_eq(rect.height, 60.0));
+            assert!(approx_eq(radii.top_left, 9.0));
+            assert!(approx_eq(radii.top_right, 0.0));
+            assert!(approx_eq(radii.bottom_right, 13.0));
+            assert!(approx_eq(radii.bottom_left, 0.0));
+        }
+        other => panic!("unexpected display item: {other:?}"),
+    }
+
+    // Body background FillRect was NOT omitted because body has box_shadow.
+    assert!(dl.items.iter().any(|it| matches!(
+        it,
+        DisplayItem::FillRect { color, .. } if *color == Color::WHITE
+    )));
+    assert!(!dl.items.iter().any(|it| matches!(
+        it,
+        DisplayItem::FillRect { color, .. }
+            if *color == Color::rgba(40, 50, 60, 255) || *color == Color::rgba(70, 80, 90, 0)
+    )));
+}
+
+#[test]
+fn box_shadow_blurred_soft_rgba_and_scroll_consistency() {
+    let limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+    let mut b = TestBuilder::new(limits);
+    let root = b.root();
+
+    let card = b.elem(
+        root,
+        "div",
+        ComputedStyle {
+            margin: AutoEdges {
+                top: Dimension::Px(50.0),
+                right: Dimension::Px(0.0),
+                bottom: Dimension::Px(0.0),
+                left: Dimension::Px(50.0),
+            },
+            width: Dimension::Px(40.0),
+            height: Dimension::Px(30.0),
+            background_color: ColorRgba::rgb(250, 250, 250),
+            border_radius: CornerRadii::all(6.0),
+            box_shadow: Some(BoxShadowSpec {
+                offset_x: 4.0,
+                offset_y: 6.0,
+                blur_radius: 10.0,
+                spread_radius: 2.0,
+                color: ColorRgba::rgba(20, 40, 80, 200),
+                inset: false,
+            }),
+            ..block_style()
+        },
+    );
+
+    let scroll = ViewportScroll {
+        scroll_x: 10.0,
+        scroll_y: 12.0,
+    };
+    let (_tree, dl) = layout_with_images_and_scroll(
+        &b.doc,
+        &b.styles,
+        &font,
+        &HashMap::new(),
+        400,
+        400,
+        scroll,
+        &limits,
+    )
+    .expect("blurred box-shadow layout succeeds");
+    let _ = card;
+
+    let img_pos = dl
+        .items
+        .iter()
+        .position(|it| matches!(it, DisplayItem::DrawImage { .. }))
+        .expect("blurred box-shadow DrawImage emitted");
+    let bg_pos = dl
+        .items
+        .iter()
+        .position(|it| {
+            matches!(
+                it,
+                DisplayItem::FillRect { color, .. } if *color == Color::rgba(250, 250, 250, 255)
+            )
+        })
+        .expect("card background FillRect emitted");
+    assert!(img_pos < bg_pos);
+
+    let (rect, width, height, pixels) = match &dl.items[img_pos] {
+        DisplayItem::DrawImage {
+            rect,
+            width,
+            height,
+            rgba_pixels,
+        } => (*rect, *width, *height, rgba_pixels),
+        other => panic!("unexpected display item: {other:?}"),
+    };
+    // Spread rect in page space: (50 + 4 - 2, 50 + 6 - 2, 44, 34) = (52, 54, 44, 34).
+    // Expanded by blur=10 -> (42, 44, 64, 54); minus scroll (10, 12) -> (32, 32, 64, 54).
+    assert_eq!((width, height), (64, 54));
+    assert!(approx_eq(rect.x, 32.0));
+    assert!(approx_eq(rect.y, 32.0));
+    assert!(approx_eq(rect.width, 64.0));
+    assert!(approx_eq(rect.height, 54.0));
+
+    // Inside spread rect -> full shadow alpha
+    assert_eq!(rgba_pixel_at(pixels, width, 32, 27), [20, 40, 80, 200]);
+    // Outside straight left edge at x=5.5 (distance = 10.0 - 5.5 = 4.5, falloff = 0.55)
+    let edge_px = rgba_pixel_at(pixels, width, 5, 27);
+    assert_eq!(&edge_px[0..3], &[20, 40, 80]);
+    assert_eq!(edge_px[3], 61);
+    // Far outer corner -> transparent
+    assert_eq!(rgba_pixel_at(pixels, width, 0, 0), [20, 40, 80, 0]);
+}
+
+#[test]
+fn text_shadow_sharp_and_blurred_clusters() {
+    let limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+
+    // 1. Sharp text-shadow
+    {
+        let mut b = TestBuilder::new(limits);
+        let p = b.elem(
+            b.root(),
+            "p",
+            ComputedStyle {
+                color: ColorRgba::rgb(255, 255, 255),
+                transform: CssTransform2D {
+                    translate_x: 15.0,
+                    translate_y: 20.0,
+                    scale_x: 1.0,
+                    scale_y: 1.0,
+                },
+                text_shadow: Some(TextShadowSpec {
+                    offset_x: 3.0,
+                    offset_y: 4.0,
+                    blur_radius: 0.0,
+                    color: ColorRgba::rgba(50, 60, 70, 220),
+                }),
+                ..block_style()
+            },
+        );
+        b.text(p, "Hi");
+
+        let (_tree, dl) =
+            layout_and_build_display_list(&b.doc, &b.styles, &font, 400, 300, &limits)
+                .expect("sharp text-shadow layout succeeds");
+
+        let runs: Vec<(u32, u32, Color)> = dl
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                DisplayItem::DrawGlyphRun {
+                    glyph_start,
+                    glyph_count,
+                    color,
+                } => Some((*glyph_start, *glyph_count, *color)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].2, Color::rgba(50, 60, 70, 220));
+        assert_eq!(runs[1].2, Color::rgba(255, 255, 255, 255));
+        assert_eq!(runs[0].1, 2);
+        assert_eq!(runs[1].1, 2);
+
+        let shadow_g = &dl.glyphs[runs[0].0 as usize];
+        let main_g = &dl.glyphs[runs[1].0 as usize];
+        assert!(approx_eq(shadow_g.x - main_g.x, 3.0));
+        assert!(approx_eq(shadow_g.y - main_g.y, 4.0));
+    }
+
+    // 2. Blurred text-shadow (5-tap soft cluster)
+    {
+        let mut b = TestBuilder::new(limits);
+        let p = b.elem(
+            b.root(),
+            "p",
+            ComputedStyle {
+                color: ColorRgba::rgb(10, 10, 10),
+                text_shadow: Some(TextShadowSpec {
+                    offset_x: 2.0,
+                    offset_y: 5.0,
+                    blur_radius: 8.0,
+                    color: ColorRgba::rgba(0, 0, 0, 210),
+                }),
+                ..block_style()
+            },
+        );
+        b.text(p, "A");
+
+        let (_tree, dl) =
+            layout_and_build_display_list(&b.doc, &b.styles, &font, 400, 300, &limits)
+                .expect("blurred text-shadow layout succeeds");
+
+        let runs: Vec<(u32, u32, Color)> = dl
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                DisplayItem::DrawGlyphRun {
+                    glyph_start,
+                    glyph_count,
+                    color,
+                } => Some((*glyph_start, *glyph_count, *color)),
+                _ => None,
+            })
+            .collect();
+        // 5 shadow taps + 1 main run
+        assert_eq!(runs.len(), 6);
+        let expected_tap_color = Color::rgba(0, 0, 0, 60);
+        for run in &runs[..5] {
+            assert_eq!(run.2, expected_tap_color);
+            assert_eq!(run.1, 1);
+        }
+        assert_eq!(runs[5].2, Color::rgba(10, 10, 10, 255));
+
+        let main_g = &dl.glyphs[runs[5].0 as usize];
+        let tap_offsets: Vec<(f32, f32)> = runs[..5]
+            .iter()
+            .map(|r| {
+                let g = &dl.glyphs[r.0 as usize];
+                (g.x - main_g.x, g.y - main_g.y)
+            })
+            .collect();
+        // r = (8.0 * 0.5).max(1.0) = 4.0 around (2.0, 5.0)
+        let expected = [(2.0, 5.0), (-2.0, 5.0), (6.0, 5.0), (2.0, 1.0), (2.0, 9.0)];
+        for ((ax, ay), (ex, ey)) in tap_offsets.iter().zip(expected.iter()) {
+            assert!(approx_eq(*ax, *ex) && approx_eq(*ay, *ey));
+        }
+    }
+}
+
+#[test]
+fn shadow_blur_limit_clamps_and_logs_medium_once_and_degrades_oversized() {
+    let log_scope = ScopedThreadLogDir::new_temp("layout_shadow_blur_limit");
+    let font = Font::builtin_test_font();
+    let limits = ResourceLimits {
+        max_shadow_blur_px: 12,
+        max_image_width: 120,
+        ..ResourceLimits::strict_for_tests()
+    };
+
+    let mut b = TestBuilder::new(limits);
+    let body = b.elem(b.root(), "body", block_style());
+
+    // 1. Box shadow exceeding max_shadow_blur_px (40 -> clamped to 12)
+    b.elem(
+        body,
+        "div",
+        ComputedStyle {
+            width: Dimension::Px(40.0),
+            height: Dimension::Px(20.0),
+            box_shadow: Some(BoxShadowSpec {
+                offset_x: 0.0,
+                offset_y: 0.0,
+                blur_radius: 40.0,
+                spread_radius: 0.0,
+                color: ColorRgba::rgba(0, 0, 0, 180),
+                inset: false,
+            }),
+            ..block_style()
+        },
+    );
+
+    // 2. Text shadow also exceeding max_shadow_blur_px (30 -> clamped to 12 -> r = 6.0)
+    let p = b.elem(
+        body,
+        "p",
+        ComputedStyle {
+            color: ColorRgba::BLACK,
+            text_shadow: Some(TextShadowSpec {
+                offset_x: 0.0,
+                offset_y: 0.0,
+                blur_radius: 30.0,
+                color: ColorRgba::rgba(100, 0, 0, 200),
+            }),
+            ..block_style()
+        },
+    );
+    b.text(p, "X");
+
+    // 3. Non-finite blur/offsets degrade cleanly without panicking
+    b.elem(
+        body,
+        "div",
+        ComputedStyle {
+            width: Dimension::Px(20.0),
+            height: Dimension::Px(10.0),
+            box_shadow: Some(BoxShadowSpec {
+                offset_x: f32::INFINITY,
+                offset_y: f32::NAN,
+                blur_radius: f32::NAN,
+                spread_radius: f32::NEG_INFINITY,
+                color: ColorRgba::rgba(0, 0, 0, 255),
+                inset: false,
+            }),
+            ..block_style()
+        },
+    );
+
+    // 4. Oversized blurred box-shadow rejected by validate_image_dimensions without panic
+    b.elem(
+        body,
+        "div",
+        ComputedStyle {
+            width: Dimension::Px(150.0),
+            height: Dimension::Px(10.0),
+            box_shadow: Some(BoxShadowSpec {
+                offset_x: 0.0,
+                offset_y: 0.0,
+                blur_radius: 4.0,
+                spread_radius: 0.0,
+                color: ColorRgba::rgba(0, 0, 0, 255),
+                inset: false,
+            }),
+            ..block_style()
+        },
+    );
+
+    let (_tree, dl) = layout_and_build_display_list(&b.doc, &b.styles, &font, 400, 400, &limits)
+        .expect("shadow limits degrade cleanly");
+
+    // Clamped box-shadow buffer size: (40 + 2*12, 20 + 2*12) = (64, 44). Oversized 158px skipped.
+    let img_dims: Vec<(u32, u32)> = dl
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            DisplayItem::DrawImage { width, height, .. } => Some((*width, *height)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(img_dims, vec![(64, 44)]);
+
+    // Clamped text-shadow radius: r = (12 * 0.5).max(1.0) = 6.0
+    let glyph_runs: Vec<u32> = dl
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            DisplayItem::DrawGlyphRun { glyph_start, .. } => Some(*glyph_start),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(glyph_runs.len(), 6);
+    let main_g = &dl.glyphs[glyph_runs[5] as usize];
+    let left_tap_g = &dl.glyphs[glyph_runs[1] as usize];
+    assert!(approx_eq(main_g.x - left_tap_g.x, 6.0));
+
+    let medium_log =
+        fs::read_to_string(log_scope.path().join("medium.jsonl")).expect("medium log written");
+    let blur_log_lines: Vec<&str> = medium_log
+        .lines()
+        .filter(|line| line.contains("SHADOW_BLUR_PX"))
+        .collect();
+    assert_eq!(
+        blur_log_lines.len(),
+        1,
+        "SHADOW_BLUR_PX must be logged at most once per PaintCtx"
+    );
+    assert!(blur_log_lines[0].to_ascii_lowercase().contains("layout"));
+    assert!(medium_log.contains("IMAGE_WIDTH"));
 }

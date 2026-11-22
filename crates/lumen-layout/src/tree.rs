@@ -75,6 +75,9 @@ impl<'a> LayoutReadCtx<'a> {
             grid_row_span: 1,
             transform: lumen_css::CssTransform2D::IDENTITY,
             transitions: Vec::new(),
+            box_shadow: None,
+            text_shadow: None,
+            animations: Vec::new(),
         };
         self.styles
             .get(node_id.0 as usize)
@@ -241,6 +244,8 @@ pub(crate) struct PaintStyle {
     pub fixed_to_viewport: bool,
     pub focused: bool,
     pub form_control: Option<FormControlPaint>,
+    pub box_shadow: Option<lumen_css::BoxShadowSpec>,
+    pub text_shadow: Option<lumen_css::TextShadowSpec>,
 }
 
 impl Default for PaintStyle {
@@ -267,6 +272,8 @@ impl Default for PaintStyle {
             fixed_to_viewport: false,
             focused: false,
             form_control: None,
+            box_shadow: None,
+            text_shadow: None,
         }
     }
 }
@@ -389,6 +396,8 @@ impl PaintStyle {
             fixed_to_viewport: style.position == Position::Fixed,
             focused,
             form_control,
+            box_shadow: style.box_shadow,
+            text_shadow: style.text_shadow,
         }
     }
 }

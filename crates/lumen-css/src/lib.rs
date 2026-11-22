@@ -8,7 +8,10 @@ pub mod selectors;
 pub mod types;
 pub mod ua;
 
-pub use cascade::{compute_styles, compute_styles_with_state};
+pub use cascade::{
+    apply_keyframes_at_progress, compute_styles, compute_styles_with_state,
+    evaluate_animation_progress, recompute_styles_for_state_change,
+};
 pub use parser::{
     parse_css_color, parse_inline_declarations, parse_stylesheet, parse_stylesheet_with_media,
 };
@@ -17,9 +20,10 @@ pub use selectors::{
     CompoundSelector, InteractionState, PseudoClass, Selector, SelectorPart,
 };
 pub use types::{
-    AlignItems, AutoEdges, BoxSizing, ColorRgba, ComputedStyle, CornerRadii, CssTransform2D,
-    CssTransitionSpec, Declaration, Dimension, Display, Edges, FlexDirection, FlexWrap,
-    GradientStop, GridTrackSize, JustifyContent, LinearGradient, MediaContext, Overflow, Position,
-    Rule, Specificity, Stylesheet, TextAlign,
+    AlignItems, AnimationDirection, AnimationIterationCount, AutoEdges, BoxShadowSpec, BoxSizing,
+    ColorRgba, ComputedStyle, CornerRadii, CssAnimationSpec, CssTransform2D, CssTransitionSpec,
+    Declaration, Dimension, Display, Edges, FlexDirection, FlexWrap, GradientStop, GridTrackSize,
+    JustifyContent, KeyframeStop, KeyframesRule, LinearGradient, MediaContext, Overflow, Position,
+    Rule, Specificity, Stylesheet, TextAlign, TextShadowSpec,
 };
 pub use ua::{default_ua_stylesheet, DEFAULT_UA_CSS};

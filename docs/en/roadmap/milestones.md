@@ -1,6 +1,6 @@
-# Lumen Roadmap & Milestones (M1–M9)
+# Lumen Roadmap & Milestones (M1–M10)
 
-Lumen progresses through nine tightly scoped milestones. Every milestone preserves the core invariants (`#![forbid(unsafe_code)]` across all content and script crates, explicit `ResourceLimits`, four-tier `lumen-error` logging, CPU -> GPU / Host `DisplayList` separation, and dual Windows/Linux support).
+Lumen progresses through ten tightly scoped milestones. Every milestone preserves the core invariants (`#![forbid(unsafe_code)]` across all content and script crates, explicit `ResourceLimits`, four-tier `lumen-error` logging, CPU -> GPU / Host `DisplayList` separation, and dual Windows/Linux support).
 
 ---
 
@@ -17,6 +17,7 @@ Lumen progresses through nine tightly scoped milestones. Every milestone preserv
 | **M7** (`0.7.0`) | **Delivered** | Tile Compositor, Responsive CSS (`@media` & Custom Properties) & Timers | `OsIpcChannel` | `TileCompositor` (`PaintBackend`) + `lumen-window` | `0` extra ext. deps (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, dirty-region `64x64` tile caching (`max_compositor_tiles`), `var(--*)` + `@media` queries with cycle/budget limits, bounded `setTimeout` / `requestAnimationFrame` event loop, `35/35` WPT cases, Reftest 19 |
 | **M8** (`0.8.0`) | **Delivered** | Canvas 2D, CSS Math & Gradients, `JSON` & Bounded `fetch()` | `OsIpcChannel` | `TileCompositor` + `DrawImage` `<canvas>`/`linear-gradient()` | `0` extra ext. deps (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, `calc()`/`min()`/`max()`/`clamp()`, `<canvas>` 2D (`CanvasSurface`), `JSON.{parse,stringify}`, extended `Math`, offline origin-isolated `fetch()`, `40/40` WPT cases, Reftest 20 |
 | **M9** (`0.9.0`) | **Delivered** | Inline `<svg>`, 2D CSS `transform`/`transition`, Web Storage & DOM Geometry | `OsIpcChannel` | `TileCompositor` + Vector `<svg>` & Transformed Layers | `0` extra ext. deps (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, inline `<svg>` shapes/paths (`max_svg_elements`, `max_svg_path_segments`), 2D `transform` & virtual-clock `transition`, origin-isolated `localStorage`/`sessionStorage`, `getBoundingClientRect()`, `45/45` WPT cases, Reftest 21 |
+| **M10** (`0.10.0`) | **Delivered** | CSS `@keyframes` Animations, Shadows, `URL`/`history` & `MutationObserver` | `OsIpcChannel` | `TileCompositor` + Shadows & Animated Layers | `0` extra ext. deps (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, `@keyframes` + `box-shadow`/`text-shadow` (`max_keyframes_rules`, `max_keyframes_stops`, `max_active_animations`, `max_shadow_blur_px`), `new` / `URL` / `URLSearchParams` / `window.{location,history}` / `MutationObserver` (`max_mutation_observers`, `max_mutation_records`), `50/50` WPT cases, Reftest 22 |
 
 ---
 
@@ -206,4 +207,23 @@ Lumen progresses through nine tightly scoped milestones. Every milestone preserv
 
 - **Strict SVG, Transition & Storage Budgets:** Path segment bombs (`max_svg_path_segments`), excess SVG nodes (`max_svg_elements`), runaway transitions (`max_active_transitions`), and storage floods (`max_storage_entries` / `max_storage_bytes`) fail cleanly via `lumen-error` without panicking or bypassing worker sandboxes.
 - **Deterministic Virtual-Clock Transitions & WPT Parity:** Multi-step transitions advance identically under `tick_timers`, and all `45/45` offline WPT reftest pairs match pixel-for-pixel.
+- **Zero Additional Dependencies & Unchanged `unsafe` Boundary:** `0` new external crates in `Cargo.lock` and `0` new `unsafe` blocks (`15` of `16` crates `#![forbid(unsafe_code)]`).
+
+---
+
+## M10 — CSS `@keyframes` Animations, Shadows, `URL`/`history` & `MutationObserver` (`v0.10.0`)
+
+**Status:** Delivered (`0.10.0`)
+
+### Scope Delivered
+
+- **CSS `@keyframes` & Virtual-Clock `animation` (`lumen-css`, `lumen-layout`, `lumen-limits`, `lumen-engine`):** Added `@keyframes` at-rule parsing and `animation` declarations (`animation-name`, `animation-duration`, `animation-iteration-count`, `animation-direction`) evaluated deterministically along the virtual clock (`tick_timers` / `drive_window`) across `opacity`, `width`, `height`, `background-color`, `color`, 2D `transform`, `box-shadow`, and `text-shadow`, bounded by `max_keyframes_rules` (`64` default / `8` strict), `max_keyframes_stops` (`16` / `4`), and `max_active_animations` (`128` / `16`).
+- **Visual Shadows (`lumen-css`, `lumen-layout`, `lumen-display`, `lumen-raster-cpu`, `lumen-limits`):** Added `box-shadow` (spread and blur) and `text-shadow` (blur) parsing, layout emission, `DisplayList` primitives, and deterministic CPU rasterization with blur radii bounded by `max_shadow_blur_px` (`64` px / `16` px).
+- **`new` Constructors, `URL`/`history` & Bounded `MutationObserver` (`lumen-script`, `lumen-dom`, `lumen-engine`, `lumen-limits`, `lumen-error`):** Added JavaScript `new` constructor syntax, `URL` & `URLSearchParams`, `window` (`innerWidth`, `innerHeight`, `location`, `history` with `pushState`/`replaceState`/`back`/`forward` enforcing same-origin guards via `HISTORY_ORIGIN_DENIED` and URL validation via `INVALID_URL` under `Subsystem::Script`), and bounded `MutationObserver` (`observe`, `disconnect`, `takeRecords`) microtask delivery capped by `max_mutation_observers` (`32` / `8`) and `max_mutation_records` (`256` / `32`).
+- **WPT & Adversarial Verification Expansion:** Added the `animations-shadows-dom` area (`css/animations-shadows-dom`), raising total WPT conformance to `50/50` cases across `10` specification areas, alongside Reftest 22 and the 14th fuzz smoke test.
+
+### Acceptance Criteria & Guarantees
+
+- **Strict Animation, Shadow, Origin & Observer Budgets:** Runaway `@keyframes` declarations (`KEYFRAMES_RULES` / `KEYFRAMES_STOPS`), active animation floods (`ACTIVE_ANIMATIONS`), excessive shadow blurs (`SHADOW_BLUR_PX`), observer/record overflows (`MUTATION_OBSERVERS` / `MUTATION_RECORDS`), malformed URLs (`INVALID_URL`), and cross-origin `history` mutations (`HISTORY_ORIGIN_DENIED`) fail cleanly via `lumen-error` without panicking or leaking cross-origin state.
+- **Deterministic Virtual-Clock Animations, Microtasks & WPT Parity:** Multi-frame `@keyframes` animations advance identically under `tick_timers` / `drive_window`, `MutationObserver` microtasks flush deterministically before layout, and all `50/50` offline WPT reftest pairs match pixel-for-pixel across `10` areas with worker parity.
 - **Zero Additional Dependencies & Unchanged `unsafe` Boundary:** `0` new external crates in `Cargo.lock` and `0` new `unsafe` blocks (`15` of `16` crates `#![forbid(unsafe_code)]`).

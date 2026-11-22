@@ -1,0 +1,50 @@
+<!doctype html>
+<html>
+<head>
+  <style>
+    html, body { margin: 0; padding: 0; background-color: #ffffff; }
+    #mo-box { width: 20px; height: 40px; background-color: #dc2626; }
+    #hist-box { width: 20px; height: 40px; margin-top: 10px; background-color: #dc2626; }
+    #target { width: 10px; height: 10px; }
+  </style>
+</head>
+<body>
+  <div id="mo-box"></div>
+  <div id="hist-box"></div>
+  <div id="target"></div>
+  <script>
+    const target = document.getElementById("target");
+    const moBox = document.getElementById("mo-box");
+    const observer = new MutationObserver((records) => {
+      if (
+        records.length >= 2 &&
+        records[0].type === "attributes" &&
+        records[1].type === "childList"
+      ) {
+        moBox.style.width = "140px";
+        moBox.style.backgroundColor = "#16a34a";
+      }
+    });
+    observer.observe(target, { attributes: true, childList: true });
+    target.setAttribute("data-ready", "yes");
+    target.appendChild(document.createElement("span"));
+
+    history.pushState({ step: 2 }, "", "/shop/items?sort=asc#list");
+    const pushedOk =
+      window.location.pathname === "/shop/items" &&
+      window.location.search === "?sort=asc" &&
+      window.location.hash === "#list" &&
+      history.state.step === 2;
+    history.replaceState({ step: 3 }, "", "/checkout#pay");
+    const replacedOk =
+      window.location.pathname === "/checkout" &&
+      window.location.hash === "#pay" &&
+      history.state.step === 3;
+    if (pushedOk && replacedOk) {
+      const hb = document.getElementById("hist-box");
+      hb.style.width = "180px";
+      hb.style.backgroundColor = "#2563eb";
+    }
+  </script>
+</body>
+</html>

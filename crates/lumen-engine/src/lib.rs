@@ -13,11 +13,12 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use lumen_css::{
-    compute_styles_with_state, parse_stylesheet_with_media, ComputedStyle,
-    InteractionState as CssInteractionState, MediaContext, Stylesheet,
+    apply_keyframes_at_progress, compute_styles_with_state, evaluate_animation_progress,
+    parse_stylesheet_with_media, ComputedStyle, InteractionState as CssInteractionState,
+    KeyframesRule, MediaContext, Stylesheet,
 };
 use lumen_display::{DisplayList, Framebuffer, PaintBackend};
-use lumen_dom::{Document, StylesheetSource};
+use lumen_dom::{Document, NodeId, NodeKind, StylesheetSource};
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_font::Font;
 use lumen_html::parse_html;
@@ -25,7 +26,8 @@ use lumen_ipc::{os_ipc_pair, ContentToHost, HostToContent, IpcChannel, OsIpcChan
 use lumen_layout::{
     layout_with_state, LayoutImage, LayoutInteractionState, LayoutTree, ViewportScroll,
 };
-use lumen_limits::ResourceLimits;
+use lumen_limits::{check_limit, LimitKind, ResourceLimits};
+use lumen_net::{ParsedUrl, UrlScheme};
 use lumen_raster_cpu::{encode_png, CpuRasterizer};
 
 pub use lumen_css::MediaContext as CssMediaContext;
@@ -147,9 +149,35 @@ pub(crate) fn render_document_pipeline(
     options: &RenderOptions,
     include_png: bool,
 ) -> Result<(RenderOutput, Document), LumenError> {
+    render_document_pipeline_with_origin_and_location(
+        html,
+        external_stylesheets,
+        images,
+        extra_warnings,
+        scroll,
+        None,
+        None,
+        options,
+        include_png,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_document_pipeline_with_origin_and_location(
+    html: &str,
+    external_stylesheets: &HashMap<String, String>,
+    images: &HashMap<String, LayoutImage>,
+    extra_warnings: &[LumenError],
+    scroll: ViewportScroll,
+    origin: Option<&str>,
+    location_href: Option<&str>,
+    options: &RenderOptions,
+    include_png: bool,
+) -> Result<(RenderOutput, Document), LumenError> {
     let css_state = CssInteractionState::default();
     let layout_state = LayoutInteractionState::default();
-    let (output, doc, _ctx) = render_document_pipeline_with_state(
+    let mut rasterizer = CpuRasterizer::new();
+    let res = render_document_pipeline_with_backend_and_storage(
         html,
         external_stylesheets,
         images,
@@ -157,10 +185,14 @@ pub(crate) fn render_document_pipeline(
         scroll,
         &css_state,
         &layout_state,
+        origin,
+        location_href,
+        None,
         options,
         include_png,
+        &mut rasterizer,
     )?;
-    Ok((output, doc))
+    Ok((res.output, res.document))
 }
 
 fn validate_render_options(options: &RenderOptions) -> Result<(), LumenError> {
@@ -267,7 +299,7 @@ pub(crate) fn precompute_layout_rects_if_needed(
     }
 
     let mut ignored_warnings = Vec::new();
-    let (styles, _stylesheets) = compute_document_styles(
+    let (mut styles, stylesheets) = compute_document_styles(
         doc,
         None,
         external_stylesheets,
@@ -277,6 +309,18 @@ pub(crate) fn precompute_layout_rects_if_needed(
         limits,
         &mut ignored_warnings,
     )?;
+    if !stylesheets.iter().all(|s| s.keyframes.is_empty())
+        && styles.iter().any(|s| !s.animations.is_empty())
+    {
+        let keyframes_by_name = collect_keyframes_by_name(&stylesheets);
+        apply_initial_keyframes_in_place(
+            doc,
+            &mut styles,
+            &keyframes_by_name,
+            limits,
+            &mut ignored_warnings,
+        );
+    }
     let font = cached_builtin_font();
     let (pre_layout, _dl) = layout_with_state(
         doc,
@@ -293,24 +337,165 @@ pub(crate) fn precompute_layout_rects_if_needed(
     Ok(())
 }
 
-fn execute_document_scripts_with_storage(
+pub(crate) fn location_href_for_url(base_url: Option<&ParsedUrl>) -> &str {
+    match base_url {
+        Some(url) if matches!(url.scheme(), UrlScheme::Http | UrlScheme::Https) => url.as_str(),
+        _ => "local://document/",
+    }
+}
+
+pub(crate) fn origin_for_url(base_url: Option<&ParsedUrl>) -> String {
+    let Some(url) = base_url else {
+        return "local://document".to_string();
+    };
+    match url.scheme() {
+        UrlScheme::Http | UrlScheme::Https => {
+            match (url.effective_port(), url.scheme().default_port()) {
+                (Some(port), Some(default_port)) if port != default_port => {
+                    format!("{}://{}:{port}", url.scheme().as_str(), url.host())
+                }
+                _ => format!("{}://{}", url.scheme().as_str(), url.host()),
+            }
+        }
+        UrlScheme::File => "local://document".to_string(),
+    }
+}
+
+pub(crate) fn collect_keyframes_by_name(
+    stylesheets: &[Stylesheet],
+) -> HashMap<String, KeyframesRule> {
+    let mut map = HashMap::new();
+    for sheet in stylesheets {
+        for rule in &sheet.keyframes {
+            map.insert(rule.name.clone(), rule.clone());
+        }
+    }
+    map
+}
+
+pub(crate) fn root_element_font_size(doc: &Document, styles: &[ComputedStyle]) -> f32 {
+    for id in doc.descendants(doc.root()) {
+        if doc
+            .tag_name(id)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case("html"))
+        {
+            if let Some(style) = styles.get(id.0 as usize) {
+                return style.font_size;
+            }
+            break;
+        }
+    }
+    16.0
+}
+
+pub(crate) fn propagate_text_animation_styles(
+    doc: &Document,
+    styles: &mut [ComputedStyle],
+    node_id: NodeId,
+) {
+    let Some(parent_style) = styles.get(node_id.0 as usize) else {
+        return;
+    };
+    let animated_color = parent_style.color;
+    let animated_text_shadow = parent_style.text_shadow;
+    for child_id in doc.children(node_id) {
+        if matches!(doc.node(child_id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
+            if let Some(child_style) = styles.get_mut(child_id.0 as usize) {
+                child_style.color = animated_color;
+                child_style.text_shadow = animated_text_shadow;
+            }
+        }
+    }
+}
+
+pub(crate) fn apply_initial_keyframes_in_place(
+    doc: &Document,
+    styles: &mut [ComputedStyle],
+    keyframes_by_name: &HashMap<String, KeyframesRule>,
+    limits: &ResourceLimits,
+    warnings: &mut Vec<LumenError>,
+) {
+    if keyframes_by_name.is_empty() || !styles.iter().any(|s| !s.animations.is_empty()) {
+        return;
+    }
+    let root_font_size = root_element_font_size(doc, styles);
+    let mut active_count = 0usize;
+    let mut limit_logged = false;
+
+    for node_id in doc.descendants(doc.root()) {
+        let idx = node_id.0 as usize;
+        let specs = match styles.get(idx) {
+            Some(s) if !s.animations.is_empty() => s.animations.clone(),
+            _ => continue,
+        };
+        let mut updated_node = false;
+        for spec in &specs {
+            let Some(rule) = keyframes_by_name.get(&spec.name) else {
+                continue;
+            };
+            let Some((progress, finished)) = evaluate_animation_progress(spec, 0) else {
+                continue;
+            };
+            if !finished {
+                let next_count = active_count.saturating_add(1);
+                if let Err(violation) = check_limit(
+                    LimitKind::ActiveAnimations,
+                    next_count,
+                    limits.max_active_animations,
+                ) {
+                    if !limit_logged {
+                        limit_logged = true;
+                        warnings.push(record(
+                            ErrorTier::Medium,
+                            Subsystem::Engine,
+                            violation.kind.as_str(),
+                            violation.to_string(),
+                        ));
+                    }
+                    continue;
+                }
+                active_count = next_count;
+            }
+            styles[idx] =
+                apply_keyframes_at_progress(&styles[idx], rule, progress, root_font_size, limits);
+            updated_node = true;
+        }
+        if updated_node {
+            propagate_text_animation_styles(doc, styles, node_id);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_document_scripts_with_context(
     doc: &mut Document,
+    may_have_scripts: bool,
+    vp_width: u32,
+    vp_height: u32,
+    location_href: &str,
     origin: Option<&str>,
     local_storage: Option<&HashMap<String, Vec<(String, String)>>>,
     limits: &ResourceLimits,
 ) -> (ScriptContext, Vec<LumenError>) {
-    if origin.is_none() && local_storage.is_none() {
-        return lumen_script::execute_document_scripts(doc, limits);
-    }
-
-    let scripts = doc.collect_script_texts();
     let mut ctx = ScriptContext::new(*limits);
+    if !may_have_scripts {
+        if let Some(orig) = origin {
+            ctx.set_origin(orig);
+        }
+        if let Some(snap) = local_storage {
+            ctx.set_local_storage_snapshot(snap.clone());
+        }
+        return (ctx, Vec::new());
+    }
+    ctx.set_viewport_size(vp_width, vp_height);
+    ctx.set_location_href(location_href);
     if let Some(orig) = origin {
         ctx.set_origin(orig);
     }
     if let Some(snap) = local_storage {
         ctx.set_local_storage_snapshot(snap.clone());
     }
+    let scripts = doc.collect_script_texts();
     if scripts.is_empty() {
         return (ctx, Vec::new());
     }
@@ -414,69 +599,12 @@ fn finalize_render_output_with_backend<B: PaintBackend>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn render_document_pipeline_with_state(
-    html: &str,
-    external_stylesheets: &HashMap<String, String>,
-    images: &HashMap<String, LayoutImage>,
-    extra_warnings: &[LumenError],
-    scroll: ViewportScroll,
-    css_state: &CssInteractionState,
-    layout_state: &LayoutInteractionState,
-    options: &RenderOptions,
-    include_png: bool,
-) -> Result<(RenderOutput, Document, ScriptContext), LumenError> {
-    let mut rasterizer = CpuRasterizer::new();
-    render_document_pipeline_with_backend(
-        html,
-        external_stylesheets,
-        images,
-        extra_warnings,
-        scroll,
-        css_state,
-        layout_state,
-        options,
-        include_png,
-        &mut rasterizer,
-    )
-}
-
 pub(crate) struct PipelineRenderResult {
     pub output: RenderOutput,
     pub document: Document,
     pub script_ctx: ScriptContext,
     pub styles: Vec<ComputedStyle>,
     pub stylesheets: Vec<Stylesheet>,
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn render_document_pipeline_with_backend<B: PaintBackend>(
-    html: &str,
-    external_stylesheets: &HashMap<String, String>,
-    images: &HashMap<String, LayoutImage>,
-    extra_warnings: &[LumenError],
-    scroll: ViewportScroll,
-    css_state: &CssInteractionState,
-    layout_state: &LayoutInteractionState,
-    options: &RenderOptions,
-    include_png: bool,
-    backend: &mut B,
-) -> Result<(RenderOutput, Document, ScriptContext), LumenError> {
-    let res = render_document_pipeline_with_backend_and_storage(
-        html,
-        external_stylesheets,
-        images,
-        extra_warnings,
-        scroll,
-        css_state,
-        layout_state,
-        None,
-        None,
-        options,
-        include_png,
-        backend,
-    )?;
-    Ok((res.output, res.document, res.script_ctx))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -489,6 +617,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage<B: PaintBackend>
     css_state: &CssInteractionState,
     layout_state: &LayoutInteractionState,
     origin: Option<&str>,
+    location_href: Option<&str>,
     local_storage: Option<&HashMap<String, Vec<(String, String)>>>,
     options: &RenderOptions,
     include_png: bool,
@@ -525,20 +654,31 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage<B: PaintBackend>
             let mut warnings = html_out.warnings;
             warnings.extend(extra_warnings.iter().cloned());
 
-            precompute_layout_rects_if_needed(
+            let may_have_scripts = doc_html
+                .as_bytes()
+                .windows(7)
+                .any(|w| w.eq_ignore_ascii_case(b"<script"));
+            if may_have_scripts {
+                precompute_layout_rects_if_needed(
+                    &mut html_out.document,
+                    external_stylesheets,
+                    images,
+                    scroll,
+                    css_state,
+                    layout_state,
+                    vp_width,
+                    vp_height,
+                    &options.limits,
+                )?;
+            }
+
+            let effective_href = location_href.unwrap_or("local://document/");
+            let (mut script_ctx, script_warnings) = execute_document_scripts_with_context(
                 &mut html_out.document,
-                external_stylesheets,
-                images,
-                scroll,
-                css_state,
-                layout_state,
+                may_have_scripts,
                 vp_width,
                 vp_height,
-                &options.limits,
-            )?;
-
-            let (mut script_ctx, script_warnings) = execute_document_scripts_with_storage(
-                &mut html_out.document,
+                effective_href,
                 origin,
                 local_storage,
                 &options.limits,
@@ -560,9 +700,27 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage<B: PaintBackend>
                 &mut warnings,
             )?;
 
+            let initial_animated_styles = if stylesheets.iter().all(|s| s.keyframes.is_empty())
+                || !styles.iter().any(|s| !s.animations.is_empty())
+            {
+                None
+            } else {
+                let keyframes_by_name = collect_keyframes_by_name(&stylesheets);
+                let mut animated = styles.clone();
+                apply_initial_keyframes_in_place(
+                    &html_out.document,
+                    &mut animated,
+                    &keyframes_by_name,
+                    &options.limits,
+                    &mut warnings,
+                );
+                Some(animated)
+            };
+            let layout_styles = initial_animated_styles.as_deref().unwrap_or(&styles);
+
             let frame = layout_and_transfer_display_list_with_styles(
                 &html_out.document,
-                &styles,
+                layout_styles,
                 images,
                 warnings,
                 scroll,
@@ -573,7 +731,9 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage<B: PaintBackend>
                 content,
                 host,
             )?;
-            populate_document_layout_rects(&mut html_out.document, &frame.layout_tree);
+            if may_have_scripts || local_storage.is_some() {
+                populate_document_layout_rects(&mut html_out.document, &frame.layout_tree);
+            }
 
             Ok((html_out.document, script_ctx, frame, styles, stylesheets))
         })?;
@@ -674,7 +834,15 @@ pub fn fnv1a_64(bytes: &[u8]) -> u64 {
 }
 
 fn cached_builtin_font() -> &'static Font {
-    TEST_FONT.get_or_init(Font::builtin_test_font)
+    TEST_FONT.get_or_init(|| {
+        let font = Font::builtin_test_font();
+        for size in [12.0_f32, 13.0, 14.0, 16.0, 18.0, 20.0, 24.0] {
+            for b in b' '..=b'~' {
+                let _ = font.rasterize_char(b as char, size);
+            }
+        }
+        font
+    })
 }
 
 #[cfg(test)]

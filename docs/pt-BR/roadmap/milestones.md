@@ -1,6 +1,6 @@
-# Roadmap e Marcos do Lumen (M1–M9)
+# Roadmap e Marcos do Lumen (M1–M10)
 
-O Lumen avança por nove marcos com escopo rigoroso. Todo marco preserva os invariantes centrais (`#![forbid(unsafe_code)]` em todos os crates de conteúdo e scripting, `ResourceLimits` explícitos, log em quatro níveis com `lumen-error`, separação CPU -> GPU / Host via `DisplayList` e suporte duplo a Windows e Linux).
+O Lumen avança por dez marcos com escopo rigoroso. Todo marco preserva os invariantes centrais (`#![forbid(unsafe_code)]` em todos os crates de conteúdo e scripting, `ResourceLimits` explícitos, log em quatro níveis com `lumen-error`, separação CPU -> GPU / Host via `DisplayList` e suporte duplo a Windows e Linux).
 
 ---
 
@@ -17,6 +17,7 @@ O Lumen avança por nove marcos com escopo rigoroso. Todo marco preserva os inva
 | **M7** (`0.7.0`) | **Entregue** | Compositor em Tiles, CSS Responsivo (`@media` e Custom Properties) e Timers | `OsIpcChannel` | `TileCompositor` (`PaintBackend`) + `lumen-window` | `0` deps externas extras (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, cache de tiles `64x64` sujos (`max_compositor_tiles`), `var(--*)` + `@media` com limites de ciclo/orçamento, loop de eventos limitado com `setTimeout` / `requestAnimationFrame`, `35/35` casos WPT, Reftest 19 |
 | **M8** (`0.8.0`) | **Entregue** | Canvas 2D, Matemática e Gradientes CSS, `JSON` e `fetch()` Limitado | `OsIpcChannel` | `TileCompositor` + `DrawImage` `<canvas>`/`linear-gradient()` | `0` deps externas extras (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, `calc()`/`min()`/`max()`/`clamp()`, `<canvas>` 2D (`CanvasSurface`), `JSON.{parse,stringify}`, `Math` estendido, `fetch()` offline isolado por origem, `40/40` casos WPT, Reftest 20 |
 | **M9** (`0.9.0`) | **Entregue** | `<svg>` Inline, `transform`/`transition` CSS 2D, Web Storage e Geometria DOM | `OsIpcChannel` | `TileCompositor` + `<svg>` Vetorial e Camadas Transformadas | `0` deps externas extras (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, formas/caminhos `<svg>` (`max_svg_elements`, `max_svg_path_segments`), `transform` 2D e `transition` no relógio virtual, `localStorage`/`sessionStorage` isolados por origem, `getBoundingClientRect()`, `45/45` casos WPT, Reftest 21 |
+| **M10** (`0.10.0`) | **Entregue** | Animações CSS `@keyframes`, Sombras, `URL`/`history` e `MutationObserver` | `OsIpcChannel` | `TileCompositor` + Sombras e Camadas Animadas | `0` deps externas extras (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, `@keyframes` + `box-shadow`/`text-shadow` (`max_keyframes_rules`, `max_keyframes_stops`, `max_active_animations`, `max_shadow_blur_px`), `new` / `URL` / `URLSearchParams` / `window.{location,history}` / `MutationObserver` (`max_mutation_observers`, `max_mutation_records`), `50/50` casos WPT, Reftest 22 |
 
 ---
 
@@ -206,4 +207,23 @@ O Lumen avança por nove marcos com escopo rigoroso. Todo marco preserva os inva
 
 - **Contenção Estrita de SVG, Transições e Storage:** excessos de segmentos de caminho (`max_svg_path_segments`), elementos SVG (`max_svg_elements`), transições simultâneas (`max_active_transitions`) e entradas/bytes em storage (`max_storage_entries` / `max_storage_bytes`) falham de modo controlado via `lumen-error` sem panics ou escape do sandbox.
 - **Transições Determinísticas por Relógio Virtual e Paridade WPT:** transições em múltiplos passos avançam identicamente sob `tick_timers`, e todos os `45/45` pares offline WPT coincidem pixel a pixel.
+- **Zero Dependências Adicionais e Fronteira `unsafe` Inalterada:** `0` novos crates externos em `Cargo.lock` e `0` novos blocos `unsafe` (`15` de `16` crates com `#![forbid(unsafe_code)]`).
+
+---
+
+## M10 — Animações CSS `@keyframes`, Sombras, `URL`/`history` e `MutationObserver` (`v0.10.0`)
+
+**Status:** Entregue (`0.10.0`)
+
+### Escopo Entregue
+
+- **CSS `@keyframes` e `animation` no Relógio Virtual (`lumen-css`, `lumen-layout`, `lumen-limits`, `lumen-engine`):** adicionada leitura de at-rules `@keyframes` e declarações `animation` (`animation-name`, `animation-duration`, `animation-iteration-count`, `animation-direction`) avaliadas deterministicamente ao longo do relógio virtual (`tick_timers` / `drive_window`) sobre `opacity`, `width`, `height`, `background-color`, `color`, `transform` 2D, `box-shadow` e `text-shadow`, limitadas por `max_keyframes_rules` (`64` padrão / `8` estrito), `max_keyframes_stops` (`16` / `4`) e `max_active_animations` (`128` / `16`).
+- **Sombras Visuais (`lumen-css`, `lumen-layout`, `lumen-display`, `lumen-raster-cpu`, `lumen-limits`):** adicionados parsing, emissão em layout, primitivas na `DisplayList` e rasterização determinística em CPU para `box-shadow` (com spread e blur) e `text-shadow` (com blur), com raio de desfoque limitado por `max_shadow_blur_px` (`64` px / `16` px).
+- **Construtores `new`, `URL`/`history` e `MutationObserver` Limitado (`lumen-script`, `lumen-dom`, `lumen-engine`, `lumen-limits`, `lumen-error`):** adicionados sintaxe de construtor `new` em JavaScript, `URL` e `URLSearchParams`, `window` (`innerWidth`, `innerHeight`, `location`, `history` com `pushState`/`replaceState`/`back`/`forward` impondo proteção de mesma origem via `HISTORY_ORIGIN_DENIED` e validação de URL via `INVALID_URL` em `Subsystem::Script`) e entrega limitada de microtarefas do `MutationObserver` (`observe`, `disconnect`, `takeRecords`) sob os tetos `max_mutation_observers` (`32` / `8`) e `max_mutation_records` (`256` / `32`).
+- **Expansão WPT e Cobertura Adversarial:** adicionada a área `animations-shadows-dom` (`css/animations-shadows-dom`), elevando a conformidade total WPT para `50/50` casos em `10` áreas de especificação, além do Reftest 22 e do 14º teste de fuzz smoke.
+
+### Critérios de Aceitação e Garantias
+
+- **Contenção Estrita de Animações, Sombras, Origem e Observadores:** excesso de declarações `@keyframes` (`KEYFRAMES_RULES` / `KEYFRAMES_STOPS`), enxurradas de animações ativas (`ACTIVE_ANIMATIONS`), desfoques excessivos (`SHADOW_BLUR_PX`), estouros de observadores/registros (`MUTATION_OBSERVERS` / `MUTATION_RECORDS`), URLs inválidas (`INVALID_URL`) e mutações cross-origin em `history` (`HISTORY_ORIGIN_DENIED`) falham de modo controlado via `lumen-error` sem panics nem vazamento de estado entre origens.
+- **Animações Determinísticas no Relógio Virtual, Microtarefas e Paridade WPT:** animações `@keyframes` em múltiplos quadros avançam identicamente sob `tick_timers` / `drive_window`, microtarefas do `MutationObserver` executam deterministicamente antes do layout e todos os `50/50` pares offline WPT coincidem pixel a pixel em `10` áreas com paridade nos workers.
 - **Zero Dependências Adicionais e Fronteira `unsafe` Inalterada:** `0` novos crates externos em `Cargo.lock` e `0` novos blocos `unsafe` (`15` de `16` crates com `#![forbid(unsafe_code)]`).

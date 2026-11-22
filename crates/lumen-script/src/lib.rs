@@ -681,4 +681,626 @@ mod tests {
             ])
         );
     }
+
+    #[test]
+    fn supports_new_operator_url_and_url_search_params() {
+        let log_guard = ScopedThreadLogDir::new_temp("m10_script_url_search_params");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+
+        let res = ctx
+            .eval_script(
+                &mut doc,
+                r##"
+                const obj = { new: 7 };
+                const objLit = { new: 9 };
+                const abs = new URL("https://Example.COM:443/a/b/../c.html?k=1&msg=hello+world%21#top");
+                const portUrl = URL("https://api.example:8443/v1");
+                const dataUrl = new URL("data:text/plain,hello%20world#frag");
+                const relFromBase = new URL("/a?b=1#c", "https://site.example/dir/page.html");
+                const relDefault = new URL("rel.html");
+                const relQuery = new URL("?x=1", "https://site.example/dir/page.html#old");
+                const relHash = new URL("#h", "https://site.example/dir/page.html?keep=1");
+                const chainVal = new window.URL("https://chain.example/p?x=42").searchParams.get("x");
+                const emptySp = new URLSearchParams;
+
+                // Live bidirectional synchronization between URL and URLSearchParams.
+                const live = new URL("https://sync.example/start?a=1&b=2#end");
+                live.searchParams.set("b", "two words");
+                live.searchParams.append("c", "3");
+                live.searchParams.delete("a");
+                const afterSpHref = live.href;
+                const afterSpSearch = live.search;
+
+                live.pathname = "/updated/../final";
+                live.search = "?z=9&z=10";
+                live.hash = "bottom";
+                const afterPropHref = live.href;
+                const spFromProp = live.searchParams.getAll("z");
+                const spSize = live.searchParams.size;
+
+                // Clear searchParams removes '?' from href.
+                live.searchParams.delete("z");
+                const clearedSearch = live.search;
+
+                // Standalone URLSearchParams initializers.
+                const spStr = new URLSearchParams("?q=rust+lang&tag=web&tag=dom%21");
+                const spArr = new URLSearchParams([["k1", "v1"], ["k2", "v2"], ["k1", "v3"]]);
+                const spObj = URLSearchParams({ alpha: "one", beta: 2 });
+
+                [
+                    obj.new + objLit.new,
+                    abs.href,
+                    abs.origin,
+                    abs.protocol,
+                    abs.host,
+                    abs.hostname,
+                    abs.port,
+                    abs.pathname,
+                    abs.search,
+                    abs.hash,
+                    abs.toString(),
+                    abs.searchParams.get("k"),
+                    abs.searchParams.get("msg"),
+                    abs.searchParams.get("missing"),
+                    portUrl.port,
+                    portUrl.host,
+                    dataUrl.protocol,
+                    dataUrl.origin,
+                    dataUrl.pathname,
+                    dataUrl.hash,
+                    relFromBase.href,
+                    relDefault.href,
+                    relQuery.href,
+                    relHash.href,
+                    chainVal,
+                    emptySp.size,
+                    afterSpHref,
+                    afterSpSearch,
+                    afterPropHref,
+                    spFromProp.join(","),
+                    spSize,
+                    clearedSearch,
+                    spStr.get("q"),
+                    spStr.getAll("tag").join("|"),
+                    spStr.has("q"),
+                    spStr.has("none"),
+                    spArr.getAll("k1").join(","),
+                    spObj.toString()
+                ];
+                "##,
+            )
+            .expect("URL and URLSearchParams operations must succeed");
+
+        assert_eq!(
+            res,
+            ScriptValue::Array(vec![
+                ScriptValue::Number(16.0),
+                ScriptValue::String(
+                    "https://example.com/a/c.html?k=1&msg=hello+world%21#top".to_string()
+                ),
+                ScriptValue::String("https://example.com".to_string()),
+                ScriptValue::String("https:".to_string()),
+                ScriptValue::String("example.com".to_string()),
+                ScriptValue::String("example.com".to_string()),
+                ScriptValue::String(String::new()),
+                ScriptValue::String("/a/c.html".to_string()),
+                ScriptValue::String("?k=1&msg=hello+world%21".to_string()),
+                ScriptValue::String("#top".to_string()),
+                ScriptValue::String(
+                    "https://example.com/a/c.html?k=1&msg=hello+world%21#top".to_string()
+                ),
+                ScriptValue::String("1".to_string()),
+                ScriptValue::String("hello world!".to_string()),
+                ScriptValue::Null,
+                ScriptValue::String("8443".to_string()),
+                ScriptValue::String("api.example:8443".to_string()),
+                ScriptValue::String("data:".to_string()),
+                ScriptValue::String("null".to_string()),
+                ScriptValue::String("text/plain,hello%20world".to_string()),
+                ScriptValue::String("#frag".to_string()),
+                ScriptValue::String("https://site.example/a?b=1#c".to_string()),
+                ScriptValue::String("local://document/rel.html".to_string()),
+                ScriptValue::String("https://site.example/dir/page.html?x=1".to_string()),
+                ScriptValue::String("https://site.example/dir/page.html?keep=1#h".to_string()),
+                ScriptValue::String("42".to_string()),
+                ScriptValue::Number(0.0),
+                ScriptValue::String("https://sync.example/start?b=two+words&c=3#end".to_string()),
+                ScriptValue::String("?b=two+words&c=3".to_string()),
+                ScriptValue::String("https://sync.example/final?z=9&z=10#bottom".to_string()),
+                ScriptValue::String("9,10".to_string()),
+                ScriptValue::Number(2.0),
+                ScriptValue::String(String::new()),
+                ScriptValue::String("rust lang".to_string()),
+                ScriptValue::String("web|dom!".to_string()),
+                ScriptValue::Bool(true),
+                ScriptValue::Bool(false),
+                ScriptValue::String("v1,v3".to_string()),
+                ScriptValue::String("alpha=one&beta=2".to_string()),
+            ])
+        );
+
+        // Unsafe and malformed URLs must fail closed with INVALID_URL.
+        for bad in [
+            r#"new URL("javascript:alert(1)")"#,
+            r#"new URL("vbscript:msgbox(1)")"#,
+            r#"new URL("")"#,
+            r#"new URL("https://example.com/\n")"#,
+            r#"new URL("https://")"#,
+            r#"new URL("://broken")"#,
+            r#"new URL("not a valid url")"#,
+            r#"new URL("/a", "javascript:1")"#,
+        ] {
+            let err = ctx
+                .eval_script(&mut doc, bad)
+                .expect_err("unsafe or invalid URL must be rejected");
+            assert_eq!(err.tier, ErrorTier::Medium);
+            assert_eq!(err.subsystem, Subsystem::Script);
+            assert_eq!(err.code, "INVALID_URL", "unexpected code for {bad}");
+        }
+
+        // Enforce max_url_bytes cleanly.
+        let mut tight = limits;
+        tight.max_url_bytes = 32;
+        let mut tight_ctx = ScriptContext::new(tight);
+        let url_len_err = tight_ctx
+            .eval_script(
+                &mut doc,
+                r#"new URL("https://example.com/this/url/is/definitely/too/long")"#,
+            )
+            .expect_err("oversized URL must fail closed");
+        assert_eq!(url_len_err.code, LimitKind::UrlBytes.as_str());
+
+        let base_len_err = tight_ctx
+            .eval_script(
+                &mut doc,
+                r#"new URL("/ok", "https://example.com/this/base/url/is/too/long")"#,
+            )
+            .expect_err("oversized base URL must fail closed");
+        assert_eq!(base_len_err.code, LimitKind::UrlBytes.as_str());
+
+        // Deeply nested `new` chains stay bounded by max_script_call_depth.
+        let deep_new = format!("{}Foo()", "new ".repeat(limits.max_script_call_depth + 4));
+        let depth_err = ctx
+            .eval_script(&mut doc, &deep_new)
+            .expect_err("deep new nesting must hit SCRIPT_CALL_DEPTH");
+        assert_eq!(depth_err.code, LimitKind::ScriptCallDepth.as_str());
+
+        let medium_log = std::fs::read_to_string(log_guard.path().join("medium.jsonl"))
+            .expect("URL errors must be recorded in medium.jsonl");
+        assert!(medium_log.contains("INVALID_URL"));
+        assert!(medium_log.contains("URL_BYTES"));
+    }
+
+    #[test]
+    fn supports_window_location_and_history_navigation() {
+        let log_guard = ScopedThreadLogDir::new_temp("m10_script_window_location_history");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+
+        assert_eq!(ctx.viewport_size(), (800, 600));
+        assert_eq!(ctx.location_href(), "local://document/");
+        assert_eq!(ctx.history_length(), 1);
+        assert_eq!(ctx.history_state(), &ScriptValue::Null);
+
+        ctx.set_viewport_size(1280, 720);
+        assert_eq!(ctx.viewport_size(), (1280, 720));
+        ctx.set_location_href("https://app.example:8443/home?mode=view#top");
+        assert_eq!(
+            ctx.location_href(),
+            "https://app.example:8443/home?mode=view#top"
+        );
+
+        ctx.register_fetch_response("/ping.json", 200, "{\"pong\":1}")
+            .unwrap();
+
+        let res = ctx
+            .eval_script(
+                &mut doc,
+                r##"
+                let timerRan = false;
+                let fetchRes = 0;
+                const tid = window.setTimeout(() => { timerRan = true; }, 0);
+                const rafId = window.requestAnimationFrame(() => {});
+                window.cancelAnimationFrame(rafId);
+                window.fetch("/ping.json").then((r) => { fetchRes = r.json().pong; });
+
+                const initialProps = [
+                    window.innerWidth,
+                    window.innerHeight,
+                    window.document === document,
+                    window.location === location,
+                    window.history === history,
+                    window.URL === URL,
+                    window.URLSearchParams === URLSearchParams,
+                    window.MutationObserver === MutationObserver,
+                    location.href,
+                    location.origin,
+                    location.protocol,
+                    location.host,
+                    location.hostname,
+                    location.port,
+                    location.pathname,
+                    location.search,
+                    location.hash,
+                    location.toString(),
+                    history.length,
+                    history.state
+                ];
+
+                location.hash = "sec2";
+                location.search = "?tab=2";
+                const afterLocAssign = location.href;
+                location.href = "/dashboard?ok=1";
+                const afterHrefAssign = location.href;
+
+                history.pushState({ page: 2 }, "P2", "/p2?x=1");
+                history.pushState({ page: 3 }, "P3", "/p3#end");
+                const len3 = history.length;
+                const s3 = history.state.page;
+
+                history.back();
+                const backHref = location.href;
+                const backState = history.state.page;
+
+                // pushState after back() truncates forward history entry /p3.
+                history.pushState({ page: 4 }, "P4", "/p4");
+                const lenAfterTruncate = history.length;
+                const stateAfterTruncate = history.state.page;
+
+                history.go(-10); // clamps to 0
+                const clampedStartHref = location.href;
+                const clampedStartState = history.state;
+
+                history.go(10); // clamps to last index (2)
+                const clampedEndHref = location.href;
+                const clampedEndState = history.state.page;
+
+                history.back();
+                history.forward();
+                const afterBackForward = location.href;
+
+                history.replaceState({ page: 40 }, "R40", "/p4-replaced");
+                const lenAfterReplace = history.length;
+                const replacedState = history.state.page;
+                const replacedHref = location.href;
+
+                [
+                    [fetchRes, tid > 0],
+                    initialProps,
+                    [
+                        afterLocAssign,
+                        afterHrefAssign,
+                        len3,
+                        s3,
+                        backHref,
+                        backState,
+                        lenAfterTruncate,
+                        stateAfterTruncate,
+                        clampedStartHref,
+                        clampedStartState,
+                        clampedEndHref,
+                        clampedEndState,
+                        afterBackForward,
+                        lenAfterReplace,
+                        replacedState,
+                        replacedHref
+                    ]
+                ];
+                "##,
+            )
+            .expect("window, location, and history flow must succeed");
+
+        assert_eq!(ctx.tick_timers(&mut doc, 0).expect("tick window timer"), 1);
+        assert_eq!(
+            ctx.eval_script(&mut doc, "timerRan").unwrap(),
+            ScriptValue::Bool(true)
+        );
+        assert_eq!(ctx.history_length(), 3);
+        assert_eq!(ctx.location_href(), "https://app.example:8443/p4-replaced");
+        assert_eq!(
+            ctx.history_state(),
+            &ScriptValue::Object(vec![("page".to_string(), ScriptValue::Number(40.0))])
+        );
+
+        assert_eq!(
+            res,
+            ScriptValue::Array(vec![
+                ScriptValue::Array(vec![ScriptValue::Number(1.0), ScriptValue::Bool(true)]),
+                ScriptValue::Array(vec![
+                    ScriptValue::Number(1280.0),
+                    ScriptValue::Number(720.0),
+                    ScriptValue::Bool(true),
+                    ScriptValue::Bool(true),
+                    ScriptValue::Bool(true),
+                    ScriptValue::Bool(true),
+                    ScriptValue::Bool(true),
+                    ScriptValue::Bool(true),
+                    ScriptValue::String("https://app.example:8443/home?mode=view#top".to_string()),
+                    ScriptValue::String("https://app.example:8443".to_string()),
+                    ScriptValue::String("https:".to_string()),
+                    ScriptValue::String("app.example:8443".to_string()),
+                    ScriptValue::String("app.example".to_string()),
+                    ScriptValue::String("8443".to_string()),
+                    ScriptValue::String("/home".to_string()),
+                    ScriptValue::String("?mode=view".to_string()),
+                    ScriptValue::String("#top".to_string()),
+                    ScriptValue::String("https://app.example:8443/home?mode=view#top".to_string()),
+                    ScriptValue::Number(1.0),
+                    ScriptValue::Null,
+                ]),
+                ScriptValue::Array(vec![
+                    ScriptValue::String("https://app.example:8443/home?tab=2#sec2".to_string()),
+                    ScriptValue::String("https://app.example:8443/dashboard?ok=1".to_string()),
+                    ScriptValue::Number(3.0),
+                    ScriptValue::Number(3.0),
+                    ScriptValue::String("https://app.example:8443/p2?x=1".to_string()),
+                    ScriptValue::Number(2.0),
+                    ScriptValue::Number(3.0),
+                    ScriptValue::Number(4.0),
+                    ScriptValue::String("https://app.example:8443/home?mode=view#top".to_string()),
+                    ScriptValue::Null,
+                    ScriptValue::String("https://app.example:8443/p4".to_string()),
+                    ScriptValue::Number(4.0),
+                    ScriptValue::String("https://app.example:8443/p4".to_string()),
+                    ScriptValue::Number(3.0),
+                    ScriptValue::Number(40.0),
+                    ScriptValue::String("https://app.example:8443/p4-replaced".to_string()),
+                ]),
+            ])
+        );
+
+        // Cross-origin location.href and history URLs must be rejected with HISTORY_ORIGIN_DENIED.
+        let loc_denied = ctx
+            .eval_script(&mut doc, r#"location.href = "https://evil.example/phish";"#)
+            .expect_err("cross-origin location.href must be denied");
+        assert_eq!(loc_denied.tier, ErrorTier::Medium);
+        assert_eq!(loc_denied.subsystem, Subsystem::Script);
+        assert_eq!(loc_denied.code, "HISTORY_ORIGIN_DENIED");
+
+        let push_denied = ctx
+            .eval_script(
+                &mut doc,
+                r#"history.pushState({}, "", "https://evil.example/other");"#,
+            )
+            .expect_err("cross-origin pushState must be denied");
+        assert_eq!(push_denied.code, "HISTORY_ORIGIN_DENIED");
+
+        let replace_denied = ctx
+            .eval_script(
+                &mut doc,
+                r#"history.replaceState({}, "", "//evil.example/r");"#,
+            )
+            .expect_err("cross-origin replaceState must be denied");
+        assert_eq!(replace_denied.code, "HISTORY_ORIGIN_DENIED");
+
+        // HistoryEntries limit enforcement.
+        let mut tight_hist = limits;
+        tight_hist.max_history_entries = 2;
+        let mut hist_ctx = ScriptContext::new(tight_hist);
+        hist_ctx
+            .eval_script(&mut doc, r#"history.pushState({ n: 1 }, "", "/one");"#)
+            .expect("second history entry fits within cap of 2");
+        let hist_err = hist_ctx
+            .eval_script(&mut doc, r#"history.pushState({ n: 2 }, "", "/two");"#)
+            .expect_err("third history entry must exceed max_history_entries");
+        assert_eq!(hist_err.code, LimitKind::HistoryEntries.as_str());
+
+        let medium_log = std::fs::read_to_string(log_guard.path().join("medium.jsonl"))
+            .expect("history errors must be recorded in medium.jsonl");
+        assert!(medium_log.contains("HISTORY_ORIGIN_DENIED"));
+        assert!(medium_log.contains("HISTORY_ENTRIES"));
+    }
+
+    #[test]
+    fn supports_mutation_observer_microtask_delivery_and_limits() {
+        let log_guard = ScopedThreadLogDir::new_temp("m10_script_mutation_observer");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+
+        let eval_res = ctx
+            .eval_script(
+                &mut doc,
+                r##"
+                const box = document.getElementById("box");
+                const hero = document.getElementById("hero");
+                const btn = document.getElementById("btn");
+
+                let log = [];
+                let sameObserver = false;
+                const obs = new MutationObserver((records, observerArg) => {
+                    sameObserver = observerArg === obs;
+                    for (let r of records) {
+                        log.push(
+                            r.type + ":" +
+                            (r.target.id || r.target.tagName || "TEXT") + ":" +
+                            String(r.attributeName) + ":" +
+                            r.addedNodes.length + ":" +
+                            r.removedNodes.length
+                        );
+                    }
+                });
+                // Default options (no options arg) -> childList: true, attributes: true.
+                obs.observe(box);
+
+                const subLog = [];
+                const subObs = new MutationObserver((recs) => {
+                    for (let r of recs) {
+                        subLog.push(r.type + ":" + r.target.id + ":" + String(r.attributeName));
+                    }
+                });
+                // { subtree: true } without childList/attributes/characterData defaults to childList + attributes.
+                subObs.observe(hero, { subtree: true });
+
+                const child = document.createElement("span");
+                child.id = "dyn";
+                box.appendChild(child);
+                child.setAttribute("data-temp", "1"); // not observed (subtree is false on box)
+                box.setAttribute("data-role", "panel");
+                box.removeAttribute("data-role");
+                box.classList.add("open");
+                box.classList.toggle("open");
+                box.style.backgroundColor = "#123456";
+                box.dataset.itemCount = "5";
+                box.removeChild(child);
+
+                // Descendant attribute via subtree on hero, plus characterData via explicit option.
+                const subChild = document.createElement("em");
+                subChild.id = "sub-em";
+                hero.appendChild(subChild);
+                subChild.setAttribute("data-sub", "ok");
+
+                const txtObsLog = [];
+                const txtObs = MutationObserver((recs) => {
+                    for (let r of recs) {
+                        txtObsLog.push(r.type + ":" + String(r.attributeName));
+                    }
+                });
+                const tNode = document.createTextNode("hello");
+                hero.appendChild(tNode);
+                txtObs.observe(hero, { childList: true, characterData: true, subtree: true });
+                tNode.textContent = "world";
+                hero.textContent = "final";
+
+                // Test takeRecords drains queue before microtask checkpoint.
+                const takeTarget = document.createElement("div");
+                const takenObsLog = [];
+                const takenObs = new MutationObserver((recs) => {
+                    takenObsLog.push("callback:" + recs.length);
+                });
+                takenObs.observe(takeTarget, { attributes: true });
+                takeTarget.setAttribute("aria-label", "go");
+                const drained = takenObs.takeRecords();
+
+                // Test disconnect discards queued records and stops further ones.
+                const discLog = [];
+                const discObs = new MutationObserver((recs) => {
+                    discLog.push(recs.length);
+                });
+                discObs.observe(btn, { attributes: true });
+                btn.setAttribute("data-disc", "yes");
+                discObs.disconnect();
+                btn.setAttribute("data-disc", "no");
+
+                // Register click + timeout that mutate DOM so dispatch_event & tick_timers flush too.
+                btn.addEventListener("click", () => {
+                    box.setAttribute("data-clicked", "true");
+                });
+                setTimeout(() => {
+                    box.setAttribute("data-timed", "yes");
+                }, 0);
+
+                [drained.length, drained[0].attributeName, discLog.length];
+                "##,
+            )
+            .expect("MutationObserver eval_script must succeed");
+
+        assert_eq!(
+            eval_res,
+            ScriptValue::Array(vec![
+                ScriptValue::Number(1.0),
+                ScriptValue::String("aria-label".to_string()),
+                ScriptValue::Number(0.0),
+            ])
+        );
+
+        let after_eval = ctx
+            .eval_script(
+                &mut doc,
+                "[sameObserver, log.join('|'), subLog.join('|'), txtObsLog.join('|'), takenObsLog.length, discLog.length]",
+            )
+            .expect("inspect microtask results after eval_script");
+        assert_eq!(
+            after_eval,
+            ScriptValue::Array(vec![
+                ScriptValue::Bool(true),
+                ScriptValue::String(
+                    "childList:box:null:1:0|attributes:box:data-role:0:0|attributes:box:data-role:0:0|attributes:box:class:0:0|attributes:box:class:0:0|attributes:box:style:0:0|attributes:box:data-item-count:0:0|childList:box:null:0:1"
+                        .to_string()
+                ),
+                ScriptValue::String(
+                    "childList:hero:null|attributes:sub-em:data-sub|childList:hero:null|childList:hero:null"
+                        .to_string()
+                ),
+                ScriptValue::String("characterData:null|childList:null".to_string()),
+                ScriptValue::Number(0.0),
+                ScriptValue::Number(0.0),
+            ])
+        );
+
+        // Verify dispatch_event flushes MutationObserver microtasks.
+        let btn_id = doc.get_element_by_id("btn").expect("btn");
+        ctx.dispatch_event(
+            &mut doc,
+            &ScriptEvent {
+                kind: ScriptEventKind::Click,
+                target: btn_id,
+                key: None,
+                value: None,
+            },
+        )
+        .expect("dispatch click");
+        assert_eq!(
+            ctx.eval_script(&mut doc, "log[log.length - 1]").unwrap(),
+            ScriptValue::String("attributes:box:data-clicked:0:0".to_string())
+        );
+
+        // Verify tick_timers flushes MutationObserver microtasks.
+        assert_eq!(ctx.tick_timers(&mut doc, 0).expect("tick timer"), 1);
+        assert_eq!(
+            ctx.eval_script(&mut doc, "log[log.length - 1]").unwrap(),
+            ScriptValue::String("attributes:box:data-timed:0:0".to_string())
+        );
+
+        // Enforce non-function callback rejection.
+        let bad_cb = ctx
+            .eval_script(&mut doc, "new MutationObserver(123);")
+            .expect_err("non-function MutationObserver callback must fail");
+        assert_eq!(bad_cb.code, "SCRIPT_TYPE_ERROR");
+
+        // Enforce LimitKind::MutationObservers.
+        let mut obs_ctx = ScriptContext::new(limits);
+        let obs_limit_err = obs_ctx
+            .eval_script(
+                &mut doc,
+                &format!(
+                    "for (let i = 0; i <= {}; i++) {{ new MutationObserver(() => {{}}); }}",
+                    limits.max_mutation_observers
+                ),
+            )
+            .expect_err("exceeding max_mutation_observers must fail closed");
+        assert_eq!(obs_limit_err.tier, ErrorTier::Medium);
+        assert_eq!(obs_limit_err.subsystem, Subsystem::Script);
+        assert_eq!(obs_limit_err.code, LimitKind::MutationObservers.as_str());
+
+        // Enforce LimitKind::MutationRecords.
+        let mut rec_ctx = ScriptContext::new(limits);
+        let rec_limit_err = rec_ctx
+            .eval_script(
+                &mut doc,
+                &format!(
+                    r#"
+                    const b = document.getElementById("box");
+                    const o = new MutationObserver(() => {{}});
+                    o.observe(b, {{ attributes: true }});
+                    for (let i = 0; i <= {}; i++) {{
+                        b.setAttribute("data-n", String(i));
+                    }}
+                    "#,
+                    limits.max_mutation_records
+                ),
+            )
+            .expect_err("exceeding max_mutation_records must fail closed");
+        assert_eq!(rec_limit_err.tier, ErrorTier::Medium);
+        assert_eq!(rec_limit_err.subsystem, Subsystem::Script);
+        assert_eq!(rec_limit_err.code, LimitKind::MutationRecords.as_str());
+
+        let medium_log = std::fs::read_to_string(log_guard.path().join("medium.jsonl"))
+            .expect("mutation observer limit breaches must be recorded in medium.jsonl");
+        assert!(medium_log.contains("MUTATION_OBSERVERS"));
+        assert!(medium_log.contains("MUTATION_RECORDS"));
+    }
 }

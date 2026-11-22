@@ -56,6 +56,9 @@ const HTML_20: &str =
     include_str!("../../../tests/reftests/20_canvas_gradients_math_and_fetch.html");
 const HTML_21: &str =
     include_str!("../../../tests/reftests/21_svg_transforms_transitions_and_storage.html");
+const HTML_22: &str = include_str!(
+    "../../../tests/reftests/22_keyframes_shadows_url_history_and_mutation_observer.html"
+);
 
 fn render_verified_deterministic(name: &str, html: &str) -> RenderOutput {
     let options = RenderOptions::default();
@@ -942,6 +945,9 @@ fn reftest_16_grid_position_tables_forms_and_wpt_suite() {
         limits: options.limits,
     })
     .expect("headless window");
+    session
+        .drive_window(&mut window)
+        .expect("initial idle drive");
 
     // Step 4a: Tab focuses the text input and applies :focus (#dbeafe).
     window.push_event(WindowEvent::KeyDown {
@@ -1016,13 +1022,14 @@ fn reftest_16_grid_position_tables_forms_and_wpt_suite() {
     assert!(updated_checkbox.focused);
     assert_eq!(updated_checkbox.checked, Some(true));
 
-    // 5. Run the complete offline WPT conformance reftest suite (45/45 pairs, including svg/transforms-storage).
+    // 5. Run the complete offline WPT conformance reftest suite (50/50 pairs across 10 areas).
     let suites_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/wpt/suites");
     let report = run_wpt_suite(&suites_dir).expect("run offline WPT suite");
-    assert_eq!(report.total_cases, 45);
+    assert_eq!(report.areas.len(), 10);
+    assert_eq!(report.total_cases, 50);
     assert_eq!(
         report.total_passed,
-        45,
+        50,
         "failing WPT cases: {:?}",
         report
             .cases
@@ -1829,4 +1836,476 @@ fn reftest_21_svg_transforms_transitions_web_storage_and_dom_geometry() {
     assert!(medium_log.contains("SVG_PATH_SEGMENTS"));
     assert!(medium_log.contains("ACTIVE_TRANSITIONS"));
     assert!(medium_log.contains("STORAGE_ENTRIES"));
+}
+
+#[test]
+fn reftest_22_keyframes_shadows_url_history_and_mutation_observer() {
+    if maybe_run_sandbox_worker_from_env() {
+        return;
+    }
+
+    let log_scope = ScopedThreadLogDir::new_temp("reftest_22");
+    let strict_opts = RenderOptions {
+        width: 360,
+        height: 300,
+        limits: ResourceLimits::strict_for_tests(),
+    };
+
+    // 1. Deterministic PNG + FNV-1a and sandboxed worker parity at 360x300.
+    let out_a = render_html_to_png(HTML_22, &strict_opts).expect("first render HTML_22");
+    let out_b = render_html_to_png(HTML_22, &strict_opts).expect("second render HTML_22");
+    assert_eq!(out_a.png_data, out_b.png_data);
+    assert_eq!(fnv1a_64(&out_a.png_data), fnv1a_64(&out_b.png_data));
+    let decoded = decode_png_basic(&out_a.png_data, &strict_opts.limits).expect("decode PNG");
+    assert_eq!(decoded, out_a.framebuffer);
+
+    let mut supervisor = SandboxSupervisor::spawn_for_test(
+        strict_opts,
+        "reftest_22_keyframes_shadows_url_history_and_mutation_observer",
+    )
+    .expect("spawn sandboxed worker for HTML_22");
+    let worker_out = supervisor
+        .render_html(HTML_22)
+        .expect("worker render HTML_22");
+    assert_eq!(fnv1a_64(&worker_out.png_data), fnv1a_64(&out_a.png_data));
+
+    // 2. Verify initial @keyframes (0ms), sharp & blurred box-shadow / text-shadow, and DOM microtask box.
+    assert_eq!(out_a.framebuffer.pixel(40, 22), Some([200, 0, 0, 255]));
+    assert_eq!(
+        out_a.framebuffer.pixel(100, 22),
+        Some([0xf8, 0xfa, 0xfc, 255])
+    );
+    // Sharp box-shadow (offset 10,8 spread 4 around 20,84 60x32 => shadow x=26..94, y=88..124).
+    assert_eq!(
+        out_a.framebuffer.pixel(88, 120),
+        Some([0x1d, 0x4e, 0xd8, 255])
+    );
+    assert_eq!(
+        out_a.framebuffer.pixel(50, 100),
+        Some([0xf5, 0x9e, 0x0b, 255])
+    );
+    // Blurred box-shadow below #blur-box (x=130..190, y=84..116, blur=8, offsetY=8).
+    let mut found_blur_box_px = false;
+    for y in 118..134 {
+        for x in 140..180 {
+            if let Some(px) = out_a.framebuffer.pixel(x, y) {
+                if px != [0xf8, 0xfa, 0xfc, 255] && px != [0x0f, 0x17, 0x2a, 255] {
+                    found_blur_box_px = true;
+                    break;
+                }
+            }
+        }
+        if found_blur_box_px {
+            break;
+        }
+    }
+    assert!(found_blur_box_px, "expected blurred box-shadow pixels");
+
+    // Sharp red text-shadow around #txt-sharp and blurred blue text-shadow around #txt-blur.
+    let mut found_red_text_shadow = false;
+    for y in 142..176 {
+        for x in 20..80 {
+            if let Some([r, g, b, _]) = out_a.framebuffer.pixel(x, y) {
+                if r > 180 && g < 80 && b < 80 {
+                    found_red_text_shadow = true;
+                    break;
+                }
+            }
+        }
+        if found_red_text_shadow {
+            break;
+        }
+    }
+    assert!(
+        found_red_text_shadow,
+        "expected sharp red text-shadow pixels"
+    );
+
+    let mut found_blue_text_shadow = false;
+    for y in 140..178 {
+        for x in 130..200 {
+            if let Some([r, g, b, _]) = out_a.framebuffer.pixel(x, y) {
+                if u16::from(b) > u16::from(r) + 25 && u16::from(b) > u16::from(g) + 15 {
+                    found_blue_text_shadow = true;
+                    break;
+                }
+            }
+        }
+        if found_blue_text_shadow {
+            break;
+        }
+    }
+    assert!(
+        found_blue_text_shadow,
+        "expected blurred blue text-shadow pixels"
+    );
+
+    // Initial MutationObserver + URL + innerWidth/innerHeight check turned #dom-ok green (#16a34a).
+    assert_eq!(
+        out_a.framebuffer.pixel(50, 206),
+        Some([0x16, 0xa3, 0x4a, 255])
+    );
+
+    // 3. NavigatorSession virtual-clock @keyframes progression: 0ms, 50ms midpoint, 100ms completion,
+    //    infinite/alternate cycling, and HeadlessWindow + drive_window progression.
+    let mut session = NavigatorSession::new(RenderOptions {
+        width: 360,
+        height: 300,
+        limits: ResourceLimits::default(),
+    });
+    session
+        .load_html_with_images(HTML_22, HashMap::new())
+        .expect("load HTML_22 into session");
+    // #kf-finite, #kf-alt, #kf-text = 3 active animations initially.
+    assert_eq!(session.active_animation_count(), 3);
+
+    // Advance 50ms: #kf-finite midpoint width = 110, interpolated color ~(100, 100, 0).
+    assert_eq!(session.tick_timers(50).expect("tick 50ms"), 0);
+    assert_eq!(session.active_animation_count(), 3);
+    let mid_w = session
+        .eval_script("document.getElementById('kf-finite').getBoundingClientRect().width")
+        .expect("50ms finite width");
+    assert_eq!(mid_w, lumen_engine::ScriptValue::Number(110.0));
+    let mid_px = session
+        .last_output()
+        .expect("50ms output")
+        .framebuffer
+        .pixel(80, 22)
+        .expect("50ms midpoint px");
+    assert!(
+        (95..=105).contains(&mid_px[0]) && (95..=105).contains(&mid_px[1]) && mid_px[2] < 10,
+        "unexpected 50ms keyframe pixel: {mid_px:?}"
+    );
+
+    // Advance +50ms (100ms total): #kf-finite & #kf-text finish, #kf-alt remains active (infinite).
+    assert_eq!(session.tick_timers(50).expect("tick 100ms"), 0);
+    assert_eq!(session.active_animation_count(), 1);
+    let end_w = session
+        .eval_script("document.getElementById('kf-finite').getBoundingClientRect().width")
+        .expect("100ms finite width");
+    assert_eq!(end_w, lumen_engine::ScriptValue::Number(160.0));
+    assert_eq!(
+        session
+            .last_output()
+            .expect("100ms output")
+            .framebuffer
+            .pixel(150, 22),
+        Some([0, 200, 0, 255])
+    );
+    // Animated text color settled at green rgb(0, 160, 0) on #kf-text.
+    let mut found_green_kf_text = false;
+    let fb_100 = &session.last_output().expect("100ms output").framebuffer;
+    for y in 12..40 {
+        for x in 190..260 {
+            if let Some([r, g, b, _]) = fb_100.pixel(x, y) {
+                if g > 130 && r < 40 && b < 40 {
+                    found_green_kf_text = true;
+                    break;
+                }
+            }
+        }
+        if found_green_kf_text {
+            break;
+        }
+    }
+    assert!(
+        found_green_kf_text,
+        "expected animated green text color at 100ms"
+    );
+
+    // Verify HeadlessWindow + drive_window (16ms ticks) drives a 32ms finite animation and infinite alternate cycling.
+    session
+        .eval_script(
+            r#"
+            const box = document.getElementById("kf-finite");
+            box.style.animation = "kfFinite 32ms";
+            "#,
+        )
+        .expect("attach 32ms finite keyframe");
+    assert_eq!(session.active_animation_count(), 2);
+    let mut win = HeadlessWindow::new(WindowConfig {
+        title: "Keyframes".to_string(),
+        width: 360,
+        height: 300,
+        limits: ResourceLimits::default(),
+    })
+    .expect("headless window");
+    session.drive_window(&mut win).expect("drive 16ms");
+    assert_eq!(session.active_animation_count(), 2);
+    let mid_drive_w = session
+        .eval_script("document.getElementById('kf-finite').getBoundingClientRect().width")
+        .expect("16ms width");
+    assert_eq!(mid_drive_w, lumen_engine::ScriptValue::Number(110.0));
+
+    session.drive_window(&mut win).expect("drive 32ms");
+    assert_eq!(session.active_animation_count(), 1);
+    assert_eq!(
+        win.last_framebuffer().and_then(|fb| fb.pixel(150, 22)),
+        Some([0, 200, 0, 255])
+    );
+
+    // Drive #kf-alt (64ms infinite alternate) and verify width oscillates deterministically.
+    let w_before_alt = session
+        .eval_script("document.getElementById('kf-alt').getBoundingClientRect().width")
+        .expect("alt width before");
+    session.drive_window(&mut win).expect("drive alt +16ms");
+    let w_after_alt = session
+        .eval_script("document.getElementById('kf-alt').getBoundingClientRect().width")
+        .expect("alt width after");
+    assert_ne!(w_before_alt, w_after_alt);
+    assert_eq!(session.active_animation_count(), 1);
+
+    // 4. Verify MutationObserver microtask delivery, disconnect(), resize viewport, and HTTP location/history persistence.
+    let mut mo_session = NavigatorSession::new(RenderOptions {
+        width: 360,
+        height: 300,
+        limits: ResourceLimits::default(),
+    });
+    mo_session
+        .load_html_with_images(HTML_22, HashMap::new())
+        .expect("load mo session");
+    let mo_res = mo_session
+        .eval_script(
+            r#"
+            let seen = 0;
+            const el = document.getElementById("mo-target");
+            const o2 = new MutationObserver((recs) => { seen += recs.length; });
+            o2.observe(el, { attributes: true, childList: true });
+            el.setAttribute("data-a", "1");
+            el.appendChild(document.createElement("i"));
+            // Wait for microtask? eval_script flushes microtasks after script, so let's verify via second eval / disconnect.
+            seen;
+            "#,
+        )
+        .expect("setup mo2");
+    assert_eq!(mo_res, lumen_engine::ScriptValue::Number(0.0));
+    let mo_after = mo_session
+        .eval_script(
+            r#"
+            o2.disconnect();
+            el.setAttribute("data-b", "2");
+            seen;
+            "#,
+        )
+        .expect("disconnect mo2");
+    assert_eq!(mo_after, lumen_engine::ScriptValue::Number(2.0));
+    let mo_final = mo_session
+        .eval_script("seen")
+        .expect("disconnected observer must not receive data-b");
+    assert_eq!(mo_final, lumen_engine::ScriptValue::Number(2.0));
+
+    // Verify viewport resize updates window.innerWidth / window.innerHeight.
+    let _ = mo_session.resize(320, 240).expect("resize session");
+    let vp_after = mo_session
+        .eval_script("[window.innerWidth, window.innerHeight]")
+        .expect("read resized viewport");
+    assert_eq!(
+        vp_after,
+        lumen_engine::ScriptValue::Array(vec![
+            lumen_engine::ScriptValue::Number(320.0),
+            lumen_engine::ScriptValue::Number(240.0),
+        ])
+    );
+
+    // HTTP session: resolved location.href, history pushState/replaceState/back/forward persist across eval_script/tick_timers/drive_window.
+    let (base_http, srv_handle) = spawn_storage_origin_http_server(vec![(
+        "/app/home.html",
+        r#"<!doctype html><html><body style="margin:0"><div id="loc"></div><script>
+        document.getElementById("loc").textContent = window.location.href;
+        </script></body></html>"#,
+    )]);
+    let start_url = format!("{base_http}/app/home.html");
+    let mut http_session = NavigatorSession::new(RenderOptions {
+        width: 360,
+        height: 300,
+        limits: ResourceLimits::default(),
+    });
+    http_session.load_url(&start_url).expect("load HTTP page");
+    assert_eq!(
+        http_session
+            .eval_script("document.getElementById('loc').textContent")
+            .expect("initial HTTP location.href"),
+        lumen_engine::ScriptValue::String(start_url.clone())
+    );
+    let hist_vals = http_session
+        .eval_script(
+            r#"
+            history.pushState({ n: 1 }, "", "/app/step1?x=1#h1");
+            history.pushState({ n: 2 }, "", "/app/step2#h2");
+            history.replaceState({ n: 20 }, "", "/app/step2b#h2b");
+            [window.location.pathname, window.location.hash, history.state.n]
+            "#,
+        )
+        .expect("pushState and replaceState");
+    assert_eq!(
+        hist_vals,
+        lumen_engine::ScriptValue::Array(vec![
+            lumen_engine::ScriptValue::String("/app/step2b".to_string()),
+            lumen_engine::ScriptValue::String("#h2b".to_string()),
+            lumen_engine::ScriptValue::Number(20.0),
+        ])
+    );
+    // Subsequent tick_timers / drive_window / eval_script must NOT overwrite mutated location_href.
+    let _ = http_session.tick_timers(16).expect("tick timers");
+    let mut http_win = HeadlessWindow::new(WindowConfig {
+        title: "History".to_string(),
+        width: 360,
+        height: 300,
+        limits: ResourceLimits::default(),
+    })
+    .expect("http window");
+    let _ = http_session
+        .drive_window(&mut http_win)
+        .expect("drive window");
+    assert_eq!(
+        http_session
+            .eval_script("window.location.pathname + window.location.hash")
+            .expect("location persisted across tick & drive_window"),
+        lumen_engine::ScriptValue::String("/app/step2b#h2b".to_string())
+    );
+
+    let back_fwd = http_session
+        .eval_script(
+            r#"
+            history.back();
+            const at1 = window.location.pathname + window.location.search + window.location.hash + ":" + history.state.n;
+            history.forward();
+            const at2 = window.location.pathname + window.location.hash + ":" + history.state.n;
+            [at1, at2]
+            "#,
+        )
+        .expect("history back and forward");
+    assert_eq!(
+        back_fwd,
+        lumen_engine::ScriptValue::Array(vec![
+            lumen_engine::ScriptValue::String("/app/step1?x=1#h1:1".to_string()),
+            lumen_engine::ScriptValue::String("/app/step2b#h2b:20".to_string()),
+        ])
+    );
+
+    let _ = render_url_to_png(&format!("{base_http}/__stop"), &strict_opts);
+    let _ = srv_handle.join();
+
+    // 5. Strict limit enforcement + ScopedThreadLogDir verification for all 8 limit/error codes.
+    let kf_limits = ResourceLimits {
+        max_keyframes_rules: 1,
+        max_keyframes_stops: 2,
+        max_shadow_blur_px: 8,
+        ..ResourceLimits::strict_for_tests()
+    };
+    let kf_rules_html = r#"<!doctype html><html><head>
+        <style>#a { width: 20px; height: 20px; box-shadow: 2px 2px 50px #000; animation: k1 100ms; }</style>
+        <style>
+            @keyframes k1 { from { opacity: 1; } to { opacity: 0; } }
+            @keyframes k2 { from { opacity: 0; } to { opacity: 1; } }
+        </style>
+    </head><body><div id="a"></div></body></html>"#;
+    let _ = render_html_to_png(
+        kf_rules_html,
+        &RenderOptions {
+            width: 120,
+            height: 80,
+            limits: kf_limits,
+        },
+    )
+    .expect("keyframes rules and shadow blur limits degrade cleanly");
+
+    let kf_stops_html = r#"<!doctype html><html><head><style>
+        @keyframes k3 { 0% { opacity: 1; } 50% { opacity: 0.5; } 100% { opacity: 0; } }
+        #a { width: 20px; height: 20px; animation: k3 100ms; }
+    </style></head><body><div id="a"></div></body></html>"#;
+    let _ = render_html_to_png(
+        kf_stops_html,
+        &RenderOptions {
+            width: 120,
+            height: 80,
+            limits: kf_limits,
+        },
+    )
+    .expect("keyframes stops limit degrades cleanly");
+
+    let anim_limits = ResourceLimits {
+        max_active_animations: 1,
+        ..ResourceLimits::strict_for_tests()
+    };
+    let anim_limit_html = r#"<!doctype html><html><head><style>
+        @keyframes a { from { opacity: 0.2; } to { opacity: 1; } }
+        .x { width: 10px; height: 10px; animation: a 100ms; }
+    </style></head><body><div class="x"></div><div class="x"></div></body></html>"#;
+    let anim_out = render_html_to_png(
+        anim_limit_html,
+        &RenderOptions {
+            width: 120,
+            height: 80,
+            limits: anim_limits,
+        },
+    )
+    .expect("max_active_animations degrades cleanly");
+    assert!(anim_out
+        .warnings
+        .iter()
+        .any(|w| w.code == LimitKind::ActiveAnimations.as_str()));
+
+    let dom_limits = ResourceLimits {
+        max_mutation_observers: 1,
+        max_mutation_records: 2,
+        max_history_entries: 2,
+        ..ResourceLimits::strict_for_tests()
+    };
+    let mut dom_sess = NavigatorSession::new(RenderOptions {
+        width: 120,
+        height: 80,
+        limits: dom_limits,
+    });
+    dom_sess
+        .load_html_with_images(
+            "<html><body><div id='t'></div></body></html>",
+            HashMap::new(),
+        )
+        .expect("load dom limit doc");
+
+    let obs_err = dom_sess
+        .eval_script(
+            "new MutationObserver(() => {}).observe(document.getElementById('t'), { attributes: true }); \
+             new MutationObserver(() => {}).observe(document.getElementById('t'), { attributes: true });",
+        )
+        .expect_err("exceeding max_mutation_observers must fail closed");
+    assert_eq!(obs_err.code, LimitKind::MutationObservers.as_str());
+
+    let rec_err = dom_sess
+        .eval_script(
+            "const t = document.getElementById('t'); \
+             for (let i = 0; i < 6; i++) { t.setAttribute('data-i', String(i)); }",
+        )
+        .expect_err("exceeding max_mutation_records must fail closed");
+    assert_eq!(rec_err.code, LimitKind::MutationRecords.as_str());
+
+    let origin_err = dom_sess
+        .eval_script("history.pushState(null, '', 'https://evil.example/steal');")
+        .expect_err("cross-origin pushState must fail closed");
+    assert_eq!(origin_err.code, "HISTORY_ORIGIN_DENIED");
+
+    let hist_err = dom_sess
+        .eval_script(
+            "history.pushState(null, '', '/a'); \
+             history.pushState(null, '', '/b'); \
+             history.pushState(null, '', '/c');",
+        )
+        .expect_err("exceeding max_history_entries must fail closed");
+    assert_eq!(hist_err.code, LimitKind::HistoryEntries.as_str());
+
+    let medium_log =
+        fs::read_to_string(log_scope.path().join("medium.jsonl")).expect("read medium log");
+    assert!(medium_log.contains("KEYFRAMES_RULES"));
+    assert!(medium_log.contains("KEYFRAMES_STOPS"));
+    assert!(medium_log.contains("ACTIVE_ANIMATIONS"));
+    assert!(medium_log.contains("SHADOW_BLUR_PX"));
+    assert!(medium_log.contains("MUTATION_OBSERVERS"));
+    assert!(medium_log.contains("MUTATION_RECORDS"));
+    assert!(medium_log.contains("HISTORY_ENTRIES"));
+    let high_log = fs::read_to_string(log_scope.path().join("high.jsonl")).unwrap_or_default();
+    assert!(
+        medium_log.contains("HISTORY_ORIGIN_DENIED") || high_log.contains("HISTORY_ORIGIN_DENIED"),
+        "expected HISTORY_ORIGIN_DENIED in error logs"
+    );
 }

@@ -295,6 +295,68 @@ pub struct CssTransitionSpec {
     pub duration_ms: u64,
 }
 
+/// A parsed CSS `box-shadow` specification.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoxShadowSpec {
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub blur_radius: f32,
+    pub spread_radius: f32,
+    pub color: ColorRgba,
+    pub inset: bool,
+}
+
+/// A parsed CSS `text-shadow` specification.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextShadowSpec {
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub blur_radius: f32,
+    pub color: ColorRgba,
+}
+
+/// Supported CSS `animation-direction` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AnimationDirection {
+    #[default]
+    Normal,
+    Reverse,
+    Alternate,
+    AlternateReverse,
+}
+
+/// Supported CSS `animation-iteration-count` values.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum AnimationIterationCount {
+    #[default]
+    One,
+    Count(f32),
+    Infinite,
+}
+
+/// A parsed CSS `animation` specification referencing a `@keyframes` rule.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CssAnimationSpec {
+    pub name: String,
+    pub duration_ms: u64,
+    pub iteration_count: AnimationIterationCount,
+    pub direction: AnimationDirection,
+}
+
+/// A single keyframe stop within a `@keyframes` rule.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyframeStop {
+    pub offset: f32,
+    pub declarations: Vec<Declaration>,
+}
+
+/// A parsed CSS `@keyframes` rule mapping a name to ordered stops.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyframesRule {
+    pub name: String,
+    pub stops: Vec<KeyframeStop>,
+}
+
 /// Fully cascaded and resolved computed style for a DOM node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComputedStyle {
@@ -342,6 +404,9 @@ pub struct ComputedStyle {
     pub grid_row_span: u16,
     pub transform: CssTransform2D,
     pub transitions: Vec<CssTransitionSpec>,
+    pub box_shadow: Option<BoxShadowSpec>,
+    pub text_shadow: Option<TextShadowSpec>,
+    pub animations: Vec<CssAnimationSpec>,
 }
 
 impl Default for ComputedStyle {
@@ -391,6 +456,9 @@ impl Default for ComputedStyle {
             grid_row_span: 1,
             transform: CssTransform2D::IDENTITY,
             transitions: Vec::new(),
+            box_shadow: None,
+            text_shadow: None,
+            animations: Vec::new(),
         }
     }
 }
@@ -449,10 +517,11 @@ pub struct Rule {
     pub declarations: Vec<Declaration>,
 }
 
-/// A parsed CSS stylesheet containing ordered rules.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+/// A parsed CSS stylesheet containing ordered rules and `@keyframes` definitions.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Stylesheet {
     pub rules: Vec<Rule>,
+    pub keyframes: Vec<KeyframesRule>,
 }
 
 /// Viewport and environment properties used when evaluating `@media` rules.

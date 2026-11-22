@@ -1,0 +1,144 @@
+<!doctype html>
+<html>
+<head>
+  <style>
+    html, body {
+      margin: 0;
+      padding: 0;
+      background-color: #f8fafc;
+    }
+    @keyframes kfFinite {
+      0% { width: 60px; background-color: rgb(200, 0, 0); }
+      100% { width: 160px; background-color: rgb(0, 200, 0); }
+    }
+    @keyframes kfAlt {
+      0% { width: 40px; background-color: rgb(20, 40, 220); }
+      100% { width: 120px; background-color: rgb(220, 40, 20); }
+    }
+    @keyframes kfText {
+      0% { color: rgb(200, 0, 0); text-shadow: 3px 3px 0 rgb(0, 0, 220); }
+      100% { color: rgb(0, 160, 0); text-shadow: 5px 5px 0 rgb(220, 140, 0); }
+    }
+    #kf-finite {
+      position: absolute;
+      left: 10px;
+      top: 10px;
+      width: 20px;
+      height: 24px;
+      background-color: #000000;
+      animation: kfFinite 100ms;
+    }
+    #kf-alt {
+      position: absolute;
+      left: 10px;
+      top: 44px;
+      width: 20px;
+      height: 24px;
+      background-color: #000000;
+      animation: kfAlt 64ms infinite alternate;
+    }
+    #kf-text {
+      position: absolute;
+      left: 190px;
+      top: 12px;
+      font-size: 22px;
+      color: #000000;
+      animation: kfText 100ms;
+    }
+    #sharp-box {
+      position: absolute;
+      left: 20px;
+      top: 84px;
+      width: 60px;
+      height: 32px;
+      background-color: #f59e0b;
+      box-shadow: 10px 8px 0 4px #1d4ed8;
+    }
+    #blur-box {
+      position: absolute;
+      left: 130px;
+      top: 84px;
+      width: 60px;
+      height: 32px;
+      background-color: #16a34a;
+      box-shadow: 0 8px 8px 0 #0f172a;
+    }
+    #txt-sharp {
+      position: absolute;
+      left: 20px;
+      top: 142px;
+      font-size: 22px;
+      color: #0f172a;
+      text-shadow: 4px 4px 0 #dc2626;
+    }
+    #txt-blur {
+      position: absolute;
+      left: 130px;
+      top: 142px;
+      font-size: 22px;
+      color: #0f172a;
+      text-shadow: 4px 4px 4px #2563eb;
+    }
+    #dom-ok {
+      position: absolute;
+      left: 10px;
+      top: 192px;
+      width: 120px;
+      height: 28px;
+      background-color: #dc2626;
+    }
+    #mo-target {
+      position: absolute;
+      left: 10px;
+      top: 232px;
+      width: 100px;
+      height: 24px;
+      background-color: #2563eb;
+    }
+  </style>
+</head>
+<body>
+  <div id="kf-finite"></div>
+  <div id="kf-alt"></div>
+  <div id="kf-text">KF</div>
+  <div id="sharp-box"></div>
+  <div id="blur-box"></div>
+  <div id="txt-sharp">Hi</div>
+  <div id="txt-blur">Go</div>
+  <div id="dom-ok"></div>
+  <div id="mo-target"></div>
+  <script>
+    const u = new URL("https://example.org:8443/catalog/list?tag=a&tag=b#sec");
+    const tagList = u.searchParams.getAll("tag");
+    u.searchParams.set("page", "2");
+    u.searchParams.delete("tag");
+    const urlOk =
+      u.hostname === "example.org" &&
+      u.port === "8443" &&
+      u.pathname === "/catalog/list" &&
+      tagList.length === 2 &&
+      tagList[0] === "a" &&
+      tagList[1] === "b" &&
+      u.searchParams.get("page") === "2" &&
+      u.searchParams.has("tag") === false;
+
+    const vpOk = window.innerWidth === 360 && window.innerHeight === 300;
+
+    let moCount = 0;
+    const target = document.getElementById("mo-target");
+    const obs = new MutationObserver((records) => {
+      moCount += records.length;
+      if (urlOk && vpOk && moCount >= 1) {
+        document.getElementById("dom-ok").style.backgroundColor = "#16a34a";
+      }
+    });
+    obs.observe(target, { attributes: true, childList: true });
+    target.setAttribute("data-init", "1");
+    const taken = obs.takeRecords();
+    const takeOk = taken.length === 1 && taken[0].type === "attributes";
+    if (takeOk) {
+      target.setAttribute("data-step", "2");
+    }
+  </script>
+</body>
+</html>

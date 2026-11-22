@@ -1,6 +1,6 @@
-# Lumen WPT Non-JS Reftest Conformance Dashboard (`v0.9.0`)
+# Lumen WPT Non-JS Reftest Conformance Dashboard (`v0.10.0`)
 
-- **Overall Pass Rate:** `45/45` (`100.00%`)
+- **Overall Pass Rate:** `50/50` (`100.00%`)
 - **Viewport:** `400x300` RGBA8 deterministic CPU rasterization
 
 ## Pass Rate by Specification Area
@@ -16,6 +16,7 @@
 | `dom/nodes` | 5 | 5 | `100.00%` |
 | `css/canvas-math` | 5 | 5 | `100.00%` |
 | `svg/transforms-storage` | 5 | 5 | `100.00%` |
+| `css/animations-shadows-dom` | 5 | 5 | `100.00%` |
 
 ## Individual Cases
 
@@ -66,3 +67,8 @@
 | `svg/transforms-storage` | `03-css-transform-translate-and-scale` | PASS | 0 / 120000 | `0x11589f22a9a26145` | `0x11589f22a9a26145` |
 | `svg/transforms-storage` | `04-script-localstorage-and-dataset` | PASS | 0 / 120000 | `0xcbda0853732fcc65` | `0xcbda0853732fcc65` |
 | `svg/transforms-storage` | `05-script-bounding-client-rect-and-children` | PASS | 0 / 120000 | `0xc0c6ff9c02c0b595` | `0xc0c6ff9c02c0b595` |
+| `css/animations-shadows-dom` | `01-css-keyframes-initial-and-reverse` | PASS | 0 / 120000 | `0x8b5f2c18daa50aad` | `0x8b5f2c18daa50aad` |
+| `css/animations-shadows-dom` | `02-css-box-shadow-offset-and-spread` | PASS | 0 / 120000 | `0x471d31fb7e300a95` | `0x471d31fb7e300a95` |
+| `css/animations-shadows-dom` | `03-css-text-shadow-offset` | PASS | 0 / 120000 | `0xc74171b7f609a759` | `0xc74171b7f609a759` |
+| `css/animations-shadows-dom` | `04-script-url-and-search-params` | PASS | 0 / 120000 | `0xe95bbe0c64181065` | `0xe95bbe0c64181065` |
+| `css/animations-shadows-dom` | `05-script-mutation-observer-and-history` | PASS | 0 / 120000 | `0x3ac0257930629425` | `0x3ac0257930629425` |

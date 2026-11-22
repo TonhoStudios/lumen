@@ -6,8 +6,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use lumen_css::{
-    compute_styles_with_state, parse_stylesheet_with_media, ColorRgba, ComputedStyle,
-    CssTransform2D, Dimension, InteractionState as CssInteractionState, MediaContext, Stylesheet,
+    apply_keyframes_at_progress, compute_styles_with_state, evaluate_animation_progress,
+    parse_stylesheet_with_media, recompute_styles_for_state_change, ColorRgba, ComputedStyle,
+    CssAnimationSpec, CssTransform2D, Dimension, InteractionState as CssInteractionState,
+    KeyframesRule, MediaContext, Stylesheet,
 };
 use lumen_dom::{Document, NodeId, NodeKind, StylesheetSource};
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
@@ -16,7 +18,7 @@ use lumen_layout::{
     build_accessibility_tree, AccessibilityTree, HitTestResult, LayoutImage,
     LayoutInteractionState, ViewportScroll,
 };
-use lumen_limits::{check_limit, LimitKind};
+use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 use lumen_net::{CancellationToken, ParsedUrl, UrlScheme};
 use lumen_script::{ScriptContext, ScriptEvent, ScriptEventKind, ScriptValue};
 use lumen_window::{CursorIcon, KeyCode, MouseButton, WindowBackend, WindowEvent};
@@ -26,9 +28,11 @@ use crate::net_loader::{
     load_assets_from_local_path, resolve_safe_local_path, LoadedPageAssets,
 };
 use crate::{
-    populate_document_layout_rects, render_document_pipeline_with_backend_and_storage,
-    render_existing_document_with_backend_and_styles, CompositorStats, RenderOptions, RenderOutput,
-    TileCompositor,
+    collect_keyframes_by_name, location_href_for_url, origin_for_url,
+    populate_document_layout_rects, propagate_text_animation_styles,
+    render_document_pipeline_with_backend_and_storage,
+    render_existing_document_with_backend_and_styles, root_element_font_size, CompositorStats,
+    RenderOptions, RenderOutput, TileCompositor,
 };
 
 #[derive(Debug, Clone)]
@@ -39,6 +43,14 @@ struct ActiveTransition {
     end_style: ComputedStyle,
     elapsed_ms: u64,
     duration_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveAnimation {
+    node_id: NodeId,
+    spec: CssAnimationSpec,
+    elapsed_ms: u64,
+    finished: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -75,7 +87,10 @@ pub struct NavigatorSession {
     script_ctx: Option<ScriptContext>,
     local_storage_snapshot: HashMap<String, Vec<(String, String)>>,
     last_computed_styles: Vec<ComputedStyle>,
+    last_css_state: Option<CssInteractionState>,
     active_transitions: Vec<ActiveTransition>,
+    keyframes_by_name: HashMap<String, KeyframesRule>,
+    active_animations: Vec<ActiveAnimation>,
     cached_stylesheets: Option<(u32, u32, Vec<Stylesheet>, Vec<LumenError>)>,
     document_warnings: Vec<LumenError>,
     external_stylesheets: HashMap<String, String>,
@@ -119,7 +134,10 @@ impl NavigatorSession {
             script_ctx: None,
             local_storage_snapshot: HashMap::new(),
             last_computed_styles: Vec::new(),
+            last_css_state: None,
             active_transitions: Vec::new(),
+            keyframes_by_name: HashMap::new(),
+            active_animations: Vec::new(),
             cached_stylesheets: None,
             document_warnings: Vec::new(),
             external_stylesheets: HashMap::new(),
@@ -252,6 +270,9 @@ impl NavigatorSession {
     pub fn resize(&mut self, width: u32, height: u32) -> Result<&RenderOutput, LumenError> {
         self.options.width = width;
         self.options.height = height;
+        if let Some(ctx) = self.script_ctx.as_mut() {
+            ctx.set_viewport_size(width, height);
+        }
         self.clamp_scroll();
         self.render_current_internal(true, true)
     }
@@ -299,6 +320,7 @@ impl NavigatorSession {
                 ));
             };
             ctx.set_origin(&origin);
+            ctx.set_viewport_size(self.options.width, self.options.height);
             ctx.clear_dom_mutated();
             let eval_res = ctx.eval_script(doc, source);
             self.local_storage_snapshot = ctx.local_storage_snapshot();
@@ -312,6 +334,7 @@ impl NavigatorSession {
         }
         if dom_mutated {
             self.cached_stylesheets = None;
+            self.last_css_state = None;
             let _ = self.render_current_internal(true, true)?;
         }
         Ok(value)
@@ -338,6 +361,7 @@ impl NavigatorSession {
                 ));
             };
             ctx.set_origin(&origin);
+            ctx.set_viewport_size(self.options.width, self.options.height);
             ctx.clear_dom_mutated();
             let event = ScriptEvent {
                 kind,
@@ -354,6 +378,7 @@ impl NavigatorSession {
         };
         if dom_mutated {
             self.cached_stylesheets = None;
+            self.last_css_state = None;
             let _ = self.render_current_internal(true, true)?;
         }
         Ok(!default_prevented)
@@ -392,9 +417,18 @@ impl NavigatorSession {
             .count()
     }
 
-    /// Advances virtual script timer time and active CSS transitions by `delta_ms`, executes
-    /// ready `setTimeout` / `requestAnimationFrame` callbacks, and re-renders when the DOM or any
-    /// transition progressed.
+    /// Returns the number of active (unfinished) CSS `@keyframes` animations tracked by this session.
+    #[must_use]
+    pub fn active_animation_count(&self) -> usize {
+        self.active_animations
+            .iter()
+            .filter(|anim| !anim.finished)
+            .count()
+    }
+
+    /// Advances virtual script timer time, active CSS transitions, and active CSS `@keyframes`
+    /// animations by `delta_ms`, executes ready `setTimeout` / `requestAnimationFrame` callbacks,
+    /// and re-renders when the DOM or any transition/animation progressed.
     pub fn tick_timers(&mut self, delta_ms: u64) -> Result<usize, LumenError> {
         let origin = origin_for_url(self.base_url.as_ref());
         if self.current_doc.is_none() || self.script_ctx.is_none() {
@@ -411,12 +445,14 @@ impl NavigatorSession {
         }
         let transition_progressed =
             advance_active_transitions(&mut self.active_transitions, delta_ms);
+        let animation_progressed = advance_active_animations(&mut self.active_animations, delta_ms);
         let (fired, dom_mutated) = {
             let (Some(doc), Some(ctx)) = (self.current_doc.as_mut(), self.script_ctx.as_mut())
             else {
                 unreachable!();
             };
             ctx.set_origin(&origin);
+            ctx.set_viewport_size(self.options.width, self.options.height);
             ctx.clear_dom_mutated();
             let tick_res = ctx.tick_timers(doc, delta_ms);
             self.local_storage_snapshot = ctx.local_storage_snapshot();
@@ -425,9 +461,10 @@ impl NavigatorSession {
             ctx.clear_dom_mutated();
             (fired, mutated)
         };
-        if dom_mutated || transition_progressed {
+        if dom_mutated || transition_progressed || animation_progressed {
             if dom_mutated {
                 self.cached_stylesheets = None;
+                self.last_css_state = None;
             }
             let _ = self.render_current_internal(true, dom_mutated)?;
             self.prune_finished_transitions();
@@ -567,17 +604,22 @@ impl NavigatorSession {
     }
 
     /// Polls events from `window`, updates scroll/cursor/resize/navigation state, advances
-    /// active CSS transitions and timers by `16 ms`, and presents updated frames back to `window`.
-    /// Returns the number of events handled.
+    /// active CSS transitions, active `@keyframes` animations, and timers by `16 ms`, and
+    /// presents updated frames back to `window`. Returns the number of events handled.
     pub fn drive_window<W: WindowBackend>(&mut self, window: &mut W) -> Result<usize, LumenError> {
         let events = window.poll_events()?;
         let handled = events.len();
-        if handled == 0 && self.active_transitions.is_empty() && self.pending_timer_count() == 0 {
+        if handled == 0
+            && self.active_transitions.is_empty()
+            && self.active_animation_count() == 0
+            && self.pending_timer_count() == 0
+        {
             return Ok(0);
         }
 
         let mut transition_progressed =
             advance_active_transitions(&mut self.active_transitions, 16);
+        let mut animation_progressed = advance_active_animations(&mut self.active_animations, 16);
         let mut dirty_present = false;
         let mut needs_rerender = false;
         let mut sync_transitions = false;
@@ -593,11 +635,15 @@ impl NavigatorSession {
                     if width > 0 && height > 0 {
                         self.options.width = width;
                         self.options.height = height;
+                        if let Some(ctx) = self.script_ctx.as_mut() {
+                            ctx.set_viewport_size(width, height);
+                        }
                         self.clamp_scroll();
                         let _ = self.render_current_internal(false, true)?;
                         needs_rerender = false;
                         sync_transitions = false;
                         transition_progressed = false;
+                        animation_progressed = false;
                         dirty_present = true;
                     }
                 }
@@ -626,6 +672,7 @@ impl NavigatorSession {
                             needs_rerender = false;
                             sync_transitions = false;
                             transition_progressed = false;
+                            animation_progressed = false;
                             dirty_present = true;
                         }
                     }
@@ -634,6 +681,7 @@ impl NavigatorSession {
                             needs_rerender = false;
                             sync_transitions = false;
                             transition_progressed = false;
+                            animation_progressed = false;
                             dirty_present = true;
                         }
                     }
@@ -642,6 +690,7 @@ impl NavigatorSession {
                             needs_rerender = false;
                             sync_transitions = false;
                             transition_progressed = false;
+                            animation_progressed = false;
                             dirty_present = true;
                         }
                     }
@@ -653,6 +702,7 @@ impl NavigatorSession {
                         needs_rerender = false;
                         sync_transitions = false;
                         transition_progressed = false;
+                        animation_progressed = false;
                         dirty_present = true;
                     }
                 }
@@ -661,6 +711,7 @@ impl NavigatorSession {
                         needs_rerender = false;
                         sync_transitions = false;
                         transition_progressed = false;
+                        animation_progressed = false;
                         dirty_present = true;
                     }
                 }
@@ -722,6 +773,7 @@ impl NavigatorSession {
                                 needs_rerender = false;
                                 sync_transitions = false;
                                 transition_progressed = false;
+                                animation_progressed = false;
                                 dirty_present = true;
                             }
                         }
@@ -730,6 +782,7 @@ impl NavigatorSession {
                                 needs_rerender = false;
                                 sync_transitions = false;
                                 transition_progressed = false;
+                                animation_progressed = false;
                                 dirty_present = true;
                             }
                         }
@@ -754,6 +807,7 @@ impl NavigatorSession {
                                 needs_rerender = false;
                                 sync_transitions = false;
                                 transition_progressed = false;
+                                animation_progressed = false;
                                 dirty_present = true;
                             }
                         }
@@ -767,6 +821,7 @@ impl NavigatorSession {
                                 needs_rerender = false;
                                 sync_transitions = false;
                                 transition_progressed = false;
+                                animation_progressed = false;
                                 dirty_present = true;
                             }
                         }
@@ -780,6 +835,7 @@ impl NavigatorSession {
                                 needs_rerender = false;
                                 sync_transitions = false;
                                 transition_progressed = false;
+                                animation_progressed = false;
                                 dirty_present = true;
                             }
                         }
@@ -806,6 +862,7 @@ impl NavigatorSession {
             let origin = origin_for_url(self.base_url.as_ref());
             if let (Some(doc), Some(ctx)) = (self.current_doc.as_mut(), self.script_ctx.as_mut()) {
                 ctx.set_origin(&origin);
+                ctx.set_viewport_size(self.options.width, self.options.height);
                 ctx.clear_dom_mutated();
                 match ctx.tick_timers(doc, 16) {
                     Ok(_) => {}
@@ -819,13 +876,14 @@ impl NavigatorSession {
                 if ctx.dom_mutated() {
                     ctx.clear_dom_mutated();
                     self.cached_stylesheets = None;
+                    self.last_css_state = None;
                     needs_rerender = true;
                     sync_transitions = true;
                 }
             }
         }
 
-        if needs_rerender || transition_progressed {
+        if needs_rerender || transition_progressed || animation_progressed {
             let _ = self.render_current_internal(false, sync_transitions)?;
             dirty_present = true;
         }
@@ -1150,6 +1208,7 @@ impl NavigatorSession {
         include_png: bool,
     ) -> Result<&RenderOutput, LumenError> {
         let origin = origin_for_url(entry.base_url.as_ref());
+        let location_href = location_href_for_url(entry.base_url.as_ref()).to_string();
         let css_state =
             build_css_interaction_state(entry.focused_node, None, &entry.checked_overrides);
         let layout_state = LayoutInteractionState {
@@ -1167,6 +1226,7 @@ impl NavigatorSession {
             &css_state,
             &layout_state,
             Some(origin.as_str()),
+            Some(location_href.as_str()),
             Some(&self.local_storage_snapshot),
             &self.options,
             include_png,
@@ -1179,7 +1239,22 @@ impl NavigatorSession {
         let stylesheets = res.stylesheets;
         self.local_storage_snapshot = script_ctx.local_storage_snapshot();
         self.active_transitions.clear();
-        self.has_transition_rules = styles.iter().any(|s| !s.transitions.is_empty());
+        self.has_transition_rules = stylesheets_have_transitions(&stylesheets, &doc)
+            || styles.iter().any(|s| !s.transitions.is_empty());
+        self.keyframes_by_name = collect_keyframes_by_name(&stylesheets);
+        self.active_animations.clear();
+        self.document_warnings = output.warnings.clone();
+        if !self.keyframes_by_name.is_empty() && styles.iter().any(|s| !s.animations.is_empty()) {
+            sync_active_animations(
+                &doc,
+                &styles,
+                &self.keyframes_by_name,
+                &mut self.active_animations,
+                &mut self.document_warnings,
+                self.options.limits.max_active_animations,
+                false,
+            );
+        }
         self.layout_rects_dirty = false;
         self.cached_stylesheets = Some((
             self.options.width,
@@ -1188,6 +1263,7 @@ impl NavigatorSession {
             Vec::new(),
         ));
         self.last_computed_styles = styles;
+        self.last_css_state = Some(css_state);
         self.current_label = entry.label;
         self.base_url = entry.base_url;
         self.current_path = entry.file_path;
@@ -1207,7 +1283,6 @@ impl NavigatorSession {
         self.form_values = entry.form_values;
         self.checked_overrides = entry.checked_overrides;
         self.container_scrolls = entry.container_scrolls;
-        self.document_warnings = output.warnings.clone();
         self.current_doc = Some(doc);
         self.script_ctx = Some(script_ctx);
         self.last_output = Some(output);
@@ -1263,12 +1338,15 @@ impl NavigatorSession {
                     }
                 }
             }
+            let sheets_have_transitions = stylesheets_have_transitions(&sheets, doc);
+            self.keyframes_by_name = collect_keyframes_by_name(&sheets);
             self.cached_stylesheets = Some((
                 self.options.width,
                 self.options.height,
                 sheets,
                 css_warnings,
             ));
+            self.has_transition_rules = sheets_have_transitions;
         }
 
         let css_state = self.css_interaction_state();
@@ -1283,15 +1361,41 @@ impl NavigatorSession {
                 .cached_stylesheets
                 .as_ref()
                 .expect("cached_stylesheets populated above");
-            let new_styles =
-                compute_styles_with_state(doc, sheets, &css_state, &self.options.limits)?;
+            let new_styles = if !needs_parse && self.last_computed_styles.len() == doc.node_count()
+            {
+                if let Some(prev_state) = self.last_css_state.as_ref() {
+                    recompute_styles_for_state_change(
+                        doc,
+                        sheets,
+                        &self.last_computed_styles,
+                        prev_state,
+                        &css_state,
+                        &self.options.limits,
+                    )?
+                } else {
+                    compute_styles_with_state(doc, sheets, &css_state, &self.options.limits)?
+                }
+            } else {
+                compute_styles_with_state(doc, sheets, &css_state, &self.options.limits)?
+            };
 
-            let owned_styles;
-            let any_transitions =
-                self.has_transition_rules || new_styles.iter().any(|s| !s.transitions.is_empty());
+            if (sync_transitions || needs_parse)
+                && (!self.keyframes_by_name.is_empty() || !self.active_animations.is_empty())
+            {
+                sync_active_animations(
+                    doc,
+                    &new_styles,
+                    &self.keyframes_by_name,
+                    &mut self.active_animations,
+                    &mut self.document_warnings,
+                    self.options.limits.max_active_animations,
+                    true,
+                );
+            }
+
+            let any_transitions = self.has_transition_rules;
             let base_styles: &[ComputedStyle] =
                 if sync_transitions && (any_transitions || !self.active_transitions.is_empty()) {
-                    self.has_transition_rules = any_transitions;
                     sync_transitions_from_styles(
                         doc,
                         new_styles,
@@ -1302,8 +1406,8 @@ impl NavigatorSession {
                     );
                     &self.last_computed_styles
                 } else {
-                    owned_styles = new_styles;
-                    &owned_styles
+                    self.last_computed_styles = new_styles;
+                    &self.last_computed_styles
                 };
 
             let mut combined_warnings;
@@ -1315,12 +1419,20 @@ impl NavigatorSession {
                 &combined_warnings
             };
 
+            let animated_styles = apply_active_animations(
+                doc,
+                base_styles,
+                &self.keyframes_by_name,
+                &self.active_animations,
+                &self.options.limits,
+            );
+            let post_anim_slice = animated_styles.as_deref().unwrap_or(base_styles);
             let effective_styles = if self.active_transitions.is_empty() {
-                None
+                animated_styles
             } else {
                 Some(apply_active_transitions(
                     doc,
-                    base_styles,
+                    post_anim_slice,
                     &self.active_transitions,
                 ))
             };
@@ -1338,6 +1450,7 @@ impl NavigatorSession {
             )?
         };
 
+        self.last_css_state = Some(css_state);
         self.layout_rects_dirty = true;
         self.last_output = Some(output);
         Ok(self
@@ -1410,6 +1523,7 @@ impl NavigatorSession {
             return (true, false);
         };
         ctx.set_origin(&origin);
+        ctx.set_viewport_size(self.options.width, self.options.height);
         ctx.clear_dom_mutated();
         let not_prevented = match ctx.dispatch_event(doc, event) {
             Ok(default_prevented) => !default_prevented,
@@ -1425,6 +1539,7 @@ impl NavigatorSession {
         ctx.clear_dom_mutated();
         if mutated {
             self.cached_stylesheets = None;
+            self.last_css_state = None;
         }
         (not_prevented, mutated)
     }
@@ -1823,21 +1938,172 @@ fn key_code_name(key: KeyCode) -> &'static str {
     }
 }
 
-fn origin_for_url(base_url: Option<&ParsedUrl>) -> String {
-    let Some(url) = base_url else {
-        return "local://document".to_string();
-    };
-    match url.scheme() {
-        UrlScheme::Http | UrlScheme::Https => {
-            match (url.effective_port(), url.scheme().default_port()) {
-                (Some(port), Some(default_port)) if port != default_port => {
-                    format!("{}://{}:{port}", url.scheme().as_str(), url.host())
+fn advance_active_animations(animations: &mut [ActiveAnimation], delta_ms: u64) -> bool {
+    if delta_ms == 0 {
+        return false;
+    }
+    let mut progressed = false;
+    for anim in animations {
+        if !anim.finished {
+            anim.elapsed_ms = anim.elapsed_ms.saturating_add(delta_ms);
+            if let Some((_, finished)) = evaluate_animation_progress(&anim.spec, anim.elapsed_ms) {
+                anim.finished = finished;
+            } else {
+                anim.finished = true;
+            }
+            progressed = true;
+        }
+    }
+    progressed
+}
+
+fn sync_active_animations(
+    doc: &Document,
+    styles: &[ComputedStyle],
+    keyframes_by_name: &HashMap<String, KeyframesRule>,
+    active_animations: &mut Vec<ActiveAnimation>,
+    document_warnings: &mut Vec<LumenError>,
+    max_active_animations: usize,
+    emit_warnings: bool,
+) {
+    if keyframes_by_name.is_empty() {
+        active_animations.clear();
+        return;
+    }
+    let mut prev = std::mem::take(active_animations);
+    let mut candidates: Vec<(NodeId, &CssAnimationSpec, Option<ActiveAnimation>, bool)> =
+        Vec::new();
+
+    for node_id in doc.descendants(doc.root()) {
+        let Some(style) = styles.get(node_id.0 as usize) else {
+            continue;
+        };
+        for spec in &style.animations {
+            if !keyframes_by_name.contains_key(&spec.name) {
+                continue;
+            }
+            let Some((_, initial_finished)) = evaluate_animation_progress(spec, 0) else {
+                continue;
+            };
+            let existing = prev
+                .iter()
+                .position(|item| item.node_id == node_id && item.spec == *spec)
+                .map(|idx| prev.swap_remove(idx));
+            candidates.push((node_id, spec, existing, initial_finished));
+        }
+    }
+
+    let mut active_count = candidates
+        .iter()
+        .filter(|(_, _, existing, _)| existing.as_ref().is_some_and(|a| !a.finished))
+        .count();
+    let mut limit_logged = false;
+
+    for (node_id, spec, existing, initial_finished) in candidates {
+        if let Some(anim) = existing {
+            active_animations.push(anim);
+            continue;
+        }
+        if !initial_finished {
+            let next_count = active_count.saturating_add(1);
+            if let Err(violation) = check_limit(
+                LimitKind::ActiveAnimations,
+                next_count,
+                max_active_animations,
+            ) {
+                if emit_warnings && !limit_logged {
+                    limit_logged = true;
+                    let err = record(
+                        ErrorTier::Medium,
+                        Subsystem::Engine,
+                        violation.kind.as_str(),
+                        violation.to_string(),
+                    );
+                    if document_warnings.len() < 256 {
+                        document_warnings.push(err);
+                    }
                 }
-                _ => format!("{}://{}", url.scheme().as_str(), url.host()),
+                continue;
+            }
+            active_count = next_count;
+        }
+        active_animations.push(ActiveAnimation {
+            node_id,
+            spec: spec.clone(),
+            elapsed_ms: 0,
+            finished: initial_finished,
+        });
+    }
+}
+
+fn apply_active_animations(
+    doc: &Document,
+    base_styles: &[ComputedStyle],
+    keyframes_by_name: &HashMap<String, KeyframesRule>,
+    active_animations: &[ActiveAnimation],
+    limits: &ResourceLimits,
+) -> Option<Vec<ComputedStyle>> {
+    if active_animations.is_empty() || keyframes_by_name.is_empty() {
+        return None;
+    }
+    let mut out: Option<Vec<ComputedStyle>> = None;
+    let mut root_font_size: Option<f32> = None;
+
+    for anim in active_animations {
+        let Some(rule) = keyframes_by_name.get(&anim.spec.name) else {
+            continue;
+        };
+        let Some((progress, _finished)) = evaluate_animation_progress(&anim.spec, anim.elapsed_ms)
+        else {
+            continue;
+        };
+        let idx = anim.node_id.0 as usize;
+        let styles_vec = out.get_or_insert_with(|| base_styles.to_vec());
+        let Some(current_style) = styles_vec.get(idx) else {
+            continue;
+        };
+        let rfs = *root_font_size.get_or_insert_with(|| root_element_font_size(doc, base_styles));
+        styles_vec[idx] = apply_keyframes_at_progress(current_style, rule, progress, rfs, limits);
+        propagate_text_animation_styles(doc, styles_vec, anim.node_id);
+    }
+    out
+}
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+fn stylesheets_have_transitions(sheets: &[Stylesheet], doc: &Document) -> bool {
+    if sheets.iter().any(|sheet| {
+        sheet.rules.iter().any(|rule| {
+            rule.declarations.iter().any(|decl| {
+                let p = decl.property.as_bytes();
+                p.len() >= 10 && p[..10].eq_ignore_ascii_case(b"transition")
+            })
+        })
+    }) {
+        return true;
+    }
+    for id in doc.descendants(doc.root()) {
+        if let Some(NodeKind::Element(el)) = doc.node(id).map(|n| &n.kind) {
+            if el
+                .inline_style
+                .as_deref()
+                .is_some_and(|inline| contains_ascii_ignore_case(inline, "transition"))
+            {
+                return true;
             }
         }
-        UrlScheme::File => "local://document".to_string(),
     }
+    false
 }
 
 fn advance_active_transitions(transitions: &mut [ActiveTransition], delta_ms: u64) -> bool {

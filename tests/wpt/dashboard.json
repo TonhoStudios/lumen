@@ -1,11 +1,11 @@
 {
-  "engine_version": "0.9.0",
+  "engine_version": "0.10.0",
   "viewport": {
     "width": 400,
     "height": 300
   },
-  "total_passed": 45,
-  "total_cases": 45,
+  "total_passed": 50,
+  "total_cases": 50,
   "overall_pass_rate_percent": 100.00,
   "areas": [
     {
@@ -58,6 +58,12 @@
     },
     {
       "area": "svg/transforms-storage",
+      "passed": 5,
+      "total": 5,
+      "pass_rate_percent": 100.00
+    },
+    {
+      "area": "css/animations-shadows-dom",
       "passed": 5,
       "total": 5,
       "pass_rate_percent": 100.00
@@ -468,6 +474,51 @@
       "total_pixels": 120000,
       "test_hash": "0xc0c6ff9c02c0b595",
       "ref_hash": "0xc0c6ff9c02c0b595"
+    },
+    {
+      "area": "css/animations-shadows-dom",
+      "name": "01-css-keyframes-initial-and-reverse",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0x8b5f2c18daa50aad",
+      "ref_hash": "0x8b5f2c18daa50aad"
+    },
+    {
+      "area": "css/animations-shadows-dom",
+      "name": "02-css-box-shadow-offset-and-spread",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0x471d31fb7e300a95",
+      "ref_hash": "0x471d31fb7e300a95"
+    },
+    {
+      "area": "css/animations-shadows-dom",
+      "name": "03-css-text-shadow-offset",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0xc74171b7f609a759",
+      "ref_hash": "0xc74171b7f609a759"
+    },
+    {
+      "area": "css/animations-shadows-dom",
+      "name": "04-script-url-and-search-params",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0xe95bbe0c64181065",
+      "ref_hash": "0xe95bbe0c64181065"
+    },
+    {
+      "area": "css/animations-shadows-dom",
+      "name": "05-script-mutation-observer-and-history",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0x3ac0257930629425",
+      "ref_hash": "0x3ac0257930629425"
     }
   ]
 }

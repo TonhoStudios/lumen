@@ -17,7 +17,10 @@ use lumen_layout::{LayoutImage, ViewportScroll};
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 use lumen_net::{CancellationToken, HttpClient, HttpResponse, ParsedUrl, UrlScheme};
 
-use crate::{render_document_pipeline, RenderOptions, RenderOutput};
+use crate::{
+    location_href_for_url, origin_for_url, render_document_pipeline_with_origin_and_location,
+    RenderOptions, RenderOutput,
+};
 
 type LoadedSubresources = (
     HashMap<String, String>,
@@ -43,12 +46,16 @@ pub fn render_url_to_png(url: &str, options: &RenderOptions) -> Result<RenderOut
     let mut request_id = 1u64;
     let cancel = CancellationToken::new();
     let assets = load_assets_for_parsed_url(&parsed, None, &cancel, &mut request_id, options)?;
-    let (output, _doc) = render_document_pipeline(
+    let origin = origin_for_url(assets.base_url.as_ref());
+    let location_href = location_href_for_url(assets.base_url.as_ref());
+    let (output, _doc) = render_document_pipeline_with_origin_and_location(
         &assets.html,
         &assets.external_stylesheets,
         &assets.images,
         &assets.subresource_warnings,
         ViewportScroll::default(),
+        Some(origin.as_str()),
+        Some(location_href),
         options,
         true,
     )?;

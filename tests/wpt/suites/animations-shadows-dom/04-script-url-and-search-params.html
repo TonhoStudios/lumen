@@ -1,0 +1,41 @@
+<!doctype html>
+<html>
+<head>
+  <style>
+    html, body { margin: 0; padding: 0; background-color: #ffffff; }
+    #a { width: 20px; height: 40px; background-color: #dc2626; }
+    #b { width: 20px; height: 30px; margin-top: 10px; background-color: #dc2626; }
+  </style>
+</head>
+<body>
+  <div id="a"></div>
+  <div id="b"></div>
+  <script>
+    const u = new URL("https://example.com/shop?mode=active&w=120#top");
+    const okInitial =
+      u.protocol === "https:" &&
+      u.hostname === "example.com" &&
+      u.pathname === "/shop" &&
+      u.hash === "#top" &&
+      u.searchParams.get("mode") === "active" &&
+      u.searchParams.has("w");
+    u.searchParams.set("w", "160");
+    u.searchParams.append("tag", "fast");
+    u.searchParams.delete("mode");
+    const rel = new URL("../cart?q=7", u.href);
+    const okMutated =
+      u.searchParams.toString() === "w=160&tag=fast" &&
+      u.href === "https://example.com/shop?w=160&tag=fast#top" &&
+      rel.pathname === "/cart" &&
+      rel.searchParams.get("q") === "7";
+    if (okInitial && okMutated) {
+      const a = document.getElementById("a");
+      a.style.width = u.searchParams.get("w") + "px";
+      a.style.backgroundColor = "#2563eb";
+      const b = document.getElementById("b");
+      b.style.width = "100px";
+      b.style.backgroundColor = "#16a34a";
+    }
+  </script>
+</body>
+</html>

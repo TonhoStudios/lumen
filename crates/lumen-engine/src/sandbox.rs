@@ -411,20 +411,34 @@ fn render_worker_display_list(
     let empty_images = std::collections::HashMap::new();
     let css_state = InteractionState::default();
     let layout_state = LayoutInteractionState::default();
-    crate::precompute_layout_rects_if_needed(
+    let may_have_scripts = html
+        .as_bytes()
+        .windows(7)
+        .any(|w| w.eq_ignore_ascii_case(b"<script"));
+    if may_have_scripts {
+        crate::precompute_layout_rects_if_needed(
+            &mut html_out.document,
+            &empty_ext,
+            &empty_images,
+            scroll,
+            &css_state,
+            &layout_state,
+            vp_width,
+            vp_height,
+            limits,
+        )?;
+    }
+
+    let (_script_ctx, script_warnings) = crate::execute_document_scripts_with_context(
         &mut html_out.document,
-        &empty_ext,
-        &empty_images,
-        scroll,
-        &css_state,
-        &layout_state,
+        may_have_scripts,
         vp_width,
         vp_height,
+        "local://document/",
+        None,
+        None,
         limits,
-    )?;
-
-    let (_script_ctx, script_warnings) =
-        lumen_script::execute_document_scripts(&mut html_out.document, limits);
+    );
     warnings.extend(script_warnings);
 
     let media = MediaContext::new(vp_width, vp_height);
@@ -439,7 +453,20 @@ fn render_worker_display_list(
         }
     }
 
-    let styles = compute_styles_with_state(&html_out.document, &stylesheets, &css_state, limits)?;
+    let mut styles =
+        compute_styles_with_state(&html_out.document, &stylesheets, &css_state, limits)?;
+    if !stylesheets.iter().all(|s| s.keyframes.is_empty())
+        && styles.iter().any(|s| !s.animations.is_empty())
+    {
+        let keyframes_by_name = crate::collect_keyframes_by_name(&stylesheets);
+        crate::apply_initial_keyframes_in_place(
+            &html_out.document,
+            &mut styles,
+            &keyframes_by_name,
+            limits,
+            &mut warnings,
+        );
+    }
     let font = cached_builtin_font();
     let (layout_tree, display_list) = layout_with_state(
         &html_out.document,

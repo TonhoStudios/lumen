@@ -10,10 +10,15 @@ use lumen_limits::{check_limit, BudgetCounter, LimitKind, LimitViolation, Resour
 
 use crate::ast::{AssignOp, AssignTarget, BinaryOp, Expr, LogicalOp, Stmt, UnaryOp, UpdateOp};
 use crate::dom_api::{
-    call_element_method, call_host_object_method, get_element_property, get_host_object_property,
-    host_object_tag, make_console_object, make_document_object, make_event_object,
-    make_fetch_response_object, make_json_object, make_math_object, make_rejected_promise,
-    make_settled_promise, make_storage_object, set_element_property, set_host_object_property,
+    build_mutation_record_object, call_element_method, call_host_object_method,
+    construct_mutation_observer, construct_url, construct_url_search_params, get_element_property,
+    get_host_object_property, host_object_identity_eq, host_object_tag, make_console_object,
+    make_document_object, make_event_object, make_fetch_response_object, make_history_object,
+    make_json_object, make_location_object, make_math_object, make_mutation_observer_object,
+    make_rejected_promise, make_settled_promise, make_storage_object, make_window_object,
+    parse_absolute_url, serialize_query_entries, set_element_property, set_host_object_property,
+    MutationKind, MutationObserverOptions, MutationObserverState, ObservedTarget, ParsedUrl,
+    QueuedMutationRecord, SearchParamsState, UrlState,
 };
 use crate::lexer::tokenize;
 use crate::parser::parse_program;
@@ -154,11 +159,38 @@ impl ScriptValue {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HostBuiltin {
+    Url,
+    UrlSearchParams,
+    MutationObserver,
+    SetTimeout,
+    ClearTimeout,
+    RequestAnimationFrame,
+    CancelAnimationFrame,
+    Fetch,
+}
+
 #[derive(Debug, Clone)]
-struct UserFunction {
-    params: Vec<String>,
-    body: Vec<Stmt>,
-    captured: HashMap<String, ScriptValue>,
+enum CallableFn {
+    User {
+        params: Vec<String>,
+        body: Vec<Stmt>,
+        captured: HashMap<String, ScriptValue>,
+    },
+    Host(HostBuiltin),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HostFnIds {
+    pub(crate) url: usize,
+    pub(crate) url_search_params: usize,
+    pub(crate) mutation_observer: usize,
+    pub(crate) set_timeout: usize,
+    pub(crate) clear_timeout: usize,
+    pub(crate) request_animation_frame: usize,
+    pub(crate) cancel_animation_frame: usize,
+    pub(crate) fetch: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -197,11 +229,20 @@ enum ControlFlow {
 pub struct ScriptContext {
     limits: ResourceLimits,
     scopes: Vec<HashMap<String, ScriptValue>>,
-    functions: Vec<UserFunction>,
+    functions: Vec<CallableFn>,
+    host_fns: HostFnIds,
     listeners: Vec<RegisteredListener>,
     timers: Vec<ScheduledTimer>,
     fetch_resources: HashMap<String, (u16, String)>,
     origin: String,
+    location_href: String,
+    viewport_width: u32,
+    viewport_height: u32,
+    history_entries: Vec<(String, ScriptValue)>,
+    history_index: usize,
+    urls: Vec<UrlState>,
+    search_params: Vec<SearchParamsState>,
+    mutation_observers: Vec<MutationObserverState>,
     local_storage: HashMap<String, Vec<(String, String)>>,
     session_storage: HashMap<String, Vec<(String, String)>>,
     console_logs: Vec<String>,
@@ -214,26 +255,83 @@ pub struct ScriptContext {
 }
 
 impl ScriptContext {
-    /// Creates an empty sandboxed scripting context initialized with built-in globals (`document`,
-    /// `console`, `Math`, `JSON`, `localStorage`, `sessionStorage`).
+    /// Creates an empty sandboxed scripting context initialized with built-in globals (`window`,
+    /// `document`, `location`, `history`, `console`, `Math`, `JSON`, `localStorage`,
+    /// `sessionStorage`, `URL`, `URLSearchParams`, `MutationObserver`, and timer/fetch builtins).
     #[must_use]
     pub fn new(limits: ResourceLimits) -> Self {
+        let mut functions = Vec::new();
+        let mut reg_host = |kind: HostBuiltin| -> usize {
+            let id = functions.len();
+            functions.push(CallableFn::Host(kind));
+            id
+        };
+        let host_fns = HostFnIds {
+            url: reg_host(HostBuiltin::Url),
+            url_search_params: reg_host(HostBuiltin::UrlSearchParams),
+            mutation_observer: reg_host(HostBuiltin::MutationObserver),
+            set_timeout: reg_host(HostBuiltin::SetTimeout),
+            clear_timeout: reg_host(HostBuiltin::ClearTimeout),
+            request_animation_frame: reg_host(HostBuiltin::RequestAnimationFrame),
+            cancel_animation_frame: reg_host(HostBuiltin::CancelAnimationFrame),
+            fetch: reg_host(HostBuiltin::Fetch),
+        };
+
         let mut globals = HashMap::new();
+        globals.insert("window".to_string(), make_window_object());
         globals.insert("document".to_string(), make_document_object());
+        globals.insert("location".to_string(), make_location_object());
+        globals.insert("history".to_string(), make_history_object());
         globals.insert("console".to_string(), make_console_object());
         globals.insert("Math".to_string(), make_math_object());
         globals.insert("JSON".to_string(), make_json_object());
         globals.insert("localStorage".to_string(), make_storage_object("local"));
         globals.insert("sessionStorage".to_string(), make_storage_object("session"));
+        globals.insert("URL".to_string(), ScriptValue::Function(host_fns.url));
+        globals.insert(
+            "URLSearchParams".to_string(),
+            ScriptValue::Function(host_fns.url_search_params),
+        );
+        globals.insert(
+            "MutationObserver".to_string(),
+            ScriptValue::Function(host_fns.mutation_observer),
+        );
+        globals.insert(
+            "setTimeout".to_string(),
+            ScriptValue::Function(host_fns.set_timeout),
+        );
+        globals.insert(
+            "clearTimeout".to_string(),
+            ScriptValue::Function(host_fns.clear_timeout),
+        );
+        globals.insert(
+            "requestAnimationFrame".to_string(),
+            ScriptValue::Function(host_fns.request_animation_frame),
+        );
+        globals.insert(
+            "cancelAnimationFrame".to_string(),
+            ScriptValue::Function(host_fns.cancel_animation_frame),
+        );
+        globals.insert("fetch".to_string(), ScriptValue::Function(host_fns.fetch));
 
+        let initial_href = "local://document/".to_owned();
         Self {
             limits,
             scopes: vec![globals],
-            functions: Vec::new(),
+            functions,
+            host_fns,
             listeners: Vec::new(),
             timers: Vec::new(),
             fetch_resources: HashMap::new(),
             origin: "local://document".to_owned(),
+            location_href: initial_href.clone(),
+            viewport_width: 800,
+            viewport_height: 600,
+            history_entries: vec![(initial_href, ScriptValue::Null)],
+            history_index: 0,
+            urls: Vec::new(),
+            search_params: Vec::new(),
+            mutation_observers: Vec::new(),
             local_storage: HashMap::new(),
             session_storage: HashMap::new(),
             console_logs: Vec::new(),
@@ -244,6 +342,53 @@ impl ScriptContext {
             next_timer_id: 1,
             virtual_time_ms: 0,
         }
+    }
+
+    /// Sets the layout viewport dimensions exposed via `window.innerWidth` and
+    /// `window.innerHeight`.
+    pub fn set_viewport_size(&mut self, width: u32, height: u32) {
+        self.viewport_width = width;
+        self.viewport_height = height;
+    }
+
+    /// Returns the layout viewport dimensions `(width, height)` in CSS pixels.
+    #[must_use]
+    pub const fn viewport_size(&self) -> (u32, u32) {
+        (self.viewport_width, self.viewport_height)
+    }
+
+    /// Updates the active document URL exposed via `location` and aligns `origin` and the active
+    /// history entry when `href` is a valid absolute URL.
+    pub fn set_location_href(&mut self, href: &str) {
+        if let Ok(parsed) = parse_absolute_url(href, self.limits.max_url_bytes) {
+            self.location_href = parsed.href;
+            if parsed.origin != "null" {
+                self.origin = parsed.origin;
+            }
+            if let Some(entry) = self.history_entries.get_mut(self.history_index) {
+                entry.0 = self.location_href.clone();
+            }
+        }
+    }
+
+    /// Returns the active document URL (`location.href`).
+    #[must_use]
+    pub fn location_href(&self) -> &str {
+        &self.location_href
+    }
+
+    /// Returns the current session history stack length (`history.length`).
+    #[must_use]
+    pub fn history_length(&self) -> usize {
+        self.history_entries.len()
+    }
+
+    /// Returns the current session history entry state (`history.state`).
+    #[must_use]
+    pub fn history_state(&self) -> &ScriptValue {
+        self.history_entries
+            .get(self.history_index)
+            .map_or(&ScriptValue::Null, |(_, state)| state)
     }
 
     /// Returns the active Web Storage origin key.
@@ -523,9 +668,11 @@ impl ScriptContext {
                 timer.args
             };
             let _ = self.call_user_fn(doc, timer.fn_id, call_args, &mut fuel, 0, None)?;
+            self.flush_mutation_observers(doc, &mut fuel, None)?;
             fired += 1;
         }
 
+        self.flush_mutation_observers(doc, &mut fuel, None)?;
         Ok(fired)
     }
 
@@ -556,6 +703,397 @@ impl ScriptContext {
     #[must_use]
     pub const fn heap_bytes_used(&self) -> usize {
         self.heap_bytes_used
+    }
+
+    pub(crate) const fn host_fn_ids(&self) -> HostFnIds {
+        self.host_fns
+    }
+
+    pub(crate) fn global_var(&self, name: &str) -> Option<ScriptValue> {
+        self.scopes.first().and_then(|g| g.get(name).cloned())
+    }
+
+    pub(crate) fn set_global_var(
+        &mut self,
+        name: &str,
+        val: ScriptValue,
+    ) -> Result<(), LumenError> {
+        self.alloc_heap(name.len().saturating_add(estimate_value_bytes(&val)))?;
+        if let Some(global_scope) = self.scopes.first_mut() {
+            global_scope.insert(name.to_owned(), val);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_runtime_location_href(&mut self, href: String) {
+        self.location_href = href;
+    }
+
+    pub(crate) fn url_state(&self, url_id: usize) -> Option<&UrlState> {
+        self.urls.get(url_id)
+    }
+
+    pub(crate) fn alloc_url_state(
+        &mut self,
+        parsed: ParsedUrl,
+        entries: Vec<(String, String)>,
+    ) -> Result<usize, LumenError> {
+        let entry_bytes = entries
+            .iter()
+            .map(|(k, v)| k.len().saturating_add(v.len()).saturating_add(16))
+            .fold(24usize, usize::saturating_add);
+        self.alloc_heap(
+            parsed
+                .href
+                .len()
+                .saturating_add(entry_bytes)
+                .saturating_add(48),
+        )?;
+        let url_id = self.urls.len();
+        let sp_id = self.search_params.len();
+        self.search_params.push(SearchParamsState {
+            entries,
+            linked_url_id: Some(url_id),
+        });
+        self.urls.push(UrlState {
+            parsed,
+            search_params_id: sp_id,
+        });
+        Ok(url_id)
+    }
+
+    pub(crate) fn update_url_parsed(&mut self, url_id: usize, parsed: ParsedUrl) {
+        if let Some(slot) = self.urls.get_mut(url_id) {
+            slot.parsed = parsed;
+        }
+    }
+
+    pub(crate) fn alloc_search_params_state(
+        &mut self,
+        entries: Vec<(String, String)>,
+    ) -> Result<usize, LumenError> {
+        let bytes = entries
+            .iter()
+            .map(|(k, v)| k.len().saturating_add(v.len()).saturating_add(16))
+            .fold(24usize, usize::saturating_add);
+        self.alloc_heap(bytes)?;
+        let sp_id = self.search_params.len();
+        self.search_params.push(SearchParamsState {
+            entries,
+            linked_url_id: None,
+        });
+        Ok(sp_id)
+    }
+
+    pub(crate) fn search_params_len(&self, sp_id: usize) -> usize {
+        self.search_params.get(sp_id).map_or(0, |s| s.entries.len())
+    }
+
+    pub(crate) fn search_params_entries(&self, sp_id: usize) -> Option<&[(String, String)]> {
+        self.search_params.get(sp_id).map(|s| s.entries.as_slice())
+    }
+
+    pub(crate) fn replace_search_params_entries(
+        &mut self,
+        sp_id: usize,
+        entries: Vec<(String, String)>,
+    ) {
+        if let Some(slot) = self.search_params.get_mut(sp_id) {
+            slot.entries = entries;
+        }
+    }
+
+    pub(crate) fn mutate_search_params(
+        &mut self,
+        sp_id: usize,
+        mutator: impl FnOnce(&mut Vec<(String, String)>),
+    ) -> Result<(), LumenError> {
+        let Some(state) = self.search_params.get(sp_id) else {
+            return Ok(());
+        };
+        let mut next_entries = state.entries.clone();
+        let linked_url_id = state.linked_url_id;
+        mutator(&mut next_entries);
+
+        let serialized = serialize_query_entries(&next_entries);
+        if let Some(url_id) = linked_url_id {
+            if let Some(url_state) = self.urls.get(url_id) {
+                let mut next_parsed = url_state.parsed.clone();
+                next_parsed.search = if serialized.is_empty() {
+                    String::new()
+                } else {
+                    format!("?{serialized}")
+                };
+                next_parsed.recompute_href();
+                if let Err(violation) = check_limit(
+                    LimitKind::UrlBytes,
+                    next_parsed.href.len(),
+                    self.limits.max_url_bytes,
+                ) {
+                    return Err(record(
+                        ErrorTier::Medium,
+                        Subsystem::Script,
+                        violation.kind.as_str(),
+                        violation.to_string(),
+                    ));
+                }
+                self.urls[url_id].parsed = next_parsed;
+            }
+        } else if let Err(violation) = check_limit(
+            LimitKind::UrlBytes,
+            serialized.len(),
+            self.limits.max_url_bytes,
+        ) {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                violation.kind.as_str(),
+                violation.to_string(),
+            ));
+        }
+
+        if let Some(slot) = self.search_params.get_mut(sp_id) {
+            slot.entries = next_entries;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn push_history_state(
+        &mut self,
+        state: ScriptValue,
+        next_url: String,
+    ) -> Result<(), LumenError> {
+        let keep_len = self
+            .history_index
+            .saturating_add(1)
+            .min(self.history_entries.len());
+        self.history_entries.truncate(keep_len);
+
+        if let Err(violation) = check_limit(
+            LimitKind::HistoryEntries,
+            self.history_entries.len().saturating_add(1),
+            self.limits.max_history_entries,
+        ) {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                violation.kind.as_str(),
+                violation.to_string(),
+            ));
+        }
+        self.alloc_heap(
+            next_url
+                .len()
+                .saturating_add(estimate_value_bytes(&state))
+                .saturating_add(24),
+        )?;
+        self.location_href = next_url.clone();
+        self.history_entries.push((next_url, state));
+        self.history_index = self.history_entries.len().saturating_sub(1);
+        Ok(())
+    }
+
+    pub(crate) fn replace_history_state(
+        &mut self,
+        state: ScriptValue,
+        next_url: String,
+    ) -> Result<(), LumenError> {
+        self.alloc_heap(
+            next_url
+                .len()
+                .saturating_add(estimate_value_bytes(&state))
+                .saturating_add(24),
+        )?;
+        self.location_href = next_url.clone();
+        if let Some(slot) = self.history_entries.get_mut(self.history_index) {
+            *slot = (next_url, state);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn go_history(&mut self, delta: isize) {
+        if self.history_entries.is_empty() {
+            return;
+        }
+        let max_idx = self.history_entries.len().saturating_sub(1) as isize;
+        let next_idx = (self.history_index as isize)
+            .saturating_add(delta)
+            .clamp(0, max_idx) as usize;
+        self.history_index = next_idx;
+        self.location_href = self.history_entries[next_idx].0.clone();
+    }
+
+    pub(crate) fn alloc_mutation_observer(
+        &mut self,
+        callback_fn_id: usize,
+    ) -> Result<usize, LumenError> {
+        if let Err(violation) = check_limit(
+            LimitKind::MutationObservers,
+            self.mutation_observers.len().saturating_add(1),
+            self.limits.max_mutation_observers,
+        ) {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                violation.kind.as_str(),
+                violation.to_string(),
+            ));
+        }
+        self.alloc_heap(64)?;
+        let obs_id = self.mutation_observers.len();
+        self.mutation_observers.push(MutationObserverState {
+            callback_fn_id,
+            targets: Vec::new(),
+            records: Vec::new(),
+        });
+        Ok(obs_id)
+    }
+
+    pub(crate) fn observe_mutation_target(
+        &mut self,
+        obs_id: usize,
+        target: NodeId,
+        options: MutationObserverOptions,
+    ) -> Result<(), LumenError> {
+        self.alloc_heap(32)?;
+        if let Some(obs) = self.mutation_observers.get_mut(obs_id) {
+            if let Some(existing) = obs.targets.iter_mut().find(|t| t.target == target) {
+                existing.options = options;
+            } else {
+                obs.targets.push(ObservedTarget { target, options });
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn disconnect_mutation_observer(&mut self, obs_id: usize) {
+        if let Some(obs) = self.mutation_observers.get_mut(obs_id) {
+            obs.targets.clear();
+            obs.records.clear();
+        }
+    }
+
+    pub(crate) fn take_mutation_records(&mut self, obs_id: usize) -> Vec<QueuedMutationRecord> {
+        self.mutation_observers
+            .get_mut(obs_id)
+            .map_or_else(Vec::new, |obs| std::mem::take(&mut obs.records))
+    }
+
+    pub(crate) fn record_mutation(
+        &mut self,
+        doc: &Document,
+        target: NodeId,
+        kind: MutationKind,
+    ) -> Result<(), LumenError> {
+        if self.mutation_observers.is_empty() {
+            return Ok(());
+        }
+
+        let mut ancestors = Vec::new();
+        let mut cursor = doc.node(target).and_then(|n| n.parent);
+        let max_steps = doc.node_count();
+        for _ in 0..=max_steps {
+            let Some(cid) = cursor else {
+                break;
+            };
+            ancestors.push(cid);
+            cursor = doc.node(cid).and_then(|n| n.parent);
+        }
+
+        let mut matching_observers = Vec::new();
+        for (obs_idx, obs) in self.mutation_observers.iter().enumerate() {
+            let matches = obs.targets.iter().any(|ot| {
+                let node_matches =
+                    ot.target == target || (ot.options.subtree && ancestors.contains(&ot.target));
+                if !node_matches {
+                    return false;
+                }
+                match &kind {
+                    MutationKind::ChildList { .. } => ot.options.child_list,
+                    MutationKind::Attributes { .. } => ot.options.attributes,
+                    MutationKind::CharacterData => ot.options.character_data,
+                }
+            });
+            if matches {
+                matching_observers.push(obs_idx);
+            }
+        }
+        if matching_observers.is_empty() {
+            return Ok(());
+        }
+
+        let mut total_queued: usize = self
+            .mutation_observers
+            .iter()
+            .map(|obs| obs.records.len())
+            .sum();
+
+        for obs_idx in matching_observers {
+            if let Err(violation) = check_limit(
+                LimitKind::MutationRecords,
+                total_queued.saturating_add(1),
+                self.limits.max_mutation_records,
+            ) {
+                return Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    violation.kind.as_str(),
+                    violation.to_string(),
+                ));
+            }
+            total_queued = total_queued.saturating_add(1);
+            self.alloc_heap(64)?;
+            self.mutation_observers[obs_idx]
+                .records
+                .push(QueuedMutationRecord {
+                    target,
+                    kind: kind.clone(),
+                });
+        }
+        Ok(())
+    }
+
+    fn flush_mutation_observers(
+        &mut self,
+        doc: &mut Document,
+        fuel: &mut BudgetCounter,
+        mut event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<(), LumenError> {
+        loop {
+            let pending_indices: Vec<usize> = self
+                .mutation_observers
+                .iter()
+                .enumerate()
+                .filter(|(_, obs)| !obs.records.is_empty())
+                .map(|(idx, _)| idx)
+                .collect();
+            if pending_indices.is_empty() {
+                break;
+            }
+            self.step_fuel(fuel)?;
+            for obs_idx in pending_indices {
+                let records = std::mem::take(&mut self.mutation_observers[obs_idx].records);
+                if records.is_empty() {
+                    continue;
+                }
+                let fn_id = self.mutation_observers[obs_idx].callback_fn_id;
+                let js_records: Vec<ScriptValue> = records
+                    .into_iter()
+                    .map(build_mutation_record_object)
+                    .collect();
+                self.charge_array_bytes(&js_records)?;
+                let observer_obj = make_mutation_observer_object(obs_idx);
+                let _ = self.call_user_fn(
+                    doc,
+                    fn_id,
+                    vec![ScriptValue::Array(js_records), observer_obj],
+                    fuel,
+                    0,
+                    event_state.as_deref_mut(),
+                )?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn mark_dom_mutated(&mut self) {
@@ -636,6 +1174,7 @@ impl ScriptContext {
                 break;
             }
         }
+        self.flush_mutation_observers(doc, &mut fuel, None)?;
         Ok(last)
     }
 
@@ -696,6 +1235,7 @@ impl ScriptContext {
             }
         }
 
+        self.flush_mutation_observers(doc, &mut fuel, Some(&mut state))?;
         Ok(state.default_prevented)
     }
 
@@ -743,7 +1283,7 @@ impl ScriptContext {
                     HashMap::new()
                 };
                 let fn_id = self.functions.len();
-                self.functions.push(UserFunction {
+                self.functions.push(CallableFn::User {
                     params: params.clone(),
                     body: body.clone(),
                     captured,
@@ -1008,7 +1548,7 @@ impl ScriptContext {
             Expr::Function { params, body } => {
                 let captured = self.collect_captured_locals();
                 let fn_id = self.functions.len();
-                self.functions.push(UserFunction {
+                self.functions.push(CallableFn::User {
                     params: params.clone(),
                     body: body.clone(),
                     captured,
@@ -1063,15 +1603,6 @@ impl ScriptContext {
                         Ok(ret)
                     }
                     Expr::Ident(fn_name) => {
-                        if fn_name == "fetch" {
-                            return self.execute_fetch_builtin(
-                                doc,
-                                &arg_vals,
-                                fuel,
-                                call_depth,
-                                event_state,
-                            );
-                        }
                         if let Some(val) = call_global_builtin(self, fn_name, &arg_vals)? {
                             return Ok(val);
                         }
@@ -1514,6 +2045,12 @@ impl ScriptContext {
                 )? {
                     return Ok((res, None));
                 }
+                if let Some(ScriptValue::Function(fn_id)) =
+                    get_host_object_property(self, doc, &pairs, method)?
+                {
+                    let res = self.call_user_fn(doc, fn_id, args, fuel, call_depth, event_state)?;
+                    return Ok((res, None));
+                }
                 let maybe_fn = pairs
                     .iter()
                     .find(|(k, _)| k == method)
@@ -1713,8 +2250,31 @@ impl ScriptContext {
             ));
         };
 
-        let mut frame = func.captured;
-        for (idx, param) in func.params.iter().enumerate() {
+        let (params, body, captured) = match func {
+            CallableFn::Host(builtin) => {
+                return match builtin {
+                    HostBuiltin::Url => construct_url(self, &args),
+                    HostBuiltin::UrlSearchParams => construct_url_search_params(self, &args),
+                    HostBuiltin::MutationObserver => construct_mutation_observer(self, &args),
+                    HostBuiltin::SetTimeout => self.builtin_set_timeout(&args),
+                    HostBuiltin::ClearTimeout | HostBuiltin::CancelAnimationFrame => {
+                        Ok(self.builtin_clear_timer(&args))
+                    }
+                    HostBuiltin::RequestAnimationFrame => self.builtin_raf(&args),
+                    HostBuiltin::Fetch => {
+                        self.execute_fetch_builtin(doc, &args, fuel, call_depth, event_state)
+                    }
+                };
+            }
+            CallableFn::User {
+                params,
+                body,
+                captured,
+            } => (params, body, captured),
+        };
+
+        let mut frame = captured;
+        for (idx, param) in params.iter().enumerate() {
             frame.insert(
                 param.clone(),
                 args.get(idx).cloned().unwrap_or(ScriptValue::Undefined),
@@ -1723,7 +2283,7 @@ impl ScriptContext {
 
         let saved_scopes = self.scopes.split_off(1);
         self.scopes.push(frame);
-        let exec_res = self.exec_stmt_list(doc, &func.body, fuel, next_depth, event_state, true);
+        let exec_res = self.exec_stmt_list(doc, &body, fuel, next_depth, event_state, true);
         self.scopes.truncate(1);
         self.scopes.extend(saved_scopes);
 
@@ -1884,6 +2444,90 @@ impl ScriptContext {
             )?;
         }
         Ok(make_settled_promise(response))
+    }
+    fn builtin_set_timeout(&mut self, args: &[ScriptValue]) -> Result<ScriptValue, LumenError> {
+        let Some(ScriptValue::Function(fn_id)) = args.first() else {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "SCRIPT_TYPE_ERROR",
+                "setTimeout callback must be a function",
+            ));
+        };
+        if let Err(violation) = check_limit(
+            LimitKind::PendingTimers,
+            self.timers.len().saturating_add(1),
+            self.limits.max_pending_timers,
+        ) {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                violation.kind.as_str(),
+                violation.to_string(),
+            ));
+        }
+        let delay_raw = args.get(1).map_or(0.0, ScriptValue::to_number);
+        let delay_ms = if delay_raw.is_finite() && delay_raw > 0.0 {
+            (delay_raw as u64).min(86_400_000)
+        } else {
+            0
+        };
+        let extra = args.get(2..).unwrap_or(&[]);
+        if !extra.is_empty() {
+            self.charge_array_bytes(extra)?;
+        }
+        let id = self.next_timer_id;
+        self.next_timer_id = self.next_timer_id.saturating_add(1);
+        self.timers.push(ScheduledTimer {
+            id,
+            fn_id: *fn_id,
+            due_ms: self.virtual_time_ms.saturating_add(delay_ms),
+            is_raf: false,
+            args: extra.to_vec(),
+        });
+        Ok(ScriptValue::Number(id as f64))
+    }
+
+    fn builtin_raf(&mut self, args: &[ScriptValue]) -> Result<ScriptValue, LumenError> {
+        let Some(ScriptValue::Function(fn_id)) = args.first() else {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "SCRIPT_TYPE_ERROR",
+                "requestAnimationFrame callback must be a function",
+            ));
+        };
+        if let Err(violation) = check_limit(
+            LimitKind::PendingTimers,
+            self.timers.len().saturating_add(1),
+            self.limits.max_pending_timers,
+        ) {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                violation.kind.as_str(),
+                violation.to_string(),
+            ));
+        }
+        let id = self.next_timer_id;
+        self.next_timer_id = self.next_timer_id.saturating_add(1);
+        self.timers.push(ScheduledTimer {
+            id,
+            fn_id: *fn_id,
+            due_ms: self.virtual_time_ms.saturating_add(16),
+            is_raf: true,
+            args: Vec::new(),
+        });
+        Ok(ScriptValue::Number(id as f64))
+    }
+
+    fn builtin_clear_timer(&mut self, args: &[ScriptValue]) -> ScriptValue {
+        let target = args.first().map_or(-1.0, ScriptValue::to_number);
+        if target.is_finite() && target >= 1.0 {
+            let target_id = target as usize;
+            self.timers.retain(|t| t.id != target_id);
+        }
+        ScriptValue::Undefined
     }
 }
 
@@ -2077,88 +2721,6 @@ fn call_global_builtin(
             let b = args.first().is_some_and(ScriptValue::is_truthy);
             Ok(Some(ScriptValue::Bool(b)))
         }
-        "setTimeout" => {
-            let Some(ScriptValue::Function(fn_id)) = args.first() else {
-                return Err(record(
-                    ErrorTier::Medium,
-                    Subsystem::Script,
-                    "SCRIPT_TYPE_ERROR",
-                    "setTimeout callback must be a function",
-                ));
-            };
-            if let Err(violation) = check_limit(
-                LimitKind::PendingTimers,
-                ctx.timers.len().saturating_add(1),
-                ctx.limits.max_pending_timers,
-            ) {
-                return Err(record(
-                    ErrorTier::Medium,
-                    Subsystem::Script,
-                    violation.kind.as_str(),
-                    violation.to_string(),
-                ));
-            }
-            let delay_raw = args.get(1).map_or(0.0, ScriptValue::to_number);
-            let delay_ms = if delay_raw.is_finite() && delay_raw > 0.0 {
-                (delay_raw as u64).min(86_400_000)
-            } else {
-                0
-            };
-            let extra = args.get(2..).unwrap_or(&[]);
-            if !extra.is_empty() {
-                ctx.charge_array_bytes(extra)?;
-            }
-            let id = ctx.next_timer_id;
-            ctx.next_timer_id = ctx.next_timer_id.saturating_add(1);
-            ctx.timers.push(ScheduledTimer {
-                id,
-                fn_id: *fn_id,
-                due_ms: ctx.virtual_time_ms.saturating_add(delay_ms),
-                is_raf: false,
-                args: extra.to_vec(),
-            });
-            Ok(Some(ScriptValue::Number(id as f64)))
-        }
-        "requestAnimationFrame" => {
-            let Some(ScriptValue::Function(fn_id)) = args.first() else {
-                return Err(record(
-                    ErrorTier::Medium,
-                    Subsystem::Script,
-                    "SCRIPT_TYPE_ERROR",
-                    "requestAnimationFrame callback must be a function",
-                ));
-            };
-            if let Err(violation) = check_limit(
-                LimitKind::PendingTimers,
-                ctx.timers.len().saturating_add(1),
-                ctx.limits.max_pending_timers,
-            ) {
-                return Err(record(
-                    ErrorTier::Medium,
-                    Subsystem::Script,
-                    violation.kind.as_str(),
-                    violation.to_string(),
-                ));
-            }
-            let id = ctx.next_timer_id;
-            ctx.next_timer_id = ctx.next_timer_id.saturating_add(1);
-            ctx.timers.push(ScheduledTimer {
-                id,
-                fn_id: *fn_id,
-                due_ms: ctx.virtual_time_ms.saturating_add(16),
-                is_raf: true,
-                args: Vec::new(),
-            });
-            Ok(Some(ScriptValue::Number(id as f64)))
-        }
-        "clearTimeout" | "cancelAnimationFrame" => {
-            let target = args.first().map_or(-1.0, ScriptValue::to_number);
-            if target.is_finite() && target >= 1.0 {
-                let target_id = target as usize;
-                ctx.timers.retain(|t| t.id != target_id);
-            }
-            Ok(Some(ScriptValue::Undefined))
-        }
         _ => Ok(None),
     }
 }
@@ -2195,6 +2757,7 @@ fn strict_eq(left: &ScriptValue, right: &ScriptValue) -> bool {
         (ScriptValue::String(a), ScriptValue::String(b)) => a == b,
         (ScriptValue::Element(a), ScriptValue::Element(b)) => a == b,
         (ScriptValue::Function(a), ScriptValue::Function(b)) => a == b,
+        (ScriptValue::Object(a), ScriptValue::Object(b)) => host_object_identity_eq(a, b),
         _ => false,
     }
 }

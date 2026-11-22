@@ -29,6 +29,7 @@ pub(crate) enum TokenKind {
     Null,
     Undefined,
     Typeof,
+    New,
 
     LParen,
     RParen,
@@ -536,6 +537,7 @@ fn keyword_or_ident(raw: &str) -> TokenKind {
         "null" => TokenKind::Null,
         "undefined" => TokenKind::Undefined,
         "typeof" => TokenKind::Typeof,
+        "new" => TokenKind::New,
         _ => TokenKind::Ident(raw.to_owned()),
     }
 }

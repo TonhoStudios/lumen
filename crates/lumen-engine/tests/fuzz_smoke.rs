@@ -964,3 +964,144 @@ fn fuzz_svg_transforms_transitions_and_storage_smoke() {
         }
     }
 }
+
+#[test]
+fn fuzz_keyframes_shadows_url_history_and_mutation_observer_smoke() {
+    let _log_scope = ScopedThreadLogDir::new_temp("fuzz_m10_keyframes_shadows_dom");
+    let limits = ResourceLimits::strict_for_tests();
+    let mut rng = XorShift64::new(FIXED_SEED ^ 0x1010_4B46_5348_0010);
+    let opts = RenderOptions {
+        width: 240,
+        height: 180,
+        limits,
+    };
+    let media = MediaContext::new(240, 180);
+
+    let keyframe_snippets = [
+        "@keyframes a { 0% { opacity: 0; } 100% { opacity: 1; } }",
+        "@keyframes a { from { width: 10px; transform: translate(5px, 5px); } 50% { width: 99999px; } to { width: 40px; } }",
+        "@keyframes bad { -50% { color: #123456; } 150% { width: -10px; } nan% { opacity: inf; } }",
+        "@keyframes empty { }",
+        "@keyframes",
+    ];
+    let box_shadows = [
+        "10px 10px 0 4px #1d4ed8",
+        "-20px -20px 99999px 999px rgba(0,0,0,0.5)",
+        "0 4px 12px #000000, inset 2px 2px 4px #ffffff",
+        "none",
+        "bad shadow 10px garbage(",
+    ];
+    let text_shadows = [
+        "2px 2px 0 #dc2626",
+        "10px -10px 5000px #2563eb",
+        "none",
+        "invalid text shadow (",
+    ];
+    let url_inputs = [
+        "https://example.com:8443/path?a=1&b=2#top",
+        "not a valid url ::::////",
+        "javascript:alert(1)",
+        "https://user:pass@evil.example/../../../etc/passwd",
+        "",
+    ];
+
+    let mut window = HeadlessWindow::new(WindowConfig {
+        title: "Fuzz M10".to_string(),
+        width: 240,
+        height: 180,
+        limits,
+    })
+    .expect("headless window");
+
+    for iter in 0..ITERATIONS {
+        let kf = keyframe_snippets[rng.next_usize(keyframe_snippets.len())];
+        let bsh = box_shadows[rng.next_usize(box_shadows.len())];
+        let tsh = text_shadows[rng.next_usize(text_shadows.len())];
+        let url_str = url_inputs[rng.next_usize(url_inputs.len())];
+        let dir = ["normal", "reverse", "alternate", "bogus"][rng.next_usize(4)];
+        let dur_ms = rng.next_u64() % 200;
+        let iters = if iter % 3 == 0 { "infinite" } else { "2" };
+
+        let extra_stops = if iter % 17 == 0 {
+            let mut stops = String::new();
+            for s in 0..48 {
+                stops.push_str(&format!("{}% {{ opacity: 0.5; }} ", (s * 2) % 101));
+            }
+            format!("@keyframes many {{ {stops} }}")
+        } else {
+            String::new()
+        };
+
+        let css = format!(
+            "{kf}\n{extra_stops}\n\
+             #box {{ width: 60px; height: 30px; background: #2563eb; box-shadow: {bsh}; text-shadow: {tsh}; animation: a {dur_ms}ms {iters} {dir}; }}"
+        );
+        let _ = parse_stylesheet_with_media(&css, &media, &limits);
+        let _ = parse_inline_declarations(&css, &limits);
+
+        let mut raw_url_bytes = rng.mutate_bytes(url_str.as_bytes(), 160);
+        for b in &mut raw_url_bytes {
+            if *b == b'"' || *b == b'\\' || *b < 0x20 {
+                *b = b'x';
+            }
+        }
+        let fuzzed_url = String::from_utf8_lossy(&raw_url_bytes);
+
+        let recursive_mo = if iter % 7 == 0 {
+            "const mo = new MutationObserver(() => { t.setAttribute('data-loop', String(Math.random())); }); \
+             mo.observe(t, { attributes: true, childList: true }); \
+             t.setAttribute('data-loop', '0');"
+        } else {
+            "const mo = new MutationObserver((recs) => { if (recs.length > 0) { t.classList.add('seen'); } }); \
+             mo.observe(t, { attributes: true, childList: true }); \
+             t.setAttribute('data-k', '1'); \
+             mo.takeRecords(); \
+             t.appendChild(document.createElement('span')); \
+             mo.disconnect();"
+        };
+
+        let html = format!(
+            r##"<!doctype html><html><head><style>
+            body {{ margin: 0; }}
+            {css}
+            </style></head><body>
+            <div id="box">Fuzz</div>
+            <div id="t"></div>
+            <script>
+              const t = document.getElementById("t");
+              try {{
+                const u = new URL("{fuzzed_url}");
+                u.searchParams.set("k", "v");
+                u.searchParams.append("k", "w");
+                u.searchParams.delete("missing");
+                u.searchParams.toString();
+              }} catch (e) {{}}
+              try {{
+                history.pushState({{ iter: {iter} }}, "", "/fuzz-{iter}?q=1#h");
+                history.replaceState({{ iter: {iter} }}, "", "https://cross.invalid/pwn");
+              }} catch (e) {{}}
+              try {{
+                history.back();
+                history.forward();
+              }} catch (e) {{}}
+              try {{
+                {recursive_mo}
+              }} catch (e) {{}}
+            </script>
+            </body></html>"##
+        );
+
+        let _ = render_html_to_png(&html, &opts);
+
+        if iter % 5 == 0 {
+            let mut session = NavigatorSession::new(opts);
+            if session.load_html_with_images(&html, HashMap::new()).is_ok() {
+                let _ = session.tick_timers(16);
+                let _ = session.drive_window(&mut window);
+                let _ = session
+                    .eval_script("try { history.pushState(null, '', '/next'); } catch (e) {}");
+                let _ = session.tick_timers(64);
+            }
+        }
+    }
+}

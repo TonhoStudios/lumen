@@ -4,25 +4,25 @@
 
 Lumen enforces a minimalist, security-audited dependency policy across all workspace crates:
 
-1. **Zero External Dependencies in Milestones 1 & 2 (`0.1.0` & `0.2.0`) — Preserved Across `15` of `16` Crates Through Milestone 9 (`0.3.0`–`0.9.0`):**
+1. **Zero External Dependencies in Milestones 1 & 2 (`0.1.0` & `0.2.0`) — Preserved Across `15` of `16` Crates Through Milestone 10 (`0.3.0`–`0.10.0`):**
    - All `15` non-network workspace crates (`lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-html`, `lumen-css`, `lumen-script`, `lumen-font`, `lumen-image`, `lumen-display`, `lumen-layout`, `lumen-raster-cpu`, `lumen-ipc`, `lumen-window`, `lumen-engine`, and `lumen-cli`) declare **`0` external dependencies**.
    - Every core/content/script/IPC/window crate (`lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-html`, `lumen-css`, `lumen-script`, `lumen-font`, `lumen-image`, `lumen-layout`, `lumen-display`, `lumen-raster-cpu`, `lumen-ipc`, `lumen-window`) operates purely on Rust `std` with **`0` direct or transitive external crates** in its dependency graph.
-2. **Boundary-Isolated TLS Adoption in Milestone 3 (`v0.3.0`) & Preserved Through Milestone 9 (`v0.9.0`):**
-   - Only **`lumen-net`** (`0.9.0`) adopts external dependencies (`rustls` and `webpki-roots`), keeping audited TLS 1.2/1.3 cryptography and Mozilla CA root certificates isolated strictly behind the network boundary and out of untrusted HTML, CSS, script, font, image, and layout engines.
+2. **Boundary-Isolated TLS Adoption in Milestone 3 (`v0.3.0`) & Preserved Through Milestone 10 (`v0.10.0`):**
+   - Only **`lumen-net`** (`0.10.0`) adopts external dependencies (`rustls` and `webpki-roots`), keeping audited TLS 1.2/1.3 cryptography and Mozilla CA root certificates isolated strictly behind the network boundary and out of untrusted HTML, CSS, script, font, image, and layout engines.
    - `rustls` is configured minimally with `default-features = false, features = ["ring", "std", "tls12"]`.
-   - **Milestones 4–9 (`v0.4.0`–`v0.9.0`) Introduce `0` Additional External Dependencies:** All CSS Grid, `<table>`, positioning & `z-index`, expanded CSS selectors, `@media` queries & CSS custom properties (`var(--*)`), CSS math (`calc`/`min`/`max`/`clamp`), `linear-gradient()`, 2D `transform` & virtual-clock `transition`, `<canvas>` 2D surfaces (`CanvasSurface`), inline `<svg>` vector rasterization, form controls, accessibility export (`build_accessibility_tree`), WPT reftest execution (`lumen-cli wpt`, `tests/wpt/`), OS-stream IPC (`OsIpcChannel`), multi-process sandboxing (`SandboxSupervisor`, `lumen-cli worker`), dirty-tile compositing (`TileCompositor`), and bounded scripting + JSON/Math/`fetch()`/origin-isolated `localStorage`/`sessionStorage`/`dataset`/`getBoundingClientRect()` (`lumen-script`) rely exclusively on Rust `std` and existing workspace crates, leaving the locked external crate graph in `Cargo.lock` unchanged (`15/16` crates at `0` external deps and `rustls` + `webpki-roots` confined solely to `lumen-net`).
+   - **Milestones 4–10 (`v0.4.0`–`v0.10.0`) Introduce `0` Additional External Dependencies:** All CSS Grid, `<table>`, positioning & `z-index`, expanded CSS selectors, `@media` queries & CSS custom properties (`var(--*)`), CSS math (`calc`/`min`/`max`/`clamp`), `linear-gradient()`, `box-shadow` & `text-shadow`, 2D `transform`, virtual-clock `transition` & `@keyframes` `animation`, `<canvas>` 2D surfaces (`CanvasSurface`), inline `<svg>` vector rasterization, form controls, accessibility export (`build_accessibility_tree`), WPT reftest execution (`lumen-cli wpt`, `tests/wpt/`), OS-stream IPC (`OsIpcChannel`), multi-process sandboxing (`SandboxSupervisor`, `lumen-cli worker`), dirty-tile compositing (`TileCompositor`), and bounded scripting + `new` / `URL` / `URLSearchParams` / `window.{location,history}` / `MutationObserver` / `JSON` / `Math` / `fetch()` / origin-isolated `localStorage`/`sessionStorage`/`dataset`/`getBoundingClientRect()` (`lumen-script`) rely exclusively on Rust `std` and existing workspace crates, leaving the locked external crate graph in `Cargo.lock` unchanged (`15/16` crates at `0` external deps and `rustls` + `webpki-roots` confined solely to `lumen-net`).
 3. **CI Verification:** On-demand CI runs (`workflow_dispatch`) execute `cargo metadata --format-version 1 --locked` across both `ubuntu-latest` and `windows-latest` to prove that all `15` other workspace crates declare `0` external dependencies, all core/content/script/IPC/window crates have `0` transitive external dependencies, and external packages in `Cargo.lock` enter exclusively through `lumen-net`.
 4. **Reference Only What Is Used:** Documentation, manifests, and code comments reference **only** third-party crates actually adopted and locked in `Cargo.lock`.
 5. **Mandatory Attribution & Licensing:** Every adopted direct, transitive, and build-time dependency locked in `Cargo.lock` is listed below with its exact version, authors/maintainers, SPDX license identifier, and copyright/attribution notices from its upstream license files.
 
 ---
 
-## Dependency Overview — Milestone 9 (`0.9.0`)
+## Dependency Overview — Milestone 10 (`0.10.0`)
 
 | Scope | Direct External Crates | Transitive / Build External Crates | Notes |
 | :--- | :---: | :---: | :--- |
-| `15` Other Workspace Crates (`lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-html`, `lumen-css`, `lumen-script`, `lumen-font`, `lumen-image`, `lumen-display`, `lumen-layout`, `lumen-raster-cpu`, `lumen-ipc`, `lumen-window`, `lumen-engine`, `lumen-cli`) | **0** | **0** (core/content/script/IPC/window crates) | `std` only (`0` new external crates added in `0.9.0`); inline `<svg>` rasterization, 2D `transform` & `transition`, `localStorage`/`sessionStorage`, `dataset`, `getBoundingClientRect()`, `<canvas>` 2D, `calc()`/`min()`/`max()`/`clamp()`, `linear-gradient()`, `JSON`, `fetch()`, `TileCompositor`, `@media` + `var(--*)`, timers, `lumen-script`, `OsIpcChannel`, multi-process `SandboxSupervisor`, OS windowing, and all content/WPT subsystems use zero external crates |
-| `lumen-net` (`0.9.0`) | **2** (`rustls`, `webpki-roots`) | **24** (locked in `Cargo.lock`: `21` runtime/target + `3` build-time) | Audited TLS 1.2/1.3 (`rustls` + `ring`) and CCADB CA root anchors (`webpki-roots`), isolated from content crates |
+| `15` Other Workspace Crates (`lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-html`, `lumen-css`, `lumen-script`, `lumen-font`, `lumen-image`, `lumen-display`, `lumen-layout`, `lumen-raster-cpu`, `lumen-ipc`, `lumen-window`, `lumen-engine`, `lumen-cli`) | **0** | **0** (core/content/script/IPC/window crates) | `std` only (`0` new external crates added in `0.10.0`); `@keyframes` animations, `box-shadow`/`text-shadow`, `new`/`URL`/`URLSearchParams`/`window.{location,history}`/`MutationObserver`, inline `<svg>` rasterization, 2D `transform` & `transition`, `localStorage`/`sessionStorage`, `dataset`, `getBoundingClientRect()`, `<canvas>` 2D, `calc()`/`min()`/`max()`/`clamp()`, `linear-gradient()`, `JSON`, `fetch()`, `TileCompositor`, `@media` + `var(--*)`, timers, `lumen-script`, `OsIpcChannel`, multi-process `SandboxSupervisor`, OS windowing, and all content/WPT subsystems use zero external crates |
+| `lumen-net` (`0.10.0`) | **2** (`rustls`, `webpki-roots`) | **24** (locked in `Cargo.lock`: `21` runtime/target + `3` build-time) | Audited TLS 1.2/1.3 (`rustls` + `ring`) and CCADB CA root anchors (`webpki-roots`), isolated from content crates |
 
 ---
 
@@ -121,35 +121,35 @@ All adopted third-party crates use permissive licenses compatible with Lumen's `
 
 ---
 
-## Internal Workspace Crates (`0.9.0`)
+## Internal Workspace Crates (`0.10.0`)
 
 ### `15` Workspace Crates with `0` External Dependencies
 
-- `lumen-limits` (`0.9.0`) — `std` only (`0` external crates)
-- `lumen-error` (`0.9.0`) — `lumen-limits` (`0` external crates)
-- `lumen-dom` (`0.9.0`) — `lumen-limits`, `lumen-error` (`0` external crates)
-- `lumen-html` (`0.9.0`) — `lumen-limits`, `lumen-error`, `lumen-dom` (`0` external crates)
-- `lumen-css` (`0.9.0`) — `lumen-limits`, `lumen-error`, `lumen-dom` (`0` external crates)
-- `lumen-script` (`0.9.0`) — `lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-css` (`0` external crates)
-- `lumen-font` (`0.9.0`) — `lumen-limits`, `lumen-error` (`0` external crates)
-- `lumen-image` (`0.9.0`) — `lumen-limits`, `lumen-error` (`0` external crates)
-- `lumen-display` (`0.9.0`) — `lumen-limits`, `lumen-error` (`0` external crates)
-- `lumen-layout` (`0.9.0`) — `lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-css`, `lumen-font`, `lumen-display` (`0` external crates)
-- `lumen-raster-cpu` (`0.9.0`) — `lumen-limits`, `lumen-error`, `lumen-display`, `lumen-font` (`0` external crates)
-- `lumen-ipc` (`0.9.0`) — `lumen-limits`, `lumen-error`, `lumen-display` (`0` external crates)
-- `lumen-window` (`0.9.0`) — `lumen-limits`, `lumen-error`, `lumen-display` (`0` external crates; direct OS interfaces via Win32 FFI on Windows and safe X11 over `UnixStream` on Linux)
-- `lumen-engine` (`0.9.0`) — internal `lumen-*` pipeline crates (`0` direct external crates)
-- `lumen-cli` (`0.9.0`) — internal `lumen-*` host/CLI crates (`0` direct external crates)
+- `lumen-limits` (`0.10.0`) — `std` only (`0` external crates)
+- `lumen-error` (`0.10.0`) — `lumen-limits` (`0` external crates)
+- `lumen-dom` (`0.10.0`) — `lumen-limits`, `lumen-error` (`0` external crates)
+- `lumen-html` (`0.10.0`) — `lumen-limits`, `lumen-error`, `lumen-dom` (`0` external crates)
+- `lumen-css` (`0.10.0`) — `lumen-limits`, `lumen-error`, `lumen-dom` (`0` external crates)
+- `lumen-script` (`0.10.0`) — `lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-css` (`0` external crates)
+- `lumen-font` (`0.10.0`) — `lumen-limits`, `lumen-error` (`0` external crates)
+- `lumen-image` (`0.10.0`) — `lumen-limits`, `lumen-error` (`0` external crates)
+- `lumen-display` (`0.10.0`) — `lumen-limits`, `lumen-error` (`0` external crates)
+- `lumen-layout` (`0.10.0`) — `lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-css`, `lumen-font`, `lumen-display` (`0` external crates)
+- `lumen-raster-cpu` (`0.10.0`) — `lumen-limits`, `lumen-error`, `lumen-display`, `lumen-font` (`0` external crates)
+- `lumen-ipc` (`0.10.0`) — `lumen-limits`, `lumen-error`, `lumen-display` (`0` external crates)
+- `lumen-window` (`0.10.0`) — `lumen-limits`, `lumen-error`, `lumen-display` (`0` external crates; direct OS interfaces via Win32 FFI on Windows and safe X11 over `UnixStream` on Linux)
+- `lumen-engine` (`0.10.0`) — internal `lumen-*` pipeline crates (`0` direct external crates)
+- `lumen-cli` (`0.10.0`) — internal `lumen-*` host/CLI crates (`0` direct external crates)
 
 ### Network Boundary Crate (`2` Audited External Dependencies)
 
-- `lumen-net` (`0.9.0`) — `lumen-limits`, `lumen-error`, `lumen-image`, `rustls` (`0.23.46`), `webpki-roots` (`1.0.11`)
+- `lumen-net` (`0.10.0`) — `lumen-limits`, `lumen-error`, `lumen-image`, `rustls` (`0.23.46`), `webpki-roots` (`1.0.11`)
 
 ---
 
-## Future Evaluation Policy (Post-M9)
+## Future Evaluation Policy (Post-M10)
 
-Milestone 9 (`0.9.0`) added **`0` new external dependencies** (all inline `<svg>` vector parsing/rasterization, CSS 2D `transform` & virtual-clock `transition` interpolation, origin-isolated `localStorage`/`sessionStorage`, `element.dataset`, DOM element traversal, and `getBoundingClientRect()` extensions in `lumen-html` / `lumen-css` / `lumen-dom` / `lumen-layout` / `lumen-script` / `lumen-engine` use Rust `std` + existing workspace crates only). When post-M9 phases evaluate adopting any additional external components (for example, hardware GPU backend bindings), each candidate must pass:
+Milestone 10 (`0.10.0`) added **`0` new external dependencies** (all CSS `@keyframes` & `animation` interpolation, `box-shadow`/`text-shadow` rendering, `new` constructor syntax, `URL`/`URLSearchParams`, `window.{innerWidth,innerHeight,location,history}`, and bounded `MutationObserver` microtasks in `lumen-css` / `lumen-dom` / `lumen-layout` / `lumen-display` / `lumen-raster-cpu` / `lumen-script` / `lumen-engine` use Rust `std` + existing workspace crates only). When post-M10 phases evaluate adopting any additional external components (for example, hardware GPU backend bindings), each candidate must pass:
 
 - **License Compatibility:** Compatible with `Apache-2.0` without conflicting copyleft obligations on core crates.
 - **Minimal Attack Surface:** Small transitive dependency tree, active maintenance, and explicit audit of any `unsafe` usage in [`UNSAFE_AUDIT.md`](UNSAFE_AUDIT.md).
