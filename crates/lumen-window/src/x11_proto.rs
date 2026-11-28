@@ -100,7 +100,7 @@ impl KeyMap {
     pub(crate) fn from_x11_reply(min_keycode: u8, keysyms_per_keycode: u8, payload: &[u8]) -> Self {
         let count = payload.len() / 4;
         let mut keysyms = Vec::with_capacity(count);
-        for chunk in payload.chunks_exact(4) {
+        for chunk in payload.as_chunks::<4>().0 {
             keysyms.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
         }
         Self {

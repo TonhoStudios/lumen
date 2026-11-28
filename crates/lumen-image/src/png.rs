@@ -153,7 +153,7 @@ pub(crate) fn decode_png(
                     ));
                 }
                 let mut entries = Vec::with_capacity(data.len() / 3);
-                for rgb in data.chunks_exact(3) {
+                for rgb in data.as_chunks::<3>().0 {
                     entries.push([rgb[0], rgb[1], rgb[2], 255]);
                 }
                 palette = Some(entries);
@@ -482,7 +482,7 @@ fn expand_row_to_rgba(
                 Some(TrnsData::Rgb(r, g, b)) => Some((r, g, b)),
                 _ => None,
             };
-            for rgb in row.chunks_exact(3) {
+            for rgb in row.as_chunks::<3>().0 {
                 let alpha = if trns_rgb
                     == Some((u16::from(rgb[0]), u16::from(rgb[1]), u16::from(rgb[2])))
                 {
@@ -511,7 +511,7 @@ fn expand_row_to_rgba(
             }
         }
         4 => {
-            for ga in row.chunks_exact(2) {
+            for ga in row.as_chunks::<2>().0 {
                 rgba_out.extend_from_slice(&[ga[0], ga[0], ga[0], ga[1]]);
             }
         }
@@ -817,7 +817,9 @@ mod tests {
         let png = build_custom_png(width as u32, height as u32, 8, 2, 0, &[], &raw);
         let decoded = decode_png(&png, &limits).expect("filtered rgb png");
         let expected_rgba: Vec<u8> = pixels_rgb
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .flat_map(|rgb| [rgb[0], rgb[1], rgb[2], 255])
             .collect();
         assert_eq!(decoded.rgba_pixels, expected_rgba);

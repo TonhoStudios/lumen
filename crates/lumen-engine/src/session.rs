@@ -6,13 +6,15 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use lumen_css::{
-    apply_keyframes_at_progress, compute_styles_with_state, evaluate_animation_progress,
-    parse_stylesheet_with_media, recompute_styles_for_state_change, ColorRgba, ComputedStyle,
-    CssAnimationSpec, CssTransform2D, Dimension, InteractionState as CssInteractionState,
-    KeyframesRule, MediaContext, Stylesheet,
+    apply_keyframes_at_progress, compute_pseudo_styles_with_state, compute_styles_with_state,
+    evaluate_animation_progress, parse_stylesheet_with_media, recompute_styles_for_state_change,
+    ColorRgba, ComputedStyle, CssAnimationSpec, CssTransform2D, Dimension,
+    InteractionState as CssInteractionState, KeyframesRule, MediaContext, PseudoElement,
+    Stylesheet,
 };
 use lumen_dom::{Document, NodeId, NodeKind, StylesheetSource};
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
+use lumen_font::FontRegistry;
 use lumen_ipc::{HostToContent, IpcChannel};
 use lumen_layout::{
     build_accessibility_tree, AccessibilityTree, HitTestResult, LayoutImage,
@@ -61,7 +63,9 @@ struct HistoryEntry {
     base_dir: Option<PathBuf>,
     html: String,
     external_stylesheets: HashMap<String, String>,
+    external_scripts: HashMap<String, String>,
     images: HashMap<String, LayoutImage>,
+    web_fonts: HashMap<String, Vec<u8>>,
     subresource_warnings: Vec<LumenError>,
     scroll: ViewportScroll,
     focused_node: Option<NodeId>,
@@ -94,12 +98,17 @@ pub struct NavigatorSession {
     cached_stylesheets: Option<(u32, u32, Vec<Stylesheet>, Vec<LumenError>)>,
     document_warnings: Vec<LumenError>,
     external_stylesheets: HashMap<String, String>,
+    external_scripts: HashMap<String, String>,
     images: HashMap<String, LayoutImage>,
+    web_fonts: HashMap<String, Vec<u8>>,
+    web_font_registry: Option<FontRegistry>,
     subresource_warnings: Vec<LumenError>,
     scroll: ViewportScroll,
     focused_node: Option<NodeId>,
     hovered_node: Option<NodeId>,
+    active_node: Option<NodeId>,
     has_hover_rules: bool,
+    has_active_rules: bool,
     has_transition_rules: bool,
     layout_rects_dirty: bool,
     form_values: HashMap<NodeId, String>,
@@ -141,12 +150,17 @@ impl NavigatorSession {
             cached_stylesheets: None,
             document_warnings: Vec::new(),
             external_stylesheets: HashMap::new(),
+            external_scripts: HashMap::new(),
             images: HashMap::new(),
+            web_fonts: HashMap::new(),
+            web_font_registry: None,
             subresource_warnings: Vec::new(),
             scroll: ViewportScroll::default(),
             focused_node: None,
             hovered_node: None,
+            active_node: None,
             has_hover_rules: false,
+            has_active_rules: false,
             has_transition_rules: false,
             layout_rects_dirty: false,
             form_values: HashMap::new(),
@@ -208,7 +222,9 @@ impl NavigatorSession {
                 base_dir: None,
                 html: html.to_string(),
                 external_stylesheets: HashMap::new(),
+                external_scripts: HashMap::new(),
                 images,
+                web_fonts: HashMap::new(),
                 subresource_warnings: Vec::new(),
                 scroll: ViewportScroll::default(),
                 focused_node: None,
@@ -331,6 +347,9 @@ impl NavigatorSession {
         };
         if source.contains(":hover") {
             self.has_hover_rules = true;
+        }
+        if source.contains(":active") {
+            self.has_active_rules = true;
         }
         if dom_mutated {
             self.cached_stylesheets = None;
@@ -567,7 +586,7 @@ impl NavigatorSession {
         let (Some(doc), Some(output)) = (&self.current_doc, &self.last_output) else {
             return AccessibilityTree::default();
         };
-        let state = self.layout_interaction_state();
+        let state = self.layout_interaction_state(HashMap::new());
         build_accessibility_tree(doc, &output.layout_tree, &state, &self.options.limits)
     }
 
@@ -667,6 +686,8 @@ impl NavigatorSession {
                 WindowEvent::MouseDown { x, y, button } => match button {
                     MouseButton::Left => {
                         let prev_focus = self.focused_node;
+                        let prev_active = self.active_node;
+                        self.active_node = self.hit_test_viewport(x, y).map(|h| h.node_id);
                         if self.handle_click_inner(x, y, false)? || prev_focus != self.focused_node
                         {
                             needs_rerender = false;
@@ -674,6 +695,9 @@ impl NavigatorSession {
                             transition_progressed = false;
                             animation_progressed = false;
                             dirty_present = true;
+                        } else if self.active_node != prev_active && self.has_active_rules {
+                            needs_rerender = true;
+                            sync_transitions = true;
                         }
                     }
                     MouseButton::Back => {
@@ -696,7 +720,15 @@ impl NavigatorSession {
                     }
                     MouseButton::Right | MouseButton::Middle => {}
                 },
-                WindowEvent::MouseUp { .. } => {}
+                WindowEvent::MouseUp { button, .. } => {
+                    if button == MouseButton::Left
+                        && self.active_node.take().is_some()
+                        && self.has_active_rules
+                    {
+                        needs_rerender = true;
+                        sync_transitions = true;
+                    }
+                }
                 WindowEvent::NavigateBack => {
                     if self.back_inner(false)? {
                         needs_rerender = false;
@@ -1039,7 +1071,9 @@ impl NavigatorSession {
                 base_dir: self.base_dir.clone(),
                 html,
                 external_stylesheets: HashMap::new(),
+                external_scripts: HashMap::new(),
                 images,
+                web_fonts: HashMap::new(),
                 subresource_warnings: Vec::new(),
                 scroll: ViewportScroll::default(),
                 focused_node: None,
@@ -1173,7 +1207,9 @@ impl NavigatorSession {
             base_dir: self.base_dir.clone(),
             html: self.current_html.clone(),
             external_stylesheets: self.external_stylesheets.clone(),
+            external_scripts: self.external_scripts.clone(),
             images: self.images.clone(),
+            web_fonts: self.web_fonts.clone(),
             subresource_warnings: self.subresource_warnings.clone(),
             scroll: self.scroll,
             focused_node: self.focused_node,
@@ -1210,17 +1246,20 @@ impl NavigatorSession {
         let origin = origin_for_url(entry.base_url.as_ref());
         let location_href = location_href_for_url(entry.base_url.as_ref()).to_string();
         let css_state =
-            build_css_interaction_state(entry.focused_node, None, &entry.checked_overrides);
+            build_css_interaction_state(entry.focused_node, None, None, &entry.checked_overrides);
         let layout_state = LayoutInteractionState {
             focused_node: entry.focused_node,
             text_values: entry.form_values.clone(),
             checked_overrides: entry.checked_overrides.clone(),
             scroll_offsets: entry.container_scrolls.clone(),
+            pseudo_styles: HashMap::new(),
         };
         let res = render_document_pipeline_with_backend_and_storage(
             &entry.html,
             &entry.external_stylesheets,
+            &entry.external_scripts,
             &entry.images,
+            &entry.web_fonts,
             &entry.subresource_warnings,
             entry.scroll,
             &css_state,
@@ -1237,6 +1276,7 @@ impl NavigatorSession {
         let script_ctx = res.script_ctx;
         let styles = res.styles;
         let stylesheets = res.stylesheets;
+        let font_registry = res.font_registry;
         self.local_storage_snapshot = script_ctx.local_storage_snapshot();
         self.active_transitions.clear();
         self.has_transition_rules = stylesheets_have_transitions(&stylesheets, &doc)
@@ -1273,13 +1313,22 @@ impl NavigatorSession {
                 .external_stylesheets
                 .values()
                 .any(|css| css.contains(":hover"));
+        self.has_active_rules = entry.html.contains(":active")
+            || entry
+                .external_stylesheets
+                .values()
+                .any(|css| css.contains(":active"));
         self.current_html = entry.html;
         self.external_stylesheets = entry.external_stylesheets;
+        self.external_scripts = entry.external_scripts;
         self.images = entry.images;
+        self.web_fonts = entry.web_fonts;
+        self.web_font_registry = Some(font_registry);
         self.subresource_warnings = entry.subresource_warnings;
         self.scroll = entry.scroll;
         self.focused_node = entry.focused_node;
         self.hovered_node = None;
+        self.active_node = None;
         self.form_values = entry.form_values;
         self.checked_overrides = entry.checked_overrides;
         self.container_scrolls = entry.container_scrolls;
@@ -1340,6 +1389,15 @@ impl NavigatorSession {
             }
             let sheets_have_transitions = stylesheets_have_transitions(&sheets, doc);
             self.keyframes_by_name = collect_keyframes_by_name(&sheets);
+            let mut font_warnings = Vec::new();
+            let reg = crate::build_font_registry(
+                &sheets,
+                &self.web_fonts,
+                &self.options.limits,
+                &mut font_warnings,
+            );
+            css_warnings.extend(font_warnings);
+            self.web_font_registry = Some(reg);
             self.cached_stylesheets = Some((
                 self.options.width,
                 self.options.height,
@@ -1350,7 +1408,7 @@ impl NavigatorSession {
         }
 
         let css_state = self.css_interaction_state();
-        let layout_state = self.layout_interaction_state();
+        let mut layout_state = self.layout_interaction_state(HashMap::new());
 
         let output = {
             let doc = self
@@ -1437,9 +1495,25 @@ impl NavigatorSession {
                 ))
             };
             let styles_slice = effective_styles.as_deref().unwrap_or(base_styles);
+            layout_state.pseudo_styles = compute_pseudo_styles_with_state(
+                doc,
+                sheets,
+                styles_slice,
+                &css_state,
+                &self.options.limits,
+            )?;
+            let fallback_registry;
+            let font_registry = match self.web_font_registry.as_ref() {
+                Some(reg) => reg,
+                None => {
+                    fallback_registry = FontRegistry::new(crate::cached_builtin_font().clone());
+                    &fallback_registry
+                }
+            };
             render_existing_document_with_backend_and_styles(
                 doc,
                 styles_slice,
+                font_registry,
                 &self.images,
                 warnings_slice,
                 self.scroll,
@@ -1468,16 +1542,21 @@ impl NavigatorSession {
         build_css_interaction_state(
             self.focused_node,
             self.hovered_node,
+            self.active_node,
             &self.checked_overrides,
         )
     }
 
-    fn layout_interaction_state(&self) -> LayoutInteractionState {
+    fn layout_interaction_state(
+        &self,
+        pseudo_styles: HashMap<(NodeId, PseudoElement), ComputedStyle>,
+    ) -> LayoutInteractionState {
         LayoutInteractionState {
             focused_node: self.focused_node,
             text_values: self.form_values.clone(),
             checked_overrides: self.checked_overrides.clone(),
             scroll_offsets: self.container_scrolls.clone(),
+            pseudo_styles,
         }
     }
 
@@ -1771,6 +1850,7 @@ impl NavigatorSession {
 fn build_css_interaction_state(
     focused_node: Option<NodeId>,
     hovered_node: Option<NodeId>,
+    active_node: Option<NodeId>,
     checked_overrides: &HashMap<NodeId, bool>,
 ) -> CssInteractionState {
     let mut active_checked = Vec::new();
@@ -1785,6 +1865,7 @@ fn build_css_interaction_state(
     CssInteractionState {
         focused_node,
         hovered_node,
+        active_node,
         active_checked,
         active_unchecked,
     }
@@ -1900,7 +1981,9 @@ fn entry_from_assets(assets: LoadedPageAssets) -> HistoryEntry {
         base_dir: assets.base_dir,
         html: assets.html,
         external_stylesheets: assets.external_stylesheets,
+        external_scripts: assets.external_scripts,
         images: assets.images,
+        web_fonts: assets.web_fonts,
         subresource_warnings: assets.subresource_warnings,
         scroll: ViewportScroll::default(),
         focused_node: None,

@@ -934,7 +934,7 @@ fn build_limited_code_lengths(freqs: &[u64], max_bits: usize) -> Vec<u8> {
         }
 
         prev_packages.clear();
-        for pair in current.chunks_exact(2) {
+        for pair in current.as_chunks::<2>().0 {
             let idx = nodes.len();
             nodes.push(PackageNode::Pair(pair[0].1, pair[1].1));
             prev_packages.push((pair[0].0.saturating_add(pair[1].0), idx));

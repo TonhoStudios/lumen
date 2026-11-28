@@ -10,8 +10,8 @@ use lumen_limits::{check_limit, BudgetCounter, LimitKind, LimitViolation, Resour
 use crate::selectors::parse_selector_list;
 use crate::types::{
     AnimationDirection, AnimationIterationCount, ColorRgba, CssAnimationSpec, CssTransitionSpec,
-    Declaration, GradientStop, KeyframeStop, KeyframesRule, LinearGradient, MediaContext, Rule,
-    Stylesheet,
+    Declaration, FontFaceRule, GradientStop, KeyframeStop, KeyframesRule, LinearGradient,
+    MediaContext, Rule, Stylesheet,
 };
 
 const MAX_MEDIA_NESTING_DEPTH: usize = 16;
@@ -101,9 +101,11 @@ pub fn parse_stylesheet_with_media(
     let cleaned = strip_css_comments(trimmed);
     let mut rules = Vec::new();
     let mut keyframes = Vec::new();
+    let mut font_faces = Vec::new();
     let mut rule_budget = BudgetCounter::new(LimitKind::CssRules, limits.max_css_rules);
     let mut keyframes_budget =
         BudgetCounter::new(LimitKind::KeyframesRules, limits.max_keyframes_rules);
+    let mut font_face_budget = BudgetCounter::new(LimitKind::WebFonts, limits.max_web_fonts);
     let mut unknown_seen = HashSet::new();
 
     parse_stylesheet_into(
@@ -112,13 +114,19 @@ pub fn parse_stylesheet_with_media(
         limits,
         &mut rules,
         &mut keyframes,
+        &mut font_faces,
         &mut rule_budget,
         &mut keyframes_budget,
+        &mut font_face_budget,
         &mut unknown_seen,
         0,
     )?;
 
-    Ok(Stylesheet { rules, keyframes })
+    Ok(Stylesheet {
+        rules,
+        keyframes,
+        font_faces,
+    })
 }
 
 /// Parses an inline `style="..."` declaration list while enforcing declaration and size limits.
@@ -143,8 +151,10 @@ fn parse_stylesheet_into(
     limits: &ResourceLimits,
     rules: &mut Vec<Rule>,
     keyframes: &mut Vec<KeyframesRule>,
+    font_faces: &mut Vec<FontFaceRule>,
     rule_budget: &mut BudgetCounter,
     keyframes_budget: &mut BudgetCounter,
+    font_face_budget: &mut BudgetCounter,
     unknown_seen: &mut HashSet<String>,
     media_depth: usize,
 ) -> Result<(), LumenError> {
@@ -187,8 +197,10 @@ fn parse_stylesheet_into(
                         limits,
                         rules,
                         keyframes,
+                        font_faces,
                         rule_budget,
                         keyframes_budget,
+                        font_face_budget,
                         unknown_seen,
                         media_depth + 1,
                     )?;
@@ -203,6 +215,10 @@ fn parse_stylesheet_into(
                         unknown_seen,
                     )? {
                         keyframes.push(kf_rule);
+                    }
+                } else if name.eq_ignore_ascii_case("font-face") {
+                    if let Some(ff_rule) = parse_font_face_rule(block, limits, font_face_budget)? {
+                        font_faces.push(ff_rule);
                     }
                 }
             }
@@ -865,6 +881,8 @@ pub(crate) fn is_known_property(name: &str) -> bool {
                 | "font-size"
                 | "line-height"
                 | "font-weight"
+                | "font-family"
+                | "content"
                 | "text-align"
                 | "flex"
                 | "flex-direction"
@@ -1842,6 +1860,109 @@ pub(crate) struct ParsedTextShadow {
     pub offset_y: CssLength,
     pub blur_radius: Option<CssLength>,
     pub color: Option<ColorValue>,
+}
+
+fn parse_font_face_rule(
+    block: &str,
+    limits: &ResourceLimits,
+    font_face_budget: &mut BudgetCounter,
+) -> Result<Option<FontFaceRule>, LumenError> {
+    if let Err(v) = font_face_budget.step() {
+        return Err(limit_error(v));
+    }
+
+    let items = split_top_level_semicolons(block);
+    let mut decl_budget = BudgetCounter::new(
+        LimitKind::DeclarationsPerRule,
+        limits.max_declarations_per_rule,
+    );
+    let mut font_family: Option<String> = None;
+    let mut src_url: Option<String> = None;
+
+    for raw_item in items {
+        let trimmed = raw_item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Err(v) = decl_budget.step() {
+            return Err(limit_error(v));
+        }
+        let Some((raw_prop, raw_val)) = split_first_top_level_colon(trimmed) else {
+            continue;
+        };
+        let prop = raw_prop.trim().to_ascii_lowercase();
+        let (val_slice, _) = strip_important(raw_val);
+        if val_slice.is_empty() {
+            continue;
+        }
+        if let Err(v) = check_limit(
+            LimitKind::StringBytes,
+            val_slice.len(),
+            limits.max_string_bytes,
+        ) {
+            return Err(limit_error(v));
+        }
+        match prop.as_str() {
+            "font-family" => {
+                let family = strip_css_quotes(val_slice.trim()).trim().to_string();
+                if !family.is_empty() {
+                    font_family = Some(family);
+                }
+            }
+            "src" => {
+                if let Some(url) = extract_first_css_url(val_slice) {
+                    if let Err(v) =
+                        check_limit(LimitKind::UrlBytes, url.len(), limits.max_url_bytes)
+                    {
+                        return Err(limit_error(v));
+                    }
+                    src_url = Some(url);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    Ok(match (font_family, src_url) {
+        (Some(ff), Some(url)) => Some(FontFaceRule {
+            font_family: ff,
+            src_url: url,
+        }),
+        _ => None,
+    })
+}
+
+fn strip_css_quotes(raw: &str) -> &str {
+    let t = raw.trim();
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    }
+}
+
+fn extract_first_css_url(input: &str) -> Option<String> {
+    let lower = input.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut i = 0usize;
+    while i + 4 <= bytes.len() {
+        if &bytes[i..i + 3] == b"url" {
+            let after_url = input[i + 3..].trim_start();
+            if let Some(rest) = after_url.strip_prefix('(') {
+                let open_offset = input.len() - rest.len() - 1;
+                if let Some(close_idx) = find_matching_paren(input, open_offset) {
+                    let inner = strip_css_quotes(input[open_offset + 1..close_idx].trim()).trim();
+                    if !inner.is_empty() {
+                        return Some(inner.to_string());
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
 }
 
 fn parse_keyframes_rule(

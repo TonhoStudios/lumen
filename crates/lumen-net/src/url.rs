@@ -275,6 +275,18 @@ impl ParsedUrl {
             _ => self.host.clone(),
         }
     }
+
+    /// Returns the serialized origin string (`scheme://host[:port]` for HTTP/HTTPS, or `"null"` for `file://`).
+    #[must_use]
+    pub fn origin_string(&self) -> String {
+        match self.scheme {
+            UrlScheme::Http | UrlScheme::Https => {
+                let host_port = self.http_host_header();
+                format!("{}://{host_port}", self.scheme.as_str())
+            }
+            UrlScheme::File => "null".to_string(),
+        }
+    }
 }
 
 impl fmt::Display for ParsedUrl {

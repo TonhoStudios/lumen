@@ -5,11 +5,13 @@
 
 use std::collections::HashMap;
 
-use lumen_css::{BoxSizing, ColorRgba, ComputedStyle, Dimension, Edges, Overflow, Position};
+use lumen_css::{
+    BoxSizing, ColorRgba, ComputedStyle, Dimension, Edges, Overflow, Position, PseudoElement,
+};
 use lumen_display::{BorderRadii, BorderWidths, Color, Rect};
 use lumen_dom::{Document, NodeId, NodeKind};
 use lumen_error::{ErrorTier, Subsystem};
-use lumen_font::Font;
+use lumen_font::{Font, FontRegistry};
 use lumen_limits::{check_limit, BudgetCounter, LimitKind, ResourceLimits};
 
 use crate::{BoxGeometry, LayoutBox, LayoutImage, LayoutInteractionState};
@@ -19,7 +21,7 @@ use crate::{BoxGeometry, LayoutBox, LayoutImage, LayoutInteractionState};
 pub(crate) struct LayoutReadCtx<'a> {
     pub doc: &'a Document,
     pub styles: &'a [ComputedStyle],
-    pub font: &'a Font,
+    pub fonts: &'a FontRegistry,
     pub images: &'a HashMap<String, LayoutImage>,
     pub viewport_width: f32,
     pub viewport_height: f32,
@@ -27,6 +29,19 @@ pub(crate) struct LayoutReadCtx<'a> {
 }
 
 impl<'a> LayoutReadCtx<'a> {
+    /// Resolves the active [`Font`] for `style.font_family` (falling back to the default font).
+    pub fn font_for_style(&self, style: &ComputedStyle) -> &'a Font {
+        self.fonts.resolve(style.font_family.as_deref())
+    }
+
+    /// Returns the computed pseudo-element style (`::before` / `::after`) for `node_id`, if any.
+    pub fn pseudo_style(
+        &self,
+        node_id: NodeId,
+        pseudo: PseudoElement,
+    ) -> Option<&'a ComputedStyle> {
+        self.state.pseudo_styles.get(&(node_id, pseudo))
+    }
     /// Returns the resolved [`ComputedStyle`] for `node_id`, falling back to
     /// [`ComputedStyle::default`] if `styles` is shorter than the DOM arena.
     pub fn style_of(&self, node_id: NodeId) -> &ComputedStyle {
@@ -78,6 +93,8 @@ impl<'a> LayoutReadCtx<'a> {
             box_shadow: None,
             text_shadow: None,
             animations: Vec::new(),
+            font_family: None,
+            content: None,
         };
         self.styles
             .get(node_id.0 as usize)
@@ -246,6 +263,7 @@ pub(crate) struct PaintStyle {
     pub form_control: Option<FormControlPaint>,
     pub box_shadow: Option<lumen_css::BoxShadowSpec>,
     pub text_shadow: Option<lumen_css::TextShadowSpec>,
+    pub font_family: Option<String>,
 }
 
 impl Default for PaintStyle {
@@ -274,11 +292,27 @@ impl Default for PaintStyle {
             form_control: None,
             box_shadow: None,
             text_shadow: None,
+            font_family: None,
         }
     }
 }
 
 impl PaintStyle {
+    pub fn from_pseudo_style(style: &ComputedStyle, margins: (f32, f32, f32, f32)) -> Self {
+        Self::build(
+            false,
+            false,
+            style,
+            margins,
+            None,
+            None,
+            None,
+            false,
+            false,
+            (0.0, 0.0),
+            None,
+        )
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn from_node_with_ctx(
         ctx: &LayoutReadCtx<'_>,
@@ -398,6 +432,7 @@ impl PaintStyle {
             form_control,
             box_shadow: style.box_shadow,
             text_shadow: style.text_shadow,
+            font_family: style.font_family.clone(),
         }
     }
 }
@@ -440,6 +475,7 @@ pub(crate) enum LineCommand {
         text: String,
         font_size: f32,
         color: Color,
+        font_family: Option<String>,
     },
     InlineBox(usize),
 }
@@ -1325,7 +1361,7 @@ pub(crate) fn resolve_form_control_intrinsic_border_size(
                 font_size * 1.25
             }
         };
-        let label_w = ctx.font.measure_text(&label, font_size);
+        let label_w = ctx.font_for_style(style).measure_text(&label, font_size);
         let default_h_pad = if padding.left + padding.right == 0.0 {
             16.0
         } else {

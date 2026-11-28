@@ -237,7 +237,7 @@ impl CanvasSurface {
                     }
                 }
                 xs.sort_by(|a, b| a.total_cmp(b));
-                for pair in xs.chunks_exact(2) {
+                for pair in xs.as_chunks::<2>().0 {
                     let sx0 = pair[0].floor().max(x0 as f32).min(x1 as f32) as u32;
                     let sx1 = pair[1].ceil().max(x0 as f32).min(x1 as f32) as u32;
                     for px in sx0..sx1 {
@@ -410,6 +410,15 @@ pub enum StylesheetSource {
     Inline(String),
     /// External CSS URL reference inside `<link rel="stylesheet" href="...">`.
     ExternalHref(String),
+}
+
+/// Script origin discovered in a DOM tree in document order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScriptSource {
+    /// Inline JavaScript source inside a `<script>` element.
+    Inline(String),
+    /// External JavaScript URL reference inside `<script src="...">`.
+    External(String),
 }
 
 /// Arena-backed DOM document enforcing [`ResourceLimits`] without recursive drops.
@@ -940,6 +949,19 @@ impl Document {
     /// tags with non-empty `src` attributes or explicit non-JavaScript MIME types.
     #[must_use]
     pub fn collect_script_texts(&self) -> Vec<String> {
+        self.collect_script_sources()
+            .into_iter()
+            .filter_map(|source| match source {
+                ScriptSource::Inline(code) => Some(code),
+                ScriptSource::External(_) => None,
+            })
+            .collect()
+    }
+
+    /// Collects executable `<script>` descriptors (both inline and `<script src="...">`) in
+    /// document order, skipping explicit non-JavaScript MIME types.
+    #[must_use]
+    pub fn collect_script_sources(&self) -> Vec<ScriptSource> {
         let mut scripts = Vec::new();
         for id in self.descendants(self.root) {
             let Some(Node {
@@ -953,12 +975,6 @@ impl Document {
                 .interner
                 .resolve(data.tag_name)
                 .eq_ignore_ascii_case("script")
-            {
-                continue;
-            }
-            if data
-                .attr_value(&self.interner, "src")
-                .is_some_and(|src| !src.trim().is_empty())
             {
                 continue;
             }
@@ -976,9 +992,17 @@ impl Document {
             if !mime_ok {
                 continue;
             }
+            if let Some(src) = data
+                .attr_value(&self.interner, "src")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                scripts.push(ScriptSource::External(src.to_string()));
+                continue;
+            }
             let code = self.collect_text_children(id);
             if !code.is_empty() {
-                scripts.push(code);
+                scripts.push(ScriptSource::Inline(code));
             }
         }
         scripts
@@ -2208,5 +2232,47 @@ mod tests {
         );
         doc.clear_layout_rects();
         assert_eq!(doc.layout_rect(child_a), None);
+    }
+
+    #[test]
+    fn collects_inline_and_external_script_sources_in_document_order() {
+        let mut doc = Document::new(ResourceLimits::strict_for_tests());
+        let root = doc.root();
+        let head = doc.create_element("head", &[]).unwrap();
+        let body = doc.create_element("body", &[]).unwrap();
+        let s1 = doc
+            .create_element("script", &[("src", "  app.js  ")])
+            .unwrap();
+        let s2 = doc.create_element("script", &[]).unwrap();
+        let s2_txt = doc.create_text("window.x = 1;").unwrap();
+        let s3 = doc
+            .create_element("script", &[("type", "application/json")])
+            .unwrap();
+        let s3_txt = doc.create_text("{}").unwrap();
+        let s4 = doc
+            .create_element("script", &[("type", "module"), ("src", "mod.js")])
+            .unwrap();
+
+        doc.append_child(root, head).unwrap();
+        doc.append_child(root, body).unwrap();
+        doc.append_child(head, s1).unwrap();
+        doc.append_child(body, s2).unwrap();
+        doc.append_child(s2, s2_txt).unwrap();
+        doc.append_child(body, s3).unwrap();
+        doc.append_child(s3, s3_txt).unwrap();
+        doc.append_child(body, s4).unwrap();
+
+        assert_eq!(
+            doc.collect_script_sources(),
+            vec![
+                ScriptSource::External("app.js".to_string()),
+                ScriptSource::Inline("window.x = 1;".to_string()),
+                ScriptSource::External("mod.js".to_string()),
+            ]
+        );
+        assert_eq!(
+            doc.collect_script_texts(),
+            vec!["window.x = 1;".to_string()]
+        );
     }
 }

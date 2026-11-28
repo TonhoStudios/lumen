@@ -2,7 +2,9 @@
 
 //! Fuel- and memory-bounded AST interpreter (`ScriptContext`) for `lumen-script`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::fmt;
+use std::sync::Arc;
 
 use lumen_dom::{Document, NodeId};
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
@@ -12,13 +14,14 @@ use crate::ast::{AssignOp, AssignTarget, BinaryOp, Expr, LogicalOp, Stmt, UnaryO
 use crate::dom_api::{
     build_mutation_record_object, call_element_method, call_host_object_method,
     construct_mutation_observer, construct_url, construct_url_search_params, get_element_property,
-    get_host_object_property, host_object_identity_eq, host_object_tag, make_console_object,
-    make_document_object, make_event_object, make_fetch_response_object, make_history_object,
-    make_json_object, make_location_object, make_math_object, make_mutation_observer_object,
-    make_rejected_promise, make_settled_promise, make_storage_object, make_window_object,
-    parse_absolute_url, serialize_query_entries, set_element_property, set_host_object_property,
-    MutationKind, MutationObserverOptions, MutationObserverState, ObservedTarget, ParsedUrl,
-    QueuedMutationRecord, SearchParamsState, UrlState,
+    get_host_object_property, host_object_identity_eq, host_object_tag, make_arena_promise_object,
+    make_console_object, make_document_object, make_event_object, make_fetch_response_object,
+    make_history_object, make_json_object, make_location_object, make_math_object,
+    make_mutation_observer_object, make_rejected_promise, make_settled_promise,
+    make_storage_object, make_window_object, parse_absolute_url, serialize_query_entries,
+    set_element_property, set_host_object_property, MutationKind, MutationObserverOptions,
+    MutationObserverState, ObservedTarget, ParsedUrl, QueuedMutationRecord, SearchParamsState,
+    UrlState,
 };
 use crate::lexer::tokenize;
 use crate::parser::parse_program;
@@ -159,16 +162,85 @@ impl ScriptValue {
     }
 }
 
+/// Response payload returned by a host-supplied live `fetch()` resolver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptFetchResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: String,
+}
+
+/// Callback invoked by `lumen-script` to satisfy live `http://`/`https://` `fetch()` calls via the
+/// host/network IPC boundary `(document_origin, target_url) -> Result<ScriptFetchResponse, LumenError>`.
+pub type FetchResolver =
+    Arc<dyn Fn(&str, &str) -> Result<ScriptFetchResponse, LumenError> + Send + Sync>;
+
+#[derive(Clone, Default)]
+struct HostFetchHook(Option<FetchResolver>);
+
+impl fmt::Debug for HostFetchHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "HostFetchHook(Some)"
+        } else {
+            "HostFetchHook(None)"
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+enum PromiseStatus {
+    Pending,
+    Fulfilled(ScriptValue),
+    Rejected(ScriptValue),
+}
+
+#[derive(Debug, Clone)]
+struct PromiseReaction {
+    on_fulfilled: Option<usize>,
+    on_rejected: Option<usize>,
+    on_finally: Option<usize>,
+    child_promise_id: usize,
+}
+
+#[derive(Debug, Clone)]
+struct PromiseEntry {
+    status: PromiseStatus,
+    reactions: Vec<PromiseReaction>,
+}
+
+#[derive(Debug, Clone)]
+struct Microtask {
+    reaction: PromiseReaction,
+    settled_ok: bool,
+    settled_value: ScriptValue,
+}
+
+enum EvalAbort {
+    Lumen(LumenError),
+    JsThrow(ScriptValue),
+}
+
+impl From<LumenError> for EvalAbort {
+    fn from(err: LumenError) -> Self {
+        Self::Lumen(err)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HostBuiltin {
     Url,
     UrlSearchParams,
     MutationObserver,
+    Promise,
+    PromiseResolve(usize),
+    PromiseReject(usize),
     SetTimeout,
     ClearTimeout,
     RequestAnimationFrame,
     CancelAnimationFrame,
     Fetch,
+    Error,
 }
 
 #[derive(Debug, Clone)]
@@ -177,6 +249,7 @@ enum CallableFn {
         params: Vec<String>,
         body: Vec<Stmt>,
         captured: HashMap<String, ScriptValue>,
+        is_async: bool,
     },
     Host(HostBuiltin),
 }
@@ -186,6 +259,7 @@ pub(crate) struct HostFnIds {
     pub(crate) url: usize,
     pub(crate) url_search_params: usize,
     pub(crate) mutation_observer: usize,
+    pub(crate) promise: usize,
     pub(crate) set_timeout: usize,
     pub(crate) clear_timeout: usize,
     pub(crate) request_animation_frame: usize,
@@ -221,6 +295,7 @@ enum ControlFlow {
     Return(ScriptValue),
     Break,
     Continue,
+    Throw(ScriptValue),
 }
 
 /// Isolated execution state bound to a single loaded document, enforcing strict byte, step,
@@ -233,7 +308,10 @@ pub struct ScriptContext {
     host_fns: HostFnIds,
     listeners: Vec<RegisteredListener>,
     timers: Vec<ScheduledTimer>,
+    promises: Vec<PromiseEntry>,
+    microtasks: VecDeque<Microtask>,
     fetch_resources: HashMap<String, (u16, String)>,
+    fetch_resolver: HostFetchHook,
     origin: String,
     location_href: String,
     viewport_width: u32,
@@ -270,6 +348,7 @@ impl ScriptContext {
             url: reg_host(HostBuiltin::Url),
             url_search_params: reg_host(HostBuiltin::UrlSearchParams),
             mutation_observer: reg_host(HostBuiltin::MutationObserver),
+            promise: reg_host(HostBuiltin::Promise),
             set_timeout: reg_host(HostBuiltin::SetTimeout),
             clear_timeout: reg_host(HostBuiltin::ClearTimeout),
             request_animation_frame: reg_host(HostBuiltin::RequestAnimationFrame),
@@ -297,6 +376,10 @@ impl ScriptContext {
             ScriptValue::Function(host_fns.mutation_observer),
         );
         globals.insert(
+            "Promise".to_string(),
+            ScriptValue::Function(host_fns.promise),
+        );
+        globals.insert(
             "setTimeout".to_string(),
             ScriptValue::Function(host_fns.set_timeout),
         );
@@ -313,6 +396,10 @@ impl ScriptContext {
             ScriptValue::Function(host_fns.cancel_animation_frame),
         );
         globals.insert("fetch".to_string(), ScriptValue::Function(host_fns.fetch));
+        globals.insert(
+            "Error".to_string(),
+            ScriptValue::Function(reg_host(HostBuiltin::Error)),
+        );
 
         let initial_href = "local://document/".to_owned();
         Self {
@@ -322,7 +409,10 @@ impl ScriptContext {
             host_fns,
             listeners: Vec::new(),
             timers: Vec::new(),
+            promises: Vec::new(),
+            microtasks: VecDeque::new(),
             fetch_resources: HashMap::new(),
+            fetch_resolver: HostFetchHook(None),
             origin: "local://document".to_owned(),
             location_href: initial_href.clone(),
             viewport_width: 800,
@@ -618,6 +708,26 @@ impl ScriptContext {
         Ok(())
     }
 
+    /// Installs or clears a host-supplied resolver for live `http://`/`https://` `fetch()` calls.
+    pub fn set_fetch_resolver(&mut self, resolver: Option<FetchResolver>) {
+        self.fetch_resolver = HostFetchHook(resolver);
+    }
+
+    /// Returns the number of currently queued promise microtasks.
+    #[must_use]
+    pub fn pending_microtask_count(&self) -> usize {
+        self.microtasks.len()
+    }
+
+    /// Drains all currently queued promise microtasks and `MutationObserver` notifications
+    /// deterministically within `max_microtasks` and `max_script_steps`.
+    pub fn drain_microtasks(&mut self, doc: &mut Document) -> Result<usize, LumenError> {
+        let mut fuel = BudgetCounter::new(LimitKind::ScriptSteps, self.limits.max_script_steps);
+        let mut micro_budget =
+            BudgetCounter::new(LimitKind::Microtasks, self.limits.max_microtasks);
+        self.drain_microtasks_and_observers(doc, &mut fuel, &mut micro_budget, None)
+    }
+
     /// Returns the number of currently queued `setTimeout` / `requestAnimationFrame` callbacks.
     #[must_use]
     pub fn pending_timer_count(&self) -> usize {
@@ -635,6 +745,8 @@ impl ScriptContext {
     pub fn tick_timers(&mut self, doc: &mut Document, delta_ms: u64) -> Result<usize, LumenError> {
         self.virtual_time_ms = self.virtual_time_ms.saturating_add(delta_ms);
         let mut fuel = BudgetCounter::new(LimitKind::ScriptSteps, self.limits.max_script_steps);
+        let mut micro_budget =
+            BudgetCounter::new(LimitKind::Microtasks, self.limits.max_microtasks);
         let mut fired = 0usize;
 
         loop {
@@ -667,12 +779,13 @@ impl ScriptContext {
             } else {
                 timer.args
             };
-            let _ = self.call_user_fn(doc, timer.fn_id, call_args, &mut fuel, 0, None)?;
-            self.flush_mutation_observers(doc, &mut fuel, None)?;
+            self.call_user_fn(doc, timer.fn_id, call_args, &mut fuel, 0, None)
+                .map_err(abort_to_lumen_error)?;
+            let _ = self.drain_microtasks_and_observers(doc, &mut fuel, &mut micro_budget, None)?;
             fired += 1;
         }
 
-        self.flush_mutation_observers(doc, &mut fuel, None)?;
+        let _ = self.drain_microtasks_and_observers(doc, &mut fuel, &mut micro_budget, None)?;
         Ok(fired)
     }
 
@@ -1083,17 +1196,236 @@ impl ScriptContext {
                     .collect();
                 self.charge_array_bytes(&js_records)?;
                 let observer_obj = make_mutation_observer_object(obs_idx);
-                let _ = self.call_user_fn(
-                    doc,
-                    fn_id,
-                    vec![ScriptValue::Array(js_records), observer_obj],
-                    fuel,
-                    0,
-                    event_state.as_deref_mut(),
-                )?;
+                let _ = self
+                    .call_user_fn(
+                        doc,
+                        fn_id,
+                        vec![ScriptValue::Array(js_records), observer_obj],
+                        fuel,
+                        0,
+                        event_state.as_deref_mut(),
+                    )
+                    .map_err(abort_to_lumen_error)?;
             }
         }
         Ok(())
+    }
+
+    fn alloc_promise(&mut self, status: PromiseStatus) -> Result<usize, LumenError> {
+        self.alloc_heap(48)?;
+        let id = self.promises.len();
+        self.promises.push(PromiseEntry {
+            status,
+            reactions: Vec::new(),
+        });
+        Ok(id)
+    }
+
+    fn enqueue_microtask(&mut self, task: Microtask) -> Result<(), LumenError> {
+        if let Err(violation) = check_limit(
+            LimitKind::Microtasks,
+            self.microtasks.len().saturating_add(1),
+            self.limits.max_microtasks,
+        ) {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                violation.kind.as_str(),
+                violation.to_string(),
+            ));
+        }
+        self.alloc_heap(48)?;
+        self.microtasks.push_back(task);
+        Ok(())
+    }
+
+    fn settle_promise(
+        &mut self,
+        promise_id: usize,
+        ok: bool,
+        value: ScriptValue,
+    ) -> Result<(), LumenError> {
+        let Some(entry) = self.promises.get_mut(promise_id) else {
+            return Ok(());
+        };
+        if !matches!(entry.status, PromiseStatus::Pending) {
+            return Ok(());
+        }
+        entry.status = if ok {
+            PromiseStatus::Fulfilled(value.clone())
+        } else {
+            PromiseStatus::Rejected(value.clone())
+        };
+        let reactions = std::mem::take(&mut entry.reactions);
+        for reaction in reactions {
+            self.enqueue_microtask(Microtask {
+                reaction,
+                settled_ok: ok,
+                settled_value: value.clone(),
+            })?;
+        }
+        Ok(())
+    }
+
+    fn attach_promise_reaction(
+        &mut self,
+        promise_id: usize,
+        reaction: PromiseReaction,
+    ) -> Result<(), LumenError> {
+        let settled = match self.promises.get_mut(promise_id) {
+            Some(entry) => match &entry.status {
+                PromiseStatus::Pending => {
+                    entry.reactions.push(reaction.clone());
+                    None
+                }
+                PromiseStatus::Fulfilled(v) => Some((true, v.clone())),
+                PromiseStatus::Rejected(r) => Some((false, r.clone())),
+            },
+            None => None,
+        };
+        if let Some((ok, value)) = settled {
+            self.enqueue_microtask(Microtask {
+                reaction,
+                settled_ok: ok,
+                settled_value: value,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn drain_microtasks_and_observers(
+        &mut self,
+        doc: &mut Document,
+        fuel: &mut BudgetCounter,
+        micro_budget: &mut BudgetCounter,
+        mut event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<usize, LumenError> {
+        let mut count = 0usize;
+        loop {
+            let mut progressed = false;
+            while let Some(task) = self.microtasks.pop_front() {
+                progressed = true;
+                if let Err(violation) = micro_budget.step() {
+                    return Err(record(
+                        ErrorTier::Medium,
+                        Subsystem::Script,
+                        violation.kind.as_str(),
+                        violation.to_string(),
+                    ));
+                }
+                self.step_fuel(fuel)?;
+                self.run_microtask(doc, task, fuel, event_state.as_deref_mut())?;
+                count = count.saturating_add(1);
+            }
+            let has_mutations = self
+                .mutation_observers
+                .iter()
+                .any(|obs| !obs.records.is_empty());
+            if has_mutations {
+                progressed = true;
+                self.flush_mutation_observers(doc, fuel, event_state.as_deref_mut())?;
+            }
+            if !progressed {
+                break;
+            }
+        }
+        Ok(count)
+    }
+
+    fn run_microtask(
+        &mut self,
+        doc: &mut Document,
+        task: Microtask,
+        fuel: &mut BudgetCounter,
+        event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<(), LumenError> {
+        let reaction = task.reaction;
+        if let Some(fin_id) = reaction.on_finally {
+            let fin_res = self.call_user_fn(doc, fin_id, Vec::new(), fuel, 0, event_state);
+            match fin_res {
+                Ok(_) => {
+                    self.settle_promise(
+                        reaction.child_promise_id,
+                        task.settled_ok,
+                        task.settled_value,
+                    )?;
+                }
+                Err(EvalAbort::JsThrow(err_val)) => {
+                    self.settle_promise(reaction.child_promise_id, false, err_val)?;
+                }
+                Err(EvalAbort::Lumen(err)) => return Err(err),
+            }
+            return Ok(());
+        }
+
+        let handler = if task.settled_ok {
+            reaction.on_fulfilled
+        } else {
+            reaction.on_rejected
+        };
+
+        let Some(fn_id) = handler else {
+            self.settle_promise(
+                reaction.child_promise_id,
+                task.settled_ok,
+                task.settled_value,
+            )?;
+            return Ok(());
+        };
+
+        let call_res =
+            self.call_user_fn(doc, fn_id, vec![task.settled_value], fuel, 0, event_state);
+        match call_res {
+            Ok(next_val) => {
+                if let Some((ok, resolved)) = self.inspect_settled_promise(&next_val) {
+                    self.settle_promise(reaction.child_promise_id, ok, resolved)?;
+                } else if let Some(inner_pid) = arena_promise_id(&next_val) {
+                    self.attach_promise_reaction(
+                        inner_pid,
+                        PromiseReaction {
+                            on_fulfilled: None,
+                            on_rejected: None,
+                            on_finally: None,
+                            child_promise_id: reaction.child_promise_id,
+                        },
+                    )?;
+                } else {
+                    self.settle_promise(reaction.child_promise_id, true, next_val)?;
+                }
+            }
+            Err(EvalAbort::JsThrow(err_val)) => {
+                self.settle_promise(reaction.child_promise_id, false, err_val)?;
+            }
+            Err(EvalAbort::Lumen(err)) => return Err(err),
+        }
+        Ok(())
+    }
+
+    fn inspect_settled_promise(&self, val: &ScriptValue) -> Option<(bool, ScriptValue)> {
+        let ScriptValue::Object(pairs) = val else {
+            return None;
+        };
+        match host_object_tag(pairs) {
+            Some("promise") => {
+                if let Some((_, err)) = pairs.iter().find(|(k, _)| k == "__lumen_error") {
+                    Some((false, err.clone()))
+                } else {
+                    pairs
+                        .iter()
+                        .find(|(k, _)| k == "__lumen_value")
+                        .map(|(_, v)| (true, v.clone()))
+                }
+            }
+            Some("arena_promise") => {
+                let pid = arena_promise_id(val)?;
+                match self.promises.get(pid).map(|p| &p.status) {
+                    Some(PromiseStatus::Fulfilled(v)) => Some((true, v.clone())),
+                    Some(PromiseStatus::Rejected(r)) => Some((false, r.clone())),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn mark_dom_mutated(&mut self) {
@@ -1166,15 +1498,19 @@ impl ScriptContext {
         let program = parse_program(&tokens, &self.limits)?;
 
         let mut fuel = BudgetCounter::new(LimitKind::ScriptSteps, self.limits.max_script_steps);
+        let mut micro_budget =
+            BudgetCounter::new(LimitKind::Microtasks, self.limits.max_microtasks);
         let mut last = ScriptValue::Undefined;
         for stmt in &program.statements {
             let (cf, val) = self.exec_stmt(doc, stmt, &mut fuel, 0, None, false)?;
             last = val;
-            if !matches!(cf, ControlFlow::None) {
-                break;
+            match cf {
+                ControlFlow::None => {}
+                ControlFlow::Throw(err_val) => return Err(uncaught_throw_error(&err_val)),
+                ControlFlow::Return(_) | ControlFlow::Break | ControlFlow::Continue => break,
             }
         }
-        self.flush_mutation_observers(doc, &mut fuel, None)?;
+        let _ = self.drain_microtasks_and_observers(doc, &mut fuel, &mut micro_budget, None)?;
         Ok(last)
     }
 
@@ -1195,6 +1531,8 @@ impl ScriptContext {
             propagation_stopped: false,
         };
         let mut fuel = BudgetCounter::new(LimitKind::ScriptSteps, self.limits.max_script_steps);
+        let mut micro_budget =
+            BudgetCounter::new(LimitKind::Microtasks, self.limits.max_microtasks);
 
         let mut path = Vec::new();
         let mut cursor = Some(event.target);
@@ -1230,12 +1568,18 @@ impl ScriptContext {
                     event.key.as_deref(),
                     event.value.as_deref(),
                 );
-                let _ =
-                    self.call_user_fn(doc, fn_id, vec![evt_obj], &mut fuel, 0, Some(&mut state))?;
+                let _ = self
+                    .call_user_fn(doc, fn_id, vec![evt_obj], &mut fuel, 0, Some(&mut state))
+                    .map_err(abort_to_lumen_error)?;
             }
         }
 
-        self.flush_mutation_observers(doc, &mut fuel, Some(&mut state))?;
+        let _ = self.drain_microtasks_and_observers(
+            doc,
+            &mut fuel,
+            &mut micro_budget,
+            Some(&mut state),
+        )?;
         Ok(state.default_prevented)
     }
 
@@ -1266,9 +1610,19 @@ impl ScriptContext {
             Stmt::Empty => Ok((ControlFlow::None, ScriptValue::Undefined)),
             Stmt::VarDecl { name, init } => {
                 let val = match init {
-                    Some(expr) => {
-                        self.eval_expr(doc, expr, fuel, call_depth, event_state.as_deref_mut())?
-                    }
+                    Some(expr) => match self.eval_expr(
+                        doc,
+                        expr,
+                        fuel,
+                        call_depth,
+                        event_state.as_deref_mut(),
+                    ) {
+                        Ok(v) => v,
+                        Err(EvalAbort::JsThrow(tv)) => {
+                            return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
+                        }
+                        Err(EvalAbort::Lumen(e)) => return Err(e),
+                    },
                     None => ScriptValue::Undefined,
                 };
                 if let Some(scope) = self.scopes.last_mut() {
@@ -1276,7 +1630,12 @@ impl ScriptContext {
                 }
                 Ok((ControlFlow::None, ScriptValue::Undefined))
             }
-            Stmt::FnDecl { name, params, body } => {
+            Stmt::FnDecl {
+                name,
+                params,
+                body,
+                is_async,
+            } => {
                 let captured = if in_function {
                     self.collect_captured_locals()
                 } else {
@@ -1287,6 +1646,7 @@ impl ScriptContext {
                     params: params.clone(),
                     body: body.clone(),
                     captured,
+                    is_async: *is_async,
                 });
                 if let Some(scope) = self.scopes.last_mut() {
                     scope.insert(name.clone(), ScriptValue::Function(fn_id));
@@ -1311,7 +1671,14 @@ impl ScriptContext {
                 then_branch,
                 else_branch,
             } => {
-                let c = self.eval_expr(doc, cond, fuel, call_depth, event_state.as_deref_mut())?;
+                let c =
+                    match self.eval_expr(doc, cond, fuel, call_depth, event_state.as_deref_mut()) {
+                        Ok(v) => v,
+                        Err(EvalAbort::JsThrow(tv)) => {
+                            return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
+                        }
+                        Err(EvalAbort::Lumen(e)) => return Err(e),
+                    };
                 if c.is_truthy() {
                     self.exec_stmt(doc, then_branch, fuel, call_depth, event_state, in_function)
                 } else if let Some(else_stmt) = else_branch {
@@ -1324,8 +1691,19 @@ impl ScriptContext {
                 let mut last = ScriptValue::Undefined;
                 loop {
                     self.step_fuel(fuel)?;
-                    let c =
-                        self.eval_expr(doc, cond, fuel, call_depth, event_state.as_deref_mut())?;
+                    let c = match self.eval_expr(
+                        doc,
+                        cond,
+                        fuel,
+                        call_depth,
+                        event_state.as_deref_mut(),
+                    ) {
+                        Ok(v) => v,
+                        Err(EvalAbort::JsThrow(tv)) => {
+                            return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
+                        }
+                        Err(EvalAbort::Lumen(e)) => return Err(e),
+                    };
                     if !c.is_truthy() {
                         break;
                     }
@@ -1344,6 +1722,9 @@ impl ScriptContext {
                         ControlFlow::Return(rv) => {
                             return Ok((ControlFlow::Return(rv), ScriptValue::Undefined))
                         }
+                        ControlFlow::Throw(tv) => {
+                            return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
+                        }
                     }
                 }
                 Ok((ControlFlow::None, last))
@@ -1357,7 +1738,7 @@ impl ScriptContext {
                 self.scopes.push(HashMap::new());
                 let loop_res = (|| -> Result<(ControlFlow, ScriptValue), LumenError> {
                     if let Some(init_stmt) = init {
-                        let _ = self.exec_stmt(
+                        let (cf, _) = self.exec_stmt(
                             doc,
                             init_stmt,
                             fuel,
@@ -1365,18 +1746,27 @@ impl ScriptContext {
                             event_state.as_deref_mut(),
                             in_function,
                         )?;
+                        if !matches!(cf, ControlFlow::None) {
+                            return Ok((cf, ScriptValue::Undefined));
+                        }
                     }
                     let mut last = ScriptValue::Undefined;
                     loop {
                         self.step_fuel(fuel)?;
                         if let Some(cond_expr) = cond {
-                            let c = self.eval_expr(
+                            let c = match self.eval_expr(
                                 doc,
                                 cond_expr,
                                 fuel,
                                 call_depth,
                                 event_state.as_deref_mut(),
-                            )?;
+                            ) {
+                                Ok(v) => v,
+                                Err(EvalAbort::JsThrow(tv)) => {
+                                    return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
+                                }
+                                Err(EvalAbort::Lumen(e)) => return Err(e),
+                            };
                             if !c.is_truthy() {
                                 break;
                             }
@@ -1396,15 +1786,24 @@ impl ScriptContext {
                             ControlFlow::Return(rv) => {
                                 return Ok((ControlFlow::Return(rv), ScriptValue::Undefined));
                             }
+                            ControlFlow::Throw(tv) => {
+                                return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined));
+                            }
                         }
                         if let Some(upd_expr) = update {
-                            let _ = self.eval_expr(
+                            match self.eval_expr(
                                 doc,
                                 upd_expr,
                                 fuel,
                                 call_depth,
                                 event_state.as_deref_mut(),
-                            )?;
+                            ) {
+                                Ok(_) => {}
+                                Err(EvalAbort::JsThrow(tv)) => {
+                                    return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
+                                }
+                                Err(EvalAbort::Lumen(e)) => return Err(e),
+                            }
                         }
                     }
                     Ok((ControlFlow::None, last))
@@ -1417,8 +1816,19 @@ impl ScriptContext {
                 iterable,
                 body,
             } => {
-                let iter_val =
-                    self.eval_expr(doc, iterable, fuel, call_depth, event_state.as_deref_mut())?;
+                let iter_val = match self.eval_expr(
+                    doc,
+                    iterable,
+                    fuel,
+                    call_depth,
+                    event_state.as_deref_mut(),
+                ) {
+                    Ok(v) => v,
+                    Err(EvalAbort::JsThrow(tv)) => {
+                        return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
+                    }
+                    Err(EvalAbort::Lumen(e)) => return Err(e),
+                };
                 let items = match iter_val {
                     ScriptValue::Array(items) => items,
                     ScriptValue::String(s) => s
@@ -1450,23 +1860,96 @@ impl ScriptContext {
                         ControlFlow::Return(rv) => {
                             return Ok((ControlFlow::Return(rv), ScriptValue::Undefined))
                         }
+                        ControlFlow::Throw(tv) => {
+                            return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
+                        }
                     }
                 }
                 Ok((ControlFlow::None, last))
             }
             Stmt::Return(expr_opt) => {
                 let val = match expr_opt {
-                    Some(expr) => self.eval_expr(doc, expr, fuel, call_depth, event_state)?,
+                    Some(expr) => match self.eval_expr(doc, expr, fuel, call_depth, event_state) {
+                        Ok(v) => v,
+                        Err(EvalAbort::JsThrow(tv)) => {
+                            return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
+                        }
+                        Err(EvalAbort::Lumen(e)) => return Err(e),
+                    },
                     None => ScriptValue::Undefined,
                 };
                 Ok((ControlFlow::Return(val), ScriptValue::Undefined))
             }
+            Stmt::Throw(expr) => {
+                let val = match self.eval_expr(doc, expr, fuel, call_depth, event_state) {
+                    Ok(v) => v,
+                    Err(EvalAbort::JsThrow(tv)) => tv,
+                    Err(EvalAbort::Lumen(e)) => return Err(e),
+                };
+                Ok((ControlFlow::Throw(val), ScriptValue::Undefined))
+            }
+            Stmt::Try {
+                try_block,
+                catch_param,
+                catch_block,
+                finally_block,
+            } => {
+                self.scopes.push(HashMap::new());
+                let try_res = self.exec_stmt_list(
+                    doc,
+                    try_block,
+                    fuel,
+                    call_depth,
+                    event_state.as_deref_mut(),
+                    in_function,
+                );
+                self.scopes.pop();
+                let (mut cf, mut last) = try_res?;
+
+                if let ControlFlow::Throw(err_val) = cf {
+                    if let Some(cb) = catch_block {
+                        let mut catch_scope = HashMap::new();
+                        if let Some(param) = catch_param {
+                            catch_scope.insert(param.clone(), err_val);
+                        }
+                        self.scopes.push(catch_scope);
+                        let catch_res = self.exec_stmt_list(
+                            doc,
+                            cb,
+                            fuel,
+                            call_depth,
+                            event_state.as_deref_mut(),
+                            in_function,
+                        );
+                        self.scopes.pop();
+                        let (c_cf, c_val) = catch_res?;
+                        cf = c_cf;
+                        last = c_val;
+                    } else {
+                        cf = ControlFlow::Throw(err_val);
+                    }
+                }
+
+                if let Some(fb) = finally_block {
+                    self.scopes.push(HashMap::new());
+                    let fin_res =
+                        self.exec_stmt_list(doc, fb, fuel, call_depth, event_state, in_function);
+                    self.scopes.pop();
+                    let (f_cf, _) = fin_res?;
+                    if !matches!(f_cf, ControlFlow::None) {
+                        cf = f_cf;
+                    }
+                }
+
+                Ok((cf, last))
+            }
             Stmt::Break => Ok((ControlFlow::Break, ScriptValue::Undefined)),
             Stmt::Continue => Ok((ControlFlow::Continue, ScriptValue::Undefined)),
-            Stmt::Expr(expr) => {
-                let val = self.eval_expr(doc, expr, fuel, call_depth, event_state)?;
-                Ok((ControlFlow::None, val))
-            }
+            Stmt::Expr(expr) => match self.eval_expr(doc, expr, fuel, call_depth, event_state) {
+                Ok(val) => Ok((ControlFlow::None, val)),
+                Err(EvalAbort::JsThrow(tv)) => Ok((ControlFlow::Throw(tv), ScriptValue::Undefined)),
+                Err(EvalAbort::Lumen(e)) => Err(e),
+            },
         }
     }
 
@@ -1504,7 +1987,7 @@ impl ScriptContext {
         fuel: &mut BudgetCounter,
         call_depth: usize,
         mut event_state: Option<&mut EventRuntimeState>,
-    ) -> Result<ScriptValue, LumenError> {
+    ) -> Result<ScriptValue, EvalAbort> {
         self.step_fuel(fuel)?;
 
         match expr {
@@ -1545,25 +2028,50 @@ impl ScriptContext {
                 self.alloc_heap(mem)?;
                 Ok(ScriptValue::Object(out))
             }
-            Expr::Function { params, body } => {
+            Expr::Function {
+                params,
+                body,
+                is_async,
+            } => {
                 let captured = self.collect_captured_locals();
                 let fn_id = self.functions.len();
                 self.functions.push(CallableFn::User {
                     params: params.clone(),
                     body: body.clone(),
                     captured,
+                    is_async: *is_async,
                 });
                 Ok(ScriptValue::Function(fn_id))
             }
+            Expr::Await(inner) => {
+                let val =
+                    self.eval_expr(doc, inner, fuel, call_depth, event_state.as_deref_mut())?;
+                let mut micro_budget =
+                    BudgetCounter::new(LimitKind::Microtasks, self.limits.max_microtasks);
+                self.drain_microtasks_and_observers(doc, fuel, &mut micro_budget, event_state)?;
+                if let Some((ok, settled)) = self.inspect_settled_promise(&val) {
+                    if ok {
+                        Ok(settled)
+                    } else {
+                        Err(EvalAbort::JsThrow(settled))
+                    }
+                } else if arena_promise_id(&val).is_some() {
+                    Err(EvalAbort::JsThrow(ScriptValue::String(
+                        "PROMISE_PENDING".to_string(),
+                    )))
+                } else {
+                    Ok(val)
+                }
+            }
             Expr::Member { object, property } => {
                 let obj = self.eval_expr(doc, object, fuel, call_depth, event_state)?;
-                self.get_member_value(doc, &obj, property)
+                Ok(self.get_member_value(doc, &obj, property)?)
             }
             Expr::Index { object, index } => {
                 let obj =
                     self.eval_expr(doc, object, fuel, call_depth, event_state.as_deref_mut())?;
                 let idx_val = self.eval_expr(doc, index, fuel, call_depth, event_state)?;
-                self.get_index_value(doc, &obj, &idx_val)
+                Ok(self.get_index_value(doc, &obj, &idx_val)?)
             }
             Expr::Call { callee, args } => {
                 let mut arg_vals = Vec::with_capacity(args.len());
@@ -1608,12 +2116,12 @@ impl ScriptContext {
                         }
                         let callee_val = self.lookup_var(fn_name).unwrap_or(ScriptValue::Undefined);
                         let ScriptValue::Function(fn_id) = callee_val else {
-                            return Err(record(
+                            return Err(EvalAbort::Lumen(record(
                                 ErrorTier::Medium,
                                 Subsystem::Script,
                                 "SCRIPT_TYPE_ERROR",
                                 format!("'{fn_name}' is not a function"),
-                            ));
+                            )));
                         };
                         self.call_user_fn(doc, fn_id, arg_vals, fuel, call_depth, event_state)
                     }
@@ -1626,12 +2134,12 @@ impl ScriptContext {
                             event_state.as_deref_mut(),
                         )?;
                         let ScriptValue::Function(fn_id) = callee_val else {
-                            return Err(record(
+                            return Err(EvalAbort::Lumen(record(
                                 ErrorTier::Medium,
                                 Subsystem::Script,
                                 "SCRIPT_TYPE_ERROR",
                                 "callee is not a function",
-                            ));
+                            )));
                         };
                         self.call_user_fn(doc, fn_id, arg_vals, fuel, call_depth, event_state)
                     }
@@ -1656,7 +2164,7 @@ impl ScriptContext {
             Expr::Binary { op, left, right } => {
                 let lv = self.eval_expr(doc, left, fuel, call_depth, event_state.as_deref_mut())?;
                 let rv = self.eval_expr(doc, right, fuel, call_depth, event_state)?;
-                self.eval_binary(*op, lv, rv)
+                Ok(self.eval_binary(*op, lv, rv)?)
             }
             Expr::Logical { op, left, right } => {
                 let lv = self.eval_expr(doc, left, fuel, call_depth, event_state.as_deref_mut())?;
@@ -1741,7 +2249,7 @@ impl ScriptContext {
         fuel: &mut BudgetCounter,
         call_depth: usize,
         mut event_state: Option<&mut EventRuntimeState>,
-    ) -> Result<ScriptValue, LumenError> {
+    ) -> Result<ScriptValue, EvalAbort> {
         let cur = match target {
             AssignTarget::Ident(name) => self.lookup_var(name).unwrap_or(ScriptValue::Undefined),
             AssignTarget::Member { object, property } => {
@@ -1785,7 +2293,7 @@ impl ScriptContext {
         fuel: &mut BudgetCounter,
         call_depth: usize,
         mut event_state: Option<&mut EventRuntimeState>,
-    ) -> Result<ScriptValue, LumenError> {
+    ) -> Result<ScriptValue, EvalAbort> {
         match target {
             AssignTarget::Ident(name) => {
                 let final_val = if op == AssignOp::Assign {
@@ -1956,41 +2464,152 @@ impl ScriptContext {
         fuel: &mut BudgetCounter,
         call_depth: usize,
         mut event_state: Option<&mut EventRuntimeState>,
-    ) -> Result<(ScriptValue, Option<ScriptValue>), LumenError> {
+    ) -> Result<(ScriptValue, Option<ScriptValue>), EvalAbort> {
         match receiver {
+            ScriptValue::Function(fn_id) if fn_id == self.host_fns.promise => match method {
+                "resolve" => {
+                    let val = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+                    if matches!(val, ScriptValue::Object(ref p) if matches!(host_object_tag(p), Some("promise" | "arena_promise")))
+                    {
+                        return Ok((val, None));
+                    }
+                    let pid = self.alloc_promise(PromiseStatus::Fulfilled(val))?;
+                    Ok((make_arena_promise_object(pid), None))
+                }
+                "reject" => {
+                    let err = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+                    let pid = self.alloc_promise(PromiseStatus::Rejected(err))?;
+                    Ok((make_arena_promise_object(pid), None))
+                }
+                _ => Err(EvalAbort::Lumen(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_TYPE_ERROR",
+                    format!("unknown Promise method '{method}'"),
+                ))),
+            },
             ScriptValue::Element(node_id) => {
                 let res = call_element_method(self, doc, node_id, method, args)?;
                 Ok((res, None))
             }
             ScriptValue::Object(pairs) => {
+                if host_object_tag(&pairs) == Some("arena_promise") {
+                    if let Some(pid) = arena_promise_id(&ScriptValue::Object(pairs.clone())) {
+                        let fn_arg = |idx: usize| -> Option<usize> {
+                            match args.get(idx) {
+                                Some(ScriptValue::Function(id)) => Some(*id),
+                                _ => None,
+                            }
+                        };
+                        match method {
+                            "then" => {
+                                let child_id = self.alloc_promise(PromiseStatus::Pending)?;
+                                self.attach_promise_reaction(
+                                    pid,
+                                    PromiseReaction {
+                                        on_fulfilled: fn_arg(0),
+                                        on_rejected: fn_arg(1),
+                                        on_finally: None,
+                                        child_promise_id: child_id,
+                                    },
+                                )?;
+                                return Ok((make_arena_promise_object(child_id), None));
+                            }
+                            "catch" => {
+                                let child_id = self.alloc_promise(PromiseStatus::Pending)?;
+                                self.attach_promise_reaction(
+                                    pid,
+                                    PromiseReaction {
+                                        on_fulfilled: None,
+                                        on_rejected: fn_arg(0),
+                                        on_finally: None,
+                                        child_promise_id: child_id,
+                                    },
+                                )?;
+                                return Ok((make_arena_promise_object(child_id), None));
+                            }
+                            "finally" => {
+                                let child_id = self.alloc_promise(PromiseStatus::Pending)?;
+                                self.attach_promise_reaction(
+                                    pid,
+                                    PromiseReaction {
+                                        on_fulfilled: None,
+                                        on_rejected: None,
+                                        on_finally: fn_arg(0),
+                                        child_promise_id: child_id,
+                                    },
+                                )?;
+                                return Ok((make_arena_promise_object(child_id), None));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 if host_object_tag(&pairs) == Some("promise") {
                     if let Some(err_val) = pairs
                         .iter()
                         .find(|(k, _)| k == "__lumen_error")
                         .map(|(_, v)| v.clone())
                     {
-                        if method == "catch" {
-                            if let Some(ScriptValue::Function(fn_id)) = args.first() {
-                                let res = self.call_user_fn(
-                                    doc,
-                                    *fn_id,
-                                    vec![err_val],
-                                    fuel,
-                                    call_depth,
-                                    event_state,
-                                )?;
-                                let wrapped = match res {
-                                    ScriptValue::Object(ref p)
-                                        if host_object_tag(p) == Some("promise") =>
-                                    {
-                                        res
-                                    }
-                                    other => make_settled_promise(other),
-                                };
-                                return Ok((wrapped, None));
+                        match method {
+                            "catch" => {
+                                if let Some(ScriptValue::Function(fn_id)) = args.first() {
+                                    return Ok((
+                                        self.invoke_inline_promise_cb(
+                                            doc,
+                                            *fn_id,
+                                            vec![err_val],
+                                            fuel,
+                                            call_depth,
+                                            event_state,
+                                        )?,
+                                        None,
+                                    ));
+                                }
+                                return Ok((ScriptValue::Object(pairs), None));
                             }
+                            "then" => {
+                                if let Some(ScriptValue::Function(fn_id)) = args.get(1) {
+                                    return Ok((
+                                        self.invoke_inline_promise_cb(
+                                            doc,
+                                            *fn_id,
+                                            vec![err_val],
+                                            fuel,
+                                            call_depth,
+                                            event_state,
+                                        )?,
+                                        None,
+                                    ));
+                                }
+                                return Ok((ScriptValue::Object(pairs), None));
+                            }
+                            "finally" => {
+                                if let Some(ScriptValue::Function(fn_id)) = args.first() {
+                                    match self.call_user_fn(
+                                        doc,
+                                        *fn_id,
+                                        Vec::new(),
+                                        fuel,
+                                        call_depth,
+                                        event_state,
+                                    ) {
+                                        Ok(_) => return Ok((ScriptValue::Object(pairs), None)),
+                                        Err(EvalAbort::JsThrow(tv)) => {
+                                            return Ok((
+                                                make_rejected_promise(tv.to_js_string()),
+                                                None,
+                                            ))
+                                        }
+                                        Err(EvalAbort::Lumen(e)) => {
+                                            return Err(EvalAbort::Lumen(e))
+                                        }
+                                    }
+                                }
+                                return Ok((ScriptValue::Object(pairs), None));
+                            }
+                            _ => return Ok((ScriptValue::Object(pairs), None)),
                         }
-                        return Ok((ScriptValue::Object(pairs), None));
                     }
                     if let Some(resolved) = pairs
                         .iter()
@@ -2000,27 +2619,45 @@ impl ScriptContext {
                         match method {
                             "then" => {
                                 if let Some(ScriptValue::Function(fn_id)) = args.first() {
-                                    let next = self.call_user_fn(
-                                        doc,
-                                        *fn_id,
-                                        vec![resolved],
-                                        fuel,
-                                        call_depth,
-                                        event_state,
-                                    )?;
-                                    let wrapped = match next {
-                                        ScriptValue::Object(ref p)
-                                            if host_object_tag(p) == Some("promise") =>
-                                        {
-                                            next
-                                        }
-                                        other => make_settled_promise(other),
-                                    };
-                                    return Ok((wrapped, None));
+                                    return Ok((
+                                        self.invoke_inline_promise_cb(
+                                            doc,
+                                            *fn_id,
+                                            vec![resolved],
+                                            fuel,
+                                            call_depth,
+                                            event_state,
+                                        )?,
+                                        None,
+                                    ));
                                 }
                                 return Ok((ScriptValue::Object(pairs), None));
                             }
                             "catch" => return Ok((ScriptValue::Object(pairs), None)),
+                            "finally" => {
+                                if let Some(ScriptValue::Function(fn_id)) = args.first() {
+                                    match self.call_user_fn(
+                                        doc,
+                                        *fn_id,
+                                        Vec::new(),
+                                        fuel,
+                                        call_depth,
+                                        event_state,
+                                    ) {
+                                        Ok(_) => return Ok((ScriptValue::Object(pairs), None)),
+                                        Err(EvalAbort::JsThrow(tv)) => {
+                                            return Ok((
+                                                make_rejected_promise(tv.to_js_string()),
+                                                None,
+                                            ))
+                                        }
+                                        Err(EvalAbort::Lumen(e)) => {
+                                            return Err(EvalAbort::Lumen(e))
+                                        }
+                                    }
+                                }
+                                return Ok((ScriptValue::Object(pairs), None));
+                            }
                             _ => {
                                 return self.call_method(
                                     doc,
@@ -2062,12 +2699,12 @@ impl ScriptContext {
                     let res = self.call_user_fn(doc, fn_id, args, fuel, call_depth, event_state)?;
                     return Ok((res, None));
                 }
-                Err(record(
+                Err(EvalAbort::Lumen(record(
                     ErrorTier::Medium,
                     Subsystem::Script,
                     "SCRIPT_TYPE_ERROR",
                     format!("method '{method}' not found on object"),
-                ))
+                )))
             }
             ScriptValue::Array(mut items) => match method {
                 "push" => {
@@ -2113,12 +2750,12 @@ impl ScriptContext {
                     }
                     Ok((ScriptValue::Undefined, None))
                 }
-                _ => Err(record(
+                _ => Err(EvalAbort::Lumen(record(
                     ErrorTier::Medium,
                     Subsystem::Script,
                     "SCRIPT_TYPE_ERROR",
                     format!("unknown array method '{method}'"),
-                )),
+                ))),
             },
             ScriptValue::String(s) => match method {
                 "trim" => {
@@ -2202,19 +2839,42 @@ impl ScriptContext {
                     self.alloc_heap(res.len())?;
                     Ok((ScriptValue::String(res), None))
                 }
-                _ => Err(record(
+                _ => Err(EvalAbort::Lumen(record(
                     ErrorTier::Medium,
                     Subsystem::Script,
                     "SCRIPT_TYPE_ERROR",
                     format!("unknown string method '{method}'"),
-                )),
+                ))),
             },
-            _ => Err(record(
+            _ => Err(EvalAbort::Lumen(record(
                 ErrorTier::Medium,
                 Subsystem::Script,
                 "SCRIPT_TYPE_ERROR",
                 format!("cannot call method '{method}' on non-object value"),
-            )),
+            ))),
+        }
+    }
+
+    fn invoke_inline_promise_cb(
+        &mut self,
+        doc: &mut Document,
+        fn_id: usize,
+        args: Vec<ScriptValue>,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        match self.call_user_fn(doc, fn_id, args, fuel, call_depth, event_state) {
+            Ok(res) => Ok(match res {
+                ScriptValue::Object(ref p)
+                    if matches!(host_object_tag(p), Some("promise" | "arena_promise")) =>
+                {
+                    res
+                }
+                other => make_settled_promise(other),
+            }),
+            Err(EvalAbort::JsThrow(tv)) => Ok(make_rejected_promise(tv.to_js_string())),
+            Err(EvalAbort::Lumen(e)) => Err(EvalAbort::Lumen(e)),
         }
     }
 
@@ -2226,51 +2886,75 @@ impl ScriptContext {
         fuel: &mut BudgetCounter,
         call_depth: usize,
         event_state: Option<&mut EventRuntimeState>,
-    ) -> Result<ScriptValue, LumenError> {
+    ) -> Result<ScriptValue, EvalAbort> {
         let next_depth = call_depth.saturating_add(1);
         if let Err(violation) = check_limit(
             LimitKind::ScriptCallDepth,
             next_depth,
             self.limits.max_script_call_depth,
         ) {
-            return Err(record(
+            return Err(EvalAbort::Lumen(record(
                 ErrorTier::Medium,
                 Subsystem::Script,
                 violation.kind.as_str(),
                 violation.to_string(),
-            ));
+            )));
         }
 
         let Some(func) = self.functions.get(fn_id).cloned() else {
-            return Err(record(
+            return Err(EvalAbort::Lumen(record(
                 ErrorTier::Medium,
                 Subsystem::Script,
                 "SCRIPT_TYPE_ERROR",
                 "referenced function does not exist",
-            ));
+            )));
         };
 
-        let (params, body, captured) = match func {
+        let (params, body, captured, is_async) = match func {
             CallableFn::Host(builtin) => {
                 return match builtin {
-                    HostBuiltin::Url => construct_url(self, &args),
-                    HostBuiltin::UrlSearchParams => construct_url_search_params(self, &args),
-                    HostBuiltin::MutationObserver => construct_mutation_observer(self, &args),
-                    HostBuiltin::SetTimeout => self.builtin_set_timeout(&args),
+                    HostBuiltin::Url => Ok(construct_url(self, &args)?),
+                    HostBuiltin::UrlSearchParams => Ok(construct_url_search_params(self, &args)?),
+                    HostBuiltin::MutationObserver => Ok(construct_mutation_observer(self, &args)?),
+                    HostBuiltin::Promise => {
+                        self.builtin_promise(doc, &args, fuel, next_depth, event_state)
+                    }
+                    HostBuiltin::PromiseResolve(pid) => {
+                        let val = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+                        self.settle_promise(pid, true, val)?;
+                        Ok(ScriptValue::Undefined)
+                    }
+                    HostBuiltin::PromiseReject(pid) => {
+                        let err = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+                        self.settle_promise(pid, false, err)?;
+                        Ok(ScriptValue::Undefined)
+                    }
+                    HostBuiltin::SetTimeout => Ok(self.builtin_set_timeout(&args)?),
                     HostBuiltin::ClearTimeout | HostBuiltin::CancelAnimationFrame => {
                         Ok(self.builtin_clear_timer(&args))
                     }
-                    HostBuiltin::RequestAnimationFrame => self.builtin_raf(&args),
+                    HostBuiltin::RequestAnimationFrame => Ok(self.builtin_raf(&args)?),
                     HostBuiltin::Fetch => {
                         self.execute_fetch_builtin(doc, &args, fuel, call_depth, event_state)
                     }
+                    HostBuiltin::Error => Ok(ScriptValue::Object(vec![
+                        ("name".to_string(), ScriptValue::String("Error".to_string())),
+                        (
+                            "message".to_string(),
+                            ScriptValue::String(
+                                args.first()
+                                    .map_or_else(String::new, ScriptValue::to_js_string),
+                            ),
+                        ),
+                    ])),
                 };
             }
             CallableFn::User {
                 params,
                 body,
                 captured,
-            } => (params, body, captured),
+                is_async,
+            } => (params, body, captured, is_async),
         };
 
         let mut frame = captured;
@@ -2288,10 +2972,62 @@ impl ScriptContext {
         self.scopes.extend(saved_scopes);
 
         let (cf, _) = exec_res?;
-        Ok(match cf {
-            ControlFlow::Return(val) => val,
-            _ => ScriptValue::Undefined,
-        })
+        if is_async {
+            let pid = match cf {
+                ControlFlow::Return(val) => self.alloc_promise(PromiseStatus::Fulfilled(val))?,
+                ControlFlow::Throw(err_val) => {
+                    self.alloc_promise(PromiseStatus::Rejected(err_val))?
+                }
+                _ => self.alloc_promise(PromiseStatus::Fulfilled(ScriptValue::Undefined))?,
+            };
+            return Ok(make_arena_promise_object(pid));
+        }
+
+        match cf {
+            ControlFlow::Return(val) => Ok(val),
+            ControlFlow::Throw(err_val) => Err(EvalAbort::JsThrow(err_val)),
+            _ => Ok(ScriptValue::Undefined),
+        }
+    }
+
+    fn builtin_promise(
+        &mut self,
+        doc: &mut Document,
+        args: &[ScriptValue],
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        let Some(ScriptValue::Function(exec_id)) = args.first() else {
+            return Err(EvalAbort::Lumen(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "SCRIPT_TYPE_ERROR",
+                "Promise executor must be a function",
+            )));
+        };
+        let pid = self.alloc_promise(PromiseStatus::Pending)?;
+        let res_fn = self.functions.len();
+        self.functions
+            .push(CallableFn::Host(HostBuiltin::PromiseResolve(pid)));
+        let rej_fn = self.functions.len();
+        self.functions
+            .push(CallableFn::Host(HostBuiltin::PromiseReject(pid)));
+        match self.call_user_fn(
+            doc,
+            *exec_id,
+            vec![ScriptValue::Function(res_fn), ScriptValue::Function(rej_fn)],
+            fuel,
+            call_depth,
+            event_state,
+        ) {
+            Ok(_) => {}
+            Err(EvalAbort::JsThrow(err_val)) => {
+                self.settle_promise(pid, false, err_val)?;
+            }
+            Err(EvalAbort::Lumen(e)) => return Err(EvalAbort::Lumen(e)),
+        }
+        Ok(make_arena_promise_object(pid))
     }
 
     fn collect_captured_locals(&self) -> HashMap<String, ScriptValue> {
@@ -2332,7 +3068,7 @@ impl ScriptContext {
         fuel: &mut BudgetCounter,
         call_depth: usize,
         event_state: Option<&mut EventRuntimeState>,
-    ) -> Result<ScriptValue, LumenError> {
+    ) -> Result<ScriptValue, EvalAbort> {
         let Some(url_val) = args.first() else {
             let err = record(
                 ErrorTier::Medium,
@@ -2352,12 +3088,12 @@ impl ScriptContext {
             trimmed.len(),
             self.limits.max_url_bytes,
         ) {
-            return Err(record(
+            return Err(EvalAbort::Lumen(record(
                 ErrorTier::Medium,
                 Subsystem::Script,
                 violation.kind.as_str(),
                 violation.to_string(),
-            ));
+            )));
         }
         if trimmed.is_empty() {
             let err = record(
@@ -2395,44 +3131,88 @@ impl ScriptContext {
             )));
         }
 
-        let resolved: Result<(u16, String), (&'static str, String)> = if lower.starts_with("data:")
-        {
-            decode_fetch_data_url(trimmed, self.limits.max_http_body_bytes)
+        let resolved_resp: Result<ScriptFetchResponse, LumenError> = if lower.starts_with("data:") {
+            match decode_fetch_data_url(trimmed, self.limits.max_http_body_bytes) {
+                Ok((status, body)) => Ok(ScriptFetchResponse {
+                    status,
+                    headers: vec![("content-type".to_string(), "text/plain".to_string())],
+                    body,
+                }),
+                Err((code, msg)) => {
+                    let err = record(ErrorTier::Medium, Subsystem::Script, code, msg);
+                    if code == LimitKind::HttpBodyBytes.as_str() {
+                        return Err(EvalAbort::Lumen(err));
+                    }
+                    return Ok(make_rejected_promise(format!("{code}: {}", err.message)));
+                }
+            }
         } else if let Some((status, body)) = self.fetch_resources.get(trimmed) {
-            Ok((*status, body.clone()))
+            Ok(ScriptFetchResponse {
+                status: *status,
+                headers: Vec::new(),
+                body: body.clone(),
+            })
+        } else if let Some(resolver) = self.fetch_resolver.0.clone() {
+            let target_url = if lower.starts_with("http://") || lower.starts_with("https://") {
+                trimmed.to_string()
+            } else if let Some(abs) = resolve_relative_http_url(&self.location_href, trimmed) {
+                abs
+            } else {
+                let err = record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "FETCH_NOT_FOUND",
+                    "fetch() requested unregistered offline resource",
+                );
+                return Ok(make_rejected_promise(format!(
+                    "FETCH_NOT_FOUND: {}",
+                    err.message
+                )));
+            };
+            resolver(&self.origin, &target_url)
         } else {
-            Err((
+            let err = record(
+                ErrorTier::Medium,
+                Subsystem::Script,
                 "FETCH_NOT_FOUND",
-                "fetch() requested unregistered offline resource".to_owned(),
-            ))
+                "fetch() requested unregistered offline resource",
+            );
+            return Ok(make_rejected_promise(format!(
+                "FETCH_NOT_FOUND: {}",
+                err.message
+            )));
         };
 
-        let (status, body) = match resolved {
+        let resp = match resolved_resp {
             Ok(ok) => ok,
-            Err((code, msg)) => {
-                if code == LimitKind::HttpBodyBytes.as_str() {
-                    return Err(record(ErrorTier::Medium, Subsystem::Script, code, msg));
+            Err(err) => {
+                if err.code == LimitKind::HttpBodyBytes.as_str()
+                    || err.code == LimitKind::UrlBytes.as_str()
+                {
+                    return Err(EvalAbort::Lumen(err));
                 }
-                let err = record(ErrorTier::Medium, Subsystem::Script, code, msg);
-                return Ok(make_rejected_promise(format!("{code}: {}", err.message)));
+                return Ok(make_rejected_promise(format!(
+                    "{}: {}",
+                    err.code, err.message
+                )));
             }
         };
 
         if let Err(violation) = check_limit(
             LimitKind::HttpBodyBytes,
-            body.len(),
+            resp.body.len(),
             self.limits.max_http_body_bytes,
         ) {
-            return Err(record(
+            return Err(EvalAbort::Lumen(record(
                 ErrorTier::Medium,
                 Subsystem::Script,
                 violation.kind.as_str(),
                 violation.to_string(),
-            ));
+            )));
         }
-        self.alloc_heap(body.len().saturating_add(64))?;
+        self.alloc_heap(resp.body.len().saturating_add(64))?;
 
-        let response = make_fetch_response_object(status, body);
+        let response = make_fetch_response_object(resp.status, &resp.headers, resp.body);
         if let Some(ScriptValue::Function(cb_id)) = args.get(1) {
             let _ = self.call_user_fn(
                 doc,
@@ -2619,7 +3399,7 @@ fn decode_base64_bounded(
         ));
     }
     let mut out = Vec::with_capacity((cleaned.len() / 4 * 3).min(max_body_bytes));
-    for chunk in cleaned.chunks_exact(4) {
+    for chunk in cleaned.as_chunks::<4>().0 {
         let mut vals = [0u8; 4];
         let mut pad = 0usize;
         for (i, &c) in chunk.iter().enumerate() {
@@ -2789,4 +3569,62 @@ fn estimate_value_bytes(val: &ScriptValue) -> usize {
         ScriptValue::Object(pairs) => 24usize.saturating_add(pairs.len().saturating_mul(24)),
         _ => 16,
     }
+}
+
+fn arena_promise_id(val: &ScriptValue) -> Option<usize> {
+    let ScriptValue::Object(pairs) = val else {
+        return None;
+    };
+    if host_object_tag(pairs) != Some("arena_promise") {
+        return None;
+    }
+    pairs
+        .iter()
+        .find(|(k, _)| k == "__lumen_promise_id")
+        .and_then(|(_, v)| match v {
+            ScriptValue::Number(n) if *n >= 0.0 && n.is_finite() => Some(*n as usize),
+            _ => None,
+        })
+}
+
+fn abort_to_lumen_error(abort: EvalAbort) -> LumenError {
+    match abort {
+        EvalAbort::Lumen(err) => err,
+        EvalAbort::JsThrow(val) => uncaught_throw_error(&val),
+    }
+}
+
+fn uncaught_throw_error(val: &ScriptValue) -> LumenError {
+    record(
+        ErrorTier::Medium,
+        Subsystem::Script,
+        "SCRIPT_UNCAUGHT_THROW",
+        format!("uncaught script exception: {}", val.to_js_string()),
+    )
+}
+
+fn resolve_relative_http_url(base: &str, rel: &str) -> Option<String> {
+    let lower_base = base.to_ascii_lowercase();
+    if !(lower_base.starts_with("http://") || lower_base.starts_with("https://")) {
+        return None;
+    }
+    let parsed_base = parse_absolute_url(base, 65_536).ok()?;
+    let origin = &parsed_base.origin;
+    if origin == "null" {
+        return None;
+    }
+    if rel.starts_with("//") {
+        return Some(format!("{}{rel}", parsed_base.protocol));
+    }
+    if rel.starts_with('/') {
+        return Some(format!("{origin}{rel}"));
+    }
+    if rel.starts_with('?') {
+        return Some(format!("{origin}{}{rel}", parsed_base.pathname));
+    }
+    let dir = match parsed_base.pathname.rfind('/') {
+        Some(idx) => &parsed_base.pathname[..=idx],
+        None => "/",
+    };
+    Some(format!("{origin}{dir}{rel}"))
 }

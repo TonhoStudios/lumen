@@ -8,7 +8,8 @@ pub mod url;
 
 pub use http::{
     decode_gzip_bounded, parse_http_response_bytes, parse_http_response_stream,
-    parse_http_response_stream_with_cancel, CancellationToken, HttpClient, HttpResponse,
+    parse_http_response_stream_with_cancel, validate_cors_access, CancellationToken, HttpClient,
+    HttpResponse,
 };
 pub use tls::connect_tls;
 pub use url::{ParsedUrl, UrlScheme};

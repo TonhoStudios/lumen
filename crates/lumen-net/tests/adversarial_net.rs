@@ -872,3 +872,67 @@ fn error_logs_redact_credentials_and_sensitive_headers() {
         );
     }
 }
+
+#[test]
+fn validates_origin_string_and_fail_closed_cors_policy() {
+    let scope = ScopedThreadLogDir::new_temp("net_cors_policy");
+    let limits = ResourceLimits::strict_for_tests();
+
+    let same_url = ParsedUrl::parse(
+        "https://Example.COM:443/api/data.json?token=secret",
+        &limits,
+    )
+    .expect("parse https url");
+    assert_eq!(same_url.origin_string(), "https://example.com");
+
+    let port_url = ParsedUrl::parse("http://127.0.0.1:8080/data", &limits).expect("parse port url");
+    assert_eq!(port_url.origin_string(), "http://127.0.0.1:8080");
+
+    let file_url = ParsedUrl::parse("file:///tmp/index.html", &limits).expect("parse file url");
+    assert_eq!(file_url.origin_string(), "null");
+
+    let mk_resp = |url: ParsedUrl, acao: Option<&str>| lumen_net::HttpResponse {
+        final_url: url,
+        status: 200,
+        headers: acao
+            .map(|v| vec![("Access-Control-Allow-Origin".to_string(), v.to_string())])
+            .unwrap_or_default(),
+        body: b"{}".to_vec(),
+    };
+
+    // Same-origin passes without ACAO.
+    lumen_net::validate_cors_access("https://example.com", &mk_resp(same_url.clone(), None))
+        .expect("same-origin allowed");
+
+    // Cross-origin with wildcard or exact matching ACAO passes.
+    lumen_net::validate_cors_access("https://app.example", &mk_resp(same_url.clone(), Some("*")))
+        .expect("wildcard ACAO allowed");
+    lumen_net::validate_cors_access(
+        "https://app.example",
+        &mk_resp(same_url.clone(), Some("https://app.example")),
+    )
+    .expect("exact ACAO allowed");
+
+    // Cross-origin missing ACAO or mismatched ACAO fails closed with CORS_ORIGIN_DENIED.
+    let err_missing =
+        lumen_net::validate_cors_access("https://app.example", &mk_resp(same_url.clone(), None))
+            .expect_err("missing ACAO must deny");
+    assert_eq!(err_missing.tier, ErrorTier::Medium);
+    assert_eq!(err_missing.subsystem, Subsystem::Net);
+    assert_eq!(err_missing.code, "CORS_ORIGIN_DENIED");
+
+    let err_mismatch = lumen_net::validate_cors_access(
+        "https://app.example",
+        &mk_resp(same_url.clone(), Some("https://other.example")),
+    )
+    .expect_err("mismatched ACAO must deny");
+    assert_eq!(err_mismatch.code, "CORS_ORIGIN_DENIED");
+
+    // "null" document origin must fail even against "null" target unless ACAO is "*".
+    let err_null = lumen_net::validate_cors_access("null", &mk_resp(file_url, Some("null")))
+        .expect_err("null origin must not self-match");
+    assert_eq!(err_null.code, "CORS_ORIGIN_DENIED");
+
+    let medium_log = fs::read_to_string(scope.path().join("medium.jsonl")).unwrap_or_default();
+    assert!(medium_log.contains("CORS_ORIGIN_DENIED"));
+}

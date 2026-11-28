@@ -1035,11 +1035,11 @@ fn fill_aligned_span(
         let row_end = (py as usize * width + end_x as usize) * 4;
         let slice = &mut fb.pixels[row_start..row_end];
         if solid {
-            for px in slice.chunks_exact_mut(4) {
+            for px in slice.as_chunks_mut::<4>().0 {
                 px.copy_from_slice(&rgba);
             }
         } else {
-            for px in slice.chunks_exact_mut(4) {
+            for px in slice.as_chunks_mut::<4>().0 {
                 blend_pixel(px, color, opacity);
             }
         }

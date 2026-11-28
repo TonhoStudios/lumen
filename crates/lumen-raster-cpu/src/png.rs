@@ -548,8 +548,8 @@ fn crc32_chunk(chunk_type: &[u8; 4], data: &[u8]) -> u32 {
 }
 
 fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
-    let mut chunks = data.chunks_exact(8);
-    for chunk in &mut chunks {
+    let (chunks, rem) = data.as_chunks::<8>();
+    for chunk in chunks {
         let c = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         crc = CRC32_SLICE8[7][(c & 0xFF) as usize]
             ^ CRC32_SLICE8[6][((c >> 8) & 0xFF) as usize]
@@ -560,7 +560,7 @@ fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
             ^ CRC32_SLICE8[1][usize::from(chunk[6])]
             ^ CRC32_SLICE8[0][usize::from(chunk[7])];
     }
-    for &b in chunks.remainder() {
+    for &b in rem {
         crc = CRC32_SLICE8[0][((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
     }
     crc

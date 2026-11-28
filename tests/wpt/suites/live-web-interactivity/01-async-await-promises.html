@@ -1,0 +1,24 @@
+<!doctype html>
+<html>
+<head>
+  <style>
+    html, body { margin: 0; padding: 0; background-color: #ffffff; }
+    #out { width: 40px; height: 40px; background-color: #dc2626; }
+  </style>
+</head>
+<body>
+  <div id="out"></div>
+  <script>
+    async function computeBox() {
+      const a = await Promise.resolve(60);
+      const b = await Promise.resolve(a).then((v) => v + 60);
+      return b;
+    }
+    computeBox().then((w) => {
+      const el = document.getElementById("out");
+      el.style.width = w + "px";
+      el.style.backgroundColor = "#16a34a";
+    });
+  </script>
+</body>
+</html>

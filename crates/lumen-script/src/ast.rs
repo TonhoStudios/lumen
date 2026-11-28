@@ -19,6 +19,7 @@ pub(crate) enum Stmt {
         name: String,
         params: Vec<String>,
         body: Vec<Stmt>,
+        is_async: bool,
     },
     Block(Vec<Stmt>),
     If {
@@ -42,6 +43,13 @@ pub(crate) enum Stmt {
         body: Box<Stmt>,
     },
     Return(Option<Expr>),
+    Throw(Expr),
+    Try {
+        try_block: Vec<Stmt>,
+        catch_param: Option<String>,
+        catch_block: Option<Vec<Stmt>>,
+        finally_block: Option<Vec<Stmt>>,
+    },
     Break,
     Continue,
     Expr(Expr),
@@ -120,7 +128,9 @@ pub(crate) enum Expr {
     Function {
         params: Vec<String>,
         body: Vec<Stmt>,
+        is_async: bool,
     },
+    Await(Box<Expr>),
     Member {
         object: Box<Expr>,
         property: String,

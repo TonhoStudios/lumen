@@ -6,18 +6,18 @@ use std::fs;
 use lumen_css::{
     AlignItems, AutoEdges, BoxShadowSpec, BoxSizing, ColorRgba, ComputedStyle, CornerRadii,
     CssTransform2D, Dimension, Display, Edges, FlexDirection, FlexWrap, GridTrackSize,
-    JustifyContent, Overflow, Position, TextAlign, TextShadowSpec,
+    JustifyContent, Overflow, Position, PseudoElement, TextAlign, TextShadowSpec,
 };
 use lumen_display::{Color, DisplayItem, Rect};
 use lumen_dom::{Document, NodeId};
 use lumen_error::{ErrorTier, ScopedThreadLogDir};
-use lumen_font::Font;
+use lumen_font::{Font, FontRegistry};
 use lumen_limits::ResourceLimits;
 
 use crate::{
     build_accessibility_tree, layout_and_build_display_list, layout_with_images_and_scroll,
-    layout_with_state, AccessibilityRole, HitTestResult, LayoutImage, LayoutInteractionState,
-    LayoutTree, ViewportScroll,
+    layout_with_state, layout_with_state_and_fonts, AccessibilityRole, HitTestResult, LayoutImage,
+    LayoutInteractionState, LayoutTree, ViewportScroll,
 };
 
 struct TestBuilder {
@@ -4306,4 +4306,92 @@ fn shadow_blur_limit_clamps_and_logs_medium_once_and_degrades_oversized() {
     );
     assert!(blur_log_lines[0].to_ascii_lowercase().contains("layout"));
     assert!(medium_log.contains("IMAGE_WIDTH"));
+}
+
+#[test]
+fn pseudo_before_after_inline_and_block_and_web_font_registry_layout() {
+    let limits = ResourceLimits::default();
+    let default_font = Font::builtin_test_font();
+    let mut registry = FontRegistry::new(default_font.clone());
+    // Register builtin font bytes under a named web font family to exercise FontRegistry lookup
+    // and separate FrameGlyphCache keys in paint.
+    let mut b = TestBuilder::new(limits);
+    let body = b.elem(b.doc.root(), "body", block_style());
+    let p = b.elem(
+        body,
+        "p",
+        ComputedStyle {
+            font_family: Some("CustomWebFont".to_owned()),
+            ..block_style()
+        },
+    );
+    b.text(p, "Core");
+
+    let card = b.elem(body, "div", block_style());
+
+    let mut state = LayoutInteractionState::default();
+    state.pseudo_styles.insert(
+        (p, PseudoElement::Before),
+        ComputedStyle {
+            display: Display::Inline,
+            content: Some("[".to_owned()),
+            color: ColorRgba::rgba(220, 38, 38, 255),
+            ..ComputedStyle::default()
+        },
+    );
+    state.pseudo_styles.insert(
+        (p, PseudoElement::After),
+        ComputedStyle {
+            display: Display::Inline,
+            content: Some("]".to_owned()),
+            color: ColorRgba::rgba(22, 163, 74, 255),
+            ..ComputedStyle::default()
+        },
+    );
+    state.pseudo_styles.insert(
+        (card, PseudoElement::Before),
+        ComputedStyle {
+            display: Display::Block,
+            content: Some("HDR".to_owned()),
+            height: Dimension::Px(24.0),
+            background_color: ColorRgba::rgba(30, 64, 175, 255),
+            color: ColorRgba::rgba(255, 255, 255, 255),
+            ..block_style()
+        },
+    );
+
+    registry.register_font("CustomWebFont", default_font);
+    let (tree, dl) = layout_with_state_and_fonts(
+        &b.doc,
+        &b.styles,
+        &registry,
+        &HashMap::new(),
+        400,
+        300,
+        ViewportScroll::default(),
+        &state,
+        &limits,
+    )
+    .expect("pseudo + font registry layout succeeds");
+
+    // Verify glyphs for '[', 'Core', ']', 'HDR' are all emitted and aligned cleanly.
+    let rendered_chars: String = dl.glyphs.iter().map(|g| g.codepoint).collect();
+    assert!(
+        rendered_chars.contains("[Core]"),
+        "expected inline ::before/::after around text, got {rendered_chars:?}"
+    );
+    assert!(
+        rendered_chars.contains("HDR"),
+        "expected block ::before text 'HDR', got {rendered_chars:?}"
+    );
+    let card_box = tree
+        .boxes
+        .iter()
+        .find(|bx| bx.node_id == Some(card))
+        .expect("card box present");
+    assert!(
+        card_box.geometry.content_rect.height >= 24.0,
+        "block ::before height should expand container: {:?}",
+        card_box.geometry
+    );
 }

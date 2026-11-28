@@ -17,11 +17,11 @@ mod tests;
 
 use std::collections::HashMap;
 
-use lumen_css::ComputedStyle;
+use lumen_css::{ComputedStyle, PseudoElement};
 use lumen_display::DisplayList;
 use lumen_dom::{Document, NodeId, NodeKind};
 use lumen_error::LumenError;
-use lumen_font::Font;
+use lumen_font::{Font, FontRegistry};
 use lumen_limits::ResourceLimits;
 
 pub use a11y::{build_accessibility_tree, AccessibilityNode, AccessibilityRole, AccessibilityTree};
@@ -51,13 +51,15 @@ pub struct ViewportScroll {
     pub scroll_y: f32,
 }
 
-/// Interactive state (focus, form values, checkboxes, container scroll) supplied to layout.
+/// Interactive state (focus, form values, checkboxes, container scroll, pseudo styles)
+/// supplied to layout.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LayoutInteractionState {
     pub focused_node: Option<NodeId>,
     pub text_values: HashMap<NodeId, String>,
     pub checked_overrides: HashMap<NodeId, bool>,
     pub scroll_offsets: HashMap<NodeId, ViewportScroll>,
+    pub pseudo_styles: HashMap<(NodeId, PseudoElement), ComputedStyle>,
 }
 
 /// Result of hit-testing a point in page coordinates against [`LayoutTree`].
@@ -367,10 +369,38 @@ pub fn layout_with_state(
     state: &LayoutInteractionState,
     limits: &ResourceLimits,
 ) -> Result<(LayoutTree, DisplayList), LumenError> {
+    let fonts = FontRegistry::new(font.clone());
+    layout_with_state_and_fonts(
+        doc,
+        styles,
+        &fonts,
+        images,
+        viewport_width,
+        viewport_height,
+        scroll,
+        state,
+        limits,
+    )
+}
+
+/// Computes layout for `doc` with registered `@font-face` web [`FontRegistry`], decoded
+/// `images`, `scroll` offset, and interactive [`LayoutInteractionState`].
+#[allow(clippy::too_many_arguments)]
+pub fn layout_with_state_and_fonts(
+    doc: &Document,
+    styles: &[ComputedStyle],
+    fonts: &FontRegistry,
+    images: &HashMap<String, LayoutImage>,
+    viewport_width: u32,
+    viewport_height: u32,
+    scroll: ViewportScroll,
+    state: &LayoutInteractionState,
+    limits: &ResourceLimits,
+) -> Result<(LayoutTree, DisplayList), LumenError> {
     let ctx = LayoutReadCtx {
         doc,
         styles,
-        font,
+        fonts,
         images,
         viewport_width: viewport_width as f32,
         viewport_height: viewport_height as f32,
@@ -392,7 +422,7 @@ pub fn layout_with_state(
     let display_list = emit_display_list(
         doc,
         &internal_tree,
-        font,
+        fonts,
         images,
         viewport_width,
         viewport_height,

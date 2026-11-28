@@ -116,7 +116,23 @@ impl<'a> Parser<'a> {
                 self.advance();
                 self.parse_var_decl_list(true)
             }
-            TokenKind::Function => self.parse_fn_decl(),
+            TokenKind::Function => self.parse_fn_decl(false),
+            TokenKind::Async
+                if matches!(
+                    self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                    Some(TokenKind::Function)
+                ) =>
+            {
+                self.advance();
+                self.parse_fn_decl(true)
+            }
+            TokenKind::Try => self.parse_try(),
+            TokenKind::Throw => {
+                self.advance();
+                let expr = self.parse_expr()?;
+                self.consume_semi_optional();
+                Ok(Stmt::Throw(expr))
+            }
             TokenKind::If => self.parse_if(),
             TokenKind::While => self.parse_while(),
             TokenKind::For => self.parse_for(),
@@ -195,14 +211,53 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_fn_decl(&mut self) -> Result<Stmt, LumenError> {
+    fn parse_fn_decl(&mut self, is_async: bool) -> Result<Stmt, LumenError> {
         self.advance(); // 'function'
         let TokenKind::Ident(name) = self.advance() else {
             return Err(self.syntax_err("expected function name"));
         };
         let params = self.parse_param_list()?;
         let body = self.parse_block_stmts()?;
-        Ok(Stmt::FnDecl { name, params, body })
+        Ok(Stmt::FnDecl {
+            name,
+            params,
+            body,
+            is_async,
+        })
+    }
+
+    fn parse_try(&mut self) -> Result<Stmt, LumenError> {
+        self.advance(); // 'try'
+        let try_block = self.parse_block_stmts()?;
+        let mut catch_param = None;
+        let mut catch_block = None;
+        if matches!(self.peek(), TokenKind::Catch) {
+            self.advance();
+            if matches!(self.peek(), TokenKind::LParen) {
+                self.advance();
+                let TokenKind::Ident(param) = self.advance() else {
+                    return Err(self.syntax_err("expected catch parameter identifier"));
+                };
+                catch_param = Some(param);
+                self.expect(&TokenKind::RParen, "expected ')' after catch parameter")?;
+            }
+            catch_block = Some(self.parse_block_stmts()?);
+        }
+        let finally_block = if matches!(self.peek(), TokenKind::Finally) {
+            self.advance();
+            Some(self.parse_block_stmts()?)
+        } else {
+            None
+        };
+        if catch_block.is_none() && finally_block.is_none() {
+            return Err(self.syntax_err("try statement requires catch or finally block"));
+        }
+        Ok(Stmt::Try {
+            try_block,
+            catch_param,
+            catch_block,
+            finally_block,
+        })
     }
 
     fn parse_param_list(&mut self) -> Result<Vec<String>, LumenError> {
@@ -475,6 +530,11 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_unary(&mut self) -> Result<Expr, LumenError> {
+        if matches!(self.peek(), TokenKind::Await) {
+            self.advance();
+            let inner = self.parse_unary()?;
+            return Ok(Expr::Await(Box::new(inner)));
+        }
         let op = match self.peek() {
             TokenKind::Bang => Some(UnaryOp::Not),
             TokenKind::Minus => Some(UnaryOp::Neg),
@@ -601,6 +661,12 @@ impl<'a> Parser<'a> {
             TokenKind::Undefined => "undefined".to_string(),
             TokenKind::Typeof => "typeof".to_string(),
             TokenKind::New => "new".to_string(),
+            TokenKind::Try => "try".to_string(),
+            TokenKind::Catch => "catch".to_string(),
+            TokenKind::Finally => "finally".to_string(),
+            TokenKind::Throw => "throw".to_string(),
+            TokenKind::Async => "async".to_string(),
+            TokenKind::Await => "await".to_string(),
             _ => return Err(self.syntax_err("expected property name after '.'")),
         };
         Ok(Expr::Member {
@@ -672,6 +738,12 @@ impl<'a> Parser<'a> {
                         TokenKind::Ident(k) | TokenKind::Str(k) => k,
                         TokenKind::Number(n) => n.to_string(),
                         TokenKind::New => "new".to_string(),
+                        TokenKind::Try => "try".to_string(),
+                        TokenKind::Catch => "catch".to_string(),
+                        TokenKind::Finally => "finally".to_string(),
+                        TokenKind::Throw => "throw".to_string(),
+                        TokenKind::Async => "async".to_string(),
+                        TokenKind::Await => "await".to_string(),
                         _ => return Err(self.syntax_err("expected object property key")),
                     };
                     self.expect(&TokenKind::Colon, "expected ':' in object literal")?;
@@ -686,13 +758,33 @@ impl<'a> Parser<'a> {
                 self.expect(&TokenKind::RBrace, "expected '}'")?;
                 Ok(Expr::Object(pairs))
             }
+            TokenKind::Async => {
+                self.expect(
+                    &TokenKind::Function,
+                    "expected 'function' or arrow after 'async'",
+                )?;
+                if matches!(self.peek(), TokenKind::Ident(_)) {
+                    self.advance();
+                }
+                let params = self.parse_param_list()?;
+                let body = self.parse_block_stmts()?;
+                Ok(Expr::Function {
+                    params,
+                    body,
+                    is_async: true,
+                })
+            }
             TokenKind::Function => {
                 if matches!(self.peek(), TokenKind::Ident(_)) {
                     self.advance();
                 }
                 let params = self.parse_param_list()?;
                 let body = self.parse_block_stmts()?;
-                Ok(Expr::Function { params, body })
+                Ok(Expr::Function {
+                    params,
+                    body,
+                    is_async: false,
+                })
             }
             _ => Err(self.syntax_err("unexpected token in expression")),
         }
@@ -700,6 +792,12 @@ impl<'a> Parser<'a> {
 
     fn try_parse_arrow_fn(&mut self) -> Result<Option<Expr>, LumenError> {
         let saved = self.pos;
+        let is_async = if matches!(self.peek(), TokenKind::Async) {
+            self.advance();
+            true
+        } else {
+            false
+        };
         if let TokenKind::Ident(param) = self.peek().clone() {
             self.advance();
             if matches!(self.peek(), TokenKind::Arrow) {
@@ -708,6 +806,7 @@ impl<'a> Parser<'a> {
                 return Ok(Some(Expr::Function {
                     params: vec![param],
                     body,
+                    is_async,
                 }));
             }
             self.pos = saved;
@@ -737,9 +836,15 @@ impl<'a> Parser<'a> {
                 if matches!(self.peek(), TokenKind::Arrow) {
                     self.advance();
                     let body = self.parse_arrow_body()?;
-                    return Ok(Some(Expr::Function { params, body }));
+                    return Ok(Some(Expr::Function {
+                        params,
+                        body,
+                        is_async,
+                    }));
                 }
             }
+            self.pos = saved;
+        } else if is_async {
             self.pos = saved;
         }
         Ok(None)

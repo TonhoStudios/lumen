@@ -30,6 +30,12 @@ pub(crate) enum TokenKind {
     Undefined,
     Typeof,
     New,
+    Try,
+    Catch,
+    Finally,
+    Throw,
+    Async,
+    Await,
 
     LParen,
     RParen,
@@ -538,6 +544,12 @@ fn keyword_or_ident(raw: &str) -> TokenKind {
         "undefined" => TokenKind::Undefined,
         "typeof" => TokenKind::Typeof,
         "new" => TokenKind::New,
+        "try" => TokenKind::Try,
+        "catch" => TokenKind::Catch,
+        "finally" => TokenKind::Finally,
+        "throw" => TokenKind::Throw,
+        "async" => TokenKind::Async,
+        "await" => TokenKind::Await,
         _ => TokenKind::Ident(raw.to_owned()),
     }
 }

@@ -222,7 +222,30 @@ pub(crate) fn make_canvas2d_object(node_id: NodeId) -> ScriptValue {
     ])
 }
 
-pub(crate) fn make_fetch_response_object(status: u16, body: String) -> ScriptValue {
+pub(crate) fn make_headers_object(headers: &[(String, String)]) -> ScriptValue {
+    let entries: Vec<ScriptValue> = headers
+        .iter()
+        .map(|(k, v)| {
+            ScriptValue::Array(vec![
+                ScriptValue::String(k.to_ascii_lowercase()),
+                ScriptValue::String(v.clone()),
+            ])
+        })
+        .collect();
+    ScriptValue::Object(vec![
+        (
+            TAG_KEY.to_string(),
+            ScriptValue::String("headers".to_string()),
+        ),
+        ("__lumen_headers".to_string(), ScriptValue::Array(entries)),
+    ])
+}
+
+pub(crate) fn make_fetch_response_object(
+    status: u16,
+    headers: &[(String, String)],
+    body: String,
+) -> ScriptValue {
     let ok = (200..300).contains(&status);
     ScriptValue::Object(vec![
         (
@@ -231,7 +254,21 @@ pub(crate) fn make_fetch_response_object(status: u16, body: String) -> ScriptVal
         ),
         ("status".to_string(), ScriptValue::Number(f64::from(status))),
         ("ok".to_string(), ScriptValue::Bool(ok)),
+        ("headers".to_string(), make_headers_object(headers)),
         ("__lumen_body".to_string(), ScriptValue::String(body)),
+    ])
+}
+
+pub(crate) fn make_arena_promise_object(promise_id: usize) -> ScriptValue {
+    ScriptValue::Object(vec![
+        (
+            TAG_KEY.to_string(),
+            ScriptValue::String("arena_promise".to_string()),
+        ),
+        (
+            "__lumen_promise_id".to_string(),
+            ScriptValue::Number(promise_id as f64),
+        ),
     ])
 }
 
@@ -370,6 +407,10 @@ pub(crate) fn host_object_identity_eq(
         "mutation_observer" => {
             host_usize_field(left, "__lumen_observer_id")
                 == host_usize_field(right, "__lumen_observer_id")
+        }
+        "arena_promise" => {
+            host_usize_field(left, "__lumen_promise_id")
+                == host_usize_field(right, "__lumen_promise_id")
         }
         "classList" | "style" | "dataset" | "canvas2d" => {
             host_node_id(left).is_some() && host_node_id(left) == host_node_id(right)
@@ -823,6 +864,7 @@ pub(crate) fn get_host_object_property(
             "MutationObserver" => Ok(Some(ScriptValue::Function(
                 ctx.host_fn_ids().mutation_observer,
             ))),
+            "Promise" => Ok(Some(ScriptValue::Function(ctx.host_fn_ids().promise))),
             "setTimeout" => Ok(Some(ScriptValue::Function(ctx.host_fn_ids().set_timeout))),
             "clearTimeout" => Ok(Some(ScriptValue::Function(ctx.host_fn_ids().clear_timeout))),
             "requestAnimationFrame" => Ok(Some(ScriptValue::Function(
@@ -1251,6 +1293,35 @@ pub(crate) fn call_host_object_method(
                     Ok(val) => Ok(Some(make_settled_promise(val))),
                     Err(err) => Ok(Some(make_rejected_promise(err.message))),
                 },
+                _ => Ok(None),
+            }
+        }
+        "headers" => {
+            let target = args
+                .first()
+                .map(ScriptValue::to_js_string)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let entries = pairs
+                .iter()
+                .find(|(k, _)| k == "__lumen_headers")
+                .and_then(|(_, v)| match v {
+                    ScriptValue::Array(items) => Some(items.as_slice()),
+                    _ => None,
+                })
+                .unwrap_or(&[]);
+            let found = entries.iter().find_map(|entry| {
+                if let ScriptValue::Array(kv) = entry {
+                    if kv.first().map(ScriptValue::to_js_string).as_deref() == Some(target.as_str())
+                    {
+                        return kv.get(1).map(ScriptValue::to_js_string);
+                    }
+                }
+                None
+            });
+            match method {
+                "get" => Ok(Some(found.map_or(ScriptValue::Null, ScriptValue::String))),
+                "has" => Ok(Some(ScriptValue::Bool(found.is_some()))),
                 _ => Ok(None),
             }
         }

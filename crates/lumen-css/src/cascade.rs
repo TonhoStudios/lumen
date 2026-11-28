@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 
-use lumen_dom::Document;
+use lumen_dom::{Document, NodeId};
 use lumen_error::{ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, LimitKind, LimitViolation, ResourceLimits};
 
@@ -17,7 +17,7 @@ use crate::parser::{
     parse_transition_shorthand, record_unknown_property, split_top_level_whitespace, ColorValue,
     CssLength, ParsedBoxShadow, ParsedTextShadow, TransformOp,
 };
-use crate::selectors::{DomView, InteractionState, PseudoClass};
+use crate::selectors::{DomView, InteractionState, PseudoClass, PseudoElement};
 use crate::types::{
     AlignItems, AnimationDirection, AnimationIterationCount, AutoEdges, BoxShadowSpec, BoxSizing,
     ColorRgba, ComputedStyle, CornerRadii, CssAnimationSpec, CssTransform2D, CssTransitionSpec,
@@ -254,6 +254,21 @@ enum AnimationDirectionValue {
     Directions(Vec<AnimationDirection>),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FontFamilyValue {
+    Inherit,
+    Initial,
+    Family(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ContentValue {
+    Inherit,
+    Initial,
+    None,
+    Text(String),
+}
+
 type Winners = [Option<(Priority, CascadedValue)>; PROP_COUNT];
 
 struct CascadeWinners {
@@ -270,6 +285,8 @@ struct CascadeWinners {
     animation_duration: Option<(Priority, AnimationDurationValue)>,
     animation_iteration_count: Option<(Priority, AnimationIterationCountValue)>,
     animation_direction: Option<(Priority, AnimationDirectionValue)>,
+    font_family: Option<(Priority, FontFamilyValue)>,
+    content: Option<(Priority, ContentValue)>,
 }
 
 impl CascadeWinners {
@@ -288,6 +305,8 @@ impl CascadeWinners {
             animation_duration: None,
             animation_iteration_count: None,
             animation_direction: None,
+            font_family: None,
+            content: None,
         }
     }
 }
@@ -413,12 +432,14 @@ pub(crate) fn compute_styles_view_with_state<D: DomView>(
                     let font_weight = styles[p_idx].font_weight;
                     let text_align = styles[p_idx].text_align;
                     let text_shadow = styles[p_idx].text_shadow;
+                    let font_family = styles[p_idx].font_family.clone();
                     styles[idx].color = color;
                     styles[idx].font_size = font_size;
                     styles[idx].line_height = line_height;
                     styles[idx].font_weight = font_weight;
                     styles[idx].text_align = text_align;
                     styles[idx].text_shadow = text_shadow;
+                    styles[idx].font_family = font_family;
                     lh_specs[idx] = lh_specs[p_idx];
                 }
             }
@@ -500,7 +521,126 @@ pub(crate) fn compute_styles_view_with_state<D: DomView>(
     Ok(styles)
 }
 
-/// Incrementally recomputes styles when interactive DOM state (`:focus`, `:hover`, `:checked`)
+/// Computes generated `::before` and `::after` pseudo-element [`ComputedStyle`] entries for
+/// every element in `doc` whose matching pseudo-element rules produce non-`none` `content`.
+pub fn compute_pseudo_styles_with_state(
+    doc: &Document,
+    stylesheets: &[Stylesheet],
+    element_styles: &[ComputedStyle],
+    state: &InteractionState,
+    limits: &ResourceLimits,
+) -> Result<HashMap<(NodeId, PseudoElement), ComputedStyle>, LumenError> {
+    let node_count = doc.node_count();
+    if let Err(v) = check_limit(LimitKind::DomNodes, node_count, limits.max_dom_nodes) {
+        return Err(limit_error(v));
+    }
+    let has_pseudo_rules = stylesheets.iter().any(|sheet| {
+        sheet.rules.iter().any(|rule| {
+            rule.selectors
+                .iter()
+                .any(|sel| sel.pseudo_element.is_some())
+        })
+    });
+    if !has_pseudo_rules || node_count == 0 {
+        return Ok(HashMap::new());
+    }
+
+    let root_font_size = doc
+        .descendants(doc.root())
+        .into_iter()
+        .find(|&id| {
+            doc.tag_name(id)
+                .is_some_and(|t| t.eq_ignore_ascii_case("html"))
+        })
+        .and_then(|id| element_styles.get(id.0 as usize))
+        .map_or(16.0_f32, |s| s.font_size);
+
+    let default_style = ComputedStyle::default();
+    let empty_custom = HashMap::new();
+    let mut grid_limit_logged = false;
+    let mut var_depth_logged = false;
+    let mut math_depth_logged = false;
+    let mut shadow_blur_limit_logged = false;
+    let max_span = limits.max_grid_tracks.clamp(1, u16::MAX as usize) as u16;
+    let mut out = HashMap::new();
+
+    for node_id in doc.descendants(doc.root()) {
+        if !doc.is_element(node_id) {
+            continue;
+        }
+        let parent_style = element_styles
+            .get(node_id.0 as usize)
+            .unwrap_or(&default_style);
+        let parent_lh = LineHeightSpec::FixedPx(parent_style.line_height);
+
+        for pe in [PseudoElement::Before, PseudoElement::After] {
+            let mut decl_seq = 0_u64;
+            let mut matched_decls: Vec<(Priority, &Declaration)> = Vec::new();
+            for sheet in stylesheets {
+                for rule in &sheet.rules {
+                    let mut best_spec: Option<Specificity> = None;
+                    for sel in &rule.selectors {
+                        if sel.pseudo_element == Some(pe)
+                            && sel.matches_element_ignoring_pseudo_view(doc, node_id, state)
+                        {
+                            let spec = sel.specificity();
+                            best_spec = Some(match best_spec {
+                                Some(prev) if prev >= spec => prev,
+                                _ => spec,
+                            });
+                        }
+                    }
+                    let Some(specificity) = best_spec else {
+                        continue;
+                    };
+                    for decl in &rule.declarations {
+                        let origin = if decl.important {
+                            CascadeOrigin::AuthorImportant
+                        } else {
+                            CascadeOrigin::AuthorNormal
+                        };
+                        decl_seq += 1;
+                        matched_decls.push((
+                            Priority {
+                                origin,
+                                specificity,
+                                order: decl_seq,
+                            },
+                            decl,
+                        ));
+                    }
+                }
+            }
+            if matched_decls.is_empty() {
+                continue;
+            }
+            let winners = resolve_cascade_winners(
+                &matched_decls,
+                &empty_custom,
+                limits,
+                &mut var_depth_logged,
+                &mut grid_limit_logged,
+                &mut math_depth_logged,
+            );
+            let (computed, _) = resolve_element_style(
+                &winners,
+                parent_style,
+                parent_lh,
+                root_font_size,
+                max_span,
+                limits,
+                &mut shadow_blur_limit_logged,
+            );
+            if computed.content.is_some() && computed.display != Display::None {
+                out.insert((node_id, pe), computed);
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Incrementally recomputes styles when interactive DOM state (`:focus`, `:hover`, `:active`, `:checked`)
 /// changes without requiring a full document cascade when rules allow localized updates.
 pub fn recompute_styles_for_state_change(
     doc: &Document,
@@ -538,7 +678,10 @@ pub fn recompute_styles_for_state_change(
                             part.compound.pseudo_classes.iter().any(|p| {
                                 matches!(
                                     p,
-                                    PseudoClass::Focus | PseudoClass::Hover | PseudoClass::Checked
+                                    PseudoClass::Focus
+                                        | PseudoClass::Hover
+                                        | PseudoClass::Active
+                                        | PseudoClass::Checked
                                 )
                             })
                         })
@@ -560,6 +703,21 @@ pub fn recompute_styles_for_state_change(
     }
     if prev_state.hovered_node != new_state.hovered_node {
         for start in [prev_state.hovered_node, new_state.hovered_node]
+            .into_iter()
+            .flatten()
+        {
+            let mut cursor = Some(start);
+            for _ in 0..node_count {
+                let Some(id) = cursor else {
+                    break;
+                };
+                seeds.push(id);
+                cursor = doc.parent(id);
+            }
+        }
+    }
+    if prev_state.active_node != new_state.active_node {
+        for start in [prev_state.active_node, new_state.active_node]
             .into_iter()
             .flatten()
         {
@@ -649,6 +807,7 @@ pub fn recompute_styles_for_state_change(
                     styles[idx].font_weight = styles[p_idx].font_weight;
                     styles[idx].text_align = styles[p_idx].text_align;
                     styles[idx].text_shadow = styles[p_idx].text_shadow;
+                    styles[idx].font_family = styles[p_idx].font_family.clone();
                     lh_specs[idx] = lh_specs[p_idx];
                 }
             }
@@ -1653,6 +1812,7 @@ fn resolve_element_style(
         font_weight: parent.font_weight,
         text_align: parent.text_align,
         text_shadow: parent.text_shadow,
+        font_family: parent.font_family.clone(),
         ..default
     };
 
@@ -2109,6 +2269,16 @@ fn resolve_element_style(
         cascade_winners.animation_direction.as_ref(),
         &parent.animations,
     );
+    style.font_family = match &cascade_winners.font_family {
+        Some((_, FontFamilyValue::Inherit)) | None => parent.font_family.clone(),
+        Some((_, FontFamilyValue::Initial)) => None,
+        Some((_, FontFamilyValue::Family(ff))) => Some(ff.clone()),
+    };
+    style.content = match &cascade_winners.content {
+        Some((_, ContentValue::Inherit)) => parent.content.clone(),
+        Some((_, ContentValue::Initial | ContentValue::None)) | None => None,
+        Some((_, ContentValue::Text(txt))) => Some(txt.clone()),
+    };
 
     (style, lh_spec)
 }
@@ -3362,16 +3532,50 @@ fn apply_declaration(
                 );
             }
         }
+        "font-family" => {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                set_slot_winner(
+                    &mut cascade_winners.font_family,
+                    priority,
+                    FontFamilyValue::Family(trimmed.to_string()),
+                );
+            }
+        }
+        "content" => {
+            if let Some(parsed) = parse_css_content_value(val) {
+                set_slot_winner(&mut cascade_winners.content, priority, parsed);
+            }
+        }
         other => {
             record_unknown_property(other, None);
         }
     }
 }
 
+fn parse_css_content_value(val: &str) -> Option<ContentValue> {
+    let t = val.trim();
+    if t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("normal") {
+        return Some(ContentValue::None);
+    }
+    if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        return Some(ContentValue::Text(t[1..t.len() - 1].to_string()));
+    }
+    None
+}
+
 fn is_inherited_property(prop: &str) -> bool {
     matches!(
         prop,
-        "color" | "font-size" | "line-height" | "font-weight" | "text-align" | "text-shadow"
+        "color"
+            | "font-size"
+            | "line-height"
+            | "font-weight"
+            | "font-family"
+            | "text-align"
+            | "text-shadow"
     )
 }
 
@@ -3727,6 +3931,22 @@ fn apply_keyword_to_property(
                 AnimationDirectionValue::Initial
             };
             set_slot_winner(&mut cascade_winners.animation_direction, priority, val);
+        }
+        "font-family" => {
+            let val = if matches!(kw, CascadedValue::Inherit) {
+                FontFamilyValue::Inherit
+            } else {
+                FontFamilyValue::Initial
+            };
+            set_slot_winner(&mut cascade_winners.font_family, priority, val);
+        }
+        "content" => {
+            let val = if matches!(kw, CascadedValue::Inherit) {
+                ContentValue::Inherit
+            } else {
+                ContentValue::Initial
+            };
+            set_slot_winner(&mut cascade_winners.content, priority, val);
         }
         _ => {}
     }
@@ -5204,6 +5424,7 @@ mod tests {
         let state = InteractionState {
             focused_node: Some(cb),
             hovered_node: Some(btn),
+            active_node: None,
             active_checked: vec![cb],
             active_unchecked: Vec::new(),
         };
@@ -5834,5 +6055,83 @@ mod tests {
                 color: ColorRgba::rgb(0, 0, 255),
             })
         );
+    }
+
+    #[test]
+    fn resolves_font_face_font_family_active_and_before_after_pseudos() {
+        let scope = ScopedThreadLogDir::new_temp("css_m11_font_face_pseudo");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = Document::new(limits);
+        let root = doc.root();
+        let html = doc.create_element("html", &[]).unwrap();
+        let body = doc.create_element("body", &[]).unwrap();
+        let badge = doc.create_element("span", &[("class", "badge")]).unwrap();
+        let txt = doc.create_text("ok").unwrap();
+        doc.append_child(root, html).unwrap();
+        doc.append_child(html, body).unwrap();
+        doc.append_child(body, badge).unwrap();
+        doc.append_child(badge, txt).unwrap();
+
+        let css = r#"
+            @font-face {
+                font-family: "CustomSans";
+                src: url("https://cdn.example/custom.ttf") format("truetype");
+            }
+            body { font-family: "CustomSans", sans-serif; color: #112233; }
+            .badge:active { background-color: #ff0000; }
+            .badge::before { content: "["; color: #00aa00; }
+            .badge::after { content: "]"; }
+        "#;
+        let sheet = parse_stylesheet(css, &limits).expect("parse @font-face & pseudos");
+        assert_eq!(sheet.font_faces.len(), 1);
+        assert_eq!(sheet.font_faces[0].font_family, "CustomSans");
+        assert_eq!(
+            sheet.font_faces[0].src_url,
+            "https://cdn.example/custom.ttf"
+        );
+        assert!(!scope.path().join("low.jsonl").exists());
+
+        let state = InteractionState {
+            active_node: Some(badge),
+            ..InteractionState::default()
+        };
+        let styles = compute_styles_with_state(&doc, std::slice::from_ref(&sheet), &state, &limits)
+            .expect("compute styles with :active");
+        assert_eq!(
+            styles[badge.0 as usize].font_family.as_deref(),
+            Some("\"CustomSans\", sans-serif")
+        );
+        assert_eq!(
+            styles[badge.0 as usize].background_color,
+            ColorRgba::rgb(255, 0, 0)
+        );
+        assert_eq!(styles[badge.0 as usize].content, None);
+
+        let pseudos = compute_pseudo_styles_with_state(&doc, &[sheet], &styles, &state, &limits)
+            .expect("compute pseudo styles");
+        let before = pseudos
+            .get(&(badge, PseudoElement::Before))
+            .expect("::before style");
+        assert_eq!(before.content.as_deref(), Some("["));
+        assert_eq!(before.color, ColorRgba::rgb(0, 0xaa, 0));
+        assert_eq!(
+            before.font_family.as_deref(),
+            Some("\"CustomSans\", sans-serif")
+        );
+
+        let after = pseudos
+            .get(&(badge, PseudoElement::After))
+            .expect("::after style");
+        assert_eq!(after.content.as_deref(), Some("]"));
+        assert_eq!(after.color, ColorRgba::rgb(0x11, 0x22, 0x33));
+
+        // Exceed max_web_fonts (2 in strict_for_tests) fails closed with WEB_FONTS.
+        let overflow_css = r#"
+            @font-face { font-family: "A"; src: url("a.ttf"); }
+            @font-face { font-family: "B"; src: url("b.ttf"); }
+            @font-face { font-family: "C"; src: url("c.ttf"); }
+        "#;
+        let err = parse_stylesheet(overflow_css, &limits).expect_err("must reject 3rd @font-face");
+        assert_eq!(err.code, "WEB_FONTS");
     }
 }

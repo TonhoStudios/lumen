@@ -12,7 +12,7 @@ use lumen_display::{
 };
 use lumen_dom::{CanvasSurface, Document, NodeId};
 use lumen_error::{ErrorTier, LumenError, Subsystem};
-use lumen_font::{Font, RasterizedGlyph};
+use lumen_font::{Font, FontRegistry, RasterizedGlyph};
 use lumen_limits::{check_limit, BudgetCounter, LimitKind, ResourceLimits};
 
 use crate::tree::{
@@ -21,12 +21,12 @@ use crate::tree::{
 };
 use crate::{BoxGeometry, LayoutImage, ViewportScroll};
 
-type FrameGlyphCache = HashMap<(char, u32), (u16, RasterizedGlyph)>;
+type FrameGlyphCache = HashMap<(usize, char, u32), (u16, RasterizedGlyph)>;
 
 struct PaintCtx<'a> {
     doc: &'a Document,
     tree: &'a InternalTree,
-    font: &'a Font,
+    fonts: &'a FontRegistry,
     images: &'a HashMap<String, LayoutImage>,
     canvas_bg: Color,
     vp_w: f32,
@@ -261,7 +261,7 @@ fn record_box_order(
 pub(crate) fn emit_display_list(
     doc: &lumen_dom::Document,
     tree: &InternalTree,
-    font: &Font,
+    fonts: &FontRegistry,
     images: &HashMap<String, LayoutImage>,
     viewport_width: u32,
     viewport_height: u32,
@@ -278,7 +278,7 @@ pub(crate) fn emit_display_list(
     let mut ctx = PaintCtx {
         doc,
         tree,
-        font,
+        fonts,
         images,
         canvas_bg,
         vp_w: viewport_width as f32,
@@ -298,6 +298,7 @@ pub(crate) fn emit_display_list(
         scroll_x,
         scroll_y,
         true,
+        &empty_skip,
         &empty_skip,
         &mut glyph_cache,
         &mut list,
@@ -325,23 +326,31 @@ fn rect_intersects_viewport(rect: Rect, vp_w: f32, vp_h: f32) -> bool {
         && (rect.y + rect.height) > 0.0
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_box(
+#[derive(Clone, Copy)]
+struct PaintBoxState {
+    pushed_opacity: bool,
+    pushed_clip: bool,
+    box_in_viewport: bool,
+    eff_scroll_x: f32,
+    eff_scroll_y: f32,
+    child_scroll_x: f32,
+    child_scroll_y: f32,
+}
+
+#[inline(never)]
+fn paint_box_chrome_and_clip(
     ctx: &mut PaintCtx<'_>,
     box_idx: usize,
     scroll_x: f32,
     scroll_y: f32,
-    is_sc_root: bool,
-    hoisted_skip: &HashSet<usize>,
-    glyph_cache: &mut FrameGlyphCache,
     list: &mut DisplayList,
-) -> Result<(), LumenError> {
+) -> Result<Option<PaintBoxState>, LumenError> {
     let tree = ctx.tree;
     let Some(lbox) = tree.boxes.get(box_idx) else {
-        return Ok(());
+        return Ok(None);
     };
     let Some(internal) = tree.internal.get(box_idx) else {
-        return Ok(());
+        return Ok(None);
     };
     let paint = &internal.paint;
     let geom = &lbox.geometry;
@@ -355,7 +364,7 @@ fn paint_box(
     let border_rect = translate_rect(geom.border_rect, eff_scroll_x, eff_scroll_y);
 
     if paint.overflow_clips && !rect_intersects_viewport(border_rect, ctx.vp_w, ctx.vp_h) {
-        return Ok(());
+        return Ok(None);
     }
 
     let box_in_viewport = rect_intersects_viewport(border_rect, ctx.vp_w, ctx.vp_h);
@@ -435,32 +444,34 @@ fn paint_box(
         false
     };
 
-    let child_scroll_x = eff_scroll_x + paint.scroll_offset.0;
-    let child_scroll_y = eff_scroll_y + paint.scroll_offset.1;
+    Ok(Some(PaintBoxState {
+        pushed_opacity,
+        pushed_clip,
+        box_in_viewport,
+        eff_scroll_x,
+        eff_scroll_y,
+        child_scroll_x: eff_scroll_x + paint.scroll_offset.0,
+        child_scroll_y: eff_scroll_y + paint.scroll_offset.1,
+    }))
+}
 
-    let (neg_list, pos_list, local_hoisted) = if is_sc_root {
-        collect_stacking_children(tree, box_idx)
-    } else {
-        (Vec::new(), Vec::new(), HashSet::new())
+#[inline(never)]
+fn paint_box_replaced_and_forms(
+    ctx: &mut PaintCtx<'_>,
+    box_idx: usize,
+    state: &PaintBoxState,
+    glyph_cache: &mut FrameGlyphCache,
+    list: &mut DisplayList,
+) -> Result<(), LumenError> {
+    let tree = ctx.tree;
+    let Some(lbox) = tree.boxes.get(box_idx) else {
+        return Ok(());
     };
-    let active_skip = if is_sc_root {
-        &local_hoisted
-    } else {
-        hoisted_skip
+    let Some(internal) = tree.internal.get(box_idx) else {
+        return Ok(());
     };
-
-    for neg_idx in neg_list {
-        paint_box(
-            ctx,
-            neg_idx,
-            child_scroll_x,
-            child_scroll_y,
-            true,
-            &HashSet::new(),
-            glyph_cache,
-            list,
-        )?;
-    }
+    let paint = &internal.paint;
+    let geom = &lbox.geometry;
 
     if let Some(canvas_id) = paint.canvas_node {
         let doc = ctx.doc;
@@ -468,8 +479,8 @@ fn paint_box(
             emit_raw_image_item(
                 ctx,
                 geom.content_rect,
-                eff_scroll_x,
-                eff_scroll_y,
+                state.eff_scroll_x,
+                state.eff_scroll_y,
                 surface.width,
                 surface.height,
                 &surface.rgba_pixels,
@@ -481,8 +492,8 @@ fn paint_box(
             ctx,
             svg_id,
             geom.content_rect,
-            eff_scroll_x,
-            eff_scroll_y,
+            state.eff_scroll_x,
+            state.eff_scroll_y,
             list,
         )?;
     } else if let Some(ref src) = paint.image_src {
@@ -491,8 +502,8 @@ fn paint_box(
             emit_raw_image_item(
                 ctx,
                 geom.content_rect,
-                eff_scroll_x,
-                eff_scroll_y,
+                state.eff_scroll_x,
+                state.eff_scroll_y,
                 img.width,
                 img.height,
                 &img.rgba_pixels,
@@ -501,12 +512,16 @@ fn paint_box(
         }
     }
 
-    if box_in_viewport {
+    if state.box_in_viewport {
         if let Some(ref fc) = paint.form_control {
-            let content_r = translate_rect(geom.content_rect, eff_scroll_x, eff_scroll_y);
+            let border_rect =
+                translate_rect(geom.border_rect, state.eff_scroll_x, state.eff_scroll_y);
+            let content_r =
+                translate_rect(geom.content_rect, state.eff_scroll_x, state.eff_scroll_y);
             emit_form_control_text(
                 ctx,
                 fc,
+                paint.font_family.as_deref(),
                 paint.text_shadow,
                 border_rect,
                 content_r,
@@ -515,6 +530,186 @@ fn paint_box(
             )?;
         }
     }
+
+    Ok(())
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn paint_inline_line_cmd(
+    ctx: &mut PaintCtx<'_>,
+    cmd: &LineCommand,
+    child_scroll_x: f32,
+    child_scroll_y: f32,
+    text_shadow: Option<lumen_css::TextShadowSpec>,
+    glyph_cache: &mut FrameGlyphCache,
+    list: &mut DisplayList,
+) -> Result<(), LumenError> {
+    match cmd {
+        LineCommand::PushOpacity(opacity) => {
+            list.push_item(
+                DisplayItem::PushOpacity {
+                    opacity: opacity.clamp(0.0, 1.0),
+                },
+                ctx.limits,
+            )?;
+        }
+        LineCommand::PopOpacity => {
+            list.push_item(DisplayItem::PopOpacity, ctx.limits)?;
+        }
+        LineCommand::FillRect { rect, color, radii } => {
+            let translated = translate_rect(*rect, child_scroll_x, child_scroll_y);
+            if rect_intersects_viewport(translated, ctx.vp_w, ctx.vp_h) {
+                list.push_item(
+                    DisplayItem::FillRect {
+                        rect: translated,
+                        color: *color,
+                        radii: *radii,
+                    },
+                    ctx.limits,
+                )?;
+            }
+        }
+        LineCommand::StrokeBorder {
+            rect,
+            widths,
+            color,
+            radii,
+        } => {
+            let translated = translate_rect(*rect, child_scroll_x, child_scroll_y);
+            if rect_intersects_viewport(translated, ctx.vp_w, ctx.vp_h) {
+                list.push_item(
+                    DisplayItem::StrokeBorder {
+                        rect: translated,
+                        widths: *widths,
+                        color: *color,
+                        radii: *radii,
+                    },
+                    ctx.limits,
+                )?;
+            }
+        }
+        LineCommand::TextRun {
+            x,
+            baseline_y,
+            text,
+            font_size,
+            color,
+            font_family,
+        } => {
+            let resolved_font = ctx.fonts.resolve(font_family.as_deref());
+            emit_glyph_run_with_shadow(
+                ctx,
+                resolved_font,
+                *x - child_scroll_x,
+                *baseline_y - child_scroll_y,
+                text,
+                *font_size,
+                *color,
+                text_shadow,
+                glyph_cache,
+                list,
+            )?;
+        }
+        LineCommand::InlineBox(_) => {}
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn paint_box_leave(
+    ctx: &PaintCtx<'_>,
+    box_idx: usize,
+    state: &PaintBoxState,
+    list: &mut DisplayList,
+) -> Result<(), LumenError> {
+    if state.pushed_clip {
+        list.push_item(DisplayItem::PopClip, ctx.limits)?;
+    }
+
+    if let (Some(lbox), Some(internal)) =
+        (ctx.tree.boxes.get(box_idx), ctx.tree.internal.get(box_idx))
+    {
+        let paint = &internal.paint;
+        if paint.focused {
+            let border_rect = translate_rect(
+                lbox.geometry.border_rect,
+                state.eff_scroll_x,
+                state.eff_scroll_y,
+            );
+            if border_rect.width > 0.0 && border_rect.height > 0.0 {
+                let focus_rect = Rect::new(
+                    border_rect.x - 2.0,
+                    border_rect.y - 2.0,
+                    border_rect.width + 4.0,
+                    border_rect.height + 4.0,
+                );
+                if rect_intersects_viewport(focus_rect, ctx.vp_w, ctx.vp_h) {
+                    list.push_item(
+                        DisplayItem::StrokeBorder {
+                            rect: focus_rect,
+                            widths: BorderWidths::uniform(2.0),
+                            color: Color::rgba(37, 99, 235, 255),
+                            radii: paint.border_radii,
+                        },
+                        ctx.limits,
+                    )?;
+                }
+            }
+        }
+    }
+
+    if state.pushed_opacity {
+        list.push_item(DisplayItem::PopOpacity, ctx.limits)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_box(
+    ctx: &mut PaintCtx<'_>,
+    box_idx: usize,
+    scroll_x: f32,
+    scroll_y: f32,
+    is_sc_root: bool,
+    hoisted_skip: &HashSet<usize>,
+    empty_skip: &HashSet<usize>,
+    glyph_cache: &mut FrameGlyphCache,
+    list: &mut DisplayList,
+) -> Result<(), LumenError> {
+    let Some(state) = paint_box_chrome_and_clip(ctx, box_idx, scroll_x, scroll_y, list)? else {
+        return Ok(());
+    };
+
+    let tree = ctx.tree;
+    let Some(internal) = tree.internal.get(box_idx) else {
+        return Ok(());
+    };
+
+    let sc_children = if is_sc_root {
+        Some(Box::new(collect_stacking_children(tree, box_idx)))
+    } else {
+        None
+    };
+    let active_skip = sc_children.as_deref().map_or(hoisted_skip, |sc| &sc.2);
+
+    if let Some(sc) = sc_children.as_deref() {
+        for &neg_idx in &sc.0 {
+            paint_box(
+                ctx,
+                neg_idx,
+                state.child_scroll_x,
+                state.child_scroll_y,
+                true,
+                empty_skip,
+                empty_skip,
+                glyph_cache,
+                list,
+            )?;
+        }
+    }
+
+    paint_box_replaced_and_forms(ctx, box_idx, &state, glyph_cache, list)?;
 
     for content in &internal.contents {
         match content {
@@ -529,10 +724,11 @@ fn paint_box(
                 paint_box(
                     ctx,
                     *child_idx,
-                    child_scroll_x,
-                    child_scroll_y,
+                    state.child_scroll_x,
+                    state.child_scroll_y,
                     child_is_sc,
                     active_skip,
+                    empty_skip,
                     glyph_cache,
                     list,
                 )?;
@@ -540,90 +736,35 @@ fn paint_box(
             BoxContent::InlineLines(lines) => {
                 for line in lines {
                     for cmd in &line.commands {
-                        match cmd {
-                            LineCommand::PushOpacity(opacity) => {
-                                list.push_item(
-                                    DisplayItem::PushOpacity {
-                                        opacity: opacity.clamp(0.0, 1.0),
-                                    },
-                                    ctx.limits,
-                                )?;
+                        if let LineCommand::InlineBox(ib_idx) = cmd {
+                            if active_skip.contains(ib_idx) {
+                                continue;
                             }
-                            LineCommand::PopOpacity => {
-                                list.push_item(DisplayItem::PopOpacity, ctx.limits)?;
-                            }
-                            LineCommand::FillRect { rect, color, radii } => {
-                                let translated =
-                                    translate_rect(*rect, child_scroll_x, child_scroll_y);
-                                if rect_intersects_viewport(translated, ctx.vp_w, ctx.vp_h) {
-                                    list.push_item(
-                                        DisplayItem::FillRect {
-                                            rect: translated,
-                                            color: *color,
-                                            radii: *radii,
-                                        },
-                                        ctx.limits,
-                                    )?;
-                                }
-                            }
-                            LineCommand::StrokeBorder {
-                                rect,
-                                widths,
-                                color,
-                                radii,
-                            } => {
-                                let translated =
-                                    translate_rect(*rect, child_scroll_x, child_scroll_y);
-                                if rect_intersects_viewport(translated, ctx.vp_w, ctx.vp_h) {
-                                    list.push_item(
-                                        DisplayItem::StrokeBorder {
-                                            rect: translated,
-                                            widths: *widths,
-                                            color: *color,
-                                            radii: *radii,
-                                        },
-                                        ctx.limits,
-                                    )?;
-                                }
-                            }
-                            LineCommand::TextRun {
-                                x,
-                                baseline_y,
-                                text,
-                                font_size,
-                                color,
-                            } => {
-                                emit_glyph_run_with_shadow(
-                                    ctx,
-                                    *x - child_scroll_x,
-                                    *baseline_y - child_scroll_y,
-                                    text,
-                                    *font_size,
-                                    *color,
-                                    paint.text_shadow,
-                                    glyph_cache,
-                                    list,
-                                )?;
-                            }
-                            LineCommand::InlineBox(ib_idx) => {
-                                if active_skip.contains(ib_idx) {
-                                    continue;
-                                }
-                                let child_is_sc = tree
-                                    .internal
-                                    .get(*ib_idx)
-                                    .is_some_and(|d| creates_stacking_context(&d.paint));
-                                paint_box(
-                                    ctx,
-                                    *ib_idx,
-                                    child_scroll_x,
-                                    child_scroll_y,
-                                    child_is_sc,
-                                    active_skip,
-                                    glyph_cache,
-                                    list,
-                                )?;
-                            }
+                            let child_is_sc = tree
+                                .internal
+                                .get(*ib_idx)
+                                .is_some_and(|d| creates_stacking_context(&d.paint));
+                            paint_box(
+                                ctx,
+                                *ib_idx,
+                                state.child_scroll_x,
+                                state.child_scroll_y,
+                                child_is_sc,
+                                active_skip,
+                                empty_skip,
+                                glyph_cache,
+                                list,
+                            )?;
+                        } else {
+                            paint_inline_line_cmd(
+                                ctx,
+                                cmd,
+                                state.child_scroll_x,
+                                state.child_scroll_y,
+                                internal.paint.text_shadow,
+                                glyph_cache,
+                                list,
+                            )?;
                         }
                     }
                 }
@@ -631,47 +772,23 @@ fn paint_box(
         }
     }
 
-    for pos_idx in pos_list {
-        paint_box(
-            ctx,
-            pos_idx,
-            child_scroll_x,
-            child_scroll_y,
-            true,
-            &HashSet::new(),
-            glyph_cache,
-            list,
-        )?;
-    }
-
-    if pushed_clip {
-        list.push_item(DisplayItem::PopClip, ctx.limits)?;
-    }
-
-    if paint.focused && border_rect.width > 0.0 && border_rect.height > 0.0 {
-        let focus_rect = Rect::new(
-            border_rect.x - 2.0,
-            border_rect.y - 2.0,
-            border_rect.width + 4.0,
-            border_rect.height + 4.0,
-        );
-        if rect_intersects_viewport(focus_rect, ctx.vp_w, ctx.vp_h) {
-            list.push_item(
-                DisplayItem::StrokeBorder {
-                    rect: focus_rect,
-                    widths: BorderWidths::uniform(2.0),
-                    color: Color::rgba(37, 99, 235, 255),
-                    radii: paint.border_radii,
-                },
-                ctx.limits,
+    if let Some(sc) = sc_children.as_deref() {
+        for &pos_idx in &sc.1 {
+            paint_box(
+                ctx,
+                pos_idx,
+                state.child_scroll_x,
+                state.child_scroll_y,
+                true,
+                empty_skip,
+                empty_skip,
+                glyph_cache,
+                list,
             )?;
         }
     }
 
-    if pushed_opacity {
-        list.push_item(DisplayItem::PopOpacity, ctx.limits)?;
-    }
-    Ok(())
+    paint_box_leave(ctx, box_idx, &state, list)
 }
 
 fn emit_form_control_chrome(
@@ -754,9 +871,11 @@ fn emit_form_control_chrome(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_form_control_text(
     ctx: &mut PaintCtx<'_>,
     fc: &FormControlPaint,
+    font_family: Option<&str>,
     text_shadow: Option<lumen_css::TextShadowSpec>,
     border_rect: Rect,
     content_rect: Rect,
@@ -796,16 +915,18 @@ fn emit_form_control_text(
         ctx.limits,
     )?;
 
-    let asc = ctx.font.ascender(fc.font_size);
-    let desc = ctx.font.descender(fc.font_size);
+    let resolved_font = ctx.fonts.resolve(font_family);
+    let asc = resolved_font.ascender(fc.font_size);
+    let desc = resolved_font.descender(fc.font_size);
 
     match fc.kind {
         FormControlKind::Button => {
-            let text_w = ctx.font.measure_text(&fc.display_text, fc.font_size);
+            let text_w = resolved_font.measure_text(&fc.display_text, fc.font_size);
             let start_x = border_rect.x + (border_rect.width - text_w) * 0.5;
             let baseline_y = border_rect.y + (border_rect.height - (asc - desc)) * 0.5 + asc;
             emit_glyph_run_with_shadow(
                 ctx,
+                resolved_font,
                 start_x,
                 baseline_y,
                 &fc.display_text,
@@ -820,6 +941,7 @@ fn emit_form_control_text(
             let baseline_y = border_rect.y + (border_rect.height - (asc - desc)) * 0.5 + asc;
             emit_glyph_run_with_shadow(
                 ctx,
+                resolved_font,
                 clip_rect.x,
                 baseline_y,
                 &fc.display_text,
@@ -833,16 +955,17 @@ fn emit_form_control_text(
         FormControlKind::TextArea => {
             let half_leading = (fc.line_height - (asc - desc)) * 0.5;
             let mut cur_y = clip_rect.y;
-            let space_w = ctx.font.glyph_advance(' ', fc.font_size);
+            let space_w = resolved_font.glyph_advance(' ', fc.font_size);
             let mut line_buf = String::new();
             let mut line_w = 0.0_f32;
 
             for word in fc.display_text.split_whitespace() {
-                let w = ctx.font.measure_text(word, fc.font_size);
+                let w = resolved_font.measure_text(word, fc.font_size);
                 if !line_buf.is_empty() && line_w + space_w + w > clip_rect.width + 1e-3 {
                     let baseline_y = cur_y + half_leading + asc;
                     emit_glyph_run_with_shadow(
                         ctx,
+                        resolved_font,
                         clip_rect.x,
                         baseline_y,
                         &line_buf,
@@ -870,6 +993,7 @@ fn emit_form_control_text(
                 let baseline_y = cur_y + half_leading + asc;
                 emit_glyph_run_with_shadow(
                     ctx,
+                    resolved_font,
                     clip_rect.x,
                     baseline_y,
                     &line_buf,
@@ -1997,6 +2121,7 @@ fn emit_box_shadow(
 #[allow(clippy::too_many_arguments)]
 fn emit_glyph_run_with_shadow(
     ctx: &mut PaintCtx<'_>,
+    font: &Font,
     start_x: f32,
     baseline_y: f32,
     text: &str,
@@ -2014,7 +2139,7 @@ fn emit_glyph_run_with_shadow(
             if blur <= 0.5 {
                 let shadow_color = Color::rgba(ts.color.r, ts.color.g, ts.color.b, ts.color.a);
                 emit_glyph_run(
-                    ctx.font,
+                    font,
                     ox,
                     oy,
                     text,
@@ -2039,7 +2164,7 @@ fn emit_glyph_run_with_shadow(
                 ];
                 for (tx, ty) in offsets {
                     emit_glyph_run(
-                        ctx.font,
+                        font,
                         tx,
                         ty,
                         text,
@@ -2057,7 +2182,7 @@ fn emit_glyph_run_with_shadow(
     }
 
     emit_glyph_run(
-        ctx.font,
+        font,
         start_x,
         baseline_y,
         text,
@@ -2100,6 +2225,7 @@ fn emit_glyph_run(
     let mut glyph_count = 0_u32;
     let mut pen_x = start_x;
     let size_bits = font_size_px.to_bits();
+    let font_key = std::ptr::from_ref(font) as usize;
 
     for ch in text.chars() {
         if pen_x >= vp_w {
@@ -2109,7 +2235,7 @@ fn emit_glyph_run(
             pen_x += font.glyph_advance(' ', font_size_px);
             continue;
         }
-        let key = (ch, size_bits);
+        let key = (font_key, ch, size_bits);
         let (glyph_id, rasterized) = if let Some(cached) = glyph_cache.get(&key) {
             cached
         } else {

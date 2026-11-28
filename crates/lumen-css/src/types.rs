@@ -357,6 +357,13 @@ pub struct KeyframesRule {
     pub stops: Vec<KeyframeStop>,
 }
 
+/// A parsed CSS `@font-face` rule binding a family name to a font source URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FontFaceRule {
+    pub font_family: String,
+    pub src_url: String,
+}
+
 /// Fully cascaded and resolved computed style for a DOM node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComputedStyle {
@@ -407,6 +414,8 @@ pub struct ComputedStyle {
     pub box_shadow: Option<BoxShadowSpec>,
     pub text_shadow: Option<TextShadowSpec>,
     pub animations: Vec<CssAnimationSpec>,
+    pub font_family: Option<String>,
+    pub content: Option<String>,
 }
 
 impl Default for ComputedStyle {
@@ -459,6 +468,8 @@ impl Default for ComputedStyle {
             box_shadow: None,
             text_shadow: None,
             animations: Vec::new(),
+            font_family: None,
+            content: None,
         }
     }
 }
@@ -517,11 +528,12 @@ pub struct Rule {
     pub declarations: Vec<Declaration>,
 }
 
-/// A parsed CSS stylesheet containing ordered rules and `@keyframes` definitions.
+/// A parsed CSS stylesheet containing ordered rules, `@keyframes`, and `@font-face` definitions.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Stylesheet {
     pub rules: Vec<Rule>,
     pub keyframes: Vec<KeyframesRule>,
+    pub font_faces: Vec<FontFaceRule>,
 }
 
 /// Viewport and environment properties used when evaluating `@media` rules.

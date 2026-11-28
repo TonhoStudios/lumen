@@ -1,0 +1,28 @@
+<!doctype html>
+<html>
+<head>
+  <style>
+    html, body { margin: 0; padding: 0; background-color: #ffffff; font-size: 16px; line-height: 20px; }
+    #card::before {
+      content: "TOP";
+      display: block;
+      width: 100px;
+      height: 24px;
+      background-color: #1d4ed8;
+      color: #ffffff;
+    }
+    #card::after {
+      content: "";
+      display: block;
+      width: 80px;
+      height: 16px;
+      background-color: #16a34a;
+    }
+    #tag::before { content: "["; color: #dc2626; }
+    #tag::after { content: "]"; color: #dc2626; }
+  </style>
+</head>
+<body>
+  <div id="card"><span id="tag">OK</span></div>
+</body>
+</html>

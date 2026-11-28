@@ -1,0 +1,24 @@
+<!doctype html>
+<html>
+<head>
+  <style>
+    html, body { margin: 0; padding: 0; background-color: #ffffff; }
+    #badge { width: 50px; height: 30px; background-color: #dc2626; }
+  </style>
+</head>
+<body>
+  <div id="badge"></div>
+  <script>
+    async function run() {
+      const res = await fetch("data:text/plain;base64,b2s=");
+      const body = await res.text();
+      if (res.ok && res.headers.has("content-type") && res.headers.get("Content-Type") === "text/plain" && body === "ok") {
+        const b = document.getElementById("badge");
+        b.style.width = "160px";
+        b.style.backgroundColor = "#16a34a";
+      }
+    }
+    run();
+  </script>
+</body>
+</html>

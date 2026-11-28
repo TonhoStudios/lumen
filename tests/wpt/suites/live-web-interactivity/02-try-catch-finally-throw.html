@@ -1,0 +1,29 @@
+<!doctype html>
+<html>
+<head>
+  <style>
+    html, body { margin: 0; padding: 0; background-color: #ffffff; }
+    #a { width: 60px; height: 30px; background-color: #ef4444; }
+    #b { width: 60px; height: 30px; margin-top: 10px; background-color: #ef4444; }
+  </style>
+</head>
+<body>
+  <div id="a"></div>
+  <div id="b"></div>
+  <script>
+    const a = document.getElementById("a");
+    const b = document.getElementById("b");
+    try {
+      throw new Error("boom");
+      a.style.backgroundColor = "#000000";
+    } catch (err) {
+      if (err.message === "boom") {
+        a.style.backgroundColor = "#2563eb";
+      }
+    } finally {
+      b.style.width = "140px";
+      b.style.backgroundColor = "#f59e0b";
+    }
+  </script>
+</body>
+</html>

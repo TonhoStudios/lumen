@@ -295,7 +295,12 @@ pub(crate) fn validate_framebuffer(
 }
 
 pub(crate) fn write_rgba_as_bgra(src_rgba: &[u8], dst_bgra: &mut [u8], zero_alpha: bool) {
-    for (src, dst) in src_rgba.chunks_exact(4).zip(dst_bgra.chunks_exact_mut(4)) {
+    for (src, dst) in src_rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst_bgra.as_chunks_mut::<4>().0.iter_mut())
+    {
         dst[0] = src[2];
         dst[1] = src[1];
         dst[2] = src[0];

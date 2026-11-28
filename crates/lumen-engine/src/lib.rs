@@ -13,18 +13,19 @@ use std::sync::OnceLock;
 use std::time::Instant;
 
 use lumen_css::{
-    apply_keyframes_at_progress, compute_styles_with_state, evaluate_animation_progress,
-    parse_stylesheet_with_media, ComputedStyle, InteractionState as CssInteractionState,
-    KeyframesRule, MediaContext, Stylesheet,
+    apply_keyframes_at_progress, compute_pseudo_styles_with_state, compute_styles_with_state,
+    evaluate_animation_progress, parse_stylesheet_with_media, ComputedStyle,
+    InteractionState as CssInteractionState, KeyframesRule, MediaContext, Stylesheet,
 };
 use lumen_display::{DisplayList, Framebuffer, PaintBackend};
-use lumen_dom::{Document, NodeId, NodeKind, StylesheetSource};
+use lumen_dom::{Document, NodeId, NodeKind, ScriptSource, StylesheetSource};
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
-use lumen_font::Font;
+use lumen_font::{Font, FontRegistry};
 use lumen_html::parse_html;
 use lumen_ipc::{os_ipc_pair, ContentToHost, HostToContent, IpcChannel, OsIpcChannel, OsIpcPair};
 use lumen_layout::{
-    layout_with_state, LayoutImage, LayoutInteractionState, LayoutTree, ViewportScroll,
+    layout_with_state, layout_with_state_and_fonts, LayoutImage, LayoutInteractionState,
+    LayoutTree, ViewportScroll,
 };
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 use lumen_net::{ParsedUrl, UrlScheme};
@@ -174,13 +175,46 @@ pub(crate) fn render_document_pipeline_with_origin_and_location(
     options: &RenderOptions,
     include_png: bool,
 ) -> Result<(RenderOutput, Document), LumenError> {
+    let empty_scripts = HashMap::new();
+    let empty_fonts = HashMap::new();
+    render_document_pipeline_with_all_assets(
+        html,
+        external_stylesheets,
+        &empty_scripts,
+        images,
+        &empty_fonts,
+        extra_warnings,
+        scroll,
+        origin,
+        location_href,
+        options,
+        include_png,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_document_pipeline_with_all_assets(
+    html: &str,
+    external_stylesheets: &HashMap<String, String>,
+    external_scripts: &HashMap<String, String>,
+    images: &HashMap<String, LayoutImage>,
+    web_fonts: &HashMap<String, Vec<u8>>,
+    extra_warnings: &[LumenError],
+    scroll: ViewportScroll,
+    origin: Option<&str>,
+    location_href: Option<&str>,
+    options: &RenderOptions,
+    include_png: bool,
+) -> Result<(RenderOutput, Document), LumenError> {
     let css_state = CssInteractionState::default();
     let layout_state = LayoutInteractionState::default();
     let mut rasterizer = CpuRasterizer::new();
     let res = render_document_pipeline_with_backend_and_storage(
         html,
         external_stylesheets,
+        external_scripts,
         images,
+        web_fonts,
         extra_warnings,
         scroll,
         &css_state,
@@ -345,20 +379,173 @@ pub(crate) fn location_href_for_url(base_url: Option<&ParsedUrl>) -> &str {
 }
 
 pub(crate) fn origin_for_url(base_url: Option<&ParsedUrl>) -> String {
-    let Some(url) = base_url else {
-        return "local://document".to_string();
-    };
-    match url.scheme() {
-        UrlScheme::Http | UrlScheme::Https => {
-            match (url.effective_port(), url.scheme().default_port()) {
-                (Some(port), Some(default_port)) if port != default_port => {
-                    format!("{}://{}:{port}", url.scheme().as_str(), url.host())
+    match base_url {
+        Some(url) if matches!(url.scheme(), UrlScheme::Http | UrlScheme::Https) => {
+            url.origin_string()
+        }
+        _ => "local://document".to_string(),
+    }
+}
+
+fn decode_base64_data_bytes(raw: &str, max_bytes: usize) -> Result<Vec<u8>, LumenError> {
+    let payload = raw.trim();
+    if let Some(comma_idx) = payload.find(',') {
+        let meta = &payload[..comma_idx];
+        let body = &payload[comma_idx + 1..];
+        let is_base64 = meta
+            .split(';')
+            .any(|part| part.trim().eq_ignore_ascii_case("base64"));
+        if !is_base64 {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Font,
+                "FONT_DATA_URL_UNSUPPORTED",
+                "@font-face data: URL must use base64 encoding",
+            ));
+        }
+        let mut out = Vec::with_capacity((body.len() / 4) * 3);
+        let mut quartet = [0u8; 4];
+        let mut qlen = 0usize;
+        let mut pad_count = 0usize;
+        for byte in body.bytes() {
+            if byte.is_ascii_whitespace() {
+                continue;
+            }
+            if pad_count > 0 && byte != b'=' {
+                return Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Font,
+                    "FONT_DATA_URL_INVALID",
+                    "unexpected data after base64 padding in @font-face",
+                ));
+            }
+            let val = match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' => {
+                    pad_count += 1;
+                    0
                 }
-                _ => format!("{}://{}", url.scheme().as_str(), url.host()),
+                _ => {
+                    return Err(record(
+                        ErrorTier::Medium,
+                        Subsystem::Font,
+                        "FONT_DATA_URL_INVALID",
+                        "invalid base64 character in @font-face data URL",
+                    ));
+                }
+            };
+            quartet[qlen] = val;
+            qlen += 1;
+            if qlen == 4 {
+                if pad_count > 2 {
+                    return Err(record(
+                        ErrorTier::Medium,
+                        Subsystem::Font,
+                        "FONT_DATA_URL_INVALID",
+                        "invalid base64 padding count in @font-face data URL",
+                    ));
+                }
+                out.push((quartet[0] << 2) | (quartet[1] >> 4));
+                if pad_count < 2 {
+                    out.push((quartet[1] << 4) | (quartet[2] >> 2));
+                }
+                if pad_count == 0 {
+                    out.push((quartet[2] << 6) | quartet[3]);
+                }
+                if let Err(violation) = check_limit(LimitKind::FontBytes, out.len(), max_bytes) {
+                    return Err(record(
+                        ErrorTier::Medium,
+                        Subsystem::Font,
+                        violation.kind.as_str(),
+                        violation.to_string(),
+                    ));
+                }
+                qlen = 0;
             }
         }
-        UrlScheme::File => "local://document".to_string(),
+        if qlen != 0 {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Font,
+                "FONT_DATA_URL_INVALID",
+                "truncated base64 payload in @font-face data URL",
+            ));
+        }
+        return Ok(out);
     }
+    Err(record(
+        ErrorTier::Medium,
+        Subsystem::Font,
+        "FONT_DATA_URL_INVALID",
+        "malformed @font-face data URL",
+    ))
+}
+
+pub(crate) fn build_font_registry(
+    stylesheets: &[Stylesheet],
+    loaded_web_fonts: &HashMap<String, Vec<u8>>,
+    limits: &ResourceLimits,
+    warnings: &mut Vec<LumenError>,
+) -> FontRegistry {
+    let mut registry = FontRegistry::new(cached_builtin_font().clone());
+    let mut registered_count = 0usize;
+
+    for sheet in stylesheets {
+        for face in &sheet.font_faces {
+            let src = face.src_url.trim();
+            if src.is_empty() {
+                continue;
+            }
+            if let Err(violation) = check_limit(
+                LimitKind::WebFonts,
+                registered_count.saturating_add(1),
+                limits.max_web_fonts,
+            ) {
+                warnings.push(record(
+                    ErrorTier::Medium,
+                    Subsystem::Font,
+                    violation.kind.as_str(),
+                    violation.to_string(),
+                ));
+                return registry;
+            }
+
+            let lower = src.to_ascii_lowercase();
+            if lower.starts_with("data:") {
+                match decode_base64_data_bytes(src, limits.max_font_bytes) {
+                    Ok(bytes) => {
+                        match registry.register_ttf_bytes(&face.font_family, &bytes, limits) {
+                            Ok(()) => registered_count += 1,
+                            Err(err) => warnings.push(err),
+                        }
+                    }
+                    Err(err) => warnings.push(err),
+                }
+            } else if let Some(bytes) = loaded_web_fonts.get(src) {
+                if let Err(violation) =
+                    check_limit(LimitKind::FontBytes, bytes.len(), limits.max_font_bytes)
+                {
+                    warnings.push(record(
+                        ErrorTier::Medium,
+                        Subsystem::Font,
+                        violation.kind.as_str(),
+                        violation.to_string(),
+                    ));
+                    continue;
+                }
+                match registry.register_ttf_bytes(&face.font_family, bytes, limits) {
+                    Ok(()) => registered_count += 1,
+                    Err(err) => warnings.push(err),
+                }
+            }
+        }
+    }
+
+    registry
 }
 
 pub(crate) fn collect_keyframes_by_name(
@@ -470,6 +657,7 @@ pub(crate) fn apply_initial_keyframes_in_place(
 pub(crate) fn execute_document_scripts_with_context(
     doc: &mut Document,
     may_have_scripts: bool,
+    external_scripts: &HashMap<String, String>,
     vp_width: u32,
     vp_height: u32,
     location_href: &str,
@@ -478,35 +666,73 @@ pub(crate) fn execute_document_scripts_with_context(
     limits: &ResourceLimits,
 ) -> (ScriptContext, Vec<LumenError>) {
     let mut ctx = ScriptContext::new(*limits);
+    let effective_origin = origin.unwrap_or("local://document");
+    ctx.set_origin(effective_origin);
+    if let Some(snap) = local_storage {
+        ctx.set_local_storage_snapshot(snap.clone());
+    }
+    if !crate::sandbox::is_content_sandbox_active() {
+        ctx.set_fetch_resolver(Some(net_loader::build_fetch_resolver(
+            effective_origin.to_string(),
+            location_href.to_string(),
+            *limits,
+        )));
+    }
     if !may_have_scripts {
-        if let Some(orig) = origin {
-            ctx.set_origin(orig);
-        }
-        if let Some(snap) = local_storage {
-            ctx.set_local_storage_snapshot(snap.clone());
-        }
         return (ctx, Vec::new());
     }
     ctx.set_viewport_size(vp_width, vp_height);
     ctx.set_location_href(location_href);
-    if let Some(orig) = origin {
-        ctx.set_origin(orig);
-    }
-    if let Some(snap) = local_storage {
-        ctx.set_local_storage_snapshot(snap.clone());
-    }
-    let scripts = doc.collect_script_texts();
-    if scripts.is_empty() {
+
+    let sources = doc.collect_script_sources();
+    if sources.is_empty() {
         return (ctx, Vec::new());
     }
     let mut warnings = Vec::new();
-    for source in scripts {
-        if let Err(err) = ctx.eval_script(doc, &source) {
-            warnings.push(err);
+    let mut external_count = 0usize;
+    let mut external_limit_logged = false;
+
+    for source in sources {
+        match source {
+            ScriptSource::Inline(code) => {
+                if let Err(err) = ctx.eval_script(doc, &code) {
+                    warnings.push(err);
+                }
+            }
+            ScriptSource::External(src) => {
+                let next = external_count.saturating_add(1);
+                if let Err(violation) = check_limit(
+                    LimitKind::ExternalScripts,
+                    next,
+                    limits.max_external_scripts,
+                ) {
+                    if !external_limit_logged {
+                        external_limit_logged = true;
+                        warnings.push(record(
+                            ErrorTier::Medium,
+                            Subsystem::Engine,
+                            violation.kind.as_str(),
+                            violation.to_string(),
+                        ));
+                    }
+                    continue;
+                }
+                external_count = next;
+                if let Some(code) = external_scripts.get(&src) {
+                    if let Err(err) = ctx.eval_script(doc, code) {
+                        warnings.push(err);
+                    }
+                }
+            }
         }
     }
     if ctx.pending_timer_count() > 0 {
         if let Err(err) = ctx.tick_timers(doc, 0) {
+            warnings.push(err);
+        }
+    }
+    if ctx.pending_microtask_count() > 0 {
+        if let Err(err) = ctx.drain_microtasks(doc) {
             warnings.push(err);
         }
     }
@@ -517,6 +743,7 @@ pub(crate) fn execute_document_scripts_with_context(
 fn layout_and_transfer_display_list_with_styles(
     doc: &Document,
     styles: &[ComputedStyle],
+    font_registry: &FontRegistry,
     images: &HashMap<String, LayoutImage>,
     warnings: Vec<LumenError>,
     scroll: ViewportScroll,
@@ -527,11 +754,10 @@ fn layout_and_transfer_display_list_with_styles(
     content: &OsIpcChannel<ContentToHost, HostToContent>,
     host: &OsIpcChannel<HostToContent, ContentToHost>,
 ) -> Result<FramePipelineData, LumenError> {
-    let font = cached_builtin_font();
-    let (layout_tree, display_list) = layout_with_state(
+    let (layout_tree, display_list) = layout_with_state_and_fonts(
         doc,
         styles,
-        font,
+        font_registry,
         images,
         vp_width,
         vp_height,
@@ -605,13 +831,16 @@ pub(crate) struct PipelineRenderResult {
     pub script_ctx: ScriptContext,
     pub styles: Vec<ComputedStyle>,
     pub stylesheets: Vec<Stylesheet>,
+    pub font_registry: FontRegistry,
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_document_pipeline_with_backend_and_storage<B: PaintBackend>(
     html: &str,
     external_stylesheets: &HashMap<String, String>,
+    external_scripts: &HashMap<String, String>,
     images: &HashMap<String, LayoutImage>,
+    web_fonts: &HashMap<String, Vec<u8>>,
     extra_warnings: &[LumenError],
     scroll: ViewportScroll,
     css_state: &CssInteractionState,
@@ -626,7 +855,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage<B: PaintBackend>
     let start = Instant::now();
     validate_render_options(options)?;
 
-    let (parsed_doc, script_ctx, frame, styles, stylesheets) =
+    let (parsed_doc, script_ctx, frame, styles, stylesheets, font_registry) =
         with_content_os_ipc_pair(options.limits, |host, content| {
             host.send(&HostToContent::LoadDocument {
                 html: html.to_string(),
@@ -676,6 +905,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage<B: PaintBackend>
             let (mut script_ctx, script_warnings) = execute_document_scripts_with_context(
                 &mut html_out.document,
                 may_have_scripts,
+                external_scripts,
                 vp_width,
                 vp_height,
                 effective_href,
@@ -700,6 +930,9 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage<B: PaintBackend>
                 &mut warnings,
             )?;
 
+            let font_registry =
+                build_font_registry(&stylesheets, web_fonts, &options.limits, &mut warnings);
+
             let initial_animated_styles = if stylesheets.iter().all(|s| s.keyframes.is_empty())
                 || !styles.iter().any(|s| !s.animations.is_empty())
             {
@@ -717,14 +950,24 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage<B: PaintBackend>
                 Some(animated)
             };
             let layout_styles = initial_animated_styles.as_deref().unwrap_or(&styles);
+            let pseudo_styles = compute_pseudo_styles_with_state(
+                &html_out.document,
+                &stylesheets,
+                layout_styles,
+                css_state,
+                &options.limits,
+            )?;
+            let mut eff_layout_state = layout_state.clone();
+            eff_layout_state.pseudo_styles = pseudo_styles;
 
             let frame = layout_and_transfer_display_list_with_styles(
                 &html_out.document,
                 layout_styles,
+                &font_registry,
                 images,
                 warnings,
                 scroll,
-                layout_state,
+                &eff_layout_state,
                 vp_width,
                 vp_height,
                 options,
@@ -735,7 +978,14 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage<B: PaintBackend>
                 populate_document_layout_rects(&mut html_out.document, &frame.layout_tree);
             }
 
-            Ok((html_out.document, script_ctx, frame, styles, stylesheets))
+            Ok((
+                html_out.document,
+                script_ctx,
+                frame,
+                styles,
+                stylesheets,
+                font_registry,
+            ))
         })?;
 
     let output = finalize_render_output_with_backend(start, frame, options, include_png, backend)?;
@@ -746,6 +996,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage<B: PaintBackend>
         script_ctx,
         styles,
         stylesheets,
+        font_registry,
     })
 }
 
@@ -753,6 +1004,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage<B: PaintBackend>
 pub(crate) fn render_existing_document_with_backend_and_styles<B: PaintBackend>(
     doc: &Document,
     styles: &[ComputedStyle],
+    font_registry: &FontRegistry,
     images: &HashMap<String, LayoutImage>,
     base_warnings: &[LumenError],
     scroll: ViewportScroll,
@@ -768,6 +1020,7 @@ pub(crate) fn render_existing_document_with_backend_and_styles<B: PaintBackend>(
         layout_and_transfer_display_list_with_styles(
             doc,
             styles,
+            font_registry,
             images,
             base_warnings.to_vec(),
             scroll,
@@ -797,7 +1050,7 @@ pub(crate) fn render_existing_document_with_backend<B: PaintBackend>(
     backend: &mut B,
 ) -> Result<RenderOutput, LumenError> {
     let mut warnings = base_warnings.to_vec();
-    let (styles, _stylesheets) = compute_document_styles(
+    let (styles, stylesheets) = compute_document_styles(
         doc,
         None,
         external_stylesheets,
@@ -807,13 +1060,20 @@ pub(crate) fn render_existing_document_with_backend<B: PaintBackend>(
         &options.limits,
         &mut warnings,
     )?;
+    let empty_fonts = HashMap::new();
+    let font_registry =
+        build_font_registry(&stylesheets, &empty_fonts, &options.limits, &mut warnings);
+    let mut eff_layout_state = layout_state.clone();
+    eff_layout_state.pseudo_styles =
+        compute_pseudo_styles_with_state(doc, &stylesheets, &styles, css_state, &options.limits)?;
     render_existing_document_with_backend_and_styles(
         doc,
         &styles,
+        &font_registry,
         images,
         &warnings,
         scroll,
-        layout_state,
+        &eff_layout_state,
         options,
         include_png,
         backend,

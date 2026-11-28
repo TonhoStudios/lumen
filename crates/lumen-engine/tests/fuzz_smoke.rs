@@ -28,7 +28,7 @@ use lumen_ipc::{
 };
 use lumen_limits::ResourceLimits;
 use lumen_net::{parse_http_response_bytes, ParsedUrl};
-use lumen_window::{HeadlessWindow, KeyCode, WindowConfig, WindowEvent};
+use lumen_window::{HeadlessWindow, KeyCode, MouseButton, WindowConfig, WindowEvent};
 
 const FIXED_SEED: u64 = 0x4C55_4D45_4E5F_4655;
 const ITERATIONS: usize = 256;
@@ -1101,6 +1101,103 @@ fn fuzz_keyframes_shadows_url_history_and_mutation_observer_smoke() {
                 let _ = session
                     .eval_script("try { history.pushState(null, '', '/next'); } catch (e) {}");
                 let _ = session.tick_timers(64);
+            }
+        }
+    }
+}
+
+#[test]
+fn fuzz_m11_async_microtasks_cors_font_face_and_pseudos_smoke() {
+    let _log_scope = ScopedThreadLogDir::new_temp("fuzz_smoke_m11_live_web");
+    let limits = ResourceLimits {
+        max_microtasks: 16,
+        max_web_fonts: 2,
+        max_external_scripts: 2,
+        ..ResourceLimits::strict_for_tests()
+    };
+    let media = MediaContext::new(240, 180);
+    let mut rng = XorShift64::new(FIXED_SEED ^ 0x0011_C0D5_F00D_BEEF);
+    let opts = RenderOptions {
+        width: 240,
+        height: 180,
+        limits,
+    };
+
+    let pseudo_snippets = [
+        ".card::before { content: \"[\"; color: #dc2626; }",
+        ".card::after { content: \"]\"; display: block; width: 40px; height: 10px; background: #16a34a; }",
+        ".card:active { background-color: #2563eb; transform: scale(0.98); }",
+        "@font-face { font-family: \"FuzzyFont\"; src: url(\"data:font/ttf;base64,AAEAAA==\"); }",
+        "@font-face { font-family: \"Bad\"; src: url(\"javascript:alert(1)\"); }",
+    ];
+
+    for iter in 0..ITERATIONS {
+        let p0 = pseudo_snippets[rng.next_usize(pseudo_snippets.len())];
+        let p1 = pseudo_snippets[rng.next_usize(pseudo_snippets.len())];
+        let mut raw_b64 = rng.mutate_bytes(b"AAEAAA==", 48);
+        for b in &mut raw_b64 {
+            if *b == b'"' || *b == b'<' || *b < 0x20 {
+                *b = b'A';
+            }
+        }
+        let fuzz_b64 = String::from_utf8_lossy(&raw_b64);
+        let css = format!(
+            "{p0}\n{p1}\n@font-face {{ font-family: \"R\"; src: url(\"data:font/ttf;base64,{fuzz_b64}\"); }}\n.card {{ font-family: \"R\"; }}"
+        );
+        let _ = parse_stylesheet_with_media(&css, &media, &limits);
+        let _ = parse_inline_declarations(&css, &limits);
+
+        let throw_stmt = if iter % 3 == 0 {
+            "throw new Error('fuzz');"
+        } else {
+            ""
+        };
+        let html = format!(
+            r#"<!doctype html><html><head><style>{css}</style></head>
+            <body>
+              <div class="card">Item</div>
+              <script src="/fuzz-{iter}.js"></script>
+              <script>
+                async function fuzzRun() {{
+                  try {{
+                    {throw_stmt}
+                    const p = Promise.resolve({iter});
+                    for (let i = 0; i < 8; i++) {{
+                      await p.then((x) => x + i);
+                    }}
+                  }} catch (e) {{
+                    return e.message;
+                  }} finally {{
+                    document.querySelector(".card").classList.toggle("seen");
+                  }}
+                }}
+                fuzzRun();
+              </script>
+            </body></html>"#
+        );
+
+        let _ = render_html_to_png(&html, &opts);
+        if iter % 8 == 0 {
+            let mut session = NavigatorSession::new(opts);
+            if session.load_html_with_images(&html, HashMap::new()).is_ok() {
+                let mut window = HeadlessWindow::new(WindowConfig {
+                    title: "m11-fuzz".to_owned(),
+                    width: 240,
+                    height: 180,
+                    limits,
+                })
+                .expect("headless window");
+                window.push_event(WindowEvent::MouseDown {
+                    x: 10.0,
+                    y: 10.0,
+                    button: MouseButton::Left,
+                });
+                window.push_event(WindowEvent::MouseUp {
+                    x: 10.0,
+                    y: 10.0,
+                    button: MouseButton::Left,
+                });
+                let _ = session.drive_window(&mut window);
             }
         }
     }

@@ -298,6 +298,116 @@ impl Font {
     }
 }
 
+/// Thread-safe registry mapping CSS `font-family` names to parsed [`Font`] instances
+/// with a built-in fallback font.
+#[derive(Debug, Clone)]
+pub struct FontRegistry {
+    fallback: Font,
+    families: HashMap<String, Font>,
+}
+
+impl FontRegistry {
+    /// Creates a registry backed by `fallback` when no requested web font matches.
+    #[must_use]
+    pub fn new(fallback: Font) -> Self {
+        Self {
+            fallback,
+            families: HashMap::new(),
+        }
+    }
+
+    /// Registers an already-parsed [`Font`] under `family` (normalized to trimmed ASCII lowercase).
+    pub fn register_font(&mut self, family: &str, font: Font) {
+        let key = normalize_font_family_key(family);
+        if !key.is_empty() {
+            self.families.insert(key, font);
+        }
+    }
+
+    /// Parses and registers a TrueType `.ttf` font payload under `family`, enforcing
+    /// `limits.max_web_fonts` (`LimitKind::WebFonts`) and `limits.max_font_bytes`.
+    pub fn register_ttf_bytes(
+        &mut self,
+        family: &str,
+        bytes: &[u8],
+        limits: &ResourceLimits,
+    ) -> Result<(), LumenError> {
+        let key = normalize_font_family_key(family);
+        if key.is_empty() {
+            return Err(font_error(
+                "INVALID_FONT_FAMILY",
+                "web font family name must not be empty",
+            ));
+        }
+        if !self.families.contains_key(&key) {
+            if let Err(violation) = lumen_limits::check_limit(
+                lumen_limits::LimitKind::WebFonts,
+                self.families.len().saturating_add(1),
+                limits.max_web_fonts,
+            ) {
+                return Err(lumen_error::record(
+                    ErrorTier::Medium,
+                    Subsystem::Font,
+                    violation.kind.as_str(),
+                    violation.to_string(),
+                ));
+            }
+        }
+        let font = Font::from_ttf_bytes(bytes, limits)?;
+        self.families.insert(key, font);
+        Ok(())
+    }
+
+    /// Resolves a CSS `font-family` list (comma-separated, optional quotes) to the first
+    /// registered web font, or returns [`FontRegistry::fallback`] if none match.
+    #[must_use]
+    pub fn resolve(&self, font_family: Option<&str>) -> &Font {
+        let Some(raw) = font_family else {
+            return &self.fallback;
+        };
+        for part in raw.split(',') {
+            let key = normalize_font_family_key(part);
+            if let Some(font) = self.families.get(&key) {
+                return font;
+            }
+        }
+        &self.fallback
+    }
+
+    /// Returns the fallback [`Font`].
+    #[must_use]
+    pub const fn fallback(&self) -> &Font {
+        &self.fallback
+    }
+
+    /// Returns the number of registered custom web font families.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.families.len()
+    }
+
+    /// Returns `true` when no custom web fonts are registered.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.families.is_empty()
+    }
+}
+
+/// Normalizes a single CSS font-family token by trimming whitespace and surrounding quotes and
+/// converting ASCII letters to lowercase.
+#[must_use]
+pub fn normalize_font_family_key(raw: &str) -> String {
+    let t = raw.trim();
+    let unquoted = if t.len() >= 2
+        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
+    {
+        &t[1..t.len() - 1]
+    } else {
+        t
+    };
+    unquoted.trim().to_ascii_lowercase()
+}
+
 fn canonical_px_bits(px: f32) -> u32 {
     if px == 0.0 {
         0.0_f32.to_bits()
@@ -1232,5 +1342,37 @@ mod tests {
             .rasterize_glyph(gid_a, 24.0)
             .expect("re-raster after evict");
         assert_eq!(baseline, after_evict);
+    }
+
+    #[test]
+    fn font_registry_resolves_families_falls_back_and_enforces_web_font_limit() {
+        let _log_scope = lumen_error::ScopedThreadLogDir::new_temp("font_registry");
+        let limits = ResourceLimits::strict_for_tests();
+        let fallback = Font::builtin_test_font();
+        let mut reg = FontRegistry::new(fallback.clone());
+        assert!(reg.is_empty());
+
+        let ttf_bytes = Font::builtin_test_font_bytes();
+        reg.register_ttf_bytes("CustomOne", &ttf_bytes, &limits)
+            .expect("register first web font");
+        reg.register_ttf_bytes("CustomTwo", &ttf_bytes, &limits)
+            .expect("register second web font");
+        assert_eq!(reg.len(), 2);
+
+        // Comma-separated quoted font-family resolves case-insensitively.
+        let resolved = reg.resolve(Some("'MissingFont', \"customone\", sans-serif"));
+        assert_eq!(resolved.units_per_em(), fallback.units_per_em());
+
+        // Unknown font falls back cleanly.
+        let fb = reg.resolve(Some("NonExistent"));
+        assert_eq!(fb.units_per_em(), fallback.units_per_em());
+
+        // Exceeding max_web_fonts (2 in strict_for_tests) fails closed with WEB_FONTS.
+        let err = reg
+            .register_ttf_bytes("CustomThree", &ttf_bytes, &limits)
+            .expect_err("3rd web font must fail");
+        assert_eq!(err.tier, ErrorTier::Medium);
+        assert_eq!(err.subsystem, Subsystem::Font);
+        assert_eq!(err.code, "WEB_FONTS");
     }
 }

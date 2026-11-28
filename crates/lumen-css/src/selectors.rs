@@ -212,15 +212,24 @@ pub enum PseudoClass {
     Empty,
     Focus,
     Hover,
+    Active,
     Checked,
     Disabled,
 }
 
-/// Interactive DOM state used when matching dynamic pseudo-classes (`:focus`, `:hover`, `:checked`).
+/// Supported CSS pseudo-elements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PseudoElement {
+    Before,
+    After,
+}
+
+/// Interactive DOM state used when matching dynamic pseudo-classes (`:focus`, `:hover`, `:active`, `:checked`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InteractionState {
     pub focused_node: Option<NodeId>,
     pub hovered_node: Option<NodeId>,
+    pub active_node: Option<NodeId>,
     pub active_checked: Vec<NodeId>,
     pub active_unchecked: Vec<NodeId>,
 }
@@ -255,10 +264,18 @@ impl InteractionState {
     }
 
     fn is_hovered_view<D: DomView>(&self, dom: &D, id: D::Id) -> bool {
-        let Some(hovered) = self.hovered_node else {
+        Self::matches_ancestor_target(dom, self.hovered_node, id)
+    }
+
+    fn is_active_view<D: DomView>(&self, dom: &D, id: D::Id) -> bool {
+        Self::matches_ancestor_target(dom, self.active_node, id)
+    }
+
+    fn matches_ancestor_target<D: DomView>(dom: &D, target: Option<NodeId>, id: D::Id) -> bool {
+        let Some(target_node) = target else {
             return false;
         };
-        let mut curr = dom.resolve_node_id(hovered);
+        let mut curr = dom.resolve_node_id(target_node);
         let max_steps = dom.node_count().saturating_add(1);
         let mut guard = 0usize;
         while let Some(c) = curr {
@@ -284,6 +301,7 @@ pub struct CompoundSelector {
     pub classes: Vec<String>,
     pub attributes: Vec<AttributeSelector>,
     pub pseudo_classes: Vec<PseudoClass>,
+    pub pseudo_element: Option<PseudoElement>,
     pub is_root: bool,
     pub unmatchable: bool,
 }
@@ -300,7 +318,8 @@ impl CompoundSelector {
             .saturating_add(u16::from(self.is_root))
             .saturating_add(attr_count)
             .saturating_add(pseudo_count);
-        let tag_count = u16::from(self.tag.is_some());
+        let tag_count =
+            u16::from(self.tag.is_some()).saturating_add(u16::from(self.pseudo_element.is_some()));
         Specificity::new(id_count, class_count, tag_count)
     }
 }
@@ -317,6 +336,7 @@ pub struct SelectorPart {
 pub struct Selector {
     pub parts: Vec<SelectorPart>,
     pub specificity: Specificity,
+    pub pseudo_element: Option<PseudoElement>,
 }
 
 impl Selector {
@@ -349,6 +369,18 @@ impl Selector {
     }
 
     pub(crate) fn matches_view_with_state<D: DomView>(
+        &self,
+        dom: &D,
+        node_id: D::Id,
+        state: &InteractionState,
+    ) -> bool {
+        if self.pseudo_element.is_some() {
+            return false;
+        }
+        self.matches_element_ignoring_pseudo_view(dom, node_id, state)
+    }
+
+    pub(crate) fn matches_element_ignoring_pseudo_view<D: DomView>(
         &self,
         dom: &D,
         node_id: D::Id,
@@ -473,12 +505,24 @@ pub fn parse_selector(input: &str) -> Option<Selector> {
         return None;
     }
 
+    if parts[..parts.len().saturating_sub(1)]
+        .iter()
+        .any(|p| p.compound.pseudo_element.is_some())
+    {
+        return None;
+    }
+
+    let pseudo_element = parts.last().and_then(|p| p.compound.pseudo_element);
     let mut specificity = Specificity::ZERO;
     for part in &parts {
         specificity = specificity.saturating_add(part.compound.specificity());
     }
 
-    Some(Selector { parts, specificity })
+    Some(Selector {
+        parts,
+        specificity,
+        pseudo_element,
+    })
 }
 
 struct SelectorCursor<'a> {
@@ -744,17 +788,50 @@ impl<'a> SelectorCursor<'a> {
                     if has_parens && !self.consume_balanced('(', ')') {
                         return None;
                     }
-                    if !is_pseudo_element && !has_parens {
+                    if !has_parens {
                         match name.to_ascii_lowercase().as_str() {
-                            "root" => compound.is_root = true,
-                            "first-child" => compound.pseudo_classes.push(PseudoClass::FirstChild),
-                            "last-child" => compound.pseudo_classes.push(PseudoClass::LastChild),
-                            "only-child" => compound.pseudo_classes.push(PseudoClass::OnlyChild),
-                            "empty" => compound.pseudo_classes.push(PseudoClass::Empty),
-                            "focus" => compound.pseudo_classes.push(PseudoClass::Focus),
-                            "hover" => compound.pseudo_classes.push(PseudoClass::Hover),
-                            "checked" => compound.pseudo_classes.push(PseudoClass::Checked),
-                            "disabled" => compound.pseudo_classes.push(PseudoClass::Disabled),
+                            "before" => {
+                                if compound.pseudo_element.is_some() {
+                                    compound.unmatchable = true;
+                                } else {
+                                    compound.pseudo_element = Some(PseudoElement::Before);
+                                }
+                            }
+                            "after" => {
+                                if compound.pseudo_element.is_some() {
+                                    compound.unmatchable = true;
+                                } else {
+                                    compound.pseudo_element = Some(PseudoElement::After);
+                                }
+                            }
+                            "root" if !is_pseudo_element => compound.is_root = true,
+                            "first-child" if !is_pseudo_element => {
+                                compound.pseudo_classes.push(PseudoClass::FirstChild)
+                            }
+                            "last-child" if !is_pseudo_element => {
+                                compound.pseudo_classes.push(PseudoClass::LastChild)
+                            }
+                            "only-child" if !is_pseudo_element => {
+                                compound.pseudo_classes.push(PseudoClass::OnlyChild)
+                            }
+                            "empty" if !is_pseudo_element => {
+                                compound.pseudo_classes.push(PseudoClass::Empty)
+                            }
+                            "focus" if !is_pseudo_element => {
+                                compound.pseudo_classes.push(PseudoClass::Focus)
+                            }
+                            "hover" if !is_pseudo_element => {
+                                compound.pseudo_classes.push(PseudoClass::Hover)
+                            }
+                            "active" if !is_pseudo_element => {
+                                compound.pseudo_classes.push(PseudoClass::Active)
+                            }
+                            "checked" if !is_pseudo_element => {
+                                compound.pseudo_classes.push(PseudoClass::Checked)
+                            }
+                            "disabled" if !is_pseudo_element => {
+                                compound.pseudo_classes.push(PseudoClass::Disabled)
+                            }
                             _ => compound.unmatchable = true,
                         }
                     } else {
@@ -874,6 +951,7 @@ fn matches_pseudo<D: DomView>(
         PseudoClass::Empty => !dom.has_element_or_nonempty_text_children(id),
         PseudoClass::Focus => state.is_focused_view(dom, id),
         PseudoClass::Hover => state.is_hovered_view(dom, id),
+        PseudoClass::Active => state.is_active_view(dom, id),
         PseudoClass::Checked => state.is_checked_view(dom, id),
         PseudoClass::Disabled => dom.attr_value(id, "disabled").is_some(),
     }
@@ -1532,6 +1610,7 @@ mod tests {
         let state = InteractionState {
             focused_node: Some(cb_plain),
             hovered_node: Some(label_text),
+            active_node: Some(label_text),
             active_checked: vec![cb_plain],
             active_unchecked: vec![cb_attr],
         };
@@ -1566,6 +1645,23 @@ mod tests {
         let disabled_sel = parse_selector("button:disabled").unwrap();
         assert!(disabled_sel.matches_with_state(&doc, disabled_btn, &state));
         assert!(!disabled_sel.matches_with_state(&doc, card, &state));
+
+        // `:active` propagates from active text node to ancestor `.card`.
+        let active_card = parse_selector(".card:active").unwrap();
+        assert!(active_card.matches_with_state(&doc, card, &state));
+        assert!(!active_card.matches_with_state(&doc, disabled_btn, &state));
+
+        // `::before` / `::after` parse as pseudo-elements and do not match normal element cascade.
+        let before_sel = parse_selector(".card::before").unwrap();
+        assert_eq!(before_sel.pseudo_element, Some(PseudoElement::Before));
+        assert_eq!(before_sel.specificity(), Specificity::new(0, 1, 1));
+        assert!(!before_sel.matches_with_state(&doc, card, &state));
+        assert!(before_sel.matches_element_ignoring_pseudo_view(&doc, card, &state));
+
+        let after_sel = parse_selector("span:after").unwrap();
+        assert_eq!(after_sel.pseudo_element, Some(PseudoElement::After));
+        assert!(!after_sel.matches_with_state(&doc, label, &state));
+        assert!(after_sel.matches_element_ignoring_pseudo_view(&doc, label, &state));
     }
 
     #[test]

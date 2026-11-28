@@ -20,7 +20,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use lumen_css::{
-    compute_styles_with_state, parse_stylesheet_with_media, InteractionState, MediaContext,
+    compute_pseudo_styles_with_state, compute_styles_with_state, parse_stylesheet_with_media,
+    InteractionState, MediaContext,
 };
 use lumen_display::PaintBackend;
 use lumen_dom::StylesheetSource;
@@ -30,11 +31,11 @@ use lumen_ipc::{
     read_lipc_frame, write_lipc_frame, ContentToHost, HostToContent, IpcChannel, IpcMessage,
     OsIpcChannel,
 };
-use lumen_layout::{layout_with_state, LayoutInteractionState, ViewportScroll};
+use lumen_layout::{layout_with_state_and_fonts, LayoutInteractionState, ViewportScroll};
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 use lumen_raster_cpu::{encode_png, CpuRasterizer};
 
-use crate::{cached_builtin_font, RenderMetrics, RenderOptions, RenderOutput};
+use crate::{RenderMetrics, RenderOptions, RenderOutput};
 
 const ENV_SANDBOX_WORKER: &str = "LUMEN_SANDBOX_WORKER";
 const ENV_SANDBOX_IPC_ADDR: &str = "LUMEN_SANDBOX_IPC_ADDR";
@@ -408,9 +409,10 @@ fn render_worker_display_list(
     let mut warnings = html_out.warnings;
 
     let empty_ext = std::collections::HashMap::new();
+    let empty_ext_fonts = std::collections::HashMap::new();
     let empty_images = std::collections::HashMap::new();
     let css_state = InteractionState::default();
-    let layout_state = LayoutInteractionState::default();
+    let mut layout_state = LayoutInteractionState::default();
     let may_have_scripts = html
         .as_bytes()
         .windows(7)
@@ -432,6 +434,7 @@ fn render_worker_display_list(
     let (_script_ctx, script_warnings) = crate::execute_document_scripts_with_context(
         &mut html_out.document,
         may_have_scripts,
+        &empty_ext,
         vp_width,
         vp_height,
         "local://document/",
@@ -455,6 +458,15 @@ fn render_worker_display_list(
 
     let mut styles =
         compute_styles_with_state(&html_out.document, &stylesheets, &css_state, limits)?;
+    layout_state.pseudo_styles = compute_pseudo_styles_with_state(
+        &html_out.document,
+        &stylesheets,
+        &styles,
+        &css_state,
+        limits,
+    )?;
+    let font_registry =
+        crate::build_font_registry(&stylesheets, &empty_ext_fonts, limits, &mut warnings);
     if !stylesheets.iter().all(|s| s.keyframes.is_empty())
         && styles.iter().any(|s| !s.animations.is_empty())
     {
@@ -467,11 +479,10 @@ fn render_worker_display_list(
             &mut warnings,
         );
     }
-    let font = cached_builtin_font();
-    let (layout_tree, display_list) = layout_with_state(
+    let (layout_tree, display_list) = layout_with_state_and_fonts(
         &html_out.document,
         &styles,
-        font,
+        &font_registry,
         &empty_images,
         vp_width,
         vp_height,

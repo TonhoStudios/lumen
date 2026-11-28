@@ -159,7 +159,7 @@ fn clear_fb_region(fb: &mut Framebuffer, fill: Color, region: (u32, u32, u32, u3
     } else {
         for py in y0..y1 {
             let start = (py as usize * width_usize + x0 as usize) * 4;
-            for chunk in fb.pixels[start..start + span_bytes].chunks_exact_mut(4) {
+            for chunk in fb.pixels[start..start + span_bytes].as_chunks_mut::<4>().0 {
                 chunk[0] = fill.r;
                 chunk[1] = fill.g;
                 chunk[2] = fill.b;
@@ -381,14 +381,12 @@ fn hash_byte(h: u64, b: u8) -> u64 {
 #[inline]
 fn hash_bytes(mut h: u64, bytes: &[u8]) -> u64 {
     h = hash_u32(h, bytes.len() as u32);
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        let word = u64::from_le_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
         h = (h ^ word).wrapping_mul(FNV_PRIME);
     }
-    for &b in chunks.remainder() {
+    for &b in rem {
         h = hash_byte(h, b);
     }
     h

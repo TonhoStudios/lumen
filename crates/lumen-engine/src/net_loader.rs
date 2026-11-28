@@ -7,26 +7,46 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
-use lumen_dom::StylesheetSource;
+use lumen_css::{parse_stylesheet_with_media, MediaContext};
+use lumen_dom::{Document, ScriptSource, StylesheetSource};
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_html::parse_html;
 use lumen_image::decode_image;
 use lumen_ipc::{os_ipc_pair, HostToNet, IpcChannel, NetToHost, OsIpcChannel, OsIpcPair};
 use lumen_layout::{LayoutImage, ViewportScroll};
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
-use lumen_net::{CancellationToken, HttpClient, HttpResponse, ParsedUrl, UrlScheme};
+use lumen_net::{
+    validate_cors_access, CancellationToken, HttpClient, HttpResponse, ParsedUrl, UrlScheme,
+};
+use lumen_script::{FetchResolver, ScriptFetchResponse};
 
 use crate::{
-    location_href_for_url, origin_for_url, render_document_pipeline_with_origin_and_location,
-    RenderOptions, RenderOutput,
+    location_href_for_url, origin_for_url, render_document_pipeline_with_all_assets, RenderOptions,
+    RenderOutput,
 };
 
-type LoadedSubresources = (
-    HashMap<String, String>,
-    HashMap<String, LayoutImage>,
-    Vec<LumenError>,
-);
+struct LoadedSubresources {
+    external_stylesheets: HashMap<String, String>,
+    external_scripts: HashMap<String, String>,
+    images: HashMap<String, LayoutImage>,
+    web_fonts: HashMap<String, Vec<u8>>,
+    warnings: Vec<LumenError>,
+}
+
+impl LoadedSubresources {
+    fn new() -> Self {
+        Self {
+            external_stylesheets: HashMap::new(),
+            external_scripts: HashMap::new(),
+            images: HashMap::new(),
+            web_fonts: HashMap::new(),
+            warnings: Vec::new(),
+        }
+    }
+}
 
 pub(crate) struct LoadedPageAssets {
     pub(crate) label: String,
@@ -35,12 +55,15 @@ pub(crate) struct LoadedPageAssets {
     pub(crate) base_dir: Option<PathBuf>,
     pub(crate) html: String,
     pub(crate) external_stylesheets: HashMap<String, String>,
+    pub(crate) external_scripts: HashMap<String, String>,
     pub(crate) images: HashMap<String, LayoutImage>,
+    pub(crate) web_fonts: HashMap<String, Vec<u8>>,
     pub(crate) subresource_warnings: Vec<LumenError>,
 }
 
-/// Fetches an HTTP, HTTPS, or `file://` URL (including external CSS stylesheets and images)
-/// and renders it into a deterministic RGBA8 framebuffer and PNG byte stream.
+/// Fetches an HTTP, HTTPS, or `file://` URL (including external CSS stylesheets, scripts,
+/// `@font-face` web fonts, and images) and renders it into a deterministic RGBA8 framebuffer
+/// and PNG byte stream.
 pub fn render_url_to_png(url: &str, options: &RenderOptions) -> Result<RenderOutput, LumenError> {
     let parsed = ParsedUrl::parse(url, &options.limits)?;
     let mut request_id = 1u64;
@@ -48,10 +71,12 @@ pub fn render_url_to_png(url: &str, options: &RenderOptions) -> Result<RenderOut
     let assets = load_assets_for_parsed_url(&parsed, None, &cancel, &mut request_id, options)?;
     let origin = origin_for_url(assets.base_url.as_ref());
     let location_href = location_href_for_url(assets.base_url.as_ref());
-    let (output, _doc) = render_document_pipeline_with_origin_and_location(
+    let (output, _doc) = render_document_pipeline_with_all_assets(
         &assets.html,
         &assets.external_stylesheets,
+        &assets.external_scripts,
         &assets.images,
+        &assets.web_fonts,
         &assets.subresource_warnings,
         ViewportScroll::default(),
         Some(origin.as_str()),
@@ -117,7 +142,7 @@ pub(crate) fn load_assets_for_parsed_url(
 
             let html = decode_utf8_html(&resp.body);
             let final_url = resp.final_url;
-            let (external_stylesheets, images, subresource_warnings) =
+            let loaded =
                 load_network_subresources(&html, &final_url, cancel, next_request_id, options)?;
             let label = format_url_label(&final_url);
 
@@ -127,9 +152,11 @@ pub(crate) fn load_assets_for_parsed_url(
                 file_path: None,
                 base_dir: None,
                 html,
-                external_stylesheets,
-                images,
-                subresource_warnings,
+                external_stylesheets: loaded.external_stylesheets,
+                external_scripts: loaded.external_scripts,
+                images: loaded.images,
+                web_fonts: loaded.web_fonts,
+                subresource_warnings: loaded.warnings,
             })
         }
     }
@@ -188,7 +215,7 @@ pub(crate) fn load_assets_from_local_path(
     })?;
     let base_dir = canonical.parent().map(Path::to_path_buf);
     let effective_root = root_dir.or(base_dir.as_deref());
-    let (external_stylesheets, images, subresource_warnings) = load_local_subresources(
+    let loaded = load_local_subresources(
         &html,
         base_dir.as_deref(),
         effective_root,
@@ -208,9 +235,11 @@ pub(crate) fn load_assets_from_local_path(
         file_path: Some(canonical),
         base_dir,
         html,
-        external_stylesheets,
-        images,
-        subresource_warnings,
+        external_stylesheets: loaded.external_stylesheets,
+        external_scripts: loaded.external_scripts,
+        images: loaded.images,
+        web_fonts: loaded.web_fonts,
+        subresource_warnings: loaded.warnings,
     })
 }
 
@@ -404,6 +433,228 @@ fn fetch_url_over_channel(
     }
 }
 
+pub(crate) fn live_cors_fetch_via_ipc(
+    request_id: u64,
+    document_origin: &str,
+    target_url: &ParsedUrl,
+    cancel: Option<&CancellationToken>,
+    limits: &ResourceLimits,
+) -> Result<ScriptFetchResponse, LumenError> {
+    crate::sandbox::enforce_sandbox_network_access("fetch() HTTP/HTTPS network request")?;
+    let resp = fetch_url_via_ipc(request_id, target_url, cancel, limits)?;
+    validate_cors_access(document_origin, &resp)?;
+    Ok(ScriptFetchResponse {
+        status: resp.status,
+        headers: resp.headers,
+        body: decode_utf8_html(&resp.body),
+    })
+}
+
+pub(crate) fn build_fetch_resolver(
+    default_origin: String,
+    base_url_str: String,
+    limits: ResourceLimits,
+) -> FetchResolver {
+    let req_seq = Arc::new(AtomicU64::new(10_000));
+    Arc::new(move |doc_origin: &str, raw_url: &str| {
+        crate::sandbox::enforce_sandbox_network_access("script fetch() network request")?;
+        let trimmed = raw_url.trim();
+        let target = if has_http_scheme(trimmed) {
+            ParsedUrl::parse(trimmed, &limits)?
+        } else if has_http_scheme(&base_url_str) {
+            let base = ParsedUrl::parse(&base_url_str, &limits)?;
+            base.resolve(trimmed, &limits)?
+        } else {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Net,
+                "CORS_ORIGIN_DENIED",
+                "relative fetch() URL requires an http:// or https:// document origin",
+            ));
+        };
+        let effective_origin = if doc_origin.trim().is_empty() {
+            default_origin.as_str()
+        } else {
+            doc_origin
+        };
+        let req_id = req_seq.fetch_add(1, Ordering::Relaxed);
+        live_cors_fetch_via_ipc(req_id, effective_origin, &target, None, &limits)
+    })
+}
+
+fn collect_font_face_srcs(
+    doc: &Document,
+    external_stylesheets: &HashMap<String, String>,
+    options: &RenderOptions,
+    warnings: &mut Vec<LumenError>,
+) -> Vec<String> {
+    let media = MediaContext::new(options.width, options.height);
+    let mut srcs = Vec::new();
+    let mut seen = HashSet::new();
+    for source in doc.collect_stylesheet_sources() {
+        let css_opt = match source {
+            StylesheetSource::Inline(css) => Some(css),
+            StylesheetSource::ExternalHref(href) => external_stylesheets.get(&href).cloned(),
+        };
+        let Some(css) = css_opt else {
+            continue;
+        };
+        match parse_stylesheet_with_media(&css, &media, &options.limits) {
+            Ok(sheet) => {
+                for face in sheet.font_faces {
+                    let s = face.src_url.trim().to_owned();
+                    if !s.is_empty()
+                        && !s.to_ascii_lowercase().starts_with("data:")
+                        && seen.insert(s.clone())
+                    {
+                        srcs.push(s);
+                    }
+                }
+            }
+            Err(err) => warnings.push(err),
+        }
+    }
+    srcs
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fetch_limited_network_bytes(
+    base_url: &ParsedUrl,
+    raw_ref: &str,
+    subsystem: Subsystem,
+    limit_kind: LimitKind,
+    max_bytes: usize,
+    cancel: &CancellationToken,
+    next_request_id: &mut u64,
+    options: &RenderOptions,
+    warnings: &mut Vec<LumenError>,
+) -> Result<Option<Vec<u8>>, LumenError> {
+    let target = match base_url.resolve(raw_ref, &options.limits) {
+        Ok(url) => url,
+        Err(err) => {
+            warnings.push(err);
+            return Ok(None);
+        }
+    };
+    if matches!(target.scheme(), UrlScheme::File) {
+        if let Err(err) = base_url.validate_subresource_access(&target) {
+            warnings.push(err);
+        }
+        return Ok(None);
+    }
+    let req_id = allocate_request_id(next_request_id);
+    match fetch_url_via_ipc(req_id, &target, Some(cancel), &options.limits) {
+        Ok(resp) => {
+            if !(200..300).contains(&resp.status) {
+                warnings.push(record(
+                    ErrorTier::Medium,
+                    Subsystem::Net,
+                    "SUBRESOURCE_HTTP_STATUS",
+                    format!("subresource fetch returned HTTP status {}", resp.status),
+                ));
+                return Ok(None);
+            }
+            if let Err(violation) = check_limit(limit_kind, resp.body.len(), max_bytes) {
+                warnings.push(record(
+                    ErrorTier::Medium,
+                    subsystem,
+                    violation.kind.as_str(),
+                    violation.to_string(),
+                ));
+                return Ok(None);
+            }
+            Ok(Some(resp.body))
+        }
+        Err(err) => {
+            if err.code == "FETCH_CANCELLED" {
+                Err(err)
+            } else {
+                warnings.push(err);
+                Ok(None)
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_limited_local_bytes(
+    base: &Path,
+    root_dir: Option<&Path>,
+    raw_ref: &str,
+    subsystem: Subsystem,
+    limit_kind: LimitKind,
+    max_bytes: usize,
+    cancel: &CancellationToken,
+    next_request_id: &mut u64,
+    options: &RenderOptions,
+    warnings: &mut Vec<LumenError>,
+) -> Result<Option<Vec<u8>>, LumenError> {
+    let lower = raw_ref.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let Ok(target) = ParsedUrl::parse(raw_ref, &options.limits) else {
+            return Ok(None);
+        };
+        let req_id = allocate_request_id(next_request_id);
+        return match fetch_url_via_ipc(req_id, &target, Some(cancel), &options.limits) {
+            Ok(resp) if (200..300).contains(&resp.status) => {
+                if let Err(violation) = check_limit(limit_kind, resp.body.len(), max_bytes) {
+                    warnings.push(record(
+                        ErrorTier::Medium,
+                        subsystem,
+                        violation.kind.as_str(),
+                        violation.to_string(),
+                    ));
+                    Ok(None)
+                } else {
+                    Ok(Some(resp.body))
+                }
+            }
+            Ok(_) => Ok(None),
+            Err(err) => {
+                if err.code == "FETCH_CANCELLED" {
+                    Err(err)
+                } else {
+                    warnings.push(err);
+                    Ok(None)
+                }
+            }
+        };
+    }
+    let Ok(resolved) = resolve_safe_local_path(base, root_dir, raw_ref) else {
+        return Ok(None);
+    };
+    let Ok(meta) = fs::metadata(&resolved) else {
+        warnings.push(record(
+            ErrorTier::Medium,
+            Subsystem::Engine,
+            "SUBRESOURCE_READ_FAILED",
+            "failed to inspect local subresource file",
+        ));
+        return Ok(None);
+    };
+    if let Err(violation) = check_limit(limit_kind, meta.len() as usize, max_bytes) {
+        warnings.push(record(
+            ErrorTier::Medium,
+            subsystem,
+            violation.kind.as_str(),
+            violation.to_string(),
+        ));
+        return Ok(None);
+    }
+    match fs::read(&resolved) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(_) => {
+            warnings.push(record(
+                ErrorTier::Medium,
+                Subsystem::Engine,
+                "SUBRESOURCE_READ_FAILED",
+                "failed to read local subresource file",
+            ));
+            Ok(None)
+        }
+    }
+}
+
 fn load_network_subresources(
     html: &str,
     base_url: &ParsedUrl,
@@ -411,11 +662,9 @@ fn load_network_subresources(
     next_request_id: &mut u64,
     options: &RenderOptions,
 ) -> Result<LoadedSubresources, LumenError> {
-    let mut external_stylesheets = HashMap::new();
-    let mut images = HashMap::new();
-    let mut warnings = Vec::new();
+    let mut loaded = LoadedSubresources::new();
     let Ok(parsed) = parse_html(html, &options.limits) else {
-        return Ok((external_stylesheets, images, warnings));
+        return Ok(loaded);
     };
 
     let mut subresource_count = 0usize;
@@ -436,57 +685,118 @@ fn load_network_subresources(
         if !seen_css.insert(href.clone()) {
             continue;
         }
-        if !consume_subresource_slot(&mut subresource_count, &options.limits, &mut warnings) {
-            return Ok((external_stylesheets, images, warnings));
+        if !consume_subresource_slot(
+            &mut subresource_count,
+            &options.limits,
+            &mut loaded.warnings,
+        ) {
+            return Ok(loaded);
         }
+        if let Some(bytes) = fetch_limited_network_bytes(
+            base_url,
+            href,
+            Subsystem::Css,
+            LimitKind::CssBytes,
+            options.limits.max_css_bytes,
+            cancel,
+            next_request_id,
+            options,
+            &mut loaded.warnings,
+        )? {
+            loaded
+                .external_stylesheets
+                .insert(href.clone(), decode_utf8_html(&bytes));
+        }
+    }
 
-        let target = match base_url.resolve(href, &options.limits) {
-            Ok(url) => url,
-            Err(err) => {
-                warnings.push(err);
-                continue;
-            }
+    let mut script_count = 0usize;
+    let mut seen_scripts = HashSet::new();
+    for source in parsed.document.collect_script_sources() {
+        let ScriptSource::External(src) = source else {
+            continue;
         };
-        if matches!(target.scheme(), UrlScheme::File) {
-            if let Err(err) = base_url.validate_subresource_access(&target) {
-                warnings.push(err);
-            }
+        if !seen_scripts.insert(src.clone()) {
             continue;
         }
+        if let Err(violation) = check_limit(
+            LimitKind::ExternalScripts,
+            script_count.saturating_add(1),
+            options.limits.max_external_scripts,
+        ) {
+            loaded.warnings.push(record(
+                ErrorTier::Medium,
+                Subsystem::Engine,
+                violation.kind.as_str(),
+                violation.to_string(),
+            ));
+            break;
+        }
+        if !consume_subresource_slot(
+            &mut subresource_count,
+            &options.limits,
+            &mut loaded.warnings,
+        ) {
+            return Ok(loaded);
+        }
+        if let Some(bytes) = fetch_limited_network_bytes(
+            base_url,
+            &src,
+            Subsystem::Script,
+            LimitKind::ScriptBytes,
+            options.limits.max_script_bytes,
+            cancel,
+            next_request_id,
+            options,
+            &mut loaded.warnings,
+        )? {
+            loaded
+                .external_scripts
+                .insert(src, decode_utf8_html(&bytes));
+            script_count += 1;
+        }
+    }
 
-        let req_id = allocate_request_id(next_request_id);
-        match fetch_url_via_ipc(req_id, &target, Some(cancel), &options.limits) {
-            Ok(resp) => {
-                if !(200..300).contains(&resp.status) {
-                    warnings.push(record(
-                        ErrorTier::Medium,
-                        Subsystem::Net,
-                        "SUBRESOURCE_HTTP_STATUS",
-                        format!("stylesheet fetch returned HTTP status {}", resp.status),
-                    ));
-                    continue;
-                }
-                if let Err(violation) = check_limit(
-                    LimitKind::CssBytes,
-                    resp.body.len(),
-                    options.limits.max_css_bytes,
-                ) {
-                    warnings.push(record(
-                        ErrorTier::Medium,
-                        Subsystem::Css,
-                        violation.kind.as_str(),
-                        violation.to_string(),
-                    ));
-                    continue;
-                }
-                external_stylesheets.insert(href.clone(), decode_utf8_html(&resp.body));
-            }
-            Err(err) => {
-                if err.code == "FETCH_CANCELLED" {
-                    return Err(err);
-                }
-                warnings.push(err);
-            }
+    let font_srcs = collect_font_face_srcs(
+        &parsed.document,
+        &loaded.external_stylesheets,
+        options,
+        &mut loaded.warnings,
+    );
+    let mut font_count = 0usize;
+    for src in font_srcs {
+        if let Err(violation) = check_limit(
+            LimitKind::WebFonts,
+            font_count.saturating_add(1),
+            options.limits.max_web_fonts,
+        ) {
+            loaded.warnings.push(record(
+                ErrorTier::Medium,
+                Subsystem::Font,
+                violation.kind.as_str(),
+                violation.to_string(),
+            ));
+            break;
+        }
+        if !consume_subresource_slot(
+            &mut subresource_count,
+            &options.limits,
+            &mut loaded.warnings,
+        ) {
+            return Ok(loaded);
+        }
+        if let Some(bytes) = fetch_limited_network_bytes(
+            base_url,
+            &src,
+            Subsystem::Font,
+            LimitKind::FontBytes,
+            options.limits.max_font_bytes,
+            cancel,
+            next_request_id,
+            options,
+            &mut loaded.warnings,
+        )? {
+            loaded.web_fonts.insert(src, bytes);
+            font_count += 1;
         }
     }
 
@@ -500,7 +810,7 @@ fn load_network_subresources(
                 "subresource image loading cancelled",
             ));
         }
-        if images.contains_key(&src) {
+        if loaded.images.contains_key(&src) {
             continue;
         }
         if let Err(violation) = check_limit(
@@ -508,7 +818,7 @@ fn load_network_subresources(
             image_count.saturating_add(1),
             options.limits.max_images_per_document,
         ) {
-            warnings.push(record(
+            loaded.warnings.push(record(
                 ErrorTier::Medium,
                 Subsystem::Engine,
                 violation.kind.as_str(),
@@ -516,77 +826,46 @@ fn load_network_subresources(
             ));
             break;
         }
-        if !consume_subresource_slot(&mut subresource_count, &options.limits, &mut warnings) {
+        if !consume_subresource_slot(
+            &mut subresource_count,
+            &options.limits,
+            &mut loaded.warnings,
+        ) {
             break;
         }
 
-        let target = match base_url.resolve(&src, &options.limits) {
-            Ok(url) => url,
-            Err(err) => {
-                warnings.push(err);
-                continue;
-            }
-        };
-        if matches!(target.scheme(), UrlScheme::File) {
-            if let Err(err) = base_url.validate_subresource_access(&target) {
-                warnings.push(err);
-            }
-            continue;
-        }
-
-        let req_id = allocate_request_id(next_request_id);
-        match fetch_url_via_ipc(req_id, &target, Some(cancel), &options.limits) {
-            Ok(resp) => {
-                if !(200..300).contains(&resp.status) {
-                    warnings.push(record(
-                        ErrorTier::Medium,
-                        Subsystem::Net,
-                        "SUBRESOURCE_HTTP_STATUS",
-                        format!("image fetch returned HTTP status {}", resp.status),
-                    ));
-                    continue;
+        if let Some(bytes) = fetch_limited_network_bytes(
+            base_url,
+            &src,
+            Subsystem::Image,
+            LimitKind::ImageBytes,
+            options.limits.max_image_bytes,
+            cancel,
+            next_request_id,
+            options,
+            &mut loaded.warnings,
+        )? {
+            match decode_image(&bytes, &options.limits) {
+                Ok(decoded) => {
+                    loaded.images.insert(
+                        src,
+                        LayoutImage {
+                            width: decoded.width,
+                            height: decoded.height,
+                            rgba_pixels: decoded.rgba_pixels,
+                        },
+                    );
+                    image_count += 1;
                 }
-                if resp.body.len() > options.limits.max_image_bytes {
-                    warnings.push(record(
-                        ErrorTier::Medium,
-                        Subsystem::Image,
-                        LimitKind::ImageBytes.as_str(),
-                        format!(
-                            "image payload {} exceeds max_image_bytes {}",
-                            resp.body.len(),
-                            options.limits.max_image_bytes
-                        ),
-                    ));
-                    continue;
-                }
-                match decode_image(&resp.body, &options.limits) {
-                    Ok(decoded) => {
-                        images.insert(
-                            src,
-                            LayoutImage {
-                                width: decoded.width,
-                                height: decoded.height,
-                                rgba_pixels: decoded.rgba_pixels,
-                            },
-                        );
-                        image_count += 1;
-                    }
-                    Err(err) => warnings.push(err),
-                }
-            }
-            Err(err) => {
-                if err.code == "FETCH_CANCELLED" {
-                    return Err(err);
-                }
-                warnings.push(err);
+                Err(err) => loaded.warnings.push(err),
             }
         }
     }
 
-    Ok((external_stylesheets, images, warnings))
+    Ok(loaded)
 }
 
-pub(crate) fn load_local_subresources(
+fn load_local_subresources(
     html: &str,
     base_dir: Option<&Path>,
     root_dir: Option<&Path>,
@@ -594,14 +873,12 @@ pub(crate) fn load_local_subresources(
     next_request_id: &mut u64,
     options: &RenderOptions,
 ) -> Result<LoadedSubresources, LumenError> {
-    let mut external_stylesheets = HashMap::new();
-    let mut images = HashMap::new();
-    let mut warnings = Vec::new();
+    let mut loaded = LoadedSubresources::new();
     let Some(base) = base_dir else {
-        return Ok((external_stylesheets, images, warnings));
+        return Ok(loaded);
     };
     let Ok(parsed) = parse_html(html, &options.limits) else {
-        return Ok((external_stylesheets, images, warnings));
+        return Ok(loaded);
     };
 
     let mut subresource_count = 0usize;
@@ -622,60 +899,121 @@ pub(crate) fn load_local_subresources(
         if !seen_css.insert(href.clone()) {
             continue;
         }
-        if !consume_subresource_slot(&mut subresource_count, &options.limits, &mut warnings) {
-            return Ok((external_stylesheets, images, warnings));
+        if !consume_subresource_slot(
+            &mut subresource_count,
+            &options.limits,
+            &mut loaded.warnings,
+        ) {
+            return Ok(loaded);
         }
-
-        let lower = href.to_ascii_lowercase();
-        if lower.starts_with("http://") || lower.starts_with("https://") {
-            let Ok(target) = ParsedUrl::parse(href, &options.limits) else {
-                continue;
-            };
-            let req_id = allocate_request_id(next_request_id);
-            match fetch_url_via_ipc(req_id, &target, Some(cancel), &options.limits) {
-                Ok(resp) if (200..300).contains(&resp.status) => {
-                    if resp.body.len() <= options.limits.max_css_bytes {
-                        external_stylesheets.insert(href.clone(), decode_utf8_html(&resp.body));
-                    }
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    if err.code == "FETCH_CANCELLED" {
-                        return Err(err);
-                    }
-                    warnings.push(err);
-                }
-            }
-            continue;
+        if let Some(bytes) = read_limited_local_bytes(
+            base,
+            root_dir,
+            href,
+            Subsystem::Css,
+            LimitKind::CssBytes,
+            options.limits.max_css_bytes,
+            cancel,
+            next_request_id,
+            options,
+            &mut loaded.warnings,
+        )? {
+            loaded
+                .external_stylesheets
+                .insert(href.clone(), decode_utf8_html(&bytes));
         }
+    }
 
-        let Ok(resolved) = resolve_safe_local_path(base, root_dir, href) else {
+    let mut script_count = 0usize;
+    let mut seen_scripts = HashSet::new();
+    for source in parsed.document.collect_script_sources() {
+        let ScriptSource::External(src) = source else {
             continue;
         };
-        let Ok(meta) = fs::metadata(&resolved) else {
-            warnings.push(record(
+        if !seen_scripts.insert(src.clone()) {
+            continue;
+        }
+        if let Err(violation) = check_limit(
+            LimitKind::ExternalScripts,
+            script_count.saturating_add(1),
+            options.limits.max_external_scripts,
+        ) {
+            loaded.warnings.push(record(
                 ErrorTier::Medium,
                 Subsystem::Engine,
-                "STYLESHEET_READ_FAILED",
-                "failed to inspect local stylesheet file",
+                violation.kind.as_str(),
+                violation.to_string(),
             ));
-            continue;
-        };
-        if meta.len() as usize > options.limits.max_css_bytes {
-            warnings.push(record(
-                ErrorTier::Medium,
-                Subsystem::Css,
-                LimitKind::CssBytes.as_str(),
-                format!(
-                    "stylesheet file size {} exceeds max_css_bytes {}",
-                    meta.len(),
-                    options.limits.max_css_bytes
-                ),
-            ));
-            continue;
+            break;
         }
-        if let Ok(css) = fs::read_to_string(&resolved) {
-            external_stylesheets.insert(href.clone(), css);
+        if !consume_subresource_slot(
+            &mut subresource_count,
+            &options.limits,
+            &mut loaded.warnings,
+        ) {
+            return Ok(loaded);
+        }
+        if let Some(bytes) = read_limited_local_bytes(
+            base,
+            root_dir,
+            &src,
+            Subsystem::Script,
+            LimitKind::ScriptBytes,
+            options.limits.max_script_bytes,
+            cancel,
+            next_request_id,
+            options,
+            &mut loaded.warnings,
+        )? {
+            loaded
+                .external_scripts
+                .insert(src, decode_utf8_html(&bytes));
+            script_count += 1;
+        }
+    }
+
+    let font_srcs = collect_font_face_srcs(
+        &parsed.document,
+        &loaded.external_stylesheets,
+        options,
+        &mut loaded.warnings,
+    );
+    let mut font_count = 0usize;
+    for src in font_srcs {
+        if let Err(violation) = check_limit(
+            LimitKind::WebFonts,
+            font_count.saturating_add(1),
+            options.limits.max_web_fonts,
+        ) {
+            loaded.warnings.push(record(
+                ErrorTier::Medium,
+                Subsystem::Font,
+                violation.kind.as_str(),
+                violation.to_string(),
+            ));
+            break;
+        }
+        if !consume_subresource_slot(
+            &mut subresource_count,
+            &options.limits,
+            &mut loaded.warnings,
+        ) {
+            return Ok(loaded);
+        }
+        if let Some(bytes) = read_limited_local_bytes(
+            base,
+            root_dir,
+            &src,
+            Subsystem::Font,
+            LimitKind::FontBytes,
+            options.limits.max_font_bytes,
+            cancel,
+            next_request_id,
+            options,
+            &mut loaded.warnings,
+        )? {
+            loaded.web_fonts.insert(src, bytes);
+            font_count += 1;
         }
     }
 
@@ -689,7 +1027,7 @@ pub(crate) fn load_local_subresources(
                 "local image loading cancelled",
             ));
         }
-        if images.contains_key(&src_trimmed) {
+        if loaded.images.contains_key(&src_trimmed) {
             continue;
         }
         if let Err(violation) = check_limit(
@@ -697,7 +1035,7 @@ pub(crate) fn load_local_subresources(
             image_count.saturating_add(1),
             options.limits.max_images_per_document,
         ) {
-            warnings.push(record(
+            loaded.warnings.push(record(
                 ErrorTier::Medium,
                 Subsystem::Engine,
                 violation.kind.as_str(),
@@ -705,91 +1043,40 @@ pub(crate) fn load_local_subresources(
             ));
             break;
         }
-        if !consume_subresource_slot(&mut subresource_count, &options.limits, &mut warnings) {
+        if !consume_subresource_slot(
+            &mut subresource_count,
+            &options.limits,
+            &mut loaded.warnings,
+        ) {
             break;
         }
-
-        let lower = src_trimmed.to_ascii_lowercase();
-        if lower.starts_with("http://") || lower.starts_with("https://") {
-            let Ok(target) = ParsedUrl::parse(&src_trimmed, &options.limits) else {
-                continue;
-            };
-            let req_id = allocate_request_id(next_request_id);
-            match fetch_url_via_ipc(req_id, &target, Some(cancel), &options.limits) {
-                Ok(resp) if (200..300).contains(&resp.status) => {
-                    if resp.body.len() <= options.limits.max_image_bytes {
-                        if let Ok(decoded) = decode_image(&resp.body, &options.limits) {
-                            images.insert(
-                                src_trimmed,
-                                LayoutImage {
-                                    width: decoded.width,
-                                    height: decoded.height,
-                                    rgba_pixels: decoded.rgba_pixels,
-                                },
-                            );
-                            image_count += 1;
-                        }
-                    }
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    if err.code == "FETCH_CANCELLED" {
-                        return Err(err);
-                    }
-                    warnings.push(err);
-                }
+        if let Some(bytes) = read_limited_local_bytes(
+            base,
+            root_dir,
+            &src_trimmed,
+            Subsystem::Image,
+            LimitKind::ImageBytes,
+            options.limits.max_image_bytes,
+            cancel,
+            next_request_id,
+            options,
+            &mut loaded.warnings,
+        )? {
+            if let Ok(decoded) = decode_image(&bytes, &options.limits) {
+                loaded.images.insert(
+                    src_trimmed,
+                    LayoutImage {
+                        width: decoded.width,
+                        height: decoded.height,
+                        rgba_pixels: decoded.rgba_pixels,
+                    },
+                );
+                image_count += 1;
             }
-            continue;
-        }
-
-        let Ok(resolved) = resolve_safe_local_path(base, root_dir, &src_trimmed) else {
-            continue;
-        };
-        let Ok(meta) = fs::metadata(&resolved) else {
-            let _ = record(
-                ErrorTier::Medium,
-                Subsystem::Engine,
-                "IMAGE_READ_FAILED",
-                "failed to stat local image file",
-            );
-            continue;
-        };
-        if meta.len() as usize > options.limits.max_image_bytes {
-            let _ = record(
-                ErrorTier::Medium,
-                Subsystem::Image,
-                LimitKind::ImageBytes.as_str(),
-                format!(
-                    "image file byte size {} exceeds max_image_bytes {}",
-                    meta.len(),
-                    options.limits.max_image_bytes
-                ),
-            );
-            continue;
-        }
-        let Ok(bytes) = fs::read(&resolved) else {
-            let _ = record(
-                ErrorTier::Medium,
-                Subsystem::Engine,
-                "IMAGE_READ_FAILED",
-                "failed to read local image file",
-            );
-            continue;
-        };
-        if let Ok(decoded) = decode_image(&bytes, &options.limits) {
-            images.insert(
-                src_trimmed,
-                LayoutImage {
-                    width: decoded.width,
-                    height: decoded.height,
-                    rgba_pixels: decoded.rgba_pixels,
-                },
-            );
-            image_count += 1;
         }
     }
 
-    Ok((external_stylesheets, images, warnings))
+    Ok(loaded)
 }
 
 fn consume_subresource_slot(

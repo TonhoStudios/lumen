@@ -438,14 +438,14 @@ fn reftest_13_image_rendering() {
 
     // 1. Build a 4x4 RGBA PNG using dynamic Huffman DEFLATE and a 48x48 solid blue JPEG.
     let mut png_rgba = vec![0u8; 4 * 4 * 4];
-    for px in png_rgba.chunks_exact_mut(4) {
+    for px in png_rgba.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&[220, 40, 20, 255]);
     }
     let png_bytes = encode_test_png_dynamic_huffman(4, 4, &png_rgba);
     let decoded_png = decode_image(&png_bytes, &options.limits).expect("decode dynamic png");
 
     let mut jpg_rgba = vec![0u8; 48 * 48 * 4];
-    for px in jpg_rgba.chunks_exact_mut(4) {
+    for px in jpg_rgba.as_chunks_mut::<4>().0 {
         px.copy_from_slice(&[20, 80, 220, 255]);
     }
     let jpg_bytes = encode_test_jpeg(48, 48, &jpg_rgba);
@@ -1022,14 +1022,14 @@ fn reftest_16_grid_position_tables_forms_and_wpt_suite() {
     assert!(updated_checkbox.focused);
     assert_eq!(updated_checkbox.checked, Some(true));
 
-    // 5. Run the complete offline WPT conformance reftest suite (50/50 pairs across 10 areas).
+    // 5. Run the complete offline WPT conformance reftest suite (55/55 pairs across 11 areas).
     let suites_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/wpt/suites");
     let report = run_wpt_suite(&suites_dir).expect("run offline WPT suite");
-    assert_eq!(report.areas.len(), 10);
-    assert_eq!(report.total_cases, 50);
+    assert_eq!(report.areas.len(), 11);
+    assert_eq!(report.total_cases, 55);
     assert_eq!(
         report.total_passed,
-        50,
+        55,
         "failing WPT cases: {:?}",
         report
             .cases
@@ -2308,4 +2308,344 @@ fn reftest_22_keyframes_shadows_url_history_and_mutation_observer() {
         medium_log.contains("HISTORY_ORIGIN_DENIED") || high_log.contains("HISTORY_ORIGIN_DENIED"),
         "expected HISTORY_ORIGIN_DENIED in error logs"
     );
+}
+
+#[test]
+fn reftest_23_live_web_interactivity() {
+    if maybe_run_sandbox_worker_from_env() {
+        return;
+    }
+
+    let log_scope = ScopedThreadLogDir::new_temp("reftest_23");
+    let strict_opts = RenderOptions {
+        width: 360,
+        height: 260,
+        limits: ResourceLimits::strict_for_tests(),
+    };
+
+    const SQUARE_TTF_B64: &str = "AAEAAAAHAAAAAAAAY21hcAAAAAAAAAB8AAAALGdseWYAAAAAAAAAqAAAACJoZWFkAAAAAAAAAMwAAAA2aGhlYQAAAAAAAAEEAAAAJGhtdHgAAAAAAAABKAAAAAhsb2NhAAAAAAAAATAAAAAGbWF4cAAAAAAAAAE4AAAAIAAAAAEAAwABAAAADAAEACAAAAAEAAIAAQAAAEH//wAAAEH////AAAEAAAAAAAEAAAAAA+gDIAADAAABAQEBAAAAAAPoAAAAAAMgAAD84AAAAAEAAAABAAAAAAAAXw889QAAA+gAAAAAAAAAAAAAAAAAAAAAAAAAAAPoAyAAAAAIAAIAAAAAAAAAAQAAAyD/OADIA+gAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAIB9AAAA+gAAAAAAAAAEQAAAAEAAAACAAQAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    // 1. Offline parity & Sandboxed worker parity (data: @font-face, ::before/::after, async/await, try/catch).
+    let worker_html = format!(
+        r##"<!doctype html><html><head><style>
+        @font-face {{
+          font-family: "SquareBlock";
+          src: url("data:font/ttf;base64,{SQUARE_TTF_B64}");
+        }}
+        html, body {{ margin: 0; padding: 0; background-color: #ffffff; }}
+        #glyphs {{ font-family: "SquareBlock"; font-size: 20px; line-height: 20px; color: #1d4ed8; margin: 0; }}
+        #pseudo {{ display: block; color: #0f172a; margin-top: 4px; font-size: 16px; line-height: 20px; }}
+        #pseudo::before {{ content: "HEAD"; display: block; width: 90px; height: 22px; background-color: #16a34a; color: #ffffff; }}
+        #pseudo::after {{ content: "!"; color: #dc2626; }}
+        #async-box {{ width: 40px; height: 24px; background-color: #ef4444; }}
+        </style></head><body>
+        <p id="glyphs">AA</p>
+        <div id="pseudo">Mid</div>
+        <div id="async-box"></div>
+        <script>
+          async function finish() {{
+            try {{
+              const val = await Promise.resolve("ok");
+              if (val === "ok") {{
+                const b = document.getElementById("async-box");
+                b.style.width = "140px";
+                b.style.backgroundColor = "#2563eb";
+              }}
+            }} catch (e) {{}}
+          }}
+          finish();
+        </script>
+        </body></html>"##
+    );
+
+    let out_a = render_html_to_png(&worker_html, &strict_opts).expect("host render worker_html");
+    let out_b = render_html_to_png(&worker_html, &strict_opts).expect("deterministic repeat");
+    assert_eq!(out_a.png_data, out_b.png_data);
+    assert_eq!(fnv1a_64(&out_a.png_data), fnv1a_64(&out_b.png_data));
+
+    let mut supervisor =
+        SandboxSupervisor::spawn_for_test(strict_opts, "reftest_23_live_web_interactivity")
+            .expect("spawn sandboxed worker");
+    let worker_out = supervisor
+        .render_html(&worker_html)
+        .expect("worker render HTML");
+    assert_eq!(fnv1a_64(&worker_out.png_data), fnv1a_64(&out_a.png_data));
+    // SquareBlock "AA" renders 40x16 #1d4ed8 at (0, 0).
+    assert_eq!(
+        out_a.framebuffer.pixel(15, 8),
+        Some([0x1d, 0x4e, 0xd8, 255])
+    );
+    // ::before block bar (width 90, height 22) rendered green below "AA".
+    assert_eq!(
+        out_a.framebuffer.pixel(40, 32),
+        Some([0x16, 0xa3, 0x4a, 255])
+    );
+    // Async script box updated to 140px blue.
+    assert_eq!(
+        out_a.framebuffer.pixel(110, 76),
+        Some([0x25, 0x63, 0xeb, 255])
+    );
+
+    // 2. Local HTTP servers for <script src>, @font-face over HTTP, same-origin & CORS fetch(),
+    // and fail-closed cross-origin CORS_ORIGIN_DENIED over OsIpcChannel -> lumen-net.
+    fn decode_b64_bytes(b64: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut q = [0u8; 4];
+        let mut n = 0usize;
+        let mut pad = 0usize;
+        for b in b64.bytes() {
+            let v = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' => {
+                    pad += 1;
+                    0
+                }
+                _ => continue,
+            };
+            q[n] = v;
+            n += 1;
+            if n == 4 {
+                out.push((q[0] << 2) | (q[1] >> 4));
+                if pad < 2 {
+                    out.push((q[1] << 4) | (q[2] >> 2));
+                }
+                if pad == 0 {
+                    out.push((q[2] << 6) | q[3]);
+                }
+                n = 0;
+            }
+        }
+        out
+    }
+    let ttf_bytes = decode_b64_bytes(SQUARE_TTF_B64);
+
+    let main_listener = TcpListener::bind("127.0.0.1:0").expect("bind main HTTP server");
+    let main_port = main_listener.local_addr().unwrap().port();
+    let cors_listener = TcpListener::bind("127.0.0.1:0").expect("bind CORS HTTP server");
+    let cors_port = cors_listener.local_addr().unwrap().port();
+    let denied_listener = TcpListener::bind("127.0.0.1:0").expect("bind denied HTTP server");
+    let denied_port = denied_listener.local_addr().unwrap().port();
+
+    let page_html = r#"<!doctype html><html><head><style>
+        @font-face { font-family: "RemoteSquare"; src: url("/font.ttf"); }
+        html, body { margin: 0; padding: 0; background-color: #ffffff; }
+        #gly { font-family: "RemoteSquare"; font-size: 20px; line-height: 20px; color: #0f766e; margin: 0; }
+        #same-box { width: 20px; height: 20px; background-color: #dc2626; }
+        #cors-box { width: 20px; height: 20px; background-color: #dc2626; }
+        #denied-box { width: 20px; height: 20px; background-color: #dc2626; }
+        #active-btn { width: 120px; height: 30px; background-color: #64748b; color: #ffffff; }
+        #active-btn:hover { background-color: #2563eb; }
+        #active-btn:active { background-color: #16a34a; }
+        </style></head><body>
+        <p id="gly">A</p>
+        <div id="same-box"></div>
+        <div id="cors-box"></div>
+        <div id="denied-box"></div>
+        <div id="active-btn">Press</div>
+        <script>window.__order = "1";</script>
+        <script src="/ext.js"></script>
+        </body></html>"#.to_string();
+    let ext_js = format!(
+        r##"
+        window.__order = window.__order + "2";
+        async function loadAll() {{
+          const r1 = await fetch("/api/same");
+          const h1 = r1.headers.get("X-Lumen-Test");
+          const b1 = await r1.text();
+          if (r1.status === 200 && h1 === "live" && b1 === "same-ok" && window.__order === "12") {{
+            const s = document.getElementById("same-box");
+            s.style.width = "100px";
+            s.style.backgroundColor = "#16a34a";
+          }}
+          const r2 = await fetch("http://127.0.0.1:{cors_port}/cors-ok");
+          if (r2.ok && (await r2.text()) === "cors-allowed") {{
+            const c = document.getElementById("cors-box");
+            c.style.width = "100px";
+            c.style.backgroundColor = "#2563eb";
+          }}
+          try {{
+            await fetch("http://127.0.0.1:{denied_port}/secret");
+          }} catch (err) {{
+            const d = document.getElementById("denied-box");
+            d.style.width = "100px";
+            d.style.backgroundColor = "#f59e0b";
+          }}
+        }}
+        loadAll();
+        "##
+    );
+
+    let main_ttf = ttf_bytes.clone();
+    let main_handle = thread::spawn(move || {
+        // Expect 4 requests: /index.html, /ext.js, /font.ttf, /api/same
+        for _ in 0..4 {
+            let (mut stream, _) = main_listener.accept().expect("accept main request");
+            let mut buf = [0u8; 2048];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let (ct, extra_hdr, body): (&str, &str, Vec<u8>) = match path {
+                "/index.html" => ("text/html", "", page_html.as_bytes().to_vec()),
+                "/ext.js" => ("application/javascript", "", ext_js.as_bytes().to_vec()),
+                "/font.ttf" => ("font/ttf", "", main_ttf.clone()),
+                "/api/same" => ("text/plain", "X-Lumen-Test: live\r\n", b"same-ok".to_vec()),
+                _ => ("text/plain", "", b"not found".to_vec()),
+            };
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ct}\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(hdr.as_bytes());
+            let _ = stream.write_all(&body);
+        }
+    });
+
+    let cors_handle = thread::spawn(move || {
+        let (mut stream, _) = cors_listener.accept().expect("accept cors request");
+        let mut buf = [0u8; 1024];
+        let _ = stream.read(&mut buf);
+        let body = b"cors-allowed";
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(hdr.as_bytes());
+        let _ = stream.write_all(body);
+    });
+
+    let denied_handle = thread::spawn(move || {
+        let (mut stream, _) = denied_listener.accept().expect("accept denied request");
+        let mut buf = [0u8; 1024];
+        let _ = stream.read(&mut buf);
+        let body = b"top-secret";
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(hdr.as_bytes());
+        let _ = stream.write_all(body);
+    });
+
+    let mut session = NavigatorSession::new(strict_opts);
+    let url = format!("http://127.0.0.1:{main_port}/index.html");
+    let loaded = session.load_url(&url).expect("load M11 HTTP page");
+    // Remote font "A" rendered teal #0f766e at (10, 8).
+    assert_eq!(
+        loaded.framebuffer.pixel(10, 8),
+        Some([0x0f, 0x76, 0x6e, 255])
+    );
+    // same-origin fetch updated #same-box to #16a34a.
+    assert_eq!(
+        loaded.framebuffer.pixel(60, 28),
+        Some([0x16, 0xa3, 0x4a, 255])
+    );
+    // CORS ACAO: * fetch updated #cors-box to #2563eb.
+    assert_eq!(
+        loaded.framebuffer.pixel(60, 48),
+        Some([0x25, 0x63, 0xeb, 255])
+    );
+    // Cross-origin blocked by validate_cors_access -> catch branch turned #denied-box amber #f59e0b.
+    assert_eq!(
+        loaded.framebuffer.pixel(60, 68),
+        Some([0xf5, 0x9e, 0x0b, 255])
+    );
+    // Default button background at (60, 92) is #64748b.
+    assert_eq!(
+        loaded.framebuffer.pixel(60, 92),
+        Some([0x64, 0x74, 0x8b, 255])
+    );
+
+    // Drive :hover -> MouseDown (:active) -> MouseUp in NavigatorSession via HeadlessWindow.
+    let mut win = HeadlessWindow::new(WindowConfig {
+        title: "m11-active".to_owned(),
+        width: strict_opts.width,
+        height: strict_opts.height,
+        limits: strict_opts.limits,
+    })
+    .expect("headless window");
+    win.push_event(WindowEvent::MouseMove { x: 60.0, y: 92.0 });
+    session.drive_window(&mut win).expect("drive hover");
+    assert_eq!(
+        session.last_output().unwrap().framebuffer.pixel(60, 92),
+        Some([0x25, 0x63, 0xeb, 255])
+    );
+    win.push_event(WindowEvent::MouseDown {
+        x: 60.0,
+        y: 92.0,
+        button: MouseButton::Left,
+    });
+    session.drive_window(&mut win).expect("drive active down");
+    assert_eq!(
+        session.last_output().unwrap().framebuffer.pixel(60, 92),
+        Some([0x16, 0xa3, 0x4a, 255])
+    );
+    win.push_event(WindowEvent::MouseUp {
+        x: 60.0,
+        y: 92.0,
+        button: MouseButton::Left,
+    });
+    session.drive_window(&mut win).expect("drive active up");
+    assert_eq!(
+        session.last_output().unwrap().framebuffer.pixel(60, 92),
+        Some([0x25, 0x63, 0xeb, 255])
+    );
+
+    main_handle.join().expect("main server thread finished");
+    cors_handle.join().expect("cors server thread finished");
+    denied_handle.join().expect("denied server thread finished");
+
+    // 3. Verify M11 resource limit enforcement (max_web_fonts, max_external_scripts, max_microtasks).
+    let tight_limits = ResourceLimits {
+        max_web_fonts: 1,
+        max_external_scripts: 1,
+        max_microtasks: 2,
+        ..ResourceLimits::strict_for_tests()
+    };
+    let limit_html = format!(
+        r#"<!doctype html><html><head><style>
+        @font-face {{ font-family: "F1"; src: url("data:font/ttf;base64,{SQUARE_TTF_B64}"); }}
+        @font-face {{ font-family: "F2"; src: url("data:font/ttf;base64,{SQUARE_TTF_B64}"); }}
+        </style></head><body>
+        <script src="/a.js"></script><script src="/b.js"></script>
+        <script>
+          Promise.resolve(1).then(() => 2).then(() => 3).then(() => 4);
+        </script>
+        </body></html>"#
+    );
+    let limit_out = render_html_to_png(
+        &limit_html,
+        &RenderOptions {
+            width: 120,
+            height: 80,
+            limits: tight_limits,
+        },
+    )
+    .expect("M11 limits degrade cleanly");
+    assert!(limit_out
+        .warnings
+        .iter()
+        .any(|w| w.code == LimitKind::WebFonts.as_str()));
+    assert!(limit_out
+        .warnings
+        .iter()
+        .any(|w| w.code == LimitKind::ExternalScripts.as_str()));
+    assert!(limit_out
+        .warnings
+        .iter()
+        .any(|w| w.code == LimitKind::Microtasks.as_str()));
+
+    let medium_log =
+        fs::read_to_string(log_scope.path().join("medium.jsonl")).expect("read medium log");
+    assert!(medium_log.contains("CORS_ORIGIN_DENIED"));
+    assert!(medium_log.contains("WEB_FONTS"));
+    assert!(medium_log.contains("EXTERNAL_SCRIPTS"));
+    assert!(medium_log.contains("MICROTASKS"));
 }

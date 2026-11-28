@@ -1352,7 +1352,7 @@ pub(crate) fn encode_test_jpeg(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> 
     let mut cb_plane = vec![0.0f64; w * h];
     let mut cr_plane = vec![0.0f64; w * h];
 
-    for (i, px) in rgba.chunks_exact(4).enumerate() {
+    for (i, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
         let r = f64::from(px[0]);
         let g = f64::from(px[1]);
         let b = f64::from(px[2]);
@@ -1505,8 +1505,10 @@ mod tests {
             assert_eq!(decoded.rgba_pixels.len(), rgba.len());
 
             for (i, (orig, dec)) in rgba
-                .chunks_exact(4)
-                .zip(decoded.rgba_pixels.chunks_exact(4))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(decoded.rgba_pixels.as_chunks::<4>().0.iter())
                 .enumerate()
             {
                 assert_eq!(dec[3], 255, "alpha must be opaque at pixel {i}");

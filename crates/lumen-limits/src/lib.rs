@@ -141,6 +141,12 @@ pub struct ResourceLimits {
     pub max_mutation_observers: usize,
     /// Maximum queued `MutationRecord` entries across active observers.
     pub max_mutation_records: usize,
+    /// Maximum external `<script src="...">` elements fetched per document.
+    pub max_external_scripts: usize,
+    /// Maximum microtasks queued per script evaluation or timer tick.
+    pub max_microtasks: usize,
+    /// Maximum `@font-face` web font rules/faces loaded per document.
+    pub max_web_fonts: usize,
 }
 
 impl Default for ResourceLimits {
@@ -212,6 +218,9 @@ impl Default for ResourceLimits {
             max_shadow_blur_px: 64,
             max_mutation_observers: 32,
             max_mutation_records: 256,
+            max_external_scripts: 32,
+            max_microtasks: 512,
+            max_web_fonts: 16,
         }
     }
 }
@@ -287,6 +296,9 @@ impl ResourceLimits {
             max_shadow_blur_px: 16,
             max_mutation_observers: 8,
             max_mutation_records: 32,
+            max_external_scripts: 4,
+            max_microtasks: 64,
+            max_web_fonts: 2,
         }
     }
 
@@ -439,6 +451,9 @@ pub enum LimitKind {
     ShadowBlurPx,
     MutationObservers,
     MutationRecords,
+    ExternalScripts,
+    Microtasks,
+    WebFonts,
 }
 
 impl LimitKind {
@@ -509,6 +524,9 @@ impl LimitKind {
             Self::ShadowBlurPx => "SHADOW_BLUR_PX",
             Self::MutationObservers => "MUTATION_OBSERVERS",
             Self::MutationRecords => "MUTATION_RECORDS",
+            Self::ExternalScripts => "EXTERNAL_SCRIPTS",
+            Self::Microtasks => "MICROTASKS",
+            Self::WebFonts => "WEB_FONTS",
         }
     }
 }
@@ -753,11 +771,27 @@ mod tests {
             LimitKind::ShadowBlurPx,
             LimitKind::MutationObservers,
             LimitKind::MutationRecords,
+            LimitKind::ExternalScripts,
+            LimitKind::Microtasks,
+            LimitKind::WebFonts,
         ];
         for kind in kinds {
             assert!(!kind.as_str().is_empty());
             assert_eq!(kind.to_string(), kind.as_str());
         }
+    }
+
+    #[test]
+    fn milestone11_scripts_microtasks_and_web_fonts_limits_match_contract() {
+        let def = ResourceLimits::default();
+        assert_eq!(def.max_external_scripts, 32);
+        assert_eq!(def.max_microtasks, 512);
+        assert_eq!(def.max_web_fonts, 16);
+
+        let strict = ResourceLimits::strict_for_tests();
+        assert_eq!(strict.max_external_scripts, 4);
+        assert_eq!(strict.max_microtasks, 64);
+        assert_eq!(strict.max_web_fonts, 2);
     }
 
     #[test]

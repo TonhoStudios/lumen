@@ -1,11 +1,11 @@
 {
-  "engine_version": "0.10.0",
+  "engine_version": "0.11.0",
   "viewport": {
     "width": 400,
     "height": 300
   },
-  "total_passed": 50,
-  "total_cases": 50,
+  "total_passed": 55,
+  "total_cases": 55,
   "overall_pass_rate_percent": 100.00,
   "areas": [
     {
@@ -64,6 +64,12 @@
     },
     {
       "area": "css/animations-shadows-dom",
+      "passed": 5,
+      "total": 5,
+      "pass_rate_percent": 100.00
+    },
+    {
+      "area": "web/live-interactivity",
       "passed": 5,
       "total": 5,
       "pass_rate_percent": 100.00
@@ -519,6 +525,51 @@
       "total_pixels": 120000,
       "test_hash": "0x3ac0257930629425",
       "ref_hash": "0x3ac0257930629425"
+    },
+    {
+      "area": "web/live-interactivity",
+      "name": "01-async-await-promises",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0xccb1217d5e119e25",
+      "ref_hash": "0xccb1217d5e119e25"
+    },
+    {
+      "area": "web/live-interactivity",
+      "name": "02-try-catch-finally-throw",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0xa2b8257edd778235",
+      "ref_hash": "0xa2b8257edd778235"
+    },
+    {
+      "area": "web/live-interactivity",
+      "name": "03-pseudo-before-after-content",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0x9fd260fb70eda5a3",
+      "ref_hash": "0x9fd260fb70eda5a3"
+    },
+    {
+      "area": "web/live-interactivity",
+      "name": "04-font-face-data-url",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0x31eeab4afe7f3625",
+      "ref_hash": "0x31eeab4afe7f3625"
+    },
+    {
+      "area": "web/live-interactivity",
+      "name": "05-fetch-headers-response",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0x9c00f4bcfdee7225",
+      "ref_hash": "0x9c00f4bcfdee7225"
     }
   ]
 }

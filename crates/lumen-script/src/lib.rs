@@ -16,7 +16,9 @@ use lumen_dom::Document;
 use lumen_error::LumenError;
 use lumen_limits::ResourceLimits;
 
-pub use vm::{ScriptContext, ScriptEvent, ScriptEventKind, ScriptValue};
+pub use vm::{
+    FetchResolver, ScriptContext, ScriptEvent, ScriptEventKind, ScriptFetchResponse, ScriptValue,
+};
 
 /// Collects and executes all inline `<script>` elements in `doc` in document order under `limits`.
 ///
@@ -378,7 +380,12 @@ mod tests {
         assert_eq!(surface.width, 80);
         assert_eq!(surface.height, 40);
         assert!(
-            surface.rgba_pixels.chunks_exact(4).any(|px| px[3] > 0),
+            surface
+                .rgba_pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[3] > 0),
             "canvas should contain non-transparent drawn pixels"
         );
         // Spot check clearRect hole at (14, 14) is cleared to transparent black.
@@ -1302,5 +1309,151 @@ mod tests {
             .expect("mutation observer limit breaches must be recorded in medium.jsonl");
         assert!(medium_log.contains("MUTATION_OBSERVERS"));
         assert!(medium_log.contains("MUTATION_RECORDS"));
+    }
+
+    #[test]
+    fn supports_try_catch_finally_promises_async_await_microtask_limits_and_fetch_resolver() {
+        use std::sync::Arc;
+        let log_guard = ScopedThreadLogDir::new_temp("m11_async_try_catch_fetch");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        ctx.set_location_href("https://app.example/index.html");
+
+        // 1. try / catch / finally / throw
+        let try_res = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+                let trace = [];
+                function risky(flag) {
+                    try {
+                        trace.push("try");
+                        if (flag) throw "boom";
+                        return "ok";
+                    } catch (e) {
+                        trace.push("catch:" + e);
+                        return "recovered";
+                    } finally {
+                        trace.push("finally");
+                    }
+                }
+                const a = risky(false);
+                const b = risky(true);
+                [a, b, trace.join("|")];
+                "#,
+            )
+            .expect("try/catch/finally must succeed");
+        assert_eq!(
+            try_res,
+            ScriptValue::Array(vec![
+                ScriptValue::String("ok".to_string()),
+                ScriptValue::String("recovered".to_string()),
+                ScriptValue::String("try|finally|try|catch:boom|finally".to_string()),
+            ])
+        );
+
+        // 2. Hard resource limit errors MUST NOT be catchable by JS try/catch!
+        let err_fuel = ctx
+            .eval_script(
+                &mut doc,
+                "try { while (true) {} } catch (e) { 'swallowed'; }",
+            )
+            .expect_err("SCRIPT_STEPS must never be swallowed by try/catch");
+        assert_eq!(err_fuel.code, LimitKind::ScriptSteps.as_str());
+
+        // 3. Promise chaining + microtasks + async/await + rejected await caught by try/catch
+        let mut async_ctx = ScriptContext::new(limits);
+        async_ctx.set_location_href("https://app.example/page.html");
+        async_ctx.set_fetch_resolver(Some(Arc::new(|origin, url| {
+            assert_eq!(origin, "https://app.example");
+            if url == "https://app.example/api/data.json" {
+                Ok(ScriptFetchResponse {
+                    status: 200,
+                    headers: vec![
+                        ("Content-Type".to_string(), "application/json".to_string()),
+                        ("X-Lumen".to_string(), "m11".to_string()),
+                    ],
+                    body: "{\"msg\":\"hello\"}".to_string(),
+                })
+            } else {
+                Err(lumen_error::record(
+                    ErrorTier::Medium,
+                    Subsystem::Net,
+                    "CORS_ORIGIN_DENIED",
+                    "blocked cross-origin response",
+                ))
+            }
+        })));
+
+        async_ctx
+            .eval_script(
+                &mut doc,
+                r#"
+                let log = [];
+                Promise.resolve(10)
+                    .then((x) => x * 2)
+                    .then((y) => { log.push("p:" + String(y)); });
+
+                Promise.reject("bad")
+                    .catch((e) => { log.push("rej:" + e); return "fixed"; })
+                    .finally(() => { log.push("fin"); })
+                    .then((v) => { log.push("after:" + v); });
+
+                const custom = new Promise((resolve) => {
+                    resolve("manual");
+                });
+                custom.then((v) => { log.push("np:" + v); });
+
+                async function runLive() {
+                    const resp = await fetch("/api/data.json");
+                    const ct = resp.headers.get("content-type");
+                    const hasX = resp.headers.has("X-Lumen");
+                    const data = await resp.json();
+                    let deniedErr = "";
+                    try {
+                        await fetch("https://evil.example/secret.json");
+                    } catch (err) {
+                        deniedErr = err;
+                    }
+                    document.getElementById("hero").textContent =
+                        data.msg + "|" + ct + "|" + String(hasX) + "|" + deniedErr;
+                }
+                runLive();
+                "#,
+            )
+            .expect("async/await + fetch resolver must succeed");
+
+        let hero_text = doc.text_content(doc.get_element_by_id("hero").unwrap());
+        assert!(
+            hero_text.starts_with("hello|application/json|true|CORS_ORIGIN_DENIED"),
+            "unexpected hero text: {hero_text}"
+        );
+        let log_val = async_ctx
+            .eval_script(&mut doc, "log.join(',')")
+            .expect("read microtask log");
+        assert_eq!(
+            log_val,
+            ScriptValue::String("rej:bad,np:manual,p:20,fin,after:fixed".to_string())
+        );
+
+        // 4. Microtask bomb fails closed with MICROTASKS.
+        let mut tight_micro = limits;
+        tight_micro.max_microtasks = 4;
+        let mut micro_ctx = ScriptContext::new(tight_micro);
+        let err_micro = micro_ctx
+            .eval_script(
+                &mut doc,
+                "let p = Promise.resolve(1); for (let i = 0; i < 10; i++) { p = p.then((x) => x + 1); }",
+            )
+            .expect_err("microtask flood must hit MICROTASKS");
+        assert_eq!(err_micro.tier, ErrorTier::Medium);
+        assert_eq!(err_micro.subsystem, Subsystem::Script);
+        assert_eq!(err_micro.code, LimitKind::Microtasks.as_str());
+
+        let medium_log = std::fs::read_to_string(log_guard.path().join("medium.jsonl"))
+            .expect("MICROTASKS / CORS_ORIGIN_DENIED must log to medium.jsonl");
+        assert!(medium_log.contains("MICROTASKS"));
+        assert!(medium_log.contains("CORS_ORIGIN_DENIED"));
     }
 }

@@ -73,6 +73,39 @@ impl HttpResponse {
     }
 }
 
+/// Validates fail-closed Same-Origin Policy and CORS (`Access-Control-Allow-Origin`) access
+/// for a scripted `fetch()` response from `document_origin`.
+pub fn validate_cors_access(
+    document_origin: &str,
+    response: &HttpResponse,
+) -> Result<(), LumenError> {
+    let target_origin = response.final_url.origin_string();
+    let doc_origin = document_origin.trim();
+    if doc_origin != "null" && doc_origin == target_origin {
+        return Ok(());
+    }
+    if let Some(acao) = response.header("access-control-allow-origin") {
+        let trimmed = acao.trim();
+        if trimmed == "*" || (doc_origin != "null" && trimmed == doc_origin) {
+            return Ok(());
+        }
+    }
+    Err(record(
+        ErrorTier::Medium,
+        Subsystem::Net,
+        "CORS_ORIGIN_DENIED",
+        format!(
+            "blocked cross-origin response from {} for document origin {}",
+            target_origin,
+            if doc_origin.is_empty() {
+                "null"
+            } else {
+                doc_origin
+            }
+        ),
+    ))
+}
+
 /// Bounded HTTP/1.1 + fail-closed HTTPS client enforcing [`ResourceLimits`].
 #[derive(Debug, Clone)]
 pub struct HttpClient {

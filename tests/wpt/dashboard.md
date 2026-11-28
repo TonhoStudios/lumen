@@ -1,6 +1,6 @@
-# Lumen WPT Non-JS Reftest Conformance Dashboard (`v0.10.0`)
+# Lumen WPT Non-JS Reftest Conformance Dashboard (`v0.11.0`)
 
-- **Overall Pass Rate:** `50/50` (`100.00%`)
+- **Overall Pass Rate:** `55/55` (`100.00%`)
 - **Viewport:** `400x300` RGBA8 deterministic CPU rasterization
 
 ## Pass Rate by Specification Area
@@ -17,6 +17,7 @@
 | `css/canvas-math` | 5 | 5 | `100.00%` |
 | `svg/transforms-storage` | 5 | 5 | `100.00%` |
 | `css/animations-shadows-dom` | 5 | 5 | `100.00%` |
+| `web/live-interactivity` | 5 | 5 | `100.00%` |
 
 ## Individual Cases
 
@@ -72,3 +73,8 @@
 | `css/animations-shadows-dom` | `03-css-text-shadow-offset` | PASS | 0 / 120000 | `0xc74171b7f609a759` | `0xc74171b7f609a759` |
 | `css/animations-shadows-dom` | `04-script-url-and-search-params` | PASS | 0 / 120000 | `0xe95bbe0c64181065` | `0xe95bbe0c64181065` |
 | `css/animations-shadows-dom` | `05-script-mutation-observer-and-history` | PASS | 0 / 120000 | `0x3ac0257930629425` | `0x3ac0257930629425` |
+| `web/live-interactivity` | `01-async-await-promises` | PASS | 0 / 120000 | `0xccb1217d5e119e25` | `0xccb1217d5e119e25` |
+| `web/live-interactivity` | `02-try-catch-finally-throw` | PASS | 0 / 120000 | `0xa2b8257edd778235` | `0xa2b8257edd778235` |
+| `web/live-interactivity` | `03-pseudo-before-after-content` | PASS | 0 / 120000 | `0x9fd260fb70eda5a3` | `0x9fd260fb70eda5a3` |
+| `web/live-interactivity` | `04-font-face-data-url` | PASS | 0 / 120000 | `0x31eeab4afe7f3625` | `0x31eeab4afe7f3625` |
+| `web/live-interactivity` | `05-fetch-headers-response` | PASS | 0 / 120000 | `0x9c00f4bcfdee7225` | `0x9c00f4bcfdee7225` |

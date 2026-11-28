@@ -1,6 +1,6 @@
-# Roadmap e Marcos do Lumen (M1–M10)
+# Roadmap e Marcos do Lumen (M1–M11)
 
-O Lumen avança por dez marcos com escopo rigoroso. Todo marco preserva os invariantes centrais (`#![forbid(unsafe_code)]` em todos os crates de conteúdo e scripting, `ResourceLimits` explícitos, log em quatro níveis com `lumen-error`, separação CPU -> GPU / Host via `DisplayList` e suporte duplo a Windows e Linux).
+O Lumen avança por marcos com escopo rigoroso. Todo marco preserva os invariantes centrais (`#![forbid(unsafe_code)]` em todos os crates de conteúdo e scripting, `ResourceLimits` explícitos, log em quatro níveis com `lumen-error`, separação CPU -> GPU / Host via `DisplayList` e suporte duplo a Windows e Linux).
 
 ---
 
@@ -18,6 +18,7 @@ O Lumen avança por dez marcos com escopo rigoroso. Todo marco preserva os invar
 | **M8** (`0.8.0`) | **Entregue** | Canvas 2D, Matemática e Gradientes CSS, `JSON` e `fetch()` Limitado | `OsIpcChannel` | `TileCompositor` + `DrawImage` `<canvas>`/`linear-gradient()` | `0` deps externas extras (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, `calc()`/`min()`/`max()`/`clamp()`, `<canvas>` 2D (`CanvasSurface`), `JSON.{parse,stringify}`, `Math` estendido, `fetch()` offline isolado por origem, `40/40` casos WPT, Reftest 20 |
 | **M9** (`0.9.0`) | **Entregue** | `<svg>` Inline, `transform`/`transition` CSS 2D, Web Storage e Geometria DOM | `OsIpcChannel` | `TileCompositor` + `<svg>` Vetorial e Camadas Transformadas | `0` deps externas extras (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, formas/caminhos `<svg>` (`max_svg_elements`, `max_svg_path_segments`), `transform` 2D e `transition` no relógio virtual, `localStorage`/`sessionStorage` isolados por origem, `getBoundingClientRect()`, `45/45` casos WPT, Reftest 21 |
 | **M10** (`0.10.0`) | **Entregue** | Animações CSS `@keyframes`, Sombras, `URL`/`history` e `MutationObserver` | `OsIpcChannel` | `TileCompositor` + Sombras e Camadas Animadas | `0` deps externas extras (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, `@keyframes` + `box-shadow`/`text-shadow` (`max_keyframes_rules`, `max_keyframes_stops`, `max_active_animations`, `max_shadow_blur_px`), `new` / `URL` / `URLSearchParams` / `window.{location,history}` / `MutationObserver` (`max_mutation_observers`, `max_mutation_records`), `50/50` casos WPT, Reftest 22 |
+| **M11** (`0.11.0`) | **Planejado** | Interatividade Web Real: `<script src>` Externo, `fetch()` Real com CORS, `async`/`await`, `@font-face` e Pseudo-Seletores Dinâmicos | `OsIpcChannel` | `TileCompositor` + Web Fonts e Pseudo-Elementos Dinâmicos | `0` deps externas extras (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, `<script src>` externo + `fetch()` real via `OsIpcChannel` -> `lumen-net` com SOP/CORS fail-closed, fila de microtarefas `Promise`/`async`/`await`/`try`/`catch` (`max_microtasks`, `max_external_scripts`, `max_web_fonts`), `@font-face`, `:hover`/`:focus`/`:active` e `::before`/`::after`, `55/55` casos WPT, Reftest 23 |
 
 ---
 
@@ -227,3 +228,36 @@ O Lumen avança por dez marcos com escopo rigoroso. Todo marco preserva os invar
 - **Contenção Estrita de Animações, Sombras, Origem e Observadores:** excesso de declarações `@keyframes` (`KEYFRAMES_RULES` / `KEYFRAMES_STOPS`), enxurradas de animações ativas (`ACTIVE_ANIMATIONS`), desfoques excessivos (`SHADOW_BLUR_PX`), estouros de observadores/registros (`MUTATION_OBSERVERS` / `MUTATION_RECORDS`), URLs inválidas (`INVALID_URL`) e mutações cross-origin em `history` (`HISTORY_ORIGIN_DENIED`) falham de modo controlado via `lumen-error` sem panics nem vazamento de estado entre origens.
 - **Animações Determinísticas no Relógio Virtual, Microtarefas e Paridade WPT:** animações `@keyframes` em múltiplos quadros avançam identicamente sob `tick_timers` / `drive_window`, microtarefas do `MutationObserver` executam deterministicamente antes do layout e todos os `50/50` pares offline WPT coincidem pixel a pixel em `10` áreas com paridade nos workers.
 - **Zero Dependências Adicionais e Fronteira `unsafe` Inalterada:** `0` novos crates externos em `Cargo.lock` e `0` novos blocos `unsafe` (`15` de `16` crates com `#![forbid(unsafe_code)]`).
+
+---
+
+## M11 — Interatividade Web Real: `<script src>` Externo, `fetch()` Real com CORS, `async`/`await`, `@font-face` e Pseudo-Seletores Dinâmicos (`v0.11.0`)
+
+**Status:** Entregue (`0.11.0`)
+
+### Escopo Entregue
+
+- **`<script src="...">` Externo e `fetch()` Real Roteado por IPC (`lumen-dom`, `lumen-html`, `lumen-ipc`, `lumen-net`, `lumen-engine`, `lumen-script`, `lumen-limits`, `lumen-error`):**
+  - Extraídos descritores externos `<script src="...">` em ordem de documento (`ScriptSource`, `Document::collect_script_sources`) junto aos blocos `<script>` embutidos, carregados pela fronteira host/rede (`lumen-net` ou origem local para documentos `file://`) e limitados por `max_external_scripts` (`32` padrão / `4` estrito), `max_script_bytes` e `max_subresources_per_document`.
+  - Roteadas requisições `fetch()` reais `http://`/`https://` de `lumen-script` através de `OsIpcChannel` -> `lumen-net` (`FetchResolver`) sem jamais expor sockets a workers de conteúdo em sandbox, impondo validação fail-closed de Política de Mesma Origem (SOP) e CORS (`Access-Control-Allow-Origin`, `validate_cors_access`, registrando `CORS_ORIGIN_DENIED` em `ErrorTier::Medium` sob `Subsystem::Net`), além de `Headers` (`get`, `has`) e `Response.headers`, preservando `data:` e respostas offline registradas no host.
+- **Execução Assíncrona Determinística e Tratamento de Erros (`lumen-script`, `lumen-limits`):**
+  - Adicionada uma fila determinística limitada de microtarefas (`max_microtasks`: `512` padrão / `64` estrito) suportando `Promise.resolve`/`Promise.reject`/`new Promise`/`.then()`/`.catch()`/`.finally()`, funções e arrow functions `async`/`await`, construtor `Error` e controle de fluxo `try`/`catch`/`finally`/`throw` sob os tetos existentes de combustível (`max_script_steps`), recursão (`max_script_call_depth`) e heap (`max_script_heap_bytes`).
+- **Web Fonts via `@font-face` (`lumen-css`, `lumen-font`, `lumen-layout`, `lumen-engine`, `lumen-limits`):**
+  - Processadas regras `@font-face` (`font-family`, `src: url(...)`) em `lumen-css`, carregadas fontes TrueType/OpenType inline `data:font/ttf;base64,...`, `file://` locais e `http(s)://` remotas limitadas por `max_web_fonts` (`16` padrão / `2` estrito) e `max_font_bytes`, e vinculadas as fontes resolvidas em `FontRegistry` e `lumen-layout` com fallback seguro para a fonte embutida em caso de erro ou estouro de orçamento.
+- **Pseudo-Classes e Pseudo-Elementos CSS Interativos (`lumen-css`, `lumen-layout`, `lumen-engine`):**
+  - Suportadas pseudo-classes dinâmicas `:hover`, `:focus` e `:active` acionadas por hit-testing de ponteiro, estado pressionado (`MouseDown`/`MouseUp`) e foco de teclado em `NavigatorSession` / `lumen-layout`, além de caixas de conteúdo gerado `::before` e `::after` (`content`, `compute_pseudo_styles_with_state`) limitadas pelos tetos existentes `max_layout_boxes` e `max_string_bytes`.
+- **Expansão WPT e Cobertura Adversarial:**
+  - Adicionada a 11ª área offline da suíte WPT `live-web-interactivity` (`web/live-interactivity`), elevando a conformidade verificada para **`55/55`** casos em `11` áreas (`tests/wpt/dashboard.{json,md}`), além do **Reftest 23** (`reftest_23_live_web_interactivity`) e do **15º teste de fuzz smoke** (`fuzz_m11_async_microtasks_cors_font_face_and_pseudos_smoke`).
+
+### Critérios de Aceitação e Garantias
+
+- **Contenção Estrita de Scripts, Microtarefas, CORS e Fontes:** inclusões excessivas de `<script src>` (`EXTERNAL_SCRIPTS`), cadeias excessivas de microtarefas (`MICROTASKS`), estouros de fontes web (`WEB_FONTS` / `FONT_BYTES`) e chamadas cross-origin bloqueadas em `fetch()` (`CORS_ORIGIN_DENIED`) falham de modo fail-closed via `lumen-error` sem panics ou escape do sandbox.
+- **Paridade Pixel-Exact em WPT e Paridade de Workers:** todos os `55/55` pares offline WPT coincidem com `0` pixels divergentes em `11` áreas e workers em sandbox preservam saída idêntica para `@font-face` `data:`, `::before`/`::after` e `async`/`await`, mantendo acesso direto à rede bloqueado.
+- **Zero Dependências Adicionais e Fronteira `unsafe` Inalterada:** `0` novos crates externos em `Cargo.lock` e `0` novos blocos `unsafe` (`15` de `16` crates com `#![forbid(unsafe_code)]`).
+
+### Critérios de Aceitação e Garantias
+
+- **Contenção Estrita de SOP/CORS, Microtarefas e Web Fonts:** chamadas `fetch()` cross-origin sem CORS válido (`CORS_ORIGIN_DENIED`), enxurradas de scripts externos (`EXTERNAL_SCRIPTS`), bombas de microtarefas (`MICROTASKS`) e payloads `@font-face` acima do limite ou malformados (`WEB_FONTS` / `FONT_BYTES`) falham de modo fail-closed via `lumen-error` sem panics, travamentos nem vazamento de credenciais ou estado entre origens.
+- **Paridade no Worker em Sandbox:** workers de conteúdo em sandbox nunca abrem sockets de rede diretamente; scripts externos, payloads `@font-face` e chamadas `fetch()` reais atravessam `OsIpcChannel` de forma limpa e produzem saídas determinísticas idênticas ao pipeline em processo.
+- **Paridade Pixel-Exact em WPT e Renderização Determinística:** todos os `55/55` pares offline WPT coincidem com `0` pixels divergentes, e microtarefas `async`/`await` drenam deterministicamente antes de layout e pintura.
+- **Zero Dependências Adicionais e Fronteira `unsafe` Inalterada:** `0` novos crates externos em `Cargo.lock` e `0` novos blocos `unsafe` (`15` de `16` crates com `#![forbid(unsafe_code)]`), com validação completa via `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, documentação bilíngue (`docs/en/` + `docs/pt-BR/`) e `changelog/0.11.0/{en,pt-BR}.md`.
