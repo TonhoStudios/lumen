@@ -6,7 +6,9 @@ use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 
 use crate::ast::{
-    AssignOp, AssignTarget, BinaryOp, Expr, LogicalOp, Program, Stmt, UnaryOp, UpdateOp,
+    ArrayItem, ArrayPatternElem, AssignOp, AssignTarget, BinaryOp, BindingPattern, CallArg,
+    ClassMethod, Expr, LogicalOp, ObjectPatternProp, ObjectProp, Program, Stmt, SwitchCase,
+    UnaryOp, UpdateOp,
 };
 use crate::lexer::{Token, TokenKind};
 
@@ -126,6 +128,7 @@ impl<'a> Parser<'a> {
                 self.advance();
                 self.parse_fn_decl(true)
             }
+            TokenKind::Class => self.parse_class_decl(),
             TokenKind::Try => self.parse_try(),
             TokenKind::Throw => {
                 self.advance();
@@ -134,6 +137,7 @@ impl<'a> Parser<'a> {
                 Ok(Stmt::Throw(expr))
             }
             TokenKind::If => self.parse_if(),
+            TokenKind::Switch => self.parse_switch(),
             TokenKind::While => self.parse_while(),
             TokenKind::For => self.parse_for(),
             TokenKind::Return => {
@@ -185,16 +189,19 @@ impl<'a> Parser<'a> {
     fn parse_var_decl_list(&mut self, consume_semi: bool) -> Result<Stmt, LumenError> {
         let mut decls = Vec::new();
         loop {
-            let TokenKind::Ident(name) = self.advance() else {
-                return Err(self.syntax_err("expected variable name"));
-            };
+            let pattern = self.parse_binding_pattern()?;
             let init = if matches!(self.peek(), TokenKind::Assign) {
                 self.advance();
                 Some(self.parse_expr()?)
             } else {
+                if !matches!(pattern, BindingPattern::Ident(_)) {
+                    return Err(
+                        self.syntax_err("destructuring declaration requires an initializer")
+                    );
+                }
                 None
             };
-            decls.push(Stmt::VarDecl { name, init });
+            decls.push(Stmt::VarDecl { pattern, init });
             if matches!(self.peek(), TokenKind::Comma) {
                 self.advance();
             } else {
@@ -211,6 +218,114 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_binding_pattern(&mut self) -> Result<BindingPattern, LumenError> {
+        self.enter_depth()?;
+        let res = self.parse_binding_pattern_inner();
+        self.exit_depth();
+        res
+    }
+
+    fn parse_binding_pattern_inner(&mut self) -> Result<BindingPattern, LumenError> {
+        match self.advance() {
+            TokenKind::Ident(name) => Ok(BindingPattern::Ident(name)),
+            TokenKind::LBracket => {
+                let mut elems = Vec::new();
+                while !self.at_eof() && !matches!(self.peek(), TokenKind::RBracket) {
+                    if matches!(self.peek(), TokenKind::Comma) {
+                        self.advance();
+                        elems.push(ArrayPatternElem::Hole);
+                        continue;
+                    }
+                    if matches!(self.peek(), TokenKind::DotDotDot) {
+                        self.advance();
+                        let rest_pat = self.parse_binding_pattern()?;
+                        elems.push(ArrayPatternElem::Rest(Box::new(rest_pat)));
+                        break;
+                    }
+                    let pattern = self.parse_binding_pattern()?;
+                    let default = if matches!(self.peek(), TokenKind::Assign) {
+                        self.advance();
+                        Some(self.parse_assignment()?)
+                    } else {
+                        None
+                    };
+                    elems.push(ArrayPatternElem::Elem { pattern, default });
+                    if matches!(self.peek(), TokenKind::Comma) {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RBracket, "expected ']' in array pattern")?;
+                Ok(BindingPattern::Array(elems))
+            }
+            TokenKind::LBrace => {
+                let mut props = Vec::new();
+                while !self.at_eof() && !matches!(self.peek(), TokenKind::RBrace) {
+                    if matches!(self.peek(), TokenKind::DotDotDot) {
+                        self.advance();
+                        let TokenKind::Ident(rest_name) = self.advance() else {
+                            return Err(self
+                                .syntax_err("expected identifier after '...' in object pattern"));
+                        };
+                        props.push(ObjectPatternProp::Rest(rest_name));
+                        break;
+                    }
+                    if let TokenKind::Ident(k) = self.peek().clone() {
+                        if !matches!(
+                            self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                            Some(TokenKind::Colon)
+                        ) {
+                            self.advance();
+                            let default = if matches!(self.peek(), TokenKind::Assign) {
+                                self.advance();
+                                Some(self.parse_assignment()?)
+                            } else {
+                                None
+                            };
+                            props.push(ObjectPatternProp::Prop {
+                                key: k.clone(),
+                                pattern: BindingPattern::Ident(k),
+                                default,
+                            });
+                            if matches!(self.peek(), TokenKind::Comma) {
+                                self.advance();
+                                continue;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    let tok = self.advance();
+                    let Some(key) = token_to_prop_name(tok) else {
+                        return Err(self.syntax_err("expected property key in object pattern"));
+                    };
+                    self.expect(&TokenKind::Colon, "expected ':' in object pattern")?;
+                    let pattern = self.parse_binding_pattern()?;
+                    let default = if matches!(self.peek(), TokenKind::Assign) {
+                        self.advance();
+                        Some(self.parse_assignment()?)
+                    } else {
+                        None
+                    };
+                    props.push(ObjectPatternProp::Prop {
+                        key,
+                        pattern,
+                        default,
+                    });
+                    if matches!(self.peek(), TokenKind::Comma) {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RBrace, "expected '}' in object pattern")?;
+                Ok(BindingPattern::Object(props))
+            }
+            _ => Err(self.syntax_err("expected variable name or destructuring pattern")),
+        }
+    }
+
     fn parse_fn_decl(&mut self, is_async: bool) -> Result<Stmt, LumenError> {
         self.advance(); // 'function'
         let TokenKind::Ident(name) = self.advance() else {
@@ -223,6 +338,124 @@ impl<'a> Parser<'a> {
             params,
             body,
             is_async,
+        })
+    }
+
+    fn parse_class_decl(&mut self) -> Result<Stmt, LumenError> {
+        self.advance(); // 'class'
+        let TokenKind::Ident(name) = self.advance() else {
+            return Err(self.syntax_err("expected class name"));
+        };
+        let super_class = if matches!(self.peek(), TokenKind::Extends) {
+            self.advance();
+            Some(self.parse_postfix()?)
+        } else {
+            None
+        };
+        let (constructor, methods) = self.parse_class_body()?;
+        Ok(Stmt::ClassDecl {
+            name,
+            super_class,
+            constructor,
+            methods,
+        })
+    }
+
+    fn parse_class_body(&mut self) -> Result<(Option<ClassMethod>, Vec<ClassMethod>), LumenError> {
+        self.expect(&TokenKind::LBrace, "expected '{' before class body")?;
+        let mut constructor: Option<ClassMethod> = None;
+        let mut methods = Vec::new();
+        while !self.at_eof() && !matches!(self.peek(), TokenKind::RBrace) {
+            if matches!(self.peek(), TokenKind::Semicolon) {
+                self.advance();
+                continue;
+            }
+            let is_async = if matches!(self.peek(), TokenKind::Async)
+                && !matches!(
+                    self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                    Some(TokenKind::LParen)
+                ) {
+                self.advance();
+                true
+            } else {
+                false
+            };
+            let tok = self.advance();
+            let Some(name) = token_to_prop_name(tok) else {
+                return Err(self.syntax_err("expected method name in class body"));
+            };
+            let params = self.parse_param_list()?;
+            let body = self.parse_block_stmts()?;
+            if name == "constructor" {
+                if is_async {
+                    return Err(self.syntax_err("class constructor cannot be async"));
+                }
+                if constructor.is_some() {
+                    return Err(self.syntax_err("class may not have multiple constructors"));
+                }
+                constructor = Some(ClassMethod {
+                    name,
+                    params,
+                    body,
+                    is_async: false,
+                });
+            } else {
+                methods.push(ClassMethod {
+                    name,
+                    params,
+                    body,
+                    is_async,
+                });
+            }
+        }
+        self.expect(&TokenKind::RBrace, "expected '}' after class body")?;
+        Ok((constructor, methods))
+    }
+
+    fn parse_switch(&mut self) -> Result<Stmt, LumenError> {
+        self.advance(); // 'switch'
+        self.expect(&TokenKind::LParen, "expected '(' after 'switch'")?;
+        let discriminant = self.parse_expr()?;
+        self.expect(&TokenKind::RParen, "expected ')' after switch expression")?;
+        self.expect(&TokenKind::LBrace, "expected '{' in switch statement")?;
+        let mut cases = Vec::new();
+        let mut seen_default = false;
+        while !self.at_eof() && !matches!(self.peek(), TokenKind::RBrace) {
+            let test = match self.peek() {
+                TokenKind::Case => {
+                    self.advance();
+                    let expr = self.parse_expr()?;
+                    self.expect(&TokenKind::Colon, "expected ':' after case expression")?;
+                    Some(expr)
+                }
+                TokenKind::Default => {
+                    if seen_default {
+                        return Err(self.syntax_err("more than one default clause in switch"));
+                    }
+                    seen_default = true;
+                    self.advance();
+                    self.expect(&TokenKind::Colon, "expected ':' after default")?;
+                    None
+                }
+                _ => {
+                    return Err(self.syntax_err("expected 'case', 'default', or '}' in switch"));
+                }
+            };
+            let mut body = Vec::new();
+            while !self.at_eof()
+                && !matches!(
+                    self.peek(),
+                    TokenKind::Case | TokenKind::Default | TokenKind::RBrace
+                )
+            {
+                body.push(self.parse_stmt()?);
+            }
+            cases.push(SwitchCase { test, body });
+        }
+        self.expect(&TokenKind::RBrace, "expected '}' after switch statement")?;
+        Ok(Stmt::Switch {
+            discriminant,
+            cases,
         })
     }
 
@@ -310,21 +543,21 @@ impl<'a> Parser<'a> {
         self.advance(); // 'for'
         self.expect(&TokenKind::LParen, "expected '(' after 'for'")?;
 
-        // Check `for (let|const|var x of expr)` cleanly with backtrack support.
+        // Check `for (let|const|var pattern of expr)` cleanly with backtrack support.
         let saved_pos = self.pos;
         if matches!(
             self.peek(),
             TokenKind::Let | TokenKind::Const | TokenKind::Var
         ) {
             self.advance();
-            if let TokenKind::Ident(var_name) = self.advance() {
+            if let Ok(pattern) = self.parse_binding_pattern() {
                 if matches!(self.peek(), TokenKind::Of) {
                     self.advance();
                     let iterable = self.parse_expr()?;
                     self.expect(&TokenKind::RParen, "expected ')' after for..of")?;
                     let body = Box::new(self.parse_stmt()?);
                     return Ok(Stmt::ForOf {
-                        var_name,
+                        pattern,
                         iterable,
                         body,
                     });
@@ -633,7 +866,7 @@ impl<'a> Parser<'a> {
         } else {
             Vec::new()
         };
-        Ok(Expr::Call {
+        Ok(Expr::New {
             callee: Box::new(callee),
             args,
         })
@@ -641,33 +874,8 @@ impl<'a> Parser<'a> {
 
     fn parse_dot_member(&mut self, object: Expr) -> Result<Expr, LumenError> {
         self.advance(); // '.'
-        let prop = match self.advance() {
-            TokenKind::Ident(s) => s,
-            TokenKind::For => "for".to_string(),
-            TokenKind::Of => "of".to_string(),
-            TokenKind::Let => "let".to_string(),
-            TokenKind::Const => "const".to_string(),
-            TokenKind::Var => "var".to_string(),
-            TokenKind::Function => "function".to_string(),
-            TokenKind::Return => "return".to_string(),
-            TokenKind::If => "if".to_string(),
-            TokenKind::Else => "else".to_string(),
-            TokenKind::While => "while".to_string(),
-            TokenKind::Break => "break".to_string(),
-            TokenKind::Continue => "continue".to_string(),
-            TokenKind::True => "true".to_string(),
-            TokenKind::False => "false".to_string(),
-            TokenKind::Null => "null".to_string(),
-            TokenKind::Undefined => "undefined".to_string(),
-            TokenKind::Typeof => "typeof".to_string(),
-            TokenKind::New => "new".to_string(),
-            TokenKind::Try => "try".to_string(),
-            TokenKind::Catch => "catch".to_string(),
-            TokenKind::Finally => "finally".to_string(),
-            TokenKind::Throw => "throw".to_string(),
-            TokenKind::Async => "async".to_string(),
-            TokenKind::Await => "await".to_string(),
-            _ => return Err(self.syntax_err("expected property name after '.'")),
+        let Some(prop) = token_to_prop_name(self.advance()) else {
+            return Err(self.syntax_err("expected property name after '.'"));
         };
         Ok(Expr::Member {
             object: Box::new(object),
@@ -685,11 +893,16 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_arg_list(&mut self) -> Result<Vec<Expr>, LumenError> {
+    fn parse_arg_list(&mut self) -> Result<Vec<CallArg>, LumenError> {
         self.expect(&TokenKind::LParen, "expected '('")?;
         let mut args = Vec::new();
         while !self.at_eof() && !matches!(self.peek(), TokenKind::RParen) {
-            args.push(self.parse_expr()?);
+            if matches!(self.peek(), TokenKind::DotDotDot) {
+                self.advance();
+                args.push(CallArg::Spread(self.parse_expr()?));
+            } else {
+                args.push(CallArg::Expr(self.parse_expr()?));
+            }
             if matches!(self.peek(), TokenKind::Comma) {
                 self.advance();
             } else {
@@ -713,6 +926,44 @@ impl<'a> Parser<'a> {
             TokenKind::Number(n) => Ok(Expr::Number(n)),
             TokenKind::Str(s) => Ok(Expr::Str(s)),
             TokenKind::Ident(name) => Ok(Expr::Ident(name)),
+            TokenKind::This => Ok(Expr::This),
+            TokenKind::Super => {
+                if matches!(self.peek(), TokenKind::LParen) {
+                    let args = self.parse_arg_list()?;
+                    Ok(Expr::SuperCall(args))
+                } else if matches!(self.peek(), TokenKind::Dot) {
+                    self.advance();
+                    let Some(property) = token_to_prop_name(self.advance()) else {
+                        return Err(
+                            self.syntax_err("expected method or property name after 'super.'")
+                        );
+                    };
+                    Ok(Expr::SuperMember { property })
+                } else {
+                    Err(self.syntax_err("'super' must be followed by '(' or '.'"))
+                }
+            }
+            TokenKind::Class => {
+                let name = if let TokenKind::Ident(n) = self.peek().clone() {
+                    self.advance();
+                    Some(n)
+                } else {
+                    None
+                };
+                let super_class = if matches!(self.peek(), TokenKind::Extends) {
+                    self.advance();
+                    Some(Box::new(self.parse_postfix()?))
+                } else {
+                    None
+                };
+                let (constructor, methods) = self.parse_class_body()?;
+                Ok(Expr::Class {
+                    name,
+                    super_class,
+                    constructor,
+                    methods,
+                })
+            }
             TokenKind::LParen => {
                 let expr = self.parse_expr()?;
                 self.expect(&TokenKind::RParen, "expected ')'")?;
@@ -721,7 +972,12 @@ impl<'a> Parser<'a> {
             TokenKind::LBracket => {
                 let mut items = Vec::new();
                 while !self.at_eof() && !matches!(self.peek(), TokenKind::RBracket) {
-                    items.push(self.parse_expr()?);
+                    if matches!(self.peek(), TokenKind::DotDotDot) {
+                        self.advance();
+                        items.push(ArrayItem::Spread(self.parse_expr()?));
+                    } else {
+                        items.push(ArrayItem::Expr(self.parse_expr()?));
+                    }
                     if matches!(self.peek(), TokenKind::Comma) {
                         self.advance();
                     } else {
@@ -734,21 +990,30 @@ impl<'a> Parser<'a> {
             TokenKind::LBrace => {
                 let mut pairs = Vec::new();
                 while !self.at_eof() && !matches!(self.peek(), TokenKind::RBrace) {
-                    let key = match self.advance() {
-                        TokenKind::Ident(k) | TokenKind::Str(k) => k,
-                        TokenKind::Number(n) => n.to_string(),
-                        TokenKind::New => "new".to_string(),
-                        TokenKind::Try => "try".to_string(),
-                        TokenKind::Catch => "catch".to_string(),
-                        TokenKind::Finally => "finally".to_string(),
-                        TokenKind::Throw => "throw".to_string(),
-                        TokenKind::Async => "async".to_string(),
-                        TokenKind::Await => "await".to_string(),
-                        _ => return Err(self.syntax_err("expected object property key")),
-                    };
-                    self.expect(&TokenKind::Colon, "expected ':' in object literal")?;
-                    let val = self.parse_expr()?;
-                    pairs.push((key, val));
+                    if matches!(self.peek(), TokenKind::DotDotDot) {
+                        self.advance();
+                        pairs.push(ObjectProp::Spread(self.parse_expr()?));
+                    } else if let TokenKind::Ident(k) = self.peek().clone() {
+                        if !matches!(
+                            self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                            Some(TokenKind::Colon)
+                        ) {
+                            self.advance();
+                            pairs.push(ObjectProp::KeyValue(k.clone(), Expr::Ident(k)));
+                        } else {
+                            self.advance();
+                            self.expect(&TokenKind::Colon, "expected ':' in object literal")?;
+                            let val = self.parse_expr()?;
+                            pairs.push(ObjectProp::KeyValue(k, val));
+                        }
+                    } else {
+                        let Some(key) = token_to_prop_name(self.advance()) else {
+                            return Err(self.syntax_err("expected object property key"));
+                        };
+                        self.expect(&TokenKind::Colon, "expected ':' in object literal")?;
+                        let val = self.parse_expr()?;
+                        pairs.push(ObjectProp::KeyValue(key, val));
+                    }
                     if matches!(self.peek(), TokenKind::Comma) {
                         self.advance();
                     } else {
@@ -865,6 +1130,45 @@ fn expr_to_assign_target(expr: Expr) -> Option<AssignTarget> {
         Expr::Ident(name) => Some(AssignTarget::Ident(name)),
         Expr::Member { object, property } => Some(AssignTarget::Member { object, property }),
         Expr::Index { object, index } => Some(AssignTarget::Index { object, index }),
+        _ => None,
+    }
+}
+
+fn token_to_prop_name(tok: TokenKind) -> Option<String> {
+    match tok {
+        TokenKind::Ident(s) | TokenKind::Str(s) => Some(s),
+        TokenKind::Number(n) => Some(n.to_string()),
+        TokenKind::For => Some("for".to_string()),
+        TokenKind::Of => Some("of".to_string()),
+        TokenKind::Let => Some("let".to_string()),
+        TokenKind::Const => Some("const".to_string()),
+        TokenKind::Var => Some("var".to_string()),
+        TokenKind::Function => Some("function".to_string()),
+        TokenKind::Return => Some("return".to_string()),
+        TokenKind::If => Some("if".to_string()),
+        TokenKind::Else => Some("else".to_string()),
+        TokenKind::While => Some("while".to_string()),
+        TokenKind::Break => Some("break".to_string()),
+        TokenKind::Continue => Some("continue".to_string()),
+        TokenKind::True => Some("true".to_string()),
+        TokenKind::False => Some("false".to_string()),
+        TokenKind::Null => Some("null".to_string()),
+        TokenKind::Undefined => Some("undefined".to_string()),
+        TokenKind::Typeof => Some("typeof".to_string()),
+        TokenKind::New => Some("new".to_string()),
+        TokenKind::Try => Some("try".to_string()),
+        TokenKind::Catch => Some("catch".to_string()),
+        TokenKind::Finally => Some("finally".to_string()),
+        TokenKind::Throw => Some("throw".to_string()),
+        TokenKind::Async => Some("async".to_string()),
+        TokenKind::Await => Some("await".to_string()),
+        TokenKind::Switch => Some("switch".to_string()),
+        TokenKind::Case => Some("case".to_string()),
+        TokenKind::Default => Some("default".to_string()),
+        TokenKind::Class => Some("class".to_string()),
+        TokenKind::Extends => Some("extends".to_string()),
+        TokenKind::Super => Some("super".to_string()),
+        TokenKind::This => Some("this".to_string()),
         _ => None,
     }
 }

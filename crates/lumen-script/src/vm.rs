@@ -10,14 +10,19 @@ use lumen_dom::{Document, NodeId};
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, BudgetCounter, LimitKind, LimitViolation, ResourceLimits};
 
-use crate::ast::{AssignOp, AssignTarget, BinaryOp, Expr, LogicalOp, Stmt, UnaryOp, UpdateOp};
+use crate::ast::{
+    ArrayItem, ArrayPatternElem, AssignOp, AssignTarget, BinaryOp, BindingPattern, CallArg,
+    ClassMethod, Expr, LogicalOp, ObjectPatternProp, ObjectProp, Stmt, UnaryOp, UpdateOp,
+};
 use crate::dom_api::{
     build_mutation_record_object, call_element_method, call_host_object_method,
-    construct_mutation_observer, construct_url, construct_url_search_params, get_element_property,
-    get_host_object_property, host_object_identity_eq, host_object_tag, make_arena_promise_object,
-    make_console_object, make_document_object, make_event_object, make_fetch_response_object,
-    make_history_object, make_json_object, make_location_object, make_math_object,
-    make_mutation_observer_object, make_rejected_promise, make_settled_promise,
+    construct_abort_controller, construct_event, construct_mutation_observer, construct_url,
+    construct_url_search_params, get_element_property, get_host_object_property,
+    host_object_identity_eq, host_object_tag, host_usize_field, make_abort_signal_object,
+    make_arena_promise_object, make_console_object, make_document_object, make_event_object,
+    make_fetch_response_object, make_history_object, make_instance_object, make_json_object,
+    make_location_object, make_map_object, make_math_object, make_mutation_observer_object,
+    make_rejected_promise, make_script_event_object, make_set_object, make_settled_promise,
     make_storage_object, make_window_object, parse_absolute_url, serialize_query_entries,
     set_element_property, set_host_object_property, MutationKind, MutationObserverOptions,
     MutationObserverState, ObservedTarget, ParsedUrl, QueuedMutationRecord, SearchParamsState,
@@ -162,6 +167,15 @@ impl ScriptValue {
     }
 }
 
+/// Request payload passed to a host-supplied live `fetch()` resolver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScriptFetchRequest {
+    pub url: String,
+    pub method: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<String>,
+}
+
 /// Response payload returned by a host-supplied live `fetch()` resolver.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScriptFetchResponse {
@@ -171,9 +185,15 @@ pub struct ScriptFetchResponse {
 }
 
 /// Callback invoked by `lumen-script` to satisfy live `http://`/`https://` `fetch()` calls via the
-/// host/network IPC boundary `(document_origin, target_url) -> Result<ScriptFetchResponse, LumenError>`.
+/// host/network IPC boundary `(document_origin, request) -> Result<ScriptFetchResponse, LumenError>`.
 pub type FetchResolver =
-    Arc<dyn Fn(&str, &str) -> Result<ScriptFetchResponse, LumenError> + Send + Sync>;
+    Arc<dyn Fn(&str, &ScriptFetchRequest) -> Result<ScriptFetchResponse, LumenError> + Send + Sync>;
+
+/// Host callback used to read the `document.cookie` header string for an origin.
+pub type CookieReadFn = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
+/// Host callback used to apply a `document.cookie = "..."` write for an origin.
+pub type CookieWriteFn = Arc<dyn Fn(&str, &str) -> Result<(), LumenError> + Send + Sync>;
 
 #[derive(Clone, Default)]
 struct HostFetchHook(Option<FetchResolver>);
@@ -184,6 +204,19 @@ impl fmt::Debug for HostFetchHook {
             "HostFetchHook(Some)"
         } else {
             "HostFetchHook(None)"
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+struct HostCookieBridge(Option<(CookieReadFn, CookieWriteFn)>);
+
+impl fmt::Debug for HostCookieBridge {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "HostCookieBridge(Some)"
+        } else {
+            "HostCookieBridge(None)"
         })
     }
 }
@@ -241,6 +274,19 @@ enum HostBuiltin {
     CancelAnimationFrame,
     Fetch,
     Error,
+    Map,
+    Set,
+    Event,
+    CustomEvent,
+    AbortController,
+}
+
+#[derive(Debug, Clone)]
+struct ClassDef {
+    name: String,
+    super_class: Option<usize>,
+    constructor: Option<usize>,
+    methods: Vec<(String, usize)>,
 }
 
 #[derive(Debug, Clone)]
@@ -250,7 +296,9 @@ enum CallableFn {
         body: Vec<Stmt>,
         captured: HashMap<String, ScriptValue>,
         is_async: bool,
+        super_class: Option<usize>,
     },
+    Class(ClassDef),
     Host(HostBuiltin),
 }
 
@@ -265,6 +313,36 @@ pub(crate) struct HostFnIds {
     pub(crate) request_animation_frame: usize,
     pub(crate) cancel_animation_frame: usize,
     pub(crate) fetch: usize,
+    pub(crate) map: usize,
+    pub(crate) set: usize,
+    pub(crate) event: usize,
+    pub(crate) custom_event: usize,
+    pub(crate) abort_controller: usize,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct InstanceState {
+    pub(crate) class_fn_id: usize,
+    pub(crate) fields: Vec<(String, ScriptValue)>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AbortSignalState {
+    pub(crate) aborted: bool,
+    pub(crate) reason: ScriptValue,
+    pub(crate) listeners: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ScriptEventState {
+    pub(crate) event_type: String,
+    pub(crate) bubbles: bool,
+    pub(crate) cancelable: bool,
+    pub(crate) detail: Option<ScriptValue>,
+    pub(crate) target: Option<NodeId>,
+    pub(crate) current_target: Option<NodeId>,
+    pub(crate) default_prevented: bool,
+    pub(crate) propagation_stopped: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -321,6 +399,14 @@ pub struct ScriptContext {
     urls: Vec<UrlState>,
     search_params: Vec<SearchParamsState>,
     mutation_observers: Vec<MutationObserverState>,
+    instances: Vec<InstanceState>,
+    maps: Vec<Vec<(ScriptValue, ScriptValue)>>,
+    sets: Vec<Vec<ScriptValue>>,
+    abort_signals: Vec<AbortSignalState>,
+    script_events: Vec<ScriptEventState>,
+    cookies: HashMap<String, Vec<(String, String)>>,
+    cookie_bridge: HostCookieBridge,
+    active_super_class: Option<usize>,
     local_storage: HashMap<String, Vec<(String, String)>>,
     session_storage: HashMap<String, Vec<(String, String)>>,
     console_logs: Vec<String>,
@@ -335,7 +421,8 @@ pub struct ScriptContext {
 impl ScriptContext {
     /// Creates an empty sandboxed scripting context initialized with built-in globals (`window`,
     /// `document`, `location`, `history`, `console`, `Math`, `JSON`, `localStorage`,
-    /// `sessionStorage`, `URL`, `URLSearchParams`, `MutationObserver`, and timer/fetch builtins).
+    /// `sessionStorage`, `URL`, `URLSearchParams`, `MutationObserver`, `Map`, `Set`, `Event`,
+    /// `CustomEvent`, `AbortController`, and timer/fetch builtins).
     #[must_use]
     pub fn new(limits: ResourceLimits) -> Self {
         let mut functions = Vec::new();
@@ -354,6 +441,11 @@ impl ScriptContext {
             request_animation_frame: reg_host(HostBuiltin::RequestAnimationFrame),
             cancel_animation_frame: reg_host(HostBuiltin::CancelAnimationFrame),
             fetch: reg_host(HostBuiltin::Fetch),
+            map: reg_host(HostBuiltin::Map),
+            set: reg_host(HostBuiltin::Set),
+            event: reg_host(HostBuiltin::Event),
+            custom_event: reg_host(HostBuiltin::CustomEvent),
+            abort_controller: reg_host(HostBuiltin::AbortController),
         };
 
         let mut globals = HashMap::new();
@@ -378,6 +470,17 @@ impl ScriptContext {
         globals.insert(
             "Promise".to_string(),
             ScriptValue::Function(host_fns.promise),
+        );
+        globals.insert("Map".to_string(), ScriptValue::Function(host_fns.map));
+        globals.insert("Set".to_string(), ScriptValue::Function(host_fns.set));
+        globals.insert("Event".to_string(), ScriptValue::Function(host_fns.event));
+        globals.insert(
+            "CustomEvent".to_string(),
+            ScriptValue::Function(host_fns.custom_event),
+        );
+        globals.insert(
+            "AbortController".to_string(),
+            ScriptValue::Function(host_fns.abort_controller),
         );
         globals.insert(
             "setTimeout".to_string(),
@@ -422,6 +525,14 @@ impl ScriptContext {
             urls: Vec::new(),
             search_params: Vec::new(),
             mutation_observers: Vec::new(),
+            instances: Vec::new(),
+            maps: Vec::new(),
+            sets: Vec::new(),
+            abort_signals: Vec::new(),
+            script_events: Vec::new(),
+            cookies: HashMap::new(),
+            cookie_bridge: HostCookieBridge(None),
+            active_super_class: None,
             local_storage: HashMap::new(),
             session_storage: HashMap::new(),
             console_logs: Vec::new(),
@@ -432,6 +543,11 @@ impl ScriptContext {
             next_timer_id: 1,
             virtual_time_ms: 0,
         }
+    }
+
+    /// Installs host callbacks for reading and writing `document.cookie` partitioned by origin.
+    pub fn set_cookie_bridge(&mut self, read: CookieReadFn, write: CookieWriteFn) {
+        self.cookie_bridge = HostCookieBridge(Some((read, write)));
     }
 
     /// Sets the layout viewport dimensions exposed via `window.innerWidth` and
@@ -840,6 +956,368 @@ impl ScriptContext {
 
     pub(crate) fn set_runtime_location_href(&mut self, href: String) {
         self.location_href = href;
+    }
+
+    pub(crate) fn read_cookie(&self) -> String {
+        if let Some((read, _)) = &self.cookie_bridge.0 {
+            return read(&self.origin);
+        }
+        self.cookies
+            .get(&self.origin)
+            .map_or_else(String::new, |entries| {
+                entries
+                    .iter()
+                    .map(|(k, v)| format!("{k}={v}"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })
+    }
+
+    pub(crate) fn write_cookie(&mut self, raw: &str) -> Result<(), LumenError> {
+        if let Err(violation) = check_limit(
+            LimitKind::CookieBytes,
+            raw.len(),
+            self.limits.max_cookie_bytes,
+        ) {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                violation.kind.as_str(),
+                violation.to_string(),
+            ));
+        }
+        if raw.chars().any(char::is_control) {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "INVALID_COOKIE",
+                "cookie string contains control characters",
+            ));
+        }
+        if let Some((_, write)) = self.cookie_bridge.0.clone() {
+            return write(&self.origin, raw);
+        }
+
+        let mut parts = raw.split(';');
+        let first = parts.next().unwrap_or("");
+        let Some((raw_name, raw_val)) = first.split_once('=') else {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "INVALID_COOKIE",
+                "cookie assignment must be in name=value format",
+            ));
+        };
+        let name = raw_name.trim();
+        let value = raw_val.trim();
+        if name.is_empty() || name.chars().any(char::is_whitespace) {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "INVALID_COOKIE",
+                "cookie name must be non-empty without whitespace",
+            ));
+        }
+
+        let mut remove = false;
+        for attr in parts {
+            let trimmed = attr.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("httponly") {
+                continue;
+            }
+            if let Some((ak, av)) = trimmed.split_once('=') {
+                if ak.trim().eq_ignore_ascii_case("max-age") {
+                    if let Ok(secs) = av.trim().parse::<i64>() {
+                        if secs <= 0 {
+                            remove = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let origin = self.origin.clone();
+        if remove {
+            if let Some(entries) = self.cookies.get_mut(&origin) {
+                entries.retain(|(k, _)| k != name);
+                if entries.is_empty() {
+                    self.cookies.remove(&origin);
+                }
+            }
+            return Ok(());
+        }
+
+        let (existing_idx, existing_count) = match self.cookies.get(&origin) {
+            Some(entries) => (entries.iter().position(|(k, _)| k == name), entries.len()),
+            None => (None, 0),
+        };
+        if existing_idx.is_none() {
+            if let Err(violation) = check_limit(
+                LimitKind::CookiesPerOrigin,
+                existing_count.saturating_add(1),
+                self.limits.max_cookies_per_origin,
+            ) {
+                return Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    violation.kind.as_str(),
+                    violation.to_string(),
+                ));
+            }
+        }
+
+        self.alloc_heap(name.len().saturating_add(value.len()).saturating_add(24))?;
+        let entries = self.cookies.entry(origin).or_default();
+        if let Some(idx) = existing_idx {
+            entries[idx].1 = value.to_owned();
+        } else {
+            entries.push((name.to_owned(), value.to_owned()));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn instance_fields(&self, inst_id: usize) -> Option<&[(String, ScriptValue)]> {
+        self.instances.get(inst_id).map(|i| i.fields.as_slice())
+    }
+
+    pub(crate) fn instance_property(&self, inst_id: usize, prop: &str) -> ScriptValue {
+        let Some(inst) = self.instances.get(inst_id) else {
+            return ScriptValue::Undefined;
+        };
+        if let Some((_, val)) = inst.fields.iter().find(|(k, _)| k == prop) {
+            return val.clone();
+        }
+        if let Some(method_id) = self.find_class_method(inst.class_fn_id, prop) {
+            return ScriptValue::Function(method_id);
+        }
+        ScriptValue::Undefined
+    }
+
+    pub(crate) fn set_instance_field(
+        &mut self,
+        inst_id: usize,
+        prop: String,
+        val: ScriptValue,
+    ) -> Result<(), LumenError> {
+        self.alloc_heap(prop.len().saturating_add(estimate_value_bytes(&val)))?;
+        if let Some(inst) = self.instances.get_mut(inst_id) {
+            if let Some((_, slot)) = inst.fields.iter_mut().find(|(k, _)| k == &prop) {
+                *slot = val;
+            } else {
+                inst.fields.push((prop, val));
+            }
+        }
+        Ok(())
+    }
+
+    fn find_class_method(&self, mut class_fn_id: usize, method: &str) -> Option<usize> {
+        for _ in 0..=self.limits.max_script_call_depth {
+            let Some(CallableFn::Class(def)) = self.functions.get(class_fn_id) else {
+                return None;
+            };
+            if let Some((_, fn_id)) = def.methods.iter().find(|(name, _)| name == method) {
+                return Some(*fn_id);
+            }
+            let super_id = def.super_class?;
+            class_fn_id = super_id;
+        }
+        None
+    }
+
+    pub(crate) fn map_len(&self, map_id: usize) -> usize {
+        self.maps.get(map_id).map_or(0, Vec::len)
+    }
+
+    pub(crate) fn map_set(
+        &mut self,
+        map_id: usize,
+        key: ScriptValue,
+        val: ScriptValue,
+    ) -> Result<(), LumenError> {
+        self.alloc_heap(
+            estimate_value_bytes(&key)
+                .saturating_add(estimate_value_bytes(&val))
+                .saturating_add(16),
+        )?;
+        if let Some(entries) = self.maps.get_mut(map_id) {
+            if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| same_value_zero(k, &key)) {
+                *slot = val;
+            } else {
+                entries.push((key, val));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn map_get(&self, map_id: usize, key: &ScriptValue) -> ScriptValue {
+        self.maps
+            .get(map_id)
+            .and_then(|entries| entries.iter().find(|(k, _)| same_value_zero(k, key)))
+            .map_or(ScriptValue::Undefined, |(_, v)| v.clone())
+    }
+
+    pub(crate) fn map_has(&self, map_id: usize, key: &ScriptValue) -> bool {
+        self.maps
+            .get(map_id)
+            .is_some_and(|entries| entries.iter().any(|(k, _)| same_value_zero(k, key)))
+    }
+
+    pub(crate) fn map_delete(&mut self, map_id: usize, key: &ScriptValue) -> bool {
+        let Some(entries) = self.maps.get_mut(map_id) else {
+            return false;
+        };
+        if let Some(idx) = entries.iter().position(|(k, _)| same_value_zero(k, key)) {
+            entries.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn map_clear(&mut self, map_id: usize) {
+        if let Some(entries) = self.maps.get_mut(map_id) {
+            entries.clear();
+        }
+    }
+
+    pub(crate) fn map_keys(&self, map_id: usize) -> Vec<ScriptValue> {
+        self.maps
+            .get(map_id)
+            .map(|entries| entries.iter().map(|(k, _)| k.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn map_values(&self, map_id: usize) -> Vec<ScriptValue> {
+        self.maps
+            .get(map_id)
+            .map(|entries| entries.iter().map(|(_, v)| v.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn map_entries(&self, map_id: usize) -> Vec<ScriptValue> {
+        self.maps
+            .get(map_id)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .map(|(k, v)| ScriptValue::Array(vec![k.clone(), v.clone()]))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn set_len(&self, set_id: usize) -> usize {
+        self.sets.get(set_id).map_or(0, Vec::len)
+    }
+
+    pub(crate) fn set_add(&mut self, set_id: usize, val: ScriptValue) -> Result<(), LumenError> {
+        self.alloc_heap(estimate_value_bytes(&val).saturating_add(16))?;
+        if let Some(entries) = self.sets.get_mut(set_id) {
+            if !entries.iter().any(|v| same_value_zero(v, &val)) {
+                entries.push(val);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_has(&self, set_id: usize, val: &ScriptValue) -> bool {
+        self.sets
+            .get(set_id)
+            .is_some_and(|entries| entries.iter().any(|v| same_value_zero(v, val)))
+    }
+
+    pub(crate) fn set_delete(&mut self, set_id: usize, val: &ScriptValue) -> bool {
+        let Some(entries) = self.sets.get_mut(set_id) else {
+            return false;
+        };
+        if let Some(idx) = entries.iter().position(|v| same_value_zero(v, val)) {
+            entries.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn set_clear(&mut self, set_id: usize) {
+        if let Some(entries) = self.sets.get_mut(set_id) {
+            entries.clear();
+        }
+    }
+
+    pub(crate) fn set_values(&self, set_id: usize) -> Vec<ScriptValue> {
+        self.sets.get(set_id).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn alloc_abort_signal(&mut self) -> Result<usize, LumenError> {
+        self.alloc_heap(48)?;
+        let id = self.abort_signals.len();
+        self.abort_signals.push(AbortSignalState {
+            aborted: false,
+            reason: ScriptValue::Undefined,
+            listeners: Vec::new(),
+        });
+        Ok(id)
+    }
+
+    pub(crate) fn abort_signal_state(&self, sig_id: usize) -> Option<&AbortSignalState> {
+        self.abort_signals.get(sig_id)
+    }
+
+    pub(crate) fn add_abort_listener(
+        &mut self,
+        sig_id: usize,
+        fn_id: usize,
+    ) -> Result<(), LumenError> {
+        self.alloc_heap(16)?;
+        if let Some(sig) = self.abort_signals.get_mut(sig_id) {
+            sig.listeners.push(fn_id);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn alloc_script_event(
+        &mut self,
+        event_type: String,
+        bubbles: bool,
+        cancelable: bool,
+        detail: Option<ScriptValue>,
+    ) -> Result<usize, LumenError> {
+        self.alloc_heap(
+            event_type
+                .len()
+                .saturating_add(detail.as_ref().map_or(0, estimate_value_bytes))
+                .saturating_add(48),
+        )?;
+        let id = self.script_events.len();
+        self.script_events.push(ScriptEventState {
+            event_type,
+            bubbles,
+            cancelable,
+            detail,
+            target: None,
+            current_target: None,
+            default_prevented: false,
+            propagation_stopped: false,
+        });
+        Ok(id)
+    }
+
+    pub(crate) fn script_event_state(&self, ev_id: usize) -> Option<&ScriptEventState> {
+        self.script_events.get(ev_id)
+    }
+
+    pub(crate) fn prevent_script_event_default(&mut self, ev_id: usize) {
+        if let Some(ev) = self.script_events.get_mut(ev_id) {
+            if ev.cancelable {
+                ev.default_prevented = true;
+            }
+        }
+    }
+
+    pub(crate) fn stop_script_event_propagation(&mut self, ev_id: usize) {
+        if let Some(ev) = self.script_events.get_mut(ev_id) {
+            ev.propagation_stopped = true;
+        }
     }
 
     pub(crate) fn url_state(&self, url_id: usize) -> Option<&UrlState> {
@@ -1608,7 +2086,7 @@ impl ScriptContext {
 
         match stmt {
             Stmt::Empty => Ok((ControlFlow::None, ScriptValue::Undefined)),
-            Stmt::VarDecl { name, init } => {
+            Stmt::VarDecl { pattern, init } => {
                 let val = match init {
                     Some(expr) => match self.eval_expr(
                         doc,
@@ -1625,10 +2103,21 @@ impl ScriptContext {
                     },
                     None => ScriptValue::Undefined,
                 };
-                if let Some(scope) = self.scopes.last_mut() {
-                    scope.insert(name.clone(), val);
+                match self.bind_pattern_in_current_scope(
+                    doc,
+                    pattern,
+                    val,
+                    fuel,
+                    call_depth,
+                    event_state,
+                    0,
+                ) {
+                    Ok(()) => Ok((ControlFlow::None, ScriptValue::Undefined)),
+                    Err(EvalAbort::JsThrow(tv)) => {
+                        Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
+                    }
+                    Err(EvalAbort::Lumen(e)) => Err(e),
                 }
-                Ok((ControlFlow::None, ScriptValue::Undefined))
             }
             Stmt::FnDecl {
                 name,
@@ -1647,9 +2136,37 @@ impl ScriptContext {
                     body: body.clone(),
                     captured,
                     is_async: *is_async,
+                    super_class: self.active_super_class,
                 });
                 if let Some(scope) = self.scopes.last_mut() {
                     scope.insert(name.clone(), ScriptValue::Function(fn_id));
+                }
+                Ok((ControlFlow::None, ScriptValue::Undefined))
+            }
+            Stmt::ClassDecl {
+                name,
+                super_class,
+                constructor,
+                methods,
+            } => {
+                let class_fn_id = match self.build_class_fn(
+                    doc,
+                    name.clone(),
+                    super_class.as_ref(),
+                    constructor.as_ref(),
+                    methods,
+                    fuel,
+                    call_depth,
+                    event_state,
+                ) {
+                    Ok(id) => id,
+                    Err(EvalAbort::JsThrow(tv)) => {
+                        return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
+                    }
+                    Err(EvalAbort::Lumen(e)) => return Err(e),
+                };
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.insert(name.clone(), ScriptValue::Function(class_fn_id));
                 }
                 Ok((ControlFlow::None, ScriptValue::Undefined))
             }
@@ -1686,6 +2203,84 @@ impl ScriptContext {
                 } else {
                     Ok((ControlFlow::None, ScriptValue::Undefined))
                 }
+            }
+            Stmt::Switch {
+                discriminant,
+                cases,
+            } => {
+                let disc_val = match self.eval_expr(
+                    doc,
+                    discriminant,
+                    fuel,
+                    call_depth,
+                    event_state.as_deref_mut(),
+                ) {
+                    Ok(v) => v,
+                    Err(EvalAbort::JsThrow(tv)) => {
+                        return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
+                    }
+                    Err(EvalAbort::Lumen(e)) => return Err(e),
+                };
+
+                self.scopes.push(HashMap::new());
+                let switch_res = (|| -> Result<(ControlFlow, ScriptValue), LumenError> {
+                    let mut matched_idx = None;
+                    let mut default_idx = None;
+                    for (idx, case) in cases.iter().enumerate() {
+                        self.step_fuel(fuel)?;
+                        match &case.test {
+                            Some(test_expr) => {
+                                let test_val = match self.eval_expr(
+                                    doc,
+                                    test_expr,
+                                    fuel,
+                                    call_depth,
+                                    event_state.as_deref_mut(),
+                                ) {
+                                    Ok(v) => v,
+                                    Err(EvalAbort::JsThrow(tv)) => {
+                                        return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
+                                    }
+                                    Err(EvalAbort::Lumen(e)) => return Err(e),
+                                };
+                                if strict_eq(&disc_val, &test_val) {
+                                    matched_idx = Some(idx);
+                                    break;
+                                }
+                            }
+                            None => {
+                                if default_idx.is_none() {
+                                    default_idx = Some(idx);
+                                }
+                            }
+                        }
+                    }
+
+                    let mut last = ScriptValue::Undefined;
+                    if let Some(start_idx) = matched_idx.or(default_idx) {
+                        for case in &cases[start_idx..] {
+                            let (cf, val) = self.exec_stmt_list(
+                                doc,
+                                &case.body,
+                                fuel,
+                                call_depth,
+                                event_state.as_deref_mut(),
+                                in_function,
+                            )?;
+                            last = val;
+                            match cf {
+                                ControlFlow::None => {}
+                                ControlFlow::Break => break,
+                                ControlFlow::Continue
+                                | ControlFlow::Return(_)
+                                | ControlFlow::Throw(_) => return Ok((cf, last)),
+                            }
+                        }
+                    }
+                    Ok((ControlFlow::None, last))
+                })();
+                self.scopes.pop();
+                switch_res
             }
             Stmt::While { cond, body } => {
                 let mut last = ScriptValue::Undefined;
@@ -1812,7 +2407,7 @@ impl ScriptContext {
                 loop_res
             }
             Stmt::ForOf {
-                var_name,
+                pattern,
                 iterable,
                 body,
             } => {
@@ -1829,28 +2424,34 @@ impl ScriptContext {
                     }
                     Err(EvalAbort::Lumen(e)) => return Err(e),
                 };
-                let items = match iter_val {
-                    ScriptValue::Array(items) => items,
-                    ScriptValue::String(s) => s
-                        .chars()
-                        .map(|c| ScriptValue::String(c.to_string()))
-                        .collect(),
-                    _ => Vec::new(),
-                };
+                let items = self.extract_iterable_items(&iter_val)?;
                 let mut last = ScriptValue::Undefined;
                 for item in items {
                     self.step_fuel(fuel)?;
-                    let mut loop_scope = HashMap::new();
-                    loop_scope.insert(var_name.clone(), item);
-                    self.scopes.push(loop_scope);
-                    let res = self.exec_stmt(
+                    self.scopes.push(HashMap::new());
+                    let bind_res = self.bind_pattern_in_current_scope(
                         doc,
-                        body,
+                        pattern,
+                        item,
                         fuel,
                         call_depth,
                         event_state.as_deref_mut(),
-                        in_function,
+                        0,
                     );
+                    let res = match bind_res {
+                        Ok(()) => self.exec_stmt(
+                            doc,
+                            body,
+                            fuel,
+                            call_depth,
+                            event_state.as_deref_mut(),
+                            in_function,
+                        ),
+                        Err(EvalAbort::JsThrow(tv)) => {
+                            Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
+                        }
+                        Err(EvalAbort::Lumen(e)) => Err(e),
+                    };
                     self.scopes.pop();
                     let (cf, val) = res?;
                     last = val;
@@ -2000,30 +2601,77 @@ impl ScriptContext {
                 Ok(ScriptValue::String(s.clone()))
             }
             Expr::Ident(name) => Ok(self.lookup_var(name).unwrap_or(ScriptValue::Undefined)),
+            Expr::This => Ok(self.lookup_var("this").unwrap_or(ScriptValue::Undefined)),
             Expr::Array(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    out.push(self.eval_expr(
-                        doc,
-                        item,
-                        fuel,
-                        call_depth,
-                        event_state.as_deref_mut(),
-                    )?);
+                    match item {
+                        ArrayItem::Expr(e) => {
+                            out.push(self.eval_expr(
+                                doc,
+                                e,
+                                fuel,
+                                call_depth,
+                                event_state.as_deref_mut(),
+                            )?);
+                        }
+                        ArrayItem::Spread(e) => {
+                            let val = self.eval_expr(
+                                doc,
+                                e,
+                                fuel,
+                                call_depth,
+                                event_state.as_deref_mut(),
+                            )?;
+                            out.extend(self.extract_iterable_items(&val)?);
+                        }
+                    }
                 }
                 self.charge_array_bytes(&out)?;
                 Ok(ScriptValue::Array(out))
             }
-            Expr::Object(pairs) => {
-                let mut out = Vec::with_capacity(pairs.len());
+            Expr::Object(props) => {
+                let mut out: Vec<(String, ScriptValue)> = Vec::with_capacity(props.len());
                 let mut mem = 16usize;
-                for (k, v_expr) in pairs {
-                    let val =
-                        self.eval_expr(doc, v_expr, fuel, call_depth, event_state.as_deref_mut())?;
-                    mem = mem
-                        .saturating_add(k.len())
-                        .saturating_add(estimate_value_bytes(&val));
-                    out.push((k.clone(), val));
+                for prop in props {
+                    match prop {
+                        ObjectProp::KeyValue(k, v_expr) => {
+                            let val = self.eval_expr(
+                                doc,
+                                v_expr,
+                                fuel,
+                                call_depth,
+                                event_state.as_deref_mut(),
+                            )?;
+                            mem = mem
+                                .saturating_add(k.len())
+                                .saturating_add(estimate_value_bytes(&val));
+                            if let Some((_, slot)) = out.iter_mut().find(|(ek, _)| ek == k) {
+                                *slot = val;
+                            } else {
+                                out.push((k.clone(), val));
+                            }
+                        }
+                        ObjectProp::Spread(s_expr) => {
+                            let val = self.eval_expr(
+                                doc,
+                                s_expr,
+                                fuel,
+                                call_depth,
+                                event_state.as_deref_mut(),
+                            )?;
+                            for (k, v) in self.extract_object_spread_pairs(&val) {
+                                mem = mem
+                                    .saturating_add(k.len())
+                                    .saturating_add(estimate_value_bytes(&v));
+                                if let Some((_, slot)) = out.iter_mut().find(|(ek, _)| ek == &k) {
+                                    *slot = v;
+                                } else {
+                                    out.push((k, v));
+                                }
+                            }
+                        }
+                    }
                 }
                 self.alloc_heap(mem)?;
                 Ok(ScriptValue::Object(out))
@@ -2040,8 +2688,27 @@ impl ScriptContext {
                     body: body.clone(),
                     captured,
                     is_async: *is_async,
+                    super_class: self.active_super_class,
                 });
                 Ok(ScriptValue::Function(fn_id))
+            }
+            Expr::Class {
+                name,
+                super_class,
+                constructor,
+                methods,
+            } => {
+                let class_fn_id = self.build_class_fn(
+                    doc,
+                    name.clone().unwrap_or_default(),
+                    super_class.as_deref(),
+                    constructor.as_ref(),
+                    methods,
+                    fuel,
+                    call_depth,
+                    event_state,
+                )?;
+                Ok(ScriptValue::Function(class_fn_id))
             }
             Expr::Await(inner) => {
                 let val =
@@ -2073,18 +2740,55 @@ impl ScriptContext {
                 let idx_val = self.eval_expr(doc, index, fuel, call_depth, event_state)?;
                 Ok(self.get_index_value(doc, &obj, &idx_val)?)
             }
+            Expr::New { callee, args } => {
+                self.eval_new(doc, callee, args, fuel, call_depth, event_state)
+            }
+            Expr::SuperCall(args) => self.eval_super_call(doc, args, fuel, call_depth, event_state),
+            Expr::SuperMember { property } => {
+                let Some(super_id) = self.active_super_class else {
+                    return Err(EvalAbort::Lumen(record(
+                        ErrorTier::Medium,
+                        Subsystem::Script,
+                        "SCRIPT_TYPE_ERROR",
+                        "'super' referenced outside subclass method",
+                    )));
+                };
+                Ok(self
+                    .find_class_method(super_id, property)
+                    .map_or(ScriptValue::Undefined, ScriptValue::Function))
+            }
             Expr::Call { callee, args } => {
-                let mut arg_vals = Vec::with_capacity(args.len());
-                for arg in args {
-                    arg_vals.push(self.eval_expr(
-                        doc,
-                        arg,
-                        fuel,
-                        call_depth,
-                        event_state.as_deref_mut(),
-                    )?);
-                }
+                let arg_vals =
+                    self.eval_call_args(doc, args, fuel, call_depth, event_state.as_deref_mut())?;
                 match &**callee {
+                    Expr::SuperMember { property } => {
+                        let Some(super_id) = self.active_super_class else {
+                            return Err(EvalAbort::Lumen(record(
+                                ErrorTier::Medium,
+                                Subsystem::Script,
+                                "SCRIPT_TYPE_ERROR",
+                                "'super' method called outside subclass",
+                            )));
+                        };
+                        let Some(method_fn_id) = self.find_class_method(super_id, property) else {
+                            return Err(EvalAbort::Lumen(record(
+                                ErrorTier::Medium,
+                                Subsystem::Script,
+                                "SCRIPT_TYPE_ERROR",
+                                format!("super method '{property}' is not a function"),
+                            )));
+                        };
+                        let this_val = self.lookup_var("this");
+                        self.call_user_fn_with_this(
+                            doc,
+                            method_fn_id,
+                            arg_vals,
+                            this_val,
+                            fuel,
+                            call_depth,
+                            event_state,
+                        )
+                    }
                     Expr::Member { object, property } => {
                         let mut receiver = self.eval_expr(
                             doc,
@@ -2100,12 +2804,28 @@ impl ScriptContext {
                             arg_vals,
                             fuel,
                             call_depth,
-                            event_state,
+                            event_state.as_deref_mut(),
                         )?;
                         if let Some(updated) = updated_receiver {
                             receiver = updated;
                             if let Expr::Ident(var_name) = &**object {
                                 self.assign_existing_or_global(var_name, receiver);
+                            } else if let Expr::Member {
+                                object: owner_expr,
+                                property: owner_prop,
+                            } = &**object
+                            {
+                                if let Ok(ScriptValue::Object(owner_pairs)) =
+                                    self.eval_expr(doc, owner_expr, fuel, call_depth, event_state)
+                                {
+                                    let _ = set_host_object_property(
+                                        self,
+                                        doc,
+                                        &owner_pairs,
+                                        owner_prop,
+                                        receiver,
+                                    )?;
+                                }
                             }
                         }
                         Ok(ret)
@@ -2388,7 +3108,7 @@ impl ScriptContext {
         prop: &str,
     ) -> Result<ScriptValue, LumenError> {
         match obj {
-            ScriptValue::Element(node_id) => get_element_property(doc, *node_id, prop),
+            ScriptValue::Element(node_id) => get_element_property(self, doc, *node_id, prop),
             ScriptValue::Array(items) => match prop {
                 "length" => Ok(ScriptValue::Number(items.len() as f64)),
                 _ => Ok(ScriptValue::Undefined),
@@ -2489,6 +3209,17 @@ impl ScriptContext {
                 ))),
             },
             ScriptValue::Element(node_id) => {
+                if method == "dispatchEvent" {
+                    let res = self.dispatch_script_event(
+                        doc,
+                        node_id,
+                        &args,
+                        fuel,
+                        call_depth,
+                        event_state,
+                    )?;
+                    return Ok((res, None));
+                }
                 let res = call_element_method(self, doc, node_id, method, args)?;
                 Ok((res, None))
             }
@@ -2672,6 +3403,59 @@ impl ScriptContext {
                         }
                     }
                 }
+                if host_object_tag(&pairs) == Some("abort_controller") && method == "abort" {
+                    if let Some(sig_id) = host_usize_field(&pairs, "__lumen_signal_id") {
+                        self.trigger_abort(
+                            doc,
+                            sig_id,
+                            args.first().cloned(),
+                            fuel,
+                            call_depth,
+                            event_state,
+                        )?;
+                    }
+                    return Ok((ScriptValue::Undefined, None));
+                }
+                if host_object_tag(&pairs) == Some("map") && method == "forEach" {
+                    if let (Some(map_id), Some(ScriptValue::Function(fn_id))) =
+                        (host_usize_field(&pairs, "__lumen_map_id"), args.first())
+                    {
+                        let entries = self.maps.get(map_id).cloned().unwrap_or_default();
+                        let receiver_obj = ScriptValue::Object(pairs);
+                        for (k, v) in entries {
+                            self.step_fuel(fuel)?;
+                            let _ = self.call_user_fn(
+                                doc,
+                                *fn_id,
+                                vec![v, k, receiver_obj.clone()],
+                                fuel,
+                                call_depth,
+                                event_state.as_deref_mut(),
+                            )?;
+                        }
+                    }
+                    return Ok((ScriptValue::Undefined, None));
+                }
+                if host_object_tag(&pairs) == Some("set") && method == "forEach" {
+                    if let (Some(set_id), Some(ScriptValue::Function(fn_id))) =
+                        (host_usize_field(&pairs, "__lumen_set_id"), args.first())
+                    {
+                        let values = self.sets.get(set_id).cloned().unwrap_or_default();
+                        let receiver_obj = ScriptValue::Object(pairs);
+                        for v in values {
+                            self.step_fuel(fuel)?;
+                            let _ = self.call_user_fn(
+                                doc,
+                                *fn_id,
+                                vec![v.clone(), v, receiver_obj.clone()],
+                                fuel,
+                                call_depth,
+                                event_state.as_deref_mut(),
+                            )?;
+                        }
+                    }
+                    return Ok((ScriptValue::Undefined, None));
+                }
                 if let Some(res) = call_host_object_method(
                     self,
                     doc,
@@ -2685,7 +3469,15 @@ impl ScriptContext {
                 if let Some(ScriptValue::Function(fn_id)) =
                     get_host_object_property(self, doc, &pairs, method)?
                 {
-                    let res = self.call_user_fn(doc, fn_id, args, fuel, call_depth, event_state)?;
+                    let res = self.call_user_fn_with_this(
+                        doc,
+                        fn_id,
+                        args,
+                        Some(ScriptValue::Object(pairs)),
+                        fuel,
+                        call_depth,
+                        event_state,
+                    )?;
                     return Ok((res, None));
                 }
                 let maybe_fn = pairs
@@ -2696,7 +3488,15 @@ impl ScriptContext {
                         _ => None,
                     });
                 if let Some(fn_id) = maybe_fn {
-                    let res = self.call_user_fn(doc, fn_id, args, fuel, call_depth, event_state)?;
+                    let res = self.call_user_fn_with_this(
+                        doc,
+                        fn_id,
+                        args,
+                        Some(ScriptValue::Object(pairs)),
+                        fuel,
+                        call_depth,
+                        event_state,
+                    )?;
                     return Ok((res, None));
                 }
                 Err(EvalAbort::Lumen(record(
@@ -2887,6 +3687,20 @@ impl ScriptContext {
         call_depth: usize,
         event_state: Option<&mut EventRuntimeState>,
     ) -> Result<ScriptValue, EvalAbort> {
+        self.call_user_fn_with_this(doc, fn_id, args, None, fuel, call_depth, event_state)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_user_fn_with_this(
+        &mut self,
+        doc: &mut Document,
+        fn_id: usize,
+        args: Vec<ScriptValue>,
+        this_val: Option<ScriptValue>,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
         let next_depth = call_depth.saturating_add(1);
         if let Err(violation) = check_limit(
             LimitKind::ScriptCallDepth,
@@ -2910,7 +3724,7 @@ impl ScriptContext {
             )));
         };
 
-        let (params, body, captured, is_async) = match func {
+        let (params, body, captured, is_async, fn_super_class) = match func {
             CallableFn::Host(builtin) => {
                 return match builtin {
                     HostBuiltin::Url => Ok(construct_url(self, &args)?),
@@ -2947,17 +3761,37 @@ impl ScriptContext {
                             ),
                         ),
                     ])),
+                    HostBuiltin::Map => Ok(self.construct_map(&args)?),
+                    HostBuiltin::Set => Ok(self.construct_set(&args)?),
+                    HostBuiltin::Event => Ok(construct_event(self, &args, false)?),
+                    HostBuiltin::CustomEvent => Ok(construct_event(self, &args, true)?),
+                    HostBuiltin::AbortController => Ok(construct_abort_controller(self)?),
                 };
+            }
+            CallableFn::Class(def) => {
+                return Err(EvalAbort::Lumen(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_TYPE_ERROR",
+                    format!(
+                        "Class constructor '{}' cannot be invoked without 'new'",
+                        def.name
+                    ),
+                )));
             }
             CallableFn::User {
                 params,
                 body,
                 captured,
                 is_async,
-            } => (params, body, captured, is_async),
+                super_class,
+            } => (params, body, captured, is_async, super_class),
         };
 
         let mut frame = captured;
+        if let Some(tv) = this_val {
+            frame.insert("this".to_string(), tv);
+        }
         for (idx, param) in params.iter().enumerate() {
             frame.insert(
                 param.clone(),
@@ -2965,11 +3799,14 @@ impl ScriptContext {
             );
         }
 
+        let prev_super = self.active_super_class;
+        self.active_super_class = fn_super_class;
         let saved_scopes = self.scopes.split_off(1);
         self.scopes.push(frame);
         let exec_res = self.exec_stmt_list(doc, &body, fuel, next_depth, event_state, true);
         self.scopes.truncate(1);
         self.scopes.extend(saved_scopes);
+        self.active_super_class = prev_super;
 
         let (cf, _) = exec_res?;
         if is_async {
@@ -3069,6 +3906,102 @@ impl ScriptContext {
         call_depth: usize,
         event_state: Option<&mut EventRuntimeState>,
     ) -> Result<ScriptValue, EvalAbort> {
+        let mut method = "GET".to_string();
+        let mut req_headers: Vec<(String, String)> = Vec::new();
+        let mut req_body: Option<String> = None;
+
+        if let Some(ScriptValue::Object(init_pairs)) = args.get(1) {
+            if let Some((_, ScriptValue::Object(sig_pairs))) =
+                init_pairs.iter().find(|(k, _)| k == "signal")
+            {
+                if host_object_tag(sig_pairs) == Some("abort_signal") {
+                    if let Some(sig_id) = host_usize_field(sig_pairs, "__lumen_signal_id") {
+                        if self.abort_signals.get(sig_id).is_some_and(|s| s.aborted) {
+                            return Ok(make_rejected_promise(
+                                "AbortError: The operation was aborted".to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+
+            if let Some((_, m_val)) = init_pairs.iter().find(|(k, _)| k == "method") {
+                if !matches!(m_val, ScriptValue::Undefined | ScriptValue::Null) {
+                    let normalized = m_val.to_js_string().trim().to_ascii_uppercase();
+                    if !matches!(
+                        normalized.as_str(),
+                        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+                    ) {
+                        return Ok(make_rejected_promise(format!(
+                            "FETCH_INVALID_METHOD: unsupported HTTP method '{normalized}'"
+                        )));
+                    }
+                    method = normalized;
+                }
+            }
+
+            if let Some((_, h_val)) = init_pairs.iter().find(|(k, _)| k == "headers") {
+                match h_val {
+                    ScriptValue::Object(h_pairs) => {
+                        if host_object_tag(h_pairs) == Some("headers") {
+                            if let Some((_, ScriptValue::Array(entries))) =
+                                h_pairs.iter().find(|(k, _)| k == "__lumen_headers")
+                            {
+                                for entry in entries {
+                                    if let ScriptValue::Array(kv) = entry {
+                                        if let (Some(k), Some(v)) = (kv.first(), kv.get(1)) {
+                                            req_headers.push((k.to_js_string(), v.to_js_string()));
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            for (k, v) in h_pairs {
+                                if !k.starts_with("__lumen_") {
+                                    req_headers.push((k.clone(), v.to_js_string()));
+                                }
+                            }
+                        }
+                    }
+                    ScriptValue::Array(entries) => {
+                        for entry in entries {
+                            if let ScriptValue::Array(kv) = entry {
+                                if let (Some(k), Some(v)) = (kv.first(), kv.get(1)) {
+                                    req_headers.push((k.to_js_string(), v.to_js_string()));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                let hdr_bytes: usize = req_headers
+                    .iter()
+                    .map(|(k, v)| k.len().saturating_add(v.len()).saturating_add(16))
+                    .sum();
+                self.alloc_heap(hdr_bytes)?;
+            }
+
+            if let Some((_, b_val)) = init_pairs.iter().find(|(k, _)| k == "body") {
+                if !matches!(b_val, ScriptValue::Undefined | ScriptValue::Null) {
+                    let body_str = b_val.to_js_string();
+                    if let Err(violation) = check_limit(
+                        LimitKind::HttpBodyBytes,
+                        body_str.len(),
+                        self.limits.max_http_body_bytes,
+                    ) {
+                        return Err(EvalAbort::Lumen(record(
+                            ErrorTier::Medium,
+                            Subsystem::Script,
+                            violation.kind.as_str(),
+                            violation.to_string(),
+                        )));
+                    }
+                    self.alloc_heap(body_str.len())?;
+                    req_body = Some(body_str);
+                }
+            }
+        }
+
         let Some(url_val) = args.first() else {
             let err = record(
                 ErrorTier::Medium,
@@ -3169,7 +4102,13 @@ impl ScriptContext {
                     err.message
                 )));
             };
-            resolver(&self.origin, &target_url)
+            let req = ScriptFetchRequest {
+                url: target_url,
+                method,
+                headers: req_headers,
+                body: req_body,
+            };
+            resolver(&self.origin, &req)
         } else {
             let err = record(
                 ErrorTier::Medium,
@@ -3224,6 +4163,769 @@ impl ScriptContext {
             )?;
         }
         Ok(make_settled_promise(response))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_pattern_in_current_scope(
+        &mut self,
+        doc: &mut Document,
+        pattern: &BindingPattern,
+        val: ScriptValue,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+        depth: usize,
+    ) -> Result<(), EvalAbort> {
+        let next_depth = depth.saturating_add(1);
+        if let Err(violation) = check_limit(
+            LimitKind::ScriptCallDepth,
+            next_depth,
+            self.limits.max_script_call_depth,
+        ) {
+            return Err(EvalAbort::Lumen(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                violation.kind.as_str(),
+                violation.to_string(),
+            )));
+        }
+
+        match pattern {
+            BindingPattern::Ident(name) => {
+                self.alloc_heap(name.len().saturating_add(estimate_value_bytes(&val)))?;
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.insert(name.clone(), val);
+                }
+                Ok(())
+            }
+            BindingPattern::Array(elems) => {
+                let items = self.extract_iterable_items(&val)?;
+                let mut idx = 0usize;
+                for elem in elems {
+                    match elem {
+                        ArrayPatternElem::Hole => {
+                            idx = idx.saturating_add(1);
+                        }
+                        ArrayPatternElem::Rest(rest_pat) => {
+                            let rest_items = if idx < items.len() {
+                                items[idx..].to_vec()
+                            } else {
+                                Vec::new()
+                            };
+                            self.charge_array_bytes(&rest_items)?;
+                            self.bind_pattern_in_current_scope(
+                                doc,
+                                rest_pat,
+                                ScriptValue::Array(rest_items),
+                                fuel,
+                                call_depth,
+                                event_state.as_deref_mut(),
+                                next_depth,
+                            )?;
+                        }
+                        ArrayPatternElem::Elem { pattern, default } => {
+                            let raw = items.get(idx).cloned().unwrap_or(ScriptValue::Undefined);
+                            idx = idx.saturating_add(1);
+                            let bound = if matches!(raw, ScriptValue::Undefined) {
+                                match default {
+                                    Some(def_expr) => self.eval_expr(
+                                        doc,
+                                        def_expr,
+                                        fuel,
+                                        call_depth,
+                                        event_state.as_deref_mut(),
+                                    )?,
+                                    None => ScriptValue::Undefined,
+                                }
+                            } else {
+                                raw
+                            };
+                            self.bind_pattern_in_current_scope(
+                                doc,
+                                pattern,
+                                bound,
+                                fuel,
+                                call_depth,
+                                event_state.as_deref_mut(),
+                                next_depth,
+                            )?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            BindingPattern::Object(props) => {
+                if matches!(val, ScriptValue::Undefined | ScriptValue::Null) {
+                    return Err(EvalAbort::Lumen(record(
+                        ErrorTier::Medium,
+                        Subsystem::Script,
+                        "SCRIPT_TYPE_ERROR",
+                        "cannot destructure property of undefined or null",
+                    )));
+                }
+                let mut consumed = Vec::new();
+                for prop in props {
+                    match prop {
+                        ObjectPatternProp::Prop {
+                            key,
+                            pattern,
+                            default,
+                        } => {
+                            consumed.push(key.clone());
+                            let raw = self.get_member_value(doc, &val, key)?;
+                            let bound = if matches!(raw, ScriptValue::Undefined) {
+                                match default {
+                                    Some(def_expr) => self.eval_expr(
+                                        doc,
+                                        def_expr,
+                                        fuel,
+                                        call_depth,
+                                        event_state.as_deref_mut(),
+                                    )?,
+                                    None => ScriptValue::Undefined,
+                                }
+                            } else {
+                                raw
+                            };
+                            self.bind_pattern_in_current_scope(
+                                doc,
+                                pattern,
+                                bound,
+                                fuel,
+                                call_depth,
+                                event_state.as_deref_mut(),
+                                next_depth,
+                            )?;
+                        }
+                        ObjectPatternProp::Rest(rest_name) => {
+                            let mut rest_pairs = Vec::new();
+                            for (k, v) in self.extract_object_spread_pairs(&val) {
+                                if !consumed.iter().any(|ck| ck == &k) {
+                                    rest_pairs.push((k, v));
+                                }
+                            }
+                            self.alloc_heap(
+                                rest_pairs.len().saturating_mul(24).saturating_add(16),
+                            )?;
+                            if let Some(scope) = self.scopes.last_mut() {
+                                scope.insert(rest_name.clone(), ScriptValue::Object(rest_pairs));
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn extract_iterable_items(
+        &mut self,
+        val: &ScriptValue,
+    ) -> Result<Vec<ScriptValue>, LumenError> {
+        match val {
+            ScriptValue::Array(items) => Ok(items.clone()),
+            ScriptValue::String(s) => {
+                let chars: Vec<ScriptValue> = s
+                    .chars()
+                    .map(|c| ScriptValue::String(c.to_string()))
+                    .collect();
+                self.charge_array_bytes(&chars)?;
+                Ok(chars)
+            }
+            ScriptValue::Object(pairs) => match host_object_tag(pairs) {
+                Some("map") => {
+                    let Some(map_id) = host_usize_field(pairs, "__lumen_map_id") else {
+                        return Ok(Vec::new());
+                    };
+                    let entries = self.map_entries(map_id);
+                    self.charge_array_bytes(&entries)?;
+                    Ok(entries)
+                }
+                Some("set") => {
+                    let Some(set_id) = host_usize_field(pairs, "__lumen_set_id") else {
+                        return Ok(Vec::new());
+                    };
+                    let vals = self.set_values(set_id);
+                    self.charge_array_bytes(&vals)?;
+                    Ok(vals)
+                }
+                _ => Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_TYPE_ERROR",
+                    "value is not iterable",
+                )),
+            },
+            _ => Err(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "SCRIPT_TYPE_ERROR",
+                "value is not iterable",
+            )),
+        }
+    }
+
+    fn extract_object_spread_pairs(&self, val: &ScriptValue) -> Vec<(String, ScriptValue)> {
+        match val {
+            ScriptValue::Object(pairs) => {
+                if host_object_tag(pairs) == Some("instance") {
+                    host_usize_field(pairs, "__lumen_instance_id")
+                        .and_then(|id| self.instance_fields(id))
+                        .map(<[(String, ScriptValue)]>::to_vec)
+                        .unwrap_or_default()
+                } else {
+                    pairs
+                        .iter()
+                        .filter(|(k, _)| !k.starts_with("__lumen_"))
+                        .cloned()
+                        .collect()
+                }
+            }
+            ScriptValue::Array(items) => items
+                .iter()
+                .enumerate()
+                .map(|(i, v)| (i.to_string(), v.clone()))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn eval_call_args(
+        &mut self,
+        doc: &mut Document,
+        args: &[CallArg],
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<Vec<ScriptValue>, EvalAbort> {
+        let mut out = Vec::with_capacity(args.len());
+        for arg in args {
+            match arg {
+                CallArg::Expr(e) => {
+                    out.push(self.eval_expr(
+                        doc,
+                        e,
+                        fuel,
+                        call_depth,
+                        event_state.as_deref_mut(),
+                    )?);
+                }
+                CallArg::Spread(e) => {
+                    let val =
+                        self.eval_expr(doc, e, fuel, call_depth, event_state.as_deref_mut())?;
+                    out.extend(self.extract_iterable_items(&val)?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_class_fn(
+        &mut self,
+        doc: &mut Document,
+        name: String,
+        super_expr: Option<&Expr>,
+        constructor: Option<&ClassMethod>,
+        methods: &[ClassMethod],
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<usize, EvalAbort> {
+        let super_class = if let Some(expr) = super_expr {
+            let super_val = self.eval_expr(doc, expr, fuel, call_depth, event_state)?;
+            let ScriptValue::Function(super_id) = super_val else {
+                return Err(EvalAbort::Lumen(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_TYPE_ERROR",
+                    "class extends value is not a constructor",
+                )));
+            };
+            if !matches!(
+                self.functions.get(super_id),
+                Some(CallableFn::Class(_) | CallableFn::User { .. })
+            ) {
+                return Err(EvalAbort::Lumen(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_TYPE_ERROR",
+                    "class extends target is not a valid constructor",
+                )));
+            }
+            Some(super_id)
+        } else {
+            None
+        };
+
+        let captured = self.collect_captured_locals();
+        self.alloc_heap(
+            name.len()
+                .saturating_add(methods.len().saturating_mul(32))
+                .saturating_add(48),
+        )?;
+
+        let ctor_fn_id = constructor.map(|ctor| {
+            let id = self.functions.len();
+            self.functions.push(CallableFn::User {
+                params: ctor.params.clone(),
+                body: ctor.body.clone(),
+                captured: captured.clone(),
+                is_async: false,
+                super_class,
+            });
+            id
+        });
+
+        let mut method_entries = Vec::with_capacity(methods.len());
+        for m in methods {
+            let m_id = self.functions.len();
+            self.functions.push(CallableFn::User {
+                params: m.params.clone(),
+                body: m.body.clone(),
+                captured: captured.clone(),
+                is_async: m.is_async,
+                super_class,
+            });
+            method_entries.push((m.name.clone(), m_id));
+        }
+
+        let class_fn_id = self.functions.len();
+        self.functions.push(CallableFn::Class(ClassDef {
+            name,
+            super_class,
+            constructor: ctor_fn_id,
+            methods: method_entries,
+        }));
+        Ok(class_fn_id)
+    }
+
+    fn eval_new(
+        &mut self,
+        doc: &mut Document,
+        callee: &Expr,
+        args: &[CallArg],
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        let callee_val =
+            self.eval_expr(doc, callee, fuel, call_depth, event_state.as_deref_mut())?;
+        let arg_vals =
+            self.eval_call_args(doc, args, fuel, call_depth, event_state.as_deref_mut())?;
+        let ScriptValue::Function(fn_id) = callee_val else {
+            return Err(EvalAbort::Lumen(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "SCRIPT_TYPE_ERROR",
+                "new target is not a constructor",
+            )));
+        };
+        let Some(func) = self.functions.get(fn_id).cloned() else {
+            return Err(EvalAbort::Lumen(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "SCRIPT_TYPE_ERROR",
+                "constructor does not exist",
+            )));
+        };
+
+        match func {
+            CallableFn::Host(builtin) => match builtin {
+                HostBuiltin::Url
+                | HostBuiltin::UrlSearchParams
+                | HostBuiltin::MutationObserver
+                | HostBuiltin::Promise
+                | HostBuiltin::Error
+                | HostBuiltin::Map
+                | HostBuiltin::Set
+                | HostBuiltin::Event
+                | HostBuiltin::CustomEvent
+                | HostBuiltin::AbortController => {
+                    self.call_user_fn(doc, fn_id, arg_vals, fuel, call_depth, event_state)
+                }
+                _ => Err(EvalAbort::Lumen(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_TYPE_ERROR",
+                    "builtin function is not a constructor",
+                ))),
+            },
+            CallableFn::Class(_) => {
+                let next_depth = call_depth.saturating_add(1);
+                if let Err(violation) = check_limit(
+                    LimitKind::ScriptCallDepth,
+                    next_depth,
+                    self.limits.max_script_call_depth,
+                ) {
+                    return Err(EvalAbort::Lumen(record(
+                        ErrorTier::Medium,
+                        Subsystem::Script,
+                        violation.kind.as_str(),
+                        violation.to_string(),
+                    )));
+                }
+                self.alloc_heap(48)?;
+                let inst_id = self.instances.len();
+                self.instances.push(InstanceState {
+                    class_fn_id: fn_id,
+                    fields: Vec::new(),
+                });
+                let this_val = make_instance_object(inst_id);
+                let ret = self.call_class_constructor(
+                    doc,
+                    fn_id,
+                    this_val.clone(),
+                    arg_vals,
+                    fuel,
+                    call_depth,
+                    event_state,
+                )?;
+                if matches!(
+                    ret,
+                    ScriptValue::Object(_)
+                        | ScriptValue::Array(_)
+                        | ScriptValue::Element(_)
+                        | ScriptValue::Function(_)
+                ) {
+                    Ok(ret)
+                } else {
+                    Ok(this_val)
+                }
+            }
+            CallableFn::User { .. } => {
+                self.alloc_heap(48)?;
+                let inst_id = self.instances.len();
+                self.instances.push(InstanceState {
+                    class_fn_id: fn_id,
+                    fields: Vec::new(),
+                });
+                let this_val = make_instance_object(inst_id);
+                let ret = self.call_user_fn_with_this(
+                    doc,
+                    fn_id,
+                    arg_vals,
+                    Some(this_val.clone()),
+                    fuel,
+                    call_depth,
+                    event_state,
+                )?;
+                if matches!(
+                    ret,
+                    ScriptValue::Object(_)
+                        | ScriptValue::Array(_)
+                        | ScriptValue::Element(_)
+                        | ScriptValue::Function(_)
+                ) {
+                    Ok(ret)
+                } else {
+                    Ok(this_val)
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_class_constructor(
+        &mut self,
+        doc: &mut Document,
+        class_fn_id: usize,
+        this_val: ScriptValue,
+        args: Vec<ScriptValue>,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        let next_depth = call_depth.saturating_add(1);
+        if let Err(violation) = check_limit(
+            LimitKind::ScriptCallDepth,
+            next_depth,
+            self.limits.max_script_call_depth,
+        ) {
+            return Err(EvalAbort::Lumen(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                violation.kind.as_str(),
+                violation.to_string(),
+            )));
+        }
+        match self.functions.get(class_fn_id).cloned() {
+            Some(CallableFn::Class(def)) => {
+                if let Some(ctor_id) = def.constructor {
+                    self.call_user_fn_with_this(
+                        doc,
+                        ctor_id,
+                        args,
+                        Some(this_val),
+                        fuel,
+                        call_depth,
+                        event_state,
+                    )
+                } else if let Some(super_id) = def.super_class {
+                    self.call_class_constructor(
+                        doc,
+                        super_id,
+                        this_val,
+                        args,
+                        fuel,
+                        next_depth,
+                        event_state,
+                    )
+                } else {
+                    Ok(ScriptValue::Undefined)
+                }
+            }
+            Some(CallableFn::User { .. }) => self.call_user_fn_with_this(
+                doc,
+                class_fn_id,
+                args,
+                Some(this_val),
+                fuel,
+                call_depth,
+                event_state,
+            ),
+            _ => Err(EvalAbort::Lumen(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "SCRIPT_TYPE_ERROR",
+                "superclass is not a constructor",
+            ))),
+        }
+    }
+
+    fn eval_super_call(
+        &mut self,
+        doc: &mut Document,
+        args: &[CallArg],
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        let Some(super_id) = self.active_super_class else {
+            return Err(EvalAbort::Lumen(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "SCRIPT_TYPE_ERROR",
+                "'super()' called outside subclass constructor",
+            )));
+        };
+        let arg_vals =
+            self.eval_call_args(doc, args, fuel, call_depth, event_state.as_deref_mut())?;
+        let this_val = self.lookup_var("this").unwrap_or(ScriptValue::Undefined);
+        let _ = self.call_class_constructor(
+            doc,
+            super_id,
+            this_val.clone(),
+            arg_vals,
+            fuel,
+            call_depth,
+            event_state,
+        )?;
+        Ok(this_val)
+    }
+
+    fn construct_map(&mut self, args: &[ScriptValue]) -> Result<ScriptValue, LumenError> {
+        self.alloc_heap(48)?;
+        let map_id = self.maps.len();
+        self.maps.push(Vec::new());
+        if let Some(init) = args.first() {
+            if !matches!(init, ScriptValue::Undefined | ScriptValue::Null) {
+                let items = self.extract_iterable_items(init)?;
+                for item in items {
+                    let ScriptValue::Array(pair) = item else {
+                        return Err(record(
+                            ErrorTier::Medium,
+                            Subsystem::Script,
+                            "SCRIPT_TYPE_ERROR",
+                            "Map iterable entry must be a [key, value] array",
+                        ));
+                    };
+                    let k = pair.first().cloned().unwrap_or(ScriptValue::Undefined);
+                    let v = pair.get(1).cloned().unwrap_or(ScriptValue::Undefined);
+                    self.map_set(map_id, k, v)?;
+                }
+            }
+        }
+        Ok(make_map_object(map_id))
+    }
+
+    fn construct_set(&mut self, args: &[ScriptValue]) -> Result<ScriptValue, LumenError> {
+        self.alloc_heap(48)?;
+        let set_id = self.sets.len();
+        self.sets.push(Vec::new());
+        if let Some(init) = args.first() {
+            if !matches!(init, ScriptValue::Undefined | ScriptValue::Null) {
+                let items = self.extract_iterable_items(init)?;
+                for item in items {
+                    self.set_add(set_id, item)?;
+                }
+            }
+        }
+        Ok(make_set_object(set_id))
+    }
+
+    fn trigger_abort(
+        &mut self,
+        doc: &mut Document,
+        sig_id: usize,
+        reason: Option<ScriptValue>,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<(), EvalAbort> {
+        let listeners = {
+            let Some(sig) = self.abort_signals.get_mut(sig_id) else {
+                return Ok(());
+            };
+            if sig.aborted {
+                return Ok(());
+            }
+            sig.aborted = true;
+            sig.reason = match reason {
+                Some(r) if !matches!(r, ScriptValue::Undefined) => r,
+                _ => ScriptValue::String("AbortError: The operation was aborted".to_string()),
+            };
+            sig.listeners.clone()
+        };
+
+        let signal_obj = make_abort_signal_object(sig_id);
+        for fn_id in listeners {
+            self.step_fuel(fuel)?;
+            let ev_obj = ScriptValue::Object(vec![
+                ("type".to_string(), ScriptValue::String("abort".to_string())),
+                ("target".to_string(), signal_obj.clone()),
+                ("currentTarget".to_string(), signal_obj.clone()),
+            ]);
+            let _ = self.call_user_fn(
+                doc,
+                fn_id,
+                vec![ev_obj],
+                fuel,
+                call_depth,
+                event_state.as_deref_mut(),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn dispatch_script_event(
+        &mut self,
+        doc: &mut Document,
+        target: NodeId,
+        args: &[ScriptValue],
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        let Some(ev_val) = args.first() else {
+            return Err(EvalAbort::Lumen(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "SCRIPT_TYPE_ERROR",
+                "dispatchEvent expects an Event argument",
+            )));
+        };
+        let ScriptValue::Object(ev_pairs) = ev_val else {
+            return Err(EvalAbort::Lumen(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "SCRIPT_TYPE_ERROR",
+                "dispatchEvent argument must be an Event object",
+            )));
+        };
+        if host_object_tag(ev_pairs) != Some("script_event") {
+            return Err(EvalAbort::Lumen(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "SCRIPT_TYPE_ERROR",
+                "dispatchEvent argument must be an Event object",
+            )));
+        }
+        let Some(ev_id) = host_usize_field(ev_pairs, "__lumen_event_id") else {
+            return Err(EvalAbort::Lumen(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "SCRIPT_TYPE_ERROR",
+                "invalid Event handle",
+            )));
+        };
+
+        let (event_type, bubbles) = {
+            let Some(ev) = self.script_events.get_mut(ev_id) else {
+                return Ok(ScriptValue::Bool(true));
+            };
+            ev.target = Some(target);
+            ev.current_target = None;
+            ev.propagation_stopped = false;
+            (ev.event_type.to_ascii_lowercase(), ev.bubbles)
+        };
+
+        let mut path = Vec::new();
+        if bubbles {
+            let mut cursor = Some(target);
+            let max_ancestors = doc.node_count();
+            for _ in 0..=max_ancestors {
+                let Some(cid) = cursor else {
+                    break;
+                };
+                path.push(cid);
+                cursor = doc.node(cid).and_then(|n| n.parent);
+            }
+        } else {
+            path.push(target);
+        }
+
+        let ev_obj = make_script_event_object(ev_id);
+        for current_target in path {
+            if self
+                .script_events
+                .get(ev_id)
+                .is_some_and(|e| e.propagation_stopped)
+            {
+                break;
+            }
+            if let Some(ev) = self.script_events.get_mut(ev_id) {
+                ev.current_target = Some(current_target);
+            }
+            let matching_fns: Vec<usize> = self
+                .listeners
+                .iter()
+                .filter(|l| l.node_id == current_target && l.event_type == event_type)
+                .map(|l| l.fn_id)
+                .collect();
+
+            for fn_id in matching_fns {
+                if self
+                    .script_events
+                    .get(ev_id)
+                    .is_some_and(|e| e.propagation_stopped)
+                {
+                    break;
+                }
+                self.step_fuel(fuel)?;
+                let _ = self.call_user_fn(
+                    doc,
+                    fn_id,
+                    vec![ev_obj.clone()],
+                    fuel,
+                    call_depth,
+                    event_state.as_deref_mut(),
+                )?;
+            }
+        }
+
+        if let Some(ev) = self.script_events.get_mut(ev_id) {
+            ev.current_target = None;
+        }
+        let mut micro_budget =
+            BudgetCounter::new(LimitKind::Microtasks, self.limits.max_microtasks);
+        let _ = self.drain_microtasks_and_observers(doc, fuel, &mut micro_budget, event_state)?;
+
+        let default_prevented = self
+            .script_events
+            .get(ev_id)
+            .is_some_and(|e| e.default_prevented);
+        Ok(ScriptValue::Bool(!default_prevented))
     }
     fn builtin_set_timeout(&mut self, args: &[ScriptValue]) -> Result<ScriptValue, LumenError> {
         let Some(ScriptValue::Function(fn_id)) = args.first() else {
@@ -3526,6 +5228,16 @@ fn compare_le(left: &ScriptValue, right: &ScriptValue) -> bool {
         (ScriptValue::String(a), ScriptValue::String(b)) => a <= b,
         _ => left.to_number() <= right.to_number(),
     }
+}
+
+fn same_value_zero(left: &ScriptValue, right: &ScriptValue) -> bool {
+    if let (ScriptValue::Number(a), ScriptValue::Number(b)) = (left, right) {
+        if a.is_nan() && b.is_nan() {
+            return true;
+        }
+        return a == b;
+    }
+    strict_eq(left, right)
 }
 
 fn strict_eq(left: &ScriptValue, right: &ScriptValue) -> bool {

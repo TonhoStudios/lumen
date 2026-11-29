@@ -50,6 +50,66 @@ impl CancellationToken {
     }
 }
 
+/// HTTP/1.1 request methods supported by [`HttpClient`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HttpMethod {
+    #[default]
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Head,
+    Options,
+}
+
+impl HttpMethod {
+    /// Returns the uppercase wire token for this HTTP method.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
+            Self::Head => "HEAD",
+            Self::Options => "OPTIONS",
+        }
+    }
+
+    /// Parses an ASCII case-insensitive HTTP method token.
+    #[must_use]
+    pub fn from_str_ci(s: &str) -> Option<Self> {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("GET") {
+            Some(Self::Get)
+        } else if trimmed.eq_ignore_ascii_case("POST") {
+            Some(Self::Post)
+        } else if trimmed.eq_ignore_ascii_case("PUT") {
+            Some(Self::Put)
+        } else if trimmed.eq_ignore_ascii_case("PATCH") {
+            Some(Self::Patch)
+        } else if trimmed.eq_ignore_ascii_case("DELETE") {
+            Some(Self::Delete)
+        } else if trimmed.eq_ignore_ascii_case("HEAD") {
+            Some(Self::Head)
+        } else if trimmed.eq_ignore_ascii_case("OPTIONS") {
+            Some(Self::Options)
+        } else {
+            None
+        }
+    }
+}
+
+/// Request method, headers, and optional body for [`HttpClient::request`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HttpRequestOptions {
+    pub method: HttpMethod,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+}
+
 /// Decoded HTTP/1.1 response returned by [`HttpClient`] and response parsers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpResponse {
@@ -106,6 +166,129 @@ pub fn validate_cors_access(
     ))
 }
 
+/// Returns `true` if a cross-origin request with `method` and `headers` requires a CORS preflight (`OPTIONS`).
+#[must_use]
+pub fn requires_cors_preflight(method: HttpMethod, headers: &[(String, String)]) -> bool {
+    let is_simple_method = matches!(
+        method,
+        HttpMethod::Get | HttpMethod::Head | HttpMethod::Post
+    );
+    if !is_simple_method {
+        return true;
+    }
+    headers
+        .iter()
+        .any(|(name, value)| !is_cors_safelisted_header(name, value))
+}
+
+fn is_cors_safelisted_header(name: &str, value: &str) -> bool {
+    if name.eq_ignore_ascii_case("accept")
+        || name.eq_ignore_ascii_case("accept-language")
+        || name.eq_ignore_ascii_case("content-language")
+    {
+        return true;
+    }
+    if name.eq_ignore_ascii_case("content-type") {
+        let media_type = value.split(';').next().unwrap_or("").trim();
+        return media_type.eq_ignore_ascii_case("application/x-www-form-urlencoded")
+            || media_type.eq_ignore_ascii_case("multipart/form-data")
+            || media_type.eq_ignore_ascii_case("text/plain");
+    }
+    false
+}
+
+/// Validates a CORS preflight (`OPTIONS`) response for `document_origin`, `requested_method`,
+/// and `requested_headers`.
+pub fn validate_cors_preflight(
+    document_origin: &str,
+    requested_method: HttpMethod,
+    requested_headers: &[(String, String)],
+    preflight_response: &HttpResponse,
+) -> Result<(), LumenError> {
+    if !(200..300).contains(&preflight_response.status) {
+        return Err(record(
+            ErrorTier::Medium,
+            Subsystem::Net,
+            "CORS_PREFLIGHT_DENIED",
+            format!(
+                "CORS preflight failed with HTTP status {}",
+                preflight_response.status
+            ),
+        ));
+    }
+
+    let doc_origin = document_origin.trim();
+    let origin_allowed = preflight_response
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("access-control-allow-origin"))
+        .any(|(_, v)| {
+            let trimmed = v.trim();
+            trimmed == "*"
+                || (!doc_origin.is_empty() && doc_origin != "null" && trimmed == doc_origin)
+        });
+    if !origin_allowed {
+        return Err(record(
+            ErrorTier::Medium,
+            Subsystem::Net,
+            "CORS_PREFLIGHT_DENIED",
+            "CORS preflight response missing matching Access-Control-Allow-Origin",
+        ));
+    }
+
+    let method_str = requested_method.as_str();
+    let method_allowed =
+        header_token_list(&preflight_response.headers, "access-control-allow-methods")
+            .any(|token| token == "*" || token.eq_ignore_ascii_case(method_str));
+    if !method_allowed {
+        return Err(record(
+            ErrorTier::Medium,
+            Subsystem::Net,
+            "CORS_PREFLIGHT_DENIED",
+            format!("CORS preflight denied requested method {method_str}"),
+        ));
+    }
+
+    let non_simple_headers: Vec<&str> = requested_headers
+        .iter()
+        .filter(|(name, value)| !is_cors_safelisted_header(name, value))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    if !non_simple_headers.is_empty() {
+        let allowed_headers: Vec<&str> =
+            header_token_list(&preflight_response.headers, "access-control-allow-headers")
+                .collect();
+        let wildcard = allowed_headers.contains(&"*");
+        if !wildcard {
+            for req_name in non_simple_headers {
+                if !allowed_headers
+                    .iter()
+                    .any(|allowed| allowed.eq_ignore_ascii_case(req_name))
+                {
+                    return Err(record(
+                        ErrorTier::Medium,
+                        Subsystem::Net,
+                        "CORS_PREFLIGHT_DENIED",
+                        "CORS preflight denied requested non-simple header",
+                    ));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn header_token_list<'a>(
+    headers: &'a [(String, String)],
+    header_name: &'static str,
+) -> impl Iterator<Item = &'a str> {
+    headers
+        .iter()
+        .filter(move |(k, _)| k.eq_ignore_ascii_case(header_name))
+        .flat_map(|(_, v)| v.split(',').map(str::trim).filter(|s| !s.is_empty()))
+}
+
 /// Bounded HTTP/1.1 + fail-closed HTTPS client enforcing [`ResourceLimits`].
 #[derive(Debug, Clone)]
 pub struct HttpClient {
@@ -147,7 +330,35 @@ impl HttpClient {
         url: &ParsedUrl,
         cancel: Option<&CancellationToken>,
     ) -> Result<HttpResponse, LumenError> {
+        self.request_parsed(url, &HttpRequestOptions::default(), cancel)
+    }
+
+    /// Executes an HTTP or HTTPS request configured by `opts` while enforcing [`ResourceLimits`],
+    /// header injection checks, and optional cancellation.
+    pub fn request(
+        &self,
+        url: &str,
+        opts: &HttpRequestOptions,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<HttpResponse, LumenError> {
+        check_cancelled(cancel)?;
+        validate_request_options(opts, &self.limits)?;
+        let parsed = ParsedUrl::parse(url, &self.limits)?;
+        self.request_parsed(&parsed, opts, cancel)
+    }
+
+    /// Executes an already-parsed HTTP or HTTPS request configured by `opts`.
+    pub fn request_parsed(
+        &self,
+        url: &ParsedUrl,
+        opts: &HttpRequestOptions,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<HttpResponse, LumenError> {
+        check_cancelled(cancel)?;
+        validate_request_options(opts, &self.limits)?;
+
         let mut current_url = url.clone();
+        let mut current_opts = opts.clone();
         let mut redirects_followed = 0usize;
 
         loop {
@@ -160,9 +371,9 @@ impl HttpClient {
                 ));
             }
 
-            match self.fetch_once(&current_url, cancel)? {
+            match self.fetch_once(&current_url, &current_opts, cancel)? {
                 FetchOutcome::Complete(resp) => return Ok(resp),
-                FetchOutcome::Redirect(location) => {
+                FetchOutcome::Redirect { status, location } => {
                     if redirects_followed >= self.limits.max_redirects {
                         return Err(limit_error(
                             LimitKind::HttpRedirects,
@@ -172,6 +383,15 @@ impl HttpClient {
                     }
                     let next_url = current_url.resolve(&location, &self.limits)?;
                     current_url.validate_redirect_target(&next_url)?;
+                    if status == 303
+                        || (matches!(status, 301 | 302) && current_opts.method == HttpMethod::Post)
+                    {
+                        current_opts.method = HttpMethod::Get;
+                        current_opts.body = None;
+                        current_opts
+                            .headers
+                            .retain(|(name, _)| !name.eq_ignore_ascii_case("content-type"));
+                    }
                     current_url = next_url;
                     redirects_followed += 1;
                 }
@@ -182,6 +402,7 @@ impl HttpClient {
     fn fetch_once(
         &self,
         url: &ParsedUrl,
+        opts: &HttpRequestOptions,
         cancel: Option<&CancellationToken>,
     ) -> Result<FetchOutcome, LumenError> {
         let stream = connect_tcp_bounded(url, &self.limits, cancel)?;
@@ -193,11 +414,11 @@ impl HttpClient {
         let _ = stream.set_write_timeout(Some(initial_io_timeout));
 
         match url.scheme() {
-            UrlScheme::Http => self.execute_http_exchange(stream, url, deadline, cancel),
+            UrlScheme::Http => self.execute_http_exchange(stream, url, opts, deadline, cancel),
             UrlScheme::Https => {
                 let tls_stream = connect_tls(stream, url.host())?;
                 check_cancelled(cancel)?;
-                self.execute_http_exchange(tls_stream, url, deadline, cancel)
+                self.execute_http_exchange(tls_stream, url, opts, deadline, cancel)
             }
             UrlScheme::File => Err(net_error(
                 ErrorTier::Medium,
@@ -211,10 +432,11 @@ impl HttpClient {
         &self,
         mut stream: S,
         url: &ParsedUrl,
+        opts: &HttpRequestOptions,
         deadline: Instant,
         cancel: Option<&CancellationToken>,
     ) -> Result<FetchOutcome, LumenError> {
-        write_http_get_request(&mut stream, url, deadline, cancel)?;
+        write_http_request(&mut stream, url, opts, deadline, cancel)?;
 
         let mut timed = TimedCancelStream {
             inner: stream,
@@ -232,19 +454,28 @@ impl HttpClient {
                         "HTTP redirect response has empty Location header",
                     ));
                 }
-                return Ok(FetchOutcome::Redirect(location.to_string()));
+                return Ok(FetchOutcome::Redirect {
+                    status: head.status,
+                    location: location.to_string(),
+                });
             }
         }
 
-        let response =
-            finish_http_response_body(&mut timed, url.clone(), head, &self.limits, cancel)?;
+        let response = finish_http_response_body_with_method(
+            &mut timed,
+            url.clone(),
+            head,
+            opts.method,
+            &self.limits,
+            cancel,
+        )?;
         Ok(FetchOutcome::Complete(response))
     }
 }
 
 enum FetchOutcome {
     Complete(HttpResponse),
-    Redirect(String),
+    Redirect { status: u16, location: String },
 }
 
 /// Parses a complete bounded HTTP/1.1 response from an arbitrary [`Read`] stream.
@@ -638,12 +869,85 @@ fn connect_tcp_bounded(
     ))
 }
 
-fn write_http_get_request<S: Write + TimeoutControl>(
+fn validate_request_options(
+    opts: &HttpRequestOptions,
+    limits: &ResourceLimits,
+) -> Result<(), LumenError> {
+    check_limit(
+        LimitKind::HttpHeaders,
+        opts.headers.len(),
+        limits.max_http_headers,
+    )
+    .map_err(|violation| {
+        record(
+            ErrorTier::Medium,
+            Subsystem::Net,
+            violation.kind.as_str(),
+            violation.to_string(),
+        )
+    })?;
+
+    let mut total_header_bytes = 0usize;
+    for (name, value) in &opts.headers {
+        if name.is_empty()
+            || !name.bytes().all(is_valid_header_name_byte)
+            || name.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+            || value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
+        {
+            return Err(record(
+                ErrorTier::High,
+                Subsystem::Net,
+                "INVALID_HTTP_HEADER",
+                "HTTP request header contains invalid characters or forbidden control bytes",
+            ));
+        }
+        total_header_bytes = total_header_bytes
+            .saturating_add(name.len())
+            .saturating_add(value.len());
+    }
+
+    check_limit(
+        LimitKind::HttpHeaderBytes,
+        total_header_bytes,
+        limits.max_http_header_bytes,
+    )
+    .map_err(|violation| {
+        record(
+            ErrorTier::Medium,
+            Subsystem::Net,
+            violation.kind.as_str(),
+            violation.to_string(),
+        )
+    })?;
+
+    if let Some(body) = &opts.body {
+        check_limit(
+            LimitKind::HttpBodyBytes,
+            body.len(),
+            limits.max_http_body_bytes,
+        )
+        .map_err(|violation| {
+            record(
+                ErrorTier::Medium,
+                Subsystem::Net,
+                violation.kind.as_str(),
+                violation.to_string(),
+            )
+        })?;
+    }
+
+    Ok(())
+}
+
+fn write_http_request<S: Write + TimeoutControl>(
     stream: &mut S,
     url: &ParsedUrl,
+    opts: &HttpRequestOptions,
     deadline: Instant,
     cancel: Option<&CancellationToken>,
 ) -> Result<(), LumenError> {
+    use std::fmt::Write as _;
+
     check_cancelled(cancel)?;
     let now = Instant::now();
     if now >= deadline {
@@ -658,15 +962,57 @@ fn write_http_get_request<S: Write + TimeoutControl>(
         .max(Duration::from_millis(1));
     stream.set_io_timeouts(None, Some(remaining));
 
-    let request = format!(
-        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: Lumen/0.3.0\r\nAccept: */*\r\nAccept-Encoding: gzip, deflate\r\nConnection: close\r\n\r\n",
+    let mut head = String::new();
+    let _ = write!(
+        head,
+        "{} {} HTTP/1.1\r\nHost: {}\r\n",
+        opts.method.as_str(),
         url.path_and_query(),
         url.http_host_header()
     );
+    if find_header(&opts.headers, "user-agent").is_none() {
+        head.push_str("User-Agent: Lumen/0.3.0\r\n");
+    }
+    if find_header(&opts.headers, "accept").is_none() {
+        head.push_str("Accept: */*\r\n");
+    }
+    if find_header(&opts.headers, "accept-encoding").is_none() {
+        head.push_str("Accept-Encoding: gzip, deflate\r\n");
+    }
+    if find_header(&opts.headers, "connection").is_none() {
+        head.push_str("Connection: close\r\n");
+    }
 
-    let write_res = stream
-        .write_all(request.as_bytes())
-        .and_then(|()| stream.flush());
+    for (name, value) in &opts.headers {
+        if name.eq_ignore_ascii_case("host")
+            || name.eq_ignore_ascii_case("content-length")
+            || name.eq_ignore_ascii_case("transfer-encoding")
+        {
+            continue;
+        }
+        let _ = write!(head, "{name}: {value}\r\n");
+    }
+
+    if let Some(body) = &opts.body {
+        let _ = write!(head, "Content-Length: {}\r\n", body.len());
+    }
+    head.push_str("\r\n");
+
+    let write_res = match &opts.body {
+        Some(body) if !body.is_empty() && body.len() <= 64 * 1024 => {
+            let mut packet = Vec::with_capacity(head.len() + body.len());
+            packet.extend_from_slice(head.as_bytes());
+            packet.extend_from_slice(body);
+            stream.write_all(&packet).and_then(|()| stream.flush())
+        }
+        Some(body) if !body.is_empty() => stream
+            .write_all(head.as_bytes())
+            .and_then(|()| stream.write_all(body))
+            .and_then(|()| stream.flush()),
+        _ => stream
+            .write_all(head.as_bytes())
+            .and_then(|()| stream.flush()),
+    };
     if let Err(err) = write_res {
         check_cancelled(cancel)?;
         if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
@@ -893,7 +1239,18 @@ fn finish_http_response_body<R: Read>(
     limits: &ResourceLimits,
     cancel: Option<&CancellationToken>,
 ) -> Result<HttpResponse, LumenError> {
-    let body_encoding = determine_body_framing(head.status, &head.headers, limits)?;
+    finish_http_response_body_with_method(reader, final_url, head, HttpMethod::Get, limits, cancel)
+}
+
+fn finish_http_response_body_with_method<R: Read>(
+    reader: &mut R,
+    final_url: ParsedUrl,
+    head: ParsedHead,
+    method: HttpMethod,
+    limits: &ResourceLimits,
+    cancel: Option<&CancellationToken>,
+) -> Result<HttpResponse, LumenError> {
+    let body_encoding = determine_body_framing(method, head.status, &head.headers, limits)?;
     let mut body_reader = BufferedBodyReader {
         buf: head.leftover,
         pos: 0,
@@ -933,11 +1290,13 @@ enum BodyFraming {
 }
 
 fn determine_body_framing(
+    method: HttpMethod,
     status: u16,
     headers: &[(String, String)],
     limits: &ResourceLimits,
 ) -> Result<BodyFraming, LumenError> {
-    if status == 204 || status == 304 || (100..=199).contains(&status) {
+    if method == HttpMethod::Head || status == 204 || status == 304 || (100..=199).contains(&status)
+    {
         return Ok(BodyFraming::Empty);
     }
 

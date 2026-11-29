@@ -1,0 +1,44 @@
+<!doctype html>
+<html>
+<head>
+  <style>
+    html, body { margin: 0; padding: 0; background-color: #ffffff; }
+    #rad {
+      width: 120px;
+      height: 80px;
+      background-image: radial-gradient(circle at 50% 50%, #ef4444 0%, #3b82f6 100%);
+    }
+    #contain-box {
+      position: relative;
+      width: 80px;
+      height: 80px;
+      margin-top: 10px;
+      background-color: #e2e8f0;
+    }
+    #contain-inner {
+      position: absolute;
+      left: 0;
+      top: 20px;
+      width: 80px;
+      height: 40px;
+    }
+    #c-left { position: absolute; left: 0; top: 0; width: 40px; height: 40px; background-color: #ef4444; }
+    #c-right { position: absolute; left: 40px; top: 0; width: 40px; height: 40px; background-color: #2563eb; }
+    #cover-box {
+      position: relative;
+      width: 40px;
+      height: 40px;
+      margin-top: 10px;
+    }
+    #v-left { position: absolute; left: 0; top: 0; width: 20px; height: 40px; background-color: #ef4444; }
+    #v-right { position: absolute; left: 20px; top: 0; width: 20px; height: 40px; background-color: #2563eb; }
+  </style>
+</head>
+<body>
+  <div id="rad"></div>
+  <div id="contain-box">
+    <div id="contain-inner"><div id="c-left"></div><div id="c-right"></div></div>
+  </div>
+  <div id="cover-box"><div id="v-left"></div><div id="v-right"></div></div>
+</body>
+</html>

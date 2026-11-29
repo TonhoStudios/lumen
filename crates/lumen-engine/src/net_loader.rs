@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use lumen_css::{parse_stylesheet_with_media, MediaContext};
 use lumen_dom::{Document, ScriptSource, StylesheetSource};
@@ -16,17 +16,18 @@ use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_html::parse_html;
 use lumen_image::decode_image;
 use lumen_ipc::{os_ipc_pair, HostToNet, IpcChannel, NetToHost, OsIpcChannel, OsIpcPair};
-use lumen_layout::{LayoutImage, ViewportScroll};
+use lumen_layout::{LayoutImage, LayoutInteractionState, ViewportScroll};
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 use lumen_net::{
-    validate_cors_access, CancellationToken, HttpClient, HttpResponse, ParsedUrl, UrlScheme,
+    requires_cors_preflight, validate_cors_access, validate_cors_preflight, CancellationToken,
+    CookieJar, HttpCache, HttpClient, HttpMethod, HttpRequestOptions, HttpResponse, ParsedUrl,
+    UrlScheme,
 };
-use lumen_script::{FetchResolver, ScriptFetchResponse};
+use lumen_script::{
+    CookieReadFn, CookieWriteFn, FetchResolver, ScriptFetchRequest, ScriptFetchResponse,
+};
 
-use crate::{
-    location_href_for_url, origin_for_url, render_document_pipeline_with_all_assets, RenderOptions,
-    RenderOutput,
-};
+use crate::{location_href_for_url, origin_for_url, RenderOptions, RenderOutput};
 
 struct LoadedSubresources {
     external_stylesheets: HashMap<String, String>,
@@ -68,10 +69,22 @@ pub fn render_url_to_png(url: &str, options: &RenderOptions) -> Result<RenderOut
     let parsed = ParsedUrl::parse(url, &options.limits)?;
     let mut request_id = 1u64;
     let cancel = CancellationToken::new();
-    let assets = load_assets_for_parsed_url(&parsed, None, &cancel, &mut request_id, options)?;
+    let cookie_jar = Arc::new(Mutex::new(CookieJar::new()));
+    let http_cache = Arc::new(Mutex::new(HttpCache::new()));
+    let assets = load_assets_for_parsed_url_with_cookies(
+        &parsed,
+        None,
+        &cancel,
+        &mut request_id,
+        options,
+        Some(&cookie_jar),
+    )?;
     let origin = origin_for_url(assets.base_url.as_ref());
     let location_href = location_href_for_url(assets.base_url.as_ref());
-    let (output, _doc) = render_document_pipeline_with_all_assets(
+    let css_state = lumen_css::InteractionState::default();
+    let layout_state = LayoutInteractionState::default();
+    let mut rasterizer = lumen_raster_cpu::CpuRasterizer::new();
+    let res = crate::render_document_pipeline_with_backend_and_storage_and_net(
         &assets.html,
         &assets.external_stylesheets,
         &assets.external_scripts,
@@ -79,20 +92,27 @@ pub fn render_url_to_png(url: &str, options: &RenderOptions) -> Result<RenderOut
         &assets.web_fonts,
         &assets.subresource_warnings,
         ViewportScroll::default(),
+        &css_state,
+        &layout_state,
         Some(origin.as_str()),
         Some(location_href),
+        None,
+        Some(cookie_jar),
+        Some(http_cache),
         options,
         true,
+        &mut rasterizer,
     )?;
-    Ok(output)
+    Ok(res.output)
 }
 
-pub(crate) fn load_assets_for_parsed_url(
+pub(crate) fn load_assets_for_parsed_url_with_cookies(
     url: &ParsedUrl,
     root_dir: Option<&Path>,
     cancel: &CancellationToken,
     next_request_id: &mut u64,
     options: &RenderOptions,
+    cookie_jar: Option<&Arc<Mutex<CookieJar>>>,
 ) -> Result<LoadedPageAssets, LumenError> {
     if cancel.is_cancelled() {
         return Err(record(
@@ -118,7 +138,24 @@ pub(crate) fn load_assets_for_parsed_url(
         }
         UrlScheme::Http | UrlScheme::Https => {
             let req_id = allocate_request_id(next_request_id);
-            let resp = fetch_url_via_ipc(req_id, url, Some(cancel), &options.limits)?;
+            let mut req_headers = Vec::new();
+            let now_ms = now_epoch_ms();
+            if let Some(jar_arc) = cookie_jar {
+                if let Ok(jar) = jar_arc.lock() {
+                    if let Some(cookie_hdr) = jar.request_cookie_header(url, false, now_ms) {
+                        req_headers.push(("Cookie".to_string(), cookie_hdr));
+                    }
+                }
+            }
+            let resp = fetch_request_via_ipc(
+                req_id,
+                url,
+                HttpMethod::Get,
+                &req_headers,
+                None,
+                Some(cancel),
+                &options.limits,
+            )?;
             if resp.status >= 400 {
                 return Err(record(
                     ErrorTier::Medium,
@@ -140,10 +177,36 @@ pub(crate) fn load_assets_for_parsed_url(
                 ));
             }
 
+            let mut cookie_warnings = Vec::new();
+            if let Some(jar_arc) = cookie_jar {
+                if let Ok(mut jar) = jar_arc.lock() {
+                    let now_ms = now_epoch_ms();
+                    for (name, value) in &resp.headers {
+                        if name.eq_ignore_ascii_case("set-cookie") {
+                            if let Err(err) = jar.set_cookie_header(
+                                &resp.final_url,
+                                value,
+                                now_ms,
+                                &options.limits,
+                            ) {
+                                cookie_warnings.push(err);
+                            }
+                        }
+                    }
+                }
+            }
+
             let html = decode_utf8_html(&resp.body);
             let final_url = resp.final_url;
-            let loaded =
-                load_network_subresources(&html, &final_url, cancel, next_request_id, options)?;
+            let mut loaded = load_network_subresources(
+                &html,
+                &final_url,
+                cancel,
+                next_request_id,
+                options,
+                cookie_jar,
+            )?;
+            loaded.warnings.extend(cookie_warnings);
             let label = format_url_label(&final_url);
 
             Ok(LoadedPageAssets {
@@ -269,6 +332,12 @@ fn with_net_os_ipc_pair<T>(
     result
 }
 
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 /// Executes an HTTP/HTTPS fetch across `HostToNet` / `NetToHost` OS IPC framing, preserving
 /// cancellation propagation and per-chunk frame size bounds.
 pub(crate) fn fetch_url_via_ipc(
@@ -277,27 +346,76 @@ pub(crate) fn fetch_url_via_ipc(
     cancel: Option<&CancellationToken>,
     limits: &ResourceLimits,
 ) -> Result<HttpResponse, LumenError> {
+    fetch_request_via_ipc(request_id, url, HttpMethod::Get, &[], None, cancel, limits)
+}
+
+/// Executes a general HTTP/HTTPS request (`GET`, `POST`, `PUT`, `DELETE`, `OPTIONS`, `HEAD`,
+/// `PATCH`) with custom headers and optional body across `HostToNet` / `NetToHost` OS IPC framing.
+pub(crate) fn fetch_request_via_ipc(
+    request_id: u64,
+    url: &ParsedUrl,
+    method: HttpMethod,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    cancel: Option<&CancellationToken>,
+    limits: &ResourceLimits,
+) -> Result<HttpResponse, LumenError> {
     crate::sandbox::enforce_sandbox_network_access("HTTP/HTTPS network fetch")?;
     with_net_os_ipc_pair(*limits, |host, net| {
-        fetch_url_over_channel(host, net, request_id, url, cancel, limits)
+        fetch_request_over_channel(
+            host, net, request_id, url, method, headers, body, cancel, limits,
+        )
     })
 }
 
-fn fetch_url_over_channel(
+#[allow(clippy::too_many_arguments)]
+fn fetch_request_over_channel(
     host: &OsIpcChannel<HostToNet, NetToHost>,
     net: &OsIpcChannel<NetToHost, HostToNet>,
     request_id: u64,
     url: &ParsedUrl,
+    method: HttpMethod,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
     cancel: Option<&CancellationToken>,
     limits: &ResourceLimits,
 ) -> Result<HttpResponse, LumenError> {
-    host.send(&HostToNet::Fetch {
-        request_id,
-        url: url.as_str().to_string(),
-    })?;
+    if method == HttpMethod::Get && headers.is_empty() && body.is_none() {
+        host.send(&HostToNet::Fetch {
+            request_id,
+            url: url.as_str().to_string(),
+        })?;
+    } else {
+        host.send(&HostToNet::FetchRequest {
+            request_id,
+            url: url.as_str().to_string(),
+            method: method.as_str().to_string(),
+            headers: headers.to_vec(),
+            body: body.map(<[u8]>::to_vec),
+        })?;
+    }
 
-    let (req_id, req_url_str) = match net.recv()? {
-        HostToNet::Fetch { request_id, url } => (request_id, url),
+    let (req_id, req_url_str, req_method, req_headers, req_body) = match net.recv()? {
+        HostToNet::Fetch { request_id, url } => {
+            (request_id, url, HttpMethod::Get, Vec::new(), None)
+        }
+        HostToNet::FetchRequest {
+            request_id,
+            url,
+            method,
+            headers,
+            body,
+        } => {
+            let parsed_method = HttpMethod::from_str_ci(&method).ok_or_else(|| {
+                record(
+                    ErrorTier::Medium,
+                    Subsystem::Net,
+                    "UNSUPPORTED_HTTP_METHOD",
+                    format!("unsupported HTTP method in IPC fetch: {method}"),
+                )
+            })?;
+            (request_id, url, parsed_method, headers, body)
+        }
         HostToNet::CancelFetch { .. } => {
             return Err(record(
                 ErrorTier::Medium,
@@ -328,7 +446,12 @@ fn fetch_url_over_channel(
     }
 
     let parsed = ParsedUrl::parse(&req_url_str, limits)?;
-    let response = match HttpClient::new(*limits).get_parsed(&parsed, cancel) {
+    let req_opts = HttpRequestOptions {
+        method: req_method,
+        headers: req_headers,
+        body: req_body,
+    };
+    let response = match HttpClient::new(*limits).request(parsed.as_str(), &req_opts, cancel) {
         Ok(resp) => resp,
         Err(err) => {
             let _ = net.send(&NetToHost::FetchError {
@@ -433,36 +556,90 @@ fn fetch_url_over_channel(
     }
 }
 
-pub(crate) fn live_cors_fetch_via_ipc(
-    request_id: u64,
-    document_origin: &str,
-    target_url: &ParsedUrl,
-    cancel: Option<&CancellationToken>,
-    limits: &ResourceLimits,
-) -> Result<ScriptFetchResponse, LumenError> {
-    crate::sandbox::enforce_sandbox_network_access("fetch() HTTP/HTTPS network request")?;
-    let resp = fetch_url_via_ipc(request_id, target_url, cancel, limits)?;
-    validate_cors_access(document_origin, &resp)?;
-    Ok(ScriptFetchResponse {
-        status: resp.status,
-        headers: resp.headers,
-        body: decode_utf8_html(&resp.body),
-    })
+fn is_cors_safelisted_request_header(name: &str, value: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "accept" | "accept-language" | "content-language" => true,
+        "content-type" => {
+            let mime = value
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            matches!(
+                mime.as_str(),
+                "application/x-www-form-urlencoded" | "multipart/form-data" | "text/plain"
+            )
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn build_cookie_bridge(
+    base_url_str: String,
+    limits: ResourceLimits,
+    cookie_jar: Arc<Mutex<CookieJar>>,
+) -> (CookieReadFn, CookieWriteFn) {
+    let read_url = base_url_str.clone();
+    let read_jar = Arc::clone(&cookie_jar);
+    let reader: CookieReadFn = Arc::new(move |doc_url: &str| {
+        let effective = if has_http_scheme(doc_url) {
+            doc_url
+        } else {
+            read_url.as_str()
+        };
+        let Ok(url) = ParsedUrl::parse(effective, &limits) else {
+            return String::new();
+        };
+        let Ok(jar) = read_jar.lock() else {
+            return String::new();
+        };
+        jar.document_cookie_string(&url, now_epoch_ms())
+    });
+
+    let write_url = base_url_str;
+    let write_jar = cookie_jar;
+    let writer: CookieWriteFn = Arc::new(move |doc_url: &str, cookie_str: &str| {
+        let effective = if has_http_scheme(doc_url) {
+            doc_url
+        } else {
+            write_url.as_str()
+        };
+        let url = ParsedUrl::parse(effective, &limits)?;
+        let mut jar = write_jar.lock().map_err(|_| {
+            record(
+                ErrorTier::High,
+                Subsystem::Net,
+                "COOKIE_JAR_POISONED",
+                "cookie jar mutex poisoned",
+            )
+        })?;
+        jar.set_document_cookie(&url, cookie_str, now_epoch_ms(), &limits)
+    });
+
+    (reader, writer)
 }
 
 pub(crate) fn build_fetch_resolver(
     default_origin: String,
     base_url_str: String,
     limits: ResourceLimits,
+    cookie_jar: Arc<Mutex<CookieJar>>,
+    http_cache: Arc<Mutex<HttpCache>>,
 ) -> FetchResolver {
     let req_seq = Arc::new(AtomicU64::new(10_000));
-    Arc::new(move |doc_origin: &str, raw_url: &str| {
+    Arc::new(move |doc_origin: &str, req: &ScriptFetchRequest| {
         crate::sandbox::enforce_sandbox_network_access("script fetch() network request")?;
-        let trimmed = raw_url.trim();
+        let trimmed = req.url.trim();
+        let base_parsed = if has_http_scheme(&base_url_str) {
+            Some(ParsedUrl::parse(&base_url_str, &limits)?)
+        } else {
+            None
+        };
         let target = if has_http_scheme(trimmed) {
             ParsedUrl::parse(trimmed, &limits)?
-        } else if has_http_scheme(&base_url_str) {
-            let base = ParsedUrl::parse(&base_url_str, &limits)?;
+        } else if let Some(base) = base_parsed.as_ref() {
             base.resolve(trimmed, &limits)?
         } else {
             return Err(record(
@@ -477,8 +654,147 @@ pub(crate) fn build_fetch_resolver(
         } else {
             doc_origin
         };
+        let method = HttpMethod::from_str_ci(&req.method).ok_or_else(|| {
+            record(
+                ErrorTier::Medium,
+                Subsystem::Net,
+                "UNSUPPORTED_HTTP_METHOD",
+                format!("unsupported fetch() HTTP method: {}", req.method),
+            )
+        })?;
+        let is_cacheable_get = method == HttpMethod::Get
+            && !req.headers.iter().any(|(k, v)| {
+                k.eq_ignore_ascii_case("if-none-match")
+                    || k.eq_ignore_ascii_case("if-modified-since")
+                    || (k.eq_ignore_ascii_case("cache-control")
+                        && (v.to_ascii_lowercase().contains("no-store")
+                            || v.to_ascii_lowercase().contains("no-cache")))
+            });
+
+        let now_ms = now_epoch_ms();
+        if is_cacheable_get {
+            let cached_opt = http_cache
+                .lock()
+                .ok()
+                .and_then(|cache| cache.lookup_fresh(target.as_str(), now_ms).cloned());
+            if let Some(cached_resp) = cached_opt {
+                validate_cors_access(effective_origin, &cached_resp)?;
+                return Ok(ScriptFetchResponse {
+                    status: cached_resp.status,
+                    headers: cached_resp.headers,
+                    body: decode_utf8_html(&cached_resp.body),
+                });
+            }
+        }
+
+        let target_origin = target.origin_string();
+        let cross_origin = target_origin != effective_origin;
+
+        if cross_origin && requires_cors_preflight(method, &req.headers) {
+            let preflight_id = req_seq.fetch_add(1, Ordering::Relaxed);
+            let mut preflight_headers = vec![
+                ("Origin".to_string(), effective_origin.to_string()),
+                (
+                    "Access-Control-Request-Method".to_string(),
+                    method.as_str().to_string(),
+                ),
+            ];
+            let req_hdr_names: Vec<String> = req
+                .headers
+                .iter()
+                .filter(|(k, v)| !is_cors_safelisted_request_header(k, v))
+                .map(|(k, _)| k.trim().to_ascii_lowercase())
+                .filter(|k| !k.is_empty())
+                .collect();
+            if !req_hdr_names.is_empty() {
+                preflight_headers.push((
+                    "Access-Control-Request-Headers".to_string(),
+                    req_hdr_names.join(", "),
+                ));
+            }
+            let preflight_resp = fetch_request_via_ipc(
+                preflight_id,
+                &target,
+                HttpMethod::Options,
+                &preflight_headers,
+                None,
+                None,
+                &limits,
+            )?;
+            validate_cors_preflight(effective_origin, method, &req.headers, &preflight_resp)?;
+        }
+
+        let mut outgoing_headers = req.headers.clone();
+        if is_cacheable_get
+            && !outgoing_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("if-none-match"))
+        {
+            if let Ok(cache) = http_cache.lock() {
+                if let Some(etag) = cache.etag_for(target.as_str()) {
+                    outgoing_headers.push(("If-None-Match".to_string(), etag.to_string()));
+                }
+            }
+        }
+        if !outgoing_headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+        {
+            if let Ok(jar) = cookie_jar.lock() {
+                if let Some(cookie_hdr) = jar.request_cookie_header(&target, cross_origin, now_ms) {
+                    outgoing_headers.push(("Cookie".to_string(), cookie_hdr));
+                }
+            }
+        }
+        if (cross_origin || method != HttpMethod::Get)
+            && !outgoing_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("origin"))
+        {
+            outgoing_headers.push(("Origin".to_string(), effective_origin.to_string()));
+        }
+
         let req_id = req_seq.fetch_add(1, Ordering::Relaxed);
-        live_cors_fetch_via_ipc(req_id, effective_origin, &target, None, &limits)
+        let mut resp = fetch_request_via_ipc(
+            req_id,
+            &target,
+            method,
+            &outgoing_headers,
+            req.body.as_deref().map(str::as_bytes),
+            None,
+            &limits,
+        )?;
+
+        if is_cacheable_get && resp.status == 304 {
+            let revalidated_opt = http_cache.lock().ok().and_then(|mut cache| {
+                cache.revalidate_not_modified(target.as_str(), &resp, now_ms, &limits)
+            });
+            if let Some(revalidated) = revalidated_opt {
+                resp = revalidated;
+            }
+        }
+
+        validate_cors_access(effective_origin, &resp)?;
+
+        if let Ok(mut jar) = cookie_jar.lock() {
+            for (name, value) in &resp.headers {
+                if name.eq_ignore_ascii_case("set-cookie") {
+                    let _ = jar.set_cookie_header(&resp.final_url, value, now_ms, &limits);
+                }
+            }
+        }
+
+        if is_cacheable_get && (200..300).contains(&resp.status) {
+            if let Ok(mut cache) = http_cache.lock() {
+                let _ = cache.store(target.as_str(), resp.clone(), now_ms, &limits);
+            }
+        }
+
+        Ok(ScriptFetchResponse {
+            status: resp.status,
+            headers: resp.headers,
+            body: decode_utf8_html(&resp.body),
+        })
     })
 }
 
@@ -527,6 +843,7 @@ fn fetch_limited_network_bytes(
     cancel: &CancellationToken,
     next_request_id: &mut u64,
     options: &RenderOptions,
+    cookie_jar: Option<&Arc<Mutex<CookieJar>>>,
     warnings: &mut Vec<LumenError>,
 ) -> Result<Option<Vec<u8>>, LumenError> {
     let target = match base_url.resolve(raw_ref, &options.limits) {
@@ -543,8 +860,48 @@ fn fetch_limited_network_bytes(
         return Ok(None);
     }
     let req_id = allocate_request_id(next_request_id);
-    match fetch_url_via_ipc(req_id, &target, Some(cancel), &options.limits) {
+    let mut req_headers = Vec::new();
+    let now_ms = now_epoch_ms();
+    let is_cross_site = target.origin_string() != base_url.origin_string();
+    if let Some(jar_arc) = cookie_jar {
+        if let Ok(jar) = jar_arc.lock() {
+            if let Some(cookie_hdr) = jar.request_cookie_header(&target, is_cross_site, now_ms) {
+                req_headers.push(("Cookie".to_string(), cookie_hdr));
+            }
+        }
+    }
+    let res = if req_headers.is_empty() {
+        fetch_url_via_ipc(req_id, &target, Some(cancel), &options.limits)
+    } else {
+        fetch_request_via_ipc(
+            req_id,
+            &target,
+            HttpMethod::Get,
+            &req_headers,
+            None,
+            Some(cancel),
+            &options.limits,
+        )
+    };
+    match res {
         Ok(resp) => {
+            if let Some(jar_arc) = cookie_jar {
+                if let Ok(mut jar) = jar_arc.lock() {
+                    let now_ms = now_epoch_ms();
+                    for (name, value) in &resp.headers {
+                        if name.eq_ignore_ascii_case("set-cookie") {
+                            if let Err(err) = jar.set_cookie_header(
+                                &resp.final_url,
+                                value,
+                                now_ms,
+                                &options.limits,
+                            ) {
+                                warnings.push(err);
+                            }
+                        }
+                    }
+                }
+            }
             if !(200..300).contains(&resp.status) {
                 warnings.push(record(
                     ErrorTier::Medium,
@@ -661,6 +1018,7 @@ fn load_network_subresources(
     cancel: &CancellationToken,
     next_request_id: &mut u64,
     options: &RenderOptions,
+    cookie_jar: Option<&Arc<Mutex<CookieJar>>>,
 ) -> Result<LoadedSubresources, LumenError> {
     let mut loaded = LoadedSubresources::new();
     let Ok(parsed) = parse_html(html, &options.limits) else {
@@ -701,6 +1059,7 @@ fn load_network_subresources(
             cancel,
             next_request_id,
             options,
+            cookie_jar,
             &mut loaded.warnings,
         )? {
             loaded
@@ -747,6 +1106,7 @@ fn load_network_subresources(
             cancel,
             next_request_id,
             options,
+            cookie_jar,
             &mut loaded.warnings,
         )? {
             loaded
@@ -793,6 +1153,7 @@ fn load_network_subresources(
             cancel,
             next_request_id,
             options,
+            cookie_jar,
             &mut loaded.warnings,
         )? {
             loaded.web_fonts.insert(src, bytes);
@@ -843,6 +1204,7 @@ fn load_network_subresources(
             cancel,
             next_request_id,
             options,
+            cookie_jar,
             &mut loaded.warnings,
         )? {
             match decode_image(&bytes, &options.limits) {

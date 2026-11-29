@@ -1,0 +1,31 @@
+<!doctype html>
+<html>
+<head>
+  <style>
+    html, body { margin: 0; padding: 0; background-color: #ffffff; }
+    #cookie-box { width: 40px; height: 24px; background-color: #dc2626; }
+  </style>
+</head>
+<body>
+  <div id="host"><span id="child"></span></div>
+  <div id="cookie-box"></div>
+  <script>
+    const host = document.getElementById("host");
+    host.innerHTML = '<div id="in" style="width:100px;height:30px;background-color:#2563eb;"></div><script>window.__xss = 1;<\/script>';
+    let eventOk = false;
+    host.addEventListener("lumen:ready", (e) => {
+      if (e.detail && e.detail.ok === true && window.__xss === undefined) {
+        eventOk = true;
+      }
+    });
+    const inner = document.getElementById("in");
+    inner.dispatchEvent(new CustomEvent("lumen:ready", { detail: { ok: true }, bubbles: true }));
+    document.cookie = "mode=ok; path=/";
+    if (eventOk && document.cookie.includes("mode=ok")) {
+      const b = document.getElementById("cookie-box");
+      b.style.width = "120px";
+      b.style.backgroundColor = "#16a34a";
+    }
+  </script>
+</body>
+</html>

@@ -411,6 +411,17 @@ fn paint_box_chrome_and_clip(
         if let Some(ref grad) = paint.background_gradient {
             emit_linear_gradient_item(grad, border_rect, paint.border_radii, ctx.limits, list)?;
         }
+        if let Some(ref rg) = paint.background_radial_gradient {
+            emit_radial_gradient_item(
+                ctx,
+                rg,
+                geom.border_rect,
+                paint.border_radii,
+                eff_scroll_x,
+                eff_scroll_y,
+                list,
+            )?;
+        }
     }
 
     if box_in_viewport && paint.border_color.a > 0 && has_border(&paint.border_widths) {
@@ -476,11 +487,12 @@ fn paint_box_replaced_and_forms(
     if let Some(canvas_id) = paint.canvas_node {
         let doc = ctx.doc;
         if let Some(surface) = doc.canvas_surface(canvas_id) {
-            emit_raw_image_item(
+            emit_fitted_image_item(
                 ctx,
                 geom.content_rect,
                 state.eff_scroll_x,
                 state.eff_scroll_y,
+                paint.object_fit,
                 surface.width,
                 surface.height,
                 &surface.rgba_pixels,
@@ -492,6 +504,7 @@ fn paint_box_replaced_and_forms(
             ctx,
             svg_id,
             geom.content_rect,
+            paint.object_fit,
             state.eff_scroll_x,
             state.eff_scroll_y,
             list,
@@ -499,11 +512,12 @@ fn paint_box_replaced_and_forms(
     } else if let Some(ref src) = paint.image_src {
         let images = ctx.images;
         if let Some(img) = images.get(src) {
-            emit_raw_image_item(
+            emit_fitted_image_item(
                 ctx,
                 geom.content_rect,
                 state.eff_scroll_x,
                 state.eff_scroll_y,
+                paint.object_fit,
                 img.width,
                 img.height,
                 &img.rgba_pixels,
@@ -801,10 +815,14 @@ fn emit_form_control_chrome(
     if border_rect.width <= 0.0 || border_rect.height <= 0.0 {
         return Ok(());
     }
+    let radio_side = border_rect.width.min(border_rect.height);
     let default_radii = match fc.kind {
         FormControlKind::Checkbox { .. } => BorderRadii::uniform(2.0),
+        FormControlKind::Radio { .. } => BorderRadii::uniform(radio_side * 0.5),
         FormControlKind::Button => BorderRadii::uniform(4.0),
-        FormControlKind::TextInput | FormControlKind::TextArea => BorderRadii::uniform(3.0),
+        FormControlKind::TextInput | FormControlKind::TextArea | FormControlKind::Select => {
+            BorderRadii::uniform(3.0)
+        }
     };
     let radii = if has_radii(&paint.border_radii) {
         paint.border_radii
@@ -816,8 +834,10 @@ fn emit_form_control_chrome(
         let bg = match fc.kind {
             FormControlKind::Button => Color::rgba(226, 232, 240, 255),
             FormControlKind::Checkbox { .. }
+            | FormControlKind::Radio { .. }
             | FormControlKind::TextInput
-            | FormControlKind::TextArea => Color::WHITE,
+            | FormControlKind::TextArea
+            | FormControlKind::Select => Color::WHITE,
         };
         list.push_item(
             DisplayItem::FillRect {
@@ -831,7 +851,9 @@ fn emit_form_control_chrome(
 
     if !has_border(&paint.border_widths) {
         let border_col = match fc.kind {
-            FormControlKind::Checkbox { .. } => Color::rgba(100, 116, 139, 255),
+            FormControlKind::Checkbox { .. }
+            | FormControlKind::Radio { .. }
+            | FormControlKind::Select => Color::rgba(100, 116, 139, 255),
             FormControlKind::Button | FormControlKind::TextInput | FormControlKind::TextArea => {
                 Color::rgba(148, 163, 184, 255)
             }
@@ -847,25 +869,60 @@ fn emit_form_control_chrome(
         )?;
     }
 
-    if let FormControlKind::Checkbox { checked: true } = fc.kind {
-        let inset = (border_rect.width.min(border_rect.height) * 0.2).clamp(2.0, 4.0);
-        let inner_w = (border_rect.width - inset * 2.0).max(0.0);
-        let inner_h = (border_rect.height - inset * 2.0).max(0.0);
-        if inner_w > 0.0 && inner_h > 0.0 {
-            list.push_item(
-                DisplayItem::FillRect {
-                    rect: Rect::new(
-                        border_rect.x + inset,
-                        border_rect.y + inset,
-                        inner_w,
-                        inner_h,
-                    ),
-                    color: Color::rgba(2, 132, 199, 255),
-                    radii: BorderRadii::uniform(1.0),
-                },
-                limits,
-            )?;
+    match fc.kind {
+        FormControlKind::Checkbox { checked: true } => {
+            let inset = (radio_side * 0.2).clamp(2.0, 4.0);
+            let inner_w = (border_rect.width - inset * 2.0).max(0.0);
+            let inner_h = (border_rect.height - inset * 2.0).max(0.0);
+            if inner_w > 0.0 && inner_h > 0.0 {
+                list.push_item(
+                    DisplayItem::FillRect {
+                        rect: Rect::new(
+                            border_rect.x + inset,
+                            border_rect.y + inset,
+                            inner_w,
+                            inner_h,
+                        ),
+                        color: Color::rgba(2, 132, 199, 255),
+                        radii: BorderRadii::uniform(1.0),
+                    },
+                    limits,
+                )?;
+            }
         }
+        FormControlKind::Radio { checked: true } => {
+            let inset = (radio_side * 0.25).clamp(2.0, 4.0);
+            let dot_side = (radio_side - inset * 2.0).max(0.0);
+            if dot_side > 0.0 {
+                let dot_x = border_rect.x + (border_rect.width - dot_side) * 0.5;
+                let dot_y = border_rect.y + (border_rect.height - dot_side) * 0.5;
+                list.push_item(
+                    DisplayItem::FillRect {
+                        rect: Rect::new(dot_x, dot_y, dot_side, dot_side),
+                        color: Color::rgba(2, 132, 199, 255),
+                        radii: BorderRadii::uniform(dot_side * 0.5),
+                    },
+                    limits,
+                )?;
+            }
+        }
+        FormControlKind::Select if border_rect.width >= 18.0 && border_rect.height >= 10.0 => {
+            let cx = border_rect.x + border_rect.width - 10.0;
+            let cy = border_rect.y + border_rect.height * 0.5;
+            let indicator_color = Color::rgba(71, 85, 105, 255);
+            let bars = [(8.0_f32, -2.0_f32), (5.0, -0.5), (2.0, 1.0)];
+            for (w, dy) in bars {
+                list.push_item(
+                    DisplayItem::FillRect {
+                        rect: Rect::new(cx - w * 0.5, cy + dy, w, 1.5),
+                        color: indicator_color,
+                        radii: BorderRadii::ZERO,
+                    },
+                    limits,
+                )?;
+            }
+        }
+        _ => {}
     }
 
     Ok(())
@@ -882,7 +939,12 @@ fn emit_form_control_text(
     glyph_cache: &mut FrameGlyphCache,
     list: &mut DisplayList,
 ) -> Result<(), LumenError> {
-    if fc.display_text.is_empty() || matches!(fc.kind, FormControlKind::Checkbox { .. }) {
+    if fc.display_text.is_empty()
+        || matches!(
+            fc.kind,
+            FormControlKind::Checkbox { .. } | FormControlKind::Radio { .. }
+        )
+    {
         return Ok(());
     }
 
@@ -893,7 +955,25 @@ fn emit_form_control_text(
     };
 
     let has_custom_pad = (content_rect.x - border_rect.x).abs() > 1e-4;
-    let clip_rect = if has_custom_pad {
+    let clip_rect = if matches!(fc.kind, FormControlKind::Select) {
+        let left = if has_custom_pad {
+            content_rect.x
+        } else {
+            border_rect.x + 6.0
+        };
+        let top = if has_custom_pad {
+            content_rect.y
+        } else {
+            border_rect.y + 2.0
+        };
+        let right = (border_rect.x + border_rect.width - 18.0).max(left);
+        let bottom = if has_custom_pad {
+            content_rect.y + content_rect.height
+        } else {
+            border_rect.y + border_rect.height - 2.0
+        };
+        Rect::new(left, top, (right - left).max(0.0), (bottom - top).max(0.0))
+    } else if has_custom_pad {
         content_rect
     } else {
         Rect::new(
@@ -937,7 +1017,7 @@ fn emit_form_control_text(
                 list,
             )?;
         }
-        FormControlKind::TextInput => {
+        FormControlKind::TextInput | FormControlKind::Select => {
             let baseline_y = border_rect.y + (border_rect.height - (asc - desc)) * 0.5 + asc;
             emit_glyph_run_with_shadow(
                 ctx,
@@ -1005,11 +1085,26 @@ fn emit_form_control_text(
                 )?;
             }
         }
-        FormControlKind::Checkbox { .. } => {}
+        FormControlKind::Checkbox { .. } | FormControlKind::Radio { .. } => {}
     }
 
     list.push_item(DisplayItem::PopClip, ctx.limits)?;
     Ok(())
+}
+
+fn validate_raster_buffer(limits: &ResourceLimits, width: u32, height: u32) -> Option<usize> {
+    match limits.validate_image_dimensions(width, height) {
+        Ok(len) => Some(len),
+        Err(violation) => {
+            let _ = lumen_error::record(
+                ErrorTier::Medium,
+                Subsystem::Layout,
+                violation.kind.as_str(),
+                violation.to_string(),
+            );
+            None
+        }
+    }
 }
 
 fn emit_linear_gradient_item(
@@ -1034,8 +1129,11 @@ fn emit_linear_gradient_item(
     } else {
         (raw_w, raw_h)
     };
+    let Some(byte_len) = validate_raster_buffer(limits, img_w, img_h) else {
+        return Ok(());
+    };
     let total_len = (dx.abs() * border_rect.width + dy.abs() * border_rect.height).max(1e-4);
-    let mut pixels = vec![0u8; (img_w as usize) * (img_h as usize) * 4];
+    let mut pixels = vec![0u8; byte_len];
     for py in 0..img_h {
         let ry = ((py as f32 + 0.5) / img_h as f32 - 0.5) * border_rect.height;
         for px in 0..img_w {
@@ -1076,6 +1174,72 @@ fn emit_linear_gradient_item(
     Ok(())
 }
 
+fn emit_radial_gradient_item(
+    ctx: &PaintCtx<'_>,
+    rg: &lumen_css::RadialGradient,
+    page_border_rect: Rect,
+    radii: BorderRadii,
+    scroll_x: f32,
+    scroll_y: f32,
+    list: &mut DisplayList,
+) -> Result<(), LumenError> {
+    if page_border_rect.width <= 0.0 || page_border_rect.height <= 0.0 || rg.stops.is_empty() {
+        return Ok(());
+    }
+    let translated = translate_rect(page_border_rect, scroll_x, scroll_y);
+    if !rect_intersects_viewport(translated, ctx.vp_w, ctx.vp_h) {
+        return Ok(());
+    }
+    let img_w = page_border_rect.width.ceil().clamp(1.0, 256.0) as u32;
+    let img_h = page_border_rect.height.ceil().clamp(1.0, 256.0) as u32;
+    let Some(byte_len) = validate_raster_buffer(ctx.limits, img_w, img_h) else {
+        return Ok(());
+    };
+    let cx = img_w as f32 * 0.5;
+    let cy = img_h as f32 * 0.5;
+    let rx = cx.max(1e-4);
+    let ry = cy.max(1e-4);
+    let mut pixels = vec![0u8; byte_len];
+    for py in 0..img_h {
+        let dy = (py as f32 + 0.5 - cy) / ry;
+        for px in 0..img_w {
+            let dx = (px as f32 + 0.5 - cx) / rx;
+            let t = dx.hypot(dy).clamp(0.0, 1.0);
+            let c = sample_gradient_stops(&rg.stops, t);
+            let idx = ((py as usize) * (img_w as usize) + (px as usize)) * 4;
+            pixels[idx] = c.r;
+            pixels[idx + 1] = c.g;
+            pixels[idx + 2] = c.b;
+            pixels[idx + 3] = c.a;
+        }
+    }
+
+    let rounded = has_radii(&radii);
+    if rounded {
+        list.push_item(
+            DisplayItem::PushClip {
+                rect: translated,
+                radii,
+            },
+            ctx.limits,
+        )?;
+    }
+    emit_raw_image_item(
+        ctx,
+        page_border_rect,
+        scroll_x,
+        scroll_y,
+        img_w,
+        img_h,
+        &pixels,
+        list,
+    )?;
+    if rounded {
+        list.push_item(DisplayItem::PopClip, ctx.limits)?;
+    }
+    Ok(())
+}
+
 fn sample_gradient_stops(stops: &[lumen_css::GradientStop], t: f32) -> lumen_css::ColorRgba {
     let first = stops[0];
     if t <= first.position {
@@ -1103,17 +1267,41 @@ fn sample_gradient_stops(stops: &[lumen_css::GradientStop], t: f32) -> lumen_css
     stops.last().map_or(first.color, |s| s.color)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_raw_image_item(
-    ctx: &PaintCtx<'_>,
+fn compute_object_fit_rect(
     content_rect: Rect,
-    scroll_x: f32,
-    scroll_y: f32,
-    width: u32,
-    height: u32,
-    rgba_pixels: &[u8],
-    list: &mut DisplayList,
-) -> Result<(), LumenError> {
+    src_w: u32,
+    src_h: u32,
+    object_fit: lumen_css::ObjectFit,
+) -> (Rect, bool) {
+    if content_rect.width <= 0.0 || content_rect.height <= 0.0 || src_w == 0 || src_h == 0 {
+        return (content_rect, false);
+    }
+    let cw = content_rect.width;
+    let ch = content_rect.height;
+    let sw = src_w as f32;
+    let sh = src_h as f32;
+    match object_fit {
+        lumen_css::ObjectFit::Fill => (content_rect, false),
+        lumen_css::ObjectFit::Contain => {
+            let scale = (cw / sw).min(ch / sh);
+            let dw = sw * scale;
+            let dh = sh * scale;
+            let dx = content_rect.x + (cw - dw) * 0.5;
+            let dy = content_rect.y + (ch - dh) * 0.5;
+            (Rect::new(dx, dy, dw, dh), false)
+        }
+        lumen_css::ObjectFit::Cover => {
+            let scale = (cw / sw).max(ch / sh);
+            let dw = sw * scale;
+            let dh = sh * scale;
+            let dx = content_rect.x + (cw - dw) * 0.5;
+            let dy = content_rect.y + (ch - dh) * 0.5;
+            (Rect::new(dx, dy, dw, dh), true)
+        }
+    }
+}
+
+fn validate_raw_image_pixels(width: u32, height: u32, rgba_pixels: &[u8]) -> bool {
     let expected_len = (width as usize)
         .checked_mul(height as usize)
         .and_then(|px| px.checked_mul(4));
@@ -1129,9 +1317,101 @@ fn emit_raw_image_item(
                 height
             ),
         );
+        return false;
+    }
+    width > 0 && height > 0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_fitted_image_item(
+    ctx: &PaintCtx<'_>,
+    content_rect: Rect,
+    scroll_x: f32,
+    scroll_y: f32,
+    object_fit: lumen_css::ObjectFit,
+    width: u32,
+    height: u32,
+    rgba_pixels: &[u8],
+    list: &mut DisplayList,
+) -> Result<(), LumenError> {
+    if !validate_raw_image_pixels(width, height, rgba_pixels) {
         return Ok(());
     }
-    if width == 0 || height == 0 {
+    let (draw_rect, needs_clip) = compute_object_fit_rect(content_rect, width, height, object_fit);
+    emit_object_fit_image(
+        ctx,
+        content_rect,
+        draw_rect,
+        needs_clip,
+        scroll_x,
+        scroll_y,
+        width,
+        height,
+        rgba_pixels,
+        list,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_object_fit_image(
+    ctx: &PaintCtx<'_>,
+    content_rect: Rect,
+    draw_rect: Rect,
+    needs_clip: bool,
+    scroll_x: f32,
+    scroll_y: f32,
+    width: u32,
+    height: u32,
+    rgba_pixels: &[u8],
+    list: &mut DisplayList,
+) -> Result<(), LumenError> {
+    if !validate_raw_image_pixels(width, height, rgba_pixels) {
+        return Ok(());
+    }
+    let clipped_content_rect = translate_rect(content_rect, scroll_x, scroll_y);
+    let draw_vp_rect = translate_rect(draw_rect, scroll_x, scroll_y);
+    if !rect_intersects_viewport(draw_vp_rect, ctx.vp_w, ctx.vp_h) {
+        return Ok(());
+    }
+    if needs_clip {
+        if !rect_intersects_viewport(clipped_content_rect, ctx.vp_w, ctx.vp_h) {
+            return Ok(());
+        }
+        list.push_item(
+            DisplayItem::PushClip {
+                rect: clipped_content_rect,
+                radii: BorderRadii::ZERO,
+            },
+            ctx.limits,
+        )?;
+    }
+    list.push_item(
+        DisplayItem::DrawImage {
+            rect: draw_vp_rect,
+            width,
+            height,
+            rgba_pixels: rgba_pixels.to_vec(),
+        },
+        ctx.limits,
+    )?;
+    if needs_clip {
+        list.push_item(DisplayItem::PopClip, ctx.limits)?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_raw_image_item(
+    ctx: &PaintCtx<'_>,
+    content_rect: Rect,
+    scroll_x: f32,
+    scroll_y: f32,
+    width: u32,
+    height: u32,
+    rgba_pixels: &[u8],
+    list: &mut DisplayList,
+) -> Result<(), LumenError> {
+    if !validate_raw_image_pixels(width, height, rgba_pixels) {
         return Ok(());
     }
     let translated = translate_rect(content_rect, scroll_x, scroll_y);
@@ -1770,6 +2050,7 @@ fn emit_inline_svg_item(
     ctx: &mut PaintCtx<'_>,
     svg_id: NodeId,
     content_rect: Rect,
+    object_fit: lumen_css::ObjectFit,
     scroll_x: f32,
     scroll_y: f32,
     list: &mut DisplayList,
@@ -1794,28 +2075,20 @@ fn emit_inline_svg_item(
 
     let doc = ctx.doc;
     let (intr_w, intr_h) = svg_intrinsic_dimensions(doc, svg_id);
-    let w = if content_rect.width.is_finite() && content_rect.width > 0.0 {
-        content_rect.width.round().max(1.0) as u32
+    let (draw_rect, needs_clip) = compute_object_fit_rect(content_rect, intr_w, intr_h, object_fit);
+    let w = if draw_rect.width.is_finite() && draw_rect.width > 0.0 {
+        draw_rect.width.round().max(1.0) as u32
     } else {
         intr_w
     };
-    let h = if content_rect.height.is_finite() && content_rect.height > 0.0 {
-        content_rect.height.round().max(1.0) as u32
+    let h = if draw_rect.height.is_finite() && draw_rect.height > 0.0 {
+        draw_rect.height.round().max(1.0) as u32
     } else {
         intr_h
     };
 
-    let byte_len = match ctx.limits.validate_image_dimensions(w, h) {
-        Ok(len) => len,
-        Err(violation) => {
-            let _ = lumen_error::record(
-                ErrorTier::Medium,
-                Subsystem::Layout,
-                violation.kind.as_str(),
-                violation.to_string(),
-            );
-            return Ok(());
-        }
+    let Some(byte_len) = validate_raster_buffer(ctx.limits, w, h) else {
+        return Ok(());
     };
     let mut surface = CanvasSurface::new(w, h, byte_len);
 
@@ -1887,9 +2160,11 @@ fn emit_inline_svg_item(
         }
     }
 
-    emit_raw_image_item(
+    emit_object_fit_image(
         ctx,
         content_rect,
+        draw_rect,
+        needs_clip,
         scroll_x,
         scroll_y,
         surface.width,
@@ -2075,17 +2350,8 @@ fn emit_box_shadow(
         return Ok(());
     }
 
-    let byte_len = match ctx.limits.validate_image_dimensions(w, h) {
-        Ok(len) => len,
-        Err(violation) => {
-            let _ = lumen_error::record(
-                ErrorTier::Medium,
-                Subsystem::Layout,
-                violation.kind.as_str(),
-                violation.to_string(),
-            );
-            return Ok(());
-        }
+    let Some(byte_len) = validate_raster_buffer(ctx.limits, w, h) else {
+        return Ok(());
     };
 
     let clamped_radii = clamp_rounded_rect_radii(s_radii, sw, sh);

@@ -1,4 +1,4 @@
-# Lumen Roadmap & Milestones (M1–M11)
+# Lumen Roadmap & Milestones (M1–M12)
 
 Lumen progresses through tightly scoped milestones. Every milestone preserves the core invariants (`#![forbid(unsafe_code)]` across all content and script crates, explicit `ResourceLimits`, four-tier `lumen-error` logging, CPU -> GPU / Host `DisplayList` separation, and dual Windows/Linux support).
 
@@ -18,7 +18,8 @@ Lumen progresses through tightly scoped milestones. Every milestone preserves th
 | **M8** (`0.8.0`) | **Delivered** | Canvas 2D, CSS Math & Gradients, `JSON` & Bounded `fetch()` | `OsIpcChannel` | `TileCompositor` + `DrawImage` `<canvas>`/`linear-gradient()` | `0` extra ext. deps (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, `calc()`/`min()`/`max()`/`clamp()`, `<canvas>` 2D (`CanvasSurface`), `JSON.{parse,stringify}`, extended `Math`, offline origin-isolated `fetch()`, `40/40` WPT cases, Reftest 20 |
 | **M9** (`0.9.0`) | **Delivered** | Inline `<svg>`, 2D CSS `transform`/`transition`, Web Storage & DOM Geometry | `OsIpcChannel` | `TileCompositor` + Vector `<svg>` & Transformed Layers | `0` extra ext. deps (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, inline `<svg>` shapes/paths (`max_svg_elements`, `max_svg_path_segments`), 2D `transform` & virtual-clock `transition`, origin-isolated `localStorage`/`sessionStorage`, `getBoundingClientRect()`, `45/45` WPT cases, Reftest 21 |
 | **M10** (`0.10.0`) | **Delivered** | CSS `@keyframes` Animations, Shadows, `URL`/`history` & `MutationObserver` | `OsIpcChannel` | `TileCompositor` + Shadows & Animated Layers | `0` extra ext. deps (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, `@keyframes` + `box-shadow`/`text-shadow` (`max_keyframes_rules`, `max_keyframes_stops`, `max_active_animations`, `max_shadow_blur_px`), `new` / `URL` / `URLSearchParams` / `window.{location,history}` / `MutationObserver` (`max_mutation_observers`, `max_mutation_records`), `50/50` WPT cases, Reftest 22 |
-| **M11** (`0.11.0`) | **Planned** | Live Web Interactivity: External `<script src>`, Live CORS-Guarded `fetch()`, `async`/`await`, `@font-face` & Dynamic Pseudo-Selectors | `OsIpcChannel` | `TileCompositor` + Web Fonts & Dynamic Pseudo-Elements | `0` extra ext. deps (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, external `<script src>` + live `fetch()` over `OsIpcChannel` -> `lumen-net` with fail-closed SOP/CORS, `Promise`/`async`/`await`/`try`/`catch` microtask queue (`max_microtasks`, `max_external_scripts`, `max_web_fonts`), `@font-face`, `:hover`/`:focus`/`:active` & `::before`/`::after`, `55/55` WPT cases, Reftest 23 |
+| **M11** (`0.11.0`) | **Delivered** | Live Web Interactivity: External `<script src>`, Live CORS-Guarded `fetch()`, `async`/`await`, `@font-face` & Dynamic Pseudo-Selectors | `OsIpcChannel` | `TileCompositor` + Web Fonts & Dynamic Pseudo-Elements | `0` extra ext. deps (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, external `<script src>` + live `fetch()` over `OsIpcChannel` -> `lumen-net` with fail-closed SOP/CORS, `Promise`/`async`/`await`/`try`/`catch` microtask queue (`max_microtasks`, `max_external_scripts`, `max_web_fonts`), `@font-face`, `:hover`/`:focus`/`:active` & `::before`/`::after`, `55/55` WPT cases, Reftest 23 |
+| **M12** (`0.12.0`) | **Delivered** | Interactive HTTP, Modern JS/DOM (`class`, `Map`/`Set`, `innerHTML`, `CustomEvent`) & Modern CSS/Forms | `OsIpcChannel` | `TileCompositor` + `radial-gradient()`, `object-fit` & `<select>`/`radio` Controls | `0` extra ext. deps (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, `fetch()` methods/headers/body + `AbortController`/`AbortSignal`, CORS `OPTIONS` preflight, origin-isolated `CookieJar` + `HttpCache` (`Cache-Control`, `ETag`/`304`), `HostToNet::FetchRequest`, `class`/`extends`/`switch`/destructuring/spread/`Map`/`Set`/`innerHTML`/`CustomEvent`, `:not()`/`:is()`/`:nth-child()`, `60/60` WPT across `12` areas, Reftest 24, 16th fuzz smoke test |
 
 ---
 
@@ -251,13 +252,37 @@ Lumen progresses through tightly scoped milestones. Every milestone preserves th
 
 ### Acceptance Criteria & Guarantees
 
-- **Strict Script, Microtask, CORS & Font Budgets:** Excess `<script src>` inclusions (`EXTERNAL_SCRIPTS`), runaway microtask chains (`MICROTASKS`), over-budget web fonts (`WEB_FONTS` / `FONT_BYTES`), and blocked cross-origin `fetch()` calls (`CORS_ORIGIN_DENIED`) fail closed cleanly via `lumen-error` without panicking or bypassing worker sandboxes.
-- **Pixel-Exact WPT & Worker Parity:** All `55/55` offline WPT reftest pairs match with `0` diff pixels across `11` areas, and sandboxed workers preserve identical output for inline `data:` `@font-face`, `::before`/`::after`, and `async`/`await` while keeping direct network access disabled.
-- **Zero Additional Dependencies & Unchanged `unsafe` Boundary:** `0` new external crates in `Cargo.lock` and `0` new `unsafe` blocks (`15` of `16` crates `#![forbid(unsafe_code)]`).
-
-### Acceptance Criteria & Guarantees
-
 - **Strict SOP/CORS, Microtask & Web Font Containment:** Cross-origin `fetch()` without valid CORS (`CORS_ORIGIN_DENIED`), external script floods (`EXTERNAL_SCRIPTS`), microtask bombs (`MICROTASKS`), and oversized or malformed `@font-face` payloads (`WEB_FONTS` / `FONT_BYTES`) fail closed via `lumen-error` without panicking, hanging, or leaking credentials/cross-origin state.
 - **Sandboxed Worker Parity:** Sandboxed content workers never open network sockets directly; external scripts, `@font-face` payloads, and live `fetch()` calls cross `OsIpcChannel` cleanly and produce deterministic outputs matching the in-process pipeline.
 - **Pixel-Exact WPT & Deterministic Rendering:** All `55/55` offline WPT reftest pairs pass with `0` mismatched pixels, and `async`/`await` microtasks flush deterministically before layout and paint.
 - **Zero Additional Dependencies & Unchanged `unsafe` Boundary:** `0` new external crates in `Cargo.lock` and `0` new `unsafe` blocks (`15` of `16` crates `#![forbid(unsafe_code)]`), with full `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, bilingual docs (`docs/en/` + `docs/pt-BR/`), and `changelog/0.11.0/{en,pt-BR}.md`.
+
+---
+
+## M12 — Interactive HTTP, Modern JS/DOM & Modern CSS/Forms (`v0.12.0`)
+
+**Status:** Delivered (`0.12.0`)
+
+### Scope Delivered
+
+- **Interactive HTTP Networking, CORS Preflight, `CookieJar` & `HttpCache` (`lumen-net`, `lumen-ipc`, `lumen-engine`, `lumen-script`, `lumen-limits`, `lumen-error`):**
+  - Extended `fetch()` to support custom HTTP methods, request headers, and request bodies routed through `HostToNet::FetchRequest` over `OsIpcChannel` -> `lumen-net` (never exposing sockets to sandboxed content workers), alongside `AbortController` / `AbortSignal` cancellation (`signal`, `abort()`).
+  - Enforced fail-closed CORS `OPTIONS` preflight checks (`CORS_PREFLIGHT_DENIED`) and HTTP header validation (`INVALID_HTTP_HEADER`) under `Subsystem::Net` / `Subsystem::Script`.
+  - Added an origin-isolated in-memory `CookieJar` (persisted per session in `NavigatorSession` / `lumen-net`) and `document.cookie` bindings with strict `HttpOnly` isolation (never readable by scripts) and zero-leak log sanitization (`sanitize_message`), capped by `max_cookies_per_origin` (`64` default / `8` strict) and `max_cookie_bytes` (`4,096` / `512`).
+  - Added a bounded in-memory `HttpCache` respecting `Cache-Control` directives (`no-store`, `no-cache`, `max-age`) and `ETag` / `If-None-Match` (`304 Not Modified`) conditional revalidation, capped by `max_http_cache_entries` (`64` / `8`) and `max_http_cache_bytes` (`4 MiB` / `256 KiB`).
+- **Modern JavaScript & DOM APIs (`lumen-script`, `lumen-html`, `lumen-dom`):**
+  - Added `class` declarations/expressions, `extends`, `super`, and `this` bindings, `switch`/`case`/`default` statements, array and object destructuring, spread syntax (`...`), and built-in `Map` and `Set` collections in `lumen-script` (adding `lumen-html` as an internal workspace dependency with `0` extra external crates).
+  - Added `element.innerHTML` setter/getter with bounded HTML fragment parsing via `lumen-html` and automatic `<script>` stripping, alongside `Event` and `CustomEvent` constructors and `dispatchEvent()` on DOM nodes.
+- **Modern CSS Selectors, Visual Properties & Interactive Form Controls (`lumen-css`, `lumen-html`, `lumen-dom`, `lumen-layout`, `lumen-engine`, `lumen-limits`):**
+  - Added functional and structural CSS selectors `:not(...)`, `:is(...)`, and `:nth-child(...)` bounded by `max_selector_nesting_depth` (`8` default / `4` strict).
+  - Added `radial-gradient(...)` background parsing and rasterization plus `object-fit: fill | contain | cover` image/replaced-element sizing in `lumen-css` and `lumen-layout`.
+  - Added interactive `<select>` / `<option>` dropdown controls and mutually exclusive `<input type="radio">` groups across `lumen-html`, `lumen-dom`, `lumen-layout`, and `lumen-engine`.
+- **WPT & Adversarial Verification Expansion:**
+  - Added the 12th offline WPT specification area `web/modern-apps` (`modern-apps`), raising verified WPT conformance to **`60/60`** cases across `12` areas (`tests/wpt/dashboard.{json,md}`), alongside **Reftest 24** and the **16th fuzz smoke test**.
+
+### Acceptance Criteria & Guarantees
+
+- **Strict Cookie, Cache, Selector & CORS Preflight Containment:** Cookie floods (`COOKIES_PER_ORIGIN` / `COOKIE_BYTES`), cache overflows (`HTTP_CACHE_ENTRIES` / `HTTP_CACHE_BYTES`), deep nested `:not()`/`:is()` selectors (`SELECTOR_NESTING_DEPTH`), invalid HTTP headers (`INVALID_HTTP_HEADER`), and blocked CORS preflights (`CORS_PREFLIGHT_DENIED`) fail closed cleanly via `lumen-error` without panicking, hanging, or leaking `HttpOnly` cookies or credentials.
+- **Sandboxed Worker & Origin Isolation:** Sandboxed content workers remain isolated from raw sockets (`HostToNet::FetchRequest` executes behind the host/network boundary), `CookieJar` partitions state strictly per origin, and `innerHTML` strips `<script>` tags deterministically.
+- **Pixel-Exact WPT & Deterministic Rendering:** All `60/60` offline WPT reftest pairs pass with `0` mismatched pixels across `12` areas (`tests/wpt/dashboard.{json,md}`).
+- **Zero Additional Dependencies & Unchanged `unsafe` Boundary:** `0` new external crates in `Cargo.lock` (`lumen-script` uses only internal `lumen-html`, `15` of `16` crates keep `0` external deps) and `0` new `unsafe` blocks (`15` of `16` crates `#![forbid(unsafe_code)]`).

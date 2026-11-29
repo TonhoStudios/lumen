@@ -936,3 +936,280 @@ fn validates_origin_string_and_fail_closed_cors_policy() {
     let medium_log = fs::read_to_string(scope.path().join("medium.jsonl")).unwrap_or_default();
     assert!(medium_log.contains("CORS_ORIGIN_DENIED"));
 }
+
+#[test]
+fn http_client_request_methods_head_no_body_and_limits() {
+    let scope = ScopedThreadLogDir::new_temp("net_http_request");
+    let limits = ResourceLimits::strict_for_tests();
+    let client = HttpClient::new(limits);
+
+    assert_eq!(
+        lumen_net::HttpMethod::from_str_ci("patch"),
+        Some(lumen_net::HttpMethod::Patch)
+    );
+    assert_eq!(lumen_net::HttpMethod::Patch.as_str(), "PATCH");
+    assert_eq!(lumen_net::HttpMethod::from_str_ci("INVALID"), None);
+
+    // POST request sends method, headers, Content-Length, and body.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind post server");
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut req_bytes = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = stream.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            req_bytes.extend_from_slice(&buf[..n]);
+            if let Some(hdr_end) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                if req_bytes.len() >= hdr_end + 4 + 11 {
+                    break;
+                }
+            }
+        }
+        let req = String::from_utf8_lossy(&req_bytes).to_string();
+        assert!(
+            req.starts_with("POST /api/items HTTP/1.1\r\n"),
+            "got: {req}"
+        );
+        assert!(req.contains("X-Trace: trace-99\r\n"));
+        assert!(req.contains("Content-Length: 11\r\n"));
+        assert!(req.ends_with("\r\n\r\nhello-world"));
+        stream
+            .write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok")
+            .unwrap();
+    });
+
+    let opts = lumen_net::HttpRequestOptions {
+        method: lumen_net::HttpMethod::Post,
+        headers: vec![
+            ("Content-Type".to_string(), "text/plain".to_string()),
+            ("X-Trace".to_string(), "trace-99".to_string()),
+        ],
+        body: Some(b"hello-world".to_vec()),
+    };
+    let resp = client
+        .request(&format!("http://{addr}/api/items"), &opts, None)
+        .expect("POST request should succeed");
+    handle.join().unwrap();
+    assert_eq!(resp.status, 201);
+    assert_eq!(resp.body, b"ok");
+
+    // HEAD response with Content-Length must not read a body.
+    let (head_url, head_handle) =
+        spawn_single_response_server(b"HTTP/1.1 200 OK\r\nContent-Length: 999999\r\n\r\n".to_vec());
+    let head_resp = client
+        .request(
+            &head_url,
+            &lumen_net::HttpRequestOptions {
+                method: lumen_net::HttpMethod::Head,
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("HEAD response with Content-Length should succeed without reading body");
+    head_handle.join().unwrap();
+    assert_eq!(head_resp.status, 200);
+    assert!(head_resp.body.is_empty());
+
+    // 204 / 304 responses must not read a body.
+    let (no_content_url, no_content_handle) = spawn_single_response_server(
+        b"HTTP/1.1 204 No Content\r\nContent-Length: 500\r\n\r\n".to_vec(),
+    );
+    let resp_204 = client
+        .request(&no_content_url, &Default::default(), None)
+        .expect("204 should succeed without body");
+    no_content_handle.join().unwrap();
+    assert_eq!(resp_204.status, 204);
+    assert!(resp_204.body.is_empty());
+
+    let (not_mod_url, not_mod_handle) =
+        spawn_single_response_server(b"HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\n\r\n".to_vec());
+    let resp_304 = client
+        .request(&not_mod_url, &Default::default(), None)
+        .expect("304 should succeed without body");
+    not_mod_handle.join().unwrap();
+    assert_eq!(resp_304.status, 304);
+    assert!(resp_304.body.is_empty());
+
+    // Reject CRLF / NUL in request headers at ErrorTier::High without logging header values.
+    let crlf_err = client
+        .request(
+            "http://127.0.0.1:9/test",
+            &lumen_net::HttpRequestOptions {
+                method: lumen_net::HttpMethod::Get,
+                headers: vec![("X-Test".to_string(), "super_secret\r\nEvil: 1".to_string())],
+                body: None,
+            },
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(crlf_err.tier, ErrorTier::High);
+    assert_eq!(crlf_err.code, "INVALID_HTTP_HEADER");
+
+    let nul_err = client
+        .request(
+            "http://127.0.0.1:9/test",
+            &lumen_net::HttpRequestOptions {
+                method: lumen_net::HttpMethod::Get,
+                headers: vec![("X-Bad\0Name".to_string(), "another_secret".to_string())],
+                body: None,
+            },
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(nul_err.tier, ErrorTier::High);
+    assert_eq!(nul_err.code, "INVALID_HTTP_HEADER");
+
+    let high_log = fs::read_to_string(scope.path().join("high.jsonl")).unwrap();
+    assert!(high_log.contains("INVALID_HTTP_HEADER"));
+    assert!(!high_log.contains("super_secret"));
+    assert!(!high_log.contains("another_secret"));
+
+    // Request header count, header bytes, and body bytes limits.
+    let small_limits = ResourceLimits {
+        max_http_headers: 1,
+        max_http_header_bytes: 16,
+        max_http_body_bytes: 4,
+        ..limits
+    };
+    let small_client = HttpClient::new(small_limits);
+
+    let err_hdrs = small_client
+        .request(
+            "http://127.0.0.1:9/test",
+            &lumen_net::HttpRequestOptions {
+                method: lumen_net::HttpMethod::Get,
+                headers: vec![
+                    ("A".to_string(), "1".to_string()),
+                    ("B".to_string(), "2".to_string()),
+                ],
+                body: None,
+            },
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(err_hdrs.code, "HTTP_HEADERS");
+
+    let err_hdr_bytes = small_client
+        .request(
+            "http://127.0.0.1:9/test",
+            &lumen_net::HttpRequestOptions {
+                method: lumen_net::HttpMethod::Get,
+                headers: vec![("X-Long-Header".to_string(), "1234567890".to_string())],
+                body: None,
+            },
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(err_hdr_bytes.code, "HTTP_HEADER_BYTES");
+
+    let err_body = small_client
+        .request(
+            "http://127.0.0.1:9/test",
+            &lumen_net::HttpRequestOptions {
+                method: lumen_net::HttpMethod::Post,
+                headers: vec![],
+                body: Some(vec![1, 2, 3, 4, 5]),
+            },
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(err_body.code, "HTTP_BODY_BYTES");
+}
+
+#[test]
+fn cors_preflight_detection_and_validation() {
+    let _scope = ScopedThreadLogDir::new_temp("net_cors_preflight");
+    let limits = ResourceLimits::strict_for_tests();
+
+    assert!(!lumen_net::requires_cors_preflight(
+        lumen_net::HttpMethod::Get,
+        &[("Accept".to_string(), "application/json".to_string())]
+    ));
+    assert!(!lumen_net::requires_cors_preflight(
+        lumen_net::HttpMethod::Post,
+        &[(
+            "Content-Type".to_string(),
+            "application/x-www-form-urlencoded; charset=utf-8".to_string()
+        )]
+    ));
+    assert!(lumen_net::requires_cors_preflight(
+        lumen_net::HttpMethod::Post,
+        &[("Content-Type".to_string(), "application/json".to_string())]
+    ));
+    assert!(lumen_net::requires_cors_preflight(
+        lumen_net::HttpMethod::Put,
+        &[]
+    ));
+    assert!(lumen_net::requires_cors_preflight(
+        lumen_net::HttpMethod::Get,
+        &[("Authorization".to_string(), "Bearer tok".to_string())]
+    ));
+
+    let preflight_url = ParsedUrl::parse("https://api.example/v1/items", &limits).unwrap();
+    let ok_preflight = lumen_net::HttpResponse {
+        final_url: preflight_url.clone(),
+        status: 204,
+        headers: vec![
+            (
+                "Access-Control-Allow-Origin".to_string(),
+                "https://app.example".to_string(),
+            ),
+            (
+                "Access-Control-Allow-Methods".to_string(),
+                "GET, PUT, DELETE".to_string(),
+            ),
+            (
+                "Access-Control-Allow-Headers".to_string(),
+                "Content-Type, X-Api-Key".to_string(),
+            ),
+        ],
+        body: Vec::new(),
+    };
+    let req_headers = vec![
+        ("Content-Type".to_string(), "application/json".to_string()),
+        ("X-Api-Key".to_string(), "k".to_string()),
+    ];
+    lumen_net::validate_cors_preflight(
+        "https://app.example",
+        lumen_net::HttpMethod::Put,
+        &req_headers,
+        &ok_preflight,
+    )
+    .expect("valid preflight should pass");
+
+    let bad_method = lumen_net::validate_cors_preflight(
+        "https://app.example",
+        lumen_net::HttpMethod::Patch,
+        &req_headers,
+        &ok_preflight,
+    )
+    .unwrap_err();
+    assert_eq!(bad_method.tier, ErrorTier::Medium);
+    assert_eq!(bad_method.code, "CORS_PREFLIGHT_DENIED");
+
+    let bad_header = lumen_net::validate_cors_preflight(
+        "https://app.example",
+        lumen_net::HttpMethod::Put,
+        &[("X-Disallowed".to_string(), "1".to_string())],
+        &ok_preflight,
+    )
+    .unwrap_err();
+    assert_eq!(bad_header.code, "CORS_PREFLIGHT_DENIED");
+
+    let bad_status = lumen_net::HttpResponse {
+        status: 403,
+        ..ok_preflight
+    };
+    let err_status = lumen_net::validate_cors_preflight(
+        "https://app.example",
+        lumen_net::HttpMethod::Put,
+        &req_headers,
+        &bad_status,
+    )
+    .unwrap_err();
+    assert_eq!(err_status.code, "CORS_PREFLIGHT_DENIED");
+}

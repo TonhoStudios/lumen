@@ -140,6 +140,78 @@ pub(crate) fn make_mutation_observer_object(obs_id: usize) -> ScriptValue {
     ])
 }
 
+pub(crate) fn make_instance_object(instance_id: usize) -> ScriptValue {
+    ScriptValue::Object(vec![
+        (
+            TAG_KEY.to_string(),
+            ScriptValue::String("instance".to_string()),
+        ),
+        (
+            "__lumen_instance_id".to_string(),
+            ScriptValue::Number(instance_id as f64),
+        ),
+    ])
+}
+
+pub(crate) fn make_map_object(map_id: usize) -> ScriptValue {
+    ScriptValue::Object(vec![
+        (TAG_KEY.to_string(), ScriptValue::String("map".to_string())),
+        (
+            "__lumen_map_id".to_string(),
+            ScriptValue::Number(map_id as f64),
+        ),
+    ])
+}
+
+pub(crate) fn make_set_object(set_id: usize) -> ScriptValue {
+    ScriptValue::Object(vec![
+        (TAG_KEY.to_string(), ScriptValue::String("set".to_string())),
+        (
+            "__lumen_set_id".to_string(),
+            ScriptValue::Number(set_id as f64),
+        ),
+    ])
+}
+
+pub(crate) fn make_abort_controller_object(signal_id: usize) -> ScriptValue {
+    ScriptValue::Object(vec![
+        (
+            TAG_KEY.to_string(),
+            ScriptValue::String("abort_controller".to_string()),
+        ),
+        (
+            "__lumen_signal_id".to_string(),
+            ScriptValue::Number(signal_id as f64),
+        ),
+    ])
+}
+
+pub(crate) fn make_abort_signal_object(signal_id: usize) -> ScriptValue {
+    ScriptValue::Object(vec![
+        (
+            TAG_KEY.to_string(),
+            ScriptValue::String("abort_signal".to_string()),
+        ),
+        (
+            "__lumen_signal_id".to_string(),
+            ScriptValue::Number(signal_id as f64),
+        ),
+    ])
+}
+
+pub(crate) fn make_script_event_object(event_id: usize) -> ScriptValue {
+    ScriptValue::Object(vec![
+        (
+            TAG_KEY.to_string(),
+            ScriptValue::String("script_event".to_string()),
+        ),
+        (
+            "__lumen_event_id".to_string(),
+            ScriptValue::Number(event_id as f64),
+        ),
+    ])
+}
+
 pub(crate) fn make_document_object() -> ScriptValue {
     ScriptValue::Object(vec![(
         TAG_KEY.to_string(),
@@ -374,7 +446,7 @@ fn host_storage_is_local(pairs: &[(String, ScriptValue)]) -> Option<bool> {
         })
 }
 
-fn host_usize_field(pairs: &[(String, ScriptValue)], field: &str) -> Option<usize> {
+pub(crate) fn host_usize_field(pairs: &[(String, ScriptValue)], field: &str) -> Option<usize> {
     pairs
         .iter()
         .find(|(k, _)| k == field)
@@ -411,6 +483,24 @@ pub(crate) fn host_object_identity_eq(
         "arena_promise" => {
             host_usize_field(left, "__lumen_promise_id")
                 == host_usize_field(right, "__lumen_promise_id")
+        }
+        "instance" => {
+            host_usize_field(left, "__lumen_instance_id")
+                == host_usize_field(right, "__lumen_instance_id")
+        }
+        "map" => {
+            host_usize_field(left, "__lumen_map_id") == host_usize_field(right, "__lumen_map_id")
+        }
+        "set" => {
+            host_usize_field(left, "__lumen_set_id") == host_usize_field(right, "__lumen_set_id")
+        }
+        "abort_controller" | "abort_signal" => {
+            host_usize_field(left, "__lumen_signal_id")
+                == host_usize_field(right, "__lumen_signal_id")
+        }
+        "script_event" => {
+            host_usize_field(left, "__lumen_event_id")
+                == host_usize_field(right, "__lumen_event_id")
         }
         "classList" | "style" | "dataset" | "canvas2d" => {
             host_node_id(left).is_some() && host_node_id(left) == host_node_id(right)
@@ -457,6 +547,7 @@ fn camel_to_kebab(prop: &str) -> String {
 }
 
 pub(crate) fn get_element_property(
+    ctx: &ScriptContext,
     doc: &Document,
     node_id: NodeId,
     prop: &str,
@@ -469,8 +560,10 @@ pub(crate) fn get_element_property(
             .tag_name(node_id)
             .map(|t| ScriptValue::String(t.to_ascii_uppercase()))
             .unwrap_or(ScriptValue::Undefined)),
-        "textContent" | "innerText" | "innerHTML" => {
-            Ok(ScriptValue::String(doc.text_content(node_id)))
+        "textContent" | "innerText" => Ok(ScriptValue::String(doc.text_content(node_id))),
+        "innerHTML" => {
+            let html = serialize_inner_html(doc, node_id, ctx.limits().max_string_bytes)?;
+            Ok(ScriptValue::String(html))
         }
         "value" => Ok(ScriptValue::String(
             doc.get_attribute(node_id, "value")
@@ -585,7 +678,7 @@ pub(crate) fn set_element_property(
                 record_attr_mutation(ctx, doc, node_id, prop)?;
             }
         }
-        "textContent" | "innerText" | "innerHTML" => {
+        "textContent" | "innerText" => {
             let s = val.to_js_string();
             let is_element = matches!(
                 doc.node(node_id).map(|n| &n.kind),
@@ -613,6 +706,10 @@ pub(crate) fn set_element_property(
             } else {
                 ctx.record_mutation(doc, node_id, MutationKind::CharacterData)?;
             }
+        }
+        "innerHTML" => {
+            let s = val.to_js_string();
+            set_element_inner_html(ctx, doc, node_id, &s)?;
         }
         "value" => {
             let s = val.to_js_string();
@@ -865,6 +962,13 @@ pub(crate) fn get_host_object_property(
                 ctx.host_fn_ids().mutation_observer,
             ))),
             "Promise" => Ok(Some(ScriptValue::Function(ctx.host_fn_ids().promise))),
+            "Map" => Ok(Some(ScriptValue::Function(ctx.host_fn_ids().map))),
+            "Set" => Ok(Some(ScriptValue::Function(ctx.host_fn_ids().set))),
+            "Event" => Ok(Some(ScriptValue::Function(ctx.host_fn_ids().event))),
+            "CustomEvent" => Ok(Some(ScriptValue::Function(ctx.host_fn_ids().custom_event))),
+            "AbortController" => Ok(Some(ScriptValue::Function(
+                ctx.host_fn_ids().abort_controller,
+            ))),
             "setTimeout" => Ok(Some(ScriptValue::Function(ctx.host_fn_ids().set_timeout))),
             "clearTimeout" => Ok(Some(ScriptValue::Function(ctx.host_fn_ids().clear_timeout))),
             "requestAnimationFrame" => Ok(Some(ScriptValue::Function(
@@ -954,8 +1058,79 @@ pub(crate) fn get_host_object_property(
                     .unwrap_or_default();
                 Ok(Some(ScriptValue::String(title)))
             }
+            "cookie" => Ok(Some(ScriptValue::String(ctx.read_cookie()))),
             _ => Ok(None),
         },
+        "instance" => {
+            let Some(inst_id) = host_usize_field(pairs, "__lumen_instance_id") else {
+                return Ok(Some(ScriptValue::Undefined));
+            };
+            Ok(Some(ctx.instance_property(inst_id, prop)))
+        }
+        "map" => {
+            let Some(map_id) = host_usize_field(pairs, "__lumen_map_id") else {
+                return Ok(Some(ScriptValue::Undefined));
+            };
+            if prop == "size" {
+                Ok(Some(ScriptValue::Number(ctx.map_len(map_id) as f64)))
+            } else {
+                Ok(None)
+            }
+        }
+        "set" => {
+            let Some(set_id) = host_usize_field(pairs, "__lumen_set_id") else {
+                return Ok(Some(ScriptValue::Undefined));
+            };
+            if prop == "size" {
+                Ok(Some(ScriptValue::Number(ctx.set_len(set_id) as f64)))
+            } else {
+                Ok(None)
+            }
+        }
+        "abort_controller" => {
+            let Some(sig_id) = host_usize_field(pairs, "__lumen_signal_id") else {
+                return Ok(Some(ScriptValue::Undefined));
+            };
+            if prop == "signal" {
+                Ok(Some(make_abort_signal_object(sig_id)))
+            } else {
+                Ok(None)
+            }
+        }
+        "abort_signal" => {
+            let Some(sig_id) = host_usize_field(pairs, "__lumen_signal_id") else {
+                return Ok(Some(ScriptValue::Undefined));
+            };
+            let Some(sig) = ctx.abort_signal_state(sig_id) else {
+                return Ok(Some(ScriptValue::Undefined));
+            };
+            match prop {
+                "aborted" => Ok(Some(ScriptValue::Bool(sig.aborted))),
+                "reason" => Ok(Some(sig.reason.clone())),
+                _ => Ok(None),
+            }
+        }
+        "script_event" => {
+            let Some(ev_id) = host_usize_field(pairs, "__lumen_event_id") else {
+                return Ok(Some(ScriptValue::Undefined));
+            };
+            let Some(ev) = ctx.script_event_state(ev_id) else {
+                return Ok(Some(ScriptValue::Undefined));
+            };
+            let val = match prop {
+                "type" => ScriptValue::String(ev.event_type.clone()),
+                "bubbles" => ScriptValue::Bool(ev.bubbles),
+                "cancelable" => ScriptValue::Bool(ev.cancelable),
+                "defaultPrevented" => ScriptValue::Bool(ev.default_prevented),
+                "detail" => ev.detail.clone().unwrap_or(ScriptValue::Undefined),
+                "target" => ev.target.map_or(ScriptValue::Null, ScriptValue::Element),
+                "currentTarget" => ev
+                    .current_target
+                    .map_or(ScriptValue::Null, ScriptValue::Element),
+                _ => return Ok(None),
+            };
+            Ok(Some(val))
+        }
         "style" => {
             let Some(node_id) = host_node_id(pairs) else {
                 return Ok(Some(ScriptValue::Undefined));
@@ -1031,7 +1206,7 @@ pub(crate) fn get_host_object_property(
                         ));
                     }
                     ScriptValue::Element(eid) => {
-                        return Ok(Some(get_element_property(doc, *eid, prop)?));
+                        return Ok(Some(get_element_property(ctx, doc, *eid, prop)?));
                     }
                     ScriptValue::Array(items) if prop == "length" => {
                         return Ok(Some(ScriptValue::Number(items.len() as f64)));
@@ -1081,7 +1256,17 @@ pub(crate) fn set_host_object_property(
             }
             Ok(true)
         }
-        "history" | "url_search_params" | "mutation_observer" => Ok(true),
+        "history" | "url_search_params" | "mutation_observer" | "map" | "set"
+        | "abort_controller" | "abort_signal" | "script_event" => Ok(true),
+        "instance" => {
+            if prop.starts_with("__lumen_") {
+                return Ok(true);
+            }
+            if let Some(inst_id) = host_usize_field(pairs, "__lumen_instance_id") {
+                ctx.set_instance_field(inst_id, prop.to_string(), val)?;
+            }
+            Ok(true)
+        }
         "url" => {
             let Some(url_id) = host_usize_field(pairs, "__lumen_url_id") else {
                 return Ok(true);
@@ -1105,6 +1290,11 @@ pub(crate) fn set_host_object_property(
                 doc.append_child(head, tid)?;
                 doc.set_text_content(tid, &title_text)?;
             }
+            Ok(true)
+        }
+        "document" if prop == "cookie" => {
+            let raw = val.to_js_string();
+            ctx.write_cookie(&raw)?;
             Ok(true)
         }
         "style" => {
@@ -1351,6 +1541,118 @@ pub(crate) fn call_host_object_method(
                 }
             }
             Ok(Some(ScriptValue::Undefined))
+        }
+        "script_event" => {
+            if let Some(ev_id) = host_usize_field(pairs, "__lumen_event_id") {
+                match method {
+                    "preventDefault" => ctx.prevent_script_event_default(ev_id),
+                    "stopPropagation" => ctx.stop_script_event_propagation(ev_id),
+                    _ => return Ok(None),
+                }
+                return Ok(Some(ScriptValue::Undefined));
+            }
+            Ok(None)
+        }
+        "abort_signal" => {
+            let Some(sig_id) = host_usize_field(pairs, "__lumen_signal_id") else {
+                return Ok(Some(ScriptValue::Undefined));
+            };
+            match method {
+                "addEventListener" => {
+                    let event_type = args
+                        .first()
+                        .map(ScriptValue::to_js_string)
+                        .unwrap_or_default();
+                    let Some(ScriptValue::Function(fn_id)) = args.get(1) else {
+                        return Err(record(
+                            ErrorTier::Medium,
+                            Subsystem::Script,
+                            "SCRIPT_TYPE_ERROR",
+                            "AbortSignal.addEventListener expects (type, function)",
+                        ));
+                    };
+                    if event_type.eq_ignore_ascii_case("abort") {
+                        ctx.add_abort_listener(sig_id, *fn_id)?;
+                    }
+                    Ok(Some(ScriptValue::Undefined))
+                }
+                _ => Ok(None),
+            }
+        }
+        "map" => {
+            let Some(map_id) = host_usize_field(pairs, "__lumen_map_id") else {
+                return Ok(Some(ScriptValue::Undefined));
+            };
+            match method {
+                "set" => {
+                    let k = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+                    let v = args.get(1).cloned().unwrap_or(ScriptValue::Undefined);
+                    ctx.map_set(map_id, k, v)?;
+                    Ok(Some(make_map_object(map_id)))
+                }
+                "get" => {
+                    let k = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+                    Ok(Some(ctx.map_get(map_id, &k)))
+                }
+                "has" => {
+                    let k = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+                    Ok(Some(ScriptValue::Bool(ctx.map_has(map_id, &k))))
+                }
+                "delete" => {
+                    let k = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+                    Ok(Some(ScriptValue::Bool(ctx.map_delete(map_id, &k))))
+                }
+                "clear" => {
+                    ctx.map_clear(map_id);
+                    Ok(Some(ScriptValue::Undefined))
+                }
+                "keys" => {
+                    let vals = ctx.map_keys(map_id);
+                    ctx.charge_array_bytes(&vals)?;
+                    Ok(Some(ScriptValue::Array(vals)))
+                }
+                "values" => {
+                    let vals = ctx.map_values(map_id);
+                    ctx.charge_array_bytes(&vals)?;
+                    Ok(Some(ScriptValue::Array(vals)))
+                }
+                "entries" => {
+                    let vals = ctx.map_entries(map_id);
+                    ctx.charge_array_bytes(&vals)?;
+                    Ok(Some(ScriptValue::Array(vals)))
+                }
+                _ => Ok(None),
+            }
+        }
+        "set" => {
+            let Some(set_id) = host_usize_field(pairs, "__lumen_set_id") else {
+                return Ok(Some(ScriptValue::Undefined));
+            };
+            match method {
+                "add" => {
+                    let v = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+                    ctx.set_add(set_id, v)?;
+                    Ok(Some(make_set_object(set_id)))
+                }
+                "has" => {
+                    let v = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+                    Ok(Some(ScriptValue::Bool(ctx.set_has(set_id, &v))))
+                }
+                "delete" => {
+                    let v = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+                    Ok(Some(ScriptValue::Bool(ctx.set_delete(set_id, &v))))
+                }
+                "clear" => {
+                    ctx.set_clear(set_id);
+                    Ok(Some(ScriptValue::Undefined))
+                }
+                "values" | "keys" => {
+                    let vals = ctx.set_values(set_id);
+                    ctx.charge_array_bytes(&vals)?;
+                    Ok(Some(ScriptValue::Array(vals)))
+                }
+                _ => Ok(None),
+            }
         }
         _ => Ok(None),
     }
@@ -2122,7 +2424,40 @@ fn stringify_json_rec(
             out.push(']');
         }
         ScriptValue::Object(pairs) => {
-            if host_object_tag(pairs).is_some() {
+            if host_object_tag(pairs) == Some("instance") {
+                let fields = host_usize_field(pairs, "__lumen_instance_id")
+                    .and_then(|id| ctx.instance_fields(id))
+                    .unwrap_or(&[]);
+                let next_depth = depth.saturating_add(1);
+                if let Err(violation) = check_limit(
+                    LimitKind::JsonDepth,
+                    next_depth,
+                    ctx.limits().max_json_depth,
+                ) {
+                    return Err(record(
+                        ErrorTier::Medium,
+                        Subsystem::Script,
+                        violation.kind.as_str(),
+                        violation.to_string(),
+                    ));
+                }
+                out.push('{');
+                let mut wrote = false;
+                for (k, v) in fields {
+                    if matches!(v, ScriptValue::Undefined | ScriptValue::Function(_)) {
+                        continue;
+                    }
+                    if wrote {
+                        out.push(',');
+                    }
+                    wrote = true;
+                    push_json_escaped_str(k, out);
+                    out.push(':');
+                    stringify_json_rec(ctx, v, next_depth, out)?;
+                    check_out_len(out)?;
+                }
+                out.push('}');
+            } else if host_object_tag(pairs).is_some() {
                 out.push_str("{}");
             } else {
                 let next_depth = depth.saturating_add(1);
@@ -2211,6 +2546,13 @@ fn is_protected_window_prop(prop: &str) -> bool {
             | "URL"
             | "URLSearchParams"
             | "MutationObserver"
+            | "Promise"
+            | "Error"
+            | "Map"
+            | "Set"
+            | "Event"
+            | "CustomEvent"
+            | "AbortController"
             | "setTimeout"
             | "clearTimeout"
             | "requestAnimationFrame"
@@ -3275,4 +3617,266 @@ pub(crate) fn build_mutation_record_object(rec: QueuedMutationRecord) -> ScriptV
         ("addedNodes".to_string(), ScriptValue::Array(added)),
         ("removedNodes".to_string(), ScriptValue::Array(removed)),
     ])
+}
+
+pub(crate) fn construct_event(
+    ctx: &mut ScriptContext,
+    args: &[ScriptValue],
+    is_custom: bool,
+) -> Result<ScriptValue, LumenError> {
+    let Some(first) = args.first() else {
+        return Err(record(
+            ErrorTier::Medium,
+            Subsystem::Script,
+            "SCRIPT_TYPE_ERROR",
+            if is_custom {
+                "CustomEvent constructor requires a type argument"
+            } else {
+                "Event constructor requires a type argument"
+            },
+        ));
+    };
+    if matches!(first, ScriptValue::Undefined) {
+        return Err(record(
+            ErrorTier::Medium,
+            Subsystem::Script,
+            "SCRIPT_TYPE_ERROR",
+            "Event type must not be undefined",
+        ));
+    }
+    let event_type = first.to_js_string();
+    check_string_bytes_limit(event_type.len(), ctx.limits().max_string_bytes)?;
+    let opts_pairs = match args.get(1) {
+        Some(ScriptValue::Object(pairs)) => pairs.as_slice(),
+        _ => &[],
+    };
+    let bubbles = opt_bool(opts_pairs, "bubbles");
+    let cancelable = opt_bool(opts_pairs, "cancelable");
+    let detail = if is_custom {
+        Some(
+            opts_pairs
+                .iter()
+                .find(|(k, _)| k == "detail")
+                .map_or(ScriptValue::Null, |(_, v)| v.clone()),
+        )
+    } else {
+        None
+    };
+    let event_id = ctx.alloc_script_event(event_type, bubbles, cancelable, detail)?;
+    Ok(make_script_event_object(event_id))
+}
+
+pub(crate) fn construct_abort_controller(
+    ctx: &mut ScriptContext,
+) -> Result<ScriptValue, LumenError> {
+    let signal_id = ctx.alloc_abort_signal()?;
+    Ok(make_abort_controller_object(signal_id))
+}
+
+fn is_void_html_tag(tag: &str) -> bool {
+    matches!(
+        tag.to_ascii_lowercase().as_str(),
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn push_html_escaped_text(input: &str, out: &mut String) {
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn push_html_escaped_attr(input: &str, out: &mut String) {
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn serialize_inner_html(
+    doc: &Document,
+    node_id: NodeId,
+    max_string_bytes: usize,
+) -> Result<String, LumenError> {
+    enum Frame {
+        Node(NodeId),
+        CloseTag(String),
+    }
+
+    let mut out = String::new();
+    let mut stack: Vec<Frame> = direct_child_nodes(doc, node_id)
+        .into_iter()
+        .rev()
+        .map(Frame::Node)
+        .collect();
+
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::CloseTag(tag) => {
+                out.push_str("</");
+                out.push_str(&tag);
+                out.push('>');
+            }
+            Frame::Node(id) => {
+                let Some(node) = doc.node(id) else {
+                    continue;
+                };
+                match &node.kind {
+                    NodeKind::Text(text) => {
+                        push_html_escaped_text(text, &mut out);
+                    }
+                    NodeKind::Comment(comment) => {
+                        out.push_str("<!--");
+                        out.push_str(comment);
+                        out.push_str("-->");
+                    }
+                    NodeKind::Element(el) => {
+                        let tag = doc.tag_name(id).unwrap_or("");
+                        out.push('<');
+                        out.push_str(tag);
+                        for attr in &el.attributes {
+                            out.push(' ');
+                            out.push_str(doc.resolve_atom(attr.name));
+                            out.push_str("=\"");
+                            push_html_escaped_attr(&attr.value, &mut out);
+                            out.push('"');
+                        }
+                        out.push('>');
+                        if !is_void_html_tag(tag) {
+                            stack.push(Frame::CloseTag(tag.to_owned()));
+                            let children = direct_child_nodes(doc, id);
+                            for child_id in children.into_iter().rev() {
+                                stack.push(Frame::Node(child_id));
+                            }
+                        }
+                    }
+                    NodeKind::Document => {
+                        let children = direct_child_nodes(doc, id);
+                        for child_id in children.into_iter().rev() {
+                            stack.push(Frame::Node(child_id));
+                        }
+                    }
+                }
+            }
+        }
+        check_string_bytes_limit(out.len(), max_string_bytes)?;
+    }
+
+    Ok(out)
+}
+
+fn set_element_inner_html(
+    ctx: &mut ScriptContext,
+    doc: &mut Document,
+    node_id: NodeId,
+    frag: &str,
+) -> Result<(), LumenError> {
+    check_string_bytes_limit(frag.len(), ctx.limits().max_string_bytes)?;
+    let is_element = matches!(
+        doc.node(node_id).map(|n| &n.kind),
+        Some(NodeKind::Element(_))
+    );
+    if !is_element {
+        return Ok(());
+    }
+
+    let removed_nodes = direct_child_nodes(doc, node_id);
+    for &cid in &removed_nodes {
+        doc.remove_child(node_id, cid)?;
+    }
+
+    let mut added_nodes = Vec::new();
+    if !frag.is_empty() {
+        let wrapped = format!("<!DOCTYPE html><html><body>{frag}</body></html>");
+        let parsed = lumen_html::parse_html(&wrapped, ctx.limits())?;
+        let frag_doc = &parsed.document;
+        let container = frag_doc
+            .elements_by_tag_name("body")
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| frag_doc.root());
+
+        // Iteratively clone parsed fragment children, stripping all <script> subtrees.
+        let mut stack: Vec<(NodeId, NodeId, bool)> = direct_child_nodes(frag_doc, container)
+            .into_iter()
+            .rev()
+            .map(|cid| (cid, node_id, true))
+            .collect();
+
+        while let Some((src_id, dst_parent, is_top_level)) = stack.pop() {
+            let Some(src_node) = frag_doc.node(src_id) else {
+                continue;
+            };
+            let new_id = match &src_node.kind {
+                NodeKind::Element(el) => {
+                    let tag = frag_doc.tag_name(src_id).unwrap_or("");
+                    if tag.eq_ignore_ascii_case("script") {
+                        continue;
+                    }
+                    let attrs: Vec<(&str, &str)> = el
+                        .attributes
+                        .iter()
+                        .map(|attr| (frag_doc.resolve_atom(attr.name), attr.value.as_str()))
+                        .collect();
+                    let created = doc.create_element(tag, &attrs)?;
+                    doc.append_child(dst_parent, created)?;
+                    let children = direct_child_nodes(frag_doc, src_id);
+                    for child_id in children.into_iter().rev() {
+                        stack.push((child_id, created, false));
+                    }
+                    created
+                }
+                NodeKind::Text(text) => {
+                    let created = doc.create_text(text)?;
+                    doc.append_child(dst_parent, created)?;
+                    created
+                }
+                NodeKind::Comment(comment) => {
+                    let created = doc.create_comment(comment)?;
+                    doc.append_child(dst_parent, created)?;
+                    created
+                }
+                NodeKind::Document => continue,
+            };
+            if is_top_level {
+                added_nodes.push(new_id);
+            }
+        }
+    }
+
+    ctx.mark_dom_mutated();
+    if !added_nodes.is_empty() || !removed_nodes.is_empty() {
+        ctx.record_mutation(
+            doc,
+            node_id,
+            MutationKind::ChildList {
+                added_nodes,
+                removed_nodes,
+            },
+        )?;
+    }
+    Ok(())
 }

@@ -17,10 +17,11 @@ use crate::inline::{
 use crate::tree::{
     build_box_geometry, clamp_border_size, clamp_content_size, dimension_to_content,
     effective_gaps, img_has_definite_height, img_has_definite_width, is_checkbox_input,
-    is_form_control_tag, is_ignored_node, is_img_tag, is_out_of_flow, is_whitespace_only,
-    resolve_border_widths, resolve_dimension, resolve_form_control_content_size,
-    resolve_img_content_size, resolve_padding, sanitize_non_neg, BoxContent, BudgetTracker,
-    DeferredPositioned, InternalTree, LayoutQueues, LayoutReadCtx, PaintStyle,
+    is_form_control_tag, is_ignored_node, is_img_tag, is_out_of_flow, is_radio_input,
+    is_whitespace_only, resolve_border_widths, resolve_dimension,
+    resolve_form_control_content_size, resolve_img_content_size, resolve_padding, sanitize_non_neg,
+    BoxContent, BudgetTracker, DeferredPositioned, InternalTree, LayoutQueues, LayoutReadCtx,
+    PaintStyle,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -986,6 +987,7 @@ fn measure_placed_grid_item(
                     budget,
                 );
                 let h_auto = !is_checkbox_input(ctx.doc, id)
+                    && !is_radio_input(ctx.doc, id)
                     && resolve_dimension(st.height, containing_h).is_none();
                 (cw + h_pb, ch + v_pb, h_auto)
             } else {

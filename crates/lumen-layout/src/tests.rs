@@ -5,10 +5,11 @@ use std::fs;
 
 use lumen_css::{
     AlignItems, AutoEdges, BoxShadowSpec, BoxSizing, ColorRgba, ComputedStyle, CornerRadii,
-    CssTransform2D, Dimension, Display, Edges, FlexDirection, FlexWrap, GridTrackSize,
-    JustifyContent, Overflow, Position, PseudoElement, TextAlign, TextShadowSpec,
+    CssTransform2D, Dimension, Display, Edges, FlexDirection, FlexWrap, GradientStop,
+    GridTrackSize, JustifyContent, ObjectFit, Overflow, Position, PseudoElement, RadialGradient,
+    TextAlign, TextShadowSpec,
 };
-use lumen_display::{Color, DisplayItem, Rect};
+use lumen_display::{BorderRadii, Color, DisplayItem, Rect};
 use lumen_dom::{Document, NodeId};
 use lumen_error::{ErrorTier, ScopedThreadLogDir};
 use lumen_font::{Font, FontRegistry};
@@ -4394,4 +4395,564 @@ fn pseudo_before_after_inline_and_block_and_web_font_registry_layout() {
         "block ::before height should expand container: {:?}",
         card_box.geometry
     );
+}
+
+#[test]
+fn radial_gradient_rasterizes_centered_ellipse_stops_clips_and_validates_limits() {
+    let log_scope = ScopedThreadLogDir::new_temp("layout_radial_gradient");
+    let limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+    let mut b = TestBuilder::new(limits);
+    let body = b.elem(b.root(), "body", block_style());
+
+    let grad = RadialGradient {
+        stops: vec![
+            GradientStop {
+                color: ColorRgba::rgba(255, 0, 0, 255),
+                position: 0.0,
+            },
+            GradientStop {
+                color: ColorRgba::rgba(0, 0, 255, 255),
+                position: 1.0,
+            },
+        ],
+    };
+
+    let card = b.elem(
+        body,
+        "div",
+        ComputedStyle {
+            width: Dimension::Px(80.0),
+            height: Dimension::Px(40.0),
+            border_radius: CornerRadii::all(10.0),
+            background_radial_gradient: Some(grad.clone()),
+            ..block_style()
+        },
+    );
+
+    let (tree, dl) = layout_and_build_display_list(&b.doc, &b.styles, &font, 200, 200, &limits)
+        .expect("radial-gradient layout succeeds");
+    let card_rect = tree.find_by_node(card).unwrap().geometry.border_rect;
+
+    let mut found_clip = false;
+    let mut found_img = false;
+    let mut found_pop = false;
+    for win in dl.items.windows(3) {
+        if let [DisplayItem::PushClip { rect, radii }, DisplayItem::DrawImage {
+            rect: img_rect,
+            width,
+            height,
+            rgba_pixels,
+        }, DisplayItem::PopClip] = win
+        {
+            if *rect == card_rect && *img_rect == card_rect {
+                found_clip = approx_eq(radii.top_left, 10.0);
+                found_img = *width == 80 && *height == 40;
+                found_pop = true;
+                let center_px = rgba_pixel_at(rgba_pixels, *width, 40, 20);
+                let corner_px = rgba_pixel_at(rgba_pixels, *width, 0, 0);
+                assert!(
+                    center_px[0] > 230 && center_px[2] < 25,
+                    "center pixel should be near red stop, got {center_px:?}"
+                );
+                assert_eq!(
+                    corner_px,
+                    [0, 0, 255, 255],
+                    "corner pixel should clamp to blue stop"
+                );
+            }
+        }
+    }
+    assert!(
+        found_clip && found_img && found_pop,
+        "expected PushClip -> DrawImage -> PopClip for rounded radial-gradient"
+    );
+
+    // Oversized gradient dimensions are rejected cleanly via validate_image_dimensions
+    let tight_limits = ResourceLimits {
+        max_image_width: 32,
+        ..ResourceLimits::strict_for_tests()
+    };
+    let mut b2 = TestBuilder::new(tight_limits);
+    let body2 = b2.elem(b2.root(), "body", block_style());
+    b2.elem(
+        body2,
+        "div",
+        ComputedStyle {
+            width: Dimension::Px(64.0),
+            height: Dimension::Px(32.0),
+            background_radial_gradient: Some(grad),
+            ..block_style()
+        },
+    );
+    let (_t2, dl2) =
+        layout_and_build_display_list(&b2.doc, &b2.styles, &font, 200, 200, &tight_limits)
+            .expect("oversized radial-gradient degrades cleanly");
+    assert!(!dl2
+        .items
+        .iter()
+        .any(|it| matches!(it, DisplayItem::DrawImage { .. })));
+    let medium_log =
+        fs::read_to_string(log_scope.path().join("medium.jsonl")).expect("medium log written");
+    assert!(medium_log.contains("IMAGE_WIDTH"));
+}
+
+#[test]
+fn object_fit_fill_contain_cover_for_img_canvas_and_svg() {
+    let limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+    let mut images = HashMap::new();
+    images.insert(
+        "wide.png".to_owned(),
+        solid_image(100, 50, [10, 200, 30, 255]),
+    );
+
+    let mut b = TestBuilder::new(limits);
+    let body = b.elem(b.root(), "body", block_style());
+
+    let img_fill = b.elem_attrs(
+        body,
+        "img",
+        &[("src", "wide.png")],
+        ComputedStyle {
+            display: Display::Block,
+            width: Dimension::Px(200.0),
+            height: Dimension::Px(200.0),
+            object_fit: ObjectFit::Fill,
+            ..block_style()
+        },
+    );
+    let img_contain = b.elem_attrs(
+        body,
+        "img",
+        &[("src", "wide.png")],
+        ComputedStyle {
+            display: Display::Block,
+            width: Dimension::Px(200.0),
+            height: Dimension::Px(200.0),
+            object_fit: ObjectFit::Contain,
+            ..block_style()
+        },
+    );
+    let img_cover = b.elem_attrs(
+        body,
+        "img",
+        &[("src", "wide.png")],
+        ComputedStyle {
+            display: Display::Block,
+            width: Dimension::Px(200.0),
+            height: Dimension::Px(200.0),
+            object_fit: ObjectFit::Cover,
+            ..block_style()
+        },
+    );
+
+    let canvas_cover = b.elem_attrs(
+        body,
+        "canvas",
+        &[("width", "100"), ("height", "50")],
+        ComputedStyle {
+            display: Display::Block,
+            width: Dimension::Px(200.0),
+            height: Dimension::Px(200.0),
+            object_fit: ObjectFit::Cover,
+            ..block_style()
+        },
+    );
+    b.doc
+        .ensure_canvas_surface(canvas_cover)
+        .expect("canvas surface created");
+
+    let svg_contain = b.elem_attrs(
+        body,
+        "svg",
+        &[
+            ("width", "100"),
+            ("height", "50"),
+            ("viewBox", "0 0 100 50"),
+        ],
+        ComputedStyle {
+            display: Display::Block,
+            width: Dimension::Px(200.0),
+            height: Dimension::Px(200.0),
+            object_fit: ObjectFit::Contain,
+            ..block_style()
+        },
+    );
+    b.elem_attrs(
+        svg_contain,
+        "rect",
+        &[
+            ("x", "0"),
+            ("y", "0"),
+            ("width", "100"),
+            ("height", "50"),
+            ("fill", "#ff0000"),
+        ],
+        ComputedStyle::default(),
+    );
+
+    let svg_cover = b.elem_attrs(
+        body,
+        "svg",
+        &[
+            ("width", "100"),
+            ("height", "50"),
+            ("viewBox", "0 0 100 50"),
+        ],
+        ComputedStyle {
+            display: Display::Block,
+            width: Dimension::Px(200.0),
+            height: Dimension::Px(200.0),
+            object_fit: ObjectFit::Cover,
+            ..block_style()
+        },
+    );
+    b.elem_attrs(
+        svg_cover,
+        "rect",
+        &[
+            ("x", "0"),
+            ("y", "0"),
+            ("width", "100"),
+            ("height", "50"),
+            ("fill", "#0000ff"),
+        ],
+        ComputedStyle::default(),
+    );
+
+    let scroll = ViewportScroll {
+        scroll_x: 10.0,
+        scroll_y: 25.0,
+    };
+    let (tree, dl) = layout_with_images_and_scroll(
+        &b.doc, &b.styles, &font, &images, 600, 1400, scroll, &limits,
+    )
+    .expect("object-fit layout succeeds");
+
+    let r_fill = tree.find_by_node(img_fill).unwrap().geometry.content_rect;
+    let r_contain = tree
+        .find_by_node(img_contain)
+        .unwrap()
+        .geometry
+        .content_rect;
+    let r_cover = tree.find_by_node(img_cover).unwrap().geometry.content_rect;
+    let r_canvas = tree
+        .find_by_node(canvas_cover)
+        .unwrap()
+        .geometry
+        .content_rect;
+    let r_svg_contain = tree
+        .find_by_node(svg_contain)
+        .unwrap()
+        .geometry
+        .content_rect;
+    let r_svg_cover = tree.find_by_node(svg_cover).unwrap().geometry.content_rect;
+
+    let trans = |r: Rect| {
+        Rect::new(
+            r.x - scroll.scroll_x,
+            r.y - scroll.scroll_y,
+            r.width,
+            r.height,
+        )
+    };
+
+    // 1. img fill -> exact content_rect
+    assert!(dl.items.iter().any(|it| matches!(
+        it,
+        DisplayItem::DrawImage { rect, .. } if *rect == trans(r_fill)
+    )));
+
+    // 2. img contain -> centered 200x100 inside 200x200
+    let expected_contain = Rect::new(
+        r_contain.x - scroll.scroll_x,
+        r_contain.y - scroll.scroll_y + 50.0,
+        200.0,
+        100.0,
+    );
+    assert!(dl.items.iter().any(|it| matches!(
+        it,
+        DisplayItem::DrawImage { rect, .. } if *rect == expected_contain
+    )));
+
+    // 3. img cover -> PushClip(content_rect, ZERO) -> DrawImage(400x200 centered) -> PopClip
+    let expected_img_cover_draw = Rect::new(
+        r_cover.x - scroll.scroll_x - 100.0,
+        r_cover.y - scroll.scroll_y,
+        400.0,
+        200.0,
+    );
+    assert!(dl.items.windows(3).any(|w| matches!(
+        w,
+        [
+            DisplayItem::PushClip { rect: clip_r, radii },
+            DisplayItem::DrawImage { rect: draw_r, .. },
+            DisplayItem::PopClip
+        ] if *clip_r == trans(r_cover)
+            && *radii == BorderRadii::ZERO
+            && *draw_r == expected_img_cover_draw
+    )));
+
+    // 4. canvas cover -> PushClip(content_rect, ZERO) -> DrawImage(400x200 centered) -> PopClip
+    let expected_canvas_draw = Rect::new(
+        r_canvas.x - scroll.scroll_x - 100.0,
+        r_canvas.y - scroll.scroll_y,
+        400.0,
+        200.0,
+    );
+    assert!(dl.items.windows(3).any(|w| matches!(
+        w,
+        [
+            DisplayItem::PushClip { rect: clip_r, radii },
+            DisplayItem::DrawImage { rect: draw_r, .. },
+            DisplayItem::PopClip
+        ] if *clip_r == trans(r_canvas)
+            && *radii == BorderRadii::ZERO
+            && *draw_r == expected_canvas_draw
+    )));
+
+    // 5. svg contain -> rasterized at 200x100 and drawn centered vertically
+    let expected_svg_contain = Rect::new(
+        r_svg_contain.x - scroll.scroll_x,
+        r_svg_contain.y - scroll.scroll_y + 50.0,
+        200.0,
+        100.0,
+    );
+    assert!(dl.items.iter().any(|it| matches!(
+        it,
+        DisplayItem::DrawImage { rect, width: 200, height: 100, rgba_pixels }
+            if *rect == expected_svg_contain
+                && rgba_pixel_at(rgba_pixels, 200, 100, 50) == [255, 0, 0, 255]
+    )));
+
+    // 6. svg cover -> PushClip(content_rect, ZERO) -> DrawImage(400x200) -> PopClip
+    let expected_svg_cover_draw = Rect::new(
+        r_svg_cover.x - scroll.scroll_x - 100.0,
+        r_svg_cover.y - scroll.scroll_y,
+        400.0,
+        200.0,
+    );
+    assert!(dl.items.windows(3).any(|w| matches!(
+        w,
+        [
+            DisplayItem::PushClip { rect: clip_r, radii },
+            DisplayItem::DrawImage { rect: draw_r, width: 400, height: 200, .. },
+            DisplayItem::PopClip
+        ] if *clip_r == trans(r_svg_cover)
+            && *radii == BorderRadii::ZERO
+            && *draw_r == expected_svg_cover_draw
+    )));
+}
+
+#[test]
+fn select_and_radio_sizing_state_painting_hittest_and_a11y() {
+    let limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+    let mut b = TestBuilder::new(limits);
+    let body = b.elem(b.root(), "body", block_style());
+
+    let lbl_sel = b.elem_attrs(
+        body,
+        "label",
+        &[("for", "country")],
+        ComputedStyle::default(),
+    );
+    b.text(lbl_sel, "Country");
+
+    // <select> using `selected` attribute fallback
+    let sel_attr = b.elem_attrs(
+        body,
+        "select",
+        &[("id", "country")],
+        ComputedStyle::default(),
+    );
+    let o1 = b.elem(sel_attr, "option", ComputedStyle::default());
+    b.text(o1, "One");
+    let o2 = b.elem_attrs(
+        sel_attr,
+        "option",
+        &[("selected", "")],
+        ComputedStyle::default(),
+    );
+    b.text(o2, "Two");
+
+    // <select> using state.select_values override matching option value + explicit size
+    let sel_state = b.elem(
+        body,
+        "select",
+        ComputedStyle {
+            width: Dimension::Px(180.0),
+            height: Dimension::Px(32.0),
+            ..ComputedStyle::default()
+        },
+    );
+    let oa = b.elem_attrs(
+        sel_state,
+        "option",
+        &[("value", "a")],
+        ComputedStyle::default(),
+    );
+    b.text(oa, "Alpha");
+    let ob = b.elem_attrs(
+        sel_state,
+        "option",
+        &[("value", "b")],
+        ComputedStyle::default(),
+    );
+    b.text(ob, "Beta");
+
+    // Empty <select>
+    let sel_empty = b.elem(body, "select", ComputedStyle::default());
+
+    // Radio buttons inside flex row (must not stretch)
+    let row = b.elem(
+        body,
+        "div",
+        ComputedStyle {
+            display: Display::Flex,
+            height: Dimension::Px(40.0),
+            ..block_style()
+        },
+    );
+    let lbl_rad = b.elem_attrs(row, "label", &[("for", "opt1")], ComputedStyle::default());
+    b.text(lbl_rad, "Choice A");
+    let radio_checked = b.elem_attrs(
+        row,
+        "input",
+        &[("id", "opt1"), ("type", "radio"), ("checked", "")],
+        ComputedStyle::default(),
+    );
+    let radio_override = b.elem_attrs(row, "input", &[("type", "radio")], ComputedStyle::default());
+
+    let mut state = LayoutInteractionState {
+        focused_node: Some(sel_attr),
+        ..Default::default()
+    };
+    state.select_values.insert(sel_state, "b".to_owned());
+    state.checked_overrides.insert(radio_override, true);
+
+    let (tree, dl) = layout_with_state(
+        &b.doc,
+        &b.styles,
+        &font,
+        &HashMap::new(),
+        600,
+        400,
+        ViewportScroll::default(),
+        &state,
+        &limits,
+    )
+    .expect("select and radio layout succeeds");
+
+    // <option> children are not laid out as separate boxes
+    assert!(tree.find_by_node(o1).is_none());
+    assert!(tree.find_by_node(oa).is_none());
+
+    let sel_attr_rect = tree.find_by_node(sel_attr).unwrap().geometry.border_rect;
+    let sel_state_rect = tree.find_by_node(sel_state).unwrap().geometry.border_rect;
+    let sel_empty_rect = tree.find_by_node(sel_empty).unwrap().geometry.border_rect;
+    let r1_rect = tree
+        .find_by_node(radio_checked)
+        .unwrap()
+        .geometry
+        .border_rect;
+    let r2_rect = tree
+        .find_by_node(radio_override)
+        .unwrap()
+        .geometry
+        .border_rect;
+
+    assert!(sel_attr_rect.width >= 110.0 && sel_attr_rect.height >= 24.0);
+    assert!(approx_eq(sel_state_rect.width, 180.0) && approx_eq(sel_state_rect.height, 32.0));
+    assert!(sel_empty_rect.width >= 110.0 && sel_empty_rect.height >= 24.0);
+    assert!(approx_eq(r1_rect.width, 14.0) && approx_eq(r1_rect.height, 14.0));
+    assert!(approx_eq(r2_rect.width, 14.0) && approx_eq(r2_rect.height, 14.0));
+
+    // Select renders active option text ("Two" and "Beta") and dropdown indicator bars
+    let rendered_chars: String = dl.glyphs.iter().map(|g| g.codepoint).collect();
+    assert!(rendered_chars.contains("Two"));
+    assert!(rendered_chars.contains("Beta"));
+    assert!(!rendered_chars.contains("One"));
+    assert!(!rendered_chars.contains("Alpha"));
+
+    let indicator_bars = dl
+        .items
+        .iter()
+        .filter(|it| {
+            matches!(
+                it,
+                DisplayItem::FillRect { rect, color, .. }
+                    if *color == Color::rgba(71, 85, 105, 255) && approx_eq(rect.height, 1.5)
+            )
+        })
+        .count();
+    assert_eq!(indicator_bars, 9, "3 select boxes * 3 dropdown bars");
+
+    // Radio renders circular border (radius = 7.0) and checked inner dot (radius = dot_side * 0.5)
+    assert!(dl.items.iter().any(|it| matches!(
+        it,
+        DisplayItem::StrokeBorder { rect, radii, color, .. }
+            if *rect == r1_rect
+                && approx_eq(radii.top_left, 7.0)
+                && *color == Color::rgba(100, 116, 139, 255)
+    )));
+    let checked_dots = dl
+        .items
+        .iter()
+        .filter(|it| {
+            matches!(
+                it,
+                DisplayItem::FillRect { rect, radii, color }
+                    if *color == Color::rgba(2, 132, 199, 255)
+                        && approx_eq(rect.width, rect.height)
+                        && approx_eq(radii.top_left, rect.width * 0.5)
+                        && rect.width < 14.0
+            )
+        })
+        .count();
+    assert_eq!(checked_dots, 2, "both checked radios emit inner circle dot");
+
+    // Hit-testing resolves directly to <select> and <input type="radio">
+    let sel_hit = tree
+        .hit_test(&b.doc, sel_attr_rect.x + 10.0, sel_attr_rect.y + 10.0)
+        .expect("select hit");
+    assert_eq!(sel_hit.node_id, sel_attr);
+    let radio_hit = tree
+        .hit_test(&b.doc, r1_rect.x + 7.0, r1_rect.y + 7.0)
+        .expect("radio hit");
+    assert_eq!(radio_hit.node_id, radio_checked);
+
+    // AccessibilityTree: ComboBox + Radio roles, values, checked state, and <label> names
+    let a11y = build_accessibility_tree(&b.doc, &tree, &state, &limits);
+    let sel_a11y = a11y.nodes.iter().find(|n| n.node_id == sel_attr).unwrap();
+    assert_eq!(sel_a11y.role, AccessibilityRole::ComboBox);
+    assert_eq!(sel_a11y.name, "Country");
+    assert_eq!(sel_a11y.value.as_deref(), Some("Two"));
+    assert!(sel_a11y.focused);
+
+    let sel_state_a11y = a11y.nodes.iter().find(|n| n.node_id == sel_state).unwrap();
+    assert_eq!(sel_state_a11y.role, AccessibilityRole::ComboBox);
+    assert_eq!(sel_state_a11y.value.as_deref(), Some("Beta"));
+
+    let sel_empty_a11y = a11y.nodes.iter().find(|n| n.node_id == sel_empty).unwrap();
+    assert_eq!(sel_empty_a11y.role, AccessibilityRole::ComboBox);
+    assert_eq!(sel_empty_a11y.value.as_deref(), Some(""));
+
+    let radio_a11y = a11y
+        .nodes
+        .iter()
+        .find(|n| n.node_id == radio_checked)
+        .unwrap();
+    assert_eq!(radio_a11y.role, AccessibilityRole::Radio);
+    assert_eq!(radio_a11y.name, "Choice A");
+    assert_eq!(radio_a11y.checked, Some(true));
+
+    let radio2_a11y = a11y
+        .nodes
+        .iter()
+        .find(|n| n.node_id == radio_override)
+        .unwrap();
+    assert_eq!(radio2_a11y.role, AccessibilityRole::Radio);
+    assert_eq!(radio2_a11y.checked, Some(true));
 }

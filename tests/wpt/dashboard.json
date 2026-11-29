@@ -1,11 +1,11 @@
 {
-  "engine_version": "0.11.0",
+  "engine_version": "0.12.0",
   "viewport": {
     "width": 400,
     "height": 300
   },
-  "total_passed": 55,
-  "total_cases": 55,
+  "total_passed": 60,
+  "total_cases": 60,
   "overall_pass_rate_percent": 100.00,
   "areas": [
     {
@@ -70,6 +70,12 @@
     },
     {
       "area": "web/live-interactivity",
+      "passed": 5,
+      "total": 5,
+      "pass_rate_percent": 100.00
+    },
+    {
+      "area": "web/modern-apps",
       "passed": 5,
       "total": 5,
       "pass_rate_percent": 100.00
@@ -570,6 +576,51 @@
       "total_pixels": 120000,
       "test_hash": "0x9c00f4bcfdee7225",
       "ref_hash": "0x9c00f4bcfdee7225"
+    },
+    {
+      "area": "web/modern-apps",
+      "name": "01-css-not-is-nth-child",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0xa743dcf6f73ff7a5",
+      "ref_hash": "0xa743dcf6f73ff7a5"
+    },
+    {
+      "area": "web/modern-apps",
+      "name": "02-css-radial-gradient-and-object-fit",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0xecc1ee988123a60d",
+      "ref_hash": "0xecc1ee988123a60d"
+    },
+    {
+      "area": "web/modern-apps",
+      "name": "03-forms-select-and-radio",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0x71679d01ce5e97e9",
+      "ref_hash": "0x71679d01ce5e97e9"
+    },
+    {
+      "area": "web/modern-apps",
+      "name": "04-script-class-destructuring-map-set",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0xccb1217d5e119e25",
+      "ref_hash": "0xccb1217d5e119e25"
+    },
+    {
+      "area": "web/modern-apps",
+      "name": "05-script-innerhtml-custom-event-cookie",
+      "passed": true,
+      "diff_pixels": 0,
+      "total_pixels": 120000,
+      "test_hash": "0xbdade7e42f7854e5",
+      "ref_hash": "0xbdade7e42f7854e5"
     }
   ]
 }

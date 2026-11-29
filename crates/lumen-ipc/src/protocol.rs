@@ -4,7 +4,7 @@
 
 use lumen_display::DisplayList;
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
-use lumen_limits::{LimitKind, ResourceLimits};
+use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 
 const FRAME_MAGIC: [u8; 4] = *b"LIPC";
 const FRAME_HEADER_BYTES: usize = 8;
@@ -30,6 +30,7 @@ const CTH_SANDBOX_STATUS: u8 = 4;
 
 const HTN_FETCH: u8 = 0;
 const HTN_CANCEL_FETCH: u8 = 1;
+const HTN_FETCH_REQUEST: u8 = 2;
 
 const NTH_RESPONSE_CHUNK: u8 = 0;
 const NTH_RESPONSE_END: u8 = 1;
@@ -102,8 +103,20 @@ pub enum ContentToHost {
 /// Requests sent from the browser host process to the network process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostToNet {
-    Fetch { request_id: u64, url: String },
-    CancelFetch { request_id: u64 },
+    Fetch {
+        request_id: u64,
+        url: String,
+    },
+    CancelFetch {
+        request_id: u64,
+    },
+    FetchRequest {
+        request_id: u64,
+        url: String,
+        method: String,
+        headers: Vec<(String, String)>,
+        body: Option<Vec<u8>>,
+    },
 }
 
 /// Responses sent from the network process back to the browser host process.
@@ -418,6 +431,59 @@ pub fn encode_host_to_net(msg: &HostToNet, limits: &ResourceLimits) -> Result<Ve
             writer.write_u8(HTN_CANCEL_FETCH)?;
             writer.write_u64(*request_id)?;
         }
+        HostToNet::FetchRequest {
+            request_id,
+            url,
+            method,
+            headers,
+            body,
+        } => {
+            check_ipc_limit(LimitKind::UrlBytes, url.len(), limits.max_url_bytes)?;
+            check_ipc_limit(
+                LimitKind::HttpHeaders,
+                headers.len(),
+                limits.max_http_headers,
+            )?;
+            let mut total_header_bytes = 0usize;
+            for (name, value) in headers {
+                total_header_bytes = total_header_bytes
+                    .saturating_add(name.len())
+                    .saturating_add(value.len());
+            }
+            check_ipc_limit(
+                LimitKind::HttpHeaderBytes,
+                total_header_bytes,
+                limits.max_http_header_bytes,
+            )?;
+            if let Some(body_bytes) = body {
+                check_ipc_limit(
+                    LimitKind::HttpBodyBytes,
+                    body_bytes.len(),
+                    limits.max_http_body_bytes,
+                )?;
+            }
+
+            writer.write_u8(HTN_FETCH_REQUEST)?;
+            writer.write_u64(*request_id)?;
+            writer.write_str(url)?;
+            writer.write_str(method)?;
+            let header_count =
+                u32::try_from(headers.len()).map_err(|_| frame_too_large(usize::MAX, limits))?;
+            writer.write_u32(header_count)?;
+            for (name, value) in headers {
+                writer.write_str(name)?;
+                writer.write_str(value)?;
+            }
+            match body {
+                Some(body_bytes) => {
+                    writer.write_bool(true)?;
+                    writer.write_bytes_with_len(body_bytes)?;
+                }
+                None => {
+                    writer.write_bool(false)?;
+                }
+            }
+        }
     }
     encode_frame(&writer.into_vec(), limits)
 }
@@ -434,12 +500,69 @@ pub fn decode_host_to_net(frame: &[u8], limits: &ResourceLimits) -> Result<HostT
         HTN_CANCEL_FETCH => HostToNet::CancelFetch {
             request_id: reader.read_u64()?,
         },
+        HTN_FETCH_REQUEST => {
+            let request_id = reader.read_u64()?;
+            let url = reader.read_string()?;
+            check_ipc_limit(LimitKind::UrlBytes, url.len(), limits.max_url_bytes)?;
+            let method = reader.read_string()?;
+            let header_count = reader.read_u32()? as usize;
+            check_ipc_limit(
+                LimitKind::HttpHeaders,
+                header_count,
+                limits.max_http_headers,
+            )?;
+            let mut headers = Vec::with_capacity(header_count.min(256));
+            let mut total_header_bytes = 0usize;
+            for _ in 0..header_count {
+                let name = reader.read_string()?;
+                let value = reader.read_string()?;
+                total_header_bytes = total_header_bytes
+                    .saturating_add(name.len())
+                    .saturating_add(value.len());
+                check_ipc_limit(
+                    LimitKind::HttpHeaderBytes,
+                    total_header_bytes,
+                    limits.max_http_header_bytes,
+                )?;
+                headers.push((name, value));
+            }
+            let has_body = reader.read_bool()?;
+            let body = if has_body {
+                let body_bytes = reader.read_bytes_with_len()?;
+                check_ipc_limit(
+                    LimitKind::HttpBodyBytes,
+                    body_bytes.len(),
+                    limits.max_http_body_bytes,
+                )?;
+                Some(body_bytes.to_vec())
+            } else {
+                None
+            };
+            HostToNet::FetchRequest {
+                request_id,
+                url,
+                method,
+                headers,
+                body,
+            }
+        }
         other => {
             return Err(corrupt_frame(format!("unknown HostToNet tag {other}")));
         }
     };
     reader.ensure_eof()?;
     Ok(msg)
+}
+
+fn check_ipc_limit(kind: LimitKind, actual: usize, limit: usize) -> Result<(), LumenError> {
+    check_limit(kind, actual, limit).map_err(|violation| {
+        record(
+            ErrorTier::High,
+            Subsystem::Ipc,
+            violation.kind.as_str(),
+            violation.to_string(),
+        )
+    })
 }
 
 /// Serializes a [`NetToHost`] message into a `LIPC` frame.

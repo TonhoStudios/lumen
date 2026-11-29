@@ -27,7 +27,10 @@ use lumen_ipc::{
     read_lipc_frame, ContentToHost, HostToContent, IpcChannel, OsIpcChannel,
 };
 use lumen_limits::ResourceLimits;
-use lumen_net::{parse_http_response_bytes, ParsedUrl};
+use lumen_net::{
+    parse_http_response_bytes, requires_cors_preflight, validate_cors_preflight, CookieJar,
+    HttpCache, HttpMethod, ParsedUrl,
+};
 use lumen_window::{HeadlessWindow, KeyCode, MouseButton, WindowConfig, WindowEvent};
 
 const FIXED_SEED: u64 = 0x4C55_4D45_4E5F_4655;
@@ -1197,6 +1200,176 @@ fn fuzz_m11_async_microtasks_cors_font_face_and_pseudos_smoke() {
                     y: 10.0,
                     button: MouseButton::Left,
                 });
+                let _ = session.drive_window(&mut window);
+            }
+        }
+    }
+}
+
+#[test]
+fn fuzz_m12_http_cookies_cache_modern_js_and_selectors_smoke() {
+    let _log_scope = ScopedThreadLogDir::new_temp("fuzz_smoke_m12_modern_apps");
+    let limits = ResourceLimits {
+        max_cookies_per_origin: 4,
+        max_cookie_bytes: 128,
+        max_http_cache_entries: 4,
+        max_http_cache_bytes: 512,
+        max_selector_nesting_depth: 4,
+        ..ResourceLimits::strict_for_tests()
+    };
+    let media = MediaContext::new(240, 180);
+    let mut rng = XorShift64::new(FIXED_SEED ^ 0x0012_A995_C00C_1E50);
+    let opts = RenderOptions {
+        width: 240,
+        height: 180,
+        limits,
+    };
+
+    let selector_snippets = [
+        "div:not(.a):is(.b, .c):nth-child(2n+1) { background-color: #16a34a; }",
+        "div:is(:not(:is(:not(:is(.deep))))) { color: #dc2626; }",
+        "div:nth-child(even) { background: radial-gradient(circle, #ef4444, #3b82f6, #16a34a); }",
+        "div:nth-child(bogus) { background: radial-gradient(circle at 99999px, #000); }",
+        "svg, img { object-fit: cover; }",
+    ];
+    let cookie_snippets = [
+        "sid=abc; HttpOnly; SameSite=Strict; Path=/",
+        "bad=; Max-Age=-100; Domain=evil.invalid",
+        "x=1; Secure; SameSite=None",
+        "no_equals_sign",
+        ";;;=;;",
+    ];
+    let cache_snippets = [
+        "HTTP/1.1 200 OK\r\nCache-Control: max-age=60\r\nETag: \"v1\"\r\nContent-Length: 4\r\n\r\nbody",
+        "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nCache-Control: max-age=30\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nCache-Control: no-store, max-age=999\r\nSet-Cookie: a=1; HttpOnly\r\nContent-Length: 2\r\n\r\nhi",
+        "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: PUT\r\n\r\n",
+    ];
+    let base_url = ParsedUrl::parse("http://127.0.0.1:8080/app/index.html", &limits).expect("url");
+    let mut jar = CookieJar::new();
+    let mut cache = HttpCache::new();
+
+    for iter in 0..ITERATIONS {
+        let s0 = selector_snippets[rng.next_usize(selector_snippets.len())];
+        let s1 = selector_snippets[rng.next_usize(selector_snippets.len())];
+        let mut grad_stops = String::new();
+        if iter % 13 == 0 {
+            for k in 0..24 {
+                grad_stops.push_str(&format!(", #{:02x}{:02x}{:02x}", (k * 10) % 255, 80, 160));
+            }
+        }
+        let css = format!(
+            "{s0}\n{s1}\n.grad {{ width: 80px; height: 40px; background: radial-gradient(circle, #112233{grad_stops}); }}"
+        );
+        let _ = parse_stylesheet_with_media(&css, &media, &limits);
+        let _ = parse_inline_declarations(&css, &limits);
+
+        // Fuzz CookieJar & HttpCache & CORS preflight under strict limits.
+        let c_seed = cookie_snippets[rng.next_usize(cookie_snippets.len())];
+        let c_mut = rng.mutate_bytes(c_seed.as_bytes(), 192);
+        let c_str = String::from_utf8_lossy(&c_mut);
+        let now_ms = 1_000_000_u64.saturating_add((iter as u64) * 500);
+        let _ = jar.set_cookie_header(&base_url, &c_str, now_ms, &limits);
+        let _ = jar.set_document_cookie(&base_url, &c_str, now_ms, &limits);
+        let _ = jar.document_cookie_string(&base_url, now_ms);
+        let _ = jar.request_cookie_header(&base_url, iter % 2 == 0, now_ms);
+
+        let raw_http = cache_snippets[rng.next_usize(cache_snippets.len())];
+        let mut http_bytes = rng.mutate_bytes(raw_http.as_bytes(), 768);
+        if iter % 11 == 0 {
+            http_bytes.extend_from_slice(&vec![b'Z'; 700]);
+        }
+        if let Ok(resp) = parse_http_response_bytes(&http_bytes, base_url.clone(), &limits) {
+            let _ = cache.store(base_url.as_str(), resp.clone(), now_ms, &limits);
+            let _ = cache.lookup_fresh(base_url.as_str(), now_ms);
+            let _ = cache.etag_for(base_url.as_str());
+            let _ = cache.revalidate_not_modified(base_url.as_str(), &resp, now_ms, &limits);
+            let _ = validate_cors_preflight(
+                "http://127.0.0.1:8080",
+                HttpMethod::Put,
+                &[("X-Custom".to_string(), "1".to_string())],
+                &resp,
+            );
+        }
+        let _ =
+            requires_cors_preflight(HttpMethod::Put, &[("X-Fuzz".to_string(), "1".to_string())]);
+
+        let mut raw_inner = rng.mutate_bytes(b"<div>ok</div><script>throw 1;</script>", 64);
+        for b in &mut raw_inner {
+            if *b == b'\'' || *b == b'\\' || *b < 0x20 {
+                *b = b'x';
+            }
+        }
+        let safe_inner = String::from_utf8_lossy(&raw_inner);
+        let html = format!(
+            r##"<!doctype html><html><head><style>
+              body {{ margin: 0; }}
+              {css}
+            </style></head><body>
+              <div class="grad"></div>
+              <input type="radio" name="rg" value="1" checked>
+              <input type="radio" name="rg" value="2">
+              <select id="s"><option value="a">A</option><option value="b" selected>B</option></select>
+              <div id="h"></div>
+              <script>
+                class F {{ constructor(v) {{ this.v = v; }} }}
+                class G extends F {{ constructor(v) {{ super(v + 1); }} }}
+                try {{
+                  const g = new G({iter});
+                  const {{ v }} = g;
+                  const [x, ...y] = [v, 2, 3];
+                  const mp = new Map(); mp.set("x", x);
+                  const st = new Set(y);
+                  switch (st.size) {{ case 2: break; default: break; }}
+                  const h = document.getElementById("h");
+                  h.innerHTML = '{safe_inner}';
+                  h.addEventListener("ev", (e) => e.detail);
+                  h.dispatchEvent(new CustomEvent("ev", {{ detail: {{ v }}, bubbles: true }}));
+                  document.cookie = "f={iter}; path=/";
+                  const ac = new AbortController();
+                  ac.abort();
+                }} catch (e) {{}}
+              </script>
+            </body></html>"##
+        );
+
+        let _ = render_html_to_png(&html, &opts);
+        if iter % 12 == 0 {
+            let mut session = NavigatorSession::new(opts);
+            if session.load_html_with_images(&html, HashMap::new()).is_ok() {
+                let mut window = HeadlessWindow::new(WindowConfig {
+                    title: "m12-fuzz".to_owned(),
+                    width: 240,
+                    height: 180,
+                    limits,
+                })
+                .expect("headless window");
+                window.push_events([
+                    WindowEvent::KeyDown {
+                        key: KeyCode::Tab,
+                        alt: false,
+                    },
+                    WindowEvent::KeyDown {
+                        key: KeyCode::Tab,
+                        alt: false,
+                    },
+                    WindowEvent::KeyDown {
+                        key: KeyCode::Space,
+                        alt: false,
+                    },
+                    WindowEvent::KeyDown {
+                        key: KeyCode::Tab,
+                        alt: false,
+                    },
+                    WindowEvent::KeyDown {
+                        key: KeyCode::Down,
+                        alt: false,
+                    },
+                    WindowEvent::KeyDown {
+                        key: KeyCode::Up,
+                        alt: false,
+                    },
+                ]);
                 let _ = session.drive_window(&mut window);
             }
         }

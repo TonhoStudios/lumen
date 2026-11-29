@@ -147,6 +147,16 @@ pub struct ResourceLimits {
     pub max_microtasks: usize,
     /// Maximum `@font-face` web font rules/faces loaded per document.
     pub max_web_fonts: usize,
+    /// Maximum cookies stored per origin/host in the in-memory `CookieJar`.
+    pub max_cookies_per_origin: usize,
+    /// Maximum UTF-8 byte length of a single cookie string or header assignment.
+    pub max_cookie_bytes: usize,
+    /// Maximum cached HTTP GET responses retained in the in-memory `HttpCache`.
+    pub max_http_cache_entries: usize,
+    /// Maximum total cached response bytes retained in `HttpCache`.
+    pub max_http_cache_bytes: usize,
+    /// Maximum nesting depth permitted in functional CSS selectors (`:not()`, `:is()`).
+    pub max_selector_nesting_depth: usize,
 }
 
 impl Default for ResourceLimits {
@@ -221,6 +231,11 @@ impl Default for ResourceLimits {
             max_external_scripts: 32,
             max_microtasks: 512,
             max_web_fonts: 16,
+            max_cookies_per_origin: 64,
+            max_cookie_bytes: 4_096,
+            max_http_cache_entries: 64,
+            max_http_cache_bytes: 4 * 1024 * 1024,
+            max_selector_nesting_depth: 8,
         }
     }
 }
@@ -299,6 +314,11 @@ impl ResourceLimits {
             max_external_scripts: 4,
             max_microtasks: 64,
             max_web_fonts: 2,
+            max_cookies_per_origin: 8,
+            max_cookie_bytes: 512,
+            max_http_cache_entries: 8,
+            max_http_cache_bytes: 256 * 1024,
+            max_selector_nesting_depth: 4,
         }
     }
 
@@ -454,6 +474,11 @@ pub enum LimitKind {
     ExternalScripts,
     Microtasks,
     WebFonts,
+    CookiesPerOrigin,
+    CookieBytes,
+    HttpCacheEntries,
+    HttpCacheBytes,
+    SelectorNestingDepth,
 }
 
 impl LimitKind {
@@ -527,6 +552,11 @@ impl LimitKind {
             Self::ExternalScripts => "EXTERNAL_SCRIPTS",
             Self::Microtasks => "MICROTASKS",
             Self::WebFonts => "WEB_FONTS",
+            Self::CookiesPerOrigin => "COOKIES_PER_ORIGIN",
+            Self::CookieBytes => "COOKIE_BYTES",
+            Self::HttpCacheEntries => "HTTP_CACHE_ENTRIES",
+            Self::HttpCacheBytes => "HTTP_CACHE_BYTES",
+            Self::SelectorNestingDepth => "SELECTOR_NESTING_DEPTH",
         }
     }
 }
@@ -774,11 +804,33 @@ mod tests {
             LimitKind::ExternalScripts,
             LimitKind::Microtasks,
             LimitKind::WebFonts,
+            LimitKind::CookiesPerOrigin,
+            LimitKind::CookieBytes,
+            LimitKind::HttpCacheEntries,
+            LimitKind::HttpCacheBytes,
+            LimitKind::SelectorNestingDepth,
         ];
         for kind in kinds {
             assert!(!kind.as_str().is_empty());
             assert_eq!(kind.to_string(), kind.as_str());
         }
+    }
+
+    #[test]
+    fn milestone12_http_cookies_cache_and_selector_limits_match_contract() {
+        let def = ResourceLimits::default();
+        assert_eq!(def.max_cookies_per_origin, 64);
+        assert_eq!(def.max_cookie_bytes, 4_096);
+        assert_eq!(def.max_http_cache_entries, 64);
+        assert_eq!(def.max_http_cache_bytes, 4 * 1024 * 1024);
+        assert_eq!(def.max_selector_nesting_depth, 8);
+
+        let strict = ResourceLimits::strict_for_tests();
+        assert_eq!(strict.max_cookies_per_origin, 8);
+        assert_eq!(strict.max_cookie_bytes, 512);
+        assert_eq!(strict.max_http_cache_entries, 8);
+        assert_eq!(strict.max_http_cache_bytes, 256 * 1024);
+        assert_eq!(strict.max_selector_nesting_depth, 4);
     }
 
     #[test]

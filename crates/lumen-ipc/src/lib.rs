@@ -170,6 +170,119 @@ mod tests {
         };
         let err_bytes = encode_net_to_host(&fetch_err, &limits).unwrap();
         assert_eq!(decode_net_to_host(&err_bytes, &limits).unwrap(), fetch_err);
+
+        let fetch_req_no_body = HostToNet::FetchRequest {
+            request_id: 100,
+            url: "https://example.com/data".to_string(),
+            method: "HEAD".to_string(),
+            headers: vec![("Accept".to_string(), "application/json".to_string())],
+            body: None,
+        };
+        let req_no_body_bytes = encode_host_to_net(&fetch_req_no_body, &limits).unwrap();
+        assert_eq!(req_no_body_bytes[8], 2);
+        assert_eq!(
+            decode_host_to_net(&req_no_body_bytes, &limits).unwrap(),
+            fetch_req_no_body
+        );
+
+        let fetch_req_body = HostToNet::FetchRequest {
+            request_id: 101,
+            url: "https://example.com/submit".to_string(),
+            method: "POST".to_string(),
+            headers: vec![
+                ("Content-Type".to_string(), "application/json".to_string()),
+                ("X-Trace".to_string(), "abc123".to_string()),
+            ],
+            body: Some(br#"{"ok":true}"#.to_vec()),
+        };
+        let req_body_bytes = encode_host_to_net(&fetch_req_body, &limits).unwrap();
+        assert_eq!(req_body_bytes[8], 2);
+        assert_eq!(
+            decode_host_to_net(&req_body_bytes, &limits).unwrap(),
+            fetch_req_body
+        );
+    }
+
+    #[test]
+    fn fetch_request_enforces_url_header_body_and_frame_limits() {
+        let _scope = ScopedThreadLogDir::new_temp("ipc_fetch_request_limits");
+        let base_limits = ResourceLimits::strict_for_tests();
+
+        // UrlBytes
+        let url_limits = ResourceLimits {
+            max_url_bytes: 16,
+            ..base_limits
+        };
+        let over_url = HostToNet::FetchRequest {
+            request_id: 1,
+            url: "https://example.com/too-long".to_string(),
+            method: "GET".to_string(),
+            headers: vec![],
+            body: None,
+        };
+        let err_url = encode_host_to_net(&over_url, &url_limits).unwrap_err();
+        assert_eq!(err_url.code, "URL_BYTES");
+
+        // HttpHeaders
+        let hdr_count_limits = ResourceLimits {
+            max_http_headers: 1,
+            ..base_limits
+        };
+        let over_hdr_count = HostToNet::FetchRequest {
+            request_id: 2,
+            url: "https://example.com".to_string(),
+            method: "GET".to_string(),
+            headers: vec![
+                ("A".to_string(), "1".to_string()),
+                ("B".to_string(), "2".to_string()),
+            ],
+            body: None,
+        };
+        let err_hdr_count = encode_host_to_net(&over_hdr_count, &hdr_count_limits).unwrap_err();
+        assert_eq!(err_hdr_count.code, "HTTP_HEADERS");
+
+        // HttpHeaderBytes
+        let hdr_bytes_limits = ResourceLimits {
+            max_http_header_bytes: 8,
+            ..base_limits
+        };
+        let over_hdr_bytes = HostToNet::FetchRequest {
+            request_id: 3,
+            url: "https://example.com".to_string(),
+            method: "GET".to_string(),
+            headers: vec![("X-Long".to_string(), "123456".to_string())],
+            body: None,
+        };
+        let err_hdr_bytes = encode_host_to_net(&over_hdr_bytes, &hdr_bytes_limits).unwrap_err();
+        assert_eq!(err_hdr_bytes.code, "HTTP_HEADER_BYTES");
+
+        // HttpBodyBytes
+        let body_limits = ResourceLimits {
+            max_http_body_bytes: 4,
+            ..base_limits
+        };
+        let over_body = HostToNet::FetchRequest {
+            request_id: 4,
+            url: "https://example.com".to_string(),
+            method: "POST".to_string(),
+            headers: vec![],
+            body: Some(vec![1, 2, 3, 4, 5]),
+        };
+        let err_body = encode_host_to_net(&over_body, &body_limits).unwrap_err();
+        assert_eq!(err_body.code, "HTTP_BODY_BYTES");
+
+        // Decode-side limit enforcement (encode with permissive limits, decode with stricter limits).
+        let encoded_valid = encode_host_to_net(&over_body, &base_limits).unwrap();
+        let err_decode_body = decode_host_to_net(&encoded_valid, &body_limits).unwrap_err();
+        assert_eq!(err_decode_body.code, "HTTP_BODY_BYTES");
+
+        // IpcFrameBytes
+        let frame_limits = ResourceLimits {
+            max_ipc_frame_bytes: 32,
+            ..base_limits
+        };
+        let err_frame = encode_host_to_net(&over_body, &frame_limits).unwrap_err();
+        assert_eq!(err_frame.code, "IPC_FRAME_TOO_LARGE");
     }
 
     #[test]

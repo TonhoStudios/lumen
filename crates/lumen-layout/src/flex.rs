@@ -17,9 +17,9 @@ use crate::inline::{
 use crate::tree::{
     build_box_geometry, clamp_border_size, clamp_content_size, dimension_to_content,
     effective_gaps, img_has_definite_height, img_has_definite_width, is_checkbox_input,
-    is_ignored_node, is_img_tag, is_out_of_flow, is_whitespace_only, resolve_border_widths,
-    resolve_dimension, resolve_padding, sanitize_non_neg, BoxContent, BudgetTracker,
-    DeferredPositioned, InternalTree, LayoutQueues, LayoutReadCtx, PaintStyle,
+    is_ignored_node, is_img_tag, is_out_of_flow, is_radio_input, is_whitespace_only,
+    resolve_border_widths, resolve_dimension, resolve_padding, sanitize_non_neg, BoxContent,
+    BudgetTracker, DeferredPositioned, InternalTree, LayoutQueues, LayoutReadCtx, PaintStyle,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -923,7 +923,11 @@ fn build_flex_item(
                 !img_has_definite_width(ctx.doc, id, item_style, container_cross_size)
             }
         }
-        FlexItemSource::Element(id) if is_checkbox_input(ctx.doc, id) => false,
+        FlexItemSource::Element(id)
+            if is_checkbox_input(ctx.doc, id) || is_radio_input(ctx.doc, id) =>
+        {
+            false
+        }
         FlexItemSource::Element(_) => resolve_dimension(cross_dim, container_cross_size).is_none(),
     };
 

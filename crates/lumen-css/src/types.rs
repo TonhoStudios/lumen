@@ -106,6 +106,15 @@ pub enum Overflow {
     Auto,
 }
 
+/// Supported CSS `object-fit` sizing modes for replaced elements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ObjectFit {
+    #[default]
+    Fill,
+    Contain,
+    Cover,
+}
+
 /// Supported CSS `text-align` alignments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextAlign {
@@ -254,6 +263,12 @@ pub struct LinearGradient {
     pub stops: Vec<GradientStop>,
 }
 
+/// Parsed CSS `radial-gradient(...)` background image specification.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RadialGradient {
+    pub stops: Vec<GradientStop>,
+}
+
 /// A 2D CSS transform representing translation and scaling.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CssTransform2D {
@@ -382,9 +397,11 @@ pub struct ComputedStyle {
     pub border_radius: CornerRadii,
     pub background_color: ColorRgba,
     pub background_gradient: Option<LinearGradient>,
+    pub background_radial_gradient: Option<RadialGradient>,
     pub color: ColorRgba,
     pub opacity: f32,
     pub overflow: Overflow,
+    pub object_fit: ObjectFit,
     pub font_size: f32,
     pub line_height: f32,
     pub font_weight: u16,
@@ -436,9 +453,11 @@ impl Default for ComputedStyle {
             border_radius: CornerRadii::default(),
             background_color: ColorRgba::TRANSPARENT,
             background_gradient: None,
+            background_radial_gradient: None,
             color: ColorRgba::BLACK,
             opacity: 1.0,
             overflow: Overflow::Visible,
+            object_fit: ObjectFit::Fill,
             font_size: 16.0,
             line_height: 20.0,
             font_weight: 400,

@@ -12,7 +12,7 @@ use lumen_limits::ResourceLimits;
 use crate::{fnv1a_64, render_html_to_png, RenderOptions};
 
 /// Canonical WPT-compatible test areas tracked by Lumen's conformance dashboard.
-pub const WPT_AREAS: [(&str, &str); 11] = [
+pub const WPT_AREAS: [(&str, &str); 12] = [
     ("html-syntax", "html/syntax"),
     ("css-box", "css/css-box"),
     ("css-flexbox", "css/css-flexbox"),
@@ -24,6 +24,7 @@ pub const WPT_AREAS: [(&str, &str); 11] = [
     ("svg-transforms-storage", "svg/transforms-storage"),
     ("animations-shadows-dom", "css/animations-shadows-dom"),
     ("live-web-interactivity", "web/live-interactivity"),
+    ("modern-apps", "web/modern-apps"),
 ];
 
 /// Result of running a single `<case>.html` vs `<case>-ref.html` WPT reftest pair.

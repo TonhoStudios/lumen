@@ -204,7 +204,7 @@ pub struct AttributeSelector {
 }
 
 /// Supported CSS pseudo-classes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PseudoClass {
     FirstChild,
     LastChild,
@@ -215,6 +215,9 @@ pub enum PseudoClass {
     Active,
     Checked,
     Disabled,
+    NthChild { a: i32, b: i32 },
+    Not(Vec<Selector>),
+    Is(Vec<Selector>),
 }
 
 /// Supported CSS pseudo-elements.
@@ -312,15 +315,25 @@ impl CompoundSelector {
     pub fn specificity(&self) -> Specificity {
         let id_count = u16::try_from(self.ids.len()).unwrap_or(u16::MAX);
         let attr_count = u16::try_from(self.attributes.len()).unwrap_or(u16::MAX);
-        let pseudo_count = u16::try_from(self.pseudo_classes.len()).unwrap_or(u16::MAX);
         let class_count = u16::try_from(self.classes.len())
             .unwrap_or(u16::MAX)
             .saturating_add(u16::from(self.is_root))
-            .saturating_add(attr_count)
-            .saturating_add(pseudo_count);
+            .saturating_add(attr_count);
         let tag_count =
             u16::from(self.tag.is_some()).saturating_add(u16::from(self.pseudo_element.is_some()));
-        Specificity::new(id_count, class_count, tag_count)
+        let mut total = Specificity::new(id_count, class_count, tag_count);
+        for pseudo in &self.pseudo_classes {
+            let p_spec = match pseudo {
+                PseudoClass::Not(list) | PseudoClass::Is(list) => list
+                    .iter()
+                    .map(Selector::specificity)
+                    .max()
+                    .unwrap_or(Specificity::ZERO),
+                _ => Specificity::new(0, 1, 0),
+            };
+            total = total.saturating_add(p_spec);
+        }
+        total
     }
 }
 
@@ -408,6 +421,14 @@ pub fn parse_selector_list(
     input: &str,
     limits: &ResourceLimits,
 ) -> Result<Vec<Selector>, LumenError> {
+    parse_selector_list_with_depth(input, limits, 0)
+}
+
+fn parse_selector_list_with_depth(
+    input: &str,
+    limits: &ResourceLimits,
+    nesting_depth: usize,
+) -> Result<Vec<Selector>, LumenError> {
     let raw_parts = split_top_level_commas(input);
     let mut budget = BudgetCounter::new(LimitKind::SelectorsPerRule, limits.max_selectors_per_rule);
     let mut selectors = Vec::new();
@@ -427,7 +448,7 @@ pub fn parse_selector_list(
         ) {
             return Err(limit_error(v));
         }
-        if let Some(sel) = parse_selector(trimmed) {
+        if let Some(sel) = parse_selector_with_depth(trimmed, limits, nesting_depth)? {
             selectors.push(sel);
         }
     }
@@ -438,9 +459,19 @@ pub fn parse_selector_list(
 /// Parses a single complex CSS selector. Returns `None` for syntactically invalid selectors.
 #[must_use]
 pub fn parse_selector(input: &str) -> Option<Selector> {
+    parse_selector_with_depth(input, &ResourceLimits::default(), 0)
+        .ok()
+        .flatten()
+}
+
+fn parse_selector_with_depth(
+    input: &str,
+    limits: &ResourceLimits,
+    nesting_depth: usize,
+) -> Result<Option<Selector>, LumenError> {
     let s = input.trim();
     if s.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     let mut cursor = SelectorCursor::new(s);
@@ -451,7 +482,7 @@ pub fn parse_selector(input: &str) -> Option<Selector> {
         let had_ws = cursor.skip_whitespace();
         let Some(ch) = cursor.peek_char() else {
             if pending_combinator.is_some() {
-                return None;
+                return Ok(None);
             }
             break;
         };
@@ -459,21 +490,21 @@ pub fn parse_selector(input: &str) -> Option<Selector> {
         match ch {
             '>' => {
                 if parts.is_empty() || pending_combinator.is_some() {
-                    return None;
+                    return Ok(None);
                 }
                 cursor.advance_char();
                 pending_combinator = Some(Combinator::Child);
             }
             '+' => {
                 if parts.is_empty() || pending_combinator.is_some() {
-                    return None;
+                    return Ok(None);
                 }
                 cursor.advance_char();
                 pending_combinator = Some(Combinator::NextSibling);
             }
             '~' => {
                 if parts.is_empty() || pending_combinator.is_some() {
-                    return None;
+                    return Ok(None);
                 }
                 cursor.advance_char();
                 pending_combinator = Some(Combinator::SubsequentSibling);
@@ -486,12 +517,14 @@ pub fn parse_selector(input: &str) -> Option<Selector> {
                 } else if had_ws {
                     Some(Combinator::Descendant)
                 } else {
-                    return None;
+                    return Ok(None);
                 };
 
-                let compound = cursor.parse_compound()?;
+                let Some(compound) = cursor.parse_compound(limits, nesting_depth)? else {
+                    return Ok(None);
+                };
                 if parts.len() >= MAX_SELECTOR_PARTS {
-                    return None;
+                    return Ok(None);
                 }
                 parts.push(SelectorPart {
                     combinator,
@@ -502,14 +535,14 @@ pub fn parse_selector(input: &str) -> Option<Selector> {
     }
 
     if parts.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     if parts[..parts.len().saturating_sub(1)]
         .iter()
         .any(|p| p.compound.pseudo_element.is_some())
     {
-        return None;
+        return Ok(None);
     }
 
     let pseudo_element = parts.last().and_then(|p| p.compound.pseudo_element);
@@ -518,11 +551,11 @@ pub fn parse_selector(input: &str) -> Option<Selector> {
         specificity = specificity.saturating_add(part.compound.specificity());
     }
 
-    Some(Selector {
+    Ok(Some(Selector {
         parts,
         specificity,
         pseudo_element,
-    })
+    }))
 }
 
 struct SelectorCursor<'a> {
@@ -744,7 +777,22 @@ impl<'a> SelectorCursor<'a> {
         false
     }
 
-    fn parse_compound(&mut self) -> Option<CompoundSelector> {
+    fn read_balanced_parens(&mut self) -> Option<&'a str> {
+        if self.peek_char() != Some('(') {
+            return None;
+        }
+        let inner_start = self.pos + 1;
+        if !self.consume_balanced('(', ')') {
+            return None;
+        }
+        Some(&self.src[inner_start..self.pos - 1])
+    }
+
+    fn parse_compound(
+        &mut self,
+        limits: &ResourceLimits,
+        nesting_depth: usize,
+    ) -> Result<Option<CompoundSelector>, LumenError> {
         let mut compound = CompoundSelector::default();
         let mut has_part = false;
 
@@ -754,7 +802,9 @@ impl<'a> SelectorCursor<'a> {
                 compound.universal = true;
                 has_part = true;
             } else if is_ident_start(ch) {
-                let tag = self.read_ident()?;
+                let Some(tag) = self.read_ident() else {
+                    return Ok(None);
+                };
                 compound.tag = Some(tag.to_ascii_lowercase());
                 has_part = true;
             }
@@ -767,13 +817,17 @@ impl<'a> SelectorCursor<'a> {
             match ch {
                 '#' => {
                     self.advance_char();
-                    let id = self.read_ident()?;
+                    let Some(id) = self.read_ident() else {
+                        return Ok(None);
+                    };
                     compound.ids.push(id);
                     has_part = true;
                 }
                 '.' => {
                     self.advance_char();
-                    let class = self.read_ident()?;
+                    let Some(class) = self.read_ident() else {
+                        return Ok(None);
+                    };
                     compound.classes.push(class);
                     has_part = true;
                 }
@@ -783,12 +837,52 @@ impl<'a> SelectorCursor<'a> {
                     if is_pseudo_element {
                         self.advance_char();
                     }
-                    let name = self.read_ident()?;
+                    let Some(name) = self.read_ident() else {
+                        return Ok(None);
+                    };
                     let has_parens = self.peek_char() == Some('(');
-                    if has_parens && !self.consume_balanced('(', ')') {
-                        return None;
-                    }
-                    if !has_parens {
+                    if has_parens {
+                        let Some(inner) = self.read_balanced_parens() else {
+                            return Ok(None);
+                        };
+                        if is_pseudo_element {
+                            compound.unmatchable = true;
+                        } else {
+                            match name.to_ascii_lowercase().as_str() {
+                                "nth-child" => {
+                                    let Some((a, b)) = parse_nth_child(inner) else {
+                                        return Ok(None);
+                                    };
+                                    compound.pseudo_classes.push(PseudoClass::NthChild { a, b });
+                                }
+                                "not" => {
+                                    let Some(list) = parse_nested_selector_list(
+                                        inner,
+                                        limits,
+                                        nesting_depth,
+                                        false,
+                                    )?
+                                    else {
+                                        return Ok(None);
+                                    };
+                                    compound.pseudo_classes.push(PseudoClass::Not(list));
+                                }
+                                "is" => {
+                                    let Some(list) = parse_nested_selector_list(
+                                        inner,
+                                        limits,
+                                        nesting_depth,
+                                        true,
+                                    )?
+                                    else {
+                                        return Ok(None);
+                                    };
+                                    compound.pseudo_classes.push(PseudoClass::Is(list));
+                                }
+                                _ => compound.unmatchable = true,
+                            }
+                        }
+                    } else {
                         match name.to_ascii_lowercase().as_str() {
                             "before" => {
                                 if compound.pseudo_element.is_some() {
@@ -834,25 +928,139 @@ impl<'a> SelectorCursor<'a> {
                             }
                             _ => compound.unmatchable = true,
                         }
-                    } else {
-                        compound.unmatchable = true;
                     }
                     has_part = true;
                 }
                 '[' => {
-                    self.parse_attribute_selector(&mut compound)?;
+                    if self.parse_attribute_selector(&mut compound).is_none() {
+                        return Ok(None);
+                    }
                     has_part = true;
                 }
-                _ => return None,
+                _ => return Ok(None),
             }
         }
 
         if has_part {
-            Some(compound)
+            Ok(Some(compound))
         } else {
-            None
+            Ok(None)
         }
     }
+}
+
+fn parse_nested_selector_list(
+    inner: &str,
+    limits: &ResourceLimits,
+    nesting_depth: usize,
+    forgiving: bool,
+) -> Result<Option<Vec<Selector>>, LumenError> {
+    let next_depth = nesting_depth.saturating_add(1);
+    if let Err(v) = check_limit(
+        LimitKind::SelectorNestingDepth,
+        next_depth,
+        limits.max_selector_nesting_depth,
+    ) {
+        return Err(limit_error(v));
+    }
+    if inner.trim().is_empty() {
+        return Ok(None);
+    }
+
+    let raw_parts = split_top_level_commas(inner);
+    let mut budget = BudgetCounter::new(LimitKind::SelectorsPerRule, limits.max_selectors_per_rule);
+    let mut selectors = Vec::with_capacity(raw_parts.len());
+
+    for raw in raw_parts {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            if forgiving {
+                continue;
+            }
+            return Ok(None);
+        }
+        if let Err(v) = budget.step() {
+            return Err(limit_error(v));
+        }
+        if let Err(v) = check_limit(
+            LimitKind::StringBytes,
+            trimmed.len(),
+            limits.max_string_bytes,
+        ) {
+            return Err(limit_error(v));
+        }
+        match parse_selector_with_depth(trimmed, limits, next_depth)? {
+            Some(sel) if sel.pseudo_element.is_none() => selectors.push(sel),
+            _ => {
+                if !forgiving {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    if !forgiving && selectors.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(selectors))
+}
+
+fn parse_nth_child(input: &str) -> Option<(i32, i32)> {
+    let s = input.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if s.eq_ignore_ascii_case("odd") {
+        return Some((2, 1));
+    }
+    if s.eq_ignore_ascii_case("even") {
+        return Some((2, 0));
+    }
+
+    let n_pos = s.find(['n', 'N']);
+    match n_pos {
+        None => {
+            let b = parse_signed_int_no_ws(s)?;
+            Some((0, b))
+        }
+        Some(idx) => {
+            let before_n = &s[..idx];
+            let after_n = s[idx + 1..].trim();
+            let a = match before_n {
+                "" | "+" => 1,
+                "-" => -1,
+                _ => parse_signed_int_no_ws(before_n)?,
+            };
+            let b = if after_n.is_empty() {
+                0
+            } else {
+                let mut chars = after_n.chars();
+                let sign = match chars.next()? {
+                    '+' => 1_i64,
+                    '-' => -1_i64,
+                    _ => return None,
+                };
+                let digits = chars.as_str().trim();
+                if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return None;
+                }
+                let mag = digits.parse::<i64>().ok()?;
+                i32::try_from(sign.checked_mul(mag)?).ok()?
+            };
+            Some((a, b))
+        }
+    }
+}
+
+fn parse_signed_int_no_ws(raw: &str) -> Option<i32> {
+    if raw.is_empty() {
+        return None;
+    }
+    let digits = raw.strip_prefix(['+', '-']).unwrap_or(raw);
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<i32>().ok()
 }
 
 fn split_top_level_commas(input: &str) -> Vec<&str> {
@@ -930,10 +1138,45 @@ fn matches_attribute<D: DomView>(dom: &D, id: D::Id, attr: &AttributeSelector) -
     }
 }
 
+fn element_child_index<D: DomView>(dom: &D, id: D::Id) -> Option<i64> {
+    if !dom.is_element(id) || parent_element(dom, id).is_none() {
+        return None;
+    }
+    let mut idx: i64 = 1;
+    let mut curr = dom.prev_sibling_element(id);
+    let max_steps = dom.node_count();
+    let mut guard = 0usize;
+    while let Some(prev) = curr {
+        if guard >= max_steps {
+            break;
+        }
+        guard += 1;
+        idx = idx.saturating_add(1);
+        curr = dom.prev_sibling_element(prev);
+    }
+    Some(idx)
+}
+
+const fn matches_an_plus_b(a: i32, b: i32, idx: i64) -> bool {
+    if idx < 1 {
+        return false;
+    }
+    let a = a as i64;
+    let b = b as i64;
+    let diff = idx - b;
+    if a == 0 {
+        diff == 0
+    } else if a > 0 {
+        diff >= 0 && diff % a == 0
+    } else {
+        diff <= 0 && (-diff) % (-a) == 0
+    }
+}
+
 fn matches_pseudo<D: DomView>(
     dom: &D,
     id: D::Id,
-    pseudo: PseudoClass,
+    pseudo: &PseudoClass,
     state: &InteractionState,
 ) -> bool {
     match pseudo {
@@ -954,6 +1197,15 @@ fn matches_pseudo<D: DomView>(
         PseudoClass::Active => state.is_active_view(dom, id),
         PseudoClass::Checked => state.is_checked_view(dom, id),
         PseudoClass::Disabled => dom.attr_value(id, "disabled").is_some(),
+        PseudoClass::NthChild { a, b } => {
+            element_child_index(dom, id).is_some_and(|idx| matches_an_plus_b(*a, *b, idx))
+        }
+        PseudoClass::Not(list) => !list
+            .iter()
+            .any(|s| s.matches_view_with_state(dom, id, state)),
+        PseudoClass::Is(list) => list
+            .iter()
+            .any(|s| s.matches_view_with_state(dom, id, state)),
     }
 }
 
@@ -1003,7 +1255,7 @@ fn matches_compound<D: DomView>(
             return false;
         }
     }
-    for &pseudo in &compound.pseudo_classes {
+    for pseudo in &compound.pseudo_classes {
         if !matches_pseudo(dom, id, pseudo, state) {
             return false;
         }
@@ -1676,5 +1928,161 @@ mod tests {
         assert_eq!(err.tier, ErrorTier::Medium);
         assert_eq!(err.subsystem, Subsystem::Css);
         assert_eq!(err.code, "SELECTORS_PER_RULE");
+    }
+
+    #[test]
+    fn parses_and_matches_nth_child_variants() {
+        let mut dom = MockDom::new();
+        let html = dom.add_element(0, "html", None, &[], None);
+        let list = dom.add_element(html, "ul", None, &[], None);
+        let _comment = dom.add_comment(list);
+        let _text = dom.add_text_str(list, "ignored");
+        let li1 = dom.add_element(list, "li", None, &[], None);
+        let _text2 = dom.add_text_str(list, "also ignored");
+        let li2 = dom.add_element(list, "li", None, &[], None);
+        let li3 = dom.add_element(list, "li", None, &[], None);
+        let li4 = dom.add_element(list, "li", None, &[], None);
+        let li5 = dom.add_element(list, "li", None, &[], None);
+
+        let odd = parse_selector("li:nth-child(odd)").expect("odd");
+        assert_eq!(odd.specificity(), Specificity::new(0, 1, 1));
+        assert!(odd.matches_view(&dom, li1));
+        assert!(!odd.matches_view(&dom, li2));
+        assert!(odd.matches_view(&dom, li3));
+        assert!(!odd.matches_view(&dom, li4));
+        assert!(odd.matches_view(&dom, li5));
+
+        let even = parse_selector("li:nth-child(even)").expect("even");
+        assert!(!even.matches_view(&dom, li1));
+        assert!(even.matches_view(&dom, li2));
+        assert!(!even.matches_view(&dom, li3));
+        assert!(even.matches_view(&dom, li4));
+
+        let two_n_plus_1 = parse_selector("li:nth-child( 2n + 1 )").expect("2n+1");
+        assert!(two_n_plus_1.matches_view(&dom, li1));
+        assert!(!two_n_plus_1.matches_view(&dom, li2));
+        assert!(two_n_plus_1.matches_view(&dom, li3));
+
+        let neg_n_plus_2 = parse_selector("li:nth-child(-n+2)").expect("-n+2");
+        assert!(neg_n_plus_2.matches_view(&dom, li1));
+        assert!(neg_n_plus_2.matches_view(&dom, li2));
+        assert!(!neg_n_plus_2.matches_view(&dom, li3));
+
+        let exact_3 = parse_selector("li:nth-child(3)").expect("3");
+        assert!(!exact_3.matches_view(&dom, li2));
+        assert!(exact_3.matches_view(&dom, li3));
+        assert!(!exact_3.matches_view(&dom, li4));
+
+        let plus_n = parse_selector("li:nth-child(+n)").expect("+n");
+        assert!(plus_n.matches_view(&dom, li1));
+        assert!(plus_n.matches_view(&dom, li5));
+
+        let neg_n = parse_selector("li:nth-child(-n)").expect("-n");
+        assert!(!neg_n.matches_view(&dom, li1));
+
+        let three_n_minus_1 = parse_selector("li:nth-child(3n - 1)").expect("3n-1");
+        assert!(!three_n_minus_1.matches_view(&dom, li1));
+        assert!(three_n_minus_1.matches_view(&dom, li2));
+        assert!(three_n_minus_1.matches_view(&dom, li5));
+
+        let zero_n_plus_4 = parse_selector("li:nth-child(0n+4)").expect("0n+4");
+        assert!(zero_n_plus_4.matches_view(&dom, li4));
+        assert!(!zero_n_plus_4.matches_view(&dom, li3));
+
+        // Root element without element parent and text nodes never match :nth-child.
+        assert!(!parse_selector("html:nth-child(1)")
+            .unwrap()
+            .matches_view(&dom, html));
+        assert!(!parse_selector("*:nth-child(1)")
+            .unwrap()
+            .matches_view(&dom, _text));
+
+        // Invalid An+B expressions are rejected cleanly.
+        assert!(parse_selector("li:nth-child()").is_none());
+        assert!(parse_selector("li:nth-child(2 n)").is_none());
+        assert!(parse_selector("li:nth-child(2n 1)").is_none());
+        assert!(parse_selector("li:nth-child(2n+-1)").is_none());
+        assert!(parse_selector("li:nth-child(foo)").is_none());
+    }
+
+    #[test]
+    fn parses_and_matches_not_is_with_level4_specificity_and_nesting_limit() {
+        let _log_scope = ScopedThreadLogDir::new_temp("css_not_is_limit");
+        let mut dom = MockDom::new();
+        let html = dom.add_element(0, "html", None, &[], None);
+        let body = dom.add_element(html, "body", None, &[], None);
+        let ul = dom.add_element(body, "ul", None, &[], None);
+        let item_active = dom.add_element(ul, "li", Some("lead"), &["item", "active"], None);
+        let item_muted = dom.add_element(ul, "li", None, &["item", "muted"], None);
+        let heading = dom.add_element(body, "h2", None, &["title"], None);
+        let link = dom.add_element_with_attrs(
+            body,
+            "a",
+            None,
+            &[],
+            &[("title", "a,b"), ("href", "/x")],
+            None,
+        );
+
+        // `:not(...)` matching and Level 4 specificity (takes max of inner, not +1 pseudo-class).
+        let not_muted = parse_selector("li:not(.muted)").expect(":not(.muted)");
+        assert_eq!(not_muted.specificity(), Specificity::new(0, 1, 1));
+        assert!(not_muted.matches_view(&dom, item_active));
+        assert!(!not_muted.matches_view(&dom, item_muted));
+
+        let not_multi = parse_selector("li:not(#lead, .muted.extra, span)").expect(":not multi");
+        assert_eq!(not_multi.specificity(), Specificity::new(1, 0, 1));
+        assert!(!not_multi.matches_view(&dom, item_active));
+        assert!(not_multi.matches_view(&dom, item_muted));
+
+        // Quoted comma inside attribute selector inside `:not(...)`.
+        let not_attr_comma =
+            parse_selector("a:not([title=\"a,b\"])").expect(":not with quoted comma");
+        assert!(!not_attr_comma.matches_view(&dom, link));
+
+        // `:is(...)` matching and Level 4 specificity.
+        let is_heading = parse_selector(":is(h1, h2.title, #lead)").expect(":is specificity");
+        assert_eq!(is_heading.specificity(), Specificity::new(1, 0, 0));
+        assert!(is_heading.matches_view(&dom, heading));
+        assert!(is_heading.matches_view(&dom, item_active));
+        assert!(!is_heading.matches_view(&dom, item_muted));
+
+        let is_complex = parse_selector("li:is(ul > li.active, p)").expect(":is complex");
+        assert_eq!(is_complex.specificity(), Specificity::new(0, 1, 3));
+        assert!(is_complex.matches_view(&dom, item_active));
+        assert!(!is_complex.matches_view(&dom, item_muted));
+
+        // Empty `:is` specificity is (0, 0, 0) and matches nothing.
+        let empty_is = parse_selector(":is(???)").expect("forgiving empty :is");
+        assert_eq!(empty_is.specificity(), Specificity::ZERO);
+        assert!(!empty_is.matches_view(&dom, heading));
+
+        // Invalid `:not()` / `:not(a, )` / `:not(::before)` return None.
+        assert!(parse_selector(":not()").is_none());
+        assert!(parse_selector(":is()").is_none());
+        assert!(parse_selector(":not(div, )").is_none());
+        assert!(parse_selector(":not(::before)").is_none());
+
+        // Interactive state inside `:not(...)` / `:is(...)`.
+        let focus_state = InteractionState {
+            focused_node: Some(NodeId(item_active as u32)),
+            ..InteractionState::default()
+        };
+        let not_focus = parse_selector("li:not(:focus)").expect(":not(:focus)");
+        assert!(!not_focus.matches_view_with_state(&dom, item_active, &focus_state));
+        assert!(not_focus.matches_view_with_state(&dom, item_muted, &focus_state));
+
+        // Enforce `max_selector_nesting_depth`.
+        let limits = ResourceLimits {
+            max_selector_nesting_depth: 2,
+            ..ResourceLimits::strict_for_tests()
+        };
+        assert!(parse_selector_list("div:not(:is(.a, .b))", &limits).is_ok());
+        assert!(parse_selector_list("div:not(.a):is(.b)", &limits).is_ok());
+        let err = parse_selector_list("div:not(:is(:not(.a)))", &limits)
+            .expect_err("depth 3 must exceed max_selector_nesting_depth=2");
+        assert_eq!(err.tier, ErrorTier::Medium);
+        assert_eq!(err.subsystem, Subsystem::Css);
+        assert_eq!(err.code, "SELECTOR_NESTING_DEPTH");
     }
 }

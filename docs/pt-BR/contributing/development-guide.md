@@ -28,7 +28,7 @@ As execuções manuais de CI (`workflow_dispatch`) rodam em `ubuntu-latest` e `w
 1. Formatação (`cargo fmt --check`)
 2. Zero avisos sob `cargo clippy --workspace --all-targets -- -D warnings`
 3. Aprovação nos testes unitários e de integração (`cargo test --workspace`)
-4. **Portão de Isolamento de Dependências (M3–M10):** `cargo metadata --format-version 1 --locked` e `Cargo.lock` verificam que todos os `15` crates não ligados à rede declaram `0` dependências externas diretas, os crates de núcleo/conteúdo/script/IPC/janela têm `0` dependências externas transitivas e os crates TLS externos (`rustls` e `webpki-roots` com seu grafo transitivo travado) entram estritamente por `lumen-net`.
+4. **Portão de Isolamento de Dependências (M3–M12):** `cargo metadata --format-version 1 --locked` e `Cargo.lock` verificam que todos os `15` crates não ligados à rede declaram `0` dependências externas diretas, os crates de núcleo/conteúdo/script/IPC/janela têm `0` dependências externas transitivas e os crates TLS externos (`rustls` e `webpki-roots` com seu grafo transitivo travado) entram estritamente por `lumen-net`.
 5. **Portão de Tamanho do Binário Release:** executável de release `lumen-cli` estritamente `< 8 MB` (`8.388.608` bytes) no Linux e no Windows.
 
 ---
@@ -63,14 +63,14 @@ As execuções manuais de CI (`workflow_dispatch`) rodam em `ubuntu-latest` e `w
 ## 5. Política de Changelog (A Partir da Versão `0.2.0`)
 
 - **Versão Inicial (`0.1.0`):** A versão `0.1.0` é a entrega inicial e **não possui changelog**.
-- **Versões Posteriores (`0.2.0+`):** Cada versão seguinte mantém sua própria pasta em `changelog/<versao>/` (por exemplo [`changelog/0.10.0/en.md`](../../../changelog/0.10.0/en.md) e [`changelog/0.10.0/pt-BR.md`](../../../changelog/0.10.0/pt-BR.md)) contendo dois arquivos sincronizados:
+- **Versões Posteriores (`0.2.0+`):** Cada versão seguinte mantém sua própria pasta em `changelog/<versao>/` (por exemplo [`changelog/0.12.0/en.md`](../../../changelog/0.12.0/en.md) e [`changelog/0.12.0/pt-BR.md`](../../../changelog/0.12.0/pt-BR.md)) contendo dois arquivos sincronizados:
   - `changelog/<versao>/en.md` (inglês)
   - `changelog/<versao>/pt-BR.md` (português brasileiro)
 - **Ordem Obrigatória das Categorias:**
   - Inglês (`en.md`): `New features`, `Improvements`, `Fixes`
   - Português (`pt-BR.md`): `Novas funcionalidades`, `Melhorias`, `Correções`
 - Omita qualquer categoria que não possua entradas.
-- Mantenha o changelog da versão em desenvolvimento ou atual (`changelog/0.10.0/en.md` e `changelog/0.10.0/pt-BR.md`, bem como versões futuras) atualizado nos dois idiomas na mesma alteração sempre que houver mudança visível ao usuário ou correção de bug. Changelogs de versões já lançadas (`changelog/0.2.0/` a `changelog/0.9.0/`, isto é, `0.2.0`, `0.3.0`, `0.4.0`, `0.5.0`, `0.6.0`, `0.7.0`, `0.8.0` e `0.9.0`) nunca são reescritos.
+- Mantenha o changelog da versão em desenvolvimento ou atual (`changelog/0.12.0/en.md` e `changelog/0.12.0/pt-BR.md`, bem como versões futuras) atualizado nos dois idiomas na mesma alteração sempre que houver mudança visível ao usuário ou correção de bug. Changelogs de versões já lançadas (`changelog/0.2.0/` a `changelog/0.11.0/`, isto é, `0.2.0` a `0.11.0`) nunca são reescritos.
 
 ---
 

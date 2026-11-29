@@ -1,4 +1,4 @@
-# Roadmap e Marcos do Lumen (M1–M11)
+# Roadmap e Marcos do Lumen (M1–M12)
 
 O Lumen avança por marcos com escopo rigoroso. Todo marco preserva os invariantes centrais (`#![forbid(unsafe_code)]` em todos os crates de conteúdo e scripting, `ResourceLimits` explícitos, log em quatro níveis com `lumen-error`, separação CPU -> GPU / Host via `DisplayList` e suporte duplo a Windows e Linux).
 
@@ -18,7 +18,8 @@ O Lumen avança por marcos com escopo rigoroso. Todo marco preserva os invariant
 | **M8** (`0.8.0`) | **Entregue** | Canvas 2D, Matemática e Gradientes CSS, `JSON` e `fetch()` Limitado | `OsIpcChannel` | `TileCompositor` + `DrawImage` `<canvas>`/`linear-gradient()` | `0` deps externas extras (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, `calc()`/`min()`/`max()`/`clamp()`, `<canvas>` 2D (`CanvasSurface`), `JSON.{parse,stringify}`, `Math` estendido, `fetch()` offline isolado por origem, `40/40` casos WPT, Reftest 20 |
 | **M9** (`0.9.0`) | **Entregue** | `<svg>` Inline, `transform`/`transition` CSS 2D, Web Storage e Geometria DOM | `OsIpcChannel` | `TileCompositor` + `<svg>` Vetorial e Camadas Transformadas | `0` deps externas extras (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, formas/caminhos `<svg>` (`max_svg_elements`, `max_svg_path_segments`), `transform` 2D e `transition` no relógio virtual, `localStorage`/`sessionStorage` isolados por origem, `getBoundingClientRect()`, `45/45` casos WPT, Reftest 21 |
 | **M10** (`0.10.0`) | **Entregue** | Animações CSS `@keyframes`, Sombras, `URL`/`history` e `MutationObserver` | `OsIpcChannel` | `TileCompositor` + Sombras e Camadas Animadas | `0` deps externas extras (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, `@keyframes` + `box-shadow`/`text-shadow` (`max_keyframes_rules`, `max_keyframes_stops`, `max_active_animations`, `max_shadow_blur_px`), `new` / `URL` / `URLSearchParams` / `window.{location,history}` / `MutationObserver` (`max_mutation_observers`, `max_mutation_records`), `50/50` casos WPT, Reftest 22 |
-| **M11** (`0.11.0`) | **Planejado** | Interatividade Web Real: `<script src>` Externo, `fetch()` Real com CORS, `async`/`await`, `@font-face` e Pseudo-Seletores Dinâmicos | `OsIpcChannel` | `TileCompositor` + Web Fonts e Pseudo-Elementos Dinâmicos | `0` deps externas extras (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, `<script src>` externo + `fetch()` real via `OsIpcChannel` -> `lumen-net` com SOP/CORS fail-closed, fila de microtarefas `Promise`/`async`/`await`/`try`/`catch` (`max_microtasks`, `max_external_scripts`, `max_web_fonts`), `@font-face`, `:hover`/`:focus`/`:active` e `::before`/`::after`, `55/55` casos WPT, Reftest 23 |
+| **M11** (`0.11.0`) | **Entregue** | Interatividade Web Real: `<script src>` Externo, `fetch()` Real com CORS, `async`/`await`, `@font-face` e Pseudo-Seletores Dinâmicos | `OsIpcChannel` | `TileCompositor` + Web Fonts e Pseudo-Elementos Dinâmicos | `0` deps externas extras (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, `<script src>` externo + `fetch()` real via `OsIpcChannel` -> `lumen-net` com SOP/CORS fail-closed, fila de microtarefas `Promise`/`async`/`await`/`try`/`catch` (`max_microtasks`, `max_external_scripts`, `max_web_fonts`), `@font-face`, `:hover`/`:focus`/`:active` e `::before`/`::after`, `55/55` casos WPT, Reftest 23 |
+| **M12** (`0.12.0`) | **Entregue** | HTTP Interativo, JS/DOM Moderno (`class`, `Map`/`Set`, `innerHTML`, `CustomEvent`) e CSS/Formulários Modernos | `OsIpcChannel` | `TileCompositor` + `radial-gradient()`, `object-fit` e Controles `<select>`/`radio` | `0` deps externas extras (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, métodos/cabeçalhos/corpo em `fetch()` + `AbortController`/`AbortSignal`, preflight CORS `OPTIONS`, `CookieJar` isolado por origem + `HttpCache` (`Cache-Control`, `ETag`/`304`), `HostToNet::FetchRequest`, `class`/`extends`/`switch`/desestruturação/spread/`Map`/`Set`/`innerHTML`/`CustomEvent`, `:not()`/`:is()`/`:nth-child()`, `60/60` WPT em `12` áreas, Reftest 24, 16º fuzz smoke |
 
 ---
 
@@ -251,13 +252,37 @@ O Lumen avança por marcos com escopo rigoroso. Todo marco preserva os invariant
 
 ### Critérios de Aceitação e Garantias
 
-- **Contenção Estrita de Scripts, Microtarefas, CORS e Fontes:** inclusões excessivas de `<script src>` (`EXTERNAL_SCRIPTS`), cadeias excessivas de microtarefas (`MICROTASKS`), estouros de fontes web (`WEB_FONTS` / `FONT_BYTES`) e chamadas cross-origin bloqueadas em `fetch()` (`CORS_ORIGIN_DENIED`) falham de modo fail-closed via `lumen-error` sem panics ou escape do sandbox.
-- **Paridade Pixel-Exact em WPT e Paridade de Workers:** todos os `55/55` pares offline WPT coincidem com `0` pixels divergentes em `11` áreas e workers em sandbox preservam saída idêntica para `@font-face` `data:`, `::before`/`::after` e `async`/`await`, mantendo acesso direto à rede bloqueado.
-- **Zero Dependências Adicionais e Fronteira `unsafe` Inalterada:** `0` novos crates externos em `Cargo.lock` e `0` novos blocos `unsafe` (`15` de `16` crates com `#![forbid(unsafe_code)]`).
-
-### Critérios de Aceitação e Garantias
-
 - **Contenção Estrita de SOP/CORS, Microtarefas e Web Fonts:** chamadas `fetch()` cross-origin sem CORS válido (`CORS_ORIGIN_DENIED`), enxurradas de scripts externos (`EXTERNAL_SCRIPTS`), bombas de microtarefas (`MICROTASKS`) e payloads `@font-face` acima do limite ou malformados (`WEB_FONTS` / `FONT_BYTES`) falham de modo fail-closed via `lumen-error` sem panics, travamentos nem vazamento de credenciais ou estado entre origens.
 - **Paridade no Worker em Sandbox:** workers de conteúdo em sandbox nunca abrem sockets de rede diretamente; scripts externos, payloads `@font-face` e chamadas `fetch()` reais atravessam `OsIpcChannel` de forma limpa e produzem saídas determinísticas idênticas ao pipeline em processo.
 - **Paridade Pixel-Exact em WPT e Renderização Determinística:** todos os `55/55` pares offline WPT coincidem com `0` pixels divergentes, e microtarefas `async`/`await` drenam deterministicamente antes de layout e pintura.
 - **Zero Dependências Adicionais e Fronteira `unsafe` Inalterada:** `0` novos crates externos em `Cargo.lock` e `0` novos blocos `unsafe` (`15` de `16` crates com `#![forbid(unsafe_code)]`), com validação completa via `cargo fmt`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, documentação bilíngue (`docs/en/` + `docs/pt-BR/`) e `changelog/0.11.0/{en,pt-BR}.md`.
+
+---
+
+## M12 — HTTP Interativo, JS/DOM Moderno e CSS/Formulários Modernos (`v0.12.0`)
+
+**Status:** Entregue (`0.12.0`)
+
+### Escopo Entregue
+
+- **Rede HTTP Interativa, Preflight CORS, `CookieJar` e `HttpCache` (`lumen-net`, `lumen-ipc`, `lumen-engine`, `lumen-script`, `lumen-limits`, `lumen-error`):**
+  - Estendido `fetch()` para suportar métodos HTTP, cabeçalhos e corpos de requisição personalizados roteados via `HostToNet::FetchRequest` através de `OsIpcChannel` -> `lumen-net` (sem jamais expor sockets a workers em sandbox), além de cancelamento via `AbortController` / `AbortSignal` (`signal`, `abort()`).
+  - Aplicada validação fail-closed de preflight CORS `OPTIONS` (`CORS_PREFLIGHT_DENIED`) e validação de cabeçalhos HTTP (`INVALID_HTTP_HEADER`) sob `Subsystem::Net` / `Subsystem::Script`.
+  - Adicionados `CookieJar` em memória isolado por origem (persistido por sessão em `NavigatorSession` / `lumen-net`) e bindings `document.cookie` com isolamento estrito `HttpOnly` (inacessíveis a scripts) e sanitização zero-leak em logs (`sanitize_message`), limitados por `max_cookies_per_origin` (`64` padrão / `8` estrito) e `max_cookie_bytes` (`4.096` / `512`).
+  - Adicionado `HttpCache` em memória limitado respeitando diretivas `Cache-Control` (`no-store`, `no-cache`, `max-age`) e revalidação condicional `ETag` / `If-None-Match` (`304 Not Modified`), limitado por `max_http_cache_entries` (`64` / `8`) e `max_http_cache_bytes` (`4 MiB` / `256 KiB`).
+- **JavaScript Moderno e APIs DOM (`lumen-script`, `lumen-html`, `lumen-dom`):**
+  - Adicionados declarações/expressões `class`, `extends`, `super` e `this`, comandos `switch`/`case`/`default`, desestruturação de arrays e objetos, sintaxe spread (`...`) e coleções `Map` e `Set` em `lumen-script` (adicionando `lumen-html` como dependência interna de workspace com `0` crates externos extras).
+  - Adicionados leitura/escrita de `element.innerHTML` com parsing limitado de fragmentos via `lumen-html` e remoção automática de `<script>`, além dos construtores `Event` / `CustomEvent` e `dispatchEvent()` em nós do DOM.
+- **Seletores CSS Modernos, Propriedades Visuais e Controles de Formulário (`lumen-css`, `lumen-html`, `lumen-dom`, `lumen-layout`, `lumen-engine`, `lumen-limits`):**
+  - Adicionados seletores funcionais e estruturais `:not(...)`, `:is(...)` e `:nth-child(...)` limitados por `max_selector_nesting_depth` (`8` padrão / `4` estrito).
+  - Adicionados parsing e rasterização de fundos `radial-gradient(...)` e dimensionamento `object-fit: fill | contain | cover` para elementos substituídos em `lumen-css` e `lumen-layout`.
+  - Adicionados controles interativos `<select>` / `<option>` e grupos mutuamente exclusivos de `<input type="radio">` entre `lumen-html`, `lumen-dom`, `lumen-layout` e `lumen-engine`.
+- **Expansão WPT e Cobertura Adversarial:**
+  - Adicionada a 12ª área offline da suíte WPT `web/modern-apps` (`modern-apps`), elevando a conformidade verificada para **`60/60`** casos em `12` áreas (`tests/wpt/dashboard.{json,md}`), além do **Reftest 24** e do **16º teste de fuzz smoke**.
+
+### Critérios de Aceitação e Garantias
+
+- **Contenção Estrita de Cookies, Cache, Seletores e Preflight CORS:** enxurradas de cookies (`COOKIES_PER_ORIGIN` / `COOKIE_BYTES`), estouros de cache (`HTTP_CACHE_ENTRIES` / `HTTP_CACHE_BYTES`), seletores `:not()`/`:is()` profundamente aninhados (`SELECTOR_NESTING_DEPTH`), cabeçalhos HTTP inválidos (`INVALID_HTTP_HEADER`) e preflights CORS bloqueados (`CORS_PREFLIGHT_DENIED`) falham de modo fail-closed via `lumen-error` sem panics, travamentos nem vazamento de cookies `HttpOnly` ou credenciais.
+- **Isolamento de Worker em Sandbox e por Origem:** workers em sandbox continuam isolados de sockets brutos (`HostToNet::FetchRequest` executa atrás da fronteira host/rede), `CookieJar` particiona o estado estritamente por origem e `innerHTML` remove tags `<script>` deterministicamente.
+- **Paridade Pixel-Exact em WPT e Renderização Determinística:** todos os `60/60` pares offline WPT coincidem com `0` pixels divergentes em `12` áreas (`tests/wpt/dashboard.{json,md}`).
+- **Zero Dependências Adicionais e Fronteira `unsafe` Inalterada:** `0` novos crates externos em `Cargo.lock` (`lumen-script` usa apenas o crate interno `lumen-html`; `15` de `16` crates mantêm `0` dependências externas) e `0` novos blocos `unsafe` (`15` de `16` crates com `#![forbid(unsafe_code)]`).

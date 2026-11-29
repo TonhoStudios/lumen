@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use lumen_css::{
     apply_keyframes_at_progress, compute_pseudo_styles_with_state, compute_styles_with_state,
@@ -21,18 +22,18 @@ use lumen_layout::{
     LayoutInteractionState, ViewportScroll,
 };
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
-use lumen_net::{CancellationToken, ParsedUrl, UrlScheme};
+use lumen_net::{CancellationToken, CookieJar, HttpCache, ParsedUrl, UrlScheme};
 use lumen_script::{ScriptContext, ScriptEvent, ScriptEventKind, ScriptValue};
 use lumen_window::{CursorIcon, KeyCode, MouseButton, WindowBackend, WindowEvent};
 
 use crate::net_loader::{
-    has_http_scheme, has_non_http_blocked_scheme, load_assets_for_parsed_url,
+    has_http_scheme, has_non_http_blocked_scheme, load_assets_for_parsed_url_with_cookies,
     load_assets_from_local_path, resolve_safe_local_path, LoadedPageAssets,
 };
 use crate::{
     collect_keyframes_by_name, location_href_for_url, origin_for_url,
     populate_document_layout_rects, propagate_text_animation_styles,
-    render_document_pipeline_with_backend_and_storage,
+    render_document_pipeline_with_backend_and_storage_and_net,
     render_existing_document_with_backend_and_styles, root_element_font_size, CompositorStats,
     RenderOptions, RenderOutput, TileCompositor,
 };
@@ -71,6 +72,7 @@ struct HistoryEntry {
     focused_node: Option<NodeId>,
     form_values: HashMap<NodeId, String>,
     checked_overrides: HashMap<NodeId, bool>,
+    select_values: HashMap<NodeId, String>,
     container_scrolls: HashMap<NodeId, ViewportScroll>,
 }
 
@@ -90,6 +92,8 @@ pub struct NavigatorSession {
     current_doc: Option<Document>,
     script_ctx: Option<ScriptContext>,
     local_storage_snapshot: HashMap<String, Vec<(String, String)>>,
+    cookie_jar: Arc<Mutex<CookieJar>>,
+    http_cache: Arc<Mutex<HttpCache>>,
     last_computed_styles: Vec<ComputedStyle>,
     last_css_state: Option<CssInteractionState>,
     active_transitions: Vec<ActiveTransition>,
@@ -113,6 +117,7 @@ pub struct NavigatorSession {
     layout_rects_dirty: bool,
     form_values: HashMap<NodeId, String>,
     checked_overrides: HashMap<NodeId, bool>,
+    select_values: HashMap<NodeId, String>,
     container_scrolls: HashMap<NodeId, ViewportScroll>,
     cursor: CursorIcon,
     pointer_pos: (f32, f32),
@@ -142,6 +147,8 @@ impl NavigatorSession {
             current_doc: None,
             script_ctx: None,
             local_storage_snapshot: HashMap::new(),
+            cookie_jar: Arc::new(Mutex::new(CookieJar::new())),
+            http_cache: Arc::new(Mutex::new(HttpCache::new())),
             last_computed_styles: Vec::new(),
             last_css_state: None,
             active_transitions: Vec::new(),
@@ -165,6 +172,7 @@ impl NavigatorSession {
             layout_rects_dirty: false,
             form_values: HashMap::new(),
             checked_overrides: HashMap::new(),
+            select_values: HashMap::new(),
             container_scrolls: HashMap::new(),
             cursor: CursorIcon::Default,
             pointer_pos: (0.0, 0.0),
@@ -230,6 +238,7 @@ impl NavigatorSession {
                 focused_node: None,
                 form_values: HashMap::new(),
                 checked_overrides: HashMap::new(),
+                select_values: HashMap::new(),
                 container_scrolls: HashMap::new(),
             },
             true,
@@ -569,7 +578,8 @@ impl NavigatorSession {
         initial_control_text(doc, node_id)
     }
 
-    /// Returns whether checkbox `<input type="checkbox">` `node_id` is currently checked.
+    /// Returns whether checkbox `<input type="checkbox">` or radio `<input type="radio">`
+    /// `node_id` is currently checked.
     #[must_use]
     pub fn is_checkbox_checked(&self, node_id: NodeId) -> bool {
         if let Some(&override_val) = self.checked_overrides.get(&node_id) {
@@ -578,6 +588,22 @@ impl NavigatorSession {
         self.current_doc
             .as_ref()
             .is_some_and(|doc| CssInteractionState::default().is_checked(doc, node_id))
+    }
+
+    /// Returns whether radio `<input type="radio">` `node_id` is currently checked.
+    #[must_use]
+    pub fn is_radio_checked(&self, node_id: NodeId) -> bool {
+        self.is_checkbox_checked(node_id)
+    }
+
+    /// Returns the currently selected option value (or text) of `<select>` `node_id`, if present.
+    #[must_use]
+    pub fn selected_value(&self, node_id: NodeId) -> Option<String> {
+        if let Some(val) = self.select_values.get(&node_id) {
+            return Some(val.clone());
+        }
+        let doc = self.current_doc.as_ref()?;
+        initial_select_value(doc, node_id)
     }
 
     /// Exports a bounded [`AccessibilityTree`] for the currently loaded document and layout.
@@ -766,12 +792,22 @@ impl NavigatorSession {
                     let page_step = (self.options.height as f32 * 0.85).max(40.0);
                     match key {
                         KeyCode::Down => {
-                            if self.apply_scroll_delta(0.0, 40.0) {
+                            if self.is_focused_select() {
+                                if self.step_focused_select(1) {
+                                    needs_rerender = true;
+                                    sync_transitions = true;
+                                }
+                            } else if self.apply_scroll_delta(0.0, 40.0) {
                                 needs_rerender = true;
                             }
                         }
                         KeyCode::Up => {
-                            if self.apply_scroll_delta(0.0, -40.0) {
+                            if self.is_focused_select() {
+                                if self.step_focused_select(-1) {
+                                    needs_rerender = true;
+                                    sync_transitions = true;
+                                }
+                            } else if self.apply_scroll_delta(0.0, -40.0) {
                                 needs_rerender = true;
                             }
                         }
@@ -1079,6 +1115,7 @@ impl NavigatorSession {
                 focused_node: None,
                 form_values: HashMap::new(),
                 checked_overrides: HashMap::new(),
+                select_values: HashMap::new(),
                 container_scrolls: HashMap::new(),
             };
             let _ = self.load_entry_internal(entry, true, include_png)?;
@@ -1152,12 +1189,13 @@ impl NavigatorSession {
         } else {
             None
         };
-        let assets = load_assets_for_parsed_url(
+        let assets = load_assets_for_parsed_url_with_cookies(
             target,
             root_guard,
             cancel,
             &mut self.next_request_id,
             &self.options,
+            Some(&self.cookie_jar),
         )?;
         if target.scheme() == UrlScheme::File && self.root_dir.is_none() {
             self.root_dir = assets.base_dir.clone();
@@ -1215,6 +1253,7 @@ impl NavigatorSession {
             focused_node: self.focused_node,
             form_values: self.form_values.clone(),
             checked_overrides: self.checked_overrides.clone(),
+            select_values: self.select_values.clone(),
             container_scrolls: self.container_scrolls.clone(),
         })
     }
@@ -1251,10 +1290,11 @@ impl NavigatorSession {
             focused_node: entry.focused_node,
             text_values: entry.form_values.clone(),
             checked_overrides: entry.checked_overrides.clone(),
+            select_values: entry.select_values.clone(),
             scroll_offsets: entry.container_scrolls.clone(),
             pseudo_styles: HashMap::new(),
         };
-        let res = render_document_pipeline_with_backend_and_storage(
+        let res = render_document_pipeline_with_backend_and_storage_and_net(
             &entry.html,
             &entry.external_stylesheets,
             &entry.external_scripts,
@@ -1267,6 +1307,8 @@ impl NavigatorSession {
             Some(origin.as_str()),
             Some(location_href.as_str()),
             Some(&self.local_storage_snapshot),
+            Some(Arc::clone(&self.cookie_jar)),
+            Some(Arc::clone(&self.http_cache)),
             &self.options,
             include_png,
             &mut self.compositor,
@@ -1331,6 +1373,7 @@ impl NavigatorSession {
         self.active_node = None;
         self.form_values = entry.form_values;
         self.checked_overrides = entry.checked_overrides;
+        self.select_values = entry.select_values;
         self.container_scrolls = entry.container_scrolls;
         self.current_doc = Some(doc);
         self.script_ctx = Some(script_ctx);
@@ -1555,6 +1598,7 @@ impl NavigatorSession {
             focused_node: self.focused_node,
             text_values: self.form_values.clone(),
             checked_overrides: self.checked_overrides.clone(),
+            select_values: self.select_values.clone(),
             scroll_offsets: self.container_scrolls.clone(),
             pseudo_styles,
         }
@@ -1676,13 +1720,26 @@ impl NavigatorSession {
                 value: None,
             });
         }
-        if allow_default
-            && self
+        if allow_default {
+            if self
                 .current_doc
                 .as_ref()
                 .is_some_and(|doc| is_checkbox_element(doc, control_id))
-        {
-            self.toggle_checkbox_and_notify(control_id);
+            {
+                self.toggle_checkbox_and_notify(control_id);
+            } else if self
+                .current_doc
+                .as_ref()
+                .is_some_and(|doc| is_radio_element(doc, control_id))
+            {
+                self.select_radio_and_notify(control_id);
+            } else if self
+                .current_doc
+                .as_ref()
+                .is_some_and(|doc| is_select_element(doc, control_id))
+            {
+                let _ = self.step_select_and_notify(control_id, 1);
+            }
         }
         let _ = self.render_current_internal(include_png, true)?;
         Ok(true)
@@ -1704,6 +1761,131 @@ impl NavigatorSession {
             key: None,
             value: Some(if next { "true" } else { "false" }.to_string()),
         });
+    }
+
+    fn select_radio_and_notify(&mut self, control_id: NodeId) {
+        let (group_name, radio_val) = self
+            .current_doc
+            .as_ref()
+            .and_then(|doc| {
+                let NodeKind::Element(el) = &doc.node(control_id)?.kind else {
+                    return None;
+                };
+                let name = el
+                    .attr_value(doc.interner(), "name")
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_owned);
+                let val = el
+                    .attr_value(doc.interner(), "value")
+                    .unwrap_or("on")
+                    .to_string();
+                Some((name, Some(val)))
+            })
+            .unwrap_or((None, None));
+
+        self.checked_overrides.insert(control_id, true);
+        if let Some(doc) = self.current_doc.as_mut() {
+            let mut siblings_to_uncheck = Vec::new();
+            if let Some(name) = group_name.as_deref() {
+                for id in doc.descendants(doc.root()) {
+                    if id == control_id || !is_radio_element(doc, id) {
+                        continue;
+                    }
+                    let matches_group = matches!(
+                        doc.node(id).map(|n| &n.kind),
+                        Some(NodeKind::Element(el))
+                            if el.attr_value(doc.interner(), "name").map(str::trim) == Some(name)
+                    );
+                    if matches_group {
+                        siblings_to_uncheck.push(id);
+                    }
+                }
+            }
+            let _ = doc.set_attribute(control_id, "checked", "");
+            for other_id in siblings_to_uncheck {
+                self.checked_overrides.insert(other_id, false);
+                let _ = doc.remove_attribute(other_id, "checked");
+            }
+        }
+
+        let _ = self.dispatch_ui_event(&ScriptEvent {
+            kind: ScriptEventKind::Input,
+            target: control_id,
+            key: None,
+            value: radio_val.clone(),
+        });
+        let _ = self.dispatch_ui_event(&ScriptEvent {
+            kind: ScriptEventKind::Change,
+            target: control_id,
+            key: None,
+            value: radio_val,
+        });
+    }
+
+    fn is_focused_select(&self) -> bool {
+        let (Some(doc), Some(focused)) = (&self.current_doc, self.focused_node) else {
+            return false;
+        };
+        is_select_element(doc, focused)
+    }
+
+    fn step_focused_select(&mut self, delta: isize) -> bool {
+        let Some(focused) = self.focused_node else {
+            return false;
+        };
+        self.step_select_and_notify(focused, delta)
+    }
+
+    fn step_select_and_notify(&mut self, control_id: NodeId, delta: isize) -> bool {
+        let options = match self.current_doc.as_ref() {
+            Some(doc) if is_select_element(doc, control_id) => {
+                collect_select_options(doc, control_id)
+            }
+            _ => return false,
+        };
+        if options.is_empty() {
+            return false;
+        }
+        let current_val = self.select_values.get(&control_id).cloned().or_else(|| {
+            self.current_doc
+                .as_ref()
+                .and_then(|doc| initial_select_value_from_options(doc, control_id, &options))
+        });
+        let cur_idx = current_val
+            .as_deref()
+            .and_then(|cur| options.iter().position(|opt| opt.value == cur))
+            .or_else(|| options.iter().position(|opt| opt.initially_selected))
+            .unwrap_or(0);
+        let len = options.len() as isize;
+        let next_idx = ((cur_idx as isize + delta).rem_euclid(len)) as usize;
+        let next_opt_id = options[next_idx].node_id;
+        let next_val = options[next_idx].value.clone();
+
+        self.select_values.insert(control_id, next_val.clone());
+        if let Some(doc) = self.current_doc.as_mut() {
+            let _ = doc.set_attribute(control_id, "value", &next_val);
+            for opt in &options {
+                if opt.node_id == next_opt_id {
+                    let _ = doc.set_attribute(opt.node_id, "selected", "");
+                } else {
+                    let _ = doc.remove_attribute(opt.node_id, "selected");
+                }
+            }
+        }
+        let _ = self.dispatch_ui_event(&ScriptEvent {
+            kind: ScriptEventKind::Input,
+            target: control_id,
+            key: None,
+            value: Some(next_val.clone()),
+        });
+        let _ = self.dispatch_ui_event(&ScriptEvent {
+            kind: ScriptEventKind::Change,
+            target: control_id,
+            key: None,
+            value: Some(next_val),
+        });
+        true
     }
 
     fn cycle_focus_inner(&mut self, backwards: bool) -> Result<bool, LumenError> {
@@ -1837,6 +2019,18 @@ impl NavigatorSession {
             let _ = self.render_current_internal(include_png, true)?;
             return Ok(true);
         }
+        if is_radio_element(doc, focused) {
+            self.select_radio_and_notify(focused);
+            let _ = self.render_current_internal(include_png, true)?;
+            return Ok(true);
+        }
+        if is_select_element(doc, focused) {
+            if self.step_select_and_notify(focused, 1) {
+                let _ = self.render_current_internal(include_png, true)?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
         if !is_space {
             if let Some(href) = link_href_on_element(doc, focused) {
                 self.navigate_href_with_png(&href, include_png)?;
@@ -1885,7 +2079,10 @@ fn is_form_control_focusable(doc: &Document, id: NodeId) -> bool {
     let Some(tag) = doc.tag_name(id) else {
         return false;
     };
-    if tag.eq_ignore_ascii_case("button") || tag.eq_ignore_ascii_case("textarea") {
+    if tag.eq_ignore_ascii_case("button")
+        || tag.eq_ignore_ascii_case("textarea")
+        || tag.eq_ignore_ascii_case("select")
+    {
         return true;
     }
     if tag.eq_ignore_ascii_case("input") {
@@ -1907,6 +2104,22 @@ fn is_checkbox_element(doc: &Document, id: NodeId) -> bool {
             .is_some_and(|t| t.trim().eq_ignore_ascii_case("checkbox"))
 }
 
+fn is_radio_element(doc: &Document, id: NodeId) -> bool {
+    let Some(NodeKind::Element(el)) = doc.node(id).map(|n| &n.kind) else {
+        return false;
+    };
+    doc.tag_name(id)
+        .is_some_and(|t| t.eq_ignore_ascii_case("input"))
+        && el
+            .attr_value(doc.interner(), "type")
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("radio"))
+}
+
+fn is_select_element(doc: &Document, id: NodeId) -> bool {
+    doc.tag_name(id)
+        .is_some_and(|t| t.eq_ignore_ascii_case("select"))
+}
+
 fn is_editable_text_control(doc: &Document, id: NodeId) -> bool {
     let Some(NodeKind::Element(el)) = doc.node(id).map(|n| &n.kind) else {
         return false;
@@ -1925,12 +2138,84 @@ fn is_editable_text_control(doc: &Document, id: NodeId) -> bool {
             .attr_value(doc.interner(), "type")
             .map_or("text", str::trim);
         return !kind.eq_ignore_ascii_case("checkbox")
+            && !kind.eq_ignore_ascii_case("radio")
             && !kind.eq_ignore_ascii_case("button")
             && !kind.eq_ignore_ascii_case("submit")
             && !kind.eq_ignore_ascii_case("reset")
             && !kind.eq_ignore_ascii_case("hidden");
     }
     false
+}
+
+struct SelectOptionItem {
+    node_id: NodeId,
+    value: String,
+    initially_selected: bool,
+}
+
+fn collect_select_options(doc: &Document, select_id: NodeId) -> Vec<SelectOptionItem> {
+    let mut out = Vec::new();
+    for id in doc.descendants(select_id) {
+        if id == select_id {
+            continue;
+        }
+        if !doc
+            .tag_name(id)
+            .is_some_and(|t| t.eq_ignore_ascii_case("option"))
+        {
+            continue;
+        }
+        let Some(NodeKind::Element(el)) = doc.node(id).map(|n| &n.kind) else {
+            continue;
+        };
+        if el.attr_value(doc.interner(), "disabled").is_some() {
+            continue;
+        }
+        let mut text = String::new();
+        for child_id in doc.children(id) {
+            if let Some(NodeKind::Text(s)) = doc.node(child_id).map(|n| &n.kind) {
+                text.push_str(s);
+            }
+        }
+        let value = match el.attr_value(doc.interner(), "value") {
+            Some(v) => v.to_owned(),
+            None => text.trim().to_owned(),
+        };
+        let initially_selected = el.attr_value(doc.interner(), "selected").is_some();
+        out.push(SelectOptionItem {
+            node_id: id,
+            value,
+            initially_selected,
+        });
+    }
+    out
+}
+
+fn initial_select_value_from_options(
+    doc: &Document,
+    select_id: NodeId,
+    options: &[SelectOptionItem],
+) -> Option<String> {
+    if let Some(NodeKind::Element(el)) = doc.node(select_id).map(|n| &n.kind) {
+        if let Some(attr_val) = el.attr_value(doc.interner(), "value") {
+            if !attr_val.is_empty() && options.iter().any(|opt| opt.value == attr_val) {
+                return Some(attr_val.to_owned());
+            }
+        }
+    }
+    options
+        .iter()
+        .find(|opt| opt.initially_selected)
+        .or_else(|| options.first())
+        .map(|opt| opt.value.clone())
+}
+
+fn initial_select_value(doc: &Document, select_id: NodeId) -> Option<String> {
+    if !is_select_element(doc, select_id) {
+        return None;
+    }
+    let options = collect_select_options(doc, select_id);
+    initial_select_value_from_options(doc, select_id, &options)
 }
 
 fn link_href_on_element(doc: &Document, id: NodeId) -> Option<String> {
@@ -1989,6 +2274,7 @@ fn entry_from_assets(assets: LoadedPageAssets) -> HistoryEntry {
         focused_node: None,
         form_values: HashMap::new(),
         checked_overrides: HashMap::new(),
+        select_values: HashMap::new(),
         container_scrolls: HashMap::new(),
     }
 }

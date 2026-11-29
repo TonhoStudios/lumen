@@ -12,22 +12,25 @@ use crate::parser::{
     check_css_math_depth, find_matching_paren, parse_animation_direction_list,
     parse_animation_duration_list, parse_animation_iteration_count_list, parse_animation_name_list,
     parse_animation_shorthand, parse_box_shadow, parse_color, parse_f32_finite,
-    parse_inline_declarations, parse_length, parse_linear_gradient, parse_text_shadow,
-    parse_transform, parse_transition_duration_list, parse_transition_property_list,
-    parse_transition_shorthand, record_unknown_property, split_top_level_whitespace, ColorValue,
-    CssLength, ParsedBoxShadow, ParsedTextShadow, TransformOp,
+    parse_inline_declarations, parse_length, parse_linear_gradient, parse_object_fit,
+    parse_radial_gradient_with_color, parse_text_shadow, parse_transform,
+    parse_transition_duration_list, parse_transition_property_list, parse_transition_shorthand,
+    record_unknown_property, split_top_level_whitespace, ColorValue, CssLength, ParsedBoxShadow,
+    ParsedTextShadow, TransformOp,
 };
-use crate::selectors::{DomView, InteractionState, PseudoClass, PseudoElement};
+use crate::selectors::{
+    CompoundSelector, DomView, InteractionState, PseudoClass, PseudoElement, Selector,
+};
 use crate::types::{
     AlignItems, AnimationDirection, AnimationIterationCount, AutoEdges, BoxShadowSpec, BoxSizing,
     ColorRgba, ComputedStyle, CornerRadii, CssAnimationSpec, CssTransform2D, CssTransitionSpec,
     Declaration, Dimension, Display, Edges, FlexDirection, FlexWrap, GridTrackSize, JustifyContent,
-    KeyframeStop, KeyframesRule, Overflow, Position, Specificity, Stylesheet, TextAlign,
+    KeyframeStop, KeyframesRule, ObjectFit, Overflow, Position, Specificity, Stylesheet, TextAlign,
     TextShadowSpec,
 };
 use crate::ua::default_ua_stylesheet;
 
-const PROP_COUNT: usize = 57;
+const PROP_COUNT: usize = 58;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum CascadeOrigin {
@@ -106,6 +109,7 @@ enum PropertyId {
     GridColumnEnd,
     GridRowStart,
     GridRowEnd,
+    ObjectFit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +156,7 @@ enum CascadedValue {
     FontWeight(u16),
     FontWeightRelative(i16),
     Overflow(Overflow),
+    ObjectFit(ObjectFit),
     TextAlign(TextAlign),
     FlexDirection(FlexDirection),
     FlexWrap(FlexWrap),
@@ -184,7 +189,8 @@ enum BackgroundGradientValue {
     Inherit,
     Initial,
     None,
-    Gradient(String),
+    Linear(String),
+    Radial(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -640,6 +646,50 @@ pub fn compute_pseudo_styles_with_state(
     Ok(out)
 }
 
+fn compound_has_dynamic_pseudo(compound: &CompoundSelector) -> bool {
+    compound
+        .pseudo_classes
+        .iter()
+        .any(pseudo_has_dynamic_pseudo)
+}
+
+fn pseudo_has_dynamic_pseudo(pseudo: &PseudoClass) -> bool {
+    match pseudo {
+        PseudoClass::Focus | PseudoClass::Hover | PseudoClass::Active | PseudoClass::Checked => {
+            true
+        }
+        PseudoClass::Not(list) | PseudoClass::Is(list) => list.iter().any(|sel| {
+            sel.parts
+                .iter()
+                .any(|part| compound_has_dynamic_pseudo(&part.compound))
+        }),
+        PseudoClass::FirstChild
+        | PseudoClass::LastChild
+        | PseudoClass::OnlyChild
+        | PseudoClass::Empty
+        | PseudoClass::Disabled
+        | PseudoClass::NthChild { .. } => false,
+    }
+}
+
+fn selector_requires_full_cascade(sel: &Selector) -> bool {
+    let non_terminal = &sel.parts[..sel.parts.len().saturating_sub(1)];
+    if non_terminal
+        .iter()
+        .any(|part| compound_has_dynamic_pseudo(&part.compound))
+    {
+        return true;
+    }
+    sel.parts.last().is_some_and(|last| {
+        last.compound.pseudo_classes.iter().any(|p| match p {
+            PseudoClass::Not(list) | PseudoClass::Is(list) => {
+                list.iter().any(selector_requires_full_cascade)
+            }
+            _ => false,
+        })
+    })
+}
+
 /// Incrementally recomputes styles when interactive DOM state (`:focus`, `:hover`, `:active`, `:checked`)
 /// changes without requiring a full document cascade when rules allow localized updates.
 pub fn recompute_styles_for_state_change(
@@ -672,20 +722,7 @@ pub fn recompute_styles_for_state_change(
                 rule.declarations
                     .iter()
                     .any(|decl| decl.property.starts_with("--"))
-                    || rule.selectors.iter().any(|sel| {
-                        let non_terminal = &sel.parts[..sel.parts.len().saturating_sub(1)];
-                        non_terminal.iter().any(|part| {
-                            part.compound.pseudo_classes.iter().any(|p| {
-                                matches!(
-                                    p,
-                                    PseudoClass::Focus
-                                        | PseudoClass::Hover
-                                        | PseudoClass::Active
-                                        | PseudoClass::Checked
-                                )
-                            })
-                        })
-                    })
+                    || rule.selectors.iter().any(selector_requires_full_cascade)
             })
         });
     if requires_full_cascade {
@@ -2071,10 +2108,23 @@ fn resolve_element_style(
         _ => default.background_color,
     };
 
-    style.background_gradient = match &cascade_winners.background_gradient {
-        Some((_, BackgroundGradientValue::Inherit)) => parent.background_gradient.clone(),
-        Some((_, BackgroundGradientValue::Initial | BackgroundGradientValue::None)) | None => None,
-        Some((_, BackgroundGradientValue::Gradient(raw))) => parse_linear_gradient(raw, self_color),
+    match &cascade_winners.background_gradient {
+        Some((_, BackgroundGradientValue::Inherit)) => {
+            style.background_gradient = parent.background_gradient.clone();
+            style.background_radial_gradient = parent.background_radial_gradient.clone();
+        }
+        Some((_, BackgroundGradientValue::Initial | BackgroundGradientValue::None)) | None => {
+            style.background_gradient = None;
+            style.background_radial_gradient = None;
+        }
+        Some((_, BackgroundGradientValue::Linear(raw))) => {
+            style.background_gradient = parse_linear_gradient(raw, self_color);
+            style.background_radial_gradient = None;
+        }
+        Some((_, BackgroundGradientValue::Radial(raw))) => {
+            style.background_gradient = None;
+            style.background_radial_gradient = parse_radial_gradient_with_color(raw, self_color);
+        }
     };
 
     style.opacity = match winners[PropertyId::Opacity as usize] {
@@ -2090,6 +2140,13 @@ fn resolve_element_style(
         Some((_, CascadedValue::Initial)) => default.overflow,
         Some((_, CascadedValue::Overflow(v))) => v,
         _ => default.overflow,
+    };
+
+    style.object_fit = match winners[PropertyId::ObjectFit as usize] {
+        Some((_, CascadedValue::Inherit)) => parent.object_fit,
+        Some((_, CascadedValue::Initial)) => default.object_fit,
+        Some((_, CascadedValue::ObjectFit(v))) => v,
+        _ => default.object_fit,
     };
 
     style.flex_direction = match winners[PropertyId::FlexDirection as usize] {
@@ -3066,7 +3123,13 @@ fn apply_declaration(
                 set_background_gradient_winner(
                     &mut cascade_winners.background_gradient,
                     priority,
-                    BackgroundGradientValue::Gradient(val.to_string()),
+                    BackgroundGradientValue::Linear(val.to_string()),
+                );
+            } else if parse_radial_gradient_with_color(val, ColorRgba::BLACK).is_some() {
+                set_background_gradient_winner(
+                    &mut cascade_winners.background_gradient,
+                    priority,
+                    BackgroundGradientValue::Radial(val.to_string()),
                 );
             }
         }
@@ -3107,6 +3170,16 @@ fn apply_declaration(
                     PropertyId::Overflow,
                     priority,
                     CascadedValue::Overflow(ov),
+                );
+            }
+        }
+        "object-fit" => {
+            if let Some(fit) = parse_object_fit(&lower) {
+                set_winner(
+                    winners,
+                    PropertyId::ObjectFit,
+                    priority,
+                    CascadedValue::ObjectFit(fit),
                 );
             }
         }
@@ -3743,6 +3816,9 @@ fn apply_keyword_to_property(
         "opacity" => set_winner(winners, PropertyId::Opacity, priority, kw),
         "overflow" | "overflow-x" | "overflow-y" => {
             set_winner(winners, PropertyId::Overflow, priority, kw);
+        }
+        "object-fit" => {
+            set_winner(winners, PropertyId::ObjectFit, priority, kw);
         }
         "font-size" => set_winner(winners, PropertyId::FontSize, priority, kw),
         "line-height" => set_winner(winners, PropertyId::LineHeight, priority, kw),
@@ -4401,7 +4477,22 @@ fn apply_background_shorthand(val: &str, priority: Priority, cascade_winners: &m
         set_background_gradient_winner(
             &mut cascade_winners.background_gradient,
             priority,
-            BackgroundGradientValue::Gradient(val.to_string()),
+            BackgroundGradientValue::Linear(val.to_string()),
+        );
+        return;
+    }
+
+    if parse_radial_gradient_with_color(val, ColorRgba::BLACK).is_some() {
+        set_winner(
+            winners,
+            PropertyId::BackgroundColor,
+            priority,
+            CascadedValue::Color(ColorValue::Rgba(ColorRgba::TRANSPARENT)),
+        );
+        set_background_gradient_winner(
+            &mut cascade_winners.background_gradient,
+            priority,
+            BackgroundGradientValue::Radial(val.to_string()),
         );
         return;
     }
@@ -4423,13 +4514,18 @@ fn apply_background_shorthand(val: &str, priority: Priority, cascade_winners: &m
 
     let tokens = split_top_level_whitespace(val);
     let mut found_color: Option<ColorValue> = None;
-    let mut found_gradient: Option<String> = None;
+    let mut found_gradient: Option<BackgroundGradientValue> = None;
     for tok in tokens {
         if parse_linear_gradient(tok, ColorRgba::BLACK).is_some() {
             if found_gradient.is_some() {
                 return;
             }
-            found_gradient = Some(tok.to_string());
+            found_gradient = Some(BackgroundGradientValue::Linear(tok.to_string()));
+        } else if parse_radial_gradient_with_color(tok, ColorRgba::BLACK).is_some() {
+            if found_gradient.is_some() {
+                return;
+            }
+            found_gradient = Some(BackgroundGradientValue::Radial(tok.to_string()));
         } else if let Some(c) = parse_color(tok) {
             if found_color.is_some() {
                 return;
@@ -4468,10 +4564,7 @@ fn apply_background_shorthand(val: &str, priority: Priority, cascade_winners: &m
         priority,
         CascadedValue::Color(final_color),
     );
-    let final_grad = match found_gradient {
-        Some(raw) => BackgroundGradientValue::Gradient(raw),
-        None => BackgroundGradientValue::None,
-    };
+    let final_grad = found_gradient.unwrap_or(BackgroundGradientValue::None);
     set_background_gradient_winner(
         &mut cascade_winners.background_gradient,
         priority,
@@ -6133,5 +6226,155 @@ mod tests {
         "#;
         let err = parse_stylesheet(overflow_css, &limits).expect_err("must reject 3rd @font-face");
         assert_eq!(err.code, "WEB_FONTS");
+    }
+
+    #[test]
+    fn cascades_radial_gradient_vs_linear_gradient_and_object_fit() {
+        let scope = ScopedThreadLogDir::new_temp("css_m12_radial_object_fit");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = Document::new(limits);
+        let root = doc.root();
+        let html = doc.create_element("html", &[]).unwrap();
+        let body = doc.create_element("body", &[]).unwrap();
+        let rad_box = doc
+            .create_element("div", &[("id", "rad"), ("class", "box")])
+            .unwrap();
+        let lin_override = doc
+            .create_element("div", &[("id", "lin-over"), ("class", "box")])
+            .unwrap();
+        let cleared = doc
+            .create_element("div", &[("id", "cleared"), ("class", "box")])
+            .unwrap();
+        let img_parent = doc.create_element("div", &[("id", "img-parent")]).unwrap();
+        let img_inherit = doc.create_element("img", &[("id", "img-inh")]).unwrap();
+        let img_unset = doc.create_element("img", &[("id", "img-unset")]).unwrap();
+
+        doc.append_child(root, html).unwrap();
+        doc.append_child(html, body).unwrap();
+        doc.append_child(body, rad_box).unwrap();
+        doc.append_child(body, lin_override).unwrap();
+        doc.append_child(body, cleared).unwrap();
+        doc.append_child(body, img_parent).unwrap();
+        doc.append_child(img_parent, img_inherit).unwrap();
+        doc.append_child(img_parent, img_unset).unwrap();
+
+        let css = r#"
+            .box {
+                background-image: linear-gradient(90deg, #ff0000, #0000ff);
+            }
+            #rad {
+                color: #123456;
+                background-image: radial-gradient(circle closest-side at 20% 80%, currentcolor, #ffffff);
+                object-fit: cover;
+            }
+            #lin-over {
+                background: radial-gradient(#111111, #eeeeee);
+                background: linear-gradient(to right, #00ff00, #0000ff);
+                object-fit: contain;
+            }
+            #cleared {
+                background-image: radial-gradient(#111111, #eeeeee);
+                background: #abcdef;
+            }
+            #img-parent {
+                object-fit: cover;
+            }
+            #img-inh {
+                object-fit: inherit;
+            }
+            #img-unset {
+                object-fit: unset;
+            }
+        "#;
+        let sheet = parse_stylesheet(css, &limits).expect("parse radial + object-fit");
+        let styles = compute_styles(&doc, &[sheet], &limits).expect("compute styles");
+        assert!(!scope.path().join("low.jsonl").exists());
+
+        // `#rad` overrides `.box` linear-gradient with radial-gradient and resolves `currentcolor`.
+        let rad_style = &styles[rad_box.0 as usize];
+        assert!(rad_style.background_gradient.is_none());
+        let rg = rad_style
+            .background_radial_gradient
+            .as_ref()
+            .expect("radial gradient");
+        assert_eq!(rg.stops.len(), 2);
+        assert_eq!(rg.stops[0].color, ColorRgba::rgb(0x12, 0x34, 0x56));
+        assert_eq!(rg.stops[1].color, ColorRgba::WHITE);
+        assert_eq!(rad_style.object_fit, ObjectFit::Cover);
+
+        // `#lin-over` overrides earlier radial-gradient with later linear-gradient.
+        let lin_style = &styles[lin_override.0 as usize];
+        assert!(lin_style.background_radial_gradient.is_none());
+        assert!(lin_style.background_gradient.is_some());
+        assert_eq!(lin_style.object_fit, ObjectFit::Contain);
+
+        // `#cleared` sets solid color background shorthand, clearing radial-gradient.
+        let cleared_style = &styles[cleared.0 as usize];
+        assert!(cleared_style.background_radial_gradient.is_none());
+        assert!(cleared_style.background_gradient.is_none());
+        assert_eq!(
+            cleared_style.background_color,
+            ColorRgba::rgb(0xab, 0xcd, 0xef)
+        );
+        assert_eq!(cleared_style.object_fit, ObjectFit::Fill);
+
+        // `object-fit` is non-inherited: `inherit` copies parent, `unset` resets to Fill.
+        assert_eq!(styles[img_inherit.0 as usize].object_fit, ObjectFit::Cover);
+        assert_eq!(styles[img_unset.0 as usize].object_fit, ObjectFit::Fill);
+    }
+
+    #[test]
+    fn recompute_styles_for_state_change_handles_not_and_is_selectors() {
+        let _log_scope = ScopedThreadLogDir::new_temp("css_m12_recompute_not_is");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = Document::new(limits);
+        let root = doc.root();
+        let html = doc.create_element("html", &[]).unwrap();
+        let body = doc.create_element("body", &[]).unwrap();
+        let input = doc.create_element("input", &[("class", "field")]).unwrap();
+        let hint = doc.create_element("span", &[("class", "hint")]).unwrap();
+
+        doc.append_child(root, html).unwrap();
+        doc.append_child(html, body).unwrap();
+        doc.append_child(body, input).unwrap();
+        doc.append_child(body, hint).unwrap();
+
+        let css = r#"
+            .field { color: #111111; }
+            .field:not(:focus) { background-color: #dddddd; }
+            .field:is(:focus) { background-color: #ffffff; }
+            .hint { color: #555555; }
+            .field:not(:focus) + .hint { opacity: 0.5; }
+            .field:is(:focus) + .hint { opacity: 1.0; }
+        "#;
+        let sheet = parse_stylesheet(css, &limits).expect("parse :not/:is dynamic");
+        let sheets = [sheet];
+        let initial_state = InteractionState::default();
+        let prev_styles =
+            compute_styles_with_state(&doc, &sheets, &initial_state, &limits).unwrap();
+        assert_eq!(
+            prev_styles[input.0 as usize].background_color,
+            ColorRgba::rgb(0xdd, 0xdd, 0xdd)
+        );
+        assert_approx(prev_styles[hint.0 as usize].opacity, 0.5);
+
+        let focused_state = InteractionState {
+            focused_node: Some(input),
+            ..InteractionState::default()
+        };
+        let next_styles = recompute_styles_for_state_change(
+            &doc,
+            &sheets,
+            &prev_styles,
+            &initial_state,
+            &focused_state,
+            &limits,
+        )
+        .unwrap();
+        assert_eq!(
+            next_styles[input.0 as usize].background_color,
+            ColorRgba::WHITE
+        );
+        assert_approx(next_styles[hint.0 as usize].opacity, 1.0);
     }
 }

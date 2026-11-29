@@ -9,7 +9,7 @@ pub mod wpt;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use lumen_css::{
@@ -28,7 +28,7 @@ use lumen_layout::{
     LayoutTree, ViewportScroll,
 };
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
-use lumen_net::{ParsedUrl, UrlScheme};
+use lumen_net::{CookieJar, HttpCache, ParsedUrl, UrlScheme};
 use lumen_raster_cpu::{encode_png, CpuRasterizer};
 
 pub use lumen_css::MediaContext as CssMediaContext;
@@ -665,6 +665,35 @@ pub(crate) fn execute_document_scripts_with_context(
     local_storage: Option<&HashMap<String, Vec<(String, String)>>>,
     limits: &ResourceLimits,
 ) -> (ScriptContext, Vec<LumenError>) {
+    execute_document_scripts_with_context_and_net(
+        doc,
+        may_have_scripts,
+        external_scripts,
+        vp_width,
+        vp_height,
+        location_href,
+        origin,
+        local_storage,
+        None,
+        None,
+        limits,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_document_scripts_with_context_and_net(
+    doc: &mut Document,
+    may_have_scripts: bool,
+    external_scripts: &HashMap<String, String>,
+    vp_width: u32,
+    vp_height: u32,
+    location_href: &str,
+    origin: Option<&str>,
+    local_storage: Option<&HashMap<String, Vec<(String, String)>>>,
+    cookie_jar: Option<Arc<Mutex<CookieJar>>>,
+    http_cache: Option<Arc<Mutex<HttpCache>>>,
+    limits: &ResourceLimits,
+) -> (ScriptContext, Vec<LumenError>) {
     let mut ctx = ScriptContext::new(*limits);
     let effective_origin = origin.unwrap_or("local://document");
     ctx.set_origin(effective_origin);
@@ -672,11 +701,20 @@ pub(crate) fn execute_document_scripts_with_context(
         ctx.set_local_storage_snapshot(snap.clone());
     }
     if !crate::sandbox::is_content_sandbox_active() {
+        let jar = cookie_jar.unwrap_or_else(|| Arc::new(Mutex::new(CookieJar::new())));
+        let cache = http_cache.unwrap_or_else(|| Arc::new(Mutex::new(HttpCache::new())));
         ctx.set_fetch_resolver(Some(net_loader::build_fetch_resolver(
             effective_origin.to_string(),
             location_href.to_string(),
             *limits,
+            Arc::clone(&jar),
+            cache,
         )));
+        if net_loader::has_http_scheme(location_href) {
+            let (reader, writer) =
+                net_loader::build_cookie_bridge(location_href.to_string(), *limits, jar);
+            ctx.set_cookie_bridge(reader, writer);
+        }
     }
     if !may_have_scripts {
         return (ctx, Vec::new());
@@ -834,7 +872,7 @@ pub(crate) struct PipelineRenderResult {
     pub font_registry: FontRegistry,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) fn render_document_pipeline_with_backend_and_storage<B: PaintBackend>(
     html: &str,
     external_stylesheets: &HashMap<String, String>,
@@ -848,6 +886,47 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage<B: PaintBackend>
     origin: Option<&str>,
     location_href: Option<&str>,
     local_storage: Option<&HashMap<String, Vec<(String, String)>>>,
+    options: &RenderOptions,
+    include_png: bool,
+    backend: &mut B,
+) -> Result<PipelineRenderResult, LumenError> {
+    render_document_pipeline_with_backend_and_storage_and_net(
+        html,
+        external_stylesheets,
+        external_scripts,
+        images,
+        web_fonts,
+        extra_warnings,
+        scroll,
+        css_state,
+        layout_state,
+        origin,
+        location_href,
+        local_storage,
+        None,
+        None,
+        options,
+        include_png,
+        backend,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: PaintBackend>(
+    html: &str,
+    external_stylesheets: &HashMap<String, String>,
+    external_scripts: &HashMap<String, String>,
+    images: &HashMap<String, LayoutImage>,
+    web_fonts: &HashMap<String, Vec<u8>>,
+    extra_warnings: &[LumenError],
+    scroll: ViewportScroll,
+    css_state: &CssInteractionState,
+    layout_state: &LayoutInteractionState,
+    origin: Option<&str>,
+    location_href: Option<&str>,
+    local_storage: Option<&HashMap<String, Vec<(String, String)>>>,
+    cookie_jar: Option<Arc<Mutex<CookieJar>>>,
+    http_cache: Option<Arc<Mutex<HttpCache>>>,
     options: &RenderOptions,
     include_png: bool,
     backend: &mut B,
@@ -902,7 +981,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage<B: PaintBackend>
             }
 
             let effective_href = location_href.unwrap_or("local://document/");
-            let (mut script_ctx, script_warnings) = execute_document_scripts_with_context(
+            let (mut script_ctx, script_warnings) = execute_document_scripts_with_context_and_net(
                 &mut html_out.document,
                 may_have_scripts,
                 external_scripts,
@@ -911,6 +990,8 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage<B: PaintBackend>
                 effective_href,
                 origin,
                 local_storage,
+                cookie_jar,
+                http_cache,
                 &options.limits,
             );
             warnings.extend(script_warnings);

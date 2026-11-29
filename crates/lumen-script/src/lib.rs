@@ -17,7 +17,8 @@ use lumen_error::LumenError;
 use lumen_limits::ResourceLimits;
 
 pub use vm::{
-    FetchResolver, ScriptContext, ScriptEvent, ScriptEventKind, ScriptFetchResponse, ScriptValue,
+    CookieReadFn, CookieWriteFn, FetchResolver, ScriptContext, ScriptEvent, ScriptEventKind,
+    ScriptFetchRequest, ScriptFetchResponse, ScriptValue,
 };
 
 /// Collects and executes all inline `<script>` elements in `doc` in document order under `limits`.
@@ -1365,9 +1366,10 @@ mod tests {
         // 3. Promise chaining + microtasks + async/await + rejected await caught by try/catch
         let mut async_ctx = ScriptContext::new(limits);
         async_ctx.set_location_href("https://app.example/page.html");
-        async_ctx.set_fetch_resolver(Some(Arc::new(|origin, url| {
+        async_ctx.set_fetch_resolver(Some(Arc::new(|origin, req| {
             assert_eq!(origin, "https://app.example");
-            if url == "https://app.example/api/data.json" {
+            assert_eq!(req.method, "GET");
+            if req.url == "https://app.example/api/data.json" {
                 Ok(ScriptFetchResponse {
                     status: 200,
                     headers: vec![
@@ -1455,5 +1457,517 @@ mod tests {
             .expect("MICROTASKS / CORS_ORIGIN_DENIED must log to medium.jsonl");
         assert!(medium_log.contains("MICROTASKS"));
         assert!(medium_log.contains("CORS_ORIGIN_DENIED"));
+    }
+
+    #[test]
+    fn supports_m12_classes_inheritance_switch_destructuring_spread_map_set() {
+        let _log_guard = ScopedThreadLogDir::new_temp("m12_syntax_and_collections");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+
+        let res = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+                class Animal {
+                    constructor(name) {
+                        this.name = name;
+                        this.tags = [];
+                    }
+                    addTag(t) {
+                        this.tags.push(t);
+                    }
+                    speak() {
+                        return this.name + ":sound";
+                    }
+                }
+
+                class Dog extends Animal {
+                    constructor(name, breed) {
+                        super(name);
+                        this.breed = breed;
+                    }
+                    speak() {
+                        return super.speak() + ":woof(" + this.breed + ")";
+                    }
+                }
+
+                const dog = new Dog("Rex", "Lab");
+                dog.addTag("good");
+                dog.addTag("boy");
+
+                // Switch with strict === matching, break, fallthrough, and continue in loop.
+                const swOut = [];
+                for (let item of [1, "1", 2, 3, 99]) {
+                    switch (item) {
+                        case 1:
+                            swOut.push("num1");
+                            break;
+                        case "1":
+                            swOut.push("str1");
+                            continue;
+                        case 2:
+                        case 3:
+                            swOut.push("2or3:" + String(item));
+                            break;
+                        default:
+                            swOut.push("def");
+                    }
+                    swOut.push("after");
+                }
+
+                // Destructuring (object, array, nested, defaults, holes)
+                const payload = {
+                    a: 10,
+                    b: 20,
+                    zero: 0,
+                    nested: { inner: [100, 200, 300] },
+                };
+                const {
+                    a,
+                    b: renamedB,
+                    missing = 42,
+                    zero = 99,
+                    nested: { inner: [first, , third = 0] },
+                } = payload;
+
+                // Spread in array literals, object literals, and function calls
+                function sum4(x, y, z, w) {
+                    return x + y + z + w;
+                }
+                const part = [2, 3];
+                const combinedArr = [1, ...part, 4];
+                const spreadCall = sum4(...combinedArr);
+                const baseObj = { k1: "a", k2: "b" };
+                const mergedObj = { ...baseObj, k2: "override", k3: "c" };
+
+                // Map & Set
+                const m = new Map([["init", 1]]);
+                m.set("two", 2).set("two", 22);
+                const mapHasTwo = m.has("two");
+                const mapGetTwo = m.get("two");
+                const mapEntries = [];
+                for (const [k, v] of m) {
+                    mapEntries.push(k + "=" + String(v));
+                }
+                const mapDel = m.delete("init");
+                const mapSizeAfterDel = m.size;
+                m.clear();
+
+                const s = new Set([10, 20, 10]);
+                s.add(30).add(20);
+                const setVals = [];
+                for (const v of s) {
+                    setVals.push(v);
+                }
+                const setDel = s.delete(20);
+                const setHas20 = s.has(20);
+                const setSizeAfterDel = s.size;
+                s.clear();
+
+                [
+                    typeof Dog,
+                    dog.speak(),
+                    dog.tags.join(","),
+                    swOut.join("|"),
+                    a + renamedB + missing + zero + first + third,
+                    combinedArr.join(","),
+                    spreadCall,
+                    mergedObj.k1 + ":" + mergedObj.k2 + ":" + mergedObj.k3,
+                    window.Map === Map,
+                    window.Set === Set,
+                    mapHasTwo,
+                    mapGetTwo,
+                    mapEntries.join(","),
+                    mapDel,
+                    mapSizeAfterDel,
+                    m.size,
+                    setVals.join(","),
+                    setDel,
+                    setHas20,
+                    setSizeAfterDel,
+                    s.size,
+                ];
+                "#,
+            )
+            .expect("M12 syntax and collection features must succeed");
+
+        assert_eq!(
+            res,
+            ScriptValue::Array(vec![
+                ScriptValue::String("function".to_string()),
+                ScriptValue::String("Rex:sound:woof(Lab)".to_string()),
+                ScriptValue::String("good,boy".to_string()),
+                ScriptValue::String(
+                    "num1|after|str1|2or3:2|after|2or3:3|after|def|after".to_string()
+                ),
+                ScriptValue::Number(472.0), // 10 + 20 + 42 + 0 + 100 + 300
+                ScriptValue::String("1,2,3,4".to_string()),
+                ScriptValue::Number(10.0),
+                ScriptValue::String("a:override:c".to_string()),
+                ScriptValue::Bool(true),
+                ScriptValue::Bool(true),
+                ScriptValue::Bool(true),
+                ScriptValue::Number(22.0),
+                ScriptValue::String("init=1,two=22".to_string()),
+                ScriptValue::Bool(true),
+                ScriptValue::Number(1.0),
+                ScriptValue::Number(0.0),
+                ScriptValue::String("10,20,30".to_string()),
+                ScriptValue::Bool(true),
+                ScriptValue::Bool(false),
+                ScriptValue::Number(2.0),
+                ScriptValue::Number(0.0),
+            ])
+        );
+
+        // Calling a class without `new` fails with SCRIPT_TYPE_ERROR.
+        let no_new_err = ctx
+            .eval_script(&mut doc, "Dog('x', 'y');")
+            .expect_err("invoking class without new must fail");
+        assert_eq!(no_new_err.code, "SCRIPT_TYPE_ERROR");
+
+        // Recursive constructor hits SCRIPT_CALL_DEPTH cleanly.
+        let rec_err = ctx
+            .eval_script(
+                &mut doc,
+                "class Boom { constructor() { new Boom(); } } new Boom();",
+            )
+            .expect_err("recursive class instantiation must hit SCRIPT_CALL_DEPTH");
+        assert_eq!(rec_err.code, LimitKind::ScriptCallDepth.as_str());
+    }
+
+    #[test]
+    fn supports_m12_inner_html_custom_event_and_dispatch_event() {
+        let _log_guard = ScopedThreadLogDir::new_temp("m12_inner_html_and_custom_events");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+
+        ctx.clear_dom_mutated();
+        let res = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+                const box = document.getElementById("box");
+                box.innerHTML = "<span>old</span>";
+
+                const moLog = [];
+                const mo = new MutationObserver((recs) => {
+                    for (const r of recs) {
+                        moLog.push(r.type + ":" + r.removedNodes.length + ":" + r.addedNodes.length);
+                    }
+                });
+                mo.observe(box, { childList: true });
+
+                let scriptExecuted = false;
+                box.innerHTML = '<div id="card" data-x="1"><b>Hi</b><script>scriptExecuted = true;</script><br></div><p>End &amp; Done</p>';
+                const serialized = box.innerHTML;
+
+                // Event / CustomEvent + dispatchEvent bubbling, preventDefault, stopPropagation
+                const card = document.getElementById("card");
+                const parentSeen = [];
+                const rootSeen = [];
+                const boxSeen = [];
+
+                document.body.addEventListener("item-select", (ev) => {
+                    rootSeen.push(ev.type + ":" + String(ev.detail.id));
+                });
+                box.addEventListener("item-select", (ev) => {
+                    boxSeen.push(ev.currentTarget.id + ":" + ev.target.id + ":" + String(ev.detail.id));
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                });
+                card.addEventListener("item-select", (ev) => {
+                    parentSeen.push(ev.currentTarget.id + ":" + String(ev.detail.id));
+                });
+
+                const ce = new CustomEvent("item-select", {
+                    detail: { id: 7 },
+                    bubbles: true,
+                    cancelable: true,
+                });
+                const notCanceled = card.dispatchEvent(ce);
+
+                // Non-bubbling and non-cancelable Event
+                let nonBubbleBoxHit = false;
+                box.addEventListener("ping", () => { nonBubbleBoxHit = true; });
+                card.addEventListener("ping", (ev) => { ev.preventDefault(); });
+                const plainEv = new Event("ping", { bubbles: false, cancelable: false });
+                const plainNotCanceled = card.dispatchEvent(plainEv);
+
+                [
+                    scriptExecuted,
+                    serialized,
+                    window.Event === Event,
+                    window.CustomEvent === CustomEvent,
+                    notCanceled,
+                    ce.defaultPrevented,
+                    parentSeen.join(","),
+                    boxSeen.join(","),
+                    rootSeen.length,
+                    plainNotCanceled,
+                    plainEv.defaultPrevented,
+                    nonBubbleBoxHit,
+                    moLog.join("|"),
+                ];
+                "#,
+            )
+            .expect("innerHTML and CustomEvent/dispatchEvent must succeed");
+
+        assert!(ctx.dom_mutated());
+        assert!(
+            doc.collect_script_texts().is_empty(),
+            "injected <script> via innerHTML must be stripped"
+        );
+        assert_eq!(
+            res,
+            ScriptValue::Array(vec![
+                ScriptValue::Bool(false),
+                ScriptValue::String(
+                    "<div id=\"card\" data-x=\"1\"><b>Hi</b><br></div><p>End &amp; Done</p>"
+                        .to_string()
+                ),
+                ScriptValue::Bool(true),
+                ScriptValue::Bool(true),
+                ScriptValue::Bool(false),
+                ScriptValue::Bool(true),
+                ScriptValue::String("card:7".to_string()),
+                ScriptValue::String("box:card:7".to_string()),
+                ScriptValue::Number(0.0),
+                ScriptValue::Bool(true),
+                ScriptValue::Bool(false),
+                ScriptValue::Bool(false),
+                ScriptValue::String("childList:1:2".to_string()),
+            ])
+        );
+
+        // innerHTML exceeds max_string_bytes -> fail closed.
+        let mut tight = limits;
+        tight.max_string_bytes = 32;
+        let mut tight_ctx = ScriptContext::new(tight);
+        let big_html = format!("<p>{}</p>", "a".repeat(64));
+        let err = tight_ctx
+            .eval_script(
+                &mut doc,
+                &format!("document.getElementById('hero').innerHTML = '{big_html}';"),
+            )
+            .expect_err("oversized innerHTML must fail with STRING_BYTES");
+        assert_eq!(err.code, LimitKind::StringBytes.as_str());
+    }
+
+    #[test]
+    fn supports_m12_abort_controller_extended_fetch_and_document_cookie() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let log_guard = ScopedThreadLogDir::new_temp("m12_abort_fetch_cookie");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        ctx.set_location_href("https://app.example/home");
+
+        let resolver_calls = Arc::new(AtomicUsize::new(0));
+        let resolver_calls_clone = Arc::clone(&resolver_calls);
+        let captured_req: Arc<Mutex<Option<ScriptFetchRequest>>> = Arc::new(Mutex::new(None));
+        let captured_req_clone = Arc::clone(&captured_req);
+
+        ctx.set_fetch_resolver(Some(Arc::new(move |origin, req| {
+            assert_eq!(origin, "https://app.example");
+            resolver_calls_clone.fetch_add(1, Ordering::SeqCst);
+            *captured_req_clone.lock().unwrap() = Some(req.clone());
+            Ok(ScriptFetchResponse {
+                status: 201,
+                headers: vec![
+                    ("Content-Type".to_string(), "application/json".to_string()),
+                    ("X-Echo".to_string(), "ok".to_string()),
+                ],
+                body: "{\"created\":true}".to_string(),
+            })
+        })));
+
+        let fetch_res = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+                const ac1 = new AbortController();
+                let abortEvents = 0;
+                ac1.signal.addEventListener("abort", (ev) => {
+                    abortEvents++;
+                });
+                const initialAborted = ac1.signal.aborted;
+                ac1.abort("user-cancelled");
+                ac1.abort("ignored-second");
+
+                let abortedErr = "";
+                fetch("/api/items", { method: "post", signal: ac1.signal }).catch((e) => {
+                    abortedErr = e;
+                });
+
+                const ac2 = new AbortController();
+                let okStatus = 0;
+                let okEcho = "";
+                let okCreated = false;
+                async function doPost() {
+                    const resp = await fetch("/api/items", {
+                        method: "post",
+                        headers: { "X-Token": "secret-123" },
+                        body: '{"name":"widget"}',
+                        signal: ac2.signal,
+                    });
+                    okStatus = resp.status;
+                    okEcho = resp.headers.get("x-echo");
+                    const json = await resp.json();
+                    okCreated = json.created;
+                }
+                doPost();
+
+                [
+                    window.AbortController === AbortController,
+                    initialAborted,
+                    ac1.signal.aborted,
+                    ac1.signal.reason,
+                    abortEvents,
+                    abortedErr,
+                ];
+                "#,
+            )
+            .expect("AbortController and extended fetch must succeed");
+
+        assert_eq!(
+            fetch_res,
+            ScriptValue::Array(vec![
+                ScriptValue::Bool(true),
+                ScriptValue::Bool(false),
+                ScriptValue::Bool(true),
+                ScriptValue::String("user-cancelled".to_string()),
+                ScriptValue::Number(1.0),
+                ScriptValue::String("AbortError: The operation was aborted".to_string()),
+            ])
+        );
+        // Resolver must only be invoked once (for ac2, NOT for aborted ac1).
+        assert_eq!(resolver_calls.load(Ordering::SeqCst), 1);
+        let req = captured_req
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("captured fetch request");
+        assert_eq!(req.url, "https://app.example/api/items");
+        assert_eq!(req.method, "POST");
+        assert_eq!(
+            req.headers,
+            vec![("X-Token".to_string(), "secret-123".to_string())]
+        );
+        assert_eq!(req.body.as_deref(), Some("{\"name\":\"widget\"}"));
+
+        let async_fetch_out = ctx
+            .eval_script(&mut doc, "[okStatus, okEcho, okCreated]")
+            .expect("inspect async POST output");
+        assert_eq!(
+            async_fetch_out,
+            ScriptValue::Array(vec![
+                ScriptValue::Number(201.0),
+                ScriptValue::String("ok".to_string()),
+                ScriptValue::Bool(true),
+            ])
+        );
+
+        // document.cookie fallback store: origin isolation, HttpOnly ignored, Max-Age=0 removal.
+        ctx.set_origin("https://a.example");
+        let cookie_a = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+                document.cookie = "theme=dark; Path=/";
+                document.cookie = "sid=abc; HttpOnly";
+                document.cookie = "theme=light";
+                document.cookie = "temp=1";
+                document.cookie = "temp=1; Max-Age=0";
+                document.cookie;
+                "#,
+            )
+            .expect("cookie fallback writes");
+        assert_eq!(
+            cookie_a,
+            ScriptValue::String("theme=light; sid=abc".to_string())
+        );
+
+        ctx.set_origin("https://b.example");
+        assert_eq!(
+            ctx.eval_script(&mut doc, "document.cookie").unwrap(),
+            ScriptValue::String(String::new())
+        );
+
+        // Enforce COOKIES_PER_ORIGIN and COOKIE_BYTES limits fail-closed.
+        let mut tight_cookies = limits;
+        tight_cookies.max_cookies_per_origin = 2;
+        tight_cookies.max_cookie_bytes = 24;
+        let mut cookie_ctx = ScriptContext::new(tight_cookies);
+        cookie_ctx
+            .eval_script(
+                &mut doc,
+                "document.cookie = 'a=1'; document.cookie = 'b=2'; document.cookie = 'a=9';",
+            )
+            .expect("2 cookies plus update within limit");
+        let count_err = cookie_ctx
+            .eval_script(&mut doc, "document.cookie = 'c=3';")
+            .expect_err("3rd cookie must hit COOKIES_PER_ORIGIN");
+        assert_eq!(count_err.code, LimitKind::CookiesPerOrigin.as_str());
+
+        let bytes_err = cookie_ctx
+            .eval_script(
+                &mut doc,
+                "document.cookie = 'oversized=0123456789abcdef012345';",
+            )
+            .expect_err("oversized cookie must hit COOKIE_BYTES");
+        assert_eq!(bytes_err.code, LimitKind::CookieBytes.as_str());
+
+        let invalid_err = cookie_ctx
+            .eval_script(&mut doc, "document.cookie = 'missing_equals';")
+            .expect_err("malformed cookie must fail");
+        assert_eq!(invalid_err.code, "INVALID_COOKIE");
+
+        // Host cookie_bridge delegation.
+        let bridge_store: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+        let bridge_read_ref = Arc::clone(&bridge_store);
+        let bridge_write_ref = Arc::clone(&bridge_store);
+        let mut bridge_ctx = ScriptContext::new(limits);
+        bridge_ctx.set_origin("https://bridge.example");
+        bridge_ctx.set_cookie_bridge(
+            Arc::new(move |origin| {
+                bridge_read_ref
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(o, _)| o == origin)
+                    .map(|(_, c)| c.clone())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            }),
+            Arc::new(move |origin, raw| {
+                bridge_write_ref
+                    .lock()
+                    .unwrap()
+                    .push((origin.to_owned(), raw.to_owned()));
+                Ok(())
+            }),
+        );
+        let bridged_val = bridge_ctx
+            .eval_script(
+                &mut doc,
+                "document.cookie = 'host=yes'; window.document.cookie;",
+            )
+            .expect("cookie bridge must round-trip");
+        assert_eq!(bridged_val, ScriptValue::String("host=yes".to_string()));
+        assert_eq!(
+            bridge_store.lock().unwrap().as_slice(),
+            &[("https://bridge.example".to_string(), "host=yes".to_string())]
+        );
+
+        let medium_log = std::fs::read_to_string(log_guard.path().join("medium.jsonl"))
+            .expect("cookie limit errors must be logged in medium.jsonl");
+        assert!(medium_log.contains("COOKIES_PER_ORIGIN"));
+        assert!(medium_log.contains("COOKIE_BYTES"));
     }
 }

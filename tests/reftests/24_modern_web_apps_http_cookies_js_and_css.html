@@ -1,0 +1,98 @@
+<!doctype html>
+<html>
+<head>
+  <style>
+    html, body { margin: 0; padding: 0; background-color: #f8fafc; font-size: 14px; }
+    .sel-row { display: inline-block; width: 40px; height: 22px; background-color: #94a3b8; }
+    .sel-row:nth-child(2n+1) { background-color: #16a34a; }
+    .sel-row:nth-child(even) { background-color: #2563eb; }
+    .sel-row.warn:not(.off) { background-color: #f59e0b; }
+    div:is(#spec, .unused) { background-color: #0f766e; }
+    div.late { background-color: #000000; }
+
+    #grad {
+      width: 80px;
+      height: 44px;
+      margin-top: 4px;
+      background: radial-gradient(circle, #ef4444, #3b82f6);
+    }
+    #fit-svg {
+      display: block;
+      width: 80px;
+      height: 60px;
+      margin-top: 4px;
+      background-color: #e2e8f0;
+      object-fit: contain;
+    }
+    .radio-line { margin-top: 4px; height: 20px; }
+    .rtag { display: inline-block; width: 32px; height: 16px; background-color: #64748b; }
+    input[type="radio"]:checked + .rtag { background-color: #16a34a; width: 64px; }
+    #sel { display: block; width: 140px; height: 26px; margin-top: 4px; }
+    #js-ok { width: 30px; height: 22px; margin-top: 4px; background-color: #dc2626; }
+  </style>
+</head>
+<body>
+  <div id="sel-wrap">
+    <div class="sel-row"></div><div class="sel-row"></div><div class="sel-row warn"></div><div id="spec" class="sel-row late"></div>
+  </div>
+  <div id="grad"></div>
+  <svg id="fit-svg" width="40" height="20" viewBox="0 0 40 20">
+    <rect x="0" y="0" width="20" height="20" fill="#ef4444"/>
+    <rect x="20" y="0" width="20" height="20" fill="#2563eb"/>
+  </svg>
+  <div class="radio-line">
+    <input type="radio" id="r1" name="grp" value="one" checked><div class="rtag" id="tag1"></div>
+    <input type="radio" id="r2" name="grp" value="two"><div class="rtag" id="tag2"></div>
+    <input type="radio" id="r3" name="other" value="keep" checked><div class="rtag" id="tag3"></div>
+  </div>
+  <select id="sel">
+    <option value="a">Alpha</option>
+    <option value="b" selected>Beta</option>
+    <option value="c">Gamma</option>
+  </select>
+  <div id="html-host"><span id="old"></span></div>
+  <div id="js-ok"></div>
+  <script>
+    class Shape {
+      constructor(w) { this.w = w; }
+      calc() { return this.w; }
+    }
+    class Box extends Shape {
+      constructor(w, add) { super(w); this.add = add; }
+      calc() { return super.calc() + this.add; }
+    }
+    const b = new Box(80, 40);
+    const { w } = b;
+    const [first, ...rest] = [10, 20, 30];
+    const arr = [...rest, first];
+    const mp = new Map();
+    mp.set("a", arr.length);
+    const st = new Set([1, 1, 2, 3]);
+    let tone = "#dc2626";
+    switch (mp.get("a") + st.size) {
+      case 6:
+        tone = "#16a34a";
+        break;
+      default:
+        tone = "#000000";
+    }
+    const host = document.getElementById("html-host");
+    host.innerHTML = '<div id="in-child" style="width:90px;height:16px;background-color:#2563eb;"></div><script>window.__bad = 1;<\/script>';
+    let evFired = false;
+    host.addEventListener("m12:ping", (ev) => {
+      if (ev.detail && ev.detail.val === 42 && window.__bad === undefined) {
+        evFired = true;
+      }
+    });
+    document.getElementById("in-child").dispatchEvent(
+      new CustomEvent("m12:ping", { detail: { val: 42 }, bubbles: true })
+    );
+    document.cookie = "m12=ready; path=/";
+    if (evFired && w === 80 && document.cookie.includes("m12=ready")) {
+      const ok = document.getElementById("js-ok");
+      ok.style.width = String(b.calc()) + "px";
+      ok.style.backgroundColor = tone;
+    }
+  </script>
+</body>
+</html>

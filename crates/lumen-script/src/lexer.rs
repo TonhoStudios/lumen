@@ -36,6 +36,13 @@ pub(crate) enum TokenKind {
     Throw,
     Async,
     Await,
+    Switch,
+    Case,
+    Default,
+    Class,
+    Extends,
+    Super,
+    This,
 
     LParen,
     RParen,
@@ -44,6 +51,7 @@ pub(crate) enum TokenKind {
     LBracket,
     RBracket,
     Dot,
+    DotDotDot,
     Comma,
     Semicolon,
     Colon,
@@ -451,7 +459,9 @@ impl<'a> Lexer<'a> {
 
     fn scan_punct(&mut self) -> Option<TokenKind> {
         let rest = &self.bytes[self.pos..];
-        let (len, kind) = if rest.starts_with(b"===") {
+        let (len, kind) = if rest.starts_with(b"...") {
+            (3, TokenKind::DotDotDot)
+        } else if rest.starts_with(b"===") {
             (3, TokenKind::EqEqEq)
         } else if rest.starts_with(b"!==") {
             (3, TokenKind::BangEqEq)
@@ -550,6 +560,13 @@ fn keyword_or_ident(raw: &str) -> TokenKind {
         "throw" => TokenKind::Throw,
         "async" => TokenKind::Async,
         "await" => TokenKind::Await,
+        "switch" => TokenKind::Switch,
+        "case" => TokenKind::Case,
+        "default" => TokenKind::Default,
+        "class" => TokenKind::Class,
+        "extends" => TokenKind::Extends,
+        "super" => TokenKind::Super,
+        "this" => TokenKind::This,
         _ => TokenKind::Ident(raw.to_owned()),
     }
 }

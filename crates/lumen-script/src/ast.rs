@@ -8,11 +8,78 @@ pub(crate) struct Program {
     pub(crate) statements: Vec<Stmt>,
 }
 
+/// Binding pattern for variable declarations and `for..of` targets.
+#[derive(Debug, Clone)]
+pub(crate) enum BindingPattern {
+    Ident(String),
+    Array(Vec<ArrayPatternElem>),
+    Object(Vec<ObjectPatternProp>),
+}
+
+/// Single element slot inside an array destructuring pattern.
+#[derive(Debug, Clone)]
+pub(crate) enum ArrayPatternElem {
+    Hole,
+    Rest(Box<BindingPattern>),
+    Elem {
+        pattern: BindingPattern,
+        default: Option<Expr>,
+    },
+}
+
+/// Single property entry inside an object destructuring pattern.
+#[derive(Debug, Clone)]
+pub(crate) enum ObjectPatternProp {
+    Rest(String),
+    Prop {
+        key: String,
+        pattern: BindingPattern,
+        default: Option<Expr>,
+    },
+}
+
+/// Single `case expr:` or `default:` clause inside a `switch` statement.
+#[derive(Debug, Clone)]
+pub(crate) struct SwitchCase {
+    pub(crate) test: Option<Expr>,
+    pub(crate) body: Vec<Stmt>,
+}
+
+/// Method definition inside a `class` declaration or expression.
+#[derive(Debug, Clone)]
+pub(crate) struct ClassMethod {
+    pub(crate) name: String,
+    pub(crate) params: Vec<String>,
+    pub(crate) body: Vec<Stmt>,
+    pub(crate) is_async: bool,
+}
+
+/// Element inside an array literal (`[a, ...b]`).
+#[derive(Debug, Clone)]
+pub(crate) enum ArrayItem {
+    Expr(Expr),
+    Spread(Expr),
+}
+
+/// Property entry inside an object literal (`{ a: 1, ...obj }`).
+#[derive(Debug, Clone)]
+pub(crate) enum ObjectProp {
+    KeyValue(String, Expr),
+    Spread(Expr),
+}
+
+/// Argument inside a function/constructor call (`fn(a, ...rest)`).
+#[derive(Debug, Clone)]
+pub(crate) enum CallArg {
+    Expr(Expr),
+    Spread(Expr),
+}
+
 /// Statement node in the script AST.
 #[derive(Debug, Clone)]
 pub(crate) enum Stmt {
     VarDecl {
-        name: String,
+        pattern: BindingPattern,
         init: Option<Expr>,
     },
     FnDecl {
@@ -21,11 +88,21 @@ pub(crate) enum Stmt {
         body: Vec<Stmt>,
         is_async: bool,
     },
+    ClassDecl {
+        name: String,
+        super_class: Option<Expr>,
+        constructor: Option<ClassMethod>,
+        methods: Vec<ClassMethod>,
+    },
     Block(Vec<Stmt>),
     If {
         cond: Expr,
         then_branch: Box<Stmt>,
         else_branch: Option<Box<Stmt>>,
+    },
+    Switch {
+        discriminant: Expr,
+        cases: Vec<SwitchCase>,
     },
     While {
         cond: Expr,
@@ -38,7 +115,7 @@ pub(crate) enum Stmt {
         body: Box<Stmt>,
     },
     ForOf {
-        var_name: String,
+        pattern: BindingPattern,
         iterable: Expr,
         body: Box<Stmt>,
     },
@@ -123,12 +200,19 @@ pub(crate) enum Expr {
     Number(f64),
     Str(String),
     Ident(String),
-    Array(Vec<Expr>),
-    Object(Vec<(String, Expr)>),
+    This,
+    Array(Vec<ArrayItem>),
+    Object(Vec<ObjectProp>),
     Function {
         params: Vec<String>,
         body: Vec<Stmt>,
         is_async: bool,
+    },
+    Class {
+        name: Option<String>,
+        super_class: Option<Box<Expr>>,
+        constructor: Option<ClassMethod>,
+        methods: Vec<ClassMethod>,
     },
     Await(Box<Expr>),
     Member {
@@ -141,7 +225,15 @@ pub(crate) enum Expr {
     },
     Call {
         callee: Box<Expr>,
-        args: Vec<Expr>,
+        args: Vec<CallArg>,
+    },
+    New {
+        callee: Box<Expr>,
+        args: Vec<CallArg>,
+    },
+    SuperCall(Vec<CallArg>),
+    SuperMember {
+        property: String,
     },
     Unary {
         op: UnaryOp,

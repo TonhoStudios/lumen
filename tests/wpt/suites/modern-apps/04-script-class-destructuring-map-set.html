@@ -1,0 +1,44 @@
+<!doctype html>
+<html>
+<head>
+  <style>
+    html, body { margin: 0; padding: 0; background-color: #ffffff; }
+    #out { width: 20px; height: 20px; background-color: #dc2626; }
+  </style>
+</head>
+<body>
+  <div id="out"></div>
+  <script>
+    class Base {
+      constructor(w) { this.w = w; }
+      width() { return this.w; }
+    }
+    class Derived extends Base {
+      constructor(w, extra) {
+        super(w);
+        this.extra = extra;
+      }
+      width() { return super.width() + this.extra; }
+    }
+    const d = new Derived(60, 40);
+    const { w, extra } = d;
+    const [head, ...tail] = [10, 20, 30];
+    const merged = [...tail, head];
+    const m = new Map();
+    m.set("k", merged.length);
+    const s = new Set([1, 2, 2, 3]);
+    let color = "#dc2626";
+    switch (m.get("k") + s.size) {
+      case 6:
+        color = "#16a34a";
+        break;
+      default:
+        color = "#000000";
+    }
+    const out = document.getElementById("out");
+    out.style.width = String(d.width() + w - extra + (merged[0] - 20)) + "px";
+    out.style.height = "40px";
+    out.style.backgroundColor = color;
+  </script>
+</body>
+</html>

@@ -92,6 +92,11 @@ O Lumen trata todas as entradas de documentos, folhas de estilos, scripts, fonte
 | `max_external_scripts` | `EXTERNAL_SCRIPTS` | `32` | `4` |
 | `max_microtasks` | `MICROTASKS` | `512` | `64` |
 | `max_web_fonts` | `WEB_FONTS` | `16` | `2` |
+| `max_cookies_per_origin` | `COOKIES_PER_ORIGIN` | `64` | `8` |
+| `max_cookie_bytes` | `COOKIE_BYTES` | `4.096` | `512` |
+| `max_http_cache_entries` | `HTTP_CACHE_ENTRIES` | `64` | `8` |
+| `max_http_cache_bytes` | `HTTP_CACHE_BYTES` | 4 MiB (`4.194.304`) | 256 KiB (`262.144`) |
+| `max_selector_nesting_depth` | `SELECTOR_NESTING_DEPTH` | `8` | `4` |
 
 - `ResourceLimits::validate_framebuffer_dimensions(width, height)` usa multiplicação verificada (`checked_mul`) antes de validar `max_framebuffer_bytes`, evitando que dimensões forjadas causem overflow em `usize`.
 - `ResourceLimits::validate_image_dimensions(width, height)` rejeita dimensões nulas (`ImageWidth` / `ImageHeight`), valida contra `max_image_width` e `max_image_height` e checa `width * height * 4` via `checked_mul` contra `max_image_bytes` antes de alocar buffers RGBA de imagem.
@@ -106,6 +111,7 @@ O Lumen trata todas as entradas de documentos, folhas de estilos, scripts, fonte
 - `max_keyframes_rules` (`KEYFRAMES_RULES`), `max_keyframes_stops` (`KEYFRAMES_STOPS`), `max_active_animations` (`ACTIVE_ANIMATIONS`) e `max_shadow_blur_px` (`SHADOW_BLUR_PX`) limitam at-rules `@keyframes` e paradas de keyframe por folha de estilos, animações simultâneas no relógio virtual (`tick_timers` / `drive_window`) e raios de desfoque de `box-shadow`/`text-shadow` antes da rasterização.
 - `max_mutation_observers` (`MUTATION_OBSERVERS`) e `max_mutation_records` (`MUTATION_RECORDS`) limitam instâncias ativas de `MutationObserver` e registros `MutationRecord` enfileirados em microtarefas no `lumen-script`, enquanto `URL`/`URLSearchParams` e `window.history` (`pushState`, `replaceState`, `back`, `forward`) impõem validação sanitizada de URL (`INVALID_URL`) e isolamento de mesma origem (`HISTORY_ORIGIN_DENIED`) registrados sob `Subsystem::Script`.
 - `max_external_scripts` (`EXTERNAL_SCRIPTS`), `max_microtasks` (`MICROTASKS`) e `max_web_fonts` (`WEB_FONTS`) limitam inclusões externas de `<script src="...">` por documento, filas encadeadas de microtarefas `Promise` / `async`/`await` em `lumen-script` e registros de regras `@font-face` em `FontRegistry` entre `lumen-css`, `lumen-font` e `lumen-engine`, enquanto `fetch()` ao vivo via `OsIpcChannel` -> `lumen-net` aplica Política de Mesma Origem e CORS fail-closed (`validate_cors_access`, registrando `CORS_ORIGIN_DENIED` sob `Subsystem::Net` e mantendo-se bloqueado para workers de conteúdo em sandbox).
+- `max_cookies_per_origin` (`COOKIES_PER_ORIGIN`), `max_cookie_bytes` (`COOKIE_BYTES`), `max_http_cache_entries` (`HTTP_CACHE_ENTRIES`), `max_http_cache_bytes` (`HTTP_CACHE_BYTES`) e `max_selector_nesting_depth` (`SELECTOR_NESTING_DEPTH`) limitam o armazenamento isolado por origem em `CookieJar` e escritas em `document.cookie`, a retenção limitada em memória de `HttpCache` (`Cache-Control` / `ETag` `304`) e o aninhamento de seletores CSS funcionais (`:not()`, `:is()`). Rejeições fail-closed de preflight CORS `OPTIONS` (`CORS_PREFLIGHT_DENIED`) e cabeçalhos HTTP inválidos ou proibidos (`INVALID_HTTP_HEADER`) são registradas via `lumen-error` sem vazar valores de cookies.
 - `max_http_body_bytes` limita tanto payloads HTTP comprimidos brutos quanto os bytes descomprimidos via `gzip`/`deflate` em `lumen-net`.
 
 ---
@@ -151,6 +157,6 @@ Identificadores válidos de `Subsystem`: `limits`, `dom`, `html`, `css`, `script
 1. **Normalização de Caracteres de Controle:** Converte e colapsa caracteres de controle (`\n`, `\r`, `\t`, etc.) em espaços simples, prevenindo injeção de linhas no JSONL.
 2. **Redação de Credenciais em URL:** Substitui userinfo embutido em URLs (`esquema://usuario:senha@host/...`) por `esquema://[REDACTED]@host/...`.
 3. **Redação de Tokens Bearer:** Substitui payloads `Bearer <token>` por `Bearer [REDACTED]`.
-4. **Redação de Pares Chave-Valor Sensíveis:** Mascara valores associados a chaves sensíveis (`authorization`, `proxy-authorization`, `x-api-key`, `api_key`, `apikey`, `access_token`, `refresh_token`, `auth_token`, `session_id`, `token`, `password`, `passwd`, `secret`, `client_secret`, `private_key`, `access_key`, `credential`, `credentials`, `cookie`, `set-cookie`) para `[REDACTED]`.
+4. **Redação de Pares Chave-Valor Sensíveis:** Mascara valores associados a chaves sensíveis (`authorization`, `proxy-authorization`, `x-api-key`, `api_key`, `apikey`, `access_token`, `refresh_token`, `auth_token`, `session_id`, `token`, `password`, `passwd`, `secret`, `client_secret`, `private_key`, `access_key`, `credential`, `credentials`, `cookie`, `set-cookie`) para `[REDACTED]`. Além disso, `CookieJar` mantém cookies `HttpOnly` estritamente isolados do acesso via `document.cookie` e nunca grava payloads brutos de `Cookie` ou `Set-Cookie` nos logs em disco.
 5. **Padrões Conhecidos de Tokens:** Mascara tokens reconhecíveis (como JWTs iniciados em `eyJ` ou chaves prefixadas como `sk_`, `ghp_`, `gho_`) para `[REDACTED]`.
 6. **Limite de Tamanho UTF-8:** Trunca mensagens sanitizadas com segurança em fronteiras de caracteres UTF-8 até no máximo `512` bytes.

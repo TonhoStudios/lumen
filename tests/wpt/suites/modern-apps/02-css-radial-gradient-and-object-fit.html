@@ -1,0 +1,40 @@
+<!doctype html>
+<html>
+<head>
+  <style>
+    html, body { margin: 0; padding: 0; background-color: #ffffff; }
+    #rad {
+      width: 120px;
+      height: 80px;
+      background: radial-gradient(circle, #ef4444, #3b82f6);
+    }
+    #fit-contain {
+      display: block;
+      width: 80px;
+      height: 80px;
+      margin-top: 10px;
+      background-color: #e2e8f0;
+      object-fit: contain;
+    }
+    #fit-cover {
+      display: block;
+      width: 40px;
+      height: 40px;
+      margin-top: 10px;
+      background-color: #e2e8f0;
+      object-fit: cover;
+    }
+  </style>
+</head>
+<body>
+  <div id="rad"></div>
+  <svg id="fit-contain" width="40" height="20" viewBox="0 0 40 20">
+    <rect x="0" y="0" width="20" height="20" fill="#ef4444"/>
+    <rect x="20" y="0" width="20" height="20" fill="#2563eb"/>
+  </svg>
+  <svg id="fit-cover" width="40" height="20" viewBox="0 0 40 20">
+    <rect x="0" y="0" width="20" height="20" fill="#ef4444"/>
+    <rect x="20" y="0" width="20" height="20" fill="#2563eb"/>
+  </svg>
+</body>
+</html>

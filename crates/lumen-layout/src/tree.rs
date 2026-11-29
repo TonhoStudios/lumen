@@ -61,6 +61,8 @@ impl<'a> LayoutReadCtx<'a> {
             border_radius: lumen_css::CornerRadii::ZERO,
             background_color: ColorRgba::TRANSPARENT,
             background_gradient: None,
+            background_radial_gradient: None,
+            object_fit: lumen_css::ObjectFit::Fill,
             color: ColorRgba::BLACK,
             opacity: 1.0,
             overflow: Overflow::Visible,
@@ -224,9 +226,11 @@ pub(crate) enum FormControlKind {
     TextArea,
     Button,
     Checkbox { checked: bool },
+    Radio { checked: bool },
+    Select,
 }
 
-/// Resolved paint payload for a form control box (`<input>`, `<textarea>`, `<button>`).
+/// Resolved paint payload for a form control box (`<input>`, `<textarea>`, `<button>`, `<select>`).
 #[derive(Debug, Clone)]
 pub(crate) struct FormControlPaint {
     pub kind: FormControlKind,
@@ -244,6 +248,8 @@ pub(crate) struct PaintStyle {
     pub is_body: bool,
     pub background_color: Color,
     pub background_gradient: Option<lumen_css::LinearGradient>,
+    pub background_radial_gradient: Option<lumen_css::RadialGradient>,
+    pub object_fit: lumen_css::ObjectFit,
     pub border_color: Color,
     pub border_widths: BorderWidths,
     pub border_radii: BorderRadii,
@@ -273,6 +279,8 @@ impl Default for PaintStyle {
             is_body: false,
             background_color: Color::TRANSPARENT,
             background_gradient: None,
+            background_radial_gradient: None,
+            object_fit: lumen_css::ObjectFit::Fill,
             border_color: Color::BLACK,
             border_widths: BorderWidths::ZERO,
             border_radii: BorderRadii::ZERO,
@@ -408,6 +416,8 @@ impl PaintStyle {
             is_body,
             background_color: to_display_color(style.background_color),
             background_gradient: style.background_gradient.clone(),
+            background_radial_gradient: style.background_radial_gradient.clone(),
+            object_fit: style.object_fit,
             border_color: to_display_color(style.border_color),
             border_widths: BorderWidths {
                 top: bw.top,
@@ -1105,6 +1115,7 @@ pub(crate) fn is_form_control_tag(doc: &Document, node_id: NodeId) -> bool {
         tag.eq_ignore_ascii_case("input")
             || tag.eq_ignore_ascii_case("textarea")
             || tag.eq_ignore_ascii_case("button")
+            || tag.eq_ignore_ascii_case("select")
     })
 }
 
@@ -1127,6 +1138,19 @@ pub(crate) fn is_checkbox_input(doc: &Document, node_id: NodeId) -> bool {
     doc.tag_name(node_id)
         .is_some_and(|tag| tag.eq_ignore_ascii_case("input"))
         && input_type_attr(doc, node_id).is_some_and(|t| t.trim().eq_ignore_ascii_case("checkbox"))
+}
+
+#[must_use]
+pub(crate) fn is_radio_input(doc: &Document, node_id: NodeId) -> bool {
+    doc.tag_name(node_id)
+        .is_some_and(|tag| tag.eq_ignore_ascii_case("input"))
+        && input_type_attr(doc, node_id).is_some_and(|t| t.trim().eq_ignore_ascii_case("radio"))
+}
+
+#[must_use]
+pub(crate) fn is_select_tag(doc: &Document, node_id: NodeId) -> bool {
+    doc.tag_name(node_id)
+        .is_some_and(|tag| tag.eq_ignore_ascii_case("select"))
 }
 
 #[must_use]
@@ -1267,12 +1291,59 @@ fn resolve_form_control_text(
     (String::new(), false)
 }
 
-fn build_form_control_paint(
-    ctx: &LayoutReadCtx<'_>,
+/// Resolves the active display label for a `<select>` element from
+/// `state.select_values`, falling back to the first direct `<option>` child with
+/// a `selected` attribute, falling back to the first `<option>` child's text, else `""`.
+#[must_use]
+pub(crate) fn resolve_select_display_text(
+    doc: &Document,
     node_id: NodeId,
-    style: &ComputedStyle,
-    budget: &mut BudgetTracker,
-) -> FormControlPaint {
+    state: &LayoutInteractionState,
+) -> String {
+    let mut options: Vec<NodeId> = Vec::new();
+    for child_id in doc.children(node_id) {
+        if doc
+            .tag_name(child_id)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case("option"))
+        {
+            options.push(child_id);
+        }
+    }
+    let interner = doc.interner();
+
+    if let Some(selected_val) = state.select_values.get(&node_id) {
+        for &opt_id in &options {
+            if let Some(NodeKind::Element(ref data)) = doc.node(opt_id).map(|n| &n.kind) {
+                if data.attr_value(interner, "value") == Some(selected_val.as_str()) {
+                    let label = collect_descendant_text(doc, opt_id);
+                    if !label.is_empty() {
+                        return label;
+                    }
+                }
+            }
+        }
+        return selected_val.clone();
+    }
+
+    for &opt_id in &options {
+        if let Some(NodeKind::Element(ref data)) = doc.node(opt_id).map(|n| &n.kind) {
+            if data
+                .attr_value(interner, "selected")
+                .is_some_and(|v| !v.trim().eq_ignore_ascii_case("false"))
+            {
+                return collect_descendant_text(doc, opt_id);
+            }
+        }
+    }
+
+    if let Some(&first_opt) = options.first() {
+        return collect_descendant_text(doc, first_opt);
+    }
+
+    String::new()
+}
+
+fn form_control_font_metrics(style: &ComputedStyle) -> (f32, f32) {
     let font_size = if style.font_size.is_finite() && style.font_size > 0.0 {
         style.font_size
     } else {
@@ -1286,6 +1357,16 @@ fn build_form_control_paint(
             font_size * 1.25
         }
     };
+    (font_size, line_height)
+}
+
+fn build_form_control_paint(
+    ctx: &LayoutReadCtx<'_>,
+    node_id: NodeId,
+    style: &ComputedStyle,
+    budget: &mut BudgetTracker,
+) -> FormControlPaint {
+    let (font_size, line_height) = form_control_font_metrics(style);
     let text_color = to_display_color(style.color);
 
     if is_checkbox_input(ctx.doc, node_id) {
@@ -1293,6 +1374,31 @@ fn build_form_control_paint(
         return FormControlPaint {
             kind: FormControlKind::Checkbox { checked },
             display_text: String::new(),
+            is_placeholder: false,
+            font_size,
+            line_height,
+            text_color,
+        };
+    }
+
+    if is_radio_input(ctx.doc, node_id) {
+        let checked = checkbox_is_checked(ctx.doc, node_id, ctx.state);
+        return FormControlPaint {
+            kind: FormControlKind::Radio { checked },
+            display_text: String::new(),
+            is_placeholder: false,
+            font_size,
+            line_height,
+            text_color,
+        };
+    }
+
+    if is_select_tag(ctx.doc, node_id) {
+        let raw = resolve_select_display_text(ctx.doc, node_id, ctx.state);
+        let display_text = budget.clamp_form_text(&raw).to_owned();
+        return FormControlPaint {
+            kind: FormControlKind::Select,
+            display_text,
             is_placeholder: false,
             font_size,
             line_height,
@@ -1323,7 +1429,7 @@ fn build_form_control_paint(
     }
 }
 
-/// Computes intrinsic border-box `(width, height)` for `<input>`, `<textarea>`, `<button>`.
+/// Computes intrinsic border-box `(width, height)` for `<input>`, `<textarea>`, `<button>`, `<select>`.
 #[must_use]
 pub(crate) fn resolve_form_control_intrinsic_border_size(
     ctx: &LayoutReadCtx<'_>,
@@ -1339,6 +1445,31 @@ pub(crate) fn resolve_form_control_intrinsic_border_size(
     if is_checkbox_input(ctx.doc, node_id) {
         return (16.0_f32.max(h_pb), 16.0_f32.max(v_pb));
     }
+    if is_radio_input(ctx.doc, node_id) {
+        return (14.0_f32.max(h_pb), 14.0_f32.max(v_pb));
+    }
+    if is_select_tag(ctx.doc, node_id) {
+        let raw = resolve_select_display_text(ctx.doc, node_id, ctx.state);
+        let label = budget.clamp_form_text(&raw);
+        let (font_size, line_h) = form_control_font_metrics(style);
+        let label_w = ctx.font_for_style(style).measure_text(label, font_size);
+        let default_h_pad = if padding.left + padding.right == 0.0 {
+            12.0
+        } else {
+            0.0
+        };
+        let default_v_pad = if padding.top + padding.bottom == 0.0 {
+            4.0
+        } else {
+            0.0
+        };
+        let indicator_w = 20.0;
+        let w = (label_w + h_pb + default_h_pad + indicator_w)
+            .max(110.0)
+            .max(h_pb);
+        let h = (line_h + v_pb + default_v_pad).max(24.0).max(v_pb);
+        return (w, h);
+    }
     if ctx
         .doc
         .tag_name(node_id)
@@ -1348,19 +1479,7 @@ pub(crate) fn resolve_form_control_intrinsic_border_size(
     }
     if is_button_like_control(ctx.doc, node_id) {
         let (label, _) = resolve_form_control_text(ctx, node_id, budget);
-        let font_size = if style.font_size.is_finite() && style.font_size > 0.0 {
-            style.font_size
-        } else {
-            16.0
-        };
-        let line_h = {
-            let lh = sanitize_non_neg(style.line_height);
-            if lh > 0.0 {
-                lh
-            } else {
-                font_size * 1.25
-            }
-        };
+        let (font_size, line_h) = form_control_font_metrics(style);
         let label_w = ctx.font_for_style(style).measure_text(&label, font_size);
         let default_h_pad = if padding.left + padding.right == 0.0 {
             16.0

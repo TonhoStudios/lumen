@@ -59,6 +59,8 @@ const HTML_21: &str =
 const HTML_22: &str = include_str!(
     "../../../tests/reftests/22_keyframes_shadows_url_history_and_mutation_observer.html"
 );
+const HTML_24: &str =
+    include_str!("../../../tests/reftests/24_modern_web_apps_http_cookies_js_and_css.html");
 
 fn render_verified_deterministic(name: &str, html: &str) -> RenderOutput {
     let options = RenderOptions::default();
@@ -1022,14 +1024,14 @@ fn reftest_16_grid_position_tables_forms_and_wpt_suite() {
     assert!(updated_checkbox.focused);
     assert_eq!(updated_checkbox.checked, Some(true));
 
-    // 5. Run the complete offline WPT conformance reftest suite (55/55 pairs across 11 areas).
+    // 5. Run the complete offline WPT conformance reftest suite (60/60 pairs across 12 areas).
     let suites_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/wpt/suites");
     let report = run_wpt_suite(&suites_dir).expect("run offline WPT suite");
-    assert_eq!(report.areas.len(), 11);
-    assert_eq!(report.total_cases, 55);
+    assert_eq!(report.areas.len(), 12);
+    assert_eq!(report.total_cases, 60);
     assert_eq!(
         report.total_passed,
-        55,
+        60,
         "failing WPT cases: {:?}",
         report
             .cases
@@ -2648,4 +2650,512 @@ fn reftest_23_live_web_interactivity() {
     assert!(medium_log.contains("WEB_FONTS"));
     assert!(medium_log.contains("EXTERNAL_SCRIPTS"));
     assert!(medium_log.contains("MICROTASKS"));
+}
+
+#[test]
+fn reftest_24_modern_web_apps_http_cookies_js_and_css() {
+    if maybe_run_sandbox_worker_from_env() {
+        return;
+    }
+
+    let log_scope = ScopedThreadLogDir::new_temp("reftest_24");
+    let strict_opts = RenderOptions {
+        width: 360,
+        height: 300,
+        limits: ResourceLimits::strict_for_tests(),
+    };
+
+    // 1. Deterministic PNG + FNV-1a and sandboxed worker parity for HTML_24 at 360x300.
+    let out_a = render_html_to_png(HTML_24, &strict_opts).expect("first render HTML_24");
+    let out_b = render_html_to_png(HTML_24, &strict_opts).expect("second render HTML_24");
+    assert_eq!(out_a.png_data, out_b.png_data);
+    assert_eq!(fnv1a_64(&out_a.png_data), fnv1a_64(&out_b.png_data));
+    let decoded =
+        decode_png_basic(&out_a.png_data, &strict_opts.limits).expect("decode HTML_24 PNG");
+    assert_eq!(decoded, out_a.framebuffer);
+
+    let mut supervisor = SandboxSupervisor::spawn_for_test(
+        strict_opts,
+        "reftest_24_modern_web_apps_http_cookies_js_and_css",
+    )
+    .expect("spawn sandboxed worker for HTML_24");
+    let worker_out = supervisor
+        .render_html(HTML_24)
+        .expect("worker render HTML_24");
+    assert_eq!(fnv1a_64(&worker_out.png_data), fnv1a_64(&out_a.png_data));
+
+    // Verify :nth-child(2n+1), :nth-child(even), :not(), :is() Level 4 specificity.
+    assert_eq!(
+        out_a.framebuffer.pixel(20, 10),
+        Some([0x16, 0xa3, 0x4a, 255])
+    );
+    assert_eq!(
+        out_a.framebuffer.pixel(60, 10),
+        Some([0x25, 0x63, 0xeb, 255])
+    );
+    assert_eq!(
+        out_a.framebuffer.pixel(100, 10),
+        Some([0xf5, 0x9e, 0x0b, 255])
+    );
+    assert_eq!(
+        out_a.framebuffer.pixel(140, 10),
+        Some([0x0f, 0x76, 0x6e, 255])
+    );
+
+    // Verify radial-gradient() center (red-ish) vs edge (blue-ish).
+    let grad_center = out_a.framebuffer.pixel(40, 48).expect("grad center");
+    let grad_edge = out_a.framebuffer.pixel(5, 30).expect("grad edge");
+    assert!(
+        grad_center[0] > grad_center[2],
+        "grad center expected reddish: {grad_center:?}"
+    );
+    assert!(
+        grad_edge[2] > grad_edge[0],
+        "grad edge expected bluish: {grad_edge:?}"
+    );
+
+    // Verify object-fit: contain letterbox background (#e2e8f0) at top/bottom, red left, blue right.
+    assert_eq!(
+        out_a.framebuffer.pixel(20, 80),
+        Some([0xe2, 0xe8, 0xf0, 255])
+    );
+    assert_eq!(
+        out_a.framebuffer.pixel(20, 104),
+        Some([0xef, 0x44, 0x44, 255])
+    );
+    assert_eq!(
+        out_a.framebuffer.pixel(60, 104),
+        Some([0x25, 0x63, 0xeb, 255])
+    );
+
+    // 2. Interactive <input type="radio"> exclusivity & <select> cycling + a11y + history.
+    let mut session = NavigatorSession::new(strict_opts);
+    session
+        .load_html_with_images(HTML_24, HashMap::new())
+        .expect("load HTML_24 into session");
+
+    let a11y = session.accessibility_tree();
+    let radios: Vec<_> = a11y
+        .nodes
+        .iter()
+        .filter(|n| n.role == AccessibilityRole::Radio)
+        .cloned()
+        .collect();
+    assert_eq!(radios.len(), 3);
+    assert_eq!(radios[0].checked, Some(true));
+    assert_eq!(radios[1].checked, Some(false));
+    assert_eq!(radios[2].checked, Some(true));
+    let combo = a11y
+        .nodes
+        .iter()
+        .find(|n| n.role == AccessibilityRole::ComboBox)
+        .cloned()
+        .expect("ComboBox a11y node");
+    assert_eq!(session.selected_value(combo.node_id).as_deref(), Some("b"));
+
+    // Click radio #r2: checks r2, unchecks r1 (same name="grp"), keeps r3 (name="other") checked!
+    let r2_x = radios[1].bounds.x + radios[1].bounds.width * 0.5;
+    let r2_y = radios[1].bounds.y + radios[1].bounds.height * 0.5;
+    assert!(session.handle_click(r2_x, r2_y).expect("click r2"));
+    assert!(!session.is_radio_checked(radios[0].node_id));
+    assert!(session.is_radio_checked(radios[1].node_id));
+    assert!(session.is_radio_checked(radios[2].node_id));
+
+    // Click <select>: cycles "b" -> "c", then ArrowDown -> "a", ArrowUp -> "c", Space -> "a".
+    let sel_x = combo.bounds.x + combo.bounds.width * 0.5;
+    let sel_y = combo.bounds.y + combo.bounds.height * 0.5;
+    assert!(session.handle_click(sel_x, sel_y).expect("click select"));
+    assert_eq!(session.selected_value(combo.node_id).as_deref(), Some("c"));
+
+    let mut win = HeadlessWindow::new(WindowConfig {
+        title: "M12 Forms".to_string(),
+        width: strict_opts.width,
+        height: strict_opts.height,
+        limits: strict_opts.limits,
+    })
+    .expect("headless window");
+    win.push_event(WindowEvent::KeyDown {
+        key: KeyCode::Down,
+        alt: false,
+    });
+    session.drive_window(&mut win).expect("select ArrowDown");
+    assert_eq!(session.selected_value(combo.node_id).as_deref(), Some("a"));
+
+    win.push_event(WindowEvent::KeyDown {
+        key: KeyCode::Up,
+        alt: false,
+    });
+    session.drive_window(&mut win).expect("select ArrowUp");
+    assert_eq!(session.selected_value(combo.node_id).as_deref(), Some("c"));
+
+    win.push_event(WindowEvent::KeyDown {
+        key: KeyCode::Space,
+        alt: false,
+    });
+    session.drive_window(&mut win).expect("select Space");
+    assert_eq!(session.selected_value(combo.node_id).as_deref(), Some("a"));
+
+    let a11y_after = session.accessibility_tree();
+    let combo_after = a11y_after
+        .nodes
+        .iter()
+        .find(|n| n.node_id == combo.node_id)
+        .expect("combo after");
+    assert_eq!(combo_after.value.as_deref(), Some("Alpha"));
+
+    // Preserve radio/select state across history back/forward.
+    session.register_virtual_page("next.html", "<!doctype html><html><body>Next</body></html>");
+    session.eval_script("/* noop */").expect("eval noop");
+    // Navigate via link or load_html_with_images then back():
+    session
+        .load_html_with_images(
+            "<!doctype html><html><body>Page2</body></html>",
+            HashMap::new(),
+        )
+        .expect("load page2");
+    assert!(session.back().expect("history back"));
+    assert!(session.is_radio_checked(radios[1].node_id));
+    assert!(!session.is_radio_checked(radios[0].node_id));
+    assert_eq!(session.selected_value(combo.node_id).as_deref(), Some("a"));
+    assert!(session.forward().expect("history forward"));
+    assert!(session.back().expect("history back again"));
+
+    // 3. HTTP Set-Cookie (HttpOnly + document.cookie), Cache-Control max-age, ETag 304,
+    //    CORS OPTIONS preflight (allowed & fail-closed CORS_PREFLIGHT_DENIED), and AbortController.
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let main_listener = TcpListener::bind("127.0.0.1:0").expect("bind main HTTP");
+    let main_port = main_listener.local_addr().unwrap().port();
+    let cors_ok_listener = TcpListener::bind("127.0.0.1:0").expect("bind cors ok HTTP");
+    let cors_ok_port = cors_ok_listener.local_addr().unwrap().port();
+    let cors_deny_listener = TcpListener::bind("127.0.0.1:0").expect("bind cors deny HTTP");
+    let cors_deny_port = cors_deny_listener.local_addr().unwrap().port();
+
+    let cached_hits = Arc::new(AtomicUsize::new(0));
+    let cached_hits_srv = Arc::clone(&cached_hits);
+    let deny_put_hits = Arc::new(AtomicUsize::new(0));
+    let deny_put_hits_srv = Arc::clone(&deny_put_hits);
+
+    let app_html = format!(
+        r##"<!doctype html><html><body style="margin:0;background:#ffffff">
+        <div id="status" style="width:40px;height:40px;background:#dc2626"></div>
+        <script>
+          async function runM12Net() {{
+            const docCookies = document.cookie;
+            const hasTheme = docCookies.includes("theme=light");
+            const hidSid = !docCookies.includes("sid=");
+            document.cookie = "client=yes; Path=/";
+
+            const rEcho = await fetch("/api/echo");
+            const echoText = await rEcho.text();
+
+            const c1 = await fetch("/api/cached");
+            const c2 = await fetch("/api/cached");
+            const ct1 = await c1.text();
+            const ct2 = await c2.text();
+
+            const e1 = await fetch("/api/etag");
+            const e2 = await fetch("/api/etag");
+            const et1 = await e1.text();
+            const et2 = await e2.text();
+
+            const putOk = await fetch("http://127.0.0.1:{cors_ok_port}/item", {{
+              method: "PUT",
+              headers: {{ "X-Custom": "1" }},
+              body: "payload"
+            }});
+            const putText = await putOk.text();
+
+            let preflightDenied = false;
+            try {{
+              await fetch("http://127.0.0.1:{cors_deny_port}/item", {{
+                method: "PUT",
+                headers: {{ "X-Custom": "1" }},
+                body: "nope"
+              }});
+            }} catch (err) {{
+              preflightDenied = true;
+            }}
+
+            let aborted = false;
+            try {{
+              const ac = new AbortController();
+              ac.abort();
+              await fetch("/api/echo", {{ signal: ac.signal }});
+            }} catch (err) {{
+              aborted = true;
+            }}
+
+            console.log("FLAGS", hasTheme, hidSid, echoText, ct1, ct2, et1, et2, e2.status, putOk.status, putText, preflightDenied, aborted);
+            if (
+              hasTheme && hidSid &&
+              echoText.includes("sid=secret123") &&
+              echoText.includes("theme=light") &&
+              echoText.includes("client=yes") &&
+              ct1 === "cached-v1" && ct2 === "cached-v1" &&
+              et1 === "etag-v1" && et2 === "etag-v1" && e2.status === 200 &&
+              putOk.status === 200 && putText === "put:payload" &&
+              preflightDenied && aborted
+            ) {{
+              const st = document.getElementById("status");
+              st.style.width = "160px";
+              st.style.backgroundColor = "#16a34a";
+            }}
+          }}
+          runM12Net();
+        </script></body></html>"##
+    );
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 1024];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let hdr_str = String::from_utf8_lossy(&raw[..pos]);
+                    for line in hdr_str.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(hend) = header_end {
+                if raw.len() >= hend + content_len {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&raw).into_owned()
+    }
+
+    let main_handle = thread::spawn(move || {
+        // 5 requests: /index.html, /api/echo, /api/cached (1st only!), /api/etag (x2)
+        for _ in 0..5 {
+            let (mut stream, _) = main_listener.accept().expect("accept main");
+            let req = read_http_request(&mut stream);
+            let first_line = req.lines().next().unwrap_or("");
+            let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+            let cookie_line = req
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("cookie:"))
+                .map(|l| l.split_once(':').map_or("", |(_, v)| v.trim()))
+                .unwrap_or("");
+            let inm_line = req
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("if-none-match:"))
+                .map(|l| l.split_once(':').map_or("", |(_, v)| v.trim()))
+                .unwrap_or("");
+
+            match path {
+                "/index.html" => {
+                    let body = app_html.as_bytes();
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: sid=secret123; HttpOnly; Path=/\r\nSet-Cookie: theme=light; Path=/\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+                "/api/echo" => {
+                    let body = cookie_line.as_bytes();
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+                "/api/cached" => {
+                    cached_hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let body = b"cached-v1";
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: max-age=60\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+                "/api/etag" => {
+                    if inm_line == "\"v1\"" {
+                        let hdr = "HTTP/1.1 304 Not Modified\r\nETag: \"v1\"\r\nCache-Control: max-age=0\r\nConnection: close\r\n\r\n";
+                        let _ = stream.write_all(hdr.as_bytes());
+                    } else {
+                        let body = b"etag-v1";
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nETag: \"v1\"\r\nCache-Control: max-age=0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(hdr.as_bytes());
+                        let _ = stream.write_all(body);
+                    }
+                }
+                _ => {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                }
+            }
+        }
+    });
+
+    let cors_ok_handle = thread::spawn(move || {
+        // Expect OPTIONS preflight followed by PUT /item
+        for idx in 0..2 {
+            let (mut stream, _) = cors_ok_listener.accept().expect("accept cors ok");
+            let req = read_http_request(&mut stream);
+            let method = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().next())
+                .unwrap_or("");
+            if idx == 0 {
+                assert_eq!(method, "OPTIONS");
+                let hdr = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: PUT, GET\r\nAccess-Control-Allow-Headers: X-Custom\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(hdr.as_bytes());
+            } else {
+                assert_eq!(method, "PUT");
+                let req_body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let resp_body = format!("put:{req_body}");
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    resp_body.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(resp_body.as_bytes());
+            }
+        }
+    });
+
+    let cors_deny_handle = thread::spawn(move || {
+        // Only OPTIONS preflight arrives; PUT must NEVER be sent.
+        let (mut stream, _) = cors_deny_listener.accept().expect("accept cors deny");
+        let req = read_http_request(&mut stream);
+        let method = req
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().next())
+            .unwrap_or("");
+        if method != "OPTIONS" {
+            deny_put_hits_srv.fetch_add(1, Ordering::SeqCst);
+        }
+        let hdr = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(hdr.as_bytes());
+    });
+
+    let mut net_session = NavigatorSession::new(strict_opts);
+    let loaded = net_session
+        .load_url(&format!("http://127.0.0.1:{main_port}/index.html"))
+        .expect("load M12 HTTP app");
+    assert_eq!(
+        loaded.framebuffer.pixel(120, 20),
+        Some([0x16, 0xa3, 0x4a, 255])
+    );
+    assert_eq!(cached_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(deny_put_hits.load(Ordering::SeqCst), 0);
+
+    main_handle.join().expect("main handle");
+    cors_ok_handle.join().expect("cors ok handle");
+    cors_deny_handle.join().expect("cors deny handle");
+
+    // 4. Strict limit checks: COOKIES_PER_ORIGIN, COOKIE_BYTES, HTTP_CACHE_BYTES, SELECTOR_NESTING_DEPTH.
+    let tight_limits = ResourceLimits {
+        max_cookies_per_origin: 2,
+        max_cookie_bytes: 32,
+        max_http_cache_bytes: 64,
+        max_selector_nesting_depth: 2,
+        ..ResourceLimits::strict_for_tests()
+    };
+    let deep_sel_html = r#"<!doctype html><html><head><style>
+        div:is(:not(:is(.a))) { color: #ff0000; }
+    </style></head><body><div class="a">ok</div></body></html>"#;
+    let sel_out = render_html_to_png(
+        deep_sel_html,
+        &RenderOptions {
+            width: 120,
+            height: 80,
+            limits: tight_limits,
+        },
+    )
+    .expect("deep selector limit degrades cleanly");
+    assert!(sel_out
+        .warnings
+        .iter()
+        .any(|w| w.code == LimitKind::SelectorNestingDepth.as_str()));
+
+    let limit_srv = TcpListener::bind("127.0.0.1:0").expect("bind limit HTTP");
+    let limit_port = limit_srv.local_addr().unwrap().port();
+    let limit_handle = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = limit_srv.accept().expect("accept limit req");
+            let req = read_http_request(&mut stream);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            if path == "/index.html" {
+                let body = r#"<!doctype html><html><body><script>
+                    async function go() { await fetch("/big-cache"); }
+                    go();
+                    </script></body></html>"#;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(body.as_bytes());
+            } else {
+                let body = vec![b'A'; 128];
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nCache-Control: max-age=60\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+        }
+    });
+
+    let mut limit_session = NavigatorSession::new(RenderOptions {
+        width: 120,
+        height: 80,
+        limits: tight_limits,
+    });
+    let _ = limit_session
+        .load_url(&format!("http://127.0.0.1:{limit_port}/index.html"))
+        .expect("load limit test page");
+    limit_handle.join().expect("limit server");
+
+    let cookie_byte_err = limit_session
+        .eval_script(&format!(r#"document.cookie = "big={}";"#, "x".repeat(64)))
+        .expect_err("oversized cookie must fail closed with COOKIE_BYTES");
+    assert_eq!(cookie_byte_err.code, LimitKind::CookieBytes.as_str());
+
+    let cookie_count_err = limit_session
+        .eval_script(
+            r#"document.cookie = "c1=1"; document.cookie = "c2=2"; document.cookie = "c3=3";"#,
+        )
+        .expect_err("exceeding max_cookies_per_origin must fail closed");
+    assert_eq!(cookie_count_err.code, LimitKind::CookiesPerOrigin.as_str());
+
+    let medium_log =
+        fs::read_to_string(log_scope.path().join("medium.jsonl")).expect("read medium log");
+    assert!(medium_log.contains("CORS_PREFLIGHT_DENIED"));
+    assert!(medium_log.contains("COOKIES_PER_ORIGIN"));
+    assert!(medium_log.contains("COOKIE_BYTES"));
+    assert!(medium_log.contains("HTTP_CACHE_BYTES"));
+    assert!(medium_log.contains("SELECTOR_NESTING_DEPTH"));
 }

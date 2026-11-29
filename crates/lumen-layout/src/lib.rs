@@ -58,6 +58,7 @@ pub struct LayoutInteractionState {
     pub focused_node: Option<NodeId>,
     pub text_values: HashMap<NodeId, String>,
     pub checked_overrides: HashMap<NodeId, bool>,
+    pub select_values: HashMap<NodeId, String>,
     pub scroll_offsets: HashMap<NodeId, ViewportScroll>,
     pub pseudo_styles: HashMap<(NodeId, PseudoElement), ComputedStyle>,
 }

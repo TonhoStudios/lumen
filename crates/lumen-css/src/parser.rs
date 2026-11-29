@@ -11,7 +11,7 @@ use crate::selectors::parse_selector_list;
 use crate::types::{
     AnimationDirection, AnimationIterationCount, ColorRgba, CssAnimationSpec, CssTransitionSpec,
     Declaration, FontFaceRule, GradientStop, KeyframeStop, KeyframesRule, LinearGradient,
-    MediaContext, Rule, Stylesheet,
+    MediaContext, ObjectFit, RadialGradient, Rule, Stylesheet,
 };
 
 const MAX_MEDIA_NESTING_DEPTH: usize = 16;
@@ -878,6 +878,7 @@ pub(crate) fn is_known_property(name: &str) -> bool {
                 | "overflow"
                 | "overflow-x"
                 | "overflow-y"
+                | "object-fit"
                 | "font-size"
                 | "line-height"
                 | "font-weight"
@@ -1452,27 +1453,24 @@ pub fn parse_css_color(input: &str) -> Option<ColorRgba> {
     }
 }
 
-/// Parses a CSS `linear-gradient(...)` value resolving `currentcolor` against `self_color`.
-#[must_use]
-pub(crate) fn parse_linear_gradient(input: &str, self_color: ColorRgba) -> Option<LinearGradient> {
+fn extract_gradient_inner<'a>(input: &'a str, fn_name: &str) -> Option<&'a str> {
     let trimmed = input.trim();
-    let head = trimmed.get(..15)?;
-    if !head.eq_ignore_ascii_case("linear-gradient") {
+    let head = trimmed.get(..fn_name.len())?;
+    if !head.eq_ignore_ascii_case(fn_name) {
         return None;
     }
-    let after_name = trimmed[15..].trim_start();
-    let inner = after_name.strip_prefix('(')?.strip_suffix(')')?;
-    let parts = split_top_level_commas(inner);
-    if parts.len() < 2 {
+    let after_name = trimmed[fn_name.len()..].trim_start();
+    if !after_name.starts_with('(') {
         return None;
     }
+    let close_idx = find_matching_paren(after_name, 0)?;
+    if close_idx != after_name.len() - 1 {
+        return None;
+    }
+    Some(&after_name[1..close_idx])
+}
 
-    let (angle_deg, raw_stops) = if let Some(angle) = parse_gradient_direction(parts[0]) {
-        (angle, &parts[1..])
-    } else {
-        (180.0, &parts[..])
-    };
-
+fn parse_gradient_stops(raw_stops: &[&str], self_color: ColorRgba) -> Option<Vec<GradientStop>> {
     if !(2..=32).contains(&raw_stops.len()) {
         return None;
     }
@@ -1536,16 +1534,159 @@ pub(crate) fn parse_linear_gradient(input: &str, self_color: ColorRgba) -> Optio
         }
     }
 
-    let stops = colors
-        .into_iter()
-        .zip(positions)
-        .map(|(color, pos)| GradientStop {
-            color,
-            position: pos.unwrap_or(1.0).clamp(0.0, 1.0),
-        })
-        .collect();
+    Some(
+        colors
+            .into_iter()
+            .zip(positions)
+            .map(|(color, pos)| GradientStop {
+                color,
+                position: pos.unwrap_or(1.0).clamp(0.0, 1.0),
+            })
+            .collect(),
+    )
+}
 
+fn is_gradient_length_or_pct(tok: &str, non_negative: bool) -> bool {
+    let lower = tok.trim().to_ascii_lowercase();
+    if let Some(num) = lower.strip_suffix('%') {
+        return parse_f32_finite(num).is_some_and(|v| !non_negative || v >= 0.0);
+    }
+    let Some(len) = parse_length(&lower, false) else {
+        return false;
+    };
+    match len {
+        CssLength::Auto => false,
+        CssLength::Px(v) | CssLength::Em(v) | CssLength::Rem(v) | CssLength::Percent(v) => {
+            !non_negative || v >= 0.0
+        }
+        CssLength::Calc { .. } => true,
+    }
+}
+
+fn is_radial_gradient_prelude(raw: &str) -> bool {
+    let tokens = split_top_level_whitespace(raw.trim());
+    if tokens.is_empty() {
+        return false;
+    }
+
+    let at_pos = tokens.iter().position(|tok| tok.eq_ignore_ascii_case("at"));
+    let (before_at, after_at) = match at_pos {
+        Some(idx) => (&tokens[..idx], Some(&tokens[idx + 1..])),
+        None => (&tokens[..], None),
+    };
+
+    if let Some(pos_tokens) = after_at {
+        if pos_tokens.is_empty() || pos_tokens.len() > 4 {
+            return false;
+        }
+        for tok in pos_tokens {
+            let lower = tok.to_ascii_lowercase();
+            if !matches!(
+                lower.as_str(),
+                "left" | "right" | "top" | "bottom" | "center"
+            ) && !is_gradient_length_or_pct(&lower, false)
+            {
+                return false;
+            }
+        }
+    }
+
+    let mut has_shape = false;
+    let mut is_circle = false;
+    let mut has_extent = false;
+    let mut size_lengths = 0usize;
+
+    for tok in before_at {
+        let lower = tok.to_ascii_lowercase();
+        match lower.as_str() {
+            "circle" => {
+                if has_shape {
+                    return false;
+                }
+                has_shape = true;
+                is_circle = true;
+            }
+            "ellipse" => {
+                if has_shape {
+                    return false;
+                }
+                has_shape = true;
+            }
+            "closest-side" | "closest-corner" | "farthest-side" | "farthest-corner" => {
+                if has_extent || size_lengths > 0 {
+                    return false;
+                }
+                has_extent = true;
+            }
+            _ if is_gradient_length_or_pct(&lower, true) => {
+                if has_extent {
+                    return false;
+                }
+                size_lengths += 1;
+            }
+            _ => return false,
+        }
+    }
+
+    size_lengths <= 2 && (!is_circle || size_lengths <= 1)
+}
+
+/// Parses a CSS `linear-gradient(...)` value resolving `currentcolor` against `self_color`.
+#[must_use]
+pub(crate) fn parse_linear_gradient(input: &str, self_color: ColorRgba) -> Option<LinearGradient> {
+    let inner = extract_gradient_inner(input, "linear-gradient")?;
+    let parts = split_top_level_commas(inner);
+    if parts.len() < 2 {
+        return None;
+    }
+
+    let (angle_deg, raw_stops) = if let Some(angle) = parse_gradient_direction(parts[0]) {
+        (angle, &parts[1..])
+    } else {
+        (180.0, &parts[..])
+    };
+
+    let stops = parse_gradient_stops(raw_stops, self_color)?;
     Some(LinearGradient { angle_deg, stops })
+}
+
+/// Parses a CSS `radial-gradient(...)` value resolving `currentcolor` to black.
+#[must_use]
+pub fn parse_radial_gradient(src: &str) -> Option<RadialGradient> {
+    parse_radial_gradient_with_color(src, ColorRgba::BLACK)
+}
+
+/// Parses a CSS `radial-gradient(...)` value resolving `currentcolor` against `self_color`.
+#[must_use]
+pub(crate) fn parse_radial_gradient_with_color(
+    input: &str,
+    self_color: ColorRgba,
+) -> Option<RadialGradient> {
+    let inner = extract_gradient_inner(input, "radial-gradient")?;
+    let parts = split_top_level_commas(inner);
+    if parts.len() < 2 {
+        return None;
+    }
+
+    let raw_stops = if is_radial_gradient_prelude(parts[0]) {
+        &parts[1..]
+    } else {
+        &parts[..]
+    };
+
+    let stops = parse_gradient_stops(raw_stops, self_color)?;
+    Some(RadialGradient { stops })
+}
+
+/// Parses a CSS `object-fit` keyword (`fill`, `contain`, `cover`).
+#[must_use]
+pub(crate) fn parse_object_fit(input: &str) -> Option<ObjectFit> {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "fill" => Some(ObjectFit::Fill),
+        "contain" => Some(ObjectFit::Contain),
+        "cover" => Some(ObjectFit::Cover),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -3208,5 +3349,54 @@ mod tests {
         );
         assert_eq!(parse_animation_shorthand("a b 1s"), None);
         assert_eq!(parse_animation_iteration_count_list("-1"), None);
+    }
+
+    #[test]
+    fn parses_radial_gradient_object_fit_and_selector_nesting_limit() {
+        let _log_scope = ScopedThreadLogDir::new_temp("css_radial_objfit_parse");
+
+        let g1 = parse_radial_gradient("radial-gradient(#ef4444, #3b82f6)").expect("basic radial");
+        assert_eq!(g1.stops.len(), 2);
+        assert_eq!(g1.stops[0].color, ColorRgba::rgb(0xef, 0x44, 0x44));
+        assert!((g1.stops[0].position - 0.0).abs() < 1e-4);
+        assert_eq!(g1.stops[1].color, ColorRgba::rgb(0x3b, 0x82, 0xf6));
+        assert!((g1.stops[1].position - 1.0).abs() < 1e-4);
+
+        let g2 = parse_radial_gradient(
+            "radial-gradient(circle closest-side at 25% 75%, #000000, #888888, #ffffff)",
+        )
+        .expect("circle closest-side at pos");
+        assert_eq!(g2.stops.len(), 3);
+        assert!((g2.stops[1].position - 0.5).abs() < 1e-4);
+
+        let g3 = parse_radial_gradient(
+            "radial-gradient(ellipse farthest-corner at top left, #ff0000 10%, #0000ff 90%)",
+        )
+        .expect("ellipse farthest-corner");
+        assert_eq!(g3.stops.len(), 2);
+        assert!((g3.stops[0].position - 0.1).abs() < 1e-4);
+        assert!((g3.stops[1].position - 0.9).abs() < 1e-4);
+
+        assert!(parse_radial_gradient("radial-gradient(at center, #112233, #445566)").is_some());
+        assert!(parse_radial_gradient("radial-gradient(circle, #ff0000)").is_none());
+        assert!(parse_radial_gradient("radial-gradient(to bottom, #ff0000, #0000ff)").is_none());
+        assert!(parse_radial_gradient("radial-gradient(, #ff0000, #0000ff)").is_none());
+        assert!(parse_radial_gradient("radial-gradient(#ff0000, #0000ff) extra()").is_none());
+
+        assert_eq!(parse_object_fit("fill"), Some(ObjectFit::Fill));
+        assert_eq!(parse_object_fit("CONTAIN"), Some(ObjectFit::Contain));
+        assert_eq!(parse_object_fit(" cover "), Some(ObjectFit::Cover));
+        assert_eq!(parse_object_fit("scale-down"), None);
+        assert!(is_known_property("object-fit"));
+
+        let limits = ResourceLimits {
+            max_selector_nesting_depth: 2,
+            ..ResourceLimits::strict_for_tests()
+        };
+        let err = parse_stylesheet("div:not(:is(:not(.a))) { color: red; }", &limits)
+            .expect_err("stylesheet must enforce SELECTOR_NESTING_DEPTH");
+        assert_eq!(err.tier, ErrorTier::Medium);
+        assert_eq!(err.subsystem, Subsystem::Css);
+        assert_eq!(err.code, "SELECTOR_NESTING_DEPTH");
     }
 }

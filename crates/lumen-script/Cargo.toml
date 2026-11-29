@@ -11,4 +11,5 @@ workspace = true
 lumen-limits = { path = "../lumen-limits" }
 lumen-error = { path = "../lumen-error" }
 lumen-dom = { path = "../lumen-dom" }
+lumen-html = { path = "../lumen-html" }
 lumen-css = { path = "../lumen-css" }

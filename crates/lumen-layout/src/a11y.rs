@@ -13,7 +13,7 @@ use lumen_limits::{BudgetCounter, LimitKind, ResourceLimits};
 
 use crate::tree::{
     checkbox_is_checked, collect_descendant_text, is_button_like_control, is_checkbox_input,
-    truncate_utf8_bytes,
+    is_radio_input, resolve_select_display_text, truncate_utf8_bytes,
 };
 use crate::{LayoutInteractionState, LayoutTree};
 
@@ -28,6 +28,8 @@ pub enum AccessibilityRole {
     Button,
     TextInput,
     Checkbox,
+    Radio,
+    ComboBox,
     Table,
     Row,
     Cell,
@@ -122,10 +124,11 @@ impl<'a> A11yBuilder<'a> {
             self.state,
             self.limits.max_form_text_bytes,
         );
-        let checked = if role == AccessibilityRole::Checkbox {
-            Some(checkbox_is_checked(self.doc, node_id, self.state))
-        } else {
-            None
+        let checked = match role {
+            AccessibilityRole::Checkbox | AccessibilityRole::Radio => {
+                Some(checkbox_is_checked(self.doc, node_id, self.state))
+            }
+            _ => None,
         };
         let focused = self.state.focused_node == Some(node_id);
 
@@ -266,9 +269,13 @@ fn resolve_role(doc: &Document, node_id: NodeId) -> AccessibilityRole {
         AccessibilityRole::Image
     } else if tag.eq_ignore_ascii_case("button") {
         AccessibilityRole::Button
+    } else if tag.eq_ignore_ascii_case("select") {
+        AccessibilityRole::ComboBox
     } else if tag.eq_ignore_ascii_case("input") {
         if is_checkbox_input(doc, node_id) {
             AccessibilityRole::Checkbox
+        } else if is_radio_input(doc, node_id) {
+            AccessibilityRole::Radio
         } else if is_button_like_control(doc, node_id) {
             AccessibilityRole::Button
         } else {
@@ -307,7 +314,10 @@ fn resolve_accessible_name(
             .unwrap_or("")
             .trim()
             .to_owned(),
-        AccessibilityRole::Checkbox | AccessibilityRole::TextInput => {
+        AccessibilityRole::Checkbox
+        | AccessibilityRole::Radio
+        | AccessibilityRole::ComboBox
+        | AccessibilityRole::TextInput => {
             if let Some(NodeKind::Element(ref data)) = doc.node(node_id).map(|n| &n.kind) {
                 if let Some(ref id_val) = data.id {
                     if let Some(lbl) = labels_by_for.get(id_val.as_str()) {
@@ -359,6 +369,10 @@ fn resolve_accessible_value(
     state: &LayoutInteractionState,
     max_text_bytes: usize,
 ) -> Option<String> {
+    if role == AccessibilityRole::ComboBox {
+        let raw = resolve_select_display_text(doc, node_id, state);
+        return Some(truncate_utf8_bytes(&raw, max_text_bytes).to_owned());
+    }
     if role != AccessibilityRole::TextInput {
         return None;
     }

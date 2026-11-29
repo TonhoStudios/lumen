@@ -1,0 +1,25 @@
+<!doctype html>
+<html>
+<head>
+  <style>
+    html, body { margin: 0; padding: 0; background-color: #ffffff; }
+    .pill { display: inline-block; height: 20px; width: 40px; background-color: #cbd5e1; }
+    input[type="radio"]:checked + .pill { width: 100px; background-color: #16a34a; }
+    input[type="radio"]:not(:checked) + .pill { width: 60px; background-color: #64748b; }
+    select { display: block; width: 140px; height: 28px; margin-top: 8px; }
+  </style>
+</head>
+<body>
+  <div>
+    <input type="radio" name="grp" value="one" checked><div class="pill"></div>
+  </div>
+  <div>
+    <input type="radio" name="grp" value="two"><div class="pill"></div>
+  </div>
+  <select>
+    <option value="a">Alpha</option>
+    <option value="b" selected>Beta</option>
+    <option value="c">Gamma</option>
+  </select>
+</body>
+</html>
