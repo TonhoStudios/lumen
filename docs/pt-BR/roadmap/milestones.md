@@ -1,10 +1,28 @@
-# Roadmap e Marcos do Lumen (M1–M12)
+# Roadmap e Marcos do Lumen (M1–M22)
 
 O Lumen avança por marcos com escopo rigoroso. Todo marco preserva os invariantes centrais (`#![forbid(unsafe_code)]` em todos os crates de conteúdo e scripting, `ResourceLimits` explícitos, log em quatro níveis com `lumen-error`, separação CPU -> GPU / Host via `DisplayList` e suporte duplo a Windows e Linux).
 
 ---
 
-## Matriz Geral
+## Marcos planejados (M14–M22)
+
+A partir do M13, medir o desempenho com o mesmo catálogo e conjunto de dados para estabelecer uma referência para o M20. Registrar os resultados dos testes a cada marco para que a matriz do M22 mostre a evolução da cobertura.
+
+| Versão | Foco | Critérios de aceite |
+| --- | --- | --- |
+| 0.14.0 | Edição de texto | Digitar “ação” em um `<textarea>`, mover o cursor, selecionar uma palavra e substituí-la. Conferir acentos, seleção e quebras de linha após a edição. |
+| 0.15.0 | Envio de formulários | Enviar um formulário com rótulos e um campo obrigatório vazio. O foco vai para o primeiro campo inválido. Após a correção, um servidor local recebe os valores esperados tanto na busca por `GET` quanto no envio por `POST`. |
+| 0.16.0 | Atualizações e eventos do DOM | Inserir, editar e excluir itens sem recarregar a lista. Eventos dos filhos se propagam até o contêiner. Atualizar um item preserva o foco e o texto em edição em outro. |
+| 0.17.0 | Módulos JavaScript | Separar dados, filtros e interface do catálogo em módulos com `import` e `export`. Uma dependência compartilhada é executada uma única vez. Uma importação ausente gera um erro identificável. |
+| 0.18.0 | Layout responsivo | Redimensionar a mesma página entre janelas estreitas e largas, com títulos longos, imagens de proporções diferentes e listas vazias. Conferir as quebras de linha e verificar que os controles continuam visíveis e clicáveis. |
+| 0.19.0 | Acessibilidade nativa | Expor a árvore de acessibilidade via UI Automation no Windows e AT-SPI no Linux. Em cada plataforma, um leitor de tela anuncia o nome do campo, seu estado e a mudança de foco após um erro de validação. |
+| 0.20.0 | Estilo, layout e pintura incrementais | Alterar a linha selecionada em uma lista longa e comparar o resultado pixel a pixel com uma renderização completa. Registrar quantos nós exigiram recálculo de estilo ou layout e quantos blocos foram repintados. |
+| 0.21.0 | Sessões persistentes | Fechar e reabrir o Lumen e recuperar as preferências do `localStorage`. Verificar que uma segunda origem não consegue lê-las e que limpar os dados de uma origem preserva os da outra. |
+| 0.22.0 | Matriz de compatibilidade | Publicar resultados por recurso, indicando casos aprovados, parciais e pendentes. Incluir cenários completos de catálogo, formulário e editor, reproduzíveis offline, com resultados registrados para Windows e Linux. |
+
+---
+
+## Matriz Geral (M1–M13)
 
 | Marco | Status | Foco | Modo IPC | Pintura e Apresentação | Metas Mensuráveis |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -20,6 +38,7 @@ O Lumen avança por marcos com escopo rigoroso. Todo marco preserva os invariant
 | **M10** (`0.10.0`) | **Entregue** | Animações CSS `@keyframes`, Sombras, `URL`/`history` e `MutationObserver` | `OsIpcChannel` | `TileCompositor` + Sombras e Camadas Animadas | `0` deps externas extras (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, `@keyframes` + `box-shadow`/`text-shadow` (`max_keyframes_rules`, `max_keyframes_stops`, `max_active_animations`, `max_shadow_blur_px`), `new` / `URL` / `URLSearchParams` / `window.{location,history}` / `MutationObserver` (`max_mutation_observers`, `max_mutation_records`), `50/50` casos WPT, Reftest 22 |
 | **M11** (`0.11.0`) | **Entregue** | Interatividade Web Real: `<script src>` Externo, `fetch()` Real com CORS, `async`/`await`, `@font-face` e Pseudo-Seletores Dinâmicos | `OsIpcChannel` | `TileCompositor` + Web Fonts e Pseudo-Elementos Dinâmicos | `0` deps externas extras (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, `<script src>` externo + `fetch()` real via `OsIpcChannel` -> `lumen-net` com SOP/CORS fail-closed, fila de microtarefas `Promise`/`async`/`await`/`try`/`catch` (`max_microtasks`, `max_external_scripts`, `max_web_fonts`), `@font-face`, `:hover`/`:focus`/`:active` e `::before`/`::after`, `55/55` casos WPT, Reftest 23 |
 | **M12** (`0.12.0`) | **Entregue** | HTTP Interativo, JS/DOM Moderno (`class`, `Map`/`Set`, `innerHTML`, `CustomEvent`) e CSS/Formulários Modernos | `OsIpcChannel` | `TileCompositor` + `radial-gradient()`, `object-fit` e Controles `<select>`/`radio` | `0` deps externas extras (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, métodos/cabeçalhos/corpo em `fetch()` + `AbortController`/`AbortSignal`, preflight CORS `OPTIONS`, `CookieJar` isolado por origem + `HttpCache` (`Cache-Control`, `ETag`/`304`), `HostToNet::FetchRequest`, `class`/`extends`/`switch`/desestruturação/spread/`Map`/`Set`/`innerHTML`/`CustomEvent`, `:not()`/`:is()`/`:nth-child()`, `60/60` WPT em `12` áreas, Reftest 24, 16º fuzz smoke |
+| **M13** (0.13.0) | **Entregue** | [Catálogo interativo](../guides/catalog.md) | HTTP local via IPC | Janela nativa e headless | Filtro por teclado, respostas fora de ordem, nova tentativa e restauração de foco e rolagem |
 
 ---
 

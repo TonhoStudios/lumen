@@ -73,6 +73,8 @@ Open a local HTML document or an `http://` / `https://` URL in a native **Window
 cargo run -p lumen-cli -- open <input.html|url>
 ```
 
+Try keyboard filtering and history navigation in the [interactive field guide catalog](docs/en/guides/catalog.md).
+
 ### Benchmarks & Automated WPT Reftest Runner
 
 Run deterministic performance benchmarks (`bench`) or execute the automated Web Platform Tests (WPT) reftest suite under `tests/wpt/` (generating/updating `tests/wpt/dashboard.json` and `tests/wpt/dashboard.md`):
@@ -92,12 +94,13 @@ All official documentation is modular and synchronized in **English** (primary) 
 | :--- | :--- | :--- |
 | Architecture Overview | [docs/en/architecture/overview.md](docs/en/architecture/overview.md) | [docs/pt-BR/architecture/overview.md](docs/pt-BR/architecture/overview.md) |
 | IPC & Process Isolation | [docs/en/architecture/ipc-and-processes.md](docs/en/architecture/ipc-and-processes.md) | [docs/pt-BR/architecture/ipc-and-processes.md](docs/pt-BR/architecture/ipc-and-processes.md) |
-| Roadmap & Milestones (M1–M12) | [docs/en/roadmap/milestones.md](docs/en/roadmap/milestones.md) | [docs/pt-BR/roadmap/milestones.md](docs/pt-BR/roadmap/milestones.md) |
+| Roadmap & Milestones (M1–M22) | [docs/en/roadmap/milestones.md](docs/en/roadmap/milestones.md) | [docs/pt-BR/roadmap/milestones.md](docs/pt-BR/roadmap/milestones.md) |
 | Security Limits & Error Logging | [docs/en/security/limits-and-logging.md](docs/en/security/limits-and-logging.md) | [docs/pt-BR/security/limits-and-logging.md](docs/pt-BR/security/limits-and-logging.md) |
 | Contributor & Development Guide | [docs/en/contributing/development-guide.md](docs/en/contributing/development-guide.md) | [docs/pt-BR/contributing/development-guide.md](docs/pt-BR/contributing/development-guide.md) |
 
 - Dependency & Attribution Policy: [`DEPENDENCIES.md`](DEPENDENCIES.md)
 - Unsafe Boundary Audit Registry: [`UNSAFE_AUDIT.md`](UNSAFE_AUDIT.md)
+- Version `0.13.0` Changelog: [English](changelog/0.13.0/en.md) | [Português](changelog/0.13.0/pt-BR.md)
 - Version `0.12.0` Changelog: [`changelog/0.12.0/en.md`](changelog/0.12.0/en.md) | [`changelog/0.12.0/pt-BR.md`](changelog/0.12.0/pt-BR.md)
 - Version `0.11.0` Changelog: [`changelog/0.11.0/en.md`](changelog/0.11.0/en.md) | [`changelog/0.11.0/pt-BR.md`](changelog/0.11.0/pt-BR.md)
 - Version `0.10.0` Changelog: [`changelog/0.10.0/en.md`](changelog/0.10.0/en.md) | [`changelog/0.10.0/pt-BR.md`](changelog/0.10.0/pt-BR.md)

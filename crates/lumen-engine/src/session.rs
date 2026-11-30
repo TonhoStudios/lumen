@@ -436,6 +436,13 @@ impl NavigatorSession {
             .map_or(0, ScriptContext::pending_timer_count)
     }
 
+    /// Whether a live script request still needs a window tick to settle.
+    pub fn has_pending_fetches(&self) -> bool {
+        self.script_ctx
+            .as_ref()
+            .is_some_and(ScriptContext::has_pending_fetches)
+    }
+
     /// Returns the number of active (in-progress) CSS transitions tracked by this session.
     #[must_use]
     pub fn active_transition_count(&self) -> usize {
@@ -652,12 +659,18 @@ impl NavigatorSession {
     /// active CSS transitions, active `@keyframes` animations, and timers by `16 ms`, and
     /// presents updated frames back to `window`. Returns the number of events handled.
     pub fn drive_window<W: WindowBackend>(&mut self, window: &mut W) -> Result<usize, LumenError> {
+        if let Some(ctx) = self.script_ctx.as_mut() {
+            ctx.enable_interactive_fetch(|| {
+                crate::sandbox::enforce_sandbox_network_access("interactive script fetch")
+            });
+        }
         let events = window.poll_events()?;
         let handled = events.len();
         if handled == 0
             && self.active_transitions.is_empty()
             && self.active_animation_count() == 0
             && self.pending_timer_count() == 0
+            && !self.has_pending_fetches()
         {
             return Ok(0);
         }
@@ -925,7 +938,7 @@ impl NavigatorSession {
             }
         }
 
-        if self.pending_timer_count() > 0 {
+        if self.pending_timer_count() > 0 || self.has_pending_fetches() {
             self.ensure_layout_rects_synced();
             let origin = origin_for_url(self.base_url.as_ref());
             if let (Some(doc), Some(ctx)) = (self.current_doc.as_mut(), self.script_ctx.as_mut()) {
@@ -2014,6 +2027,18 @@ impl NavigatorSession {
         let (Some(doc), Some(focused)) = (&self.current_doc, self.focused_node) else {
             return Ok(false);
         };
+        if doc.tag_name(focused) == Some("button") {
+            let (_, mutated) = self.dispatch_ui_event(&ScriptEvent {
+                kind: ScriptEventKind::Click,
+                target: focused,
+                key: None,
+                value: None,
+            });
+            if mutated {
+                self.render_current_internal(include_png, true)?;
+            }
+            return Ok(mutated);
+        }
         if is_checkbox_element(doc, focused) {
             self.toggle_checkbox_and_notify(focused);
             let _ = self.render_current_internal(include_png, true)?;

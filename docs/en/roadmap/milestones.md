@@ -1,10 +1,28 @@
-# Lumen Roadmap & Milestones (M1–M12)
+# Lumen Roadmap & Milestones (M1–M22)
 
 Lumen progresses through tightly scoped milestones. Every milestone preserves the core invariants (`#![forbid(unsafe_code)]` across all content and script crates, explicit `ResourceLimits`, four-tier `lumen-error` logging, CPU -> GPU / Host `DisplayList` separation, and dual Windows/Linux support).
 
 ---
 
-## Overview Matrix
+## Planned milestones (M14–M22)
+
+Starting with M13, benchmark the same catalog and dataset to establish a baseline for M20. Record each milestone’s test results as it lands so the M22 compatibility matrix shows how coverage evolves.
+
+| Version | Focus | Acceptance criteria |
+| --- | --- | --- |
+| 0.14.0 | Text editing | Type “ação” in a `<textarea>`, move the caret, select a word and replace it. Verify accents, selection and line breaks after editing. |
+| 0.15.0 | Form submission | Submit a labeled form with a required field empty. Focus moves to the first invalid field. After correction, a local server receives the expected values for both a `GET` search and a `POST` submission. |
+| 0.16.0 | DOM updates and events | Insert, edit and remove list items without reloading. Child events bubble to the container. Updating one item preserves focus and in-progress edits in another. |
+| 0.17.0 | JavaScript modules | Split the catalog into data, filter and interface modules using `import` and `export`. A shared dependency executes once. A missing import produces an identifiable error. |
+| 0.18.0 | Responsive layout | Resize the same page between narrow and wide windows using long titles, images with different aspect ratios and empty lists. Check line breaks and verify that controls remain visible and clickable. |
+| 0.19.0 | Native accessibility | Expose the accessibility tree through UI Automation on Windows and AT-SPI on Linux. On each platform, a screen reader announces the field name, its state and the focus change after a validation error. |
+| 0.20.0 | Incremental style, layout and paint | Change the selected row in a long list and compare the result pixel by pixel with a full render. Record how many nodes needed style or layout recalculation and how many tiles were repainted. |
+| 0.21.0 | Persistent sessions | Close and reopen Lumen and recover preferences from `localStorage`. Verify that a second origin cannot read them and that clearing one origin preserves the other origin’s data. |
+| 0.22.0 | Compatibility matrix | Publish results by feature, marking cases as passing, partial or pending. Include complete catalog, form and editor scenarios reproducible offline, with results recorded for Windows and Linux. |
+
+---
+
+## Overview Matrix (M1–M13)
 
 | Milestone | Status | Focus | IPC Mode | Paint & Presentation | Measurable Targets |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -20,6 +38,7 @@ Lumen progresses through tightly scoped milestones. Every milestone preserves th
 | **M10** (`0.10.0`) | **Delivered** | CSS `@keyframes` Animations, Shadows, `URL`/`history` & `MutationObserver` | `OsIpcChannel` | `TileCompositor` + Shadows & Animated Layers | `0` extra ext. deps (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, `@keyframes` + `box-shadow`/`text-shadow` (`max_keyframes_rules`, `max_keyframes_stops`, `max_active_animations`, `max_shadow_blur_px`), `new` / `URL` / `URLSearchParams` / `window.{location,history}` / `MutationObserver` (`max_mutation_observers`, `max_mutation_records`), `50/50` WPT cases, Reftest 22 |
 | **M11** (`0.11.0`) | **Delivered** | Live Web Interactivity: External `<script src>`, Live CORS-Guarded `fetch()`, `async`/`await`, `@font-face` & Dynamic Pseudo-Selectors | `OsIpcChannel` | `TileCompositor` + Web Fonts & Dynamic Pseudo-Elements | `0` extra ext. deps (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, external `<script src>` + live `fetch()` over `OsIpcChannel` -> `lumen-net` with fail-closed SOP/CORS, `Promise`/`async`/`await`/`try`/`catch` microtask queue (`max_microtasks`, `max_external_scripts`, `max_web_fonts`), `@font-face`, `:hover`/`:focus`/`:active` & `::before`/`::after`, `55/55` WPT cases, Reftest 23 |
 | **M12** (`0.12.0`) | **Delivered** | Interactive HTTP, Modern JS/DOM (`class`, `Map`/`Set`, `innerHTML`, `CustomEvent`) & Modern CSS/Forms | `OsIpcChannel` | `TileCompositor` + `radial-gradient()`, `object-fit` & `<select>`/`radio` Controls | `0` extra ext. deps (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, `fetch()` methods/headers/body + `AbortController`/`AbortSignal`, CORS `OPTIONS` preflight, origin-isolated `CookieJar` + `HttpCache` (`Cache-Control`, `ETag`/`304`), `HostToNet::FetchRequest`, `class`/`extends`/`switch`/destructuring/spread/`Map`/`Set`/`innerHTML`/`CustomEvent`, `:not()`/`:is()`/`:nth-child()`, `60/60` WPT across `12` areas, Reftest 24, 16th fuzz smoke test |
+| **M13** (0.13.0) | **Delivered** | [Interactive catalog](../guides/catalog.md) | Local HTTP over IPC | Native and headless window | Keyboard filtering, reversed responses, retry and focus/scroll restoration |
 
 ---
 

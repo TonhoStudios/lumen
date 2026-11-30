@@ -7,6 +7,7 @@
 //! recursion caps (`max_script_call_depth`), and heap budgets (`max_script_heap_bytes`).
 
 mod ast;
+mod background_fetch;
 mod dom_api;
 mod lexer;
 mod parser;
@@ -1755,6 +1756,54 @@ mod tests {
             )
             .expect_err("oversized innerHTML must fail with STRING_BYTES");
         assert_eq!(err.code, LimitKind::StringBytes.as_str());
+    }
+
+    #[test]
+    fn interactive_fetch_enforces_budgets_and_abort_before_delivery() {
+        use std::sync::Arc;
+        let _log = ScopedThreadLogDir::new_temp("m13_fetch");
+        let mut limits = ResourceLimits::strict_for_tests();
+        limits.max_subresources_per_document = 1;
+        limits.max_http_body_bytes = 10;
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        ctx.set_location_href("http://localhost/index.html");
+        ctx.set_fetch_resolver(Some(Arc::new(|_, _| {
+            Ok(ScriptFetchResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: "oversized response".into(),
+            })
+        })));
+        ctx.enable_interactive_fetch(|| Ok(()));
+        ctx.eval_script(
+            &mut doc,
+            r#"
+            let reason = "";
+            let busy = "";
+            const ctrl = new AbortController();
+            fetch("/first", {signal: ctrl.signal}).catch((e) => { reason = e; });
+            fetch("/second").catch((e) => { busy = e; });
+            ctrl.abort();
+        "#,
+        )
+        .unwrap();
+        ctx.tick_timers(&mut doc, 0).unwrap();
+        assert_eq!(
+            ctx.eval_script(&mut doc, "busy").unwrap(),
+            ScriptValue::String("FETCH_BUSY".into())
+        );
+        assert_eq!(
+            ctx.eval_script(&mut doc, "reason").unwrap(),
+            ScriptValue::String("AbortError: The operation was aborted".into())
+        );
+        let rejected = ctx
+            .eval_script(
+                &mut doc,
+                r#"try { await fetch("/large"); } catch(e) { reason = e; } reason;"#,
+            )
+            .unwrap();
+        assert_eq!(rejected, ScriptValue::String("HTTP_BODY_BYTES".into()));
     }
 
     #[test]

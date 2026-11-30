@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en"><head><title>Field guides</title>
+<style>
+body { margin: 32px; color: #183d35; background-color: #faf7ed; }
+h1 { font-size: 38px; }
+button { padding: 8px; }
+button:focus, a:focus { color: white; background-color: #215849; }
+article { padding: 18px; background-color: #eeeede; }
+footer { margin-top: 48px; }
+</style></head><body>
+<h1>Field guides</h1>
+<p>Choose a habitat to browse its guide. Use Tab to move and Enter to open.</p>
+<button id="forest">Forest</button> <button id="coast">Coast</button>
+<p id="status">Loading guides</p>
+<article><a id="guide" href="fern.html">Fern survey</a><p id="summary"></p></article>
+<article><a id="next" href="moss.html">Moss beds</a><p id="next-summary"></p></article>
+<footer>Field notes collection</footer>
+<script>
+let latest = 0;
+function loadHabitat(habitat) {
+    latest = latest + 1;
+    const request = latest;
+    const status = document.getElementById("status");
+    status.textContent = "Loading " + habitat;
+    function failed() {
+        if (request === latest) {
+            status.textContent = "Could not load " + habitat + ". Choose the habitat again to retry.";
+        }
+    }
+    fetch(habitat + ".json").then(async (response) => {
+        if (request !== latest) { return; }
+        if (!response.ok) { failed(); return; }
+        let guides;
+        try { guides = await response.json(); } catch (error) { failed(); return; }
+        if (request !== latest) { return; }
+        if (!guides || guides.length !== 2) { failed(); return; }
+        const guide = guides[0];
+        const link = document.getElementById("guide");
+        link.textContent = guide.title;
+        link.setAttribute("href", guide.page);
+        document.getElementById("summary").textContent = guide.summary;
+        const next = document.getElementById("next");
+        next.textContent = guides[1].title;
+        next.setAttribute("href", guides[1].page);
+        document.getElementById("next-summary").textContent = guides[1].summary;
+        status.textContent = habitat;
+        localStorage.setItem("catalog.habitat", habitat);
+    }).catch(failed);
+}
+document.getElementById("forest").addEventListener("click", () => { loadHabitat("forest"); });
+document.getElementById("coast").addEventListener("click", () => { loadHabitat("coast"); });
+if (localStorage.getItem("catalog.habitat") === "coast") {
+    loadHabitat("coast");
+} else {
+    loadHabitat("forest");
+}
+</script></body></html>

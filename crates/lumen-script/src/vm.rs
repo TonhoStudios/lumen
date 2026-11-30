@@ -390,6 +390,8 @@ pub struct ScriptContext {
     microtasks: VecDeque<Microtask>,
     fetch_resources: HashMap<String, (u16, String)>,
     fetch_resolver: HostFetchHook,
+    interactive_fetch: Option<fn() -> Result<(), LumenError>>,
+    pending_fetches: Vec<crate::background_fetch::PendingFetch>,
     origin: String,
     location_href: String,
     viewport_width: u32,
@@ -516,6 +518,8 @@ impl ScriptContext {
             microtasks: VecDeque::new(),
             fetch_resources: HashMap::new(),
             fetch_resolver: HostFetchHook(None),
+            interactive_fetch: None,
+            pending_fetches: Vec::new(),
             origin: "local://document".to_owned(),
             location_href: initial_href.clone(),
             viewport_width: 800,
@@ -850,6 +854,81 @@ impl ScriptContext {
         self.timers.len()
     }
 
+    /// Allows live promise-based fetches to complete on subsequent window ticks.
+    pub fn enable_interactive_fetch(&mut self, authorize: fn() -> Result<(), LumenError>) {
+        self.interactive_fetch = Some(authorize);
+    }
+
+    /// Whether the host should continue polling for live responses.
+    pub fn has_pending_fetches(&self) -> bool {
+        !self.pending_fetches.is_empty()
+    }
+
+    fn poll_fetches(&mut self) -> Result<(), LumenError> {
+        let mut i = 0;
+        while i < self.pending_fetches.len() {
+            let pending = &self.pending_fetches[i];
+            if pending
+                .signal
+                .and_then(|id| self.abort_signals.get(id))
+                .is_some_and(|s| s.aborted)
+            {
+                let pid = pending.promise;
+                self.pending_fetches.remove(i);
+                self.settle_promise(
+                    pid,
+                    false,
+                    ScriptValue::String("AbortError: The operation was aborted".into()),
+                )?;
+                continue;
+            }
+            if pending.result.get().is_none() {
+                i += 1;
+                continue;
+            }
+            let pending = self.pending_fetches.remove(i);
+            let result = pending.result.get().expect("completed request");
+            let value = match result {
+                Ok(response) => self.fetch_response_value(response.clone()),
+                Err(err) => Err(err.clone()),
+            };
+            match value {
+                Ok(response) => self.settle_promise(pending.promise, true, response)?,
+                Err(err) => self.settle_promise(
+                    pending.promise,
+                    false,
+                    ScriptValue::String(err.code.to_string()),
+                )?,
+            }
+        }
+        Ok(())
+    }
+
+    fn fetch_response_value(
+        &mut self,
+        response: ScriptFetchResponse,
+    ) -> Result<ScriptValue, LumenError> {
+        check_limit(
+            LimitKind::HttpBodyBytes,
+            response.body.len(),
+            self.limits.max_http_body_bytes,
+        )
+        .map_err(|v| {
+            record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                v.kind.as_str(),
+                v.to_string(),
+            )
+        })?;
+        self.alloc_heap(response.body.len().saturating_add(64))?;
+        Ok(make_fetch_response_object(
+            response.status,
+            &response.headers,
+            response.body,
+        ))
+    }
+
     /// Returns the deterministic virtual clock in milliseconds for timer scheduling.
     #[must_use]
     pub const fn virtual_time_ms(&self) -> u64 {
@@ -859,6 +938,7 @@ impl ScriptContext {
     /// Advances virtual timer time by `delta_ms` and executes ready `setTimeout` /
     /// `requestAnimationFrame` callbacks in due order within fuel and pending-timer limits.
     pub fn tick_timers(&mut self, doc: &mut Document, delta_ms: u64) -> Result<usize, LumenError> {
+        self.poll_fetches()?;
         self.virtual_time_ms = self.virtual_time_ms.saturating_add(delta_ms);
         let mut fuel = BudgetCounter::new(LimitKind::ScriptSteps, self.limits.max_script_steps);
         let mut micro_budget =
@@ -2715,7 +2795,27 @@ impl ScriptContext {
                     self.eval_expr(doc, inner, fuel, call_depth, event_state.as_deref_mut())?;
                 let mut micro_budget =
                     BudgetCounter::new(LimitKind::Microtasks, self.limits.max_microtasks);
-                self.drain_microtasks_and_observers(doc, fuel, &mut micro_budget, event_state)?;
+                self.drain_microtasks_and_observers(
+                    doc,
+                    fuel,
+                    &mut micro_budget,
+                    event_state.as_deref_mut(),
+                )?;
+                while self.has_pending_fetches()
+                    && arena_promise_id(&val).is_some()
+                    && self.inspect_settled_promise(&val).is_none()
+                {
+                    self.poll_fetches()?;
+                    self.drain_microtasks_and_observers(
+                        doc,
+                        fuel,
+                        &mut micro_budget,
+                        event_state.as_deref_mut(),
+                    )?;
+                    if self.has_pending_fetches() && self.inspect_settled_promise(&val).is_none() {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
                 if let Some((ok, settled)) = self.inspect_settled_promise(&val) {
                     if ok {
                         Ok(settled)
@@ -3910,19 +4010,22 @@ impl ScriptContext {
         let mut req_headers: Vec<(String, String)> = Vec::new();
         let mut req_body: Option<String> = None;
 
+        let mut signal = None;
         if let Some(ScriptValue::Object(init_pairs)) = args.get(1) {
-            if let Some((_, ScriptValue::Object(sig_pairs))) =
+            if let Some((_, ScriptValue::Object(pairs))) =
                 init_pairs.iter().find(|(k, _)| k == "signal")
             {
-                if host_object_tag(sig_pairs) == Some("abort_signal") {
-                    if let Some(sig_id) = host_usize_field(sig_pairs, "__lumen_signal_id") {
-                        if self.abort_signals.get(sig_id).is_some_and(|s| s.aborted) {
-                            return Ok(make_rejected_promise(
-                                "AbortError: The operation was aborted".to_string(),
-                            ));
-                        }
-                    }
+                if host_object_tag(pairs) == Some("abort_signal") {
+                    signal = host_usize_field(pairs, "__lumen_signal_id");
                 }
+            }
+            if signal
+                .and_then(|id| self.abort_signals.get(id))
+                .is_some_and(|s| s.aborted)
+            {
+                return Ok(make_rejected_promise(
+                    "AbortError: The operation was aborted".into(),
+                ));
             }
 
             if let Some((_, m_val)) = init_pairs.iter().find(|(k, _)| k == "method") {
@@ -4108,6 +4211,30 @@ impl ScriptContext {
                 headers: req_headers,
                 body: req_body,
             };
+            if let Some(authorize) = self
+                .interactive_fetch
+                .filter(|_| !matches!(args.get(1), Some(ScriptValue::Function(_))))
+            {
+                if let Err(err) = authorize() {
+                    return Ok(make_rejected_promise(err.code.to_string()));
+                }
+                let pid = self.alloc_promise(PromiseStatus::Pending)?;
+                match crate::background_fetch::PendingFetch::start(
+                    pid,
+                    signal,
+                    resolver,
+                    self.origin.clone(),
+                    req,
+                    self.pending_fetches.len(),
+                    self.limits.max_subresources_per_document,
+                ) {
+                    Ok(job) => self.pending_fetches.push(job),
+                    Err(err) => {
+                        self.settle_promise(pid, false, ScriptValue::String(err.code.to_string()))?
+                    }
+                }
+                return Ok(make_arena_promise_object(pid));
+            }
             resolver(&self.origin, &req)
         } else {
             let err = record(
@@ -4137,21 +4264,7 @@ impl ScriptContext {
             }
         };
 
-        if let Err(violation) = check_limit(
-            LimitKind::HttpBodyBytes,
-            resp.body.len(),
-            self.limits.max_http_body_bytes,
-        ) {
-            return Err(EvalAbort::Lumen(record(
-                ErrorTier::Medium,
-                Subsystem::Script,
-                violation.kind.as_str(),
-                violation.to_string(),
-            )));
-        }
-        self.alloc_heap(resp.body.len().saturating_add(64))?;
-
-        let response = make_fetch_response_object(resp.status, &resp.headers, resp.body);
+        let response = self.fetch_response_value(resp)?;
         if let Some(ScriptValue::Function(cb_id)) = args.get(1) {
             let _ = self.call_user_fn(
                 doc,
