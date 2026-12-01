@@ -553,6 +553,7 @@ pub(crate) fn get_element_property(
     prop: &str,
 ) -> Result<ScriptValue, LumenError> {
     match prop {
+        "isConnected" => Ok(ScriptValue::Bool(doc.is_connected(node_id))),
         "id" => Ok(ScriptValue::String(
             doc.get_attribute(node_id, "id").unwrap_or("").to_string(),
         )),
@@ -757,6 +758,9 @@ pub(crate) fn call_element_method(
     args: Vec<ScriptValue>,
 ) -> Result<ScriptValue, LumenError> {
     match method {
+        "contains" => Ok(ScriptValue::Bool(
+            matches!(args.first(), Some(ScriptValue::Element(child)) if doc.contains(node_id,*child)),
+        )),
         "getAttribute" => {
             let Some(attr_name) = args.first().map(ScriptValue::to_js_string) else {
                 return Ok(ScriptValue::Null);

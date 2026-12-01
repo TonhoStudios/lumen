@@ -4,13 +4,12 @@ Lumen progresses through tightly scoped milestones. Every milestone preserves th
 
 ---
 
-## Planned milestones (M16–M22)
+## Planned milestones (M17–M22)
 
 Starting with M13, benchmark the same catalog and dataset to establish a baseline for M20. Record each milestone’s test results as it lands so the M22 compatibility matrix shows how coverage evolves.
 
 | Version | Focus | Acceptance criteria |
 | --- | --- | --- |
-| 0.16.0 | DOM updates and events | Insert, edit and remove list items without reloading. Child events bubble to the container. Updating one item preserves focus and in-progress edits in another. |
 | 0.17.0 | JavaScript modules | Split the catalog into data, filter and interface modules using `import` and `export`. A shared dependency executes once. A missing import produces an identifiable error. |
 | 0.18.0 | Responsive layout | Resize the same page between narrow and wide windows using long titles, images with different aspect ratios and empty lists. Check line breaks and verify that controls remain visible and clickable. |
 | 0.19.0 | Native accessibility | Expose the accessibility tree through UI Automation on Windows and AT-SPI on Linux. On each platform, a screen reader announces the field name, its state and the focus change after a validation error. |
@@ -20,7 +19,7 @@ Starting with M13, benchmark the same catalog and dataset to establish a baselin
 
 ---
 
-## Overview Matrix (M1–M15)
+## Overview Matrix (M1–M16)
 
 | Milestone | Status | Focus | IPC Mode | Paint & Presentation | Measurable Targets |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -39,6 +38,7 @@ Starting with M13, benchmark the same catalog and dataset to establish a baselin
 | **M13** (0.13.0) | **Delivered** | [Interactive catalog](../guides/catalog.md) | Local HTTP over IPC | Native and headless window | Keyboard filtering, reversed responses, retry and focus/scroll restoration |
 | **M14** (0.14.0) | **Delivered** | [Text editing](../guides/text-editing.md) | Window keyboard input | Display-list caret and selection | Replace an accented word, preserve line breaks and enforce the UTF-8 byte limit |
 | **M15** (0.15.0) | **Delivered** | [Form submission](../guides/forms.md) | HTTP navigation over IPC | Native and headless window | First invalid required control receives focus; loopback server verifies GET and POST fields |
+| **M16** (0.16.0) | **Delivered** | [Editable list](../guides/live-list.md) | Session input events | Native and headless window | Add, edit and remove notes with delegated events. Updating one note preserves focus, selection and draft text in another |
 
 ---
 

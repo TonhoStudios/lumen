@@ -480,6 +480,21 @@ impl Document {
         self.root
     }
 
+    /// Whether both nodes exist and `ancestor` is `node` or one of its parents.
+    pub fn contains(&self, ancestor: NodeId, node: NodeId) -> bool {
+        if self.node(node).is_none() {
+            return false;
+        }
+        std::iter::successors(Some(node), |id| self.node(*id).and_then(|n| n.parent))
+            .take(self.node_count())
+            .any(|id| id == ancestor)
+    }
+
+    /// Whether a node is currently attached to the document tree.
+    pub fn is_connected(&self, node: NodeId) -> bool {
+        self.contains(self.root(), node)
+    }
+
     /// Allocates an unattached element node, normalizing `tag` and attribute names to ASCII lowercase.
     pub fn create_element(
         &mut self,

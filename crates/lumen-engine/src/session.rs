@@ -356,10 +356,9 @@ impl NavigatorSession {
             ctx.clear_dom_mutated();
             let eval_res = ctx.eval_script(doc, source);
             self.local_storage_snapshot = ctx.local_storage_snapshot();
-            let value = eval_res?;
             let mutated = ctx.dom_mutated();
             ctx.clear_dom_mutated();
-            (value, mutated)
+            (eval_res, mutated)
         };
         if source.contains(":hover") {
             self.has_hover_rules = true;
@@ -368,11 +367,10 @@ impl NavigatorSession {
             self.has_active_rules = true;
         }
         if dom_mutated {
-            self.cached_stylesheets = None;
-            self.last_css_state = None;
+            self.document_mutated();
             let _ = self.render_current_internal(true, true)?;
         }
-        Ok(value)
+        value
     }
 
     /// Dispatches a synthetic DOM event of `kind` targeting `target` and re-renders when event
@@ -406,17 +404,15 @@ impl NavigatorSession {
             };
             let dispatch_res = ctx.dispatch_event(doc, &event);
             self.local_storage_snapshot = ctx.local_storage_snapshot();
-            let default_prevented = dispatch_res?;
             let mutated = ctx.dom_mutated();
             ctx.clear_dom_mutated();
-            (default_prevented, mutated)
+            (dispatch_res, mutated)
         };
         if dom_mutated {
-            self.cached_stylesheets = None;
-            self.last_css_state = None;
+            self.document_mutated();
             let _ = self.render_current_internal(true, true)?;
         }
-        Ok(!default_prevented)
+        default_prevented.map(|prevented| !prevented)
     }
 
     /// Returns messages emitted via `console.log`/`console.warn`/`console.error` in the active
@@ -498,20 +494,18 @@ impl NavigatorSession {
             ctx.clear_dom_mutated();
             let tick_res = ctx.tick_timers(doc, delta_ms);
             self.local_storage_snapshot = ctx.local_storage_snapshot();
-            let fired = tick_res?;
             let mutated = ctx.dom_mutated();
             ctx.clear_dom_mutated();
-            (fired, mutated)
+            (tick_res, mutated)
         };
         if dom_mutated || transition_progressed || animation_progressed {
             if dom_mutated {
-                self.cached_stylesheets = None;
-                self.last_css_state = None;
+                self.document_mutated();
             }
             let _ = self.render_current_internal(true, dom_mutated)?;
             self.prune_finished_transitions();
         }
-        Ok(fired)
+        fired
     }
 
     /// Registers an offline or host-fetched response for `fetch(url)` inside the active page's
@@ -549,7 +543,9 @@ impl NavigatorSession {
     /// `HostToContent::FocusNode` over IPC, firing DOM `focus` when targeting an element, and re-rendering.
     pub fn focus_node(&mut self, node_id: Option<NodeId>) -> Result<bool, LumenError> {
         let valid_target = match (node_id, self.current_doc.as_ref()) {
-            (Some(id), Some(doc)) if is_focusable_element(doc, id) => Some(id),
+            (Some(id), Some(doc)) if doc.is_connected(id) && is_focusable_element(doc, id) => {
+                Some(id)
+            }
             (Some(_), _) => return Ok(false),
             (None, _) => None,
         };
@@ -986,8 +982,7 @@ impl NavigatorSession {
                 self.local_storage_snapshot = ctx.local_storage_snapshot();
                 if ctx.dom_mutated() {
                     ctx.clear_dom_mutated();
-                    self.cached_stylesheets = None;
-                    self.last_css_state = None;
+                    self.document_mutated();
                     needs_rerender = true;
                     sync_transitions = true;
                 }
@@ -1733,6 +1728,23 @@ impl NavigatorSession {
         self.layout_rects_dirty = false;
     }
 
+    fn document_mutated(&mut self) {
+        self.cached_stylesheets = None;
+        self.last_css_state = None;
+        let Some(doc) = self.current_doc.as_ref() else {
+            return;
+        };
+        self.hovered_node = self.hovered_node.filter(|id| doc.is_connected(*id));
+        self.active_node = self.active_node.filter(|id| doc.is_connected(*id));
+        if self
+            .focused_node
+            .is_some_and(|id| !doc.is_connected(id) || !is_focusable_element(doc, id))
+        {
+            self.focused_node = None;
+            let _ = self.dispatch_ipc_control(&HostToContent::FocusNode { node_id: None });
+        }
+    }
+
     fn dispatch_ui_event(&mut self, event: &ScriptEvent) -> (bool, bool) {
         if !matches!(self.script_ctx.as_ref(), Some(ctx) if ctx.has_listeners()) {
             return (true, false);
@@ -1758,8 +1770,7 @@ impl NavigatorSession {
         let mutated = ctx.dom_mutated();
         ctx.clear_dom_mutated();
         if mutated {
-            self.cached_stylesheets = None;
-            self.last_css_state = None;
+            self.document_mutated();
         }
         (not_prevented, mutated)
     }
@@ -1776,13 +1787,31 @@ impl NavigatorSession {
             }
             return Ok(false);
         };
+        let doc = self
+            .current_doc
+            .as_ref()
+            .expect("hit test requires document");
+        let target = if doc.tag_name(hit.node_id).is_some() {
+            hit.node_id
+        } else {
+            doc.parent_element(hit.node_id).unwrap_or(hit.node_id)
+        };
         let (not_prevented, dom_mutated) = self.dispatch_ui_event(&ScriptEvent {
             kind: ScriptEventKind::Click,
-            target: hit.node_id,
+            target,
             key: None,
             value: None,
         });
-        if let Some(control_id) = self.find_enclosing_focusable_control(hit.node_id) {
+        if dom_mutated
+            && !self
+                .current_doc
+                .as_ref()
+                .is_some_and(|doc| doc.is_connected(target))
+        {
+            self.render_current_internal(include_png, true)?;
+            return Ok(true);
+        }
+        if let Some(control_id) = self.find_enclosing_focusable_control(target) {
             let activated = self.activate_control_click(control_id, not_prevented, include_png)?;
             return Ok(activated || dom_mutated);
         }
@@ -1791,7 +1820,7 @@ impl NavigatorSession {
                 if let Some(target) = self
                     .current_doc
                     .as_ref()
-                    .and_then(|doc| forms::label_target(doc, hit.node_id))
+                    .and_then(|doc| forms::label_target(doc, target))
                 {
                     let (allowed, _) = self.dispatch_ui_event(&ScriptEvent {
                         kind: ScriptEventKind::Click,
@@ -1802,7 +1831,16 @@ impl NavigatorSession {
                     return self.activate_control_click(target, allowed, include_png);
                 }
             }
-            if let Some(href) = hit.link_href {
+            let href = if dom_mutated {
+                self.current_doc.as_ref().and_then(|doc| {
+                    hit.link_node_id
+                        .filter(|id| doc.contains(*id, target))
+                        .and_then(|id| link_href_on_element(doc, id))
+                })
+            } else {
+                hit.link_href
+            };
+            if let Some(href) = href {
                 self.navigate_href_with_png(&href, include_png)?;
                 return Ok(true);
             }
@@ -1819,6 +1857,12 @@ impl NavigatorSession {
         allow_default: bool,
         include_png: bool,
     ) -> Result<bool, LumenError> {
+        if !self.current_doc.as_ref().is_some_and(|doc| {
+            doc.is_connected(control_id) && is_form_control_focusable(doc, control_id)
+        }) {
+            self.render_current_internal(include_png, true)?;
+            return Ok(true);
+        }
         let prev_focus = self.focused_node;
         self.focused_node = Some(control_id);
         let _ = self.dispatch_ipc_control(&HostToContent::FocusNode {
@@ -2142,7 +2186,7 @@ impl NavigatorSession {
                 key: None,
                 value: None,
             });
-            if allowed {
+            if allowed && self.focused_node == Some(focused) {
                 if let Some(form) = self
                     .current_doc
                     .as_ref()

@@ -4,13 +4,12 @@ O Lumen avança por marcos com escopo rigoroso. Todo marco preserva os invariant
 
 ---
 
-## Marcos planejados (M16–M22)
+## Marcos planejados (M17–M22)
 
 A partir do M13, medir o desempenho com o mesmo catálogo e conjunto de dados para estabelecer uma referência para o M20. Registrar os resultados dos testes a cada marco para que a matriz do M22 mostre a evolução da cobertura.
 
 | Versão | Foco | Critérios de aceite |
 | --- | --- | --- |
-| 0.16.0 | Atualizações e eventos do DOM | Inserir, editar e excluir itens sem recarregar a lista. Eventos dos filhos se propagam até o contêiner. Atualizar um item preserva o foco e o texto em edição em outro. |
 | 0.17.0 | Módulos JavaScript | Separar dados, filtros e interface do catálogo em módulos com `import` e `export`. Uma dependência compartilhada é executada uma única vez. Uma importação ausente gera um erro identificável. |
 | 0.18.0 | Layout responsivo | Redimensionar a mesma página entre janelas estreitas e largas, com títulos longos, imagens de proporções diferentes e listas vazias. Conferir as quebras de linha e verificar que os controles continuam visíveis e clicáveis. |
 | 0.19.0 | Acessibilidade nativa | Expor a árvore de acessibilidade via UI Automation no Windows e AT-SPI no Linux. Em cada plataforma, um leitor de tela anuncia o nome do campo, seu estado e a mudança de foco após um erro de validação. |
@@ -20,7 +19,7 @@ A partir do M13, medir o desempenho com o mesmo catálogo e conjunto de dados pa
 
 ---
 
-## Matriz Geral (M1–M15)
+## Matriz Geral (M1–M16)
 
 | Marco | Status | Foco | Modo IPC | Pintura e Apresentação | Metas Mensuráveis |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -39,6 +38,7 @@ A partir do M13, medir o desempenho com o mesmo catálogo e conjunto de dados pa
 | **M13** (0.13.0) | **Entregue** | [Catálogo interativo](../guides/catalog.md) | HTTP local via IPC | Janela nativa e headless | Filtro por teclado, respostas fora de ordem, nova tentativa e restauração de foco e rolagem |
 | **M14** (0.14.0) | **Entregue** | [Edição de texto](../guides/text-editing.md) | Entrada de teclado da janela | Cursor e seleção na lista de exibição | Substituição de palavra acentuada, quebras de linha e limite em bytes UTF-8 |
 | **M15** (0.15.0) | **Entregue** | [Envio de formulários](../guides/forms.md) | Navegação HTTP via IPC | Janela nativa e headless | Foco no primeiro campo obrigatório inválido e valores verificados no servidor local por GET e POST |
+| **M16** (0.16.0) | **Entregue** | [Lista editável](../guides/live-list.md) | Eventos de entrada na sessão | Janela nativa e headless | Inserção, edição e remoção com eventos no contêiner. A atualização de uma nota preserva foco, seleção e rascunho em outra |
 
 ---
 

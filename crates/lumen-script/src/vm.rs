@@ -2115,9 +2115,6 @@ impl ScriptContext {
                 .collect();
 
             for fn_id in matching_fns {
-                if state.propagation_stopped {
-                    break;
-                }
                 let evt_obj = make_event_object(
                     event_id,
                     &event_type,
@@ -5008,13 +5005,6 @@ impl ScriptContext {
                 .collect();
 
             for fn_id in matching_fns {
-                if self
-                    .script_events
-                    .get(ev_id)
-                    .is_some_and(|e| e.propagation_stopped)
-                {
-                    break;
-                }
                 self.step_fuel(fuel)?;
                 let _ = self.call_user_fn(
                     doc,
