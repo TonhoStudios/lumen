@@ -77,6 +77,8 @@ Try keyboard filtering and history navigation in the [interactive field guide ca
 
 Try multiline keyboard editing in the [local text editor](docs/en/guides/text-editing.md).
 
+Submit a labeled form to a local receiver with the [GET and POST example](docs/en/guides/forms.md).
+
 ### Benchmarks & Automated WPT Reftest Runner
 
 Run deterministic performance benchmarks (`bench`) or execute the automated Web Platform Tests (WPT) reftest suite under `tests/wpt/` (generating/updating `tests/wpt/dashboard.json` and `tests/wpt/dashboard.md`):
@@ -102,6 +104,7 @@ All official documentation is modular and synchronized in **English** (primary) 
 
 - Dependency & Attribution Policy: [`DEPENDENCIES.md`](DEPENDENCIES.md)
 - Unsafe Boundary Audit Registry: [`UNSAFE_AUDIT.md`](UNSAFE_AUDIT.md)
+- Version `0.15.0` Changelog: [English](changelog/0.15.0/en.md) | [Português](changelog/0.15.0/pt-BR.md)
 - Version `0.14.0` Changelog: [English](changelog/0.14.0/en.md) | [Português](changelog/0.14.0/pt-BR.md)
 - Version `0.13.0` Changelog: [English](changelog/0.13.0/en.md) | [Português](changelog/0.13.0/pt-BR.md)
 - Version `0.12.0` Changelog: [`changelog/0.12.0/en.md`](changelog/0.12.0/en.md) | [`changelog/0.12.0/pt-BR.md`](changelog/0.12.0/pt-BR.md)

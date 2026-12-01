@@ -73,6 +73,7 @@ pub fn render_url_to_png(url: &str, options: &RenderOptions) -> Result<RenderOut
     let http_cache = Arc::new(Mutex::new(HttpCache::new()));
     let assets = load_assets_for_parsed_url_with_cookies(
         &parsed,
+        NavigationRequest::default(),
         None,
         &cancel,
         &mut request_id,
@@ -106,8 +107,15 @@ pub fn render_url_to_png(url: &str, options: &RenderOptions) -> Result<RenderOut
     Ok(res.output)
 }
 
+#[derive(Default)]
+pub(crate) struct NavigationRequest<'a> {
+    pub post_body: Option<&'a str>,
+    pub initiator: Option<String>,
+}
+
 pub(crate) fn load_assets_for_parsed_url_with_cookies(
     url: &ParsedUrl,
+    request: NavigationRequest<'_>,
     root_dir: Option<&Path>,
     cancel: &CancellationToken,
     next_request_id: &mut u64,
@@ -142,17 +150,36 @@ pub(crate) fn load_assets_for_parsed_url_with_cookies(
             let now_ms = now_epoch_ms();
             if let Some(jar_arc) = cookie_jar {
                 if let Ok(jar) = jar_arc.lock() {
-                    if let Some(cookie_hdr) = jar.request_cookie_header(url, false, now_ms) {
+                    if let Some(cookie_hdr) = jar.request_cookie_header(
+                        url,
+                        request
+                            .initiator
+                            .as_ref()
+                            .is_some_and(|origin| *origin != url.origin_string()),
+                        now_ms,
+                    ) {
                         req_headers.push(("Cookie".to_string(), cookie_hdr));
                     }
                 }
             }
+            let method = if request.post_body.is_some() {
+                req_headers.push((
+                    "Content-Type".into(),
+                    "application/x-www-form-urlencoded".into(),
+                ));
+                if let Some(origin) = request.initiator {
+                    req_headers.push(("Origin".into(), origin));
+                }
+                HttpMethod::Post
+            } else {
+                HttpMethod::Get
+            };
             let resp = fetch_request_via_ipc(
                 req_id,
                 url,
-                HttpMethod::Get,
+                method,
                 &req_headers,
-                None,
+                request.post_body.map(str::as_bytes),
                 Some(cancel),
                 &options.limits,
             )?;

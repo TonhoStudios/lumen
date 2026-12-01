@@ -383,6 +383,12 @@ impl HttpClient {
                     }
                     let next_url = current_url.resolve(&location, &self.limits)?;
                     current_url.validate_redirect_target(&next_url)?;
+                    if current_url.origin_string() != next_url.origin_string() {
+                        current_opts.headers.retain(|(name, _)| {
+                            !name.eq_ignore_ascii_case("cookie")
+                                && !name.eq_ignore_ascii_case("authorization")
+                        });
+                    }
                     if status == 303
                         || (matches!(status, 301 | 302) && current_opts.method == HttpMethod::Post)
                     {

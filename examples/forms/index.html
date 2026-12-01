@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Field guide requests</title>
+<style>
+body {margin: 32px; background-color: #faf7ed; color: #183d35;}
+label, input, textarea {display: block; margin-bottom: 8px;}
+input:focus, textarea:focus {background-color: #fff3bf;}
+</style></head><body>
+<h1>Field guide requests</h1>
+<form id="request" action="/search" method="get">
+<label id="topic-label" for="topic">Topic (required)</label>
+<input id="topic" name="topic" required>
+<label for="region">Region (required)</label>
+<input id="region" name="region" required>
+<label for="notes">Notes</label>
+<textarea id="notes" name="notes"></textarea>
+<button id="search" name="mode" value="search">Search guides</button>
+<button id="send" name="mode" value="request" formmethod="post" formaction="/requests">Send request</button>
+</form></body></html>

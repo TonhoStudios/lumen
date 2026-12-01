@@ -2,6 +2,7 @@
 
 //! Stateful navigation, local asset resolution, scrolling, and window event driving.
 
+mod forms;
 mod text_area;
 use crate::text_edit::Selection;
 use std::collections::HashMap;
@@ -1234,6 +1235,7 @@ impl NavigatorSession {
         };
         let assets = load_assets_for_parsed_url_with_cookies(
             target,
+            crate::net_loader::NavigationRequest::default(),
             root_guard,
             cancel,
             &mut self.next_request_id,
@@ -1379,6 +1381,25 @@ impl NavigatorSession {
         for (id, value) in &entry.form_values {
             if doc.tag_name(*id) == Some("textarea") {
                 doc.set_textarea_value(*id, value)?;
+            } else if doc.tag_name(*id) == Some("input") {
+                doc.set_attribute(*id, "value", value)?;
+            }
+        }
+        for (id, checked) in &entry.checked_overrides {
+            if *checked {
+                doc.set_attribute(*id, "checked", "")?;
+            } else {
+                doc.remove_attribute(*id, "checked")?;
+            }
+        }
+        for (id, value) in &entry.select_values {
+            doc.set_attribute(*id, "value", value)?;
+            for option in collect_select_options(&doc, *id) {
+                if option.value == *value {
+                    doc.set_attribute(option.node_id, "selected", "")?;
+                } else {
+                    doc.remove_attribute(option.node_id, "selected")?;
+                }
             }
         }
         let script_ctx = res.script_ctx;
@@ -1766,6 +1787,21 @@ impl NavigatorSession {
             return Ok(activated || dom_mutated);
         }
         if not_prevented {
+            if hit.link_href.is_none() {
+                if let Some(target) = self
+                    .current_doc
+                    .as_ref()
+                    .and_then(|doc| forms::label_target(doc, hit.node_id))
+                {
+                    let (allowed, _) = self.dispatch_ui_event(&ScriptEvent {
+                        kind: ScriptEventKind::Click,
+                        target,
+                        key: None,
+                        value: None,
+                    });
+                    return self.activate_control_click(target, allowed, include_png);
+                }
+            }
             if let Some(href) = hit.link_href {
                 self.navigate_href_with_png(&href, include_png)?;
                 return Ok(true);
@@ -1797,6 +1833,14 @@ impl NavigatorSession {
             });
         }
         if allow_default {
+            if let Some(form) = self
+                .current_doc
+                .as_ref()
+                .and_then(|doc| forms::submit_button_form(doc, control_id))
+            {
+                self.submit_form(form, Some(control_id), include_png)?;
+                return Ok(true);
+            }
             if self
                 .current_doc
                 .as_ref()
@@ -1863,6 +1907,7 @@ impl NavigatorSession {
         self.checked_overrides.insert(control_id, true);
         if let Some(doc) = self.current_doc.as_mut() {
             let mut siblings_to_uncheck = Vec::new();
+            let form = forms::owner(doc, control_id);
             if let Some(name) = group_name.as_deref() {
                 for id in doc.descendants(doc.root()) {
                     if id == control_id || !is_radio_element(doc, id) {
@@ -1873,7 +1918,7 @@ impl NavigatorSession {
                         Some(NodeKind::Element(el))
                             if el.attr_value(doc.interner(), "name").map(str::trim) == Some(name)
                     );
-                    if matches_group {
+                    if matches_group && forms::owner(doc, id) == form {
                         siblings_to_uncheck.push(id);
                     }
                 }
@@ -2090,13 +2135,23 @@ impl NavigatorSession {
         let (Some(doc), Some(focused)) = (&self.current_doc, self.focused_node) else {
             return Ok(false);
         };
-        if doc.tag_name(focused) == Some("button") {
-            let (_, mutated) = self.dispatch_ui_event(&ScriptEvent {
+        if doc.tag_name(focused) == Some("button") || forms::is_submit_button(doc, focused) {
+            let (allowed, mutated) = self.dispatch_ui_event(&ScriptEvent {
                 kind: ScriptEventKind::Click,
                 target: focused,
                 key: None,
                 value: None,
             });
+            if allowed {
+                if let Some(form) = self
+                    .current_doc
+                    .as_ref()
+                    .and_then(|doc| forms::submit_button_form(doc, focused))
+                {
+                    self.submit_form(form, Some(focused), include_png)?;
+                    return Ok(true);
+                }
+            }
             if mutated {
                 self.render_current_internal(include_png, true)?;
             }
@@ -2120,6 +2175,11 @@ impl NavigatorSession {
             return Ok(false);
         }
         if !is_space {
+            if doc.tag_name(focused) == Some("input") && is_editable_text_control(doc, focused) {
+                if let Some(form) = forms::owner(doc, focused) {
+                    return self.submit_implicitly(form, include_png);
+                }
+            }
             if let Some(href) = link_href_on_element(doc, focused) {
                 self.navigate_href_with_png(&href, include_png)?;
                 return Ok(true);
@@ -2158,27 +2218,14 @@ fn is_focusable_element(doc: &Document, id: NodeId) -> bool {
 }
 
 fn is_form_control_focusable(doc: &Document, id: NodeId) -> bool {
-    let Some(NodeKind::Element(el)) = doc.node(id).map(|n| &n.kind) else {
-        return false;
+    let candidate = match doc.tag_name(id) {
+        Some("button" | "textarea" | "select") => true,
+        Some("input") => !doc
+            .get_attribute(id, "type")
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("hidden")),
+        _ => false,
     };
-    if el.attr_value(doc.interner(), "disabled").is_some() {
-        return false;
-    }
-    let Some(tag) = doc.tag_name(id) else {
-        return false;
-    };
-    if tag.eq_ignore_ascii_case("button")
-        || tag.eq_ignore_ascii_case("textarea")
-        || tag.eq_ignore_ascii_case("select")
-    {
-        return true;
-    }
-    if tag.eq_ignore_ascii_case("input") {
-        return !el
-            .attr_value(doc.interner(), "type")
-            .is_some_and(|t| t.trim().eq_ignore_ascii_case("hidden"));
-    }
-    false
+    candidate && !forms::disabled(doc, id)
 }
 
 fn is_checkbox_element(doc: &Document, id: NodeId) -> bool {
