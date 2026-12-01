@@ -566,18 +566,11 @@ pub(crate) fn get_element_property(
             Ok(ScriptValue::String(html))
         }
         "value" => Ok(ScriptValue::String(
-            doc.get_attribute(node_id, "value")
-                .map(str::to_owned)
-                .unwrap_or_else(|| {
-                    if doc
-                        .tag_name(node_id)
-                        .is_some_and(|t| t.eq_ignore_ascii_case("textarea"))
-                    {
-                        doc.text_content(node_id)
-                    } else {
-                        String::new()
-                    }
-                }),
+            if doc.tag_name(node_id) == Some("textarea") {
+                doc.textarea_value(node_id)
+            } else {
+                doc.get_attribute(node_id, "value").unwrap_or("").to_owned()
+            },
         )),
         "checked" => Ok(ScriptValue::Bool(
             doc.get_attribute(node_id, "checked").is_some(),

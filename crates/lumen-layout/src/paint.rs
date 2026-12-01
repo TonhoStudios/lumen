@@ -5,6 +5,8 @@
 //! supporting CSS `z-index` stacking contexts, `Position::Fixed`, `Overflow`
 //! clipping & scrolling, form controls, and focus outlines.
 
+mod text_area;
+
 use std::collections::{HashMap, HashSet};
 
 use lumen_display::{
@@ -939,7 +941,7 @@ fn emit_form_control_text(
     glyph_cache: &mut FrameGlyphCache,
     list: &mut DisplayList,
 ) -> Result<(), LumenError> {
-    if fc.display_text.is_empty()
+    if (fc.display_text.is_empty() && fc.selection.is_none())
         || matches!(
             fc.kind,
             FormControlKind::Checkbox { .. } | FormControlKind::Radio { .. }
@@ -1032,59 +1034,16 @@ fn emit_form_control_text(
                 list,
             )?;
         }
-        FormControlKind::TextArea => {
-            let half_leading = (fc.line_height - (asc - desc)) * 0.5;
-            let mut cur_y = clip_rect.y;
-            let space_w = resolved_font.glyph_advance(' ', fc.font_size);
-            let mut line_buf = String::new();
-            let mut line_w = 0.0_f32;
-
-            for word in fc.display_text.split_whitespace() {
-                let w = resolved_font.measure_text(word, fc.font_size);
-                if !line_buf.is_empty() && line_w + space_w + w > clip_rect.width + 1e-3 {
-                    let baseline_y = cur_y + half_leading + asc;
-                    emit_glyph_run_with_shadow(
-                        ctx,
-                        resolved_font,
-                        clip_rect.x,
-                        baseline_y,
-                        &line_buf,
-                        fc.font_size,
-                        text_color,
-                        text_shadow,
-                        glyph_cache,
-                        list,
-                    )?;
-                    cur_y += fc.line_height;
-                    line_buf.clear();
-                    line_w = 0.0;
-                    if cur_y >= clip_rect.y + clip_rect.height {
-                        break;
-                    }
-                }
-                if !line_buf.is_empty() {
-                    line_buf.push(' ');
-                    line_w += space_w;
-                }
-                line_buf.push_str(word);
-                line_w += w;
-            }
-            if !line_buf.is_empty() && cur_y < clip_rect.y + clip_rect.height {
-                let baseline_y = cur_y + half_leading + asc;
-                emit_glyph_run_with_shadow(
-                    ctx,
-                    resolved_font,
-                    clip_rect.x,
-                    baseline_y,
-                    &line_buf,
-                    fc.font_size,
-                    text_color,
-                    text_shadow,
-                    glyph_cache,
-                    list,
-                )?;
-            }
-        }
+        FormControlKind::TextArea => text_area::emit(
+            ctx,
+            fc,
+            resolved_font,
+            clip_rect,
+            text_color,
+            text_shadow,
+            glyph_cache,
+            list,
+        )?,
         FormControlKind::Checkbox { .. } | FormControlKind::Radio { .. } => {}
     }
 

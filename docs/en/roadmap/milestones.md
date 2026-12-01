@@ -4,13 +4,12 @@ Lumen progresses through tightly scoped milestones. Every milestone preserves th
 
 ---
 
-## Planned milestones (M14–M22)
+## Planned milestones (M15–M22)
 
 Starting with M13, benchmark the same catalog and dataset to establish a baseline for M20. Record each milestone’s test results as it lands so the M22 compatibility matrix shows how coverage evolves.
 
 | Version | Focus | Acceptance criteria |
 | --- | --- | --- |
-| 0.14.0 | Text editing | Type “ação” in a `<textarea>`, move the caret, select a word and replace it. Verify accents, selection and line breaks after editing. |
 | 0.15.0 | Form submission | Submit a labeled form with a required field empty. Focus moves to the first invalid field. After correction, a local server receives the expected values for both a `GET` search and a `POST` submission. |
 | 0.16.0 | DOM updates and events | Insert, edit and remove list items without reloading. Child events bubble to the container. Updating one item preserves focus and in-progress edits in another. |
 | 0.17.0 | JavaScript modules | Split the catalog into data, filter and interface modules using `import` and `export`. A shared dependency executes once. A missing import produces an identifiable error. |
@@ -22,7 +21,7 @@ Starting with M13, benchmark the same catalog and dataset to establish a baselin
 
 ---
 
-## Overview Matrix (M1–M13)
+## Overview Matrix (M1–M14)
 
 | Milestone | Status | Focus | IPC Mode | Paint & Presentation | Measurable Targets |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -39,6 +38,7 @@ Starting with M13, benchmark the same catalog and dataset to establish a baselin
 | **M11** (`0.11.0`) | **Delivered** | Live Web Interactivity: External `<script src>`, Live CORS-Guarded `fetch()`, `async`/`await`, `@font-face` & Dynamic Pseudo-Selectors | `OsIpcChannel` | `TileCompositor` + Web Fonts & Dynamic Pseudo-Elements | `0` extra ext. deps (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, external `<script src>` + live `fetch()` over `OsIpcChannel` -> `lumen-net` with fail-closed SOP/CORS, `Promise`/`async`/`await`/`try`/`catch` microtask queue (`max_microtasks`, `max_external_scripts`, `max_web_fonts`), `@font-face`, `:hover`/`:focus`/`:active` & `::before`/`::after`, `55/55` WPT cases, Reftest 23 |
 | **M12** (`0.12.0`) | **Delivered** | Interactive HTTP, Modern JS/DOM (`class`, `Map`/`Set`, `innerHTML`, `CustomEvent`) & Modern CSS/Forms | `OsIpcChannel` | `TileCompositor` + `radial-gradient()`, `object-fit` & `<select>`/`radio` Controls | `0` extra ext. deps (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, `fetch()` methods/headers/body + `AbortController`/`AbortSignal`, CORS `OPTIONS` preflight, origin-isolated `CookieJar` + `HttpCache` (`Cache-Control`, `ETag`/`304`), `HostToNet::FetchRequest`, `class`/`extends`/`switch`/destructuring/spread/`Map`/`Set`/`innerHTML`/`CustomEvent`, `:not()`/`:is()`/`:nth-child()`, `60/60` WPT across `12` areas, Reftest 24, 16th fuzz smoke test |
 | **M13** (0.13.0) | **Delivered** | [Interactive catalog](../guides/catalog.md) | Local HTTP over IPC | Native and headless window | Keyboard filtering, reversed responses, retry and focus/scroll restoration |
+| **M14** (0.14.0) | **Delivered** | [Text editing](../guides/text-editing.md) | Window keyboard input | Display-list caret and selection | Replace an accented word, preserve line breaks and enforce the UTF-8 byte limit |
 
 ---
 

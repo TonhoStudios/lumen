@@ -4,13 +4,12 @@ O Lumen avança por marcos com escopo rigoroso. Todo marco preserva os invariant
 
 ---
 
-## Marcos planejados (M14–M22)
+## Marcos planejados (M15–M22)
 
 A partir do M13, medir o desempenho com o mesmo catálogo e conjunto de dados para estabelecer uma referência para o M20. Registrar os resultados dos testes a cada marco para que a matriz do M22 mostre a evolução da cobertura.
 
 | Versão | Foco | Critérios de aceite |
 | --- | --- | --- |
-| 0.14.0 | Edição de texto | Digitar “ação” em um `<textarea>`, mover o cursor, selecionar uma palavra e substituí-la. Conferir acentos, seleção e quebras de linha após a edição. |
 | 0.15.0 | Envio de formulários | Enviar um formulário com rótulos e um campo obrigatório vazio. O foco vai para o primeiro campo inválido. Após a correção, um servidor local recebe os valores esperados tanto na busca por `GET` quanto no envio por `POST`. |
 | 0.16.0 | Atualizações e eventos do DOM | Inserir, editar e excluir itens sem recarregar a lista. Eventos dos filhos se propagam até o contêiner. Atualizar um item preserva o foco e o texto em edição em outro. |
 | 0.17.0 | Módulos JavaScript | Separar dados, filtros e interface do catálogo em módulos com `import` e `export`. Uma dependência compartilhada é executada uma única vez. Uma importação ausente gera um erro identificável. |
@@ -22,7 +21,7 @@ A partir do M13, medir o desempenho com o mesmo catálogo e conjunto de dados pa
 
 ---
 
-## Matriz Geral (M1–M13)
+## Matriz Geral (M1–M14)
 
 | Marco | Status | Foco | Modo IPC | Pintura e Apresentação | Metas Mensuráveis |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -39,6 +38,7 @@ A partir do M13, medir o desempenho com o mesmo catálogo e conjunto de dados pa
 | **M11** (`0.11.0`) | **Entregue** | Interatividade Web Real: `<script src>` Externo, `fetch()` Real com CORS, `async`/`await`, `@font-face` e Pseudo-Seletores Dinâmicos | `OsIpcChannel` | `TileCompositor` + Web Fonts e Pseudo-Elementos Dinâmicos | `0` deps externas extras (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, `<script src>` externo + `fetch()` real via `OsIpcChannel` -> `lumen-net` com SOP/CORS fail-closed, fila de microtarefas `Promise`/`async`/`await`/`try`/`catch` (`max_microtasks`, `max_external_scripts`, `max_web_fonts`), `@font-face`, `:hover`/`:focus`/`:active` e `::before`/`::after`, `55/55` casos WPT, Reftest 23 |
 | **M12** (`0.12.0`) | **Entregue** | HTTP Interativo, JS/DOM Moderno (`class`, `Map`/`Set`, `innerHTML`, `CustomEvent`) e CSS/Formulários Modernos | `OsIpcChannel` | `TileCompositor` + `radial-gradient()`, `object-fit` e Controles `<select>`/`radio` | `0` deps externas extras (`15/16` crates `0` deps), `15/16` crates `#![forbid(unsafe_code)]`, métodos/cabeçalhos/corpo em `fetch()` + `AbortController`/`AbortSignal`, preflight CORS `OPTIONS`, `CookieJar` isolado por origem + `HttpCache` (`Cache-Control`, `ETag`/`304`), `HostToNet::FetchRequest`, `class`/`extends`/`switch`/desestruturação/spread/`Map`/`Set`/`innerHTML`/`CustomEvent`, `:not()`/`:is()`/`:nth-child()`, `60/60` WPT em `12` áreas, Reftest 24, 16º fuzz smoke |
 | **M13** (0.13.0) | **Entregue** | [Catálogo interativo](../guides/catalog.md) | HTTP local via IPC | Janela nativa e headless | Filtro por teclado, respostas fora de ordem, nova tentativa e restauração de foco e rolagem |
+| **M14** (0.14.0) | **Entregue** | [Edição de texto](../guides/text-editing.md) | Entrada de teclado da janela | Cursor e seleção na lista de exibição | Substituição de palavra acentuada, quebras de linha e limite em bytes UTF-8 |
 
 ---
 

@@ -2,6 +2,8 @@
 
 //! Stateful navigation, local asset resolution, scrolling, and window event driving.
 
+mod text_area;
+use crate::text_edit::Selection;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -70,6 +72,7 @@ struct HistoryEntry {
     subresource_warnings: Vec<LumenError>,
     scroll: ViewportScroll,
     focused_node: Option<NodeId>,
+    selections: HashMap<NodeId, Selection>,
     form_values: HashMap<NodeId, String>,
     checked_overrides: HashMap<NodeId, bool>,
     select_values: HashMap<NodeId, String>,
@@ -115,6 +118,7 @@ pub struct NavigatorSession {
     has_active_rules: bool,
     has_transition_rules: bool,
     layout_rects_dirty: bool,
+    selections: HashMap<NodeId, Selection>,
     form_values: HashMap<NodeId, String>,
     checked_overrides: HashMap<NodeId, bool>,
     select_values: HashMap<NodeId, String>,
@@ -170,6 +174,7 @@ impl NavigatorSession {
             has_active_rules: false,
             has_transition_rules: false,
             layout_rects_dirty: false,
+            selections: HashMap::new(),
             form_values: HashMap::new(),
             checked_overrides: HashMap::new(),
             select_values: HashMap::new(),
@@ -236,6 +241,7 @@ impl NavigatorSession {
                 subresource_warnings: Vec::new(),
                 scroll: ViewportScroll::default(),
                 focused_node: None,
+                selections: HashMap::new(),
                 form_values: HashMap::new(),
                 checked_overrides: HashMap::new(),
                 select_values: HashMap::new(),
@@ -578,6 +584,12 @@ impl NavigatorSession {
     /// Returns the current text value of `<input>` or `<textarea>` `node_id`, if present.
     #[must_use]
     pub fn input_value(&self, node_id: NodeId) -> Option<String> {
+        if self.is_textarea(node_id) {
+            return self
+                .current_doc
+                .as_ref()
+                .map(|doc| doc.textarea_value(node_id));
+        }
         if let Some(val) = self.form_values.get(&node_id) {
             return Some(val.clone());
         }
@@ -786,12 +798,16 @@ impl NavigatorSession {
                         dirty_present = true;
                     }
                 }
-                WindowEvent::KeyDown { key, alt } => {
+                WindowEvent::KeyDown { key, .. } | WindowEvent::ModifiedKeyDown { key, .. } => {
+                    let alt = matches!(event, WindowEvent::KeyDown { alt: true, .. });
+                    let shift = matches!(event, WindowEvent::ModifiedKeyDown { shift: true, .. });
+                    let control =
+                        matches!(event, WindowEvent::ModifiedKeyDown { control: true, .. });
                     if let Some(target) = self
                         .focused_node
                         .or_else(|| self.current_doc.as_ref().map(Document::root))
                     {
-                        let (_, key_mutated) = self.dispatch_ui_event(&ScriptEvent {
+                        let (allow_default, key_mutated) = self.dispatch_ui_event(&ScriptEvent {
                             kind: ScriptEventKind::KeyDown,
                             target,
                             key: Some(key_code_name(key).to_string()),
@@ -801,6 +817,14 @@ impl NavigatorSession {
                             needs_rerender = true;
                             sync_transitions = true;
                         }
+                        if !allow_default {
+                            continue;
+                        }
+                    }
+                    if !alt && self.handle_textarea_key(key, shift, control)? {
+                        needs_rerender = true;
+                        sync_transitions = true;
+                        continue;
                     }
                     let page_step = (self.options.height as f32 * 0.85).max(40.0);
                     match key {
@@ -920,7 +944,7 @@ impl NavigatorSession {
                                 dirty_present = true;
                             }
                         }
-                        KeyCode::Left | KeyCode::Right | KeyCode::Escape => {}
+                        KeyCode::Left | KeyCode::Right | KeyCode::Escape | KeyCode::Delete => {}
                     }
                 }
                 WindowEvent::TextInput { ch } => {
@@ -928,7 +952,12 @@ impl NavigatorSession {
                         let _ = self.dispatch_ipc_control(&HostToContent::TextInput {
                             text: ch.to_string(),
                         });
-                        if self.append_text_char(ch) {
+                        let changed = if self.focused_node.is_some_and(|id| self.is_textarea(id)) {
+                            self.edit_textarea(Some(ch), None)?
+                        } else {
+                            self.append_text_char(ch)
+                        };
+                        if changed {
                             needs_rerender = true;
                             sync_transitions = true;
                         }
@@ -1126,6 +1155,7 @@ impl NavigatorSession {
                 subresource_warnings: Vec::new(),
                 scroll: ViewportScroll::default(),
                 focused_node: None,
+                selections: HashMap::new(),
                 form_values: HashMap::new(),
                 checked_overrides: HashMap::new(),
                 select_values: HashMap::new(),
@@ -1264,7 +1294,21 @@ impl NavigatorSession {
             subresource_warnings: self.subresource_warnings.clone(),
             scroll: self.scroll,
             focused_node: self.focused_node,
-            form_values: self.form_values.clone(),
+            selections: self.selections.clone(),
+            form_values: self
+                .form_values
+                .iter()
+                .map(|(id, v)| {
+                    (
+                        *id,
+                        if self.is_textarea(*id) {
+                            self.current_doc.as_ref().unwrap().textarea_value(*id)
+                        } else {
+                            v.clone()
+                        },
+                    )
+                })
+                .collect(),
             checked_overrides: self.checked_overrides.clone(),
             select_values: self.select_values.clone(),
             container_scrolls: self.container_scrolls.clone(),
@@ -1301,6 +1345,10 @@ impl NavigatorSession {
             build_css_interaction_state(entry.focused_node, None, None, &entry.checked_overrides);
         let layout_state = LayoutInteractionState {
             focused_node: entry.focused_node,
+            text_selection: entry
+                .focused_node
+                .and_then(|id| entry.selections.get(&id))
+                .map(|s| (s.anchor, s.caret)),
             text_values: entry.form_values.clone(),
             checked_overrides: entry.checked_overrides.clone(),
             select_values: entry.select_values.clone(),
@@ -1327,7 +1375,12 @@ impl NavigatorSession {
             &mut self.compositor,
         )?;
         let output = res.output;
-        let doc = res.document;
+        let mut doc = res.document;
+        for (id, value) in &entry.form_values {
+            if doc.tag_name(*id) == Some("textarea") {
+                doc.set_textarea_value(*id, value)?;
+            }
+        }
         let script_ctx = res.script_ctx;
         let styles = res.styles;
         let stylesheets = res.stylesheets;
@@ -1384,6 +1437,7 @@ impl NavigatorSession {
         self.focused_node = entry.focused_node;
         self.hovered_node = None;
         self.active_node = None;
+        self.selections = entry.selections;
         self.form_values = entry.form_values;
         self.checked_overrides = entry.checked_overrides;
         self.select_values = entry.select_values;
@@ -1609,7 +1663,16 @@ impl NavigatorSession {
     ) -> LayoutInteractionState {
         LayoutInteractionState {
             focused_node: self.focused_node,
-            text_values: self.form_values.clone(),
+            text_selection: self
+                .focused_node
+                .and_then(|id| self.selections.get(&id))
+                .map(|s| (s.anchor, s.caret)),
+            text_values: self
+                .form_values
+                .iter()
+                .filter(|(id, _)| !self.is_textarea(**id))
+                .map(|(id, v)| (*id, v.clone()))
+                .collect(),
             checked_overrides: self.checked_overrides.clone(),
             select_values: self.select_values.clone(),
             scroll_offsets: self.container_scrolls.clone(),
@@ -2297,6 +2360,7 @@ fn entry_from_assets(assets: LoadedPageAssets) -> HistoryEntry {
         subresource_warnings: assets.subresource_warnings,
         scroll: ViewportScroll::default(),
         focused_node: None,
+        selections: HashMap::new(),
         form_values: HashMap::new(),
         checked_overrides: HashMap::new(),
         select_values: HashMap::new(),
@@ -2328,6 +2392,7 @@ fn key_code_name(key: KeyCode) -> &'static str {
         KeyCode::Enter => "Enter",
         KeyCode::Space => " ",
         KeyCode::Backspace => "Backspace",
+        KeyCode::Delete => "Delete",
         KeyCode::Escape => "Escape",
     }
 }

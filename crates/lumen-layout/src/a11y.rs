@@ -382,12 +382,7 @@ fn resolve_accessible_value(
         .tag_name(node_id)
         .is_some_and(|t| t.eq_ignore_ascii_case("textarea"))
     {
-        let desc = collect_descendant_text(doc, node_id);
-        if desc.is_empty() {
-            element_attr(doc, node_id, "value").unwrap_or("").to_owned()
-        } else {
-            desc
-        }
+        doc.textarea_value(node_id)
     } else {
         element_attr(doc, node_id, "value").unwrap_or("").to_owned()
     };

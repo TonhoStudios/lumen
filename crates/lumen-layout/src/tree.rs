@@ -233,6 +233,7 @@ pub(crate) enum FormControlKind {
 /// Resolved paint payload for a form control box (`<input>`, `<textarea>`, `<button>`, `<select>`).
 #[derive(Debug, Clone)]
 pub(crate) struct FormControlPaint {
+    pub selection: Option<(usize, usize)>,
     pub kind: FormControlKind,
     pub display_text: String,
     pub is_placeholder: bool,
@@ -1250,14 +1251,7 @@ fn resolve_form_control_text(
     // <input> (non-button, non-checkbox) or <textarea>
     let override_val = ctx.state.text_values.get(&node_id).map(String::as_str);
     let dom_val = if tag.eq_ignore_ascii_case("textarea") {
-        let desc = collect_descendant_text(ctx.doc, node_id);
-        if desc.is_empty() {
-            elem_data
-                .and_then(|d| d.attr_value(interner, "value"))
-                .map(str::to_owned)
-        } else {
-            Some(desc)
-        }
+        Some(ctx.doc.textarea_value(node_id))
     } else {
         elem_data
             .and_then(|d| d.attr_value(interner, "value"))
@@ -1372,6 +1366,7 @@ fn build_form_control_paint(
     if is_checkbox_input(ctx.doc, node_id) {
         let checked = checkbox_is_checked(ctx.doc, node_id, ctx.state);
         return FormControlPaint {
+            selection: None,
             kind: FormControlKind::Checkbox { checked },
             display_text: String::new(),
             is_placeholder: false,
@@ -1384,6 +1379,7 @@ fn build_form_control_paint(
     if is_radio_input(ctx.doc, node_id) {
         let checked = checkbox_is_checked(ctx.doc, node_id, ctx.state);
         return FormControlPaint {
+            selection: None,
             kind: FormControlKind::Radio { checked },
             display_text: String::new(),
             is_placeholder: false,
@@ -1397,6 +1393,7 @@ fn build_form_control_paint(
         let raw = resolve_select_display_text(ctx.doc, node_id, ctx.state);
         let display_text = budget.clamp_form_text(&raw).to_owned();
         return FormControlPaint {
+            selection: None,
             kind: FormControlKind::Select,
             display_text,
             is_placeholder: false,
@@ -1419,7 +1416,18 @@ fn build_form_control_paint(
         FormControlKind::TextInput
     };
 
+    let selection = (matches!(kind, FormControlKind::TextArea)
+        && ctx.state.focused_node == Some(node_id))
+    .then(|| {
+        let end = if is_placeholder {
+            0
+        } else {
+            display_text.len()
+        };
+        ctx.state.text_selection.unwrap_or((end, end))
+    });
     FormControlPaint {
+        selection,
         kind,
         display_text,
         is_placeholder,

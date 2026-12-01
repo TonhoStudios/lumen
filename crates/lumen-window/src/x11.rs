@@ -43,6 +43,7 @@ pub(crate) struct X11Window {
     net_wm_name_atom: u32,
     utf8_string_atom: u32,
     keymap: KeyMap,
+    pending_accent: Option<char>,
     width: u32,
     height: u32,
     open: bool,
@@ -223,6 +224,7 @@ impl X11Window {
             net_wm_name_atom,
             utf8_string_atom,
             keymap,
+            pending_accent: None,
             width: config.width,
             height: config.height,
             open: true,
@@ -452,7 +454,35 @@ impl WindowBackend for X11Window {
                 self.wm_protocols_atom,
                 self.wm_delete_window_atom,
             ) {
-                DecodedX11Packet::Event(ev) => {
+                DecodedX11Packet::DeadAccent(accent) => {
+                    if let Some(old) = self.pending_accent.replace(accent) {
+                        events.push(WindowEvent::TextInput { ch: old });
+                    }
+                }
+                DecodedX11Packet::Event(mut ev) => {
+                    let base = match ev {
+                        WindowEvent::TextInput { ch } => Some(ch),
+                        WindowEvent::KeyDown {
+                            key: crate::KeyCode::Space,
+                            ..
+                        } => Some(' '),
+                        _ => None,
+                    };
+                    if let Some(base) = base {
+                        if let Some(accent) = self.pending_accent.take() {
+                            if let Some(ch) = super::x11_proto::compose_latin(accent, base) {
+                                ev = WindowEvent::TextInput { ch };
+                            } else {
+                                events.push(WindowEvent::TextInput { ch: accent });
+                            }
+                        }
+                    } else if matches!(
+                        ev,
+                        WindowEvent::KeyDown { .. } | WindowEvent::FocusChanged { focused: false }
+                    ) {
+                        self.pending_accent = None;
+                    }
+
                     if let WindowEvent::Resize { width, height } = ev {
                         if width == self.width && height == self.height {
                             continue;

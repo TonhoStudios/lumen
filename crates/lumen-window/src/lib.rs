@@ -70,6 +70,7 @@ pub enum KeyCode {
     Home,
     End,
     Backspace,
+    Delete,
     Escape,
     Tab,
     Enter,
@@ -82,14 +83,43 @@ pub enum KeyCode {
 /// negative `delta_y` scrolls upward. Positive `delta_x` scrolls rightward.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WindowEvent {
-    Resize { width: u32, height: u32 },
-    Scroll { delta_x: f32, delta_y: f32 },
-    MouseMove { x: f32, y: f32 },
-    MouseDown { x: f32, y: f32, button: MouseButton },
-    MouseUp { x: f32, y: f32, button: MouseButton },
-    KeyDown { key: KeyCode, alt: bool },
-    TextInput { ch: char },
-    FocusChanged { focused: bool },
+    Resize {
+        width: u32,
+        height: u32,
+    },
+    Scroll {
+        delta_x: f32,
+        delta_y: f32,
+    },
+    MouseMove {
+        x: f32,
+        y: f32,
+    },
+    MouseDown {
+        x: f32,
+        y: f32,
+        button: MouseButton,
+    },
+    MouseUp {
+        x: f32,
+        y: f32,
+        button: MouseButton,
+    },
+    KeyDown {
+        key: KeyCode,
+        alt: bool,
+    },
+    ModifiedKeyDown {
+        key: KeyCode,
+        shift: bool,
+        control: bool,
+    },
+    TextInput {
+        ch: char,
+    },
+    FocusChanged {
+        focused: bool,
+    },
     NavigateBack,
     NavigateForward,
     CloseRequested,

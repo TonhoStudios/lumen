@@ -320,6 +320,7 @@ struct Win32State {
     destroyed: bool,
     cursor: CursorIcon,
     events: Vec<WindowEvent>,
+    high_surrogate: Option<u16>,
     bgra: Vec<u8>,
     fb_width: u32,
     fb_height: u32,
@@ -425,6 +426,7 @@ impl Win32Window {
             destroyed: false,
             cursor: CursorIcon::Default,
             events: Vec::new(),
+            high_surrogate: None,
             bgra: Vec::new(),
             fb_width: 0,
             fb_height: 0,
@@ -873,13 +875,34 @@ fn wnd_proc_inner(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRES
             0
         }
         WM_KILLFOCUS => {
+            with_hwnd_state(hwnd, |cell| {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    state.high_surrogate = None;
+                }
+            });
             push_event_for_hwnd(hwnd, WindowEvent::FocusChanged { focused: false });
             0
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             // SAFETY: `GetKeyState` queries the current thread's keyboard state without pointers.
-            let alt = (lparam & (1 << 29)) != 0 || unsafe { GetKeyState(VK_MENU) } < 0;
-            if let Some(ev) = translate_virtual_key(wparam, alt) {
+            let (menu, shift, control) = unsafe {
+                (
+                    GetKeyState(VK_MENU),
+                    GetKeyState(0x10) < 0,
+                    GetKeyState(0x11) < 0,
+                )
+            };
+            let alt = (lparam & (1 << 29)) != 0 || menu < 0;
+            if let Some(mut ev) = translate_virtual_key(wparam, alt) {
+                if let WindowEvent::KeyDown { key, alt: false } = ev {
+                    if shift || control {
+                        ev = WindowEvent::ModifiedKeyDown {
+                            key,
+                            shift,
+                            control,
+                        };
+                    }
+                }
                 push_event_for_hwnd(hwnd, ev);
                 0
             } else {
@@ -888,9 +911,13 @@ fn wnd_proc_inner(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRES
             }
         }
         WM_CHAR => {
-            if let Some(ev) = translate_wm_char(wparam) {
-                push_event_for_hwnd(hwnd, ev);
-            }
+            with_hwnd_state(hwnd, |cell| {
+                if let Ok(mut state) = cell.try_borrow_mut() {
+                    if let Some(ev) = decode_wm_char(&mut state.high_surrogate, wparam) {
+                        state.events.push(ev);
+                    }
+                }
+            });
             0
         }
         WM_SETCURSOR => {
@@ -1132,6 +1159,10 @@ fn translate_virtual_key(vk: WPARAM, alt: bool) -> Option<WindowEvent> {
             key: KeyCode::End,
             alt,
         }),
+        0x2e => Some(WindowEvent::KeyDown {
+            key: KeyCode::Delete,
+            alt,
+        }),
         VK_BACK => Some(WindowEvent::KeyDown {
             key: KeyCode::Backspace,
             alt,
@@ -1150,6 +1181,21 @@ fn translate_virtual_key(vk: WPARAM, alt: bool) -> Option<WindowEvent> {
         }),
         VK_ESCAPE => Some(WindowEvent::CloseRequested),
         _ => None,
+    }
+}
+
+fn decode_wm_char(pending: &mut Option<u16>, code: WPARAM) -> Option<WindowEvent> {
+    let previous = pending.take();
+    match u16::try_from(code).ok()? {
+        high @ 0xd800..=0xdbff => {
+            *pending = Some(high);
+            None
+        }
+        low @ 0xdc00..=0xdfff => {
+            let ch = char::decode_utf16([previous?, low]).next()?.ok()?;
+            Some(WindowEvent::TextInput { ch })
+        }
+        _ => translate_wm_char(code),
     }
 }
 
@@ -1194,6 +1240,22 @@ mod tests {
         let pos_y = (140i16 as u16) as isize;
         let lparam = neg_x | (pos_y << 16);
         assert_eq!(unpack_signed_coords(lparam), (-25.0, 140.0));
+    }
+
+    #[test]
+    fn utf16_input_preserves_pairs_and_recovers_from_an_unpaired_surrogate() {
+        let mut pending = None;
+        assert_eq!(decode_wm_char(&mut pending, 0xd83e), None);
+        assert_eq!(
+            decode_wm_char(&mut pending, 0xdd80),
+            Some(WindowEvent::TextInput { ch: '🦀' })
+        );
+        assert_eq!(decode_wm_char(&mut pending, 0xdc00), None);
+        assert_eq!(decode_wm_char(&mut pending, 0xd800), None);
+        assert_eq!(
+            decode_wm_char(&mut pending, 0xe7),
+            Some(WindowEvent::TextInput { ch: 'ç' })
+        );
     }
 
     #[test]

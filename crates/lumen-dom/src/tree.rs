@@ -1031,6 +1031,25 @@ impl Document {
         out
     }
 
+    /// Current textarea text, including literal whitespace and the legacy value-attribute fallback.
+    pub fn textarea_value(&self, id: NodeId) -> String {
+        let text = self.text_content(id);
+        if text.is_empty() {
+            self.get_attribute(id, "value").unwrap_or("").to_owned()
+        } else {
+            text
+        }
+    }
+
+    /// Writes the live value and clears an obsolete fallback when the field becomes empty.
+    pub fn set_textarea_value(&mut self, id: NodeId, value: &str) -> Result<(), LumenError> {
+        self.set_text_content(id, value)?;
+        if value.is_empty() {
+            self.remove_attribute(id, "value")?;
+        }
+        Ok(())
+    }
+
     /// Replaces the text contents of `id` (`Text` or `Element`) while enforcing `max_string_bytes`
     /// and reusing an existing direct `Text` child slot when available.
     pub fn set_text_content(&mut self, id: NodeId, text: &str) -> Result<(), LumenError> {

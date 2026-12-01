@@ -56,6 +56,8 @@ pub struct ViewportScroll {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct LayoutInteractionState {
     pub focused_node: Option<NodeId>,
+    /// UTF-8 byte offsets (anchor, caret) in the focused textarea.
+    pub text_selection: Option<(usize, usize)>,
     pub text_values: HashMap<NodeId, String>,
     pub checked_overrides: HashMap<NodeId, bool>,
     pub select_values: HashMap<NodeId, String>,

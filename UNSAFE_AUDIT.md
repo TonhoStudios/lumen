@@ -91,7 +91,7 @@ To avoid use-after-free, double-free, and `&mut` aliasing across Win32 message c
 | `wnd_proc_inner` (`WM_NCCREATE`) | `(*cs).lp_create_params` | Win32 guarantees `lparam` points to a valid `CREATESTRUCTW` during `WM_NCCREATE`; checked non-null before dereferencing. |
 | `wnd_proc_inner` (`WM_NCCREATE`, `WM_NCDESTROY`, `WM_KEYDOWN`, `WM_SYSKEYDOWN`, `WM_SETCURSOR`, `_`) | `DefWindowProcW(hwnd, msg, wparam, lparam)` | Standard Win32 default message handler for valid `hwnd` within active `wnd_proc` invocation. |
 | `wnd_proc_inner` (`WM_PAINT`) | `BeginPaint(hwnd, &mut ps)` / `EndPaint(hwnd, &ps)` | Stack-allocated `PAINTSTRUCT`; `EndPaint` called with matching `ps` only when `BeginPaint` succeeds. |
-| `wnd_proc_inner` (`WM_KEYDOWN` / `WM_SYSKEYDOWN`) | `GetKeyState(VK_MENU)` | Queries thread virtual key state with no pointer arguments. |
+| `wnd_proc_inner` (`WM_KEYDOWN` / `WM_SYSKEYDOWN`) | `GetKeyState` for Alt, Shift and Ctrl | Queries thread virtual key state with no pointer arguments. |
 | `wnd_proc_inner` (`WM_SETCURSOR`) | `SetCursor(hcursor)` | `hcursor` is a valid non-null shared cursor handle stored in `Win32State`. |
 | `with_hwnd_state` | `&*ptr` from `GetWindowLongPtrW`/`GetWindowLongW` | Zero check guards null/uninitialized user data; `GWLP_USERDATA` is written only in `WM_NCCREATE` and cleared in `WM_NCDESTROY` before `Drop` frees the box; reference never escapes closure `f`. |
 | `set_window_user_data` / `get_window_user_data` | `SetWindowLongPtrW` / `GetWindowLongPtrW` (`64-bit`), `SetWindowLongW` / `GetWindowLongW` (`32-bit`) | Valid `hwnd` with `GWLP_USERDATA` slot storing pointer-sized `Win32State` address. |

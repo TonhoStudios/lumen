@@ -76,6 +76,7 @@ pub(crate) struct SetupInfo {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum DecodedX11Packet {
     Event(WindowEvent),
+    DeadAccent(char),
     Expose {
         count: u16,
     },
@@ -132,13 +133,24 @@ impl KeyMap {
 
     /// Looks up the unshifted base X11 keysym for `keycode`.
     #[must_use]
-    pub(crate) fn lookup(&self, keycode: u8) -> u32 {
+    pub(crate) fn lookup(&self, keycode: u8, shifted: bool) -> u32 {
         if keycode < self.min_keycode || self.keysyms_per_keycode == 0 {
             return 0;
         }
         let offset = usize::from(keycode - self.min_keycode)
             .saturating_mul(usize::from(self.keysyms_per_keycode));
-        self.keysyms.get(offset).copied().unwrap_or(0)
+        let base = self.keysyms.get(offset).copied().unwrap_or(0);
+        if shifted && self.keysyms_per_keycode >= 2 {
+            if let Some(symbol) = self.keysyms.get(offset + 1).filter(|s| **s != 0) {
+                return *symbol;
+            }
+        }
+        if shifted {
+            if let Some(ch) = keysym_to_printable_char(base) {
+                return ch.to_uppercase().next().unwrap_or(ch) as u32;
+            }
+        }
+        base
     }
 }
 
@@ -817,8 +829,30 @@ pub(crate) fn decode_x11_packet(
             let keycode = pkt[1];
             let state = u16::from_le_bytes([pkt[28], pkt[29]]);
             let alt = (state & MOD1_MASK) != 0;
-            let keysym = keymap.lookup(keycode);
+            let keysym = keymap.lookup(keycode, state & 1 != 0);
+            if !alt {
+                let accent = match keysym {
+                    0xfe50 => Some('`'),
+                    0xfe51 => Some('´'),
+                    0xfe52 => Some('^'),
+                    0xfe53 => Some('~'),
+                    0xfe57 => Some('¨'),
+                    0xfe5b => Some('¸'),
+                    _ => None,
+                };
+                if let Some(accent) = accent {
+                    return DecodedX11Packet::DeadAccent(accent);
+                }
+            }
             match translate_keysym(keysym, alt) {
+                Some(WindowEvent::KeyDown { key, alt: false }) if state & 5 != 0 => {
+                    DecodedX11Packet::Event(WindowEvent::ModifiedKeyDown {
+                        key,
+                        shift: state & 1 != 0,
+                        control: state & 4 != 0,
+                    })
+                }
+                Some(WindowEvent::TextInput { .. }) if state & 4 != 0 => DecodedX11Packet::Ignored,
                 Some(ev) => DecodedX11Packet::Event(ev),
                 None => DecodedX11Packet::Ignored,
             }
@@ -994,6 +1028,10 @@ fn translate_keysym(keysym: u32, alt: bool) -> Option<WindowEvent> {
             key: KeyCode::End,
             alt,
         }),
+        0xffff => Some(WindowEvent::KeyDown {
+            key: KeyCode::Delete,
+            alt,
+        }),
         XK_BACKSPACE => Some(WindowEvent::KeyDown {
             key: KeyCode::Backspace,
             alt,
@@ -1026,6 +1064,26 @@ fn keysym_to_printable_char(keysym: u32) -> Option<char> {
     } else {
         None
     }
+}
+
+/// Compose the Latin dead keys used by Portuguese keyboards.
+pub(crate) fn compose_latin(accent: char, base: char) -> Option<char> {
+    if base == ' ' || base == accent {
+        return Some(accent);
+    }
+    let (letters, combined) = match accent {
+        '´' => ("aeiouyAEIOUY", "áéíóúýÁÉÍÓÚÝ"),
+        '`' => ("aeiouAEIOU", "àèìòùÀÈÌÒÙ"),
+        '^' => ("aeiouAEIOU", "âêîôûÂÊÎÔÛ"),
+        '~' => ("aonAON", "ãõñÃÕÑ"),
+        '¨' => ("aeiouyAEIOUY", "äëïöüÿÄËÏÖܟ"),
+        '¸' => ("cC", "çÇ"),
+        _ => return None,
+    };
+    letters
+        .chars()
+        .zip(combined.chars())
+        .find_map(|(a, b)| (a == base).then_some(b))
 }
 
 const fn pad4(len: usize) -> usize {
@@ -1077,6 +1135,16 @@ fn read_le_u32(data: &[u8], offset: usize) -> Result<u32, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn portuguese_dead_keys_and_shifted_symbols() {
+        assert_eq!(super::compose_latin('~', 'a'), Some('ã'));
+        assert_eq!(super::compose_latin('¸', 'C'), Some('Ç'));
+        assert_eq!(super::compose_latin('~', ' '), Some('~'));
+        assert_eq!(super::compose_latin('~', 'x'), None);
+        let map = super::KeyMap::from_x11_reply(10, 2, &[0xe7, 0, 0, 0, 0xc7, 0, 0, 0]);
+        assert_eq!(map.lookup(10, true), 0xc7);
+    }
+
     use super::*;
 
     fn push_xauth_entry(

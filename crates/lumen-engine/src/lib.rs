@@ -5,6 +5,7 @@
 mod net_loader;
 pub mod sandbox;
 mod session;
+mod text_edit;
 pub mod wpt;
 
 use std::cell::RefCell;
