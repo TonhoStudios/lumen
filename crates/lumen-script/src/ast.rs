@@ -57,6 +57,7 @@ pub(crate) struct ClassMethod {
 /// Element inside an array literal (`[a, ...b]`).
 #[derive(Debug, Clone)]
 pub(crate) enum ArrayItem {
+    Hole,
     Expr(Expr),
     Spread(Expr),
 }

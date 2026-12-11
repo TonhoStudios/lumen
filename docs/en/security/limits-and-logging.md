@@ -120,6 +120,8 @@ Lumen treats all document inputs, stylesheets, scripts, fonts, images, network r
 
 Every runtime error, limit breach, subsystem degradation, and unhandled panic is routed through `lumen-error` (`LumenError`, `record`, `report_error`, `install_panic_hook`) and written as JSON Lines (`ErrorLogEntry`) into four severity-separated files.
 
+When a document script returns an error, the render warning and an additional log entry identify the script by its 1-based position among executable scripts in the document. External scripts also have a reference ID computed from `src` without its query or fragment. The diagnostic does not include the script URL or source text. In method-lookup failures on objects, it includes the receiver category and the value types found by the engine's host/prototype and stored-property lookups.
+
 ### Severity Tiers & Files
 
 | `ErrorTier` | Log File | Intended Failures |

@@ -120,6 +120,8 @@ O Lumen trata todas as entradas de documentos, folhas de estilos, scripts, fonte
 
 Todo erro em tempo de execução, violação de limite, degradação de subsistema e panic não tratado passa por `lumen-error` (`LumenError`, `record`, `report_error`, `install_panic_hook`) e é persistido em formato JSON Lines (`ErrorLogEntry`) em quatro arquivos separados por severidade.
 
+Quando um script do documento retorna um erro, o aviso de renderização e um registro adicional no log identificam o script pela posição entre os scripts executáveis do documento, a partir de 1. Scripts externos também recebem um identificador calculado a partir de `src` sem a consulta ou o fragmento. O diagnóstico não inclui a URL nem o código-fonte do script. Em falhas de busca de métodos em objetos, ele inclui a categoria do receptor e os tipos dos valores encontrados nas buscas em propriedades do motor, do protótipo e do objeto.
+
 ### Níveis de Severidade e Arquivos
 
 | `ErrorTier` | Arquivo de Log | Falhas Esperadas |

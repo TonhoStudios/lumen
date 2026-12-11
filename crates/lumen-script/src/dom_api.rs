@@ -748,6 +748,7 @@ pub(crate) fn set_element_property(
             ctx.mark_dom_mutated();
             record_attr_mutation(ctx, doc, node_id, "class")?;
         }
+        _ if doc.node(node_id).is_some() => ctx.set_node_script_property(node_id, prop, val)?,
         _ => {}
     }
     Ok(())
@@ -799,17 +800,36 @@ pub(crate) fn call_element_method(
                 .is_some_and(|name| doc.get_attribute(node_id, &name).is_some());
             Ok(ScriptValue::Bool(found))
         }
-        "appendChild" => {
+        "appendChild" | "insertBefore" => {
             let Some(&ScriptValue::Element(child_id)) = args.first() else {
                 return Err(record(
                     ErrorTier::Medium,
                     Subsystem::Script,
                     "SCRIPT_TYPE_ERROR",
-                    "appendChild expects an Element or Node argument",
+                    format!("{method} expects an Element or Node argument"),
                 ));
             };
+            let reference = if method == "insertBefore" {
+                match args.get(1) {
+                    Some(ScriptValue::Element(reference)) => Some(*reference),
+                    Some(ScriptValue::Null | ScriptValue::Undefined) => None,
+                    _ => {
+                        return Err(record(
+                            ErrorTier::Medium,
+                            Subsystem::Script,
+                            "SCRIPT_TYPE_ERROR",
+                            "insertBefore expects a reference node or null",
+                        ))
+                    }
+                }
+            } else {
+                None
+            };
             let prev_parent = doc.node(child_id).and_then(|n| n.parent);
-            doc.append_child(node_id, child_id)?;
+            doc.insert_before(node_id, child_id, reference)?;
+            if reference == Some(child_id) {
+                return Ok(ScriptValue::Element(child_id));
+            }
             ctx.mark_dom_mutated();
             if let Some(pp) = prev_parent {
                 if pp != node_id {
@@ -952,6 +972,9 @@ pub(crate) fn get_host_object_property(
             "sessionStorage" => Ok(Some(make_storage_object("session"))),
             "console" => Ok(Some(make_console_object())),
             "Math" => Ok(Some(make_math_object())),
+            "getComputedStyle" => Ok(Some(ScriptValue::Function(
+                ctx.host_fn_ids().get_computed_style,
+            ))),
             "JSON" => Ok(Some(make_json_object())),
             "innerWidth" => Ok(Some(ScriptValue::Number(f64::from(ctx.viewport_size().0)))),
             "innerHeight" => Ok(Some(ScriptValue::Number(f64::from(ctx.viewport_size().1)))),
@@ -982,6 +1005,8 @@ pub(crate) fn get_host_object_property(
             _ if prop.starts_with("__lumen_") => Ok(Some(ScriptValue::Undefined)),
             _ => Ok(Some(ctx.global_var(prop).unwrap_or(ScriptValue::Undefined))),
         },
+        "math" => Ok(ctx.math_method(prop)),
+        "computed_style" => Ok(crate::computed_style::read_property(pairs, prop)),
         "location" => {
             let parsed = parse_location_or_fallback(ctx.location_href());
             let val = match prop {
@@ -1060,7 +1085,9 @@ pub(crate) fn get_host_object_property(
                 Ok(Some(ScriptValue::String(title)))
             }
             "cookie" => Ok(Some(ScriptValue::String(ctx.read_cookie()))),
-            _ => Ok(None),
+            _ => Ok(ctx
+                .document_script_property(prop)
+                .or_else(|| ctx.native_node_method(prop))),
         },
         "fn_prototype" => {
             let Some(fn_id) = host_usize_field(pairs, "__lumen_fn_id") else {
@@ -1201,6 +1228,9 @@ pub(crate) fn get_host_object_property(
         "promise" if !prop.starts_with("__lumen_") => {
             if let Some((_, inner)) = pairs.iter().find(|(k, _)| k == "__lumen_value") {
                 match inner {
+                    ScriptValue::ObjectRef(_) => {
+                        return ctx.get_member_value(doc, inner, prop).map(Some);
+                    }
                     ScriptValue::Object(inner_pairs) => {
                         if let Some(res) = get_host_object_property(ctx, doc, inner_pairs, prop)? {
                             return Ok(Some(res));
@@ -1460,11 +1490,15 @@ pub(crate) fn call_host_object_method(
                     ("media".to_string(), ScriptValue::String(query)),
                 ])))
             }
-            "getComputedStyle" => Ok(Some(ScriptValue::Object(Vec::new()))),
+            "getComputedStyle" => ctx.get_computed_style(doc, &args).map(Some),
             _ => Ok(None),
         },
         "document" => {
-            let val = call_document_method(ctx, doc, method, args)?;
+            let val = if ctx.native_node_method(method).is_some() {
+                call_element_method(ctx, doc, doc.root(), method, args)?
+            } else {
+                call_document_method(ctx, doc, method, args)?
+            };
             Ok(Some(val))
         }
         "classList" => {
@@ -1572,6 +1606,16 @@ pub(crate) fn call_host_object_method(
                 ctx.push_console_log(line)?;
             }
             Ok(Some(ScriptValue::Undefined))
+        }
+        "computed_style" if method == "getPropertyValue" => {
+            let key = args
+                .first()
+                .map(ScriptValue::to_js_string)
+                .unwrap_or_default();
+            Ok(Some(
+                crate::computed_style::read_property(pairs, &key)
+                    .unwrap_or_else(|| ScriptValue::String(String::new())),
+            ))
         }
         "math" => {
             let val = call_math_method(method, &args);
@@ -1823,6 +1867,7 @@ fn call_document_method(
         }
         "createDocumentFragment" => {
             let id = doc.create_element("div", &[])?;
+            ctx.register_document_fragment(id)?;
             Ok(ScriptValue::Element(id))
         }
         "addEventListener" => {
@@ -2042,7 +2087,11 @@ fn call_storage_method(
     }
 }
 
-fn call_math_method(method: &str, args: &[ScriptValue]) -> ScriptValue {
+pub(crate) const MATH_METHODS: &[&str] = &[
+    "abs", "floor", "ceil", "round", "sqrt", "sin", "cos", "pow", "min", "max",
+];
+
+pub(crate) fn call_math_method(method: &str, args: &[ScriptValue]) -> ScriptValue {
     let nums: Vec<f64> = args.iter().map(ScriptValue::to_number).collect();
     match method {
         "abs" => ScriptValue::Number(nums.first().copied().unwrap_or(f64::NAN).abs()),
@@ -2263,8 +2312,7 @@ impl<'a> JsonParser<'a> {
         let mut pairs = Vec::new();
         if self.bytes.get(self.pos) == Some(&b'}') {
             self.pos += 1;
-            ctx.alloc_heap(24)?;
-            return Ok(ScriptValue::Object(pairs));
+            return ctx.store_charged_object(pairs);
         }
 
         loop {
@@ -2295,7 +2343,7 @@ impl<'a> JsonParser<'a> {
                 _ => return Err(Self::syntax_err("expected ',' or '}' in JSON object")),
             }
         }
-        Ok(ScriptValue::Object(pairs))
+        ctx.store_charged_object(pairs)
     }
 
     fn parse_array(
@@ -2449,6 +2497,11 @@ pub(crate) fn stringify_json_value(
     }
     let mut out = String::new();
     stringify_json_rec(ctx, val, 0, &mut out)?;
+    ctx.alloc_heap(out.len().saturating_add(16))?;
+    Ok(ScriptValue::String(out))
+}
+
+fn check_json_out_len(ctx: &ScriptContext, out: &str) -> Result<(), LumenError> {
     if let Err(violation) = check_limit(
         LimitKind::StringBytes,
         out.len(),
@@ -2461,8 +2514,7 @@ pub(crate) fn stringify_json_value(
             violation.to_string(),
         ));
     }
-    ctx.alloc_heap(out.len().saturating_add(16))?;
-    Ok(ScriptValue::String(out))
+    Ok(())
 }
 
 fn stringify_json_rec(
@@ -2472,22 +2524,11 @@ fn stringify_json_rec(
     out: &mut String,
 ) -> Result<(), LumenError> {
     let val = unwrap_promise_value(raw_val);
-    let max_bytes = ctx.limits().max_string_bytes;
-    let check_out_len = |s: &String| -> Result<(), LumenError> {
-        if let Err(violation) = check_limit(LimitKind::StringBytes, s.len(), max_bytes) {
-            Err(record(
-                ErrorTier::Medium,
-                Subsystem::Script,
-                violation.kind.as_str(),
-                violation.to_string(),
-            ))
-        } else {
-            Ok(())
-        }
-    };
-
     match val {
-        ScriptValue::Undefined | ScriptValue::Null | ScriptValue::Function(_) => {
+        ScriptValue::Undefined
+        | ScriptValue::Null
+        | ScriptValue::ArrayHole
+        | ScriptValue::Function(_) => {
             out.push_str("null");
         }
         ScriptValue::Bool(true) => out.push_str("true"),
@@ -2525,82 +2566,66 @@ fn stringify_json_rec(
                     out.push(',');
                 }
                 stringify_json_rec(ctx, item, next_depth, out)?;
-                check_out_len(out)?;
+                check_json_out_len(ctx, out)?;
             }
             out.push(']');
         }
-        ScriptValue::Object(pairs) => {
+        ScriptValue::Object(pairs) if host_object_tag(pairs).is_some() => {
             if host_object_tag(pairs) == Some("instance") {
                 let fields = host_usize_field(pairs, "__lumen_instance_id")
                     .and_then(|id| ctx.instance_fields(id))
-                    .unwrap_or(&[]);
-                let next_depth = depth.saturating_add(1);
-                if let Err(violation) = check_limit(
-                    LimitKind::JsonDepth,
-                    next_depth,
-                    ctx.limits().max_json_depth,
-                ) {
-                    return Err(record(
-                        ErrorTier::Medium,
-                        Subsystem::Script,
-                        violation.kind.as_str(),
-                        violation.to_string(),
-                    ));
-                }
-                out.push('{');
-                let mut wrote = false;
-                for (k, v) in fields {
-                    if matches!(v, ScriptValue::Undefined | ScriptValue::Function(_)) {
-                        continue;
-                    }
-                    if wrote {
-                        out.push(',');
-                    }
-                    wrote = true;
-                    push_json_escaped_str(k, out);
-                    out.push(':');
-                    stringify_json_rec(ctx, v, next_depth, out)?;
-                    check_out_len(out)?;
-                }
-                out.push('}');
-            } else if host_object_tag(pairs).is_some() {
-                out.push_str("{}");
+                    .unwrap_or_default();
+                stringify_json_object(ctx, fields, depth, out)?;
             } else {
-                let next_depth = depth.saturating_add(1);
-                if let Err(violation) = check_limit(
-                    LimitKind::JsonDepth,
-                    next_depth,
-                    ctx.limits().max_json_depth,
-                ) {
-                    return Err(record(
-                        ErrorTier::Medium,
-                        Subsystem::Script,
-                        violation.kind.as_str(),
-                        violation.to_string(),
-                    ));
-                }
-                out.push('{');
-                let mut wrote = false;
-                for (k, v) in pairs {
-                    if k.starts_with("__lumen_")
-                        || matches!(v, ScriptValue::Undefined | ScriptValue::Function(_))
-                    {
-                        continue;
-                    }
-                    if wrote {
-                        out.push(',');
-                    }
-                    wrote = true;
-                    push_json_escaped_str(k, out);
-                    out.push(':');
-                    stringify_json_rec(ctx, v, next_depth, out)?;
-                    check_out_len(out)?;
-                }
-                out.push('}');
+                out.push_str("{}");
             }
         }
+        ScriptValue::Object(_) | ScriptValue::ObjectRef(_) => {
+            let fields = ctx.object_properties(val).unwrap_or_default();
+            stringify_json_object(ctx, fields, depth, out)?;
+        }
     }
-    check_out_len(out)
+    check_json_out_len(ctx, out)
+}
+
+fn stringify_json_object(
+    ctx: &ScriptContext,
+    fields: &[(String, ScriptValue)],
+    depth: usize,
+    out: &mut String,
+) -> Result<(), LumenError> {
+    let next_depth = depth.saturating_add(1);
+    if let Err(violation) = check_limit(
+        LimitKind::JsonDepth,
+        next_depth,
+        ctx.limits().max_json_depth,
+    ) {
+        return Err(record(
+            ErrorTier::Medium,
+            Subsystem::Script,
+            violation.kind.as_str(),
+            violation.to_string(),
+        ));
+    }
+    out.push('{');
+    let mut wrote = false;
+    for (key, value) in fields {
+        if key.starts_with("__lumen_")
+            || matches!(value, ScriptValue::Undefined | ScriptValue::Function(_))
+        {
+            continue;
+        }
+        if wrote {
+            out.push(',');
+        }
+        wrote = true;
+        push_json_escaped_str(key, out);
+        out.push(':');
+        stringify_json_rec(ctx, value, next_depth, out)?;
+        check_json_out_len(ctx, out)?;
+    }
+    out.push('}');
+    Ok(())
 }
 
 fn unwrap_promise_value(mut val: &ScriptValue) -> &ScriptValue {
@@ -3259,8 +3284,11 @@ pub(crate) fn construct_url_search_params(
             }
             parsed
         }
-        Some(ScriptValue::Object(pairs)) => {
-            if host_object_tag(pairs) == Some("url_search_params") {
+        Some(value @ (ScriptValue::Object(_) | ScriptValue::ObjectRef(_))) => {
+            let pairs = ctx.object_properties(value).unwrap_or_default();
+            if matches!(value, ScriptValue::Object(_))
+                && host_object_tag(pairs) == Some("url_search_params")
+            {
                 if let Some(other_id) = host_usize_field(pairs, "__lumen_sp_id") {
                     ctx.search_params_entries(other_id)
                         .map(<[(String, String)]>::to_vec)
@@ -3525,22 +3553,6 @@ fn call_url_search_params_method(
     }
 }
 
-fn strip_internal_obj_ids(val: ScriptValue) -> ScriptValue {
-    match val {
-        ScriptValue::Object(pairs) => ScriptValue::Object(
-            pairs
-                .into_iter()
-                .filter(|(k, _)| k != "__lumen_obj_id")
-                .map(|(k, v)| (k, strip_internal_obj_ids(v)))
-                .collect(),
-        ),
-        ScriptValue::Array(items) => {
-            ScriptValue::Array(items.into_iter().map(strip_internal_obj_ids).collect())
-        }
-        other => other,
-    }
-}
-
 fn resolve_history_url(
     ctx: &ScriptContext,
     url_arg: Option<&ScriptValue>,
@@ -3581,7 +3593,7 @@ fn call_history_method(
         "pushState" => {
             let state = match args.first() {
                 None | Some(ScriptValue::Undefined) => ScriptValue::Null,
-                Some(v) => strip_internal_obj_ids(v.clone()),
+                Some(value) => ctx.snapshot_history_state(value)?,
             };
             let next_url = resolve_history_url(ctx, args.get(2))?;
             ctx.push_history_state(state, next_url)?;
@@ -3590,7 +3602,7 @@ fn call_history_method(
         "replaceState" => {
             let state = match args.first() {
                 None | Some(ScriptValue::Undefined) => ScriptValue::Null,
-                Some(v) => strip_internal_obj_ids(v.clone()),
+                Some(value) => ctx.snapshot_history_state(value)?,
             };
             let next_url = resolve_history_url(ctx, args.get(2))?;
             ctx.replace_history_state(state, next_url)?;
@@ -3669,10 +3681,10 @@ fn call_mutation_observer_method(
                     ));
                 }
             };
-            let opts_pairs = match args.get(1) {
-                Some(ScriptValue::Object(pairs)) => pairs.as_slice(),
-                _ => &[],
-            };
+            let opts_pairs = args
+                .get(1)
+                .and_then(|value| ctx.object_properties(value))
+                .unwrap_or_default();
             let mut options = MutationObserverOptions {
                 child_list: opt_bool(opts_pairs, "childList"),
                 attributes: opt_bool(opts_pairs, "attributes"),
@@ -3770,10 +3782,10 @@ pub(crate) fn construct_event(
     }
     let event_type = first.to_js_string();
     check_string_bytes_limit(event_type.len(), ctx.limits().max_string_bytes)?;
-    let opts_pairs = match args.get(1) {
-        Some(ScriptValue::Object(pairs)) => pairs.as_slice(),
-        _ => &[],
-    };
+    let opts_pairs = args
+        .get(1)
+        .and_then(|value| ctx.object_properties(value))
+        .unwrap_or_default();
     let bubbles = opt_bool(opts_pairs, "bubbles");
     let cancelable = opt_bool(opts_pairs, "cancelable");
     let detail = if is_custom {

@@ -659,6 +659,7 @@ pub(crate) fn execute_document_scripts_with_context(
     doc: &mut Document,
     may_have_scripts: bool,
     external_scripts: &HashMap<String, String>,
+    external_stylesheets: &HashMap<String, String>,
     vp_width: u32,
     vp_height: u32,
     location_href: &str,
@@ -670,6 +671,7 @@ pub(crate) fn execute_document_scripts_with_context(
         doc,
         may_have_scripts,
         external_scripts,
+        external_stylesheets,
         vp_width,
         vp_height,
         location_href,
@@ -686,6 +688,7 @@ pub(crate) fn execute_document_scripts_with_context_and_net(
     doc: &mut Document,
     may_have_scripts: bool,
     external_scripts: &HashMap<String, String>,
+    external_stylesheets: &HashMap<String, String>,
     vp_width: u32,
     vp_height: u32,
     location_href: &str,
@@ -696,6 +699,9 @@ pub(crate) fn execute_document_scripts_with_context_and_net(
     limits: &ResourceLimits,
 ) -> (ScriptContext, Vec<LumenError>) {
     let mut ctx = ScriptContext::new(*limits);
+    if may_have_scripts {
+        ctx.set_external_stylesheets(external_stylesheets);
+    }
     let effective_origin = origin.unwrap_or("local://document");
     ctx.set_origin(effective_origin);
     if let Some(snap) = local_storage {
@@ -731,11 +737,15 @@ pub(crate) fn execute_document_scripts_with_context_and_net(
     let mut external_count = 0usize;
     let mut external_limit_logged = false;
 
-    for source in sources {
+    for (index, source) in sources.into_iter().enumerate() {
+        let script_number = index + 1;
         match source {
             ScriptSource::Inline(code) => {
                 if let Err(err) = ctx.eval_script(doc, &code) {
-                    warnings.push(err);
+                    warnings.push(record_document_script_error(
+                        &err,
+                        format_args!("inline script #{script_number}"),
+                    ));
                 }
             }
             ScriptSource::External(src) => {
@@ -759,7 +769,14 @@ pub(crate) fn execute_document_scripts_with_context_and_net(
                 external_count = next;
                 if let Some(code) = external_scripts.get(&src) {
                     if let Err(err) = ctx.eval_script(doc, code) {
-                        warnings.push(err);
+                        let reference = src.split(['?', '#']).next().unwrap_or_default();
+                        let source_id = fnv1a_64(reference.as_bytes());
+                        warnings.push(record_document_script_error(
+                            &err,
+                            format_args!(
+                                "external script #{script_number} (source {source_id:016x})"
+                            ),
+                        ));
                     }
                 }
             }
@@ -776,6 +793,15 @@ pub(crate) fn execute_document_scripts_with_context_and_net(
         }
     }
     (ctx, warnings)
+}
+
+fn record_document_script_error(error: &LumenError, source: std::fmt::Arguments<'_>) -> LumenError {
+    record(
+        error.tier,
+        error.subsystem,
+        error.code,
+        format!("{source}: {}", error.message),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -986,6 +1012,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
                 &mut html_out.document,
                 may_have_scripts,
                 external_scripts,
+                external_stylesheets,
                 vp_width,
                 vp_height,
                 effective_href,
@@ -1195,6 +1222,69 @@ mod tests {
     use lumen_net::CancellationToken;
     use lumen_raster_cpu::decode_png_basic;
     use lumen_window::{HeadlessWindow, MouseButton, WindowBackend, WindowConfig, WindowEvent};
+
+    #[test]
+    fn document_script_warnings_identify_sources_without_logging_urls_or_code() {
+        let log_scope = ScopedThreadLogDir::new_temp("document_script_sources");
+        let limits = ResourceLimits::strict_for_tests();
+        let html = concat!(
+            "<script>const receiver = {}; receiver.missing();</script>",
+            "<script src='/bundle.js?token=diagnostic-fixture#private-fragment'></script>",
+            "<script>const present = 42; present();</script>",
+            "<script>document.body.id = 'after-errors';</script>",
+        );
+        let mut document = parse_html(html, &limits).unwrap().document;
+        let external_scripts = HashMap::from([(
+            "/bundle.js?token=diagnostic-fixture#private-fragment".to_string(),
+            "const value = undefined; value.hasOwnProperty('private-argument');".to_string(),
+        )]);
+        let (_, warnings) = execute_document_scripts_with_context(
+            &mut document,
+            true,
+            &external_scripts,
+            &HashMap::new(),
+            320,
+            240,
+            "https://example.test/",
+            None,
+            None,
+            &limits,
+        );
+
+        assert_eq!(warnings.len(), 3);
+        assert!(warnings
+            .iter()
+            .all(|warning| warning.code == "SCRIPT_TYPE_ERROR"));
+        assert!(warnings[0].message.starts_with("inline script #1:"));
+        assert!(warnings[0].message.contains("receiver plain object"));
+        assert!(warnings[0]
+            .message
+            .contains("host or prototype property missing"));
+        let source_id = fnv1a_64(b"/bundle.js");
+        assert!(warnings[1]
+            .message
+            .starts_with(&format!("external script #2 (source {source_id:016x}):")));
+        assert!(warnings[1].message.contains("non-object value (undefined)"));
+        assert!(warnings[2].message.starts_with("inline script #3:"));
+        assert!(warnings[2].message.contains("binding type number"));
+        assert!(document.get_element_by_id("after-errors").is_some());
+
+        let log = std::fs::read_to_string(log_scope.path().join("medium.jsonl")).unwrap();
+        for warning in &warnings {
+            assert!(log.contains(&warning.message));
+        }
+        for private_value in [
+            "/bundle.js",
+            "diagnostic-fixture",
+            "private-fragment",
+            "private-argument",
+        ] {
+            assert!(!log.contains(private_value));
+            assert!(warnings
+                .iter()
+                .all(|warning| !warning.message.contains(private_value)));
+        }
+    }
 
     #[test]
     fn fnv1a_64_is_deterministic_and_sensitive_to_changes() {

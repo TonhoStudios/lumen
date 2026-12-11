@@ -582,6 +582,17 @@ impl Document {
 
     /// Appends `child` as the last child of `parent`, updating sibling links and verifying `max_dom_depth`.
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) -> Result<(), LumenError> {
+        self.insert_before(parent, child, None)
+    }
+
+    /// Inserts a child before a sibling, or at the end when no sibling is given.
+    /// Validates the reference, hierarchy and depth before changing any links.
+    pub fn insert_before(
+        &mut self,
+        parent: NodeId,
+        child: NodeId,
+        reference: Option<NodeId>,
+    ) -> Result<(), LumenError> {
         let Some(parent_node) = self.nodes.get(parent.0 as usize) else {
             return Err(lumen_error::record(
                 ErrorTier::Medium,
@@ -599,6 +610,19 @@ impl Document {
             ));
         }
         let parent_depth = parent_node.depth;
+        if let Some(reference) = reference {
+            if self.node(reference).and_then(|node| node.parent) != Some(parent) {
+                return Err(lumen_error::record(
+                    ErrorTier::Medium,
+                    Subsystem::Dom,
+                    "DOM_REFERENCE_NOT_CHILD",
+                    "insertBefore reference is not a child of the requested parent",
+                ));
+            }
+            if reference == child {
+                return Ok(());
+            }
+        }
 
         let Some(child_node) = self.nodes.get(child.0 as usize) else {
             return Err(lumen_error::record(
@@ -682,20 +706,26 @@ impl Document {
 
         self.detach_from_parent(child);
 
-        let old_last = self.nodes[parent.0 as usize].last_child;
-        {
-            let child_mut = &mut self.nodes[child.0 as usize];
-            child_mut.parent = Some(parent);
-            child_mut.prev_sibling = old_last;
-            child_mut.next_sibling = None;
-            child_mut.depth = new_child_depth;
-        }
-        if let Some(prev_id) = old_last {
-            self.nodes[prev_id.0 as usize].next_sibling = Some(child);
+        let previous = match reference {
+            Some(id) => self.nodes[id.0 as usize].prev_sibling,
+            None => self.nodes[parent.0 as usize].last_child,
+        };
+        let node = &mut self.nodes[child.0 as usize];
+        node.parent = Some(parent);
+        node.prev_sibling = previous;
+        node.next_sibling = reference;
+        node.depth = new_child_depth;
+
+        if let Some(id) = previous {
+            self.nodes[id.0 as usize].next_sibling = Some(child);
         } else {
             self.nodes[parent.0 as usize].first_child = Some(child);
         }
-        self.nodes[parent.0 as usize].last_child = Some(child);
+        if let Some(id) = reference {
+            self.nodes[id.0 as usize].prev_sibling = Some(child);
+        } else {
+            self.nodes[parent.0 as usize].last_child = Some(child);
+        }
 
         if self.nodes[child.0 as usize].first_child.is_some() {
             self.update_subtree_depths(child, new_child_depth);

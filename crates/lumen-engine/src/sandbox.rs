@@ -435,6 +435,7 @@ fn render_worker_display_list(
         &mut html_out.document,
         may_have_scripts,
         &empty_ext,
+        &empty_ext,
         vp_width,
         vp_height,
         "local://document/",

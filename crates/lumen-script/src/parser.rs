@@ -1188,6 +1188,11 @@ impl<'a> Parser<'a> {
             TokenKind::LBracket => {
                 let mut items = Vec::new();
                 while !self.at_eof() && !matches!(self.peek(), TokenKind::RBracket) {
+                    if matches!(self.peek(), TokenKind::Comma) {
+                        self.advance();
+                        items.push(ArrayItem::Hole);
+                        continue;
+                    }
                     if matches!(self.peek(), TokenKind::DotDotDot) {
                         self.advance();
                         items.push(ArrayItem::Spread(self.parse_assignment()?));

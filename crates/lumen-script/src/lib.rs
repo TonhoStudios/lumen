@@ -8,10 +8,13 @@
 
 mod ast;
 mod background_fetch;
+mod computed_style;
 mod dom_api;
 mod lexer;
+mod object;
 mod parser;
 mod regex_lite;
+mod scope;
 mod vm;
 
 use lumen_dom::Document;
@@ -81,6 +84,93 @@ mod tests {
         doc.append_child(body, container).unwrap();
         doc.append_child(body, btn).unwrap();
         doc
+    }
+
+    #[test]
+    fn mutations_follow_shared_plain_objects_across_functions() {
+        let _log_scope = ScopedThreadLogDir::new_temp("shared_script_objects");
+        let limits = ResourceLimits::default();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let value = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+            const registry = {};
+            (function(scope) {
+                scope.register = function(value) { this.registered = value; };
+                scope = { registered: 99 };
+            })(registry);
+
+            const alias = registry;
+            alias.register(42);
+            (function(scope) {
+                scope["extra"] = true;
+                scope.container = JSON.parse('{"nested":{"value":7}}');
+            })(registry);
+            const nestedAlias = [registry.container.nested][0];
+            nestedAlias.value += 1;
+            const before = Object.keys(registry).join(",");
+            Object.defineProperty(alias, "defined", {value: 5});
+            const assigned = Object.assign(alias, {copied: 4});
+            delete assigned["extra"];
+            delete alias.defined;
+            const {...snapshot} = assigned;
+            const descriptor = Object.getOwnPropertyDescriptor(registry, "copied");
+            const returned = (function() { return registry; })();
+            registry === alias && registry === assigned && registry === returned
+                && registry !== snapshot && registry !== {}
+                && registry instanceof Object
+                && before === "register,registered,extra,container"
+                && registry.registered === 42 && registry.copied === 4
+                && descriptor.value === 4
+                && !( "extra" in registry ) && !registry.hasOwnProperty("defined")
+                && Object.prototype.hasOwnProperty.call(registry, "registered")
+                && JSON.stringify(snapshot.container) === '{"nested":{"value":8}}';
+        "#,
+            )
+            .expect("object aliases see writes and deletes");
+        assert_eq!(value, ScriptValue::Bool(true));
+    }
+
+    #[test]
+    fn shared_objects_keep_history_snapshots_independent_and_bounded() {
+        let _log_scope = ScopedThreadLogDir::new_temp("shared_object_history");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        ctx.set_location_href("https://example.test/");
+        let value = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+            const state = { nested: { value: 1 } };
+            history.replaceState(state, "", "/snapshot");
+            state.nested.value = 2;
+            history.state.nested.value;
+        "#,
+            )
+            .expect("history copies shared plain objects");
+        assert_eq!(value, ScriptValue::Number(1.0));
+
+        let error = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+            const cycle = {};
+            cycle.self = cycle;
+            history.replaceState(cycle, "", "/circular");
+        "#,
+            )
+            .expect_err("history does not recurse unboundedly");
+        assert_eq!(error.code, LimitKind::JsonDepth.as_str());
+        assert_eq!(ctx.location_href(), "https://example.test/snapshot");
+        assert_eq!(
+            ctx.eval_script(&mut doc, "JSON.stringify(cycle)")
+                .unwrap_err()
+                .code,
+            LimitKind::JsonDepth.as_str()
+        );
     }
 
     #[test]
@@ -2289,6 +2379,337 @@ mod tests {
             "unexpected error message: {}",
             err.message
         );
+    }
+
+    #[test]
+    fn closures_keep_live_bindings_from_their_declaration_scope() {
+        let _log_scope = ScopedThreadLogDir::new_temp("script_lexical_bindings");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let result = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+                function makeRegistry() {
+                    var table = {};
+                    var count = 0;
+                    return {
+                        add: function(key) {
+                            table[key] = table[key] || [];
+                            table[key].push(++count);
+                            return table[key].length;
+                        },
+                        count: function() { return count; }
+                    };
+                }
+                const first = makeRegistry();
+                const second = makeRegistry();
+                const shadowed = (function(table, count) {
+                    return first.add("opacity") === 1
+                        && first.add("opacity") === 2
+                        && first.count() === 2
+                        && typeof table === "function" && count === 99;
+                })(function() {}, 99);
+                shadowed && second.count() === 0
+                    && second.add("opacity") === 1 && first.count() === 2;
+            "#,
+            )
+            .expect("closures only read and write their lexical environments");
+        assert_eq!(result, ScriptValue::Bool(true));
+    }
+
+    #[test]
+    fn array_methods_update_nested_receivers_without_reevaluating_their_paths() {
+        let _log_scope = ScopedThreadLogDir::new_temp("script_array_method_receiver");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let result = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+                const table = { group: { nested: [[], []], direct: [] } };
+                var reads = 0;
+                var index = 0;
+                function getTable() { reads++; return table; }
+                function arg() { return reads * 10 + index; }
+                getTable().group.nested[index++].push(arg());
+                table.group.direct.push(22);
+                reads === 1 && index === 1
+                    && table.group.nested[0].length === 1
+                    && table.group.nested[0][0] === 11
+                    && table.group.nested[1].length === 0
+                    && table.group.direct[0] === 22;
+            "#,
+            )
+            .expect("mutations go back to the evaluated array receiver");
+        assert_eq!(result, ScriptValue::Bool(true));
+    }
+
+    #[test]
+    fn array_literal_elisions_preserve_length_and_absent_indices() {
+        let _log_scope = ScopedThreadLogDir::new_temp("script_array_elisions");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let result = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+            const list = [, 4, , undefined,];
+            let visits = 0;
+            const mapped = list.map(function(value, index) { visits++; return index; });
+            const spread = [...list];
+            const read = new Array(2);
+            list.length === 4 && list[0] === undefined && !(0 in list)
+                && !list.hasOwnProperty(2) && list.hasOwnProperty(3)
+                && Object.keys(list).join(",") === "1,3"
+                && visits === 2 && mapped.length === 4 && !(0 in mapped) && mapped[3] === 3
+                && 0 in spread && list.indexOf(undefined) === 3 && list.includes(undefined)
+                && list.findIndex(function(value) { return value === undefined; }) === 0
+                && list.join(",") === ",4,," && JSON.stringify(list) === "[null,4,null,null]"
+                && read.length === 2 && !(0 in read) && [1,].length === 1;
+        "#,
+            )
+            .expect("array holes are absent indices, not explicit undefined items");
+        assert_eq!(result, ScriptValue::Bool(true));
+    }
+
+    #[test]
+    fn global_numeric_checks_can_be_extracted_and_coerce_primitive_values() {
+        let _log_scope = ScopedThreadLogDir::new_temp("script_global_is_nan");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let result = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+            const check = window.isNaN;
+            check === isNaN && check() && check("invalid") && check(undefined)
+                && !check("123") && !check("") && !check(true) && !check(null) && !check([])
+                && check([2, 3]) && isFinite === window.isFinite && isFinite("4")
+                && !isFinite("Infinity") && !isFinite("invalid") && !isFinite();
+        "#,
+            )
+            .expect("global numeric coercion is callable");
+        assert_eq!(result, ScriptValue::Bool(true));
+    }
+
+    #[test]
+    fn get_computed_style_and_dom_contains_are_callable_functions() {
+        let _log_scope = ScopedThreadLogDir::new_temp("computed_style_script");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        ctx.set_external_stylesheets(&std::collections::HashMap::from([(
+            "/fixture.css".to_owned(),
+            ".test-style { opacity: 0.25; color: red; }".to_owned(),
+        )]));
+        let result = ctx.eval_script(&mut doc, r#"
+            const target = document.getElementById("hero");
+            document.body.innerHTML = '<link rel="stylesheet" href="/fixture.css"><div id="styled" class="test-style"></div>';
+            const el = document.getElementById("styled");
+            const contains = document.contains.bind(document);
+            const style = getComputedStyle(el);
+            el.style.setProperty("opacity", "0.7");
+            contains(el) && !contains(target) && window.getComputedStyle === getComputedStyle
+                && style.color === "rgb(255, 0, 0)" && style.getPropertyValue("opacity") === "0.25"
+                && window.getComputedStyle(el).opacity === "0.7";
+        "#).expect("computed styles use the cascade and refresh when the DOM changes");
+        assert_eq!(result, ScriptValue::Bool(true));
+    }
+
+    #[test]
+    fn array_methods_are_callable_values_with_an_explicit_receiver() {
+        let _log_scope = ScopedThreadLogDir::new_temp("script_array_methods_as_values");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let result = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+            const lists = { group: [[1], []] };
+            let index = 0;
+            const append = lists.group[0].push;
+            const length = append.apply(lists.group[index++], [2, 3]);
+            const another = Array.prototype.push.call(lists.group[1], 4);
+            const slice = Array.prototype.slice;
+            length === 3 && another === 1 && index === 1
+                && lists.group[0].join(",") === "1,2,3" && lists.group[1][0] === 4
+                && slice.call(lists.group[0], 1).join(",") === "2,3";
+        "#,
+            )
+            .expect("array calls update the explicit receiver and evaluate its path only once");
+        assert_eq!(result, ScriptValue::Bool(true));
+    }
+
+    #[test]
+    fn insert_before_updates_sibling_links_and_can_delegate_through_node_prototype() {
+        let _log_scope = ScopedThreadLogDir::new_temp("script_insert_before");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let result = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+            const parent = document.getElementById("box");
+            const first = document.createElement("i");
+            const second = document.createElement("b");
+            const third = document.createElement("em");
+            parent.appendChild(first);
+            parent.appendChild(second);
+            const original = Node.prototype.insertBefore;
+            Element.prototype.insertBefore = function(child, reference) {
+                return original.call(this, child, reference);
+            };
+            parent.insertBefore(third, second);
+            parent.insertBefore(first, null);
+            const same = parent.insertBefore(third, third) === third;
+            same && parent.children.length === 3
+                && parent.children[0] === third && parent.children[1] === second
+                && parent.children[2] === first;
+        "#,
+            )
+            .expect("DOM order and node receiver survive a prototype wrapper");
+        assert_eq!(result, ScriptValue::Bool(true));
+        let error = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+            parent.insertBefore(first, document.getElementById("hero"));
+        "#,
+            )
+            .expect_err("an unrelated reference cannot change the tree");
+        assert_eq!(error.code, "DOM_REFERENCE_NOT_CHILD");
+        assert_eq!(
+            ctx.eval_script(&mut doc, "parent.children[2] === first")
+                .unwrap(),
+            ScriptValue::Bool(true)
+        );
+    }
+
+    #[test]
+    fn dom_nodes_keep_script_properties_and_use_their_dom_prototypes() {
+        let _log_scope = ScopedThreadLogDir::new_temp("script_dom_properties");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let result = ctx.eval_script(&mut doc, r#"
+            const first = document.getElementById("hero");
+            const alias = document.getElementById("hero");
+            const second = document.createElement("div");
+            first._queue = [];
+            alias["_queue"].push(2);
+            function install(ctor, value) {
+                const prototype = ctor.prototype;
+                if (!prototype.hasOwnProperty("tagged")) {
+                    Object.defineProperty(prototype, "tagged", {value: function() { return value; }});
+                }
+            }
+            install(Document, "doc");
+            install(DocumentFragment, "fragment");
+            install(CharacterData, "text");
+            install(Element, "element");
+            install(Element, "unexpected override");
+            Node.prototype.marker = function() { return "node"; };
+            const fragment = document.createDocumentFragment();
+            const text = document.createTextNode("test");
+            first._queue[0] === 2 && second._queue === undefined
+                && document.tagged() === "doc" && fragment.tagged() === "fragment"
+                && text.tagged() === "text" && first.tagged() === "element" && first.marker() === "node";
+        "#).expect("nodes share their own script properties and inherit the correct prototypes");
+        assert_eq!(result, ScriptValue::Bool(true));
+    }
+
+    #[test]
+    fn functions_keep_properties_and_methods_through_aliases() {
+        let _log_scope = ScopedThreadLogDir::new_temp("script_function_properties");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let result = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+            function effect(value) { return value + 1; }
+            const target = document.createElement("div");
+            (function(callback) {
+                callback._target = target;
+                callback["steps"] = [];
+                callback.steps.push(3);
+                callback.size = function() { return this.steps.length; };
+                Object.defineProperty(callback, "label", {value: "f"});
+            })(effect);
+            const alias = effect;
+            alias(4) === 5 && alias["_target"] === target
+                && alias.steps[0] === 3 && alias.size() === 1
+                && alias.label === "f" && alias.hasOwnProperty("_target");
+        "#,
+            )
+            .expect("a function is callable and retains its own stored properties");
+        assert_eq!(result, ScriptValue::Bool(true));
+    }
+
+    #[test]
+    fn math_methods_can_be_extracted_and_called_as_functions() {
+        let _log_scope = ScopedThreadLogDir::new_temp("script_math_functions");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let result = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+                const abs = Math.abs;
+                const maximum = window.Math["max"];
+                const {floor} = Math;
+                abs === window.Math.abs && abs(-3) === 3
+                    && abs.call(Math, -4) === 4 && maximum.apply(null, [2, 8]) === 8
+                    && floor(4.9) === 4 && Math.sqrt(9) === 3
+                    && typeof Math.nonexistent === "undefined";
+            "#,
+            )
+            .expect("Math methods are readable function values");
+        assert_eq!(result, ScriptValue::Bool(true));
+    }
+
+    #[test]
+    fn dom_elements_resolve_methods_installed_on_element_prototype() {
+        let _log_scope = ScopedThreadLogDir::new_temp("script_element_prototype");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let result = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+                const element = document.createElement("div");
+                const before = typeof element.collect;
+                window.Element.prototype.collect = function(items) {
+                    this.id = "updated";
+                    return items.length;
+                };
+                const callback = element["collect"];
+                const initial = element.collect([1, 2]);
+                const original = Element.prototype.collect;
+                Element.prototype.collect = function(items) {
+                    return original.call(this, items) + 3;
+                };
+                const after = element.collect([1]);
+                const parent = document.createElement("section");
+                parent.appendChild(element);
+                before === "undefined" && typeof callback === "function"
+                    && initial === 2 && after === 4 && element.id === "updated"
+                    && parent.contains(element)
+                    && Object.prototype.collect === undefined;
+            "#,
+            )
+            .expect("method lookup follows the element prototype and binds the DOM receiver");
+        assert_eq!(result, ScriptValue::Bool(true));
     }
 
     #[test]
