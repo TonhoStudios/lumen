@@ -484,6 +484,9 @@ pub(crate) fn host_object_identity_eq(
             host_usize_field(left, "__lumen_promise_id")
                 == host_usize_field(right, "__lumen_promise_id")
         }
+        "fn_prototype" => {
+            host_usize_field(left, "__lumen_fn_id") == host_usize_field(right, "__lumen_fn_id")
+        }
         "instance" => {
             host_usize_field(left, "__lumen_instance_id")
                 == host_usize_field(right, "__lumen_instance_id")
@@ -902,6 +905,7 @@ pub(crate) fn call_element_method(
             }
             Ok(ScriptValue::Undefined)
         }
+        "removeEventListener" => Ok(ScriptValue::Undefined),
         "getBoundingClientRect" => {
             let (x, y, w, h) = doc.layout_rect_or_estimate(node_id);
             let x = f64::from(x);
@@ -940,7 +944,7 @@ pub(crate) fn get_host_object_property(
     };
     match tag {
         "window" => match prop {
-            "window" | "self" => Ok(Some(make_window_object())),
+            "window" | "self" | "globalThis" | "top" | "parent" => Ok(Some(make_window_object())),
             "document" => Ok(Some(make_document_object())),
             "location" => Ok(Some(make_location_object())),
             "history" => Ok(Some(make_history_object())),
@@ -1058,6 +1062,12 @@ pub(crate) fn get_host_object_property(
             "cookie" => Ok(Some(ScriptValue::String(ctx.read_cookie()))),
             _ => Ok(None),
         },
+        "fn_prototype" => {
+            let Some(fn_id) = host_usize_field(pairs, "__lumen_fn_id") else {
+                return Ok(Some(ScriptValue::Undefined));
+            };
+            Ok(Some(ctx.fn_prototype_property(fn_id, prop)))
+        }
         "instance" => {
             let Some(inst_id) = host_usize_field(pairs, "__lumen_instance_id") else {
                 return Ok(Some(ScriptValue::Undefined));
@@ -1255,6 +1265,15 @@ pub(crate) fn set_host_object_property(
         }
         "history" | "url_search_params" | "mutation_observer" | "map" | "set"
         | "abort_controller" | "abort_signal" | "script_event" => Ok(true),
+        "fn_prototype" => {
+            if prop.starts_with("__lumen_") {
+                return Ok(true);
+            }
+            if let Some(fn_id) = host_usize_field(pairs, "__lumen_fn_id") {
+                ctx.set_fn_prototype_property(fn_id, prop.to_string(), val)?;
+            }
+            Ok(true)
+        }
         "instance" => {
             if prop.starts_with("__lumen_") {
                 return Ok(true);
@@ -1413,6 +1432,37 @@ pub(crate) fn call_host_object_method(
             let res = call_mutation_observer_method(ctx, doc, obs_id, method, &args)?;
             Ok(Some(res))
         }
+        "window" => match method {
+            "addEventListener" => {
+                let event_type = args
+                    .first()
+                    .map(ScriptValue::to_js_string)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if let Some(ScriptValue::Function(fn_id)) = args.get(1) {
+                    if !event_type.is_empty() {
+                        ctx.register_listener(doc.root(), event_type, *fn_id);
+                    }
+                }
+                Ok(Some(ScriptValue::Undefined))
+            }
+            "removeEventListener" | "scrollTo" | "scrollBy" | "postMessage" | "focus" | "blur" => {
+                Ok(Some(ScriptValue::Undefined))
+            }
+            "dispatchEvent" => Ok(Some(ScriptValue::Bool(true))),
+            "matchMedia" => {
+                let query = args
+                    .first()
+                    .map(ScriptValue::to_js_string)
+                    .unwrap_or_default();
+                Ok(Some(ScriptValue::Object(vec![
+                    ("matches".to_string(), ScriptValue::Bool(false)),
+                    ("media".to_string(), ScriptValue::String(query)),
+                ])))
+            }
+            "getComputedStyle" => Ok(Some(ScriptValue::Object(Vec::new()))),
+            _ => Ok(None),
+        },
         "document" => {
             let val = call_document_method(ctx, doc, method, args)?;
             Ok(Some(val))
@@ -1722,6 +1772,42 @@ fn call_document_method(
             ctx.mark_dom_mutated();
             Ok(ScriptValue::Element(id))
         }
+        "createElementNS" => {
+            let tag = args
+                .get(1)
+                .map(ScriptValue::to_js_string)
+                .unwrap_or_else(|| "div".to_string());
+            let tag_lower = tag.to_ascii_lowercase();
+            let id = doc.create_element(&tag_lower, &[])?;
+            ctx.mark_dom_mutated();
+            Ok(ScriptValue::Element(id))
+        }
+        "getElementsByClassName" => {
+            let cls = args
+                .first()
+                .map(ScriptValue::to_js_string)
+                .unwrap_or_default();
+            let nodes: Vec<ScriptValue> = if cls.is_empty() {
+                Vec::new()
+            } else {
+                let sel = format!(".{cls}");
+                query_selector_matches(doc, &sel, ctx.limits(), false)?
+                    .into_iter()
+                    .map(ScriptValue::Element)
+                    .collect()
+            };
+            Ok(ScriptValue::Array(nodes))
+        }
+        "importNode" | "adoptNode" => Ok(args.first().cloned().unwrap_or(ScriptValue::Null)),
+        "createEvent" => Ok(ScriptValue::Object(vec![
+            (
+                "__lumen_kind".to_string(),
+                ScriptValue::String("legacy_event".to_string()),
+            ),
+            ("type".to_string(), ScriptValue::String(String::new())),
+            ("bubbles".to_string(), ScriptValue::Bool(false)),
+            ("cancelable".to_string(), ScriptValue::Bool(false)),
+        ])),
         "createTextNode" => {
             let text = args
                 .first()
@@ -1731,6 +1817,29 @@ fn call_document_method(
             ctx.mark_dom_mutated();
             Ok(ScriptValue::Element(id))
         }
+        "createComment" => {
+            let id = doc.create_text("")?;
+            Ok(ScriptValue::Element(id))
+        }
+        "createDocumentFragment" => {
+            let id = doc.create_element("div", &[])?;
+            Ok(ScriptValue::Element(id))
+        }
+        "addEventListener" => {
+            let event_type = args
+                .first()
+                .map(ScriptValue::to_js_string)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if let Some(ScriptValue::Function(fn_id)) = args.get(1) {
+                if !event_type.is_empty() {
+                    ctx.register_listener(doc.root(), event_type, *fn_id);
+                }
+            }
+            Ok(ScriptValue::Undefined)
+        }
+        "removeEventListener" => Ok(ScriptValue::Undefined),
+        "hasFocus" => Ok(ScriptValue::Bool(true)),
         _ => Err(record(
             ErrorTier::Medium,
             Subsystem::Script,
@@ -2473,7 +2582,9 @@ fn stringify_json_rec(
                 out.push('{');
                 let mut wrote = false;
                 for (k, v) in pairs {
-                    if matches!(v, ScriptValue::Undefined | ScriptValue::Function(_)) {
+                    if k.starts_with("__lumen_")
+                        || matches!(v, ScriptValue::Undefined | ScriptValue::Function(_))
+                    {
                         continue;
                     }
                     if wrote {
@@ -3414,6 +3525,22 @@ fn call_url_search_params_method(
     }
 }
 
+fn strip_internal_obj_ids(val: ScriptValue) -> ScriptValue {
+    match val {
+        ScriptValue::Object(pairs) => ScriptValue::Object(
+            pairs
+                .into_iter()
+                .filter(|(k, _)| k != "__lumen_obj_id")
+                .map(|(k, v)| (k, strip_internal_obj_ids(v)))
+                .collect(),
+        ),
+        ScriptValue::Array(items) => {
+            ScriptValue::Array(items.into_iter().map(strip_internal_obj_ids).collect())
+        }
+        other => other,
+    }
+}
+
 fn resolve_history_url(
     ctx: &ScriptContext,
     url_arg: Option<&ScriptValue>,
@@ -3454,7 +3581,7 @@ fn call_history_method(
         "pushState" => {
             let state = match args.first() {
                 None | Some(ScriptValue::Undefined) => ScriptValue::Null,
-                Some(v) => v.clone(),
+                Some(v) => strip_internal_obj_ids(v.clone()),
             };
             let next_url = resolve_history_url(ctx, args.get(2))?;
             ctx.push_history_state(state, next_url)?;
@@ -3463,7 +3590,7 @@ fn call_history_method(
         "replaceState" => {
             let state = match args.first() {
                 None | Some(ScriptValue::Undefined) => ScriptValue::Null,
-                Some(v) => v.clone(),
+                Some(v) => strip_internal_obj_ids(v.clone()),
             };
             let next_url = resolve_history_url(ctx, args.get(2))?;
             ctx.replace_history_state(state, next_url)?;

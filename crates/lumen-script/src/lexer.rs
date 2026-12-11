@@ -10,6 +10,7 @@ use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 pub(crate) enum TokenKind {
     Number(f64),
     Str(String),
+    Regex(String, String),
     Ident(String),
 
     Let,
@@ -19,9 +20,12 @@ pub(crate) enum TokenKind {
     Return,
     If,
     Else,
+    Do,
     While,
     For,
     Of,
+    In,
+    Instanceof,
     Break,
     Continue,
     True,
@@ -29,6 +33,8 @@ pub(crate) enum TokenKind {
     Null,
     Undefined,
     Typeof,
+    Void,
+    Delete,
     New,
     Try,
     Catch,
@@ -36,6 +42,7 @@ pub(crate) enum TokenKind {
     Throw,
     Async,
     Await,
+    Yield,
     Switch,
     Case,
     Default,
@@ -56,12 +63,27 @@ pub(crate) enum TokenKind {
     Semicolon,
     Colon,
     Question,
+    QuestionDot,
+    QuestionQuestion,
     Arrow,
 
     Assign,
     PlusAssign,
     MinusAssign,
     StarAssign,
+    StarStar,
+    StarStarAssign,
+    SlashAssign,
+    PercentAssign,
+    AmpAssign,
+    PipeAssign,
+    CaretAssign,
+    ShlAssign,
+    ShrAssign,
+    UShrAssign,
+    AndAssign,
+    OrAssign,
+    NullishAssign,
     EqEq,
     EqEqEq,
     BangEq,
@@ -70,6 +92,13 @@ pub(crate) enum TokenKind {
     Le,
     Gt,
     Ge,
+    Shl,
+    Shr,
+    UShr,
+    Amp,
+    Pipe,
+    Caret,
+    Tilde,
     AndAnd,
     OrOr,
     Bang,
@@ -163,7 +192,9 @@ impl<'a> Lexer<'a> {
                 continue;
             }
 
-            if b.is_ascii_digit() {
+            if b.is_ascii_digit()
+                || (b == b'.' && self.bytes.get(self.pos + 1).is_some_and(u8::is_ascii_digit))
+            {
                 let num = self.scan_number()?;
                 out.push(Token {
                     kind: TokenKind::Number(num),
@@ -172,10 +203,23 @@ impl<'a> Lexer<'a> {
                 continue;
             }
 
-            if is_ident_start(b) {
-                let ident = self.scan_ident();
-                let kind = keyword_or_ident(ident);
+            if is_ident_start(b) || (b == b'\\' && self.bytes.get(self.pos + 1) == Some(&b'u')) {
+                let ident = self.scan_ident_owned();
+                let kind = keyword_or_ident(&ident);
                 out.push(Token { kind, offset });
+                continue;
+            }
+
+            if b == b'/'
+                && !self.bytes[self.pos..].starts_with(b"//")
+                && !self.bytes[self.pos..].starts_with(b"/*")
+                && can_start_regex(out)
+            {
+                let (pattern, flags) = self.scan_regex_literal()?;
+                out.push(Token {
+                    kind: TokenKind::Regex(pattern, flags),
+                    offset,
+                });
                 continue;
             }
 
@@ -425,6 +469,41 @@ impl<'a> Lexer<'a> {
             return Ok(val as f64);
         }
 
+        if self.src[self.pos..].starts_with("0b") || self.src[self.pos..].starts_with("0B") {
+            self.pos += 2;
+            let bin_start = self.pos;
+            while self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'0' | b'1') {
+                self.pos += 1;
+            }
+            let bin_str = &self.src[bin_start..self.pos];
+            let val = u64::from_str_radix(bin_str, 2).map_err(|_| {
+                record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_SYNTAX_ERROR",
+                    format!("invalid binary literal '0b{bin_str}'"),
+                )
+            })?;
+            return Ok(val as f64);
+        }
+        if self.src[self.pos..].starts_with("0o") || self.src[self.pos..].starts_with("0O") {
+            self.pos += 2;
+            let oct_start = self.pos;
+            while self.pos < self.bytes.len() && (b'0'..=b'7').contains(&self.bytes[self.pos]) {
+                self.pos += 1;
+            }
+            let oct_str = &self.src[oct_start..self.pos];
+            let val = u64::from_str_radix(oct_str, 8).map_err(|_| {
+                record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_SYNTAX_ERROR",
+                    format!("invalid octal literal '0o{oct_str}'"),
+                )
+            })?;
+            return Ok(val as f64);
+        }
+
         while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
             self.pos += 1;
         }
@@ -435,6 +514,20 @@ impl<'a> Lexer<'a> {
             self.pos += 1;
             while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
                 self.pos += 1;
+            }
+        }
+        if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'e' | b'E') {
+            let exp_pos = self.pos;
+            self.pos += 1;
+            if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'+' | b'-') {
+                self.pos += 1;
+            }
+            let digits_start = self.pos;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+            if self.pos == digits_start {
+                self.pos = exp_pos;
             }
         }
         let raw = &self.src[start..self.pos];
@@ -448,23 +541,128 @@ impl<'a> Lexer<'a> {
         })
     }
 
-    fn scan_ident(&mut self) -> &'a str {
-        let start = self.pos;
-        self.pos += 1;
-        while self.pos < self.bytes.len() && is_ident_continue(self.bytes[self.pos]) {
-            self.pos += 1;
+    fn scan_ident_owned(&mut self) -> String {
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'\\' && self.bytes.get(self.pos + 1) == Some(&b'u') {
+                self.pos += 2;
+                if self.pos < self.bytes.len() && self.bytes[self.pos] == b'{' {
+                    self.pos += 1;
+                    let hex_start = self.pos;
+                    while self.pos < self.bytes.len() && self.bytes[self.pos] != b'}' {
+                        self.pos += 1;
+                    }
+                    let hex = &self.src[hex_start..self.pos];
+                    if self.pos < self.bytes.len() {
+                        self.pos += 1; // '}'
+                    }
+                    if let Ok(code) = u32::from_str_radix(hex, 16) {
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                        }
+                    }
+                } else if self.pos + 4 <= self.bytes.len() {
+                    let hex = &self.src[self.pos..self.pos + 4];
+                    if let Ok(code) = u32::from_str_radix(hex, 16) {
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                            self.pos += 4;
+                            continue;
+                        }
+                    }
+                    out.push('u');
+                }
+            } else if is_ident_continue(b) {
+                out.push(b as char);
+                self.pos += 1;
+            } else {
+                break;
+            }
         }
-        &self.src[start..self.pos]
+        out
+    }
+
+    fn scan_regex_literal(&mut self) -> Result<(String, String), LumenError> {
+        let start_offset = self.pos;
+        self.pos += 1; // opening '/'
+        let mut pattern = String::new();
+        let mut in_class = false;
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'\n' || b == b'\r' {
+                return Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_SYNTAX_ERROR",
+                    format!("unterminated regular expression at offset {start_offset}"),
+                ));
+            }
+            if b == b'\\' {
+                pattern.push('\\');
+                self.pos += 1;
+                if self.pos < self.bytes.len() {
+                    pattern.push(self.next_char());
+                }
+                continue;
+            }
+            if b == b'[' {
+                in_class = true;
+                pattern.push('[');
+                self.pos += 1;
+                continue;
+            }
+            if b == b']' && in_class {
+                in_class = false;
+                pattern.push(']');
+                self.pos += 1;
+                continue;
+            }
+            if b == b'/' && !in_class {
+                self.pos += 1; // closing '/'
+                let mut flags = String::new();
+                while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_alphabetic() {
+                    flags.push(self.bytes[self.pos] as char);
+                    self.pos += 1;
+                }
+                return Ok((pattern, flags));
+            }
+            pattern.push(self.next_char());
+        }
+        Err(record(
+            ErrorTier::Medium,
+            Subsystem::Script,
+            "SCRIPT_SYNTAX_ERROR",
+            format!("unterminated regular expression at offset {start_offset}"),
+        ))
     }
 
     fn scan_punct(&mut self) -> Option<TokenKind> {
         let rest = &self.bytes[self.pos..];
-        let (len, kind) = if rest.starts_with(b"...") {
+        let (len, kind) = if rest.starts_with(b">>>=") {
+            (4, TokenKind::UShrAssign)
+        } else if rest.starts_with(b"...") {
             (3, TokenKind::DotDotDot)
         } else if rest.starts_with(b"===") {
             (3, TokenKind::EqEqEq)
         } else if rest.starts_with(b"!==") {
             (3, TokenKind::BangEqEq)
+        } else if rest.starts_with(b">>>") {
+            (3, TokenKind::UShr)
+        } else if rest.starts_with(b"<<=") {
+            (3, TokenKind::ShlAssign)
+        } else if rest.starts_with(b">>=") {
+            (3, TokenKind::ShrAssign)
+        } else if rest.starts_with(b"&&=") {
+            (3, TokenKind::AndAssign)
+        } else if rest.starts_with(b"||=") {
+            (3, TokenKind::OrAssign)
+        } else if rest.starts_with(b"??=") {
+            (3, TokenKind::NullishAssign)
+        } else if rest.starts_with(b"??") {
+            (2, TokenKind::QuestionQuestion)
+        } else if rest.starts_with(b"?.") && rest.get(2).is_none_or(|b| !b.is_ascii_digit()) {
+            (2, TokenKind::QuestionDot)
         } else if rest.starts_with(b"==") {
             (2, TokenKind::EqEq)
         } else if rest.starts_with(b"!=") {
@@ -473,6 +671,10 @@ impl<'a> Lexer<'a> {
             (2, TokenKind::Le)
         } else if rest.starts_with(b">=") {
             (2, TokenKind::Ge)
+        } else if rest.starts_with(b"<<") {
+            (2, TokenKind::Shl)
+        } else if rest.starts_with(b">>") {
+            (2, TokenKind::Shr)
         } else if rest.starts_with(b"&&") {
             (2, TokenKind::AndAnd)
         } else if rest.starts_with(b"||") {
@@ -487,8 +689,22 @@ impl<'a> Lexer<'a> {
             (2, TokenKind::PlusAssign)
         } else if rest.starts_with(b"-=") {
             (2, TokenKind::MinusAssign)
+        } else if rest.starts_with(b"**=") {
+            (3, TokenKind::StarStarAssign)
+        } else if rest.starts_with(b"**") {
+            (2, TokenKind::StarStar)
         } else if rest.starts_with(b"*=") {
             (2, TokenKind::StarAssign)
+        } else if rest.starts_with(b"/=") {
+            (2, TokenKind::SlashAssign)
+        } else if rest.starts_with(b"%=") {
+            (2, TokenKind::PercentAssign)
+        } else if rest.starts_with(b"&=") {
+            (2, TokenKind::AmpAssign)
+        } else if rest.starts_with(b"|=") {
+            (2, TokenKind::PipeAssign)
+        } else if rest.starts_with(b"^=") {
+            (2, TokenKind::CaretAssign)
         } else {
             let k = match rest[0] {
                 b'(' => TokenKind::LParen,
@@ -505,6 +721,10 @@ impl<'a> Lexer<'a> {
                 b'=' => TokenKind::Assign,
                 b'<' => TokenKind::Lt,
                 b'>' => TokenKind::Gt,
+                b'&' => TokenKind::Amp,
+                b'|' => TokenKind::Pipe,
+                b'^' => TokenKind::Caret,
+                b'~' => TokenKind::Tilde,
                 b'!' => TokenKind::Bang,
                 b'+' => TokenKind::Plus,
                 b'-' => TokenKind::Minus,
@@ -526,6 +746,48 @@ impl<'a> Lexer<'a> {
     }
 }
 
+fn can_start_regex(tokens: &[Token]) -> bool {
+    let Some(prev) = tokens.last() else {
+        return true;
+    };
+    if matches!(prev.kind, TokenKind::RParen) {
+        // After `if (...)`, `while (...)`, or `for (...)`, `/` starts a RegExp literal.
+        let mut depth = 0usize;
+        for idx in (0..tokens.len()).rev() {
+            match tokens[idx].kind {
+                TokenKind::RParen => depth += 1,
+                TokenKind::LParen => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return idx > 0
+                            && matches!(
+                                tokens[idx - 1].kind,
+                                TokenKind::If | TokenKind::While | TokenKind::For
+                            );
+                    }
+                }
+                _ => {}
+            }
+        }
+        return false;
+    }
+    !matches!(
+        prev.kind,
+        TokenKind::Ident(_)
+            | TokenKind::Number(_)
+            | TokenKind::Str(_)
+            | TokenKind::Regex(_, _)
+            | TokenKind::RBracket
+            | TokenKind::True
+            | TokenKind::False
+            | TokenKind::Null
+            | TokenKind::Undefined
+            | TokenKind::This
+            | TokenKind::PlusPlus
+            | TokenKind::MinusMinus
+    )
+}
+
 fn is_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || matches!(b, b'_' | b'$')
 }
@@ -543,9 +805,12 @@ fn keyword_or_ident(raw: &str) -> TokenKind {
         "return" => TokenKind::Return,
         "if" => TokenKind::If,
         "else" => TokenKind::Else,
+        "do" => TokenKind::Do,
         "while" => TokenKind::While,
         "for" => TokenKind::For,
         "of" => TokenKind::Of,
+        "in" => TokenKind::In,
+        "instanceof" => TokenKind::Instanceof,
         "break" => TokenKind::Break,
         "continue" => TokenKind::Continue,
         "true" => TokenKind::True,
@@ -553,6 +818,8 @@ fn keyword_or_ident(raw: &str) -> TokenKind {
         "null" => TokenKind::Null,
         "undefined" => TokenKind::Undefined,
         "typeof" => TokenKind::Typeof,
+        "void" => TokenKind::Void,
+        "delete" => TokenKind::Delete,
         "new" => TokenKind::New,
         "try" => TokenKind::Try,
         "catch" => TokenKind::Catch,
@@ -560,6 +827,7 @@ fn keyword_or_ident(raw: &str) -> TokenKind {
         "throw" => TokenKind::Throw,
         "async" => TokenKind::Async,
         "await" => TokenKind::Await,
+        "yield" => TokenKind::Yield,
         "switch" => TokenKind::Switch,
         "case" => TokenKind::Case,
         "default" => TokenKind::Default,
