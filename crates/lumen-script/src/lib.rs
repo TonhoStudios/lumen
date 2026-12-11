@@ -11,6 +11,7 @@ mod background_fetch;
 mod dom_api;
 mod lexer;
 mod parser;
+mod regex_lite;
 mod vm;
 
 use lumen_dom::Document;
@@ -2018,5 +2019,439 @@ mod tests {
             .expect("cookie limit errors must be logged in medium.jsonl");
         assert!(medium_log.contains("COOKIES_PER_ORIGIN"));
         assert!(medium_log.contains("COOKIE_BYTES"));
+    }
+
+    #[test]
+    fn supports_for_in_bitwise_operators_and_regex_literals() {
+        let _log_scope = ScopedThreadLogDir::new_temp("script_for_in_bitwise_regex");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+
+        let val = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+                const obj = { a: 1, b: 2, c: 3 };
+                let keys = "";
+                for (let k in obj) {
+                    keys += k;
+                }
+                let bareKeys = "";
+                let bk = "";
+                for (bk in obj) {
+                    bareKeys += bk;
+                }
+                let sumOf = 0;
+                let item = 0;
+                for (item of [10, 20, 30]) {
+                    sumOf += item;
+                }
+                let bits = (0b1100 & 0b1010) | (1 << 4);
+                bits ^= 0b0011;
+                bits >>= 1;
+                let ushr = (-1) >>> 24;
+                let notZero = ~0;
+                let hasA = ("a" in obj) && !("z" in obj);
+                let re = /^https?:\/\/[^/]+/i;
+                let div = 20;
+                div /= 4;
+                let rem = 17;
+                rem %= 5;
+                `${keys}|${bareKeys}|${sumOf}|${bits}|${ushr}|${notZero}|${hasA}|${re.source}|${re.flags}|${div}|${rem}`;
+                "#,
+            )
+            .expect("eval for..in, bitwise, and regex");
+        // 0b1100 & 0b1010 = 8; 8 | 16 = 24; 24 ^ 3 = 27; 27 >> 1 = 13
+        // (-1) >>> 24 = 255; ~0 = -1; div = 5; rem = 2
+        assert_eq!(
+            val,
+            ScriptValue::String("abc|abc|60|13|255|-1|true|^https?:\\/\\/[^/]+|i|5|2".to_string())
+        );
+    }
+
+    #[test]
+    fn supports_regexp_engine_date_object_array_and_web_constructors() {
+        let _log_scope = ScopedThreadLogDir::new_temp("script_stage2_builtins");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+
+        let val = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+                const re = new RegExp("^https?://[a-z]+\\.[a-z]+", "i");
+                const reHit = re.test("HTTPS://youtube.com/watch");
+                const reMiss = re.test("ftp://example.com");
+                const matches = "a12b34c56".match(/\d+/g).join(",");
+                const replaced = "foo-123-bar-456".replace(/\d+/g, "X");
+                const parts = "one,  two;three".split(/[,;]\s*/).join("|");
+                const searchIdx = "hello world".search(/world/);
+
+                const d = new Date(1700000000000);
+                const dMs = d.getTime();
+                const dPlus = +d;
+                const nowOk = Date.now() > 0 && performance.now() > 0;
+
+                const o = Object.assign({ a: 1 }, { b: 2 });
+                const keys = Object.keys(o).join(",");
+                const fromE = Object.fromEntries([["x", 9]]);
+                const isArr = Array.isArray([1, 2]) && !Array.isArray(o);
+                const arrFrom = Array.from("hi").join("-");
+
+                const te = new TypeError("bad");
+                const wm = new WeakMap();
+                wm.set("k", 42);
+                const enc = new TextEncoder().encode("AB");
+                const dec = new TextDecoder().decode(enc);
+                const img = new Image(100, 50);
+                const xhr = new XMLHttpRequest();
+                const io = new IntersectionObserver(() => {});
+                io.observe(document);
+                const u8 = new Uint8Array(3);
+
+                `${reHit}|${reMiss}|${matches}|${replaced}|${parts}|${searchIdx}|${dMs === dPlus}|${nowOk}|${keys}|${fromE.x}|${isArr}|${arrFrom}|${te.name}|${wm.get("k")}|${dec}|${img.width}|${xhr.readyState}|${u8.length}|${navigator.onLine}|${globalThis === window}`;
+                "#,
+            )
+            .expect("eval stage 2 builtins");
+        assert_eq!(
+            val,
+            ScriptValue::String(
+                "true|false|12,34,56|foo-X-bar-X|one|two|three|6|true|true|a,b|9|true|h-i|TypeError|42|AB|100|0|3|true|true"
+                    .to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn supports_minified_js_comma_optional_chaining_fn_call_apply_bind_and_window_listeners() {
+        let _log_scope = ScopedThreadLogDir::new_temp("script_stage3_minified");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+
+        let val = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+                var a = 1, b = 2, c;
+                if (a = 10, b > 1) { c = a + b; }
+                let doCount = 0;
+                do { doCount++; } while (doCount < 3);
+
+                const obj = { nested: { val: 7 }, dropMe: 99 };
+                delete obj.dropMe;
+                const optOk = obj?.nested?.val;
+                const optMiss = obj?.missing?.deep;
+                const coalesced = optMiss ?? "fallback";
+                let la = null;
+                la ??= "set";
+                const v0 = void 0;
+                const half = .5;
+                const isArrInst = [1, 2] instanceof Array;
+                const isReInst = /abc/ instanceof RegExp;
+
+                let afterIfRe = false;
+                if (true) afterIfRe = /ok/.test("ok");
+
+                function addToThis(x, y) { return this.base + x + y; }
+                const callRes = addToThis.call({ base: 10 }, 2, 3);
+                const applyRes = addToThis.apply({ base: 20 }, [4, 5]);
+                const bound = addToThis.bind({ base: 30 }, 6);
+                const bindRes = bound(7);
+
+                window.addEventListener("resize", () => {});
+                document.addEventListener("DOMContentLoaded", () => {});
+                window.removeEventListener("resize", () => {});
+
+                `${c}|${doCount}|${"dropMe" in obj}|${optOk}|${coalesced}|${la}|${typeof v0}|${half}|${isArrInst}|${isReInst}|${afterIfRe}|${callRes}|${applyRes}|${bindRes}`;
+                "#,
+            )
+            .expect("eval stage 3 minified js");
+        assert_eq!(
+            val,
+            ScriptValue::String(
+                "12|3|false|7|fallback|set|undefined|0.5|true|true|true|15|29|43".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn supports_es6_object_methods_computed_keys_pow_and_full_array_prototype() {
+        let _log_scope = ScopedThreadLogDir::new_temp("script_stage4_es6_arrays");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+
+        let val = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+                const key = "dyn";
+                const obj = {
+                    [key]: 42,
+                    add(a, b) { return a + b; },
+                    get label() { return "ok"; },
+                    ["fn" + 1](x) { return x * 2; },
+                };
+                let p = 2 ** 3;
+                p **= 2;
+
+                let arr = [1, 2, 3, 4];
+                const first = arr.shift();
+                arr.unshift(10);
+                const removed = arr.splice(1, 2, 20, 30);
+                const mapped = arr.map(x => x + 1).filter(x => x > 15);
+                const sum = mapped.reduce((a, b) => a + b, 0);
+                const found = arr.find(x => x >= 20);
+                const fIdx = arr.findIndex(x => x >= 20);
+                const hasSome = arr.some(x => x === 30);
+                const allPos = arr.every(x => x > 0);
+                const sliced = arr.slice(1, 3).concat([99]).join(",");
+                const flatStr = [[1, 2], [3]].flat().join("-");
+                const idxOf = arr.indexOf(30);
+
+                `${obj.dyn}|${obj.add(3, 4)}|${obj.fn1(5)}|${p}|${first}|${removed.join(",")}|${sum}|${found}|${fIdx}|${hasSome}|${allPos}|${sliced}|${flatStr}|${idxOf}`;
+                "#,
+            )
+            .expect("eval stage 4 es6 & array methods");
+        // arr after unshift/splice: [10, 20, 30, 4]
+        // mapped (>15): [21, 31], sum = 52
+        assert_eq!(
+            val,
+            ScriptValue::String("42|7|10|64|1|2,3|52|20|1|true|true|20,30,99|1-2-3|2".to_string())
+        );
+    }
+
+    #[test]
+    fn supports_labeled_statements_ternary_commas_and_unicode_ident_escapes() {
+        let _log_scope = ScopedThreadLogDir::new_temp("script_stage5_labels");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+
+        let val = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+                let hits = 0;
+                outer: for (let i = 0; i < 5; i++) {
+                    for (let j = 0; j < 5; j++) {
+                        hits++;
+                        if (i === 1 && j === 2) break outer;
+                    }
+                }
+                let blk = 0;
+                done: {
+                    blk = 10;
+                    break done;
+                    blk = 99;
+                }
+                let t = 0;
+                const tern = true ? t = 5, t + 1 : 0;
+                let \u0061lpha = 7;
+                `${hits}|${blk}|${tern}|${alpha}`;
+                "#,
+            )
+            .expect("eval stage 5 labels & unicode");
+        // i=0: 5 hits, i=1: j=0,1,2 -> 3 hits => total 8
+        assert_eq!(val, ScriptValue::String("8|10|6|7".to_string()));
+    }
+
+    #[test]
+    fn supports_create_element_ns_generators_hoisting_and_error_formatting() {
+        let _log_scope = ScopedThreadLogDir::new_temp("script_stage6_hoisting_gen");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+
+        let val = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+                const hoistedRes = laterFn(20);
+                function laterFn(x) { return x + 22; }
+                function* genFn(v) { yield v; }
+                const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+                const byTag = document.getElementsByTagName("div").length;
+                `${hoistedRes}|${typeof genFn}|${svg.tagName}|${byTag > 0}`;
+                "#,
+            )
+            .expect("eval stage 6 hoisting, generator, createElementNS");
+        assert_eq!(val, ScriptValue::String("42|function|SVG|true".to_string()));
+
+        let err = ctx
+            .eval_script(&mut doc, r#"throw new TypeError("boom");"#)
+            .expect_err("uncaught TypeError must format nicely");
+        assert!(
+            err.message.contains("TypeError: boom"),
+            "unexpected error message: {}",
+            err.message
+        );
+    }
+
+    #[test]
+    fn supports_contextual_keywords_iife_hoisting_live_closures_and_nested_writeback() {
+        let _log_scope = ScopedThreadLogDir::new_temp("script_stage7_closures_nested");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+
+        let val = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+                function of(async) { return async + 1; }
+                const kwRes = of(41);
+
+                const iifeHoist = (function() {
+                    function first() { return second(); }
+                    function second() { return 7; }
+                    return first();
+                })();
+
+                const liveClosure = (function() {
+                    var h;
+                    function run() { return h(); }
+                    h = () => 99;
+                    return run();
+                })();
+
+                const counter = (function() {
+                    let n = 0;
+                    function inc() { n += 5; }
+                    inc();
+                    inc();
+                    return n;
+                })();
+
+                const root = { a: { b: {} } };
+                root.a.b.fn = () => "nested";
+                const nestedRes = root.a.b.fn();
+
+                `${kwRes}|${iifeHoist}|${liveClosure}|${counter}|${nestedRes}`;
+                "#,
+            )
+            .expect("eval stage 7 closures & nested writeback");
+        assert_eq!(val, ScriptValue::String("42|7|99|10|nested".to_string()));
+    }
+
+    #[test]
+    fn supports_promise_static_methods_legacy_init_event_symbol_and_custom_elements() {
+        let _log_scope = ScopedThreadLogDir::new_temp("script_stage8_promise_symbol");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+
+        let val = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+                const nativePromise = Promise.toString().includes("native code");
+                const ev = document.createEvent("Event");
+                ev.initEvent("yt-navigate", true, false);
+                const s1 = Symbol("a");
+                const s2 = Symbol("a");
+                const symUnique = s1 !== s2 && Symbol.for("x") === Symbol.for("x");
+                customElements.define("yt-test", class extends HTMLElement {});
+                const hasCustom = typeof customElements.get("yt-test") === "function";
+                `${nativePromise}|${ev.type}|${ev.bubbles}|${symUnique}|${Symbol.iterator}|${hasCustom}`;
+                "#,
+            )
+            .expect("eval stage 8 promise/symbol/customElements");
+        assert_eq!(
+            val,
+            ScriptValue::String("true|yt-navigate|true|true|@@iterator|true".to_string())
+        );
+    }
+
+    #[test]
+    fn supports_plain_object_identity_number_bool_to_string_and_element_remove_listener() {
+        let _log_scope = ScopedThreadLogDir::new_temp("script_stage9_identity");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+
+        let val = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+                const secret = {};
+                const alias = secret;
+                const other = {};
+                const sameId = (secret === alias) && (secret !== other);
+                const jsonClean = JSON.stringify({ a: 1 });
+                const hex = (255).toString(16);
+                const fixed = (3.14159).toFixed(2);
+                const boolStr = true.toString();
+                const btn = document.getElementById("btn");
+                btn.removeEventListener("click", () => {});
+                `${sameId}|${jsonClean}|${hex}|${fixed}|${boolStr}`;
+                "#,
+            )
+            .expect("eval stage 9 object identity & primitives");
+        assert_eq!(
+            val,
+            ScriptValue::String("true|{\"a\":1}|ff|3.14|true".to_string())
+        );
+    }
+
+    #[test]
+    fn supports_es5_function_prototypes_and_object_prototype_helpers() {
+        let _log_scope = ScopedThreadLogDir::new_temp("script_stage10_prototypes");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+
+        let val = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+                function Widget(name) { this.name = name; }
+                Widget.prototype.describe = function(prefix) { return prefix + ":" + this.name; };
+                const w = new Widget("yt");
+                const desc = w.describe("ok");
+
+                const hasOwn1 = Object.prototype.hasOwnProperty.call({ a: 1 }, "a");
+                const hasOwn2 = Object.prototype.hasOwnProperty.call({ a: 1 }, "b");
+                const hasOwnDirect = ({ x: 5 }).hasOwnProperty("x");
+                const tagArr = Object.prototype.toString.call([1, 2]);
+                const tagRe = Object.prototype.toString.call(/abc/);
+                `${desc}|${hasOwn1}|${hasOwn2}|${hasOwnDirect}|${tagArr}|${tagRe}`;
+                "#,
+            )
+            .expect("eval stage 10 prototypes");
+        assert_eq!(
+            val,
+            ScriptValue::String("ok:yt|true|false|true|[object Array]|[object RegExp]".to_string())
+        );
+    }
+
+    #[test]
+    fn supports_es5_object_create_inheritance_and_primitive_has_own_property() {
+        let _log_scope = ScopedThreadLogDir::new_temp("script_stage11_es5_inherit");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+
+        let val = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+                function Parent() {}
+                Parent.prototype.greet = function() { return "hi"; };
+                function Child() {}
+                Child.prototype = Object.create(Parent.prototype);
+                Child.prototype.extra = function() { return "!"; };
+                const c = new Child();
+                const res = c.greet() + c.extra();
+                const arrHas = [10, 20].hasOwnProperty(1) && ![10].hasOwnProperty(5);
+                const strHas = "ab".hasOwnProperty(0);
+                `${res}|${arrHas}|${strHas}`;
+                "#,
+            )
+            .expect("eval stage 11 es5 inheritance");
+        assert_eq!(val, ScriptValue::String("hi!|true|true".to_string()));
     }
 }

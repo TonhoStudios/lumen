@@ -65,6 +65,7 @@ pub(crate) enum ArrayItem {
 #[derive(Debug, Clone)]
 pub(crate) enum ObjectProp {
     KeyValue(String, Expr),
+    Computed(Expr, Expr),
     Spread(Expr),
 }
 
@@ -82,6 +83,7 @@ pub(crate) enum Stmt {
         pattern: BindingPattern,
         init: Option<Expr>,
     },
+    VarDeclList(Vec<Stmt>),
     FnDecl {
         name: String,
         params: Vec<String>,
@@ -108,6 +110,10 @@ pub(crate) enum Stmt {
         cond: Expr,
         body: Box<Stmt>,
     },
+    DoWhile {
+        body: Box<Stmt>,
+        cond: Expr,
+    },
     For {
         init: Option<Box<Stmt>>,
         cond: Option<Expr>,
@@ -115,6 +121,11 @@ pub(crate) enum Stmt {
         body: Box<Stmt>,
     },
     ForOf {
+        pattern: BindingPattern,
+        iterable: Expr,
+        body: Box<Stmt>,
+    },
+    ForIn {
         pattern: BindingPattern,
         iterable: Expr,
         body: Box<Stmt>,
@@ -127,8 +138,12 @@ pub(crate) enum Stmt {
         catch_block: Option<Vec<Stmt>>,
         finally_block: Option<Vec<Stmt>>,
     },
-    Break,
-    Continue,
+    Labeled {
+        label: String,
+        body: Box<Stmt>,
+    },
+    Break(Option<String>),
+    Continue(Option<String>),
     Expr(Expr),
     Empty,
 }
@@ -137,27 +152,39 @@ pub(crate) enum Stmt {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UnaryOp {
     Not,
+    BitNot,
     Neg,
     Pos,
     Typeof,
+    Void,
+    Delete,
 }
 
 /// Binary arithmetic and comparison operators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BinaryOp {
+    Pow,
     Mul,
     Div,
     Mod,
     Add,
     Sub,
+    Shl,
+    Shr,
+    UShr,
     Lt,
     Le,
     Gt,
     Ge,
+    In,
+    Instanceof,
     Eq,
     StrictEq,
     Ne,
     StrictNe,
+    BitAnd,
+    BitXor,
+    BitOr,
 }
 
 /// Short-circuiting logical operators.
@@ -165,6 +192,7 @@ pub(crate) enum BinaryOp {
 pub(crate) enum LogicalOp {
     And,
     Or,
+    Nullish,
 }
 
 /// Increment/decrement operators.
@@ -181,6 +209,18 @@ pub(crate) enum AssignOp {
     AddAssign,
     SubAssign,
     MulAssign,
+    PowAssign,
+    DivAssign,
+    ModAssign,
+    BitAndAssign,
+    BitXorAssign,
+    BitOrAssign,
+    ShlAssign,
+    ShrAssign,
+    UShrAssign,
+    AndAssign,
+    OrAssign,
+    NullishAssign,
 }
 
 /// Valid left-hand-side assignment targets.
@@ -199,6 +239,10 @@ pub(crate) enum Expr {
     Bool(bool),
     Number(f64),
     Str(String),
+    Regex {
+        pattern: String,
+        flags: String,
+    },
     Ident(String),
     This,
     Array(Vec<ArrayItem>),
@@ -215,6 +259,19 @@ pub(crate) enum Expr {
         methods: Vec<ClassMethod>,
     },
     Await(Box<Expr>),
+    Sequence(Vec<Expr>),
+    OptionalMember {
+        object: Box<Expr>,
+        property: String,
+    },
+    OptionalIndex {
+        object: Box<Expr>,
+        index: Box<Expr>,
+    },
+    OptionalCall {
+        callee: Box<Expr>,
+        args: Vec<CallArg>,
+    },
     Member {
         object: Box<Expr>,
         property: String,
