@@ -11,12 +11,31 @@ type Bindings = HashMap<String, ScriptValue>;
 
 // Script values contain function IDs, so an environment cannot strongly own itself
 // through a function that captures it. The lock keeps a movable VM Send.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Scope(Arc<Mutex<Bindings>>);
+#[derive(Clone, Debug)]
+pub(crate) struct Scope {
+    bindings: Arc<Mutex<Bindings>>,
+    is_block: bool,
+}
+
+impl Default for Scope {
+    fn default() -> Self {
+        Self {
+            bindings: Arc::new(Mutex::new(HashMap::new())),
+            is_block: true,
+        }
+    }
+}
 
 impl Scope {
     pub(crate) fn new(bindings: Bindings) -> Self {
-        Self(Arc::new(Mutex::new(bindings)))
+        Self {
+            bindings: Arc::new(Mutex::new(bindings)),
+            is_block: false,
+        }
+    }
+
+    pub(crate) const fn is_block(&self) -> bool {
+        self.is_block
     }
 
     pub(crate) fn get(&self, name: &str) -> Option<ScriptValue> {
@@ -43,14 +62,14 @@ impl Scope {
     }
 
     fn bindings(&self) -> MutexGuard<'_, Bindings> {
-        self.0.lock().unwrap_or_else(|error| {
+        self.bindings.lock().unwrap_or_else(|error| {
             let _diagnostic = record(
                 ErrorTier::Medium,
                 Subsystem::Script,
                 "SCRIPT_SCOPE_POISONED",
                 "lexical environment mutex was poisoned",
             );
-            self.0.clear_poison();
+            self.bindings.clear_poison();
             error.into_inner()
         })
     }

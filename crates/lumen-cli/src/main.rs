@@ -352,7 +352,7 @@ fn run_render(input: &str, output: &str, width: u32, height: u32) -> Result<(), 
     let options = RenderOptions {
         width,
         height,
-        limits: ResourceLimits::default(),
+        limits: ResourceLimits::browsing(),
     };
     let rendered = if looks_like_url(input) {
         render_url_to_png(input, &options)
@@ -395,12 +395,15 @@ fn run_render(input: &str, output: &str, width: u32, height: u32) -> Result<(), 
     );
     if !rendered.warnings.is_empty() {
         println!("Warnings: {}", rendered.warnings.len());
+        for w in &rendered.warnings {
+            println!("  - {w}");
+        }
     }
     Ok(())
 }
 
 fn run_open(input: &str, width: u32, height: u32) -> Result<(), String> {
-    let limits = ResourceLimits::default();
+    let limits = ResourceLimits::browsing();
     let options = RenderOptions {
         width,
         height,
@@ -453,7 +456,7 @@ fn run_bench(iterations: usize, width: u32, height: u32) -> Result<(), String> {
     let options = RenderOptions {
         width,
         height,
-        limits: ResourceLimits::default(),
+        limits: ResourceLimits::browsing(),
     };
 
     for _ in 0..DEFAULT_WARMUPS {
@@ -601,7 +604,7 @@ fn run_worker() -> Result<(), String> {
     lumen_engine::run_content_worker_over_streams(
         stdin.lock(),
         stdout.lock(),
-        ResourceLimits::default(),
+        ResourceLimits::browsing(),
     )
     .map_err(|err| format!("sandbox worker failed: {err}"))
 }

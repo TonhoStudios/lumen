@@ -83,6 +83,7 @@ pub(crate) enum Stmt {
     VarDecl {
         pattern: BindingPattern,
         init: Option<Expr>,
+        is_var: bool,
     },
     VarDeclList(Vec<Stmt>),
     FnDecl {

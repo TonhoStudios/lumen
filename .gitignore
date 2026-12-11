@@ -2,6 +2,7 @@
 /target/
 **/*.rs.bk
 *.pdb
+scratch/
 
 # Strategic / local working decision documents (ignored per user request)
 docs/pt/

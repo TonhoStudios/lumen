@@ -93,7 +93,7 @@ impl Default for RenderOptions {
         Self {
             width: 800,
             height: 600,
-            limits: ResourceLimits::default(),
+            limits: ResourceLimits::browsing(),
         }
     }
 }
@@ -1301,7 +1301,7 @@ mod tests {
         let opts = RenderOptions::default();
         assert_eq!(opts.width, 800);
         assert_eq!(opts.height, 600);
-        assert_eq!(opts.limits, ResourceLimits::default());
+        assert_eq!(opts.limits, ResourceLimits::browsing());
     }
 
     #[test]

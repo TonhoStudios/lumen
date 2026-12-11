@@ -115,8 +115,9 @@ impl<'a> Parser<'a> {
             }
             TokenKind::LBrace => self.parse_block(),
             TokenKind::Let | TokenKind::Const | TokenKind::Var => {
+                let is_var = matches!(self.peek(), TokenKind::Var);
                 self.advance();
-                self.parse_var_decl_list(true)
+                self.parse_var_decl_list(true, is_var)
             }
             TokenKind::Function => self.parse_fn_decl(false),
             TokenKind::Async
@@ -211,7 +212,7 @@ impl<'a> Parser<'a> {
         Ok(stmts)
     }
 
-    fn parse_var_decl_list(&mut self, consume_semi: bool) -> Result<Stmt, LumenError> {
+    fn parse_var_decl_list(&mut self, consume_semi: bool, is_var: bool) -> Result<Stmt, LumenError> {
         let mut decls = Vec::new();
         loop {
             let pattern = self.parse_binding_pattern()?;
@@ -226,7 +227,11 @@ impl<'a> Parser<'a> {
                 }
                 None
             };
-            decls.push(Stmt::VarDecl { pattern, init });
+            decls.push(Stmt::VarDecl {
+                pattern,
+                init,
+                is_var,
+            });
             if matches!(self.peek(), TokenKind::Comma) {
                 self.advance();
             } else {
@@ -632,8 +637,9 @@ impl<'a> Parser<'a> {
             self.peek(),
             TokenKind::Let | TokenKind::Const | TokenKind::Var
         ) {
+            let is_var = matches!(self.peek(), TokenKind::Var);
             self.advance();
-            let stmt = self.parse_var_decl_list(false)?;
+            let stmt = self.parse_var_decl_list(false, is_var)?;
             self.expect(&TokenKind::Semicolon, "expected ';' in for initializer")?;
             Some(Box::new(stmt))
         } else {

@@ -241,6 +241,29 @@ impl Default for ResourceLimits {
 }
 
 impl ResourceLimits {
+    /// Returns limits sized for real-world, script-heavy pages (for example YouTube).
+    ///
+    /// Only size and compute budgets are raised relative to [`Default`]; every limit stays
+    /// finite so hostile pages remain bounded.
+    #[must_use]
+    pub fn browsing() -> Self {
+        Self {
+            max_html_bytes: 16 * 1024 * 1024,
+            max_css_bytes: 8 * 1024 * 1024,
+            max_http_body_bytes: 32 * 1024 * 1024,
+            max_script_bytes: 16 * 1024 * 1024,
+            max_web_fonts: 64,
+            max_keyframes_rules: 512,
+            max_css_rules: 65_536,
+            max_declarations_per_rule: 1_024,
+            max_script_steps: 20_000_000,
+            max_script_call_depth: 64,
+            max_script_heap_bytes: 128 * 1024 * 1024,
+            max_sandbox_memory_bytes: 512 * 1024 * 1024,
+            ..Self::default()
+        }
+    }
+
     /// Returns a compact limit configuration suitable for unit tests and fuzzing.
     #[must_use]
     pub fn strict_for_tests() -> Self {
