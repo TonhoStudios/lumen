@@ -57,7 +57,7 @@ enum Atom {
     StartAnchor,
     EndAnchor,
     WordBoundary(bool),
-    Group(Vec<Vec<Node>>),
+    Group(Vec<Vec<Node>>, Option<usize>),
 }
 
 #[derive(Debug, Clone)]
@@ -71,6 +71,7 @@ struct Node {
 struct Parser<'a> {
     chars: Vec<char>,
     pos: usize,
+    groups: usize,
     _marker: std::marker::PhantomData<&'a str>,
 }
 
@@ -79,6 +80,7 @@ impl<'a> Parser<'a> {
         Self {
             chars: pattern.chars().collect(),
             pos: 0,
+            groups: 0,
             _marker: std::marker::PhantomData,
         }
     }
@@ -127,7 +129,7 @@ impl<'a> Parser<'a> {
                 }
                 '(' => {
                     self.next();
-                    // Handle non-capturing (?:...) and skip lookahead/lookbehind markers gracefully.
+                    let mut capture = self.peek() != Some('?');
                     if self.peek() == Some('?') {
                         self.next();
                         if matches!(self.peek(), Some(':' | '=' | '!')) {
@@ -137,7 +139,7 @@ impl<'a> Parser<'a> {
                             if matches!(self.peek(), Some('=' | '!')) {
                                 self.next();
                             } else {
-                                // Named capture group (?<name>...)
+                                capture = true;
                                 while let Some(nc) = self.next() {
                                     if nc == '>' {
                                         break;
@@ -146,11 +148,15 @@ impl<'a> Parser<'a> {
                             }
                         }
                     }
+                    let slot = capture.then(|| {
+                        self.groups += 1;
+                        self.groups
+                    });
                     let inner = self.parse_alternation(depth + 1)?;
                     if self.peek() == Some(')') {
                         self.next();
                     }
-                    Atom::Group(inner)
+                    Atom::Group(inner, slot)
                 }
                 '[' => Atom::Char(self.parse_char_class()?),
                 '\\' => self.parse_escape_atom()?,
@@ -408,6 +414,8 @@ struct Matcher<'a> {
     text: &'a [char],
     flags: Flags,
     steps_left: usize,
+    // Each successful group appends one entry. Backtracking needs only a checkpoint.
+    captures: Vec<(usize, usize, usize)>,
 }
 
 impl<'a> Matcher<'a> {
@@ -422,9 +430,11 @@ impl<'a> Matcher<'a> {
     fn match_branches(&mut self, branches: &[Vec<Node>], pos: usize) -> Result<Option<usize>, ()> {
         for branch in branches {
             self.step()?;
+            let checkpoint = self.captures.len();
             if let Some(end) = self.match_seq(branch, 0, pos)? {
                 return Ok(Some(end));
             }
+            self.captures.truncate(checkpoint);
         }
         Ok(None)
     }
@@ -448,7 +458,15 @@ impl<'a> Matcher<'a> {
         let max_reps = node.max.unwrap_or(self.text.len() - pos + 1);
         for rep in 0..=max_reps {
             if rep >= node.min {
-                positions.push(cur);
+                let checkpoint = self.captures.len();
+                if node.lazy {
+                    if let Some(end) = self.match_seq(nodes, idx + 1, cur)? {
+                        return Ok(Some(end));
+                    }
+                    self.captures.truncate(checkpoint);
+                } else {
+                    positions.push((cur, checkpoint));
+                }
             }
             if rep == max_reps {
                 break;
@@ -463,17 +481,10 @@ impl<'a> Matcher<'a> {
             cur = next_cur;
         }
 
-        if node.lazy {
-            for candidate in positions {
-                if let Some(end) = self.match_seq(nodes, idx + 1, candidate)? {
-                    return Ok(Some(end));
-                }
-            }
-        } else {
-            for candidate in positions.into_iter().rev() {
-                if let Some(end) = self.match_seq(nodes, idx + 1, candidate)? {
-                    return Ok(Some(end));
-                }
+        for (candidate, checkpoint) in positions.into_iter().rev() {
+            self.captures.truncate(checkpoint);
+            if let Some(end) = self.match_seq(nodes, idx + 1, candidate)? {
+                return Ok(Some(end));
             }
         }
         Ok(None)
@@ -508,7 +519,13 @@ impl<'a> Matcher<'a> {
                 let is_boundary = left_word != right_word;
                 Ok((is_boundary ^ negated).then_some(pos))
             }
-            Atom::Group(branches) => self.match_branches(branches, pos),
+            Atom::Group(branches, slot) => {
+                let result = self.match_branches(branches, pos)?;
+                if let (Some(slot), Some(end)) = (slot, result) {
+                    self.captures.push((*slot, pos, end));
+                }
+                Ok(result)
+            }
         }
     }
 }
@@ -521,6 +538,28 @@ pub fn regex_find_chars(
     start_char: usize,
     max_steps: usize,
 ) -> Result<Option<(usize, usize)>, ()> {
+    find_match(pattern, flags_str, haystack, start_char, max_steps, None)
+}
+
+pub(crate) fn regex_captures(
+    pattern: &str,
+    flags: &str,
+    input: &str,
+    max_steps: usize,
+) -> Result<Vec<Option<(usize, usize)>>, ()> {
+    let mut groups = Vec::new();
+    find_match(pattern, flags, input, 0, max_steps, Some(&mut groups))?;
+    Ok(groups)
+}
+
+fn find_match(
+    pattern: &str,
+    flags_str: &str,
+    haystack: &str,
+    start_char: usize,
+    max_steps: usize,
+    mut groups: Option<&mut Vec<Option<(usize, usize)>>>,
+) -> Result<Option<(usize, usize)>, ()> {
     let flags = Flags::parse(flags_str);
     let mut parser = Parser::new(pattern);
     let branches = parser.parse_alternation(0)?;
@@ -532,9 +571,20 @@ pub fn regex_find_chars(
         text: &text,
         flags,
         steps_left: max_steps,
+        captures: Vec::new(),
     };
     for start in start_char..=text.len() {
         if let Some(end) = matcher.match_branches(&branches, start)? {
+            if let Some(groups) = groups.take() {
+                if parser.groups > max_steps {
+                    return Err(());
+                }
+                groups.resize(parser.groups + 1, None);
+                groups[0] = Some((start, end));
+                for (slot, left, right) in matcher.captures {
+                    groups[slot] = Some((left, right));
+                }
+            }
             return Ok(Some((start, end)));
         }
     }

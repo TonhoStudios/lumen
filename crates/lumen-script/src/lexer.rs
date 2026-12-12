@@ -444,9 +444,62 @@ impl<'a> Lexer<'a> {
             '"' => out.push('"'),
             '`' => out.push('`'),
             '0' => out.push('\0'),
+            'b' => out.push('\u{8}'),
+            'f' => out.push('\u{c}'),
+            'v' => out.push('\u{b}'),
+            '\n' | '\u{2028}' | '\u{2029}' => {}
+            '\r' => {
+                if self.bytes.get(self.pos) == Some(&b'\n') {
+                    self.pos += 1;
+                }
+            }
+            'x' => out.push(self.hex_escape(2)? as u8 as char),
+            'u' => {
+                let mut code = if self.bytes.get(self.pos) == Some(&b'{') {
+                    self.pos += 1;
+                    let digits = self.bytes[self.pos..]
+                        .iter()
+                        .take_while(|b| b.is_ascii_hexdigit())
+                        .count();
+                    let value = self.hex_escape(digits)?;
+                    if value > 0x10ffff || self.bytes.get(self.pos) != Some(&b'}') {
+                        return Err(invalid_escape());
+                    }
+                    self.pos += 1;
+                    value
+                } else {
+                    self.hex_escape(4)?
+                };
+                // Combine escaped UTF-16 pairs before converting to Rust's scalar strings.
+                if (0xd800..=0xdbff).contains(&code)
+                    && self.src[self.pos..].starts_with("\\u")
+                    && self.bytes.get(self.pos + 2) != Some(&b'{')
+                {
+                    let saved = self.pos;
+                    self.pos += 2;
+                    let low = self.hex_escape(4)?;
+                    if (0xdc00..=0xdfff).contains(&low) {
+                        code = 0x10000 + ((code - 0xd800) << 10) + low - 0xdc00;
+                    } else {
+                        self.pos = saved;
+                    }
+                }
+                out.push(char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER));
+            }
             other => out.push(other),
         }
         Ok(())
+    }
+
+    fn hex_escape(&mut self, digits: usize) -> Result<u32, LumenError> {
+        let end = self.pos.saturating_add(digits);
+        let hex = self.src.get(self.pos..end).ok_or_else(invalid_escape)?;
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(invalid_escape());
+        }
+        let value = u32::from_str_radix(hex, 16).map_err(|_| invalid_escape())?;
+        self.pos = end;
+        Ok(value)
     }
 
     fn scan_number(&mut self) -> Result<f64, LumenError> {
@@ -790,6 +843,15 @@ fn can_start_regex(tokens: &[Token]) -> bool {
 
 fn is_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || matches!(b, b'_' | b'$')
+}
+
+fn invalid_escape() -> LumenError {
+    record(
+        ErrorTier::Medium,
+        Subsystem::Script,
+        "SCRIPT_SYNTAX_ERROR",
+        "invalid hexadecimal or Unicode escape in string literal",
+    )
 }
 
 fn is_ident_continue(b: u8) -> bool {

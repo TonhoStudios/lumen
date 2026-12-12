@@ -150,6 +150,80 @@ pub(crate) enum Stmt {
     Empty,
 }
 
+/// Visit function-scoped declarations even in branches that never execute.
+/// Nested functions and classes start separate declaration environments.
+pub(crate) fn visit_var_names(stmts: &[Stmt], mut visit: impl FnMut(&str)) {
+    let mut pending: Vec<_> = stmts.iter().collect();
+    while let Some(stmt) = pending.pop() {
+        match stmt {
+            Stmt::VarDecl {
+                pattern,
+                is_var: true,
+                ..
+            } => pattern.visit_names(&mut visit),
+            Stmt::Block(list) | Stmt::VarDeclList(list) => pending.extend(list),
+            Stmt::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                pending.push(then_branch);
+                pending.extend(else_branch.as_deref());
+            }
+            Stmt::Switch { cases, .. } => {
+                for case in cases {
+                    pending.extend(&case.body);
+                }
+            }
+            Stmt::For { init, body, .. } => {
+                pending.extend(init.as_deref());
+                pending.push(body);
+            }
+            Stmt::While { body, .. }
+            | Stmt::DoWhile { body, .. }
+            | Stmt::Labeled { body, .. }
+            | Stmt::ForOf { body, .. }
+            | Stmt::ForIn { body, .. } => pending.push(body),
+            Stmt::Try {
+                try_block,
+                catch_block,
+                finally_block,
+                ..
+            } => {
+                pending.extend(try_block);
+                pending.extend(catch_block.iter().flatten());
+                pending.extend(finally_block.iter().flatten());
+            }
+            _ => {}
+        }
+    }
+}
+
+impl BindingPattern {
+    fn visit_names(&self, visit: &mut impl FnMut(&str)) {
+        match self {
+            Self::Ident(name) => visit(name),
+            Self::Array(items) => {
+                for item in items {
+                    match item {
+                        ArrayPatternElem::Hole => {}
+                        ArrayPatternElem::Elem { pattern, .. } => pattern.visit_names(visit),
+                        ArrayPatternElem::Rest(pattern) => pattern.visit_names(visit),
+                    }
+                }
+            }
+            Self::Object(props) => {
+                for prop in props {
+                    match prop {
+                        ObjectPatternProp::Rest(name) => visit(name),
+                        ObjectPatternProp::Prop { pattern, .. } => pattern.visit_names(visit),
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Unary prefix operators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UnaryOp {

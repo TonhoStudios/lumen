@@ -15,6 +15,14 @@
 
 ## Fixes
 
+- Fixed calls such as `object[key]()` losing their receiver and scripts recursing after replacing native static methods. `Array.from` now reads array-like objects and calls the mapper with its index and receiver.
+- Nested array assignments now persist, including sparse queues. Bound constructors preserve the original prototype and arguments.
+- Scripts can clone dynamic template contents and insert document fragments in order. `customElements.whenDefined` waits for the matching constructor. The browsing profile accepts larger HTML fragments. `Object.getPrototypeOf` now finds the direct parent of derived class prototypes.
+- Link addresses resolve against the document URL. Scripts can use namespace-aware attribute methods for XLink and XML. Deeply nested timers now yield to the browser clock.
+- Indirect calls such as `(0, fn)(value)` now run the selected function. Recursive calls keep their own `var` bindings even when the declaration is in a skipped branch. Scripts can catch malformed JSON as a `SyntaxError`.
+- Audio and video elements now expose basic loading, paused state and format checks. Playback remains unsupported.
+- Constructing a bound function now creates an instance of the original constructor. Large script bundles run with additional stack space during document loading. JavaScript now decodes hexadecimal and Unicode string escapes, returns numbered capture groups from `exec` and non-global `match`, exposes UTC-based Date getters, and supports repeating timers.
+- Scripts can find elements in detached components before inserting them into the page. Element queries now search only the relevant subtree.
 - Top-level `this` resolves to `window`, functions bind `arguments`, `var` declarations are function-scoped instead of block-scoped, and plain objects fall back to `Object.prototype.toString`/`hasOwnProperty`.
 - Static methods on `Object`, `Number`, `Array`, and prototype methods on `String`, `RegExp`, `Function`, `Element`, and `Document` can be read and invoked as first-class functions; `Array.prototype` methods accept array-like objects and strings; `Array.raw` is exposed for tagged template literals.
 - `Object.defineProperties` applies descriptors (including static class getters), `Object.getPrototypeOf` walks prototype chains accurately (fixing Redux `isPlainObject`), and `Object.create`/`goog.inherits` preserve live prototype chains across subclasses.

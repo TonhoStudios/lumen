@@ -9,6 +9,7 @@
 mod ast;
 mod background_fetch;
 mod computed_style;
+mod date;
 mod dom_api;
 mod lexer;
 mod object;
@@ -203,6 +204,280 @@ mod tests {
             .expect("eval script basics");
         assert_eq!(val, ScriptValue::String("Total=18".to_string()));
         assert_eq!(ctx.console_logs(), &["ok Total=18".to_string()]);
+    }
+
+    #[test]
+    fn escaped_markup_and_unicode_literals_decode_before_dom_insertion() {
+        let _logs = ScopedThreadLogDir::new_temp("escaped_markup");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let result = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+            const box = document.getElementById("box");
+            box.innerHTML = "\x3cspan\x3e\u00E9\x3c/span\x3e";
+            box.querySelector("span").textContent === "é" &&
+                "\ud83d\ude80" === "\u{1F680}" && `\x41` === "A";
+        "#,
+            )
+            .unwrap();
+        assert_eq!(result, ScriptValue::Bool(true));
+        for invalid in [r#""\xG0""#, r#""\u{}""#, r#""\u{110000}""#, r#""\u12é""#] {
+            assert_eq!(
+                ctx.eval_script(&mut doc, invalid).unwrap_err().code,
+                "SCRIPT_SYNTAX_ERROR"
+            );
+        }
+    }
+
+    #[test]
+    fn regex_results_keep_capture_numbers_and_rollback_failed_alternatives() {
+        let _logs = ScopedThreadLogDir::new_temp("regex_captures");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let result = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+            const hits = /(?:(a)b|(a)(c))/.exec("ac");
+            const repeated = "abb".match(/(a)(b)+b/);
+            const lazy = /(x)+?y/.exec("xxy");
+            hits.length === 4 && hits[0] === "ac" && hits[1] === undefined &&
+                hits[2] === "a" && hits[3] === "c" && repeated[2] === "b" &&
+                lazy[0] === "xxy" && lazy[1] === "x" && /no/.exec("yes") === null &&
+                "aab".match(/(a)/g).length === 2;
+        "#,
+            )
+            .unwrap();
+        assert_eq!(result, ScriptValue::Bool(true));
+    }
+
+    #[test]
+    fn intervals_share_timer_limits_and_can_cancel_themselves() {
+        let _logs = ScopedThreadLogDir::new_temp("intervals");
+        let mut limits = ResourceLimits::strict_for_tests();
+        limits.max_pending_timers = 1;
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        ctx.eval_script(
+            &mut doc,
+            r#"
+            let total = 0;
+            const id = window.setInterval(function(n) {
+                total += n;
+                if (total === 4) clearInterval(id);
+            }, 5, 2);
+        "#,
+        )
+        .unwrap();
+        assert!(ctx
+            .eval_script(&mut doc, "setTimeout(function(){}, 0)")
+            .is_err());
+        assert_eq!(ctx.tick_timers(&mut doc, 4).unwrap(), 0);
+        assert_eq!(ctx.tick_timers(&mut doc, 1).unwrap(), 1);
+        assert_eq!(ctx.tick_timers(&mut doc, 50).unwrap(), 1);
+        assert_eq!(ctx.pending_timer_count(), 0);
+        assert_eq!(
+            ctx.eval_script(&mut doc, "total").unwrap(),
+            ScriptValue::Number(4.0)
+        );
+        ctx.eval_script(&mut doc, "const zero = setInterval(function(){}, 0);")
+            .unwrap();
+        assert_eq!(ctx.tick_timers(&mut doc, 0).unwrap(), 0);
+        assert_eq!(ctx.tick_timers(&mut doc, 1).unwrap(), 1);
+        ctx.eval_script(&mut doc, "window.clearInterval(zero);")
+            .unwrap();
+        assert_eq!(ctx.pending_timer_count(), 0);
+        assert!(ctx.eval_script(&mut doc, "setInterval(null, 10)").is_err());
+    }
+
+    #[test]
+    fn date_getters_work_as_methods_and_extracted_functions() {
+        let _logs = ScopedThreadLogDir::new_temp("date_fields");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let result = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+            const before = new Date(-1);
+            const leap = new Date(951782400000);
+            const hours = before.getHours;
+            typeof hours === "function" && hours.call(before) === 23 &&
+                before.getUTCMinutes() === 59 && before.getSeconds() === 59 &&
+                before.getMilliseconds() === 999 && before.getDay() === 3 &&
+                before.getMonth() === 11 && before.getFullYear() === 1969 &&
+                leap.getUTCDate() === 29 && leap.getMonth() === 1 &&
+                leap.getUTCFullYear() === 2000 && leap.getTimezoneOffset() === 0;
+        "#,
+            )
+            .unwrap();
+        assert_eq!(result, ScriptValue::Bool(true));
+        assert!(ctx.eval_script(&mut doc, "hours.call({})").is_err());
+    }
+
+    #[test]
+    fn new_on_bound_functions_constructs_the_original_target() {
+        let _logs = ScopedThreadLogDir::new_temp("bound_constructor");
+        let mut limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let value = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+            function Service(a, b, c) { this.result = a * 100 + b * 10 + c; }
+            Service.prototype.start = function() { return this.result; };
+            const other = {result: 7};
+            const Base = Function.prototype.bind.apply(Service, [other, 1]);
+            const Configured = Base.bind(null, 2);
+            const service = new Configured(3);
+            service instanceof Service && service.start() === 123 && other.result === 7;
+        "#,
+            )
+            .unwrap();
+        assert_eq!(value, ScriptValue::Bool(true));
+        limits.max_script_call_depth = 16;
+        let mut limited = ScriptContext::new(limits);
+        let error = limited
+            .eval_script(
+                &mut doc,
+                r#"
+            let C = function() {};
+            for (let i = 0; i < 20; i++) C = C.bind(null);
+            new C();
+        "#,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "SCRIPT_CALL_DEPTH");
+    }
+
+    #[test]
+    fn nested_index_writes_persist_and_budget_sparse_growth() {
+        let _logs = ScopedThreadLogDir::new_temp("indexed_queues");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let value = ctx.eval_script(&mut doc, r#"
+            const state = {queues: []};
+            let count = 0;
+            function key() { count++; return "queues"; }
+            state[key()][2] = [];
+            state.queues[2].push(9);
+            state.queues[2][0] += 1;
+            count === 1 && state.queues.length === 3 && state.queues[0] === undefined && state.queues[2][0] === 10;
+        "#).unwrap();
+        assert_eq!(value, ScriptValue::Bool(true));
+        let error = ctx
+            .eval_script(&mut doc, "state.queues[1000000000] = 1;")
+            .unwrap_err();
+        assert_eq!(error.code, "SCRIPT_HEAP_BYTES");
+    }
+
+    #[test]
+    fn computed_calls_keep_the_receiver_and_evaluate_keys_once() {
+        let _logs = ScopedThreadLogDir::new_temp("computed_calls");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let value = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+            let order = "";
+            const obj = { base: 4, add: function(x) { return this.base + x; } };
+            function target() { order += "t"; return obj; }
+            function key() { order += "k"; return "add"; }
+            function arg() { order += "a"; return 3; }
+            const sum = target()[key()](arg());
+            const list = [function() { return this.length; }];
+            list["push"](9);
+            sum === 7 && order === "tka" && list[0]() === 2 &&
+                document["getElementById"]("hero")["getAttribute"]("id") === "hero";
+        "#,
+            )
+            .unwrap();
+        assert_eq!(value, ScriptValue::Bool(true));
+        assert!(ctx.eval_script(&mut doc, "list[1]()").is_err());
+    }
+
+    #[test]
+    fn saved_intrinsics_and_array_like_mapping() {
+        let _logs = ScopedThreadLogDir::new_temp("saved_intrinsics");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let value = ctx.eval_script(&mut doc, r#"
+            const original = Array.from;
+            Array.from = function(source, mapper, receiver) {
+                return original(source, mapper, receiver);
+            };
+            const source = { "0": 5, "1": 2, length: 2 };
+            function map(v, i) { return this.base + v + i; }
+            const result = Array.from(source, map, {base: 10});
+            Object.keys = Object.keys;
+            Number.isFinite = Number.isFinite;
+            result.join(",") === "15,13" && Object.keys({x: 5}).length === 1 &&
+                Number.isFinite(3) && original("ab", function(c) { return c.toUpperCase(); }).join("") === "AB";
+        "#).unwrap();
+        assert_eq!(value, ScriptValue::Bool(true));
+        for invalid in [
+            "Array.from(null)",
+            "Array.from([], 1)",
+            "Array.from({length: 1e30})",
+        ] {
+            assert!(ctx.eval_script(&mut doc, invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn selectors_follow_detached_subtrees_and_keep_document_order() {
+        let _log_scope = ScopedThreadLogDir::new_temp("script_detached_selectors");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let result = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+                const panel = document.createElement("section");
+                panel.classList.add("tile");
+                const first = document.createElement("span");
+                first.classList.add("tile");
+                const second = document.createElement("span");
+                second.classList.add("tile");
+                panel.appendChild(first);
+                panel.appendChild(second);
+                const items = panel.querySelectorAll(".tile, span");
+                const detached = panel.querySelector(".tile") === first &&
+                    items.length === 2 && items[0] === first && items[1] === second &&
+                    first.matches("section > span") && first.closest("section") === panel &&
+                    first.closest(".tile") === first && first.closest("body") === null &&
+                    panel.querySelector("section") === null;
+                document.getElementById("box").appendChild(panel);
+                detached && panel.querySelector(".tile") === first &&
+                    panel.querySelectorAll(".tile").length === 2;
+            "#,
+            )
+            .expect("query detached and attached elements");
+        assert_eq!(result, ScriptValue::Bool(true));
+    }
+
+    #[test]
+    fn element_selectors_enforce_the_selector_list_budget() {
+        let _log_scope = ScopedThreadLogDir::new_temp("script_element_selector_limits");
+        let mut limits = ResourceLimits::strict_for_tests();
+        limits.max_selectors_per_rule = 1;
+        let mut doc = build_sample_doc(limits);
+        for method in ["matches", "closest", "querySelector", "querySelectorAll"] {
+            let mut ctx = ScriptContext::new(limits);
+            let script = format!("document.createElement('span').{method}('div,span');");
+            assert!(ctx.eval_script(&mut doc, &script).is_err(), "{method}");
+        }
     }
 
     #[test]
@@ -2756,6 +3031,316 @@ mod tests {
             )
             .expect("eval stage 7 closures & nested writeback");
         assert_eq!(val, ScriptValue::String("42|7|99|10|nested".to_string()));
+    }
+
+    #[test]
+    fn browsing_inner_html_bounds_markup_separately_from_text_nodes() {
+        let _logs = ScopedThreadLogDir::new_temp("inner_html_limits");
+        let limits = ResourceLimits::browsing();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let markup = format!("<i>{}</i>", "a".repeat(1200)).repeat(64);
+        assert!(markup.len() > limits.max_string_bytes);
+        let script = format!("const tpl = document.createElement('template'); tpl.innerHTML = '{markup}'; tpl.innerHTML.length;");
+        assert_eq!(
+            ctx.eval_script(&mut doc, &script).unwrap(),
+            ScriptValue::Number(markup.len() as f64)
+        );
+        let oversized = format!("tpl.innerHTML = '{}';", markup.repeat(4));
+        assert_eq!(
+            ctx.eval_script(&mut doc, &oversized).unwrap_err().code,
+            "STRING_BYTES"
+        );
+        assert_eq!(
+            ctx.eval_script(&mut doc, "tpl.content.childNodes.length")
+                .unwrap(),
+            ScriptValue::Number(64.0)
+        );
+        let text = format!(
+            "tpl.textContent = '{}';",
+            "b".repeat(limits.max_string_bytes + 1)
+        );
+        assert_eq!(
+            ctx.eval_script(&mut doc, &text).unwrap_err().code,
+            "STRING_BYTES"
+        );
+    }
+
+    #[test]
+    fn dynamic_template_clones_insert_children_in_order() {
+        let _logs = ScopedThreadLogDir::new_temp("template_clone");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let result = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+            const t = document.createElement('template');
+            const source = t.content;
+            t.innerHTML = '<i>A</i><b>B</b>';
+            const copy = t.cloneNode(true).content.cloneNode(true);
+            const host = document.createElement('section');
+            const end = document.createTextNode('C');
+            host.appendChild(end);
+            const inserted = host.insertBefore(copy,end);
+            t !== source && t.firstChild === null && source.nodeType === 11 &&
+            source.childNodes.length === 2 && copy.nodeName === '#document-fragment' &&
+            inserted === copy && copy.childNodes.length === 0 && host.textContent === 'ABC';
+        "#,
+            )
+            .unwrap();
+        assert_eq!(result, ScriptValue::Bool(true));
+        assert_eq!(
+            ctx.eval_script(&mut doc, "source.firstChild.appendChild(source)")
+                .unwrap_err()
+                .code,
+            "DOM_CYCLE"
+        );
+    }
+
+    #[test]
+    fn unsupported_media_does_not_claim_playback_or_expose_methods_on_divs() {
+        let _logs = ScopedThreadLogDir::new_temp("media_empty");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        ctx.eval_script(
+            &mut doc,
+            r#"
+            const video = document.createElement("video");
+            let rejection = "";
+            video.currentTime = 3;
+            video.src = "clip.mp4";
+            video.controls = true;
+            video.paused = false;
+            video.load();
+            video.pause();
+            video.play().catch(function(e){rejection=e.name;});
+        "#,
+        )
+        .unwrap();
+        let result = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+            rejection === "NotSupportedError" && video.currentTime === 0 &&
+            video.getAttribute("src") === "clip.mp4" && video.hasAttribute("controls") &&
+            video.paused && video.readyState === 0 && video.canPlayType("video/mp4") === "" &&
+            typeof document.createElement("audio").load === "function" &&
+            typeof document.createElement("div").load === "undefined";
+        "#,
+            )
+            .unwrap();
+        assert_eq!(result, ScriptValue::Bool(true));
+    }
+
+    #[test]
+    fn json_parse_syntax_errors_are_catchable_but_resource_limits_are_not() {
+        let _logs = ScopedThreadLogDir::new_temp("json_catch");
+        let mut limits = ResourceLimits::strict_for_tests();
+        limits.max_string_bytes = 20;
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let result = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+            let caught = "";
+            try { JSON.parse(""); } catch(e) {caught = e.name;}
+            caught;
+        "#,
+            )
+            .unwrap();
+        assert_eq!(result, ScriptValue::String("SyntaxError".into()));
+        let err = ctx
+            .eval_script(
+                &mut doc,
+                r#"try {JSON.parse('"123456789012345678901"');} catch(e) {}"#,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "STRING_BYTES");
+    }
+
+    #[test]
+    fn svg_namespace_methods_and_anchor_urls_follow_attribute_changes() {
+        let _logs = ScopedThreadLogDir::new_temp("svg_anchor");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        ctx.set_location_href("https://example.org/current/index.html");
+        let result=ctx.eval_script(&mut doc,r##"
+            const ref = document.createElementNS("http://www.w3.org/2000/svg","use");
+            const ns = "http://www.w3.org/1999/xlink";
+            ref.setAttribute("href","#base");
+            Element.prototype.setAttributeNS.call(ref,ns,"href","#icon");
+            const found = ref.hasAttributeNS(ns,"href") && ref.getAttributeNS(ns,"href") === "#icon";
+            ref.removeAttributeNS(ns,"href");
+            const a = document.createElement("a");
+            a.href = "../watch?v=1";
+            const url = a.href;
+            a.removeAttribute("href");
+            found && !ref.hasAttributeNS(ns,"href") && ref.getAttribute("href") === "#base" &&
+            url === "https://example.org/watch?v=1" && a.href === "";
+        "##).unwrap();
+        assert_eq!(result, ScriptValue::Bool(true));
+    }
+
+    #[test]
+    fn nested_zero_delay_timers_yield_and_reset_after_errors() {
+        let _logs = ScopedThreadLogDir::new_temp("timer_nesting");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        ctx.eval_script(
+            &mut doc,
+            r#"
+            let count = 0;
+            function next() {
+                count++;
+                if(count === 7) throw new Error("stop");
+                setTimeout(next, 0);
+            }
+            setTimeout(next, 0);
+        "#,
+        )
+        .unwrap();
+        assert_eq!(ctx.tick_timers(&mut doc, 0).unwrap(), 6);
+        assert_eq!(ctx.tick_timers(&mut doc, 3).unwrap(), 0);
+        assert_eq!(
+            ctx.tick_timers(&mut doc, 1).unwrap_err().code,
+            "SCRIPT_UNCAUGHT_THROW"
+        );
+        ctx.eval_script(&mut doc, "setTimeout(function(){count++;},0)")
+            .unwrap();
+        assert_eq!(ctx.tick_timers(&mut doc, 0).unwrap(), 1);
+        assert_eq!(
+            ctx.eval_script(&mut doc, "count").unwrap(),
+            ScriptValue::Number(8.0)
+        );
+    }
+
+    #[test]
+    fn nested_var_bindings_are_local_to_each_recursive_call() {
+        let _logs = ScopedThreadLogDir::new_temp("recursive_dom");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let result = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+            var node = 7;
+            function build(depth, svg) {
+                if (svg) { var node = document.createElement('svg'); }
+                else node = document.createElement('div');
+                if (depth) node.appendChild(build(depth - 1, false));
+                return node;
+            }
+            function local(param) {
+                var param;
+                function other(){var outside;}
+                if (false) {var hidden;}
+                try { if(false){var later;} } catch(e) {}
+                return param === 9 && outside === 12 && hidden === undefined && later === undefined;
+            }
+            var hidden = 1, later = 2, outside = 12;
+            const tree = build(2, false);
+            tree.firstChild.firstChild.tagName === "DIV" && node === 7 && local(9);
+        "#,
+            )
+            .unwrap();
+        assert_eq!(result, ScriptValue::Bool(true));
+    }
+
+    #[test]
+    fn indirect_calls_invoke_sequence_result_once_in_source_order() {
+        let _logs = ScopedThreadLogDir::new_temp("indirect_calls");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let result = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+            const helpers = { merge: Object.assign };
+            let order = "";
+            function mark(n) { order += n; return n; }
+            function invoke(n) { mark("c"); return n; }
+            const opts = (0, helpers.merge)({}, {enabled: false}, {enabled: true});
+            const result = (mark("a"), invoke)(mark("b"));
+            opts.enabled === true && order === "abc" && result === "b";
+        "#,
+            )
+            .unwrap();
+        assert_eq!(result, ScriptValue::Bool(true));
+        assert_eq!(
+            ctx.eval_script(&mut doc, "(0, 42)()").unwrap_err().code,
+            "SCRIPT_TYPE_ERROR"
+        );
+    }
+
+    #[test]
+    fn prototype_lookup_preserves_direct_parent_constructors() {
+        let _logs = ScopedThreadLogDir::new_temp("prototype_parent");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let result = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+            class Base {}
+            class Mid extends Base {}
+            class Leaf extends Mid {}
+            function Legacy() {}
+            Legacy.prototype = Object.create(Mid.prototype);
+            Legacy.prototype.constructor = Legacy;
+            [Mid, Base].includes(Object.getPrototypeOf(Leaf.prototype).constructor) &&
+            Object.getPrototypeOf(Leaf) === Mid &&
+            Object.getPrototypeOf(Mid.prototype).constructor === Base &&
+            Object.getPrototypeOf(Legacy.prototype).constructor === Mid &&
+            Object.getPrototypeOf(Object.create(Base.prototype)).constructor === Base &&
+            Object.getPrototypeOf(Object.prototype) === null;
+        "#,
+            )
+            .unwrap();
+        assert_eq!(result, ScriptValue::Bool(true));
+    }
+
+    #[test]
+    fn when_defined_waits_for_the_matching_constructor() {
+        let _logs = ScopedThreadLogDir::new_temp("custom_elements_pending");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        ctx.eval_script(
+            &mut doc,
+            r#"
+            let seen = 0;
+            function Ready() {}
+            customElements.whenDefined("x-ready").then(function(c){if(c === Ready) seen += 1;});
+            customElements.whenDefined("x-ready").then(function(c){if(c === Ready) seen += 2;});
+            customElements.whenDefined("x-other").then(function(){seen += 16;});
+        "#,
+        )
+        .unwrap();
+        assert_eq!(
+            ctx.eval_script(&mut doc, "seen").unwrap(),
+            ScriptValue::Number(0.0)
+        );
+        ctx.eval_script(
+            &mut doc,
+            r#"
+            customElements.define("x-ready", Ready);
+            customElements.whenDefined("x-ready").then(function(c){if(c === Ready) seen += 4;});
+        "#,
+        )
+        .unwrap();
+        assert_eq!(
+            ctx.eval_script(&mut doc, "seen").unwrap(),
+            ScriptValue::Number(7.0)
+        );
     }
 
     #[test]

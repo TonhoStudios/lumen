@@ -16,6 +16,14 @@
 
 ## Correções
 
+- Corrigidas a perda do receptor em chamadas como `objeto[chave]()` e a recursão após a substituição de métodos estáticos nativos. `Array.from` agora lê objetos com índices e comprimento e chama a função de transformação com o índice e o receptor.
+- Gravações em listas aninhadas agora persistem, inclusive em filas com índices esparsos. Construtores vinculados preservam o protótipo e os argumentos originais.
+- Scripts podem clonar o conteúdo de modelos dinâmicos e inserir fragmentos na ordem correta. `customElements.whenDefined` aguarda o construtor correspondente. O perfil de navegação aceita fragmentos HTML maiores. `Object.getPrototypeOf` agora encontra o pai direto dos protótipos de classes derivadas.
+- Links relativos usam o endereço do documento como base. Scripts podem manipular atributos com namespaces XLink e XML. Temporizadores aninhados em sequência agora aguardam o avanço do relógio do navegador.
+- Chamadas indiretas como `(0, fn)(valor)` agora executam a função selecionada. Chamadas recursivas mantêm suas próprias variáveis `var` mesmo quando o ramo da declaração não é executado. Scripts podem capturar erros de JSON como `SyntaxError`.
+- Elementos de áudio e vídeo agora expõem métodos básicos de carregamento, estado de pausa e consulta de formatos. A reprodução continua indisponível.
+- A construção com uma função vinculada por `bind` agora cria uma instância do construtor original. Scripts grandes recebem mais espaço de pilha no carregamento do documento. O JavaScript agora decodifica escapes hexadecimais e Unicode, retorna grupos numerados em `exec` e `match` sem a opção global, expõe métodos de leitura de datas em UTC e aceita temporizadores periódicos.
+- Scripts podem encontrar elementos em componentes antes de inseri-los na página. As consultas em elementos agora percorrem apenas a subárvore relevante.
 - `this` no escopo global resolve para `window`, funções vinculam `arguments`, declarações `var` têm escopo de função (não de bloco) e objetos comuns recorrem a `Object.prototype.toString`/`hasOwnProperty`.
 - Métodos estáticos de `Object`, `Number` e `Array`, assim como métodos de protótipo de `String`, `RegExp`, `Function`, `Element` e `Document`, podem ser lidos e chamados como funções; métodos de `Array.prototype` aceitam objetos array-like e strings; `Array.raw` é exposto para tagged template literals.
 - `Object.defineProperties` aplica descritores (incluindo getters estáticos de classe), `Object.getPrototypeOf` percorre a cadeia de protótipos corretamente (corrigindo `isPlainObject` do Redux) e `Object.create`/`goog.inherits` preservam cadeias vivas de protótipos entre subclasses.

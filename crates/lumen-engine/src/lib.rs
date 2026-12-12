@@ -733,6 +733,50 @@ pub(crate) fn execute_document_scripts_with_context_and_net(
     if sources.is_empty() {
         return (ctx, Vec::new());
     }
+    // Large bundles can exhaust the platform's default stack in the parser and VM,
+    // especially in debug builds. Keep all scripts for a document on one worker.
+    let large_bundle = sources.iter().any(|source| match source {
+        ScriptSource::Inline(code) => code.len() >= 32 * 1024,
+        ScriptSource::External(src) => external_scripts
+            .get(src)
+            .is_some_and(|code| code.len() >= 32 * 1024),
+    });
+    if large_bundle && !crate::sandbox::is_content_sandbox_active() {
+        return std::thread::scope(|scope| {
+            let worker = std::thread::Builder::new()
+                .name("lumen-document-scripts".into())
+                .stack_size(64 * 1024 * 1024)
+                .spawn_scoped(scope, move || {
+                    run_script_batch(ctx, doc, sources, external_scripts, limits)
+                });
+            let failure = match worker {
+                Ok(handle) => match handle.join() {
+                    Ok(result) => return result,
+                    Err(_) => "document script worker panicked",
+                },
+                Err(_) => "could not start document script worker",
+            };
+            (
+                ScriptContext::new(*limits),
+                vec![record(
+                    ErrorTier::High,
+                    Subsystem::Script,
+                    "SCRIPT_WORKER_FAILED",
+                    failure,
+                )],
+            )
+        });
+    }
+    run_script_batch(ctx, doc, sources, external_scripts, limits)
+}
+
+fn run_script_batch(
+    mut ctx: ScriptContext,
+    doc: &mut Document,
+    sources: Vec<ScriptSource>,
+    external_scripts: &HashMap<String, String>,
+    limits: &ResourceLimits,
+) -> (ScriptContext, Vec<LumenError>) {
     let mut warnings = Vec::new();
     let mut external_count = 0usize;
     let mut external_limit_logged = false;
@@ -1222,6 +1266,30 @@ mod tests {
     use lumen_net::CancellationToken;
     use lumen_raster_cpu::decode_png_basic;
     use lumen_window::{HeadlessWindow, MouseButton, WindowBackend, WindowConfig, WindowEvent};
+
+    #[test]
+    fn large_bundle_shares_globals_and_dom_with_later_scripts() {
+        let _logs = ScopedThreadLogDir::new_temp("large_bundle");
+        let limits = ResourceLimits::browsing();
+        let html = "<body><script src='/large.js'></script><script>document.body.id = label;</script></body>";
+        let mut doc = parse_html(html, &limits).unwrap().document;
+        let bundle = " ".repeat(32768) + "var label = 'ready';";
+        let scripts = HashMap::from([("/large.js".to_string(), bundle)]);
+        let (_, warnings) = execute_document_scripts_with_context(
+            &mut doc,
+            true,
+            &scripts,
+            &HashMap::new(),
+            320,
+            240,
+            "https://example.test/",
+            None,
+            None,
+            &limits,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(doc.get_element_by_id("ready").is_some());
+    }
 
     #[test]
     fn document_script_warnings_identify_sources_without_logging_urls_or_code() {

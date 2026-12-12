@@ -212,7 +212,11 @@ impl<'a> Parser<'a> {
         Ok(stmts)
     }
 
-    fn parse_var_decl_list(&mut self, consume_semi: bool, is_var: bool) -> Result<Stmt, LumenError> {
+    fn parse_var_decl_list(
+        &mut self,
+        consume_semi: bool,
+        is_var: bool,
+    ) -> Result<Stmt, LumenError> {
         let mut decls = Vec::new();
         loop {
             let pattern = self.parse_binding_pattern()?;

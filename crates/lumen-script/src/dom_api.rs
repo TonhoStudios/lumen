@@ -560,13 +560,52 @@ pub(crate) fn get_element_property(
         "id" => Ok(ScriptValue::String(
             doc.get_attribute(node_id, "id").unwrap_or("").to_string(),
         )),
+        "href" | "hostname" | "origin" | "protocol" | "host" | "port" | "pathname" | "search"
+        | "hash"
+            if matches!(doc.tag_name(node_id), Some("a" | "area" | "link")) =>
+        {
+            let Some(raw) = doc.get_attribute(node_id, "href") else {
+                return Ok(ScriptValue::String(String::new()));
+            };
+            let url = match resolve_url(raw, None, ctx.location_href(), ctx.limits().max_url_bytes)
+            {
+                Ok(url) => url,
+                Err(e) if e.code == "INVALID_URL" => {
+                    return Ok(ScriptValue::String(if prop == "href" {
+                        raw.to_owned()
+                    } else {
+                        String::new()
+                    }))
+                }
+                Err(e) => return Err(e),
+            };
+            Ok(ScriptValue::String(match prop {
+                "hostname" => url.hostname,
+                "origin" => url.origin,
+                "protocol" => url.protocol,
+                "host" => url.host,
+                "port" => url.port,
+                "pathname" => url.pathname,
+                "search" => url.search,
+                "hash" => url.hash,
+                _ => url.href,
+            }))
+        }
+        "tagName" if ctx.is_fragment(node_id) => Ok(ScriptValue::Undefined),
         "tagName" => Ok(doc
             .tag_name(node_id)
             .map(|t| ScriptValue::String(t.to_ascii_uppercase()))
             .unwrap_or(ScriptValue::Undefined)),
         "textContent" | "innerText" => Ok(ScriptValue::String(doc.text_content(node_id))),
         "innerHTML" => {
-            let html = serialize_inner_html(doc, node_id, ctx.limits().max_string_bytes)?;
+            let html = serialize_inner_html(
+                doc,
+                ctx.template_contents
+                    .get(&node_id)
+                    .copied()
+                    .unwrap_or(node_id),
+                ctx.limits().inner_html_limit(),
+            )?;
             Ok(ScriptValue::String(html))
         }
         "value" => Ok(ScriptValue::String(
@@ -649,7 +688,12 @@ pub(crate) fn get_element_property(
                 .tag_name(node_id)
                 .is_some_and(|t| t.eq_ignore_ascii_case("template")) =>
         {
-            Ok(ScriptValue::Element(node_id))
+            Ok(ScriptValue::Element(
+                ctx.template_contents
+                    .get(&node_id)
+                    .copied()
+                    .unwrap_or(node_id),
+            ))
         }
         "childNodes" => {
             let children = doc
@@ -695,6 +739,10 @@ pub(crate) fn get_element_property(
             }
             Ok(ScriptValue::Null)
         }
+        "nodeType" if ctx.is_fragment(node_id) => Ok(ScriptValue::Number(11.0)),
+        "nodeName" if ctx.is_fragment(node_id) => {
+            Ok(ScriptValue::String("#document-fragment".into()))
+        }
         "nodeType" => {
             let ty = match doc.node(node_id).map(|n| &n.kind) {
                 Some(NodeKind::Element(_)) => 1.0,
@@ -707,10 +755,9 @@ pub(crate) fn get_element_property(
         }
         "nodeName" => {
             let name = match doc.node(node_id).map(|n| &n.kind) {
-                Some(NodeKind::Element(_)) => doc
-                    .tag_name(node_id)
-                    .unwrap_or("")
-                    .to_ascii_uppercase(),
+                Some(NodeKind::Element(_)) => {
+                    doc.tag_name(node_id).unwrap_or("").to_ascii_uppercase()
+                }
                 Some(NodeKind::Text(_)) => "#text".to_string(),
                 Some(NodeKind::Comment(_)) => "#comment".to_string(),
                 Some(NodeKind::Document) => "#document".to_string(),
@@ -718,11 +765,9 @@ pub(crate) fn get_element_property(
             };
             Ok(ScriptValue::String(name))
         }
-        "localName" => Ok(doc
-            .tag_name(node_id)
-            .map_or(ScriptValue::Null, |t| {
-                ScriptValue::String(t.to_ascii_lowercase())
-            })),
+        "localName" => Ok(doc.tag_name(node_id).map_or(ScriptValue::Null, |t| {
+            ScriptValue::String(t.to_ascii_lowercase())
+        })),
         _ => Ok(ScriptValue::Undefined),
     }
 }
@@ -735,6 +780,11 @@ pub(crate) fn set_element_property(
     val: ScriptValue,
 ) -> Result<(), LumenError> {
     match prop {
+        "href" if matches!(doc.tag_name(node_id), Some("a" | "area" | "link")) => {
+            doc.set_attribute(node_id, "href", &val.to_js_string())?;
+            ctx.mark_dom_mutated();
+            record_attr_mutation(ctx, doc, node_id, "href")?;
+        }
         "id" => {
             let s = val.to_js_string();
             doc.set_attribute(node_id, "id", &s)?;
@@ -786,7 +836,12 @@ pub(crate) fn set_element_property(
         }
         "innerHTML" => {
             let s = val.to_js_string();
-            set_element_inner_html(ctx, doc, node_id, &s)?;
+            let target = if doc.tag_name(node_id) == Some("template") {
+                template_content(ctx, doc, node_id)?
+            } else {
+                node_id
+            };
+            set_element_inner_html(ctx, doc, target, &s)?;
         }
         "value" => {
             let s = val.to_js_string();
@@ -800,6 +855,27 @@ pub(crate) fn set_element_property(
             ctx.mark_dom_mutated();
             record_attr_mutation(ctx, doc, node_id, "value")?;
         }
+        "src" | "autoplay" | "controls" | "loop" | "defaultMuted"
+            if crate::vm::media::is_media(doc, node_id) =>
+        {
+            let attr = if prop == "defaultMuted" {
+                "muted"
+            } else {
+                prop
+            };
+            if prop == "src" {
+                doc.set_attribute(node_id, attr, &val.to_js_string())?;
+            } else if val.is_truthy() {
+                doc.set_attribute(node_id, attr, "")?;
+            } else {
+                doc.remove_attribute(node_id, attr)?;
+            }
+            ctx.mark_dom_mutated();
+            record_attr_mutation(ctx, doc, node_id, attr)?;
+        }
+        "duration" | "paused" | "readyState" | "networkState" | "currentSrc" | "ended"
+        | "seeking" | "error"
+            if crate::vm::media::is_media(doc, node_id) => {}
         "checked" => {
             if val.is_truthy() {
                 doc.set_attribute(node_id, "checked", "")?;
@@ -834,7 +910,22 @@ pub(crate) fn set_element_property(
     Ok(())
 }
 
+fn template_content(
+    ctx: &mut ScriptContext,
+    doc: &mut Document,
+    template: NodeId,
+) -> Result<NodeId, LumenError> {
+    if let Some(&id) = ctx.template_contents.get(&template) {
+        return Ok(id);
+    }
+    let id = doc.create_element("div", &[])?;
+    ctx.register_document_fragment(id)?;
+    ctx.template_contents.insert(template, id);
+    Ok(id)
+}
+
 fn clone_dom_node(
+    ctx: &mut ScriptContext,
     doc: &mut Document,
     node_id: NodeId,
     deep: bool,
@@ -861,10 +952,23 @@ fn clone_dom_node(
         Some(NodeKind::Comment(text)) => doc.create_comment(&text)?,
         Some(NodeKind::Document) | None => doc.create_element("div", &[])?,
     };
+    if ctx.is_fragment(node_id) {
+        ctx.register_document_fragment(cloned)?;
+    }
+    let source = ctx
+        .template_contents
+        .get(&node_id)
+        .copied()
+        .unwrap_or(node_id);
+    let dest = if doc.tag_name(node_id) == Some("template") {
+        template_content(ctx, doc, cloned)?
+    } else {
+        cloned
+    };
     if deep {
-        for child_id in doc.children(node_id) {
-            let cloned_child = clone_dom_node(doc, child_id, true, depth + 1)?;
-            doc.append_child(cloned, cloned_child)?;
+        for child_id in doc.children(source) {
+            let cloned_child = clone_dom_node(ctx, doc, child_id, true, depth + 1)?;
+            doc.append_child(dest, cloned_child)?;
         }
     }
     Ok(cloned)
@@ -877,10 +981,52 @@ pub(crate) fn call_element_method(
     method: &str,
     args: Vec<ScriptValue>,
 ) -> Result<ScriptValue, LumenError> {
+    if let Some(value) = ctx.media_call(doc, node_id, method)? {
+        return Ok(value);
+    }
     match method {
         "contains" => Ok(ScriptValue::Bool(
             matches!(args.first(), Some(ScriptValue::Element(child)) if doc.contains(node_id,*child)),
         )),
+        "getAttributeNS" | "hasAttributeNS" | "removeAttributeNS" | "setAttributeNS" => {
+            let ns = match args.first() {
+                None | Some(ScriptValue::Null | ScriptValue::Undefined) => String::new(),
+                Some(v) => v.to_js_string(),
+            };
+            let name = args
+                .get(1)
+                .map(ScriptValue::to_js_string)
+                .unwrap_or_default();
+            let local = name.rsplit(':').next().unwrap_or_default();
+            let prefix = match ns.as_str() {
+                "" => "",
+                "http://www.w3.org/1999/xlink" => "xlink:",
+                "http://www.w3.org/XML/1998/namespace" => "xml:",
+                "http://www.w3.org/2000/xmlns/" => "xmlns:",
+                _ if method == "hasAttributeNS" => return Ok(ScriptValue::Bool(false)),
+                _ if method == "getAttributeNS" => return Ok(ScriptValue::Null),
+                _ if method == "removeAttributeNS" => return Ok(ScriptValue::Undefined),
+                _ => {
+                    return Err(record(
+                        ErrorTier::Medium,
+                        Subsystem::Script,
+                        "SCRIPT_DOM_ERROR",
+                        "setAttributeNS: unsupported attribute namespace",
+                    ))
+                }
+            };
+            if local.is_empty() || (prefix.is_empty() && name.contains(':')) {
+                return Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_DOM_ERROR",
+                    "invalid namespaced attribute name",
+                ));
+            }
+            let mut forwarded = vec![ScriptValue::String(format!("{prefix}{local}"))];
+            forwarded.extend(args.into_iter().skip(2));
+            call_element_method(ctx, doc, node_id, method.trim_end_matches("NS"), forwarded)
+        }
         "getAttribute" => {
             let Some(attr_name) = args.first().map(ScriptValue::to_js_string) else {
                 return Ok(ScriptValue::Null);
@@ -941,6 +1087,49 @@ pub(crate) fn call_element_method(
             } else {
                 None
             };
+            if ctx.is_fragment(child_id) {
+                if doc.contains(child_id, node_id) || node_id == child_id {
+                    return Err(record(
+                        ErrorTier::Medium,
+                        Subsystem::Dom,
+                        "DOM_CYCLE",
+                        "cannot insert a fragment into itself or its descendants",
+                    ));
+                }
+                if reference.is_some_and(|id| doc.node(id).and_then(|n| n.parent) != Some(node_id))
+                {
+                    return Err(record(
+                        ErrorTier::Medium,
+                        Subsystem::Dom,
+                        "DOM_REFERENCE_NOT_CHILD",
+                        "fragment insertion reference is not a child of the requested parent",
+                    ));
+                }
+                let children = doc.children(child_id);
+                if !children.is_empty() {
+                    for &child in &children {
+                        doc.insert_before(node_id, child, reference)?;
+                    }
+                    ctx.mark_dom_mutated();
+                    ctx.record_mutation(
+                        doc,
+                        child_id,
+                        MutationKind::ChildList {
+                            added_nodes: vec![],
+                            removed_nodes: children.clone(),
+                        },
+                    )?;
+                    ctx.record_mutation(
+                        doc,
+                        node_id,
+                        MutationKind::ChildList {
+                            added_nodes: children,
+                            removed_nodes: vec![],
+                        },
+                    )?;
+                }
+                return Ok(ScriptValue::Element(child_id));
+            }
             let prev_parent = doc.node(child_id).and_then(|n| n.parent);
             doc.insert_before(node_id, child_id, reference)?;
             if reference == Some(child_id) {
@@ -1044,34 +1233,16 @@ pub(crate) fn call_element_method(
         "removeEventListener" => Ok(ScriptValue::Undefined),
         "cloneNode" => {
             let deep = args.first().is_some_and(ScriptValue::is_truthy);
-            let cloned = clone_dom_node(doc, node_id, deep, 0)?;
+            let cloned = clone_dom_node(ctx, doc, node_id, deep, 0)?;
             ctx.mark_dom_mutated();
             Ok(ScriptValue::Element(cloned))
         }
-        "querySelector" => {
-            let sel_str = args
+        "querySelector" | "querySelectorAll" => {
+            let selector = args
                 .first()
                 .map(ScriptValue::to_js_string)
                 .unwrap_or_default();
-            let descendants = doc.descendants(node_id);
-            let found = query_selector_matches(doc, &sel_str, ctx.limits(), false)?;
-            let matched = found.into_iter().find(|id| descendants.contains(id));
-            Ok(matched.map_or(ScriptValue::Null, ScriptValue::Element))
-        }
-        "querySelectorAll" => {
-            let sel_str = args
-                .first()
-                .map(ScriptValue::to_js_string)
-                .unwrap_or_default();
-            let descendants = doc.descendants(node_id);
-            let found = query_selector_matches(doc, &sel_str, ctx.limits(), false)?;
-            let arr: Vec<ScriptValue> = found
-                .into_iter()
-                .filter(|id| descendants.contains(id))
-                .map(ScriptValue::Element)
-                .collect();
-            ctx.charge_array_bytes(&arr)?;
-            Ok(ScriptValue::Array(arr))
+            query_elements(ctx, doc, node_id, &selector, method == "querySelector")
         }
         "getElementsByTagName" => {
             let tag = args
@@ -1148,28 +1319,25 @@ pub(crate) fn call_element_method(
         }
         "dispatchEvent" => Ok(ScriptValue::Bool(true)),
         "focus" | "blur" | "click" | "scrollIntoView" => Ok(ScriptValue::Undefined),
-        "matches" | "webkitMatchesSelector" | "msMatchesSelector" => {
-            let sel_str = args
+        "matches" | "webkitMatchesSelector" | "msMatchesSelector" | "closest" => {
+            let source = args
                 .first()
                 .map(ScriptValue::to_js_string)
                 .unwrap_or_default();
-            let found = query_selector_matches(doc, &sel_str, ctx.limits(), false)
-                .unwrap_or_default();
-            Ok(ScriptValue::Bool(found.contains(&node_id)))
-        }
-        "closest" => {
-            let sel_str = args
-                .first()
-                .map(ScriptValue::to_js_string)
-                .unwrap_or_default();
-            let found = query_selector_matches(doc, &sel_str, ctx.limits(), false)
-                .unwrap_or_default();
-            let mut cur = Some(node_id);
-            while let Some(id) = cur {
-                if found.contains(&id) {
+            let selectors = parse_selector_list(&source, ctx.limits())?;
+            let matches = |id| {
+                doc.tag_name(id).is_some()
+                    && selectors.iter().any(|selector| selector.matches(doc, id))
+            };
+            if method != "closest" {
+                return Ok(ScriptValue::Bool(matches(node_id)));
+            }
+            let mut current = Some(node_id);
+            while let Some(id) = current {
+                if matches(id) {
                     return Ok(ScriptValue::Element(id));
                 }
-                cur = doc.parent_element(id);
+                current = doc.parent_element(id);
             }
             Ok(ScriptValue::Null)
         }
@@ -1241,7 +1409,10 @@ pub(crate) fn get_host_object_property(
                 ctx.host_fn_ids().abort_controller,
             ))),
             "setTimeout" => Ok(Some(ScriptValue::Function(ctx.host_fn_ids().set_timeout))),
-            "clearTimeout" => Ok(Some(ScriptValue::Function(ctx.host_fn_ids().clear_timeout))),
+            "setInterval" => Ok(Some(ScriptValue::Function(ctx.host_fn_ids().set_interval))),
+            "clearInterval" | "clearTimeout" => {
+                Ok(Some(ScriptValue::Function(ctx.host_fn_ids().clear_timeout)))
+            }
             "requestAnimationFrame" => Ok(Some(ScriptValue::Function(
                 ctx.host_fn_ids().request_animation_frame,
             ))),
@@ -2077,6 +2248,10 @@ pub(crate) fn call_host_object_method(
 
 /// Element methods that can be read as function values from `Element.prototype`.
 pub(crate) const ELEMENT_PROTOTYPE_METHODS: &[&str] = &[
+    "getAttributeNS",
+    "setAttributeNS",
+    "hasAttributeNS",
+    "removeAttributeNS",
     "getAttribute",
     "setAttribute",
     "removeAttribute",
@@ -2137,26 +2312,12 @@ pub(crate) fn call_document_method(
                 .get_element_by_id(&id_str)
                 .map_or(ScriptValue::Null, ScriptValue::Element))
         }
-        "querySelector" => {
-            let sel_str = args
+        "querySelector" | "querySelectorAll" => {
+            let selector = args
                 .first()
                 .map(ScriptValue::to_js_string)
                 .unwrap_or_default();
-            let found = query_selector_matches(doc, &sel_str, ctx.limits(), true)?;
-            Ok(found
-                .into_iter()
-                .next()
-                .map_or(ScriptValue::Null, ScriptValue::Element))
-        }
-        "querySelectorAll" => {
-            let sel_str = args
-                .first()
-                .map(ScriptValue::to_js_string)
-                .unwrap_or_default();
-            let matches = query_selector_matches(doc, &sel_str, ctx.limits(), false)?;
-            let arr: Vec<ScriptValue> = matches.into_iter().map(ScriptValue::Element).collect();
-            ctx.charge_array_bytes(&arr)?;
-            Ok(ScriptValue::Array(arr))
+            query_elements(ctx, doc, doc.root(), &selector, method == "querySelector")
         }
         "getElementsByTagName" => {
             let tag = args
@@ -2185,6 +2346,9 @@ pub(crate) fn call_document_method(
                 ));
             }
             let id = doc.create_element(&tag, &[])?;
+            if tag.eq_ignore_ascii_case("template") {
+                template_content(ctx, doc, id)?;
+            }
             ctx.mark_dom_mutated();
             Ok(ScriptValue::Element(id))
         }
@@ -2207,7 +2371,7 @@ pub(crate) fn call_document_method(
                 Vec::new()
             } else {
                 let sel = format!(".{cls}");
-                query_selector_matches(doc, &sel, ctx.limits(), false)?
+                query_selector_matches(doc, doc.root(), &sel, ctx.limits(), false)?
                     .into_iter()
                     .map(ScriptValue::Element)
                     .collect()
@@ -2301,8 +2465,28 @@ pub(crate) fn call_document_method(
     }
 }
 
+fn query_elements(
+    ctx: &mut ScriptContext,
+    doc: &Document,
+    root: NodeId,
+    source: &str,
+    first_only: bool,
+) -> Result<ScriptValue, LumenError> {
+    let ids = query_selector_matches(doc, root, source, ctx.limits(), first_only)?;
+    if first_only {
+        return Ok(ids
+            .into_iter()
+            .next()
+            .map_or(ScriptValue::Null, ScriptValue::Element));
+    }
+    let elements: Vec<_> = ids.into_iter().map(ScriptValue::Element).collect();
+    ctx.charge_array_bytes(&elements)?;
+    Ok(ScriptValue::Array(elements))
+}
+
 fn query_selector_matches(
     doc: &Document,
+    root: NodeId,
     selector_src: &str,
     limits: &ResourceLimits,
     first_only: bool,
@@ -2312,7 +2496,7 @@ fn query_selector_matches(
         return Ok(Vec::new());
     }
     let mut matches = Vec::new();
-    for id in doc.descendants(doc.root()) {
+    for id in doc.descendants(root) {
         if !matches!(doc.node(id).map(|n| &n.kind), Some(NodeKind::Element(_))) {
             continue;
         }
@@ -3153,6 +3337,8 @@ fn is_protected_window_prop(prop: &str) -> bool {
             | "AbortController"
             | "setTimeout"
             | "clearTimeout"
+            | "setInterval"
+            | "clearInterval"
             | "requestAnimationFrame"
             | "cancelAnimationFrame"
             | "fetch"
@@ -4395,7 +4581,18 @@ fn set_element_inner_html(
     node_id: NodeId,
     frag: &str,
 ) -> Result<(), LumenError> {
-    check_string_bytes_limit(frag.len(), ctx.limits().max_string_bytes)?;
+    if let Err(violation) = check_limit(
+        LimitKind::StringBytes,
+        frag.len(),
+        ctx.limits().inner_html_limit(),
+    ) {
+        return Err(record(
+            ErrorTier::Medium,
+            Subsystem::Script,
+            violation.kind.as_str(),
+            format!("setting innerHTML: {violation}"),
+        ));
+    }
     let is_element = matches!(
         doc.node(node_id).map(|n| &n.kind),
         Some(NodeKind::Element(_))

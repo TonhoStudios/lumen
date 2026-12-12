@@ -23,6 +23,8 @@ pub struct ResourceLimits {
     pub max_attributes_per_element: usize,
     /// Maximum byte length of any single interned string or attribute/text payload.
     pub max_string_bytes: usize,
+    /// Aggregate innerHTML size. None inherits the individual string budget.
+    pub max_inner_html_bytes: Option<usize>,
     /// Maximum number of CSS rules parsed from a stylesheet.
     pub max_css_rules: usize,
     /// Maximum number of selectors in a single CSS rule selector list.
@@ -169,6 +171,7 @@ impl Default for ResourceLimits {
             max_dom_depth: 256,
             max_attributes_per_element: 128,
             max_string_bytes: 65_536,
+            max_inner_html_bytes: None,
             max_css_rules: 8_192,
             max_selectors_per_rule: 64,
             max_declarations_per_rule: 128,
@@ -241,6 +244,14 @@ impl Default for ResourceLimits {
 }
 
 impl ResourceLimits {
+    /// Limits serialized markup independently of each text or attribute payload.
+    #[must_use]
+    pub fn inner_html_limit(&self) -> usize {
+        self.max_inner_html_bytes
+            .unwrap_or(self.max_string_bytes)
+            .min(self.max_html_bytes)
+    }
+
     /// Returns limits sized for real-world, script-heavy pages (for example YouTube).
     ///
     /// Only size and compute budgets are raised relative to [`Default`]; every limit stays
@@ -249,6 +260,7 @@ impl ResourceLimits {
     pub fn browsing() -> Self {
         Self {
             max_html_bytes: 16 * 1024 * 1024,
+            max_inner_html_bytes: Some(256 * 1024),
             max_css_bytes: 8 * 1024 * 1024,
             max_http_body_bytes: 32 * 1024 * 1024,
             max_script_bytes: 16 * 1024 * 1024,
@@ -275,6 +287,7 @@ impl ResourceLimits {
             max_dom_depth: 32,
             max_attributes_per_element: 16,
             max_string_bytes: 4_096,
+            max_inner_html_bytes: None,
             max_css_rules: 256,
             max_selectors_per_rule: 16,
             max_declarations_per_rule: 32,
