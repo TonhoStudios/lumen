@@ -12,6 +12,7 @@
 
 - `lumen-cli render` prints each warning instead of only their count.
 - JavaScript warnings identify the failing document script and include more detail when a method or function call fails.
+- When a page's external script could not be loaded, the error log now notes that the script was skipped and did not run.
 
 ## Fixes
 
@@ -38,3 +39,6 @@
 - Array methods can be read as functions and used with call or apply, including mutations of arrays stored in nested properties.
 - JavaScript can read supported computed CSS properties through getComputedStyle. Native contains can be saved or bound as a function.
 - Scripts can call the global isNaN and isFinite functions to check numeric conversion.
+- Long-running scripts no longer exhaust the script memory budget by mistake. Memory is now given back when a variable, property or object field is overwritten and when a function's local variables can no longer be reached. Before, every assignment was counted forever, and large applications such as YouTube's main bundle stopped running halfway.
+- `JSON.parse` and `JSON.stringify` can be stored and called as function values (for example `var stringify = window.JSON.stringify`). Before, they were `undefined` when read this way.
+- Ordinary `for (init; test; update)` loops no longer write false syntax errors to the error log.

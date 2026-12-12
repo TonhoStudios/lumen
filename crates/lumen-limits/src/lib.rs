@@ -260,7 +260,7 @@ impl ResourceLimits {
     pub fn browsing() -> Self {
         Self {
             max_html_bytes: 16 * 1024 * 1024,
-            max_inner_html_bytes: Some(256 * 1024),
+            max_inner_html_bytes: Some(32 * 1024 * 1024),
             max_css_bytes: 8 * 1024 * 1024,
             max_http_body_bytes: 32 * 1024 * 1024,
             max_script_bytes: 16 * 1024 * 1024,
@@ -268,6 +268,13 @@ impl ResourceLimits {
             max_keyframes_rules: 512,
             max_css_rules: 65_536,
             max_declarations_per_rule: 1_024,
+            // Design systems define thousands of custom properties on the root element.
+            max_css_custom_properties: 4_096,
+            // Page data travels as large strings (JSON payloads, inline data, serialized
+            // markup); the script heap still bounds the total.
+            max_string_bytes: 16 * 1024 * 1024,
+            // Component frameworks queue thousands of promise callbacks while a page starts.
+            max_microtasks: 65_536,
             max_script_steps: 20_000_000,
             max_script_call_depth: 64,
             max_script_heap_bytes: 128 * 1024 * 1024,

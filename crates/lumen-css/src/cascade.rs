@@ -3,6 +3,7 @@
 //! CSS cascade, specificity, `!important`, unit resolution, shorthands, and inheritance.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use lumen_dom::{Document, NodeId};
 use lumen_error::{ErrorTier, LumenError, Subsystem};
@@ -405,7 +406,10 @@ pub(crate) fn compute_styles_view_with_state<D: DomView>(
 
     let mut styles = vec![ComputedStyle::default(); node_count];
     let mut lh_specs = vec![LineHeightSpec::Normal; node_count];
-    let mut custom_props_per_node: Vec<HashMap<String, String>> = vec![HashMap::new(); node_count];
+    // Shared between a parent and every descendant that declares no custom property of its
+    // own, so a page with thousands of them does not copy the whole set onto every element.
+    let mut custom_props_per_node: Vec<Arc<HashMap<String, String>>> =
+        vec![Arc::new(HashMap::new()); node_count];
 
     let order = build_top_down_order(dom, node_count);
     let ua_sheet = default_ua_stylesheet();
@@ -481,8 +485,10 @@ pub(crate) fn compute_styles_view_with_state<D: DomView>(
             parent_idx.is_some_and(|p_idx| !custom_props_per_node[p_idx].is_empty());
         let inline_has_custom = inline_decls.iter().any(|d| d.property.starts_with("--"));
         if sheets_have_custom_props || parent_has_custom || inline_has_custom {
-            let inherited_custom =
-                parent_idx.map_or_else(HashMap::new, |p_idx| custom_props_per_node[p_idx].clone());
+            let inherited_custom = parent_idx.map_or_else(
+                || Arc::new(HashMap::new()),
+                |p_idx| Arc::clone(&custom_props_per_node[p_idx]),
+            );
             custom_props_per_node[idx] = resolve_node_custom_properties(
                 inherited_custom,
                 &matched_decls,
@@ -1615,18 +1621,19 @@ fn collect_stylesheet_declarations<'a, D: DomView>(
 }
 
 fn resolve_node_custom_properties(
-    mut current: HashMap<String, String>,
+    inherited: Arc<HashMap<String, String>>,
     matched_decls: &[(Priority, &Declaration)],
     limits: &ResourceLimits,
     custom_prop_limit_logged: &mut bool,
     var_depth_logged: &mut bool,
-) -> HashMap<String, String> {
+) -> Arc<HashMap<String, String>> {
     if !matched_decls
         .iter()
         .any(|(_, decl)| decl.property.starts_with("--"))
     {
-        return current;
+        return inherited;
     }
+    let mut current = Arc::unwrap_or_clone(inherited);
     let mut winners: HashMap<&str, (Priority, &str)> = HashMap::new();
     for &(priority, decl) in matched_decls {
         if !decl.property.starts_with("--") {
@@ -1640,48 +1647,57 @@ fn resolve_node_custom_properties(
         }
     }
 
-    if !winners.is_empty() {
-        for (name, (_prio, val)) in winners {
-            let trimmed = val.trim();
-            if trimmed.eq_ignore_ascii_case("initial") || trimmed.eq_ignore_ascii_case("unset") {
-                current.remove(name);
-            } else if trimmed.eq_ignore_ascii_case("inherit") {
-                // Keep parent's inherited value already in `current`.
-            } else if current.contains_key(name) {
-                current.insert(name.to_owned(), trimmed.to_owned());
-            } else if let Err(violation) = check_limit(
-                LimitKind::CssCustomProperties,
-                current.len().saturating_add(1),
-                limits.max_css_custom_properties,
-            ) {
-                if !*custom_prop_limit_logged {
-                    let _ = limit_error(violation);
-                    *custom_prop_limit_logged = true;
-                }
-            } else {
-                current.insert(name.to_owned(), trimmed.to_owned());
+    // Values inherited from the parent are already resolved; only the ones declared here can
+    // still hold `var()`, and they resolve against this element's set.
+    let mut declared = Vec::with_capacity(winners.len());
+    for (name, (_prio, val)) in winners {
+        let trimmed = val.trim();
+        if trimmed.eq_ignore_ascii_case("initial") || trimmed.eq_ignore_ascii_case("unset") {
+            current.remove(name);
+        } else if trimmed.eq_ignore_ascii_case("inherit") {
+            // Keep parent's inherited value already in `current`.
+        } else if current.contains_key(name) {
+            current.insert(name.to_owned(), trimmed.to_owned());
+            declared.push(name);
+        } else if let Err(violation) = check_limit(
+            LimitKind::CssCustomProperties,
+            current.len().saturating_add(1),
+            limits.max_css_custom_properties,
+        ) {
+            if !*custom_prop_limit_logged {
+                let _ = limit_error(violation);
+                *custom_prop_limit_logged = true;
             }
+        } else {
+            current.insert(name.to_owned(), trimmed.to_owned());
+            declared.push(name);
         }
+    }
 
-        if current.values().any(|v| contains_var_call(v)) {
-            let raw_snapshot = current.clone();
-            let keys: Vec<String> = current.keys().cloned().collect();
-            for key in keys {
-                let raw_val = &raw_snapshot[&key];
-                if contains_var_call(raw_val) {
-                    if let Some(resolved) =
-                        resolve_css_var_str(raw_val, &raw_snapshot, limits, 0, var_depth_logged)
-                    {
-                        current.insert(key, resolved);
-                    } else {
-                        current.remove(&key);
-                    }
-                }
+    let resolved: Vec<(&str, Option<String>)> = declared
+        .into_iter()
+        .filter_map(|key| {
+            let raw = current.get(key)?;
+            contains_var_call(raw).then(|| {
+                (
+                    key,
+                    resolve_css_var_str(raw, &current, limits, 0, var_depth_logged),
+                )
+            })
+        })
+        .collect();
+    for (key, value) in resolved {
+        match value {
+            Some(value) => {
+                current.insert(key.to_owned(), value);
+            }
+            None => {
+                current.remove(key);
             }
         }
     }
 
-    current
+    Arc::new(current)
 }
 
 fn contains_var_call(s: &str) -> bool {

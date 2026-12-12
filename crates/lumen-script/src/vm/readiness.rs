@@ -1,0 +1,156 @@
+//! Document readiness for the initial script batch.
+use super::{
+    abort_to_lumen_error, make_document_object, make_window_object, BudgetCounter, Document,
+    LimitKind, LumenError, ScriptContext, ScriptValue,
+};
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct Readiness {
+    pub(super) started: bool,
+    pub(super) complete: bool,
+    listeners: Vec<(bool, String, usize)>,
+    pub(crate) change_handler: Option<usize>,
+}
+
+impl ScriptContext {
+    pub(crate) fn change_handler(&self) -> ScriptValue {
+        self.readiness
+            .change_handler
+            .map_or(ScriptValue::Null, ScriptValue::Function)
+    }
+
+    pub(crate) fn set_change_handler(&mut self, value: ScriptValue) {
+        self.readiness.change_handler = match value {
+            ScriptValue::Function(id) => Some(id),
+            _ => None,
+        };
+    }
+
+    pub(crate) fn ready_state(&self) -> &'static str {
+        if self.readiness.complete {
+            "complete"
+        } else if self.readiness.started {
+            "interactive"
+        } else {
+            "loading"
+        }
+    }
+
+    pub(crate) fn document_listener(
+        &mut self,
+        doc: &Document,
+        window: bool,
+        remove: bool,
+        args: &[ScriptValue],
+    ) -> Result<(), LumenError> {
+        let Some(ScriptValue::Function(id)) = args.get(1) else {
+            return Ok(());
+        };
+        let name = args[0].to_js_string().to_ascii_lowercase();
+        if name.is_empty() {
+            return Ok(());
+        }
+        if !matches!(
+            name.as_str(),
+            "domcontentloaded" | "readystatechange" | "load"
+        ) {
+            if !remove {
+                self.register_listener(doc.root(), name, *id);
+            }
+            return Ok(());
+        }
+        let key = (window, name, *id);
+        if remove {
+            self.readiness.listeners.retain(|e| e != &key);
+        } else if !self.readiness.listeners.contains(&key) {
+            self.alloc_heap(48 + key.1.len())?;
+            self.readiness.listeners.push(key);
+        }
+        Ok(())
+    }
+
+    /// Delivers readiness notifications once, before running scheduled tasks.
+    pub fn finish_document(&mut self, doc: &mut Document) -> Vec<LumenError> {
+        if self.readiness.started {
+            return Vec::new();
+        }
+        self.readiness.started = true;
+        let mut errors = Vec::new();
+        let mut fuel = BudgetCounter::new(LimitKind::ScriptSteps, self.limits.max_script_steps);
+        let mut micro = BudgetCounter::new(LimitKind::Microtasks, self.limits.max_microtasks);
+        for (name, window, complete) in [
+            ("readystatechange", false, false),
+            ("DOMContentLoaded", false, false),
+            ("DOMContentLoaded", true, false),
+            ("readystatechange", false, true),
+            ("load", true, true),
+        ] {
+            self.readiness.complete = complete;
+            let mut handlers: Vec<_> = self
+                .readiness
+                .listeners
+                .iter()
+                .filter(|(w, n, _)| *w == window && n.eq_ignore_ascii_case(name))
+                .map(|(_, _, id)| (*id, false))
+                .collect();
+            if name == "load" {
+                if let Some(ScriptValue::Function(id)) = self.global_var("onload") {
+                    handlers.push((id, true));
+                }
+            } else if name == "readystatechange" {
+                if let Some(id) = self.readiness.change_handler {
+                    handlers.push((id, true));
+                }
+            }
+            for (id, attribute) in handlers {
+                if !attribute
+                    && !self
+                        .readiness
+                        .listeners
+                        .iter()
+                        .any(|(w, n, f)| *w == window && *f == id && n.eq_ignore_ascii_case(name))
+                {
+                    continue;
+                }
+                let receiver = if window {
+                    make_window_object()
+                } else {
+                    make_document_object()
+                };
+                let event = ScriptValue::Object(vec![
+                    ("type".into(), ScriptValue::String(name.into())),
+                    ("target".into(), make_document_object()),
+                    ("currentTarget".into(), receiver.clone()),
+                    (
+                        "bubbles".into(),
+                        ScriptValue::Bool(name == "DOMContentLoaded"),
+                    ),
+                    ("cancelable".into(), ScriptValue::Bool(false)),
+                ]);
+                let result = self
+                    .call_user_fn_with_this(
+                        doc,
+                        id,
+                        vec![event],
+                        Some(receiver),
+                        &mut fuel,
+                        0,
+                        None,
+                    )
+                    .map_err(|abort| abort_to_lumen_error(self, abort))
+                    .and_then(|_| {
+                        self.drain_microtasks_and_observers(doc, &mut fuel, &mut micro, None)
+                    });
+                if let Err(error) = result {
+                    let stop = error.code != "SCRIPT_UNCAUGHT_THROW";
+                    errors.push(error);
+                    if stop {
+                        self.readiness.complete = true;
+                        return errors;
+                    }
+                }
+            }
+        }
+        errors
+    }
+}

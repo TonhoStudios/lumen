@@ -38,7 +38,7 @@ pub(crate) use lumen_raster_cpu::{CompositorStats, TileCompositor};
 pub use lumen_raster_cpu::{
     CompositorStats as TileCompositorStats, TileCompositor as EngineTileCompositor,
 };
-pub use lumen_script::{ScriptContext, ScriptEvent, ScriptEventKind, ScriptValue};
+pub use lumen_script::{JsArray, ScriptContext, ScriptEvent, ScriptEventKind, ScriptValue};
 pub use net_loader::render_url_to_png;
 pub use sandbox::{
     enforce_sandbox_filesystem_access, enforce_sandbox_gpu_window_access,
@@ -724,14 +724,16 @@ pub(crate) fn execute_document_scripts_with_context_and_net(
         }
     }
     if !may_have_scripts {
-        return (ctx, Vec::new());
+        let warnings = ctx.finish_document(doc);
+        return (ctx, warnings);
     }
     ctx.set_viewport_size(vp_width, vp_height);
     ctx.set_location_href(location_href);
 
     let sources = doc.collect_script_sources();
     if sources.is_empty() {
-        return (ctx, Vec::new());
+        let warnings = ctx.finish_document(doc);
+        return (ctx, warnings);
     }
     // Large bundles can exhaust the platform's default stack in the parser and VM,
     // especially in debug builds. Keep all scripts for a document on one worker.
@@ -811,21 +813,32 @@ fn run_script_batch(
                     continue;
                 }
                 external_count = next;
-                if let Some(code) = external_scripts.get(&src) {
-                    if let Err(err) = ctx.eval_script(doc, code) {
-                        let reference = src.split(['?', '#']).next().unwrap_or_default();
-                        let source_id = fnv1a_64(reference.as_bytes());
-                        warnings.push(record_document_script_error(
-                            &err,
-                            format_args!(
-                                "external script #{script_number} (source {source_id:016x})"
-                            ),
-                        ));
-                    }
+                let reference = src.split(['?', '#']).next().unwrap_or_default();
+                let source_id = fnv1a_64(reference.as_bytes());
+                let Some(code) = external_scripts.get(&src) else {
+                    // The loader already logged why the fetch failed or was refused; note
+                    // here that the document runs on without this script.
+                    warnings.push(record(
+                        ErrorTier::Low,
+                        Subsystem::Script,
+                        "EXTERNAL_SCRIPT_SKIPPED",
+                        format!(
+                            "external script #{script_number} (source {source_id:016x}) was not \
+                             loaded and did not run"
+                        ),
+                    ));
+                    continue;
+                };
+                if let Err(err) = ctx.eval_script(doc, code) {
+                    warnings.push(record_document_script_error(
+                        &err,
+                        format_args!("external script #{script_number} (source {source_id:016x})"),
+                    ));
                 }
             }
         }
     }
+    warnings.extend(ctx.finish_document(doc));
     if ctx.pending_timer_count() > 0 {
         if let Err(err) = ctx.tick_timers(doc, 0) {
             warnings.push(err);
@@ -1289,6 +1302,34 @@ mod tests {
         );
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(doc.get_element_by_id("ready").is_some());
+    }
+
+    #[test]
+    fn missing_external_scripts_are_reported_and_later_scripts_still_run() {
+        let _logs = ScopedThreadLogDir::new_temp("missing_external_script");
+        let limits = ResourceLimits::strict_for_tests();
+        let html = "<body><script src='/absent.js?secret=1'></script><script>document.body.id = 'after';</script></body>";
+        let mut doc = parse_html(html, &limits).unwrap().document;
+        let (_, warnings) = execute_document_scripts_with_context(
+            &mut doc,
+            true,
+            &HashMap::new(),
+            &HashMap::new(),
+            320,
+            240,
+            "https://example.test/",
+            None,
+            None,
+            &limits,
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(warnings[0].code, "EXTERNAL_SCRIPT_SKIPPED");
+        let source_id = fnv1a_64(b"/absent.js");
+        assert!(warnings[0]
+            .message
+            .starts_with(&format!("external script #1 (source {source_id:016x})")));
+        assert!(!warnings[0].message.contains("secret"));
+        assert!(doc.get_element_by_id("after").is_some());
     }
 
     #[test]

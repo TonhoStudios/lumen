@@ -9,6 +9,17 @@
 
 /// Default backtracking step budget per match operation.
 pub const DEFAULT_REGEX_STEPS: usize = 25_000;
+/// Matching work allowed per input character on top of the fixed budget, so long inputs can
+/// be scanned while a pattern that backtracks catastrophically still stops.
+const REGEX_STEPS_PER_CHAR: usize = 64;
+/// Upper bound of the budget of one regular expression call, whatever the input length.
+const MAX_REGEX_STEPS: usize = 64_000_000;
+
+fn scaled_budget(max_steps: usize, text_len: usize) -> usize {
+    max_steps
+        .max(text_len.saturating_mul(REGEX_STEPS_PER_CHAR))
+        .min(MAX_REGEX_STEPS.max(max_steps))
+}
 
 #[derive(Debug, Clone)]
 struct Flags {
@@ -16,6 +27,8 @@ struct Flags {
     multiline: bool,
     dot_all: bool,
     global: bool,
+    /// `y`: a match must start exactly at the search position.
+    sticky: bool,
 }
 
 impl Flags {
@@ -25,6 +38,7 @@ impl Flags {
             multiline: raw.contains('m'),
             dot_all: raw.contains('s'),
             global: raw.contains('g'),
+            sticky: raw.contains('y'),
         }
     }
 }
@@ -58,6 +72,24 @@ enum Atom {
     EndAnchor,
     WordBoundary(bool),
     Group(Vec<Vec<Node>>, Option<usize>),
+    /// `(?=...)`, `(?!...)`, `(?<=...)` and `(?<!...)`.
+    Look {
+        branches: Vec<Vec<Node>>,
+        ahead: bool,
+        negated: bool,
+    },
+    /// `\1`, `\k<name>`: the text the group with this slot last matched.
+    Backref(usize),
+}
+
+impl Atom {
+    /// Matches one character or none, with no captures inside.
+    fn is_simple(&self) -> bool {
+        matches!(
+            self,
+            Atom::Char(_) | Atom::StartAnchor | Atom::EndAnchor | Atom::WordBoundary(_)
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -72,6 +104,8 @@ struct Parser<'a> {
     chars: Vec<char>,
     pos: usize,
     groups: usize,
+    /// Names of `(?<name>...)` groups with the capture slot each one fills.
+    group_names: Vec<(String, usize)>,
     _marker: std::marker::PhantomData<&'a str>,
 }
 
@@ -81,6 +115,7 @@ impl<'a> Parser<'a> {
             chars: pattern.chars().collect(),
             pos: 0,
             groups: 0,
+            group_names: Vec::new(),
             _marker: std::marker::PhantomData,
         }
     }
@@ -130,22 +165,36 @@ impl<'a> Parser<'a> {
                 '(' => {
                     self.next();
                     let mut capture = self.peek() != Some('?');
+                    // (ahead, negated) of a lookaround.
+                    let mut look = None;
                     if self.peek() == Some('?') {
                         self.next();
-                        if matches!(self.peek(), Some(':' | '=' | '!')) {
-                            self.next();
-                        } else if self.peek() == Some('<') {
-                            self.next();
-                            if matches!(self.peek(), Some('=' | '!')) {
+                        match self.peek() {
+                            Some(':') => {
                                 self.next();
-                            } else {
-                                capture = true;
-                                while let Some(nc) = self.next() {
-                                    if nc == '>' {
-                                        break;
+                            }
+                            Some(c @ ('=' | '!')) => {
+                                self.next();
+                                look = Some((true, c == '!'));
+                            }
+                            Some('<') => {
+                                self.next();
+                                if let Some(c @ ('=' | '!')) = self.peek() {
+                                    self.next();
+                                    look = Some((false, c == '!'));
+                                } else {
+                                    capture = true;
+                                    let mut name = String::new();
+                                    while let Some(nc) = self.next() {
+                                        if nc == '>' {
+                                            break;
+                                        }
+                                        name.push(nc);
                                     }
+                                    self.group_names.push((name, self.groups + 1));
                                 }
                             }
+                            _ => {}
                         }
                     }
                     let slot = capture.then(|| {
@@ -156,7 +205,14 @@ impl<'a> Parser<'a> {
                     if self.peek() == Some(')') {
                         self.next();
                     }
-                    Atom::Group(inner, slot)
+                    match look {
+                        Some((ahead, negated)) => Atom::Look {
+                            branches: inner,
+                            ahead,
+                            negated,
+                        },
+                        None => Atom::Group(inner, slot),
+                    }
                 }
                 '[' => Atom::Char(self.parse_char_class()?),
                 '\\' => self.parse_escape_atom()?,
@@ -201,6 +257,28 @@ impl<'a> Parser<'a> {
             'f' => Atom::Char(CharMatcher::Literal('\x0C')),
             'v' => Atom::Char(CharMatcher::Literal('\x0B')),
             '0' => Atom::Char(CharMatcher::Literal('\0')),
+            '1'..='9' => {
+                let mut slot = ch.to_digit(10).unwrap_or(0) as usize;
+                while let Some(d) = self.peek().and_then(|c| c.to_digit(10)) {
+                    self.next();
+                    slot = slot.saturating_mul(10).saturating_add(d as usize);
+                }
+                Atom::Backref(slot)
+            }
+            'k' if self.peek() == Some('<') => {
+                self.next();
+                let mut name = String::new();
+                while let Some(nc) = self.next() {
+                    if nc == '>' {
+                        break;
+                    }
+                    name.push(nc);
+                }
+                match self.group_names.iter().find(|(n, _)| *n == name) {
+                    Some((_, slot)) => Atom::Backref(*slot),
+                    None => Atom::Char(CharMatcher::Literal('k')),
+                }
+            }
             'x' => {
                 if let Some(c) = self.parse_hex_char(2) {
                     Atom::Char(CharMatcher::Literal(c))
@@ -427,11 +505,22 @@ impl<'a> Matcher<'a> {
         Ok(())
     }
 
+    /// The end of the first way `branches` match at `pos`, leaving that way's captures.
     fn match_branches(&mut self, branches: &[Vec<Node>], pos: usize) -> Result<Option<usize>, ()> {
+        self.match_branches_k(branches, pos, &mut |_, end| Ok(Some(end)))
+    }
+
+    /// Tries each branch at `pos`, and each way it can match, until `k` accepts an end.
+    fn match_branches_k(
+        &mut self,
+        branches: &[Vec<Node>],
+        pos: usize,
+        k: Cont<'_, 'a>,
+    ) -> Result<Option<usize>, ()> {
         for branch in branches {
             self.step()?;
             let checkpoint = self.captures.len();
-            if let Some(end) = self.match_seq(branch, 0, pos)? {
+            if let Some(end) = self.match_seq_k(branch, 0, pos, &mut *k)? {
                 return Ok(Some(end));
             }
             self.captures.truncate(checkpoint);
@@ -439,58 +528,236 @@ impl<'a> Matcher<'a> {
         Ok(None)
     }
 
-    fn match_seq(&mut self, nodes: &[Node], idx: usize, pos: usize) -> Result<Option<usize>, ()> {
+    fn match_seq_k(
+        &mut self,
+        nodes: &[Node],
+        idx: usize,
+        pos: usize,
+        k: Cont<'_, 'a>,
+    ) -> Result<Option<usize>, ()> {
         self.step()?;
-        if idx >= nodes.len() {
-            return Ok(Some(pos));
-        }
-        let node = &nodes[idx];
-        if node.min == 1 && node.max == Some(1) {
-            if let Some(next_pos) = self.match_atom(&node.atom, pos)? {
-                return self.match_seq(nodes, idx + 1, next_pos);
-            }
-            return Ok(None);
-        }
+        let Some(node) = nodes.get(idx) else {
+            return k(self, pos);
+        };
+        self.match_node(node, pos, &mut |m, next| m.match_seq_k(nodes, idx + 1, next, &mut *k))
+    }
 
-        // Collect all reachable end positions for this repeated atom (bounded by text.len() + 1).
-        let mut positions = Vec::new();
+    /// Matches one node with its quantifier, then hands each possible end to `k`, greedy
+    /// ends first (lazy: shortest first).
+    fn match_node(&mut self, node: &Node, pos: usize, k: Cont<'_, 'a>) -> Result<Option<usize>, ()> {
+        if node.min == 1 && node.max == Some(1) {
+            return self.match_atom_k(&node.atom, pos, k);
+        }
+        if !node.atom.is_simple() {
+            return self.repeat_k(node, pos, 0, 0, k);
+        }
+        // A single-character or zero-width atom: its repetitions never need backtracking
+        // inside, so the reachable ends are collected without recursion.
+        let max_reps = node.max.unwrap_or(self.text.len() - pos.min(self.text.len()) + 1);
+        let mut ends = Vec::new();
         let mut cur = pos;
-        let max_reps = node.max.unwrap_or(self.text.len() - pos + 1);
         for rep in 0..=max_reps {
             if rep >= node.min {
-                let checkpoint = self.captures.len();
                 if node.lazy {
-                    if let Some(end) = self.match_seq(nodes, idx + 1, cur)? {
+                    let checkpoint = self.captures.len();
+                    if let Some(end) = k(self, cur)? {
                         return Ok(Some(end));
                     }
                     self.captures.truncate(checkpoint);
                 } else {
-                    positions.push((cur, checkpoint));
+                    ends.push(cur);
                 }
             }
             if rep == max_reps {
                 break;
             }
-            let Some(next_cur) = self.match_atom(&node.atom, cur)? else {
+            let Some(next) = self.match_simple(&node.atom, cur)? else {
                 break;
             };
-            // Guard against zero-width infinite repetition.
-            if next_cur == cur && rep >= node.min {
+            if next == cur {
+                // Zero-width: more repetitions reach nothing new.
+                if rep + 1 >= node.min && !node.lazy && !ends.contains(&cur) {
+                    ends.push(cur);
+                }
                 break;
             }
-            cur = next_cur;
+            cur = next;
         }
-
-        for (candidate, checkpoint) in positions.into_iter().rev() {
+        for end in ends.into_iter().rev() {
+            let checkpoint = self.captures.len();
+            if let Some(found) = k(self, end)? {
+                return Ok(Some(found));
+            }
             self.captures.truncate(checkpoint);
-            if let Some(end) = self.match_seq(nodes, idx + 1, candidate)? {
+        }
+        Ok(None)
+    }
+
+    /// Repetitions of a group (or other compound atom), with backtracking into earlier
+    /// repetitions. Past `MAX_REPEAT_DEPTH` nested repetitions the rest are matched
+    /// atomically, as one greedy run, so long inputs cannot exhaust the stack.
+    fn repeat_k(
+        &mut self,
+        node: &Node,
+        pos: usize,
+        count: usize,
+        depth: usize,
+        k: Cont<'_, 'a>,
+    ) -> Result<Option<usize>, ()> {
+        self.step()?;
+        if depth >= MAX_REPEAT_DEPTH {
+            return self.repeat_atomic(node, pos, count, k);
+        }
+        let can_repeat = node.max.is_none_or(|max| count < max);
+        let checkpoint = self.captures.len();
+        if node.lazy && count >= node.min {
+            if let Some(end) = k(self, pos)? {
                 return Ok(Some(end));
+            }
+            self.captures.truncate(checkpoint);
+        }
+        if can_repeat {
+            let found = self.match_atom_k(&node.atom, pos, &mut |m, next| {
+                if next == pos && count >= node.min {
+                    // An empty repetition after the minimum cannot help.
+                    return Ok(None);
+                }
+                m.repeat_k(node, next, count + 1, depth + 1, &mut *k)
+            })?;
+            if found.is_some() {
+                return Ok(found);
+            }
+            self.captures.truncate(checkpoint);
+        }
+        if !node.lazy && count >= node.min {
+            return k(self, pos);
+        }
+        Ok(None)
+    }
+
+    fn repeat_atomic(
+        &mut self,
+        node: &Node,
+        pos: usize,
+        mut count: usize,
+        k: Cont<'_, 'a>,
+    ) -> Result<Option<usize>, ()> {
+        let mut ends = Vec::new();
+        let mut cur = pos;
+        loop {
+            if count >= node.min {
+                ends.push((cur, self.captures.len()));
+            }
+            if node.max.is_some_and(|max| count >= max) {
+                break;
+            }
+            let Some(next) = self.match_atom_k(&node.atom, cur, &mut |_, end| Ok(Some(end)))? else {
+                break;
+            };
+            if next == cur {
+                break;
+            }
+            cur = next;
+            count += 1;
+        }
+        if node.lazy {
+            ends.reverse();
+        }
+        for (end, checkpoint) in ends.into_iter().rev() {
+            self.captures.truncate(checkpoint.min(self.captures.len()));
+            if let Some(found) = k(self, end)? {
+                return Ok(Some(found));
             }
         }
         Ok(None)
     }
 
-    fn match_atom(&mut self, atom: &Atom, pos: usize) -> Result<Option<usize>, ()> {
+    fn match_atom_k(&mut self, atom: &Atom, pos: usize, k: Cont<'_, 'a>) -> Result<Option<usize>, ()> {
+        self.step()?;
+        match atom {
+            Atom::Group(branches, slot) => {
+                let slot = *slot;
+                self.match_branches_k(branches, pos, &mut |m, end| {
+                    if let Some(slot) = slot {
+                        m.captures.push((slot, pos, end));
+                    }
+                    let found = k(m, end)?;
+                    if found.is_none() && slot.is_some() {
+                        m.captures.pop();
+                    }
+                    Ok(found)
+                })
+            }
+            Atom::Look {
+                branches,
+                ahead,
+                negated,
+            } => {
+                let checkpoint = self.captures.len();
+                let matched = if *ahead {
+                    self.match_branches(branches, pos)?.is_some()
+                } else {
+                    let mut found = false;
+                    for start in (0..=pos).rev() {
+                        let hit = self.match_branches_k(branches, start, &mut |_, end| {
+                            Ok((end == pos).then_some(end))
+                        })?;
+                        if hit.is_some() {
+                            found = true;
+                            break;
+                        }
+                    }
+                    found
+                };
+                if matched == *negated {
+                    self.captures.truncate(checkpoint);
+                    return Ok(None);
+                }
+                if *negated {
+                    self.captures.truncate(checkpoint);
+                }
+                let found = k(self, pos)?;
+                if found.is_none() {
+                    self.captures.truncate(checkpoint);
+                }
+                Ok(found)
+            }
+            Atom::Backref(slot) => {
+                let span = self
+                    .captures
+                    .iter()
+                    .rev()
+                    .find(|(s, _, _)| s == slot)
+                    .map(|&(_, from, to)| (from, to));
+                let Some((from, to)) = span else {
+                    // A group that did not take part matches the empty string.
+                    return k(self, pos);
+                };
+                let len = to - from;
+                if pos + len > self.text.len() {
+                    return Ok(None);
+                }
+                let same = (0..len).all(|i| {
+                    let (a, b) = (self.text[from + i], self.text[pos + i]);
+                    a == b
+                        || (self.flags.ignore_case
+                            && a.to_lowercase().eq(b.to_lowercase()))
+                });
+                if same {
+                    k(self, pos + len)
+                } else {
+                    Ok(None)
+                }
+            }
+            simple => match self.match_simple(simple, pos)? {
+                Some(next) => k(self, next),
+                None => Ok(None),
+            },
+        }
+    }
+
+    /// Single-character and zero-width atoms.
+    fn match_simple(&mut self, atom: &Atom, pos: usize) -> Result<Option<usize>, ()> {
         self.step()?;
         match atom {
             Atom::Char(cm) => {
@@ -519,16 +786,16 @@ impl<'a> Matcher<'a> {
                 let is_boundary = left_word != right_word;
                 Ok((is_boundary ^ negated).then_some(pos))
             }
-            Atom::Group(branches, slot) => {
-                let result = self.match_branches(branches, pos)?;
-                if let (Some(slot), Some(end)) = (slot, result) {
-                    self.captures.push((*slot, pos, end));
-                }
-                Ok(result)
-            }
+            Atom::Group(..) | Atom::Look { .. } | Atom::Backref(_) => Ok(None),
         }
     }
 }
+
+/// What to do with the end position of a successful match of the pattern so far.
+type Cont<'c, 'a> = &'c mut dyn FnMut(&mut Matcher<'a>, usize) -> Result<Option<usize>, ()>;
+
+/// Nested repetitions of one group that may still be backtracked into.
+const MAX_REPEAT_DEPTH: usize = 256;
 
 /// Finds the first match `(char_start, char_end)` in `haystack` starting at `start_char`.
 pub fn regex_find_chars(
@@ -541,14 +808,17 @@ pub fn regex_find_chars(
     find_match(pattern, flags_str, haystack, start_char, max_steps, None)
 }
 
-pub(crate) fn regex_captures(
+/// Returns the capture spans of the first match at or after character `start_char` (a regex's
+/// `lastIndex`); empty when nothing matches.
+pub(crate) fn regex_captures_at(
     pattern: &str,
     flags: &str,
     input: &str,
+    start_char: usize,
     max_steps: usize,
 ) -> Result<Vec<Option<(usize, usize)>>, ()> {
     let mut groups = Vec::new();
-    find_match(pattern, flags, input, 0, max_steps, Some(&mut groups))?;
+    find_match(pattern, flags, input, start_char, max_steps, Some(&mut groups))?;
     Ok(groups)
 }
 
@@ -567,13 +837,18 @@ fn find_match(
     if start_char > text.len() {
         return Ok(None);
     }
+    let last_start = if flags.sticky {
+        start_char
+    } else {
+        text.len()
+    };
     let mut matcher = Matcher {
         text: &text,
         flags,
-        steps_left: max_steps,
+        steps_left: scaled_budget(max_steps, text.len()),
         captures: Vec::new(),
     };
-    for start in start_char..=text.len() {
+    for start in start_char..=last_start {
         if let Some(end) = matcher.match_branches(&branches, start)? {
             if let Some(groups) = groups.take() {
                 if parser.groups > max_steps {
@@ -630,45 +905,58 @@ pub fn regex_match_all(
     Ok(out)
 }
 
-/// Replaces the first match (or all matches when `g` flag is set) with `replacement`.
-pub fn regex_replace(
+/// Capture spans of one regex match: slot 0 is the whole match, then each group in order.
+pub(crate) type CaptureSpans = Vec<Option<(usize, usize)>>;
+
+/// Every match a `replace` visits (all of them with the `g` flag, otherwise the first),
+/// as character spans, plus the names of the pattern's named groups.
+pub(crate) fn regex_replace_matches(
     pattern: &str,
     flags_str: &str,
     haystack: &str,
-    replacement: &str,
     max_steps: usize,
-) -> Result<String, ()> {
+) -> Result<(Vec<CaptureSpans>, Vec<(String, usize)>), ()> {
     let flags = Flags::parse(flags_str);
+    let global = flags.global;
+    let sticky = flags.sticky;
+    let mut parser = Parser::new(pattern);
+    let branches = parser.parse_alternation(0)?;
     let text: Vec<char> = haystack.chars().collect();
-    let mut out = String::with_capacity(haystack.len());
+    let mut matcher = Matcher {
+        text: &text,
+        flags,
+        steps_left: scaled_budget(max_steps, text.len()),
+        captures: Vec::new(),
+    };
+    let mut matches = Vec::new();
     let mut cursor = 0usize;
-    let mut budget = max_steps;
     while cursor <= text.len() {
-        let Some((s, e)) = regex_find_chars(pattern, flags_str, haystack, cursor, budget)? else {
-            out.extend(&text[cursor..]);
+        let last_start = if sticky { cursor } else { text.len() };
+        let mut found = None;
+        for start in cursor..=last_start {
+            matcher.captures.clear();
+            if let Some(end) = matcher.match_branches(&branches, start)? {
+                found = Some((start, end));
+                break;
+            }
+        }
+        let Some((start, end)) = found else {
             break;
         };
-        out.extend(&text[cursor..s]);
-        out.push_str(replacement);
-        if !flags.global {
-            out.extend(&text[e..]);
-            break;
-        }
-        if e == s {
-            if let Some(&ch) = text.get(s) {
-                out.push(ch);
+        let mut groups = vec![None; parser.groups + 1];
+        groups[0] = Some((start, end));
+        for &(slot, left, right) in &matcher.captures {
+            if let Some(entry) = groups.get_mut(slot) {
+                *entry = Some((left, right));
             }
-            cursor = s + 1;
-        } else {
-            cursor = e;
         }
-        budget = budget.saturating_sub(16);
-        if budget == 0 {
-            out.extend(&text[cursor.min(text.len())..]);
+        matches.push(groups);
+        if !global {
             break;
         }
+        cursor = if end > start { end } else { start + 1 };
     }
-    Ok(out)
+    Ok((matches, parser.group_names))
 }
 
 /// Splits `haystack` by `pattern`.

@@ -13,6 +13,7 @@
 - `lumen-cli render` imprime cada aviso, em vez de apenas a contagem.
 
 - Os avisos de JavaScript identificam o script do documento que falhou e trazem mais detalhes quando uma chamada a um método ou função falha.
+- Quando um script externo da página não pode ser carregado, o log de erros agora registra que ele foi pulado e não rodou.
 
 ## Correções
 
@@ -39,3 +40,6 @@
 - Métodos de array podem ser lidos como funções e usados com call ou apply, inclusive para alterar arrays guardados em propriedades aninhadas.
 - Scripts podem ler propriedades CSS computadas pelo motor com getComputedStyle e guardar ou vincular o método nativo contains.
 - Scripts podem usar as funções globais isNaN e isFinite para conferir a conversão numérica.
+- Scripts de longa duração não esgotam mais por engano o orçamento de memória de scripts. A memória agora é devolvida quando uma variável, propriedade ou campo de objeto é sobrescrito e quando as variáveis locais de uma função deixam de ser alcançáveis. Antes, cada atribuição era contada para sempre, e aplicações grandes, como o bundle principal do YouTube, paravam no meio.
+- `JSON.parse` e `JSON.stringify` podem ser guardados e chamados como valores de função (por exemplo, `var stringify = window.JSON.stringify`). Antes, lidos dessa forma, eles eram `undefined`.
+- Laços `for (início; teste; passo)` comuns não gravam mais erros de sintaxe falsos no log de erros.

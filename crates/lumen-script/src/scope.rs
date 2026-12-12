@@ -1,7 +1,8 @@
 //! Live lexical environments shared by function declarations and their closures.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use lumen_error::{record, ErrorTier, Subsystem};
 
@@ -9,18 +10,43 @@ use crate::ScriptValue;
 
 type Bindings = HashMap<String, ScriptValue>;
 
+/// Heap bytes returned by environments that no frame or closure can reach any more. The
+/// owning `ScriptContext` drains it so its heap budget follows the bindings that are still
+/// alive instead of every binding ever created.
+pub(crate) type HeapReleaseSink = Arc<AtomicUsize>;
+
+#[derive(Debug, Default)]
+struct Environment {
+    bindings: Mutex<Bindings>,
+    /// Heap bytes charged for the bindings stored here.
+    charged: AtomicUsize,
+    /// Where `charged` goes back when the environment is dropped; set on the first charge.
+    sink: OnceLock<HeapReleaseSink>,
+}
+
+impl Drop for Environment {
+    fn drop(&mut self) {
+        let charged = *self.charged.get_mut();
+        if charged > 0 {
+            if let Some(sink) = self.sink.get() {
+                sink.fetch_add(charged, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
 // Script values contain function IDs, so an environment cannot strongly own itself
 // through a function that captures it. The lock keeps a movable VM Send.
 #[derive(Clone, Debug)]
 pub(crate) struct Scope {
-    bindings: Arc<Mutex<Bindings>>,
+    env: Arc<Environment>,
     is_block: bool,
 }
 
 impl Default for Scope {
     fn default() -> Self {
         Self {
-            bindings: Arc::new(Mutex::new(HashMap::new())),
+            env: Arc::new(Environment::default()),
             is_block: true,
         }
     }
@@ -29,8 +55,40 @@ impl Default for Scope {
 impl Scope {
     pub(crate) fn new(bindings: Bindings) -> Self {
         Self {
-            bindings: Arc::new(Mutex::new(bindings)),
+            env: Arc::new(Environment {
+                bindings: Mutex::new(bindings),
+                charged: AtomicUsize::new(0),
+                sink: OnceLock::new(),
+            }),
             is_block: false,
+        }
+    }
+
+    /// Records `bytes` already charged to the context heap as owned by this environment, so
+    /// they are released through `sink` once no frame or closure holds the environment.
+    pub(crate) fn charge(&self, bytes: usize, sink: &HeapReleaseSink) {
+        if bytes == 0 {
+            return;
+        }
+        self.env.sink.get_or_init(|| Arc::clone(sink));
+        self.env.charged.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Forgets up to `bytes` of this environment's charge (the caller releases them from the
+    /// context heap itself) and returns how many were forgotten.
+    pub(crate) fn uncharge(&self, bytes: usize) -> usize {
+        let mut current = self.env.charged.load(Ordering::Relaxed);
+        loop {
+            let released = current.min(bytes);
+            match self.env.charged.compare_exchange_weak(
+                current,
+                current - released,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return released,
+                Err(actual) => current = actual,
+            }
         }
     }
 
@@ -42,8 +100,9 @@ impl Scope {
         self.bindings().get(name).cloned()
     }
 
-    pub(crate) fn insert(&self, name: String, value: ScriptValue) {
-        self.bindings().insert(name, value);
+    /// Stores `value` under `name` and returns the value it replaced, if any.
+    pub(crate) fn insert(&self, name: String, value: ScriptValue) -> Option<ScriptValue> {
+        self.bindings().insert(name, value)
     }
 
     pub(crate) fn declare_undefined(&self, name: &str) {
@@ -52,24 +111,25 @@ impl Scope {
             .or_insert(ScriptValue::Undefined);
     }
 
-    pub(crate) fn assign(&self, name: &str, value: ScriptValue) -> Result<(), ScriptValue> {
+    /// Replaces an existing binding and returns its previous value; gives `value` back when
+    /// this scope has no binding called `name`.
+    pub(crate) fn assign(&self, name: &str, value: ScriptValue) -> Result<ScriptValue, ScriptValue> {
         if let Some(binding) = self.bindings().get_mut(name) {
-            *binding = value;
-            Ok(())
+            Ok(std::mem::replace(binding, value))
         } else {
             Err(value)
         }
     }
 
     fn bindings(&self) -> MutexGuard<'_, Bindings> {
-        self.bindings.lock().unwrap_or_else(|error| {
+        self.env.bindings.lock().unwrap_or_else(|error| {
             let _diagnostic = record(
                 ErrorTier::Medium,
                 Subsystem::Script,
                 "SCRIPT_SCOPE_POISONED",
                 "lexical environment mutex was poisoned",
             );
-            self.bindings.clear_poison();
+            self.env.bindings.clear_poison();
             error.into_inner()
         })
     }

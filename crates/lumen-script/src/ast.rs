@@ -50,7 +50,7 @@ pub(crate) struct SwitchCase {
 pub(crate) struct ClassMethod {
     pub(crate) name: String,
     pub(crate) params: Vec<String>,
-    pub(crate) body: Vec<Stmt>,
+    pub(crate) body: std::sync::Arc<[Stmt]>,
     pub(crate) is_async: bool,
 }
 
@@ -68,6 +68,20 @@ pub(crate) enum ObjectProp {
     KeyValue(String, Expr),
     Computed(Expr, Expr),
     Spread(Expr),
+    /// `get name() {}` (`is_setter` false) or `set name(v) {}`; the key is computed when
+    /// written as `get [expr]() {}`.
+    Accessor {
+        key: AccessorKey,
+        is_setter: bool,
+        function: Expr,
+    },
+}
+
+/// Key of an accessor in an object literal.
+#[derive(Debug, Clone)]
+pub(crate) enum AccessorKey {
+    Named(String),
+    Computed(Expr),
 }
 
 /// Argument inside a function/constructor call (`fn(a, ...rest)`).
@@ -89,7 +103,7 @@ pub(crate) enum Stmt {
     FnDecl {
         name: String,
         params: Vec<String>,
-        body: Vec<Stmt>,
+        body: std::sync::Arc<[Stmt]>,
         is_async: bool,
     },
     ClassDecl {
@@ -325,7 +339,7 @@ pub(crate) enum Expr {
     Object(Vec<ObjectProp>),
     Function {
         params: Vec<String>,
-        body: Vec<Stmt>,
+        body: std::sync::Arc<[Stmt]>,
         is_async: bool,
     },
     Class {

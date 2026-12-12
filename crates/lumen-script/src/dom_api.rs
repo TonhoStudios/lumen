@@ -2,6 +2,7 @@
 
 //! Safe arena DOM and CSS selector bindings exposed to `lumen-script`.
 
+use crate::array::JsArray;
 use lumen_css::{parse_css_color, parse_selector_list};
 use lumen_dom::{Document, NodeId, NodeKind};
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
@@ -9,7 +10,7 @@ use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 
 use crate::vm::{EventRuntimeState, ScriptContext, ScriptValue};
 
-const TAG_KEY: &str = "__lumen_kind";
+pub(crate) const TAG_KEY: &str = "__lumen_kind";
 
 /// Parsed URL components matching browser `URL` / `location` semantics.
 #[derive(Debug, Clone)]
@@ -298,10 +299,10 @@ pub(crate) fn make_headers_object(headers: &[(String, String)]) -> ScriptValue {
     let entries: Vec<ScriptValue> = headers
         .iter()
         .map(|(k, v)| {
-            ScriptValue::Array(vec![
+            ScriptValue::Array(JsArray::from(vec![
                 ScriptValue::String(k.to_ascii_lowercase()),
                 ScriptValue::String(v.clone()),
-            ])
+            ]))
         })
         .collect();
     ScriptValue::Object(vec![
@@ -309,7 +310,7 @@ pub(crate) fn make_headers_object(headers: &[(String, String)]) -> ScriptValue {
             TAG_KEY.to_string(),
             ScriptValue::String("headers".to_string()),
         ),
-        ("__lumen_headers".to_string(), ScriptValue::Array(entries)),
+        ("__lumen_headers".to_string(), ScriptValue::Array(JsArray::from(entries))),
     ])
 }
 
@@ -534,6 +535,18 @@ fn record_attr_mutation(
     )
 }
 
+/// Name and value of every attribute of an element, in document order.
+fn element_attributes(doc: &Document, node_id: NodeId) -> Vec<(String, String)> {
+    match doc.node(node_id).map(|node| &node.kind) {
+        Some(NodeKind::Element(el)) => el
+            .attributes
+            .iter()
+            .map(|attr| (doc.resolve_atom(attr.name).to_string(), attr.value.clone()))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn camel_to_kebab(prop: &str) -> String {
     let mut out = String::with_capacity(prop.len() + 4);
     for ch in prop.chars() {
@@ -557,9 +570,40 @@ pub(crate) fn get_element_property(
 ) -> Result<ScriptValue, LumenError> {
     match prop {
         "isConnected" => Ok(ScriptValue::Bool(doc.is_connected(node_id))),
+        // A snapshot of `Attr`-like objects; it is charged to the heap if a script keeps it.
+        "attributes" if doc.tag_name(node_id).is_some() => Ok(ScriptValue::Array(
+            element_attributes(doc, node_id)
+                .into_iter()
+                .map(|(name, value)| {
+                    ScriptValue::Object(vec![
+                        ("name".to_string(), ScriptValue::String(name.clone())),
+                        ("localName".to_string(), ScriptValue::String(name.clone())),
+                        ("nodeName".to_string(), ScriptValue::String(name)),
+                        ("value".to_string(), ScriptValue::String(value.clone())),
+                        ("nodeValue".to_string(), ScriptValue::String(value)),
+                        ("specified".to_string(), ScriptValue::Bool(true)),
+                    ])
+                })
+                .collect(),
+        )),
         "id" => Ok(ScriptValue::String(
             doc.get_attribute(node_id, "id").unwrap_or("").to_string(),
         )),
+        "src"
+            if matches!(
+                doc.tag_name(node_id),
+                Some("script" | "img" | "source" | "iframe")
+            ) =>
+        {
+            let Some(raw) = doc.get_attribute(node_id, "src") else {
+                return Ok(ScriptValue::String(String::new()));
+            };
+            match resolve_url(raw, None, ctx.location_href(), ctx.limits().max_url_bytes) {
+                Ok(url) => Ok(ScriptValue::String(url.href)),
+                Err(err) if err.code == "INVALID_URL" => Ok(ScriptValue::String(raw.to_owned())),
+                Err(err) => Err(err),
+            }
+        }
         "href" | "hostname" | "origin" | "protocol" | "host" | "port" | "pathname" | "search"
         | "hash"
             if matches!(doc.tag_name(node_id), Some("a" | "area" | "link")) =>
@@ -780,6 +824,16 @@ pub(crate) fn set_element_property(
     val: ScriptValue,
 ) -> Result<(), LumenError> {
     match prop {
+        "src"
+            if matches!(
+                doc.tag_name(node_id),
+                Some("script" | "img" | "source" | "iframe")
+            ) =>
+        {
+            doc.set_attribute(node_id, prop, &val.to_js_string())?;
+            ctx.mark_dom_mutated();
+            record_attr_mutation(ctx, doc, node_id, prop)?;
+        }
         "href" if matches!(doc.tag_name(node_id), Some("a" | "area" | "link")) => {
             doc.set_attribute(node_id, "href", &val.to_js_string())?;
             ctx.mark_dom_mutated();
@@ -1055,6 +1109,15 @@ pub(crate) fn call_element_method(
             }
             Ok(ScriptValue::Undefined)
         }
+        "hasAttributes" => Ok(ScriptValue::Bool(
+            !element_attributes(doc, node_id).is_empty(),
+        )),
+        "getAttributeNames" => Ok(ScriptValue::Array(
+            element_attributes(doc, node_id)
+                .into_iter()
+                .map(|(name, _)| ScriptValue::String(name))
+                .collect(),
+        )),
         "hasAttribute" => {
             let found = args
                 .first()
@@ -1260,7 +1323,7 @@ pub(crate) fn call_element_method(
                 .map(ScriptValue::Element)
                 .collect();
             ctx.charge_array_bytes(&arr)?;
-            Ok(ScriptValue::Array(arr))
+            Ok(ScriptValue::Array(JsArray::from(arr)))
         }
         "getElementsByClassName" => {
             let cls = args
@@ -1277,7 +1340,7 @@ pub(crate) fn call_element_method(
                     .collect()
             };
             ctx.charge_array_bytes(&arr)?;
-            Ok(ScriptValue::Array(arr))
+            Ok(ScriptValue::Array(JsArray::from(arr)))
         }
         "replaceChild" => {
             let Some(ScriptValue::Element(new_child)) = args.first() else {
@@ -1359,6 +1422,15 @@ pub(crate) fn call_element_method(
                 ("bottom".to_string(), ScriptValue::Number(y + height)),
             ]))
         }
+        // Own properties of a node are the ones scripts stored on it; DOM properties live on
+        // the prototype chain, as in browsers.
+        "hasOwnProperty" | "propertyIsEnumerable" => {
+            let key = args
+                .first()
+                .map(ScriptValue::to_js_string)
+                .unwrap_or_default();
+            Ok(ScriptValue::Bool(ctx.node_has_own_property(node_id, &key)))
+        }
         _ => Err(record(
             ErrorTier::Medium,
             Subsystem::Script,
@@ -1424,6 +1496,11 @@ pub(crate) fn get_host_object_property(
             _ => Ok(Some(ctx.global_var(prop).unwrap_or(ScriptValue::Undefined))),
         },
         "math" => Ok(ctx.math_method(prop)),
+        "json" => Ok(match prop {
+            "parse" => Some(ScriptValue::Function(ctx.host_fn_ids().json_parse)),
+            "stringify" => Some(ScriptValue::Function(ctx.host_fn_ids().json_stringify)),
+            _ => None,
+        }),
         "computed_style" => Ok(crate::computed_style::read_property(pairs, prop)),
         "location" => {
             let parsed = parse_location_or_fallback(ctx.location_href());
@@ -1509,7 +1586,8 @@ pub(crate) fn get_host_object_property(
                 Ok(Some(ScriptValue::String(title)))
             }
             "cookie" => Ok(Some(ScriptValue::String(ctx.read_cookie()))),
-            "readyState" => Ok(Some(ScriptValue::String("interactive".to_string()))),
+            "onreadystatechange" => Ok(Some(ctx.change_handler())),
+            "readyState" => Ok(Some(ScriptValue::String(ctx.ready_state().to_string()))),
             "visibilityState" => Ok(Some(ScriptValue::String("visible".to_string()))),
             "hidden" => Ok(Some(ScriptValue::Bool(false))),
             "compatMode" => Ok(Some(ScriptValue::String("CSS1Compat".to_string()))),
@@ -1785,6 +1863,10 @@ pub(crate) fn set_host_object_property(
             }
             Ok(true)
         }
+        "document" if prop == "onreadystatechange" => {
+            ctx.set_change_handler(val);
+            Ok(true)
+        }
         "document" if prop == "title" => {
             let title_text = val.to_js_string();
             if let Some(tid) = doc.elements_by_tag_name("title").into_iter().next() {
@@ -1921,20 +2003,11 @@ pub(crate) fn call_host_object_method(
             Ok(Some(res))
         }
         "window" => match method {
-            "addEventListener" => {
-                let event_type = args
-                    .first()
-                    .map(ScriptValue::to_js_string)
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                if let Some(ScriptValue::Function(fn_id)) = args.get(1) {
-                    if !event_type.is_empty() {
-                        ctx.register_listener(doc.root(), event_type, *fn_id);
-                    }
-                }
+            "addEventListener" | "removeEventListener" => {
+                ctx.document_listener(doc, true, method == "removeEventListener", &args)?;
                 Ok(Some(ScriptValue::Undefined))
             }
-            "removeEventListener" | "scrollTo" | "scrollBy" | "postMessage" | "focus" | "blur" => {
+            "scrollTo" | "scrollBy" | "postMessage" | "focus" | "blur" => {
                 Ok(Some(ScriptValue::Undefined))
             }
             "dispatchEvent" => Ok(Some(ScriptValue::Bool(true))),
@@ -2022,6 +2095,11 @@ pub(crate) fn call_host_object_method(
                     Ok(val) => Ok(Some(make_settled_promise(val))),
                     Err(err) => Ok(Some(make_rejected_promise(err.message))),
                 },
+                // The body is kept whole, so a copy can be read independently.
+                "clone" => {
+                    ctx.alloc_heap(body.len().saturating_add(64))?;
+                    Ok(Some(ScriptValue::Object(pairs.to_vec())))
+                }
                 _ => Ok(None),
             }
         }
@@ -2035,12 +2113,13 @@ pub(crate) fn call_host_object_method(
                 .iter()
                 .find(|(k, _)| k == "__lumen_headers")
                 .and_then(|(_, v)| match v {
-                    ScriptValue::Array(items) => Some(items.as_slice()),
+                    ScriptValue::Array(items) => Some(items.snapshot()),
                     _ => None,
                 })
-                .unwrap_or(&[]);
+                .unwrap_or_default();
             let found = entries.iter().find_map(|entry| {
                 if let ScriptValue::Array(kv) = entry {
+                    let kv = kv.items();
                     if kv.first().map(ScriptValue::to_js_string).as_deref() == Some(target.as_str())
                     {
                         return kv.get(1).map(ScriptValue::to_js_string);
@@ -2197,17 +2276,17 @@ pub(crate) fn call_host_object_method(
                 "keys" => {
                     let vals = ctx.map_keys(map_id);
                     ctx.charge_array_bytes(&vals)?;
-                    Ok(Some(ScriptValue::Array(vals)))
+                    Ok(Some(ScriptValue::Array(JsArray::from(vals))))
                 }
                 "values" => {
                     let vals = ctx.map_values(map_id);
                     ctx.charge_array_bytes(&vals)?;
-                    Ok(Some(ScriptValue::Array(vals)))
+                    Ok(Some(ScriptValue::Array(JsArray::from(vals))))
                 }
                 "entries" => {
                     let vals = ctx.map_entries(map_id);
                     ctx.charge_array_bytes(&vals)?;
-                    Ok(Some(ScriptValue::Array(vals)))
+                    Ok(Some(ScriptValue::Array(JsArray::from(vals))))
                 }
                 _ => Ok(None),
             }
@@ -2237,7 +2316,7 @@ pub(crate) fn call_host_object_method(
                 "values" | "keys" => {
                     let vals = ctx.set_values(set_id);
                     ctx.charge_array_bytes(&vals)?;
-                    Ok(Some(ScriptValue::Array(vals)))
+                    Ok(Some(ScriptValue::Array(JsArray::from(vals))))
                 }
                 _ => Ok(None),
             }
@@ -2256,6 +2335,8 @@ pub(crate) const ELEMENT_PROTOTYPE_METHODS: &[&str] = &[
     "setAttribute",
     "removeAttribute",
     "hasAttribute",
+    "hasAttributes",
+    "getAttributeNames",
     "remove",
     "addEventListener",
     "removeEventListener",
@@ -2330,7 +2411,7 @@ pub(crate) fn call_document_method(
                 .map(ScriptValue::Element)
                 .collect();
             ctx.charge_array_bytes(&arr)?;
-            Ok(ScriptValue::Array(arr))
+            Ok(ScriptValue::Array(JsArray::from(arr)))
         }
         "createElement" => {
             let tag = args
@@ -2346,6 +2427,7 @@ pub(crate) fn call_document_method(
                 ));
             }
             let id = doc.create_element(&tag, &[])?;
+            ctx.queue_created_element(doc, id);
             if tag.eq_ignore_ascii_case("template") {
                 template_content(ctx, doc, id)?;
             }
@@ -2359,6 +2441,7 @@ pub(crate) fn call_document_method(
                 .unwrap_or_else(|| "div".to_string());
             let tag_lower = tag.to_ascii_lowercase();
             let id = doc.create_element(&tag_lower, &[])?;
+            ctx.queue_created_element(doc, id);
             ctx.mark_dom_mutated();
             Ok(ScriptValue::Element(id))
         }
@@ -2376,7 +2459,7 @@ pub(crate) fn call_document_method(
                     .map(ScriptValue::Element)
                     .collect()
             };
-            Ok(ScriptValue::Array(nodes))
+            Ok(ScriptValue::Array(JsArray::from(nodes)))
         }
         "importNode" | "adoptNode" => Ok(args.first().cloned().unwrap_or(ScriptValue::Null)),
         "createEvent" => Ok(ScriptValue::Object(vec![
@@ -2406,20 +2489,10 @@ pub(crate) fn call_document_method(
             ctx.register_document_fragment(id)?;
             Ok(ScriptValue::Element(id))
         }
-        "addEventListener" => {
-            let event_type = args
-                .first()
-                .map(ScriptValue::to_js_string)
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if let Some(ScriptValue::Function(fn_id)) = args.get(1) {
-                if !event_type.is_empty() {
-                    ctx.register_listener(doc.root(), event_type, *fn_id);
-                }
-            }
+        "addEventListener" | "removeEventListener" => {
+            ctx.document_listener(doc, false, method == "removeEventListener", &args)?;
             Ok(ScriptValue::Undefined)
         }
-        "removeEventListener" => Ok(ScriptValue::Undefined),
         "hasFocus" => Ok(ScriptValue::Bool(true)),
         // Listeners are not invoked yet; report the event as not cancelled.
         "dispatchEvent" => Ok(ScriptValue::Bool(true)),
@@ -2481,7 +2554,7 @@ fn query_elements(
     }
     let elements: Vec<_> = ids.into_iter().map(ScriptValue::Element).collect();
     ctx.charge_array_bytes(&elements)?;
-    Ok(ScriptValue::Array(elements))
+    Ok(ScriptValue::Array(JsArray::from(elements)))
 }
 
 fn query_selector_matches(
@@ -2874,7 +2947,11 @@ pub(crate) fn parse_json_value(
             ErrorTier::Medium,
             Subsystem::Script,
             "JSON_SYNTAX_ERROR",
-            "unexpected trailing tokens in JSON input",
+            format!(
+                "unexpected trailing tokens in JSON input at byte {} of {}",
+                parser.pos,
+                parser.bytes.len()
+            ),
         ));
     }
     Ok(val)
@@ -2895,12 +2972,13 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn syntax_err(msg: &str) -> LumenError {
+    /// Says where parsing stopped, never what the input contains.
+    fn syntax_err(&self, msg: &str) -> LumenError {
         record(
             ErrorTier::Medium,
             Subsystem::Script,
             "JSON_SYNTAX_ERROR",
-            msg,
+            format!("{msg} at byte {} of {}", self.pos, self.bytes.len()),
         )
     }
 
@@ -2913,7 +2991,7 @@ impl<'a> JsonParser<'a> {
         let &first = self
             .bytes
             .get(self.pos)
-            .ok_or_else(|| Self::syntax_err("unexpected end of JSON input"))?;
+            .ok_or_else(|| self.syntax_err("unexpected end of JSON input"))?;
         match first {
             b'{' => self.parse_object(ctx, depth),
             b'[' => self.parse_array(ctx, depth),
@@ -2934,7 +3012,7 @@ impl<'a> JsonParser<'a> {
                 Ok(ScriptValue::Null)
             }
             b'-' | b'0'..=b'9' => self.parse_number(),
-            _ => Err(Self::syntax_err("unexpected token in JSON input")),
+            _ => Err(self.syntax_err("unexpected token in JSON input")),
         }
     }
 
@@ -2967,12 +3045,12 @@ impl<'a> JsonParser<'a> {
         loop {
             self.skip_ws();
             if self.bytes.get(self.pos) != Some(&b'"') {
-                return Err(Self::syntax_err("expected string key in JSON object"));
+                return Err(self.syntax_err("expected string key in JSON object"));
             }
             let key = self.parse_string(ctx)?;
             self.skip_ws();
             if self.bytes.get(self.pos) != Some(&b':') {
-                return Err(Self::syntax_err("expected ':' after JSON object key"));
+                return Err(self.syntax_err("expected ':' after JSON object key"));
             }
             self.pos += 1;
             let val = self.parse_value(ctx, next_depth)?;
@@ -2989,7 +3067,7 @@ impl<'a> JsonParser<'a> {
                     self.pos += 1;
                     break;
                 }
-                _ => return Err(Self::syntax_err("expected ',' or '}' in JSON object")),
+                _ => return Err(self.syntax_err("expected ',' or '}' in JSON object")),
             }
         }
         ctx.store_charged_object(pairs)
@@ -3019,7 +3097,7 @@ impl<'a> JsonParser<'a> {
         if self.bytes.get(self.pos) == Some(&b']') {
             self.pos += 1;
             ctx.alloc_heap(24)?;
-            return Ok(ScriptValue::Array(items));
+            return Ok(ScriptValue::Array(JsArray::from(items)));
         }
 
         loop {
@@ -3033,10 +3111,10 @@ impl<'a> JsonParser<'a> {
                     self.pos += 1;
                     break;
                 }
-                _ => return Err(Self::syntax_err("expected ',' or ']' in JSON array")),
+                _ => return Err(self.syntax_err("expected ',' or ']' in JSON array")),
             }
         }
-        Ok(ScriptValue::Array(items))
+        Ok(ScriptValue::Array(JsArray::from(items)))
     }
 
     fn parse_string(&mut self, ctx: &mut ScriptContext) -> Result<String, LumenError> {
@@ -3066,7 +3144,7 @@ impl<'a> JsonParser<'a> {
                 }
                 '\\' => {
                     let Some(esc) = self.src[self.pos..].chars().next() else {
-                        return Err(Self::syntax_err("unterminated JSON string escape"));
+                        return Err(self.syntax_err("unterminated JSON string escape"));
                     };
                     self.pos += esc.len_utf8();
                     let decoded = match esc {
@@ -3082,20 +3160,20 @@ impl<'a> JsonParser<'a> {
                             let hex = self
                                 .src
                                 .get(self.pos..self.pos + 4)
-                                .ok_or_else(|| Self::syntax_err("short \\uXXXX escape in JSON"))?;
+                                .ok_or_else(|| self.syntax_err("short \\uXXXX escape in JSON"))?;
                             let code = u32::from_str_radix(hex, 16)
-                                .map_err(|_| Self::syntax_err("invalid \\uXXXX escape in JSON"))?;
+                                .map_err(|_| self.syntax_err("invalid \\uXXXX escape in JSON"))?;
                             self.pos += 4;
                             char::from_u32(code).unwrap_or('\u{FFFD}')
                         }
                         _ => {
-                            return Err(Self::syntax_err("invalid escape sequence in JSON string"))
+                            return Err(self.syntax_err("invalid escape sequence in JSON string"))
                         }
                     };
                     out.push(decoded);
                 }
                 c if c.is_control() => {
-                    return Err(Self::syntax_err(
+                    return Err(self.syntax_err(
                         "unescaped control character in JSON string",
                     ));
                 }
@@ -3110,7 +3188,7 @@ impl<'a> JsonParser<'a> {
                 ));
             }
         }
-        Err(Self::syntax_err("unterminated JSON string"))
+        Err(self.syntax_err("unterminated JSON string"))
     }
 
     fn parse_number(&mut self) -> Result<ScriptValue, LumenError> {
@@ -3129,9 +3207,9 @@ impl<'a> JsonParser<'a> {
         let slice = &self.src[start..self.pos];
         let num = slice
             .parse::<f64>()
-            .map_err(|_| Self::syntax_err("invalid JSON number"))?;
+            .map_err(|_| self.syntax_err("invalid JSON number"))?;
         if !num.is_finite() {
-            return Err(Self::syntax_err("non-finite JSON number"));
+            return Err(self.syntax_err("non-finite JSON number"));
         }
         Ok(ScriptValue::Number(num))
     }
@@ -3209,6 +3287,14 @@ fn stringify_json_rec(
                     violation.to_string(),
                 ));
             }
+            let Some(items) = items.items_unless_cyclic() else {
+                return Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_TYPE_ERROR",
+                    "JSON.stringify cannot convert an array that contains itself",
+                ));
+            };
             out.push('[');
             for (idx, item) in items.iter().enumerate() {
                 if idx > 0 {
@@ -3903,6 +3989,7 @@ pub(crate) fn construct_url_search_params(
     let entries = match args.first() {
         None | Some(ScriptValue::Undefined | ScriptValue::Null) => Vec::new(),
         Some(ScriptValue::Array(items)) => {
+            let items = items.snapshot();
             let mut parsed = Vec::with_capacity(items.len());
             let mut total_bytes = 0usize;
             for item in items {
@@ -3914,6 +4001,7 @@ pub(crate) fn construct_url_search_params(
                         "URLSearchParams array initializer expects [key, value] pairs",
                     ));
                 };
+                let pair = pair.snapshot();
                 if pair.len() != 2 {
                     return Err(record(
                         ErrorTier::Medium,
@@ -4094,7 +4182,7 @@ fn call_url_search_params_method(
         }
         "getAll" => {
             let Some(key) = args.first().map(ScriptValue::to_js_string) else {
-                return Ok(ScriptValue::Array(Vec::new()));
+                return Ok(ScriptValue::Array(JsArray::from(Vec::new())));
             };
             let vals: Vec<ScriptValue> = ctx
                 .search_params_entries(sp_id)
@@ -4107,7 +4195,7 @@ fn call_url_search_params_method(
                 })
                 .unwrap_or_default();
             ctx.charge_array_bytes(&vals)?;
-            Ok(ScriptValue::Array(vals))
+            Ok(ScriptValue::Array(JsArray::from(vals)))
         }
         "has" => {
             let Some(key) = args.first().map(ScriptValue::to_js_string) else {
@@ -4360,7 +4448,7 @@ fn call_mutation_observer_method(
                 .map(build_mutation_record_object)
                 .collect();
             ctx.charge_array_bytes(&vals)?;
-            Ok(ScriptValue::Array(vals))
+            Ok(ScriptValue::Array(JsArray::from(vals)))
         }
         _ => Err(record(
             ErrorTier::Medium,
@@ -4401,8 +4489,8 @@ pub(crate) fn build_mutation_record_object(rec: QueuedMutationRecord) -> ScriptV
         ),
         ("target".to_string(), ScriptValue::Element(rec.target)),
         ("attributeName".to_string(), attr_name),
-        ("addedNodes".to_string(), ScriptValue::Array(added)),
-        ("removedNodes".to_string(), ScriptValue::Array(removed)),
+        ("addedNodes".to_string(), ScriptValue::Array(JsArray::from(added))),
+        ("removedNodes".to_string(), ScriptValue::Array(JsArray::from(removed))),
     ])
 }
 

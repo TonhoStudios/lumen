@@ -1614,7 +1614,7 @@ fn reftest_21_svg_transforms_transitions_web_storage_and_dom_geometry() {
         .expect("read dataset, children, storage, and laid-out rects");
     assert_eq!(
         dom_summary,
-        lumen_engine::ScriptValue::Array(vec![
+        lumen_engine::ScriptValue::Array(lumen_engine::JsArray::from(vec![
             lumen_engine::ScriptValue::String("summary".to_string()),
             lumen_engine::ScriptValue::String("2".to_string()),
             lumen_engine::ScriptValue::Number(2.0),
@@ -1628,7 +1628,7 @@ fn reftest_21_svg_transforms_transitions_web_storage_and_dom_geometry() {
             lumen_engine::ScriptValue::Number(260.0),
             lumen_engine::ScriptValue::Number(80.0),
             lumen_engine::ScriptValue::Number(20.0),
-        ])
+        ]))
     );
 
     session
@@ -2103,10 +2103,10 @@ fn reftest_22_keyframes_shadows_url_history_and_mutation_observer() {
         .expect("read resized viewport");
     assert_eq!(
         vp_after,
-        lumen_engine::ScriptValue::Array(vec![
+        lumen_engine::ScriptValue::Array(lumen_engine::JsArray::from(vec![
             lumen_engine::ScriptValue::Number(320.0),
             lumen_engine::ScriptValue::Number(240.0),
-        ])
+        ]))
     );
 
     // HTTP session: resolved location.href, history pushState/replaceState/back/forward persist across eval_script/tick_timers/drive_window.
@@ -2141,11 +2141,11 @@ fn reftest_22_keyframes_shadows_url_history_and_mutation_observer() {
         .expect("pushState and replaceState");
     assert_eq!(
         hist_vals,
-        lumen_engine::ScriptValue::Array(vec![
+        lumen_engine::ScriptValue::Array(lumen_engine::JsArray::from(vec![
             lumen_engine::ScriptValue::String("/app/step2b".to_string()),
             lumen_engine::ScriptValue::String("#h2b".to_string()),
             lumen_engine::ScriptValue::Number(20.0),
-        ])
+        ]))
     );
     // Subsequent tick_timers / drive_window / eval_script must NOT overwrite mutated location_href.
     let _ = http_session.tick_timers(16).expect("tick timers");
@@ -2179,10 +2179,10 @@ fn reftest_22_keyframes_shadows_url_history_and_mutation_observer() {
         .expect("history back and forward");
     assert_eq!(
         back_fwd,
-        lumen_engine::ScriptValue::Array(vec![
+        lumen_engine::ScriptValue::Array(lumen_engine::JsArray::from(vec![
             lumen_engine::ScriptValue::String("/app/step1?x=1#h1:1".to_string()),
             lumen_engine::ScriptValue::String("/app/step2b#h2b:20".to_string()),
-        ])
+        ]))
     );
 
     let _ = render_url_to_png(&format!("{base_http}/__stop"), &strict_opts);

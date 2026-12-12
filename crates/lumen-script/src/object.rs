@@ -1,5 +1,6 @@
 //! Bounded snapshots of script values that outlive the caller's object mutations.
 
+use crate::array::JsArray;
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, BudgetCounter, LimitKind, LimitViolation};
 
@@ -43,11 +44,19 @@ pub(crate) fn snapshot_history_value(
                 ctx.limits().max_json_depth,
             )
             .map_err(record_limit)?;
+            let Some(items) = items.items_unless_cyclic() else {
+                return Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_TYPE_ERROR",
+                    "history state cannot contain an array that contains itself",
+                ));
+            };
             let mut copy = Vec::new();
-            for item in items {
+            for item in items.iter() {
                 copy.push(snapshot_history_value(ctx, item, next_depth, budget)?);
             }
-            Ok(ScriptValue::Array(copy))
+            Ok(ScriptValue::Array(JsArray::from(copy)))
         }
         ScriptValue::String(text) => {
             budget.consume(text.len()).map_err(record_limit)?;

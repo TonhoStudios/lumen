@@ -6,6 +6,7 @@
 //! zero external dependencies, deterministic `BudgetCounter` fuel limits (`max_script_steps`),
 //! recursion caps (`max_script_call_depth`), and heap budgets (`max_script_heap_bytes`).
 
+mod array;
 mod ast;
 mod background_fetch;
 mod computed_style;
@@ -17,11 +18,14 @@ mod parser;
 mod regex_lite;
 mod scope;
 mod vm;
+#[cfg(test)]
+mod zz_probe;
 
 use lumen_dom::Document;
 use lumen_error::LumenError;
 use lumen_limits::ResourceLimits;
 
+pub use array::JsArray;
 pub use vm::{
     CookieReadFn, CookieWriteFn, FetchResolver, ScriptContext, ScriptEvent, ScriptEventKind,
     ScriptFetchRequest, ScriptFetchResponse, ScriptValue,
@@ -39,7 +43,8 @@ pub fn execute_document_scripts(
     let scripts = doc.collect_script_texts();
     let mut ctx = ScriptContext::new(*limits);
     if scripts.is_empty() {
-        return (ctx, Vec::new());
+        let warnings = ctx.finish_document(doc);
+        return (ctx, warnings);
     }
     let mut warnings = Vec::new();
     for source in scripts {
@@ -47,6 +52,7 @@ pub fn execute_document_scripts(
             warnings.push(err);
         }
     }
+    warnings.extend(ctx.finish_document(doc));
     if ctx.pending_timer_count() > 0 {
         if let Err(err) = ctx.tick_timers(doc, 0) {
             warnings.push(err);
@@ -849,7 +855,7 @@ mod tests {
             .expect("origin A storage operations");
         assert_eq!(
             a_res,
-            ScriptValue::Array(vec![
+            ScriptValue::Array(JsArray::from(vec![
                 ScriptValue::Number(1.0),
                 ScriptValue::String("light".to_string()),
                 ScriptValue::Null,
@@ -861,7 +867,7 @@ mod tests {
                 ScriptValue::Null,
                 ScriptValue::Number(1.0),
                 ScriptValue::String("sess-a".to_string()),
-            ])
+            ]))
         );
 
         // Origin B must be completely isolated from origin A.
@@ -882,13 +888,13 @@ mod tests {
             .expect("origin B storage operations");
         assert_eq!(
             b_res,
-            ScriptValue::Array(vec![
+            ScriptValue::Array(JsArray::from(vec![
                 ScriptValue::Number(0.0),
                 ScriptValue::Null,
                 ScriptValue::Number(0.0),
                 ScriptValue::String("b-dark".to_string()),
                 ScriptValue::Number(0.0),
-            ])
+            ]))
         );
 
         // Snapshot persistence preserves localStorage across contexts without leaking sessionStorage.
@@ -904,10 +910,10 @@ mod tests {
             .expect("restored origin A");
         assert_eq!(
             restored_a,
-            ScriptValue::Array(vec![
+            ScriptValue::Array(JsArray::from(vec![
                 ScriptValue::String("light".to_string()),
                 ScriptValue::Null,
-            ])
+            ]))
         );
         restored.set_origin("https://b.example");
         assert_eq!(
@@ -1010,7 +1016,7 @@ mod tests {
         );
         assert_eq!(
             dom_res,
-            ScriptValue::Array(vec![
+            ScriptValue::Array(JsArray::from(vec![
                 ScriptValue::String("u-7".to_string()),
                 ScriptValue::Undefined,
                 ScriptValue::String("hello".to_string()),
@@ -1029,7 +1035,7 @@ mod tests {
                 ScriptValue::Number(10.0),
                 ScriptValue::Number(60.0),
                 ScriptValue::Number(50.0),
-            ])
+            ]))
         );
 
         doc.set_layout_rect(first_child, 100.0, 200.0, 120.0, 45.0);
@@ -1044,7 +1050,7 @@ mod tests {
             .expect("laid-out rect");
         assert_eq!(
             laid_out,
-            ScriptValue::Array(vec![
+            ScriptValue::Array(JsArray::from(vec![
                 ScriptValue::Number(100.0),
                 ScriptValue::Number(200.0),
                 ScriptValue::Number(120.0),
@@ -1053,7 +1059,7 @@ mod tests {
                 ScriptValue::Number(100.0),
                 ScriptValue::Number(220.0),
                 ScriptValue::Number(245.0),
-            ])
+            ]))
         );
     }
 
@@ -1150,7 +1156,7 @@ mod tests {
 
         assert_eq!(
             res,
-            ScriptValue::Array(vec![
+            ScriptValue::Array(JsArray::from(vec![
                 ScriptValue::Number(16.0),
                 ScriptValue::String(
                     "https://example.com/a/c.html?k=1&msg=hello+world%21#top".to_string()
@@ -1193,7 +1199,7 @@ mod tests {
                 ScriptValue::Bool(false),
                 ScriptValue::String("v1,v3".to_string()),
                 ScriptValue::String("alpha=one&beta=2".to_string()),
-            ])
+            ]))
         );
 
         // Unsafe and malformed URLs must fail closed with INVALID_URL.
@@ -1382,9 +1388,9 @@ mod tests {
 
         assert_eq!(
             res,
-            ScriptValue::Array(vec![
-                ScriptValue::Array(vec![ScriptValue::Number(1.0), ScriptValue::Bool(true)]),
-                ScriptValue::Array(vec![
+            ScriptValue::Array(JsArray::from(vec![
+                ScriptValue::Array(JsArray::from(vec![ScriptValue::Number(1.0), ScriptValue::Bool(true)])),
+                ScriptValue::Array(JsArray::from(vec![
                     ScriptValue::Number(1280.0),
                     ScriptValue::Number(720.0),
                     ScriptValue::Bool(true),
@@ -1405,8 +1411,8 @@ mod tests {
                     ScriptValue::String("https://app.example:8443/home?mode=view#top".to_string()),
                     ScriptValue::Number(1.0),
                     ScriptValue::Null,
-                ]),
-                ScriptValue::Array(vec![
+                ])),
+                ScriptValue::Array(JsArray::from(vec![
                     ScriptValue::String("https://app.example:8443/home?tab=2#sec2".to_string()),
                     ScriptValue::String("https://app.example:8443/dashboard?ok=1".to_string()),
                     ScriptValue::Number(3.0),
@@ -1423,8 +1429,8 @@ mod tests {
                     ScriptValue::Number(3.0),
                     ScriptValue::Number(40.0),
                     ScriptValue::String("https://app.example:8443/p4-replaced".to_string()),
-                ]),
-            ])
+                ])),
+            ]))
         );
 
         // Cross-origin location.href and history URLs must be rejected with HISTORY_ORIGIN_DENIED.
@@ -1575,11 +1581,11 @@ mod tests {
 
         assert_eq!(
             eval_res,
-            ScriptValue::Array(vec![
+            ScriptValue::Array(JsArray::from(vec![
                 ScriptValue::Number(1.0),
                 ScriptValue::String("aria-label".to_string()),
                 ScriptValue::Number(0.0),
-            ])
+            ]))
         );
 
         let after_eval = ctx
@@ -1590,7 +1596,7 @@ mod tests {
             .expect("inspect microtask results after eval_script");
         assert_eq!(
             after_eval,
-            ScriptValue::Array(vec![
+            ScriptValue::Array(JsArray::from(vec![
                 ScriptValue::Bool(true),
                 ScriptValue::String(
                     "childList:box:null:1:0|attributes:box:data-role:0:0|attributes:box:data-role:0:0|attributes:box:class:0:0|attributes:box:class:0:0|attributes:box:style:0:0|attributes:box:data-item-count:0:0|childList:box:null:0:1"
@@ -1603,7 +1609,7 @@ mod tests {
                 ScriptValue::String("characterData:null|childList:null".to_string()),
                 ScriptValue::Number(0.0),
                 ScriptValue::Number(0.0),
-            ])
+            ]))
         );
 
         // Verify dispatch_event flushes MutationObserver microtasks.
@@ -1714,11 +1720,11 @@ mod tests {
             .expect("try/catch/finally must succeed");
         assert_eq!(
             try_res,
-            ScriptValue::Array(vec![
+            ScriptValue::Array(JsArray::from(vec![
                 ScriptValue::String("ok".to_string()),
                 ScriptValue::String("recovered".to_string()),
                 ScriptValue::String("try|finally|try|catch:boom|finally".to_string()),
-            ])
+            ]))
         );
 
         // 2. Hard resource limit errors MUST NOT be catchable by JS try/catch!
@@ -1962,7 +1968,7 @@ mod tests {
 
         assert_eq!(
             res,
-            ScriptValue::Array(vec![
+            ScriptValue::Array(JsArray::from(vec![
                 ScriptValue::String("function".to_string()),
                 ScriptValue::String("Rex:sound:woof(Lab)".to_string()),
                 ScriptValue::String("good,boy".to_string()),
@@ -1986,7 +1992,7 @@ mod tests {
                 ScriptValue::Bool(false),
                 ScriptValue::Number(2.0),
                 ScriptValue::Number(0.0),
-            ])
+            ]))
         );
 
         // Calling a class without `new` fails with SCRIPT_TYPE_ERROR.
@@ -2090,7 +2096,7 @@ mod tests {
         );
         assert_eq!(
             res,
-            ScriptValue::Array(vec![
+            ScriptValue::Array(JsArray::from(vec![
                 ScriptValue::Bool(false),
                 ScriptValue::String(
                     "<div id=\"card\" data-x=\"1\"><b>Hi</b><br></div><p>End &amp; Done</p>"
@@ -2107,7 +2113,7 @@ mod tests {
                 ScriptValue::Bool(false),
                 ScriptValue::Bool(false),
                 ScriptValue::String("childList:1:2".to_string()),
-            ])
+            ]))
         );
 
         // innerHTML exceeds max_string_bytes -> fail closed.
@@ -2252,14 +2258,14 @@ mod tests {
 
         assert_eq!(
             fetch_res,
-            ScriptValue::Array(vec![
+            ScriptValue::Array(JsArray::from(vec![
                 ScriptValue::Bool(true),
                 ScriptValue::Bool(false),
                 ScriptValue::Bool(true),
                 ScriptValue::String("user-cancelled".to_string()),
                 ScriptValue::Number(1.0),
                 ScriptValue::String("AbortError: The operation was aborted".to_string()),
-            ])
+            ]))
         );
         // Resolver must only be invoked once (for ac2, NOT for aborted ac1).
         assert_eq!(resolver_calls.load(Ordering::SeqCst), 1);
@@ -2281,11 +2287,11 @@ mod tests {
             .expect("inspect async POST output");
         assert_eq!(
             async_fetch_out,
-            ScriptValue::Array(vec![
+            ScriptValue::Array(JsArray::from(vec![
                 ScriptValue::Number(201.0),
                 ScriptValue::String("ok".to_string()),
                 ScriptValue::Bool(true),
-            ])
+            ]))
         );
 
         // document.cookie fallback store: origin isolation, HttpOnly ignored, Max-Age=0 removal.
@@ -3036,7 +3042,12 @@ mod tests {
     #[test]
     fn browsing_inner_html_bounds_markup_separately_from_text_nodes() {
         let _logs = ScopedThreadLogDir::new_temp("inner_html_limits");
-        let limits = ResourceLimits::browsing();
+        // Markup gets its own budget, larger than the one of a single string.
+        let limits = ResourceLimits {
+            max_string_bytes: 64 * 1024,
+            max_inner_html_bytes: Some(256 * 1024),
+            ..ResourceLimits::browsing()
+        };
         let mut doc = build_sample_doc(limits);
         let mut ctx = ScriptContext::new(limits);
         let markup = format!("<i>{}</i>", "a".repeat(1200)).repeat(64);
@@ -3184,6 +3195,113 @@ mod tests {
             url === "https://example.org/watch?v=1" && a.href === "";
         "##).unwrap();
         assert_eq!(result, ScriptValue::Bool(true));
+    }
+
+    #[test]
+    fn custom_elements_upgrade_once_and_follow_connectivity() {
+        let _logs = ScopedThreadLogDir::new_temp("custom_element_dom");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let result=ctx.eval_script(&mut doc,r#"
+            const box=document.getElementById("box");
+            const old=document.createElement("x-card");
+            box.appendChild(old);
+            const detached=document.createElement("x-card");
+            let built=0, entered=0, left=0;
+            class Card extends HTMLElement {
+                constructor(){super();built++;this.value=7;}
+                connectedCallback(){entered++;this.textContent=this.label();}
+                disconnectedCallback(){left++;}
+                label(){return "item"+this.value;}
+            }
+            customElements.define("x-card",Card);
+            const proto=Object.getPrototypeOf(old);
+            const lookup = window.customElements.get;
+            const ready=old.textContent==="item7" && built===1 && typeof customElements.define==="function" && lookup.call(customElements,"x-card")===Card;
+            customElements.upgrade(detached);
+            customElements.upgrade(detached);
+            const fresh=document.createElement("x-card");
+            old.remove();
+            box.appendChild(old);
+            box.appendChild(fresh);
+            proto.constructor===Card && Object.getPrototypeOf(proto).constructor===HTMLElement &&
+            Object.getPrototypeOf(HTMLElement.prototype).constructor===Element &&
+            HTMLElement.call(old)===old && ready && entered===3 && built===3 && left===1 && detached.label()==="item7" && fresh instanceof Card;
+        "#).unwrap();
+        assert_eq!(result, ScriptValue::Bool(true));
+    }
+
+    #[test]
+    fn script_sources_reflect_relative_attributes_and_resolve_on_read() {
+        let _logs = ScopedThreadLogDir::new_temp("script_src");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        ctx.set_location_href("https://example.org/page/index.html");
+        let result=ctx.eval_script(&mut doc,r#"
+            const tag=document.createElement("script");
+            const empty=tag.src;
+            tag.src="bundle.js";
+            const raw=tag.getAttribute("src"), full=tag.src;
+            tag.removeAttribute("src");
+            empty==="" && tag.src==="" && raw==="bundle.js" && full==="https://example.org/page/bundle.js";
+        "#).unwrap();
+        assert_eq!(result, ScriptValue::Bool(true));
+    }
+
+    #[test]
+    fn constructor_descriptors_keep_lazy_getters_for_prototype_walks() {
+        let _logs = ScopedThreadLogDir::new_temp("static_getters");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let result=ctx.eval_script(&mut doc,r#"
+            function Base(){}
+            function Child(){}
+            Child.prototype=Object.create(Base.prototype);
+            Child.prototype.constructor=Child;
+            let reads=0;
+            function attrs(){reads++;return [this===Base];}
+            Object.defineProperties(Base,{observedAttributes:{get:attrs,configurable:true}});
+            function find(c){
+                for(;c;){
+                    const d=Object.getOwnPropertyDescriptor(c,"observedAttributes");
+                    if(d)return d.get;
+                    c=Object.getPrototypeOf(c.prototype).constructor;
+                }
+            }
+            const f=find(Child);
+            f===attrs && reads===0 && Base.observedAttributes[0] && Base["observedAttributes"][0] && reads===2;
+        "#).unwrap();
+        assert_eq!(result, ScriptValue::Bool(true));
+    }
+
+    #[test]
+    fn readiness_fires_once_in_order_before_timers() {
+        let _logs = ScopedThreadLogDir::new_temp("readiness");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        ctx.eval_script(&mut doc,r#"
+            let trace = document.readyState;
+            function ready(e) {if(e.target === document && this === document) trace += ":" + e.type;}
+            function skip(){trace += "bad";}
+            document.addEventListener("readystatechange",function(){trace += ":" + document.readyState;});
+            document.addEventListener("DOMContentLoaded",ready);
+            document.addEventListener("DOMContentLoaded",ready);
+            window.addEventListener("load",skip);
+            window.removeEventListener("load",skip);
+            window.onload = function(e){if (this === window) trace += ":" + e.type;};
+            setTimeout(function(){trace += ":timer";},0);
+        "#).unwrap();
+        assert!(ctx.finish_document(&mut doc).is_empty());
+        assert!(ctx.finish_document(&mut doc).is_empty());
+        ctx.tick_timers(&mut doc, 0).unwrap();
+        assert_eq!(
+            ctx.eval_script(&mut doc, "trace").unwrap(),
+            ScriptValue::String("loading:interactive:DOMContentLoaded:complete:load:timer".into())
+        );
     }
 
     #[test]
@@ -3344,6 +3462,153 @@ mod tests {
     }
 
     #[test]
+    fn large_applications_can_define_more_than_a_thousand_custom_elements() {
+        let _logs = ScopedThreadLogDir::new_temp("custom_elements_many");
+        let limits = ResourceLimits::browsing();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let defined = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+                for (var i = 0; i < 1500; i++) {
+                    customElements.define("x-many-" + i, function() {});
+                }
+                var count = 0;
+                for (var j = 0; j < 1500; j++) {
+                    if (typeof customElements.get("x-many-" + j) === "function") count++;
+                }
+                count
+            "#,
+            )
+            .unwrap();
+        assert_eq!(defined, ScriptValue::Number(1500.0));
+    }
+
+    #[test]
+    fn duplicate_custom_element_definitions_throw_a_catchable_error() {
+        let _logs = ScopedThreadLogDir::new_temp("custom_elements_duplicate");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let caught = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+                function First() {}
+                customElements.define("x-twice", First);
+                var name = "";
+                try { customElements.define("x-twice", function() {}); }
+                catch (e) { name = e.name; }
+                name + ":" + (customElements.get("x-twice") === First)
+            "#,
+            )
+            .unwrap();
+        assert_eq!(caught, ScriptValue::String("NotSupportedError:true".into()));
+    }
+
+    #[test]
+    fn observed_attribute_changes_reach_attribute_changed_callback() {
+        let _logs = ScopedThreadLogDir::new_temp("custom_elements_attributes");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let seen = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+                var log = [];
+                var early = document.createElement("x-watch");
+                early.setAttribute("mode", "a");
+                early.setAttribute("other", "z");
+                document.body.appendChild(early);
+                class Watch extends HTMLElement {
+                    attributeChangedCallback(name, oldValue, newValue) {
+                        log.push(name + ":" + oldValue + ">" + newValue);
+                    }
+                    connectedCallback() { log.push("connected"); }
+                }
+                Watch.observedAttributes = ["mode", "disable-upgrade"];
+                customElements.define("x-watch", Watch);
+                early.setAttribute("mode", "b");
+                early.setAttribute("other", "y");
+                early.setAttribute("disable-upgrade", "true");
+                early.removeAttribute("disable-upgrade");
+                log.join(",")
+            "#,
+            )
+            .unwrap();
+        assert_eq!(
+            seen,
+            ScriptValue::String(
+                "mode:null>a,connected,mode:a>b,disable-upgrade:null>true,disable-upgrade:true>null"
+                    .into()
+            )
+        );
+    }
+
+    #[test]
+    fn inherited_es5_observed_attributes_are_read_at_definition() {
+        let _logs = ScopedThreadLogDir::new_temp("custom_elements_es5_attributes");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let seen = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+                var log = [];
+                function inherits(F, q) {
+                    F.prototype = Object.create(q.prototype);
+                    F.prototype.constructor = F;
+                    Object.setPrototypeOf(F, q);
+                }
+                var Base = function() { return HTMLElement.call(this) || this; };
+                inherits(Base, HTMLElement);
+                Object.defineProperties(Base, {
+                    observedAttributes: { configurable: true, get: function() { return ["state"]; } }
+                });
+                Base.prototype.attributeChangedCallback = function(name, oldValue, newValue) {
+                    log.push(name + "=" + newValue);
+                };
+                var App = function() { return Base.apply(this, arguments) || this; };
+                inherits(App, Base);
+                customElements.define("x-es5-app", App);
+                var el = document.createElement("x-es5-app");
+                document.body.appendChild(el);
+                el.setAttribute("state", "on");
+                log.join(",")
+            "#,
+            )
+            .unwrap();
+        assert_eq!(seen, ScriptValue::String("state=on".into()));
+    }
+
+    #[test]
+    fn a_page_can_wrap_custom_elements_define() {
+        let _logs = ScopedThreadLogDir::new_temp("custom_elements_wrapped");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let seen = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+                var names = [];
+                var original = customElements.define;
+                customElements.define = function(name, ctor) {
+                    names.push(name);
+                    return original.call(customElements, name, ctor);
+                };
+                customElements.define("x-wrapped", function() {});
+                names.join(",") + ":" + typeof customElements.get("x-wrapped")
+            "#,
+            )
+            .unwrap();
+        assert_eq!(seen, ScriptValue::String("x-wrapped:function".into()));
+    }
+
+    #[test]
     fn supports_promise_static_methods_legacy_init_event_symbol_and_custom_elements() {
         let _log_scope = ScopedThreadLogDir::new_temp("script_stage8_promise_symbol");
         let limits = ResourceLimits::strict_for_tests();
@@ -3459,5 +3724,147 @@ mod tests {
             )
             .expect("eval stage 11 es5 inheritance");
         assert_eq!(val, ScriptValue::String("hi!|true|true".to_string()));
+    }
+
+    fn heap_test_limits() -> ResourceLimits {
+        let mut limits = ResourceLimits::strict_for_tests();
+        limits.max_script_steps = 2_000_000;
+        limits.max_script_bytes = 64 * 1024;
+        limits
+    }
+
+    const KILOBYTE_STRING: &str = r#"
+        var s = "";
+        for (var i = 0; i < 100; i++) { s += "0123456789"; }
+    "#;
+
+    #[test]
+    fn replacing_stored_values_does_not_grow_the_script_heap() {
+        let _logs = ScopedThreadLogDir::new_temp("heap_replacement");
+        let limits = heap_test_limits();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        ctx.eval_script(&mut doc, KILOBYTE_STRING).unwrap();
+        let value = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+            class Holder { constructor() { this.v = ""; } }
+            function Proto() {}
+            var holder = new Holder();
+            var plain = {};
+            var latest = "";
+            for (var n = 0; n < 2000; n++) {
+                holder.v = s;
+                plain.v = s;
+                Proto.prototype.v = s;
+                latest = s;
+            }
+            holder.v.length + plain.v.length + Proto.prototype.v.length + latest.length;
+        "#,
+            )
+            .unwrap();
+        assert_eq!(value, ScriptValue::Number(4000.0));
+        assert!(
+            ctx.heap_bytes_used() < limits.max_script_heap_bytes / 2,
+            "heap grew to {} bytes",
+            ctx.heap_bytes_used()
+        );
+    }
+
+    #[test]
+    fn local_bindings_return_their_heap_when_the_call_ends() {
+        let _logs = ScopedThreadLogDir::new_temp("heap_frames");
+        let limits = heap_test_limits();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        ctx.eval_script(&mut doc, KILOBYTE_STRING).unwrap();
+        let before = ctx.heap_bytes_used();
+        let value = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+            function measure() { let local = s; const again = local; return again.length; }
+            var total = 0;
+            for (var n = 0; n < 2000; n++) { total += measure(); }
+            total;
+        "#,
+            )
+            .unwrap();
+        assert_eq!(value, ScriptValue::Number(2_000_000.0));
+        assert!(
+            ctx.heap_bytes_used() < before + 64 * 1024,
+            "heap grew from {before} to {} bytes",
+            ctx.heap_bytes_used()
+        );
+    }
+
+    #[test]
+    fn closures_keep_their_captured_bindings_charged() {
+        let _logs = ScopedThreadLogDir::new_temp("heap_closures");
+        let limits = heap_test_limits();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        ctx.eval_script(&mut doc, KILOBYTE_STRING).unwrap();
+        let err = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+            var kept = [];
+            function capture() { let local = s; return function() { return local; }; }
+            for (var n = 0; n < 2000; n++) { kept.push(capture()); }
+        "#,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "SCRIPT_HEAP_BYTES");
+    }
+
+    #[test]
+    fn json_methods_can_be_stored_and_called_as_functions() {
+        let _logs = ScopedThreadLogDir::new_temp("json_values");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let value = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+            var lib = {};
+            lib.stringify = window.JSON.stringify;
+            var parse = JSON.parse;
+            var caught = "";
+            try { parse("{bad"); } catch (e) { caught = e.name; }
+            typeof JSON.parse + "|" + lib.stringify(parse('[1,{"a":"b"}]')) + "|" + caught;
+        "#,
+            )
+            .unwrap();
+        assert_eq!(
+            value,
+            ScriptValue::String(r#"function|[1,{"a":"b"}]|SyntaxError"#.into())
+        );
+    }
+
+    #[test]
+    fn classic_for_loops_do_not_log_backtracked_syntax_errors() {
+        let logs = ScopedThreadLogDir::new_temp("for_backtrack");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let value = ctx
+            .eval_script(
+                &mut doc,
+                "var n = 0; for (var i = 0; i < 3; i++) { n++; } for (; n < 5;) { n++; } n;",
+            )
+            .unwrap();
+        assert_eq!(value, ScriptValue::Number(5.0));
+        let medium = std::fs::read_to_string(logs.path().join("medium.jsonl")).unwrap_or_default();
+        assert!(!medium.contains("SCRIPT_SYNTAX_ERROR"), "{medium}");
+
+        let err = ctx
+            .eval_script(&mut doc, "for (var = 1; ;) {}")
+            .unwrap_err();
+        assert_eq!(err.code, "SCRIPT_SYNTAX_ERROR");
+        let medium = std::fs::read_to_string(logs.path().join("medium.jsonl")).unwrap_or_default();
+        assert!(medium.contains("SCRIPT_SYNTAX_ERROR"), "{medium}");
     }
 }

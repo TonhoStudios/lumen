@@ -7,7 +7,7 @@ use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 
 use crate::ast::{
     ArrayItem, ArrayPatternElem, AssignOp, AssignTarget, BinaryOp, BindingPattern, CallArg,
-    ClassMethod, Expr, LogicalOp, ObjectPatternProp, ObjectProp, Program, Stmt, SwitchCase,
+    AccessorKey, ClassMethod, Expr, LogicalOp, ObjectPatternProp, ObjectProp, Program, Stmt, SwitchCase,
     UnaryOp, UpdateOp,
 };
 use crate::lexer::{Token, TokenKind};
@@ -23,6 +23,7 @@ pub(crate) fn parse_program(
         pos: 0,
         depth: 0,
         max_depth: limits.max_script_call_depth,
+        speculative: 0,
     };
     let mut statements = Vec::new();
     while !parser.at_eof() {
@@ -36,6 +37,10 @@ struct Parser<'a> {
     pos: usize,
     depth: usize,
     max_depth: usize,
+    /// Above zero while trying a parse that backtracks on failure, such as the binding pattern
+    /// of a `for...of`/`for...in` head. Errors from such attempts are not logged: the parser
+    /// rewinds and either succeeds another way or reports the real error from there.
+    speculative: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -92,11 +97,20 @@ impl<'a> Parser<'a> {
 
     fn syntax_err(&self, detail: impl AsRef<str>) -> LumenError {
         let offset = self.tokens.get(self.pos).map_or(0, |t| t.offset);
+        let message = format!("{} at byte {offset}", detail.as_ref());
+        if self.speculative > 0 {
+            return LumenError::new(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "SCRIPT_SYNTAX_ERROR",
+                message,
+            );
+        }
         record(
             ErrorTier::Medium,
             Subsystem::Script,
             "SCRIPT_SYNTAX_ERROR",
-            format!("{} at byte {offset}", detail.as_ref()),
+            message,
         )
     }
 
@@ -377,7 +391,7 @@ impl<'a> Parser<'a> {
         Ok(Stmt::FnDecl {
             name,
             params,
-            body,
+            body: body.into(),
             is_async,
         })
     }
@@ -437,14 +451,14 @@ impl<'a> Parser<'a> {
                 constructor = Some(ClassMethod {
                     name,
                     params,
-                    body,
+                    body: body.into(),
                     is_async: false,
                 });
             } else {
                 methods.push(ClassMethod {
                     name,
                     params,
-                    body,
+                    body: body.into(),
                     is_async,
                 });
             }
@@ -611,7 +625,10 @@ impl<'a> Parser<'a> {
         if has_decl {
             self.advance();
         }
-        if let Ok(pattern) = self.parse_binding_pattern() {
+        self.speculative += 1;
+        let attempt = self.parse_binding_pattern();
+        self.speculative -= 1;
+        if let Ok(pattern) = attempt {
             if matches!(self.peek(), TokenKind::Of | TokenKind::In) {
                 let is_in = matches!(self.advance(), TokenKind::In);
                 let iterable = self.parse_expr()?;
@@ -1235,7 +1252,7 @@ impl<'a> Parser<'a> {
                                 key_expr,
                                 Expr::Function {
                                     params,
-                                    body,
+                                    body: body.into(),
                                     is_async: false,
                                 },
                             ));
@@ -1268,23 +1285,31 @@ impl<'a> Parser<'a> {
                                         | TokenKind::LParen
                                 )
                             );
-                        if is_accessor {
-                            self.advance();
-                        }
+                        let accessor_is_setter = if is_accessor {
+                            matches!(self.advance(), TokenKind::Ident(s) if s == "set")
+                        } else {
+                            false
+                        };
                         if matches!(self.peek(), TokenKind::LBracket) {
                             self.advance();
                             let key_expr = self.parse_expr()?;
                             self.expect(&TokenKind::RBracket, "expected ']' in computed property")?;
                             let params = self.parse_param_list()?;
                             let body = self.parse_block_stmts()?;
-                            pairs.push(ObjectProp::Computed(
-                                key_expr,
-                                Expr::Function {
-                                    params,
-                                    body,
-                                    is_async,
-                                },
-                            ));
+                            let function = Expr::Function {
+                                params,
+                                body: body.into(),
+                                is_async,
+                            };
+                            pairs.push(if is_accessor {
+                                ObjectProp::Accessor {
+                                    key: AccessorKey::Computed(key_expr),
+                                    is_setter: accessor_is_setter,
+                                    function,
+                                }
+                            } else {
+                                ObjectProp::Computed(key_expr, function)
+                            });
                         } else {
                             let key_tok = self.advance();
                             let Some(key) = token_to_prop_name(key_tok.clone()) else {
@@ -1293,14 +1318,20 @@ impl<'a> Parser<'a> {
                             if matches!(self.peek(), TokenKind::LParen) {
                                 let params = self.parse_param_list()?;
                                 let body = self.parse_block_stmts()?;
-                                pairs.push(ObjectProp::KeyValue(
-                                    key,
-                                    Expr::Function {
-                                        params,
-                                        body,
-                                        is_async,
-                                    },
-                                ));
+                                let function = Expr::Function {
+                                    params,
+                                    body: body.into(),
+                                    is_async,
+                                };
+                                pairs.push(if is_accessor {
+                                    ObjectProp::Accessor {
+                                        key: AccessorKey::Named(key),
+                                        is_setter: accessor_is_setter,
+                                        function,
+                                    }
+                                } else {
+                                    ObjectProp::KeyValue(key, function)
+                                });
                             } else if matches!(self.peek(), TokenKind::Colon) {
                                 self.advance();
                                 let val = self.parse_assignment()?;
@@ -1336,7 +1367,7 @@ impl<'a> Parser<'a> {
                 let body = self.parse_block_stmts()?;
                 Ok(Expr::Function {
                     params,
-                    body,
+                    body: body.into(),
                     is_async: true,
                 })
             }
@@ -1351,7 +1382,7 @@ impl<'a> Parser<'a> {
                 let body = self.parse_block_stmts()?;
                 Ok(Expr::Function {
                     params,
-                    body,
+                    body: body.into(),
                     is_async: false,
                 })
             }
@@ -1374,7 +1405,7 @@ impl<'a> Parser<'a> {
                 let body = self.parse_arrow_body()?;
                 return Ok(Some(Expr::Function {
                     params: vec![param],
-                    body,
+                    body: body.into(),
                     is_async,
                 }));
             }
@@ -1407,7 +1438,7 @@ impl<'a> Parser<'a> {
                     let body = self.parse_arrow_body()?;
                     return Ok(Some(Expr::Function {
                         params,
-                        body,
+                        body: body.into(),
                         is_async,
                     }));
                 }
