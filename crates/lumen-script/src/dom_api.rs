@@ -8,6 +8,7 @@ use lumen_dom::{Document, NodeId, NodeKind};
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 
+use crate::vm::tree_walker::WalkerMove;
 use crate::vm::{EventRuntimeState, ScriptContext, ScriptValue};
 
 mod shadow;
@@ -213,6 +214,29 @@ pub(crate) fn make_script_event_object(event_id: usize) -> ScriptValue {
             ScriptValue::Number(event_id as f64),
         ),
     ])
+}
+
+/// Marks the document object of template contents (see [`make_inert_document_object`]).
+const INERT_KEY: &str = "__lumen_inert";
+
+/// The document that owns the contents of `<template>` elements. As in browsers it has no
+/// browsing context: elements it creates are not upgraded to custom elements, so frameworks
+/// that build nodes inside template contents (Polymer turning `<template is="dom-if">` into
+/// `<dom-if>`) do not run element code there. It is a different object from `document`.
+pub(crate) fn make_inert_document_object() -> ScriptValue {
+    ScriptValue::Object(vec![
+        (
+            TAG_KEY.to_string(),
+            ScriptValue::String("document".to_string()),
+        ),
+        (INERT_KEY.to_string(), ScriptValue::Bool(true)),
+    ])
+}
+
+fn is_inert_document(pairs: &[(String, ScriptValue)]) -> bool {
+    pairs
+        .iter()
+        .any(|(key, value)| key == INERT_KEY && matches!(value, ScriptValue::Bool(true)))
 }
 
 pub(crate) fn make_document_object() -> ScriptValue {
@@ -474,7 +498,8 @@ pub(crate) fn host_object_identity_eq(
         return false;
     }
     match lt {
-        "window" | "document" | "location" | "history" | "console" | "math" | "json" => true,
+        "document" => is_inert_document(left) == is_inert_document(right),
+        "window" | "location" | "history" | "console" | "math" | "json" => true,
         "storage" => host_storage_is_local(left) == host_storage_is_local(right),
         "url" => {
             host_usize_field(left, "__lumen_url_id") == host_usize_field(right, "__lumen_url_id")
@@ -516,6 +541,26 @@ pub(crate) fn host_object_identity_eq(
         }
         _ => false,
     }
+}
+
+/// `event.composedPath()`: the target, its ancestors, then `document` and `window` when the
+/// target is in the document. Empty for an event that is not being dispatched.
+fn event_path(doc: &Document, target: Option<NodeId>) -> Vec<ScriptValue> {
+    let mut path = Vec::new();
+    let mut node = target;
+    while let Some(id) = node {
+        let Some(current) = doc.node(id) else {
+            break;
+        };
+        if matches!(current.kind, NodeKind::Document) {
+            path.push(make_document_object());
+            path.push(make_window_object());
+            break;
+        }
+        path.push(ScriptValue::Element(id));
+        node = current.parent;
+    }
+    path
 }
 
 fn direct_child_nodes(doc: &Document, parent: NodeId) -> Vec<NodeId> {
@@ -678,6 +723,21 @@ pub(crate) fn get_element_property(
             .map(|t| ScriptValue::String(t.to_ascii_uppercase()))
             .unwrap_or(ScriptValue::Undefined)),
         "textContent" | "innerText" => Ok(ScriptValue::String(doc.text_content(node_id))),
+        // CharacterData: the text of a text or comment node; `nodeValue` is null elsewhere.
+        "data" | "nodeValue" | "length" | "wholeText"
+            if matches!(
+                doc.node(node_id).map(|n| &n.kind),
+                Some(NodeKind::Text(_) | NodeKind::Comment(_))
+            ) =>
+        {
+            let text = doc.text_content(node_id);
+            Ok(if prop == "length" {
+                ScriptValue::Number(text.encode_utf16().count() as f64)
+            } else {
+                ScriptValue::String(text)
+            })
+        }
+        "nodeValue" => Ok(ScriptValue::Null),
         "innerHTML" => {
             let html = serialize_inner_html(
                 doc,
@@ -685,6 +745,7 @@ pub(crate) fn get_element_property(
                     .get(&node_id)
                     .copied()
                     .unwrap_or(node_id),
+                &ctx.template_contents,
                 ctx.limits().inner_html_limit(),
             )?;
             Ok(ScriptValue::String(html))
@@ -763,6 +824,9 @@ pub(crate) fn get_element_property(
         "classList" => Ok(make_classlist_object(node_id)),
         "style" => Ok(make_style_object(node_id)),
         "dataset" => Ok(make_dataset_object(node_id)),
+        "ownerDocument" if ctx.in_template_content(doc, node_id) => {
+            Ok(make_inert_document_object())
+        }
         "ownerDocument" => Ok(make_document_object()),
         "content"
             if doc
@@ -896,6 +960,16 @@ pub(crate) fn set_element_property(
                 record_attr_mutation(ctx, doc, node_id, prop)?;
             }
         }
+        "data" | "nodeValue"
+            if matches!(
+                doc.node(node_id).map(|n| &n.kind),
+                Some(NodeKind::Text(_) | NodeKind::Comment(_))
+            ) =>
+        {
+            doc.set_text_content(node_id, &val.to_js_string())?;
+            ctx.mark_dom_mutated();
+            ctx.record_mutation(doc, node_id, MutationKind::CharacterData)?;
+        }
         "textContent" | "innerText" => {
             let s = val.to_js_string();
             let is_element = matches!(
@@ -1013,6 +1087,7 @@ fn template_content(
     let id = doc.create_element("div", &[])?;
     ctx.register_document_fragment(id)?;
     ctx.template_contents.insert(template, id);
+    ctx.template_content_roots.insert(id);
     Ok(id)
 }
 
@@ -1338,6 +1413,7 @@ pub(crate) fn call_element_method(
         "cloneNode" => {
             let deep = args.first().is_some_and(ScriptValue::is_truthy);
             let cloned = clone_dom_node(ctx, doc, node_id, deep, 0)?;
+            ctx.queue_upgrade(cloned);
             ctx.mark_dom_mutated();
             Ok(ScriptValue::Element(cloned))
         }
@@ -1482,6 +1558,9 @@ pub(crate) fn get_host_object_property(
         return Ok(None);
     };
     match tag {
+        "tree_walker" if prop == "currentNode" => Ok(host_usize_field(pairs, "__lumen_walker_id")
+            .and_then(|id| ctx.walker_current(id))
+            .map(ScriptValue::Element)),
         "window" => match prop {
             "window" | "self" | "globalThis" | "top" | "parent" => Ok(Some(make_window_object())),
             "document" => Ok(Some(make_document_object())),
@@ -1580,7 +1659,7 @@ pub(crate) fn get_host_object_property(
         "history" => match prop {
             "length" => Ok(Some(ScriptValue::Number(ctx.history_length() as f64))),
             "state" => Ok(Some(ctx.history_state().clone())),
-            _ => Ok(None),
+            _ => Ok(ctx.history_method(prop)),
         },
         "url" => {
             let Some(url_id) = host_usize_field(pairs, "__lumen_url_id") else {
@@ -1756,7 +1835,37 @@ pub(crate) fn get_host_object_property(
                 "currentTarget" => ev
                     .current_target
                     .map_or(ScriptValue::Null, ScriptValue::Element),
-                _ => return Ok(None),
+                _ => {
+                    return Ok(ev
+                        .expandos
+                        .iter()
+                        .find(|(name, _)| name == prop)
+                        .map(|(_, value)| value.clone()))
+                }
+            };
+            Ok(Some(val))
+        }
+        // `classList` is a live DOMTokenList: its length, tokens and value read the attribute.
+        "classList" => {
+            let Some(node_id) = host_node_id(pairs) else {
+                return Ok(Some(ScriptValue::Undefined));
+            };
+            let tokens = class_tokens(doc, node_id);
+            let val = match prop {
+                "length" => ScriptValue::Number(tokens.len() as f64),
+                "value" => ScriptValue::String(
+                    doc.get_attribute(node_id, "class")
+                        .unwrap_or_default()
+                        .to_string(),
+                ),
+                _ => match prop.parse::<usize>() {
+                    Ok(index) if index.to_string() == prop => {
+                        tokens.get(index).map_or(ScriptValue::Undefined, |token| {
+                            ScriptValue::String(token.clone())
+                        })
+                    }
+                    _ => return Ok(None),
+                },
             };
             Ok(Some(val))
         }
@@ -1866,6 +1975,21 @@ pub(crate) fn set_host_object_property(
         return Ok(false);
     };
     match tag {
+        "tree_walker" if prop == "currentNode" => {
+            let walker = host_usize_field(pairs, "__lumen_walker_id");
+            match (walker, &val) {
+                (Some(id), ScriptValue::Element(node)) => ctx.walker_set_current(id, *node),
+                _ => {
+                    return Err(record(
+                        ErrorTier::Medium,
+                        Subsystem::Script,
+                        "SCRIPT_TYPE_ERROR",
+                        "TreeWalker.currentNode can only be set to a node",
+                    ))
+                }
+            }
+            Ok(true)
+        }
         "window" => {
             if prop == "location" {
                 let s = val.to_js_string();
@@ -1889,7 +2013,17 @@ pub(crate) fn set_host_object_property(
             Ok(true)
         }
         "history" | "url_search_params" | "mutation_observer" | "map" | "set"
-        | "abort_controller" | "abort_signal" | "script_event" => Ok(true),
+        | "abort_controller" | "abort_signal" => Ok(true),
+        "script_event" => {
+            let builtin = matches!(
+                prop,
+                "type" | "bubbles" | "cancelable" | "defaultPrevented" | "target" | "currentTarget"
+            );
+            if let (false, Some(ev_id)) = (builtin, host_usize_field(pairs, "__lumen_event_id")) {
+                ctx.set_script_event_expando(ev_id, prop, val)?;
+            }
+            Ok(true)
+        }
         "fn_prototype" => {
             if prop.starts_with("__lumen_") {
                 return Ok(true);
@@ -2054,6 +2188,14 @@ pub(crate) fn call_host_object_method(
             let res = call_url_search_params_method(ctx, sp_id, method, &args)?;
             Ok(Some(res))
         }
+        // The answer of `matchMedia` never changes in Lumen, so its listeners never run.
+        "media_query_list" => match method {
+            "addListener" | "removeListener" | "addEventListener" | "removeEventListener" => {
+                Ok(Some(ScriptValue::Undefined))
+            }
+            "dispatchEvent" => Ok(Some(ScriptValue::Bool(true))),
+            _ => Ok(None),
+        },
         "mutation_observer" => {
             let Some(obs_id) = host_usize_field(pairs, "__lumen_observer_id") else {
                 return Ok(Some(ScriptValue::Undefined));
@@ -2076,13 +2218,43 @@ pub(crate) fn call_host_object_method(
                     .map(ScriptValue::to_js_string)
                     .unwrap_or_default();
                 Ok(Some(ScriptValue::Object(vec![
+                    (
+                        TAG_KEY.to_string(),
+                        ScriptValue::String("media_query_list".to_string()),
+                    ),
                     ("matches".to_string(), ScriptValue::Bool(false)),
                     ("media".to_string(), ScriptValue::String(query)),
+                    ("onchange".to_string(), ScriptValue::Null),
                 ])))
             }
             "getComputedStyle" => ctx.get_computed_style(doc, &args).map(Some),
             _ => Ok(None),
         },
+        "document"
+            if is_inert_document(pairs)
+                && matches!(method, "createElement" | "createElementNS") =>
+        {
+            // Elements of an inert document stay un-upgraded until a document imports them.
+            let tag = args
+                .get(usize::from(method == "createElementNS"))
+                .map(ScriptValue::to_js_string)
+                .unwrap_or_default();
+            let tag = tag.rsplit(':').next().unwrap_or_default().to_string();
+            if tag.trim().is_empty() {
+                return Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_DOM_ERROR",
+                    format!("{method} requires a non-empty tag name"),
+                ));
+            }
+            let id = doc.create_element(&tag, &[])?;
+            if tag.eq_ignore_ascii_case("template") {
+                template_content(ctx, doc, id)?;
+            }
+            ctx.mark_dom_mutated();
+            Ok(Some(ScriptValue::Element(id)))
+        }
         "document" => {
             let val = if ctx.native_node_method(method).is_some() {
                 call_element_method(ctx, doc, doc.root(), method, args)?
@@ -2233,7 +2405,15 @@ pub(crate) fn call_host_object_method(
             if let Some(ev_id) = host_usize_field(pairs, "__lumen_event_id") {
                 match method {
                     "preventDefault" => ctx.prevent_script_event_default(ev_id),
-                    "stopPropagation" => ctx.stop_script_event_propagation(ev_id),
+                    "stopPropagation" | "stopImmediatePropagation" => {
+                        ctx.stop_script_event_propagation(ev_id);
+                    }
+                    "composedPath" => {
+                        let target = ctx.script_event_state(ev_id).and_then(|ev| ev.target);
+                        let path = event_path(doc, target);
+                        ctx.charge_array_bytes(&path)?;
+                        return Ok(Some(ScriptValue::Array(JsArray::from(path))));
+                    }
                     _ => return Ok(None),
                 }
                 return Ok(Some(ScriptValue::Undefined));
@@ -2244,17 +2424,13 @@ pub(crate) fn call_host_object_method(
             let Some(walker_id) = host_usize_field(pairs, "__lumen_walker_id") else {
                 return Ok(Some(ScriptValue::Null));
             };
-            match method {
-                "nextNode" => Ok(Some(
-                    ctx.walker_step(walker_id, true)
+            match WalkerMove::from_method(method) {
+                Some(step) => Ok(Some(
+                    ctx.walker_move(doc, walker_id, step)
                         .map_or(ScriptValue::Null, ScriptValue::Element),
                 )),
-                "previousNode" => Ok(Some(
-                    ctx.walker_step(walker_id, false)
-                        .map_or(ScriptValue::Null, ScriptValue::Element),
-                )),
-                "detach" => Ok(Some(ScriptValue::Undefined)),
-                _ => Ok(Some(ScriptValue::Null)),
+                None if method == "detach" => Ok(Some(ScriptValue::Undefined)),
+                None => Ok(None),
             }
         }
         "dom_implementation" => match method {
@@ -2523,7 +2699,19 @@ pub(crate) fn call_document_method(
             };
             Ok(ScriptValue::Array(JsArray::from(nodes)))
         }
-        "importNode" | "adoptNode" => Ok(args.first().cloned().unwrap_or(ScriptValue::Null)),
+        // `importNode` copies (Polymer stamps every instance from the same template this way);
+        // `adoptNode` hands back the node itself, as Lumen has a single document.
+        "importNode" => match args.first() {
+            Some(&ScriptValue::Element(node)) => {
+                let deep = args.get(1).is_some_and(ScriptValue::is_truthy);
+                let cloned = clone_dom_node(ctx, doc, node, deep, 0)?;
+                ctx.queue_upgrade(cloned);
+                ctx.mark_dom_mutated();
+                Ok(ScriptValue::Element(cloned))
+            }
+            other => Ok(other.cloned().unwrap_or(ScriptValue::Null)),
+        },
+        "adoptNode" => Ok(args.first().cloned().unwrap_or(ScriptValue::Null)),
         "createEvent" => Ok(ScriptValue::Object(vec![
             (
                 "__lumen_kind".to_string(),
@@ -2543,7 +2731,11 @@ pub(crate) fn call_document_method(
             Ok(ScriptValue::Element(id))
         }
         "createComment" => {
-            let id = doc.create_text("")?;
+            let data = args
+                .first()
+                .map(ScriptValue::to_js_string)
+                .unwrap_or_default();
+            let id = doc.create_comment(&data)?;
             Ok(ScriptValue::Element(id))
         }
         "createDocumentFragment" => {
@@ -2563,21 +2755,23 @@ pub(crate) fn call_document_method(
                 Some(ScriptValue::Element(id)) => *id,
                 _ => doc.root(),
             };
-            let show = args.get(1).map_or(u32::MAX, |v| v.to_number() as u32);
-            let nodes: Vec<NodeId> = doc
-                .descendants(root)
-                .into_iter()
-                .filter(|id| {
-                    let bit = match doc.node(*id).map(|n| &n.kind) {
-                        Some(NodeKind::Element(_)) => 0x1,
-                        Some(NodeKind::Text(_)) => 0x4,
-                        Some(NodeKind::Comment(_)) => 0x80,
-                        _ => 0,
-                    };
-                    show & bit != 0
-                })
-                .collect();
-            let walker_id = ctx.walker_new(nodes);
+            let show = args
+                .get(1)
+                .filter(|v| !matches!(v, ScriptValue::Undefined))
+                .map_or(u32::MAX, |v| v.to_number() as u32);
+            if matches!(args.get(2), Some(v) if !matches!(v, ScriptValue::Null | ScriptValue::Undefined))
+            {
+                let _logged = record(
+                    ErrorTier::Low,
+                    Subsystem::Script,
+                    "SCRIPT_TREE_WALKER_FILTER",
+                    format!(
+                        "{method} was given a filter callback, which Lumen does not call: only \
+                         whatToShow selects the nodes it returns"
+                    ),
+                );
+            }
+            let walker_id = ctx.walker_new(root, show);
             Ok(ScriptValue::Object(vec![
                 (
                     TAG_KEY.to_string(),
@@ -2586,6 +2780,10 @@ pub(crate) fn call_document_method(
                 (
                     "__lumen_walker_id".to_string(),
                     ScriptValue::Number(walker_id as f64),
+                ),
+                (
+                    "whatToShow".to_string(),
+                    ScriptValue::Number(f64::from(show)),
                 ),
                 ("root".to_string(), ScriptValue::Element(root)),
                 ("currentNode".to_string(), ScriptValue::Element(root)),
@@ -2696,8 +2894,64 @@ fn call_classlist_method(
                 .unwrap_or_default();
             Ok(ScriptValue::Bool(doc.has_class(node_id, cls.trim())))
         }
+        "item" => {
+            let index = args.first().map_or(0.0, ScriptValue::to_number);
+            let tokens = class_tokens(doc, node_id);
+            Ok(if index >= 0.0 && index.fract() == 0.0 {
+                tokens
+                    .get(index as usize)
+                    .map_or(ScriptValue::Null, |token| {
+                        ScriptValue::String(token.clone())
+                    })
+            } else {
+                ScriptValue::Null
+            })
+        }
+        "replace" => {
+            let old = args
+                .first()
+                .map(ScriptValue::to_js_string)
+                .unwrap_or_default();
+            let new = args
+                .get(1)
+                .map(ScriptValue::to_js_string)
+                .unwrap_or_default();
+            let mut tokens = class_tokens(doc, node_id);
+            let Some(at) = tokens.iter().position(|token| *token == old) else {
+                return Ok(ScriptValue::Bool(false));
+            };
+            if tokens.contains(&new) {
+                tokens.remove(at);
+            } else {
+                tokens[at] = new;
+            }
+            doc.set_attribute(node_id, "class", &tokens.join(" "))?;
+            ctx.mark_dom_mutated();
+            record_attr_mutation(ctx, doc, node_id, "class")?;
+            Ok(ScriptValue::Bool(true))
+        }
+        "toString" => Ok(ScriptValue::String(
+            doc.get_attribute(node_id, "class")
+                .unwrap_or_default()
+                .to_string(),
+        )),
         _ => Ok(ScriptValue::Undefined),
     }
+}
+
+/// The class names of an element, in attribute order, without duplicates.
+fn class_tokens(doc: &Document, node_id: NodeId) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    for token in doc
+        .get_attribute(node_id, "class")
+        .unwrap_or_default()
+        .split_ascii_whitespace()
+    {
+        if !tokens.iter().any(|seen| seen == token) {
+            tokens.push(token.to_string());
+        }
+    }
+    tokens
 }
 
 fn call_style_method(
@@ -4387,7 +4641,7 @@ fn resolve_history_url(
     Ok(resolved.href)
 }
 
-fn call_history_method(
+pub(crate) fn call_history_method(
     ctx: &mut ScriptContext,
     method: &str,
     args: &[ScriptValue],
@@ -4661,9 +4915,12 @@ fn push_html_escaped_attr(input: &str, out: &mut String) {
     }
 }
 
+/// Serializes the children of `node_id`; a `<template>` is written with the children of its
+/// content fragment (`template_contents`), as browsers do.
 fn serialize_inner_html(
     doc: &Document,
     node_id: NodeId,
+    template_contents: &std::collections::HashMap<NodeId, NodeId>,
     max_string_bytes: usize,
 ) -> Result<String, LumenError> {
     enum Frame {
@@ -4712,7 +4969,8 @@ fn serialize_inner_html(
                         out.push('>');
                         if !is_void_html_tag(tag) {
                             stack.push(Frame::CloseTag(tag.to_owned()));
-                            let children = direct_child_nodes(doc, id);
+                            let source = template_contents.get(&id).copied().unwrap_or(id);
+                            let children = direct_child_nodes(doc, source);
                             for child_id in children.into_iter().rev() {
                                 stack.push(Frame::Node(child_id));
                             }
@@ -4799,9 +5057,16 @@ fn set_element_inner_html(
                         .collect();
                     let created = doc.create_element(tag, &attrs)?;
                     doc.append_child(dst_parent, created)?;
+                    // A nested `<template>` keeps its children in its own content fragment,
+                    // as the HTML parser does, not as child nodes.
+                    let children_parent = if tag.eq_ignore_ascii_case("template") {
+                        template_content(ctx, doc, created)?
+                    } else {
+                        created
+                    };
                     let children = direct_child_nodes(frag_doc, src_id);
                     for child_id in children.into_iter().rev() {
-                        stack.push((child_id, created, false));
+                        stack.push((child_id, children_parent, false));
                     }
                     created
                 }

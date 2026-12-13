@@ -12,6 +12,16 @@ pub(super) struct Readiness {
     pub(crate) change_handler: Option<usize>,
 }
 
+impl Readiness {
+    /// Every function this state keeps for later: listeners and the change handler.
+    pub(super) fn function_ids(&self) -> impl Iterator<Item = usize> + '_ {
+        self.listeners
+            .iter()
+            .map(|(_, _, id)| *id)
+            .chain(self.change_handler)
+    }
+}
+
 impl ScriptContext {
     pub(crate) fn change_handler(&self) -> ScriptValue {
         self.readiness
@@ -71,6 +81,13 @@ impl ScriptContext {
 
     /// Delivers readiness notifications once, before running scheduled tasks.
     pub fn finish_document(&mut self, doc: &mut Document) -> Vec<LumenError> {
+        self.enter_script_task(doc);
+        let errors = self.finish_document_task(doc);
+        self.leave_script_task();
+        errors
+    }
+
+    fn finish_document_task(&mut self, doc: &mut Document) -> Vec<LumenError> {
         if self.readiness.started {
             return Vec::new();
         }

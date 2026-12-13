@@ -63,7 +63,15 @@ const HTML_24: &str =
     include_str!("../../../tests/reftests/24_modern_web_apps_http_cookies_js_and_css.html");
 
 fn render_verified_deterministic(name: &str, html: &str) -> RenderOutput {
-    let options = RenderOptions::default();
+    render_verified_deterministic_with(name, html, &RenderOptions::default())
+}
+
+fn render_verified_deterministic_with(
+    name: &str,
+    html: &str,
+    options: &RenderOptions,
+) -> RenderOutput {
+    let options = *options;
     let out_a = render_html_to_png(html, &options)
         .unwrap_or_else(|err| panic!("reftest {name} failed on first render: {err}"));
     let out_b = render_html_to_png(html, &options)
@@ -382,10 +390,13 @@ fn reftest_11_malformed_html_recovery() {
 #[test]
 fn reftest_12_limit_stress_10k_nodes_and_deep_nesting() {
     let log_scope = ScopedThreadLogDir::new_temp("reftest_12");
-    let options = RenderOptions::default();
+    // The browsing profile allows far more nodes; these documents are built for 10,000.
+    let mut options = RenderOptions::default();
+    options.limits.max_dom_nodes = 10_000;
 
     // 1. Static fixture (>10,500 DOM nodes) truncates cleanly at 10,000 nodes.
-    let fixture_out = render_verified_deterministic("12_limit_stress_10k_nodes", HTML_12);
+    let fixture_out =
+        render_verified_deterministic_with("12_limit_stress_10k_nodes", HTML_12, &options);
     assert_eq!(fixture_out.metrics.dom_nodes, options.limits.max_dom_nodes);
     let fixture_has_warn = fixture_out
         .warnings
@@ -402,7 +413,8 @@ fn reftest_12_limit_stress_10k_nodes_and_deep_nesting() {
         "<!DOCTYPE html><html><body style=\"margin:0;\">{}</body></html>",
         "<span></span>".repeat(10_600)
     );
-    let nodes_out = render_verified_deterministic("12_programmatic_nodes", &many_nodes_html);
+    let nodes_out =
+        render_verified_deterministic_with("12_programmatic_nodes", &many_nodes_html, &options);
     assert_eq!(nodes_out.metrics.dom_nodes, options.limits.max_dom_nodes);
     let nodes_has_warn = nodes_out
         .warnings

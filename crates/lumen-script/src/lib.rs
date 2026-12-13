@@ -12,6 +12,8 @@ mod background_fetch;
 mod computed_style;
 mod date;
 mod dom_api;
+#[cfg(test)]
+mod gc_tests;
 mod lexer;
 mod object;
 mod parser;
@@ -27,8 +29,8 @@ use lumen_limits::ResourceLimits;
 
 pub use array::JsArray;
 pub use vm::{
-    CookieReadFn, CookieWriteFn, FetchResolver, ScriptContext, ScriptEvent, ScriptEventKind,
-    ScriptFetchRequest, ScriptFetchResponse, ScriptValue,
+    CookieReadFn, CookieWriteFn, FetchResolver, GcStats, ScriptContext, ScriptEvent,
+    ScriptEventKind, ScriptFetchRequest, ScriptFetchResponse, ScriptValue,
 };
 
 /// Collects and executes all inline `<script>` elements in `doc` in document order under `limits`.

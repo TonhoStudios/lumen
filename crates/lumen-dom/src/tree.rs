@@ -9,6 +9,7 @@ use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 
 use crate::interner::{Atom, StringInterner};
 
+mod collect;
 mod shadow;
 
 pub use shadow::SHADOW_ROOT_TAG;
@@ -438,6 +439,10 @@ pub struct Document {
     shadow_roots: HashMap<NodeId, NodeId>,
     /// Host of each shadow root.
     shadow_hosts: HashMap<NodeId, NodeId>,
+    /// Slots freed by [`Document::free_unreachable_nodes`], by node index.
+    freed: Vec<bool>,
+    /// How many entries of `freed` are `true`.
+    freed_count: usize,
 }
 
 impl Document {
@@ -464,6 +469,8 @@ impl Document {
             layout_rects: HashMap::new(),
             shadow_roots: HashMap::new(),
             shadow_hosts: HashMap::new(),
+            freed: Vec::new(),
+            freed_count: 0,
         }
     }
 
@@ -1070,7 +1077,7 @@ impl Document {
         let Some(node) = self.node(id) else {
             return String::new();
         };
-        if let NodeKind::Text(ref text) = node.kind {
+        if let NodeKind::Text(ref text) | NodeKind::Comment(ref text) = node.kind {
             return text.clone();
         }
         let mut out = String::new();
@@ -1118,9 +1125,9 @@ impl Document {
             ));
         };
         match node.kind {
-            NodeKind::Text(_) => {
+            NodeKind::Text(_) | NodeKind::Comment(_) => {
                 if let Some(Node {
-                    kind: NodeKind::Text(ref mut buf),
+                    kind: NodeKind::Text(ref mut buf) | NodeKind::Comment(ref mut buf),
                     ..
                 }) = self.node_mut(id)
                 {
@@ -1159,7 +1166,7 @@ impl Document {
                 }
                 Ok(())
             }
-            NodeKind::Document | NodeKind::Comment(_) => Ok(()),
+            NodeKind::Document => Ok(()),
         }
     }
 
@@ -1455,7 +1462,8 @@ impl Document {
         text_buf
     }
 
-    /// Returns the total number of allocated nodes in this document (including the root).
+    /// Returns the total number of allocated nodes in this document (including the root and
+    /// nodes freed by [`Self::free_unreachable_nodes`]): the bound of every [`NodeId`].
     #[must_use]
     pub fn node_count(&self) -> usize {
         self.nodes.len()
@@ -1520,7 +1528,7 @@ impl Document {
     fn reserve_node_slot(&mut self) -> Result<u32, LumenError> {
         if let Err(violation) = check_limit(
             LimitKind::DomNodes,
-            self.nodes.len().saturating_add(1),
+            self.live_node_count().saturating_add(1),
             self.limits.max_dom_nodes,
         ) {
             return Err(record_dom_limit(violation));

@@ -196,7 +196,9 @@ impl ScriptContext {
                     .first()
                     .map(ScriptValue::to_js_string)
                     .unwrap_or_default();
-                Ok((ScriptValue::Bool(array_has_key(&array.items(), &key)), None))
+                let own =
+                    array_has_key(&array.items(), &key) || array.named_property(&key).is_some();
+                Ok((ScriptValue::Bool(own), None))
             }
             "join" | "toString" | "toLocaleString" => {
                 let sep = match (method, args.first()) {
@@ -229,6 +231,29 @@ impl ScriptContext {
                     ScriptValue::Undefined
                 };
                 Ok((value, None))
+            }
+            // `array[Symbol.iterator]()`: an iterator over a snapshot of the elements.
+            "@@iterator" => {
+                let items: Vec<ScriptValue> = array
+                    .items()
+                    .iter()
+                    .map(|value| value.array_item_value().clone())
+                    .collect();
+                self.charge_array_bytes(&items)?;
+                let iter_id = self.iterator_new(items);
+                Ok((
+                    ScriptValue::Object(vec![
+                        (
+                            "__lumen_kind".to_string(),
+                            ScriptValue::String("iterator".to_string()),
+                        ),
+                        (
+                            "__lumen_iter_id".to_string(),
+                            ScriptValue::Number(iter_id as f64),
+                        ),
+                    ]),
+                    None,
+                ))
             }
             "keys" | "values" | "entries" => {
                 let out: Vec<ScriptValue> = array

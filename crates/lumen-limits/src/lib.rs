@@ -276,7 +276,18 @@ impl ResourceLimits {
             // Component frameworks queue thousands of promise callbacks while a page starts.
             max_microtasks: 65_536,
             max_script_steps: 20_000_000,
-            max_script_call_depth: 64,
+            // Component renderers recurse once per level of their tree, several calls a
+            // level. Browsers allow about ten thousand frames; the engine runs scripts on a
+            // large stack and stops earlier if a debug build's larger frames would outgrow it.
+            max_script_call_depth: 10_000,
+            // Records reach observers only at the end of a task, and one render of a
+            // component framework changes thousands of nodes. Each record is charged to the
+            // script heap.
+            max_mutation_records: 65_536,
+            // A video page of a large application keeps over ten thousand nodes: the visible
+            // tree plus the contents of every component template. Only nodes still in use
+            // count; the garbage collector frees the ones nothing reaches.
+            max_dom_nodes: 100_000,
             max_script_heap_bytes: 128 * 1024 * 1024,
             max_sandbox_memory_bytes: 512 * 1024 * 1024,
             ..Self::default()

@@ -832,17 +832,18 @@ fn connect_tcp_bounded(
     let mut saw_timeout = false;
     let mut last_err = None;
 
-    for addr in addrs {
+    let addrs = crate::connect::order_addresses(addrs);
+    let count = addrs.len();
+    for (index, addr) in addrs.into_iter().enumerate() {
         check_cancelled(cancel)?;
         let now = Instant::now();
         if now >= deadline {
             saw_timeout = true;
             break;
         }
-        let remaining = deadline
-            .saturating_duration_since(now)
-            .max(Duration::from_millis(1));
-        match TcpStream::connect_timeout(&addr, remaining) {
+        let remaining = deadline.saturating_duration_since(now);
+        let timeout = crate::connect::attempt_timeout(remaining, count - index);
+        match TcpStream::connect_timeout(&addr, timeout) {
             Ok(stream) => {
                 check_cancelled(cancel)?;
                 return Ok(stream);
@@ -850,6 +851,7 @@ fn connect_tcp_bounded(
             Err(err) => {
                 if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
                     saw_timeout = true;
+                    crate::connect::note_timeout(&addr);
                 }
                 last_err = Some(err);
             }

@@ -247,3 +247,427 @@ fn fetch_uses_the_url_a_request_was_built_with() {
     let value = ctx.eval_script(&mut doc, "seen.join();").unwrap();
     assert_eq!(value, text("POST,data:,POST,7,6000"));
 }
+
+#[test]
+fn import_node_copies_and_upgrades_custom_elements() {
+    // Polymer stamps each instance with `document.importNode(template.content, true)`.
+    let value = run("var log = []; \
+        class XA extends HTMLElement { constructor() { super(); log.push('ctor'); } \
+          connectedCallback() { log.push('conn'); } } \
+        customElements.define('x-a', XA); \
+        var html = document.createElement('html'); document.appendChild(html); \
+        var t = document.createElement('template'); t.innerHTML = '<div><x-a></x-a></div>'; \
+        var first = document.importNode(t.content, true); var r = ['import:' + log.join('/')]; \
+        var second = document.importNode(t.content, true); \
+        r.push('template kept:' + t.content.childNodes.length, 'copies differ:' + (first !== second)); \
+        html.appendChild(first); r.push('connected:' + log.join('/')); \
+        var shallow = document.importNode(t.content.firstChild, false); \
+        r.push('shallow:' + shallow.childNodes.length); \
+        var c = second.firstChild.cloneNode(true); r.push('clone:' + log.join('/')); \
+        r.join(' ');");
+    assert_eq!(
+        value,
+        text(
+            "import:ctor template kept:1 copies differ:true connected:ctor/ctor/conn shallow:0 \
+             clone:ctor/ctor/conn/ctor"
+        )
+    );
+}
+
+#[test]
+fn instanceof_follows_prototypes_set_with_object_create() {
+    // Closure's `goog.inherits` (used by YouTube) sets `Child.prototype = Object.create(...)`.
+    let value = run(
+        "var A = function() {}; var B = function() {}; var C = function() {}; \
+        B.prototype = Object.create(A.prototype); B.prototype.constructor = B; \
+        C.prototype = Object.create(B.prototype); \
+        var c = new C(); var plain = Object.create(B.prototype); \
+        class K extends B {} var k = new K(); \
+        [c instanceof C, c instanceof B, c instanceof A, c instanceof Object, \
+         plain instanceof A, plain instanceof C, k instanceof A, k instanceof K, \
+         B.prototype instanceof A, A.prototype instanceof B, new A() instanceof B, \
+         ({}) instanceof A, A instanceof Function, A instanceof Object, A instanceof B].join(' ');",
+    );
+    assert_eq!(
+        value,
+        text("true true true true true false true true true false false false true true false")
+    );
+}
+
+#[test]
+fn quadratic_regular_expressions_finish_on_short_inputs() {
+    // Polymer parses observer signatures with this pattern; unmatched inputs retry from
+    // every start position, which needs work that grows with the square of the input.
+    let value = run("var re = /([^\\s]+?)\\(([\\s\\S]*)\\)/; \
+        var r = [re.exec('foo(a, b)')[1], re.exec('x'.repeat(300)), re.exec('f(' + 'x'.repeat(298))]; \
+        r.push(String(re.test('_compute(a.b, c)'))); r.join(' ');");
+    assert_eq!(value, text("foo   true"));
+}
+
+#[test]
+fn match_media_lists_accept_change_listeners() {
+    let value = run("var m = window.matchMedia('(min-width: 1px)'); \
+        m.addListener(function() {}); m.removeListener(function() {}); \
+        m.addEventListener('change', function() {}); \
+        [typeof m.matches, m.media, m.onchange, m.dispatchEvent({})].join(' ');");
+    assert_eq!(value, text("boolean (min-width: 1px)  true"));
+}
+
+#[test]
+fn functions_inherit_object_prototype_methods() {
+    // `Object.hasOwnProperty.call(o, k)` is a common minified idiom.
+    let value = run("var f = function() {}; f.own = 1; \
+        Function.prototype.extra = function() { return 'x'; }; \
+        [Object.hasOwnProperty.call({a: 1}, 'a'), typeof f.hasOwnProperty, \
+         f.hasOwnProperty('own'), f.hasOwnProperty('missing'), f.extra()].join(' ');");
+    assert_eq!(value, text("true function true false x"));
+}
+
+#[test]
+fn arrays_keep_named_properties() {
+    // YouTube builds component lists with `Object.assign([], {__meta: {...}})`.
+    let value = run(
+        "var a = Object.assign([], {meta: {list: []}}); a.meta.list.push(1); \
+        var b = [1, 2]; b.extra = 'e'; b['other'] = 'o'; var alias = b; alias.shared = 's'; \
+        var it = b[Symbol.iterator](); var first = it.next().value; \
+        [Array.isArray(a), a.meta.list.length, b.extra, b.other, b.shared, b.length, \
+         Object.keys(b).join(','), JSON.stringify(b), 'extra' in b, b.hasOwnProperty('extra'), \
+         first].join(' ');",
+    );
+    assert_eq!(
+        value,
+        text("true 1 e o s 2 0,1,extra,other,shared [1,2] true true 1")
+    );
+}
+
+#[test]
+fn class_lists_are_iterable_token_lists() {
+    let value = run(
+        "var html = document.createElement('html'); document.appendChild(html); \
+        var d = document.createElement('div'); html.appendChild(d); d.className = 'a b  a c'; \
+        var cl = d.classList, seen = []; for (var i = 0; i < cl.length; i++) seen.push(cl[i]); \
+        var replaced = cl.replace('b', 'z'); \
+        [cl.length, seen.join(','), cl.item(1), cl.item(9), replaced, cl.replace('q', 'r'), \
+         d.className, cl.value].join(' ');",
+    );
+    assert_eq!(value, text("3 a,b,c z  true false a z c a z c"));
+}
+
+#[test]
+fn comments_and_text_nodes_expose_their_data() {
+    let value = run("var html = document.createElement('html'); document.appendChild(html); \
+        var c = document.createComment('note'), t = document.createTextNode('abc'); \
+        html.appendChild(c); html.appendChild(t); \
+        var r = [c.nodeType, c.data, c.textContent, t.data, t.nodeValue, t.length, html.nodeValue]; \
+        t.data = 'xy'; c.nodeValue = 'changed'; \
+        r.push(html.textContent, c.data, html.innerHTML); r.join(' ');");
+    assert_eq!(
+        value,
+        text("8 note note abc abc 3  xy changed <!--changed-->xy")
+    );
+}
+
+#[test]
+fn assigning_proto_relinks_prototypes() {
+    // ShadyDOM: `ShadyRoot.prototype.__proto__ = DocumentFragment.prototype`.
+    let value = run("function Root() {} \
+        (function(p) { p.__proto__ = DocumentFragment.prototype; })(Root.prototype); \
+        Node.prototype.patched = function() { return 'patched'; }; \
+        var root = new Root(); \
+        var P = function() {}; P.prototype.m = function() { return 'm'; }; \
+        var o = {}; o.__proto__ = P.prototype; var s = {}; Object.setPrototypeOf(s, P.prototype); \
+        [Object.getPrototypeOf(Root.prototype) === DocumentFragment.prototype, \
+         root instanceof DocumentFragment, root instanceof Node, root.patched(), \
+         o.m(), o instanceof P, o.__proto__ === P.prototype, s.m(), s instanceof P].join(' ');");
+    assert_eq!(value, text("true true true patched m true true m true"));
+}
+
+#[test]
+fn native_dom_methods_have_property_descriptors() {
+    // ShadyDOM copies natives through `Object.getOwnPropertyDescriptor` before patching.
+    let value = run(
+        "var d = Object.getOwnPropertyDescriptor(Element.prototype, 'setAttribute'); \
+        var html = document.createElement('html'); document.appendChild(html); \
+        var el = document.createElement('div'); html.appendChild(el); \
+        d.value.call(el, 'id', 'set-natively'); \
+        [typeof d.value, d.writable, d.configurable, el.id, \
+         Object.getOwnPropertyDescriptor(Element.prototype, 'noSuchMethod')].join(' ');",
+    );
+    assert_eq!(value, text("function true true set-natively "));
+}
+
+#[test]
+fn history_methods_can_be_read_and_bound() {
+    let value = run(
+        "var push = history.pushState.bind(history); push({n: 1}, '', '#one'); \
+        var replace = history.replaceState; replace.call(history, {n: 2}, '', '#two'); \
+        [typeof history.pushState, typeof history.back, history.state.n].join(' ');",
+    );
+    assert_eq!(value, text("function function 2"));
+}
+
+#[test]
+fn node_type_constants_exist_on_node_and_on_nodes() {
+    let value = run(
+        "var d = document.createElement('div'), t = document.createTextNode('x'); \
+        [Node.ELEMENT_NODE, Node.TEXT_NODE, Node.COMMENT_NODE, Node.DOCUMENT_NODE, \
+         Node.DOCUMENT_FRAGMENT_NODE, Node.DOCUMENT_POSITION_CONTAINED_BY, \
+         d.nodeType === d.ELEMENT_NODE, t.nodeType === Node.TEXT_NODE, \
+         document.createDocumentFragment().nodeType === Node.DOCUMENT_FRAGMENT_NODE].join();",
+    );
+    assert_eq!(value, text("1,3,8,9,11,16,true,true,true"));
+}
+
+#[test]
+fn native_prototypes_own_their_methods() {
+    let value = run("var E = Element.prototype; \
+        if (!E.hasOwnProperty('matches')) { E.matches = E.webkitMatchesSelector; } \
+        function F() {} F.prototype.x = 1; \
+        var d = document.createElement('div'); d.id = 'k'; \
+        [E.hasOwnProperty('matches'), typeof E.matches, d.matches('#k'), \
+         Node.prototype.hasOwnProperty('appendChild'), E.hasOwnProperty('nope'), \
+         F.prototype.hasOwnProperty('x'), F.prototype.hasOwnProperty('y'), \
+         Object.prototype.hasOwnProperty.call(F.prototype, 'constructor')].join();");
+    assert_eq!(value, text("true,function,true,true,false,true,false,true"));
+}
+
+#[test]
+fn nodes_name_their_constructor() {
+    let value = run(
+        "var d = document.createElement('div'), t = document.createTextNode('x'); \
+        class XA extends HTMLElement {} customElements.define('x-a', XA); \
+        var x = document.createElement('x-a'); \
+        [d.constructor === HTMLElement, d.constructor.name, Element.name, Node.name, \
+         t.constructor.name, x.constructor === XA, \
+         document.createDocumentFragment().constructor.name].join();",
+    );
+    assert_eq!(
+        value,
+        text("true,HTMLElement,Element,Node,CharacterData,true,DocumentFragment")
+    );
+}
+
+#[test]
+fn tree_walkers_move_from_any_current_node() {
+    let value = run("var M = document.createTreeWalker(document, NodeFilter.SHOW_ALL, null, false); \
+        var N = document.createTreeWalker(document, NodeFilter.SHOW_ELEMENT, null, false); \
+        var e = document.createElement('div'), u = document.createElement('u'), i = document.createElement('i'); \
+        e.appendChild(u); e.appendChild(document.createTextNode('t')); e.appendChild(i); \
+        var f = document.createDocumentFragment(); f.appendChild(document.createElement('b')); \
+        var r = []; M.currentNode = e; \
+        for (var c = M.firstChild(); c; c = M.nextSibling()) { r.push(c.nodeName); } \
+        M.currentNode = u; r.push(M.parentNode().nodeName, M.currentNode === e); \
+        N.currentNode = u; r.push(N.nextSibling().nodeName, N.previousSibling().nodeName); \
+        M.currentNode = e; r.push(M.lastChild().nodeName, String(M.firstChild())); \
+        M.currentNode = f; r.push(M.firstChild().nodeName); \
+        var W = document.createTreeWalker(e, NodeFilter.SHOW_ELEMENT); var seen = []; \
+        while (W.nextNode()) { seen.push(W.currentNode.nodeName); } \
+        while (W.previousNode()) { seen.push(W.currentNode.nodeName); } \
+        r.push(seen.join('>')); r.join();");
+    assert_eq!(value, text("U,#text,I,DIV,true,I,U,I,null,B,U>I>U>DIV"));
+}
+
+#[test]
+fn custom_element_reaction_errors_do_not_stop_the_caller() {
+    let value = run("var calls = []; \
+        class XBad extends HTMLElement { \
+          constructor() { super(); calls.push('ctor'); } \
+          attributeChangedCallback() { calls.push('attr'); throw new Error('attr boom'); } \
+          connectedCallback() { throw new Error('connect boom'); } } \
+        XBad.observedAttributes = ['a']; customElements.define('x-bad', XBad); \
+        var el = document.createElement('x-bad'); el.setAttribute('a', '1'); \
+        var host = document.createElement('div'); host.appendChild(el); \
+        class XFail extends HTMLElement { constructor() { super(); throw new Error('ctor boom'); } \
+          connectedCallback() { calls.push('never'); } } \
+        customElements.define('x-fail', XFail); \
+        var f = document.createElement('x-fail'); host.appendChild(f); \
+        calls.push('after', el.getAttribute('a')); calls.join();");
+    assert_eq!(value, text("ctor,attr,after,1"));
+}
+
+#[test]
+fn only_element_interfaces_have_element_methods() {
+    let value = run("var f = document.createDocumentFragment(); \
+        [typeof Element.prototype.getAttribute, typeof HTMLElement.prototype.setAttribute, \
+         typeof DocumentFragment.prototype.getAttribute, typeof DocumentFragment.prototype.querySelector, \
+         typeof CharacterData.prototype.getAttribute, typeof CharacterData.prototype.remove, \
+         typeof f.getAttribute, typeof Node.prototype.appendChild].join();");
+    assert_eq!(
+        value,
+        text("function,function,undefined,function,undefined,function,undefined,function")
+    );
+}
+
+#[test]
+fn dispatched_events_report_their_composed_path() {
+    let value = run(
+        "var p = document.createElement('div'), c = document.createElement('span'); \
+        p.appendChild(c); var seen = []; \
+        p.addEventListener('zz', function (e) { \
+          seen.push(e.composedPath().map(function (n) { return n.nodeName; }).join('>')); \
+          e.stopImmediatePropagation(); }); \
+        c.dispatchEvent(new CustomEvent('zz', { bubbles: true })); \
+        seen.push(new Event('x').composedPath().length); seen.join();",
+    );
+    assert_eq!(value, text("SPAN>DIV,0"));
+}
+
+#[test]
+fn events_keep_properties_scripts_store_on_them() {
+    let value = run("var p = document.createElement('div'), seen = []; \
+        p.addEventListener('zz', function (e) { e.__target = e.target; e.note = 'n'; e.type = 'other'; }); \
+        p.addEventListener('zz', function (e) { seen.push(e.__target === p, e.note, e.type); }); \
+        var ev = new CustomEvent('zz'); p.dispatchEvent(ev); seen.push(ev.note); seen.join();");
+    assert_eq!(value, text("true,n,zz,n"));
+}
+
+#[test]
+fn template_contents_have_an_inert_owner_document() {
+    let value = run("var made = 0; class XC extends HTMLElement { constructor() { super(); made++; } } \
+        customElements.define('x-c', XC); \
+        var t = document.createElement('template'); t.innerHTML = '<div><span></span></div>'; \
+        var c = t.content, span = c.firstChild.firstChild, inert = span.ownerDocument; \
+        var e = inert.createElement('x-c'); span.appendChild(e); \
+        var r = [inert === document, c.ownerDocument === inert, document.body === null || document.createElement('i').ownerDocument === document, \
+                 e instanceof XC, made]; \
+        var copy = document.importNode(c, true); \
+        r.push(made, copy.firstChild.firstChild.firstChild instanceof XC); r.join();");
+    assert_eq!(value, text("false,true,true,false,0,1,true"));
+}
+
+#[test]
+fn nested_templates_from_inner_html_have_their_own_content() {
+    let value = run("var t = document.createElement('template'); \
+        t.innerHTML = '<div><template id=n><b>x</b><i></i></template></div>'; \
+        var html = t.innerHTML; var n = t.content.firstChild.firstChild; \
+        var f = n.content.ownerDocument.createDocumentFragment(); f.appendChild(n.content); \
+        [n.childNodes.length, n.content === n, n.parentNode.nodeName, f.childNodes.length, \
+         f.firstChild.nodeName, html].join();");
+    assert_eq!(
+        value,
+        text("0,false,DIV,2,B,<div><template id=\"n\"><b>x</b><i></i></template></div>")
+    );
+}
+
+#[test]
+fn call_depth_errors_say_where_the_script_was() {
+    let limits = ResourceLimits::strict_for_tests();
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    let err = ctx
+        .eval_script(
+            &mut doc,
+            "function deep(n) { return deep(n + 1); } deep(0);",
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "SCRIPT_CALL_DEPTH");
+    assert!(
+        err.message
+            .contains("in the function whose body starts at byte"),
+        "{}",
+        err.message
+    );
+}
+
+#[test]
+fn static_accessors_are_own_properties_of_functions() {
+    let value = run("function Base() {} function Child() {} \
+        Object.defineProperties(Child, { properties: { configurable: true, get: function () { return { a: 1 }; } } }); \
+        Object.setPrototypeOf(Child, Base); Child.plain = 1; \
+        [Child.hasOwnProperty('properties'), Object.prototype.hasOwnProperty.call(Child, 'properties'), \
+         Child.hasOwnProperty('plain'), Child.hasOwnProperty('name'), Child.hasOwnProperty('missing'), \
+         Object.getOwnPropertyNames(Child).indexOf('properties') >= 0, Child.properties.a].join();");
+    assert_eq!(value, text("true,true,true,true,false,true,1"));
+}
+
+#[test]
+fn browsing_limits_queue_thousands_of_mutation_records_in_one_task() {
+    let limits = ResourceLimits::browsing();
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    ctx.eval_script(
+        &mut doc,
+        "var root = document.createElement('div'); var seen = 0; \
+         new MutationObserver(function (records) { seen += records.length; }) \
+             .observe(root, { childList: true, subtree: true, attributes: true }); \
+         for (var i = 0; i < 3000; i++) { var d = document.createElement('div'); \
+             root.appendChild(d); d.setAttribute('data-i', String(i)); }",
+    )
+    .unwrap();
+    let value = ctx.eval_script(&mut doc, "String(seen)").unwrap();
+    assert_eq!(value, text("6000"));
+}
+
+#[test]
+fn mutation_record_limit_errors_say_where_the_script_was() {
+    let limits = ResourceLimits::strict_for_tests();
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    let err = ctx
+        .eval_script(
+            &mut doc,
+            "var root = document.createElement('div'); \
+             new MutationObserver(function () {}).observe(root, { attributes: true }); \
+             function touch() { for (var i = 0; i < 100; i++) root.setAttribute('n', String(i)); } \
+             touch();",
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "MUTATION_RECORDS");
+    assert!(
+        err.message.contains("MutationObserver")
+            && err
+                .message
+                .contains("in the function whose body starts at byte"),
+        "{}",
+        err.message
+    );
+}
+
+#[test]
+fn delivered_mutation_records_give_their_heap_back() {
+    let limits = ResourceLimits::browsing();
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    ctx.eval_script(
+        &mut doc,
+        "var root = document.createElement('div'); var seen = 0; \
+         var observer = new MutationObserver(function (records) { seen += records.length; }); \
+         observer.observe(root, { attributes: true }); \
+         function touch() { for (var i = 0; i < 2000; i++) root.setAttribute('n', String(i)); }",
+    )
+    .unwrap();
+    ctx.eval_script(&mut doc, "touch();").unwrap();
+    let after_first = ctx.heap_bytes_used();
+    for _ in 0..5 {
+        ctx.eval_script(&mut doc, "touch();").unwrap();
+    }
+    assert_eq!(
+        ctx.eval_script(&mut doc, "String(seen)").unwrap(),
+        text("12000")
+    );
+    assert!(
+        ctx.heap_bytes_used() < after_first + 64 * 1024,
+        "heap grew from {after_first} to {}",
+        ctx.heap_bytes_used()
+    );
+}
+
+#[test]
+fn heap_limit_errors_say_where_the_script_was() {
+    let limits = ResourceLimits::strict_for_tests();
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    let err = ctx
+        .eval_script(
+            &mut doc,
+            "var keep = []; function grow() { for (;;) keep.push({ text: 'x'.repeat(512) }); } grow();",
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "SCRIPT_HEAP_BYTES", "{}", err.message);
+    assert!(
+        err.message
+            .contains("in the function whose body starts at byte"),
+        "{}",
+        err.message
+    );
+}

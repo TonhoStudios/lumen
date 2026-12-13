@@ -397,7 +397,11 @@ pub(crate) fn compute_styles_view_with_state<D: DomView>(
     limits: &ResourceLimits,
 ) -> Result<Vec<ComputedStyle>, LumenError> {
     let node_count = dom.node_count();
-    if let Err(v) = check_limit(LimitKind::DomNodes, node_count, limits.max_dom_nodes) {
+    if let Err(v) = check_limit(
+        LimitKind::DomNodes,
+        dom.live_node_count(),
+        limits.max_dom_nodes,
+    ) {
         return Err(limit_error(v));
     }
     if node_count == 0 {
@@ -543,7 +547,11 @@ pub fn compute_pseudo_styles_with_state(
     limits: &ResourceLimits,
 ) -> Result<HashMap<(NodeId, PseudoElement), ComputedStyle>, LumenError> {
     let node_count = doc.node_count();
-    if let Err(v) = check_limit(LimitKind::DomNodes, node_count, limits.max_dom_nodes) {
+    if let Err(v) = check_limit(
+        LimitKind::DomNodes,
+        doc.live_node_count(),
+        limits.max_dom_nodes,
+    ) {
         return Err(limit_error(v));
     }
     let has_pseudo_rules = stylesheets.iter().any(|sheet| {

@@ -16,6 +16,10 @@ pub(crate) trait DomView {
 
     fn root(&self) -> Self::Id;
     fn node_count(&self) -> usize;
+    /// Nodes in use, which `max_dom_nodes` bounds; `node_count` also counts freed slots.
+    fn live_node_count(&self) -> usize {
+        self.node_count()
+    }
     fn index(id: Self::Id) -> usize;
     fn resolve_node_id(&self, id: NodeId) -> Option<Self::Id>;
     fn is_document(&self, id: Self::Id) -> bool;
@@ -52,6 +56,10 @@ impl DomView for Document {
 
     fn node_count(&self) -> usize {
         Document::node_count(self)
+    }
+
+    fn live_node_count(&self) -> usize {
+        Document::live_node_count(self)
     }
 
     fn index(id: NodeId) -> usize {

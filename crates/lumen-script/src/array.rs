@@ -13,13 +13,72 @@ use crate::ScriptValue;
 
 /// A reference to a JavaScript array's elements, shared by every value that holds it.
 #[derive(Clone, Default)]
-pub struct JsArray(Arc<Mutex<Vec<ScriptValue>>>);
+pub struct JsArray(Arc<ArrayCell>);
+
+/// The elements of an array and its named (non-index) properties, such as `array.extra = 1`
+/// or the `index` and `input` of a `RegExp` match.
+#[derive(Default)]
+struct ArrayCell {
+    items: Mutex<Vec<ScriptValue>>,
+    named: Mutex<Vec<(String, ScriptValue)>>,
+}
 
 impl JsArray {
     /// Creates a new array that owns `items`.
     #[must_use]
     pub fn new(items: Vec<ScriptValue>) -> Self {
-        Self(Arc::new(Mutex::new(items)))
+        Self(Arc::new(ArrayCell {
+            items: Mutex::new(items),
+            named: Mutex::new(Vec::new()),
+        }))
+    }
+
+    fn named(&self) -> MutexGuard<'_, Vec<(String, ScriptValue)>> {
+        self.0.named.lock().unwrap_or_else(|error| {
+            let _diagnostic = record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "SCRIPT_ARRAY_POISONED",
+                "array named-property storage mutex was poisoned",
+            );
+            self.0.named.clear_poison();
+            error.into_inner()
+        })
+    }
+
+    /// A named (non-index) property of the array.
+    #[must_use]
+    pub fn named_property(&self, key: &str) -> Option<ScriptValue> {
+        self.named()
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.clone())
+    }
+
+    /// Sets a named property; returns `true` when it is new (the caller charges the heap).
+    pub fn set_named_property(&self, key: &str, value: ScriptValue) -> bool {
+        let mut named = self.named();
+        if let Some((_, slot)) = named.iter_mut().find(|(name, _)| name == key) {
+            *slot = value;
+            false
+        } else {
+            named.push((key.to_owned(), value));
+            true
+        }
+    }
+
+    /// Removes a named property; returns `true` when it existed.
+    pub fn remove_named_property(&self, key: &str) -> bool {
+        let mut named = self.named();
+        let before = named.len();
+        named.retain(|(name, _)| name != key);
+        named.len() != before
+    }
+
+    /// The names of the named properties, in creation order.
+    #[must_use]
+    pub fn named_keys(&self) -> Vec<String> {
+        self.named().iter().map(|(name, _)| name.clone()).collect()
     }
 
     /// Locks the elements for reading or writing.
@@ -27,14 +86,14 @@ impl JsArray {
     /// Never keep the guard while running script code or while locking another value that may
     /// be this same array: use [`Self::snapshot`] for that.
     pub fn items(&self) -> MutexGuard<'_, Vec<ScriptValue>> {
-        self.0.lock().unwrap_or_else(|error| {
+        self.0.items.lock().unwrap_or_else(|error| {
             let _diagnostic = record(
                 ErrorTier::Medium,
                 Subsystem::Script,
                 "SCRIPT_ARRAY_POISONED",
                 "array storage mutex was poisoned",
             );
-            self.0.clear_poison();
+            self.0.items.clear_poison();
             error.into_inner()
         })
     }
@@ -42,10 +101,10 @@ impl JsArray {
     /// Locks the elements unless they are already locked further up the current traversal,
     /// which means the array contains itself. Recursive walks use this to stop at cycles.
     pub(crate) fn items_unless_cyclic(&self) -> Option<MutexGuard<'_, Vec<ScriptValue>>> {
-        match self.0.try_lock() {
+        match self.0.items.try_lock() {
             Ok(guard) => Some(guard),
             Err(TryLockError::Poisoned(error)) => {
-                self.0.clear_poison();
+                self.0.items.clear_poison();
                 Some(error.into_inner())
             }
             Err(TryLockError::WouldBlock) => None,
@@ -68,6 +127,22 @@ impl JsArray {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.items().is_empty()
+    }
+
+    /// Identifies the storage this array shares with its clones.
+    pub(crate) fn identity(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
+    /// Calls `visit` with every element and every named property value. `visit` must not lock
+    /// any array.
+    pub(crate) fn for_each_value(&self, mut visit: impl FnMut(Option<&str>, &ScriptValue)) {
+        for item in self.items().iter() {
+            visit(None, item);
+        }
+        for (name, value) in self.named().iter() {
+            visit(Some(name), value);
+        }
     }
 
     /// Returns `true` when both values are the same array (JavaScript identity).

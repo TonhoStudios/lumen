@@ -4,6 +4,7 @@
 
 mod net_loader;
 pub mod sandbox;
+mod script_thread;
 mod session;
 mod text_edit;
 pub mod wpt;
@@ -768,39 +769,16 @@ pub(crate) fn execute_document_scripts_with_context_and_net(
         let warnings = ctx.finish_document(doc);
         return (ctx, warnings);
     }
-    // Large bundles can exhaust the platform's default stack in the parser and VM,
-    // especially in debug builds. Keep all scripts for a document on one worker.
-    let large_bundle = sources.iter().any(|source| match source {
-        ScriptSource::Inline(code) => code.len() >= 32 * 1024,
-        ScriptSource::External(src) => external_scripts
-            .get(src)
-            .is_some_and(|code| code.len() >= 32 * 1024),
-    });
-    if large_bundle && !crate::sandbox::is_content_sandbox_active() {
-        return std::thread::scope(|scope| {
-            let worker = std::thread::Builder::new()
-                .name("lumen-document-scripts".into())
-                .stack_size(64 * 1024 * 1024)
-                .spawn_scoped(scope, move || {
-                    run_script_batch(ctx, doc, sources, external_scripts, limits)
-                });
-            let failure = match worker {
-                Ok(handle) => match handle.join() {
-                    Ok(result) => return result,
-                    Err(_) => "document script worker panicked",
-                },
-                Err(_) => "could not start document script worker",
-            };
-            (
-                ScriptContext::new(*limits),
-                vec![record(
-                    ErrorTier::High,
-                    Subsystem::Script,
-                    "SCRIPT_WORKER_FAILED",
-                    failure,
-                )],
-            )
+    // Scripts run on a thread with a large stack: the parser and the recursive VM need far
+    // more than the platform's default stack for large bundles and deep call chains.
+    if !crate::sandbox::is_content_sandbox_active() {
+        let result = crate::script_thread::run_on_script_stack("the document's scripts", || {
+            ctx.set_stack_budget(crate::script_thread::SCRIPT_STACK_BUDGET);
+            let (mut ctx, warnings) = run_script_batch(ctx, doc, sources, external_scripts, limits);
+            ctx.reset_stack_budget();
+            (ctx, warnings)
         });
+        return result.unwrap_or_else(|err| (ScriptContext::new(*limits), vec![err]));
     }
     run_script_batch(ctx, doc, sources, external_scripts, limits)
 }
@@ -941,7 +919,7 @@ fn layout_and_transfer_display_list_with_styles(
     Ok(FramePipelineData {
         layout_tree,
         display_list,
-        dom_nodes: doc.node_count(),
+        dom_nodes: doc.live_node_count(),
         warnings,
         ipc_frame_bytes,
     })

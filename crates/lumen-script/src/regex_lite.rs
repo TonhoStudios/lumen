@@ -12,12 +12,20 @@ pub const DEFAULT_REGEX_STEPS: usize = 25_000;
 /// Matching work allowed per input character on top of the fixed budget, so long inputs can
 /// be scanned while a pattern that backtracks catastrophically still stops.
 const REGEX_STEPS_PER_CHAR: usize = 64;
+/// Matching work allowed per squared input character. Ordinary patterns such as
+/// `/([^\s]+?)\(([\s\S]*)\)/` retry from every start position and need work that grows with
+/// the square of the input; exponential backtracking still runs out.
+const REGEX_STEPS_PER_SQUARED_CHAR: usize = 8;
 /// Upper bound of the budget of one regular expression call, whatever the input length.
 const MAX_REGEX_STEPS: usize = 64_000_000;
 
 fn scaled_budget(max_steps: usize, text_len: usize) -> usize {
+    let quadratic = text_len
+        .saturating_mul(text_len)
+        .saturating_mul(REGEX_STEPS_PER_SQUARED_CHAR);
     max_steps
         .max(text_len.saturating_mul(REGEX_STEPS_PER_CHAR))
+        .max(quadratic)
         .min(MAX_REGEX_STEPS.max(max_steps))
 }
 

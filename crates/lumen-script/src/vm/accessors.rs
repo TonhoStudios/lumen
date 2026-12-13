@@ -216,7 +216,7 @@ impl ScriptContext {
             .and_then(|entries| entries.into_iter().find(|(k, _)| k == key))
             .map(|(_, v)| v)
         else {
-            return Ok(None);
+            return self.native_method_descriptor(object, key);
         };
         let descriptor = match accessor_parts(&value) {
             Some((getter, setter)) => {
@@ -237,6 +237,52 @@ impl ScriptContext {
             ],
         };
         self.alloc_plain_object(descriptor).map(Some)
+    }
+
+    /// The descriptor of a built-in method on a built-in prototype, such as
+    /// `Element.prototype.setAttribute`: polyfills (ShadyDOM) copy natives through
+    /// `Object.getOwnPropertyDescriptor` before patching them.
+    fn native_method_descriptor(
+        &mut self,
+        object: &ScriptValue,
+        key: &str,
+    ) -> Result<Option<ScriptValue>, LumenError> {
+        let ScriptValue::Object(pairs) = object else {
+            return Ok(None);
+        };
+        if host_object_tag(pairs) != Some("fn_prototype") || key == "constructor" {
+            return Ok(None);
+        }
+        let Some(owner) = host_usize_field(pairs, "__lumen_fn_id") else {
+            return Ok(None);
+        };
+        if !matches!(self.functions.get(owner), Some(CallableFn::Host(_))) {
+            return Ok(None);
+        }
+        // `EventTarget` shares `Object`'s prototype in Lumen.
+        let method = if owner == self.host_fns.object
+            && matches!(
+                key,
+                "addEventListener" | "removeEventListener" | "dispatchEvent"
+            ) {
+            self.native_node_method(key)
+                .unwrap_or(ScriptValue::Undefined)
+        } else {
+            self.fn_prototype_property(owner, key)
+        };
+        let ScriptValue::Function(id) = method else {
+            return Ok(None);
+        };
+        if !matches!(self.functions.get(id), Some(CallableFn::Host(_))) {
+            return Ok(None);
+        }
+        self.alloc_plain_object(vec![
+            ("value".to_string(), method),
+            ("writable".to_string(), ScriptValue::Bool(true)),
+            ("enumerable".to_string(), ScriptValue::Bool(false)),
+            ("configurable".to_string(), ScriptValue::Bool(true)),
+        ])
+        .map(Some)
     }
 
     /// Stores a data value or an accessor marker on a node as an own property.

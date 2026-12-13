@@ -5,13 +5,20 @@
 //! that attribute changes, and once per such attribute already present when it is upgraded.
 use std::collections::HashMap;
 
-use super::{BudgetCounter, Document, EvalAbort, NodeId, ReceiverKey, ScriptContext, ScriptValue};
+use lumen_error::{record, ErrorTier, Subsystem};
+
+use super::{
+    catchable_error_value, format_js_exception, BudgetCounter, Document, EvalAbort, NodeId,
+    ReceiverKey, ScriptContext, ScriptValue,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Upgrade {
     pub class: usize,
     connected: bool,
     constructing: bool,
+    /// The constructor threw: the element gets no further reactions (the DOM's "failed").
+    failed: bool,
 }
 
 /// Observed attribute names per class, the last value each callback was told about, and the
@@ -29,6 +36,23 @@ struct AttributeChange {
     name: String,
     old: Option<String>,
     new: Option<String>,
+}
+
+impl AttributeReactions {
+    /// The classes whose observed attributes are recorded.
+    pub(super) fn class_ids(&self) -> impl Iterator<Item = usize> + '_ {
+        self.observed.keys().copied()
+    }
+
+    /// The elements with attribute changes still to deliver.
+    pub(super) fn pending_nodes(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.pending.iter().map(|change| change.node)
+    }
+
+    /// Forgets the attribute values recorded for elements `gone` says were freed.
+    pub(super) fn forget_nodes(&mut self, gone: impl Fn(NodeId) -> bool) {
+        self.known_values.retain(|(node, _), _| !gone(*node));
+    }
 }
 
 impl ScriptContext {
@@ -132,14 +156,19 @@ impl ScriptContext {
     ) -> Result<(), EvalAbort> {
         for change in std::mem::take(&mut self.attribute_reactions.pending) {
             self.step_fuel(fuel)?;
-            let Some(class) = self.upgraded.get(&change.node).map(|state| state.class) else {
+            let Some(class) = self
+                .upgraded
+                .get(&change.node)
+                .filter(|state| !state.failed)
+                .map(|state| state.class)
+            else {
                 continue;
             };
             let Some(id) = self.find_class_method(class, "attributeChangedCallback") else {
                 continue;
             };
             let text = |value: Option<String>| value.map_or(ScriptValue::Null, ScriptValue::String);
-            self.call_user_fn_with_this(
+            let result = self.call_user_fn_with_this(
                 doc,
                 id,
                 vec![
@@ -152,7 +181,8 @@ impl ScriptContext {
                 fuel,
                 depth,
                 None,
-            )?;
+            );
+            self.report_reaction_error(doc, change.node, "attributeChangedCallback", result)?;
         }
         Ok(())
     }
@@ -163,6 +193,14 @@ impl ScriptContext {
             .is_some_and(|name| self.custom_elements.contains_key(name))
         {
             self.pending_elements.push((id, true));
+        }
+    }
+
+    /// Upgrades the defined custom elements in a subtree that was just cloned or imported,
+    /// connected or not, as the DOM does once `cloneNode`/`importNode` returns.
+    pub(crate) fn queue_upgrade(&mut self, root: NodeId) {
+        if !self.custom_elements.is_empty() {
+            self.pending_elements.push((root, true));
         }
     }
 
@@ -212,9 +250,10 @@ impl ScriptContext {
                     class,
                     connected: false,
                     constructing: true,
+                    failed: false,
                 },
             );
-            self.call_class_constructor(
+            let result = self.call_class_constructor(
                 doc,
                 class,
                 ScriptValue::Element(node),
@@ -222,9 +261,14 @@ impl ScriptContext {
                 fuel,
                 depth,
                 None,
-            )?;
+            );
+            let constructed = self.report_reaction_error(doc, node, "constructor", result)?;
             if let Some(state) = self.upgraded.get_mut(&node) {
                 state.constructing = false;
+                state.failed = !constructed;
+            }
+            if !constructed {
+                return Ok(());
             }
             // Attribute callbacks for the upgrade run before `connectedCallback`.
             self.queue_initial_attribute_reactions(doc, node, class);
@@ -234,7 +278,7 @@ impl ScriptContext {
             return Ok(());
         };
         let connected = doc.is_connected(node);
-        if state.constructing || connected == state.connected {
+        if state.failed || state.constructing || connected == state.connected {
             return Ok(());
         }
         state.connected = connected;
@@ -245,7 +289,7 @@ impl ScriptContext {
         };
         let class = state.class;
         if let Some(id) = self.find_class_method(class, callback) {
-            self.call_user_fn_with_this(
+            let result = self.call_user_fn_with_this(
                 doc,
                 id,
                 Vec::new(),
@@ -253,8 +297,40 @@ impl ScriptContext {
                 fuel,
                 depth,
                 None,
-            )?;
+            );
+            self.report_reaction_error(doc, node, callback, result)?;
         }
         Ok(())
+    }
+
+    /// An exception thrown by a custom element reaction (constructor, `connectedCallback`,
+    /// `disconnectedCallback`, `attributeChangedCallback`) is reported, as browsers do, and
+    /// does not reach the code whose DOM call caused the reaction: `el.removeAttribute(...)`
+    /// returns normally and the script goes on. Resource limits still stop the script.
+    /// Returns whether the reaction completed.
+    fn report_reaction_error<T>(
+        &mut self,
+        doc: &Document,
+        node: NodeId,
+        callback: &str,
+        result: Result<T, EvalAbort>,
+    ) -> Result<bool, EvalAbort> {
+        let exception = match result {
+            Ok(_) => return Ok(true),
+            Err(EvalAbort::JsThrow(value)) => format_js_exception(self, &value),
+            Err(EvalAbort::Lumen(err)) if catchable_error_value(&err).is_some() => err.message,
+            Err(abort) => return Err(abort),
+        };
+        let tag = doc.tag_name(node).unwrap_or("element").to_string();
+        let _logged = record(
+            ErrorTier::Medium,
+            Subsystem::Script,
+            "SCRIPT_REACTION_ERROR",
+            format!(
+                "{callback} of <{tag}> threw and was reported without stopping the script \
+                 that changed the element: {exception}"
+            ),
+        );
+        Ok(false)
     }
 }

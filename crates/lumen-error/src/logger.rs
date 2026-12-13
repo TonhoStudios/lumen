@@ -154,6 +154,13 @@ pub fn set_log_dir_override(dir: Option<PathBuf>) {
     *guard = dir;
 }
 
+/// Returns the thread-local error log directory override, so work moved to another thread
+/// can keep writing to the same place.
+#[must_use]
+pub fn thread_log_dir_override() -> Option<PathBuf> {
+    THREAD_LOG_DIR_OVERRIDE.with(|cell| cell.borrow().clone())
+}
+
 /// Overrides the thread-local error log directory, returning the previous override.
 pub fn set_thread_log_dir_override(dir: Option<PathBuf>) -> Option<PathBuf> {
     THREAD_LOG_DIR_OVERRIDE.with(|cell| cell.replace(dir))

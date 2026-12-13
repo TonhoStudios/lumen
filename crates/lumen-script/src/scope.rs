@@ -92,6 +92,24 @@ impl Scope {
         }
     }
 
+    /// Identifies the environment this scope shares with its clones.
+    pub(crate) fn identity(&self) -> usize {
+        Arc::as_ptr(&self.env) as usize
+    }
+
+    /// Calls `visit` with the name and value of every binding.
+    pub(crate) fn for_each_binding(&self, mut visit: impl FnMut(&str, &ScriptValue)) {
+        for (name, value) in self.bindings().iter() {
+            visit(name, value);
+        }
+    }
+
+    /// Replaces this environment's charge after the garbage collector measured its bindings.
+    pub(crate) fn set_charge(&self, bytes: usize, sink: &HeapReleaseSink) {
+        self.env.sink.get_or_init(|| Arc::clone(sink));
+        self.env.charged.store(bytes, Ordering::Relaxed);
+    }
+
     pub(crate) const fn is_block(&self) -> bool {
         self.is_block
     }

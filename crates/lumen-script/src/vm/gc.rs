@@ -1,0 +1,818 @@
+//! Garbage collection of the script arenas.
+//!
+//! Objects, functions, class instances, maps, sets and iterators live in arenas indexed by
+//! the ids script values carry. Nothing ever removed them, so a long-running page kept every
+//! object it had created and the script heap filled up. The collector marks everything still
+//! reachable from the context (global scope, closures, promises, timers, listeners, element
+//! expandos, ...), empties the arena slots nothing reaches and measures the heap again from
+//! what is left, which also returns charges of temporary arrays that were never given back.
+//!
+//! DOM nodes are collected with them. A node is reachable when it is in the document, or a
+//! script value, a walker, an event or an observer holds it, or it shares a tree (including
+//! shadow trees and template contents) with such a node. Expandos and listeners of a node are
+//! traced only when the node is reachable. Unreachable nodes are freed in the document, so they
+//! stop counting toward `max_dom_nodes`.
+//!
+//! It runs only between tasks, when no script code is on the stack: values a running
+//! function holds in Rust locals are not visible to it. Ids are never reused: a slot it
+//! empties stays a tombstone, and calling a collected function reports
+//! `SCRIPT_GC_COLLECTED` instead of running some other function.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::Ordering;
+
+use lumen_dom::{Document, NodeId};
+use lumen_error::{record, ErrorTier, Subsystem};
+
+use super::{
+    array_heap_bytes, estimate_value_bytes, CallableFn, HostBuiltin, ScriptContext, ScriptValue,
+};
+use crate::array::JsArray;
+use crate::scope::Scope;
+
+/// Heap use below which collections are not worth their time.
+const MIN_COLLECTION_BYTES: usize = 8 * 1024 * 1024;
+
+/// What one collection found and freed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GcStats {
+    /// Script heap charge before the collection.
+    pub heap_before: usize,
+    /// Script heap charge measured from what is still reachable.
+    pub heap_after: usize,
+    /// Objects emptied.
+    pub objects_freed: usize,
+    /// Script functions turned into tombstones.
+    pub functions_freed: usize,
+    /// Class instances, maps, sets and iterators emptied.
+    pub others_freed: usize,
+    /// DOM nodes freed.
+    pub nodes_freed: usize,
+}
+
+/// When the next collection runs, and whether one may run now.
+#[derive(Debug, Clone, Default)]
+pub(super) struct GcState {
+    /// Public entry points currently running; collections run only when this is zero.
+    entries: usize,
+    /// Heap charge at which the next collection runs (zero: not set yet).
+    next_collection: usize,
+    /// Live DOM nodes at which the next collection runs (zero: not set yet).
+    next_node_collection: usize,
+}
+
+/// Work still to trace.
+enum Work {
+    Object(usize),
+    Function(usize),
+    Instance(usize),
+    Map(usize),
+    Set(usize),
+    Iterator(usize),
+    Env(Scope),
+    Array(JsArray),
+}
+
+/// Marks of one collection.
+struct Marker {
+    objects: Vec<bool>,
+    functions: Vec<bool>,
+    instances: Vec<bool>,
+    maps: Vec<bool>,
+    sets: Vec<bool>,
+    iterators: Vec<bool>,
+    envs: HashSet<usize>,
+    arrays: HashSet<usize>,
+    work: Vec<Work>,
+    nodes: Vec<bool>,
+    /// Nodes reached whose trees are still to mark.
+    node_work: Vec<NodeId>,
+    live_bytes: usize,
+}
+
+fn mark(bits: &mut [bool], id: usize) -> bool {
+    match bits.get_mut(id) {
+        Some(bit) if !*bit => {
+            *bit = true;
+            true
+        }
+        _ => false,
+    }
+}
+
+fn pairs_bytes(pairs: &[(String, ScriptValue)]) -> usize {
+    pairs
+        .iter()
+        .map(|(key, value)| key.len() + estimate_value_bytes(value) + 24)
+        .fold(24, usize::saturating_add)
+}
+
+impl Marker {
+    fn new(ctx: &ScriptContext, doc: &Document) -> Self {
+        Self {
+            objects: vec![false; ctx.plain_objects.len()],
+            functions: vec![false; ctx.functions.len()],
+            instances: vec![false; ctx.instances.len()],
+            maps: vec![false; ctx.maps.len()],
+            sets: vec![false; ctx.sets.len()],
+            iterators: vec![false; ctx.iterators.len()],
+            envs: HashSet::new(),
+            arrays: HashSet::new(),
+            work: Vec::new(),
+            nodes: vec![false; doc.node_count()],
+            node_work: Vec::new(),
+            live_bytes: 0,
+        }
+    }
+
+    fn node(&mut self, id: NodeId) {
+        if self.nodes.get(id.0 as usize) == Some(&false) {
+            self.node_work.push(id);
+        }
+    }
+
+    fn add(&mut self, bytes: usize) {
+        self.live_bytes = self.live_bytes.saturating_add(bytes);
+    }
+
+    fn function(&mut self, id: usize) {
+        if mark(&mut self.functions, id) {
+            self.work.push(Work::Function(id));
+        }
+    }
+
+    fn functions(&mut self, ids: impl IntoIterator<Item = usize>) {
+        for id in ids {
+            self.function(id);
+        }
+    }
+
+    fn env(&mut self, scope: &Scope) {
+        if self.envs.insert(scope.identity()) {
+            self.work.push(Work::Env(scope.clone()));
+        }
+    }
+
+    /// Marks a number a host object keeps under an internal `__lumen_..._id` key. Which arena
+    /// it indexes depends on the object, so it keeps the slot alive in every arena: keeping
+    /// too much is safe, freeing something reachable is not.
+    fn any_arena_id(&mut self, id: usize) {
+        if mark(&mut self.objects, id) {
+            self.work.push(Work::Object(id));
+        }
+        self.function(id);
+        if mark(&mut self.instances, id) {
+            self.work.push(Work::Instance(id));
+        }
+        if mark(&mut self.maps, id) {
+            self.work.push(Work::Map(id));
+        }
+        if mark(&mut self.sets, id) {
+            self.work.push(Work::Set(id));
+        }
+        if mark(&mut self.iterators, id) {
+            self.work.push(Work::Iterator(id));
+        }
+    }
+
+    fn value(&mut self, value: &ScriptValue) {
+        match value {
+            ScriptValue::ObjectRef(id) => {
+                if mark(&mut self.objects, *id) {
+                    self.work.push(Work::Object(*id));
+                }
+            }
+            ScriptValue::Function(id) => self.function(*id),
+            ScriptValue::Element(id) => self.node(*id),
+            ScriptValue::Array(array) => {
+                if self.arrays.insert(array.identity()) {
+                    self.work.push(Work::Array(array.clone()));
+                }
+            }
+            ScriptValue::Object(pairs) => {
+                for (key, field) in pairs {
+                    if key.starts_with("__lumen_") && key.ends_with("_id") {
+                        if let ScriptValue::Number(n) = field {
+                            if n.is_finite() && *n >= 0.0 {
+                                self.any_arena_id(*n as usize);
+                            }
+                        }
+                    }
+                    self.value(field);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn values<'a>(&mut self, values: impl IntoIterator<Item = &'a ScriptValue>) {
+        for value in values {
+            self.value(value);
+        }
+    }
+
+    fn pairs(&mut self, pairs: &[(String, ScriptValue)]) {
+        self.add(pairs_bytes(pairs));
+        for (_, value) in pairs {
+            self.value(value);
+        }
+    }
+}
+
+impl ScriptContext {
+    /// Counts a public entry point that runs script code, and collects garbage first when the
+    /// heap grew enough and no other entry point is running.
+    pub(super) fn enter_script_task(&mut self, doc: &mut Document) {
+        if self.gc.entries == 0 && self.collection_due(doc) {
+            self.run_collection(doc);
+        }
+        self.gc.entries += 1;
+    }
+
+    /// Collects garbage, when due, between two callbacks of one entry point (timers of one
+    /// tick). The caller must hold no script value of its own at that point.
+    pub(super) fn collect_between_callbacks(&mut self, doc: &mut Document) {
+        if self.gc.entries == 1 && self.collection_due(doc) {
+            self.run_collection(doc);
+        }
+    }
+
+    fn collection_due(&self, doc: &Document) -> bool {
+        let due = self.gc.next_collection.max(self.first_collection_bytes());
+        let nodes_due = self
+            .gc
+            .next_node_collection
+            .max(self.limits.max_dom_nodes / 2);
+        self.heap_bytes_used >= due || doc.live_node_count() >= nodes_due
+    }
+
+    /// Ends what [`Self::enter_script_task`] started.
+    pub(super) fn leave_script_task(&mut self) {
+        self.gc.entries = self.gc.entries.saturating_sub(1);
+    }
+
+    fn first_collection_bytes(&self) -> usize {
+        MIN_COLLECTION_BYTES.min(self.limits.max_script_heap_bytes / 2)
+    }
+
+    /// Frees what scripts can no longer reach and measures the script heap again.
+    ///
+    /// Collections run on their own between tasks; this runs one now. It does nothing while
+    /// script code is running. Script values obtained earlier keep pointing at what they
+    /// pointed at only while the context still reaches it.
+    pub fn collect_garbage(&mut self, doc: &mut Document) -> Option<GcStats> {
+        if self.gc.entries > 0 {
+            return None;
+        }
+        Some(self.run_collection(doc))
+    }
+
+    fn run_collection(&mut self, doc: &mut Document) -> GcStats {
+        let heap_before = self.heap_bytes_used;
+        let mut marker = Marker::new(self, doc);
+        self.mark_roots(doc, &mut marker);
+        self.trace(doc, &mut marker);
+        let mut stats = self.sweep(&marker);
+        stats.nodes_freed = self.free_nodes(doc, &marker);
+        let live_nodes = doc.live_node_count();
+        let node_limit = self.limits.max_dom_nodes;
+        self.gc.next_node_collection = live_nodes
+            .saturating_mul(2)
+            .max(live_nodes.saturating_add(1024))
+            .min(live_nodes.saturating_add(node_limit.saturating_sub(live_nodes) / 2));
+        // Environments dropped by the sweep returned their old charges; the measurement
+        // below replaces them.
+        self.heap_released.swap(0, Ordering::Relaxed);
+        self.heap_bytes_used = marker.live_bytes;
+        stats.heap_before = heap_before;
+        stats.heap_after = marker.live_bytes;
+        let limit = self.limits.max_script_heap_bytes;
+        let live = marker.live_bytes;
+        let headroom = limit.saturating_sub(live) / 2;
+        self.gc.next_collection = live
+            .saturating_mul(2)
+            .max(live.saturating_add(MIN_COLLECTION_BYTES))
+            .min(live.saturating_add(headroom));
+        if live.saturating_mul(4) > limit.saturating_mul(3) {
+            let _logged = record(
+                ErrorTier::Low,
+                Subsystem::Script,
+                "SCRIPT_HEAP_PRESSURE",
+                format!(
+                    "garbage collection left {live} of {limit} script heap bytes in use \
+                     ({} objects, {} functions freed)",
+                    stats.objects_freed, stats.functions_freed
+                ),
+            );
+        }
+        stats
+    }
+
+    /// Everything the context keeps outside the arenas.
+    #[allow(clippy::too_many_lines)]
+    fn mark_roots(&self, doc: &Document, marker: &mut Marker) {
+        let Self {
+            limits: _,
+            scopes,
+            functions,
+            host_fns: _,
+            math_methods: _,
+            computed_styles: _,
+            node_methods: _,
+            dom_methods: _,
+            object_methods: _,
+            number_methods: _,
+            array_static_methods: _,
+            array_methods: _,
+            string_methods: _,
+            date_getters: _,
+            regexp_methods: _,
+            function_methods: _,
+            listeners,
+            readiness,
+            timers,
+            promises,
+            microtasks,
+            fetch_resources,
+            fetch_resolver: _,
+            interactive_fetch: _,
+            pending_fetches: _,
+            origin: _,
+            location_href: _,
+            viewport_width: _,
+            viewport_height: _,
+            history_entries,
+            history_index: _,
+            urls,
+            search_params,
+            mutation_observers,
+            instances: _,
+            maps: _,
+            sets: _,
+            walkers,
+            iterators: _,
+            abort_signals,
+            script_events,
+            cookies,
+            cookie_bridge: _,
+            active_super_class,
+            local_storage,
+            session_storage,
+            console_logs,
+            total_script_bytes: _,
+            heap_bytes_used: _,
+            heap_released: _,
+            dom_mutated: _,
+            next_event_id: _,
+            next_timer_id: _,
+            timer_nesting: _,
+            next_symbol_id: _,
+            plain_objects: _,
+            // Expandos and prototypes of nodes are traced with their nodes.
+            node_properties: _,
+            document_fragments: _,
+            node_prototypes: _,
+            closed_shadow_roots: _,
+            history_methods: _,
+            shadow_root_interface: _,
+            stack_guard: _,
+            stack_budget: _,
+            template_contents: _,
+            template_content_roots: _,
+            custom_elements,
+            upgraded,
+            pending_elements,
+            attribute_reactions,
+            pending_definitions,
+            host_fn_names: _,
+            fn_prototypes: _,
+            fn_prototype_parents: _,
+            node_interfaces,
+            active_origins: _,
+            script_names: _,
+            next_script_name: _,
+            current_script: _,
+            function_properties: _,
+            function_getters: _,
+            function_parents: _,
+            accessors_defined: _,
+            reported_dom_members: _,
+            virtual_time_ms: _,
+            gc: _,
+        } = self;
+
+        marker.node(doc.root());
+        for scope in scopes {
+            marker.env(scope);
+        }
+        // Host functions are never collected; their ids may sit in tables of their own.
+        for (id, function) in functions.iter().enumerate() {
+            if matches!(function, CallableFn::Host(_)) {
+                marker.function(id);
+            }
+        }
+        // Listeners are traced with their nodes; their own size counts here.
+        marker.add(
+            listeners
+                .iter()
+                .map(|listener| 48 + listener.event_type.len())
+                .sum(),
+        );
+        marker.functions(readiness.function_ids());
+        for timer in timers {
+            marker.add(64);
+            marker.function(timer.fn_id);
+            marker.values(&timer.args);
+            marker.add(timer.args.iter().map(estimate_value_bytes).sum());
+        }
+        for promise in promises {
+            marker.add(48);
+            if let super::PromiseStatus::Fulfilled(value) | super::PromiseStatus::Rejected(value) =
+                &promise.status
+            {
+                marker.add(estimate_value_bytes(value));
+                marker.value(value);
+            }
+            for reaction in &promise.reactions {
+                marker.add(48);
+                marker.functions(
+                    [
+                        reaction.on_fulfilled,
+                        reaction.on_rejected,
+                        reaction.on_finally,
+                    ]
+                    .into_iter()
+                    .flatten(),
+                );
+            }
+        }
+        for task in microtasks {
+            marker.add(48 + estimate_value_bytes(&task.settled_value));
+            marker.value(&task.settled_value);
+            marker.functions(
+                [
+                    task.reaction.on_fulfilled,
+                    task.reaction.on_rejected,
+                    task.reaction.on_finally,
+                ]
+                .into_iter()
+                .flatten(),
+            );
+        }
+        for (url, (_, body)) in fetch_resources {
+            marker.add(url.len() + body.len() + 64);
+        }
+        for (url, state) in history_entries {
+            marker.add(url.len() + estimate_value_bytes(state) + 16);
+            marker.value(state);
+        }
+        marker.add(urls.len() * 64 + search_params.len() * 48);
+        for observer in mutation_observers {
+            marker.add(32 * observer.targets.len() + 64 * observer.records.len() + 48);
+            marker.function(observer.callback_fn_id);
+            for target in &observer.targets {
+                marker.node(target.target);
+            }
+            for queued in &observer.records {
+                marker.node(queued.target);
+                if let crate::dom_api::MutationKind::ChildList {
+                    added_nodes,
+                    removed_nodes,
+                } = &queued.kind
+                {
+                    for node in added_nodes.iter().chain(removed_nodes) {
+                        marker.node(*node);
+                    }
+                }
+            }
+        }
+        for walker in walkers {
+            for node in walker.nodes() {
+                marker.node(node);
+            }
+        }
+        for (node, _) in pending_elements {
+            marker.node(*node);
+        }
+        for node in attribute_reactions.pending_nodes() {
+            marker.node(node);
+        }
+        for signal in abort_signals {
+            marker.add(48);
+            marker.value(&signal.reason);
+            marker.functions(signal.listeners.iter().copied());
+        }
+        for event in script_events {
+            marker.add(64 + event.event_type.len());
+            if let Some(detail) = &event.detail {
+                marker.value(detail);
+            }
+            marker.pairs(&event.expandos);
+            for node in event.target.iter().chain(&event.current_target) {
+                marker.node(*node);
+            }
+        }
+        for store in [cookies, local_storage, session_storage] {
+            for entries in store.values() {
+                marker.add(
+                    entries
+                        .iter()
+                        .map(|(key, value)| key.len() + value.len() + 24)
+                        .sum(),
+                );
+            }
+        }
+        marker.function(active_super_class.unwrap_or(usize::MAX));
+        marker.add(console_logs.iter().map(|line| line.len() + 16).sum());
+        for (name, constructor) in custom_elements {
+            marker.add(name.len() + 64);
+            marker.value(constructor);
+        }
+        marker.functions(upgraded.values().map(|upgrade| upgrade.class));
+        marker.functions(attribute_reactions.class_ids());
+        marker.functions(pending_definitions.values().copied());
+        marker.functions(node_interfaces.iter().copied());
+    }
+
+    /// Follows marked values and nodes until nothing new is reached.
+    fn trace(&self, doc: &Document, marker: &mut Marker) {
+        let mut listeners: HashMap<NodeId, Vec<usize>> = HashMap::new();
+        for listener in &self.listeners {
+            listeners
+                .entry(listener.node_id)
+                .or_default()
+                .push(listener.fn_id);
+        }
+        let content_owners: HashMap<NodeId, NodeId> = self
+            .template_contents
+            .iter()
+            .map(|(template, content)| (*content, *template))
+            .collect();
+        loop {
+            if let Some(node) = marker.node_work.pop() {
+                self.trace_node_tree(doc, marker, node, &listeners, &content_owners);
+                continue;
+            }
+            let Some(work) = marker.work.pop() else {
+                break;
+            };
+            match work {
+                Work::Object(id) => {
+                    if let Some(properties) = self.plain_objects.get(id) {
+                        marker.pairs(properties);
+                    }
+                }
+                Work::Function(id) => self.trace_function(marker, id),
+                Work::Instance(id) => {
+                    if let Some(instance) = self.instances.get(id) {
+                        marker.add(48);
+                        marker.function(instance.class_fn_id);
+                        marker.pairs(&instance.fields);
+                    }
+                }
+                Work::Map(id) => {
+                    if let Some(entries) = self.maps.get(id) {
+                        marker.add(48);
+                        for (key, value) in entries {
+                            marker.add(estimate_value_bytes(key) + estimate_value_bytes(value));
+                            marker.value(key);
+                            marker.value(value);
+                        }
+                    }
+                }
+                Work::Set(id) => {
+                    if let Some(items) = self.sets.get(id) {
+                        marker.add(48 + items.iter().map(estimate_value_bytes).sum::<usize>());
+                        marker.values(items);
+                    }
+                }
+                Work::Iterator(id) => {
+                    if let Some((items, _)) = self.iterators.get(id) {
+                        marker.add(48 + array_heap_bytes(items));
+                        marker.values(items);
+                    }
+                }
+                Work::Env(scope) => {
+                    let mut bytes = 0usize;
+                    let mut found = Vec::new();
+                    scope.for_each_binding(|name, value| {
+                        bytes = bytes
+                            .saturating_add(name.len())
+                            .saturating_add(estimate_value_bytes(value));
+                        found.push(value.clone());
+                    });
+                    scope.set_charge(bytes, &self.heap_released);
+                    marker.add(bytes);
+                    marker.values(&found);
+                }
+                Work::Array(array) => {
+                    let mut bytes = 16usize;
+                    let mut found = Vec::new();
+                    array.for_each_value(|name, value| {
+                        bytes = bytes
+                            .saturating_add(name.map_or(0, str::len))
+                            .saturating_add(estimate_value_bytes(value));
+                        if matches!(
+                            value,
+                            ScriptValue::ObjectRef(_)
+                                | ScriptValue::Function(_)
+                                | ScriptValue::Array(_)
+                                | ScriptValue::Object(_)
+                        ) {
+                            found.push(value.clone());
+                        }
+                    });
+                    marker.add(bytes);
+                    marker.values(&found);
+                }
+            }
+        }
+    }
+
+    /// Marks the whole tree `node` belongs to: up through parents, shadow hosts and the
+    /// templates owning a content fragment, then down through children, shadow roots and
+    /// template contents.
+    fn trace_node_tree(
+        &self,
+        doc: &Document,
+        marker: &mut Marker,
+        node: NodeId,
+        listeners: &HashMap<NodeId, Vec<usize>>,
+        content_owners: &HashMap<NodeId, NodeId>,
+    ) {
+        let mut top = node;
+        for _ in 0..=doc.node_count() {
+            let up = doc
+                .node(top)
+                .and_then(|n| n.parent)
+                .or_else(|| doc.shadow_host(top))
+                .or_else(|| content_owners.get(&top).copied());
+            match up {
+                Some(parent) => top = parent,
+                None => break,
+            }
+        }
+        let mut stack = vec![top];
+        while let Some(id) = stack.pop() {
+            if !mark(&mut marker.nodes, id.0 as usize) {
+                continue;
+            }
+            if let Some(properties) = self.node_properties.get(&id) {
+                marker.pairs(properties);
+            }
+            if let Some(functions) = listeners.get(&id) {
+                marker.functions(functions.iter().copied());
+            }
+            if let Some(prototype) = self.node_prototypes.get(&id) {
+                marker.function(*prototype);
+            }
+            if let Some(upgrade) = self.upgraded.get(&id) {
+                marker.function(upgrade.class);
+            }
+            let Some(current) = doc.node(id) else {
+                continue;
+            };
+            let mut child = current.first_child;
+            while let Some(c) = child {
+                stack.push(c);
+                child = doc.node(c).and_then(|n| n.next_sibling);
+            }
+            if let Some(root) = doc.shadow_root(id) {
+                stack.push(root);
+            }
+            if let Some(content) = self.template_contents.get(&id) {
+                stack.push(*content);
+            }
+        }
+    }
+
+    /// Frees the nodes the marker did not reach and forgets what the context kept for them.
+    fn free_nodes(&mut self, doc: &mut Document, marker: &Marker) -> usize {
+        let freed = doc.free_unreachable_nodes(&marker.nodes);
+        if freed == 0 {
+            return 0;
+        }
+        let gone = |id: NodeId| doc.is_freed(id);
+        self.node_properties.retain(|id, _| !gone(*id));
+        self.node_prototypes.retain(|id, _| !gone(*id));
+        self.upgraded.retain(|id, _| !gone(*id));
+        self.listeners.retain(|listener| !gone(listener.node_id));
+        self.template_contents
+            .retain(|template, content| !gone(*template) && !gone(*content));
+        self.template_content_roots.retain(|id| !gone(*id));
+        self.document_fragments.retain(|id| !gone(*id));
+        self.closed_shadow_roots.retain(|id| !gone(*id));
+        self.attribute_reactions.forget_nodes(gone);
+        freed
+    }
+
+    fn trace_function(&self, marker: &mut Marker, id: usize) {
+        match self.functions.get(id) {
+            Some(CallableFn::User {
+                params,
+                captured,
+                super_class,
+                ..
+            }) => {
+                marker.add(
+                    64 + params.iter().map(String::len).sum::<usize>()
+                        + captured.len() * std::mem::size_of::<Scope>(),
+                );
+                for scope in captured {
+                    marker.env(scope);
+                }
+                if let Some(parent) = super_class {
+                    marker.function(*parent);
+                }
+            }
+            Some(CallableFn::Class(class)) => {
+                marker.add(48 + class.name.len());
+                marker.functions(class.super_class);
+                marker.functions(class.constructor);
+                for (name, method) in &class.methods {
+                    marker.add(name.len() + 16);
+                    marker.function(*method);
+                }
+            }
+            Some(CallableFn::Bound {
+                target,
+                this_arg,
+                bound_args,
+            }) => {
+                marker.add(48 + estimate_value_bytes(this_arg));
+                marker.function(*target);
+                marker.value(this_arg);
+                marker.values(bound_args);
+                marker.add(bound_args.iter().map(estimate_value_bytes).sum());
+            }
+            Some(CallableFn::Host(_)) | None => {}
+        }
+        // Data stored on the function itself.
+        if let Some(properties) = self.function_properties.get(&id) {
+            marker.pairs(properties);
+        }
+        if let Some(prototype) = self.fn_prototypes.get(&id) {
+            marker.pairs(prototype);
+        }
+        if let Some(getters) = self.function_getters.get(&id) {
+            for (name, (getter, _, _)) in getters {
+                marker.add(name.len() + 48);
+                marker.function(*getter);
+            }
+        }
+        if let Some(parent) = self.fn_prototype_parents.get(&id) {
+            marker.function(*parent);
+        }
+        if let Some(parent) = self.function_parents.get(&id) {
+            marker.function(*parent);
+        }
+    }
+
+    /// Empties every arena slot the marker did not reach.
+    fn sweep(&mut self, marker: &Marker) -> GcStats {
+        let mut stats = GcStats::default();
+        for (id, properties) in self.plain_objects.iter_mut().enumerate() {
+            if !marker.objects[id] && properties.capacity() > 0 {
+                *properties = Vec::new();
+                stats.objects_freed += 1;
+            }
+        }
+        for id in 0..self.functions.len() {
+            if marker.functions[id] || matches!(self.functions[id], CallableFn::Host(_)) {
+                continue;
+            }
+            self.functions[id] = CallableFn::Host(HostBuiltin::Collected);
+            self.function_properties.remove(&id);
+            self.fn_prototypes.remove(&id);
+            self.function_getters.remove(&id);
+            self.fn_prototype_parents.remove(&id);
+            self.function_parents.remove(&id);
+            stats.functions_freed += 1;
+        }
+        for (id, instance) in self.instances.iter_mut().enumerate() {
+            if !marker.instances[id] && instance.fields.capacity() > 0 {
+                instance.fields = Vec::new();
+                stats.others_freed += 1;
+            }
+        }
+        for (id, entries) in self.maps.iter_mut().enumerate() {
+            if !marker.maps[id] && entries.capacity() > 0 {
+                *entries = Vec::new();
+                stats.others_freed += 1;
+            }
+        }
+        for (id, items) in self.sets.iter_mut().enumerate() {
+            if !marker.sets[id] && items.capacity() > 0 {
+                *items = Vec::new();
+                stats.others_freed += 1;
+            }
+        }
+        for (id, (items, _)) in self.iterators.iter_mut().enumerate() {
+            if !marker.iterators[id] && items.capacity() > 0 {
+                *items = Vec::new();
+                stats.others_freed += 1;
+            }
+        }
+        stats
+    }
+}

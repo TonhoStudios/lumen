@@ -22,6 +22,8 @@
 - Script errors now name the script each function comes from (`inline script #3`, `external script #40 (source …)`), and "unknown element method", "unknown array method" and JSON syntax errors say where they happened.
 - Requests a page opens with `XMLHttpRequest`, which Lumen does not send, are noted in the error log with their method, origin and path.
 - Large script bundles run about four times faster: arrays are no longer copied on every assignment and call.
+- Regular expressions whose work grows with the square of the input, such as Polymer's `/([^\s]+?)\(([\s\S]*)\)/` on a string without a match, now finish on inputs of a few thousand characters. Patterns with catastrophic backtracking still stop at the match budget, and that error now names the pattern, the input size and where the script was.
+- "Method not found" errors and DOM methods called on the wrong kind of object now say where the call happened and what the receiver was (for example `null`).
 
 ## Fixes
 
@@ -66,3 +68,33 @@
 - Arrays are shared by reference: changes made through another variable or inside a function are kept, and an array is equal (`===`) to itself. `sort` uses the comparison function it is given, and assigning `length` shortens or extends an array.
 - Regular expressions with the `g` or `y` flag move `lastIndex` forward, so loops over `exec` end. Lookahead (`(?=...)`, `(?!...)`) and backreferences (`\1`) work, and patterns with catastrophic backtracking stop at the match budget.
 - An error thrown inside a `then` callback or a promise executor now rejects the promise instead of stopping the whole script.
+- `document.importNode(node, deep)` returned the same node instead of a copy, so stamping a template emptied it. It now copies the node, and custom elements in copies made by `importNode` and `cloneNode` are upgraded.
+- `instanceof` follows prototype chains built with `Object.create` (Closure's `goog.inherits`) and with `__proto__`. Before, `new Child() instanceof Parent` was `false` and YouTube's component renderer rejected its own components.
+- Arrays keep named properties (`array.extra = 1`), `Object.assign([], …)` returns the array, and `array[Symbol.iterator]()` returns an iterator.
+- Functions inherit the methods of `Object.prototype` (`Object.hasOwnProperty.call(o, key)`) and what scripts install on `Function.prototype` or `Object.prototype`.
+- `matchMedia` results accept `addListener`, `removeListener`, `addEventListener` and `removeEventListener`.
+- `classList` has `length`, `value`, indexed tokens, `item()`, `replace()` and `toString()`, so scripts can iterate it.
+- `document.createComment` creates a comment node with its text (it used to create an empty text node). Text and comment nodes expose `data`, `nodeValue` and `length`, and these can be changed; `nodeValue` is `null` on elements.
+- Assigning `__proto__` on a prototype object or a plain object changes its prototype chain, and reading `__proto__` gives the prototype. ShadyDOM uses this to make its shadow roots inherit from `DocumentFragment.prototype`.
+- `Object.getOwnPropertyDescriptor` describes built-in DOM methods such as `Element.prototype.setAttribute`. ShadyDOM copies the native methods this way before patching them.
+- `history.pushState`, `replaceState`, `back`, `forward` and `go` can be read as functions, saved and bound.
+- An exception thrown by a custom element's constructor, `connectedCallback`, `disconnectedCallback` or `attributeChangedCallback` is written to the error log (`SCRIPT_REACTION_ERROR`) and no longer stops the script that inserted the element or changed its attribute. An element whose constructor failed gets no further callbacks.
+- Documents, fragments, shadow roots and text nodes no longer have element methods such as `getAttribute`. Polyfills check for these methods to tell elements apart, and ShadyDOM treated its shadow roots as elements.
+- `Node.ELEMENT_NODE`, `Node.TEXT_NODE`, `Node.DOCUMENT_FRAGMENT_NODE` and the other node type and document position constants exist on `Node` and on every node. Before, they were `undefined`, so checks such as `node.nodeType === Node.ELEMENT_NODE` were always false.
+- `Element.prototype.hasOwnProperty("matches")` and similar checks see the built-in DOM methods. Before, polyfills thought `matches` was missing and replaced it with `undefined`.
+- `element.constructor` is the element's interface or custom element class, and built-in constructors have a `name` (`HTMLElement.name` is `"HTMLElement"`).
+- `TreeWalker` objects follow the live tree: `currentNode` can be set to any node, and `parentNode()`, `firstChild()`, `lastChild()`, `previousSibling()`, `nextSibling()`, `previousNode()` and `nextNode()` move from there. ShadyDOM reads the real children of nodes this way, so its shadow roots now keep their content. Filter callbacks are not called; using one is written to the error log.
+- Connections no longer time out on networks where IPv6 is not routed. Before, the first (IPv6) address of a host used the whole connection deadline and the IPv4 address was never tried. Each address now gets a share of the time, IPv4 and IPv6 addresses alternate, and after an IPv6 timeout IPv4 is tried first.
+- Events have `composedPath()` (the target, its ancestors, `document` and `window`) and `stopImmediatePropagation()`, and keep properties scripts store on them. ShadyDOM records an event's target and path on the event itself; before, these were lost and Polymer's `iron-resizable` behavior stopped YouTube's masthead from starting.
+- `<template>` elements created by `innerHTML` keep their children in their own `content` fragment, and `innerHTML` writes a template's content. Before, a nested template was its own `content`, so Polymer moved the whole template out of its `<dom-if>` while parsing and YouTube's watch page (`ytd-watch-flexy`) failed to start.
+- The contents of templates have their own inert `ownerDocument`, as in browsers: elements it creates are not upgraded to custom elements until a document imports them. Before, Polymer's `<dom-if>` wrappers inside template contents ran as live elements.
+- The call depth limit error says which function was running when the limit was reached.
+- Scripts can nest calls about as deeply as in browsers: the browsing call depth limit rises from 64 to 10,000, and page scripts (loading, timers, events and `eval_script`) run on a thread with a large stack. Before, YouTube's component renderer stopped at the limit while building the watch page.
+- Deep or runaway recursion can no longer crash the process. Each script call measures the native stack it uses and stops with a `SCRIPT_CALL_DEPTH` error before the thread's stack runs out, also in timers and events run on the caller's thread.
+- `hasOwnProperty` sees static accessors that scripts define on functions with `Object.defineProperty` or `Object.defineProperties`. Polymer reads a class's `properties` this way; before, it found none, so element properties had no default values and YouTube's watch page stopped with a `SET_IS_RESPONSIVE_SECONDARY_GRID_ACTIVE` error.
+- `MutationObserver` no longer stops pages that change many nodes at once: the browsing profile queues up to 65,536 records (before, 256), so YouTube's watch page no longer fails with `MUTATION_RECORDS` errors while it renders.
+- Delivered `MutationRecord`s give their script heap back. Before, every record and every array passed to an observer callback stayed charged to the heap for the rest of the page.
+- `MUTATION_RECORDS` and `SCRIPT_HEAP_BYTES` errors say which script was running when the limit was reached.
+- Scripts have a garbage collector. Between tasks it frees the objects, functions, class instances, maps, sets and iterators scripts can no longer reach, and measures the script heap again from what is left. Before, nothing was ever freed, and arrays never gave back their heap charge, so YouTube's watch page filled its 128 MiB script heap within seconds and stopped with `SCRIPT_HEAP_BYTES` errors.
+- Pages are no longer cut short at 10,000 DOM nodes. The browsing profile allows 100,000 nodes in use, and the garbage collector frees nodes nothing reaches any more, so removed and temporary nodes stop counting. Before, every node ever created counted, and YouTube's watch page stopped growing at 10,000 nodes with `DOM_NODES` errors.
+- Garbage collection also runs between the timer callbacks of one tick, so one busy tick no longer fills the script heap with garbage of earlier callbacks.

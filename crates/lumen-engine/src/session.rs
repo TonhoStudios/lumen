@@ -4,6 +4,7 @@
 
 mod forms;
 mod text_area;
+use crate::script_thread::with_script_stack;
 use crate::text_edit::Selection;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -354,7 +355,9 @@ impl NavigatorSession {
             ctx.set_origin(&origin);
             ctx.set_viewport_size(self.options.width, self.options.height);
             ctx.clear_dom_mutated();
-            let eval_res = ctx.eval_script(doc, source);
+            let eval_res =
+                with_script_stack(ctx, "eval_script", |ctx| ctx.eval_script(doc, source))
+                    .and_then(|result| result);
             self.local_storage_snapshot = ctx.local_storage_snapshot();
             let mutated = ctx.dom_mutated();
             ctx.clear_dom_mutated();
@@ -402,7 +405,9 @@ impl NavigatorSession {
                 key: key.map(str::to_owned),
                 value: None,
             };
-            let dispatch_res = ctx.dispatch_event(doc, &event);
+            let dispatch_res =
+                with_script_stack(ctx, "a DOM event", |ctx| ctx.dispatch_event(doc, &event))
+                    .and_then(|result| result);
             self.local_storage_snapshot = ctx.local_storage_snapshot();
             let mutated = ctx.dom_mutated();
             ctx.clear_dom_mutated();
@@ -492,7 +497,8 @@ impl NavigatorSession {
             ctx.set_origin(&origin);
             ctx.set_viewport_size(self.options.width, self.options.height);
             ctx.clear_dom_mutated();
-            let tick_res = ctx.tick_timers(doc, delta_ms);
+            let tick_res = with_script_stack(ctx, "timers", |ctx| ctx.tick_timers(doc, delta_ms))
+                .and_then(|result| result);
             self.local_storage_snapshot = ctx.local_storage_snapshot();
             let mutated = ctx.dom_mutated();
             ctx.clear_dom_mutated();
@@ -971,7 +977,9 @@ impl NavigatorSession {
                 ctx.set_origin(&origin);
                 ctx.set_viewport_size(self.options.width, self.options.height);
                 ctx.clear_dom_mutated();
-                match ctx.tick_timers(doc, 16) {
+                match with_script_stack(ctx, "timers", |ctx| ctx.tick_timers(doc, 16))
+                    .and_then(|result| result)
+                {
                     Ok(_) => {}
                     Err(err) => {
                         if self.document_warnings.len() < 256 {
@@ -1763,15 +1771,18 @@ impl NavigatorSession {
         ctx.set_origin(&origin);
         ctx.set_viewport_size(self.options.width, self.options.height);
         ctx.clear_dom_mutated();
-        let not_prevented = match ctx.dispatch_event(doc, event) {
-            Ok(default_prevented) => !default_prevented,
-            Err(err) => {
-                if self.document_warnings.len() < 256 {
-                    self.document_warnings.push(err);
+        let not_prevented =
+            match with_script_stack(ctx, "an input event", |ctx| ctx.dispatch_event(doc, event))
+                .and_then(|result| result)
+            {
+                Ok(default_prevented) => !default_prevented,
+                Err(err) => {
+                    if self.document_warnings.len() < 256 {
+                        self.document_warnings.push(err);
+                    }
+                    true
                 }
-                true
-            }
-        };
+            };
         self.local_storage_snapshot = ctx.local_storage_snapshot();
         let mutated = ctx.dom_mutated();
         ctx.clear_dom_mutated();

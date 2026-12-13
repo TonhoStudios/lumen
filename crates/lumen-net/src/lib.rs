@@ -3,6 +3,7 @@
 //! Bounded HTTP/1.1 + fail-closed TLS (`rustls`) networking client and URL/origin policy for Lumen.
 
 pub mod cache;
+mod connect;
 pub mod cookies;
 pub mod http;
 pub mod tls;
