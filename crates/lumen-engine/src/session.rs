@@ -1497,8 +1497,14 @@ impl NavigatorSession {
                 .expect("checked current_doc is Some");
             let media = MediaContext::new(self.options.width, self.options.height);
             let sources = doc.collect_stylesheet_sources();
-            let mut sheets = Vec::with_capacity(sources.len());
             let mut css_warnings = Vec::new();
+            let mut sheets = crate::parse_shadow_stylesheets(
+                doc,
+                &self.external_stylesheets,
+                &media,
+                &self.options.limits,
+                &mut css_warnings,
+            );
             for source in &sources {
                 let css_opt = match source {
                     StylesheetSource::Inline(css_src) => Some(css_src.as_str()),

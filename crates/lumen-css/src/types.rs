@@ -553,6 +553,9 @@ pub struct Stylesheet {
     pub rules: Vec<Rule>,
     pub keyframes: Vec<KeyframesRule>,
     pub font_faces: Vec<FontFaceRule>,
+    /// Arena index of the shadow root whose `<style>` this sheet came from: its rules apply
+    /// only inside that shadow tree, plus `:host` rules to the host. `None` is a document sheet.
+    pub scope: Option<usize>,
 }
 
 /// Viewport and environment properties used when evaluating `@media` rules.

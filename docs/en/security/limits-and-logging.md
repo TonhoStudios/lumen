@@ -122,6 +122,12 @@ Every runtime error, limit breach, subsystem degradation, and unhandled panic is
 
 When a document script returns an error, the render warning and an additional log entry identify the script by its 1-based position among executable scripts in the document. External scripts also have a reference ID computed from `src` without its query or fragment. The diagnostic does not include the script URL or source text. In method-lookup failures on objects, it includes the receiver category and the value types found by the engine's host/prototype and stored-property lookups.
 
+A script `TypeError` raised by the engine says what failed and where. Reading a property of `null` or `undefined` names the property and the expression that was nullish (`a.b.c`; computed keys are elided), and every such error gives the byte offset of the running function's body and names the script it belongs to (`inline script #3`, or `external script #40 (source …)` with the same source id as other script entries, never the URL), with up to two calling functions, or says that it happened at the top level of a script. "Unknown element method", "unknown array method" and JSON syntax errors give the same location; JSON errors never quote the input. Property names are cut to 64 characters. These errors are written when they are raised, even if the page catches them.
+
+Lumen's `XMLHttpRequest` does not send requests. Each request a page opens writes a `SCRIPT_XHR_NOT_SENT` entry with the method and the URL's origin and path; the query string and fragment are left out, since they can carry keys or personal data. A `data:` URL given to `fetch` is bounded by `max_http_body_bytes` instead of `max_url_bytes`, because it carries its body.
+
+When a script reads a standard DOM member that Lumen does not provide (on an element or on `Element.prototype`/`HTMLElement.prototype`), a `SCRIPT_UNSUPPORTED_DOM_MEMBER` entry is written once per member and script context. The page gets `undefined`, and libraries often switch to a polyfill when that happens, so this entry points at the cause of later failures. Members the page set on the element itself and document fragments are never reported.
+
 ### Severity Tiers & Files
 
 | `ErrorTier` | Log File | Intended Failures |
@@ -129,7 +135,7 @@ When a document script returns an error, the render warning and an additional lo
 | `Critical` | `critical.jsonl` | Process crashes, unhandled panics (`install_panic_hook`), sandbox/IPC initialization failures, GPU/window initialization failures (`window`), unrecoverable startup errors |
 | `High` | `high.jsonl` | Core pipeline failures: corrupted or oversized IPC frames (`ipc`), content-process crash/recovery failure, TLS certificate or origin-policy security violations (`net`), critical resource-limit breaches |
 | `Medium` | `medium.jsonl` | Recoverable subsystem degradation: malformed HTML/CSS/font/image rejected by limits (`image`), script syntax, runtime, or budget rejections (`script`), window presentation/event degradation (`window`), HTTP request timeout, redirect cap, or body/header budget rejection (`net`), non-fatal rendering fallback |
-| `Low` | `low.jsonl` | Minor non-critical events: ignored unknown CSS properties or rules, optional metadata errors, silent background check failures |
+| `Low` | `low.jsonl` | Minor non-critical events: ignored unknown CSS properties or rules, standard DOM members a script read that Lumen lacks, `XMLHttpRequest` requests that were not sent, skipped external scripts, optional metadata errors, silent background check failures |
 
 ### Storage Locations (`default_log_dir`)
 

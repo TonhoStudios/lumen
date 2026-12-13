@@ -16,10 +16,10 @@ mod lexer;
 mod object;
 mod parser;
 mod regex_lite;
+#[cfg(test)]
+mod regression_tests;
 mod scope;
 mod vm;
-#[cfg(test)]
-mod zz_probe;
 
 use lumen_dom::Document;
 use lumen_error::LumenError;
@@ -1389,7 +1389,10 @@ mod tests {
         assert_eq!(
             res,
             ScriptValue::Array(JsArray::from(vec![
-                ScriptValue::Array(JsArray::from(vec![ScriptValue::Number(1.0), ScriptValue::Bool(true)])),
+                ScriptValue::Array(JsArray::from(vec![
+                    ScriptValue::Number(1.0),
+                    ScriptValue::Bool(true)
+                ])),
                 ScriptValue::Array(JsArray::from(vec![
                     ScriptValue::Number(1280.0),
                     ScriptValue::Number(720.0),
@@ -3866,5 +3869,28 @@ mod tests {
         assert_eq!(err.code, "SCRIPT_SYNTAX_ERROR");
         let medium = std::fs::read_to_string(logs.path().join("medium.jsonl")).unwrap_or_default();
         assert!(medium.contains("SCRIPT_SYNTAX_ERROR"), "{medium}");
+    }
+
+    #[test]
+    fn in_operator_sees_static_accessors_inherited_statics_and_element_members() {
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let value = ctx
+            .eval_script(
+                &mut doc,
+                "function A() {} \
+                 Object.defineProperties(A, { template: { get: function () { return 1; } } }); \
+                 function B() {} Object.setPrototypeOf(B, A); \
+                 var el = document.getElementById('hero'); el.custom = 1; \
+                 ['template' in A, 'template' in B, 'missing' in A, 'prototype' in A, \
+                  'appendChild' in el, 'custom' in el, 'missing' in el, \
+                  'push' in [], 0 in [5], 1 in [5], 'a' in { a: undefined }].join();",
+            )
+            .unwrap();
+        assert_eq!(
+            value,
+            ScriptValue::String("true,true,false,true,true,true,false,true,true,false,true".into())
+        );
     }
 }

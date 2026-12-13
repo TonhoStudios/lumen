@@ -126,6 +126,7 @@ pub fn parse_stylesheet_with_media(
         rules,
         keyframes,
         font_faces,
+        scope: None,
     })
 }
 

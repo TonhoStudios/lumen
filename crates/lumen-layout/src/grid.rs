@@ -376,7 +376,7 @@ fn collect_grid_sources(
 ) -> (Vec<GridItemSource>, Vec<NodeId>) {
     let mut sources = Vec::new();
     let mut out_of_flow = Vec::new();
-    for child_id in ctx.doc.children(node_id) {
+    for child_id in ctx.doc.flat_children(node_id) {
         if !budget.try_step() {
             break;
         }

@@ -113,7 +113,11 @@ impl Scope {
 
     /// Replaces an existing binding and returns its previous value; gives `value` back when
     /// this scope has no binding called `name`.
-    pub(crate) fn assign(&self, name: &str, value: ScriptValue) -> Result<ScriptValue, ScriptValue> {
+    pub(crate) fn assign(
+        &self,
+        name: &str,
+        value: ScriptValue,
+    ) -> Result<ScriptValue, ScriptValue> {
         if let Some(binding) = self.bindings().get_mut(name) {
             Ok(std::mem::replace(binding, value))
         } else {

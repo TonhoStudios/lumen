@@ -5,8 +5,7 @@
 //! per match with the match, its groups, the match offset and the whole string.
 
 use super::{
-    extract_regexp_parts, host_object_tag, EvalAbort, EventRuntimeState, ScriptContext,
-    ScriptValue,
+    extract_regexp_parts, host_object_tag, EvalAbort, EventRuntimeState, ScriptContext, ScriptValue,
 };
 use crate::regex_lite::{regex_replace_matches, CaptureSpans, DEFAULT_REGEX_STEPS};
 use lumen_dom::Document;
@@ -39,8 +38,8 @@ impl ScriptContext {
                     flags.push('g');
                 }
                 let (spans, group_names) =
-                    regex_replace_matches(&pattern, &flags, subject, DEFAULT_REGEX_STEPS)
-                        .map_err(|()| {
+                    regex_replace_matches(&pattern, &flags, subject, DEFAULT_REGEX_STEPS).map_err(
+                        |()| {
                             EvalAbort::Lumen(record(
                                 ErrorTier::Medium,
                                 Subsystem::Script,
@@ -51,7 +50,8 @@ impl ScriptContext {
                                     if replace_all { "replaceAll" } else { "replace" }
                                 ),
                             ))
-                        })?;
+                        },
+                    )?;
                 Matches { spans, group_names }
             }
             pattern => {
@@ -93,11 +93,9 @@ impl ScriptContext {
                 }
                 (None, ScriptValue::Function(fn_id)) => {
                     let mut call_args = Vec::with_capacity(groups.len() + 3);
-                    call_args.extend(
-                        groups
-                            .iter()
-                            .map(|span| text(*span).map_or(ScriptValue::Undefined, ScriptValue::String)),
-                    );
+                    call_args.extend(groups.iter().map(|span| {
+                        text(*span).map_or(ScriptValue::Undefined, ScriptValue::String)
+                    }));
                     call_args.push(ScriptValue::Number(start as f64));
                     call_args.push(ScriptValue::String(subject.to_string()));
                     let value = self.call_user_fn(

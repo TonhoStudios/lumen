@@ -539,12 +539,19 @@ impl<'a> Matcher<'a> {
         let Some(node) = nodes.get(idx) else {
             return k(self, pos);
         };
-        self.match_node(node, pos, &mut |m, next| m.match_seq_k(nodes, idx + 1, next, &mut *k))
+        self.match_node(node, pos, &mut |m, next| {
+            m.match_seq_k(nodes, idx + 1, next, &mut *k)
+        })
     }
 
     /// Matches one node with its quantifier, then hands each possible end to `k`, greedy
     /// ends first (lazy: shortest first).
-    fn match_node(&mut self, node: &Node, pos: usize, k: Cont<'_, 'a>) -> Result<Option<usize>, ()> {
+    fn match_node(
+        &mut self,
+        node: &Node,
+        pos: usize,
+        k: Cont<'_, 'a>,
+    ) -> Result<Option<usize>, ()> {
         if node.min == 1 && node.max == Some(1) {
             return self.match_atom_k(&node.atom, pos, k);
         }
@@ -553,7 +560,9 @@ impl<'a> Matcher<'a> {
         }
         // A single-character or zero-width atom: its repetitions never need backtracking
         // inside, so the reachable ends are collected without recursion.
-        let max_reps = node.max.unwrap_or(self.text.len() - pos.min(self.text.len()) + 1);
+        let max_reps = node
+            .max
+            .unwrap_or(self.text.len() - pos.min(self.text.len()) + 1);
         let mut ends = Vec::new();
         let mut cur = pos;
         for rep in 0..=max_reps {
@@ -651,7 +660,8 @@ impl<'a> Matcher<'a> {
             if node.max.is_some_and(|max| count >= max) {
                 break;
             }
-            let Some(next) = self.match_atom_k(&node.atom, cur, &mut |_, end| Ok(Some(end)))? else {
+            let Some(next) = self.match_atom_k(&node.atom, cur, &mut |_, end| Ok(Some(end)))?
+            else {
                 break;
             };
             if next == cur {
@@ -672,7 +682,12 @@ impl<'a> Matcher<'a> {
         Ok(None)
     }
 
-    fn match_atom_k(&mut self, atom: &Atom, pos: usize, k: Cont<'_, 'a>) -> Result<Option<usize>, ()> {
+    fn match_atom_k(
+        &mut self,
+        atom: &Atom,
+        pos: usize,
+        k: Cont<'_, 'a>,
+    ) -> Result<Option<usize>, ()> {
         self.step()?;
         match atom {
             Atom::Group(branches, slot) => {
@@ -739,9 +754,7 @@ impl<'a> Matcher<'a> {
                 }
                 let same = (0..len).all(|i| {
                     let (a, b) = (self.text[from + i], self.text[pos + i]);
-                    a == b
-                        || (self.flags.ignore_case
-                            && a.to_lowercase().eq(b.to_lowercase()))
+                    a == b || (self.flags.ignore_case && a.to_lowercase().eq(b.to_lowercase()))
                 });
                 if same {
                     k(self, pos + len)
@@ -818,7 +831,14 @@ pub(crate) fn regex_captures_at(
     max_steps: usize,
 ) -> Result<Vec<Option<(usize, usize)>>, ()> {
     let mut groups = Vec::new();
-    find_match(pattern, flags, input, start_char, max_steps, Some(&mut groups))?;
+    find_match(
+        pattern,
+        flags,
+        input,
+        start_char,
+        max_steps,
+        Some(&mut groups),
+    )?;
     Ok(groups)
 }
 
@@ -837,11 +857,7 @@ fn find_match(
     if start_char > text.len() {
         return Ok(None);
     }
-    let last_start = if flags.sticky {
-        start_char
-    } else {
-        text.len()
-    };
+    let last_start = if flags.sticky { start_char } else { text.len() };
     let mut matcher = Matcher {
         text: &text,
         flags,
@@ -908,6 +924,9 @@ pub fn regex_match_all(
 /// Capture spans of one regex match: slot 0 is the whole match, then each group in order.
 pub(crate) type CaptureSpans = Vec<Option<(usize, usize)>>;
 
+/// The names of a pattern's named groups, with their group numbers.
+pub(crate) type GroupNames = Vec<(String, usize)>;
+
 /// Every match a `replace` visits (all of them with the `g` flag, otherwise the first),
 /// as character spans, plus the names of the pattern's named groups.
 pub(crate) fn regex_replace_matches(
@@ -915,7 +934,7 @@ pub(crate) fn regex_replace_matches(
     flags_str: &str,
     haystack: &str,
     max_steps: usize,
-) -> Result<(Vec<CaptureSpans>, Vec<(String, usize)>), ()> {
+) -> Result<(Vec<CaptureSpans>, GroupNames), ()> {
     let flags = Flags::parse(flags_str);
     let global = flags.global;
     let sticky = flags.sticky;

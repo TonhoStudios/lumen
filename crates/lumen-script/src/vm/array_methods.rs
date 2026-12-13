@@ -84,7 +84,9 @@ impl ScriptContext {
                 );
                 let delete_count = args
                     .get(1)
-                    .map_or(len.saturating_sub(start), |v| v.to_number().max(0.0) as usize)
+                    .map_or(len.saturating_sub(start), |v| {
+                        v.to_number().max(0.0) as usize
+                    })
                     .min(len.saturating_sub(start));
                 let removed: Vec<ScriptValue> = items
                     .splice(start..start + delete_count, insert_items)
@@ -131,9 +133,9 @@ impl ScriptContext {
                     let start = args
                         .get(1)
                         .map_or(0, |v| resolve_slice_index(v.to_number() as isize, len));
-                    let end = args
-                        .get(2)
-                        .map_or(items.len(), |v| resolve_slice_index(v.to_number() as isize, len));
+                    let end = args.get(2).map_or(items.len(), |v| {
+                        resolve_slice_index(v.to_number() as isize, len)
+                    });
                     for slot in items.iter_mut().take(end).skip(start) {
                         *slot = fill_val.clone();
                     }
@@ -204,13 +206,15 @@ impl ScriptContext {
                     _ => ",".to_owned(),
                 };
                 // Joining an array that contains itself gives an empty string for that element.
-                let joined = array.items_unless_cyclic().map_or_else(String::new, |items| {
-                    items
-                        .iter()
-                        .map(ScriptValue::array_item_string)
-                        .collect::<Vec<_>>()
-                        .join(&sep)
-                });
+                let joined = array
+                    .items_unless_cyclic()
+                    .map_or_else(String::new, |items| {
+                        items
+                            .iter()
+                            .map(ScriptValue::array_item_string)
+                            .collect::<Vec<_>>()
+                            .join(&sep)
+                    });
                 self.ensure_heap_room(joined.len())?;
                 Ok((ScriptValue::String(joined), None))
             }
@@ -358,11 +362,38 @@ impl ScriptContext {
                 }
                 Ok((acc, None))
             }
+            // `item` and `getNamedItem` of the collections Lumen hands out as arrays
+            // (`childNodes`, `querySelectorAll`, `attributes`).
+            "item" => Ok((
+                args.first()
+                    .map(ScriptValue::to_number)
+                    .filter(|n| n.is_finite() && *n >= 0.0)
+                    .and_then(|n| array.items().get(n as usize).cloned())
+                    .filter(|item| !item.is_array_hole())
+                    .unwrap_or(ScriptValue::Null),
+                None,
+            )),
+            "getNamedItem" => {
+                let name = args
+                    .first()
+                    .map(ScriptValue::to_js_string)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let items = array.items();
+                let found = items.iter().find(|item| {
+                    self.object_properties(item).is_some_and(|pairs| {
+                        pairs.iter().any(|(k, v)| {
+                            k == "name" && v.to_js_string().eq_ignore_ascii_case(&name)
+                        })
+                    })
+                });
+                Ok((found.cloned().unwrap_or(ScriptValue::Null), None))
+            }
             _ => Err(EvalAbort::Lumen(record(
                 ErrorTier::Medium,
                 Subsystem::Script,
                 "SCRIPT_TYPE_ERROR",
-                format!("unknown array method '{method}'"),
+                format!("unknown array method '{method}' {}", self.describe_origin()),
             ))),
         }
     }

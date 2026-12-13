@@ -303,7 +303,7 @@ fn find_enclosing_link(doc: &Document, start: NodeId) -> (Option<NodeId>, Option
                 }
             }
         }
-        cursor = doc.node(cur).and_then(|n| n.parent);
+        cursor = doc.composed_parent(cur);
     }
     (None, None)
 }

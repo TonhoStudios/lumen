@@ -39,10 +39,13 @@ pub(crate) fn accessor_parts(value: &ScriptValue) -> Option<AccessorPair> {
         return None;
     }
     let slot = |name: &str| {
-        pairs.iter().find(|(k, _)| k == name).and_then(|(_, v)| match v {
-            ScriptValue::Function(id) => Some(*id),
-            _ => None,
-        })
+        pairs
+            .iter()
+            .find(|(k, _)| k == name)
+            .and_then(|(_, v)| match v {
+                ScriptValue::Function(id) => Some(*id),
+                _ => None,
+            })
     };
     Some((slot("get"), slot("set")))
 }
@@ -116,7 +119,12 @@ impl ScriptContext {
 
     /// The accessor stored under `key` on `receiver` or its prototype chain. Built-in DOM
     /// properties are not consulted, so writing them never serializes or computes anything.
-    fn find_accessor(&self, doc: &Document, receiver: &ScriptValue, key: &str) -> Option<AccessorPair> {
+    fn find_accessor(
+        &self,
+        doc: &Document,
+        receiver: &ScriptValue,
+        key: &str,
+    ) -> Option<AccessorPair> {
         let found = match receiver {
             ScriptValue::Element(node) => self.node_script_property(doc, *node, key),
             ScriptValue::ObjectRef(_) => self.get_member_value(doc, receiver, key).ok(),
@@ -212,7 +220,8 @@ impl ScriptContext {
         };
         let descriptor = match accessor_parts(&value) {
             Some((getter, setter)) => {
-                let slot = |id: Option<usize>| id.map_or(ScriptValue::Undefined, ScriptValue::Function);
+                let slot =
+                    |id: Option<usize>| id.map_or(ScriptValue::Undefined, ScriptValue::Function);
                 vec![
                     ("get".to_string(), slot(getter)),
                     ("set".to_string(), slot(setter)),

@@ -33,6 +33,14 @@ pub(crate) trait DomView {
     fn next_sibling_element(&self, id: Self::Id) -> Option<Self::Id>;
     fn has_element_or_nonempty_text_children(&self, id: Self::Id) -> bool;
     fn attr_value(&self, id: Self::Id, name: &str) -> Option<&str>;
+    /// Index of the shadow root whose tree holds `id`; `None` in the document tree.
+    fn style_scope(&self, _id: Self::Id) -> Option<usize> {
+        None
+    }
+    /// Index of the shadow root attached to `id`, when `id` is a shadow host.
+    fn hosted_scope(&self, _id: Self::Id) -> Option<usize> {
+        None
+    }
 }
 
 impl DomView for Document {
@@ -66,12 +74,18 @@ impl DomView for Document {
         matches!(self.node(id).map(|n| &n.kind), Some(NodeKind::Text(_)))
     }
 
+    // Styles follow the composed tree: the top level nodes of a shadow tree have the host as
+    // parent, for inheritance, ancestor combinators and `:hover` on ancestors.
     fn parent(&self, id: NodeId) -> Option<NodeId> {
-        self.node(id).and_then(|n| n.parent)
+        self.composed_parent(id)
     }
 
     fn depth(&self, id: NodeId) -> u16 {
-        self.node(id).map_or(0, |n| n.depth)
+        if self.has_shadow_roots() {
+            self.composed_depth(id)
+        } else {
+            self.node(id).map_or(0, |n| n.depth)
+        }
     }
 
     fn tag_name(&self, id: NodeId) -> Option<&str> {
@@ -100,7 +114,19 @@ impl DomView for Document {
     }
 
     fn descendants(&self, root: NodeId) -> Vec<NodeId> {
-        Document::descendants(self, root)
+        if self.has_shadow_roots() {
+            self.composed_descendants(root)
+        } else {
+            Document::descendants(self, root)
+        }
+    }
+
+    fn style_scope(&self, id: NodeId) -> Option<usize> {
+        Document::style_scope(self, id).map(|root| root.0 as usize)
+    }
+
+    fn hosted_scope(&self, id: NodeId) -> Option<usize> {
+        self.shadow_root(id).map(|root| root.0 as usize)
     }
 
     fn first_child_node(&self, id: NodeId) -> Option<NodeId> {
@@ -215,9 +241,14 @@ pub enum PseudoClass {
     Active,
     Checked,
     Disabled,
-    NthChild { a: i32, b: i32 },
+    NthChild {
+        a: i32,
+        b: i32,
+    },
     Not(Vec<Selector>),
     Is(Vec<Selector>),
+    /// `:host` (empty list) or `:host(<selector>)`: the shadow host, seen from its shadow tree.
+    Host(Vec<Selector>),
 }
 
 /// Supported CSS pseudo-elements.
@@ -329,6 +360,12 @@ impl CompoundSelector {
                     .map(Selector::specificity)
                     .max()
                     .unwrap_or(Specificity::ZERO),
+                PseudoClass::Host(list) => Specificity::new(0, 1, 0).saturating_add(
+                    list.iter()
+                        .map(Selector::specificity)
+                        .max()
+                        .unwrap_or(Specificity::ZERO),
+                ),
                 _ => Specificity::new(0, 1, 0),
             };
             total = total.saturating_add(p_spec);
@@ -357,6 +394,18 @@ impl Selector {
     #[must_use]
     pub const fn specificity(&self) -> Specificity {
         self.specificity
+    }
+
+    /// Whether the element this selector picks is the shadow host (`:host`, `:host(...)`):
+    /// only such selectors of a shadow tree's sheets reach the host.
+    #[must_use]
+    pub fn targets_host(&self) -> bool {
+        self.parts.last().is_some_and(|part| {
+            part.compound
+                .pseudo_classes
+                .iter()
+                .any(|p| matches!(p, PseudoClass::Host(_)))
+        })
     }
 
     /// Returns `true` if `node_id` in `doc` matches this selector under default interaction state.
@@ -879,6 +928,18 @@ impl<'a> SelectorCursor<'a> {
                                     };
                                     compound.pseudo_classes.push(PseudoClass::Is(list));
                                 }
+                                "host" => {
+                                    let Some(list) = parse_nested_selector_list(
+                                        inner,
+                                        limits,
+                                        nesting_depth,
+                                        false,
+                                    )?
+                                    else {
+                                        return Ok(None);
+                                    };
+                                    compound.pseudo_classes.push(PseudoClass::Host(list));
+                                }
                                 _ => compound.unmatchable = true,
                             }
                         }
@@ -899,6 +960,9 @@ impl<'a> SelectorCursor<'a> {
                                 }
                             }
                             "root" if !is_pseudo_element => compound.is_root = true,
+                            "host" if !is_pseudo_element => {
+                                compound.pseudo_classes.push(PseudoClass::Host(Vec::new()))
+                            }
                             "first-child" if !is_pseudo_element => {
                                 compound.pseudo_classes.push(PseudoClass::FirstChild)
                             }
@@ -1206,6 +1270,13 @@ fn matches_pseudo<D: DomView>(
         PseudoClass::Is(list) => list
             .iter()
             .any(|s| s.matches_view_with_state(dom, id, state)),
+        PseudoClass::Host(list) => {
+            dom.hosted_scope(id).is_some()
+                && (list.is_empty()
+                    || list
+                        .iter()
+                        .any(|s| s.matches_view_with_state(dom, id, state)))
+        }
     }
 }
 

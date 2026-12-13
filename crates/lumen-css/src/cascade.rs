@@ -408,8 +408,8 @@ pub(crate) fn compute_styles_view_with_state<D: DomView>(
     let mut lh_specs = vec![LineHeightSpec::Normal; node_count];
     // Shared between a parent and every descendant that declares no custom property of its
     // own, so a page with thousands of them does not copy the whole set onto every element.
-    let mut custom_props_per_node: Vec<Arc<HashMap<String, String>>> =
-        vec![Arc::new(HashMap::new()); node_count];
+    let no_custom_props: Arc<HashMap<String, String>> = Arc::new(HashMap::new());
+    let mut custom_props_per_node = vec![no_custom_props; node_count];
 
     let order = build_top_down_order(dom, node_count);
     let ua_sheet = default_ua_stylesheet();
@@ -585,14 +585,20 @@ pub fn compute_pseudo_styles_with_state(
             .unwrap_or(&default_style);
         let parent_lh = LineHeightSpec::FixedPx(parent_style.line_height);
 
+        let node_scope = DomView::style_scope(doc, node_id);
+        let hosted = DomView::hosted_scope(doc, node_id);
         for pe in [PseudoElement::Before, PseudoElement::After] {
             let mut decl_seq = 0_u64;
             let mut matched_decls: Vec<(Priority, &Declaration)> = Vec::new();
             for sheet in stylesheets {
+                let Some(host_only) = sheet_reach(sheet, node_scope, hosted) else {
+                    continue;
+                };
                 for rule in &sheet.rules {
                     let mut best_spec: Option<Specificity> = None;
                     for sel in &rule.selectors {
                         if sel.pseudo_element == Some(pe)
+                            && sel.targets_host() == host_only
                             && sel.matches_element_ignoring_pseudo_view(doc, node_id, state)
                         {
                             let spec = sel.specificity();
@@ -664,11 +670,13 @@ fn pseudo_has_dynamic_pseudo(pseudo: &PseudoClass) -> bool {
         PseudoClass::Focus | PseudoClass::Hover | PseudoClass::Active | PseudoClass::Checked => {
             true
         }
-        PseudoClass::Not(list) | PseudoClass::Is(list) => list.iter().any(|sel| {
-            sel.parts
-                .iter()
-                .any(|part| compound_has_dynamic_pseudo(&part.compound))
-        }),
+        PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Host(list) => {
+            list.iter().any(|sel| {
+                sel.parts
+                    .iter()
+                    .any(|part| compound_has_dynamic_pseudo(&part.compound))
+            })
+        }
         PseudoClass::FirstChild
         | PseudoClass::LastChild
         | PseudoClass::OnlyChild
@@ -688,7 +696,7 @@ fn selector_requires_full_cascade(sel: &Selector) -> bool {
     }
     sel.parts.last().is_some_and(|last| {
         last.compound.pseudo_classes.iter().any(|p| match p {
-            PseudoClass::Not(list) | PseudoClass::Is(list) => {
+            PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Host(list) => {
                 list.iter().any(selector_requires_full_cascade)
             }
             _ => false,
@@ -731,7 +739,8 @@ pub fn recompute_styles_for_state_change(
                     || rule.selectors.iter().any(selector_requires_full_cascade)
             })
         });
-    if requires_full_cascade {
+    // Shadow trees change which ancestors and sheets reach an element; recompute everything.
+    if requires_full_cascade || stylesheets.iter().any(|sheet| sheet.scope.is_some()) {
         return compute_styles_with_state(doc, stylesheets, new_state, limits);
     }
 
@@ -814,7 +823,7 @@ pub fn recompute_styles_for_state_change(
     if dirty_nodes.is_empty() {
         return Ok(prev_styles.to_vec());
     }
-    dirty_nodes.sort_by_key(|&id| doc.depth(id));
+    dirty_nodes.sort_by_cached_key(|&id| doc.depth(id));
 
     let mut styles = prev_styles.to_vec();
     let mut lh_specs: Vec<Option<LineHeightSpec>> = vec![None; node_count];
@@ -935,17 +944,28 @@ fn collect_all_matched_decls<'a, D: DomView>(
         dom,
         node_id,
         ua_sheet,
-        true,
+        SheetUse {
+            is_ua: true,
+            host_only: false,
+        },
         state,
         &mut decl_seq,
         &mut matched_decls,
     );
+    let node_scope = dom.style_scope(node_id);
+    let hosted = dom.hosted_scope(node_id);
     for sheet in stylesheets {
+        let Some(host_only) = sheet_reach(sheet, node_scope, hosted) else {
+            continue;
+        };
         collect_stylesheet_declarations(
             dom,
             node_id,
             sheet,
-            false,
+            SheetUse {
+                is_ua: false,
+                host_only,
+            },
             state,
             &mut decl_seq,
             &mut matched_decls,
@@ -1568,20 +1588,46 @@ fn build_top_down_order<D: DomView>(dom: &D, node_count: usize) -> Vec<D::Id> {
     }
 
     // Stable sort by tree depth guarantees every parent is processed before its children.
-    order.sort_by_key(|&id| dom.depth(id));
+    order.sort_by_cached_key(|&id| dom.depth(id));
     order
+}
+
+/// Whether the rules of `sheet` reach an element in tree `node_scope` (hosting `hosted`):
+/// `Some(false)` when all of them do, `Some(true)` when only its `:host` rules do (the element
+/// hosts the sheet's shadow tree), `None` when none do. Sheets apply only inside their own tree.
+fn sheet_reach(
+    sheet: &Stylesheet,
+    node_scope: Option<usize>,
+    hosted: Option<usize>,
+) -> Option<bool> {
+    if sheet.scope == node_scope {
+        Some(false)
+    } else if sheet.scope.is_some() && sheet.scope == hosted {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// How the rules of one sheet are matched against an element.
+#[derive(Clone, Copy)]
+struct SheetUse {
+    is_ua: bool,
+    /// Only `:host` selectors apply (the element is the host of the sheet's shadow tree);
+    /// otherwise those selectors are skipped, since they never pick an element of the tree.
+    host_only: bool,
 }
 
 fn collect_stylesheet_declarations<'a, D: DomView>(
     dom: &D,
     node_id: D::Id,
     stylesheet: &'a Stylesheet,
-    is_ua: bool,
+    usage: SheetUse,
     state: &InteractionState,
     decl_seq: &mut u64,
     out: &mut Vec<(Priority, &'a Declaration)>,
 ) {
-    let (normal_origin, important_origin) = if is_ua {
+    let (normal_origin, important_origin) = if usage.is_ua {
         (CascadeOrigin::UaNormal, CascadeOrigin::UaImportant)
     } else {
         (CascadeOrigin::AuthorNormal, CascadeOrigin::AuthorImportant)
@@ -1590,7 +1636,9 @@ fn collect_stylesheet_declarations<'a, D: DomView>(
     for rule in &stylesheet.rules {
         let mut best_spec: Option<Specificity> = None;
         for sel in &rule.selectors {
-            if sel.matches_view_with_state(dom, node_id, state) {
+            if sel.targets_host() == usage.host_only
+                && sel.matches_view_with_state(dom, node_id, state)
+            {
                 let spec = sel.specificity();
                 best_spec = Some(match best_spec {
                     Some(prev) if prev >= spec => prev,

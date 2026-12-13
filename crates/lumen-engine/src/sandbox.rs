@@ -447,7 +447,13 @@ fn render_worker_display_list(
 
     let media = MediaContext::new(vp_width, vp_height);
     let stylesheet_sources = html_out.document.collect_stylesheet_sources();
-    let mut stylesheets = Vec::with_capacity(stylesheet_sources.len());
+    let mut stylesheets = crate::parse_shadow_stylesheets(
+        &html_out.document,
+        &std::collections::HashMap::new(),
+        &media,
+        limits,
+        &mut warnings,
+    );
     for source in &stylesheet_sources {
         if let StylesheetSource::Inline(css_src) = source {
             match parse_stylesheet_with_media(css_src, &media, limits) {

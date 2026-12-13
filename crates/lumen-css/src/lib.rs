@@ -29,3 +29,6 @@ pub use types::{
     TextShadowSpec,
 };
 pub use ua::{default_ua_stylesheet, DEFAULT_UA_CSS};
+
+#[cfg(test)]
+mod shadow_tests;

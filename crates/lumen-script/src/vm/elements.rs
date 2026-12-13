@@ -5,9 +5,7 @@
 //! that attribute changes, and once per such attribute already present when it is upgraded.
 use std::collections::HashMap;
 
-use super::{
-    BudgetCounter, Document, EvalAbort, NodeId, ReceiverKey, ScriptContext, ScriptValue,
-};
+use super::{BudgetCounter, Document, EvalAbort, NodeId, ReceiverKey, ScriptContext, ScriptValue};
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Upgrade {

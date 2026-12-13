@@ -276,6 +276,38 @@ pub(crate) fn populate_document_layout_rects(doc: &mut Document, layout_tree: &L
     }
 }
 
+/// Parses the stylesheets inside the shadow trees of connected hosts, each scoped to its
+/// shadow root. They go before the document's sheets, so on a host the page's own rules win
+/// over `:host` rules of equal specificity, as the outer tree does in browsers.
+pub(crate) fn parse_shadow_stylesheets(
+    doc: &Document,
+    external_stylesheets: &HashMap<String, String>,
+    media: &MediaContext,
+    limits: &ResourceLimits,
+    warnings: &mut Vec<LumenError>,
+) -> Vec<Stylesheet> {
+    let mut sheets = Vec::new();
+    for (root, source) in doc.collect_shadow_stylesheet_sources() {
+        let css_opt = match &source {
+            StylesheetSource::Inline(css_src) => Some(css_src.as_str()),
+            StylesheetSource::ExternalHref(href) => {
+                external_stylesheets.get(href).map(String::as_str)
+            }
+        };
+        let Some(css_src) = css_opt else {
+            continue;
+        };
+        match parse_stylesheet_with_media(css_src, media, limits) {
+            Ok(mut sheet) => {
+                sheet.scope = Some(root.0 as usize);
+                sheets.push(sheet);
+            }
+            Err(err) => warnings.push(err),
+        }
+    }
+    sheets
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_document_styles(
     doc: &Document,
@@ -296,7 +328,8 @@ pub(crate) fn compute_document_styles(
             &owned_sources
         }
     };
-    let mut stylesheets = Vec::with_capacity(stylesheet_sources.len());
+    let mut stylesheets =
+        parse_shadow_stylesheets(doc, external_stylesheets, &media, limits, warnings);
     for source in stylesheet_sources {
         let css_opt = match source {
             StylesheetSource::Inline(css_src) => Some(css_src.as_str()),
@@ -787,6 +820,7 @@ fn run_script_batch(
         let script_number = index + 1;
         match source {
             ScriptSource::Inline(code) => {
+                ctx.set_next_script_name(format!("inline script #{script_number}"));
                 if let Err(err) = ctx.eval_script(doc, &code) {
                     warnings.push(record_document_script_error(
                         &err,
@@ -829,6 +863,9 @@ fn run_script_batch(
                     ));
                     continue;
                 };
+                ctx.set_next_script_name(format!(
+                    "external script #{script_number} (source {source_id:016x})"
+                ));
                 if let Err(err) = ctx.eval_script(doc, code) {
                     warnings.push(record_document_script_error(
                         &err,

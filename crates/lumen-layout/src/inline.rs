@@ -674,7 +674,7 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
     }
 
     fn collect_inline_element(&mut self, node_id: NodeId, style: &ComputedStyle) {
-        let children = self.ctx.doc.children(node_id);
+        let children = self.ctx.doc.flat_children(node_id);
         self.collect_inline_span(SpanOwner::Dom(node_id), style, &children, None);
     }
 

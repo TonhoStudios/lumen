@@ -10,6 +10,8 @@ use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 
 use crate::vm::{EventRuntimeState, ScriptContext, ScriptValue};
 
+mod shadow;
+
 pub(crate) const TAG_KEY: &str = "__lumen_kind";
 
 /// Parsed URL components matching browser `URL` / `location` semantics.
@@ -310,7 +312,10 @@ pub(crate) fn make_headers_object(headers: &[(String, String)]) -> ScriptValue {
             TAG_KEY.to_string(),
             ScriptValue::String("headers".to_string()),
         ),
-        ("__lumen_headers".to_string(), ScriptValue::Array(JsArray::from(entries))),
+        (
+            "__lumen_headers".to_string(),
+            ScriptValue::Array(JsArray::from(entries)),
+        ),
     ])
 }
 
@@ -562,14 +567,46 @@ fn camel_to_kebab(prop: &str) -> String {
     out
 }
 
+/// The integer box metrics of an element (`clientWidth`, `offsetTop`, ...), from its laid-out
+/// rectangle. Lumen does not track borders or scroll offsets, so the client box equals the
+/// border box and `clientTop`/`clientLeft` are 0. As in browsers, the client size of the root
+/// element is the viewport.
+fn element_geometry(ctx: &ScriptContext, doc: &Document, node_id: NodeId, prop: &str) -> f64 {
+    let is_root = doc.parent_element(node_id).is_none() && doc.tag_name(node_id) == Some("html");
+    if is_root && matches!(prop, "clientWidth" | "clientHeight") {
+        let (width, height) = ctx.viewport_size();
+        return f64::from(if prop == "clientWidth" { width } else { height });
+    }
+    let (x, y, width, height) = doc.layout_rect_or_estimate(node_id);
+    let value = match prop {
+        "clientWidth" | "offsetWidth" | "scrollWidth" => width,
+        "clientHeight" | "offsetHeight" | "scrollHeight" => height,
+        "offsetLeft" => x,
+        "offsetTop" => y,
+        _ => 0.0,
+    };
+    f64::from(value).round()
+}
+
 pub(crate) fn get_element_property(
     ctx: &ScriptContext,
     doc: &Document,
     node_id: NodeId,
     prop: &str,
 ) -> Result<ScriptValue, LumenError> {
+    if let Some(value) = shadow::shadow_property(ctx, doc, node_id, prop) {
+        return Ok(value);
+    }
     match prop {
         "isConnected" => Ok(ScriptValue::Bool(doc.is_connected(node_id))),
+        "clientWidth" | "clientHeight" | "clientTop" | "clientLeft" | "offsetWidth"
+        | "offsetHeight" | "offsetLeft" | "offsetTop" | "scrollWidth" | "scrollHeight"
+            if doc.tag_name(node_id).is_some() =>
+        {
+            Ok(ScriptValue::Number(element_geometry(
+                ctx, doc, node_id, prop,
+            )))
+        }
         // A snapshot of `Attr`-like objects; it is charged to the heap if a script keeps it.
         "attributes" if doc.tag_name(node_id).is_some() => Ok(ScriptValue::Array(
             element_attributes(doc, node_id)
@@ -958,6 +995,7 @@ pub(crate) fn set_element_property(
             ctx.mark_dom_mutated();
             record_attr_mutation(ctx, doc, node_id, "class")?;
         }
+        "__proto__" => ctx.set_node_prototype(node_id, &val)?,
         _ if doc.node(node_id).is_some() => ctx.set_node_script_property(node_id, prop, val)?,
         _ => {}
     }
@@ -1036,6 +1074,9 @@ pub(crate) fn call_element_method(
     args: Vec<ScriptValue>,
 ) -> Result<ScriptValue, LumenError> {
     if let Some(value) = ctx.media_call(doc, node_id, method)? {
+        return Ok(value);
+    }
+    if let Some(value) = shadow::shadow_method(ctx, doc, node_id, method, &args)? {
         return Ok(value);
     }
     match method {
@@ -1364,22 +1405,6 @@ pub(crate) fn call_element_method(
             ctx.mark_dom_mutated();
             Ok(ScriptValue::Element(*old_child))
         }
-        "getRootNode" => {
-            let mut cur = node_id;
-            while let Some(parent) = doc.parent_element(cur) {
-                cur = parent;
-            }
-            if doc.is_connected(node_id) {
-                Ok(make_document_object())
-            } else {
-                Ok(ScriptValue::Element(cur))
-            }
-        }
-        "attachShadow" => {
-            let shadow = doc.create_element("div", &[])?;
-            ctx.register_document_fragment(shadow)?;
-            Ok(ScriptValue::Element(shadow))
-        }
         "dispatchEvent" => Ok(ScriptValue::Bool(true)),
         "focus" | "blur" | "click" | "scrollIntoView" => Ok(ScriptValue::Undefined),
         "matches" | "webkitMatchesSelector" | "msMatchesSelector" | "closest" => {
@@ -1435,7 +1460,14 @@ pub(crate) fn call_element_method(
             ErrorTier::Medium,
             Subsystem::Script,
             "SCRIPT_TYPE_ERROR",
-            format!("unknown element method '{method}'"),
+            format!(
+                "unknown element method '{method}' called on {} {}",
+                doc.tag_name(node_id).map_or_else(
+                    || "a node".to_string(),
+                    |tag| format!("<{}>", tag.to_ascii_lowercase())
+                ),
+                ctx.describe_origin()
+            ),
         )),
     }
 }
@@ -1465,6 +1497,27 @@ pub(crate) fn get_host_object_property(
             "JSON" => Ok(Some(make_json_object())),
             "innerWidth" => Ok(Some(ScriptValue::Number(f64::from(ctx.viewport_size().0)))),
             "innerHeight" => Ok(Some(ScriptValue::Number(f64::from(ctx.viewport_size().1)))),
+            // Lumen renders into the viewport only, so the screen is the size of the viewport.
+            "screen" => {
+                let (width, height) = ctx.viewport_size();
+                let (width, height) = (f64::from(width), f64::from(height));
+                Ok(Some(ScriptValue::Object(
+                    [
+                        ("width", width),
+                        ("height", height),
+                        ("availWidth", width),
+                        ("availHeight", height),
+                        ("availLeft", 0.0),
+                        ("availTop", 0.0),
+                        ("colorDepth", 24.0),
+                        ("pixelDepth", 24.0),
+                    ]
+                    .into_iter()
+                    .map(|(name, value)| (name.to_string(), ScriptValue::Number(value)))
+                    .collect(),
+                )))
+            }
+            "devicePixelRatio" => Ok(Some(ScriptValue::Number(1.0))),
             "URL" => Ok(Some(ScriptValue::Function(ctx.host_fn_ids().url))),
             "URLSearchParams" => Ok(Some(ScriptValue::Function(
                 ctx.host_fn_ids().url_search_params,
@@ -1493,7 +1546,13 @@ pub(crate) fn get_host_object_property(
             ))),
             "fetch" => Ok(Some(ScriptValue::Function(ctx.host_fn_ids().fetch))),
             _ if prop.starts_with("__lumen_") => Ok(Some(ScriptValue::Undefined)),
-            _ => Ok(Some(ctx.global_var(prop).unwrap_or(ScriptValue::Undefined))),
+            // Globals first, then what scripts put on `Object.prototype` (Lumen's
+            // `EventTarget.prototype`), which `window` inherits as in browsers.
+            _ => Ok(Some(
+                ctx.global_var(prop)
+                    .or_else(|| ctx.fn_prototype_raw_property(ctx.host_fn_ids().object, prop))
+                    .unwrap_or(ScriptValue::Undefined),
+            )),
         },
         "math" => Ok(ctx.math_method(prop)),
         "json" => Ok(match prop {
@@ -2348,6 +2407,9 @@ pub(crate) const ELEMENT_PROTOTYPE_METHODS: &[&str] = &[
     "getElementsByClassName",
     "replaceChild",
     "getRootNode",
+    "attachShadow",
+    "assignedNodes",
+    "assignedElements",
     "dispatchEvent",
     "focus",
     "blur",
@@ -2940,21 +3002,27 @@ pub(crate) fn parse_json_value(
         bytes: input.as_bytes(),
         pos: 0,
     };
-    let val = parser.parse_value(ctx, 0)?;
-    parser.skip_ws();
-    if parser.pos != parser.bytes.len() {
-        return Err(record(
-            ErrorTier::Medium,
-            Subsystem::Script,
-            "JSON_SYNTAX_ERROR",
-            format!(
-                "unexpected trailing tokens in JSON input at byte {} of {}",
-                parser.pos,
-                parser.bytes.len()
-            ),
-        ));
-    }
-    Ok(val)
+    let parsed = parser.parse_value(ctx, 0).and_then(|val| {
+        parser.skip_ws();
+        if parser.pos == parser.bytes.len() {
+            Ok(val)
+        } else {
+            Err(parser.syntax_err("unexpected trailing tokens in JSON input"))
+        }
+    });
+    // Syntax errors are recorded here, with the script code that called `JSON.parse`.
+    parsed.map_err(|err| {
+        if err.code == "JSON_SYNTAX_ERROR" {
+            record(
+                err.tier,
+                err.subsystem,
+                err.code,
+                format!("{} {}", err.message, ctx.describe_origin()),
+            )
+        } else {
+            err
+        }
+    })
 }
 
 struct JsonParser<'a> {
@@ -2974,7 +3042,7 @@ impl<'a> JsonParser<'a> {
 
     /// Says where parsing stopped, never what the input contains.
     fn syntax_err(&self, msg: &str) -> LumenError {
-        record(
+        LumenError::new(
             ErrorTier::Medium,
             Subsystem::Script,
             "JSON_SYNTAX_ERROR",
@@ -3166,16 +3234,12 @@ impl<'a> JsonParser<'a> {
                             self.pos += 4;
                             char::from_u32(code).unwrap_or('\u{FFFD}')
                         }
-                        _ => {
-                            return Err(self.syntax_err("invalid escape sequence in JSON string"))
-                        }
+                        _ => return Err(self.syntax_err("invalid escape sequence in JSON string")),
                     };
                     out.push(decoded);
                 }
                 c if c.is_control() => {
-                    return Err(self.syntax_err(
-                        "unescaped control character in JSON string",
-                    ));
+                    return Err(self.syntax_err("unescaped control character in JSON string"));
                 }
                 c => out.push(c),
             }
@@ -4489,8 +4553,14 @@ pub(crate) fn build_mutation_record_object(rec: QueuedMutationRecord) -> ScriptV
         ),
         ("target".to_string(), ScriptValue::Element(rec.target)),
         ("attributeName".to_string(), attr_name),
-        ("addedNodes".to_string(), ScriptValue::Array(JsArray::from(added))),
-        ("removedNodes".to_string(), ScriptValue::Array(JsArray::from(removed))),
+        (
+            "addedNodes".to_string(),
+            ScriptValue::Array(JsArray::from(added)),
+        ),
+        (
+            "removedNodes".to_string(),
+            ScriptValue::Array(JsArray::from(removed)),
+        ),
     ])
 }
 

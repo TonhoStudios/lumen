@@ -9,6 +9,10 @@ use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 
 use crate::interner::{Atom, StringInterner};
 
+mod shadow;
+
+pub use shadow::SHADOW_ROOT_TAG;
+
 /// 2D RGBA8 pixel backing store and minimal drawing state for an HTML `<canvas>` element.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CanvasSurface {
@@ -430,6 +434,10 @@ pub struct Document {
     root: NodeId,
     canvases: HashMap<NodeId, CanvasSurface>,
     layout_rects: HashMap<NodeId, (f32, f32, f32, f32)>,
+    /// Shadow root attached to each host element.
+    shadow_roots: HashMap<NodeId, NodeId>,
+    /// Host of each shadow root.
+    shadow_hosts: HashMap<NodeId, NodeId>,
 }
 
 impl Document {
@@ -454,6 +462,8 @@ impl Document {
             root,
             canvases: HashMap::new(),
             layout_rects: HashMap::new(),
+            shadow_roots: HashMap::new(),
+            shadow_hosts: HashMap::new(),
         }
     }
 
@@ -488,11 +498,6 @@ impl Document {
         std::iter::successors(Some(node), |id| self.node(*id).and_then(|n| n.parent))
             .take(self.node_count())
             .any(|id| id == ancestor)
-    }
-
-    /// Whether a node is currently attached to the document tree.
-    pub fn is_connected(&self, node: NodeId) -> bool {
-        self.contains(self.root(), node)
     }
 
     /// Allocates an unattached element node, normalizing `tag` and attribute names to ASCII lowercase.
@@ -913,8 +918,13 @@ impl Document {
     /// references in document order.
     #[must_use]
     pub fn collect_stylesheet_sources(&self) -> Vec<StylesheetSource> {
+        self.stylesheet_sources_below(self.root)
+    }
+
+    /// Inline `<style>` blocks and stylesheet links below `root` (not entering shadow trees).
+    fn stylesheet_sources_below(&self, root: NodeId) -> Vec<StylesheetSource> {
         let mut sources = Vec::new();
-        for id in self.descendants(self.root) {
+        for id in self.descendants(root) {
             let Some(Node {
                 kind: NodeKind::Element(data),
                 ..

@@ -122,6 +122,12 @@ Todo erro em tempo de execução, violação de limite, degradação de subsiste
 
 Quando um script do documento retorna um erro, o aviso de renderização e um registro adicional no log identificam o script pela posição entre os scripts executáveis do documento, a partir de 1. Scripts externos também recebem um identificador calculado a partir de `src` sem a consulta ou o fragmento. O diagnóstico não inclui a URL nem o código-fonte do script. Em falhas de busca de métodos em objetos, ele inclui a categoria do receptor e os tipos dos valores encontrados nas buscas em propriedades do motor, do protótipo e do objeto.
 
+Um `TypeError` de script gerado pelo motor diz o que falhou e onde. Ler uma propriedade de `null` ou `undefined` informa a propriedade e a expressão que era nula (`a.b.c`; chaves calculadas são omitidas), e todo erro desse tipo informa a posição em bytes do corpo da função em execução e o nome do script a que ela pertence (`inline script #3`, ou `external script #40 (source …)` com o mesmo identificador de origem dos outros registros de script, nunca a URL), com até duas funções que a chamaram, ou diz que aconteceu no nível de cima de um script. Os erros "unknown element method", "unknown array method" e de sintaxe JSON dão a mesma localização; erros de JSON nunca citam a entrada. Nomes de propriedades são cortados em 64 caracteres. Esses erros são gravados quando surgem, mesmo que a página os capture.
+
+O `XMLHttpRequest` do Lumen não envia pedidos. Cada pedido que uma página abre grava um registro `SCRIPT_XHR_NOT_SENT` com o método e a origem e o caminho da URL; a query string e o fragmento ficam de fora, porque podem conter chaves ou dados pessoais. Uma URL `data:` passada para `fetch` é limitada por `max_http_body_bytes` em vez de `max_url_bytes`, porque leva o corpo junto.
+
+Quando um script lê um membro padrão do DOM que o Lumen não oferece (em um elemento ou em `Element.prototype`/`HTMLElement.prototype`), um registro `SCRIPT_UNSUPPORTED_DOM_MEMBER` é gravado uma vez por membro e contexto de script. A página recebe `undefined`, e bibliotecas costumam passar a usar um polyfill quando isso acontece, então esse registro aponta a causa de falhas posteriores. Membros que a própria página gravou no elemento e fragmentos de documento nunca são informados.
+
 ### Níveis de Severidade e Arquivos
 
 | `ErrorTier` | Arquivo de Log | Falhas Esperadas |
@@ -129,7 +135,7 @@ Quando um script do documento retorna um erro, o aviso de renderização e um re
 | `Critical` | `critical.jsonl` | Quedas de processo, panics não tratados (`install_panic_hook`), falhas de inicialização de sandbox/IPC, falhas de inicialização de GPU/janela (`window`), erros irrecuperáveis de inicialização |
 | `High` | `high.jsonl` | Falhas centrais de pipeline: quadros IPC corrompidos ou acima do limite (`ipc`), falha de recuperação de queda de processo de conteúdo, violações de política de certificado TLS ou de origem (`net`), violações críticas de limite de recurso |
 | `Medium` | `medium.jsonl` | Degradação recuperável de subsistema: HTML/CSS/fonte/imagem malformado rejeitado pelos limites (`image`), rejeições de sintaxe, runtime ou orçamento de script (`script`), degradação de apresentação/eventos de janela (`window`), timeout HTTP, teto de redirecionamentos ou rejeição por orçamento de cabeçalho/corpo (`net`), fallback não fatal de renderização |
-| `Low` | `low.jsonl` | Eventos menores não críticos: propriedades ou regras CSS desconhecidas ignoradas, falha em metadados opcionais, falha silenciosa em verificação em segundo plano |
+| `Low` | `low.jsonl` | Eventos menores não críticos: propriedades ou regras CSS desconhecidas ignoradas, membros padrão do DOM lidos por um script e ausentes no Lumen, pedidos `XMLHttpRequest` que não foram enviados, scripts externos pulados, falha em metadados opcionais, falha silenciosa em verificação em segundo plano |
 
 ### Locais de Armazenamento (`default_log_dir`)
 

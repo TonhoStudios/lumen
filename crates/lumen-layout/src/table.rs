@@ -88,7 +88,7 @@ fn gather_table_plan(
     let mut out_of_flow: Vec<NodeId> = Vec::new();
     let mut implicit_cells: Vec<NodeId> = Vec::new();
 
-    for child_id in ctx.doc.children(table_id) {
+    for child_id in ctx.doc.flat_children(table_id) {
         if !budget.try_step() {
             break;
         }
@@ -190,7 +190,7 @@ fn collect_group_rows(
     budget: &mut BudgetTracker,
 ) {
     let mut implicit_cells = Vec::new();
-    for child_id in ctx.doc.children(group_id) {
+    for child_id in ctx.doc.flat_children(group_id) {
         if !budget.try_step() {
             break;
         }
@@ -225,7 +225,7 @@ fn collect_row_cells(
     budget: &mut BudgetTracker,
 ) -> Vec<NodeId> {
     let mut cells = Vec::new();
-    for child_id in ctx.doc.children(row_id) {
+    for child_id in ctx.doc.flat_children(row_id) {
         if !budget.try_step() {
             break;
         }

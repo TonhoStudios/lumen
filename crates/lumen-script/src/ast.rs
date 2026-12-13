@@ -52,6 +52,8 @@ pub(crate) struct ClassMethod {
     pub(crate) params: Vec<String>,
     pub(crate) body: std::sync::Arc<[Stmt]>,
     pub(crate) is_async: bool,
+    /// Byte offset of the body in its script, for error messages.
+    pub(crate) offset: usize,
 }
 
 /// Element inside an array literal (`[a, ...b]`).
@@ -105,6 +107,8 @@ pub(crate) enum Stmt {
         params: Vec<String>,
         body: std::sync::Arc<[Stmt]>,
         is_async: bool,
+        /// Byte offset of the body in its script, for error messages.
+        offset: usize,
     },
     ClassDecl {
         name: String,
@@ -338,9 +342,13 @@ pub(crate) enum Expr {
     Array(Vec<ArrayItem>),
     Object(Vec<ObjectProp>),
     Function {
+        /// The name of a named function expression, bound to the function inside its body.
+        name: Option<String>,
         params: Vec<String>,
         body: std::sync::Arc<[Stmt]>,
         is_async: bool,
+        /// Byte offset of the body in its script, for error messages.
+        offset: usize,
     },
     Class {
         name: Option<String>,

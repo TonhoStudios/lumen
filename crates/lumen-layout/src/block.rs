@@ -69,7 +69,7 @@ pub(crate) fn build_root_layout(
     tree: &mut InternalTree,
     budget: &mut BudgetTracker,
 ) {
-    let raw_children = ctx.doc.children(ctx.doc.root());
+    let raw_children = ctx.doc.flat_children(ctx.doc.root());
     let mut visible_children = Vec::new();
     for child_id in raw_children {
         if !budget.try_step() {
@@ -505,7 +505,7 @@ pub(crate) fn measure_node_intrinsic_widths(
         };
     }
 
-    let children = ctx.doc.children(node_id);
+    let children = ctx.doc.flat_children(node_id);
     let runs = partition_block_children(ctx, Some(node_id), &children, budget);
     let mut min_content = 0.0_f32;
     let mut max_content = 0.0_f32;
@@ -735,7 +735,7 @@ pub(crate) fn measure_node_border_height_at_border_width(
         return ch + v_pad_border;
     }
 
-    let children = ctx.doc.children(node_id);
+    let children = ctx.doc.flat_children(node_id);
     let runs = partition_block_children(ctx, Some(node_id), &children, budget);
     let mut cursor_y = 0.0_f32;
     let mut pending_margin: Option<f32> = None;
@@ -930,7 +930,7 @@ pub(crate) fn layout_box_commit_at_position(
             budget,
         )?;
 
-        let raw_children = ctx.doc.children(node_id);
+        let raw_children = ctx.doc.flat_children(node_id);
         let (children_indices, contents, natural_h) = layout_block_children_commit(
             ctx,
             Some(node_id),
