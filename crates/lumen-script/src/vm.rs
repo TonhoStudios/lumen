@@ -347,6 +347,8 @@ enum HostBuiltin {
     /// Static methods on `Object` (`Object.defineProperties`, `Object.create`, `Object.assign`, …)
     /// exposed as first-class function values.
     ObjectStaticMethod(&'static str),
+    /// `Reflect.apply`, `Reflect.construct` and the other `Reflect` methods.
+    ReflectMethod(&'static str),
     NumberStaticMethod(&'static str),
     ArrayStaticMethod(&'static str),
     ArrayMethod(&'static str),
@@ -438,6 +440,8 @@ pub(crate) struct HostFnIds {
     pub(crate) string: usize,
     pub(crate) function: usize,
     pub(crate) object: usize,
+    /// `EventTarget`: the prototype parent of `Node`, `Window` and `AbortSignal`.
+    pub(crate) event_target: usize,
     element: usize,
     html_element: usize,
     node: usize,
@@ -523,6 +527,7 @@ pub struct ScriptContext {
     functions: Vec<CallableFn>,
     host_fns: HostFnIds,
     math_methods: HashMap<&'static str, usize>,
+    reflect_methods: HashMap<&'static str, usize>,
     computed_styles: crate::computed_style::ComputedStyles,
     node_methods: HashMap<&'static str, usize>,
     /// Extra element/document methods exposed as function values on DOM prototypes.
@@ -597,6 +602,8 @@ pub struct ScriptContext {
     /// The content fragments of `template_contents`, to find what lies inside one.
     pub(crate) template_content_roots: HashSet<NodeId>,
     custom_elements: HashMap<String, ScriptValue>,
+    /// The name each custom element constructor was defined under, for `new Class()`.
+    custom_element_names: HashMap<usize, String>,
     upgraded: HashMap<NodeId, elements::Upgrade>,
     pending_elements: Vec<(NodeId, bool)>,
     /// Attribute reactions of custom elements: see `vm::elements`.
@@ -607,6 +614,10 @@ pub struct ScriptContext {
     fn_prototypes: HashMap<usize, ObjectProperties>,
     /// Live `[[Prototype]]` parent links between function prototypes (from `Object.create(Base.prototype)`).
     fn_prototype_parents: HashMap<usize, usize>,
+    /// Functions whose `prototype` was set to a host constructor's prototype object
+    /// (`w.prototype = HTMLElement.prototype`): both then share that one object.
+    /// Prototypes taken from script functions are still copied.
+    fn_prototype_aliases: HashMap<usize, usize>,
     /// Interface objects from `vm::interfaces` that descend from `Node`.
     node_interfaces: HashSet<usize>,
     /// Body offsets of the script functions running now, innermost last.
@@ -662,6 +673,7 @@ mod interfaces;
 mod intl;
 pub(crate) mod media;
 mod readiness;
+mod reflect;
 mod request;
 mod stack_guard;
 mod string_replace;
@@ -702,6 +714,7 @@ impl ScriptContext {
             string: reg_host(HostBuiltin::GlobalFn("String")),
             function: reg_host(HostBuiltin::Object),
             object: reg_host(HostBuiltin::Object),
+            event_target: reg_host(HostBuiltin::Object),
             element: reg_host(HostBuiltin::Object),
             html_element: reg_host(HostBuiltin::Object),
             node: reg_host(HostBuiltin::Object),
@@ -721,6 +734,10 @@ impl ScriptContext {
         let math_methods = MATH_METHODS
             .iter()
             .map(|&name| (name, reg_host(HostBuiltin::MathMethod(name))))
+            .collect();
+        let reflect_methods = reflect::REFLECT_METHODS
+            .iter()
+            .map(|&name| (name, reg_host(HostBuiltin::ReflectMethod(name))))
             .collect();
         let node_methods = ["appendChild", "insertBefore", "removeChild", "contains"]
             .into_iter()
@@ -859,6 +876,7 @@ impl ScriptContext {
         globals.insert("history".to_string(), make_history_object());
         globals.insert("console".to_string(), make_console_object());
         globals.insert("Math".to_string(), make_math_object());
+        globals.insert("Reflect".to_string(), crate::dom_api::make_reflect_object());
         globals.insert(
             "isNaN".to_owned(),
             ScriptValue::Function(reg_host(HostBuiltin::IsNaN)),
@@ -944,13 +962,14 @@ impl ScriptContext {
             ("Element", host_fns.element),
             ("Node", host_fns.node),
             ("HTMLElement", host_fns.html_element),
-            ("EventTarget", host_fns.object),
+            ("EventTarget", host_fns.event_target),
         ] {
             globals.insert(name.to_string(), ScriptValue::Function(id));
         }
         let mut host_fn_names: HashMap<usize, &'static str> = HashMap::new();
         for (name, id) in [
             ("Object", host_fns.object),
+            ("EventTarget", host_fns.event_target),
             ("Array", host_fns.array),
             ("Symbol", host_fns.symbol),
             ("Map", host_fns.map),
@@ -1157,6 +1176,7 @@ impl ScriptContext {
             functions,
             host_fns,
             math_methods,
+            reflect_methods,
             computed_styles: crate::computed_style::ComputedStyles::default(),
             node_methods,
             dom_methods,
@@ -1218,13 +1238,16 @@ impl ScriptContext {
             template_contents: HashMap::new(),
             template_content_roots: HashSet::new(),
             custom_elements: HashMap::new(),
+            custom_element_names: HashMap::new(),
             upgraded: HashMap::new(),
             pending_elements: Vec::new(),
             attribute_reactions: elements::AttributeReactions::default(),
             pending_definitions: HashMap::new(),
             host_fn_names,
             fn_prototypes: HashMap::from([(host_fns.node, node_type_constants())]),
+            fn_prototype_aliases: HashMap::new(),
             fn_prototype_parents: [
+                (host_fns.node, host_fns.event_target),
                 (host_fns.html_element, host_fns.element),
                 (host_fns.element, host_fns.node),
                 (host_fns.document_fragment, host_fns.node),
@@ -1889,6 +1912,13 @@ impl ScriptContext {
             .map(ScriptValue::Function)
     }
 
+    pub(crate) fn reflect_method(&self, name: &str) -> Option<ScriptValue> {
+        self.reflect_methods
+            .get(name)
+            .copied()
+            .map(ScriptValue::Function)
+    }
+
     pub(crate) fn math_method(&self, name: &str) -> Option<ScriptValue> {
         self.math_methods
             .get(name)
@@ -2079,7 +2109,11 @@ impl ScriptContext {
 
     /// `node instanceof fid`: walks the prototype chain of the node's class.
     fn node_is_instance_of(&self, doc: &Document, node: NodeId, fid: usize) -> bool {
-        if fid == self.host_fns.object || fid == self.host_fns.node {
+        let fid = self.prototype_owner(fid);
+        if fid == self.host_fns.object
+            || fid == self.host_fns.node
+            || fid == self.host_fns.event_target
+        {
             return true;
         }
         let mut class = Some(self.node_class(doc, node));
@@ -2452,6 +2486,21 @@ impl ScriptContext {
                 };
                 (parent_fn_id, properties)
             });
+            let shared = match &value {
+                ScriptValue::Object(pairs)
+                    if pairs.len() == 2 && host_object_tag(pairs) == Some("fn_prototype") =>
+                {
+                    host_usize_field(pairs, "__lumen_fn_id")
+                        .map(|source| self.prototype_owner(source))
+                        .filter(|&source| source != id && self.host_fn_names.contains_key(&source))
+                }
+                _ => None,
+            };
+            if let Some(source) = shared {
+                self.fn_prototype_aliases.insert(id, source);
+                return Ok(());
+            }
+            self.fn_prototype_aliases.remove(&id);
             if let Some((parent_fn_id, properties)) = extracted {
                 if let Some(parent_id) = parent_fn_id {
                     if parent_id != id {
@@ -2479,12 +2528,25 @@ impl ScriptContext {
         Ok(())
     }
 
+    /// The function whose prototype object `fn_id.prototype` is: itself, or the function
+    /// whose prototype was assigned to it.
+    pub(crate) fn prototype_owner(&self, fn_id: usize) -> usize {
+        let mut owner = fn_id;
+        for _ in 0..8 {
+            match self.fn_prototype_aliases.get(&owner) {
+                Some(&next) if next != owner => owner = next,
+                _ => break,
+            }
+        }
+        owner
+    }
+
     pub(crate) fn fn_prototype_raw_property(
         &self,
         fn_id: usize,
         prop: &str,
     ) -> Option<ScriptValue> {
-        let mut cur = fn_id;
+        let mut cur = self.prototype_owner(fn_id);
         for _ in 0..=self.limits.max_script_call_depth {
             if let Some(val) = self.fn_prototypes.get(&cur).and_then(|entries| {
                 entries
@@ -2562,8 +2624,8 @@ impl ScriptContext {
                 _ => None,
             }
         };
-        // Nodes end their chain at `Object.prototype` (which is `EventTarget.prototype` in
-        // Lumen), where polyfills such as ShadyDOM install their event methods.
+        // Nodes end their chain at `EventTarget.prototype` (where polyfills such as ShadyDOM
+        // install their event methods) and then `Object.prototype`.
         prototype
             .and_then(|id| self.fn_prototype_raw_property(id, prop))
             .or_else(|| self.fn_prototype_raw_property(self.host_fns.node, prop))
@@ -2683,11 +2745,10 @@ impl ScriptContext {
         if !matches!(self.functions.get(fn_id), Some(CallableFn::Host(_))) {
             return false;
         }
-        let method = if fn_id == self.host_fns.object {
-            // `EventTarget` shares `Object`'s prototype in Lumen.
+        let method = if fn_id == self.host_fns.event_target {
             match key {
                 "addEventListener" | "removeEventListener" | "dispatchEvent" => {
-                    self.native_node_method(key)
+                    self.native_element_method(key)
                 }
                 _ => None,
             }
@@ -2732,6 +2793,16 @@ impl ScriptContext {
                 .copied()
                 .map(ScriptValue::Function)
             {
+                return native;
+            }
+        }
+        if fn_id == self.host_fns.event_target
+            && matches!(
+                prop,
+                "addEventListener" | "removeEventListener" | "dispatchEvent"
+            )
+        {
+            if let Some(native) = self.native_element_method(prop) {
                 return native;
             }
         }
@@ -2780,6 +2851,7 @@ impl ScriptContext {
         val: ScriptValue,
     ) -> Result<(), LumenError> {
         self.alloc_heap(prop.len().saturating_add(estimate_value_bytes(&val)))?;
+        let fn_id = self.prototype_owner(fn_id);
         let entries = self.fn_prototypes.entry(fn_id).or_default();
         let replaced = if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| k == &prop) {
             Some(std::mem::replace(slot, val))
@@ -3056,6 +3128,40 @@ impl ScriptContext {
 
     pub(crate) fn script_event_state(&self, ev_id: usize) -> Option<&ScriptEventState> {
         self.script_events.get(ev_id)
+    }
+
+    /// `initEvent` / `initCustomEvent`: sets up an event made by `document.createEvent`.
+    /// Like browsers, it does nothing to an event that is being dispatched.
+    pub(crate) fn init_script_event(
+        &mut self,
+        ev_id: usize,
+        event_type: String,
+        bubbles: bool,
+        cancelable: bool,
+        detail: Option<ScriptValue>,
+    ) -> Result<(), LumenError> {
+        let Some(ev) = self.script_events.get(ev_id) else {
+            return Ok(());
+        };
+        if ev.current_target.is_some() {
+            return Ok(());
+        }
+        self.alloc_heap(
+            event_type
+                .len()
+                .saturating_add(detail.as_ref().map_or(0, estimate_value_bytes)),
+        )?;
+        if let Some(ev) = self.script_events.get_mut(ev_id) {
+            ev.event_type = event_type;
+            ev.bubbles = bubbles;
+            ev.cancelable = cancelable;
+            ev.default_prevented = false;
+            ev.propagation_stopped = false;
+            if detail.is_some() {
+                ev.detail = detail;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn prevent_script_event_default(&mut self, ev_id: usize) {
@@ -4045,7 +4151,7 @@ impl ScriptContext {
                 ErrorTier::Medium,
                 Subsystem::Script,
                 violation.kind.as_str(),
-                violation.to_string(),
+                format!("{violation} {}", self.describe_origin()),
             ));
         }
         Ok(())
@@ -5576,7 +5682,9 @@ impl ScriptContext {
                     }
                     (ScriptValue::Element(_), ScriptValue::Function(fid)) => {
                         // Expr::Binary answers with the node's prototype chain before this.
-                        *fid == self.host_fns.node || *fid == self.host_fns.object
+                        *fid == self.host_fns.node
+                            || *fid == self.host_fns.object
+                            || *fid == self.host_fns.event_target
                     }
                     (ScriptValue::Function(_), ScriptValue::Function(fid)) => {
                         *fid == self.host_fns.function || *fid == self.host_fns.object
@@ -5593,7 +5701,12 @@ impl ScriptContext {
                     }
                     (ScriptValue::ObjectRef(_), ScriptValue::Function(_)) => false,
                     (ScriptValue::Object(pairs), ScriptValue::Function(fid)) => {
-                        if *fid == self.host_fns.regexp {
+                        if *fid == self.host_fns.event_target {
+                            matches!(
+                                host_object_tag(pairs),
+                                Some("window" | "document" | "abort_signal" | "media_query_list")
+                            )
+                        } else if *fid == self.host_fns.regexp {
                             host_object_tag(pairs) == Some("regexp")
                         } else if *fid == self.host_fns.date {
                             host_object_tag(pairs) == Some("date")
@@ -6108,7 +6221,7 @@ impl ScriptContext {
                 _ => Ok(ScriptValue::Undefined),
             },
             ScriptValue::Function(fn_id) => match prop {
-                "prototype" => Ok(make_fn_prototype_object(*fn_id)),
+                "prototype" => Ok(make_fn_prototype_object(self.prototype_owner(*fn_id))),
                 "length" => Ok(ScriptValue::Number(0.0)),
                 "name" => Ok(ScriptValue::String(
                     self.host_fn_names
@@ -7251,32 +7364,6 @@ impl ScriptContext {
                         _ => Ok((ScriptValue::Undefined, None)),
                     };
                 }
-                if host_object_tag(&pairs) == Some("legacy_event") {
-                    return match method {
-                        "initEvent" | "initCustomEvent" => {
-                            let ev_type = args
-                                .first()
-                                .map(ScriptValue::to_js_string)
-                                .unwrap_or_default();
-                            let bubbles = args.get(1).is_some_and(ScriptValue::is_truthy);
-                            let cancelable = args.get(2).is_some_and(ScriptValue::is_truthy);
-                            let mut next = pairs;
-                            for (k, v) in &mut next {
-                                match k.as_str() {
-                                    "type" => *v = ScriptValue::String(ev_type.clone()),
-                                    "bubbles" => *v = ScriptValue::Bool(bubbles),
-                                    "cancelable" => *v = ScriptValue::Bool(cancelable),
-                                    _ => {}
-                                }
-                            }
-                            Ok((ScriptValue::Undefined, Some(ScriptValue::Object(next))))
-                        }
-                        "preventDefault" | "stopPropagation" | "stopImmediatePropagation" => {
-                            Ok((ScriptValue::Undefined, None))
-                        }
-                        _ => Ok((ScriptValue::Undefined, None)),
-                    };
-                }
                 if host_object_tag(&pairs) == Some("custom_elements") {
                     return match method {
                         "define" => {
@@ -7307,6 +7394,11 @@ impl ScriptContext {
                                     let pending = self.pending_definitions.remove(&name);
                                     self.alloc_heap(name.len().saturating_add(32))?;
                                     self.custom_elements.insert(name.clone(), ctor.clone());
+                                    if let ScriptValue::Function(class) = ctor {
+                                        self.custom_element_names
+                                            .entry(class)
+                                            .or_insert_with(|| name.clone());
+                                    }
                                     for id in doc.elements_by_tag_name(&name) {
                                         self.step_fuel(fuel)?;
                                         self.react_element(doc, id, false, fuel, call_depth)?;
@@ -7390,6 +7482,18 @@ impl ScriptContext {
                         "getAllResponseHeaders" => Ok((ScriptValue::String(String::new()), None)),
                         _ => Ok((ScriptValue::Undefined, None)),
                     };
+                }
+                if method == "dispatchEvent" && dispatches_at_document_root(&pairs) {
+                    let root = doc.root();
+                    let res = self.dispatch_script_event(
+                        doc,
+                        root,
+                        &args,
+                        fuel,
+                        call_depth,
+                        event_state,
+                    )?;
+                    return Ok((res, None));
                 }
                 let mut args = args;
                 if method == "stringify" && host_object_tag(&pairs) == Some("json") {
@@ -8057,6 +8161,9 @@ impl ScriptContext {
                             event_state,
                         )
                         .map(|(value, _)| value),
+                    HostBuiltin::ReflectMethod(name) => {
+                        self.call_reflect_method(doc, name, args, fuel, next_depth, event_state)
+                    }
                     HostBuiltin::ObjectStaticMethod(name) => self
                         .call_builtin_method(
                             doc,
@@ -8107,6 +8214,31 @@ impl ScriptContext {
                     }
                     HostBuiltin::DomMethod(name) => {
                         let value = match this_val {
+                            // `EventTarget.prototype.dispatchEvent.call(window, event)`.
+                            Some(ScriptValue::Object(pairs))
+                                if name == "dispatchEvent"
+                                    && dispatches_at_document_root(&pairs) =>
+                            {
+                                let root = doc.root();
+                                return self.dispatch_script_event(
+                                    doc,
+                                    root,
+                                    &args,
+                                    fuel,
+                                    call_depth,
+                                    event_state,
+                                );
+                            }
+                            Some(ScriptValue::Element(node)) if name == "dispatchEvent" => {
+                                return self.dispatch_script_event(
+                                    doc,
+                                    node,
+                                    &args,
+                                    fuel,
+                                    call_depth,
+                                    event_state,
+                                );
+                            }
                             Some(ScriptValue::Object(pairs))
                                 if host_object_tag(&pairs) == Some("document")
                                     && crate::dom_api::DOCUMENT_PROTOTYPE_METHODS
@@ -8122,6 +8254,19 @@ impl ScriptContext {
                             }
                             Some(ScriptValue::Element(node)) => {
                                 call_element_method(self, doc, node, name, args)?
+                            }
+                            // `EventTarget.prototype.addEventListener.call(window, ...)`.
+                            Some(ScriptValue::Object(pairs))
+                                if matches!(
+                                    name,
+                                    "addEventListener" | "removeEventListener" | "dispatchEvent"
+                                ) && matches!(
+                                    host_object_tag(&pairs),
+                                    Some("window" | "abort_signal" | "media_query_list")
+                                ) =>
+                            {
+                                call_host_object_method(self, doc, &pairs, name, args, event_state)?
+                                    .unwrap_or(ScriptValue::Undefined)
                             }
                             other => {
                                 let receiver = match &other {
@@ -8806,6 +8951,12 @@ impl ScriptContext {
             ScriptValue::ObjectRef(id) => self.set_plain_property(*id, key, value)?,
             ScriptValue::Object(pairs) if host_object_tag(pairs) == Some("instance") => {
                 set_host_object_property(self, doc, pairs, key, value)?;
+            }
+            ScriptValue::Object(pairs)
+                if host_object_tag(pairs) == Some("document")
+                    && !crate::dom_api::is_inert_document(pairs) =>
+            {
+                self.set_document_own_property(doc, key, value)?;
             }
             ScriptValue::Object(pairs) => {
                 if let Some((_, slot)) = pairs.iter_mut().find(|(name, _)| name == key) {
@@ -9980,6 +10131,22 @@ impl ScriptContext {
                 format!("new target {label} is not a constructor"),
             )));
         };
+        self.construct_function(doc, fn_id, arg_vals, fuel, call_depth, event_state)
+    }
+
+    /// Runs `new` on the function `fn_id` with arguments already evaluated.
+    fn construct_function(
+        &mut self,
+        doc: &mut Document,
+        fn_id: usize,
+        arg_vals: Vec<ScriptValue>,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        if let Some(name) = self.custom_element_names.get(&fn_id).cloned() {
+            return self.construct_custom_element(doc, fn_id, &name, arg_vals, fuel, call_depth);
+        }
         // "new" ignores bound this values and prepends arguments from the
         // innermost binding first. Walk the chain without native recursion.
         let mut target_id = fn_id;
@@ -10321,30 +10488,31 @@ impl ScriptContext {
         call_depth: usize,
         mut event_state: Option<&mut EventRuntimeState>,
     ) -> Result<ScriptValue, EvalAbort> {
-        let Some(ev_val) = args.first() else {
-            return Err(EvalAbort::Lumen(record(
-                ErrorTier::Medium,
-                Subsystem::Script,
-                "SCRIPT_TYPE_ERROR",
-                "dispatchEvent expects an Event argument",
-            )));
+        let ev_pairs = match args.first() {
+            Some(ScriptValue::Object(pairs)) if host_object_tag(pairs) == Some("script_event") => {
+                pairs
+            }
+            other => {
+                let given = match other {
+                    None => "nothing".to_string(),
+                    Some(ScriptValue::Object(pairs)) => host_object_tag(pairs).map_or_else(
+                        || "a plain object".to_string(),
+                        |tag| format!("a {tag} host object"),
+                    ),
+                    Some(ScriptValue::ObjectRef(_)) => "a script object".to_string(),
+                    Some(value) => format!("a value of type {}", value.type_of()),
+                };
+                return Err(EvalAbort::Lumen(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_TYPE_ERROR",
+                    format!(
+                        "dispatchEvent argument must be an Event object, got {given} {}",
+                        self.describe_origin()
+                    ),
+                )));
+            }
         };
-        let ScriptValue::Object(ev_pairs) = ev_val else {
-            return Err(EvalAbort::Lumen(record(
-                ErrorTier::Medium,
-                Subsystem::Script,
-                "SCRIPT_TYPE_ERROR",
-                "dispatchEvent argument must be an Event object",
-            )));
-        };
-        if host_object_tag(ev_pairs) != Some("script_event") {
-            return Err(EvalAbort::Lumen(record(
-                ErrorTier::Medium,
-                Subsystem::Script,
-                "SCRIPT_TYPE_ERROR",
-                "dispatchEvent argument must be an Event object",
-            )));
-        }
         let Some(ev_id) = host_usize_field(ev_pairs, "__lumen_event_id") else {
             return Err(EvalAbort::Lumen(record(
                 ErrorTier::Medium,
@@ -10936,6 +11104,16 @@ fn extract_regexp_parts(pairs: &[(String, ScriptValue)]) -> (String, String) {
         .map(|(_, v)| v.to_js_string())
         .unwrap_or_default();
     (pat, flags)
+}
+
+/// Whether `dispatchEvent` on this host object reaches the listeners `window` and the live
+/// `document` keep on the document root.
+fn dispatches_at_document_root(pairs: &[(String, ScriptValue)]) -> bool {
+    match host_object_tag(pairs) {
+        Some("window") => true,
+        Some("document") => !crate::dom_api::is_inert_document(pairs),
+        _ => false,
+    }
 }
 
 fn make_fn_prototype_object(fn_id: usize) -> ScriptValue {

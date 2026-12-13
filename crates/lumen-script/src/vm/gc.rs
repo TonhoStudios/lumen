@@ -317,6 +317,7 @@ impl ScriptContext {
             functions,
             host_fns: _,
             math_methods: _,
+            reflect_methods: _,
             computed_styles: _,
             node_methods: _,
             dom_methods: _,
@@ -380,6 +381,8 @@ impl ScriptContext {
             template_contents: _,
             template_content_roots: _,
             custom_elements,
+            // Its keys are constructors `custom_elements` already keeps.
+            custom_element_names: _,
             upgraded,
             pending_elements,
             attribute_reactions,
@@ -387,6 +390,7 @@ impl ScriptContext {
             host_fn_names: _,
             fn_prototypes: _,
             fn_prototype_parents: _,
+            fn_prototype_aliases: _,
             node_interfaces,
             active_origins: _,
             script_names: _,
@@ -763,6 +767,9 @@ impl ScriptContext {
         if let Some(parent) = self.fn_prototype_parents.get(&id) {
             marker.function(*parent);
         }
+        if let Some(owner) = self.fn_prototype_aliases.get(&id) {
+            marker.function(*owner);
+        }
         if let Some(parent) = self.function_parents.get(&id) {
             marker.function(*parent);
         }
@@ -786,6 +793,7 @@ impl ScriptContext {
             self.fn_prototypes.remove(&id);
             self.function_getters.remove(&id);
             self.fn_prototype_parents.remove(&id);
+            self.fn_prototype_aliases.remove(&id);
             self.function_parents.remove(&id);
             stats.functions_freed += 1;
         }

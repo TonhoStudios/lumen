@@ -133,6 +133,9 @@ impl ScriptContext {
                     .and_then(|id| self.fn_prototype_raw_property(id, key)),
                 Some("instance") => host_usize_field(pairs, "__lumen_instance_id")
                     .map(|id| self.instance_property(id, key)),
+                Some("document") if !crate::dom_api::is_inert_document(pairs) => {
+                    self.document_own_property(doc, key)
+                }
                 Some(_) => None,
                 None => pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()),
             },
@@ -259,13 +262,12 @@ impl ScriptContext {
         if !matches!(self.functions.get(owner), Some(CallableFn::Host(_))) {
             return Ok(None);
         }
-        // `EventTarget` shares `Object`'s prototype in Lumen.
-        let method = if owner == self.host_fns.object
+        let method = if owner == self.host_fns.event_target
             && matches!(
                 key,
                 "addEventListener" | "removeEventListener" | "dispatchEvent"
             ) {
-            self.native_node_method(key)
+            self.native_element_method(key)
                 .unwrap_or(ScriptValue::Undefined)
         } else {
             self.fn_prototype_property(owner, key)
@@ -283,6 +285,35 @@ impl ScriptContext {
             ("configurable".to_string(), ScriptValue::Bool(true)),
         ])
         .map(Some)
+    }
+
+    /// Stores a property a script put on the document (a value or an accessor marker). They
+    /// live with the document node, whichever way the script reached the document.
+    pub(crate) fn set_document_own_property(
+        &mut self,
+        doc: &Document,
+        key: &str,
+        value: ScriptValue,
+    ) -> Result<(), LumenError> {
+        if accessor_parts(&value).is_some() {
+            self.note_accessor_defined();
+        }
+        self.alloc_heap(key.len().saturating_add(estimate_value_bytes(&value)))?;
+        let entries = self.node_properties.entry(doc.root()).or_default();
+        if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| k == key) {
+            *slot = value;
+        } else {
+            entries.push((key.to_string(), value));
+        }
+        Ok(())
+    }
+
+    /// A property a script put on the document, if any.
+    pub(crate) fn document_own_property(&self, doc: &Document, key: &str) -> Option<ScriptValue> {
+        self.node_properties
+            .get(&doc.root())
+            .and_then(|entries| entries.iter().find(|(k, _)| k == key))
+            .map(|(_, value)| value.clone())
     }
 
     /// Stores a data value or an accessor marker on a node as an own property.

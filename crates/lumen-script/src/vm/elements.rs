@@ -224,6 +224,86 @@ impl ScriptContext {
         Ok(())
     }
 
+    /// The element an element interface constructor gives a custom element class `new_target`
+    /// (`Reflect.construct(HTMLElement, [], new.target)`, as the custom elements ES5 adapter
+    /// does): the element that class is constructing, or else a new element under the name
+    /// the class was defined with. `None` when `new_target` was not defined.
+    pub(super) fn element_for_new_target(
+        &mut self,
+        doc: &mut Document,
+        interface: usize,
+        new_target: usize,
+    ) -> Result<Option<ScriptValue>, EvalAbort> {
+        let is_element_interface = interface == self.host_fns.html_element
+            || interface == self.host_fns.element
+            || self.node_interfaces.contains(&interface);
+        if !is_element_interface {
+            return Ok(None);
+        }
+        let Some(name) = self.custom_element_names.get(&new_target).cloned() else {
+            return Ok(None);
+        };
+        if let Some((&node, _)) = self
+            .upgraded
+            .iter()
+            .find(|(_, state)| state.class == new_target && state.constructing)
+        {
+            return Ok(Some(ScriptValue::Element(node)));
+        }
+        let node = doc.create_element(&name, &[])?;
+        self.alloc_heap(48)?;
+        self.upgraded.insert(
+            node,
+            Upgrade {
+                class: new_target,
+                connected: false,
+                constructing: false,
+                failed: false,
+            },
+        );
+        Ok(Some(ScriptValue::Element(node)))
+    }
+
+    /// `new Class()` on a custom element constructor: creates the element under the name the
+    /// class was defined with and runs the constructor on it, as the DOM does. Exceptions of
+    /// the constructor reach the caller of `new`.
+    pub(super) fn construct_custom_element(
+        &mut self,
+        doc: &mut Document,
+        class: usize,
+        name: &str,
+        args: Vec<ScriptValue>,
+        fuel: &mut BudgetCounter,
+        depth: usize,
+    ) -> Result<ScriptValue, EvalAbort> {
+        let node = doc.create_element(name, &[])?;
+        self.alloc_heap(48)?;
+        self.upgraded.insert(
+            node,
+            Upgrade {
+                class,
+                connected: false,
+                constructing: true,
+                failed: false,
+            },
+        );
+        let result = self.call_class_constructor(
+            doc,
+            class,
+            ScriptValue::Element(node),
+            args,
+            fuel,
+            depth,
+            None,
+        );
+        if let Some(state) = self.upgraded.get_mut(&node) {
+            state.constructing = false;
+            state.failed = result.is_err();
+        }
+        result?;
+        Ok(ScriptValue::Element(node))
+    }
+
     pub(super) fn react_element(
         &mut self,
         doc: &mut Document,

@@ -233,7 +233,7 @@ pub(crate) fn make_inert_document_object() -> ScriptValue {
     ])
 }
 
-fn is_inert_document(pairs: &[(String, ScriptValue)]) -> bool {
+pub(crate) fn is_inert_document(pairs: &[(String, ScriptValue)]) -> bool {
     pairs
         .iter()
         .any(|(key, value)| key == INERT_KEY && matches!(value, ScriptValue::Bool(true)))
@@ -259,6 +259,13 @@ pub(crate) fn make_math_object() -> ScriptValue {
         ("PI".to_string(), ScriptValue::Number(std::f64::consts::PI)),
         ("E".to_string(), ScriptValue::Number(std::f64::consts::E)),
     ])
+}
+
+pub(crate) fn make_reflect_object() -> ScriptValue {
+    ScriptValue::Object(vec![(
+        TAG_KEY.to_string(),
+        ScriptValue::String("reflect".to_string()),
+    )])
 }
 
 pub(crate) fn make_json_object() -> ScriptValue {
@@ -1570,6 +1577,7 @@ pub(crate) fn get_host_object_property(
             "sessionStorage" => Ok(Some(make_storage_object("session"))),
             "console" => Ok(Some(make_console_object())),
             "Math" => Ok(Some(make_math_object())),
+            "Reflect" => Ok(Some(make_reflect_object())),
             "getComputedStyle" => Ok(Some(ScriptValue::Function(
                 ctx.host_fn_ids().get_computed_style,
             ))),
@@ -1625,15 +1633,17 @@ pub(crate) fn get_host_object_property(
             ))),
             "fetch" => Ok(Some(ScriptValue::Function(ctx.host_fn_ids().fetch))),
             _ if prop.starts_with("__lumen_") => Ok(Some(ScriptValue::Undefined)),
-            // Globals first, then what scripts put on `Object.prototype` (Lumen's
-            // `EventTarget.prototype`), which `window` inherits as in browsers.
+            // Globals first, then what scripts put on `EventTarget.prototype` and
+            // `Object.prototype`, which `window` inherits as in browsers.
             _ => Ok(Some(
                 ctx.global_var(prop)
+                    .or_else(|| ctx.fn_prototype_raw_property(ctx.host_fn_ids().event_target, prop))
                     .or_else(|| ctx.fn_prototype_raw_property(ctx.host_fn_ids().object, prop))
                     .unwrap_or(ScriptValue::Undefined),
             )),
         },
         "math" => Ok(ctx.math_method(prop)),
+        "reflect" => Ok(ctx.reflect_method(prop)),
         "json" => Ok(match prop {
             "parse" => Some(ScriptValue::Function(ctx.host_fn_ids().json_parse)),
             "stringify" => Some(ScriptValue::Function(ctx.host_fn_ids().json_stringify)),
@@ -1747,8 +1757,10 @@ pub(crate) fn get_host_object_property(
                 TAG_KEY.to_string(),
                 ScriptValue::String("dom_implementation".to_string()),
             )]))),
-            _ => Ok(ctx
-                .document_script_property(prop)
+            _ => Ok((!is_inert_document(pairs))
+                .then(|| ctx.document_own_property(doc, prop))
+                .flatten()
+                .or_else(|| ctx.document_script_property(prop))
                 .or_else(|| ctx.native_node_method(prop))
                 .or_else(|| ctx.native_document_method(prop))),
         },
@@ -2074,6 +2086,10 @@ pub(crate) fn set_host_object_property(
         "document" if prop == "cookie" => {
             let raw = val.to_js_string();
             ctx.write_cookie(&raw)?;
+            Ok(true)
+        }
+        "document" if !is_inert_document(pairs) && !prop.starts_with("__lumen_") => {
+            ctx.set_document_own_property(doc, prop, val)?;
             Ok(true)
         }
         "style" => {
@@ -2405,6 +2421,22 @@ pub(crate) fn call_host_object_method(
             if let Some(ev_id) = host_usize_field(pairs, "__lumen_event_id") {
                 match method {
                     "preventDefault" => ctx.prevent_script_event_default(ev_id),
+                    "initEvent" | "initCustomEvent" => {
+                        let event_type = args
+                            .first()
+                            .map(ScriptValue::to_js_string)
+                            .unwrap_or_default();
+                        check_string_bytes_limit(event_type.len(), ctx.limits().max_string_bytes)?;
+                        let detail = (method == "initCustomEvent")
+                            .then(|| args.get(3).cloned().unwrap_or(ScriptValue::Null));
+                        ctx.init_script_event(
+                            ev_id,
+                            event_type,
+                            args.get(1).is_some_and(ScriptValue::is_truthy),
+                            args.get(2).is_some_and(ScriptValue::is_truthy),
+                            detail,
+                        )?;
+                    }
                     "stopPropagation" | "stopImmediatePropagation" => {
                         ctx.stop_script_event_propagation(ev_id);
                     }
@@ -2712,15 +2744,20 @@ pub(crate) fn call_document_method(
             other => Ok(other.cloned().unwrap_or(ScriptValue::Null)),
         },
         "adoptNode" => Ok(args.first().cloned().unwrap_or(ScriptValue::Null)),
-        "createEvent" => Ok(ScriptValue::Object(vec![
-            (
-                "__lumen_kind".to_string(),
-                ScriptValue::String("legacy_event".to_string()),
-            ),
-            ("type".to_string(), ScriptValue::String(String::new())),
-            ("bubbles".to_string(), ScriptValue::Bool(false)),
-            ("cancelable".to_string(), ScriptValue::Bool(false)),
-        ])),
+        // A real event with an empty type, which `initEvent` or `initCustomEvent` sets up.
+        "createEvent" => {
+            let custom = args
+                .first()
+                .map(ScriptValue::to_js_string)
+                .is_some_and(|interface| interface.eq_ignore_ascii_case("customevent"));
+            let event_id = ctx.alloc_script_event(
+                String::new(),
+                false,
+                false,
+                custom.then_some(ScriptValue::Null),
+            )?;
+            Ok(make_script_event_object(event_id))
+        }
         "createTextNode" => {
             let text = args
                 .first()

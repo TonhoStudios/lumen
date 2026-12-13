@@ -98,3 +98,12 @@
 - Scripts have a garbage collector. Between tasks it frees the objects, functions, class instances, maps, sets and iterators scripts can no longer reach, and measures the script heap again from what is left. Before, nothing was ever freed, and arrays never gave back their heap charge, so YouTube's watch page filled its 128 MiB script heap within seconds and stopped with `SCRIPT_HEAP_BYTES` errors.
 - Pages are no longer cut short at 10,000 DOM nodes. The browsing profile allows 100,000 nodes in use, and the garbage collector frees nodes nothing reaches any more, so removed and temporary nodes stop counting. Before, every node ever created counted, and YouTube's watch page stopped growing at 10,000 nodes with `DOM_NODES` errors.
 - Garbage collection also runs between the timer callbacks of one tick, so one busy tick no longer fills the script heap with garbage of earlier callbacks.
+- Scripts have `Reflect` with its thirteen standard methods. `Reflect.construct(HTMLElement, [], new.target)`, which ES5 custom element adapters use, gives the custom element being created.
+- `new` on a registered custom element class creates the element. Before, it gave a plain object without element methods.
+- Properties stored on `document` are the same however a script reaches the document, including through `Object.defineProperty`.
+- `w.prototype = HTMLElement.prototype` makes both prototypes the same object, so YouTube's ES5 `HTMLElement` shim keeps the native element methods. Before, YouTube's watch page failed with "cannot call method 'apply' on undefined" and templates stamped without their nodes (`nodeList` errors).
+- `EventTarget` is its own interface. Before, it was `Object`, so every object counted as an event target and YouTube listened for keys on a component wrapper instead of its element, failing with "method 'addEventListener' not found".
+- `SCRIPT_STEPS` errors say which function was running when the step budget ran out.
+- `window.dispatchEvent` and `document.dispatchEvent` run the page's listeners. Before, they did nothing and only returned `true`.
+- Events made with `document.createEvent` and set up with `initEvent` or `initCustomEvent` can be dispatched. Before, `dispatchEvent` rejected them.
+- `dispatchEvent` errors say what was passed instead of an event and which script was running.

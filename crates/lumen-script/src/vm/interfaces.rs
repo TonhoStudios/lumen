@@ -15,7 +15,7 @@ enum Parent {
     HtmlElement,
     CharacterData,
     DocumentFragment,
-    /// `EventTarget`, which Lumen represents with `Object`.
+    /// `EventTarget`.
     EventTarget,
     /// Another interface of this list, declared before it.
     Listed(&'static str),
@@ -69,7 +69,7 @@ pub(super) fn register(
             Parent::HtmlElement => (Some(host_fns.html_element), true),
             Parent::CharacterData => (Some(host_fns.character_data), true),
             Parent::DocumentFragment => (Some(host_fns.document_fragment), true),
-            Parent::EventTarget => (Some(host_fns.object), false),
+            Parent::EventTarget => (Some(host_fns.event_target), false),
             Parent::Listed(other) => {
                 let other_id = ids.get(other).copied();
                 let other_is_node =

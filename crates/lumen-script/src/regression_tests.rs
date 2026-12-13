@@ -671,3 +671,119 @@ fn heap_limit_errors_say_where_the_script_was() {
         err.message
     );
 }
+
+#[test]
+fn reflect_runs_the_matching_language_operations() {
+    let value = run("function Point(x, y) { this.x = x; this.y = y; } \
+        Point.prototype.sum = function () { return this.x + this.y; }; \
+        function Other() {} Other.prototype.kind = 'other'; \
+        var p = Reflect.construct(Point, [2, 3]); \
+        var q = Reflect.construct(Point, [1, 1], Other); \
+        function c() {} new c; Reflect.construct(c, [], function () {}); \
+        var o = { a: 1 }; Reflect.set(o, 'b', 2); Reflect.defineProperty(o, 'c', { value: 3 }); \
+        [p.sum(), p instanceof Point, q.kind, q.x, \
+         Reflect.apply(function (a, b) { return this.base + a + b; }, { base: 10 }, [1, 2]), \
+         Reflect.get(o, 'b'), Reflect.has(o, 'a'), Reflect.has(o, 'zz'), o.c, \
+         Reflect.ownKeys({ k: 1, l: 2 }).join('+'), Reflect.getPrototypeOf(p) === Point.prototype, \
+         typeof Reflect.construct, new c instanceof c].join();");
+    assert_eq!(
+        value,
+        text("5,true,other,1,13,2,true,false,3,k+l,true,function,true")
+    );
+}
+
+#[test]
+fn document_properties_stay_whichever_way_scripts_reach_the_document() {
+    // The Web Animations polyfill defines `document.timeline` with a getter, then assigns it
+    // through `window.document`.
+    let value = run("var a = { n: 1 }; var r = []; \
+        Object.defineProperty(window.document, 'timeline', { configurable: true, get: function () { return a; } }); \
+        try { window.document.timeline = { n: 2 }; } catch (e) { r.push(e.message); } \
+        r.push(document.timeline.n); \
+        window.document.viaWindow = a; r.push(document.viaWindow.n); \
+        document.direct = a; r.push(window.document.direct.n); r.join();");
+    assert_eq!(value, text("1,1,1"));
+}
+
+#[test]
+fn new_on_a_custom_element_class_creates_the_element() {
+    let value = run("var built = 0, connected = 0; \
+        class XY extends HTMLElement { constructor(n) { super(); built++; this.made = n; } \
+          connectedCallback() { connected++; } } \
+        customElements.define('x-y', XY); var e = new XY(7); \
+        var r = [typeof e.addEventListener, e.tagName, e.made, e instanceof XY]; \
+        var host = document.createElement('div'); document.appendChild(host); host.appendChild(e); \
+        r.push(built, connected, new (customElements.get('x-y'))().tagName); r.join();");
+    assert_eq!(value, text("function,X-Y,7,true,1,1,X-Y"));
+}
+
+#[test]
+fn es5_custom_elements_construct_through_reflect() {
+    // The custom elements ES5 adapter: a plain function returns
+    // `Reflect.construct(HTMLElement, [], new.target)`.
+    let value = run("var built = 0; \
+        function E() { var self = Reflect.construct(HTMLElement, [], E); self.made = ++built; return self; } \
+        E.prototype = Object.create(HTMLElement.prototype); E.prototype.constructor = E; \
+        Object.setPrototypeOf(E, HTMLElement); customElements.define('e-s', E); \
+        var host = document.createElement('div'); document.appendChild(host); \
+        host.innerHTML = '<e-s></e-s>'; var up = host.firstChild; \
+        var direct = new E(); var created = document.createElement('e-s'); \
+        [up.made, up.tagName, typeof up.hasAttribute, direct.tagName, typeof direct.hasAttribute, \
+         created.tagName, built].join();");
+    assert_eq!(value, text("1,E-S,function,E-S,function,E-S,3"));
+}
+
+#[test]
+fn a_prototype_assigned_from_another_function_is_the_same_object() {
+    let value = run("var F = HTMLElement; var w = function () { return Reflect.construct(F, [], this.constructor); }; \
+        w.prototype = F.prototype; w.prototype.constructor = w; w.es5Shimmed = true; Object.setPrototypeOf(w, F); window.HTMLElement = w; \
+        var names = 'cloneNode contains getRootNode querySelector querySelectorAll appendChild setAttribute'.split(' '); \
+        var r = [names.filter(function (m) { return typeof HTMLElement.prototype[m] !== 'function'; }).join('+') || 'ok']; \
+        r.push(HTMLElement.prototype === F.prototype, Object.getPrototypeOf(HTMLElement.prototype) === Element.prototype); \
+        class XY extends HTMLElement { constructor() { super(); this.made = 1; } } customElements.define('x-y', XY); \
+        var e = document.createElement('x-y'); r.push(e.made, typeof e.cloneNode, e instanceof HTMLElement, new XY().tagName); r.join();");
+    assert_eq!(value, text("ok,true,true,1,function,true,X-Y"));
+}
+
+#[test]
+fn only_event_targets_are_instances_of_event_target() {
+    // YouTube swaps a component wrapper for its host element when the wrapper is not one.
+    let value = run("function Wrapper() {} var w = new Wrapper(); \
+         [document.createElement('div') instanceof EventTarget, window instanceof EventTarget, \
+          document instanceof EventTarget, ({}) instanceof EventTarget, w instanceof EventTarget, \
+          typeof EventTarget.prototype.addEventListener, typeof Object.prototype.addEventListener, \
+          Object.getPrototypeOf(EventTarget.prototype) === Object.prototype].join();");
+    assert_eq!(
+        value,
+        text("true,true,true,false,false,function,undefined,true")
+    );
+}
+
+#[test]
+fn event_target_methods_run_on_any_event_target() {
+    let value = run(
+        "var hits = []; var add = EventTarget.prototype.addEventListener; \
+         add.call(window, 'x-a', function () { hits.push('w'); }); \
+         var d = document.createElement('div'); add.call(d, 'x-b', function () { hits.push('d'); }); \
+         window.addEventListener('x-c', function (e) { hits.push('direct:' + e.type); }); \
+         document.addEventListener('x-d', function () { hits.push('doc'); }); \
+         EventTarget.prototype.dispatchEvent.call(window, new Event('x-a')); \
+         EventTarget.prototype.dispatchEvent.call(d, new Event('x-b')); \
+         var ok = window.dispatchEvent(new Event('x-c')); document.dispatchEvent(new Event('x-d')); \
+         hits.push(ok); hits.join();",
+    );
+    assert_eq!(value, text("w,d,direct:x-c,doc,true"));
+}
+
+#[test]
+fn events_made_with_create_event_can_be_dispatched() {
+    let value = run(
+        "var hits = []; var p = document.createElement('div'); var d = document.createElement('div'); p.appendChild(d); \
+         p.addEventListener('x-up', function (e) { hits.push(e.type + ':' + e.bubbles); }); \
+         window.addEventListener('x-win', function (e) { hits.push(e.detail.n); }); \
+         var e = document.createEvent('Event'); e.initEvent('x-up', true, true); d.dispatchEvent(e); \
+         var c = document.createEvent('CustomEvent'); c.initCustomEvent('x-win', false, false, { n: 7 }); \
+         window.dispatchEvent(c); hits.join();",
+    );
+    assert_eq!(value, text("x-up:true,7"));
+}

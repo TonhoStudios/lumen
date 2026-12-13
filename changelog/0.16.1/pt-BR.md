@@ -98,3 +98,12 @@
 - Os scripts têm um coletor de lixo. Entre tarefas, ele libera os objetos, funções, instâncias de classe, maps, sets e iteradores que os scripts não alcançam mais, e mede o heap de scripts de novo a partir do que sobrou. Antes, nada era liberado nunca, e os arrays nunca devolviam a parte do heap cobrada por eles, então a página de vídeo do YouTube enchia em segundos os 128 MiB do heap de scripts e parava com erros `SCRIPT_HEAP_BYTES`.
 - As páginas não são mais cortadas em 10.000 nós do DOM. O perfil de navegação permite 100.000 nós em uso, e o coletor de lixo libera os nós que nada alcança mais, então nós removidos e temporários deixam de contar. Antes, todo nó já criado contava, e a página de vídeo do YouTube parava de crescer em 10.000 nós com erros `DOM_NODES`.
 - A coleta de lixo também roda entre os callbacks de timer de um mesmo tick, então um tick movimentado não enche mais o heap de scripts com o lixo dos callbacks anteriores.
+- Os scripts têm `Reflect` com os seus treze métodos padrão. `Reflect.construct(HTMLElement, [], new.target)`, que os adaptadores ES5 de custom elements usam, devolve o custom element que está sendo criado.
+- `new` numa classe de custom element registrada cria o elemento. Antes, devolvia um objeto simples sem os métodos de elemento.
+- As propriedades guardadas em `document` são as mesmas por qualquer caminho que o script use para chegar ao documento, inclusive `Object.defineProperty`.
+- `w.prototype = HTMLElement.prototype` faz os dois protótipos serem o mesmo objeto, então o shim ES5 de `HTMLElement` do YouTube mantém os métodos nativos de elemento. Antes, a página de vídeo do YouTube falhava com "cannot call method 'apply' on undefined" e os templates eram carimbados sem os seus nós (erros `nodeList`).
+- `EventTarget` é uma interface própria. Antes, era `Object`, então todo objeto contava como alvo de eventos, e o YouTube escutava teclas num wrapper de componente em vez do seu elemento, falhando com "method 'addEventListener' not found".
+- Os erros `SCRIPT_STEPS` dizem qual função estava rodando quando o orçamento de passos acabou.
+- `window.dispatchEvent` e `document.dispatchEvent` rodam os listeners da página. Antes, não faziam nada e só devolviam `true`.
+- Eventos criados com `document.createEvent` e configurados com `initEvent` ou `initCustomEvent` podem ser despachados. Antes, `dispatchEvent` os recusava.
+- Os erros de `dispatchEvent` dizem o que foi passado no lugar de um evento e qual script estava rodando.
