@@ -9,6 +9,7 @@ use lumen_dom::{Document, NodeId};
 use lumen_error::{ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, LimitKind, LimitViolation, ResourceLimits};
 
+use crate::hints::presentational_hints;
 use crate::parser::{
     check_css_math_depth, find_matching_paren, parse_animation_direction_list,
     parse_animation_duration_list, parse_animation_iteration_count_list, parse_animation_name_list,
@@ -482,8 +483,16 @@ pub(crate) fn compute_styles_view_with_state<D: DomView>(
             Vec::new()
         };
 
-        let mut matched_decls =
-            collect_all_matched_decls(dom, node_id, ua_sheet, stylesheets, state, &inline_decls);
+        let hint_decls = presentational_hints(dom, node_id, limits)?;
+        let mut matched_decls = collect_all_matched_decls(
+            dom,
+            node_id,
+            ua_sheet,
+            stylesheets,
+            state,
+            &hint_decls,
+            &inline_decls,
+        );
 
         let parent_has_custom =
             parent_idx.is_some_and(|p_idx| !custom_props_per_node[p_idx].is_empty());
@@ -690,6 +699,7 @@ fn pseudo_has_dynamic_pseudo(pseudo: &PseudoClass) -> bool {
         | PseudoClass::OnlyChild
         | PseudoClass::Empty
         | PseudoClass::Disabled
+        | PseudoClass::AnyLink
         | PseudoClass::NthChild { .. } => false,
     }
 }
@@ -900,12 +910,14 @@ pub fn recompute_styles_for_state_change(
             return compute_styles_with_state(doc, stylesheets, new_state, limits);
         }
 
+        let hint_decls = presentational_hints(doc, node_id, limits)?;
         let matched_decls = collect_all_matched_decls(
             doc,
             node_id,
             ua_sheet,
             stylesheets,
             new_state,
+            &hint_decls,
             &inline_decls,
         );
         let winners = resolve_cascade_winners(
@@ -944,6 +956,7 @@ fn collect_all_matched_decls<'a, D: DomView>(
     ua_sheet: &'a Stylesheet,
     stylesheets: &'a [Stylesheet],
     state: &InteractionState,
+    hint_decls: &'a [Declaration],
     inline_decls: &'a [Declaration],
 ) -> Vec<(Priority, &'a Declaration)> {
     let mut decl_seq = 0_u64;
@@ -960,6 +973,16 @@ fn collect_all_matched_decls<'a, D: DomView>(
         &mut decl_seq,
         &mut matched_decls,
     );
+    // Presentational hints: author origin, zero specificity, before every author rule.
+    for decl in hint_decls {
+        decl_seq += 1;
+        let priority = Priority {
+            origin: CascadeOrigin::AuthorNormal,
+            specificity: Specificity::ZERO,
+            order: decl_seq,
+        };
+        matched_decls.push((priority, decl));
+    }
     let node_scope = dom.style_scope(node_id);
     let hosted = dom.hosted_scope(node_id);
     for sheet in stylesheets {

@@ -5,7 +5,8 @@
 //! Generates a 100% original, specification-compliant `.ttf` binary in memory
 //! containing `cmap` (format 4), `glyf`, `head`, `hhea`, `hmtx`, `loca`, `maxp`,
 //! and `name` tables for printable ASCII (`0x20..=0x7E`) and common Latin-1
-//! accented letters (`áéíóúãõçÁÉÍÓÚÃÕÇ`, etc., via TrueType composite glyphs).
+//! accented letters (`áéíóúãõçÁÉÍÓÚÃÕÇ`, etc., via TrueType composite glyphs), plus
+//! common typographic punctuation (curly quotes, dashes, ellipsis, bullets, no-break space).
 
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
@@ -1753,6 +1754,82 @@ fn make_glyphs() -> (Vec<GlyphSpec>, BTreeMap<u32, u16>) {
         ])]),
     );
 
+    // Typographic punctuation that web text uses constantly: curly quotes, dashes,
+    // ellipsis, bullets and the no-break space. The quotes reuse the comma's outline,
+    // raised to the cap band; opening quotes are that outline turned by 180 degrees.
+    let closing_quote = |dx: i16| {
+        ensure_cw(vec![
+            Pt::on(85 + dx, 615),
+            Pt::on(85 + dx, 720),
+            Pt::on(175 + dx, 720),
+            Pt::on(175 + dx, 615),
+            Pt::on(115 + dx, 480),
+            Pt::on(55 + dx, 480),
+            Pt::on(105 + dx, 615),
+        ])
+    };
+    let opening_quote = |dx: i16| {
+        ensure_cw(
+            closing_quote(0)
+                .into_iter()
+                .map(|p| Pt {
+                    x: 230 - p.x + dx,
+                    y: 1200 - p.y,
+                    on: p.on,
+                })
+                .collect(),
+        )
+    };
+    push_glyph(
+        Some('\u{2018}'),
+        240,
+        GlyphBody::Simple(vec![opening_quote(0)]),
+    );
+    push_glyph(
+        Some('\u{2019}'),
+        240,
+        GlyphBody::Simple(vec![closing_quote(0)]),
+    );
+    push_glyph(
+        Some('\u{201C}'),
+        390,
+        GlyphBody::Simple(vec![opening_quote(0), opening_quote(150)]),
+    );
+    push_glyph(
+        Some('\u{201D}'),
+        390,
+        GlyphBody::Simple(vec![closing_quote(0), closing_quote(150)]),
+    );
+    push_glyph(
+        Some('\u{2013}'),
+        500,
+        GlyphBody::Simple(vec![rect_cw(0, 315, 500, 405)]),
+    );
+    push_glyph(
+        Some('\u{2014}'),
+        1000,
+        GlyphBody::Simple(vec![rect_cw(0, 315, 1000, 405)]),
+    );
+    push_glyph(
+        Some('\u{2026}'),
+        780,
+        GlyphBody::Simple(vec![
+            rect_cw(85, 0, 175, 95),
+            rect_cw(345, 0, 435, 95),
+            rect_cw(605, 0, 695, 95),
+        ]),
+    );
+    push_glyph(
+        Some('\u{2022}'),
+        460,
+        GlyphBody::Simple(vec![ellipse_pts(230.0, 360.0, 110.0, 110.0, true)]),
+    );
+    push_glyph(
+        Some('\u{00B7}'),
+        260,
+        GlyphBody::Simple(vec![rect_cw(85, 310, 175, 400)]),
+    );
+
     // Helper base glyphs for Latin-1 accented characters
     let dotless_i_gid = push_glyph(
         Some('\u{0131}'),
@@ -1834,6 +1911,24 @@ fn make_glyphs() -> (Vec<GlyphSpec>, BTreeMap<u32, u16>) {
         ])]),
     );
 
+    // The no-break space and the other Unicode spaces (thin, narrow no-break as in French
+    // "2 793 000", figure, ...) draw like a space; zero-width characters draw nothing.
+    for code in [
+        0x00A0, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007,
+    ]
+    .into_iter()
+    .chain([0x2008, 0x2009, 0x200A, 0x202F, 0x205F])
+    {
+        cmap.insert(code, space_gid);
+    }
+    let zero_width_gid = glyphs.len() as u16;
+    glyphs.push(GlyphSpec {
+        advance: 0,
+        body: GlyphBody::Empty,
+    });
+    for code in [0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF] {
+        cmap.insert(code, zero_width_gid);
+    }
     let add_composite = |glyphs: &mut Vec<GlyphSpec>,
                          cmap: &mut BTreeMap<u32, u16>,
                          ch: char,

@@ -2,6 +2,8 @@
 
 ## Novas funcionalidades
 
+- Os seletores `:link` e `:any-link` casam com links (`a`, `area` e `link` com `href`); `:visited` não casa com nenhum, pois o Lumen não guarda histórico. Antes, regras como `a:link { color: #000 }` eram ignoradas e os links ficavam azuis.
+- Atributos HTML antigos que definem estilo agora valem: `bgcolor` em `body`, tabelas, linhas e células, `text` em `body`, `color` em `<font>`, `width` e `height` em tabelas e células, e `align` em linhas e células. As folhas de estilo continuam prevalecendo sobre eles. O Hacker News não mostrava o cabeçalho laranja nem o fundo bege.
 - Scripts têm `insertAdjacentHTML`, `insertAdjacentElement` e `insertAdjacentText`.
 - Classes modernas: campos, métodos, campos e blocos `static`, acessores `get`/`set`, nomes de membros computados, campos e métodos privados (`#x`, `#x in obj`) e `new.target`. Antes, qualquer um deles parava o script inteiro com um erro de sintaxe, o que quebrava os bundles principais do GitHub, do Discord e do YouTube.
 - Funções geradoras (`function*`, `*metodo()`, `yield`, `yield*`) e `for await...of`. Geradores rodam até o fim quando chamados e entregam seus valores por um iterador (`next()`, `for...of`, spread, `Array.from`); antes, chamar um devolvia `undefined`. Objetos que definem `[Symbol.iterator]()` agora podem ser iterados, espalhados e passados a `Array.from`.
@@ -41,6 +43,8 @@
 
 ## Correções
 
+- A fonte embutida desenha aspas curvas (`‘ ’ “ ”`), meia-risca e travessão, reticências, marcadores, o ponto médio e o espaço não separável. Antes, cada um deles virava uma caixa vazia, como em "I’m" no Hacker News. Os outros espaços Unicode (fino, estreito não separável como no francês "2 793 000", de algarismo) aparecem como espaços, e caracteres de largura zero não desenham nada.
+- Elementos com o atributo `hidden`, `<dialog>` fechados, `<template>`, `<noscript>`, `<datalist>` e os outros elementos que os navegadores nunca mostram não são mais desenhados. Antes, a Wikipédia mostrava um botão de fechar solto do seu diálogo de doação oculto. Um `<dialog>` aberto recebe a caixa padrão dos navegadores.
 - Referências `url()` relativas em uma folha de estilo externa agora são resolvidas a partir da folha, e não da página. Antes, fontes como as do GitHub respondiam 404.
 - Métodos declarados no corpo de uma classe podem ser lidos do protótipo dela (`C.prototype.m`), e um método substituído no protótipo de uma classe-mãe é o que as subclasses recebem. Antes, `C.prototype.m = C.prototype.m`, como o código do YouTube faz, apagava o método.
 - Funções e classes têm `name` (`F.name`, `bound F`), `length` conta os parâmetros, `new A().constructor` é `A`, e `class AppError extends Error` guarda a mensagem passada a `super(message)`. Literais numéricos como `1..toString()` e uma linha `#!` no início do script não param mais o script.

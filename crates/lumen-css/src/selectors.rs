@@ -249,6 +249,9 @@ pub enum PseudoClass {
     Active,
     Checked,
     Disabled,
+    /// `:link` and `:any-link`: an `a`, `area` or `link` element with an `href`. Lumen keeps no
+    /// browsing history, so every link is unvisited and `:visited` never matches.
+    AnyLink,
     NthChild {
         a: i32,
         b: i32,
@@ -998,6 +1001,9 @@ impl<'a> SelectorCursor<'a> {
                             "disabled" if !is_pseudo_element => {
                                 compound.pseudo_classes.push(PseudoClass::Disabled)
                             }
+                            "link" | "any-link" if !is_pseudo_element => {
+                                compound.pseudo_classes.push(PseudoClass::AnyLink)
+                            }
                             _ => compound.unmatchable = true,
                         }
                     }
@@ -1269,6 +1275,13 @@ fn matches_pseudo<D: DomView>(
         PseudoClass::Active => state.is_active_view(dom, id),
         PseudoClass::Checked => state.is_checked_view(dom, id),
         PseudoClass::Disabled => dom.attr_value(id, "disabled").is_some(),
+        PseudoClass::AnyLink => {
+            dom.tag_name(id).is_some_and(|tag| {
+                ["a", "area", "link"]
+                    .iter()
+                    .any(|t| tag.eq_ignore_ascii_case(t))
+            }) && dom.attr_value(id, "href").is_some()
+        }
         PseudoClass::NthChild { a, b } => {
             element_child_index(dom, id).is_some_and(|idx| matches_an_plus_b(*a, *b, idx))
         }
@@ -1688,6 +1701,28 @@ mod tests {
         assert_eq!(child.parts.len(), 2);
         assert_eq!(child.parts[1].combinator, Some(Combinator::Child));
         assert_eq!(child.specificity(), Specificity::new(0, 1, 2));
+    }
+
+    #[test]
+    fn link_pseudo_classes_match_hyperlinks_and_visited_never_matches() {
+        let mut dom = MockDom::new();
+        let html = dom.add_element(0, "html", None, &[], None);
+        let body = dom.add_element(html, "body", None, &[], None);
+        let link = dom.add_element_with_attrs(body, "a", None, &[], &[("href", "/x")], None);
+        let anchor = dom.add_element(body, "a", None, &[], None);
+        let area = dom.add_element_with_attrs(body, "AREA", None, &[], &[("href", "")], None);
+        let div = dom.add_element_with_attrs(body, "div", None, &[], &[("href", "/x")], None);
+
+        let link_sel = parse_selector("a:link").expect(":link parses");
+        assert_eq!(link_sel.specificity(), Specificity::new(0, 1, 1));
+        assert!(link_sel.matches_view(&dom, link));
+        assert!(!link_sel.matches_view(&dom, anchor));
+        let any = parse_selector(":any-link").expect(":any-link parses");
+        assert!(any.matches_view(&dom, area));
+        assert!(!any.matches_view(&dom, div));
+        assert!(!parse_selector("a:visited")
+            .expect(":visited parses")
+            .matches_view(&dom, link));
     }
 
     #[test]

@@ -11,8 +11,21 @@ use crate::types::Stylesheet;
 
 /// Raw CSS source for the default User-Agent stylesheet.
 pub const DEFAULT_UA_CSS: &str = r#"
-head, style, title, meta, link, script {
+head, style, title, meta, link, script, template, noscript, area, base, basefont,
+datalist, noembed, noframes, param, rp, [hidden], dialog:not([open]) {
     display: none;
+}
+
+dialog[open] {
+    display: block;
+    position: absolute;
+    left: 0;
+    right: 0;
+    margin: auto;
+    border: 1px solid #000000;
+    padding: 1em;
+    background-color: #ffffff;
+    color: #000000;
 }
 
 html, body, div, p, header, main, footer, section, article, nav, aside,
@@ -214,6 +227,34 @@ mod tests {
         let overridden = compute_styles(&doc, &[author], &limits).unwrap();
         assert_eq!(overridden[link.0 as usize].color, ColorRgba::rgb(255, 0, 0));
         assert_eq!(overridden[img.0 as usize].display, Display::Block);
+    }
+
+    #[test]
+    fn default_ua_rules_hide_hidden_template_and_closed_dialogs() {
+        let _log_scope = lumen_error::ScopedThreadLogDir::new_temp("css_ua_hidden");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = Document::new(limits);
+        let root = doc.root();
+        let body = doc.create_element("body", &[]).unwrap();
+        let hidden = doc.create_element("div", &[("hidden", "")]).unwrap();
+        let template = doc.create_element("template", &[]).unwrap();
+        let closed = doc.create_element("dialog", &[]).unwrap();
+        let open = doc.create_element("dialog", &[("open", "")]).unwrap();
+        doc.append_child(root, body).unwrap();
+        for id in [hidden, template, closed, open] {
+            doc.append_child(body, id).unwrap();
+        }
+
+        let styles = compute_styles(&doc, &[], &limits).unwrap();
+        assert_eq!(styles[hidden.0 as usize].display, Display::None);
+        assert_eq!(styles[template.0 as usize].display, Display::None);
+        assert_eq!(styles[closed.0 as usize].display, Display::None);
+        assert_eq!(styles[open.0 as usize].display, Display::Block);
+
+        // An author rule still wins over the UA `[hidden]` rule, as in browsers.
+        let author = crate::parser::parse_stylesheet("div { display: flex; }", &limits).unwrap();
+        let styles = compute_styles(&doc, &[author], &limits).unwrap();
+        assert_eq!(styles[hidden.0 as usize].display, Display::Flex);
     }
 
     #[test]

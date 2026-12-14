@@ -570,6 +570,27 @@ mod tests {
             assert!(glyph.coverage.iter().any(|&v| v > 200));
         }
 
+        for ch in "\u{2018}\u{2019}\u{201C}\u{201D}\u{2013}\u{2014}\u{2026}\u{2022}\u{00B7}".chars()
+        {
+            let gid = font.glyph_id_for_char(ch);
+            assert_ne!(gid, 0, "typographic char {ch:?} mapped to .notdef");
+            let glyph = font
+                .rasterize_char(ch, 24.0)
+                .expect("typographic char must rasterize");
+            assert!(glyph.coverage.iter().any(|&v| v > 200));
+        }
+        assert_eq!(
+            font.glyph_id_for_char('\u{00A0}'),
+            font.glyph_id_for_char(' '),
+            "no-break space shares the space glyph"
+        );
+        for ch in ['\u{2009}', '\u{202F}'] {
+            assert_eq!(font.glyph_id_for_char(ch), font.glyph_id_for_char(' '));
+        }
+        let zwsp = font.glyph_id_for_char('\u{200B}');
+        assert_ne!(zwsp, 0, "zero-width space is not .notdef");
+        assert!(font.glyph_advance('\u{200B}', 16.0).abs() < f32::EPSILON);
+
         // Unmapped non-Latin character falls back cleanly to .notdef (gid 0)
         assert_eq!(font.glyph_id_for_char('漢'), 0);
     }

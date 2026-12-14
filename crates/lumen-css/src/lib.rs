@@ -3,6 +3,7 @@
 //! Safe CSS3 tokenizer, selector matcher, cascade, and computed style engine for Lumen.
 
 pub mod cascade;
+mod hints;
 pub mod parser;
 pub mod selectors;
 pub mod types;

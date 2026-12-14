@@ -2,6 +2,8 @@
 
 ## New features
 
+- The `:link` and `:any-link` selectors match links (`a`, `area` and `link` with `href`); `:visited` matches none, since Lumen keeps no history. Before, rules such as `a:link { color: #000 }` were ignored and links stayed blue.
+- Legacy HTML attributes that set style now apply: `bgcolor` on `body`, tables, rows and cells, `text` on `body`, `color` on `<font>`, `width` and `height` on tables and cells, and `align` on rows and cells. Stylesheets still override them. Hacker News showed neither its orange header nor its beige background.
 - Scripts have `insertAdjacentHTML`, `insertAdjacentElement` and `insertAdjacentText`.
 - Modern classes: fields, `static` methods, fields and blocks, `get`/`set` accessors, computed member names, private fields and methods (`#x`, `#x in obj`) and `new.target`. Before, any of these stopped the whole script with a syntax error, which broke the main bundles of GitHub, Discord and YouTube.
 - Generator functions (`function*`, `*method()`, `yield`, `yield*`) and `for await...of`. Generators run to completion when called and give their values through an iterator (`next()`, `for...of`, spread, `Array.from`); before, calling one returned `undefined`. Objects that define `[Symbol.iterator]()` can now be iterated, spread and passed to `Array.from`.
@@ -41,6 +43,8 @@
 
 ## Fixes
 
+- The built-in font draws curly quotes (`‘ ’ “ ”`), en and em dashes, the ellipsis, bullets, the middle dot and the no-break space. Before, each of them was an empty box, as in "I’m" on Hacker News. The other Unicode spaces (thin, narrow no-break as in French "2 793 000", figure) draw as spaces, and zero-width characters draw nothing.
+- Elements with the `hidden` attribute, closed `<dialog>` elements, `<template>`, `<noscript>`, `<datalist>` and the other elements browsers never show are no longer drawn. Before, Wikipedia showed a stray close button of its hidden donation dialog. An open `<dialog>` gets the browser default box.
 - Relative `url()` references in an external stylesheet now resolve against the stylesheet, not against the page. Before, fonts such as GitHub's answered 404.
 - Methods declared in a class body can be read from its prototype (`C.prototype.m`), and a method replaced on a parent class's prototype is the one subclasses get. Before, `C.prototype.m = C.prototype.m`, as YouTube's code does, removed the method.
 - Functions and classes have their `name` (`F.name`, `bound F`), `length` counts parameters, `new A().constructor` is `A`, and `class AppError extends Error` keeps the message passed to `super(message)`. Number literals such as `1..toString()` and a `#!` line at the start of a script no longer stop the script.
