@@ -448,3 +448,14 @@ pub fn layout_with_state_and_fonts(
 
     Ok((layout_tree, display_list))
 }
+
+/// Rasterizes an `<svg>` element from `doc` into a bounded [`LayoutImage`] at its intrinsic
+/// dimensions. Returns `None` if dimensions exceed `limits`.
+#[must_use]
+pub fn rasterize_svg_document(
+    doc: &Document,
+    svg_id: NodeId,
+    limits: &ResourceLimits,
+) -> Option<LayoutImage> {
+    paint::rasterize_svg_document(doc, svg_id, limits)
+}

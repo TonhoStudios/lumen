@@ -928,10 +928,35 @@ impl Document {
         self.stylesheet_sources_below(self.root)
     }
 
+    /// Traverses descendants of `root` in document order, skipping inert subtrees
+    /// (`<noscript>` when scripting is active and `<template>`).
+    fn active_descendants(&self, root: NodeId) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut stack: Vec<NodeId> = self.children(root).iter().copied().rev().collect();
+        while let Some(id) = stack.pop() {
+            out.push(id);
+            let Some(Node {
+                kind: NodeKind::Element(data),
+                ..
+            }) = self.node(id)
+            else {
+                continue;
+            };
+            let tag = self.interner.resolve(data.tag_name);
+            if tag.eq_ignore_ascii_case("noscript") || tag.eq_ignore_ascii_case("template") {
+                continue;
+            }
+            for &child in self.children(id).iter().rev() {
+                stack.push(child);
+            }
+        }
+        out
+    }
+
     /// Inline `<style>` blocks and stylesheet links below `root` (not entering shadow trees).
     fn stylesheet_sources_below(&self, root: NodeId) -> Vec<StylesheetSource> {
         let mut sources = Vec::new();
-        for id in self.descendants(root) {
+        for id in self.active_descendants(root) {
             let Some(Node {
                 kind: NodeKind::Element(data),
                 ..
@@ -1035,7 +1060,7 @@ impl Document {
     #[must_use]
     pub fn collect_script_elements(&self) -> Vec<(NodeId, ScriptSource)> {
         let mut scripts = Vec::new();
-        for id in self.descendants(self.root) {
+        for id in self.active_descendants(self.root) {
             let Some(Node {
                 kind: NodeKind::Element(data),
                 ..
@@ -2125,6 +2150,41 @@ mod tests {
                 "p { color: red; }".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn collect_stylesheet_sources_and_scripts_skip_noscript_and_template() {
+        let mut doc = Document::new(ResourceLimits::strict_for_tests());
+        let root = doc.root();
+        let head = doc.create_element("head", &[]).unwrap();
+        let noscript = doc.create_element("noscript", &[]).unwrap();
+        let ns_style = doc.create_element("style", &[]).unwrap();
+        let ns_css = doc.create_text("body { display: none; }").unwrap();
+        let ns_script = doc.create_element("script", &[]).unwrap();
+        let ns_js = doc.create_text("window.ranNoscript = true;").unwrap();
+        let template = doc.create_element("template", &[]).unwrap();
+        let tpl_style = doc.create_element("style", &[]).unwrap();
+        let tpl_css = doc.create_text("body { color: red; }").unwrap();
+        let active_style = doc.create_element("style", &[]).unwrap();
+        let active_css = doc.create_text("body { margin: 0; }").unwrap();
+
+        doc.append_child(root, head).unwrap();
+        doc.append_child(head, noscript).unwrap();
+        doc.append_child(noscript, ns_style).unwrap();
+        doc.append_child(ns_style, ns_css).unwrap();
+        doc.append_child(noscript, ns_script).unwrap();
+        doc.append_child(ns_script, ns_js).unwrap();
+        doc.append_child(head, template).unwrap();
+        doc.append_child(template, tpl_style).unwrap();
+        doc.append_child(tpl_style, tpl_css).unwrap();
+        doc.append_child(head, active_style).unwrap();
+        doc.append_child(active_style, active_css).unwrap();
+
+        assert_eq!(
+            doc.collect_stylesheet_sources(),
+            vec![StylesheetSource::Inline("body { margin: 0; }".to_string())]
+        );
+        assert!(doc.collect_script_sources().is_empty());
     }
 
     #[test]

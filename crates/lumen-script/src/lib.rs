@@ -3902,4 +3902,71 @@ mod tests {
             ScriptValue::String("true,true,false,true,true,true,false,true,true,false,true".into())
         );
     }
+
+    #[test]
+    fn tagged_template_literals_pass_array_and_expressions() {
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let value = ctx
+            .eval_script(
+                &mut doc,
+                "function tag(parts, a, b) { return parts.join('|') + ':' + a + ':' + b; } \
+                 function plain(parts) { return parts.join(''); } \
+                 let cond = ''; if (true) `ok`; \
+                 tag`hi ${1 + 2} mid ${'x'}!` + '|' + plain`abc`;",
+            )
+            .unwrap();
+        assert_eq!(value, ScriptValue::String("hi | mid |!:3:x|abc".into()));
+    }
+
+    #[test]
+    fn large_ascii_and_utf8_string_slicing_and_indexing_are_accurate() {
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let value = ctx
+            .eval_script(
+                &mut doc,
+                "const a = 'abcdef'.repeat(40); \
+                 const u = ('abçé😀').repeat(40); \
+                 [a.length, a[200], a.charAt(200), a.charCodeAt(200), a.slice(198, 204), \
+                  u.length, u[197], u[199], u.charCodeAt(197), u.slice(195, 200), u.substring(196, 199)].join('|');",
+            )
+            .unwrap();
+        assert_eq!(
+            value,
+            ScriptValue::String("240|c|c|99|abcdef|200|ç|😀|231|abçé😀|bçé".into())
+        );
+    }
+
+    #[test]
+    fn script_type_error_includes_callee_expression_and_origin() {
+        let _logs = ScopedThreadLogDir::new_temp("type_err_ctx");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let err = ctx
+            .eval_script(
+                &mut doc,
+                "function run() { const s = 'abc'; return s.join(','); } run();",
+            )
+            .unwrap_err();
+        assert_eq!(err.code, "SCRIPT_TYPE_ERROR");
+        assert!(err.message.contains("calling s.join"), "{}", err.message);
+        assert!(err.message.contains("line 1:"), "{}", err.message);
+    }
+
+    #[test]
+    fn multiline_script_error_reports_line_and_column() {
+        let _logs = ScopedThreadLogDir::new_temp("line_col_err");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let err = ctx
+            .eval_script(&mut doc, "let a = 1;\nlet b = 2;\nfor (var = 1;;) {}")
+            .unwrap_err();
+        assert_eq!(err.code, "SCRIPT_SYNTAX_ERROR");
+        assert!(err.message.contains("line 3:"), "{}", err.message);
+    }
 }

@@ -416,6 +416,7 @@ impl ScriptContext {
             reported_dom_members: _,
             virtual_time_ms: _,
             gc: _,
+            string_cache: _,
         } = self;
 
         marker.node(doc.root());

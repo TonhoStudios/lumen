@@ -13,14 +13,36 @@ use crate::ast::{
 use crate::lexer::{Token, TokenKind};
 use crate::vm::generators;
 
+/// Precomputes the matching closing delimiter index for every `(`, `[`, and `{` token in O(N).
+fn compute_matching_parens(tokens: &[Token]) -> Vec<u32> {
+    let mut matching = vec![u32::MAX; tokens.len()];
+    let mut stack: Vec<usize> = Vec::new();
+    for (idx, tok) in tokens.iter().enumerate() {
+        match tok.kind {
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => stack.push(idx),
+            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                if let Some(open_idx) = stack.pop() {
+                    if let Ok(close_u32) = u32::try_from(idx) {
+                        matching[open_idx] = close_u32;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    matching
+}
+
 /// Parses tokenized script input into [`Program`] while bounding parser recursion depth by
 /// `limits.max_script_call_depth`.
 pub(crate) fn parse_program(
     tokens: &[Token],
     limits: &ResourceLimits,
 ) -> Result<Program, LumenError> {
+    let matching_paren = compute_matching_parens(tokens);
     let mut parser = Parser {
         tokens,
+        matching_paren,
         pos: 0,
         depth: 0,
         max_depth: limits.max_script_call_depth,
@@ -42,6 +64,7 @@ struct ClassBody {
 
 struct Parser<'a> {
     tokens: &'a [Token],
+    matching_paren: Vec<u32>,
     pos: usize,
     depth: usize,
     max_depth: usize,
@@ -1316,6 +1339,22 @@ impl<'a> Parser<'a> {
                         args,
                     };
                 }
+                TokenKind::TemplateSimple(_) | TokenKind::TemplateStart(_) => {
+                    let (strings, exprs) = self.parse_template_parts()?;
+                    let array_items = strings
+                        .into_iter()
+                        .map(|s| ArrayItem::Expr(Expr::Str(s)))
+                        .collect();
+                    let mut args = Vec::with_capacity(1 + exprs.len());
+                    args.push(CallArg::Expr(Expr::Array(array_items)));
+                    for e in exprs {
+                        args.push(CallArg::Expr(e));
+                    }
+                    expr = Expr::Call {
+                        callee: Box::new(expr),
+                        args,
+                    };
+                }
                 TokenKind::PlusPlus | TokenKind::MinusMinus => {
                     let upd = if matches!(self.peek(), TokenKind::PlusPlus) {
                         UpdateOp::Inc
@@ -1436,6 +1475,8 @@ impl<'a> Parser<'a> {
             TokenKind::False => Ok(Expr::Bool(false)),
             TokenKind::Number(n) => Ok(Expr::Number(n)),
             TokenKind::Str(s) => Ok(Expr::Str(s)),
+            TokenKind::TemplateSimple(s) => Ok(Expr::Str(s)),
+            TokenKind::TemplateStart(first) => self.parse_template_expr(first),
             TokenKind::Regex(pattern, flags) => Ok(Expr::Regex { pattern, flags }),
             TokenKind::Ident(name) => Ok(Expr::Ident(name)),
             TokenKind::Of => Ok(Expr::Ident("of".to_string())),
@@ -1682,6 +1723,74 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn parse_template_parts(&mut self) -> Result<(Vec<String>, Vec<Expr>), LumenError> {
+        match self.advance() {
+            TokenKind::TemplateSimple(s) => Ok((vec![s], Vec::new())),
+            TokenKind::TemplateStart(first) => {
+                let mut strings = vec![first];
+                let mut exprs = Vec::new();
+                loop {
+                    self.enter_depth()?;
+                    let expr = self.parse_expr();
+                    self.exit_depth();
+                    exprs.push(expr?);
+                    match self.advance() {
+                        TokenKind::TemplateMid(s) => strings.push(s),
+                        TokenKind::TemplateEnd(s) => {
+                            strings.push(s);
+                            break;
+                        }
+                        _ => {
+                            return Err(
+                                self.syntax_err("expected template continuation or closing '`'")
+                            )
+                        }
+                    }
+                }
+                Ok((strings, exprs))
+            }
+            _ => Err(self.syntax_err("expected template literal")),
+        }
+    }
+
+    fn parse_template_expr(&mut self, first: String) -> Result<Expr, LumenError> {
+        let mut acc = Expr::Str(first);
+        loop {
+            self.enter_depth()?;
+            let expr = self.parse_expr();
+            self.exit_depth();
+            let expr = expr?;
+            acc = Expr::Binary {
+                op: BinaryOp::Add,
+                left: Box::new(acc),
+                right: Box::new(expr),
+            };
+            match self.advance() {
+                TokenKind::TemplateMid(s) => {
+                    if !s.is_empty() {
+                        acc = Expr::Binary {
+                            op: BinaryOp::Add,
+                            left: Box::new(acc),
+                            right: Box::new(Expr::Str(s)),
+                        };
+                    }
+                }
+                TokenKind::TemplateEnd(s) => {
+                    if !s.is_empty() {
+                        acc = Expr::Binary {
+                            op: BinaryOp::Add,
+                            left: Box::new(acc),
+                            right: Box::new(Expr::Str(s)),
+                        };
+                    }
+                    break;
+                }
+                _ => return Err(self.syntax_err("expected template continuation or closing '`'")),
+            }
+        }
+        Ok(acc)
+    }
+
     fn try_parse_arrow_fn(&mut self) -> Result<Option<Expr>, LumenError> {
         let saved = self.pos;
         let is_async = if matches!(self.peek(), TokenKind::Async) {
@@ -1740,24 +1849,18 @@ impl<'a> Parser<'a> {
 
     /// Whether the `(` at the current token has its matching `)` followed by `=>`.
     fn parens_close_before_arrow(&self) -> bool {
-        let mut depth = 0usize;
-        for (idx, tok) in self.tokens[self.pos..].iter().enumerate() {
-            match tok.kind {
-                TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => depth += 1,
-                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        return matches!(
-                            self.tokens.get(self.pos + idx + 1).map(|t| &t.kind),
-                            Some(TokenKind::Arrow)
-                        );
-                    }
-                }
-                TokenKind::Eof => return false,
-                _ => {}
-            }
+        let close_idx = self
+            .matching_paren
+            .get(self.pos)
+            .copied()
+            .unwrap_or(u32::MAX);
+        if close_idx == u32::MAX {
+            return false;
         }
-        false
+        matches!(
+            self.tokens.get(close_idx as usize + 1).map(|t| &t.kind),
+            Some(TokenKind::Arrow)
+        )
     }
 
     fn parse_arrow_body(&mut self) -> Result<Vec<Stmt>, LumenError> {

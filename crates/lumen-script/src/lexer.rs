@@ -10,6 +10,10 @@ use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 pub(crate) enum TokenKind {
     Number(f64),
     Str(String),
+    TemplateSimple(String),
+    TemplateStart(String),
+    TemplateMid(String),
+    TemplateEnd(String),
     Regex(String, String),
     Ident(String),
     /// A private name such as `#count`, kept with its `#`.
@@ -340,34 +344,21 @@ impl<'a> Lexer<'a> {
         let start_offset = self.pos;
         self.pos += 1; // skip opening '`'
 
-        // Desugar `lit ${expr} lit` cleanly into `( "lit" + (expr) + "lit" )`.
-        out.push(Token {
-            kind: TokenKind::LParen,
-            offset: start_offset,
-        });
-
         let mut cur_lit = String::new();
-        let mut emitted_any = false;
+        let mut has_expr = false;
 
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if b == b'`' {
                 self.pos += 1;
-                if !emitted_any || !cur_lit.is_empty() {
-                    if emitted_any {
-                        out.push(Token {
-                            kind: TokenKind::Plus,
-                            offset: self.pos,
-                        });
-                    }
-                    out.push(Token {
-                        kind: TokenKind::Str(cur_lit),
-                        offset: self.pos,
-                    });
-                }
+                let kind = if has_expr {
+                    TokenKind::TemplateEnd(cur_lit)
+                } else {
+                    TokenKind::TemplateSimple(cur_lit)
+                };
                 out.push(Token {
-                    kind: TokenKind::RParen,
-                    offset: self.pos,
+                    kind,
+                    offset: if has_expr { self.pos } else { start_offset },
                 });
                 return Ok(());
             }
@@ -377,31 +368,19 @@ impl<'a> Lexer<'a> {
                 continue;
             }
             if b == b'$' && self.bytes.get(self.pos + 1) == Some(&b'{') {
-                if !cur_lit.is_empty() || !emitted_any {
-                    if emitted_any {
-                        out.push(Token {
-                            kind: TokenKind::Plus,
-                            offset: self.pos,
-                        });
-                    }
-                    out.push(Token {
-                        kind: TokenKind::Str(std::mem::take(&mut cur_lit)),
-                        offset: self.pos,
-                    });
-                    emitted_any = true;
-                }
+                let lit = std::mem::take(&mut cur_lit);
+                let kind = if has_expr {
+                    TokenKind::TemplateMid(lit)
+                } else {
+                    TokenKind::TemplateStart(lit)
+                };
+                out.push(Token {
+                    kind,
+                    offset: if has_expr { self.pos } else { start_offset },
+                });
+                has_expr = true;
                 self.pos += 2; // skip "${"
                 let expr_src = self.scan_balanced_braces_src()?;
-                if emitted_any {
-                    out.push(Token {
-                        kind: TokenKind::Plus,
-                        offset: self.pos,
-                    });
-                }
-                out.push(Token {
-                    kind: TokenKind::LParen,
-                    offset: self.pos,
-                });
                 let mut sub_lexer = Lexer {
                     src: expr_src,
                     bytes: expr_src.as_bytes(),
@@ -409,11 +388,6 @@ impl<'a> Lexer<'a> {
                     limits: self.limits,
                 };
                 sub_lexer.lex_into(out, template_depth + 1)?;
-                out.push(Token {
-                    kind: TokenKind::RParen,
-                    offset: self.pos,
-                });
-                emitted_any = true;
                 continue;
             }
             cur_lit.push(self.next_char());
@@ -883,6 +857,8 @@ fn can_start_regex(tokens: &[Token]) -> bool {
         TokenKind::Ident(_)
             | TokenKind::Number(_)
             | TokenKind::Str(_)
+            | TokenKind::TemplateSimple(_)
+            | TokenKind::TemplateEnd(_)
             | TokenKind::Regex(_, _)
             | TokenKind::RBracket
             | TokenKind::True

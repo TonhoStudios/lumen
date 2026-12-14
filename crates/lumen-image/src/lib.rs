@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 
-//! Pure-Rust PNG and baseline JPEG image decoders for Lumen.
+//! Pure-Rust PNG, baseline JPEG, and GIF87a/89a image decoders for Lumen.
 
 mod deflate;
+mod gif;
 mod jpeg;
 mod png;
 
@@ -17,6 +18,7 @@ const JPEG_SOI: [u8; 2] = [0xFF, 0xD8];
 pub enum ImageFormat {
     Png,
     Jpeg,
+    Gif,
 }
 
 /// Decoded 8-bit RGBA image buffer in top-down row-major pixel order.
@@ -35,6 +37,8 @@ pub fn detect_format(bytes: &[u8]) -> Option<ImageFormat> {
         Some(ImageFormat::Png)
     } else if bytes.starts_with(&JPEG_SOI) {
         Some(ImageFormat::Jpeg)
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some(ImageFormat::Gif)
     } else {
         None
     }
@@ -72,10 +76,11 @@ pub fn decode_image(bytes: &[u8], limits: &ResourceLimits) -> Result<DecodedImag
     match detect_format(bytes) {
         Some(ImageFormat::Png) => decode_png(bytes, limits),
         Some(ImageFormat::Jpeg) => decode_jpeg(bytes, limits),
+        Some(ImageFormat::Gif) => gif::decode_gif(bytes, limits),
         None => Err(image_error(
             "IMAGE_UNSUPPORTED_FORMAT",
             format!(
-                "unsupported image format: {}; only PNG and JPEG are decoded",
+                "unsupported image format: {}; PNG, JPEG, and GIF are decoded",
                 describe_payload(bytes)
             ),
         )),
@@ -157,7 +162,7 @@ mod tests {
             detect_format(&[0xFF, 0xD8, 0xFF, 0xE0]),
             Some(ImageFormat::Jpeg)
         );
-        assert_eq!(detect_format(b"GIF89a"), None);
+        assert_eq!(detect_format(b"GIF89a"), Some(ImageFormat::Gif));
         assert_eq!(detect_format(&[]), None);
     }
 

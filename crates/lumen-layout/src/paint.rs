@@ -2005,50 +2005,47 @@ fn rasterize_svg_path(
     ok
 }
 
-fn emit_inline_svg_item(
+/// Rasterizes an `<svg>` element from `doc` into a bounded [`LayoutImage`] at its intrinsic
+/// dimensions. Returns `None` if dimensions exceed `limits`.
+pub(crate) fn rasterize_svg_document(
+    doc: &Document,
+    svg_id: NodeId,
+    limits: &ResourceLimits,
+) -> Option<LayoutImage> {
+    let (w, h) = svg_intrinsic_dimensions(doc, svg_id);
+    let tree = InternalTree::default();
+    let fonts = FontRegistry::new(Font::builtin_test_font());
+    let images = HashMap::new();
+    let mut ctx = PaintCtx {
+        doc,
+        tree: &tree,
+        fonts: &fonts,
+        images: &images,
+        canvas_bg: Color::rgba(0, 0, 0, 0),
+        vp_w: w as f32,
+        vp_h: h as f32,
+        limits,
+        svg_elements_seen: 0,
+        svg_elements_logged: false,
+        svg_segments_logged: false,
+        shadow_blur_logged: false,
+    };
+    let surface = rasterize_svg_into_surface(&mut ctx, svg_id, w, h)?;
+    Some(LayoutImage {
+        width: surface.width,
+        height: surface.height,
+        rgba_pixels: surface.rgba_pixels,
+    })
+}
+
+fn rasterize_svg_into_surface(
     ctx: &mut PaintCtx<'_>,
     svg_id: NodeId,
-    content_rect: Rect,
-    object_fit: lumen_css::ObjectFit,
-    scroll_x: f32,
-    scroll_y: f32,
-    list: &mut DisplayList,
-) -> Result<(), LumenError> {
-    ctx.svg_elements_seen = ctx.svg_elements_seen.saturating_add(1);
-    if let Err(violation) = check_limit(
-        LimitKind::SvgElements,
-        ctx.svg_elements_seen,
-        ctx.limits.max_svg_elements,
-    ) {
-        if !ctx.svg_elements_logged {
-            ctx.svg_elements_logged = true;
-            let _ = lumen_error::record(
-                ErrorTier::Medium,
-                Subsystem::Layout,
-                violation.kind.as_str(),
-                violation.to_string(),
-            );
-        }
-        return Ok(());
-    }
-
+    w: u32,
+    h: u32,
+) -> Option<CanvasSurface> {
     let doc = ctx.doc;
-    let (intr_w, intr_h) = svg_intrinsic_dimensions(doc, svg_id);
-    let (draw_rect, needs_clip) = compute_object_fit_rect(content_rect, intr_w, intr_h, object_fit);
-    let w = if draw_rect.width.is_finite() && draw_rect.width > 0.0 {
-        draw_rect.width.round().max(1.0) as u32
-    } else {
-        intr_w
-    };
-    let h = if draw_rect.height.is_finite() && draw_rect.height > 0.0 {
-        draw_rect.height.round().max(1.0) as u32
-    } else {
-        intr_h
-    };
-
-    let Some(byte_len) = validate_raster_buffer(ctx.limits, w, h) else {
-        return Ok(());
-    };
+    let byte_len = validate_raster_buffer(ctx.limits, w, h)?;
     let mut surface = CanvasSurface::new(w, h, byte_len);
 
     let xf = match parse_svg_viewbox(doc, svg_id) {
@@ -2118,6 +2115,52 @@ fn emit_inline_svg_item(
             break;
         }
     }
+    Some(surface)
+}
+
+fn emit_inline_svg_item(
+    ctx: &mut PaintCtx<'_>,
+    svg_id: NodeId,
+    content_rect: Rect,
+    object_fit: lumen_css::ObjectFit,
+    scroll_x: f32,
+    scroll_y: f32,
+    list: &mut DisplayList,
+) -> Result<(), LumenError> {
+    ctx.svg_elements_seen = ctx.svg_elements_seen.saturating_add(1);
+    if let Err(violation) = check_limit(
+        LimitKind::SvgElements,
+        ctx.svg_elements_seen,
+        ctx.limits.max_svg_elements,
+    ) {
+        if !ctx.svg_elements_logged {
+            ctx.svg_elements_logged = true;
+            let _ = lumen_error::record(
+                ErrorTier::Medium,
+                Subsystem::Layout,
+                violation.kind.as_str(),
+                violation.to_string(),
+            );
+        }
+        return Ok(());
+    }
+
+    let (intr_w, intr_h) = svg_intrinsic_dimensions(ctx.doc, svg_id);
+    let (draw_rect, needs_clip) = compute_object_fit_rect(content_rect, intr_w, intr_h, object_fit);
+    let w = if draw_rect.width.is_finite() && draw_rect.width > 0.0 {
+        draw_rect.width.round().max(1.0) as u32
+    } else {
+        intr_w
+    };
+    let h = if draw_rect.height.is_finite() && draw_rect.height > 0.0 {
+        draw_rect.height.round().max(1.0) as u32
+    } else {
+        intr_h
+    };
+
+    let Some(surface) = rasterize_svg_into_surface(ctx, svg_id, w, h) else {
+        return Ok(());
+    };
 
     emit_object_fit_image(
         ctx,

@@ -108,6 +108,87 @@ pub fn parse_stylesheet(css: &str, limits: &ResourceLimits) -> Result<Stylesheet
 
 /// Parses a complete CSS stylesheet evaluating `@media` rules against `media` while enforcing all
 /// resource limits.
+fn is_active_supports_query(prelude: &str, limits: &ResourceLimits, depth: usize) -> bool {
+    if depth >= MAX_MEDIA_NESTING_DEPTH {
+        return false;
+    }
+    let trimmed = prelude.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Split on top-level `or` / `and` keywords outside parentheses.
+    let or_parts = split_supports_combinator(trimmed, "or");
+    if or_parts.len() > 1 {
+        return or_parts
+            .into_iter()
+            .any(|part| is_active_supports_query(part, limits, depth + 1));
+    }
+    let and_parts = split_supports_combinator(trimmed, "and");
+    if and_parts.len() > 1 {
+        return and_parts
+            .into_iter()
+            .all(|part| is_active_supports_query(part, limits, depth + 1));
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix("not")
+        .filter(|r| r.starts_with(char::is_whitespace) || r.starts_with('('))
+    {
+        return !is_active_supports_query(rest, limits, depth + 1);
+    }
+    if trimmed.starts_with('(') && trimmed.ends_with(')') {
+        let inner = trimmed[1..trimmed.len() - 1].trim();
+        if inner.starts_with("not")
+            && inner[3..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace() || c == '(')
+            || !split_supports_combinator(inner, "and").is_empty()
+                && split_supports_combinator(inner, "and").len() > 1
+            || split_supports_combinator(inner, "or").len() > 1
+            || (inner.starts_with('(') && inner.ends_with(')'))
+        {
+            return is_active_supports_query(inner, limits, depth + 1);
+        }
+        if inner.contains(':') {
+            let mut seen = HashSet::new();
+            return parse_declarations_block(inner, limits, &mut seen)
+                .is_ok_and(|decls| !decls.is_empty());
+        }
+    }
+    false
+}
+
+fn split_supports_combinator<'a>(input: &'a str, kw: &str) -> Vec<&'a str> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let bytes = input.as_bytes();
+    let kw_bytes = kw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && bytes[i..].len() >= kw_bytes.len() => {
+                let prev_ok = i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b')';
+                let next_idx = i + kw_bytes.len();
+                let next_ok = next_idx < bytes.len()
+                    && (bytes[next_idx].is_ascii_whitespace() || bytes[next_idx] == b'(');
+                if prev_ok && next_ok && bytes[i..next_idx].eq_ignore_ascii_case(kw_bytes) {
+                    parts.push(input[start..i].trim());
+                    start = next_idx;
+                    i = next_idx;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(input[start..].trim());
+    parts
+}
+
 pub fn parse_stylesheet_with_media(
     css: &str,
     media: &MediaContext,
@@ -212,9 +293,13 @@ fn parse_stylesheet_into(
                 let (block, after_block) = read_balanced_block(src, pos);
                 pos = after_block;
 
-                if name.eq_ignore_ascii_case("media")
+                if (name.eq_ignore_ascii_case("media")
                     && media_depth < MAX_MEDIA_NESTING_DEPTH
-                    && is_active_media_query(prelude, media)
+                    && is_active_media_query(prelude, media))
+                    || (name.eq_ignore_ascii_case("layer") && media_depth < MAX_MEDIA_NESTING_DEPTH)
+                    || (name.eq_ignore_ascii_case("supports")
+                        && media_depth < MAX_MEDIA_NESTING_DEPTH
+                        && is_active_supports_query(prelude, limits, 0))
                 {
                     parse_stylesheet_into(
                         block,
@@ -3502,5 +3587,20 @@ mod tests {
         assert_eq!(err.tier, ErrorTier::Medium);
         assert_eq!(err.subsystem, Subsystem::Css);
         assert_eq!(err.code, "SELECTOR_NESTING_DEPTH");
+    }
+
+    #[test]
+    fn parses_layer_and_supports_blocks() {
+        let _logs = ScopedThreadLogDir::new_temp("css_layer_supports");
+        let limits = ResourceLimits::strict_for_tests();
+        let sheet = parse_stylesheet(
+            "@layer reset; \
+             @layer base { body { margin: 0; } } \
+             @supports (display: grid) and (not (unknown-prop: 1)) { main { display: grid; } } \
+             @supports (unknown-prop: 1) { .skip { color: red; } }",
+            &limits,
+        )
+        .expect("layer and supports must parse");
+        assert_eq!(sheet.rules.len(), 2);
     }
 }

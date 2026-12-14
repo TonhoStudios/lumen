@@ -23,6 +23,10 @@
 - Added `Intl.NumberFormat` (`format`, `resolvedOptions`; grouping, minimum integer digits, fraction digits) and `Intl.DateTimeFormat` (`format`, `resolvedOptions`), formatting in English and in UTC.
 - `new Request(input, init)` creates a real request (`url`, `method`, `headers`, `credentials`, `mode` and more), and `fetch(request)` sends its URL, method, headers and body.
 - Added a `ResourceLimits::browsing()` preset with larger budgets for real-world pages. It is now the default for `RenderOptions` and for the CLI.
+- Tagged template literals (`tag\`...\``) now pass an array of string parts followed by interpolated expressions instead of desugaring to a plain string, unblocking YouTube's main bundle.
+- `lumen-image` now decodes GIF87a/GIF89a images (first frame, LZW, transparency, interlacing), and `lumen-engine` rasterizes SVG `<img>` resources using `lumen-layout::rasterize_svg_document`.
+- `lumen-css` now parses `@layer { ... }` and `@supports (...) { ... }` blocks, unblocking Primer and modern CSS frameworks on GitHub and other sites.
+- Added `NavigatorSession::settle_timers(total_ms, step_ms)` so `lumen-cli render --settle` advances timers without re-rasterizing intermediate frames.
 
 ## Improvements
 
@@ -40,6 +44,9 @@
 - Regular expressions whose work grows with the square of the input, such as Polymer's `/([^\s]+?)\(([\s\S]*)\)/` on a string without a match, now finish on inputs of a few thousand characters. Patterns with catastrophic backtracking still stop at the match budget, and that error now names the pattern, the input size and where the script was.
 - "Method not found" errors and DOM methods called on the wrong kind of object now say where the call happened and what the receiver was (for example `null`).
 - The browsing profile has desktop-sized budgets: 512 external scripts of up to 64 MiB, 2,048 subresources, 1,024 images, 1,024 selectors and 16,384 declarations per rule, 256 keyframe stops, 512 web fonts, at least ten times the layout, display and glyph budgets, 20 redirects, 64 KiB URLs and more. Discord no longer stops after its 32nd script.
+- Script `SCRIPT_TYPE_ERROR` and `SCRIPT_UNCAUGHT_THROW` errors now include the calling expression (`calling expr.method`) and the script/function origin, and `LUMEN_TRACE=1` logs per-phase and per-script timings to stderr for diagnosing slow pages.
+- Precomputed delimiter matching makes arrow-function lookahead `O(1)` when parsing large JS bundles (unblocking GitHub), and a bounded UTF-8 checkpoint cache makes repeated string `length`, indexing, `charAt`/`charCodeAt`, `slice`, `substring`, and `substr` calls fast on large strings (unblocking Google).
+- Script errors resolve `line:col` lazily from byte offsets on failure, `lumen-cli` groups duplicate warnings with `(xN)` counts, and `net_loader` skips network fetches for unsupported `.woff2`/`.woff`/`.eot` font files.
 
 ## Fixes
 
@@ -58,6 +65,8 @@
 - Fixed calls such as `object[key]()` losing their receiver and scripts recursing after replacing native static methods. `Array.from` now reads array-like objects and calls the mapper with its index and receiver.
 - Nested array assignments now persist, including sparse queues. Bound constructors preserve the original prototype and arguments.
 - Scripts can clone dynamic template contents and insert document fragments in order. `customElements.whenDefined` waits for the matching constructor. The browsing profile accepts larger HTML fragments. `Object.getPrototypeOf` now finds the direct parent of derived class prototypes.
+- `<style>` and `<script>` descendants inside `<button>` elements are skipped when collecting button text, preventing raw CSS from rendering inside Google's search bar.
+- `<style>`, `<link rel="stylesheet">`, and `<script>` elements inside `<noscript>` and `<template>` subtrees are skipped when scripting is active, fixing blank pages caused by `<noscript><style>body { display: none }</style></noscript>` (such as DuckDuckGo).
 - Link addresses resolve against the document URL. Scripts can use namespace-aware attribute methods for XLink and XML. Deeply nested timers now yield to the browser clock.
 - Indirect calls such as `(0, fn)(value)` now run the selected function. Recursive calls keep their own `var` bindings even when the declaration is in a skipped branch. Scripts can catch malformed JSON as a `SyntaxError`.
 - Audio and video elements now expose basic loading, paused state and format checks. Playback remains unsupported.

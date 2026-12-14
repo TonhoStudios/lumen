@@ -713,6 +713,8 @@ pub struct ScriptContext {
     virtual_time_ms: u64,
     /// When the next garbage collection runs.
     gc: gc::GcState,
+    /// Small LRU/ring cache of char lengths and UTF-8 checkpoints for large strings.
+    string_cache: std::cell::RefCell<StringIndexCache>,
 }
 
 type ObjectProperties = Vec<(String, ScriptValue)>;
@@ -1459,6 +1461,7 @@ impl ScriptContext {
             reported_dom_members: dom_support::ReportedDomMembers::default(),
             virtual_time_ms: 0,
             gc: gc::GcState::default(),
+            string_cache: std::cell::RefCell::new(StringIndexCache::default()),
         }
     }
 
@@ -4250,6 +4253,18 @@ impl ScriptContext {
         doc: &mut Document,
         source: &str,
     ) -> Result<ScriptValue, LumenError> {
+        let mut res = self.eval_script_inner(doc, source);
+        if let Err(ref mut err) = res {
+            enrich_error_line_col(&mut err.message, source);
+        }
+        res
+    }
+
+    fn eval_script_inner(
+        &mut self,
+        doc: &mut Document,
+        source: &str,
+    ) -> Result<ScriptValue, LumenError> {
         self.enter_script_task(doc);
         let result = self.eval_script_task(doc, source);
         self.leave_script_task();
@@ -6491,7 +6506,7 @@ impl ScriptContext {
                     .unwrap_or(ScriptValue::Undefined)),
             },
             ScriptValue::String(s) => match prop {
-                "length" => Ok(ScriptValue::Number(s.chars().count() as f64)),
+                "length" => Ok(ScriptValue::Number(self.str_char_len_cached(s) as f64)),
                 "@@iterator" => Ok(ScriptValue::Function(self.host_fns.make_iterator)),
                 _ => Ok(self
                     .string_methods
@@ -6636,8 +6651,8 @@ impl ScriptContext {
             ScriptValue::String(s) => {
                 let n = idx_val.to_number();
                 if n >= 0.0 && n.is_finite() {
-                    Ok(s.chars()
-                        .nth(n as usize)
+                    Ok(self
+                        .str_char_at_cached(s, n as usize)
                         .map_or(ScriptValue::Undefined, |c| {
                             ScriptValue::String(c.to_string())
                         }))
@@ -8074,34 +8089,21 @@ impl ScriptContext {
                     let from = args
                         .get(1)
                         .map_or(0usize, |v| v.to_number().max(0.0) as usize);
-                    let chars: Vec<char> = s.chars().collect();
-                    let hay: String = chars
-                        .get(from.min(chars.len())..)
-                        .unwrap_or(&[])
-                        .iter()
-                        .collect();
-                    let found = hay.find(&needle).map_or(-1.0, |byte_pos| {
-                        (from + hay[..byte_pos].chars().count()) as f64
-                    });
-                    Ok((ScriptValue::Number(found), None))
+                    Ok((ScriptValue::Number(str_index_of(&s, &needle, from)), None))
                 }
                 "lastIndexOf" => {
                     let needle = args
                         .first()
                         .map(ScriptValue::to_js_string)
                         .unwrap_or_default();
-                    let found = s
-                        .rfind(&needle)
-                        .map_or(-1.0, |byte_pos| s[..byte_pos].chars().count() as f64);
-                    Ok((ScriptValue::Number(found), None))
+                    Ok((ScriptValue::Number(str_last_index_of(&s, &needle)), None))
                 }
                 "charAt" => {
                     let idx = args
                         .first()
                         .map_or(0usize, |v| v.to_number().max(0.0) as usize);
-                    let ch = s
-                        .chars()
-                        .nth(idx)
+                    let ch = self
+                        .str_char_at_cached(&s, idx)
                         .map_or_else(String::new, |c| c.to_string());
                     Ok((ScriptValue::String(ch), None))
                 }
@@ -8109,12 +8111,13 @@ impl ScriptContext {
                     let idx = args
                         .first()
                         .map_or(0usize, |v| v.to_number().max(0.0) as usize);
-                    let code = s.chars().nth(idx).map_or(f64::NAN, |c| f64::from(c as u32));
+                    let code = self
+                        .str_char_at_cached(&s, idx)
+                        .map_or(f64::NAN, |c| f64::from(c as u32));
                     Ok((ScriptValue::Number(code), None))
                 }
                 "substring" => {
-                    let chars: Vec<char> = s.chars().collect();
-                    let len = chars.len();
+                    let len = self.str_char_len_cached(&s);
                     let a = args
                         .first()
                         .map_or(0usize, |v| v.to_number().max(0.0) as usize)
@@ -8124,20 +8127,20 @@ impl ScriptContext {
                         .map_or(len, |v| v.to_number().max(0.0) as usize)
                         .min(len);
                     let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-                    let res: String = chars[lo..hi].iter().collect();
+                    let res = self.str_slice_chars_cached(&s, lo, hi);
                     self.ensure_heap_room(res.len())?;
                     Ok((ScriptValue::String(res), None))
                 }
                 "substr" => {
-                    let chars: Vec<char> = s.chars().collect();
-                    let len = chars.len() as isize;
+                    let char_len = self.str_char_len_cached(&s);
+                    let len = char_len as isize;
                     let raw_start = args.first().map_or(0, |v| v.to_number() as isize);
                     let start = resolve_slice_index(raw_start, len);
                     let count = args
                         .get(1)
-                        .map_or(chars.len(), |v| v.to_number().max(0.0) as usize);
-                    let end = start.saturating_add(count).min(chars.len());
-                    let res: String = chars[start..end].iter().collect();
+                        .map_or(char_len, |v| v.to_number().max(0.0) as usize);
+                    let end = start.saturating_add(count).min(char_len);
+                    let res = self.str_slice_chars_cached(&s, start, end);
                     self.ensure_heap_room(res.len())?;
                     Ok((ScriptValue::String(res), None))
                 }
@@ -8151,17 +8154,12 @@ impl ScriptContext {
                     Ok((ScriptValue::String(res), None))
                 }
                 "slice" => {
-                    let chars: Vec<char> = s.chars().collect();
-                    let len = chars.len() as isize;
+                    let len = self.str_char_len_cached(&s) as isize;
                     let raw_start = args.first().map_or(0, |v| v.to_number() as isize);
                     let raw_end = args.get(1).map_or(len, |v| v.to_number() as isize);
                     let start = resolve_slice_index(raw_start, len);
                     let end = resolve_slice_index(raw_end, len);
-                    let res: String = if start < end {
-                        chars[start..end].iter().collect()
-                    } else {
-                        String::new()
-                    };
+                    let res = self.str_slice_chars_cached(&s, start, end);
                     self.ensure_heap_room(res.len())?;
                     Ok((ScriptValue::String(res), None))
                 }
@@ -8170,9 +8168,8 @@ impl ScriptContext {
                     if idx.is_nan() || idx < 0.0 {
                         Ok((ScriptValue::Undefined, None))
                     } else {
-                        let out = s
-                            .chars()
-                            .nth(idx.trunc() as usize)
+                        let out = self
+                            .str_char_at_cached(&s, idx.trunc() as usize)
                             .map_or(ScriptValue::Undefined, |c| {
                                 ScriptValue::Number(f64::from(c as u32))
                             });
@@ -8194,7 +8191,7 @@ impl ScriptContext {
                         .first()
                         .map_or(0usize, |v| v.to_number().max(0.0) as usize)
                         .min(65_536);
-                    let cur_len = s.chars().count();
+                    let cur_len = self.str_char_len_cached(&s);
                     if target_len <= cur_len {
                         Ok((ScriptValue::String(s), None))
                     } else {
@@ -8238,13 +8235,15 @@ impl ScriptContext {
                 }
                 "normalize" | "toString" | "valueOf" => Ok((ScriptValue::String(s), None)),
                 "at" => {
-                    let chars: Vec<char> = s.chars().collect();
-                    let len = chars.len() as isize;
+                    let len = self.str_char_len_cached(&s) as isize;
                     let idx = args.first().map_or(0isize, |v| v.to_number() as isize);
                     let resolved = if idx < 0 { len + idx } else { idx };
                     if resolved >= 0 && resolved < len {
                         Ok((
-                            ScriptValue::String(chars[resolved as usize].to_string()),
+                            self.str_char_at_cached(&s, resolved as usize)
+                                .map_or(ScriptValue::Undefined, |c| {
+                                    ScriptValue::String(c.to_string())
+                                }),
                             None,
                         ))
                     } else {
@@ -8255,7 +8254,11 @@ impl ScriptContext {
                     ErrorTier::Medium,
                     Subsystem::Script,
                     "SCRIPT_TYPE_ERROR",
-                    format!("unknown string method '{method}'"),
+                    format!(
+                        "unknown string method '{method}' (str len {}) {}",
+                        s.len(),
+                        self.describe_origin()
+                    ),
                 ))),
             },
             ScriptValue::Number(n) => match method {
@@ -9257,7 +9260,19 @@ impl ScriptContext {
 
         let args = self.eval_call_args(doc, args, fuel, call_depth, event_state.as_deref_mut())?;
         let (result, updated) =
-            self.call_method(doc, receiver, property, args, fuel, call_depth, event_state)?;
+            match self.call_method(doc, receiver, property, args, fuel, call_depth, event_state) {
+                Ok(res) => res,
+                Err(EvalAbort::Lumen(mut err)) if err.code == "SCRIPT_TYPE_ERROR" => {
+                    err.message = format!(
+                        "{} (calling {}.{})",
+                        err.message,
+                        describe_expr(object, 4),
+                        truncate_chars(property, 64)
+                    );
+                    return Err(EvalAbort::Lumen(err));
+                }
+                Err(err) => return Err(err),
+            };
         if let Some(updated) = updated {
             self.store_method_receiver(doc, location, updated)?;
         }
@@ -11958,6 +11973,258 @@ fn array_has_key(items: &[ScriptValue], key: &str) -> bool {
             .is_some_and(|value| !value.is_array_hole())
 }
 
+const STRING_CACHE_MIN_BYTES: usize = 128;
+const STRING_CACHE_SLOTS: usize = 8;
+const STRING_CHECKPOINT_STRIDE: usize = 64;
+
+#[derive(Debug, Clone, Default)]
+struct StringIndexCache {
+    entries: Vec<StringIndexEntry>,
+    next_slot: usize,
+}
+
+#[derive(Debug, Clone)]
+struct StringIndexEntry {
+    byte_len: usize,
+    sample_hash: u64,
+    is_ascii: bool,
+    char_len: usize,
+    checkpoints: Vec<u32>,
+}
+
+fn hash_string_sample(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325 ^ (bytes.len() as u64);
+    let len = bytes.len();
+    let ranges = [
+        0..len.min(32),
+        (len / 2).saturating_sub(16)..((len / 2) + 16).min(len),
+        len.saturating_sub(32)..len,
+    ];
+    for r in ranges {
+        for &b in &bytes[r] {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+
+impl StringIndexCache {
+    fn get_or_build(&mut self, s: &str) -> &StringIndexEntry {
+        let bytes = s.as_bytes();
+        let byte_len = bytes.len();
+        let sample_hash = hash_string_sample(bytes);
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.byte_len == byte_len && e.sample_hash == sample_hash)
+        {
+            return &self.entries[pos];
+        }
+
+        let is_ascii = s.is_ascii();
+        let (char_len, checkpoints) = if is_ascii {
+            (byte_len, Vec::new())
+        } else {
+            let mut count = 0usize;
+            let mut cps = Vec::with_capacity(byte_len / STRING_CHECKPOINT_STRIDE + 1);
+            for (i, &b) in bytes.iter().enumerate() {
+                if (b & 0xC0) != 0x80 {
+                    if count.is_multiple_of(STRING_CHECKPOINT_STRIDE) {
+                        if let Ok(off) = u32::try_from(i) {
+                            cps.push(off);
+                        }
+                    }
+                    count += 1;
+                }
+            }
+            (count, cps)
+        };
+        let entry = StringIndexEntry {
+            byte_len,
+            sample_hash,
+            is_ascii,
+            char_len,
+            checkpoints,
+        };
+        if self.entries.len() < STRING_CACHE_SLOTS {
+            self.entries.push(entry);
+            let idx = self.entries.len() - 1;
+            &self.entries[idx]
+        } else {
+            let slot = self.next_slot % STRING_CACHE_SLOTS;
+            self.next_slot = self.next_slot.wrapping_add(1);
+            self.entries[slot] = entry;
+            &self.entries[slot]
+        }
+    }
+}
+
+impl ScriptContext {
+    fn str_char_len_cached(&self, s: &str) -> usize {
+        if s.len() < STRING_CACHE_MIN_BYTES {
+            return str_char_len(s);
+        }
+        self.string_cache.borrow_mut().get_or_build(s).char_len
+    }
+
+    fn str_char_at_cached(&self, s: &str, idx: usize) -> Option<char> {
+        if s.len() < STRING_CACHE_MIN_BYTES {
+            return str_char_at(s, idx);
+        }
+        let mut cache = self.string_cache.borrow_mut();
+        let entry = cache.get_or_build(s);
+        if entry.is_ascii {
+            return s.as_bytes().get(idx).copied().map(char::from);
+        }
+        if idx >= entry.char_len {
+            return None;
+        }
+        let cp_idx = idx / STRING_CHECKPOINT_STRIDE;
+        let base_byte = entry
+            .checkpoints
+            .get(cp_idx)
+            .copied()
+            .map_or(0, |v| v as usize)
+            .min(s.len());
+        let rem = idx - cp_idx * STRING_CHECKPOINT_STRIDE;
+        let rel = utf8_byte_offset_of_char(&s[base_byte..], rem);
+        s.get(base_byte + rel..)?.chars().next()
+    }
+
+    fn str_slice_chars_cached(&self, s: &str, lo: usize, hi: usize) -> String {
+        if lo >= hi {
+            return String::new();
+        }
+        if s.len() < STRING_CACHE_MIN_BYTES {
+            return str_slice_chars(s, lo, hi);
+        }
+        let mut cache = self.string_cache.borrow_mut();
+        let entry = cache.get_or_build(s);
+        if entry.is_ascii {
+            return s.get(lo..hi.min(s.len())).unwrap_or("").to_string();
+        }
+        if lo >= entry.char_len {
+            return String::new();
+        }
+        let clamped_hi = hi.min(entry.char_len);
+        let cp_lo = lo / STRING_CHECKPOINT_STRIDE;
+        let base_lo = entry
+            .checkpoints
+            .get(cp_lo)
+            .copied()
+            .map_or(0, |v| v as usize)
+            .min(s.len());
+        let byte_lo = base_lo
+            + utf8_byte_offset_of_char(&s[base_lo..], lo - cp_lo * STRING_CHECKPOINT_STRIDE);
+
+        let cp_hi = clamped_hi / STRING_CHECKPOINT_STRIDE;
+        let base_hi = entry
+            .checkpoints
+            .get(cp_hi)
+            .copied()
+            .map_or(0, |v| v as usize)
+            .min(s.len());
+        let byte_hi = if base_hi >= byte_lo {
+            base_hi
+                + utf8_byte_offset_of_char(
+                    &s[base_hi..],
+                    clamped_hi - cp_hi * STRING_CHECKPOINT_STRIDE,
+                )
+        } else {
+            byte_lo + utf8_byte_offset_of_char(&s[byte_lo..], clamped_hi - lo)
+        };
+        if byte_lo <= byte_hi && s.is_char_boundary(byte_lo) && s.is_char_boundary(byte_hi) {
+            s[byte_lo..byte_hi].to_string()
+        } else {
+            str_slice_chars(s, lo, hi)
+        }
+    }
+}
+
+/// Returns the byte offset of the `char_idx`-th UTF-8 character in `s`, or `s.len()` if
+/// `char_idx` is at or past the end.
+fn utf8_byte_offset_of_char(s: &str, char_idx: usize) -> usize {
+    if s.is_ascii() {
+        return char_idx.min(s.len());
+    }
+    let bytes = s.as_bytes();
+    let mut seen = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if (b & 0xC0) != 0x80 {
+            if seen == char_idx {
+                return i;
+            }
+            seen += 1;
+        }
+    }
+    bytes.len()
+}
+
+/// Returns the UTF-8 character length of `s`, using O(1) byte length for ASCII strings.
+fn str_char_len(s: &str) -> usize {
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.as_bytes().iter().filter(|&&b| (b & 0xC0) != 0x80).count()
+    }
+}
+
+/// Returns the `idx`-th Unicode scalar value in `s`, using O(1) indexing for ASCII strings.
+fn str_char_at(s: &str, idx: usize) -> Option<char> {
+    if s.is_ascii() {
+        s.as_bytes().get(idx).copied().map(char::from)
+    } else {
+        let byte_pos = utf8_byte_offset_of_char(s, idx);
+        s.get(byte_pos..)?.chars().next()
+    }
+}
+
+/// Slices `s` by character indices `[lo..hi)`, using O(1) byte slicing for ASCII strings.
+fn str_slice_chars(s: &str, lo: usize, hi: usize) -> String {
+    if lo >= hi {
+        return String::new();
+    }
+    if s.is_ascii() {
+        s.get(lo..hi.min(s.len())).unwrap_or("").to_string()
+    } else {
+        let byte_lo = utf8_byte_offset_of_char(s, lo);
+        if byte_lo >= s.len() {
+            return String::new();
+        }
+        let rel_hi = utf8_byte_offset_of_char(&s[byte_lo..], hi - lo);
+        s[byte_lo..byte_lo + rel_hi].to_string()
+    }
+}
+
+fn str_index_of(s: &str, needle: &str, from: usize) -> f64 {
+    if s.is_ascii() && needle.is_ascii() {
+        if from > s.len() {
+            return if needle.is_empty() {
+                s.len() as f64
+            } else {
+                -1.0
+            };
+        }
+        return s[from..]
+            .find(needle)
+            .map_or(-1.0, |pos| (from + pos) as f64);
+    }
+    let byte_start = s.char_indices().nth(from).map_or(s.len(), |(idx, _)| idx);
+    let hay = &s[byte_start..];
+    hay.find(needle).map_or(-1.0, |byte_pos| {
+        (from + hay[..byte_pos].chars().count()) as f64
+    })
+}
+
+fn str_last_index_of(s: &str, needle: &str) -> f64 {
+    if s.is_ascii() && needle.is_ascii() {
+        return s.rfind(needle).map_or(-1.0, |pos| pos as f64);
+    }
+    s.rfind(needle)
+        .map_or(-1.0, |byte_pos| s[..byte_pos].chars().count() as f64)
+}
+
 fn resolve_slice_index(raw: isize, len: isize) -> usize {
     if raw < 0 {
         (len + raw).max(0) as usize
@@ -12175,6 +12442,36 @@ fn json_error_to_abort(err: LumenError) -> EvalAbort {
     }
 }
 
+fn enrich_error_line_col(message: &mut String, source: &str) {
+    let Some(pos) = message.find("byte ") else {
+        return;
+    };
+    let num_start = pos + 5;
+    let digits_len = message[num_start..]
+        .bytes()
+        .take_while(u8::is_ascii_digit)
+        .count();
+    if digits_len == 0 {
+        return;
+    }
+    let Ok(offset) = message[num_start..num_start + digits_len].parse::<usize>() else {
+        return;
+    };
+    let clamped = offset.min(source.len());
+    let prefix = &source.as_bytes()[..clamped];
+    let mut line = 1usize;
+    let mut last_nl = 0usize;
+    for (i, &b) in prefix.iter().enumerate() {
+        if b == b'\n' {
+            line += 1;
+            last_nl = i + 1;
+        }
+    }
+    let col = clamped - last_nl + 1;
+    let replacement = format!("byte {offset} (line {line}:{col})");
+    message.replace_range(pos..num_start + digits_len, &replacement);
+}
+
 fn abort_to_lumen_error(ctx: &ScriptContext, abort: EvalAbort) -> LumenError {
     match abort {
         EvalAbort::Lumen(err) => err,
@@ -12188,8 +12485,9 @@ fn uncaught_throw_error(ctx: &ScriptContext, val: &ScriptValue) -> LumenError {
         Subsystem::Script,
         "SCRIPT_UNCAUGHT_THROW",
         format!(
-            "uncaught script exception: {}",
-            format_js_exception(ctx, val)
+            "uncaught script exception: {} ({})",
+            format_js_exception(ctx, val),
+            ctx.describe_origin()
         ),
     )
 }

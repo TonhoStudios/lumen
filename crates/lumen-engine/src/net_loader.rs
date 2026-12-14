@@ -232,6 +232,12 @@ pub(crate) fn load_assets_for_parsed_url_with_cookies(
 
             let html = decode_utf8_html(&resp.body);
             let final_url = resp.final_url;
+            let sub_t0 = std::time::Instant::now();
+            crate::trace!(
+                "fetched document {} ({} bytes), loading subresources...",
+                final_url.as_str(),
+                html.len()
+            );
             let mut loaded = load_network_subresources(
                 &html,
                 &final_url,
@@ -240,6 +246,15 @@ pub(crate) fn load_assets_for_parsed_url_with_cookies(
                 options,
                 cookie_jar,
             )?;
+            crate::trace!(
+                "loaded subresources in {:.1} ms: {} css, {} scripts, {} images, {} fonts, {} warnings",
+                sub_t0.elapsed().as_secs_f64() * 1000.0,
+                loaded.external_stylesheets.len(),
+                loaded.external_scripts.len(),
+                loaded.images.len(),
+                loaded.web_fonts.len(),
+                loaded.warnings.len()
+            );
             loaded.warnings.extend(cookie_warnings);
             let label = format_url_label(&final_url);
 
@@ -1098,6 +1113,62 @@ fn read_limited_local_bytes(
     }
 }
 
+fn looks_like_svg_bytes(bytes: &[u8]) -> bool {
+    let head = &bytes[..bytes.len().min(512)];
+    let text = String::from_utf8_lossy(head).to_ascii_lowercase();
+    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    trimmed.starts_with("<svg") || (trimmed.starts_with('<') && trimmed.contains("<svg"))
+}
+
+fn decode_image_or_svg(bytes: &[u8], limits: &ResourceLimits) -> Result<LayoutImage, LumenError> {
+    match decode_image(bytes, limits) {
+        Ok(decoded) => Ok(LayoutImage {
+            width: decoded.width,
+            height: decoded.height,
+            rgba_pixels: decoded.rgba_pixels,
+        }),
+        Err(err) => {
+            if looks_like_svg_bytes(bytes) {
+                let svg_text = String::from_utf8_lossy(bytes);
+                if let Ok(parsed) = parse_html(&svg_text, limits) {
+                    if let Some(svg_id) = parsed
+                        .document
+                        .descendants(parsed.document.root())
+                        .into_iter()
+                        .find(|&id| {
+                            parsed
+                                .document
+                                .tag_name(id)
+                                .is_some_and(|tag| tag.eq_ignore_ascii_case("svg"))
+                        })
+                    {
+                        if let Some(img) =
+                            lumen_layout::rasterize_svg_document(&parsed.document, svg_id, limits)
+                        {
+                            return Ok(img);
+                        }
+                    }
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+fn unsupported_webfont_ext(src: &str) -> Option<&'static str> {
+    let path = src.split(['?', '#']).next().unwrap_or(src);
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".woff2") {
+        Some("WOFF2")
+    } else if lower.ends_with(".woff") {
+        Some("WOFF")
+    } else if lower.ends_with(".eot") {
+        Some("EOT")
+    } else {
+        None
+    }
+}
+
 fn load_network_subresources(
     html: &str,
     base_url: &ParsedUrl,
@@ -1229,6 +1300,15 @@ fn load_network_subresources(
     );
     let mut font_count = 0usize;
     for src in font_srcs {
+        if let Some(ext) = unsupported_webfont_ext(&src) {
+            loaded.warnings.push(record(
+                ErrorTier::Medium,
+                Subsystem::Font,
+                "TTF_UNSUPPORTED_WOFF",
+                format!("{ext} web fonts are not supported; TrueType (.ttf) required ({src})"),
+            ));
+            continue;
+        }
         if let Err(violation) = check_limit(
             LimitKind::WebFonts,
             font_count.saturating_add(1),
@@ -1312,16 +1392,9 @@ fn load_network_subresources(
             cookie_jar,
             &mut loaded.warnings,
         )? {
-            match decode_image(&bytes, &options.limits) {
-                Ok(decoded) => {
-                    loaded.images.insert(
-                        src,
-                        LayoutImage {
-                            width: decoded.width,
-                            height: decoded.height,
-                            rgba_pixels: decoded.rgba_pixels,
-                        },
-                    );
+            match decode_image_or_svg(&bytes, &options.limits) {
+                Ok(img) => {
+                    loaded.images.insert(src, img);
                     image_count += 1;
                 }
                 Err(err) => {
@@ -1472,6 +1545,15 @@ fn load_local_subresources(
     );
     let mut font_count = 0usize;
     for src in font_srcs {
+        if let Some(ext) = unsupported_webfont_ext(&src) {
+            loaded.warnings.push(record(
+                ErrorTier::Medium,
+                Subsystem::Font,
+                "TTF_UNSUPPORTED_WOFF",
+                format!("{ext} web fonts are not supported; TrueType (.ttf) required ({src})"),
+            ));
+            continue;
+        }
         if let Err(violation) = check_limit(
             LimitKind::WebFonts,
             font_count.saturating_add(1),
@@ -1554,16 +1636,9 @@ fn load_local_subresources(
             options,
             &mut loaded.warnings,
         )? {
-            match decode_image(&bytes, &options.limits) {
-                Ok(decoded) => {
-                    loaded.images.insert(
-                        src_trimmed,
-                        LayoutImage {
-                            width: decoded.width,
-                            height: decoded.height,
-                            rgba_pixels: decoded.rgba_pixels,
-                        },
-                    );
+            match decode_image_or_svg(&bytes, &options.limits) {
+                Ok(img) => {
+                    loaded.images.insert(src_trimmed, img);
                     image_count += 1;
                 }
                 Err(err) => {

@@ -23,6 +23,10 @@
 - Adicionados `Intl.NumberFormat` (`format`, `resolvedOptions`; separador de milhares, mínimo de dígitos inteiros, casas decimais) e `Intl.DateTimeFormat` (`format`, `resolvedOptions`), formatando em inglês e em UTC.
 - `new Request(input, init)` cria um pedido de verdade (`url`, `method`, `headers`, `credentials`, `mode` e outros), e `fetch(request)` envia a URL, o método, os cabeçalhos e o corpo dele.
 - Novo preset `ResourceLimits::browsing()` com limites maiores para páginas reais. Agora é o padrão de `RenderOptions` e da CLI.
+- Tagged template literals (`tag\`...\``) agora passam um array com as partes da string seguido das expressões interpoladas em vez de uma string simples, desbloqueando o bundle principal do YouTube.
+- `lumen-image` agora decodifica imagens GIF87a/GIF89a (primeiro quadro, LZW, transparência e entrelaçamento), e `lumen-engine` rasteriza `<img>` SVG usando `lumen-layout::rasterize_svg_document`.
+- `lumen-css` agora processa blocos `@layer { ... }` e `@supports (...) { ... }`, desbloqueando o CSS Primer e frameworks modernos no GitHub e outros sites.
+- Adicionado `NavigatorSession::settle_timers(total_ms, step_ms)` para que `lumen-cli render --settle` avance os timers sem re-rasterizar quadros intermediários.
 
 ## Melhorias
 
@@ -40,6 +44,9 @@
 - Expressões regulares cujo trabalho cresce com o quadrado da entrada, como `/([^\s]+?)\(([\s\S]*)\)/` do Polymer numa string sem correspondência, agora terminam em entradas de alguns milhares de caracteres. Padrões com retrocesso catastrófico continuam parando no orçamento de busca, e esse erro agora diz o padrão, o tamanho da entrada e onde o script estava.
 - Erros de "método não encontrado" e de métodos do DOM chamados no tipo errado de objeto agora dizem onde a chamada aconteceu e qual era o receptor (por exemplo `null`).
 - O perfil de navegação tem limites do tamanho de um desktop: 512 scripts externos de até 64 MiB, 2.048 subrecursos, 1.024 imagens, 1.024 seletores e 16.384 declarações por regra, 256 paradas de keyframes, 512 web fonts, pelo menos dez vezes os limites de layout, exibição e glifos, 20 redirecionamentos, URLs de 64 KiB e outros. O Discord não para mais no 32º script.
+- Erros `SCRIPT_TYPE_ERROR` e `SCRIPT_UNCAUGHT_THROW` agora incluem a expressão chamada (`calling expr.method`) e a origem no script/função, e `LUMEN_TRACE=1` registra tempos por fase e por script no stderr para diagnosticar páginas lentas.
+- O pré-cálculo de delimitadores torna o lookahead de arrow functions `O(1)` ao analisar bundles JS grandes (desbloqueando o GitHub), e um cache limitado de checkpoints UTF-8 acelera chamadas repetidas de `length`, indexação, `charAt`/`charCodeAt`, `slice`, `substring` e `substr` em strings grandes (desbloqueando o Google).
+- Erros de script resolvem `line:col` sob demanda a partir do offset em bytes, `lumen-cli` agrupa avisos duplicados com contagem `(xN)` e `net_loader` evita requisições de rede para fontes `.woff2`/`.woff`/`.eot` não suportadas.
 
 ## Correções
 
@@ -58,6 +65,8 @@
 - Corrigidas a perda do receptor em chamadas como `objeto[chave]()` e a recursão após a substituição de métodos estáticos nativos. `Array.from` agora lê objetos com índices e comprimento e chama a função de transformação com o índice e o receptor.
 - Gravações em listas aninhadas agora persistem, inclusive em filas com índices esparsos. Construtores vinculados preservam o protótipo e os argumentos originais.
 - Scripts podem clonar o conteúdo de modelos dinâmicos e inserir fragmentos na ordem correta. `customElements.whenDefined` aguarda o construtor correspondente. O perfil de navegação aceita fragmentos HTML maiores. `Object.getPrototypeOf` agora encontra o pai direto dos protótipos de classes derivadas.
+- Descendentes `<style>` e `<script>` dentro de elementos `<button>` são ignorados ao coletar texto do botão, evitando que CSS bruto seja desenhado na barra de busca do Google.
+- Elementos `<style>`, `<link rel="stylesheet">` e `<script>` dentro de `<noscript>` e `<template>` são ignorados quando scripts estão ativos, corrigindo páginas em branco causadas por `<noscript><style>body { display: none }</style></noscript>` (como no DuckDuckGo).
 - Links relativos usam o endereço do documento como base. Scripts podem manipular atributos com namespaces XLink e XML. Temporizadores aninhados em sequência agora aguardam o avanço do relógio do navegador.
 - Chamadas indiretas como `(0, fn)(valor)` agora executam a função selecionada. Chamadas recursivas mantêm suas próprias variáveis `var` mesmo quando o ramo da declaração não é executado. Scripts podem capturar erros de JSON como `SyntaxError`.
 - Elementos de áudio e vídeo agora expõem métodos básicos de carregamento, estado de pausa e consulta de formatos. A reprodução continua indisponível.

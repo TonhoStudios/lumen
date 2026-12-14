@@ -514,6 +514,78 @@ impl NavigatorSession {
         fired
     }
 
+    /// Advances virtual script timer time and active CSS transitions/animations for `total_ms`
+    /// in `step_ms` increments, performing a single layout, rasterization, and PNG encode at the
+    /// end if anything progressed. Returns any non-fatal timer errors encountered along the way.
+    pub fn settle_timers(
+        &mut self,
+        total_ms: u64,
+        step_ms: u64,
+    ) -> Result<Vec<LumenError>, LumenError> {
+        let origin = origin_for_url(self.base_url.as_ref());
+        if self.current_doc.is_none() || self.script_ctx.is_none() {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Engine,
+                "NO_DOCUMENT_LOADED",
+                "no document loaded in navigation session",
+            ));
+        }
+
+        let step = step_ms.max(1);
+        let mut elapsed = 0u64;
+        let mut any_dom_mutated = false;
+        let mut any_visual_progressed = false;
+        let mut warnings = Vec::new();
+
+        while elapsed < total_ms {
+            let delta = step.min(total_ms - elapsed);
+            elapsed += delta;
+
+            let has_pending = self.pending_timer_count() > 0;
+            if has_pending {
+                self.ensure_layout_rects_synced();
+            }
+            let transition_progressed =
+                advance_active_transitions(&mut self.active_transitions, delta);
+            let animation_progressed =
+                advance_active_animations(&mut self.active_animations, delta);
+
+            let (tick_res, mutated) = {
+                let (Some(doc), Some(ctx)) = (self.current_doc.as_mut(), self.script_ctx.as_mut())
+                else {
+                    unreachable!();
+                };
+                ctx.set_origin(&origin);
+                ctx.set_viewport_size(self.options.width, self.options.height);
+                ctx.clear_dom_mutated();
+                let tick_res = with_script_stack(ctx, "timers", |ctx| ctx.tick_timers(doc, delta))
+                    .and_then(|result| result);
+                self.local_storage_snapshot = ctx.local_storage_snapshot();
+                let mutated = ctx.dom_mutated();
+                ctx.clear_dom_mutated();
+                (tick_res, mutated)
+            };
+
+            if let Err(err) = tick_res {
+                warnings.push(err);
+            }
+            if mutated {
+                self.document_mutated();
+                any_dom_mutated = true;
+            }
+            if mutated || transition_progressed || animation_progressed {
+                any_visual_progressed = true;
+            }
+        }
+
+        if any_visual_progressed {
+            let _ = self.render_current_internal(true, any_dom_mutated)?;
+            self.prune_finished_transitions();
+        }
+        Ok(warnings)
+    }
+
     /// Registers an offline or host-fetched response for `fetch(url)` inside the active page's
     /// sandboxed script context within URL, body, and subresource limits.
     pub fn register_fetch_response(

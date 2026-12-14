@@ -370,12 +370,9 @@ fn render_settled(
         .map_err(|err| format!("failed to render '{input}': {err}"))?
         .warnings
         .clone();
-    let mut elapsed = 0u64;
-    while elapsed < settle_ms {
-        if let Err(err) = session.tick_timers(16) {
-            warnings.push(err);
-        }
-        elapsed += 16;
+    match session.settle_timers(settle_ms, 16) {
+        Ok(timer_warnings) => warnings.extend(timer_warnings),
+        Err(err) => warnings.push(err),
     }
     let mut rendered = session
         .last_output()
@@ -439,9 +436,26 @@ fn run_render(
          ({width}x{height}, {ms:.3} ms, {nodes} nodes, {boxes} boxes, {png_bytes} bytes)"
     );
     if !rendered.warnings.is_empty() {
-        println!("Warnings: {}", rendered.warnings.len());
+        let mut grouped: Vec<(String, usize)> = Vec::new();
         for w in &rendered.warnings {
-            println!("  - {w}");
+            let line = w.to_string();
+            if let Some(entry) = grouped.iter_mut().find(|(msg, _)| *msg == line) {
+                entry.1 += 1;
+            } else {
+                grouped.push((line, 1));
+            }
+        }
+        println!(
+            "Warnings: {} ({} unique)",
+            rendered.warnings.len(),
+            grouped.len()
+        );
+        for (msg, count) in grouped {
+            if count > 1 {
+                println!("  - {msg} (x{count})");
+            } else {
+                println!("  - {msg}");
+            }
         }
     }
     Ok(())

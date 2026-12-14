@@ -56,6 +56,21 @@ pub use wpt::{
 };
 
 static TEST_FONT: OnceLock<Font> = OnceLock::new();
+static TRACE_ENABLED: OnceLock<bool> = OnceLock::new();
+
+pub(crate) fn trace_enabled() -> bool {
+    *TRACE_ENABLED
+        .get_or_init(|| std::env::var_os("LUMEN_TRACE").is_some_and(|v| !v.is_empty() && v != "0"))
+}
+
+macro_rules! trace {
+    ($($arg:tt)*) => {
+        if crate::trace_enabled() {
+            eprintln!("[lumen-trace] {}", format_args!($($arg)*));
+        }
+    };
+}
+pub(crate) use trace;
 
 thread_local! {
     static CONTENT_IPC_CACHE: RefCell<Option<(ResourceLimits, OsIpcPair<HostToContent, ContentToHost>)>> =
@@ -817,9 +832,16 @@ fn run_script_batch(
         match source {
             ScriptSource::Inline(code) => {
                 ctx.set_next_script_name(format!("inline script #{script_number}"));
+                trace!("exec inline script #{script_number} ({} bytes)", code.len());
+                let script_t0 = Instant::now();
                 ctx.set_current_script_element(Some(element));
                 let result = ctx.eval_script(doc, &code);
                 ctx.set_current_script_element(None);
+                trace!(
+                    "done inline script #{script_number} in {:.1} ms (ok={})",
+                    script_t0.elapsed().as_secs_f64() * 1000.0,
+                    result.is_ok()
+                );
                 if let Err(err) = result {
                     warnings.push(record_document_script_error(
                         &err,
@@ -865,9 +887,19 @@ fn run_script_batch(
                 ctx.set_next_script_name(format!(
                     "external script #{script_number} (source {source_id:016x})"
                 ));
+                trace!(
+                    "exec external script #{script_number} (source {source_id:016x}, {} bytes)",
+                    code.len()
+                );
+                let script_t0 = Instant::now();
                 ctx.set_current_script_element(Some(element));
                 let result = ctx.eval_script(doc, code);
                 ctx.set_current_script_element(None);
+                trace!(
+                    "done external script #{script_number} in {:.1} ms (ok={})",
+                    script_t0.elapsed().as_secs_f64() * 1000.0,
+                    result.is_ok()
+                );
                 if let Err(err) = result {
                     warnings.push(record_document_script_error(
                         &err,
@@ -1082,6 +1114,12 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
             };
 
             let mut html_out = parse_html(&doc_html, &options.limits)?;
+            trace!(
+                "parse_html: {} bytes, {} stylesheets, {} nodes",
+                doc_html.len(),
+                html_out.stylesheet_sources.len(),
+                html_out.document.node_count()
+            );
             let mut warnings = html_out.warnings;
             warnings.extend(extra_warnings.iter().cloned());
 
@@ -1090,6 +1128,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
                 .windows(7)
                 .any(|w| w.eq_ignore_ascii_case(b"<script"));
             if may_have_scripts {
+                let t0 = Instant::now();
                 precompute_layout_rects_if_needed(
                     &mut html_out.document,
                     external_stylesheets,
@@ -1101,9 +1140,14 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
                     vp_height,
                     &options.limits,
                 )?;
+                trace!(
+                    "precompute_layout_rects: {:.1} ms",
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
             }
 
             let effective_href = location_href.unwrap_or("local://document/");
+            let scripts_t0 = Instant::now();
             let (mut script_ctx, script_warnings) = execute_document_scripts_with_context_and_net(
                 &mut html_out.document,
                 may_have_scripts,
@@ -1118,12 +1162,18 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
                 http_cache,
                 &options.limits,
             );
+            trace!(
+                "scripts total: {:.1} ms ({} warnings)",
+                scripts_t0.elapsed().as_secs_f64() * 1000.0,
+                script_warnings.len()
+            );
             warnings.extend(script_warnings);
 
             let precollected_sources =
                 (!script_ctx.dom_mutated()).then_some(html_out.stylesheet_sources);
             script_ctx.clear_dom_mutated();
 
+            let styles_t0 = Instant::now();
             let (styles, stylesheets) = compute_document_styles(
                 &html_out.document,
                 precollected_sources.as_deref(),
@@ -1134,6 +1184,11 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
                 &options.limits,
                 &mut warnings,
             )?;
+            trace!(
+                "compute_document_styles: {:.1} ms ({} stylesheets)",
+                styles_t0.elapsed().as_secs_f64() * 1000.0,
+                stylesheets.len()
+            );
 
             let font_registry =
                 build_font_registry(&stylesheets, web_fonts, &options.limits, &mut warnings);

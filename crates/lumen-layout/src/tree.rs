@@ -1196,18 +1196,34 @@ pub(crate) fn checkbox_is_checked(
         .is_some_and(|v| !v.trim().eq_ignore_ascii_case("false"))
 }
 
-/// Collects normalized descendant text inside `root` without unbounded recursion.
+/// Collects normalized descendant text inside `root` without unbounded recursion,
+/// skipping non-visual elements such as `<style>` and `<script>`.
 #[must_use]
 pub(crate) fn collect_descendant_text(doc: &Document, root: NodeId) -> String {
     let mut out = String::new();
-    for id in doc.descendants(root) {
-        if let Some(NodeKind::Text(t)) = doc.node(id).map(|n| &n.kind) {
-            for word in t.split_whitespace() {
-                if !out.is_empty() {
-                    out.push(' ');
+    let mut stack: Vec<NodeId> = doc.children(root).iter().copied().rev().collect();
+    while let Some(id) = stack.pop() {
+        let Some(node) = doc.node(id) else {
+            continue;
+        };
+        match &node.kind {
+            NodeKind::Text(t) => {
+                for word in t.split_whitespace() {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(word);
                 }
-                out.push_str(word);
             }
+            NodeKind::Element(_) => {
+                if doc.tag_name(id).is_some_and(is_non_visual_tag) {
+                    continue;
+                }
+                for &child in doc.children(id).iter().rev() {
+                    stack.push(child);
+                }
+            }
+            NodeKind::Comment(_) | NodeKind::Document => {}
         }
     }
     out

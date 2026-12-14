@@ -4956,3 +4956,35 @@ fn select_and_radio_sizing_state_painting_hittest_and_a11y() {
     assert_eq!(radio2_a11y.role, AccessibilityRole::Radio);
     assert_eq!(radio2_a11y.checked, Some(true));
 }
+
+#[test]
+fn button_descendant_text_skips_style_and_script_elements() {
+    let limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+    let mut b = TestBuilder::new(limits);
+    let html = b.elem(b.root(), "html", block_style());
+    let body = b.elem(html, "body", block_style());
+    let btn = b.elem(body, "button", ComputedStyle::default());
+    let style_el = b.elem(btn, "style", block_style());
+    b.text(style_el, ".foo { display: none; }");
+    let script_el = b.elem(btn, "script", block_style());
+    b.text(script_el, "console.log('ignored');");
+    b.text(btn, "Search");
+
+    let state = LayoutInteractionState::default();
+    let (tree, _dl) = layout_with_state(
+        &b.doc,
+        &b.styles,
+        &font,
+        &HashMap::new(),
+        800,
+        600,
+        ViewportScroll::default(),
+        &state,
+        &limits,
+    )
+    .unwrap();
+    let a11y = build_accessibility_tree(&b.doc, &tree, &state, &limits);
+    let btn_node = a11y.nodes.iter().find(|n| n.node_id == btn).unwrap();
+    assert_eq!(btn_node.name, "Search");
+}

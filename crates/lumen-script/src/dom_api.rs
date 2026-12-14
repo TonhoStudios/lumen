@@ -296,10 +296,7 @@ fn console_text(ctx: &ScriptContext, value: &ScriptValue) -> String {
                 return Some(ctx.instance_property(id, key))
                     .filter(|v| !matches!(v, ScriptValue::Undefined));
             }
-            return props
-                .iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| v.clone());
+            return props.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
         }
         None
     };
