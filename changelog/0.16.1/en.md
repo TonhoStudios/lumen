@@ -2,6 +2,7 @@
 
 ## New features
 
+- Scripts have `insertAdjacentHTML`, `insertAdjacentElement` and `insertAdjacentText`.
 - Modern classes: fields, `static` methods, fields and blocks, `get`/`set` accessors, computed member names, private fields and methods (`#x`, `#x in obj`) and `new.target`. Before, any of these stopped the whole script with a syntax error, which broke the main bundles of GitHub, Discord and YouTube.
 - Generator functions (`function*`, `*method()`, `yield`, `yield*`) and `for await...of`. Generators run to completion when called and give their values through an iterator (`next()`, `for...of`, spread, `Array.from`); before, calling one returned `undefined`. Objects that define `[Symbol.iterator]()` can now be iterated, spread and passed to `Array.from`.
 - `crypto.getRandomValues`, `crypto.randomUUID`, `BigInt` (approximated by Number, exact up to 2^53), `document.currentScript` while a `<script>` runs, `Set.prototype.entries` and the `Iterator` global, whose prototype iterators share.
@@ -23,6 +24,7 @@
 
 ## Improvements
 
+- Warnings about images, fonts, stylesheets and scripts say which resource failed (its address without the query string). Unsupported images are named by format (GIF, SVG, WebP and others) and WOFF/WOFF2 web fonts are reported as such.
 - Sites now recognize Lumen as a modern browser. Requests send a Chromium-compatible `User-Agent` for Windows or Linux that ends in `Lumen/0.16`, `Accept-Language`, and the Fetch Metadata headers (`Sec-Fetch-Dest`, `Sec-Fetch-Mode`, `Sec-Fetch-Site`) browsers send, with an `Accept` value suited to each kind of request. Scripts read the same string in `navigator.userAgent`, and `navigator` gains `appVersion`, `appName`, `appCodeName`, `product`, `productSub`, `vendor` and `vendorSub`; `navigator.platform` is `Linux x86_64` on Linux. Before, requests said `Lumen/0.3.0`: WhatsApp Web answered "Browser not supported" (and `400` to a Chromium identity without Fetch Metadata), and Google served its legacy page in ISO-8859-1, so accented letters were broken.
 - `lumen-cli render` prints each warning instead of only their count.
 - JavaScript warnings identify the failing document script and include more detail when a method or function call fails.
@@ -39,6 +41,7 @@
 
 ## Fixes
 
+- Relative `url()` references in an external stylesheet now resolve against the stylesheet, not against the page. Before, fonts such as GitHub's answered 404.
 - Methods declared in a class body can be read from its prototype (`C.prototype.m`), and a method replaced on a parent class's prototype is the one subclasses get. Before, `C.prototype.m = C.prototype.m`, as YouTube's code does, removed the method.
 - Functions and classes have their `name` (`F.name`, `bound F`), `length` counts parameters, `new A().constructor` is `A`, and `class AppError extends Error` keeps the message passed to `super(message)`. Number literals such as `1..toString()` and a `#!` line at the start of a script no longer stop the script.
 - A CSS rule over a limit of its own (too many selectors, declarations or keyframe stops) is now dropped alone, as in browsers. Before, it threw away the whole stylesheet: Wikipedia showed unstyled text because one rule of its skin has 65 selectors, and YouTube lost its stylesheet over its 65th `@font-face`. Extra `@keyframes` and `@font-face` rules are also dropped one by one.

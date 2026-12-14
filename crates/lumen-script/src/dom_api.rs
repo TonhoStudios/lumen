@@ -11,6 +11,7 @@ use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 use crate::vm::tree_walker::WalkerMove;
 use crate::vm::{EventRuntimeState, ScriptContext, ScriptValue};
 
+mod adjacent;
 mod shadow;
 
 pub(crate) const TAG_KEY: &str = "__lumen_kind";
@@ -285,6 +286,137 @@ pub(crate) fn make_classlist_object(node_id: NodeId) -> ScriptValue {
     ])
 }
 
+/// `relList` of `<link>`, `<a>`, `<area>` and `<form>`: a DOMTokenList over `rel`.
+fn make_rel_list_object(node_id: NodeId) -> ScriptValue {
+    ScriptValue::Object(vec![
+        (
+            TAG_KEY.to_string(),
+            ScriptValue::String("relList".to_string()),
+        ),
+        ("__lumen_node".to_string(), ScriptValue::Element(node_id)),
+    ])
+}
+
+/// The `rel` keywords `relList.supports()` answers `true` for.
+const SUPPORTED_REL_TOKENS: &[&str] = &[
+    "stylesheet",
+    "icon",
+    "preload",
+    "prefetch",
+    "dns-prefetch",
+    "preconnect",
+    "modulepreload",
+    "alternate",
+    "canonical",
+    "manifest",
+    "noopener",
+    "noreferrer",
+    "nofollow",
+    "next",
+    "prev",
+    "search",
+    "author",
+    "license",
+    "help",
+    "bookmark",
+    "external",
+    "opener",
+];
+
+fn rel_tokens(doc: &Document, node_id: NodeId) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    for token in doc
+        .get_attribute(node_id, "rel")
+        .unwrap_or_default()
+        .split_ascii_whitespace()
+    {
+        if !tokens.iter().any(|seen| seen == token) {
+            tokens.push(token.to_string());
+        }
+    }
+    tokens
+}
+
+fn rel_list_property(doc: &Document, node_id: NodeId, prop: &str) -> Option<ScriptValue> {
+    let tokens = rel_tokens(doc, node_id);
+    match prop {
+        "length" => Some(ScriptValue::Number(tokens.len() as f64)),
+        "value" => Some(ScriptValue::String(tokens.join(" "))),
+        _ => match prop.parse::<usize>() {
+            Ok(index) if index.to_string() == prop => {
+                Some(tokens.get(index).map_or(ScriptValue::Undefined, |token| {
+                    ScriptValue::String(token.clone())
+                }))
+            }
+            _ => None,
+        },
+    }
+}
+
+fn call_rel_list_method(
+    ctx: &mut ScriptContext,
+    doc: &mut Document,
+    node_id: NodeId,
+    method: &str,
+    args: &[ScriptValue],
+) -> Result<Option<ScriptValue>, LumenError> {
+    let first = args
+        .first()
+        .map(ScriptValue::to_js_string)
+        .unwrap_or_default();
+    let mut tokens = rel_tokens(doc, node_id);
+    let result = match method {
+        "supports" => {
+            let token = first.to_ascii_lowercase();
+            return Ok(Some(ScriptValue::Bool(
+                SUPPORTED_REL_TOKENS.contains(&token.as_str()),
+            )));
+        }
+        "contains" => return Ok(Some(ScriptValue::Bool(tokens.contains(&first)))),
+        "toString" => return Ok(Some(ScriptValue::String(tokens.join(" ")))),
+        "item" => {
+            let index = args.first().map_or(0.0, ScriptValue::to_number);
+            return Ok(Some(
+                tokens
+                    .get(index as usize)
+                    .filter(|_| index >= 0.0)
+                    .map_or(ScriptValue::Null, |token| {
+                        ScriptValue::String(token.clone())
+                    }),
+            ));
+        }
+        "add" => {
+            for arg in args {
+                let token = arg.to_js_string();
+                if !tokens.contains(&token) {
+                    tokens.push(token);
+                }
+            }
+            ScriptValue::Undefined
+        }
+        "remove" => {
+            let removed: Vec<String> = args.iter().map(ScriptValue::to_js_string).collect();
+            tokens.retain(|token| !removed.contains(token));
+            ScriptValue::Undefined
+        }
+        "toggle" => {
+            let present = tokens.contains(&first);
+            let force = args.get(1).map(ScriptValue::is_truthy);
+            let keep = force.unwrap_or(!present);
+            if keep && !present {
+                tokens.push(first);
+            } else if !keep && present {
+                tokens.retain(|token| *token != first);
+            }
+            ScriptValue::Bool(keep)
+        }
+        _ => return Ok(None),
+    };
+    doc.set_attribute(node_id, "rel", &tokens.join(" "))?;
+    record_attr_mutation(ctx, doc, node_id, "rel")?;
+    Ok(Some(result))
+}
+
 pub(crate) fn make_style_object(node_id: NodeId) -> ScriptValue {
     ScriptValue::Object(vec![
         (
@@ -543,7 +675,7 @@ pub(crate) fn host_object_identity_eq(
             host_usize_field(left, "__lumen_event_id")
                 == host_usize_field(right, "__lumen_event_id")
         }
-        "classList" | "style" | "dataset" | "canvas2d" => {
+        "classList" | "relList" | "style" | "dataset" | "canvas2d" => {
             host_node_id(left).is_some() && host_node_id(left) == host_node_id(right)
         }
         _ => false,
@@ -689,6 +821,9 @@ pub(crate) fn get_element_property(
                 doc.get_attribute(node_id, prop).unwrap_or("").to_string(),
             ))
         }
+        "rel" if element_has_rel_list(doc, node_id) => Ok(ScriptValue::String(
+            doc.get_attribute(node_id, "rel").unwrap_or("").to_string(),
+        )),
         "src"
             if matches!(
                 doc.tag_name(node_id),
@@ -840,6 +975,7 @@ pub(crate) fn get_element_property(
             }
         }
         "classList" => Ok(make_classlist_object(node_id)),
+        "relList" if element_has_rel_list(doc, node_id) => Ok(make_rel_list_object(node_id)),
         "style" => Ok(make_style_object(node_id)),
         "dataset" => Ok(make_dataset_object(node_id)),
         "ownerDocument" if ctx.in_template_content(doc, node_id) => {
@@ -963,6 +1099,15 @@ pub(crate) fn set_element_property(
             doc.set_attribute(node_id, "id", &s)?;
             ctx.mark_dom_mutated();
             record_attr_mutation(ctx, doc, node_id, "id")?;
+        }
+        // Reflected string attributes (`el.lang = "en"` sets the `lang` attribute).
+        "lang" | "dir" | "title" | "rel"
+            if doc.tag_name(node_id).is_some()
+                && (prop != "rel" || element_has_rel_list(doc, node_id)) =>
+        {
+            doc.set_attribute(node_id, prop, &val.to_js_string())?;
+            ctx.mark_dom_mutated();
+            record_attr_mutation(ctx, doc, node_id, prop)?;
         }
         "width" | "height"
             if doc
@@ -1534,6 +1679,9 @@ pub(crate) fn call_element_method(
             }
             Ok(ScriptValue::Undefined)
         }
+        "insertAdjacentHTML" | "insertAdjacentElement" | "insertAdjacentText" => {
+            adjacent::call(ctx, doc, node_id, method, &args)
+        }
         "toggleAttribute" => {
             let Some(name) = args.first().map(ScriptValue::to_js_string) else {
                 return Ok(ScriptValue::Bool(false));
@@ -1858,7 +2006,7 @@ pub(crate) fn get_host_object_property(
             } else if prop == "@@iterator" {
                 Ok(Some(ScriptValue::Function(ctx.host_fn_ids().make_iterator)))
             } else {
-                Ok(None)
+                Ok(ctx.collection_method(prop, false))
             }
         }
         "set" => {
@@ -1870,7 +2018,7 @@ pub(crate) fn get_host_object_property(
             } else if prop == "@@iterator" {
                 Ok(Some(ScriptValue::Function(ctx.host_fn_ids().make_iterator)))
             } else {
-                Ok(None)
+                Ok(ctx.collection_method(prop, true))
             }
         }
         "iterator" => {
@@ -1931,6 +2079,11 @@ pub(crate) fn get_host_object_property(
             };
             Ok(Some(val))
         }
+        "relList" => Ok(Some(
+            host_node_id(pairs)
+                .and_then(|node_id| rel_list_property(doc, node_id, prop))
+                .unwrap_or(ScriptValue::Undefined),
+        )),
         // `classList` is a live DOMTokenList: its length, tokens and value read the attribute.
         "classList" => {
             let Some(node_id) = host_node_id(pairs) else {
@@ -2360,6 +2513,10 @@ pub(crate) fn call_host_object_method(
             let res = call_classlist_method(ctx, doc, node_id, method, args)?;
             Ok(Some(res))
         }
+        "relList" => match host_node_id(pairs) {
+            Some(node_id) => call_rel_list_method(ctx, doc, node_id, method, &args),
+            None => Ok(Some(ScriptValue::Undefined)),
+        },
         "style" => {
             let Some(node_id) = host_node_id(pairs) else {
                 return Ok(Some(ScriptValue::Undefined));
@@ -2711,6 +2868,9 @@ pub(crate) const ELEMENT_PROTOTYPE_METHODS: &[&str] = &[
     "prepend",
     "replaceChildren",
     "toggleAttribute",
+    "insertAdjacentHTML",
+    "insertAdjacentElement",
+    "insertAdjacentText",
     "scroll",
     "scrollTo",
     "scrollBy",
@@ -3076,6 +3236,15 @@ fn call_classlist_method(
 }
 
 /// The class names of an element, in attribute order, without duplicates.
+/// Whether the element has a `relList` (`<link>`, `<a>`, `<area>`, `<form>`).
+fn element_has_rel_list(doc: &Document, node_id: NodeId) -> bool {
+    doc.tag_name(node_id).is_some_and(|tag| {
+        ["link", "a", "area", "form"]
+            .iter()
+            .any(|name| tag.eq_ignore_ascii_case(name))
+    })
+}
+
 fn class_tokens(doc: &Document, node_id: NodeId) -> Vec<String> {
     let mut tokens: Vec<String> = Vec::new();
     for token in doc

@@ -266,6 +266,17 @@ pub(crate) fn parse_ttf(
                 "OpenType CFF ('OTTO') outlines are not supported; TrueType ('glyf') required",
             ));
         }
+        0x774F_4646 | 0x774F_4632 => {
+            let name = if sfnt_version == 0x774F_4632 {
+                "WOFF2"
+            } else {
+                "WOFF"
+            };
+            return Err(font_error(
+                "TTF_UNSUPPORTED_WOFF",
+                format!("{name} web fonts are not supported; TrueType (.ttf) required"),
+            ));
+        }
         other => {
             return Err(font_error(
                 "TTF_INVALID_MAGIC",

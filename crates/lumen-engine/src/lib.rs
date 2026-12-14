@@ -2,6 +2,7 @@
 
 //! High-level embedding API orchestrating Lumen content and host pipelines.
 
+mod css_urls;
 mod data_url;
 mod net_loader;
 pub mod sandbox;
@@ -17,12 +18,12 @@ use std::time::Instant;
 
 use lumen_css::{
     apply_keyframes_at_progress, compute_pseudo_styles_with_state, compute_styles_with_state,
-    evaluate_animation_progress, parse_stylesheet_with_media, ComputedStyle,
+    evaluate_animation_progress, parse_stylesheet_with_media, ComputedStyle, FontFaceRule,
     InteractionState as CssInteractionState, KeyframesRule, MediaContext, Stylesheet,
 };
 use lumen_display::{DisplayList, Framebuffer, PaintBackend};
 use lumen_dom::{Document, NodeId, NodeKind, ScriptSource, StylesheetSource};
-use lumen_error::{record, ErrorTier, LumenError, Subsystem};
+use lumen_error::{record, report_error, ErrorTier, LumenError, Subsystem};
 use lumen_font::{Font, FontRegistry};
 use lumen_html::parse_html;
 use lumen_ipc::{os_ipc_pair, ContentToHost, HostToContent, IpcChannel, OsIpcChannel, OsIpcPair};
@@ -560,10 +561,10 @@ pub(crate) fn build_font_registry(
                     Ok(bytes) => {
                         match registry.register_ttf_bytes(&face.font_family, &bytes, limits) {
                             Ok(()) => registered_count += 1,
-                            Err(err) => warnings.push(err),
+                            Err(err) => warnings.push(font_context(&err, face, "data: URL")),
                         }
                     }
-                    Err(err) => warnings.push(err),
+                    Err(err) => warnings.push(font_context(&err, face, "data: URL")),
                 }
             } else if let Some(bytes) = loaded_web_fonts.get(src) {
                 if let Err(violation) =
@@ -579,13 +580,23 @@ pub(crate) fn build_font_registry(
                 }
                 match registry.register_ttf_bytes(&face.font_family, bytes, limits) {
                     Ok(()) => registered_count += 1,
-                    Err(err) => warnings.push(err),
+                    Err(err) => {
+                        let shown = src.split(['?', '#']).next().unwrap_or(src);
+                        warnings.push(font_context(&err, face, shown));
+                    }
                 }
             }
         }
     }
 
     registry
+}
+
+/// Adds the `@font-face` family and source to a font loading error.
+fn font_context(err: &LumenError, face: &FontFaceRule, source: &str) -> LumenError {
+    let err = err.with_context(format!("@font-face '{}' from {source}", face.font_family));
+    report_error(&err);
+    err
 }
 
 pub(crate) fn collect_keyframes_by_name(

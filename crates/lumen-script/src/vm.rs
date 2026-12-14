@@ -10,7 +10,7 @@ use crate::array::JsArray;
 use crate::scope::{HeapReleaseSink, Scope};
 
 use lumen_dom::{Document, NodeId, NodeKind};
-use lumen_error::{record, report_error, ErrorTier, LumenError, Subsystem};
+use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, BudgetCounter, LimitKind, LimitViolation, ResourceLimits};
 
 use crate::ast::{
@@ -366,6 +366,8 @@ enum HostBuiltin {
     ArrayStaticMethod(&'static str),
     ArrayMethod(&'static str),
     StringMethod(&'static str),
+    /// A `Map`/`Set`/`WeakMap`/`WeakSet` method read as a value (`map.set.bind(map)`).
+    CollectionMethod(&'static str),
     DateGetter(&'static str),
     RegExpMethod(&'static str),
     FunctionMethod(&'static str),
@@ -408,6 +410,8 @@ enum HostBuiltin {
     PortListener(bool),
     PortNoop,
     PortDeliver,
+    /// `XMLHttpRequest` members (see `vm::xhr`).
+    Xhr(xhr::XhrMethod),
     /// `__lumen_generator(body)`: runs a generator's body (see `vm::generators`).
     GeneratorRun,
     /// `__lumen_yield(value)` and, with `true`, `__lumen_yield_all(iterable)`.
@@ -497,6 +501,7 @@ pub(crate) struct HostFnIds {
     port_remove_listener: usize,
     port_noop: usize,
     port_deliver: usize,
+    xhr: xhr::XhrFns,
     pub(crate) get_computed_style: usize,
     pub(crate) json_parse: usize,
     pub(crate) json_stringify: usize,
@@ -581,6 +586,7 @@ pub struct ScriptContext {
     array_static_methods: HashMap<&'static str, usize>,
     array_methods: HashMap<&'static str, usize>,
     string_methods: HashMap<&'static str, usize>,
+    collection_methods: HashMap<&'static str, usize>,
     date_getters: HashMap<&'static str, usize>,
     regexp_methods: HashMap<&'static str, usize>,
     function_methods: HashMap<&'static str, usize>,
@@ -750,6 +756,7 @@ mod request;
 mod stack_guard;
 mod string_replace;
 pub(crate) mod tree_walker;
+mod xhr;
 
 impl ScriptContext {
     /// Creates an empty sandboxed scripting context initialized with built-in globals (`window`,
@@ -804,6 +811,7 @@ impl ScriptContext {
             port_remove_listener: reg_host(HostBuiltin::PortListener(true)),
             port_noop: reg_host(HostBuiltin::PortNoop),
             port_deliver: reg_host(HostBuiltin::PortDeliver),
+            xhr: xhr::XhrMethod::ALL.map(|method| reg_host(HostBuiltin::Xhr(method))),
             get_computed_style: reg_host(HostBuiltin::GetComputedStyle),
             json_parse: reg_host(HostBuiltin::JsonParse),
             json_stringify: reg_host(HostBuiltin::JsonStringify),
@@ -893,6 +901,10 @@ impl ScriptContext {
         .into_iter()
         .map(|name| (name, reg_host(HostBuiltin::ArrayMethod(name))))
         .collect();
+        let collection_methods = COLLECTION_METHODS
+            .into_iter()
+            .map(|name| (name, reg_host(HostBuiltin::CollectionMethod(name))))
+            .collect();
         let string_methods = [
             "trim",
             "trimStart",
@@ -992,6 +1004,8 @@ impl ScriptContext {
         let number_format = reg_host(HostBuiltin::Intl(intl::IntlKind::NumberFormat));
         let date_time_format = reg_host(HostBuiltin::Intl(intl::IntlKind::DateTimeFormat));
         let supported_locales = reg_host(HostBuiltin::IntlSupportedLocales);
+        let locale = reg_host(HostBuiltin::Intl(intl::IntlKind::Locale));
+        let plural_rules = reg_host(HostBuiltin::Intl(intl::IntlKind::PluralRules));
         globals.insert(
             "Intl".to_string(),
             ScriptValue::Object(vec![
@@ -1002,6 +1016,11 @@ impl ScriptContext {
                 (
                     "DateTimeFormat".to_string(),
                     ScriptValue::Function(date_time_format),
+                ),
+                ("Locale".to_string(), ScriptValue::Function(locale)),
+                (
+                    "PluralRules".to_string(),
+                    ScriptValue::Function(plural_rules),
                 ),
             ]),
         );
@@ -1173,10 +1192,15 @@ impl ScriptContext {
             "FormData".to_string(),
             ScriptValue::Function(reg_host(HostBuiltin::FormData)),
         );
+        // Lumen records no performance entries: `PerformanceObserver.supportedEntryTypes` is [].
+        let performance_observer = reg_host(HostBuiltin::NoopObserver);
+        globals.insert(
+            "PerformanceObserver".to_string(),
+            ScriptValue::Function(performance_observer),
+        );
         for obs_name in [
             "IntersectionObserver",
             "ResizeObserver",
-            "PerformanceObserver",
             "ReportingObserver",
             "BroadcastChannel",
             "FileReader",
@@ -1308,6 +1332,7 @@ impl ScriptContext {
             array_static_methods,
             array_methods,
             string_methods,
+            collection_methods,
             date_getters,
             regexp_methods,
             function_methods,
@@ -1410,6 +1435,20 @@ impl ScriptContext {
                     vec![(
                         "supportedLocalesOf".to_string(),
                         ScriptValue::Function(supported_locales),
+                    )],
+                ),
+                (
+                    plural_rules,
+                    vec![(
+                        "supportedLocalesOf".to_string(),
+                        ScriptValue::Function(supported_locales),
+                    )],
+                ),
+                (
+                    performance_observer,
+                    vec![(
+                        "supportedEntryTypes".to_string(),
+                        ScriptValue::Array(Vec::new().into()),
                     )],
                 ),
             ]),
@@ -1971,6 +2010,20 @@ impl ScriptContext {
     fn native_array_method(&self, name: &str) -> Option<ScriptValue> {
         self.array_methods
             .get(name)
+            .copied()
+            .map(ScriptValue::Function)
+    }
+
+    /// A `Map` (`set: false`) or `Set` (`set: true`) method as a function value.
+    pub(crate) fn collection_method(&self, name: &str, set: bool) -> Option<ScriptValue> {
+        let member = if set {
+            !matches!(name, "get" | "set")
+        } else {
+            name != "add"
+        };
+        self.collection_methods
+            .get(name)
+            .filter(|_| member)
             .copied()
             .map(ScriptValue::Function)
     }
@@ -5631,8 +5684,9 @@ impl ScriptContext {
                                 Subsystem::Script,
                                 "SCRIPT_TYPE_ERROR",
                                 format!(
-                                    "'{fn_name}' is not a function (binding type {})",
-                                    callee_val.type_of()
+                                    "'{fn_name}' is not a function (binding type {}) {}",
+                                    callee_val.type_of(),
+                                    self.describe_origin()
                                 ),
                             )));
                         };
@@ -5658,7 +5712,12 @@ impl ScriptContext {
                                 ErrorTier::Medium,
                                 Subsystem::Script,
                                 "SCRIPT_TYPE_ERROR",
-                                "callee is not a function",
+                                format!(
+                                    "{} is not a function (it is {}) {}",
+                                    describe_expr(other, 4),
+                                    callee_val.type_of(),
+                                    self.describe_origin()
+                                ),
                             )));
                         };
                         self.call_user_fn(doc, fn_id, arg_vals, fuel, call_depth, event_state)
@@ -5828,9 +5887,6 @@ impl ScriptContext {
             return true;
         }
         match obj {
-            ScriptValue::Object(pairs) if host_object_tag(pairs) == Some("xhr") => {
-                XHR_MEMBERS.contains(&key)
-            }
             // A class instance has a field even while its value is `undefined` (`field;`).
             ScriptValue::Object(pairs) if host_object_tag(pairs) == Some("instance") => {
                 host_usize_field(pairs, "__lumen_instance_id")
@@ -6649,7 +6705,10 @@ impl ScriptContext {
                     ErrorTier::Medium,
                     Subsystem::Script,
                     "SCRIPT_TYPE_ERROR",
-                    format!("property '{method}' is not a function"),
+                    format!(
+                        "property '{method}' is not a function {}",
+                        self.describe_origin()
+                    ),
                 )));
             };
             let result = self.call_user_fn_with_this(
@@ -7800,16 +7859,6 @@ impl ScriptContext {
                 if let Some(value) = intl::call_method(&pairs, method, &args) {
                     return Ok((value, None));
                 }
-                if host_object_tag(&pairs) == Some("xhr") {
-                    if method == "open" {
-                        note_xhr_not_sent(&args);
-                    }
-                    return match method {
-                        "getResponseHeader" => Ok((ScriptValue::Null, None)),
-                        "getAllResponseHeaders" => Ok((ScriptValue::String(String::new()), None)),
-                        _ => Ok((ScriptValue::Undefined, None)),
-                    };
-                }
                 if method == "dispatchEvent" && dispatches_at_document_root(&pairs) {
                     let root = doc.root();
                     let res = self.dispatch_script_event(
@@ -8422,6 +8471,17 @@ impl ScriptContext {
                             event_state,
                         )
                         .map(|(value, _)| value),
+                    HostBuiltin::CollectionMethod(name) => self
+                        .call_method(
+                            doc,
+                            this_val.unwrap_or(ScriptValue::Undefined),
+                            name,
+                            args,
+                            fuel,
+                            next_depth,
+                            event_state,
+                        )
+                        .map(|(value, _)| value),
                     HostBuiltin::StringMethod(name) => {
                         let s = this_val.map_or_else(String::new, |v| v.to_js_string());
                         self.call_method(
@@ -8769,19 +8829,7 @@ impl ScriptContext {
                         ),
                         ("complete".to_string(), ScriptValue::Bool(false)),
                     ])),
-                    HostBuiltin::XmlHttpRequest => Ok(ScriptValue::Object(vec![
-                        (
-                            "__lumen_kind".to_string(),
-                            ScriptValue::String("xhr".to_string()),
-                        ),
-                        ("readyState".to_string(), ScriptValue::Number(0.0)),
-                        ("status".to_string(), ScriptValue::Number(0.0)),
-                        (
-                            "responseText".to_string(),
-                            ScriptValue::String(String::new()),
-                        ),
-                        ("response".to_string(), ScriptValue::String(String::new())),
-                    ])),
+                    HostBuiltin::XmlHttpRequest => Ok(self.construct_xhr()?),
                     HostBuiltin::Request => Ok(self.construct_request(&args)?),
                     HostBuiltin::Intl(kind) => {
                         let options = args
@@ -8789,7 +8837,7 @@ impl ScriptContext {
                             .and_then(|value| self.object_properties(value))
                             .map(<[(String, ScriptValue)]>::to_vec)
                             .unwrap_or_default();
-                        Ok(intl::construct(kind, &options))
+                        Ok(intl::construct(kind, args.first(), &options))
                     }
                     HostBuiltin::Headers | HostBuiltin::FormData => Ok(self.construct_map(&[])?),
                     HostBuiltin::NoopObserver => Ok(ScriptValue::Object(vec![(
@@ -8928,6 +8976,9 @@ impl ScriptContext {
                         Ok(intl::supported_locales_of(args.first()))
                     }
                     HostBuiltin::PortDeliver => self.port_deliver(doc, &args, fuel, call_depth),
+                    HostBuiltin::Xhr(method) => {
+                        self.call_xhr_method(doc, method, this_val, &args, fuel, call_depth)
+                    }
                     HostBuiltin::GeneratorRun => {
                         let body = args.first().cloned().unwrap_or(ScriptValue::Undefined);
                         self.run_generator(doc, body, fuel, call_depth, event_state)
@@ -12005,66 +12056,6 @@ fn catchable_error_value(err: &LumenError) -> Option<ScriptValue> {
     ]))
 }
 
-/// Members of an `XMLHttpRequest`, for the `in` operator (`"open" in xhr`, which pages use to
-/// check that they got a working request object).
-const XHR_MEMBERS: &[&str] = &[
-    "open",
-    "send",
-    "abort",
-    "setRequestHeader",
-    "getResponseHeader",
-    "getAllResponseHeaders",
-    "overrideMimeType",
-    "addEventListener",
-    "removeEventListener",
-    "dispatchEvent",
-    "readyState",
-    "status",
-    "statusText",
-    "response",
-    "responseText",
-    "responseType",
-    "responseURL",
-    "responseXML",
-    "timeout",
-    "withCredentials",
-    "upload",
-    "onreadystatechange",
-    "onload",
-    "onloadstart",
-    "onloadend",
-    "onerror",
-    "onabort",
-    "onprogress",
-    "ontimeout",
-];
-
-/// Lumen's `XMLHttpRequest` never sends anything: note each request a page opens, so a page
-/// waiting for its answer is explained. Only the origin and path are logged (no query string,
-/// which may carry keys or personal data).
-fn note_xhr_not_sent(args: &[ScriptValue]) {
-    let method = args
-        .first()
-        .map(ScriptValue::to_js_string)
-        .unwrap_or_default();
-    let url = args
-        .get(1)
-        .map(ScriptValue::to_js_string)
-        .unwrap_or_default();
-    let path = url.split(['?', '#']).next().unwrap_or_default();
-    report_error(&LumenError::new(
-        ErrorTier::Low,
-        Subsystem::Script,
-        "SCRIPT_XHR_NOT_SENT",
-        format!(
-            "XMLHttpRequest is not supported: the page's {} request to {} was not sent and will \
-             not complete",
-            truncate_chars(&method, 16),
-            truncate_chars(path, 200)
-        ),
-    ));
-}
-
 fn nullish_kind(obj: &ScriptValue) -> Option<&'static str> {
     match obj {
         ScriptValue::Null => Some("null"),
@@ -12155,6 +12146,11 @@ fn describe_expr(expr: &Expr, depth: usize) -> String {
         }
         Expr::Index { object, .. } => format!("{}[...]", describe_expr(object, depth - 1)),
         Expr::Call { callee, .. } => format!("{}(...)", describe_expr(callee, depth - 1)),
+        // `(0, module.fn)`: bundlers call imported functions this way.
+        Expr::Sequence(items) => items.last().map_or_else(
+            || "an expression".to_string(),
+            |last| format!("(..., {})", describe_expr(last, depth - 1)),
+        ),
         _ => "an expression".to_string(),
     }
 }
@@ -12243,6 +12239,11 @@ fn resolve_relative_http_url(base: &str, rel: &str) -> Option<String> {
     };
     Some(format!("{origin}{dir}{rel}"))
 }
+
+/// Methods of `Map`, `Set`, `WeakMap` and `WeakSet` (`add` is `Set`'s, `get`/`set` are `Map`'s).
+const COLLECTION_METHODS: [&str; 10] = [
+    "get", "set", "has", "delete", "clear", "forEach", "keys", "values", "entries", "add",
+];
 
 /// Heap charged for each `MutationRecord` while it waits in an observer's queue.
 const MUTATION_RECORD_HEAP_BYTES: usize = 64;

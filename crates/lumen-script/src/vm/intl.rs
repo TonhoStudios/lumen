@@ -3,17 +3,22 @@
 //! Pages use them to format counts and durations (`new Intl.NumberFormat("en", {
 //! minimumIntegerDigits: 2 }).format(5)` gives `"05"`) and to read the time zone
 //! (`new Intl.DateTimeFormat().resolvedOptions().timeZone`). Other locales are formatted the
-//! English way; options Lumen does not know are ignored.
+//! English way; options Lumen does not know are ignored. `Intl.Locale` parses a language tag
+//! (`new Intl.Locale("pt-BR").region` is `"BR"`).
 use super::{host_object_tag, ScriptValue};
 
 const NUMBER_FORMAT_TAG: &str = "intl_number_format";
 const DATE_TIME_FORMAT_TAG: &str = "intl_date_time_format";
+const LOCALE_TAG: &str = "intl_locale";
+const PLURAL_RULES_TAG: &str = "intl_plural_rules";
 
 /// Which `Intl` constructor is called.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum IntlKind {
     NumberFormat,
     DateTimeFormat,
+    Locale,
+    PluralRules,
 }
 
 /// Builds a formatter from the constructor's options (`options` are the own properties of its
@@ -44,7 +49,11 @@ pub(super) fn supported_locales_of(locales: Option<&ScriptValue>) -> ScriptValue
     )
 }
 
-pub(super) fn construct(kind: IntlKind, options: &[(String, ScriptValue)]) -> ScriptValue {
+pub(super) fn construct(
+    kind: IntlKind,
+    first: Option<&ScriptValue>,
+    options: &[(String, ScriptValue)],
+) -> ScriptValue {
     let option = |name: &str| {
         options
             .iter()
@@ -86,7 +95,84 @@ pub(super) fn construct(kind: IntlKind, options: &[(String, ScriptValue)]) -> Sc
             crate::dom_api::TAG_KEY.to_string(),
             ScriptValue::String(DATE_TIME_FORMAT_TAG.to_string()),
         )]),
+        IntlKind::Locale => locale(first, &option),
+        IntlKind::PluralRules => ScriptValue::Object(vec![
+            (
+                crate::dom_api::TAG_KEY.to_string(),
+                ScriptValue::String(PLURAL_RULES_TAG.to_string()),
+            ),
+            (
+                "__lumen_ordinal".to_string(),
+                ScriptValue::Bool(
+                    option("type").is_some_and(|kind| kind.to_js_string() == "ordinal"),
+                ),
+            ),
+        ]),
     }
+}
+
+/// `new Intl.Locale(tag, options)`: the language, script and region of a BCP 47 tag; options
+/// `language`, `script` and `region` replace the tag's.
+fn locale(
+    first: Option<&ScriptValue>,
+    option: &dyn Fn(&str) -> Option<ScriptValue>,
+) -> ScriptValue {
+    let tag = match first {
+        Some(ScriptValue::Object(pairs)) if host_object_tag(pairs) == Some(LOCALE_TAG) => pairs
+            .iter()
+            .find(|(k, _)| k == "baseName")
+            .map(|(_, v)| v.to_js_string())
+            .unwrap_or_default(),
+        Some(value) => value.to_js_string(),
+        None => String::new(),
+    };
+    let mut language = String::new();
+    let mut script = None;
+    let mut region = None;
+    for (index, part) in tag.split(['-', '_']).enumerate() {
+        let alpha = part.bytes().all(|b| b.is_ascii_alphabetic());
+        if index == 0 {
+            language = part.to_ascii_lowercase();
+        } else if part.len() == 4 && alpha && script.is_none() && region.is_none() {
+            let mut name = part.to_ascii_lowercase();
+            name[..1].make_ascii_uppercase();
+            script = Some(name);
+        } else if region.is_none()
+            && ((part.len() == 2 && alpha)
+                || (part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit())))
+        {
+            region = Some(part.to_ascii_uppercase());
+        } else {
+            break;
+        }
+    }
+    let text = |name: &str| option(name).map(|value| value.to_js_string());
+    let language = text("language").unwrap_or(language);
+    let script = text("script").or(script);
+    let region = text("region").or(region);
+    let base_name = [Some(language.clone()), script.clone(), region.clone()]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("-");
+    let optional =
+        |value: Option<String>| value.map_or(ScriptValue::Undefined, ScriptValue::String);
+    ScriptValue::Object(vec![
+        (
+            crate::dom_api::TAG_KEY.to_string(),
+            ScriptValue::String(LOCALE_TAG.to_string()),
+        ),
+        ("baseName".to_string(), ScriptValue::String(base_name)),
+        ("language".to_string(), ScriptValue::String(language)),
+        ("script".to_string(), optional(script)),
+        ("region".to_string(), optional(region)),
+        ("calendar".to_string(), optional(text("calendar"))),
+        ("hourCycle".to_string(), optional(text("hourCycle"))),
+        (
+            "numberingSystem".to_string(),
+            optional(text("numberingSystem")),
+        ),
+    ])
 }
 
 /// A method of a formatter, or `None` when `pairs` is not one (or the method is unknown).
@@ -116,6 +202,43 @@ pub(super) fn call_method(
                 other => other.to_number(),
             }),
         ))),
+        (LOCALE_TAG, "toString" | "valueOf") => field("baseName"),
+        (PLURAL_RULES_TAG, "select") => Some(ScriptValue::String(
+            plural_category(
+                args.first().map_or(f64::NAN, ScriptValue::to_number),
+                field("__lumen_ordinal").is_some_and(|v| v.is_truthy()),
+            )
+            .to_string(),
+        )),
+        (PLURAL_RULES_TAG, "resolvedOptions") => {
+            let ordinal = field("__lumen_ordinal").is_some_and(|v| v.is_truthy());
+            let categories: &[&str] = if ordinal {
+                &["few", "one", "two", "other"]
+            } else {
+                &["one", "other"]
+            };
+            Some(ScriptValue::Object(vec![
+                (
+                    "locale".to_string(),
+                    ScriptValue::String("en-US".to_string()),
+                ),
+                (
+                    "type".to_string(),
+                    ScriptValue::String(if ordinal { "ordinal" } else { "cardinal" }.to_string()),
+                ),
+                (
+                    "pluralCategories".to_string(),
+                    ScriptValue::Array(
+                        categories
+                            .iter()
+                            .map(|name| ScriptValue::String((*name).to_string()))
+                            .collect::<Vec<_>>()
+                            .into(),
+                    ),
+                ),
+            ]))
+        }
+        (LOCALE_TAG, "maximize" | "minimize") => Some(ScriptValue::Object(pairs.to_vec())),
         (NUMBER_FORMAT_TAG | DATE_TIME_FORMAT_TAG, "resolvedOptions") => {
             let mut options = vec![
                 (
@@ -148,6 +271,28 @@ pub(super) fn call_method(
             Some(ScriptValue::Object(options))
         }
         _ => None,
+    }
+}
+
+/// The English plural category of `n`: cardinal `one`/`other`, or ordinal `one` (1st),
+/// `two` (2nd), `few` (3rd) and `other`.
+fn plural_category(n: f64, ordinal: bool) -> &'static str {
+    if !n.is_finite() {
+        return "other";
+    }
+    if !ordinal {
+        return if n == 1.0 { "one" } else { "other" };
+    }
+    if n.fract() != 0.0 {
+        return "other";
+    }
+    let n = n.abs();
+    let (last, last_two) = (n % 10.0, n % 100.0);
+    match (last as u8, last_two as u8) {
+        (1, two) if two != 11 => "one",
+        (2, two) if two != 12 => "two",
+        (3, two) if two != 13 => "few",
+        _ => "other",
     }
 }
 

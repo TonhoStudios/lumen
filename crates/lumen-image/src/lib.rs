@@ -40,6 +40,33 @@ pub fn detect_format(bytes: &[u8]) -> Option<ImageFormat> {
     }
 }
 
+/// Names what an undecodable image payload looks like, for error messages.
+fn describe_payload(bytes: &[u8]) -> String {
+    let head = &bytes[..bytes.len().min(512)];
+    let text = String::from_utf8_lossy(head).to_ascii_lowercase();
+    let text = text.trim_start_matches('\u{feff}').trim_start();
+    if bytes.is_empty() {
+        "empty response".to_string()
+    } else if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+        "GIF".to_string()
+    } else if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP".as_slice()) {
+        "WebP".to_string()
+    } else if head.get(4..8) == Some(b"ftyp".as_slice()) {
+        "AVIF or HEIF".to_string()
+    } else if head.starts_with(&[0, 0, 1, 0]) {
+        "ICO".to_string()
+    } else if head.starts_with(b"BM") {
+        "BMP".to_string()
+    } else if text.starts_with("<!doctype html") || text.starts_with("<html") {
+        "an HTML page instead of an image".to_string()
+    } else if text.starts_with("<svg") || (text.starts_with('<') && text.contains("<svg")) {
+        "SVG".to_string()
+    } else {
+        let magic: Vec<String> = head.iter().take(4).map(|b| format!("{b:02X}")).collect();
+        format!("unknown signature {}", magic.join(" "))
+    }
+}
+
 /// Detects the format from `bytes` and decodes the image while enforcing `limits`.
 pub fn decode_image(bytes: &[u8], limits: &ResourceLimits) -> Result<DecodedImage, LumenError> {
     match detect_format(bytes) {
@@ -47,7 +74,10 @@ pub fn decode_image(bytes: &[u8], limits: &ResourceLimits) -> Result<DecodedImag
         Some(ImageFormat::Jpeg) => decode_jpeg(bytes, limits),
         None => Err(image_error(
             "IMAGE_UNSUPPORTED_FORMAT",
-            "unrecognized image format signature",
+            format!(
+                "unsupported image format: {}; only PNG and JPEG are decoded",
+                describe_payload(bytes)
+            ),
         )),
     }
 }

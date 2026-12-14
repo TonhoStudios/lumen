@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use lumen_css::{parse_stylesheet_with_media, MediaContext};
 use lumen_dom::{Document, ScriptSource, StylesheetSource};
-use lumen_error::{record, ErrorTier, LumenError, Subsystem};
+use lumen_error::{record, report_error, ErrorTier, LumenError, Subsystem};
 use lumen_html::parse_html;
 use lumen_image::decode_image;
 use lumen_ipc::{os_ipc_pair, HostToNet, IpcChannel, NetToHost, OsIpcChannel, OsIpcPair};
@@ -29,6 +29,7 @@ use lumen_script::{
     ScriptFetchResponse,
 };
 
+use crate::css_urls::rebase_css_urls;
 use crate::{location_href_for_url, origin_for_url, RenderOptions, RenderOutput};
 
 struct LoadedSubresources {
@@ -914,6 +915,12 @@ fn fetch_limited_network_bytes(
             return Ok(None);
         }
     };
+    let resource = resource_label(subsystem, &target);
+    let annotate = |err: LumenError| {
+        let err = err.with_context(&resource);
+        report_error(&err);
+        err
+    };
     if matches!(target.scheme(), UrlScheme::File) {
         if let Err(err) = base_url.validate_subresource_access(&target) {
             warnings.push(err);
@@ -970,7 +977,10 @@ fn fetch_limited_network_bytes(
                     ErrorTier::Medium,
                     Subsystem::Net,
                     "SUBRESOURCE_HTTP_STATUS",
-                    format!("subresource fetch returned HTTP status {}", resp.status),
+                    format!(
+                        "subresource fetch returned HTTP status {} ({resource})",
+                        resp.status
+                    ),
                 ));
                 return Ok(None);
             }
@@ -979,7 +989,7 @@ fn fetch_limited_network_bytes(
                     ErrorTier::Medium,
                     subsystem,
                     violation.kind.as_str(),
-                    violation.to_string(),
+                    format!("{violation} ({resource})"),
                 ));
                 return Ok(None);
             }
@@ -989,7 +999,7 @@ fn fetch_limited_network_bytes(
             if err.code == "FETCH_CANCELLED" {
                 Err(err)
             } else {
-                warnings.push(err);
+                warnings.push(annotate(err));
                 Ok(None)
             }
         }
@@ -1138,9 +1148,11 @@ fn load_network_subresources(
             cookie_jar,
             &mut loaded.warnings,
         )? {
-            loaded
-                .external_stylesheets
-                .insert(href.clone(), decode_utf8_html(&bytes));
+            let mut css = decode_utf8_html(&bytes);
+            if let Ok(sheet_url) = base_url.resolve(href, &options.limits) {
+                css = rebase_css_urls(&css, &sheet_url, &options.limits);
+            }
+            loaded.external_stylesheets.insert(href.clone(), css);
         }
     }
 
@@ -1312,7 +1324,15 @@ fn load_network_subresources(
                     );
                     image_count += 1;
                 }
-                Err(err) => loaded.warnings.push(err),
+                Err(err) => {
+                    let resource = base_url.resolve(&src, &options.limits).map_or_else(
+                        |_| "image".to_string(),
+                        |url| resource_label(Subsystem::Image, &url),
+                    );
+                    let err = err.with_context(resource);
+                    report_error(&err);
+                    loaded.warnings.push(err);
+                }
             }
         }
     }
@@ -1534,16 +1554,23 @@ fn load_local_subresources(
             options,
             &mut loaded.warnings,
         )? {
-            if let Ok(decoded) = decode_image(&bytes, &options.limits) {
-                loaded.images.insert(
-                    src_trimmed,
-                    LayoutImage {
-                        width: decoded.width,
-                        height: decoded.height,
-                        rgba_pixels: decoded.rgba_pixels,
-                    },
-                );
-                image_count += 1;
+            match decode_image(&bytes, &options.limits) {
+                Ok(decoded) => {
+                    loaded.images.insert(
+                        src_trimmed,
+                        LayoutImage {
+                            width: decoded.width,
+                            height: decoded.height,
+                            rgba_pixels: decoded.rgba_pixels,
+                        },
+                    );
+                    image_count += 1;
+                }
+                Err(err) => {
+                    let err = err.with_context(format!("image {src_trimmed}"));
+                    report_error(&err);
+                    loaded.warnings.push(err);
+                }
             }
         }
     }
@@ -1582,6 +1609,27 @@ fn allocate_request_id(counter: &mut u64) -> u64 {
 
 fn decode_utf8_html(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Names a subresource in warnings: its kind and address, without the query string.
+fn resource_label(subsystem: Subsystem, url: &ParsedUrl) -> String {
+    let kind = match subsystem {
+        Subsystem::Css => "stylesheet",
+        Subsystem::Script => "script",
+        Subsystem::Font => "font",
+        Subsystem::Image => "image",
+        _ => "resource",
+    };
+    let mut address = format!("{}{}", url.origin_string(), url.path());
+    if address.len() > 200 {
+        let mut end = 200;
+        while !address.is_char_boundary(end) {
+            end -= 1;
+        }
+        address.truncate(end);
+        address.push_str("...");
+    }
+    format!("{kind} {address}")
 }
 
 fn format_url_label(url: &ParsedUrl) -> String {

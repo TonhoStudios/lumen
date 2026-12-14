@@ -2,6 +2,7 @@
 
 ## Novas funcionalidades
 
+- Scripts têm `insertAdjacentHTML`, `insertAdjacentElement` e `insertAdjacentText`.
 - Classes modernas: campos, métodos, campos e blocos `static`, acessores `get`/`set`, nomes de membros computados, campos e métodos privados (`#x`, `#x in obj`) e `new.target`. Antes, qualquer um deles parava o script inteiro com um erro de sintaxe, o que quebrava os bundles principais do GitHub, do Discord e do YouTube.
 - Funções geradoras (`function*`, `*metodo()`, `yield`, `yield*`) e `for await...of`. Geradores rodam até o fim quando chamados e entregam seus valores por um iterador (`next()`, `for...of`, spread, `Array.from`); antes, chamar um devolvia `undefined`. Objetos que definem `[Symbol.iterator]()` agora podem ser iterados, espalhados e passados a `Array.from`.
 - `crypto.getRandomValues`, `crypto.randomUUID`, `BigInt` (aproximado por Number, exato até 2^53), `document.currentScript` enquanto um `<script>` roda, `Set.prototype.entries` e o global `Iterator`, cujo protótipo os iteradores compartilham.
@@ -23,6 +24,7 @@
 
 ## Melhorias
 
+- Os avisos sobre imagens, fontes, folhas de estilo e scripts dizem qual recurso falhou (o endereço sem a query string). Imagens não suportadas são identificadas pelo formato (GIF, SVG, WebP e outros) e fontes web WOFF/WOFF2 são informadas como tal.
 - Os sites agora reconhecem o Lumen como um navegador moderno. Os pedidos enviam um `User-Agent` compatível com Chromium para Windows ou Linux que termina em `Lumen/0.16`, `Accept-Language` e os cabeçalhos Fetch Metadata (`Sec-Fetch-Dest`, `Sec-Fetch-Mode`, `Sec-Fetch-Site`) que os navegadores enviam, com um `Accept` adequado a cada tipo de pedido. Os scripts leem a mesma string em `navigator.userAgent`, e `navigator` ganha `appVersion`, `appName`, `appCodeName`, `product`, `productSub`, `vendor` e `vendorSub`; `navigator.platform` é `Linux x86_64` no Linux. Antes, os pedidos diziam `Lumen/0.3.0`: o WhatsApp Web respondia "Browser not supported" (e `400` a uma identidade Chromium sem Fetch Metadata), e o Google mandava a página antiga em ISO-8859-1, com as letras acentuadas quebradas.
 - `lumen-cli render` imprime cada aviso, em vez de apenas a contagem.
 - Os avisos de JavaScript identificam o script do documento que falhou e trazem mais detalhes quando uma chamada a um método ou função falha.
@@ -39,6 +41,7 @@
 
 ## Correções
 
+- Referências `url()` relativas em uma folha de estilo externa agora são resolvidas a partir da folha, e não da página. Antes, fontes como as do GitHub respondiam 404.
 - Métodos declarados no corpo de uma classe podem ser lidos do protótipo dela (`C.prototype.m`), e um método substituído no protótipo de uma classe-mãe é o que as subclasses recebem. Antes, `C.prototype.m = C.prototype.m`, como o código do YouTube faz, apagava o método.
 - Funções e classes têm `name` (`F.name`, `bound F`), `length` conta os parâmetros, `new A().constructor` é `A`, e `class AppError extends Error` guarda a mensagem passada a `super(message)`. Literais numéricos como `1..toString()` e uma linha `#!` no início do script não param mais o script.
 - Uma regra CSS acima de um limite próprio (seletores, declarações ou paradas de keyframes demais) agora é descartada sozinha, como nos navegadores. Antes, ela jogava fora a folha de estilo inteira: a Wikipedia aparecia sem estilo porque uma regra do tema tem 65 seletores, e o YouTube perdia a folha no 65º `@font-face`. Regras `@keyframes` e `@font-face` excedentes também são descartadas uma a uma.

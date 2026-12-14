@@ -1,5 +1,5 @@
 //! Tests for runtime built-ins current application bundles expect: `crypto`, `BigInt`,
-//! `Set.prototype.entries` and `document.currentScript`.
+//! `Set.prototype.entries`, `document.currentScript` and `XMLHttpRequest`.
 use lumen_dom::Document;
 use lumen_limits::ResourceLimits;
 
@@ -236,4 +236,170 @@ fn global_listeners_css_supports_and_reflected_lang() {
         value,
         text("function,true,true,false,true,pt,true,function")
     );
+}
+
+fn xhr_context() -> (Document, ScriptContext) {
+    use std::sync::Arc;
+    let limits = ResourceLimits::strict_for_tests();
+    let doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    ctx.set_location_href("https://app.example/home/page");
+    ctx.set_fetch_resolver(Some(Arc::new(|_, req| {
+        if req.url.ends_with("/down") {
+            return Err(lumen_error::LumenError::new(
+                lumen_error::ErrorTier::Medium,
+                lumen_error::Subsystem::Script,
+                "NET_TEST_DOWN",
+                "test server is down",
+            ));
+        }
+        let header = req
+            .headers
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("&");
+        Ok(crate::ScriptFetchResponse {
+            status: 200,
+            headers: vec![
+                ("Content-Type".to_string(), "application/json".to_string()),
+                ("X-Echo".to_string(), header),
+            ],
+            body: format!(
+                "{{\"url\":\"{}\",\"method\":\"{}\",\"body\":\"{}\"}}",
+                req.url,
+                req.method,
+                req.body.clone().unwrap_or_default()
+            ),
+        })
+    })));
+    (doc, ctx)
+}
+
+#[test]
+fn xhr_sends_through_the_resolver_and_completes_as_a_task() {
+    let (mut doc, mut ctx) = xhr_context();
+    ctx.eval_script(
+        &mut doc,
+        "window.log = []; var x = new XMLHttpRequest(); \
+         x.open('post', 'country.json'); x.setRequestHeader('X-A', '1'); x.responseType = 'json'; \
+         x.onreadystatechange = function () { log.push('rs' + this.readyState); }; \
+         x.addEventListener('load', function (e) { log.push('load:' + e.target.status + ':' + \
+           x.response.url + ':' + x.response.method + ':' + x.response.body); }); \
+         x.onloadend = function () { log.push('end:' + x.getResponseHeader('x-echo') + ':' + \
+           x.getAllResponseHeaders().indexOf('content-type: application/json')); }; \
+         x.send('q=1'); log.push('sync:' + x.readyState);",
+    )
+    .unwrap();
+    ctx.tick_timers(&mut doc, 0).unwrap();
+    let log = ctx.eval_script(&mut doc, "log.join('|')").unwrap();
+    assert_eq!(
+        log,
+        text("sync:1|rs4|load:200:https://app.example/home/country.json:POST:q=1|end:X-A=1:0")
+    );
+}
+
+#[test]
+fn synchronous_xhr_finishes_inside_send() {
+    let (mut doc, mut ctx) = xhr_context();
+    let value = ctx
+        .eval_script(
+            &mut doc,
+            "var x = new XMLHttpRequest(); x.open('GET', '/a', false); x.send(); \
+             [x.readyState, x.status, x.statusText, JSON.parse(x.responseText).url].join();",
+        )
+        .unwrap();
+    assert_eq!(value, text("4,200,OK,https://app.example/a"));
+}
+
+#[test]
+fn failed_xhr_fires_error_and_abort_cancels_delivery() {
+    let (mut doc, mut ctx) = xhr_context();
+    ctx.eval_script(
+        &mut doc,
+        "window.log = []; var x = new XMLHttpRequest(); x.open('GET', '/down'); \
+         x.onerror = function () { log.push('error:' + x.status + ':' + x.readyState); }; \
+         x.onload = function () { log.push('load'); }; x.send(); \
+         var y = new XMLHttpRequest(); y.open('GET', '/b'); \
+         y.onload = function () { log.push('y-load'); }; \
+         y.onabort = function () { log.push('y-abort'); }; y.send(); y.abort();",
+    )
+    .unwrap();
+    ctx.tick_timers(&mut doc, 0).unwrap();
+    let log = ctx.eval_script(&mut doc, "log.join('|')").unwrap();
+    assert_eq!(log, text("y-abort|error:0:4"));
+}
+
+#[test]
+fn insert_adjacent_places_markup_elements_and_text() {
+    let limits = ResourceLimits::strict_for_tests();
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    let order = ctx
+        .eval_script(
+            &mut doc,
+            "var box = document.createElement('div'); document.appendChild(box); \
+             var p = document.createElement('p'); p.textContent = 'p'; box.appendChild(p); \
+             p.insertAdjacentHTML('beforebegin', '<i>1</i><i>2</i>'); \
+             p.insertAdjacentHTML('afterbegin', '<b>3</b><script>window.ran = 1</script>'); \
+             p.insertAdjacentText('beforeend', '4'); \
+             var em = document.createElement('em'); em.textContent = '5'; \
+             p.insertAdjacentElement('AfterEnd', em); \
+             box.textContent + ' ' + typeof window.ran;",
+        )
+        .unwrap();
+    assert_eq!(order, text("123p45 undefined"));
+    assert!(ctx
+        .eval_script(&mut doc, "p.insertAdjacentHTML('inside', 'x')")
+        .is_err());
+}
+
+#[test]
+fn collection_methods_read_as_functions() {
+    let value = run(
+        "var m = new Map(), w = new WeakMap(), s = new Set(), k = {}; \
+         var bound = w.set.bind(w, k, 1); m.set.call(m, k, 2); var add = s.add; add.call(s, 3); \
+         [typeof m.set, typeof m.add, typeof s.get, m.get(k), s.has(3), bound() === w, \
+          w.get(k)].join();",
+    );
+    assert_eq!(value, text("function,undefined,undefined,2,true,true,1"));
+}
+
+#[test]
+fn intl_locale_parses_language_tags() {
+    let value = run(
+        "var l = new Intl.Locale('pt-br'); var z = new Intl.Locale('zh_Hant_TW', { region: 'HK' }); \
+         [l.language, l.region, l.baseName, l.toString(), z.script, z.region, z.baseName, \
+          typeof new Intl.Locale('en').region].join();",
+    );
+    assert_eq!(
+        value,
+        text("pt,BR,pt-BR,pt-BR,Hant,HK,zh-Hant-HK,undefined")
+    );
+}
+
+#[test]
+fn rel_list_and_reflected_attributes() {
+    let value = run(
+        "var l = document.createElement('link'); l.rel = 'preload x'; var r = l.relList; \
+         r.add('y'); r.remove('x'); var d = document.createElement('div'); \
+         d.title = 't'; d.lang = 'pt'; d.dir = 'rtl'; \
+         [r.supports('prefetch'), r.supports('bogus'), r.length, l.rel, r.contains('y'), \
+          typeof d.relList, d.getAttribute('title'), d.getAttribute('lang'), d.dir, \
+          PerformanceObserver.supportedEntryTypes.length].join();",
+    );
+    assert_eq!(
+        value,
+        text("true,false,2,preload y,true,undefined,t,pt,rtl,0")
+    );
+}
+
+#[test]
+fn intl_plural_rules_select_english_categories() {
+    let value = run(
+        "var p = new Intl.PluralRules('en'), o = new Intl.PluralRules('en', { type: 'ordinal' }); \
+         [p.select(1), p.select(2), o.select(1), o.select(22), o.select(13), o.select(103), \
+          o.resolvedOptions().pluralCategories.length, 'PluralRules' in Intl].join();",
+    );
+    assert_eq!(value, text("one,other,one,two,other,few,4,true"));
 }

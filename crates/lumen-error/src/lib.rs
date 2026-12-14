@@ -139,6 +139,18 @@ impl LumenError {
         }
     }
 
+    /// Returns a copy whose message ends with `context` (for example the resource that
+    /// failed), sanitized again. The message is shortened first so the context survives.
+    #[must_use]
+    pub fn with_context(&self, context: impl AsRef<str>) -> Self {
+        let mut end = self.message.len().min(280);
+        while !self.message.is_char_boundary(end) {
+            end -= 1;
+        }
+        let message = format!("{} ({})", &self.message[..end], context.as_ref());
+        Self::new(self.tier, self.subsystem, self.code, message)
+    }
+
     /// Builds an error from a [`LimitViolation`] at the specified severity tier.
     #[must_use]
     pub fn from_limit(tier: ErrorTier, subsystem: Subsystem, violation: LimitViolation) -> Self {

@@ -326,6 +326,7 @@ impl ScriptContext {
             array_static_methods: _,
             array_methods: _,
             string_methods: _,
+            collection_methods: _,
             date_getters: _,
             regexp_methods: _,
             function_methods: _,
