@@ -4,7 +4,9 @@
 //! margin centering, vertical sibling margin collapsing, out-of-flow positioning,
 //! and root tree orchestration.
 
-use lumen_css::{ComputedStyle, Dimension, Display, Position, PseudoElement};
+use lumen_css::{
+    Clear, ComputedStyle, Dimension, Display, Float, Overflow, Position, PseudoElement,
+};
 use lumen_display::Rect;
 use lumen_dom::{NodeId, NodeKind};
 
@@ -31,9 +33,158 @@ use crate::tree::{
 #[derive(Debug)]
 enum BlockRun {
     BlockChild(NodeId),
+    Float(NodeId),
     PseudoBlock(NodeId, PseudoElement),
     OutOfFlow(NodeId),
     InlineRun(Vec<InlineNode>),
+}
+
+#[derive(Debug, Default)]
+struct FloatBandTracker {
+    /// Active left floats: `(right_edge_x, bottom_y)`.
+    left: Vec<(f32, f32)>,
+    /// Active right floats: `(left_edge_x, bottom_y)`.
+    right: Vec<(f32, f32)>,
+}
+
+impl FloatBandTracker {
+    fn clear_y(&self, clear: Clear, y: f32) -> f32 {
+        let mut target = y;
+        if matches!(clear, Clear::Left | Clear::Both) {
+            for &(_, bottom) in &self.left {
+                target = target.max(bottom);
+            }
+        }
+        if matches!(clear, Clear::Right | Clear::Both) {
+            for &(_, bottom) in &self.right {
+                target = target.max(bottom);
+            }
+        }
+        target
+    }
+
+    fn available_band_at(&self, content_x: f32, content_w: f32, y: f32) -> (f32, f32) {
+        let mut left_edge = content_x;
+        let mut right_edge = content_x + content_w.max(0.0);
+        for &(rx, bottom) in &self.left {
+            if bottom > y + 1e-4 {
+                left_edge = left_edge.max(rx);
+            }
+        }
+        for &(lx, bottom) in &self.right {
+            if bottom > y + 1e-4 {
+                right_edge = right_edge.min(lx);
+            }
+        }
+        (left_edge, (right_edge - left_edge).max(0.0))
+    }
+
+    fn next_step_y_after(&self, y: f32) -> Option<f32> {
+        let mut next = f32::INFINITY;
+        for &(_, bottom) in self.left.iter().chain(self.right.iter()) {
+            if bottom > y + 1e-4 && bottom < next {
+                next = bottom;
+            }
+        }
+        next.is_finite().then_some(next)
+    }
+
+    fn place_float(
+        &self,
+        side: Float,
+        content_x: f32,
+        content_w: f32,
+        min_y: f32,
+        outer_w: f32,
+    ) -> (f32, f32) {
+        let mut y = min_y;
+        for _ in 0..128 {
+            let (band_x, band_w) = self.available_band_at(content_x, content_w, y);
+            let has_active = band_x > content_x + 1e-4 || band_w < content_w - 1e-4;
+            if !has_active || outer_w <= band_w + 0.5 {
+                let outer_x = match side {
+                    Float::Left => band_x,
+                    Float::Right => band_x + band_w - outer_w,
+                    Float::None => band_x,
+                };
+                return (outer_x, y);
+            }
+            let Some(next_y) = self.next_step_y_after(y) else {
+                break;
+            };
+            y = next_y;
+        }
+        (content_x, y)
+    }
+
+    fn record_float(&mut self, side: Float, outer_x: f32, outer_w: f32, bottom_y: f32) {
+        match side {
+            Float::Left => self.left.push((outer_x + outer_w.max(0.0), bottom_y)),
+            Float::Right => self.right.push((outer_x, bottom_y)),
+            Float::None => {}
+        }
+    }
+
+    fn max_bottom(&self) -> f32 {
+        let mut max_b = 0.0_f32;
+        for &(_, b) in self.left.iter().chain(self.right.iter()) {
+            max_b = max_b.max(b);
+        }
+        max_b
+    }
+}
+
+fn establishes_bfc_for_floats(style: &ComputedStyle) -> bool {
+    style.float != Float::None
+        || style.overflow != Overflow::Visible
+        || matches!(
+            style.display,
+            Display::InlineBlock
+                | Display::Flex
+                | Display::Grid
+                | Display::Table
+                | Display::TableCell
+        )
+        || is_out_of_flow(style)
+}
+
+fn resolve_float_box_size(
+    ctx: &LayoutReadCtx<'_>,
+    child_id: NodeId,
+    containing_w: f32,
+    containing_h: Option<f32>,
+    budget: &mut BudgetTracker,
+) -> (f32, (f32, f32, f32, f32)) {
+    let c_style = ctx.style_of(child_id);
+    let c_pad = resolve_padding(c_style);
+    let c_brd = resolve_border_widths(c_style);
+    let c_h_pb = c_pad.left + c_pad.right + c_brd.left + c_brd.right;
+    let margins = resolve_margins_zero_auto(c_style, containing_w);
+    let border_w = if let Some(w_val) = resolve_dimension(c_style.width, Some(containing_w)) {
+        let cw = dimension_to_content(w_val, c_h_pb, c_style.box_sizing);
+        clamp_border_size(
+            cw + c_h_pb,
+            c_style.min_width,
+            c_style.max_width,
+            Some(containing_w),
+            c_h_pb,
+            c_style.box_sizing,
+        )
+    } else {
+        let intr = measure_node_intrinsic_widths(ctx, child_id, budget);
+        let avail = (containing_w - margins.1 - margins.3).max(0.0);
+        let shrink = intr.max_content.min(avail.max(intr.min_content));
+        clamp_border_size(
+            shrink,
+            c_style.min_width,
+            c_style.max_width,
+            Some(containing_w),
+            c_h_pb,
+            c_style.box_sizing,
+        )
+    };
+    let _ = containing_h;
+    (border_w, margins)
 }
 
 /// Returns the active generated pseudo-element style (`::before` / `::after`) for `owner`
@@ -438,6 +589,52 @@ pub(crate) fn commit_positioned_box_only(
     )
 }
 
+/// Measures the `(min_content, max_content)` widths of the content of block container
+/// `node_id`, ignoring the box's own `width`, padding and border.
+pub(crate) fn measure_children_intrinsic_widths(
+    ctx: &LayoutReadCtx<'_>,
+    node_id: NodeId,
+    budget: &mut BudgetTracker,
+) -> (f32, f32) {
+    let children = ctx.doc.flat_children(node_id);
+    let runs = partition_block_children(ctx, Some(node_id), &children, budget);
+    let mut min_content = 0.0_f32;
+    let mut max_content = 0.0_f32;
+
+    for run in runs {
+        if !budget.try_step() {
+            break;
+        }
+        match run {
+            BlockRun::OutOfFlow(_) => {}
+            BlockRun::InlineRun(nodes) => {
+                let intr = measure_inline_nodes_intrinsic_widths(ctx, &nodes, budget);
+                min_content = min_content.max(intr.min_content);
+                max_content = max_content.max(intr.max_content);
+            }
+            BlockRun::BlockChild(child_id) | BlockRun::Float(child_id) => {
+                let c_style = ctx.style_of(child_id);
+                let ml = resolve_dimension(c_style.margin.left, None).unwrap_or(0.0);
+                let mr = resolve_dimension(c_style.margin.right, None).unwrap_or(0.0);
+                let intr = measure_node_intrinsic_widths(ctx, child_id, budget);
+                min_content = min_content.max((intr.min_content + ml + mr).max(0.0));
+                max_content = max_content.max((intr.max_content + ml + mr).max(0.0));
+            }
+            BlockRun::PseudoBlock(owner, pseudo) => {
+                if let Some(p_style) = ctx.pseudo_style(owner, pseudo) {
+                    let ml = resolve_dimension(p_style.margin.left, None).unwrap_or(0.0);
+                    let mr = resolve_dimension(p_style.margin.right, None).unwrap_or(0.0);
+                    let intr = measure_pseudo_intrinsic_widths(ctx, owner, pseudo, p_style, budget);
+                    min_content = min_content.max((intr.min_content + ml + mr).max(0.0));
+                    max_content = max_content.max((intr.max_content + ml + mr).max(0.0));
+                }
+            }
+        }
+    }
+
+    (min_content, max_content)
+}
+
 /// Measures `(min_content, max_content)` border-box widths of `node_id`.
 pub(crate) fn measure_node_intrinsic_widths(
     ctx: &LayoutReadCtx<'_>,
@@ -505,41 +702,7 @@ pub(crate) fn measure_node_intrinsic_widths(
         };
     }
 
-    let children = ctx.doc.flat_children(node_id);
-    let runs = partition_block_children(ctx, Some(node_id), &children, budget);
-    let mut min_content = 0.0_f32;
-    let mut max_content = 0.0_f32;
-
-    for run in runs {
-        if !budget.try_step() {
-            break;
-        }
-        match run {
-            BlockRun::OutOfFlow(_) => {}
-            BlockRun::InlineRun(nodes) => {
-                let intr = measure_inline_nodes_intrinsic_widths(ctx, &nodes, budget);
-                min_content = min_content.max(intr.min_content);
-                max_content = max_content.max(intr.max_content);
-            }
-            BlockRun::BlockChild(child_id) => {
-                let c_style = ctx.style_of(child_id);
-                let ml = resolve_dimension(c_style.margin.left, None).unwrap_or(0.0);
-                let mr = resolve_dimension(c_style.margin.right, None).unwrap_or(0.0);
-                let intr = measure_node_intrinsic_widths(ctx, child_id, budget);
-                min_content = min_content.max((intr.min_content + ml + mr).max(0.0));
-                max_content = max_content.max((intr.max_content + ml + mr).max(0.0));
-            }
-            BlockRun::PseudoBlock(owner, pseudo) => {
-                if let Some(p_style) = ctx.pseudo_style(owner, pseudo) {
-                    let ml = resolve_dimension(p_style.margin.left, None).unwrap_or(0.0);
-                    let mr = resolve_dimension(p_style.margin.right, None).unwrap_or(0.0);
-                    let intr = measure_pseudo_intrinsic_widths(ctx, owner, pseudo, p_style, budget);
-                    min_content = min_content.max((intr.min_content + ml + mr).max(0.0));
-                    max_content = max_content.max((intr.max_content + ml + mr).max(0.0));
-                }
-            }
-        }
-    }
+    let (min_content, max_content) = measure_children_intrinsic_widths(ctx, node_id, budget);
 
     let min_border = clamp_border_size(
         min_content + h_pad_border,
@@ -739,6 +902,7 @@ pub(crate) fn measure_node_border_height_at_border_width(
     let runs = partition_block_children(ctx, Some(node_id), &children, budget);
     let mut cursor_y = 0.0_f32;
     let mut pending_margin: Option<f32> = None;
+    let mut floats = FloatBandTracker::default();
 
     for run in runs {
         if !budget.try_step() {
@@ -746,8 +910,23 @@ pub(crate) fn measure_node_border_height_at_border_width(
         }
         match run {
             BlockRun::OutOfFlow(_) => {}
+            BlockRun::Float(child_id) => {
+                let c_style = ctx.style_of(child_id);
+                let (border_w, margins) =
+                    resolve_float_box_size(ctx, child_id, content_w, eff_containing_h, budget);
+                let outer_w = border_w + margins.1 + margins.3;
+                let min_y = floats.clear_y(c_style.clear, cursor_y + pending_margin.unwrap_or(0.0));
+                let (outer_x, outer_y) =
+                    floats.place_float(c_style.float, 0.0, content_w, min_y, outer_w);
+                let c_border_h = measure_node_border_height_at_border_width(
+                    ctx, child_id, border_w, None, budget,
+                );
+                let bottom_y = outer_y + margins.0 + c_border_h + margins.2;
+                floats.record_float(c_style.float, outer_x, outer_w, bottom_y);
+            }
             BlockRun::InlineRun(nodes) => {
-                let h = measure_inline_nodes_height(ctx, &nodes, style, content_w, budget);
+                let (_, avail_w) = floats.available_band_at(0.0, content_w, cursor_y);
+                let h = measure_inline_nodes_height(ctx, &nodes, style, avail_w, budget);
                 if h > 0.0 {
                     if let Some(prev_mb) = pending_margin.take() {
                         cursor_y += prev_mb;
@@ -757,6 +936,11 @@ pub(crate) fn measure_node_border_height_at_border_width(
             }
             BlockRun::BlockChild(child_id) => {
                 let c_style = ctx.style_of(child_id);
+                let cleared_y = floats.clear_y(c_style.clear, cursor_y);
+                if cleared_y > cursor_y + 1e-4 {
+                    cursor_y = cleared_y;
+                    pending_margin = None;
+                }
                 let c_pad = resolve_padding(c_style);
                 let c_brd = resolve_border_widths(c_style);
                 let c_h_pb = c_pad.left + c_pad.right + c_brd.left + c_brd.right;
@@ -805,7 +989,13 @@ pub(crate) fn measure_node_border_height_at_border_width(
                         p_content_w + p_h_pb,
                         budget,
                     );
-                    cursor_y += gap + p_border_h;
+                    let cleared_y = floats.clear_y(p_style.clear, cursor_y);
+                    let (eff_y, eff_gap) = if cleared_y > cursor_y + 1e-4 {
+                        (cleared_y, p_mt)
+                    } else {
+                        (cursor_y, gap)
+                    };
+                    cursor_y = eff_y + eff_gap + p_border_h;
                     pending_margin = Some(p_mb);
                 }
             }
@@ -814,6 +1004,9 @@ pub(crate) fn measure_node_border_height_at_border_width(
 
     if let Some(last_mb) = pending_margin {
         cursor_y += last_mb;
+    }
+    if establishes_bfc_for_floats(style) {
+        cursor_y = cursor_y.max(floats.max_bottom());
     }
 
     let content_h = clamp_content_size(
@@ -1391,6 +1584,7 @@ fn layout_block_children_commit(
     let mut contents = Vec::new();
     let mut cursor_y = content_y;
     let mut pending_margin: Option<f32> = None;
+    let mut floats = FloatBandTracker::default();
 
     for run in runs {
         if budget.is_exhausted() {
@@ -1411,15 +1605,48 @@ fn layout_block_children_commit(
                     queues.abs_queue.push(entry);
                 }
             }
+            BlockRun::Float(child_id) => {
+                let c_style = ctx.style_of(child_id);
+                let (border_w, margins) =
+                    resolve_float_box_size(ctx, child_id, content_w, definite_content_h, budget);
+                let outer_w = border_w + margins.1 + margins.3;
+                let min_y = floats.clear_y(c_style.clear, cursor_y + pending_margin.unwrap_or(0.0));
+                let (outer_x, outer_y) =
+                    floats.place_float(c_style.float, content_x, content_w, min_y, outer_w);
+                let border_x = outer_x + margins.3;
+                let border_y = outer_y + margins.0;
+                if let Some(child_idx) = layout_box_commit_at_position(
+                    ctx,
+                    child_id,
+                    border_x,
+                    border_y,
+                    content_w,
+                    definite_content_h,
+                    Some(border_w),
+                    None,
+                    margins,
+                    false,
+                    tree,
+                    queues,
+                    budget,
+                ) {
+                    let child_border_h = tree.boxes[child_idx].geometry.border_rect.height;
+                    let bottom_y = border_y + child_border_h + margins.2;
+                    floats.record_float(c_style.float, outer_x, outer_w, bottom_y);
+                    children_indices.push(child_idx);
+                    contents.push(BoxContent::ChildBox(child_idx));
+                }
+            }
             BlockRun::InlineRun(nodes) => {
                 let run_y = cursor_y + pending_margin.unwrap_or(0.0);
+                let (avail_x, avail_w) = floats.available_band_at(content_x, content_w, run_y);
                 let (lines, inline_children, run_h) = commit_inline_run_in_block(
                     ctx,
                     &nodes,
                     container_style,
-                    content_x,
+                    avail_x,
                     run_y,
-                    content_w,
+                    avail_w,
                     tree,
                     queues,
                     budget,
@@ -1434,6 +1661,11 @@ fn layout_block_children_commit(
                 }
             }
             BlockRun::BlockChild(child_id) => {
+                let cleared_y = floats.clear_y(ctx.style_of(child_id).clear, cursor_y);
+                if cleared_y > cursor_y + 1e-4 {
+                    cursor_y = cleared_y;
+                    pending_margin = None;
+                }
                 let prep = prepare_block_child(
                     ctx,
                     child_id,
@@ -1469,6 +1701,13 @@ fn layout_block_children_commit(
                 }
             }
             BlockRun::PseudoBlock(owner, pseudo) => {
+                if let Some(p_style) = ctx.pseudo_style(owner, pseudo) {
+                    let cleared_y = floats.clear_y(p_style.clear, cursor_y);
+                    if cleared_y > cursor_y + 1e-4 {
+                        cursor_y = cleared_y;
+                        pending_margin = None;
+                    }
+                }
                 cursor_y = commit_pseudo_block_in_block(
                     ctx,
                     owner,
@@ -1489,6 +1728,9 @@ fn layout_block_children_commit(
 
     if let Some(last_mb) = pending_margin {
         cursor_y += last_mb;
+    }
+    if establishes_bfc_for_floats(container_style) {
+        cursor_y = cursor_y.max(floats.max_bottom());
     }
 
     let natural_h = (cursor_y - content_y).max(0.0);
@@ -1820,16 +2062,20 @@ fn partition_block_children(
         }
         let is_block = is_block_level_node(ctx, child_id);
         let oof = is_element_out_of_flow(ctx, child_id);
-        if is_block && !oof {
+        let floated = !oof && is_floated_node(ctx, child_id);
+        if (is_block || floated) && !oof {
             has_any_block = true;
         }
-        visible.push((child_id, is_block, oof));
+        visible.push((child_id, is_block, oof, floated));
     }
 
-    for (child_id, is_block, oof) in visible {
+    for (child_id, is_block, oof, floated) in visible {
         if oof && is_block {
             flush_inline_run_buf(ctx, &mut inline_buf, true, &mut runs);
             runs.push(BlockRun::OutOfFlow(child_id));
+        } else if floated {
+            flush_inline_run_buf(ctx, &mut inline_buf, true, &mut runs);
+            runs.push(BlockRun::Float(child_id));
         } else if is_block {
             flush_inline_run_buf(ctx, &mut inline_buf, true, &mut runs);
             runs.push(BlockRun::BlockChild(child_id));
@@ -1860,6 +2106,13 @@ fn is_element_out_of_flow(ctx: &LayoutReadCtx<'_>, node_id: NodeId) -> bool {
         ctx.doc.node(node_id).map(|n| &n.kind),
         Some(NodeKind::Element(_))
     ) && is_out_of_flow(ctx.style_of(node_id))
+}
+
+fn is_floated_node(ctx: &LayoutReadCtx<'_>, node_id: NodeId) -> bool {
+    matches!(
+        ctx.doc.node(node_id).map(|n| &n.kind),
+        Some(NodeKind::Element(_))
+    ) && ctx.style_of(node_id).float != Float::None
 }
 
 fn flush_inline_run_buf(

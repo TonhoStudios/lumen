@@ -443,7 +443,7 @@ fn nodes_name_their_constructor() {
     );
     assert_eq!(
         value,
-        text("true,HTMLElement,Element,Node,CharacterData,true,DocumentFragment")
+        text("false,HTMLDivElement,Element,Node,Text,true,DocumentFragment")
     );
 }
 
@@ -786,4 +786,304 @@ fn events_made_with_create_event_can_be_dispatched() {
          window.dispatchEvent(c); hits.join();",
     );
     assert_eq!(value, text("x-up:true,7"));
+}
+
+#[test]
+fn dom_token_list_and_create_range_work_for_site_scripts() {
+    let value = run("var r = document.createRange(); \
+         var frag = r.createContextualFragment('<p id=\"hi\">hello</p>'); \
+         var host = document.createElement('div'); \
+         host.appendChild(frag); \
+         [typeof DOMTokenList, typeof DOMTokenList.prototype, \
+          typeof r.getBoundingClientRect().left, \
+          host.querySelector('#hi').textContent].join();");
+    assert_eq!(value, text("function,object,number,hello"));
+}
+
+#[test]
+fn live_object_prototype_assignment_and_wrapper_constructors_work() {
+    let value = run(
+        "var p = function(x) { return new p.fn.init(x); }; \
+         p.fn = p.prototype = { init: function(x) { this.x = x; return this; } }; \
+         p.fn.init.prototype = p.fn; \
+         p.fn.getX = function() { return this.x; }; \
+         var inst = p(42); \
+         var s = new String('ok'); \
+         var b = new Boolean(true); \
+         [p.fn.init.prototype === p.fn, inst instanceof p, inst.getX(), String(s), Boolean(b)].join();",
+    );
+    assert_eq!(value, text("true,true,42,ok,true"));
+}
+
+#[test]
+fn large_hex_literals_import_meta_dom_matrix_and_string_apply_work() {
+    let value = run(
+        "var big = 0x17e43c8800759c0000000000000000000000000000000000; \
+         var s = String.fromCharCode.apply(null, [65, 66]); \
+         var obj = { a: 1 }; \
+         class M extends DOMMatrix {} \
+         var m = new M(); \
+         [typeof big, s, obj.propertyIsEnumerable('a'), typeof import.meta.url, m instanceof DOMMatrixReadOnly].join();",
+    );
+    assert_eq!(value, text("number,AB,true,string,true"));
+}
+
+#[test]
+fn es_modules_static_reexport_and_dynamic_import_work() {
+    let limits = ResourceLimits::strict_for_tests();
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    ctx.set_location_href("https://example.com/app/index.html");
+    ctx.set_fetch_resolver(Some(std::sync::Arc::new(|_origin, req| {
+        let body = match req.url.as_str() {
+            "https://example.com/chunks/c.js" => {
+                "function Ut() { return 'css'; } function Hn() { return 'start'; } export { Ut as a, Hn as i };"
+            }
+            "https://example.com/chunks/b.js" => {
+                "export { a as load_css, i as start } from './c.js';"
+            }
+            "https://example.com/entry/start.js" => {
+                "var n; \
+                 export function init() { n ??= Promise.resolve().then(() => import('../chunks/b.js')); } \
+                 export async function start() { return (await n).start(); } \
+                 export async function load_css() { return (await n).load_css(); }"
+            }
+            other => panic!("unexpected module fetch: {other}"),
+        };
+        Ok(crate::ScriptFetchResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: body.to_string(),
+        })
+    })));
+    ctx.eval_script(
+        &mut doc,
+        "var out = ''; \
+         import('/entry/start.js').then(async (kit) => { \
+             kit.init(); \
+             out = (await kit.load_css()) + ',' + (await kit.start()); \
+         });",
+    )
+    .expect("dynamic import script should succeed");
+    let out = ctx.eval_script(&mut doc, "out").unwrap();
+    assert_eq!(out, text("css,start"));
+}
+
+#[test]
+fn es_modules_vite_preload_pattern_works() {
+    let limits = ResourceLimits::strict_for_tests();
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    ctx.set_location_href("https://example.com/");
+    ctx.set_fetch_resolver(Some(std::sync::Arc::new(|_origin, req| {
+        let body = match req.url.as_str() {
+            "https://example.com/_app/immutable/chunks/CG_yBk-x.js" => {
+                "function Ut() { return 'css'; } function Hn() { return 'start'; } export { Ut as a, Hn as i };"
+            }
+            "https://example.com/_app/immutable/chunks/CbW4GZis.js" => {
+                "export { a as load_css, i as start } from './CG_yBk-x.js';"
+            }
+            "https://example.com/_app/immutable/chunks/DUTjbZNf.js" => {
+                "var e=function(e,t){return new URL(e,t).href},t={},n={},r=function(e){return e.pathname.endsWith('.css')},\
+                 i=function(e,t,n){if(t in e)return e[t];let r=n();if(!r){e[t]=void 0;return}let i=r.then(()=>{e[t]=void 0},n=>{throw delete e[t],n});return e[t]=i,i},\
+                 a=function(a,o,s){let c=Promise.resolve();if(o&&o.length>0){let a;function d(e){return Promise.all(e.map(e=>Promise.resolve(e).then(e=>({status:'fulfilled',value:e}),e=>({status:'rejected',reason:e}))))}function f(e){return new URL(e,import.meta.url)}c=d(o.map(o=>{o=e(o,s);let c=f(o),l=r(c);return i(t,c.href,()=>{return undefined})}).filter(e=>e!==void 0))}function l(e){throw e}return c.then(e=>{for(let t of e||[])t.status==='rejected'&&l(t.reason);return a().catch(l)})};export{a as t};"
+            }
+            "https://example.com/_app/immutable/entry/start.js" => {
+                "import { t } from '../chunks/DUTjbZNf.js'; \
+                 var n; \
+                 function r() { n ??= t(() => import(`../chunks/CbW4GZis.js`), ['../chunks/CbW4GZis.js'], import.meta.url); } \
+                 async function i(...e) { return (await n).start(...e); } \
+                 async function a(...e) { return (await n).load_css(...e); } \
+                 export { r as init, a as load_css, i as start };"
+            }
+            other => panic!("unexpected module fetch: {other}"),
+        };
+        Ok(crate::ScriptFetchResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: body.to_string(),
+        })
+    })));
+    ctx.eval_script(
+        &mut doc,
+        "var out = ''; \
+         import('/_app/immutable/entry/start.js').then(async (kit) => { \
+             kit.init(); \
+             try { out = (await kit.load_css()) + ',' + (await kit.start()); } \
+             catch (err) { out = 'ERR:' + JSON.stringify(err) + ':' + (err && err.message); } \
+         });",
+    )
+    .expect("vite preload import should succeed");
+    let out = ctx.eval_script(&mut doc, "out").unwrap();
+    assert_eq!(out, text("css,start"));
+}
+
+#[test]
+fn webpack_getter_exports_are_callable_and_hidden_keys_stay_hidden() {
+    // webpack's `__webpack_require__.d` exports functions through getters, and `.r` adds a
+    // non-enumerable `__esModule` and a `Symbol.toStringTag`.
+    let value = run(r#"
+var i = {};
+i.o = (e, t) => Object.prototype.hasOwnProperty.call(e, t);
+i.d = (e, t) => { for (var n in t) i.o(t, n) && !i.o(e, n) && Object.defineProperty(e, n, { enumerable: !0, get: t[n] }) };
+i.r = e => { Object.defineProperty(e, Symbol.toStringTag, { value: "Module" }); Object.defineProperty(e, "__esModule", { value: !0 }) };
+function d() { return true } function f() {}
+var r = {}; i.r(r); i.d(r, { apply: () => f, isSupported: () => d });
+var Q = { a: r, b: r };
+var keys = [];
+for (var k in r) keys.push(k);
+[Object.keys(r).join('/'), keys.join('/'), Object.getOwnPropertyNames(r).join('/'),
+ Object.values(Q).every(e => e.isSupported()), typeof Object.values(r)[1],
+ JSON.stringify(Object.entries({ get x() { return 1 } })), r.__esModule].join();
+"#);
+    assert_eq!(
+        value,
+        text("apply/isSupported,apply/isSupported,__esModule/apply/isSupported,true,function,[[\"x\",1]],true")
+    );
+}
+
+#[test]
+fn redefining_a_property_keeps_its_enumerability_unless_told_otherwise() {
+    let value = run(
+        "var o = { a: 1 }; Object.defineProperty(o, 'a', { value: 2 }); \
+         Object.defineProperty(o, 'b', { value: 3, writable: true }); \
+         var before = Object.keys(o).join('/'); \
+         Object.defineProperty(o, 'b', { enumerable: true }); delete o.a; o.a = 4; \
+         [before, Object.keys(o).sort().join('/'), JSON.stringify(o)].join('|');",
+    );
+    assert_eq!(value, text("a|a/b|{\"b\":3,\"a\":4}"));
+}
+
+#[test]
+fn template_substitutions_lex_regexes_comments_and_nested_templates() {
+    let value = run("var q = \"it's\"; \
+         var a = `${q.replace(/'/g, '')}|${`in${'}'}ner`}|${ { k: 1 }.k /* } ' */}`; \
+         var caf\u{e9} = 2; var s = 'x'\u{a0}+\u{feff}'y'; \
+         [a, caf\u{e9}, s].join();");
+    assert_eq!(value, text("its|in}ner|1,2,xy"));
+}
+
+#[test]
+fn numbers_convert_like_ecmascript() {
+    let value = run(
+        "[parseInt('12px'), parseInt('0x1F'), parseInt('ff', 16), parseInt('101', 2), \
+          parseFloat('3.5em'), Number('0x10'), isNaN(Number('1_0')), String(1e21), \
+          (1e-7).toString(), (25).toPrecision(1), (2.5).toFixed(0), (1.005).toFixed(2), \
+          (123456).toExponential(2), Number.parseInt('08')].join('|');",
+    );
+    assert_eq!(
+        value,
+        text("12|31|255|5|3.5|16|true|1e+21|1e-7|3e+1|3|1.00|1.23e+5|8")
+    );
+}
+
+#[test]
+fn native_methods_are_readable_as_functions() {
+    let value = run("var p = Promise.resolve(1); \
+         [typeof p.then, typeof Promise.prototype.then.bind, typeof Promise.all, \
+          typeof Number.prototype.toFixed, typeof (5).toFixed, typeof Map.prototype.get, \
+          typeof Set.prototype.add, typeof [].at, typeof [].findLast, typeof performance.now, \
+          performance.now() < 1e9, [1, 2, 3].findLast(function (x) { return x < 3; }), \
+          [1, 2, 3].reduceRight(function (a, b) { return a + b; }), [1, 2, 3].with(1, 9).join(''), \
+          [1, 2, 3, 4].toSpliced(1, 2, 'x').join('')].join();");
+    assert_eq!(
+        value,
+        text("function,function,function,function,function,function,function,function,function,function,true,2,6,193,1x4")
+    );
+}
+
+#[test]
+fn window_offers_common_browser_globals() {
+    let value = run("var clone = structuredClone({ a: [1, { b: 2 }] }); \
+         var threw = false; try { structuredClone(function () {}); } catch (e) { threw = true; } \
+         [typeof window.matchMedia, matchMedia('(min-width: 1px)').matches, \
+          matchMedia('(max-width: 1px)').matches, matchMedia('(hover: hover)').matches, \
+          typeof requestIdleCallback, typeof cancelIdleCallback, clone.a[1].b, threw, \
+          navigator.sendBeacon('/x', 'data'), window.frames === window, window.opener, \
+          window.open('/x'), typeof reportError, navigator.maxTouchPoints].join();");
+    assert_eq!(
+        value,
+        text("function,true,false,true,function,function,2,true,true,true,,,function,0")
+    );
+}
+
+#[test]
+fn own_and_prototype_methods_of_arrays_override_native_ones() {
+    // webpack: `chunks.push = callback.bind(null, chunks.push.bind(chunks))`.
+    let value = run("var seen = []; var chunks = []; \
+         chunks.push = function (orig, chunk) { seen.push(chunk); return orig(chunk); } \
+           .bind(null, chunks.push.bind(chunks)); \
+         chunks.push('a'); var alias = chunks; alias.push('b'); \
+         Array.prototype.last = function () { return this[this.length - 1]; }; \
+         [seen.join(''), chunks.length, chunks.last(), [1, 2].push(3)].join();");
+    assert_eq!(value, text("ab,2,b,3"));
+}
+
+#[test]
+fn object_function_constructor_and_indirect_eval() {
+    let value = run("var f = function () { return 7; }; \
+         var add = Function('a', 'b', 'return a + b'); \
+         var local = 'no'; var g = 'yes'; \
+         function probe() { var g = 'shadow'; return Function('return typeof local + g')(); } \
+         Function('r', 'regenRt = r')(5); \
+         var bad; try { Function('return )'); } catch (e) { bad = e.name; } \
+         [Object(f)(), Object(f) === f, add(2, 3), probe(), regenRt, eval('1 + 2'), \
+          eval(42), bad].join();");
+    assert_eq!(value, text("7,true,5,stringyes,5,3,42,SyntaxError"));
+}
+
+#[test]
+fn listeners_may_be_objects_and_are_removed_once_or_on_request() {
+    let value = run("var d = document.createElement('div'), seen = []; \
+        var handler = { name: 'obj', handleEvent: function (e) { seen.push(this.name + ':' + e.type); } }; \
+        function f() { seen.push('f'); } \
+        d.addEventListener('a', handler); d.addEventListener('a', handler); \
+        d.addEventListener('a', null); d.addEventListener('a', f); d.addEventListener('a', f); \
+        d.addEventListener('a', function () { seen.push('once'); }, { once: true }); \
+        d.dispatchEvent(new Event('a')); d.dispatchEvent(new Event('a')); \
+        d.removeEventListener('a', f); d.removeEventListener('a', handler); \
+        d.dispatchEvent(new Event('a')); seen.join();");
+    assert_eq!(value, text("obj:a,f,once,obj:a,f"));
+}
+
+#[test]
+fn object_prototype_methods_can_be_read_as_values() {
+    // core-js reads `{}.propertyIsEnumerable` and calls it later with `.call`.
+    let value = run("var e = {}.propertyIsEnumerable, p = Object.prototype; \
+        function A() {} var a = new A(); \
+        [typeof e, e.call({ 1: 2 }, 1), e.call([1], 'length'), e.call([1], 0), \
+         typeof p.isPrototypeOf, A.prototype.isPrototypeOf(a), A.prototype.isPrototypeOf({}), \
+         p.isPrototypeOf.call(A.prototype, 5), \
+         typeof {}.valueOf, ({ k: 1 }).valueOf().k, typeof [].toLocaleString, \
+         ({}).toLocaleString()].join();");
+    assert_eq!(
+        value,
+        text("function,true,false,true,function,true,false,false,function,1,function,[object Object]")
+    );
+}
+
+#[test]
+fn object_create_links_to_data_prototypes() {
+    // The selector-set pattern: an instance's `indexes` inherits from a shared array.
+    let value = run(
+        "function S() { this.indexes = Object.create(this.indexes); } \
+        S.prototype.indexes = []; S.prototype.indexes.push({ name: 'ID' }, { name: 'TAG' }); \
+        S.prototype.indexes.default = { name: 'ANY' }; \
+        var s = new S(), all = s.indexes.slice(0).concat(s.indexes.default); \
+        var base = { greet: function () { return 'hi ' + this.n; } }, child = Object.create(base); \
+        child.n = 'c'; base.later = 7; \
+        var grand = Object.create(child), other = {}; \
+        [all.map(function (i) { return i.name; }).join('+'), s.indexes.length, \
+         child.greet(), child.later, grand.greet(), base.isPrototypeOf(grand), \
+         child.isPrototypeOf(grand), grand.isPrototypeOf(child), other.isPrototypeOf(grand), \
+         Object.getPrototypeOf(child) === base, child.hasOwnProperty('n'), \
+         Object.setPrototypeOf(other, child) === other, other.later, \
+         Object.keys(grand).length, 'greet' in grand, 'nope' in grand, 0 in s.indexes, \
+         s.indexes[1].name, JSON.stringify(child), \
+         (function () { var k = []; for (var p in grand) k.push(p); return k.join('/'); })()].join();",
+    );
+    assert_eq!(
+        value,
+        text("ID+TAG+ANY,2,hi c,7,hi c,true,true,false,false,true,true,true,7,0,true,false,true,TAG,{\"n\":\"c\"},n/greet/later")
+    );
 }

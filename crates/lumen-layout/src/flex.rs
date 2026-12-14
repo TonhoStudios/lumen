@@ -9,7 +9,8 @@ use lumen_dom::{NodeId, NodeKind};
 
 use crate::block::{
     layout_anon_text_commit_at_position, layout_box_commit_at_position,
-    measure_node_border_height_at_border_width, measure_node_intrinsic_widths,
+    measure_children_intrinsic_widths, measure_node_border_height_at_border_width,
+    measure_node_intrinsic_widths,
 };
 use crate::inline::{
     measure_inline_run_height, measure_inline_run_intrinsic_widths, IntrinsicWidths,
@@ -17,9 +18,10 @@ use crate::inline::{
 use crate::tree::{
     build_box_geometry, clamp_border_size, clamp_content_size, dimension_to_content,
     effective_gaps, img_has_definite_height, img_has_definite_width, is_checkbox_input,
-    is_ignored_node, is_img_tag, is_out_of_flow, is_radio_input, is_whitespace_only,
-    resolve_border_widths, resolve_dimension, resolve_padding, sanitize_non_neg, BoxContent,
-    BudgetTracker, DeferredPositioned, InternalTree, LayoutQueues, LayoutReadCtx, PaintStyle,
+    is_form_control_tag, is_ignored_node, is_img_tag, is_out_of_flow, is_radio_input,
+    is_whitespace_only, resolve_border_widths, resolve_dimension, resolve_padding,
+    sanitize_non_neg, BoxContent, BudgetTracker, DeferredPositioned, InternalTree, LayoutQueues,
+    LayoutReadCtx, PaintStyle,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -56,6 +58,9 @@ struct FlexItem {
     min_cross_dim: Dimension,
     max_cross_dim: Dimension,
     box_sizing: lumen_css::BoxSizing,
+    /// The automatic minimum main size (CSS Flexbox 4.5), border box; 0 when `min-width` /
+    /// `min-height` is not `auto` or the item is a scroll container.
+    auto_min_main: f32,
 }
 
 impl FlexItem {
@@ -898,6 +903,73 @@ fn build_flex_item(
             measured.max(main_pad_border)
         };
 
+    // Automatic minimum size: a flex item does not shrink below its content (its min-content
+    // width in a row, its content height in a column) unless it is a scroll container or
+    // sets an explicit minimum. A definite specified size caps that minimum.
+    let auto_min_main = if min_main_dim != Dimension::Auto
+        || (!is_anon_text && item_style.overflow != lumen_css::Overflow::Visible)
+    {
+        0.0
+    } else {
+        let content_min = match source {
+            FlexItemSource::AnonText(id) if is_row => {
+                measure_inline_run_intrinsic_widths(ctx, &[id], budget).min_content
+            }
+            FlexItemSource::Element(id) if is_row => {
+                // The content's min-content width, not the item's own `width`.
+                let has_width = resolve_dimension(item_style.width, None).is_some();
+                let plain_block = matches!(
+                    item_style.display,
+                    lumen_css::Display::Block | lumen_css::Display::InlineBlock
+                ) && !is_img_tag(ctx.doc, id)
+                    && !is_form_control_tag(ctx.doc, id);
+                if has_width && plain_block {
+                    measure_children_intrinsic_widths(ctx, id, budget).0 + h_pad_border
+                } else if has_width {
+                    0.0
+                } else {
+                    measure_node_intrinsic_widths(ctx, id, budget).min_content
+                }
+            }
+            _ if basis_dim == Dimension::Auto || is_anon_text => flex_base_size,
+            FlexItemSource::Element(id) | FlexItemSource::AnonText(id) => {
+                let border_w = compute_column_item_border_width(
+                    ctx,
+                    id,
+                    item_style,
+                    container_style,
+                    content_w,
+                    ml + mr,
+                    h_pad_border,
+                    ml_auto || mr_auto,
+                    budget,
+                );
+                measure_node_border_height_at_border_width(
+                    ctx,
+                    id,
+                    border_w,
+                    definite_content_h,
+                    budget,
+                )
+            }
+        };
+        let main_dim = if is_anon_text {
+            Dimension::Auto
+        } else if is_row {
+            item_style.width
+        } else {
+            item_style.height
+        };
+        let specified = resolve_dimension(main_dim, container_main_size)
+            .map(|v| dimension_to_content(v, main_pad_border, box_sizing) + main_pad_border);
+        let mut minimum = specified.map_or(content_min, |v| v.min(content_min));
+        if let Some(max) = resolve_dimension(max_main_dim, container_main_size) {
+            minimum = minimum
+                .min(dimension_to_content(max, main_pad_border, box_sizing) + main_pad_border);
+        }
+        minimum.max(main_pad_border)
+    };
+
     let hypothetical_main = clamp_border_size(
         flex_base_size,
         min_main_dim,
@@ -905,7 +977,8 @@ fn build_flex_item(
         container_main_size,
         main_pad_border,
         box_sizing,
-    );
+    )
+    .max(auto_min_main);
 
     let cross_dim = if is_anon_text {
         Dimension::Auto
@@ -965,6 +1038,7 @@ fn build_flex_item(
         min_cross_dim,
         max_cross_dim,
         box_sizing,
+        auto_min_main,
     }
 }
 
@@ -1185,7 +1259,8 @@ fn resolve_line_flexible_lengths(
                 container_main_size,
                 item.main_pad_border,
                 item.box_sizing,
-            );
+            )
+            .max(item.auto_min_main);
             target_sizes[pos] = clamped;
             if (clamped - raw).abs() > 1e-4 {
                 frozen[pos] = true;

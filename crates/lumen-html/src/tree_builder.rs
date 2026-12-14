@@ -61,6 +61,9 @@ struct TreeBuilder {
     body_id: Option<NodeId>,
     open_elements: Vec<NodeId>,
     halted: bool,
+    /// Set right after a `<pre>`, `<listing>` or `<textarea>` start tag: a newline that
+    /// immediately follows it is dropped (HTML "in body" insertion mode).
+    skip_leading_newline: bool,
 }
 
 impl TreeBuilder {
@@ -74,10 +77,27 @@ impl TreeBuilder {
             body_id: None,
             open_elements: Vec::new(),
             halted: false,
+            skip_leading_newline: false,
         }
     }
 
     fn process_token(&mut self, token: Token) {
+        let token = match token {
+            Token::Text(text) if std::mem::take(&mut self.skip_leading_newline) => {
+                let rest = text
+                    .strip_prefix("\r\n")
+                    .or_else(|| text.strip_prefix('\n'))
+                    .unwrap_or(&text);
+                if rest.is_empty() {
+                    return;
+                }
+                Token::Text(rest.to_string())
+            }
+            other => {
+                self.skip_leading_newline = false;
+                other
+            }
+        };
         let mut steps = 0usize;
         while !self.halted {
             steps += 1;
@@ -307,6 +327,7 @@ impl TreeBuilder {
                 if !is_void_element(name) {
                     self.open_elements.push(el);
                 }
+                self.skip_leading_newline = matches!(name.as_str(), "pre" | "listing" | "textarea");
                 StepOutcome::Done
             }
             Token::EndTag { name } => {

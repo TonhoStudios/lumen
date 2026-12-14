@@ -826,6 +826,17 @@ fn run_script_batch(
     let mut external_limit_logged = false;
     // The parser's scripts run here; only scripts inserted later run from the script context.
     ctx.mark_scripts_started(sources.iter().map(|(element, _)| *element));
+    // Import maps apply to every module the document loads, so they are read first.
+    for element in doc.elements_by_tag_name("script") {
+        let is_import_map = doc
+            .get_attribute(element, "type")
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("importmap"));
+        if is_import_map {
+            if let Err(err) = ctx.add_import_map(&doc.text_content(element)) {
+                warnings.push(err);
+            }
+        }
+    }
 
     for (index, (element, source)) in sources.into_iter().enumerate() {
         let script_number = index + 1;
@@ -835,7 +846,15 @@ fn run_script_batch(
                 trace!("exec inline script #{script_number} ({} bytes)", code.len());
                 let script_t0 = Instant::now();
                 ctx.set_current_script_element(Some(element));
-                let result = ctx.eval_script(doc, &code);
+                let is_module = doc
+                    .get_attribute(element, "type")
+                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("module"));
+                let result = if is_module {
+                    ctx.eval_module(doc, &code, None)
+                        .map(|_| lumen_script::ScriptValue::Undefined)
+                } else {
+                    ctx.eval_script(doc, &code)
+                };
                 ctx.set_current_script_element(None);
                 trace!(
                     "done inline script #{script_number} in {:.1} ms (ok={})",
@@ -893,7 +912,15 @@ fn run_script_batch(
                 );
                 let script_t0 = Instant::now();
                 ctx.set_current_script_element(Some(element));
-                let result = ctx.eval_script(doc, code);
+                let is_module = doc
+                    .get_attribute(element, "type")
+                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("module"));
+                let result = if is_module {
+                    ctx.eval_module(doc, code, Some(&src))
+                        .map(|_| lumen_script::ScriptValue::Undefined)
+                } else {
+                    ctx.eval_script(doc, code)
+                };
                 ctx.set_current_script_element(None);
                 trace!(
                     "done external script #{script_number} in {:.1} ms (ok={})",

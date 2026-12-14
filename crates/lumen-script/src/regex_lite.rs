@@ -992,21 +992,25 @@ pub fn regex_split(
     flags_str: &str,
     haystack: &str,
     max_steps: usize,
-) -> Result<Vec<String>, ()> {
+) -> Result<Vec<Option<String>>, ()> {
     let text: Vec<char> = haystack.chars().collect();
     let mut out = Vec::new();
     let mut cursor = 0usize;
     let mut budget = max_steps;
     while cursor <= text.len() {
-        let Some((s, e)) = regex_find_chars(pattern, flags_str, haystack, cursor, budget)? else {
-            out.push(text[cursor..].iter().collect());
+        let groups = regex_captures_at(pattern, flags_str, haystack, cursor, budget)?;
+        let Some(Some((s, e))) = groups.first().copied() else {
+            out.push(Some(text[cursor..].iter().collect()));
             break;
         };
-        out.push(text[cursor..s].iter().collect());
+        out.push(Some(text[cursor..s].iter().collect()));
+        for cap in groups.iter().skip(1) {
+            out.push(cap.map(|(cs, ce)| text[cs..ce].iter().collect()));
+        }
         cursor = if e > s { e } else { s + 1 };
         budget = budget.saturating_sub(16);
         if budget == 0 {
-            out.push(text[cursor.min(text.len())..].iter().collect());
+            out.push(Some(text[cursor.min(text.len())..].iter().collect()));
             break;
         }
     }

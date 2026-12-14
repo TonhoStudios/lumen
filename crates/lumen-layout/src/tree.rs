@@ -47,6 +47,9 @@ impl<'a> LayoutReadCtx<'a> {
     pub fn style_of(&self, node_id: NodeId) -> &ComputedStyle {
         static DEFAULT_STYLE: ComputedStyle = ComputedStyle {
             display: lumen_css::Display::Inline,
+            visibility: lumen_css::Visibility::Visible,
+            float: lumen_css::Float::None,
+            clear: lumen_css::Clear::None,
             box_sizing: BoxSizing::ContentBox,
             width: Dimension::Auto,
             height: Dimension::Auto,
@@ -70,6 +73,8 @@ impl<'a> LayoutReadCtx<'a> {
             line_height: 20.0,
             font_weight: 400,
             text_align: lumen_css::TextAlign::Left,
+            text_transform: lumen_css::TextTransform::None,
+            white_space: lumen_css::WhiteSpace::Normal,
             flex_direction: lumen_css::FlexDirection::Row,
             flex_wrap: lumen_css::FlexWrap::NoWrap,
             justify_content: lumen_css::JustifyContent::FlexStart,
@@ -255,6 +260,7 @@ pub(crate) struct PaintStyle {
     pub border_widths: BorderWidths,
     pub border_radii: BorderRadii,
     pub opacity: f32,
+    pub visibility: lumen_css::Visibility,
     pub overflow_clips: bool,
     pub scroll_offset: (f32, f32),
     pub has_nonzero_margin: bool,
@@ -286,6 +292,7 @@ impl Default for PaintStyle {
             border_widths: BorderWidths::ZERO,
             border_radii: BorderRadii::ZERO,
             opacity: 1.0,
+            visibility: lumen_css::Visibility::Visible,
             overflow_clips: false,
             scroll_offset: (0.0, 0.0),
             has_nonzero_margin: false,
@@ -428,6 +435,7 @@ impl PaintStyle {
             },
             border_radii: radii,
             opacity,
+            visibility: style.visibility,
             overflow_clips,
             scroll_offset,
             has_nonzero_margin,
@@ -722,8 +730,11 @@ pub(crate) fn apply_css_transforms(tree: &mut InternalTree) {
                 scale_rect_around(&mut lbox.geometry.margin_rect, ox, oy, sx, sy);
             }
         }
-        let dx = sanitize_finite(t.translate_x);
-        let dy = sanitize_finite(t.translate_y);
+        let (box_w, box_h) = tree.boxes.get(idx).map_or((0.0, 0.0), |b| {
+            (b.geometry.border_rect.width, b.geometry.border_rect.height)
+        });
+        let dx = sanitize_finite(t.translate_x) + sanitize_finite(t.translate_x_pct) * box_w;
+        let dy = sanitize_finite(t.translate_y) + sanitize_finite(t.translate_y_pct) * box_h;
         shift_box_subtree_recursive(tree, idx, dx, dy);
     }
 }

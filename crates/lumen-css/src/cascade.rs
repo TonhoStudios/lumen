@@ -25,14 +25,14 @@ use crate::selectors::{
 };
 use crate::types::{
     AlignItems, AnimationDirection, AnimationIterationCount, AutoEdges, BoxShadowSpec, BoxSizing,
-    ColorRgba, ComputedStyle, CornerRadii, CssAnimationSpec, CssTransform2D, CssTransitionSpec,
-    Declaration, Dimension, Display, Edges, FlexDirection, FlexWrap, GridTrackSize, JustifyContent,
-    KeyframeStop, KeyframesRule, ObjectFit, Overflow, Position, Specificity, Stylesheet, TextAlign,
-    TextShadowSpec,
+    Clear, ColorRgba, ComputedStyle, CornerRadii, CssAnimationSpec, CssTransform2D,
+    CssTransitionSpec, Declaration, Dimension, Display, Edges, FlexDirection, FlexWrap, Float,
+    GridTrackSize, JustifyContent, KeyframeStop, KeyframesRule, ObjectFit, Overflow, Position,
+    Specificity, Stylesheet, TextAlign, TextShadowSpec, TextTransform, Visibility, WhiteSpace,
 };
 use crate::ua::default_ua_stylesheet;
 
-const PROP_COUNT: usize = 58;
+const PROP_COUNT: usize = 63;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum CascadeOrigin {
@@ -91,6 +91,8 @@ enum PropertyId {
     LineHeight,
     FontWeight,
     TextAlign,
+    TextTransform,
+    WhiteSpace,
     FlexDirection,
     FlexWrap,
     JustifyContent,
@@ -112,6 +114,9 @@ enum PropertyId {
     GridRowStart,
     GridRowEnd,
     ObjectFit,
+    Visibility,
+    Float,
+    Clear,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +151,9 @@ enum CascadedValue {
     Inherit,
     Initial,
     Display(Display),
+    Visibility(Visibility),
+    Float(Float),
+    Clear(Clear),
     BoxSizing(BoxSizing),
     Length(CssLength),
     Color(ColorValue),
@@ -160,6 +168,8 @@ enum CascadedValue {
     Overflow(Overflow),
     ObjectFit(ObjectFit),
     TextAlign(TextAlign),
+    TextTransform(TextTransform),
+    WhiteSpace(WhiteSpace),
     FlexDirection(FlexDirection),
     FlexWrap(FlexWrap),
     JustifyContent(JustifyContent),
@@ -446,6 +456,8 @@ pub(crate) fn compute_styles_view_with_state<D: DomView>(
                     let line_height = styles[p_idx].line_height;
                     let font_weight = styles[p_idx].font_weight;
                     let text_align = styles[p_idx].text_align;
+                    let text_transform = styles[p_idx].text_transform;
+                    let white_space = styles[p_idx].white_space;
                     let text_shadow = styles[p_idx].text_shadow;
                     let font_family = styles[p_idx].font_family.clone();
                     styles[idx].color = color;
@@ -453,6 +465,8 @@ pub(crate) fn compute_styles_view_with_state<D: DomView>(
                     styles[idx].line_height = line_height;
                     styles[idx].font_weight = font_weight;
                     styles[idx].text_align = text_align;
+                    styles[idx].text_transform = text_transform;
+                    styles[idx].white_space = white_space;
                     styles[idx].text_shadow = text_shadow;
                     styles[idx].font_family = font_family;
                     lh_specs[idx] = lh_specs[p_idx];
@@ -876,6 +890,8 @@ pub fn recompute_styles_for_state_change(
                     styles[idx].line_height = styles[p_idx].line_height;
                     styles[idx].font_weight = styles[p_idx].font_weight;
                     styles[idx].text_align = styles[p_idx].text_align;
+                    styles[idx].text_transform = styles[p_idx].text_transform;
+                    styles[idx].white_space = styles[p_idx].white_space;
                     styles[idx].text_shadow = styles[p_idx].text_shadow;
                     styles[idx].font_family = styles[p_idx].font_family.clone();
                     lh_specs[idx] = lh_specs[p_idx];
@@ -1497,6 +1513,8 @@ fn lerp_transform(a: CssTransform2D, b: CssTransform2D, t: f32) -> CssTransform2
     CssTransform2D {
         translate_x: lerp_f32(a.translate_x, b.translate_x, t),
         translate_y: lerp_f32(a.translate_y, b.translate_y, t),
+        translate_x_pct: lerp_f32(a.translate_x_pct, b.translate_x_pct, t),
+        translate_y_pct: lerp_f32(a.translate_y_pct, b.translate_y_pct, t),
         scale_x: lerp_f32(a.scale_x, b.scale_x, t),
         scale_y: lerp_f32(a.scale_y, b.scale_y, t),
     }
@@ -1943,6 +1961,8 @@ fn resolve_element_style(
         font_size: parent.font_size,
         font_weight: parent.font_weight,
         text_align: parent.text_align,
+        text_transform: parent.text_transform,
+        white_space: parent.white_space,
         text_shadow: parent.text_shadow,
         font_family: parent.font_family.clone(),
         ..default
@@ -2005,6 +2025,23 @@ fn resolve_element_style(
         Some((_, CascadedValue::Initial)) => default.text_align,
         Some((_, CascadedValue::TextAlign(v))) => v,
         _ => parent.text_align,
+    };
+    style.text_transform = match winners[PropertyId::TextTransform as usize] {
+        Some((_, CascadedValue::Initial)) => default.text_transform,
+        Some((_, CascadedValue::TextTransform(v))) => v,
+        _ => parent.text_transform,
+    };
+    style.white_space = match winners[PropertyId::WhiteSpace as usize] {
+        Some((_, CascadedValue::Initial)) => default.white_space,
+        Some((_, CascadedValue::WhiteSpace(v))) => v,
+        _ => parent.white_space,
+    };
+
+    style.visibility = match winners[PropertyId::Visibility as usize] {
+        Some((_, CascadedValue::Inherit)) => parent.visibility,
+        Some((_, CascadedValue::Initial)) => default.visibility,
+        Some((_, CascadedValue::Visibility(v))) => v,
+        _ => parent.visibility,
     };
 
     // 4. Resolve non-inherited layout & visual properties.
@@ -2244,6 +2281,20 @@ fn resolve_element_style(
         _ => default.object_fit,
     };
 
+    style.float = match winners[PropertyId::Float as usize] {
+        Some((_, CascadedValue::Inherit)) => parent.float,
+        Some((_, CascadedValue::Initial)) => default.float,
+        Some((_, CascadedValue::Float(v))) => v,
+        _ => default.float,
+    };
+
+    style.clear = match winners[PropertyId::Clear as usize] {
+        Some((_, CascadedValue::Inherit)) => parent.clear,
+        Some((_, CascadedValue::Initial)) => default.clear,
+        Some((_, CascadedValue::Clear(v))) => v,
+        _ => default.clear,
+    };
+
     style.flex_direction = match winners[PropertyId::FlexDirection as usize] {
         Some((_, CascadedValue::Inherit)) => parent.flex_direction,
         Some((_, CascadedValue::Initial)) => default.flex_direction,
@@ -2440,14 +2491,24 @@ fn eval_transform_ops(ops: &[TransformOp], self_fs: f32, root_fs: f32) -> CssTra
     for &op in ops {
         match op {
             TransformOp::Translate(lx, ly) => {
-                let Some(tx) = lx.resolve_px(self_fs, root_fs) else {
-                    return CssTransform2D::IDENTITY;
-                };
-                let Some(ty) = ly.resolve_px(self_fs, root_fs) else {
-                    return CssTransform2D::IDENTITY;
-                };
-                out.translate_x += tx;
-                out.translate_y += ty;
+                match lx {
+                    CssLength::Percent(p) => out.translate_x_pct += p / 100.0,
+                    _ => {
+                        let Some(tx) = lx.resolve_px(self_fs, root_fs) else {
+                            return CssTransform2D::IDENTITY;
+                        };
+                        out.translate_x += tx;
+                    }
+                }
+                match ly {
+                    CssLength::Percent(p) => out.translate_y_pct += p / 100.0,
+                    _ => {
+                        let Some(ty) = ly.resolve_px(self_fs, root_fs) else {
+                            return CssTransform2D::IDENTITY;
+                        };
+                        out.translate_y += ty;
+                    }
+                }
             }
             TransformOp::Scale(sx, sy) => {
                 out.scale_x *= sx;
@@ -2956,6 +3017,55 @@ fn apply_declaration(
                 );
             }
         }
+        "visibility" => {
+            let parsed = match lower.as_str() {
+                "visible" => Some(Visibility::Visible),
+                "hidden" => Some(Visibility::Hidden),
+                "collapse" => Some(Visibility::Collapse),
+                _ => None,
+            };
+            if let Some(v) = parsed {
+                set_winner(
+                    winners,
+                    PropertyId::Visibility,
+                    priority,
+                    CascadedValue::Visibility(v),
+                );
+            }
+        }
+        "float" => {
+            let parsed = match lower.as_str() {
+                "none" => Some(Float::None),
+                "left" => Some(Float::Left),
+                "right" => Some(Float::Right),
+                _ => None,
+            };
+            if let Some(v) = parsed {
+                set_winner(
+                    winners,
+                    PropertyId::Float,
+                    priority,
+                    CascadedValue::Float(v),
+                );
+            }
+        }
+        "clear" => {
+            let parsed = match lower.as_str() {
+                "none" => Some(Clear::None),
+                "left" => Some(Clear::Left),
+                "right" => Some(Clear::Right),
+                "both" => Some(Clear::Both),
+                _ => None,
+            };
+            if let Some(v) = parsed {
+                set_winner(
+                    winners,
+                    PropertyId::Clear,
+                    priority,
+                    CascadedValue::Clear(v),
+                );
+            }
+        }
         "box-sizing" => {
             let parsed = match lower.as_str() {
                 "content-box" => Some(BoxSizing::ContentBox),
@@ -3294,6 +3404,51 @@ fn apply_declaration(
                     PropertyId::TextAlign,
                     priority,
                     CascadedValue::TextAlign(ta),
+                );
+            }
+        }
+        "text-transform" => {
+            let parsed = match lower.as_str() {
+                "none" => Some(TextTransform::None),
+                "uppercase" => Some(TextTransform::Uppercase),
+                "lowercase" => Some(TextTransform::Lowercase),
+                "capitalize" => Some(TextTransform::Capitalize),
+                _ => None,
+            };
+            if let Some(tt) = parsed {
+                set_winner(
+                    winners,
+                    PropertyId::TextTransform,
+                    priority,
+                    CascadedValue::TextTransform(tt),
+                );
+            }
+        }
+        "white-space" | "white-space-collapse" | "text-wrap-mode" => {
+            let parsed = match (prop, lower.as_str()) {
+                ("white-space", "normal") => Some(WhiteSpace::Normal),
+                ("white-space", "nowrap") | ("text-wrap-mode", "nowrap") => {
+                    Some(WhiteSpace::NoWrap)
+                }
+                ("white-space", "pre") => Some(WhiteSpace::Pre),
+                ("white-space", "pre-wrap" | "break-spaces")
+                | ("white-space-collapse", "preserve" | "break-spaces") => {
+                    Some(WhiteSpace::PreWrap)
+                }
+                ("white-space", "pre-line") | ("white-space-collapse", "preserve-breaks") => {
+                    Some(WhiteSpace::PreLine)
+                }
+                ("white-space-collapse", "collapse") | ("text-wrap-mode", "wrap") => {
+                    Some(WhiteSpace::Normal)
+                }
+                _ => None,
+            };
+            if let Some(ws) = parsed {
+                set_winner(
+                    winners,
+                    PropertyId::WhiteSpace,
+                    priority,
+                    CascadedValue::WhiteSpace(ws),
                 );
             }
         }
@@ -3744,6 +3899,7 @@ fn is_inherited_property(prop: &str) -> bool {
             | "font-family"
             | "text-align"
             | "text-shadow"
+            | "visibility"
     )
 }
 
@@ -3756,6 +3912,9 @@ fn apply_keyword_to_property(
     let winners = &mut cascade_winners.props;
     match prop {
         "display" => set_winner(winners, PropertyId::Display, priority, kw),
+        "visibility" => set_winner(winners, PropertyId::Visibility, priority, kw),
+        "float" => set_winner(winners, PropertyId::Float, priority, kw),
+        "clear" => set_winner(winners, PropertyId::Clear, priority, kw),
         "box-sizing" => set_winner(winners, PropertyId::BoxSizing, priority, kw),
         "width" => set_winner(winners, PropertyId::Width, priority, kw),
         "height" => set_winner(winners, PropertyId::Height, priority, kw),
@@ -3919,6 +4078,10 @@ fn apply_keyword_to_property(
         "line-height" => set_winner(winners, PropertyId::LineHeight, priority, kw),
         "font-weight" => set_winner(winners, PropertyId::FontWeight, priority, kw),
         "text-align" => set_winner(winners, PropertyId::TextAlign, priority, kw),
+        "text-transform" => set_winner(winners, PropertyId::TextTransform, priority, kw),
+        "white-space" | "white-space-collapse" | "text-wrap-mode" => {
+            set_winner(winners, PropertyId::WhiteSpace, priority, kw);
+        }
         "flex-direction" => set_winner(winners, PropertyId::FlexDirection, priority, kw),
         "flex-wrap" => set_winner(winners, PropertyId::FlexWrap, priority, kw),
         "justify-content" => set_winner(winners, PropertyId::JustifyContent, priority, kw),
@@ -5150,8 +5313,11 @@ mod tests {
                 text-align: center;
                 line-height: 1.5;
                 background-color: red;
+                text-transform: UPPERCASE;
+                white-space: nowrap;
             }
             .child {
+                white-space: pre-line;
                 font-size: 2em;
                 width: 2em;
                 height: 3rem;
@@ -5177,6 +5343,9 @@ mod tests {
         assert_eq!(styles[child].color, ColorRgba::rgb(0x11, 0x22, 0x33));
         assert_eq!(styles[child].font_weight, 700);
         assert_eq!(styles[child].text_align, TextAlign::Center);
+        assert_eq!(styles[child].text_transform, TextTransform::Uppercase);
+        assert_eq!(styles[parent].white_space, WhiteSpace::NoWrap);
+        assert_eq!(styles[child].white_space, WhiteSpace::PreLine);
         // Non-inherited property
         assert_eq!(styles[child].background_color, ColorRgba::TRANSPARENT);
 

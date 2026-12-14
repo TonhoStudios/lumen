@@ -27,10 +27,20 @@
 - `lumen-image` now decodes GIF87a/GIF89a images (first frame, LZW, transparency, interlacing), and `lumen-engine` rasterizes SVG `<img>` resources using `lumen-layout::rasterize_svg_document`.
 - `lumen-css` now parses `@layer { ... }` and `@supports (...) { ... }` blocks, unblocking Primer and modern CSS frameworks on GitHub and other sites.
 - Added `NavigatorSession::settle_timers(total_ms, step_ms)` so `lumen-cli render --settle` advances timers without re-rasterizing intermediate frames.
+- Web fonts in WOFF and WOFF2 load. Lumen unpacks them itself (WOFF2's Brotli stream and its transformed `glyf`, `loca` and `hmtx` tables included), so the fonts of YouTube, Google Fonts and most sites are used instead of being refused with a `TTF_UNSUPPORTED_WOFF` warning. An `@font-face` `src` list now gives the first entry in a format Lumen reads, skipping `local()`, EOT and SVG fonts.
+- HTTP responses compressed with Brotli (`Content-Encoding: br`) are decoded, and requests offer `br`. The decompressors now live in their own crate, `lumen-compress`, shared by images, fonts and the network.
+- Import maps (`<script type="importmap">`): bare module specifiers such as `import "react"` resolve through `imports` and `scopes`. A specifier no map covers fails with `MODULE_RESOLVE_ERROR`, which names it.
+- New script globals: `matchMedia` (evaluated against the viewport), `structuredClone`, `requestIdleCallback`/`cancelIdleCallback`, global `eval`, the `Function` constructor, `reportError`, and `alert`, `confirm`, `prompt`, `print`, `open` and `close` (which do nothing in a renderer). `navigator` gains `sendBeacon`, `javaEnabled`, `vibrate`, `getGamepads`, `maxTouchPoints`, `deviceMemory`, `connection`, `webdriver` and `pdfViewerEnabled`.
+- Arrays have `at`, `findLast`, `findLastIndex`, `reduceRight`, `with`, `toSpliced`, `copyWithin`, `keys`, `values` and `entries`; numbers have `toPrecision`, `toExponential` and `toLocaleString`.
+- Elements are instances of their own interface (`HTMLDivElement`, `HTMLDialogElement`, `HTMLVideoElement`, `SVGSVGElement` and about 70 more), and text and comment nodes of `Text` and `Comment`.
+- WebP images display: lossless and lossy images, transparency (`ALPH`) and the first frame of animated WebP are decoded, matching the reference decoder pixel for pixel. Image requests now offer `image/webp`. GitHub, UOL, The New York Times, BBC and Globo showed hundreds of `unsupported image format: WebP` warnings and empty images.
+- PNG images with 1, 2, 4 or 16 bits per sample and Adam7-interlaced PNGs decode. Before, only 8-bit, non-interlaced PNGs did; the BBC home page alone had 71 `PNG_UNSUPPORTED_FORMAT` warnings.
+- CSS `text-transform` (`uppercase`, `lowercase`, `capitalize`) changes how text is drawn and measured.
+- CSS `white-space` (`normal`, `nowrap`, `pre`, `pre-wrap`, `pre-line`, plus `white-space-collapse` and `text-wrap-mode`): `nowrap` keeps text and inline boxes on one line, `pre` keeps spaces, tabs and newlines, and `<pre>`, `<listing>`, `<xmp>`, `<textarea>` and `<nobr>` get their default `white-space`. A newline right after `<pre>`, `<listing>` or `<textarea>` is dropped as in HTML.
 
 ## Improvements
 
-- Warnings about images, fonts, stylesheets and scripts say which resource failed (its address without the query string). Unsupported images are named by format (GIF, SVG, WebP and others) and WOFF/WOFF2 web fonts are reported as such.
+- Warnings about images, fonts, stylesheets and scripts say which resource failed (its address without the query string). Unsupported images are named by format (AVIF, ICO, BMP and others) and unsupported font formats are reported as such.
 - Sites now recognize Lumen as a modern browser. Requests send a Chromium-compatible `User-Agent` for Windows or Linux that ends in `Lumen/0.16`, `Accept-Language`, and the Fetch Metadata headers (`Sec-Fetch-Dest`, `Sec-Fetch-Mode`, `Sec-Fetch-Site`) browsers send, with an `Accept` value suited to each kind of request. Scripts read the same string in `navigator.userAgent`, and `navigator` gains `appVersion`, `appName`, `appCodeName`, `product`, `productSub`, `vendor` and `vendorSub`; `navigator.platform` is `Linux x86_64` on Linux. Before, requests said `Lumen/0.3.0`: WhatsApp Web answered "Browser not supported" (and `400` to a Chromium identity without Fetch Metadata), and Google served its legacy page in ISO-8859-1, so accented letters were broken.
 - `lumen-cli render` prints each warning instead of only their count.
 - JavaScript warnings identify the failing document script and include more detail when a method or function call fails.
@@ -46,9 +56,21 @@
 - The browsing profile has desktop-sized budgets: 512 external scripts of up to 64 MiB, 2,048 subresources, 1,024 images, 1,024 selectors and 16,384 declarations per rule, 256 keyframe stops, 512 web fonts, at least ten times the layout, display and glyph budgets, 20 redirects, 64 KiB URLs and more. Discord no longer stops after its 32nd script.
 - Script `SCRIPT_TYPE_ERROR` and `SCRIPT_UNCAUGHT_THROW` errors now include the calling expression (`calling expr.method`) and the script/function origin, and `LUMEN_TRACE=1` logs per-phase and per-script timings to stderr for diagnosing slow pages.
 - Precomputed delimiter matching makes arrow-function lookahead `O(1)` when parsing large JS bundles (unblocking GitHub), and a bounded UTF-8 checkpoint cache makes repeated string `length`, indexing, `charAt`/`charCodeAt`, `slice`, `substring`, and `substr` calls fast on large strings (unblocking Google).
-- Script errors resolve `line:col` lazily from byte offsets on failure, `lumen-cli` groups duplicate warnings with `(xN)` counts, and `net_loader` skips network fetches for unsupported `.woff2`/`.woff`/`.eot` font files.
+- Script errors resolve `line:col` lazily from byte offsets on failure, `lumen-cli` groups duplicate warnings with `(xN)` counts, and `net_loader` skips network fetches for unsupported `.eot` and `.svg` font files.
+- Decode progressive JPEG (`SOF2`) images alongside baseline JPEGs.
+- Support CSS `visibility` (`visible`, `hidden`, `collapse`) and percentage `translate()` / `translateX()` / `translateY()` transforms.
+- Expose `DOMTokenList` (and related DOM interface globals) and `document.createRange()` (including `createContextualFragment()`) to scripts.
+- Include the target URL and diagnostic response headers in HTTP error messages.
+- Support CSS `float` (`left`, `right`, `none`) and `clear` (`left`, `right`, `both`, `none`) in block formatting contexts.
+- Media queries follow Media Queries 4: range syntax (`(400px <= width < 800px)`), `or`, `not`, nested conditions, `hover`, `pointer`, `prefers-*`, `resolution`, `aspect-ratio`, `color` and `display-mode`. `@media` rules and `matchMedia` share the same evaluator.
+- Numbers convert to and from strings as ECMAScript specifies (`0.1 + 0.2`, `1e21`, `5e-7`, hexadecimal, binary and octal strings), and `parseInt`/`parseFloat` follow the standard algorithms.
+- Script syntax errors name the character and its code point (`unexpected character '…' (U+2026) at byte N`) and where an unterminated string, template or `${...}` starts. Unicode spaces (no-break space, BOM, line and paragraph separators) and Unicode letters in identifiers are accepted.
+- Flex items no longer shrink below their content: `min-width: auto` (and `min-height: auto` in columns) keeps an item at least as wide as its longest word or widest child, as CSS Flexbox requires, so menus and toolbars no longer squeeze their labels into overlapping text. `min-width: 0` or a scroll container still lets them shrink.
 
 ## Fixes
+
+- Reject `:not(...)` selectors containing unsupported pseudo-classes (such as `:has(...)`) instead of inverting them into matches.
+- Fill compound SVG/Canvas paths across all subpaths together using the even-odd rule so cutouts and holes render instead of solid blocks.
 
 - The built-in font draws curly quotes (`‘ ’ “ ”`), en and em dashes, the ellipsis, bullets, the middle dot and the no-break space. Before, each of them was an empty box, as in "I’m" on Hacker News. The other Unicode spaces (thin, narrow no-break as in French "2 793 000", figure) draw as spaces, and zero-width characters draw nothing.
 - Elements with the `hidden` attribute, closed `<dialog>` elements, `<template>`, `<noscript>`, `<datalist>` and the other elements browsers never show are no longer drawn. Before, Wikipedia showed a stray close button of its hidden donation dialog. An open `<dialog>` gets the browser default box.
@@ -138,3 +160,12 @@
 - `window.dispatchEvent` and `document.dispatchEvent` run the page's listeners. Before, they did nothing and only returned `true`.
 - Events made with `document.createEvent` and set up with `initEvent` or `initCustomEvent` can be dispatched. Before, `dispatchEvent` rejected them.
 - `dispatchEvent` errors say what was passed instead of an event and which script was running.
+- Template literals whose `${...}` contains a regular expression, a comment, braces in strings or another template no longer stop the script with a syntax error.
+- Module scripts with relative URLs (`./runtime.js`) resolve against the page address. Before, MDN's modules failed with HTTP 404.
+- Webpack bundles work: exports defined as getters can be called, a chunk array's own `push` is used (lazy chunks load), and properties defined as non-enumerable (`__esModule`, `Object.defineProperty` without `enumerable`) stay out of `Object.keys`, `for...in`, spread and `JSON.stringify`.
+- `Object(value)` returns objects, functions and arrays unchanged; `Promise.prototype.then`, number methods and `performance.now` can be read as functions; `performance.now()` counts from the page's time origin; a `DataCloneError` thrown by `structuredClone` can be caught; and `document.prepend`, `append` and `replaceChildren` work.
+- URLs are cleaned as the URL Standard says before they are parsed: spaces and control characters at the ends are removed, tabs and newlines inside are dropped and other spaces become `%20`, so links and images such as `src="\n  /img/a b.png "` load instead of failing with `INVALID_URL`. Empty path segments (`/a//b`) are kept instead of being merged, which changed the address of some CDN resources.
+- Event listeners follow the DOM Standard: an object with a `handleEvent` method can be a listener, `null` is ignored, adding the same listener twice registers it once, `{ once: true }` removes it after the first event, and `removeEventListener` removes it (it did nothing before). GitHub's core bundle stopped with `addEventListener expects (type, function)`.
+- Only links with an `href` are colored as links (`a:link`); anchors such as `<a name="top">` keep the surrounding text color.
+- `Object.prototype` methods can be read as values (`{}.propertyIsEnumerable`, `isPrototypeOf`, `valueOf`, `toLocaleString`), and `[].toString` too. core-js, bundled by most webpack sites, failed with `cannot call method 'call' on non-object value`, which stopped Mercado Livre, BBC, The Verge and UOL scripts.
+- `Object.create(obj)` and `Object.setPrototypeOf(o, obj)` link the object to its prototype instead of copying it: properties added to the prototype later are visible, methods of an array prototype work (`Object.create([]).slice()`), `isPrototypeOf`, `in` and `for...in` follow the chain, and inherited properties are no longer reported as own (`Object.keys`, `JSON.stringify`). GitHub's selector library failed with `method 'slice' not found`.

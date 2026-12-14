@@ -18,6 +18,7 @@ pub mod identity;
 mod lexer;
 #[cfg(test)]
 mod modern_syntax_tests;
+mod numconv;
 mod object;
 #[cfg(test)]
 mod parse_probe;

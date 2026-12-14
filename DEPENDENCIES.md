@@ -121,6 +121,16 @@ All adopted third-party crates use permissive licenses compatible with Lumen's `
 
 ---
 
+## Third-Party Data (Embedded, No Crate Dependency)
+
+- **Brotli static dictionary** — `crates/lumen-compress/src/brotli/dictionary.bin` (122,784 bytes, CRC-32 `0x5136CB04`, the dictionary of RFC 7932 Appendix A), taken from the Brotli project (`https://github.com/google/brotli`, file `c/common/dictionary.bin`).
+  - License: **`MIT`** — `Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors.` The full license text ships next to the file as `crates/lumen-compress/src/brotli/LICENSE-brotli`.
+- **VP8 decoder tables** — `crates/lumen-image/src/webp/vp8_tables.rs` (default and update coefficient probabilities, key-frame sub-block mode probabilities, DC/AC dequantization tables), transcribed from **RFC 6386** (*VP8 Data Format and Decoding Guide*, J. Bankoski et al., IETF, 2011), whose reference decoder source is licensed **`BSD-3-Clause`** — `Copyright (c) 2010, 2011, Google Inc. All rights reserved.` The full license text ships next to the file as `crates/lumen-image/src/webp/LICENSE-vp8-tables`.
+- The WebP lossless short-distance table (`DISTANCE_MAP` in `crates/lumen-image/src/webp/lossless.rs`) is transcribed from **RFC 9649** (*WebP Image Format*, J. Zern, P. Massimino and J. Alakuijala, IETF, 2024).
+- The Brotli decoder's other constant tables (context lookup tables, word transforms, length and block-count codes in `crates/lumen-compress/src/brotli/tables.rs`) are transcribed from the text of **RFC 7932** (*Brotli Compressed Data Format*, J. Alakuijala and Z. Szabadka, IETF, 2016).
+
+---
+
 ## Internal Workspace Crates (`0.12.0`)
 
 ### `15` Workspace Crates with `0` External Dependencies
@@ -131,8 +141,9 @@ All adopted third-party crates use permissive licenses compatible with Lumen's `
 - `lumen-html` (`0.12.0`) — `lumen-limits`, `lumen-error`, `lumen-dom` (`0` external crates)
 - `lumen-css` (`0.12.0`) — `lumen-limits`, `lumen-error`, `lumen-dom` (`0` external crates)
 - `lumen-script` (`0.12.0`) — `lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-html`, `lumen-css` (`0` external crates; `lumen-html` added as an internal workspace dependency in M12 for bounded `innerHTML` parsing)
-- `lumen-font` (`0.12.0`) — `lumen-limits`, `lumen-error` (`0` external crates)
-- `lumen-image` (`0.12.0`) — `lumen-limits`, `lumen-error` (`0` external crates)
+- `lumen-compress` (`0.16.1`) — `lumen-error` (`0` external crates; embeds the Brotli static dictionary, see *Third-Party Data* below)
+- `lumen-font` (`0.12.0`) — `lumen-limits`, `lumen-error`, `lumen-compress` (`0` external crates)
+- `lumen-image` (`0.12.0`) — `lumen-limits`, `lumen-error`, `lumen-compress` (`0` external crates)
 - `lumen-display` (`0.12.0`) — `lumen-limits`, `lumen-error` (`0` external crates)
 - `lumen-layout` (`0.12.0`) — `lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-css`, `lumen-font`, `lumen-display` (`0` external crates)
 - `lumen-raster-cpu` (`0.12.0`) — `lumen-limits`, `lumen-error`, `lumen-display`, `lumen-font` (`0` external crates)
@@ -143,7 +154,7 @@ All adopted third-party crates use permissive licenses compatible with Lumen's `
 
 ### Network Boundary Crate (`2` Audited External Dependencies)
 
-- `lumen-net` (`0.12.0`) — `lumen-limits`, `lumen-error`, `lumen-image`, `rustls` (`0.23.46`), `webpki-roots` (`1.0.11`)
+- `lumen-net` (`0.12.0`) — `lumen-limits`, `lumen-error`, `lumen-compress`, `rustls` (`0.23.46`), `webpki-roots` (`1.0.11`)
 
 ---
 

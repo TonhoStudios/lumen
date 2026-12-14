@@ -25,7 +25,7 @@ impl ScriptContext {
             .unwrap_or_default();
         let raw_url = match (args.first(), source.url.as_ref()) {
             (_, Some(url)) => url.clone(),
-            (Some(input), None) => input.to_js_string(),
+            (Some(input), None) => crate::dom_api::value_to_url_string(self, input),
             (None, None) => String::new(),
         };
         // A `data:` URL is already absolute and may be far longer than other URLs.

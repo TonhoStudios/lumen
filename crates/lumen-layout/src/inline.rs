@@ -6,6 +6,7 @@
 use lumen_css::{ComputedStyle, Display, Edges, Position, PseudoElement, TextAlign};
 use lumen_display::{BorderRadii, BorderWidths, Color, Rect};
 use lumen_dom::{NodeId, NodeKind};
+use lumen_font::Font;
 
 use crate::block::{
     active_pseudo_style, commit_positioned_box_only, layout_box_commit_at_position,
@@ -52,6 +53,7 @@ struct SpanInfo {
     bg_color: Color,
     border_color: Color,
     opacity: f32,
+    visible: bool,
     is_visible_chrome: bool,
     focused: bool,
     is_positioned: bool,
@@ -122,6 +124,9 @@ enum InlineAtomKind {
 struct InlineAtom {
     kind: InlineAtomKind,
     span_stack: Vec<usize>,
+    /// Set on inline-level boxes under `white-space: nowrap`/`pre`: no wrap opportunity
+    /// around them.
+    nowrap: bool,
 }
 
 impl InlineAtom {
@@ -562,6 +567,7 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
                     self.atoms.push(InlineAtom {
                         kind: InlineAtomKind::HardBreak { line_height: lh },
                         span_stack: self.span_stack.clone(),
+                        nowrap: false,
                     });
                     self.last_was_space = true;
                     return;
@@ -575,6 +581,7 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
                     self.atoms.push(InlineAtom {
                         kind: InlineAtomKind::OutOfFlow { node_id },
                         span_stack: self.span_stack.clone(),
+                        nowrap: false,
                     });
                     return;
                 }
@@ -624,6 +631,7 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
                 border_height: border_h,
             },
             span_stack: self.span_stack.clone(),
+            nowrap: !style.white_space.wraps(),
         });
         self.last_was_space = false;
     }
@@ -661,6 +669,7 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
                     border_height: measured.border_height,
                 },
                 span_stack: self.span_stack.clone(),
+                nowrap: false,
             });
             self.last_was_space = false;
         } else {
@@ -701,16 +710,18 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
         } else {
             1.0
         };
-        let is_visible_chrome = bg_color.a > 0
-            || (border_color.a > 0
-                && (border.top > 0.0
-                    || border.right > 0.0
-                    || border.bottom > 0.0
-                    || border.left > 0.0))
-            || padding.left > 0.0
-            || padding.right > 0.0
-            || ml != 0.0
-            || mr != 0.0;
+        let visible = style.visibility == lumen_css::Visibility::Visible;
+        let is_visible_chrome = visible
+            && (bg_color.a > 0
+                || (border_color.a > 0
+                    && (border.top > 0.0
+                        || border.right > 0.0
+                        || border.bottom > 0.0
+                        || border.left > 0.0))
+                || padding.left > 0.0
+                || padding.right > 0.0
+                || ml != 0.0
+                || mr != 0.0);
 
         let span_idx = self.spans.len();
         let parent_span = self.span_stack.last().copied();
@@ -743,6 +754,7 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
             bg_color,
             border_color,
             opacity,
+            visible,
             is_visible_chrome,
             focused,
             is_positioned,
@@ -768,6 +780,7 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
                     line_height: lh,
                 },
                 span_stack: self.span_stack.clone(),
+                nowrap: false,
             });
             self.last_was_space = false;
         }
@@ -799,6 +812,7 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
                     line_height: lh,
                 },
                 span_stack: self.span_stack.clone(),
+                nowrap: false,
             });
             self.last_was_space = false;
         }
@@ -810,59 +824,171 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
         let line_height = sanitize_line_height(style);
         let color = to_display_color(style.color);
         let font = self.ctx.font_for_style(style);
+        let white_space = style.white_space;
+        // A word starts here unless the text continues a word from an earlier node
+        // (`<b>H</b>ello`).
+        let word_start = !matches!(
+            self.atoms
+                .iter()
+                .rev()
+                .find(|a| !matches!(a.kind, InlineAtomKind::SpanEdge { .. }))
+                .map(|a| &a.kind),
+            Some(InlineAtomKind::Word { text, .. }) if !text.ends_with(' ')
+        );
+        let text = transform_text(text, style.text_transform, word_start);
 
         let mut word_buf = String::new();
+        // Preserved (`pre`/`pre-wrap`) run of spaces not yet emitted.
+        let mut space_run = String::new();
         for ch in text.chars() {
-            if ch.is_ascii_whitespace() {
-                if !word_buf.is_empty() {
-                    let w = font.measure_text(&word_buf, font_size);
-                    self.atoms.push(InlineAtom {
-                        kind: InlineAtomKind::Word {
-                            text: std::mem::take(&mut word_buf),
-                            width: w,
-                            font_size,
-                            line_height,
-                            color,
-                            font_family: style.font_family.clone(),
-                        },
-                        span_stack: self.span_stack.clone(),
-                    });
-                    self.last_was_space = false;
+            let is_newline = ch == '\n' || ch == '\r';
+            if is_newline && white_space.preserves_newlines() {
+                self.flush_word(&mut word_buf, style, font, font_size, line_height, color);
+                self.flush_space_run(&mut space_run, style, font, font_size, line_height, color);
+                if ch == '\r' {
+                    // `\r\n` counts once: the `\n` that follows makes the break.
+                    continue;
                 }
-                if !self.last_was_space {
-                    let space_w = font.glyph_advance(' ', font_size);
-                    self.atoms.push(InlineAtom {
-                        kind: InlineAtomKind::Space {
-                            width: space_w,
-                            font_size,
-                            line_height,
-                            color,
-                            font_family: style.font_family.clone(),
-                        },
-                        span_stack: self.span_stack.clone(),
-                    });
+                self.atoms.push(InlineAtom {
+                    kind: InlineAtomKind::HardBreak { line_height },
+                    span_stack: self.span_stack.clone(),
+                    nowrap: false,
+                });
+                self.last_was_space = true;
+            } else if ch.is_ascii_whitespace() {
+                self.flush_word(&mut word_buf, style, font, font_size, line_height, color);
+                if !white_space.collapses_spaces() {
+                    if ch == '\t' {
+                        space_run.push_str("        ");
+                    } else {
+                        space_run.push(' ');
+                    }
+                    self.last_was_space = false;
+                } else if !self.last_was_space {
+                    if white_space.wraps() {
+                        let space_w = font.glyph_advance(' ', font_size);
+                        self.atoms.push(InlineAtom {
+                            kind: InlineAtomKind::Space {
+                                width: space_w,
+                                font_size,
+                                line_height,
+                                color,
+                                font_family: style.font_family.clone(),
+                            },
+                            span_stack: self.span_stack.clone(),
+                            nowrap: false,
+                        });
+                    } else {
+                        // `nowrap`: the space joins its neighbours into one unbreakable unit.
+                        word_buf.push(' ');
+                        self.flush_word(&mut word_buf, style, font, font_size, line_height, color);
+                    }
                     self.last_was_space = true;
                 }
             } else {
+                self.flush_space_run(&mut space_run, style, font, font_size, line_height, color);
                 word_buf.push(ch);
                 self.last_was_space = false;
             }
         }
+        self.flush_word(&mut word_buf, style, font, font_size, line_height, color);
+        self.flush_space_run(&mut space_run, style, font, font_size, line_height, color);
+    }
 
-        if !word_buf.is_empty() {
-            let w = font.measure_text(&word_buf, font_size);
+    /// Emits the pending word in `buf` (if any) as one unbreakable atom.
+    fn flush_word(
+        &mut self,
+        buf: &mut String,
+        style: &ComputedStyle,
+        font: &Font,
+        font_size: f32,
+        line_height: f32,
+        color: Color,
+    ) {
+        if buf.is_empty() {
+            return;
+        }
+        let w = font.measure_text(buf, font_size);
+        self.atoms.push(InlineAtom {
+            kind: InlineAtomKind::Word {
+                text: std::mem::take(buf),
+                width: w,
+                font_size,
+                line_height,
+                color,
+                font_family: style.font_family.clone(),
+            },
+            span_stack: self.span_stack.clone(),
+            nowrap: false,
+        });
+        self.last_was_space = false;
+    }
+
+    /// Emits a preserved run of spaces: unbreakable under `pre`, a single wrap opportunity
+    /// under `pre-wrap`.
+    fn flush_space_run(
+        &mut self,
+        run: &mut String,
+        style: &ComputedStyle,
+        font: &Font,
+        font_size: f32,
+        line_height: f32,
+        color: Color,
+    ) {
+        if run.is_empty() {
+            return;
+        }
+        if style.white_space.wraps() {
+            let width = font.glyph_advance(' ', font_size) * run.len() as f32;
+            run.clear();
             self.atoms.push(InlineAtom {
-                kind: InlineAtomKind::Word {
-                    text: word_buf,
-                    width: w,
+                kind: InlineAtomKind::Space {
+                    width,
                     font_size,
                     line_height,
                     color,
                     font_family: style.font_family.clone(),
                 },
                 span_stack: self.span_stack.clone(),
+                nowrap: false,
             });
             self.last_was_space = false;
+        } else {
+            self.flush_word(run, style, font, font_size, line_height, color);
+        }
+    }
+}
+
+/// Applies CSS `text-transform` to `text`. `after_space` says whether the text starts a
+/// new word (for `capitalize`).
+fn transform_text(
+    text: &str,
+    transform: lumen_css::TextTransform,
+    after_space: bool,
+) -> std::borrow::Cow<'_, str> {
+    use lumen_css::TextTransform;
+    match transform {
+        TextTransform::None => std::borrow::Cow::Borrowed(text),
+        TextTransform::Uppercase => std::borrow::Cow::Owned(text.to_uppercase()),
+        TextTransform::Lowercase => std::borrow::Cow::Owned(text.to_lowercase()),
+        TextTransform::Capitalize => {
+            let mut out = String::with_capacity(text.len());
+            let mut word_start = after_space;
+            for ch in text.chars() {
+                if ch.is_whitespace() {
+                    word_start = true;
+                    out.push(ch);
+                } else if word_start && ch.is_alphanumeric() {
+                    out.extend(ch.to_uppercase());
+                    word_start = false;
+                } else {
+                    out.push(ch);
+                    if ch.is_alphanumeric() {
+                        word_start = false;
+                    }
+                }
+            }
+            std::borrow::Cow::Owned(out)
         }
     }
 }
@@ -882,7 +1008,7 @@ fn build_wrap_chunks(atoms: &[InlineAtom]) -> Vec<WrapChunk> {
                 chunks.push(WrapChunk::Cluster(std::mem::take(&mut cur_cluster)));
             }
             chunks.push(WrapChunk::Space(atom.clone()));
-        } else if atom.is_inline_block() {
+        } else if atom.is_inline_block() && !atom.nowrap {
             if !cur_cluster.is_empty() {
                 chunks.push(WrapChunk::Cluster(std::mem::take(&mut cur_cluster)));
             }
@@ -1222,6 +1348,15 @@ fn emit_line_commands(
                 ..
             } => {
                 let target_baseline = baseline_y + rel_dy;
+                let item_visible = item
+                    .atom
+                    .span_stack
+                    .last()
+                    .is_none_or(|&idx| spans[idx].visible);
+                if !item_visible {
+                    flush_text_run(&mut pending_run, &mut commands);
+                    continue;
+                }
                 let can_merge = pending_run.as_ref().is_some_and(|run| {
                     (run.baseline_y - target_baseline).abs() < 1e-5
                         && (run.font_size - *font_size).abs() < 1e-5
@@ -1253,6 +1388,15 @@ fn emit_line_commands(
                 ..
             } => {
                 let target_baseline = baseline_y + rel_dy;
+                let item_visible = item
+                    .atom
+                    .span_stack
+                    .last()
+                    .is_none_or(|&idx| spans[idx].visible);
+                if !item_visible {
+                    flush_text_run(&mut pending_run, &mut commands);
+                    continue;
+                }
                 let can_merge = pending_run.as_ref().is_some_and(|run| {
                     (run.baseline_y - target_baseline).abs() < 1e-5
                         && (run.font_size - *font_size).abs() < 1e-5

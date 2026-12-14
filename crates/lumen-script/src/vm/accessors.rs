@@ -8,7 +8,7 @@
 
 use super::{
     estimate_value_bytes, host_object_tag, host_usize_field, set_element_property, CallableFn,
-    EvalAbort, EventRuntimeState, ScriptContext, ScriptValue,
+    EvalAbort, EventRuntimeState, HostBuiltin, ScriptContext, ScriptValue,
 };
 use lumen_dom::Document;
 use lumen_error::LumenError;
@@ -262,6 +262,9 @@ impl ScriptContext {
         if !matches!(self.functions.get(owner), Some(CallableFn::Host(_))) {
             return Ok(None);
         }
+        if let Some(desc) = self.native_dom_accessor_descriptor(owner, key)? {
+            return Ok(Some(desc));
+        }
         let method = if owner == self.host_fns.event_target
             && matches!(
                 key,
@@ -282,6 +285,123 @@ impl ScriptContext {
             ("value".to_string(), method),
             ("writable".to_string(), ScriptValue::Bool(true)),
             ("enumerable".to_string(), ScriptValue::Bool(false)),
+            ("configurable".to_string(), ScriptValue::Bool(true)),
+        ])
+        .map(Some)
+    }
+
+    fn ensure_dom_getter(&mut self, prop: &'static str) -> usize {
+        if let Some(&id) = self.dom_getters.get(prop) {
+            return id;
+        }
+        let id = self.functions.len();
+        self.functions
+            .push(CallableFn::Host(HostBuiltin::DomGetter(prop)));
+        self.dom_getters.insert(prop, id);
+        id
+    }
+
+    fn ensure_dom_setter(&mut self, prop: &'static str) -> usize {
+        if let Some(&id) = self.dom_setters.get(prop) {
+            return id;
+        }
+        let id = self.functions.len();
+        self.functions
+            .push(CallableFn::Host(HostBuiltin::DomSetter(prop)));
+        self.dom_setters.insert(prop, id);
+        id
+    }
+
+    fn native_dom_accessor_descriptor(
+        &mut self,
+        owner: usize,
+        key: &str,
+    ) -> Result<Option<ScriptValue>, LumenError> {
+        let spec: Option<(&'static str, bool)> = if owner == self.host_fns.node {
+            match key {
+                "firstChild" => Some(("firstChild", false)),
+                "lastChild" => Some(("lastChild", false)),
+                "nextSibling" => Some(("nextSibling", false)),
+                "previousSibling" => Some(("previousSibling", false)),
+                "parentNode" => Some(("parentNode", false)),
+                "parentElement" => Some(("parentElement", false)),
+                "childNodes" => Some(("childNodes", false)),
+                "nodeType" => Some(("nodeType", false)),
+                "nodeName" => Some(("nodeName", false)),
+                "nodeValue" => Some(("nodeValue", true)),
+                "textContent" => Some(("textContent", true)),
+                "isConnected" => Some(("isConnected", false)),
+                "ownerDocument" => Some(("ownerDocument", false)),
+                _ => None,
+            }
+        } else if owner == self.host_fns.element {
+            match key {
+                "innerHTML" => Some(("innerHTML", true)),
+                "outerHTML" => Some(("outerHTML", true)),
+                "children" => Some(("children", false)),
+                "firstElementChild" => Some(("firstElementChild", false)),
+                "lastElementChild" => Some(("lastElementChild", false)),
+                "nextElementSibling" => Some(("nextElementSibling", false)),
+                "previousElementSibling" => Some(("previousElementSibling", false)),
+                "id" => Some(("id", true)),
+                "className" => Some(("className", true)),
+                "classList" => Some(("classList", false)),
+                "tagName" => Some(("tagName", false)),
+                "attributes" => Some(("attributes", false)),
+                "scrollTop" => Some(("scrollTop", true)),
+                "scrollLeft" => Some(("scrollLeft", true)),
+                "scrollWidth" => Some(("scrollWidth", false)),
+                "scrollHeight" => Some(("scrollHeight", false)),
+                "clientWidth" => Some(("clientWidth", false)),
+                "clientHeight" => Some(("clientHeight", false)),
+                _ => None,
+            }
+        } else if owner == self.host_fns.html_element {
+            match key {
+                "style" => Some(("style", false)),
+                "dataset" => Some(("dataset", false)),
+                "innerText" => Some(("innerText", true)),
+                "hidden" => Some(("hidden", true)),
+                "tabIndex" => Some(("tabIndex", true)),
+                "offsetWidth" => Some(("offsetWidth", false)),
+                "offsetHeight" => Some(("offsetHeight", false)),
+                "offsetTop" => Some(("offsetTop", false)),
+                "offsetLeft" => Some(("offsetLeft", false)),
+                _ => None,
+            }
+        } else if owner == self.host_fns.character_data {
+            match key {
+                "data" => Some(("data", true)),
+                "length" => Some(("length", false)),
+                _ => None,
+            }
+        } else if owner == self.host_fns.document {
+            match key {
+                "body" => Some(("body", false)),
+                "head" => Some(("head", false)),
+                "documentElement" => Some(("documentElement", false)),
+                "title" => Some(("title", true)),
+                "cookie" => Some(("cookie", true)),
+                "readyState" => Some(("readyState", false)),
+                "activeElement" => Some(("activeElement", false)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let Some((prop, writable)) = spec else {
+            return Ok(None);
+        };
+        let getter_id = self.ensure_dom_getter(prop);
+        let setter_val = if writable {
+            ScriptValue::Function(self.ensure_dom_setter(prop))
+        } else {
+            ScriptValue::Undefined
+        };
+        self.alloc_plain_object(vec![
+            ("get".to_string(), ScriptValue::Function(getter_id)),
+            ("set".to_string(), setter_val),
+            ("enumerable".to_string(), ScriptValue::Bool(true)),
             ("configurable".to_string(), ScriptValue::Bool(true)),
         ])
         .map(Some)
@@ -374,9 +494,10 @@ impl ScriptContext {
                 })
             }
             ScriptValue::ObjectRef(_) => {
-                let Some(entries) = self.own_property_entries(value) else {
+                let Some(mut entries) = self.own_property_entries(value) else {
                     return Ok(value.clone());
                 };
+                entries.retain(|(k, _)| self.is_enumerable_own(value, k));
                 let nested = entries.iter().any(|(_, v)| {
                     matches!(v, ScriptValue::ObjectRef(_) | ScriptValue::Array(_))
                         || accessor_parts(v).is_some()

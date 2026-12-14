@@ -321,12 +321,16 @@ impl ScriptContext {
             computed_styles: _,
             node_methods: _,
             dom_methods: _,
+            dom_getters: _,
+            dom_setters: _,
             object_methods: _,
             number_methods: _,
             array_static_methods: _,
             array_methods: _,
             string_methods: _,
             collection_methods: _,
+            this_methods: _,
+            promise_statics: _,
             date_getters: _,
             regexp_methods: _,
             function_methods: _,
@@ -334,6 +338,7 @@ impl ScriptContext {
             readiness,
             timers,
             promises,
+            combinators,
             microtasks,
             fetch_resources,
             fetch_resolver: _,
@@ -348,6 +353,7 @@ impl ScriptContext {
             urls,
             search_params,
             mutation_observers,
+            proxies,
             instances: _,
             maps: _,
             sets: _,
@@ -381,6 +387,9 @@ impl ScriptContext {
             closed_shadow_roots: _,
             history_methods: _,
             shadow_root_interface: _,
+            tag_interfaces: _,
+            text_interface: _,
+            comment_interface: _,
             stack_guard: _,
             stack_budget: _,
             template_contents: _,
@@ -394,6 +403,9 @@ impl ScriptContext {
             pending_definitions,
             host_fn_names: _,
             fn_prototypes: _,
+            fn_prototype_objects: _,
+            // Traced with the objects that own the links.
+            object_prototypes: _,
             fn_prototype_parents: _,
             fn_prototype_aliases: _,
             node_interfaces,
@@ -401,6 +413,13 @@ impl ScriptContext {
             script_names: _,
             next_script_name: _,
             current_script: _,
+            current_script_url: _,
+            modules,
+            import_map: _,
+            non_enumerable: _,
+            idle_time_remaining,
+            module_exports_stack,
+            module_live_exports,
             current_script_element: _,
             started_scripts: _,
             pending_scripts,
@@ -443,6 +462,13 @@ impl ScriptContext {
             marker.values(&timer.args);
             marker.add(timer.args.iter().map(estimate_value_bytes).sum());
         }
+        for combinator in combinators {
+            marker.add(48);
+            for value in &combinator.values {
+                marker.add(estimate_value_bytes(value));
+                marker.value(value);
+            }
+        }
         for promise in promises {
             marker.add(48);
             if let super::PromiseStatus::Fulfilled(value) | super::PromiseStatus::Rejected(value) =
@@ -484,7 +510,25 @@ impl ScriptContext {
             marker.add(url.len() + estimate_value_bytes(state) + 16);
             marker.value(state);
         }
+        for (url, ns_val) in modules {
+            marker.add(url.len() + estimate_value_bytes(ns_val) + 32);
+            marker.value(ns_val);
+        }
+        for &obj_id in module_exports_stack {
+            marker.value(&ScriptValue::ObjectRef(obj_id));
+        }
+        for (&ns_id, map) in module_live_exports {
+            marker.value(&ScriptValue::ObjectRef(ns_id));
+            for (scope, _) in map.values() {
+                marker.env(scope);
+            }
+        }
         marker.add(urls.len() * 64 + search_params.len() * 48);
+        for (target, handler) in proxies {
+            marker.add(48);
+            marker.value(target);
+            marker.value(handler);
+        }
         for observer in mutation_observers {
             marker.add(32 * observer.targets.len() + 64 * observer.records.len() + 48);
             marker.function(observer.callback_fn_id);
@@ -558,6 +602,7 @@ impl ScriptContext {
         marker.functions(attribute_reactions.class_ids());
         marker.functions(pending_definitions.values().copied());
         marker.functions(node_interfaces.iter().copied());
+        marker.functions(idle_time_remaining.iter().copied());
     }
 
     /// Follows marked values and nodes until nothing new is reached.
@@ -586,6 +631,10 @@ impl ScriptContext {
                 Work::Object(id) => {
                     if let Some(properties) = self.plain_objects.get(id) {
                         marker.pairs(properties);
+                    }
+                    if let Some(proto) = self.object_prototypes.get(&id) {
+                        marker.add(16);
+                        marker.value(proto);
                     }
                 }
                 Work::Function(id) => self.trace_function(marker, id),
@@ -627,6 +676,7 @@ impl ScriptContext {
                             .saturating_add(estimate_value_bytes(value));
                         found.push(value.clone());
                     });
+                    scope.for_each_live_link(|target| marker.env(target));
                     scope.set_charge(bytes, &self.heap_released);
                     marker.add(bytes);
                     marker.values(&found);
@@ -781,6 +831,9 @@ impl ScriptContext {
         if let Some(prototype) = self.fn_prototypes.get(&id) {
             marker.pairs(prototype);
         }
+        if let Some(&obj_id) = self.fn_prototype_objects.get(&id) {
+            marker.value(&ScriptValue::ObjectRef(obj_id));
+        }
         if let Some(getters) = self.function_getters.get(&id) {
             for (name, (getter, _, _)) in getters {
                 marker.add(name.len() + 48);
@@ -813,6 +866,11 @@ impl ScriptContext {
                 stats.objects_freed += 1;
             }
         }
+        let objects = &marker.objects;
+        self.non_enumerable
+            .retain(|id, _| objects.get(*id).copied().unwrap_or(false));
+        self.object_prototypes
+            .retain(|id, _| objects.get(*id).copied().unwrap_or(false));
         for id in 0..self.functions.len() {
             if marker.functions[id] || matches!(self.functions[id], CallableFn::Host(_)) {
                 continue;
@@ -820,6 +878,7 @@ impl ScriptContext {
             self.functions[id] = CallableFn::Host(HostBuiltin::Collected);
             self.function_properties.remove(&id);
             self.fn_prototypes.remove(&id);
+            self.fn_prototype_objects.remove(&id);
             self.function_getters.remove(&id);
             self.function_setters.remove(&id);
             self.user_fn_names.remove(&id);

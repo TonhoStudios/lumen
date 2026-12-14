@@ -108,6 +108,19 @@ mod tests {
     }
 
     #[test]
+    fn drops_the_newline_right_after_a_pre_start_tag() {
+        let html = "<pre>\n  a\n b</pre><pre>\r\nx</pre><p>\nkept</p>";
+        let out = parse_html(html, &ResourceLimits::default()).expect("parse");
+        let doc = &out.document;
+        let html_id = doc.children(doc.root())[0];
+        let body = doc.children(html_id)[1];
+        let blocks = doc.children(body);
+        assert_eq!(doc.text_content(blocks[0]), "  a\n b");
+        assert_eq!(doc.text_content(blocks[1]), "x");
+        assert_eq!(doc.text_content(blocks[2]), "\nkept");
+    }
+
+    #[test]
     fn creates_implicit_html_head_body_structure_for_fragments() {
         let html = "<style>p{color:blue}</style><p>Hello</p>";
         let out = parse_html(html, &ResourceLimits::default()).expect("parse fragment");

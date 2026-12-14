@@ -38,8 +38,19 @@ span {
     display: inline;
 }
 
+pre, listing, xmp, plaintext {
+    white-space: pre;
+}
+
+nobr {
+    white-space: nowrap;
+}
+
 a {
     display: inline;
+}
+
+a:link {
     color: #0066cc;
 }
 
@@ -148,6 +159,7 @@ input {
 }
 
 textarea {
+    white-space: pre-wrap;
     display: inline-block;
     padding: 4px 6px;
     border: 1px solid #94a3b8;
@@ -209,9 +221,12 @@ mod tests {
             .create_element("a", &[("href", "https://example.com")])
             .unwrap();
         let img = doc.create_element("img", &[("src", "pic.png")]).unwrap();
+        // An `a` without `href` is not a link: it keeps the inherited text color.
+        let anchor = doc.create_element("a", &[("name", "top")]).unwrap();
         doc.append_child(root, body).unwrap();
         doc.append_child(body, link).unwrap();
         doc.append_child(body, img).unwrap();
+        doc.append_child(body, anchor).unwrap();
 
         let styles = compute_styles(&doc, &[], &limits).unwrap();
         assert_eq!(styles[link.0 as usize].display, Display::Inline);
@@ -220,6 +235,11 @@ mod tests {
             ColorRgba::rgb(0x00, 0x66, 0xcc)
         );
         assert_eq!(styles[img.0 as usize].display, Display::InlineBlock);
+        assert_eq!(styles[anchor.0 as usize].display, Display::Inline);
+        assert_eq!(
+            styles[anchor.0 as usize].color,
+            styles[body.0 as usize].color
+        );
 
         // Author override must still take precedence over UA defaults.
         let author = parse_stylesheet("a { color: #ff0000; } img { display: block; }", &limits)

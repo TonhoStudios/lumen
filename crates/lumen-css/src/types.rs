@@ -71,6 +71,34 @@ pub enum Display {
     None,
 }
 
+/// Supported CSS `visibility` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Visibility {
+    #[default]
+    Visible,
+    Hidden,
+    Collapse,
+}
+
+/// Supported CSS `float` modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Float {
+    #[default]
+    None,
+    Left,
+    Right,
+}
+
+/// Supported CSS `clear` modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Clear {
+    #[default]
+    None,
+    Left,
+    Right,
+    Both,
+}
+
 /// Supported CSS `position` schemes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Position {
@@ -121,6 +149,52 @@ pub enum TextAlign {
     Left,
     Center,
     Right,
+}
+
+/// CSS `text-transform` values (inherited).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextTransform {
+    #[default]
+    None,
+    Uppercase,
+    Lowercase,
+    Capitalize,
+}
+
+/// CSS `white-space` values (inherited).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WhiteSpace {
+    /// Collapse spaces and newlines; wrap lines.
+    #[default]
+    Normal,
+    /// Collapse spaces and newlines; never wrap.
+    NoWrap,
+    /// Preserve spaces and newlines; never wrap.
+    Pre,
+    /// Preserve spaces and newlines; wrap lines.
+    PreWrap,
+    /// Collapse spaces, preserve newlines; wrap lines.
+    PreLine,
+}
+
+impl WhiteSpace {
+    /// Whether runs of spaces and tabs collapse to one space.
+    #[must_use]
+    pub fn collapses_spaces(self) -> bool {
+        matches!(self, Self::Normal | Self::NoWrap | Self::PreLine)
+    }
+
+    /// Whether newlines in the source force a line break.
+    #[must_use]
+    pub fn preserves_newlines(self) -> bool {
+        matches!(self, Self::Pre | Self::PreWrap | Self::PreLine)
+    }
+
+    /// Whether lines may wrap at spaces.
+    #[must_use]
+    pub fn wraps(self) -> bool {
+        matches!(self, Self::Normal | Self::PreWrap | Self::PreLine)
+    }
 }
 
 /// Supported CSS `flex-direction` values.
@@ -274,6 +348,8 @@ pub struct RadialGradient {
 pub struct CssTransform2D {
     pub translate_x: f32,
     pub translate_y: f32,
+    pub translate_x_pct: f32,
+    pub translate_y_pct: f32,
     pub scale_x: f32,
     pub scale_y: f32,
 }
@@ -283,6 +359,8 @@ impl CssTransform2D {
     pub const IDENTITY: Self = Self {
         translate_x: 0.0,
         translate_y: 0.0,
+        translate_x_pct: 0.0,
+        translate_y_pct: 0.0,
         scale_x: 1.0,
         scale_y: 1.0,
     };
@@ -292,6 +370,8 @@ impl CssTransform2D {
     pub fn is_identity(self) -> bool {
         self.translate_x == 0.0
             && self.translate_y == 0.0
+            && self.translate_x_pct == 0.0
+            && self.translate_y_pct == 0.0
             && self.scale_x == 1.0
             && self.scale_y == 1.0
     }
@@ -383,6 +463,9 @@ pub struct FontFaceRule {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComputedStyle {
     pub display: Display,
+    pub visibility: Visibility,
+    pub float: Float,
+    pub clear: Clear,
     pub box_sizing: BoxSizing,
     pub width: Dimension,
     pub height: Dimension,
@@ -406,6 +489,10 @@ pub struct ComputedStyle {
     pub line_height: f32,
     pub font_weight: u16,
     pub text_align: TextAlign,
+    /// Inherited `text-transform`.
+    pub text_transform: TextTransform,
+    /// Inherited `white-space`.
+    pub white_space: WhiteSpace,
     pub flex_direction: FlexDirection,
     pub flex_wrap: FlexWrap,
     pub justify_content: JustifyContent,
@@ -439,6 +526,9 @@ impl Default for ComputedStyle {
     fn default() -> Self {
         Self {
             display: Display::Inline,
+            visibility: Visibility::Visible,
+            float: Float::None,
+            clear: Clear::None,
             box_sizing: BoxSizing::ContentBox,
             width: Dimension::Auto,
             height: Dimension::Auto,
@@ -462,6 +552,8 @@ impl Default for ComputedStyle {
             line_height: 20.0,
             font_weight: 400,
             text_align: TextAlign::Left,
+            text_transform: TextTransform::None,
+            white_space: WhiteSpace::Normal,
             flex_direction: FlexDirection::Row,
             flex_wrap: FlexWrap::NoWrap,
             justify_content: JustifyContent::FlexStart,

@@ -191,11 +191,29 @@ pub(crate) fn load_assets_for_parsed_url_with_cookies(
                 &options.limits,
             )?;
             if resp.status >= 400 {
+                let mut details = Vec::new();
+                for hdr in ["server", "cf-mitigated", "www-authenticate", "content-type"] {
+                    if let Some((_, val)) = resp
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(hdr))
+                    {
+                        details.push(format!("{hdr}: {val}"));
+                    }
+                }
+                let detail_suffix = if details.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", details.join(", "))
+                };
                 return Err(record(
                     ErrorTier::Medium,
                     Subsystem::Net,
                     "HTTP_ERROR_STATUS",
-                    format!("HTTP request failed with status {}", resp.status),
+                    format!(
+                        "HTTP request to {url} failed with status {}{}",
+                        resp.status, detail_suffix
+                    ),
                 ));
             }
             if let Err(violation) = check_limit(
@@ -1158,12 +1176,10 @@ fn decode_image_or_svg(bytes: &[u8], limits: &ResourceLimits) -> Result<LayoutIm
 fn unsupported_webfont_ext(src: &str) -> Option<&'static str> {
     let path = src.split(['?', '#']).next().unwrap_or(src);
     let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".woff2") {
-        Some("WOFF2")
-    } else if lower.ends_with(".woff") {
-        Some("WOFF")
-    } else if lower.ends_with(".eot") {
+    if lower.ends_with(".eot") {
         Some("EOT")
+    } else if lower.ends_with(".svg") {
+        Some("SVG")
     } else {
         None
     }
@@ -1304,8 +1320,11 @@ fn load_network_subresources(
             loaded.warnings.push(record(
                 ErrorTier::Medium,
                 Subsystem::Font,
-                "TTF_UNSUPPORTED_WOFF",
-                format!("{ext} web fonts are not supported; TrueType (.ttf) required ({src})"),
+                "FONT_UNSUPPORTED_FORMAT",
+                format!(
+                    "{ext} web fonts are not supported; TrueType/OpenType, WOFF or WOFF2 \
+                     required ({src})"
+                ),
             ));
             continue;
         }
@@ -1549,8 +1568,11 @@ fn load_local_subresources(
             loaded.warnings.push(record(
                 ErrorTier::Medium,
                 Subsystem::Font,
-                "TTF_UNSUPPORTED_WOFF",
-                format!("{ext} web fonts are not supported; TrueType (.ttf) required ({src})"),
+                "FONT_UNSUPPORTED_FORMAT",
+                format!(
+                    "{ext} web fonts are not supported; TrueType/OpenType, WOFF or WOFF2 \
+                     required ({src})"
+                ),
             ));
             continue;
         }

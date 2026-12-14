@@ -61,6 +61,7 @@ impl ParsedUrl {
     /// Parses and normalizes an absolute URL while enforcing `limits.max_url_bytes`
     /// and rejecting embedded credentials and unsupported schemes.
     pub fn parse(raw: &str, limits: &ResourceLimits) -> Result<Self, LumenError> {
+        let raw = &*preprocess(raw);
         check_url_len(raw.len(), limits)?;
         validate_url_chars(raw)?;
 
@@ -76,6 +77,7 @@ impl ParsedUrl {
     /// Resolves `reference` relative to `self`, enforcing `limits.max_url_bytes`
     /// and origin scheme policy (blocking `http(s):// -> file://` escalation).
     pub fn resolve(&self, reference: &str, limits: &ResourceLimits) -> Result<Self, LumenError> {
+        let reference = &*preprocess(reference);
         check_url_len(reference.len(), limits)?;
         validate_url_chars(reference)?;
 
@@ -314,6 +316,32 @@ fn check_url_len(len: usize, limits: &ResourceLimits) -> Result<(), LumenError> 
             violation.to_string(),
         )
     })
+}
+
+/// Cleans a URL string as the URL Standard's parser does before parsing: leading and
+/// trailing C0 controls and spaces are removed, tabs and newlines anywhere are removed, and
+/// the remaining spaces and control characters are percent-encoded. (HTML attributes such as
+/// `href="\n  /path "` routinely carry such whitespace.)
+fn preprocess(raw: &str) -> std::borrow::Cow<'_, str> {
+    let trimmed = raw.trim_matches(|c: char| c <= ' ');
+    if !trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return std::borrow::Cow::Borrowed(trimmed);
+    }
+    let mut out = String::with_capacity(trimmed.len() + 8);
+    for c in trimmed.chars() {
+        if matches!(c, '\t' | '\n' | '\r') {
+            continue;
+        }
+        if c.is_control() || c.is_whitespace() {
+            let mut buf = [0u8; 4];
+            for byte in c.encode_utf8(&mut buf).bytes() {
+                out.push_str(&format!("%{byte:02X}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 fn validate_url_chars(raw: &str) -> Result<(), LumenError> {
@@ -639,37 +667,43 @@ fn split_path_query(input: &str) -> (&str, Option<&str>) {
     }
 }
 
+/// Resolves `.` and `..` segments of an absolute path as the URL Standard does (its path
+/// state); empty segments (`a//b`) are kept, since servers may treat them as meaningful.
 fn normalize_path(raw: &str) -> String {
-    let mut stack: Vec<&str> = Vec::new();
-    for seg in raw.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                stack.pop();
+    let body = raw.strip_prefix('/').unwrap_or(raw);
+    let segments: Vec<&str> = body.split('/').collect();
+    let last = segments.len() - 1;
+    let mut out: Vec<&str> = Vec::with_capacity(segments.len());
+    for (index, segment) in segments.iter().enumerate() {
+        let is_last = index == last;
+        if is_single_dot(segment) {
+            if is_last {
+                out.push("");
             }
-            other => stack.push(other),
+        } else if is_double_dot(segment) {
+            out.pop();
+            if is_last {
+                out.push("");
+            }
+        } else {
+            out.push(segment);
         }
     }
+    let mut path = String::with_capacity(raw.len().max(1));
+    path.push('/');
+    path.push_str(&out.join("/"));
+    path
+}
 
-    if stack.is_empty() {
-        return "/".to_string();
-    }
+fn is_single_dot(segment: &str) -> bool {
+    segment == "." || segment.eq_ignore_ascii_case("%2e")
+}
 
-    let trailing_slash = raw.ends_with('/')
-        || raw.ends_with("/.")
-        || raw.ends_with("/..")
-        || raw == "."
-        || raw == "..";
-
-    let mut out = String::with_capacity(raw.len().max(1));
-    for seg in stack {
-        out.push('/');
-        out.push_str(seg);
-    }
-    if trailing_slash {
-        out.push('/');
-    }
-    out
+fn is_double_dot(segment: &str) -> bool {
+    matches!(
+        segment.to_ascii_lowercase().as_str(),
+        ".." | ".%2e" | "%2e." | "%2e%2e"
+    )
 }
 
 fn build_parsed_url(

@@ -11,6 +11,7 @@ members = [
     "crates/lumen-display",
     "crates/lumen-raster-cpu",
     "crates/lumen-ipc",
+    "crates/lumen-compress",
     "crates/lumen-image",
     "crates/lumen-window",
     "crates/lumen-net",

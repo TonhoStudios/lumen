@@ -1,0 +1,1 @@
+The Brotli format uses a static dictionary of common English words, HTML tags and JavaScript keywords. Unlike other formats, Brotli Transforms words: Capitalized, UPPERCASE, with suffixes like 'ing ', ' the ', "ed". http://www.example.com/index.html <!DOCTYPE html><html><head><title>Example</title></head><body></body></html>

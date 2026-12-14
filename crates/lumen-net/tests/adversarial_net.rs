@@ -8,12 +8,12 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use lumen_compress::deflate::compress_raw_deflate_fixed;
 use lumen_error::{ErrorTier, ScopedThreadLogDir, Subsystem};
-use lumen_image::compress_raw_deflate_fixed;
 use lumen_limits::ResourceLimits;
 use lumen_net::{
-    connect_tls, decode_gzip_bounded, parse_http_response_bytes, parse_http_response_stream,
-    CancellationToken, HttpClient, ParsedUrl, UrlScheme,
+    connect_tls, decode_brotli_bounded, decode_gzip_bounded, parse_http_response_bytes,
+    parse_http_response_stream, CancellationToken, HttpClient, ParsedUrl, UrlScheme,
 };
 
 fn ieee_crc32(data: &[u8]) -> u32 {
@@ -213,10 +213,24 @@ fn url_parsing_resolution_limits_credentials_and_scheme_policy() {
     assert_eq!(err_res_len.tier, ErrorTier::Medium);
     assert_eq!(err_res_len.code, "URL_BYTES");
 
-    // Whitespace / control characters
-    let err_ws = ParsedUrl::parse("https://example.com/a b", &limits).expect_err("space must fail");
+    // Whitespace / control characters, cleaned as the URL Standard does: trimmed at the ends,
+    // tabs and newlines dropped, other spaces percent-encoded; a space in the host stays invalid.
+    let spaced = ParsedUrl::parse("  https://example.com/a b\n/c\t?q=1 2 ", &limits)
+        .expect("whitespace is cleaned");
+    assert_eq!(spaced.as_str(), "https://example.com/a%20b/c?q=1%202");
+    let relative = base
+        .resolve("\n   ../img/new logo.png  ", &limits)
+        .expect("whitespace in a reference is cleaned");
+    assert!(relative.as_str().ends_with("/img/new%20logo.png"));
+    let err_ws = ParsedUrl::parse("https://exa mple.com/", &limits).expect_err("space in host");
     assert_eq!(err_ws.tier, ErrorTier::Medium);
     assert_eq!(err_ws.code, "INVALID_URL");
+
+    // Empty path segments are kept; dot segments are resolved.
+    let slashes = ParsedUrl::parse("https://cdn.example/a//b/./c/../d/", &limits).expect("slashes");
+    assert_eq!(slashes.path(), "/a//b/d/");
+    let dot_end = ParsedUrl::parse("https://cdn.example/a/b/..", &limits).expect("dot end");
+    assert_eq!(dot_end.path(), "/a/");
 
     // Unsupported schemes
     for bad in [
@@ -348,6 +362,26 @@ fn http_200_content_length_chunked_deflate_and_gzip() {
     let resp4 = client.get(&format!("{base4}/gzip")).expect("200 gzip");
     h4.join().expect("server thread join");
     assert_eq!(resp4.body, plain);
+
+    // 4b. Content-Encoding: br (RFC 7932), as produced by the reference encoder
+    let brotli_plain = b"<p>hello brotli hello brotli hello</p>";
+    let brotli_bytes: [u8; 38] = [
+        27, 37, 0, 248, 157, 9, 54, 78, 168, 119, 55, 188, 230, 17, 67, 131, 147, 32, 108, 116,
+        233, 83, 38, 151, 108, 105, 111, 37, 200, 82, 213, 192, 51, 133, 85, 230, 47, 36,
+    ];
+    let mut raw_br = format!(
+        "HTTP/1.1 200 OK\r\nContent-Encoding: br\r\nContent-Length: {}\r\n\r\n",
+        brotli_bytes.len()
+    )
+    .into_bytes();
+    raw_br.extend_from_slice(&brotli_bytes);
+    let url_br = ParsedUrl::parse("http://127.0.0.1/brotli", &limits).unwrap();
+    let resp_br = parse_http_response_bytes(&raw_br, url_br, &limits).expect("brotli body");
+    assert_eq!(resp_br.body, brotli_plain);
+    let err_br = decode_brotli_bounded(&brotli_bytes, 8).expect_err("over-limit brotli must fail");
+    assert_eq!(err_br.code, "HTTP_BODY_BYTES");
+    let err_br = decode_brotli_bounded(&brotli_bytes[..10], 1024).expect_err("truncated brotli");
+    assert_eq!(err_br.code, "BROTLI_ERROR");
 
     // 5. Gzip CRC32 and ISIZE mismatches fail cleanly
     let mut bad_crc = gzip_bytes.clone();

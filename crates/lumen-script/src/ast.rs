@@ -199,6 +199,38 @@ pub(crate) enum Stmt {
     Continue(Option<String>),
     Expr(Expr),
     Empty,
+    ImportDecl {
+        specifiers: Vec<ImportSpecifier>,
+        source: String,
+    },
+    ExportDecl {
+        stmt: Box<Stmt>,
+        names: Vec<String>,
+    },
+    ExportDefault(Box<Expr>),
+    ExportNamed {
+        specifiers: Vec<ExportSpecifier>,
+        source: Option<String>,
+    },
+    ExportAll {
+        source: String,
+        alias: Option<String>,
+    },
+}
+
+/// A single ES module import specifier.
+#[derive(Debug, Clone)]
+pub(crate) enum ImportSpecifier {
+    Default(String),
+    Namespace(String),
+    Named { imported: String, local: String },
+}
+
+/// A single ES module export specifier (`local as exported`).
+#[derive(Debug, Clone)]
+pub(crate) struct ExportSpecifier {
+    pub(crate) local: String,
+    pub(crate) exported: String,
 }
 
 /// Visit function-scoped declarations even in branches that never execute.
@@ -213,6 +245,7 @@ pub(crate) fn visit_var_names(stmts: &[Stmt], mut visit: impl FnMut(&str)) {
                 ..
             } => pattern.visit_names(&mut visit),
             Stmt::Block(list) | Stmt::VarDeclList(list) => pending.extend(list),
+            Stmt::ExportDecl { stmt, .. } => pending.push(stmt),
             Stmt::If {
                 then_branch,
                 else_branch,
@@ -251,7 +284,7 @@ pub(crate) fn visit_var_names(stmts: &[Stmt], mut visit: impl FnMut(&str)) {
 }
 
 impl BindingPattern {
-    fn visit_names(&self, visit: &mut impl FnMut(&str)) {
+    pub(crate) fn visit_names(&self, visit: &mut impl FnMut(&str)) {
         match self {
             Self::Ident(name) => visit(name),
             // Assignment targets name existing bindings; they declare nothing.
@@ -434,6 +467,8 @@ pub(crate) enum Expr {
     SuperCall(Vec<CallArg>),
     /// `new.target`: the constructor `new` was applied to, or `undefined` in a plain call.
     NewTarget,
+    ImportMeta,
+    ImportCall(Box<Expr>),
     SuperMember {
         property: String,
     },

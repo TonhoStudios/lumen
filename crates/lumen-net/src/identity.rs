@@ -78,7 +78,7 @@ impl FetchDestination {
         match self {
             Self::Document => "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             Self::Style => "text/css,*/*;q=0.1",
-            Self::Image => "image/png,image/jpeg,image/*;q=0.8,*/*;q=0.5",
+            Self::Image => "image/webp,image/png,image/jpeg,image/gif,image/*;q=0.8,*/*;q=0.5",
             Self::Script | Self::Font | Self::Empty => "*/*",
         }
     }
@@ -266,6 +266,6 @@ mod tests {
 
         let image = fetch_metadata_headers(FetchDestination::Image, "same-origin", false);
         let accept = value(&image, "Accept").unwrap();
-        assert!(!accept.contains("webp") && !accept.contains("avif"));
+        assert!(accept.contains("image/webp") && !accept.contains("avif"));
     }
 }

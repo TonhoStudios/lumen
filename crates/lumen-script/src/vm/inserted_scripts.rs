@@ -56,10 +56,10 @@ impl ScriptContext {
                 continue;
             }
             for node in std::iter::once(root).chain(doc.descendants(root)) {
-                let is_script = doc
-                    .tag_name(node)
-                    .is_some_and(|name| name.eq_ignore_ascii_case("script"));
-                if is_script && self.started_scripts.insert(node) {
+                let is_script_or_link = doc.tag_name(node).is_some_and(|name| {
+                    name.eq_ignore_ascii_case("script") || name.eq_ignore_ascii_case("link")
+                });
+                if is_script_or_link && self.started_scripts.insert(node) {
                     self.pending_scripts.push(node);
                 }
             }
@@ -85,6 +85,13 @@ impl ScriptContext {
     }
 
     fn run_inserted_script(&mut self, doc: &mut Document, node: NodeId) {
+        if doc
+            .tag_name(node)
+            .is_some_and(|name| name.eq_ignore_ascii_case("link"))
+        {
+            self.fire_script_event(doc, node, "load");
+            return;
+        }
         // `script.type = ...` may be stored as a property instead of the attribute.
         let type_property = match self.node_script_property(doc, node, "type") {
             Some(ScriptValue::String(value)) => Some(value),

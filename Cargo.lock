@@ -54,6 +54,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "lumen-compress"
+version = "0.16.0"
+dependencies = [
+ "lumen-error",
+]
+
+[[package]]
 name = "lumen-css"
 version = "0.16.0"
 dependencies = [
@@ -109,6 +116,7 @@ dependencies = [
 name = "lumen-font"
 version = "0.16.0"
 dependencies = [
+ "lumen-compress",
  "lumen-error",
  "lumen-limits",
 ]
@@ -126,6 +134,7 @@ dependencies = [
 name = "lumen-image"
 version = "0.16.0"
 dependencies = [
+ "lumen-compress",
  "lumen-error",
  "lumen-limits",
 ]
@@ -159,8 +168,8 @@ version = "0.16.0"
 name = "lumen-net"
 version = "0.16.0"
 dependencies = [
+ "lumen-compress",
  "lumen-error",
- "lumen-image",
  "lumen-limits",
  "rustls",
  "webpki-roots",

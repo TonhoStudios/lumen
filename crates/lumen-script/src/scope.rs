@@ -18,6 +18,7 @@ pub(crate) type HeapReleaseSink = Arc<AtomicUsize>;
 #[derive(Debug, Default)]
 struct Environment {
     bindings: Mutex<Bindings>,
+    live_links: Mutex<HashMap<String, (Scope, String)>>,
     /// Heap bytes charged for the bindings stored here.
     charged: AtomicUsize,
     /// Where `charged` goes back when the environment is dropped; set on the first charge.
@@ -57,6 +58,7 @@ impl Scope {
         Self {
             env: Arc::new(Environment {
                 bindings: Mutex::new(bindings),
+                live_links: Mutex::new(HashMap::new()),
                 charged: AtomicUsize::new(0),
                 sink: OnceLock::new(),
             }),
@@ -104,6 +106,13 @@ impl Scope {
         }
     }
 
+    /// Calls `visit` with every live-linked module scope referenced by this environment.
+    pub(crate) fn for_each_live_link(&self, mut visit: impl FnMut(&Scope)) {
+        for (target_scope, _) in self.live_links().values() {
+            visit(target_scope);
+        }
+    }
+
     /// Replaces this environment's charge after the garbage collector measured its bindings.
     pub(crate) fn set_charge(&self, bytes: usize, sink: &HeapReleaseSink) {
         self.env.sink.get_or_init(|| Arc::clone(sink));
@@ -115,7 +124,22 @@ impl Scope {
     }
 
     pub(crate) fn get(&self, name: &str) -> Option<ScriptValue> {
+        if let Some(val) = self.bindings().get(name).cloned() {
+            return Some(val);
+        }
+        let link = self.live_links().get(name).cloned();
+        if let Some((target_scope, target_name)) = link {
+            return target_scope.get_direct(&target_name);
+        }
+        None
+    }
+
+    fn get_direct(&self, name: &str) -> Option<ScriptValue> {
         self.bindings().get(name).cloned()
+    }
+
+    pub(crate) fn insert_live_link(&self, local: String, target_scope: Scope, target_name: String) {
+        self.live_links().insert(local, (target_scope, target_name));
     }
 
     /// Stores `value` under `name` and returns the value it replaced, if any.
@@ -141,6 +165,13 @@ impl Scope {
         } else {
             Err(value)
         }
+    }
+
+    fn live_links(&self) -> MutexGuard<'_, HashMap<String, (Scope, String)>> {
+        self.env.live_links.lock().unwrap_or_else(|error| {
+            self.env.live_links.clear_poison();
+            error.into_inner()
+        })
     }
 
     fn bindings(&self) -> MutexGuard<'_, Bindings> {

@@ -76,6 +76,8 @@ pub enum Subsystem {
     RasterCpu,
     Ipc,
     Image,
+    /// Shared decompressors (DEFLATE, Zlib, Brotli).
+    Compress,
     Window,
     Net,
     Script,
@@ -98,6 +100,7 @@ impl Subsystem {
             Self::RasterCpu => "raster_cpu",
             Self::Ipc => "ipc",
             Self::Image => "image",
+            Self::Compress => "compress",
             Self::Window => "window",
             Self::Net => "net",
             Self::Script => "script",

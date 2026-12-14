@@ -208,45 +208,53 @@ impl CanvasSurface {
         }
 
         let subpaths = self.subpaths.clone();
-        for poly in subpaths {
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        );
+        let mut any_poly = false;
+        for poly in &subpaths {
             if poly.len() < 3 {
                 continue;
             }
-            let (mut min_x, mut min_y, mut max_x, mut max_y) = (
-                f32::INFINITY,
-                f32::INFINITY,
-                f32::NEG_INFINITY,
-                f32::NEG_INFINITY,
-            );
-            for &(px, py) in &poly {
+            any_poly = true;
+            for &(px, py) in poly {
                 min_x = min_x.min(px);
                 min_y = min_y.min(py);
                 max_x = max_x.max(px);
                 max_y = max_y.max(py);
             }
-            let Some((x0, y0, x1, y1)) =
+        }
+        if any_poly {
+            if let Some((x0, y0, x1, y1)) =
                 self.normalize_bounds(min_x, min_y, max_x - min_x, max_y - min_y)
-            else {
-                continue;
-            };
-            let mut xs = Vec::new();
-            for py in y0..y1 {
-                let sy = py as f32 + 0.5;
-                xs.clear();
-                for i in 0..poly.len() {
-                    let (ax, ay) = poly[i];
-                    let (bx, by) = poly[(i + 1) % poly.len()];
-                    if (ay <= sy && by > sy) || (by <= sy && ay > sy) {
-                        let t = (sy - ay) / (by - ay);
-                        xs.push(ax + t * (bx - ax));
+            {
+                let mut xs = Vec::new();
+                for py in y0..y1 {
+                    let sy = py as f32 + 0.5;
+                    xs.clear();
+                    for poly in &subpaths {
+                        if poly.len() < 3 {
+                            continue;
+                        }
+                        for i in 0..poly.len() {
+                            let (ax, ay) = poly[i];
+                            let (bx, by) = poly[(i + 1) % poly.len()];
+                            if (ay <= sy && by > sy) || (by <= sy && ay > sy) {
+                                let t = (sy - ay) / (by - ay);
+                                xs.push(ax + t * (bx - ax));
+                            }
+                        }
                     }
-                }
-                xs.sort_by(|a, b| a.total_cmp(b));
-                for pair in xs.as_chunks::<2>().0 {
-                    let sx0 = pair[0].floor().max(x0 as f32).min(x1 as f32) as u32;
-                    let sx1 = pair[1].ceil().max(x0 as f32).min(x1 as f32) as u32;
-                    for px in sx0..sx1 {
-                        self.blend_px(px, py, color);
+                    xs.sort_by(|a, b| a.total_cmp(b));
+                    for pair in xs.as_chunks::<2>().0 {
+                        let sx0 = pair[0].floor().max(x0 as f32).min(x1 as f32) as u32;
+                        let sx1 = pair[1].ceil().max(x0 as f32).min(x1 as f32) as u32;
+                        for px in sx0..sx1 {
+                            self.blend_px(px, py, color);
+                        }
                     }
                 }
             }

@@ -371,7 +371,8 @@ fn paint_box_chrome_and_clip(
 
     let box_in_viewport = rect_intersects_viewport(border_rect, ctx.vp_w, ctx.vp_h);
 
-    let pushed_opacity = if paint.opacity < 1.0 - 1e-6 {
+    let is_visible = paint.visibility == lumen_css::Visibility::Visible;
+    let pushed_opacity = if is_visible && paint.opacity < 1.0 - 1e-6 {
         list.push_item(
             DisplayItem::PushOpacity {
                 opacity: paint.opacity.clamp(0.0, 1.0),
@@ -383,64 +384,66 @@ fn paint_box_chrome_and_clip(
         false
     };
 
-    if let Some(bs) = paint.box_shadow {
-        emit_box_shadow(
-            ctx,
-            geom.border_rect,
-            paint.border_radii,
-            &bs,
-            eff_scroll_x,
-            eff_scroll_y,
-            list,
-        )?;
-    }
-
-    if box_in_viewport
-        && paint.background_color.a > 0
-        && !is_redundant_canvas_fill(paint, ctx.canvas_bg)
-    {
-        list.push_item(
-            DisplayItem::FillRect {
-                rect: border_rect,
-                color: paint.background_color,
-                radii: paint.border_radii,
-            },
-            ctx.limits,
-        )?;
-    }
-
-    if box_in_viewport {
-        if let Some(ref grad) = paint.background_gradient {
-            emit_linear_gradient_item(grad, border_rect, paint.border_radii, ctx.limits, list)?;
-        }
-        if let Some(ref rg) = paint.background_radial_gradient {
-            emit_radial_gradient_item(
+    if is_visible {
+        if let Some(bs) = paint.box_shadow {
+            emit_box_shadow(
                 ctx,
-                rg,
                 geom.border_rect,
                 paint.border_radii,
+                &bs,
                 eff_scroll_x,
                 eff_scroll_y,
                 list,
             )?;
         }
-    }
 
-    if box_in_viewport && paint.border_color.a > 0 && has_border(&paint.border_widths) {
-        list.push_item(
-            DisplayItem::StrokeBorder {
-                rect: border_rect,
-                widths: paint.border_widths,
-                color: paint.border_color,
-                radii: paint.border_radii,
-            },
-            ctx.limits,
-        )?;
-    }
+        if box_in_viewport
+            && paint.background_color.a > 0
+            && !is_redundant_canvas_fill(paint, ctx.canvas_bg)
+        {
+            list.push_item(
+                DisplayItem::FillRect {
+                    rect: border_rect,
+                    color: paint.background_color,
+                    radii: paint.border_radii,
+                },
+                ctx.limits,
+            )?;
+        }
 
-    if box_in_viewport {
-        if let Some(ref fc) = paint.form_control {
-            emit_form_control_chrome(paint, fc, border_rect, ctx.limits, list)?;
+        if box_in_viewport {
+            if let Some(ref grad) = paint.background_gradient {
+                emit_linear_gradient_item(grad, border_rect, paint.border_radii, ctx.limits, list)?;
+            }
+            if let Some(ref rg) = paint.background_radial_gradient {
+                emit_radial_gradient_item(
+                    ctx,
+                    rg,
+                    geom.border_rect,
+                    paint.border_radii,
+                    eff_scroll_x,
+                    eff_scroll_y,
+                    list,
+                )?;
+            }
+        }
+
+        if box_in_viewport && paint.border_color.a > 0 && has_border(&paint.border_widths) {
+            list.push_item(
+                DisplayItem::StrokeBorder {
+                    rect: border_rect,
+                    widths: paint.border_widths,
+                    color: paint.border_color,
+                    radii: paint.border_radii,
+                },
+                ctx.limits,
+            )?;
+        }
+
+        if box_in_viewport {
+            if let Some(ref fc) = paint.form_control {
+                emit_form_control_chrome(paint, fc, border_rect, ctx.limits, list)?;
+            }
         }
     }
 
@@ -485,6 +488,10 @@ fn paint_box_replaced_and_forms(
     };
     let paint = &internal.paint;
     let geom = &lbox.geometry;
+
+    if paint.visibility != lumen_css::Visibility::Visible {
+        return Ok(());
+    }
 
     if let Some(canvas_id) = paint.canvas_node {
         let doc = ctx.doc;
@@ -771,7 +778,7 @@ fn paint_box(
                                 glyph_cache,
                                 list,
                             )?;
-                        } else {
+                        } else if internal.paint.visibility == lumen_css::Visibility::Visible {
                             paint_inline_line_cmd(
                                 ctx,
                                 cmd,

@@ -1,5 +1,3 @@
-#![forbid(unsafe_code)]
-
 //! RFC 1950 (Zlib) and RFC 1951 (DEFLATE) decompression with strict decompression-bomb
 //! protection, plus fixed and dynamic Huffman Zlib compression helpers for test image encoding.
 
@@ -7,7 +5,7 @@ use std::sync::OnceLock;
 
 use lumen_error::LumenError;
 
-use crate::image_error;
+use crate::compress_error;
 
 const MOD_ADLER: u32 = 65_521;
 const MAX_CODE_BITS: usize = 15;
@@ -70,7 +68,7 @@ impl<'a> BitReader<'a> {
         }
         self.ensure_bits(n);
         if self.bit_cnt < n {
-            return Err(image_error(
+            return Err(compress_error(
                 "DEFLATE_TRUNCATED",
                 "unexpected end of DEFLATE bit stream",
             ));
@@ -99,13 +97,13 @@ impl<'a> BitReader<'a> {
 
     fn read_aligned_bytes(&mut self, count: usize) -> Result<&'a [u8], LumenError> {
         let Some(end) = self.byte_pos.checked_add(count) else {
-            return Err(image_error(
+            return Err(compress_error(
                 "DEFLATE_TRUNCATED",
                 "DEFLATE byte offset overflow",
             ));
         };
         let Some(slice) = self.data.get(self.byte_pos..end) else {
-            return Err(image_error(
+            return Err(compress_error(
                 "DEFLATE_TRUNCATED",
                 "unexpected end of stored DEFLATE block",
             ));
@@ -133,7 +131,7 @@ impl HuffmanTree {
         let mut single_len = 0u8;
         for &len in lengths {
             if usize::from(len) > MAX_CODE_BITS {
-                return Err(image_error(
+                return Err(compress_error(
                     "DEFLATE_INVALID_HUFFMAN",
                     "DEFLATE Huffman code length exceeds 15 bits",
                 ));
@@ -149,7 +147,7 @@ impl HuffmanTree {
             return if allow_empty {
                 Ok(None)
             } else {
-                Err(image_error(
+                Err(compress_error(
                     "DEFLATE_INVALID_HUFFMAN",
                     "DEFLATE Huffman tree has no symbols",
                 ))
@@ -160,7 +158,7 @@ impl HuffmanTree {
         for &cnt in &bl_count[1..=MAX_CODE_BITS] {
             left = (left << 1) - (cnt as i32);
             if left < 0 {
-                return Err(image_error(
+                return Err(compress_error(
                     "DEFLATE_INVALID_HUFFMAN",
                     "oversubscribed DEFLATE Huffman code lengths",
                 ));
@@ -168,13 +166,13 @@ impl HuffmanTree {
         }
         if non_zero == 1 {
             if single_len != 1 {
-                return Err(image_error(
+                return Err(compress_error(
                     "DEFLATE_INVALID_HUFFMAN",
                     "single-symbol DEFLATE Huffman tree must have length 1",
                 ));
             }
         } else if left != 0 {
-            return Err(image_error(
+            return Err(compress_error(
                 "DEFLATE_INVALID_HUFFMAN",
                 "incomplete DEFLATE Huffman code lengths",
             ));
@@ -250,7 +248,7 @@ impl HuffmanTree {
         reader.ensure_bits(MAX_CODE_BITS as u8);
         let avail = reader.bit_cnt;
         if avail == 0 {
-            return Err(image_error(
+            return Err(compress_error(
                 "DEFLATE_TRUNCATED",
                 "unexpected end of DEFLATE Huffman stream",
             ));
@@ -259,7 +257,7 @@ impl HuffmanTree {
         let peek = (reader.bit_buf & 0x7FFF) as usize;
         let root_entry = self.root[peek & ROOT_MASK];
         if root_entry == 0 {
-            return Err(image_error(
+            return Err(compress_error(
                 "DEFLATE_INVALID_HUFFMAN",
                 "invalid DEFLATE Huffman prefix code",
             ));
@@ -268,7 +266,7 @@ impl HuffmanTree {
         if (root_entry & SUBTABLE_FLAG) == 0 {
             let len = (root_entry & 0xFF) as u8;
             if len > avail {
-                return Err(image_error(
+                return Err(compress_error(
                     "DEFLATE_TRUNCATED",
                     "truncated DEFLATE Huffman symbol",
                 ));
@@ -278,7 +276,7 @@ impl HuffmanTree {
         }
 
         if usize::from(avail) <= ROOT_BITS {
-            return Err(image_error(
+            return Err(compress_error(
                 "DEFLATE_TRUNCATED",
                 "truncated long DEFLATE Huffman symbol",
             ));
@@ -289,14 +287,14 @@ impl HuffmanTree {
         let sub_mask = (1usize << sub_bits) - 1;
         let sub_entry = self.subtable[offset + ((peek >> ROOT_BITS) & sub_mask)];
         if sub_entry == 0 {
-            return Err(image_error(
+            return Err(compress_error(
                 "DEFLATE_INVALID_HUFFMAN",
                 "invalid DEFLATE extended Huffman code",
             ));
         }
         let len = (sub_entry & 0xFF) as u8;
         if len > avail {
-            return Err(image_error(
+            return Err(compress_error(
                 "DEFLATE_TRUNCATED",
                 "truncated DEFLATE extended Huffman symbol",
             ));
@@ -341,36 +339,33 @@ fn fixed_huffman_lengths() -> ([u8; 288], [u8; 32]) {
 /// Decompresses a Zlib (RFC 1950) stream containing RFC 1951 DEFLATE blocks
 /// (`stored`, `fixed Huffman`, `dynamic Huffman`), enforcing `max_decompressed_bytes`
 /// before every output insertion to prevent decompression bombs.
-pub(crate) fn decompress_zlib(
-    zlib: &[u8],
-    max_decompressed_bytes: usize,
-) -> Result<Vec<u8>, LumenError> {
+pub fn decompress_zlib(zlib: &[u8], max_decompressed_bytes: usize) -> Result<Vec<u8>, LumenError> {
     if zlib.len() < 6 {
-        return Err(image_error("ZLIB_TRUNCATED", "zlib stream is truncated"));
+        return Err(compress_error("ZLIB_TRUNCATED", "zlib stream is truncated"));
     }
 
     let cmf = zlib[0];
     let flg = zlib[1];
     if (cmf & 0x0F) != 8 {
-        return Err(image_error(
+        return Err(compress_error(
             "ZLIB_UNSUPPORTED_METHOD",
             format!("unsupported zlib compression method {}", cmf & 0x0F),
         ));
     }
     if (cmf >> 4) > 7 {
-        return Err(image_error(
+        return Err(compress_error(
             "ZLIB_INVALID_WINDOW",
             format!("invalid zlib window size info {}", cmf >> 4),
         ));
     }
     if !(u16::from(cmf) * 256 + u16::from(flg)).is_multiple_of(31) {
-        return Err(image_error(
+        return Err(compress_error(
             "ZLIB_BAD_HEADER",
             "zlib header FCHECK modulo-31 check failed",
         ));
     }
     if (flg & 0x20) != 0 {
-        return Err(image_error(
+        return Err(compress_error(
             "ZLIB_UNSUPPORTED_DICT",
             "zlib preset dictionary (FDICT) is not supported",
         ));
@@ -388,7 +383,7 @@ pub(crate) fn decompress_zlib(
     ]);
     let actual_adler = adler32(&out);
     if actual_adler != expected_adler {
-        return Err(image_error(
+        return Err(compress_error(
             "ZLIB_BAD_ADLER32",
             format!(
                 "zlib Adler-32 mismatch: expected 0x{expected_adler:08x}, got 0x{actual_adler:08x}"
@@ -401,7 +396,7 @@ pub(crate) fn decompress_zlib(
 
 /// Decompresses a raw RFC 1951 DEFLATE stream (`stored`, `fixed Huffman`, `dynamic Huffman`),
 /// enforcing `max_decompressed_bytes` before every output insertion to prevent decompression bombs.
-pub(crate) fn decompress_deflate_raw(
+pub fn decompress_deflate_raw(
     deflate_bytes: &[u8],
     max_decompressed_bytes: usize,
 ) -> Result<Vec<u8>, LumenError> {
@@ -441,7 +436,7 @@ pub(crate) fn decompress_deflate_raw(
                 )?;
             }
             _ => {
-                return Err(image_error(
+                return Err(compress_error(
                     "DEFLATE_INVALID_BTYPE",
                     format!("invalid DEFLATE block type {btype}"),
                 ));
@@ -454,7 +449,7 @@ pub(crate) fn decompress_deflate_raw(
     }
 
     if reader.aligned_position() != deflate_bytes.len() {
-        return Err(image_error(
+        return Err(compress_error(
             "DEFLATE_TRAILING_DATA",
             "unexpected trailing bytes after final DEFLATE block",
         ));
@@ -473,14 +468,14 @@ fn decode_stored_block(
     let len = u16::from_le_bytes([header[0], header[1]]);
     let nlen = u16::from_le_bytes([header[2], header[3]]);
     if len != !nlen {
-        return Err(image_error(
+        return Err(compress_error(
             "DEFLATE_BAD_STORED_LEN",
             "stored DEFLATE block LEN/NLEN mismatch",
         ));
     }
     let block_len = usize::from(len);
     if out.len().saturating_add(block_len) > max_decompressed_bytes {
-        return Err(image_error(
+        return Err(compress_error(
             "DEFLATE_BOMB_GUARD",
             format!(
                 "decompressed stored DEFLATE block ({} bytes) exceeds limit ({max_decompressed_bytes} bytes)",
@@ -498,7 +493,7 @@ fn read_dynamic_trees(
 ) -> Result<(HuffmanTree, Option<HuffmanTree>), LumenError> {
     let hlit = reader.read_bits(5)? as usize;
     if hlit > 29 {
-        return Err(image_error(
+        return Err(compress_error(
             "DEFLATE_INVALID_HEADER",
             format!("DEFLATE HLIT out of range: {}", hlit + 257),
         ));
@@ -513,7 +508,7 @@ fn read_dynamic_trees(
     }
 
     let cl_tree = HuffmanTree::build(&cl_lengths, false)?.ok_or_else(|| {
-        image_error(
+        compress_error(
             "DEFLATE_INVALID_HUFFMAN",
             "missing DEFLATE code length Huffman tree",
         )
@@ -527,14 +522,14 @@ fn read_dynamic_trees(
             0..=15 => lengths.push(sym as u8),
             16 => {
                 let Some(&prev) = lengths.last() else {
-                    return Err(image_error(
+                    return Err(compress_error(
                         "DEFLATE_INVALID_RLE",
                         "DEFLATE code length repeat 16 with no preceding length",
                     ));
                 };
                 let repeat = 3 + (reader.read_bits(2)? as usize);
                 if lengths.len() + repeat > total_codes {
-                    return Err(image_error(
+                    return Err(compress_error(
                         "DEFLATE_INVALID_RLE",
                         "DEFLATE code length repeat 16 overflows table",
                     ));
@@ -544,7 +539,7 @@ fn read_dynamic_trees(
             17 => {
                 let repeat = 3 + (reader.read_bits(3)? as usize);
                 if lengths.len() + repeat > total_codes {
-                    return Err(image_error(
+                    return Err(compress_error(
                         "DEFLATE_INVALID_RLE",
                         "DEFLATE code length repeat 17 overflows table",
                     ));
@@ -554,7 +549,7 @@ fn read_dynamic_trees(
             18 => {
                 let repeat = 11 + (reader.read_bits(7)? as usize);
                 if lengths.len() + repeat > total_codes {
-                    return Err(image_error(
+                    return Err(compress_error(
                         "DEFLATE_INVALID_RLE",
                         "DEFLATE code length repeat 18 overflows table",
                     ));
@@ -562,7 +557,7 @@ fn read_dynamic_trees(
                 lengths.resize(lengths.len() + repeat, 0);
             }
             other => {
-                return Err(image_error(
+                return Err(compress_error(
                     "DEFLATE_INVALID_RLE",
                     format!("unexpected DEFLATE code length symbol {other}"),
                 ));
@@ -572,14 +567,14 @@ fn read_dynamic_trees(
 
     let (lit_lengths, dist_lengths) = lengths.split_at(nlit);
     if lit_lengths[256] == 0 {
-        return Err(image_error(
+        return Err(compress_error(
             "DEFLATE_INVALID_HUFFMAN",
             "DEFLATE dynamic literal tree missing end-of-block symbol 256",
         ));
     }
 
     let lit_tree = HuffmanTree::build(lit_lengths, false)?.ok_or_else(|| {
-        image_error(
+        compress_error(
             "DEFLATE_INVALID_HUFFMAN",
             "empty DEFLATE literal/length tree",
         )
@@ -599,7 +594,7 @@ fn decode_huffman_block(
         let sym = lit_tree.decode(reader)?;
         if sym < 256 {
             if out.len() >= max_decompressed_bytes {
-                return Err(image_error(
+                return Err(compress_error(
                     "DEFLATE_BOMB_GUARD",
                     format!(
                         "decompressed DEFLATE output exceeds limit ({max_decompressed_bytes} bytes)"
@@ -612,7 +607,7 @@ fn decode_huffman_block(
         } else {
             let len_idx = usize::from(sym - 257);
             if len_idx >= LENGTH_BASE.len() {
-                return Err(image_error(
+                return Err(compress_error(
                     "DEFLATE_INVALID_SYMBOL",
                     format!("invalid DEFLATE length symbol {sym}"),
                 ));
@@ -621,14 +616,14 @@ fn decode_huffman_block(
             let copy_len = usize::from(LENGTH_BASE[len_idx]) + extra_len;
 
             let Some(dist_tree) = dist_tree else {
-                return Err(image_error(
+                return Err(compress_error(
                     "DEFLATE_INVALID_DISTANCE",
                     "DEFLATE back-reference encountered without distance codes",
                 ));
             };
             let dist_sym = usize::from(dist_tree.decode(reader)?);
             if dist_sym >= DIST_BASE.len() {
-                return Err(image_error(
+                return Err(compress_error(
                     "DEFLATE_INVALID_DISTANCE",
                     format!("invalid DEFLATE distance symbol {dist_sym}"),
                 ));
@@ -636,7 +631,7 @@ fn decode_huffman_block(
             let extra_dist = reader.read_bits(DIST_EXTRA[dist_sym])? as usize;
             let distance = usize::from(DIST_BASE[dist_sym]) + extra_dist;
             if distance == 0 || distance > out.len() || distance > 32_768 {
-                return Err(image_error(
+                return Err(compress_error(
                     "DEFLATE_INVALID_DISTANCE",
                     format!(
                         "invalid DEFLATE back-reference distance {distance} at output size {}",
@@ -645,7 +640,7 @@ fn decode_huffman_block(
                 ));
             }
             if out.len().saturating_add(copy_len) > max_decompressed_bytes {
-                return Err(image_error(
+                return Err(compress_error(
                     "DEFLATE_BOMB_GUARD",
                     format!(
                         "decompressed DEFLATE match ({copy_len} bytes) exceeds limit ({max_decompressed_bytes} bytes)"
@@ -671,7 +666,7 @@ fn decode_huffman_block(
     Ok(())
 }
 
-pub(crate) fn adler32(data: &[u8]) -> u32 {
+pub fn adler32(data: &[u8]) -> u32 {
     let mut s1: u32 = 1;
     let mut s2: u32 = 0;
     for chunk in data.chunks(5552) {
@@ -960,14 +955,14 @@ fn build_limited_code_lengths(freqs: &[u64], max_bits: usize) -> Vec<u8> {
 }
 
 /// Compresses `data` into a raw RFC 1951 DEFLATE stream using fixed Huffman (`BTYPE=01`).
-pub(crate) fn compress_raw_deflate_fixed(data: &[u8]) -> Vec<u8> {
+pub fn compress_raw_deflate_fixed(data: &[u8]) -> Vec<u8> {
     let mut bw = BitWriter::new(data.len() + 32);
     write_fixed_deflate_payload(&mut bw, data);
     bw.out
 }
 
 /// Compresses `data` into a valid Zlib stream using a fixed Huffman DEFLATE block (`BTYPE=01`).
-pub(crate) fn compress_zlib_fixed_huffman(data: &[u8]) -> Vec<u8> {
+pub fn compress_zlib_fixed_huffman(data: &[u8]) -> Vec<u8> {
     let mut bw = BitWriter::new(data.len() + 38);
     bw.out.push(0x78);
     bw.out.push(0x9C);
@@ -1008,7 +1003,7 @@ fn write_fixed_deflate_payload(bw: &mut BitWriter, data: &[u8]) {
 }
 
 /// Compresses `data` into a valid Zlib stream using a dynamic Huffman DEFLATE block (`BTYPE=10`).
-pub(crate) fn compress_zlib_dynamic_huffman(data: &[u8]) -> Vec<u8> {
+pub fn compress_zlib_dynamic_huffman(data: &[u8]) -> Vec<u8> {
     let tokens = tokenize_lz77(data);
 
     let mut lit_freqs = [0u64; 286];
@@ -1201,7 +1196,7 @@ mod tests {
 
         let err = decompress_zlib(&compressed, 1024).expect_err("must reject decompression bomb");
         assert_eq!(err.tier, ErrorTier::Medium);
-        assert_eq!(err.subsystem, Subsystem::Image);
+        assert_eq!(err.subsystem, Subsystem::Compress);
         assert_eq!(err.code, "DEFLATE_BOMB_GUARD");
 
         let log_content = std::fs::read_to_string(_log_scope.path().join("medium.jsonl"))

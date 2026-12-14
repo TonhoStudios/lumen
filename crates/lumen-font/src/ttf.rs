@@ -246,7 +246,8 @@ fn read_i16_at(data: &[u8], offset: usize) -> Result<i16, LumenError> {
     Ok(read_u16_at(data, offset)? as i16)
 }
 
-/// Parses and validates a TrueType font byte stream against `limits`.
+/// Parses and validates a TrueType font byte stream (bare, or in a WOFF/WOFF2 container)
+/// against `limits`.
 pub(crate) fn parse_ttf(
     bytes: &[u8],
     limits: &ResourceLimits,
@@ -267,15 +268,15 @@ pub(crate) fn parse_ttf(
             ));
         }
         0x774F_4646 | 0x774F_4632 => {
-            let name = if sfnt_version == 0x774F_4632 {
-                "WOFF2"
-            } else {
-                "WOFF"
-            };
-            return Err(font_error(
-                "TTF_UNSUPPORTED_WOFF",
-                format!("{name} web fonts are not supported; TrueType (.ttf) required"),
-            ));
+            // WOFF/WOFF2 container: unpack into a plain sfnt and parse that.
+            let sfnt = crate::woff::to_sfnt(bytes, limits)?;
+            if crate::woff::is_woff(&sfnt) {
+                return Err(font_error(
+                    "WOFF_INVALID",
+                    "WOFF font wraps another WOFF font",
+                ));
+            }
+            return parse_ttf(&sfnt, limits);
         }
         other => {
             return Err(font_error(

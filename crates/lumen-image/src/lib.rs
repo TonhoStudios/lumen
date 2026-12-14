@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 
-//! Pure-Rust PNG, baseline JPEG, and GIF87a/89a image decoders for Lumen.
+//! Pure-Rust PNG, baseline JPEG, GIF87a/89a and WebP (lossy, lossless, alpha, first animation
+//! frame) image decoders for Lumen.
 
-mod deflate;
 mod gif;
 mod jpeg;
 mod png;
+mod webp;
 
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_limits::{LimitViolation, ResourceLimits};
@@ -19,6 +20,7 @@ pub enum ImageFormat {
     Png,
     Jpeg,
     Gif,
+    WebP,
 }
 
 /// Decoded 8-bit RGBA image buffer in top-down row-major pixel order.
@@ -39,6 +41,8 @@ pub fn detect_format(bytes: &[u8]) -> Option<ImageFormat> {
         Some(ImageFormat::Jpeg)
     } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
         Some(ImageFormat::Gif)
+    } else if webp::is_webp(bytes) {
+        Some(ImageFormat::WebP)
     } else {
         None
     }
@@ -77,10 +81,11 @@ pub fn decode_image(bytes: &[u8], limits: &ResourceLimits) -> Result<DecodedImag
         Some(ImageFormat::Png) => decode_png(bytes, limits),
         Some(ImageFormat::Jpeg) => decode_jpeg(bytes, limits),
         Some(ImageFormat::Gif) => gif::decode_gif(bytes, limits),
+        Some(ImageFormat::WebP) => webp::decode_webp(bytes, limits),
         None => Err(image_error(
             "IMAGE_UNSUPPORTED_FORMAT",
             format!(
-                "unsupported image format: {}; PNG, JPEG, and GIF are decoded",
+                "unsupported image format: {}; PNG, JPEG, GIF and WebP are decoded",
                 describe_payload(bytes)
             ),
         )),
@@ -117,7 +122,7 @@ pub fn encode_test_jpeg(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
 
 /// Decompresses a Zlib (RFC 1950) byte stream with a hard upper bound on output size.
 pub fn inflate_zlib_bounded(zlib: &[u8], max_output: usize) -> Result<Vec<u8>, LumenError> {
-    deflate::decompress_zlib(zlib, max_output)
+    lumen_compress::deflate::decompress_zlib(zlib, max_output)
 }
 
 /// Decompresses a raw RFC 1951 DEFLATE byte stream with a hard upper bound on output size.
@@ -125,13 +130,13 @@ pub fn inflate_raw_deflate_bounded(
     deflate_bytes: &[u8],
     max_output: usize,
 ) -> Result<Vec<u8>, LumenError> {
-    deflate::decompress_deflate_raw(deflate_bytes, max_output)
+    lumen_compress::deflate::decompress_deflate_raw(deflate_bytes, max_output)
 }
 
 /// Compresses `raw` bytes into a raw RFC 1951 DEFLATE stream using fixed Huffman (`BTYPE=01`).
 #[must_use]
 pub fn compress_raw_deflate_fixed(raw: &[u8]) -> Vec<u8> {
-    deflate::compress_raw_deflate_fixed(raw)
+    lumen_compress::deflate::compress_raw_deflate_fixed(raw)
 }
 
 pub(crate) fn image_error(code: &'static str, detail: impl AsRef<str>) -> LumenError {
@@ -188,7 +193,9 @@ mod tests {
         assert_eq!(decoded_jpg.height, 2);
         assert_eq!(decoded_jpg.rgba_pixels.len(), 16);
 
-        let err = decode_image(b"RIFF....WEBP", &limits).expect_err("unknown format must fail");
+        let err =
+            decode_image(b"BM\x00\x00\x00\x00", &limits).expect_err("unknown format must fail");
+        assert!(err.message.contains("BMP"));
         assert_eq!(err.tier, ErrorTier::Medium);
         assert_eq!(err.subsystem, Subsystem::Image);
         assert_eq!(err.code, "IMAGE_UNSUPPORTED_FORMAT");

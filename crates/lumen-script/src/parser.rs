@@ -7,8 +7,9 @@ use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 
 use crate::ast::{
     AccessorKey, ArrayItem, ArrayPatternElem, AssignOp, AssignTarget, BinaryOp, BindingPattern,
-    CallArg, ClassInitializers, ClassMethod, ClassMethodKind, Expr, LogicalOp, ObjectPatternProp,
-    ObjectProp, Program, Stmt, SwitchCase, UnaryOp, UpdateOp,
+    CallArg, ClassInitializers, ClassMethod, ClassMethodKind, ExportSpecifier, Expr,
+    ImportSpecifier, LogicalOp, ObjectPatternProp, ObjectProp, Program, Stmt, SwitchCase, UnaryOp,
+    UpdateOp,
 };
 use crate::lexer::{Token, TokenKind};
 use crate::vm::generators;
@@ -227,6 +228,16 @@ impl<'a> Parser<'a> {
                 self.consume_semi_optional();
                 Ok(Stmt::Continue(label))
             }
+            TokenKind::Ident(kw)
+                if kw == "import"
+                    && !matches!(
+                        self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                        Some(TokenKind::Dot | TokenKind::LParen)
+                    ) =>
+            {
+                self.parse_import_decl()
+            }
+            TokenKind::Ident(kw) if kw == "export" => self.parse_export_decl(),
             TokenKind::Ident(_) | TokenKind::Of | TokenKind::Async | TokenKind::Yield
                 if matches!(
                     self.tokens.get(self.pos + 1).map(|t| &t.kind),
@@ -1297,15 +1308,44 @@ impl<'a> Parser<'a> {
             self.advance(); // '.'
             self.advance(); // 'target'
             Expr::NewTarget
+        } else if self.at_import_meta() {
+            self.advance(); // 'import'
+            self.advance(); // '.'
+            self.advance(); // 'meta'
+            Expr::ImportMeta
+        } else if self.at_import_call() {
+            self.advance(); // 'import'
+            self.expect(&TokenKind::LParen, "expected '(' after 'import'")?;
+            let spec = self.parse_assignment()?;
+            if matches!(self.peek(), TokenKind::Comma) {
+                self.advance();
+                if !matches!(self.peek(), TokenKind::RParen) {
+                    let _options = self.parse_assignment()?;
+                }
+            }
+            self.expect(&TokenKind::RParen, "expected ')' after import specifier")?;
+            Expr::ImportCall(Box::new(spec))
         } else if matches!(self.peek(), TokenKind::New) {
             self.parse_new()?
         } else {
             self.parse_primary()?
         };
+        let mut in_optional_chain = false;
         loop {
             match self.peek() {
-                TokenKind::Dot => expr = self.parse_dot_member(expr)?,
+                TokenKind::Dot if !in_optional_chain => expr = self.parse_dot_member(expr)?,
+                TokenKind::Dot => {
+                    self.advance();
+                    let Some(property) = token_to_prop_name(self.advance()) else {
+                        return Err(self.syntax_err("expected property name after '.'"));
+                    };
+                    expr = Expr::OptionalMember {
+                        object: Box::new(expr),
+                        property,
+                    };
+                }
                 TokenKind::QuestionDot => {
+                    in_optional_chain = true;
                     self.advance();
                     if matches!(self.peek(), TokenKind::LBracket) {
                         self.advance();
@@ -1331,10 +1371,28 @@ impl<'a> Parser<'a> {
                         };
                     }
                 }
-                TokenKind::LBracket => expr = self.parse_index_member(expr)?,
-                TokenKind::LParen => {
+                TokenKind::LBracket if !in_optional_chain => {
+                    expr = self.parse_index_member(expr)?
+                }
+                TokenKind::LBracket => {
+                    self.advance();
+                    let idx = self.parse_expr()?;
+                    self.expect(&TokenKind::RBracket, "expected ']'")?;
+                    expr = Expr::OptionalIndex {
+                        object: Box::new(expr),
+                        index: Box::new(idx),
+                    };
+                }
+                TokenKind::LParen if !in_optional_chain => {
                     let args = self.parse_arg_list()?;
                     expr = Expr::Call {
+                        callee: Box::new(expr),
+                        args,
+                    };
+                }
+                TokenKind::LParen => {
+                    let args = self.parse_arg_list()?;
+                    expr = Expr::OptionalCall {
                         callee: Box::new(expr),
                         args,
                     };
@@ -1387,6 +1445,208 @@ impl<'a> Parser<'a> {
                 self.tokens.get(self.pos + 2).map(|t| &t.kind),
                 Some(TokenKind::Ident(name)) if name == "target"
             )
+    }
+
+    /// Whether the next tokens are the meta property `import.meta`.
+    fn at_import_meta(&self) -> bool {
+        matches!(self.peek(), TokenKind::Ident(name) if name == "import")
+            && matches!(
+                self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                Some(TokenKind::Dot)
+            )
+            && matches!(
+                self.tokens.get(self.pos + 2).map(|t| &t.kind),
+                Some(TokenKind::Ident(name)) if name == "meta"
+            )
+    }
+
+    /// Whether the next tokens are a dynamic `import(...)` call.
+    fn at_import_call(&self) -> bool {
+        matches!(self.peek(), TokenKind::Ident(name) if name == "import")
+            && matches!(
+                self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                Some(TokenKind::LParen)
+            )
+    }
+
+    fn parse_import_decl(&mut self) -> Result<Stmt, LumenError> {
+        self.advance(); // 'import'
+        let mut specifiers = Vec::new();
+        if let TokenKind::Str(source) = self.peek().clone() {
+            self.advance();
+            self.consume_semi_optional();
+            return Ok(Stmt::ImportDecl { specifiers, source });
+        }
+        // Optional default import binding.
+        if let Some(local) = token_as_ident(self.peek()) {
+            self.advance();
+            specifiers.push(ImportSpecifier::Default(local));
+            if matches!(self.peek(), TokenKind::Comma) {
+                self.advance();
+            }
+        }
+        // Optional namespace (`* as ns`) or named (`{ a, b as c }`).
+        if matches!(self.peek(), TokenKind::Star) {
+            self.advance();
+            self.expect_ident_kw("as")?;
+            let local = self.expect_ident_name("expected namespace identifier after 'as'")?;
+            specifiers.push(ImportSpecifier::Namespace(local));
+        } else if matches!(self.peek(), TokenKind::LBrace) {
+            self.advance();
+            while !self.at_eof() && !matches!(self.peek(), TokenKind::RBrace) {
+                let Some(imported) = token_to_prop_name(self.advance()) else {
+                    return Err(self.syntax_err("expected imported identifier"));
+                };
+                let local = if matches!(self.peek(), TokenKind::Ident(kw) if kw == "as") {
+                    self.advance();
+                    self.expect_ident_name("expected local binding name after 'as'")?
+                } else {
+                    imported.clone()
+                };
+                specifiers.push(ImportSpecifier::Named { imported, local });
+                if matches!(self.peek(), TokenKind::Comma) {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            self.expect(&TokenKind::RBrace, "expected '}' in import clause")?;
+        }
+        self.expect_ident_kw("from")?;
+        let source = match self.advance().clone() {
+            TokenKind::Str(s) => s,
+            _ => return Err(self.syntax_err("expected module specifier string after 'from'")),
+        };
+        self.consume_semi_optional();
+        Ok(Stmt::ImportDecl { specifiers, source })
+    }
+
+    fn parse_export_decl(&mut self) -> Result<Stmt, LumenError> {
+        self.advance(); // 'export'
+        match self.peek() {
+            TokenKind::Default => {
+                self.advance();
+                let expr = self.parse_assignment()?;
+                self.consume_semi_optional();
+                Ok(Stmt::ExportDefault(Box::new(expr)))
+            }
+            TokenKind::Star => {
+                self.advance();
+                let alias = if matches!(self.peek(), TokenKind::Ident(kw) if kw == "as") {
+                    self.advance();
+                    Some(
+                        token_to_prop_name(self.advance())
+                            .ok_or_else(|| self.syntax_err("expected export alias after 'as'"))?,
+                    )
+                } else {
+                    None
+                };
+                self.expect_ident_kw("from")?;
+                let source = match self.advance().clone() {
+                    TokenKind::Str(s) => s,
+                    _ => return Err(self.syntax_err("expected module specifier string")),
+                };
+                self.consume_semi_optional();
+                Ok(Stmt::ExportAll { source, alias })
+            }
+            TokenKind::LBrace => {
+                self.advance();
+                let mut specifiers = Vec::new();
+                while !self.at_eof() && !matches!(self.peek(), TokenKind::RBrace) {
+                    let Some(local) = token_to_prop_name(self.advance()) else {
+                        return Err(self.syntax_err("expected export identifier"));
+                    };
+                    let exported = if matches!(self.peek(), TokenKind::Ident(kw) if kw == "as") {
+                        self.advance();
+                        token_to_prop_name(self.advance())
+                            .ok_or_else(|| self.syntax_err("expected exported name after 'as'"))?
+                    } else {
+                        local.clone()
+                    };
+                    specifiers.push(ExportSpecifier { local, exported });
+                    if matches!(self.peek(), TokenKind::Comma) {
+                        self.advance();
+                    } else {
+                        break;
+                    }
+                }
+                self.expect(&TokenKind::RBrace, "expected '}' in export clause")?;
+                let source = if matches!(self.peek(), TokenKind::Ident(kw) if kw == "from") {
+                    self.advance();
+                    match self.advance().clone() {
+                        TokenKind::Str(s) => Some(s),
+                        _ => return Err(self.syntax_err("expected module specifier string")),
+                    }
+                } else {
+                    None
+                };
+                self.consume_semi_optional();
+                Ok(Stmt::ExportNamed { specifiers, source })
+            }
+            TokenKind::Var | TokenKind::Let | TokenKind::Const => {
+                let is_var = matches!(self.peek(), TokenKind::Var);
+                self.advance();
+                let stmt = self.parse_var_decl_list(true, is_var)?;
+                let mut names = Vec::new();
+                collect_stmt_decl_names(&stmt, &mut names);
+                Ok(Stmt::ExportDecl {
+                    stmt: Box::new(stmt),
+                    names,
+                })
+            }
+            TokenKind::Function => {
+                let stmt = self.parse_fn_decl(false)?;
+                let mut names = Vec::new();
+                collect_stmt_decl_names(&stmt, &mut names);
+                Ok(Stmt::ExportDecl {
+                    stmt: Box::new(stmt),
+                    names,
+                })
+            }
+            TokenKind::Async
+                if matches!(
+                    self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                    Some(TokenKind::Function)
+                ) =>
+            {
+                self.advance();
+                let stmt = self.parse_fn_decl(true)?;
+                let mut names = Vec::new();
+                collect_stmt_decl_names(&stmt, &mut names);
+                Ok(Stmt::ExportDecl {
+                    stmt: Box::new(stmt),
+                    names,
+                })
+            }
+            TokenKind::Class => {
+                let stmt = self.parse_class_decl()?;
+                let mut names = Vec::new();
+                collect_stmt_decl_names(&stmt, &mut names);
+                Ok(Stmt::ExportDecl {
+                    stmt: Box::new(stmt),
+                    names,
+                })
+            }
+            _ => Err(self.syntax_err("unexpected token in export declaration")),
+        }
+    }
+
+    fn expect_ident_kw(&mut self, kw: &str) -> Result<(), LumenError> {
+        if matches!(self.peek(), TokenKind::Ident(s) if s == kw) {
+            self.advance();
+            Ok(())
+        } else {
+            Err(self.syntax_err(format!("expected '{kw}'")))
+        }
+    }
+
+    fn expect_ident_name(&mut self, msg: &str) -> Result<String, LumenError> {
+        if let Some(name) = token_as_ident(self.peek()) {
+            self.advance();
+            Ok(name)
+        } else {
+            Err(self.syntax_err(msg))
+        }
     }
 
     fn parse_new(&mut self) -> Result<Expr, LumenError> {
@@ -2036,5 +2296,22 @@ fn token_to_prop_name(tok: TokenKind) -> Option<String> {
         TokenKind::Super => Some("super".to_string()),
         TokenKind::This => Some("this".to_string()),
         _ => None,
+    }
+}
+
+fn collect_stmt_decl_names(stmt: &Stmt, out: &mut Vec<String>) {
+    match stmt {
+        Stmt::VarDecl { pattern, .. } => {
+            pattern.visit_names(&mut |name| out.push(name.to_string()));
+        }
+        Stmt::VarDeclList(list) => {
+            for s in list {
+                collect_stmt_decl_names(s, out);
+            }
+        }
+        Stmt::FnDecl { name, .. } | Stmt::ClassDecl { name, .. } => {
+            out.push(name.clone());
+        }
+        _ => {}
     }
 }

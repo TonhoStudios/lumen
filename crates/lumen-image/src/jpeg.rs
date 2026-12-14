@@ -323,7 +323,9 @@ pub(crate) fn decode_jpeg(
     let mut dc_tables: [Option<JpegHuffmanTable>; 4] = [None, None, None, None];
     let mut ac_tables: [Option<JpegHuffmanTable>; 4] = [None, None, None, None];
     let mut frame: Option<FrameHeader> = None;
+    let mut is_progressive = false;
     let mut planes: Vec<Vec<u8>> = Vec::new();
+    let mut prog_coeffs: Vec<Vec<[i16; 64]>> = Vec::new();
     let mut restart_interval = 0usize;
     let mut seen_sos = false;
     let mut seen_eoi = false;
@@ -364,22 +366,35 @@ pub(crate) fn decode_jpeg(
             0x01 | 0xD0..=0xD7 => {
                 // Standalone TEM / RST markers carry no length field.
             }
-            0xC0 => {
+            0xC0 | 0xC2 => {
                 if frame.is_some() {
                     return Err(image_error(
                         "JPEG_DUPLICATE_SOF",
-                        "duplicate JPEG SOF0 marker",
+                        "duplicate JPEG SOF marker",
                     ));
                 }
+                is_progressive = marker == 0xC2;
                 let payload = read_marker_payload(bytes, &mut pos)?;
                 let parsed = parse_sof0(payload, limits)?;
                 planes = allocate_component_planes(&parsed)?;
+                if is_progressive {
+                    prog_coeffs = parsed
+                        .components
+                        .iter()
+                        .map(|comp| {
+                            let blocks = parsed.mcu_cols * comp.h * parsed.mcu_rows * comp.v;
+                            vec![[0i16; 64]; blocks]
+                        })
+                        .collect();
+                }
                 frame = Some(parsed);
             }
-            0xC1..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
+            0xC1 | 0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
                 return Err(image_error(
                     "JPEG_UNSUPPORTED_SOF",
-                    format!("unsupported JPEG frame marker 0xFF{marker:02X} (only baseline SOF0 is supported)"),
+                    format!(
+                        "unsupported JPEG frame marker 0xFF{marker:02X} (only SOF0 and SOF2 are supported)"
+                    ),
                 ));
             }
             0xC4 => {
@@ -408,17 +423,30 @@ pub(crate) fn decode_jpeg(
                         "JPEG SOS marker encountered before SOF0",
                     ));
                 };
-                pos = decode_scan(
-                    bytes,
-                    pos,
-                    payload,
-                    frame_hdr,
-                    &qt_tables,
-                    &dc_tables,
-                    &ac_tables,
-                    restart_interval,
-                    &mut planes,
-                )?;
+                if is_progressive {
+                    pos = decode_progressive_scan(
+                        bytes,
+                        pos,
+                        payload,
+                        frame_hdr,
+                        &dc_tables,
+                        &ac_tables,
+                        restart_interval,
+                        &mut prog_coeffs,
+                    )?;
+                } else {
+                    pos = decode_scan(
+                        bytes,
+                        pos,
+                        payload,
+                        frame_hdr,
+                        &qt_tables,
+                        &dc_tables,
+                        &ac_tables,
+                        restart_interval,
+                        &mut planes,
+                    )?;
+                }
                 seen_sos = true;
             }
             0xE0..=0xEF | 0xFE => {
@@ -444,6 +472,10 @@ pub(crate) fn decode_jpeg(
             "JPEG_TRUNCATED",
             "JPEG stream missing SOS or EOI marker",
         ));
+    }
+
+    if is_progressive {
+        finalize_progressive_planes(&frame_hdr, &qt_tables, &prog_coeffs, &mut planes)?;
     }
 
     let rgba_pixels = assemble_rgba(&frame_hdr, &planes);
@@ -848,6 +880,350 @@ fn decode_scan(
     }
 
     Ok(reader.finish_segment())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_progressive_scan(
+    bytes: &[u8],
+    start_pos: usize,
+    payload: &[u8],
+    frame: &FrameHeader,
+    dc_tables: &[Option<JpegHuffmanTable>; 4],
+    ac_tables: &[Option<JpegHuffmanTable>; 4],
+    restart_interval: usize,
+    prog_coeffs: &mut [Vec<[i16; 64]>],
+) -> Result<usize, LumenError> {
+    if payload.is_empty() {
+        return Err(image_error("JPEG_INVALID_SOS", "empty SOS header"));
+    }
+    let ns = usize::from(payload[0]);
+    if ns == 0 || ns > frame.components.len() || payload.len() != 4 + 2 * ns {
+        return Err(image_error(
+            "JPEG_INVALID_SOS",
+            "invalid SOS component count or length",
+        ));
+    }
+    let ss = usize::from(payload[1 + 2 * ns]);
+    let se = usize::from(payload[2 + 2 * ns]);
+    let ah_al = payload[3 + 2 * ns];
+    let ah = ah_al >> 4;
+    let al = ah_al & 0x0F;
+    if ss > se || se >= 64 || (ss == 0 && se != 0) || (ss > 0 && ns != 1) || al > 13 {
+        return Err(image_error(
+            "JPEG_INVALID_SOS",
+            format!("invalid progressive SOS parameters Ss={ss}, Se={se}, Ah={ah}, Al={al}"),
+        ));
+    }
+
+    let mut scan_comps: Vec<(usize, usize, usize)> = Vec::with_capacity(ns);
+    for j in 0..ns {
+        let cs = payload[1 + 2 * j];
+        let td_ta = payload[2 + 2 * j];
+        let td = usize::from(td_ta >> 4);
+        let ta = usize::from(td_ta & 0x0F);
+        let Some(frame_idx) = frame.components.iter().position(|c| c.id == cs) else {
+            return Err(image_error(
+                "JPEG_INVALID_SOS",
+                format!("SOS references unknown component ID {cs}"),
+            ));
+        };
+        if scan_comps.iter().any(|&(idx, _, _)| idx == frame_idx) {
+            return Err(image_error(
+                "JPEG_INVALID_SOS",
+                "duplicate component in SOS header",
+            ));
+        }
+        if td >= 4 || ta >= 4 {
+            return Err(image_error(
+                "JPEG_INVALID_SOS",
+                "SOS Huffman table index out of range",
+            ));
+        }
+        if ss == 0 && ah == 0 && dc_tables[td].is_none() {
+            return Err(image_error(
+                "JPEG_MISSING_DHT",
+                format!("missing DC Huffman table {td}"),
+            ));
+        }
+        if ss > 0 && ac_tables[ta].is_none() {
+            return Err(image_error(
+                "JPEG_MISSING_DHT",
+                format!("missing AC Huffman table {ta}"),
+            ));
+        }
+        scan_comps.push((frame_idx, td, ta));
+    }
+
+    let mut reader = EntropyBitReader::new(bytes, start_pos);
+    let mut dc_pred = [0i32; 4];
+    let mut rst_seq = 0usize;
+    let mut eob_run = 0u32;
+
+    if ss == 0 {
+        // DC scan (first pass ah == 0, or successive approximation ah > 0)
+        if ns == 1 {
+            let (frame_idx, td, _) = scan_comps[0];
+            let comp = frame.components[frame_idx];
+            let block_stride = frame.mcu_cols * comp.h;
+            let comp_valid_w = (frame.width as usize * comp.h).div_ceil(frame.max_h);
+            let comp_valid_h = (frame.height as usize * comp.v).div_ceil(frame.max_v);
+            let blocks_x = comp_valid_w.div_ceil(8);
+            let blocks_y = comp_valid_h.div_ceil(8);
+            let total_blocks = blocks_x * blocks_y;
+            for block_idx in 0..total_blocks {
+                if restart_interval > 0
+                    && block_idx > 0
+                    && block_idx.is_multiple_of(restart_interval)
+                {
+                    reader = handle_restart_marker(bytes, reader, &mut rst_seq, &mut dc_pred)?;
+                }
+                let bx = block_idx % blocks_x;
+                let by = block_idx / blocks_x;
+                let block = &mut prog_coeffs[frame_idx][by * block_stride + bx];
+                if ah == 0 {
+                    let dc_table = dc_tables[td].as_ref().ok_or_else(|| {
+                        image_error("JPEG_MISSING_DHT", format!("missing DC Huffman table {td}"))
+                    })?;
+                    let dc_cat = reader.decode_huffman(dc_table)?;
+                    if dc_cat > 11 {
+                        return Err(image_error(
+                            "JPEG_INVALID_DC_CATEGORY",
+                            format!("invalid JPEG DC category {dc_cat}"),
+                        ));
+                    }
+                    let dc_bits = reader.read_bits(dc_cat)?;
+                    let dc_diff = extend_sign(dc_bits, dc_cat);
+                    dc_pred[frame_idx] = dc_pred[frame_idx].wrapping_add(dc_diff);
+                    block[0] = (dc_pred[frame_idx].wrapping_shl(u32::from(al))) as i16;
+                } else {
+                    let bit = reader.read_bits(1)?;
+                    if bit != 0 {
+                        block[0] |= 1i16 << al;
+                    }
+                }
+            }
+        } else {
+            let total_mcus = frame.mcu_cols * frame.mcu_rows;
+            for mcu_idx in 0..total_mcus {
+                if restart_interval > 0 && mcu_idx > 0 && mcu_idx.is_multiple_of(restart_interval) {
+                    reader = handle_restart_marker(bytes, reader, &mut rst_seq, &mut dc_pred)?;
+                }
+                let mcu_x = mcu_idx % frame.mcu_cols;
+                let mcu_y = mcu_idx / frame.mcu_cols;
+                for &(frame_idx, td, _) in &scan_comps {
+                    let comp = frame.components[frame_idx];
+                    let block_stride = frame.mcu_cols * comp.h;
+                    for vy in 0..comp.v {
+                        for hx in 0..comp.h {
+                            let bx = mcu_x * comp.h + hx;
+                            let by = mcu_y * comp.v + vy;
+                            let block = &mut prog_coeffs[frame_idx][by * block_stride + bx];
+                            if ah == 0 {
+                                let dc_table = dc_tables[td].as_ref().ok_or_else(|| {
+                                    image_error(
+                                        "JPEG_MISSING_DHT",
+                                        format!("missing DC Huffman table {td}"),
+                                    )
+                                })?;
+                                let dc_cat = reader.decode_huffman(dc_table)?;
+                                if dc_cat > 11 {
+                                    return Err(image_error(
+                                        "JPEG_INVALID_DC_CATEGORY",
+                                        format!("invalid JPEG DC category {dc_cat}"),
+                                    ));
+                                }
+                                let dc_bits = reader.read_bits(dc_cat)?;
+                                let dc_diff = extend_sign(dc_bits, dc_cat);
+                                dc_pred[frame_idx] = dc_pred[frame_idx].wrapping_add(dc_diff);
+                                block[0] = (dc_pred[frame_idx].wrapping_shl(u32::from(al))) as i16;
+                            } else {
+                                let bit = reader.read_bits(1)?;
+                                if bit != 0 {
+                                    block[0] |= 1i16 << al;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        // AC scan (always single-component)
+        let (frame_idx, _, ta) = scan_comps[0];
+        let ac_table = ac_tables[ta].as_ref().ok_or_else(|| {
+            image_error("JPEG_MISSING_DHT", format!("missing AC Huffman table {ta}"))
+        })?;
+        let comp = frame.components[frame_idx];
+        let block_stride = frame.mcu_cols * comp.h;
+        let comp_valid_w = (frame.width as usize * comp.h).div_ceil(frame.max_h);
+        let comp_valid_h = (frame.height as usize * comp.v).div_ceil(frame.max_v);
+        let blocks_x = comp_valid_w.div_ceil(8);
+        let blocks_y = comp_valid_h.div_ceil(8);
+        let total_blocks = blocks_x * blocks_y;
+        let plus = 1i16 << al;
+        let minus = -(1i16 << al);
+
+        for block_idx in 0..total_blocks {
+            if restart_interval > 0 && block_idx > 0 && block_idx.is_multiple_of(restart_interval) {
+                reader = handle_restart_marker(bytes, reader, &mut rst_seq, &mut dc_pred)?;
+                eob_run = 0;
+            }
+            let bx = block_idx % blocks_x;
+            let by = block_idx / blocks_x;
+            let block = &mut prog_coeffs[frame_idx][by * block_stride + bx];
+
+            if ah == 0 {
+                if eob_run > 0 {
+                    eob_run -= 1;
+                    continue;
+                }
+                let mut k = ss;
+                while k <= se {
+                    let rs = reader.decode_huffman(ac_table)?;
+                    let run = usize::from(rs >> 4);
+                    let size = rs & 0x0F;
+                    if size == 0 {
+                        if run == 15 {
+                            k += 16;
+                            continue;
+                        }
+                        let extra = reader.read_bits(run as u8)? as u32;
+                        eob_run = (1u32 << run) + extra - 1;
+                        break;
+                    }
+                    if size > 11 {
+                        return Err(image_error(
+                            "JPEG_INVALID_AC_CATEGORY",
+                            format!("invalid JPEG AC magnitude category {size}"),
+                        ));
+                    }
+                    k += run;
+                    if k > se {
+                        return Err(image_error(
+                            "JPEG_INVALID_AC_RUN",
+                            "JPEG progressive AC zero-run overflows spectral band",
+                        ));
+                    }
+                    let ac_bits = reader.read_bits(size)?;
+                    let val = extend_sign(ac_bits, size);
+                    block[k] = (val.wrapping_shl(u32::from(al))) as i16;
+                    k += 1;
+                }
+            } else {
+                let mut k = ss;
+                if eob_run == 0 {
+                    while k <= se {
+                        let rs = reader.decode_huffman(ac_table)?;
+                        let mut run = usize::from(rs >> 4);
+                        let size = rs & 0x0F;
+                        if size == 0 {
+                            if run == 15 {
+                                let mut zeros_to_skip = 16usize;
+                                while k <= se {
+                                    if block[k] != 0 {
+                                        refine_nonzero(&mut reader, &mut block[k], plus, minus)?;
+                                    } else {
+                                        if zeros_to_skip == 1 {
+                                            k += 1;
+                                            break;
+                                        }
+                                        zeros_to_skip -= 1;
+                                    }
+                                    k += 1;
+                                }
+                                continue;
+                            }
+                            let extra = reader.read_bits(run as u8)? as u32;
+                            eob_run = (1u32 << run) + extra;
+                            break;
+                        }
+                        if size != 1 {
+                            return Err(image_error(
+                                "JPEG_INVALID_AC_SYMBOL",
+                                format!("invalid progressive AC refine symbol 0x{rs:02X}"),
+                            ));
+                        }
+                        let sign_bit = reader.read_bits(1)?;
+                        let new_val = if sign_bit != 0 { plus } else { minus };
+                        while k <= se {
+                            if block[k] != 0 {
+                                refine_nonzero(&mut reader, &mut block[k], plus, minus)?;
+                            } else if run == 0 {
+                                block[k] = new_val;
+                                k += 1;
+                                break;
+                            } else {
+                                run -= 1;
+                            }
+                            k += 1;
+                        }
+                    }
+                }
+                if eob_run > 0 {
+                    while k <= se {
+                        if block[k] != 0 {
+                            refine_nonzero(&mut reader, &mut block[k], plus, minus)?;
+                        }
+                        k += 1;
+                    }
+                    eob_run -= 1;
+                }
+            }
+        }
+    }
+
+    Ok(reader.finish_segment())
+}
+
+#[inline]
+fn refine_nonzero(
+    reader: &mut EntropyBitReader<'_>,
+    coeff: &mut i16,
+    plus: i16,
+    minus: i16,
+) -> Result<(), LumenError> {
+    let bit = reader.read_bits(1)?;
+    if bit != 0 && (coeff.unsigned_abs() & (plus as u16)) == 0 {
+        *coeff = coeff.wrapping_add(if *coeff >= 0 { plus } else { minus });
+    }
+    Ok(())
+}
+
+fn finalize_progressive_planes(
+    frame: &FrameHeader,
+    qt_tables: &[Option<[i32; 64]>; 4],
+    prog_coeffs: &[Vec<[i16; 64]>],
+    planes: &mut [Vec<u8>],
+) -> Result<(), LumenError> {
+    for (comp_idx, comp) in frame.components.iter().enumerate() {
+        let qt = qt_tables[comp.qt_id].as_ref().ok_or_else(|| {
+            image_error(
+                "JPEG_MISSING_DQT",
+                format!("missing quantization table {}", comp.qt_id),
+            )
+        })?;
+        let block_stride = frame.mcu_cols * comp.h;
+        let block_rows = frame.mcu_rows * comp.v;
+        let plane_stride = block_stride * 8;
+        let coeffs = &prog_coeffs[comp_idx];
+        for by in 0..block_rows {
+            for bx in 0..block_stride {
+                let block = &coeffs[by * block_stride + bx];
+                let mut dequant = [0i32; 64];
+                for idx in 0..64 {
+                    dequant[usize::from(ZIGZAG[idx])] = i32::from(block[idx]).wrapping_mul(qt[idx]);
+                }
+                idct_8x8_into(
+                    &dequant,
+                    &mut planes[comp_idx],
+                    plane_stride,
+                    bx * 8,
+                    by * 8,
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 fn handle_restart_marker<'a>(
@@ -1611,11 +1987,11 @@ mod tests {
         let _log_scope = ScopedThreadLogDir::new_temp("jpeg_errors");
         let limits = ResourceLimits::strict_for_tests();
 
-        // Progressive SOF2 rejected cleanly
-        let prog = [
-            0xFF, 0xD8, 0xFF, 0xC2, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x11, 0, 0xFF, 0xD9,
+        // Differential SOF1 rejected cleanly
+        let diff = [
+            0xFF, 0xD8, 0xFF, 0xC1, 0x00, 0x0B, 8, 0, 8, 0, 8, 1, 1, 0x11, 0, 0xFF, 0xD9,
         ];
-        let err_prog = decode_jpeg(&prog, &limits).expect_err("SOF2 must be rejected");
+        let err_prog = decode_jpeg(&diff, &limits).expect_err("SOF1 must be rejected");
         assert_eq!(err_prog.tier, ErrorTier::Medium);
         assert_eq!(err_prog.subsystem, Subsystem::Image);
         assert_eq!(err_prog.code, "JPEG_UNSUPPORTED_SOF");
@@ -1758,5 +2134,53 @@ mod tests {
         assert!(dec_ni.rgba_pixels[0].abs_diff(184) <= 4);
         assert!(dec_ni.rgba_pixels[1].abs_diff(113) <= 4);
         assert!(dec_ni.rgba_pixels[2].abs_diff(57) <= 4);
+    }
+
+    #[test]
+    fn decodes_progressive_sof2_jpeg_with_dc_and_ac_scans() {
+        let _log_scope = ScopedThreadLogDir::new_temp("jpeg_progressive");
+        let limits = ResourceLimits::strict_for_tests();
+        let qt_u8 = [16u8; 64];
+        let dc_tbl = EncodeHuffmanTable::from_spec(&STD_DC_LUM_BITS, &STD_DC_LUM_VAL);
+        let ac_tbl = EncodeHuffmanTable::from_spec(&STD_AC_LUM_BITS, &STD_AC_LUM_VAL);
+
+        let mut bw = JpegBitWriter::new(256);
+        bw.out.extend_from_slice(&JPEG_SOI);
+        write_dqt_segment(&mut bw.out, 0, &qt_u8);
+        // SOF2 (0xC2): 8x8 grayscale, 1 component
+        bw.out
+            .extend_from_slice(&[0xFF, 0xC2, 0x00, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0]);
+        write_dht_segment(&mut bw.out, 0, 0, &STD_DC_LUM_BITS, &STD_DC_LUM_VAL);
+        write_dht_segment(&mut bw.out, 1, 0, &STD_AC_LUM_BITS, &STD_AC_LUM_VAL);
+
+        // Scan 1: DC only (Ss=0, Se=0, Ah=0, Al=1), DC quantized value = 20 -> shifted << 1 = 40
+        bw.out
+            .extend_from_slice(&[0xFF, 0xDA, 0x00, 8, 1, 1, 0x00, 0x00, 0x00, 0x01]);
+        bw.write_bits(dc_tbl.codes[5], dc_tbl.lengths[5]);
+        bw.write_bits(20, 5);
+        bw.flush_with_ones();
+
+        // Scan 2: DC refine (Ss=0, Se=0, Ah=1, Al=0), bit = 1 -> 40 | 1 = 41
+        bw.out
+            .extend_from_slice(&[0xFF, 0xDA, 0x00, 8, 1, 1, 0x00, 0x00, 0x00, 0x10]);
+        bw.write_bits(1, 1);
+        bw.flush_with_ones();
+
+        // Scan 3: AC EOB (Ss=1, Se=63, Ah=0, Al=0)
+        bw.out
+            .extend_from_slice(&[0xFF, 0xDA, 0x00, 8, 1, 1, 0x00, 0x01, 0x3F, 0x00]);
+        bw.write_bits(ac_tbl.codes[0x00], ac_tbl.lengths[0x00]);
+        bw.flush_with_ones();
+
+        bw.out.extend_from_slice(&[0xFF, 0xD9]);
+        let decoded = decode_jpeg(&bw.out, &limits).expect("SOF2 progressive JPEG must decode");
+        assert_eq!(decoded.width, 8);
+        assert_eq!(decoded.height, 8);
+        // 41 * 16 / 8 + 128 = 82 + 128 = 210
+        assert!(
+            decoded.rgba_pixels[0].abs_diff(210) <= 2,
+            "expected ~210, got {}",
+            decoded.rgba_pixels[0]
+        );
     }
 }

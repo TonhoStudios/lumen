@@ -7,7 +7,7 @@ use lumen_css::{
     AlignItems, AutoEdges, BoxShadowSpec, BoxSizing, ColorRgba, ComputedStyle, CornerRadii,
     CssTransform2D, Dimension, Display, Edges, FlexDirection, FlexWrap, GradientStop,
     GridTrackSize, JustifyContent, ObjectFit, Overflow, Position, PseudoElement, RadialGradient,
-    TextAlign, TextShadowSpec,
+    TextAlign, TextShadowSpec, TextTransform, WhiteSpace,
 };
 use lumen_display::{BorderRadii, Color, DisplayItem, Rect};
 use lumen_dom::{Document, NodeId};
@@ -68,6 +68,8 @@ impl TestBuilder {
             line_height: parent_style.line_height,
             font_weight: parent_style.font_weight,
             text_align: parent_style.text_align,
+            text_transform: parent_style.text_transform,
+            white_space: parent_style.white_space,
             ..ComputedStyle::default()
         };
         self.ensure_style_slot(id, text_style);
@@ -208,6 +210,55 @@ fn ignores_block_indentation_whitespace_while_preserving_inline_spaces() {
     let adv_a = font.glyph_advance('A', 16.0);
     let adv_space = font.glyph_advance(' ', 16.0);
     assert!(approx_eq(glyph_b.x - glyph_a.x, adv_a + adv_space));
+}
+
+#[test]
+fn white_space_nowrap_pre_and_text_transform_shape_inline_text() {
+    let limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+    let mut b = TestBuilder::new(limits);
+    let root = b.root();
+
+    // Narrow box: normal text would wrap after every word.
+    let nowrap = b.elem(
+        root,
+        "div",
+        ComputedStyle {
+            width: Dimension::Px(20.0),
+            white_space: WhiteSpace::NoWrap,
+            text_transform: TextTransform::Uppercase,
+            ..block_style()
+        },
+    );
+    b.text(nowrap, "ab cd ef");
+    let pre = b.elem(
+        root,
+        "div",
+        ComputedStyle {
+            white_space: WhiteSpace::Pre,
+            text_transform: TextTransform::Capitalize,
+            ..block_style()
+        },
+    );
+    b.text(pre, "gh\n   ij kl");
+
+    let (_tree, dl) = layout_and_build_display_list(&b.doc, &b.styles, &font, 800, 600, &limits)
+        .expect("layout succeeds");
+
+    let glyph = |c: char| dl.glyphs.iter().find(|g| g.codepoint == c).unwrap();
+    let chars: String = dl
+        .glyphs
+        .iter()
+        .map(|g| g.codepoint)
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    assert_eq!(chars, "ABCDEFGhIjKl");
+    // `nowrap`: one line despite the 20px width.
+    assert!(approx_eq(glyph('A').y, glyph('E').y));
+    // `pre`: the newline breaks the line and leading spaces are kept.
+    assert!(glyph('I').y > glyph('G').y);
+    let adv_space = font.glyph_advance(' ', 16.0);
+    assert!(approx_eq(glyph('I').x - glyph('G').x, 3.0 * adv_space));
 }
 
 #[test]
@@ -659,6 +710,57 @@ fn ifc_supports_inline_spans_and_inline_blocks() {
         it,
         DisplayItem::DrawGlyphRun { color, .. } if *color == Color::rgba(200, 10, 10, 255)
     )));
+}
+
+#[test]
+fn flex_items_do_not_shrink_below_their_min_content_width() {
+    let limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+    let mut b = TestBuilder::new(limits);
+    let root = b.root();
+
+    let row = b.elem(
+        root,
+        "div",
+        ComputedStyle {
+            display: Display::Flex,
+            width: Dimension::Px(40.0),
+            ..block_style()
+        },
+    );
+    // A long unbreakable word: `min-width: auto` keeps it at its min-content width.
+    let word = b.elem(row, "div", block_style());
+    b.text(word, "Unbreakableword");
+    // An explicit `min-width: 0` lets the item shrink to the container.
+    let shrinkable = b.elem(
+        root,
+        "div",
+        ComputedStyle {
+            display: Display::Flex,
+            width: Dimension::Px(40.0),
+            ..block_style()
+        },
+    );
+    let zero = b.elem(
+        shrinkable,
+        "div",
+        ComputedStyle {
+            min_width: Dimension::Px(0.0),
+            ..block_style()
+        },
+    );
+    b.text(zero, "Unbreakableword");
+
+    let (tree, _dl) = layout_and_build_display_list(&b.doc, &b.styles, &font, 800, 600, &limits)
+        .expect("layout succeeds");
+
+    let auto_w = tree.find_by_node(word).unwrap().geometry.border_rect.width;
+    let zero_w = tree.find_by_node(zero).unwrap().geometry.border_rect.width;
+    assert!(
+        auto_w > 40.0,
+        "auto min width kept content size, got {auto_w}"
+    );
+    assert!(zero_w <= 40.0, "min-width: 0 shrinks, got {zero_w}");
 }
 
 #[test]
@@ -3721,6 +3823,7 @@ fn css_transform_2d_updates_box_geometry_and_shifts_child_subtrees() {
                 translate_y: 10.0,
                 scale_x: 2.0,
                 scale_y: 1.5,
+                ..lumen_css::CssTransform2D::IDENTITY
             },
             ..block_style()
         },
@@ -3846,6 +3949,7 @@ fn box_shadow_sharp_offset_spread_radii_and_paint_order() {
                 translate_y: 5.0,
                 scale_x: 1.0,
                 scale_y: 1.0,
+                ..CssTransform2D::IDENTITY
             },
             box_shadow: Some(BoxShadowSpec {
                 offset_x: 6.0,
@@ -4079,6 +4183,7 @@ fn text_shadow_sharp_and_blurred_clusters() {
                     translate_y: 20.0,
                     scale_x: 1.0,
                     scale_y: 1.0,
+                    ..CssTransform2D::IDENTITY
                 },
                 text_shadow: Some(TextShadowSpec {
                     offset_x: 3.0,
@@ -4987,4 +5092,247 @@ fn button_descendant_text_skips_style_and_script_elements() {
     let a11y = build_accessibility_tree(&b.doc, &tree, &state, &limits);
     let btn_node = a11y.nodes.iter().find(|n| n.node_id == btn).unwrap();
     assert_eq!(btn_node.name, "Search");
+}
+
+#[test]
+fn visibility_hidden_preserves_layout_but_skips_painting_unless_overridden() {
+    let limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+    let mut b = TestBuilder::new(limits);
+    let body = b.elem(
+        b.root(),
+        "body",
+        ComputedStyle {
+            display: Display::Block,
+            width: Dimension::Px(400.0),
+            ..block_style()
+        },
+    );
+    let hidden = b.elem(
+        body,
+        "div",
+        ComputedStyle {
+            display: Display::Block,
+            visibility: lumen_css::Visibility::Hidden,
+            width: Dimension::Px(100.0),
+            height: Dimension::Px(40.0),
+            background_color: ColorRgba::rgb(255, 0, 0),
+            ..block_style()
+        },
+    );
+    let shown_child = b.elem(
+        hidden,
+        "div",
+        ComputedStyle {
+            display: Display::Block,
+            visibility: lumen_css::Visibility::Visible,
+            width: Dimension::Px(50.0),
+            height: Dimension::Px(20.0),
+            background_color: ColorRgba::rgb(0, 255, 0),
+            ..block_style()
+        },
+    );
+    let after = b.elem(
+        body,
+        "div",
+        ComputedStyle {
+            display: Display::Block,
+            width: Dimension::Px(80.0),
+            height: Dimension::Px(20.0),
+            background_color: ColorRgba::rgb(0, 0, 255),
+            ..block_style()
+        },
+    );
+
+    let state = LayoutInteractionState::default();
+    let (tree, dl) = layout_with_state(
+        &b.doc,
+        &b.styles,
+        &font,
+        &HashMap::new(),
+        800,
+        600,
+        ViewportScroll::default(),
+        &state,
+        &limits,
+    )
+    .unwrap();
+
+    // `hidden` still occupies 40px of vertical space before `after`.
+    assert_eq!(
+        tree.boxes
+            .iter()
+            .find(|bx| bx.node_id == Some(after))
+            .unwrap()
+            .geometry
+            .border_rect
+            .y,
+        40.0
+    );
+    assert!(tree.boxes.iter().any(|bx| bx.node_id == Some(shown_child)));
+
+    // Red background of `hidden` is NOT painted; green child and blue sibling ARE painted.
+    let fills: Vec<Color> = dl
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::FillRect { color, .. } => Some(*color),
+            _ => None,
+        })
+        .collect();
+    assert!(!fills.contains(&Color::rgba(255, 0, 0, 255)));
+    assert!(fills.contains(&Color::rgba(0, 255, 0, 255)));
+    assert!(fills.contains(&Color::rgba(0, 0, 255, 255)));
+}
+
+#[test]
+fn percentage_translate_shifts_box_by_own_dimensions() {
+    let limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+    let mut b = TestBuilder::new(limits);
+    let body = b.elem(
+        b.root(),
+        "body",
+        ComputedStyle {
+            display: Display::Block,
+            width: Dimension::Px(400.0),
+            ..block_style()
+        },
+    );
+    let card = b.elem(
+        body,
+        "div",
+        ComputedStyle {
+            display: Display::Block,
+            width: Dimension::Px(120.0),
+            height: Dimension::Px(60.0),
+            transform: CssTransform2D {
+                translate_x_pct: 1.0,
+                translate_y_pct: -0.5,
+                ..CssTransform2D::IDENTITY
+            },
+            ..block_style()
+        },
+    );
+    let state = LayoutInteractionState::default();
+    let (tree, _) = layout_with_state(
+        &b.doc,
+        &b.styles,
+        &font,
+        &HashMap::new(),
+        800,
+        600,
+        ViewportScroll::default(),
+        &state,
+        &limits,
+    )
+    .unwrap();
+    let rect = tree
+        .boxes
+        .iter()
+        .find(|bx| bx.node_id == Some(card))
+        .unwrap()
+        .geometry
+        .border_rect;
+    assert!(
+        (rect.x - 120.0).abs() < 1e-4,
+        "expected x=120, got {}",
+        rect.x
+    );
+    assert!(
+        (rect.y - (-30.0)).abs() < 1e-4,
+        "expected y=-30, got {}",
+        rect.y
+    );
+}
+
+#[test]
+fn float_left_right_and_clear_both_position_siblings_correctly() {
+    let limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+    let mut b = TestBuilder::new(limits);
+    let body = b.elem(
+        b.root(),
+        "body",
+        ComputedStyle {
+            display: Display::Block,
+            width: Dimension::Px(400.0),
+            ..block_style()
+        },
+    );
+    let f_left = b.elem(
+        body,
+        "div",
+        ComputedStyle {
+            display: Display::Block,
+            float: lumen_css::Float::Left,
+            width: Dimension::Px(100.0),
+            height: Dimension::Px(40.0),
+            ..block_style()
+        },
+    );
+    let f_right = b.elem(
+        body,
+        "div",
+        ComputedStyle {
+            display: Display::Block,
+            float: lumen_css::Float::Right,
+            width: Dimension::Px(80.0),
+            height: Dimension::Px(60.0),
+            ..block_style()
+        },
+    );
+    let cleared = b.elem(
+        body,
+        "div",
+        ComputedStyle {
+            display: Display::Block,
+            clear: lumen_css::Clear::Both,
+            width: Dimension::Px(200.0),
+            height: Dimension::Px(20.0),
+            ..block_style()
+        },
+    );
+
+    let state = LayoutInteractionState::default();
+    let (tree, _) = layout_with_state(
+        &b.doc,
+        &b.styles,
+        &font,
+        &HashMap::new(),
+        800,
+        600,
+        ViewportScroll::default(),
+        &state,
+        &limits,
+    )
+    .unwrap();
+
+    let l_rect = tree
+        .boxes
+        .iter()
+        .find(|bx| bx.node_id == Some(f_left))
+        .unwrap()
+        .geometry
+        .border_rect;
+    let r_rect = tree
+        .boxes
+        .iter()
+        .find(|bx| bx.node_id == Some(f_right))
+        .unwrap()
+        .geometry
+        .border_rect;
+    let c_rect = tree
+        .boxes
+        .iter()
+        .find(|bx| bx.node_id == Some(cleared))
+        .unwrap()
+        .geometry
+        .border_rect;
+
+    assert_eq!(l_rect.x, 0.0);
+    assert_eq!(l_rect.y, 0.0);
+    assert_eq!(r_rect.x, 320.0);
+    assert_eq!(r_rect.y, 0.0);
+    assert_eq!(c_rect.y, 60.0);
 }

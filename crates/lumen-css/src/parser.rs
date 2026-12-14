@@ -459,137 +459,7 @@ fn parse_declarations_block(
 }
 
 fn is_active_media_query(prelude: &str, media: &MediaContext) -> bool {
-    let trimmed = prelude.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    trimmed
-        .split(',')
-        .any(|branch| eval_media_branch(branch.trim(), media))
-}
-
-fn eval_media_branch(branch: &str, media: &MediaContext) -> bool {
-    if branch.is_empty() {
-        return true;
-    }
-    let lower = branch.to_ascii_lowercase();
-    let mut rest = lower.trim();
-    let mut negated = false;
-    if let Some(after_not) = strip_leading_keyword(rest, "not") {
-        negated = true;
-        rest = after_not;
-    } else if let Some(after_only) = strip_leading_keyword(rest, "only") {
-        rest = after_only;
-    }
-
-    let mut matched = true;
-    for term in split_top_level_media_and(rest) {
-        let t = term.trim();
-        if t.is_empty() {
-            matched = false;
-            break;
-        }
-        if t.starts_with('(') && t.ends_with(')') && t.len() >= 2 {
-            if !eval_media_feature(&t[1..t.len() - 1], media) {
-                matched = false;
-                break;
-            }
-        } else {
-            match t {
-                "all" | "screen" => {}
-                _ => {
-                    matched = false;
-                    break;
-                }
-            }
-        }
-    }
-
-    if negated {
-        !matched
-    } else {
-        matched
-    }
-}
-
-fn strip_leading_keyword<'a>(input: &'a str, kw: &str) -> Option<&'a str> {
-    let after = input.strip_prefix(kw)?;
-    if after.starts_with(char::is_whitespace) {
-        Some(after.trim_start())
-    } else {
-        None
-    }
-}
-
-fn split_top_level_media_and(input: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut start = 0usize;
-    let mut paren_depth = 0usize;
-    let bytes = input.as_bytes();
-    let mut skip_until = 0usize;
-
-    for (i, ch) in input.char_indices() {
-        if i < skip_until {
-            continue;
-        }
-        match ch {
-            '(' => paren_depth += 1,
-            ')' => paren_depth = paren_depth.saturating_sub(1),
-            'a' if paren_depth == 0
-                && input[i..].starts_with("and")
-                && (i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b')')
-                && input[i + 3..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_whitespace() || c == '(') =>
-            {
-                parts.push(&input[start..i]);
-                skip_until = i + 3;
-                start = skip_until;
-            }
-            _ => {}
-        }
-    }
-    parts.push(&input[start..]);
-    parts
-}
-
-fn eval_media_feature(feature: &str, media: &MediaContext) -> bool {
-    let Some((raw_name, raw_val)) = feature.split_once(':') else {
-        return false;
-    };
-    let name = raw_name.trim();
-    let val = raw_val.trim();
-    let vw = media.viewport_width as f32;
-    let vh = media.viewport_height as f32;
-
-    match name {
-        "min-width" => parse_media_length_px(val).is_some_and(|px| vw >= px),
-        "max-width" => parse_media_length_px(val).is_some_and(|px| vw <= px),
-        "width" => parse_media_length_px(val).is_some_and(|px| (vw - px).abs() < 0.5),
-        "min-height" => parse_media_length_px(val).is_some_and(|px| vh >= px),
-        "max-height" => parse_media_length_px(val).is_some_and(|px| vh <= px),
-        "height" => parse_media_length_px(val).is_some_and(|px| (vh - px).abs() < 0.5),
-        "orientation" => match val {
-            "landscape" => media.viewport_width >= media.viewport_height,
-            "portrait" => media.viewport_height > media.viewport_width,
-            _ => false,
-        },
-        "prefers-color-scheme" => match val {
-            "dark" => media.dark_mode,
-            "light" => !media.dark_mode,
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
-fn parse_media_length_px(input: &str) -> Option<f32> {
-    match parse_length(input, false)? {
-        CssLength::Px(px) => Some(px),
-        CssLength::Em(em) | CssLength::Rem(em) => Some(em * 16.0),
-        _ => None,
-    }
+    crate::media::media_query_matches(prelude, media)
 }
 
 /// Strips `/* ... */` comments outside quoted strings, inserting a space when needed to keep
@@ -961,6 +831,9 @@ pub fn is_known_property(name: &str) -> bool {
         || matches!(
             name,
             "display"
+                | "visibility"
+                | "float"
+                | "clear"
                 | "box-sizing"
                 | "width"
                 | "height"
@@ -1018,6 +891,10 @@ pub fn is_known_property(name: &str) -> bool {
                 | "font-family"
                 | "content"
                 | "text-align"
+                | "text-transform"
+                | "white-space"
+                | "white-space-collapse"
+                | "text-wrap-mode"
                 | "flex"
                 | "flex-direction"
                 | "flex-wrap"
@@ -1863,7 +1740,9 @@ pub(crate) fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
 
 fn parse_translate_length(raw: &str) -> Option<CssLength> {
     let len = parse_length(raw, false)?;
-    // Reject percentages while preserving px/em/rem/calc for cascade-time font resolution.
+    if matches!(len, CssLength::Percent(_)) {
+        return Some(len);
+    }
     len.resolve_px(16.0, 16.0)?;
     Some(len)
 }
@@ -2184,7 +2063,7 @@ fn parse_font_face_rule(
                 }
             }
             "src" => {
-                if let Some(url) = extract_first_css_url(val_slice) {
+                if let Some(url) = select_font_face_src(val_slice) {
                     if let Err(v) =
                         check_limit(LimitKind::UrlBytes, url.len(), limits.max_url_bytes)
                     {
@@ -2215,6 +2094,53 @@ fn strip_css_quotes(raw: &str) -> &str {
     } else {
         t
     }
+}
+
+/// Picks the `src` entry of an `@font-face` rule to load, as CSS Fonts 4 §4.3 does: the first
+/// `url()` whose `format()` (or, without one, file extension) is a font format Lumen decodes
+/// (TrueType/OpenType, bare or packed as WOFF/WOFF2). `local()` entries are skipped. When no
+/// entry qualifies the first `url()` is returned, so that loading it reports why it failed.
+fn select_font_face_src(value: &str) -> Option<String> {
+    const SUPPORTED: [&str; 8] = [
+        "truetype",
+        "opentype",
+        "woff",
+        "woff2",
+        "truetype-variations",
+        "opentype-variations",
+        "woff-variations",
+        "woff2-variations",
+    ];
+    let mut first = None;
+    for entry in split_top_level_commas(value) {
+        let Some(url) = extract_first_css_url(entry) else {
+            continue;
+        };
+        let lower = entry.to_ascii_lowercase();
+        let supported = match lower.find("format(") {
+            Some(start) => {
+                let rest = &lower[start + "format(".len()..];
+                let inner = rest.split(')').next().unwrap_or("");
+                inner
+                    .split(',')
+                    .map(|f| strip_css_quotes(f.trim()).trim())
+                    .any(|f| SUPPORTED.contains(&f))
+            }
+            None => {
+                let path = url
+                    .split(['?', '#'])
+                    .next()
+                    .unwrap_or(&url)
+                    .to_ascii_lowercase();
+                !(path.ends_with(".eot") || path.ends_with(".svg") || path.contains(".svg#"))
+            }
+        };
+        if supported {
+            return Some(url);
+        }
+        first.get_or_insert(url);
+    }
+    first
 }
 
 fn extract_first_css_url(input: &str) -> Option<String> {
@@ -3308,7 +3234,13 @@ mod tests {
                 TransformOp::Scale(1.0, 2.0),
             ])
         );
-        assert_eq!(parse_transform("translateX(50%)"), None);
+        assert_eq!(
+            parse_transform("translateX(50%)"),
+            Some(vec![TransformOp::Translate(
+                CssLength::Percent(50.0),
+                CssLength::Px(0.0)
+            )])
+        );
         assert_eq!(parse_transform("rotate(45deg)"), None);
         assert_eq!(parse_transform("scale(NaN)"), None);
 
@@ -3602,5 +3534,26 @@ mod tests {
         )
         .expect("layer and supports must parse");
         assert_eq!(sheet.rules.len(), 2);
+    }
+
+    #[test]
+    fn font_face_src_picks_the_first_supported_format() {
+        assert_eq!(
+            select_font_face_src(
+                "local('X'), url(a.eot?#iefix) format('embedded-opentype'), \
+                 url(a.woff2) format('woff2'), url(a.ttf) format('truetype')"
+            )
+            .as_deref(),
+            Some("a.woff2")
+        );
+        assert_eq!(
+            select_font_face_src("url(a.svg#f), url(\"a.woff\")").as_deref(),
+            Some("a.woff")
+        );
+        assert_eq!(
+            select_font_face_src("url(a.eot) format('embedded-opentype')").as_deref(),
+            Some("a.eot")
+        );
+        assert_eq!(select_font_face_src("local(Arial)"), None);
     }
 }

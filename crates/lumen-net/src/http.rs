@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Bounded HTTP/1.1 client, response parser, chunked transfer decoder, and gzip/deflate decoding.
+//! Bounded HTTP/1.1 client, response parser, chunked transfer decoder, and gzip/deflate/Brotli
+//! decoding.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -8,8 +9,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lumen_compress::deflate::{
+    decompress_deflate_raw as inflate_raw_deflate_bounded, decompress_zlib as inflate_zlib_bounded,
+};
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
-use lumen_image::{inflate_raw_deflate_bounded, inflate_zlib_bounded};
 use lumen_limits::{check_limit, BudgetCounter, LimitKind, ResourceLimits};
 
 use crate::tls::connect_tls;
@@ -702,6 +705,25 @@ fn decode_deflate_bounded(compressed: &[u8], max_output: usize) -> Result<Vec<u8
     }
 }
 
+/// Decompresses an RFC 7932 Brotli body (`Content-Encoding: br`) within `max_output` bytes.
+pub fn decode_brotli_bounded(compressed: &[u8], max_output: usize) -> Result<Vec<u8>, LumenError> {
+    lumen_compress::brotli::decompress(compressed, max_output).map_err(|err| {
+        if err.code == "BROTLI_OUTPUT_LIMIT" {
+            net_error(
+                ErrorTier::Medium,
+                LimitKind::HttpBodyBytes.as_str(),
+                format!("decompressed Brotli body exceeds HTTP body limit ({max_output} bytes)"),
+            )
+        } else {
+            net_error(
+                ErrorTier::Medium,
+                "BROTLI_ERROR",
+                format!("HTTP Brotli decompression failed: {}", err.message),
+            )
+        }
+    })
+}
+
 fn ieee_crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
     for &byte in data {
@@ -992,7 +1014,7 @@ fn write_http_request<S: Write + TimeoutControl>(
         );
     }
     if find_header(&opts.headers, "accept-encoding").is_none() {
-        head.push_str("Accept-Encoding: gzip, deflate\r\n");
+        head.push_str("Accept-Encoding: gzip, deflate, br\r\n");
     }
     if find_header(&opts.headers, "connection").is_none() {
         head.push_str("Connection: close\r\n");
@@ -1493,6 +1515,7 @@ fn apply_content_encoding(
         data = match enc.as_str() {
             "gzip" | "x-gzip" => decode_gzip_bounded(&data, max_body_bytes)?,
             "deflate" => decode_deflate_bounded(&data, max_body_bytes)?,
+            "br" => decode_brotli_bounded(&data, max_body_bytes)?,
             other => {
                 return Err(net_error(
                     ErrorTier::Medium,

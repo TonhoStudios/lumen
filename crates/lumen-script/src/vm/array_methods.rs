@@ -114,6 +114,12 @@ impl ScriptContext {
                 array.items().reverse();
                 Ok((ScriptValue::Array(array), None))
             }
+            "toReversed" => {
+                let mut out = array.snapshot();
+                out.reverse();
+                self.charge_array_bytes(&out)?;
+                Ok((ScriptValue::Array(out.into()), None))
+            }
             "sort" => {
                 let comparator = match args.first() {
                     Some(ScriptValue::Function(id)) => Some(*id),
@@ -124,6 +130,17 @@ impl ScriptContext {
                     self.sort_array_items(doc, items, comparator, fuel, call_depth, event_state)?;
                 *array.items() = sorted;
                 Ok((ScriptValue::Array(array), None))
+            }
+            "toSorted" => {
+                let comparator = match args.first() {
+                    Some(ScriptValue::Function(id)) => Some(*id),
+                    _ => None,
+                };
+                let items = array.snapshot();
+                let sorted =
+                    self.sort_array_items(doc, items, comparator, fuel, call_depth, event_state)?;
+                self.charge_array_bytes(&sorted)?;
+                Ok((ScriptValue::Array(sorted.into()), None))
             }
             "fill" => {
                 let fill_val = args.first().cloned().unwrap_or(ScriptValue::Undefined);
@@ -289,6 +306,47 @@ impl ScriptContext {
                 self.charge_array_bytes(&out)?;
                 Ok((ScriptValue::Array(out.into()), None))
             }
+            "flatMap" => {
+                let Some(&ScriptValue::Function(fn_id)) = args.first() else {
+                    return Err(EvalAbort::Lumen(record(
+                        ErrorTier::Medium,
+                        Subsystem::Script,
+                        "SCRIPT_TYPE_ERROR",
+                        "Array.prototype.flatMap expects a function",
+                    )));
+                };
+                let this_arg = args.get(1).cloned();
+                let items = array.snapshot();
+                let mut out = Vec::new();
+                for (idx, item) in items.into_iter().enumerate() {
+                    self.step_fuel(fuel)?;
+                    if item.is_array_hole() {
+                        continue;
+                    }
+                    let call_args = vec![
+                        item,
+                        ScriptValue::Number(idx as f64),
+                        ScriptValue::Array(array.clone()),
+                    ];
+                    let mapped = self.call_fn_with_this(
+                        doc,
+                        fn_id,
+                        call_args,
+                        this_arg.clone(),
+                        fuel,
+                        call_depth,
+                        event_state.as_deref_mut(),
+                    )?;
+                    match mapped {
+                        ScriptValue::Array(inner) => {
+                            out.extend(inner.snapshot().into_iter().filter(|v| !v.is_array_hole()))
+                        }
+                        other => out.push(other),
+                    }
+                }
+                self.charge_array_bytes(&out)?;
+                Ok((ScriptValue::Array(out.into()), None))
+            }
             "map" | "filter" | "some" | "every" | "find" | "findIndex" | "forEach" => {
                 let Some(&ScriptValue::Function(fn_id)) = args.first() else {
                     return Err(EvalAbort::Lumen(record(
@@ -413,6 +471,159 @@ impl ScriptContext {
                     })
                 });
                 Ok((found.cloned().unwrap_or(ScriptValue::Null), None))
+            }
+            "findLast" | "findLastIndex" => {
+                let Some(&ScriptValue::Function(fn_id)) = args.first() else {
+                    return Err(EvalAbort::Lumen(record(
+                        ErrorTier::Medium,
+                        Subsystem::Script,
+                        "SCRIPT_TYPE_ERROR",
+                        format!("Array.prototype.{method} expects a function"),
+                    )));
+                };
+                let this_arg = args.get(1).cloned();
+                let items = array.snapshot();
+                for (idx, item) in items.into_iter().enumerate().rev() {
+                    self.step_fuel(fuel)?;
+                    let item = item.array_item_value().clone();
+                    let hit = self
+                        .call_user_fn_with_this(
+                            doc,
+                            fn_id,
+                            vec![
+                                item.clone(),
+                                ScriptValue::Number(idx as f64),
+                                ScriptValue::Array(array.clone()),
+                            ],
+                            this_arg.clone(),
+                            fuel,
+                            call_depth,
+                            event_state.as_deref_mut(),
+                        )?
+                        .is_truthy();
+                    if hit {
+                        return Ok((
+                            if method == "findLast" {
+                                item
+                            } else {
+                                ScriptValue::Number(idx as f64)
+                            },
+                            None,
+                        ));
+                    }
+                }
+                Ok((
+                    if method == "findLast" {
+                        ScriptValue::Undefined
+                    } else {
+                        ScriptValue::Number(-1.0)
+                    },
+                    None,
+                ))
+            }
+            "reduceRight" => {
+                let Some(&ScriptValue::Function(fn_id)) = args.first() else {
+                    return Err(EvalAbort::Lumen(record(
+                        ErrorTier::Medium,
+                        Subsystem::Script,
+                        "SCRIPT_TYPE_ERROR",
+                        "Array.prototype.reduceRight expects a function",
+                    )));
+                };
+                let items = array.snapshot();
+                let mut indices = (0..items.len())
+                    .rev()
+                    .filter(|&i| !items[i].is_array_hole());
+                let mut acc = if args.len() >= 2 {
+                    args[1].clone()
+                } else if let Some(first) = indices.next() {
+                    items[first].clone()
+                } else {
+                    return Err(EvalAbort::Lumen(record(
+                        ErrorTier::Medium,
+                        Subsystem::Script,
+                        "SCRIPT_TYPE_ERROR",
+                        "reduceRight of empty array with no initial value",
+                    )));
+                };
+                for idx in indices {
+                    self.step_fuel(fuel)?;
+                    acc = self.call_user_fn(
+                        doc,
+                        fn_id,
+                        vec![
+                            acc,
+                            items[idx].clone(),
+                            ScriptValue::Number(idx as f64),
+                            ScriptValue::Array(array.clone()),
+                        ],
+                        fuel,
+                        call_depth,
+                        event_state.as_deref_mut(),
+                    )?;
+                }
+                Ok((acc, None))
+            }
+            "with" => {
+                let mut items: Vec<ScriptValue> = array
+                    .items()
+                    .iter()
+                    .map(|v| v.array_item_value().clone())
+                    .collect();
+                let len = items.len() as isize;
+                let idx = args.first().map_or(0isize, |v| v.to_number() as isize);
+                let resolved = if idx < 0 { len + idx } else { idx };
+                if !(0..len).contains(&resolved) {
+                    return Err(EvalAbort::Lumen(record(
+                        ErrorTier::Medium,
+                        Subsystem::Script,
+                        "SCRIPT_RANGE_ERROR",
+                        format!("Array.prototype.with index {idx} out of range"),
+                    )));
+                }
+                items[resolved as usize] = args.get(1).cloned().unwrap_or(ScriptValue::Undefined);
+                self.charge_array_bytes(&items)?;
+                Ok((ScriptValue::Array(items.into()), None))
+            }
+            "toSpliced" => {
+                let mut items: Vec<ScriptValue> = array
+                    .items()
+                    .iter()
+                    .map(|v| v.array_item_value().clone())
+                    .collect();
+                let len = items.len() as isize;
+                let start =
+                    resolve_slice_index(args.first().map_or(0, |v| v.to_number() as isize), len);
+                let delete = match args.get(1) {
+                    None if args.is_empty() => 0,
+                    None => items.len() - start,
+                    Some(v) => (v.to_number().max(0.0) as usize).min(items.len() - start),
+                };
+                items.splice(start..start + delete, args.iter().skip(2).cloned());
+                self.charge_array_bytes(&items)?;
+                Ok((ScriptValue::Array(items.into()), None))
+            }
+            "copyWithin" => {
+                let items = array.snapshot();
+                let len = items.len() as isize;
+                let num = |i: usize, default: isize| {
+                    args.get(i)
+                        .filter(|v| !matches!(v, ScriptValue::Undefined))
+                        .map_or(default, |v| v.to_number() as isize)
+                };
+                let target = resolve_slice_index(num(0, 0), len);
+                let start = resolve_slice_index(num(1, 0), len);
+                let end = resolve_slice_index(num(2, len), len);
+                let count = end.saturating_sub(start).min(items.len() - target);
+                {
+                    let mut live = array.items();
+                    for k in 0..count {
+                        if let Some(slot) = live.get_mut(target + k) {
+                            *slot = items[start + k].clone();
+                        }
+                    }
+                }
+                Ok((ScriptValue::Array(array), None))
             }
             _ => Err(EvalAbort::Lumen(record(
                 ErrorTier::Medium,

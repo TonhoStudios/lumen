@@ -6,6 +6,7 @@
 mod builtin_font;
 mod rasterizer;
 mod ttf;
+mod woff;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -97,7 +98,8 @@ pub struct Font {
 }
 
 impl Font {
-    /// Parses a TrueType (`.ttf`) byte slice while enforcing `limits`.
+    /// Parses a TrueType font (`.ttf`, or one packed as `.woff`/`.woff2`) while enforcing
+    /// `limits`.
     ///
     /// Corrupt tables, truncated streams, cycles in composite glyphs, or
     /// resource limit violations are recorded via `lumen-error` at

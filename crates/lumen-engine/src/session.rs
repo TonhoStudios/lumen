@@ -2951,6 +2951,16 @@ fn apply_transition_interpolation(
             target.transform = CssTransform2D {
                 translate_x: lerp_f32(start.transform.translate_x, end.transform.translate_x, t),
                 translate_y: lerp_f32(start.transform.translate_y, end.transform.translate_y, t),
+                translate_x_pct: lerp_f32(
+                    start.transform.translate_x_pct,
+                    end.transform.translate_x_pct,
+                    t,
+                ),
+                translate_y_pct: lerp_f32(
+                    start.transform.translate_y_pct,
+                    end.transform.translate_y_pct,
+                    t,
+                ),
                 scale_x: lerp_f32(start.transform.scale_x, end.transform.scale_x, t),
                 scale_y: lerp_f32(start.transform.scale_y, end.transform.scale_y, t),
             };
@@ -2964,6 +2974,16 @@ fn apply_transition_interpolation(
             target.transform = CssTransform2D {
                 translate_x: lerp_f32(start.transform.translate_x, end.transform.translate_x, t),
                 translate_y: lerp_f32(start.transform.translate_y, end.transform.translate_y, t),
+                translate_x_pct: lerp_f32(
+                    start.transform.translate_x_pct,
+                    end.transform.translate_x_pct,
+                    t,
+                ),
+                translate_y_pct: lerp_f32(
+                    start.transform.translate_y_pct,
+                    end.transform.translate_y_pct,
+                    t,
+                ),
                 scale_x: lerp_f32(start.transform.scale_x, end.transform.scale_x, t),
                 scale_y: lerp_f32(start.transform.scale_y, end.transform.scale_y, t),
             };

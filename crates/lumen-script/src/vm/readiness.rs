@@ -53,7 +53,7 @@ impl ScriptContext {
         remove: bool,
         args: &[ScriptValue],
     ) -> Result<(), LumenError> {
-        let Some(ScriptValue::Function(id)) = args.get(1) else {
+        let Some(listener) = args.get(1) else {
             return Ok(());
         };
         let name = args[0].to_js_string().to_ascii_lowercase();
@@ -64,12 +64,17 @@ impl ScriptContext {
             name.as_str(),
             "domcontentloaded" | "readystatechange" | "load"
         ) {
-            if !remove {
-                self.register_listener(doc.root(), name, *id);
+            if remove {
+                self.unregister_listener(doc.root(), &name, listener);
+            } else if let Some(id) = self.listener_callback(doc, listener)? {
+                self.register_listener(doc.root(), name, id);
             }
             return Ok(());
         }
-        let key = (window, name, *id);
+        let Some(id) = self.listener_callback(doc, listener)? else {
+            return Ok(());
+        };
+        let key = (window, name, id);
         if remove {
             self.readiness.listeners.retain(|e| e != &key);
         } else if !self.readiness.listeners.contains(&key) {

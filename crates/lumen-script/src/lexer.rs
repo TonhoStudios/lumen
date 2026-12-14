@@ -145,7 +145,7 @@ pub(crate) fn tokenize(src: &str, limits: &ResourceLimits) -> Result<Vec<Token>,
         limits,
     };
     let mut tokens = Vec::new();
-    lexer.lex_into(&mut tokens, 0)?;
+    lexer.lex_into(&mut tokens, 0, false)?;
     tokens.push(Token {
         kind: TokenKind::Eof,
         offset: lexer.bytes.len(),
@@ -161,7 +161,16 @@ struct Lexer<'a> {
 }
 
 impl<'a> Lexer<'a> {
-    fn lex_into(&mut self, out: &mut Vec<Token>, template_depth: usize) -> Result<(), LumenError> {
+    /// Lexes tokens into `out`. Inside a template substitution (`in_substitution`), stops
+    /// after the `}` that closes the `${`, so regexes, comments, strings and nested templates
+    /// in the substitution are read by the same rules as anywhere else.
+    fn lex_into(
+        &mut self,
+        out: &mut Vec<Token>,
+        template_depth: usize,
+        in_substitution: bool,
+    ) -> Result<(), LumenError> {
+        let mut brace_depth = 0usize;
         if let Err(violation) = check_limit(
             LimitKind::ScriptCallDepth,
             template_depth,
@@ -264,25 +273,75 @@ impl<'a> Lexer<'a> {
             }
 
             if let Some(tok) = self.scan_punct() {
+                match tok {
+                    TokenKind::LBrace => brace_depth += 1,
+                    TokenKind::RBrace if in_substitution && brace_depth == 0 => return Ok(()),
+                    TokenKind::RBrace => brace_depth = brace_depth.saturating_sub(1),
+                    _ => {}
+                }
                 out.push(Token { kind: tok, offset });
                 continue;
+            }
+
+            if b >= 0x80 {
+                let ch = self.src[self.pos..].chars().next().unwrap_or('\u{fffd}');
+                if ch.is_alphabetic() {
+                    let ident = self.scan_ident_owned();
+                    out.push(Token {
+                        kind: keyword_or_ident(&ident),
+                        offset,
+                    });
+                    continue;
+                }
+                return Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_SYNTAX_ERROR",
+                    format!(
+                        "unexpected character '{ch}' (U+{:04X}) at byte {offset}",
+                        ch as u32
+                    ),
+                ));
             }
 
             return Err(record(
                 ErrorTier::Medium,
                 Subsystem::Script,
                 "SCRIPT_SYNTAX_ERROR",
-                format!("unexpected character '{}' at offset {offset}", b as char),
+                format!("unexpected character '{}' at byte {offset}", b as char),
             ));
         }
 
+        if in_substitution {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "SCRIPT_SYNTAX_ERROR",
+                format!(
+                    "unterminated ${{...}} substitution in template literal at byte {}",
+                    self.pos
+                ),
+            ));
+        }
         Ok(())
     }
 
     fn skip_whitespace_and_comments(&mut self) -> Result<(), LumenError> {
         loop {
-            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
-                self.pos += 1;
+            while self.pos < self.bytes.len() {
+                let b = self.bytes[self.pos];
+                if b.is_ascii_whitespace() || b == 0x0b {
+                    self.pos += 1;
+                } else if b >= 0x80 {
+                    let ch = self.src[self.pos..].chars().next().unwrap_or('\0');
+                    if is_js_space(ch) {
+                        self.pos += ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
             }
             if self.pos + 1 < self.bytes.len() && &self.bytes[self.pos..self.pos + 2] == b"//" {
                 self.pos += 2;
@@ -312,6 +371,7 @@ impl<'a> Lexer<'a> {
     }
 
     fn scan_quoted_string(&mut self, quote: u8) -> Result<String, LumenError> {
+        let start_offset = self.pos;
         self.pos += 1; // skip opening quote
         let mut out = String::new();
         while self.pos < self.bytes.len() {
@@ -325,6 +385,9 @@ impl<'a> Lexer<'a> {
                 self.scan_escape(&mut out)?;
                 continue;
             }
+            if matches!(b, b'\n' | b'\r') {
+                break;
+            }
             let ch = self.next_char();
             out.push(ch);
         }
@@ -332,7 +395,7 @@ impl<'a> Lexer<'a> {
             ErrorTier::Medium,
             Subsystem::Script,
             "SCRIPT_SYNTAX_ERROR",
-            "unterminated string literal in script",
+            format!("unterminated string literal starting at byte {start_offset}"),
         ))
     }
 
@@ -380,14 +443,7 @@ impl<'a> Lexer<'a> {
                 });
                 has_expr = true;
                 self.pos += 2; // skip "${"
-                let expr_src = self.scan_balanced_braces_src()?;
-                let mut sub_lexer = Lexer {
-                    src: expr_src,
-                    bytes: expr_src.as_bytes(),
-                    pos: 0,
-                    limits: self.limits,
-                };
-                sub_lexer.lex_into(out, template_depth + 1)?;
+                self.lex_into(out, template_depth + 1, true)?;
                 continue;
             }
             cur_lit.push(self.next_char());
@@ -397,41 +453,7 @@ impl<'a> Lexer<'a> {
             ErrorTier::Medium,
             Subsystem::Script,
             "SCRIPT_SYNTAX_ERROR",
-            "unterminated template literal in script",
-        ))
-    }
-
-    fn scan_balanced_braces_src(&mut self) -> Result<&'a str, LumenError> {
-        let start = self.pos;
-        let mut depth = 1usize;
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b == b'"' || b == b'\'' {
-                let _ = self.scan_quoted_string(b)?;
-                continue;
-            }
-            if b == b'{' {
-                depth += 1;
-                self.pos += 1;
-                continue;
-            }
-            if b == b'}' {
-                depth -= 1;
-                if depth == 0 {
-                    let slice = &self.src[start..self.pos];
-                    self.pos += 1;
-                    return Ok(slice);
-                }
-                self.pos += 1;
-                continue;
-            }
-            self.pos += 1;
-        }
-        Err(record(
-            ErrorTier::Medium,
-            Subsystem::Script,
-            "SCRIPT_SYNTAX_ERROR",
-            "unterminated ${...} interpolation in template literal",
+            format!("unterminated template literal starting at byte {start_offset}"),
         ))
     }
 
@@ -521,15 +543,28 @@ impl<'a> Lexer<'a> {
                 self.pos += 1;
             }
             let hex_str = &self.src[hex_start..self.pos];
-            let val = u64::from_str_radix(hex_str, 16).map_err(|_| {
-                record(
+            if hex_str.is_empty() {
+                return Err(record(
                     ErrorTier::Medium,
                     Subsystem::Script,
                     "SCRIPT_SYNTAX_ERROR",
-                    format!("invalid hex literal '0x{hex_str}'"),
-                )
-            })?;
-            return Ok(val as f64);
+                    "invalid hex literal '0x'",
+                ));
+            }
+            if let Ok(val) = u64::from_str_radix(hex_str, 16) {
+                return Ok(val as f64);
+            }
+            let mut acc = 0.0_f64;
+            for &b in hex_str.as_bytes() {
+                let d = match b {
+                    b'0'..=b'9' => b - b'0',
+                    b'a'..=b'f' => b - b'a' + 10,
+                    b'A'..=b'F' => b - b'A' + 10,
+                    _ => unreachable!(),
+                };
+                acc = acc * 16.0 + f64::from(d);
+            }
+            return Ok(acc);
         }
 
         if self.src[self.pos..].starts_with("0b") || self.src[self.pos..].starts_with("0B") {
@@ -539,15 +574,22 @@ impl<'a> Lexer<'a> {
                 self.pos += 1;
             }
             let bin_str = &self.src[bin_start..self.pos];
-            let val = u64::from_str_radix(bin_str, 2).map_err(|_| {
-                record(
+            if bin_str.is_empty() {
+                return Err(record(
                     ErrorTier::Medium,
                     Subsystem::Script,
                     "SCRIPT_SYNTAX_ERROR",
-                    format!("invalid binary literal '0b{bin_str}'"),
-                )
-            })?;
-            return Ok(val as f64);
+                    "invalid binary literal '0b'",
+                ));
+            }
+            if let Ok(val) = u64::from_str_radix(bin_str, 2) {
+                return Ok(val as f64);
+            }
+            let mut acc = 0.0_f64;
+            for &b in bin_str.as_bytes() {
+                acc = acc * 2.0 + f64::from(b - b'0');
+            }
+            return Ok(acc);
         }
         if self.src[self.pos..].starts_with("0o") || self.src[self.pos..].starts_with("0O") {
             self.pos += 2;
@@ -556,15 +598,22 @@ impl<'a> Lexer<'a> {
                 self.pos += 1;
             }
             let oct_str = &self.src[oct_start..self.pos];
-            let val = u64::from_str_radix(oct_str, 8).map_err(|_| {
-                record(
+            if oct_str.is_empty() {
+                return Err(record(
                     ErrorTier::Medium,
                     Subsystem::Script,
                     "SCRIPT_SYNTAX_ERROR",
-                    format!("invalid octal literal '0o{oct_str}'"),
-                )
-            })?;
-            return Ok(val as f64);
+                    "invalid octal literal '0o'",
+                ));
+            }
+            if let Ok(val) = u64::from_str_radix(oct_str, 8) {
+                return Ok(val as f64);
+            }
+            let mut acc = 0.0_f64;
+            for &b in oct_str.as_bytes() {
+                acc = acc * 8.0 + f64::from(b - b'0');
+            }
+            return Ok(acc);
         }
 
         let int_start = self.pos;
@@ -657,6 +706,15 @@ impl<'a> Lexer<'a> {
             } else if is_ident_continue(b) {
                 out.push(b as char);
                 self.pos += 1;
+            } else if b >= 0x80 {
+                let ch = self.src[self.pos..].chars().next().unwrap_or('\0');
+                // ID_Continue beyond ASCII, plus ZWNJ/ZWJ.
+                if ch.is_alphanumeric() || matches!(ch, '\u{200c}' | '\u{200d}') {
+                    out.push(ch);
+                    self.pos += ch.len_utf8();
+                } else {
+                    break;
+                }
             } else {
                 break;
             }
@@ -676,7 +734,7 @@ impl<'a> Lexer<'a> {
                     ErrorTier::Medium,
                     Subsystem::Script,
                     "SCRIPT_SYNTAX_ERROR",
-                    format!("unterminated regular expression at offset {start_offset}"),
+                    format!("unterminated regular expression starting at byte {start_offset}"),
                 ));
             }
             if b == b'\\' {
@@ -714,7 +772,7 @@ impl<'a> Lexer<'a> {
             ErrorTier::Medium,
             Subsystem::Script,
             "SCRIPT_SYNTAX_ERROR",
-            format!("unterminated regular expression at offset {start_offset}"),
+            format!("unterminated regular expression starting at byte {start_offset}"),
         ))
     }
 
@@ -881,6 +939,16 @@ fn invalid_escape() -> LumenError {
         Subsystem::Script,
         "SCRIPT_SYNTAX_ERROR",
         "invalid hexadecimal or Unicode escape in string literal",
+    )
+}
+
+/// `WhiteSpace` and `LineTerminator` code points beyond ASCII (NBSP, BOM, the `Zs` spaces,
+/// LS and PS).
+fn is_js_space(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{a0}' | '\u{feff}' | '\u{1680}' | '\u{2000}'
+            ..='\u{200a}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
     )
 }
 

@@ -1068,7 +1068,15 @@ fn parse_nested_selector_list(
             return Err(limit_error(v));
         }
         match parse_selector_with_depth(trimmed, limits, next_depth)? {
-            Some(sel) if sel.pseudo_element.is_none() => selectors.push(sel),
+            Some(sel) if sel.pseudo_element.is_none() => {
+                let has_unmatchable = sel.parts.iter().any(|p| p.compound.unmatchable);
+                if has_unmatchable && !forgiving {
+                    return Ok(None);
+                }
+                if !has_unmatchable {
+                    selectors.push(sel);
+                }
+            }
             _ => {
                 if !forgiving {
                     return Ok(None);
@@ -2198,5 +2206,12 @@ mod tests {
         assert_eq!(err.tier, ErrorTier::Medium);
         assert_eq!(err.subsystem, Subsystem::Css);
         assert_eq!(err.code, "SELECTOR_NESTING_DEPTH");
+
+        // `:not(...)` with an unsupported pseudo-class like `:has(...)` must be rejected
+        // (unforgiving selector list), never inverted into a match.
+        assert!(parse_selector("div:not(:has(+*))").is_none());
+        let list = parse_selector_list("div:not(:has(+*)), h2", &limits).unwrap();
+        assert_eq!(list.len(), 1);
+        assert!(list[0].matches_view(&dom, heading));
     }
 }

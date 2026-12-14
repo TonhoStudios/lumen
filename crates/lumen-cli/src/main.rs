@@ -374,6 +374,11 @@ fn render_settled(
         Ok(timer_warnings) => warnings.extend(timer_warnings),
         Err(err) => warnings.push(err),
     }
+    if std::env::var_os("LUMEN_DUMP_BODY").is_some() {
+        if let Ok(v) = session.eval_script("JSON.stringify({colorScheme: document.documentElement.dataset.colorScheme, title: document.title, fav: document.getElementById('favicon')?.type, body: document.body ? document.body.innerHTML : ''})") {
+            eprintln!("DUMP: {}", v.to_js_string());
+        }
+    }
     let mut rendered = session
         .last_output()
         .cloned()
