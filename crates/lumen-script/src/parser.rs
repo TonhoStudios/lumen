@@ -327,6 +327,10 @@ impl<'a> Parser<'a> {
             TokenKind::Of => Ok(BindingPattern::Ident("of".to_string())),
             TokenKind::Async => Ok(BindingPattern::Ident("async".to_string())),
             TokenKind::Yield => Ok(BindingPattern::Ident("yield".to_string())),
+            // `undefined` is a global property, not a keyword: `(function (w, undefined) {})`
+            // names a parameter after it. References still read the `undefined` value, which
+            // is what such a parameter holds when no argument is passed.
+            TokenKind::Undefined => Ok(BindingPattern::Ident("undefined".to_string())),
             TokenKind::LBracket => {
                 let mut elems = Vec::new();
                 while !self.at_eof() && !matches!(self.peek(), TokenKind::RBracket) {
@@ -776,6 +780,7 @@ impl<'a> Parser<'a> {
                 | TokenKind::Of
                 | TokenKind::Async
                 | TokenKind::Yield
+                | TokenKind::Undefined
                 | TokenKind::LBracket
                 | TokenKind::LBrace => self.parse_binding_pattern()?,
                 _ => match token_as_ident(self.peek()) {
@@ -885,6 +890,7 @@ impl<'a> Parser<'a> {
             self.peek(),
             TokenKind::Let | TokenKind::Const | TokenKind::Var
         );
+        let is_var_decl = matches!(self.peek(), TokenKind::Var);
         if has_decl {
             self.advance();
         }
@@ -910,6 +916,36 @@ impl<'a> Parser<'a> {
                         body: Box::new(Stmt::Block(vec![bind, *body])),
                     });
                 }
+                // `var x` and a bare `x` name a variable outside the loop: each value goes
+                // through a per-iteration binding and is then assigned to it, so it keeps the
+                // last value after the loop (`for (var k in o); use(k)`).
+                let (pattern, body) = match pattern {
+                    pattern if is_var_decl => {
+                        let hidden = "__lumen_for_value".to_string();
+                        let assign = Stmt::VarDecl {
+                            pattern,
+                            init: Some(Expr::Ident(hidden.clone())),
+                            is_var: true,
+                        };
+                        (
+                            BindingPattern::Ident(hidden),
+                            Box::new(Stmt::Block(vec![assign, *body])),
+                        )
+                    }
+                    BindingPattern::Ident(name) if !has_decl => {
+                        let hidden = "__lumen_for_value".to_string();
+                        let assign = Stmt::Expr(Expr::Assign {
+                            target: AssignTarget::Ident(name),
+                            op: AssignOp::Assign,
+                            value: Box::new(Expr::Ident(hidden.clone())),
+                        });
+                        (
+                            BindingPattern::Ident(hidden),
+                            Box::new(Stmt::Block(vec![assign, *body])),
+                        )
+                    }
+                    pattern => (pattern, body),
+                };
                 return Ok(if is_in {
                     Stmt::ForIn {
                         pattern,

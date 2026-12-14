@@ -709,7 +709,7 @@ impl<'a> Lexer<'a> {
             } else if b >= 0x80 {
                 let ch = self.src[self.pos..].chars().next().unwrap_or('\0');
                 // ID_Continue beyond ASCII, plus ZWNJ/ZWJ.
-                if ch.is_alphanumeric() || matches!(ch, '\u{200c}' | '\u{200d}') {
+                if crate::ident_chars::is_id_continue(ch) {
                     out.push(ch);
                     self.pos += ch.len_utf8();
                 } else {

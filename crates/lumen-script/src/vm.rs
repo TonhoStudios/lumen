@@ -9794,6 +9794,46 @@ impl ScriptContext {
                     )?;
                     return Ok((res, None));
                 }
+                // An accessor on the prototype or the object that returns the method (zod
+                // installs lazily bound methods as getters on the class prototype).
+                if let Some(stored) = host_property
+                    .as_ref()
+                    .or(own_property)
+                    .filter(|value| accessors::accessor_parts(value).is_some())
+                    .cloned()
+                {
+                    let receiver = ScriptValue::Object(pairs);
+                    let value = self.resolve_accessor_read(
+                        doc,
+                        &receiver,
+                        stored,
+                        fuel,
+                        call_depth,
+                        event_state.as_deref_mut(),
+                    )?;
+                    if let ScriptValue::Function(fn_id) = value {
+                        let res = self.call_user_fn_with_this(
+                            doc,
+                            fn_id,
+                            args,
+                            Some(receiver),
+                            fuel,
+                            call_depth,
+                            event_state,
+                        )?;
+                        return Ok((res, None));
+                    }
+                    return Err(EvalAbort::Lumen(record(
+                        ErrorTier::Medium,
+                        Subsystem::Script,
+                        "SCRIPT_TYPE_ERROR",
+                        format!(
+                            "method '{method}' is not a function (its getter returned {}) {}",
+                            value.type_of(),
+                            self.describe_origin()
+                        ),
+                    )));
+                }
                 if host_property.is_none() && own_property.is_none() {
                     if let ScriptValue::Function(fn_id) = self.object_prototype_member(method) {
                         let res = self.call_user_fn_with_this(

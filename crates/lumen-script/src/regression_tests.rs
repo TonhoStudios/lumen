@@ -1087,3 +1087,46 @@ fn object_create_links_to_data_prototypes() {
         text("ID+TAG+ANY,2,hi c,7,hi c,true,true,false,false,true,true,true,7,0,true,false,true,TAG,{\"n\":\"c\"},n/greet/later")
     );
 }
+
+#[test]
+fn for_in_and_of_var_and_bare_targets_outlive_the_loop() {
+    // GTM's plain-object test: `for (var b in a); return b === void 0 || own(a, b)`.
+    let value = run("var p = { q: 1 }, o = Object.create(p); o.self = 1; \
+        var k = []; for (var x in o) k.push(x); \
+        function last(a) { for (var b in a); return b; } \
+        var y = 'before'; for (y of [1, 2, 3]) {} \
+        var z = 'outer'; for (let z of [9]) {} \
+        var fns = []; for (let w of [1, 2]) fns.push(function () { return w; }); \
+        var n = 0; for (var v in { a: 1, b: 2 }) { if (v === 'a') continue; n++; } \
+        [k.join(), last(o), last({}), y, z, fns[0]() + fns[1](), n, v].join('|');");
+    assert_eq!(value, text("self,q|q||3|outer|3|1|b"));
+}
+
+#[test]
+fn identifiers_may_continue_with_combining_marks() {
+    // Devanagari nukta (U+093C) and a Latin combining acute (U+0301) inside identifiers.
+    let value = run("var क़ = 1, cafe\u{0301} = 2, a\u{203F}b = 3; क़ + cafe\u{0301} + a\u{203F}b;");
+    assert_eq!(value, ScriptValue::Number(6.0));
+}
+
+#[test]
+fn undefined_may_name_a_parameter_or_variable() {
+    let value = run("var r = (function (w, d, undefined) { var x; return typeof undefined + (x === undefined); })(1, 2); \
+        function f() { var undefined; return undefined; } r + typeof f();");
+    assert_eq!(value, text("undefinedtrueundefined"));
+}
+
+#[test]
+fn prototype_accessors_may_return_the_method_called() {
+    // Zod 4 installs methods as getters on the class prototype that bind and cache them.
+    let value = run("function S(n) { this.n = n; } \
+        function install(proto, methods) { for (var k in methods) (function (k, fn) { \
+            Object.defineProperty(proto, k, { configurable: true, get: function () { \
+                var b = fn.bind(this); Object.defineProperty(this, k, { value: b, writable: true }); return b; } }); \
+        })(k, methods[k]); } \
+        install(S.prototype, { optional: function () { return 'opt:' + this.n; } }); \
+        class C { constructor(n) { this.n = n; } } \
+        install(C.prototype, { optional: function () { return 'c:' + this.n; } }); \
+        var s = new S(1), c = new C(2); [s.optional(), s.optional(), c.optional(), c.optional()].join();");
+    assert_eq!(value, text("opt:1,opt:1,c:2,c:2"));
+}

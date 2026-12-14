@@ -14,6 +14,7 @@ mod date;
 mod dom_api;
 #[cfg(test)]
 mod gc_tests;
+mod ident_chars;
 pub mod identity;
 mod lexer;
 #[cfg(test)]
