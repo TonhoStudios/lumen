@@ -286,6 +286,45 @@ pub(crate) fn make_classlist_object(node_id: NodeId) -> ScriptValue {
     ])
 }
 
+/// How `console.log` shows a value: an error object as `Name: message` (with its stack when it
+/// has one), everything else as its string form.
+fn console_text(ctx: &ScriptContext, value: &ScriptValue) -> String {
+    let field = |key: &str| -> Option<ScriptValue> {
+        if let Some(props) = ctx.object_properties(value) {
+            if host_object_tag(props) == Some("instance") {
+                let id = host_usize_field(props, "__lumen_instance_id")?;
+                return Some(ctx.instance_property(id, key))
+                    .filter(|v| !matches!(v, ScriptValue::Undefined));
+            }
+            return props
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone());
+        }
+        None
+    };
+    match field("message") {
+        Some(message) => {
+            let name = field("name").map_or_else(|| "Error".to_string(), |n| n.to_js_string());
+            let mut text = format!("{name}: {}", message.to_js_string());
+            if let Some(stack) = field("stack").map(|s| s.to_js_string()) {
+                if !stack.is_empty() && stack != text {
+                    text.push_str(&format!(" [stack: {}]", truncate_console(&stack, 400)));
+                }
+            }
+            text
+        }
+        None => value.to_js_string(),
+    }
+}
+
+fn truncate_console(text: &str, max: usize) -> &str {
+    match text.char_indices().nth(max) {
+        Some((cut, _)) => &text[..cut],
+        None => text,
+    }
+}
+
 /// `relList` of `<link>`, `<a>`, `<area>` and `<form>`: a DOMTokenList over `rel`.
 fn make_rel_list_object(node_id: NodeId) -> ScriptValue {
     ScriptValue::Object(vec![
@@ -2612,10 +2651,10 @@ pub(crate) fn call_host_object_method(
             }
         }
         "console" => {
-            if matches!(method, "log" | "warn" | "error" | "info") {
+            if matches!(method, "log" | "warn" | "error" | "info" | "debug") {
                 let line = args
                     .iter()
-                    .map(ScriptValue::to_js_string)
+                    .map(|value| console_text(ctx, value))
                     .collect::<Vec<_>>()
                     .join(" ");
                 ctx.push_console_log(line)?;

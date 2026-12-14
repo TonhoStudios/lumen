@@ -77,4 +77,7 @@ fn probe_eval() {
     let mut doc = lumen_dom::Document::new(limits);
     let mut ctx = crate::ScriptContext::new(limits);
     println!("RESULT {:?}", ctx.eval_script(&mut doc, &src));
+    for line in ctx.console_logs() {
+        println!("CONSOLE {line}");
+    }
 }
