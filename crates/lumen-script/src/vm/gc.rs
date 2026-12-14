@@ -357,6 +357,10 @@ impl ScriptContext {
             cookies,
             cookie_bridge: _,
             active_super_class,
+            constructing_classes,
+            pending_new_target,
+            generator_buffers,
+            user_fn_names: _,
             local_storage,
             session_storage,
             console_logs,
@@ -396,8 +400,16 @@ impl ScriptContext {
             script_names: _,
             next_script_name: _,
             current_script: _,
+            current_script_element: _,
+            started_scripts: _,
+            pending_scripts,
+            running_inserted_scripts: _,
+            inserted_script_count: _,
+            inserted_script_limit_logged: _,
+            inserted_script_errors: _,
             function_properties: _,
             function_getters: _,
+            function_setters: _,
             function_parents: _,
             accessors_defined: _,
             reported_dom_members: _,
@@ -527,6 +539,14 @@ impl ScriptContext {
             }
         }
         marker.function(active_super_class.unwrap_or(usize::MAX));
+        marker.functions(constructing_classes.iter().copied());
+        marker.functions(*pending_new_target);
+        for buffer in generator_buffers {
+            marker.values(buffer);
+        }
+        for node in pending_scripts {
+            marker.node(*node);
+        }
         marker.add(console_logs.iter().map(|line| line.len() + 16).sum());
         for (name, constructor) in custom_elements {
             marker.add(name.len() + 64);
@@ -733,6 +753,7 @@ impl ScriptContext {
                 marker.add(48 + class.name.len());
                 marker.functions(class.super_class);
                 marker.functions(class.constructor);
+                marker.functions(class.field_init);
                 for (name, method) in &class.methods {
                     marker.add(name.len() + 16);
                     marker.function(*method);
@@ -764,6 +785,12 @@ impl ScriptContext {
                 marker.function(*getter);
             }
         }
+        if let Some(setters) = self.function_setters.get(&id) {
+            for (name, setter) in setters {
+                marker.add(name.len() + 32);
+                marker.function(*setter);
+            }
+        }
         if let Some(parent) = self.fn_prototype_parents.get(&id) {
             marker.function(*parent);
         }
@@ -792,6 +819,8 @@ impl ScriptContext {
             self.function_properties.remove(&id);
             self.fn_prototypes.remove(&id);
             self.function_getters.remove(&id);
+            self.function_setters.remove(&id);
+            self.user_fn_names.remove(&id);
             self.fn_prototype_parents.remove(&id);
             self.fn_prototype_aliases.remove(&id);
             self.function_parents.remove(&id);

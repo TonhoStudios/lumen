@@ -422,11 +422,12 @@ fn reftest_12_limit_stress_10k_nodes_and_deep_nesting() {
         .any(|w| w.code == LimitKind::DomNodes.as_str());
     assert!(nodes_has_warn);
 
-    // 3. Programmatic >300 depth document.
+    // 3. Programmatic document nested deeper than the depth limit.
+    let depth = options.limits.max_dom_depth + 64;
     let deep_html = format!(
         "<!DOCTYPE html><html><body style=\"margin:0;\">{}{}</body></html>",
-        "<div>".repeat(320),
-        "</div>".repeat(320)
+        "<div>".repeat(depth),
+        "</div>".repeat(depth)
     );
     let deep_out = render_verified_deterministic("12_programmatic_depth", &deep_html);
     let depth_has_warn = deep_out

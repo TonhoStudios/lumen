@@ -18,13 +18,15 @@ use lumen_image::decode_image;
 use lumen_ipc::{os_ipc_pair, HostToNet, IpcChannel, NetToHost, OsIpcChannel, OsIpcPair};
 use lumen_layout::{LayoutImage, LayoutInteractionState, ViewportScroll};
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
+use lumen_net::identity::{fetch_metadata_headers, fetch_site, FetchDestination};
 use lumen_net::{
     requires_cors_preflight, validate_cors_access, validate_cors_preflight, CancellationToken,
     CookieJar, HttpCache, HttpClient, HttpMethod, HttpRequestOptions, HttpResponse, ParsedUrl,
     UrlScheme,
 };
 use lumen_script::{
-    CookieReadFn, CookieWriteFn, FetchResolver, ScriptFetchRequest, ScriptFetchResponse,
+    CookieReadFn, CookieWriteFn, FetchResolver, ScriptFetchKind, ScriptFetchRequest,
+    ScriptFetchResponse,
 };
 
 use crate::{location_href_for_url, origin_for_url, RenderOptions, RenderOutput};
@@ -146,7 +148,11 @@ pub(crate) fn load_assets_for_parsed_url_with_cookies(
         }
         UrlScheme::Http | UrlScheme::Https => {
             let req_id = allocate_request_id(next_request_id);
-            let mut req_headers = Vec::new();
+            let mut req_headers = fetch_metadata_headers(
+                FetchDestination::Document,
+                fetch_site(request.initiator.as_deref(), &url.origin_string()),
+                request.initiator.is_none(),
+            );
             let now_ms = now_epoch_ms();
             if let Some(jar_arc) = cookie_jar {
                 if let Ok(jar) = jar_arc.lock() {
@@ -363,17 +369,6 @@ fn now_epoch_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
-
-/// Executes an HTTP/HTTPS fetch across `HostToNet` / `NetToHost` OS IPC framing, preserving
-/// cancellation propagation and per-chunk frame size bounds.
-pub(crate) fn fetch_url_via_ipc(
-    request_id: u64,
-    url: &ParsedUrl,
-    cancel: Option<&CancellationToken>,
-    limits: &ResourceLimits,
-) -> Result<HttpResponse, LumenError> {
-    fetch_request_via_ipc(request_id, url, HttpMethod::Get, &[], None, cancel, limits)
 }
 
 /// Executes a general HTTP/HTTPS request (`GET`, `POST`, `PUT`, `DELETE`, `OPTIONS`, `HEAD`,
@@ -658,6 +653,8 @@ pub(crate) fn build_fetch_resolver(
     let req_seq = Arc::new(AtomicU64::new(10_000));
     Arc::new(move |doc_origin: &str, req: &ScriptFetchRequest| {
         crate::sandbox::enforce_sandbox_network_access("script fetch() network request")?;
+        // A script element's request is no-cors: no preflight, no CORS check of the response.
+        let is_script = req.kind == ScriptFetchKind::Script;
         let trimmed = req.url.trim();
         let base_parsed = if has_http_scheme(&base_url_str) {
             Some(ParsedUrl::parse(&base_url_str, &limits)?)
@@ -705,7 +702,9 @@ pub(crate) fn build_fetch_resolver(
                 .ok()
                 .and_then(|cache| cache.lookup_fresh(target.as_str(), now_ms).cloned());
             if let Some(cached_resp) = cached_opt {
-                validate_cors_access(effective_origin, &cached_resp)?;
+                if !is_script {
+                    validate_cors_access(effective_origin, &cached_resp)?;
+                }
                 return Ok(ScriptFetchResponse {
                     status: cached_resp.status,
                     headers: cached_resp.headers,
@@ -717,7 +716,7 @@ pub(crate) fn build_fetch_resolver(
         let target_origin = target.origin_string();
         let cross_origin = target_origin != effective_origin;
 
-        if cross_origin && requires_cors_preflight(method, &req.headers) {
+        if !is_script && cross_origin && requires_cors_preflight(method, &req.headers) {
             let preflight_id = req_seq.fetch_add(1, Ordering::Relaxed);
             let mut preflight_headers = vec![
                 ("Origin".to_string(), effective_origin.to_string()),
@@ -752,6 +751,18 @@ pub(crate) fn build_fetch_resolver(
         }
 
         let mut outgoing_headers = req.headers.clone();
+        add_missing_headers(
+            &mut outgoing_headers,
+            fetch_metadata_headers(
+                if is_script {
+                    FetchDestination::Script
+                } else {
+                    FetchDestination::Empty
+                },
+                fetch_site(Some(effective_origin), &target_origin),
+                false,
+            ),
+        );
         if is_cacheable_get
             && !outgoing_headers
                 .iter()
@@ -773,7 +784,8 @@ pub(crate) fn build_fetch_resolver(
                 }
             }
         }
-        if (cross_origin || method != HttpMethod::Get)
+        if !is_script
+            && (cross_origin || method != HttpMethod::Get)
             && !outgoing_headers
                 .iter()
                 .any(|(k, _)| k.eq_ignore_ascii_case("origin"))
@@ -801,7 +813,9 @@ pub(crate) fn build_fetch_resolver(
             }
         }
 
-        validate_cors_access(effective_origin, &resp)?;
+        if !is_script {
+            validate_cors_access(effective_origin, &resp)?;
+        }
 
         if let Ok(mut jar) = cookie_jar.lock() {
             for (name, value) in &resp.headers {
@@ -860,6 +874,26 @@ fn collect_font_face_srcs(
     srcs
 }
 
+/// Fetch Metadata destination of a subresource loaded for `subsystem`.
+fn subresource_destination(subsystem: Subsystem) -> FetchDestination {
+    match subsystem {
+        Subsystem::Css => FetchDestination::Style,
+        Subsystem::Script => FetchDestination::Script,
+        Subsystem::Font => FetchDestination::Font,
+        Subsystem::Image => FetchDestination::Image,
+        _ => FetchDestination::Empty,
+    }
+}
+
+/// Appends each header of `defaults` whose name `headers` does not contain yet.
+fn add_missing_headers(headers: &mut Vec<(String, String)>, defaults: Vec<(String, String)>) {
+    for (name, value) in defaults {
+        if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(&name)) {
+            headers.push((name, value));
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fetch_limited_network_bytes(
     base_url: &ParsedUrl,
@@ -887,9 +921,15 @@ fn fetch_limited_network_bytes(
         return Ok(None);
     }
     let req_id = allocate_request_id(next_request_id);
-    let mut req_headers = Vec::new();
+    let base_origin = base_url.origin_string();
+    let target_origin = target.origin_string();
+    let mut req_headers = fetch_metadata_headers(
+        subresource_destination(subsystem),
+        fetch_site(Some(&base_origin), &target_origin),
+        false,
+    );
     let now_ms = now_epoch_ms();
-    let is_cross_site = target.origin_string() != base_url.origin_string();
+    let is_cross_site = target_origin != base_origin;
     if let Some(jar_arc) = cookie_jar {
         if let Ok(jar) = jar_arc.lock() {
             if let Some(cookie_hdr) = jar.request_cookie_header(&target, is_cross_site, now_ms) {
@@ -897,19 +937,15 @@ fn fetch_limited_network_bytes(
             }
         }
     }
-    let res = if req_headers.is_empty() {
-        fetch_url_via_ipc(req_id, &target, Some(cancel), &options.limits)
-    } else {
-        fetch_request_via_ipc(
-            req_id,
-            &target,
-            HttpMethod::Get,
-            &req_headers,
-            None,
-            Some(cancel),
-            &options.limits,
-        )
-    };
+    let res = fetch_request_via_ipc(
+        req_id,
+        &target,
+        HttpMethod::Get,
+        &req_headers,
+        None,
+        Some(cancel),
+        &options.limits,
+    );
     match res {
         Ok(resp) => {
             if let Some(jar_arc) = cookie_jar {
@@ -979,7 +1015,20 @@ fn read_limited_local_bytes(
             return Ok(None);
         };
         let req_id = allocate_request_id(next_request_id);
-        return match fetch_url_via_ipc(req_id, &target, Some(cancel), &options.limits) {
+        let req_headers = fetch_metadata_headers(
+            subresource_destination(subsystem),
+            fetch_site(Some("null"), &target.origin_string()),
+            false,
+        );
+        return match fetch_request_via_ipc(
+            req_id,
+            &target,
+            HttpMethod::Get,
+            &req_headers,
+            None,
+            Some(cancel),
+            &options.limits,
+        ) {
             Ok(resp) if (200..300).contains(&resp.status) => {
                 if let Err(violation) = check_limit(limit_kind, resp.body.len(), max_bytes) {
                     warnings.push(record(
@@ -1116,6 +1165,23 @@ fn load_network_subresources(
                 violation.to_string(),
             ));
             break;
+        }
+        if crate::data_url::is_data_url(&src) {
+            match crate::data_url::decode_data_url(
+                &src,
+                Subsystem::Script,
+                LimitKind::ScriptBytes,
+                options.limits.max_script_bytes,
+            ) {
+                Ok(bytes) => {
+                    loaded
+                        .external_scripts
+                        .insert(src, decode_utf8_html(&bytes));
+                    script_count += 1;
+                }
+                Err(err) => loaded.warnings.push(err),
+            }
+            continue;
         }
         if !consume_subresource_slot(
             &mut subresource_count,
@@ -1334,6 +1400,23 @@ fn load_local_subresources(
                 violation.to_string(),
             ));
             break;
+        }
+        if crate::data_url::is_data_url(&src) {
+            match crate::data_url::decode_data_url(
+                &src,
+                Subsystem::Script,
+                LimitKind::ScriptBytes,
+                options.limits.max_script_bytes,
+            ) {
+                Ok(bytes) => {
+                    loaded
+                        .external_scripts
+                        .insert(src, decode_utf8_html(&bytes));
+                    script_count += 1;
+                }
+                Err(err) => loaded.warnings.push(err),
+            }
+            continue;
         }
         if !consume_subresource_slot(
             &mut subresource_count,

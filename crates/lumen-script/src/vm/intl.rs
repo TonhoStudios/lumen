@@ -18,6 +18,32 @@ pub(super) enum IntlKind {
 
 /// Builds a formatter from the constructor's options (`options` are the own properties of its
 /// second argument).
+/// `supportedLocalesOf(locales)`: Lumen formats in English, so the English locales asked for.
+pub(super) fn supported_locales_of(locales: Option<&ScriptValue>) -> ScriptValue {
+    let requested = match locales {
+        Some(ScriptValue::String(locale)) => vec![locale.clone()],
+        Some(ScriptValue::Array(list)) => list
+            .snapshot()
+            .iter()
+            .map(ScriptValue::to_js_string)
+            .collect(),
+        _ => Vec::new(),
+    };
+    ScriptValue::Array(
+        requested
+            .into_iter()
+            .filter(|locale| {
+                locale
+                    .get(..2)
+                    .is_some_and(|lang| lang.eq_ignore_ascii_case("en"))
+                    && matches!(locale.as_bytes().get(2), None | Some(b'-' | b'_'))
+            })
+            .map(ScriptValue::String)
+            .collect::<Vec<_>>()
+            .into(),
+    )
+}
+
 pub(super) fn construct(kind: IntlKind, options: &[(String, ScriptValue)]) -> ScriptValue {
     let option = |name: &str| {
         options

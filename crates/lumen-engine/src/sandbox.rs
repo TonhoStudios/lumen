@@ -457,7 +457,10 @@ fn render_worker_display_list(
     for source in &stylesheet_sources {
         if let StylesheetSource::Inline(css_src) = source {
             match parse_stylesheet_with_media(css_src, &media, limits) {
-                Ok(sheet) => stylesheets.push(sheet),
+                Ok(mut sheet) => {
+                    warnings.append(&mut sheet.dropped_rules);
+                    stylesheets.push(sheet);
+                }
                 Err(err) => warnings.push(err),
             }
         }

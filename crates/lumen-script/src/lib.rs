@@ -14,12 +14,19 @@ mod date;
 mod dom_api;
 #[cfg(test)]
 mod gc_tests;
+pub mod identity;
 mod lexer;
+#[cfg(test)]
+mod modern_syntax_tests;
 mod object;
+#[cfg(test)]
+mod parse_probe;
 mod parser;
 mod regex_lite;
 #[cfg(test)]
 mod regression_tests;
+#[cfg(test)]
+mod runtime_builtins_tests;
 mod scope;
 mod vm;
 
@@ -30,7 +37,7 @@ use lumen_limits::ResourceLimits;
 pub use array::JsArray;
 pub use vm::{
     CookieReadFn, CookieWriteFn, FetchResolver, GcStats, ScriptContext, ScriptEvent,
-    ScriptEventKind, ScriptFetchRequest, ScriptFetchResponse, ScriptValue,
+    ScriptEventKind, ScriptFetchKind, ScriptFetchRequest, ScriptFetchResponse, ScriptValue,
 };
 
 /// Collects and executes all inline `<script>` elements in `doc` in document order under `limits`.

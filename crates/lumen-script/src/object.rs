@@ -74,3 +74,10 @@ fn record_limit(violation: LimitViolation) -> LumenError {
         violation.to_string(),
     )
 }
+
+/// Whether a property key is left out when scripts enumerate an object (`Object.keys`,
+/// `for...in`, spread, `JSON.stringify`): engine bookkeeping (`__lumen_*`) and private class
+/// members (`#name`), which Lumen stores as properties under their `#` name.
+pub(crate) fn is_hidden_key(key: &str) -> bool {
+    key.starts_with("__lumen_") || key.starts_with('#')
+}

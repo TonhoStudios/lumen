@@ -6290,14 +6290,19 @@ mod tests {
         assert_eq!(after.content.as_deref(), Some("]"));
         assert_eq!(after.color, ColorRgba::rgb(0x11, 0x22, 0x33));
 
-        // Exceed max_web_fonts (2 in strict_for_tests) fails closed with WEB_FONTS.
+        // Past max_web_fonts (2 in strict_for_tests) the extra @font-face is dropped with
+        // WEB_FONTS, and the other rules of the sheet still apply.
         let overflow_css = r#"
             @font-face { font-family: "A"; src: url("a.ttf"); }
             @font-face { font-family: "B"; src: url("b.ttf"); }
             @font-face { font-family: "C"; src: url("c.ttf"); }
+            p { color: red; }
         "#;
-        let err = parse_stylesheet(overflow_css, &limits).expect_err("must reject 3rd @font-face");
-        assert_eq!(err.code, "WEB_FONTS");
+        let sheet = parse_stylesheet(overflow_css, &limits).expect("sheet keeps two faces");
+        assert_eq!(sheet.font_faces.len(), 2);
+        assert_eq!(sheet.rules.len(), 1);
+        assert_eq!(sheet.dropped_rules.len(), 1);
+        assert_eq!(sheet.dropped_rules[0].code, "WEB_FONTS");
     }
 
     #[test]

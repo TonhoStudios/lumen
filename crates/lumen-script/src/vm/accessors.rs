@@ -153,7 +153,7 @@ impl ScriptContext {
         let visible = |pairs: &[(String, ScriptValue)]| -> Vec<(String, ScriptValue)> {
             pairs
                 .iter()
-                .filter(|(k, _)| !k.starts_with("__lumen_"))
+                .filter(|(k, _)| !crate::object::is_hidden_key(k))
                 .cloned()
                 .collect()
         };

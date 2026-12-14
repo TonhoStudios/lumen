@@ -13,8 +13,8 @@ pub use cascade::{
     compute_styles_with_state, evaluate_animation_progress, recompute_styles_for_state_change,
 };
 pub use parser::{
-    parse_css_color, parse_inline_declarations, parse_radial_gradient, parse_stylesheet,
-    parse_stylesheet_with_media,
+    is_known_property, parse_css_color, parse_inline_declarations, parse_radial_gradient,
+    parse_stylesheet, parse_stylesheet_with_media,
 };
 pub use selectors::{
     parse_selector, parse_selector_list, AttributeMatchOp, AttributeSelector, Combinator,

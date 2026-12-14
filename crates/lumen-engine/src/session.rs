@@ -1522,7 +1522,10 @@ impl NavigatorSession {
                 };
                 if let Some(css_src) = css_opt {
                     match parse_stylesheet_with_media(css_src, &media, &self.options.limits) {
-                        Ok(sheet) => sheets.push(sheet),
+                        Ok(mut sheet) => {
+                            css_warnings.append(&mut sheet.dropped_rules);
+                            sheets.push(sheet);
+                        }
                         Err(err) => css_warnings.push(err),
                     }
                 }

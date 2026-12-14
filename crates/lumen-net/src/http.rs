@@ -979,10 +979,17 @@ fn write_http_request<S: Write + TimeoutControl>(
         url.http_host_header()
     );
     if find_header(&opts.headers, "user-agent").is_none() {
-        head.push_str("User-Agent: Lumen/0.3.0\r\n");
+        let _ = write!(head, "User-Agent: {}\r\n", crate::identity::USER_AGENT);
     }
     if find_header(&opts.headers, "accept").is_none() {
         head.push_str("Accept: */*\r\n");
+    }
+    if find_header(&opts.headers, "accept-language").is_none() {
+        let _ = write!(
+            head,
+            "Accept-Language: {}\r\n",
+            crate::identity::ACCEPT_LANGUAGE
+        );
     }
     if find_header(&opts.headers, "accept-encoding").is_none() {
         head.push_str("Accept-Encoding: gzip, deflate\r\n");

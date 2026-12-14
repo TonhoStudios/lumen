@@ -6,6 +6,7 @@ pub mod cache;
 mod connect;
 pub mod cookies;
 pub mod http;
+pub mod identity;
 pub mod tls;
 pub mod url;
 

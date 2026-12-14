@@ -678,6 +678,17 @@ pub(crate) fn get_element_property(
         "id" => Ok(ScriptValue::String(
             doc.get_attribute(node_id, "id").unwrap_or("").to_string(),
         )),
+        // Reflected string attributes that read as "" when absent.
+        "lang" | "dir" | "title"
+            if matches!(
+                doc.node(node_id).map(|n| &n.kind),
+                Some(NodeKind::Element(_))
+            ) =>
+        {
+            Ok(ScriptValue::String(
+                doc.get_attribute(node_id, prop).unwrap_or("").to_string(),
+            ))
+        }
         "src"
             if matches!(
                 doc.tag_name(node_id),
@@ -1489,7 +1500,65 @@ pub(crate) fn call_element_method(
             Ok(ScriptValue::Element(*old_child))
         }
         "dispatchEvent" => Ok(ScriptValue::Bool(true)),
-        "focus" | "blur" | "click" | "scrollIntoView" => Ok(ScriptValue::Undefined),
+        "focus" | "blur" | "click" | "scrollIntoView" | "scroll" | "scrollTo" | "scrollBy" => {
+            Ok(ScriptValue::Undefined)
+        }
+        // `append`, `prepend` and `replaceChildren` take nodes and strings (as text nodes).
+        "append" | "prepend" | "replaceChildren" => {
+            if method == "replaceChildren" {
+                for child in doc.children(node_id) {
+                    call_element_method(
+                        ctx,
+                        doc,
+                        node_id,
+                        "removeChild",
+                        vec![ScriptValue::Element(child)],
+                    )?;
+                }
+            }
+            let reference = if method == "prepend" {
+                doc.children(node_id).first().copied()
+            } else {
+                None
+            };
+            for arg in args {
+                let child = match arg {
+                    ScriptValue::Element(child) => child,
+                    other => doc.create_text(&other.to_js_string())?,
+                };
+                let call_args = vec![
+                    ScriptValue::Element(child),
+                    reference.map_or(ScriptValue::Null, ScriptValue::Element),
+                ];
+                call_element_method(ctx, doc, node_id, "insertBefore", call_args)?;
+            }
+            Ok(ScriptValue::Undefined)
+        }
+        "toggleAttribute" => {
+            let Some(name) = args.first().map(ScriptValue::to_js_string) else {
+                return Ok(ScriptValue::Bool(false));
+            };
+            let present = doc.get_attribute(node_id, &name).is_some();
+            let wanted = match args.get(1) {
+                None | Some(ScriptValue::Undefined) => !present,
+                Some(force) => force.is_truthy(),
+            };
+            if wanted != present {
+                let (method, call_args) = if wanted {
+                    (
+                        "setAttribute",
+                        vec![
+                            ScriptValue::String(name),
+                            ScriptValue::String(String::new()),
+                        ],
+                    )
+                } else {
+                    ("removeAttribute", vec![ScriptValue::String(name)])
+                };
+                call_element_method(ctx, doc, node_id, method, call_args)?;
+            }
+            Ok(ScriptValue::Bool(wanted))
+        }
         "matches" | "webkitMatchesSelector" | "msMatchesSelector" | "closest" => {
             let source = args
                 .first()
@@ -1752,7 +1821,11 @@ pub(crate) fn get_host_object_property(
                     .next()
                     .map_or(ScriptValue::Null, ScriptValue::Element),
             )),
-            "currentScript" => Ok(Some(ScriptValue::Null)),
+            "currentScript" => Ok(Some(
+                ctx.current_script_element()
+                    .filter(|_| !is_inert_document(pairs))
+                    .map_or(ScriptValue::Null, ScriptValue::Element),
+            )),
             "implementation" => Ok(Some(ScriptValue::Object(vec![(
                 TAG_KEY.to_string(),
                 ScriptValue::String("dom_implementation".to_string()),
@@ -1804,7 +1877,8 @@ pub(crate) fn get_host_object_property(
             if prop == "@@iterator" {
                 Ok(Some(ScriptValue::Function(ctx.host_fn_ids().make_iterator)))
             } else {
-                Ok(None)
+                // What scripts put on `Iterator.prototype` (iterator helper polyfills).
+                Ok(ctx.fn_prototype_raw_property(ctx.host_fn_ids().iterator, prop))
             }
         }
         "abort_controller" => {
@@ -2585,6 +2659,15 @@ pub(crate) fn call_host_object_method(
                     ctx.charge_array_bytes(&vals)?;
                     Ok(Some(ScriptValue::Array(JsArray::from(vals))))
                 }
+                "entries" => {
+                    let entries: Vec<ScriptValue> = ctx
+                        .set_values(set_id)
+                        .into_iter()
+                        .map(|v| ScriptValue::Array(JsArray::from(vec![v.clone(), v])))
+                        .collect();
+                    ctx.charge_array_bytes(&entries)?;
+                    Ok(Some(ScriptValue::Array(JsArray::from(entries))))
+                }
                 _ => Ok(None),
             }
         }
@@ -2624,6 +2707,14 @@ pub(crate) const ELEMENT_PROTOTYPE_METHODS: &[&str] = &[
     "click",
     "matches",
     "closest",
+    "append",
+    "prepend",
+    "replaceChildren",
+    "toggleAttribute",
+    "scroll",
+    "scrollTo",
+    "scrollBy",
+    "scrollIntoView",
 ];
 
 /// Document methods that can be read as function values from `Document.prototype`.
@@ -2682,6 +2773,14 @@ pub(crate) fn call_document_method(
                 .collect();
             ctx.charge_array_bytes(&arr)?;
             Ok(ScriptValue::Array(JsArray::from(arr)))
+        }
+        "write" | "writeln" => {
+            let mut html: String = args.iter().map(ScriptValue::to_js_string).collect();
+            if method == "writeln" {
+                html.push('\n');
+            }
+            document_write(ctx, doc, &html)?;
+            Ok(ScriptValue::Undefined)
         }
         "createElement" => {
             let tag = args
@@ -3700,7 +3799,7 @@ fn stringify_json_object(
     out.push('{');
     let mut wrote = false;
     for (key, value) in fields {
-        if key.starts_with("__lumen_")
+        if crate::object::is_hidden_key(key)
             || matches!(value, ScriptValue::Undefined | ScriptValue::Function(_))
         {
             continue;
@@ -5026,6 +5125,69 @@ fn serialize_inner_html(
     }
 
     Ok(out)
+}
+
+/// `document.write(html)` while the document's scripts run: the markup goes right after the
+/// running `<script>` (or at the end of `<body>`). Scripts written this way are recreated as
+/// new elements, so they run as inserted scripts once the writing script returns; the rest of
+/// the markup is inserted as `innerHTML` would parse it.
+fn document_write(
+    ctx: &mut ScriptContext,
+    doc: &mut Document,
+    html: &str,
+) -> Result<(), LumenError> {
+    if html.trim().is_empty() {
+        return Ok(());
+    }
+    let (parent, before) = match ctx.current_script_element() {
+        Some(script) => match doc.node(script) {
+            Some(node) if node.parent.is_some() => (node.parent, node.next_sibling),
+            _ => (None, None),
+        },
+        None => (None, None),
+    };
+    let Some(parent) = parent.or_else(|| doc.elements_by_tag_name("body").into_iter().next())
+    else {
+        return Ok(());
+    };
+    let wrapped = format!("<!DOCTYPE html><html><body>{html}</body></html>");
+    let parsed = lumen_html::parse_html(&wrapped, ctx.limits())?;
+    let frag_doc = &parsed.document;
+    let mut added = Vec::new();
+    // The markup without its scripts, parsed as `innerHTML` does.
+    let holder = doc.create_element("div", &[])?;
+    set_element_inner_html(ctx, doc, holder, html)?;
+    for node in doc.children(holder) {
+        doc.insert_before(parent, node, before)?;
+        added.push(node);
+    }
+    for written in frag_doc.elements_by_tag_name("script") {
+        let attrs = element_attributes(frag_doc, written);
+        let attr_refs: Vec<(&str, &str)> = attrs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let script = doc.create_element("script", &attr_refs)?;
+        let code = frag_doc.text_content(written);
+        if !code.is_empty() {
+            let text = doc.create_text(&code)?;
+            doc.insert_before(script, text, None)?;
+        }
+        doc.insert_before(parent, script, before)?;
+        added.push(script);
+    }
+    if !added.is_empty() {
+        ctx.mark_dom_mutated();
+        ctx.record_mutation(
+            doc,
+            parent,
+            MutationKind::ChildList {
+                added_nodes: added,
+                removed_nodes: Vec::new(),
+            },
+        )?;
+    }
+    Ok(())
 }
 
 fn set_element_inner_html(

@@ -2,6 +2,16 @@
 
 ## New features
 
+- Modern classes: fields, `static` methods, fields and blocks, `get`/`set` accessors, computed member names, private fields and methods (`#x`, `#x in obj`) and `new.target`. Before, any of these stopped the whole script with a syntax error, which broke the main bundles of GitHub, Discord and YouTube.
+- Generator functions (`function*`, `*method()`, `yield`, `yield*`) and `for await...of`. Generators run to completion when called and give their values through an iterator (`next()`, `for...of`, spread, `Array.from`); before, calling one returned `undefined`. Objects that define `[Symbol.iterator]()` can now be iterated, spread and passed to `Array.from`.
+- `crypto.getRandomValues`, `crypto.randomUUID`, `BigInt` (approximated by Number, exact up to 2^53), `document.currentScript` while a `<script>` runs, `Set.prototype.entries` and the `Iterator` global, whose prototype iterators share.
+- `<script src="data:...">` runs: the script is decoded from the URL (base64 or percent-encoded) instead of being refused. WhatsApp Web loads its first scripts this way.
+- Scripts that a page inserts (`document.head.appendChild(script)`) run: once, after the script that inserted them, with `document.currentScript` set, followed by the element's `onload` handler and `load` listeners (`error` when the source cannot be loaded). Cross-origin sources are fetched as scripts, without CORS checks. Bundles load their chunks this way.
+- `MessageChannel` delivers messages: `port.postMessage(data)` runs the other port's `onmessage` and `message` listeners as a task. React's scheduler depends on it, so React applications can now render.
+- `document.write`/`writeln` while scripts run: the markup goes after the running script, and written `<script>` elements run as inserted scripts (DuckDuckGo loads its locale polyfill this way). Also the `DocumentType` interface, the global `addEventListener`/`removeEventListener`, `CSS.supports`, the `lang`, `dir` and `title` properties of elements, and `scrollTo`/`scrollBy` on elements.
+- Static setters (`static set x(v)`, also inherited, and `Object.defineProperty(F, k, { set })`), BigInt literals (`10n`, approximated by Number), computed keys in destructuring (`{ [k]: v } = obj`), `append`, `prepend`, `replaceChildren`, `toggleAttribute`, `Element.scroll` and `Intl.NumberFormat.supportedLocalesOf`/`Intl.DateTimeFormat.supportedLocalesOf`.
+- `lumen-cli render --settle <ms>` runs the page's timers for that much virtual time before capturing, to see pages that build themselves after loading.
+- Function parameters with defaults, destructuring patterns and rest (`...args`), also in arrows and methods, and destructuring assignment (`[a, b] = [b, a]`, `({ x: y, ...rest } = obj)`). Before, defaults were ignored, a rest parameter got only one argument, and arrows with destructured parameters were syntax errors.
 - Scripts can use `document.createTreeWalker`, `document.createNodeIterator`, `document.implementation`, `document.head`, `document.dispatchEvent`, and standard document metadata properties (`readyState`, `visibilityState`, `defaultView`, `location`, `nodeType`, `nodeName`).
 - Elements expose `cloneNode`, `querySelector`/`querySelectorAll`, `getElementsByTagName`/`getElementsByClassName`, `matches`, `closest`, `replaceChild`, `getRootNode`, `attachShadow`, `dispatchEvent`, `template.content`, `ownerDocument`, and sibling/child traversal properties.
 - Added global JavaScript built-ins: `Number` (`MAX_SAFE_INTEGER`, `MIN_SAFE_INTEGER`, `isFinite`, `isNaN`, `isInteger`, `isSafeInteger`, `parseInt`, `parseFloat`), `encodeURI`/`decodeURI`, `encodeURIComponent`/`decodeURIComponent`, `atob`/`btoa`, `String.fromCharCode`/`fromCodePoint`, `Math.random` and extended `Math` methods, `MessageChannel`, `DOMParser`, `DataView`, and standard DOM event constructors (`MouseEvent`, `KeyboardEvent`, `PointerEvent`, etc.).
@@ -13,6 +23,7 @@
 
 ## Improvements
 
+- Sites now recognize Lumen as a modern browser. Requests send a Chromium-compatible `User-Agent` for Windows or Linux that ends in `Lumen/0.16`, `Accept-Language`, and the Fetch Metadata headers (`Sec-Fetch-Dest`, `Sec-Fetch-Mode`, `Sec-Fetch-Site`) browsers send, with an `Accept` value suited to each kind of request. Scripts read the same string in `navigator.userAgent`, and `navigator` gains `appVersion`, `appName`, `appCodeName`, `product`, `productSub`, `vendor` and `vendorSub`; `navigator.platform` is `Linux x86_64` on Linux. Before, requests said `Lumen/0.3.0`: WhatsApp Web answered "Browser not supported" (and `400` to a Chromium identity without Fetch Metadata), and Google served its legacy page in ISO-8859-1, so accented letters were broken.
 - `lumen-cli render` prints each warning instead of only their count.
 - JavaScript warnings identify the failing document script and include more detail when a method or function call fails.
 - When a page's external script could not be loaded, the error log now notes that the script was skipped and did not run.
@@ -24,9 +35,13 @@
 - Large script bundles run about four times faster: arrays are no longer copied on every assignment and call.
 - Regular expressions whose work grows with the square of the input, such as Polymer's `/([^\s]+?)\(([\s\S]*)\)/` on a string without a match, now finish on inputs of a few thousand characters. Patterns with catastrophic backtracking still stop at the match budget, and that error now names the pattern, the input size and where the script was.
 - "Method not found" errors and DOM methods called on the wrong kind of object now say where the call happened and what the receiver was (for example `null`).
+- The browsing profile has desktop-sized budgets: 512 external scripts of up to 64 MiB, 2,048 subresources, 1,024 images, 1,024 selectors and 16,384 declarations per rule, 256 keyframe stops, 512 web fonts, at least ten times the layout, display and glyph budgets, 20 redirects, 64 KiB URLs and more. Discord no longer stops after its 32nd script.
 
 ## Fixes
 
+- Methods declared in a class body can be read from its prototype (`C.prototype.m`), and a method replaced on a parent class's prototype is the one subclasses get. Before, `C.prototype.m = C.prototype.m`, as YouTube's code does, removed the method.
+- Functions and classes have their `name` (`F.name`, `bound F`), `length` counts parameters, `new A().constructor` is `A`, and `class AppError extends Error` keeps the message passed to `super(message)`. Number literals such as `1..toString()` and a `#!` line at the start of a script no longer stop the script.
+- A CSS rule over a limit of its own (too many selectors, declarations or keyframe stops) is now dropped alone, as in browsers. Before, it threw away the whole stylesheet: Wikipedia showed unstyled text because one rule of its skin has 65 selectors, and YouTube lost its stylesheet over its 65th `@font-face`. Extra `@keyframes` and `@font-face` rules are also dropped one by one.
 - `fetch(request)` used to fetch the URL `[object Object]` instead of the request's URL. It now uses the URL the request was built with, even when the page redefines `request.url`, and `data:` URLs longer than the URL size limit are accepted up to the response body limit.
 - `"open" in xhr` and other `XMLHttpRequest` members now answer `true`; YouTube used to throw its request objects away and then fail calling `abort()` on `null`.
 - Nodes accept a new prototype through `node.__proto__ = …` and `Object.setPrototypeOf`, so ShadyDOM can turn a document fragment into its shadow root class.

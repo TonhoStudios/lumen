@@ -1024,6 +1024,16 @@ impl Document {
     /// document order, skipping explicit non-JavaScript MIME types.
     #[must_use]
     pub fn collect_script_sources(&self) -> Vec<ScriptSource> {
+        self.collect_script_elements()
+            .into_iter()
+            .map(|(_, source)| source)
+            .collect()
+    }
+
+    /// Like [`Self::collect_script_sources`], with the `<script>` element of each source, so the
+    /// host can expose it as `document.currentScript` while it runs.
+    #[must_use]
+    pub fn collect_script_elements(&self) -> Vec<(NodeId, ScriptSource)> {
         let mut scripts = Vec::new();
         for id in self.descendants(self.root) {
             let Some(Node {
@@ -1059,12 +1069,12 @@ impl Document {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                scripts.push(ScriptSource::External(src.to_string()));
+                scripts.push((id, ScriptSource::External(src.to_string())));
                 continue;
             }
             let code = self.collect_text_children(id);
             if !code.is_empty() {
-                scripts.push(ScriptSource::Inline(code));
+                scripts.push((id, ScriptSource::Inline(code)));
             }
         }
         scripts

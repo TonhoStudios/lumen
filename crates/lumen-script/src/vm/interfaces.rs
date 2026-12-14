@@ -15,6 +15,8 @@ enum Parent {
     HtmlElement,
     CharacterData,
     DocumentFragment,
+    /// `Node`.
+    Node,
     /// `EventTarget`.
     EventTarget,
     /// Another interface of this list, declared before it.
@@ -33,6 +35,7 @@ const INTERFACES: &[(&str, Parent)] = &[
     ("Comment", Parent::CharacterData),
     ("CDATASection", Parent::Listed("Text")),
     ("ProcessingInstruction", Parent::CharacterData),
+    ("DocumentType", Parent::Node),
     ("ShadowRoot", Parent::DocumentFragment),
     ("Window", Parent::EventTarget),
     ("AbortSignal", Parent::EventTarget),
@@ -69,6 +72,7 @@ pub(super) fn register(
             Parent::HtmlElement => (Some(host_fns.html_element), true),
             Parent::CharacterData => (Some(host_fns.character_data), true),
             Parent::DocumentFragment => (Some(host_fns.document_fragment), true),
+            Parent::Node => (Some(host_fns.node), true),
             Parent::EventTarget => (Some(host_fns.event_target), false),
             Parent::Listed(other) => {
                 let other_id = ids.get(other).copied();

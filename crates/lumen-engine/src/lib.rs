@@ -2,6 +2,7 @@
 
 //! High-level embedding API orchestrating Lumen content and host pipelines.
 
+mod data_url;
 mod net_loader;
 pub mod sandbox;
 mod script_thread;
@@ -300,6 +301,7 @@ pub(crate) fn parse_shadow_stylesheets(
         };
         match parse_stylesheet_with_media(css_src, media, limits) {
             Ok(mut sheet) => {
+                warnings.append(&mut sheet.dropped_rules);
                 sheet.scope = Some(root.0 as usize);
                 sheets.push(sheet);
             }
@@ -340,7 +342,10 @@ pub(crate) fn compute_document_styles(
         };
         if let Some(css_src) = css_opt {
             match parse_stylesheet_with_media(css_src, &media, limits) {
-                Ok(sheet) => stylesheets.push(sheet),
+                Ok(mut sheet) => {
+                    warnings.append(&mut sheet.dropped_rules);
+                    stylesheets.push(sheet);
+                }
                 Err(err) => warnings.push(err),
             }
         }
@@ -764,7 +769,7 @@ pub(crate) fn execute_document_scripts_with_context_and_net(
     ctx.set_viewport_size(vp_width, vp_height);
     ctx.set_location_href(location_href);
 
-    let sources = doc.collect_script_sources();
+    let sources = doc.collect_script_elements();
     if sources.is_empty() {
         let warnings = ctx.finish_document(doc);
         return (ctx, warnings);
@@ -786,20 +791,25 @@ pub(crate) fn execute_document_scripts_with_context_and_net(
 fn run_script_batch(
     mut ctx: ScriptContext,
     doc: &mut Document,
-    sources: Vec<ScriptSource>,
+    sources: Vec<(NodeId, ScriptSource)>,
     external_scripts: &HashMap<String, String>,
     limits: &ResourceLimits,
 ) -> (ScriptContext, Vec<LumenError>) {
     let mut warnings = Vec::new();
     let mut external_count = 0usize;
     let mut external_limit_logged = false;
+    // The parser's scripts run here; only scripts inserted later run from the script context.
+    ctx.mark_scripts_started(sources.iter().map(|(element, _)| *element));
 
-    for (index, source) in sources.into_iter().enumerate() {
+    for (index, (element, source)) in sources.into_iter().enumerate() {
         let script_number = index + 1;
         match source {
             ScriptSource::Inline(code) => {
                 ctx.set_next_script_name(format!("inline script #{script_number}"));
-                if let Err(err) = ctx.eval_script(doc, &code) {
+                ctx.set_current_script_element(Some(element));
+                let result = ctx.eval_script(doc, &code);
+                ctx.set_current_script_element(None);
+                if let Err(err) = result {
                     warnings.push(record_document_script_error(
                         &err,
                         format_args!("inline script #{script_number}"),
@@ -844,7 +854,10 @@ fn run_script_batch(
                 ctx.set_next_script_name(format!(
                     "external script #{script_number} (source {source_id:016x})"
                 ));
-                if let Err(err) = ctx.eval_script(doc, code) {
+                ctx.set_current_script_element(Some(element));
+                let result = ctx.eval_script(doc, code);
+                ctx.set_current_script_element(None);
+                if let Err(err) = result {
                     warnings.push(record_document_script_error(
                         &err,
                         format_args!("external script #{script_number} (source {source_id:016x})"),

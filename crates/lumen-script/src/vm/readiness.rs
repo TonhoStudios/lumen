@@ -168,6 +168,7 @@ impl ScriptContext {
                 }
             }
         }
+        errors.extend(self.take_inserted_script_errors());
         errors
     }
 }

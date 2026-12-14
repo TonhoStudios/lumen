@@ -15,7 +15,8 @@ use lumen_limits::{check_limit, BudgetCounter, LimitKind, LimitViolation, Resour
 
 use crate::ast::{
     AccessorKey, ArrayItem, ArrayPatternElem, AssignOp, AssignTarget, BinaryOp, BindingPattern,
-    CallArg, ClassMethod, Expr, LogicalOp, ObjectPatternProp, ObjectProp, Stmt, UnaryOp, UpdateOp,
+    CallArg, ClassInitializers, ClassMethod, ClassMethodKind, Expr, LogicalOp, ObjectPatternProp,
+    ObjectProp, Stmt, UnaryOp, UpdateOp,
 };
 use crate::dom_api::{
     build_mutation_record_object, call_element_method, call_host_object_method, call_math_method,
@@ -229,6 +230,18 @@ pub struct ScriptFetchRequest {
     pub method: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<String>,
+    /// What the request is for: `fetch()` is checked against CORS, a script is not.
+    pub kind: ScriptFetchKind,
+}
+
+/// The kind of a [`ScriptFetchRequest`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ScriptFetchKind {
+    /// A `fetch()` call: the response is checked against CORS.
+    #[default]
+    Fetch,
+    /// A `<script src>` a script inserted (no-cors, like the document's own scripts).
+    Script,
 }
 
 /// Response payload returned by a host-supplied live `fetch()` resolver.
@@ -372,6 +385,12 @@ enum HostBuiltin {
     Image,
     XmlHttpRequest,
     Intl(intl::IntlKind),
+    /// `Intl.NumberFormat.supportedLocalesOf` and `Intl.DateTimeFormat.supportedLocalesOf`.
+    IntlSupportedLocales,
+    /// The global `addEventListener` / `removeEventListener` (`true`): the window's.
+    WindowListener(bool),
+    /// `CSS.supports(...)`.
+    CssSupports,
     Request,
     Headers,
     FormData,
@@ -381,7 +400,20 @@ enum HostBuiltin {
     TextEncoder,
     TextDecoder,
     ArrayBuffer,
-    TypedArray,
+    /// A typed array constructor; the value is the element width in bits (0 for floats).
+    TypedArray(u8),
+    CryptoGetRandomValues,
+    /// `MessagePort` members (see `vm::message_channel`).
+    PortPostMessage,
+    PortListener(bool),
+    PortNoop,
+    PortDeliver,
+    /// `__lumen_generator(body)`: runs a generator's body (see `vm::generators`).
+    GeneratorRun,
+    /// `__lumen_yield(value)` and, with `true`, `__lumen_yield_all(iterable)`.
+    GeneratorYield(bool),
+    CryptoRandomUuid,
+    BigInt,
     ObjHasOwnProperty,
     ObjToString,
     MakeIterator,
@@ -389,12 +421,17 @@ enum HostBuiltin {
     Collected,
 }
 
+/// Frame binding that holds `new.target` while a constructor runs.
+const NEW_TARGET_BINDING: &str = "__lumen_new_target";
+
 #[derive(Debug, Clone)]
 struct ClassDef {
     name: String,
     super_class: Option<usize>,
     constructor: Option<usize>,
     methods: Vec<(String, usize)>,
+    /// Function that assigns the class's instance fields on `this` (see `ClassInitializers`).
+    field_init: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -453,6 +490,13 @@ pub(crate) struct HostFnIds {
     pub(crate) obj_has_own_property: usize,
     pub(crate) obj_to_string: usize,
     pub(crate) make_iterator: usize,
+    /// `Iterator`: the prototype of iterators and generator objects.
+    pub(crate) iterator: usize,
+    port_post_message: usize,
+    port_add_listener: usize,
+    port_remove_listener: usize,
+    port_noop: usize,
+    port_deliver: usize,
     pub(crate) get_computed_style: usize,
     pub(crate) json_parse: usize,
     pub(crate) json_stringify: usize,
@@ -570,6 +614,16 @@ pub struct ScriptContext {
     cookies: HashMap<String, Vec<(String, String)>>,
     cookie_bridge: HostCookieBridge,
     active_super_class: Option<usize>,
+    /// Derived classes whose constructor body is running, innermost last: `super()` assigns
+    /// the instance fields of the last one once the parent constructor returns.
+    constructing_classes: Vec<usize>,
+    /// Constructor that the next function frame runs for, read there as `new.target`.
+    pending_new_target: Option<usize>,
+    /// Values yielded by the generator bodies running now, innermost last.
+    generator_buffers: Vec<Vec<ScriptValue>>,
+    /// Declared names of script functions (`function f() {}`, `var g = function h() {}`),
+    /// for `Function.prototype.name`.
+    user_fn_names: HashMap<usize, Arc<str>>,
     local_storage: HashMap<String, Vec<(String, String)>>,
     session_storage: HashMap<String, Vec<(String, String)>>,
     console_logs: Vec<String>,
@@ -628,8 +682,21 @@ pub struct ScriptContext {
     next_script_name: Option<String>,
     /// The script whose top level is running, or that ran last.
     current_script: u32,
+    /// The `<script>` element running now, for `document.currentScript`.
+    current_script_element: Option<NodeId>,
+    /// Script elements that ran or are queued, so each runs once (see `vm::inserted_scripts`).
+    started_scripts: HashSet<NodeId>,
+    /// Script elements inserted by scripts and not yet run.
+    pending_scripts: Vec<NodeId>,
+    running_inserted_scripts: bool,
+    inserted_script_count: usize,
+    inserted_script_limit_logged: bool,
+    /// Errors of inserted scripts, handed to the host with `finish_document`.
+    inserted_script_errors: Vec<LumenError>,
     function_properties: HashMap<usize, ObjectProperties>,
     function_getters: HashMap<usize, HashMap<String, (usize, bool, bool)>>,
+    /// Static setters of functions (`static set x(v)`, `Object.defineProperty(F, k, { set })`).
+    function_setters: HashMap<usize, HashMap<String, usize>>,
     /// `[[Prototype]]` of functions set with `Object.setPrototypeOf(F, G)` (how transpiled
     /// classes inherit static members); classes fall back to their `extends` parent.
     function_parents: HashMap<usize, usize>,
@@ -669,9 +736,14 @@ mod dom_support;
 mod elements;
 mod gc;
 pub use gc::GcStats;
+pub(crate) mod generators;
+mod inserted_scripts;
 mod interfaces;
 mod intl;
+mod iteration;
 pub(crate) mod media;
+mod message_channel;
+mod random;
 mod readiness;
 mod reflect;
 mod request;
@@ -726,6 +798,12 @@ impl ScriptContext {
             obj_has_own_property: reg_host(HostBuiltin::ObjHasOwnProperty),
             obj_to_string: reg_host(HostBuiltin::ObjToString),
             make_iterator: reg_host(HostBuiltin::MakeIterator),
+            iterator: reg_host(HostBuiltin::Object),
+            port_post_message: reg_host(HostBuiltin::PortPostMessage),
+            port_add_listener: reg_host(HostBuiltin::PortListener(false)),
+            port_remove_listener: reg_host(HostBuiltin::PortListener(true)),
+            port_noop: reg_host(HostBuiltin::PortNoop),
+            port_deliver: reg_host(HostBuiltin::PortDeliver),
             get_computed_style: reg_host(HostBuiltin::GetComputedStyle),
             json_parse: reg_host(HostBuiltin::JsonParse),
             json_stringify: reg_host(HostBuiltin::JsonStringify),
@@ -911,20 +989,19 @@ impl ScriptContext {
             ScriptValue::Function(host_fns.get_computed_style),
         );
         globals.insert("JSON".to_string(), make_json_object());
+        let number_format = reg_host(HostBuiltin::Intl(intl::IntlKind::NumberFormat));
+        let date_time_format = reg_host(HostBuiltin::Intl(intl::IntlKind::DateTimeFormat));
+        let supported_locales = reg_host(HostBuiltin::IntlSupportedLocales);
         globals.insert(
             "Intl".to_string(),
             ScriptValue::Object(vec![
                 (
                     "NumberFormat".to_string(),
-                    ScriptValue::Function(reg_host(HostBuiltin::Intl(
-                        intl::IntlKind::NumberFormat,
-                    ))),
+                    ScriptValue::Function(number_format),
                 ),
                 (
                     "DateTimeFormat".to_string(),
-                    ScriptValue::Function(reg_host(HostBuiltin::Intl(
-                        intl::IntlKind::DateTimeFormat,
-                    ))),
+                    ScriptValue::Function(date_time_format),
                 ),
             ]),
         );
@@ -972,6 +1049,7 @@ impl ScriptContext {
             ("EventTarget", host_fns.event_target),
             ("Array", host_fns.array),
             ("Symbol", host_fns.symbol),
+            ("Iterator", host_fns.iterator),
             ("Map", host_fns.map),
             ("Set", host_fns.set),
             ("Event", host_fns.event),
@@ -1144,24 +1222,69 @@ impl ScriptContext {
             "DataView".to_string(),
             ScriptValue::Function(reg_host(HostBuiltin::NoopObserver)),
         );
-        for ta_name in [
-            "Uint8Array",
-            "Uint8ClampedArray",
-            "Int8Array",
-            "Uint16Array",
-            "Int16Array",
-            "Uint32Array",
-            "Int32Array",
-            "Float32Array",
-            "Float64Array",
-            "BigInt64Array",
-            "BigUint64Array",
+        for (ta_name, bits) in [
+            ("Uint8Array", 8),
+            ("Uint8ClampedArray", 8),
+            ("Int8Array", 8),
+            ("Uint16Array", 16),
+            ("Int16Array", 16),
+            ("Uint32Array", 32),
+            ("Int32Array", 32),
+            ("Float32Array", 0),
+            ("Float64Array", 0),
+            ("BigInt64Array", 64),
+            ("BigUint64Array", 64),
         ] {
             globals.insert(
                 ta_name.to_string(),
-                ScriptValue::Function(reg_host(HostBuiltin::TypedArray)),
+                ScriptValue::Function(reg_host(HostBuiltin::TypedArray(bits))),
             );
         }
+        let crypto = ScriptValue::Object(vec![
+            (
+                "getRandomValues".to_string(),
+                ScriptValue::Function(reg_host(HostBuiltin::CryptoGetRandomValues)),
+            ),
+            (
+                "randomUUID".to_string(),
+                ScriptValue::Function(reg_host(HostBuiltin::CryptoRandomUuid)),
+            ),
+        ]);
+        globals.insert("crypto".to_string(), crypto);
+        for (name, remove) in [("addEventListener", false), ("removeEventListener", true)] {
+            globals.insert(
+                name.to_string(),
+                ScriptValue::Function(reg_host(HostBuiltin::WindowListener(remove))),
+            );
+        }
+        globals.insert(
+            "CSS".to_string(),
+            ScriptValue::Object(vec![(
+                "supports".to_string(),
+                ScriptValue::Function(reg_host(HostBuiltin::CssSupports)),
+            )]),
+        );
+        globals.insert(
+            "Iterator".to_string(),
+            ScriptValue::Function(host_fns.iterator),
+        );
+        for (name, builtin) in [
+            (generators::RUN_BINDING, HostBuiltin::GeneratorRun),
+            (
+                generators::YIELD_BINDING,
+                HostBuiltin::GeneratorYield(false),
+            ),
+            (
+                generators::YIELD_ALL_BINDING,
+                HostBuiltin::GeneratorYield(true),
+            ),
+        ] {
+            globals.insert(name.to_string(), ScriptValue::Function(reg_host(builtin)));
+        }
+        globals.insert(
+            "BigInt".to_string(),
+            ScriptValue::Function(reg_host(HostBuiltin::BigInt)),
+        );
 
         let history_methods: Vec<(&'static str, usize)> =
             ["pushState", "replaceState", "back", "forward", "go"]
@@ -1216,6 +1339,10 @@ impl ScriptContext {
             cookies: HashMap::new(),
             cookie_bridge: HostCookieBridge(None),
             active_super_class: None,
+            constructing_classes: Vec::new(),
+            pending_new_target: None,
+            generator_buffers: Vec::new(),
+            user_fn_names: HashMap::new(),
             local_storage: HashMap::new(),
             session_storage: HashMap::new(),
             console_logs: Vec::new(),
@@ -1262,8 +1389,32 @@ impl ScriptContext {
             script_names: Vec::new(),
             next_script_name: None,
             current_script: 0,
-            function_properties: HashMap::from([(host_fns.node, node_type_constants())]),
+            current_script_element: None,
+            started_scripts: HashSet::new(),
+            pending_scripts: Vec::new(),
+            running_inserted_scripts: false,
+            inserted_script_count: 0,
+            inserted_script_limit_logged: false,
+            inserted_script_errors: Vec::new(),
+            function_properties: HashMap::from([
+                (host_fns.node, node_type_constants()),
+                (
+                    number_format,
+                    vec![(
+                        "supportedLocalesOf".to_string(),
+                        ScriptValue::Function(supported_locales),
+                    )],
+                ),
+                (
+                    date_time_format,
+                    vec![(
+                        "supportedLocalesOf".to_string(),
+                        ScriptValue::Function(supported_locales),
+                    )],
+                ),
+            ]),
             function_getters: HashMap::new(),
+            function_setters: HashMap::new(),
             function_parents: HashMap::new(),
             accessors_defined: false,
             reported_dom_members: dom_support::ReportedDomMembers::default(),
@@ -2085,6 +2236,9 @@ impl ScriptContext {
         if let Some(method_id) = self.find_class_method(inst.class_fn_id, prop) {
             return ScriptValue::Function(method_id);
         }
+        if prop == "constructor" {
+            return ScriptValue::Function(inst.class_fn_id);
+        }
         ScriptValue::Undefined
     }
 
@@ -2273,6 +2427,9 @@ impl ScriptContext {
                     )
             }
             Some(ScriptValue::Array(_)) => make_fn_prototype_object(self.host_fns.array),
+            Some(ScriptValue::Object(pairs)) if host_object_tag(pairs) == Some("iterator") => {
+                make_fn_prototype_object(self.host_fns.iterator)
+            }
             Some(ScriptValue::Element(node)) => {
                 make_fn_prototype_object(self.node_class(doc, *node))
             }
@@ -2429,6 +2586,26 @@ impl ScriptContext {
         None
     }
 
+    /// The static setter that a write of `key` on function `id` runs: its own or one inherited
+    /// through `function_parent`, unless a data property or getter comes first.
+    fn static_setter(&self, id: usize, key: &str) -> Option<usize> {
+        let mut cur = id;
+        for _ in 0..=self.limits.max_script_call_depth {
+            if let Some(&setter) = self.function_setters.get(&cur).and_then(|s| s.get(key)) {
+                return Some(setter);
+            }
+            let has_getter = self
+                .function_getters
+                .get(&cur)
+                .is_some_and(|getters| getters.contains_key(key));
+            if has_getter || self.function_property(cur, key).is_some() {
+                return None;
+            }
+            cur = self.function_parent(cur).filter(|&parent| parent != cur)?;
+        }
+        None
+    }
+
     /// Whether function `id` has `key` as an own property: a data property, a static accessor
     /// (`Object.defineProperty(F, "x", { get })`) or one of `prototype`, `length` and `name`.
     fn function_has_own(&self, id: usize, key: &str) -> bool {
@@ -2438,6 +2615,24 @@ impl ScriptContext {
                 .function_getters
                 .get(&id)
                 .is_some_and(|getters| getters.contains_key(key))
+    }
+
+    /// The `name` of a function: host functions and classes by their name, script functions
+    /// by the name they were declared or defined with.
+    fn function_name(&self, id: usize) -> String {
+        if let Some(name) = self.host_fn_names.get(&id) {
+            return (*name).to_string();
+        }
+        match self.functions.get(id) {
+            Some(CallableFn::Class(def)) => def.name.clone(),
+            Some(CallableFn::Bound { target, .. }) => {
+                format!("bound {}", self.function_name(*target))
+            }
+            _ => self
+                .user_fn_names
+                .get(&id)
+                .map_or_else(String::new, ToString::to_string),
+        }
     }
 
     fn function_property(&self, id: usize, key: &str) -> Option<&ScriptValue> {
@@ -2766,6 +2961,12 @@ impl ScriptContext {
         if prop == "constructor" {
             return ScriptValue::Function(fn_id);
         }
+        // Methods declared in a class body (`C.prototype.m`, also read to be copied or wrapped).
+        if matches!(self.functions.get(fn_id), Some(CallableFn::Class(_))) {
+            if let Some(method) = self.find_class_method(fn_id, prop) {
+                return ScriptValue::Function(method);
+            }
+        }
         if fn_id == self.host_fns.array {
             if let Some(native) = self.native_array_method(prop) {
                 return native;
@@ -2887,12 +3088,13 @@ impl ScriptContext {
     }
 
     fn find_class_method(&self, mut class_fn_id: usize, method: &str) -> Option<usize> {
-        if let Some(ScriptValue::Function(fid)) =
-            self.fn_prototype_raw_property(class_fn_id, method)
-        {
-            return Some(fid);
-        }
         for _ in 0..=self.limits.max_script_call_depth {
+            // What scripts assigned on a prototype replaces the method its class body declared.
+            if let Some(ScriptValue::Function(fid)) =
+                self.fn_prototype_raw_property(class_fn_id, method)
+            {
+                return Some(fid);
+            }
             let Some(CallableFn::Class(def)) = self.functions.get(class_fn_id) else {
                 return None;
             };
@@ -3458,6 +3660,9 @@ impl ScriptContext {
         target: NodeId,
         kind: MutationKind,
     ) -> Result<(), LumenError> {
+        if let MutationKind::ChildList { added_nodes, .. } = &kind {
+            self.note_inserted_scripts(doc, added_nodes);
+        }
         if !self.custom_elements.is_empty() {
             match &kind {
                 MutationKind::ChildList {
@@ -3713,6 +3918,10 @@ impl ScriptContext {
             if has_mutations {
                 progressed = true;
                 self.flush_mutation_observers(doc, fuel, event_state.as_deref_mut())?;
+            }
+            if self.has_pending_scripts() {
+                progressed = true;
+                self.run_inserted_scripts(doc);
             }
             if !progressed {
                 break;
@@ -4011,6 +4220,15 @@ impl ScriptContext {
         result
     }
 
+    /// Sets the `<script>` element `document.currentScript` returns; `None` once it has run.
+    pub fn set_current_script_element(&mut self, element: Option<NodeId>) {
+        self.current_script_element = element;
+    }
+
+    pub(crate) fn current_script_element(&self) -> Option<NodeId> {
+        self.current_script_element
+    }
+
     /// Names the next script `eval_script` runs, for error messages ("external script #2").
     pub fn set_next_script_name(&mut self, name: impl Into<String>) {
         self.next_script_name = Some(name.into());
@@ -4228,6 +4446,7 @@ impl ScriptContext {
                     super_class: self.active_super_class,
                     origin: self.code_origin(*offset),
                 });
+                self.user_fn_names.insert(fn_id, Arc::from(name.as_str()));
                 if let Some(scope) = self.scopes.last() {
                     scope.insert(name.clone(), ScriptValue::Function(fn_id));
                 }
@@ -4238,6 +4457,7 @@ impl ScriptContext {
                 super_class,
                 constructor,
                 methods,
+                initializers,
             } => {
                 let class_fn_id = match self.build_class_fn(
                     doc,
@@ -4245,6 +4465,7 @@ impl ScriptContext {
                     super_class.as_ref(),
                     constructor.as_ref(),
                     methods,
+                    initializers,
                     fuel,
                     call_depth,
                     event_state,
@@ -4671,7 +4892,19 @@ impl ScriptContext {
                     }
                     Err(EvalAbort::Lumen(e)) => return Err(e),
                 };
-                let items = self.extract_iterable_items(&iter_val)?;
+                let items = match self.iterable_values(
+                    doc,
+                    &iter_val,
+                    fuel,
+                    call_depth,
+                    event_state.as_deref_mut(),
+                ) {
+                    Ok(items) => items,
+                    Err(EvalAbort::JsThrow(tv)) => {
+                        return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
+                    }
+                    Err(EvalAbort::Lumen(e)) => return Err(e),
+                };
                 let mut last = ScriptValue::Undefined;
                 for item in items {
                     self.step_fuel(fuel)?;
@@ -4865,6 +5098,7 @@ impl ScriptContext {
                         super_class: self.active_super_class,
                         origin: self.code_origin(*offset),
                     });
+                    self.user_fn_names.insert(fn_id, Arc::from(name.as_str()));
                     if let Some(scope) = self.scopes.last() {
                         scope.insert(name.clone(), ScriptValue::Function(fn_id));
                     }
@@ -4954,7 +5188,13 @@ impl ScriptContext {
                                 call_depth,
                                 event_state.as_deref_mut(),
                             )?;
-                            out.extend(self.extract_iterable_items(&val)?);
+                            out.extend(self.iterable_values(
+                                doc,
+                                &val,
+                                fuel,
+                                call_depth,
+                                event_state.as_deref_mut(),
+                            )?);
                         }
                     }
                 }
@@ -5100,6 +5340,9 @@ impl ScriptContext {
                     super_class: self.active_super_class,
                     origin: self.code_origin(*offset),
                 });
+                if let Some(name) = name {
+                    self.user_fn_names.insert(fn_id, Arc::from(name.as_str()));
+                }
                 Ok(ScriptValue::Function(fn_id))
             }
             Expr::Class {
@@ -5107,6 +5350,7 @@ impl ScriptContext {
                 super_class,
                 constructor,
                 methods,
+                initializers,
             } => {
                 let class_fn_id = self.build_class_fn(
                     doc,
@@ -5114,6 +5358,7 @@ impl ScriptContext {
                     super_class.as_deref(),
                     constructor.as_ref(),
                     methods,
+                    initializers,
                     fuel,
                     call_depth,
                     event_state,
@@ -5247,6 +5492,9 @@ impl ScriptContext {
                 self.eval_new(doc, callee, args, fuel, call_depth, event_state)
             }
             Expr::SuperCall(args) => self.eval_super_call(doc, args, fuel, call_depth, event_state),
+            Expr::NewTarget => Ok(self
+                .lookup_var(NEW_TARGET_BINDING)
+                .unwrap_or(ScriptValue::Undefined)),
             Expr::SuperMember { property } => {
                 let Some(super_id) = self.active_super_class else {
                     return Err(EvalAbort::Lumen(record(
@@ -5583,6 +5831,13 @@ impl ScriptContext {
             ScriptValue::Object(pairs) if host_object_tag(pairs) == Some("xhr") => {
                 XHR_MEMBERS.contains(&key)
             }
+            // A class instance has a field even while its value is `undefined` (`field;`).
+            ScriptValue::Object(pairs) if host_object_tag(pairs) == Some("instance") => {
+                host_usize_field(pairs, "__lumen_instance_id")
+                    .and_then(|id| self.instances.get(id))
+                    .is_some_and(|inst| inst.fields.iter().any(|(k, _)| k == key))
+                    || has_member()
+            }
             ScriptValue::Object(_) | ScriptValue::ObjectRef(_) => {
                 self.object_properties(obj)
                     .is_some_and(|entries| entries.iter().any(|(k, _)| k == key))
@@ -5775,6 +6030,14 @@ impl ScriptContext {
                     self.eval_expr(doc, index, fuel, call_depth, event_state.as_deref_mut())?;
                 self.get_index_value(doc, &obj, &idx)?
             }
+            AssignTarget::Pattern(_) => {
+                return Err(EvalAbort::Lumen(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_SYNTAX_ERROR",
+                    "invalid destructuring target for '++' or '--'",
+                )))
+            }
         };
         let old_num = cur.to_number();
         let new_val = ScriptValue::Number(old_num + delta);
@@ -5805,7 +6068,30 @@ impl ScriptContext {
         call_depth: usize,
         mut event_state: Option<&mut EventRuntimeState>,
     ) -> Result<ScriptValue, EvalAbort> {
+        if let AssignTarget::Pattern(pattern) = target {
+            if op != AssignOp::Assign {
+                return Err(EvalAbort::Lumen(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_SYNTAX_ERROR",
+                    "destructuring assignment must use '='",
+                )));
+            }
+            self.bind_pattern_in_scope(
+                doc,
+                pattern,
+                rhs.clone(),
+                false,
+                fuel,
+                call_depth,
+                event_state,
+                0,
+            )?;
+            return Ok(rhs);
+        }
         match target {
+            // Handled above.
+            AssignTarget::Pattern(_) => Ok(rhs),
             AssignTarget::Ident(name) => {
                 let final_val = if op == AssignOp::Assign {
                     rhs
@@ -5898,7 +6184,19 @@ impl ScriptContext {
                         )?;
                     }
                 } else if let ScriptValue::Function(fn_id) = obj {
-                    self.set_function_property(fn_id, property, final_val.clone())?;
+                    if let Some(setter) = self.static_setter(fn_id, property) {
+                        self.call_user_fn_with_this(
+                            doc,
+                            setter,
+                            vec![final_val.clone()],
+                            Some(ScriptValue::Function(fn_id)),
+                            fuel,
+                            call_depth,
+                            event_state,
+                        )?;
+                    } else {
+                        self.set_function_property(fn_id, property, final_val.clone())?;
+                    }
                 }
                 Ok(final_val)
             }
@@ -5933,7 +6231,7 @@ impl ScriptContext {
                         &final_val,
                         fuel,
                         call_depth,
-                        event_state,
+                        event_state.as_deref_mut(),
                     )?
                 {
                     return Ok(final_val);
@@ -5962,7 +6260,20 @@ impl ScriptContext {
                         }
                     }
                 } else if let ScriptValue::Function(fn_id) = obj {
-                    self.set_function_property(fn_id, &idx_val.to_js_string(), final_val.clone())?;
+                    let key = idx_val.to_js_string();
+                    if let Some(setter) = self.static_setter(fn_id, &key) {
+                        self.call_user_fn_with_this(
+                            doc,
+                            setter,
+                            vec![final_val.clone()],
+                            Some(ScriptValue::Function(fn_id)),
+                            fuel,
+                            call_depth,
+                            event_state,
+                        )?;
+                    } else {
+                        self.set_function_property(fn_id, &key, final_val.clone())?;
+                    }
                 } else if let ScriptValue::Element(node_id) = obj {
                     set_element_property(
                         self,
@@ -6222,12 +6533,14 @@ impl ScriptContext {
             },
             ScriptValue::Function(fn_id) => match prop {
                 "prototype" => Ok(make_fn_prototype_object(self.prototype_owner(*fn_id))),
-                "length" => Ok(ScriptValue::Number(0.0)),
-                "name" => Ok(ScriptValue::String(
-                    self.host_fn_names
-                        .get(fn_id)
-                        .map_or_else(String::new, |name| (*name).to_string()),
-                )),
+                "length" => Ok(ScriptValue::Number(match self.functions.get(*fn_id) {
+                    // Parameters before a rest parameter; defaults are not told apart.
+                    Some(CallableFn::User { params, .. }) => {
+                        params.iter().take_while(|p| !p.starts_with("...")).count() as f64
+                    }
+                    _ => 0.0,
+                })),
+                "name" => Ok(ScriptValue::String(self.function_name(*fn_id))),
                 _ => Ok(self
                     .function_methods
                     .get(prop)
@@ -6423,8 +6736,16 @@ impl ScriptContext {
                     self.alloc_heap(16)?;
                     let iterable = match source {
                         ScriptValue::Array(_) | ScriptValue::String(_) => true,
-                        ScriptValue::Object(pairs) => {
-                            matches!(host_object_tag(pairs), Some("map" | "set"))
+                        ScriptValue::Object(pairs)
+                            if matches!(
+                                host_object_tag(pairs),
+                                Some("map" | "set" | "iterator")
+                            ) =>
+                        {
+                            true
+                        }
+                        ScriptValue::Object(_) | ScriptValue::ObjectRef(_) => {
+                            self.has_property(doc, source, "@@iterator")
                         }
                         ScriptValue::Undefined | ScriptValue::Null => {
                             return Err(EvalAbort::Lumen(record(
@@ -6437,7 +6758,13 @@ impl ScriptContext {
                         _ => false,
                     };
                     let values = if iterable {
-                        Some(self.extract_iterable_items(source)?)
+                        Some(self.iterable_values(
+                            doc,
+                            source,
+                            fuel,
+                            call_depth,
+                            event_state.as_deref_mut(),
+                        )?)
                     } else {
                         None
                     };
@@ -8469,26 +8796,7 @@ impl ScriptContext {
                         "__lumen_kind".to_string(),
                         ScriptValue::String("noop_observer".to_string()),
                     )])),
-                    HostBuiltin::MessageChannel => {
-                        let port1 = self.alloc_plain_object(vec![
-                            (
-                                "__lumen_kind".to_string(),
-                                ScriptValue::String("noop_observer".to_string()),
-                            ),
-                            ("onmessage".to_string(), ScriptValue::Null),
-                        ])?;
-                        let port2 = self.alloc_plain_object(vec![
-                            (
-                                "__lumen_kind".to_string(),
-                                ScriptValue::String("noop_observer".to_string()),
-                            ),
-                            ("onmessage".to_string(), ScriptValue::Null),
-                        ])?;
-                        Ok(self.alloc_plain_object(vec![
-                            ("port1".to_string(), port1),
-                            ("port2".to_string(), port2),
-                        ])?)
-                    }
+                    HostBuiltin::MessageChannel => Ok(self.construct_message_channel()?),
                     HostBuiltin::DomParser => Ok(ScriptValue::Object(vec![(
                         "__lumen_kind".to_string(),
                         ScriptValue::String("dom_parser".to_string()),
@@ -8583,7 +8891,7 @@ impl ScriptContext {
                         };
                         Ok(ScriptValue::String(tag.to_string()))
                     }
-                    HostBuiltin::TypedArray => {
+                    HostBuiltin::TypedArray(bits) => {
                         let items = match args.first() {
                             Some(ScriptValue::Number(n)) => {
                                 let len = (n.max(0.0) as usize).min(65_536);
@@ -8593,8 +8901,50 @@ impl ScriptContext {
                             _ => Vec::new(),
                         };
                         self.charge_array_bytes(&items)?;
-                        Ok(ScriptValue::Array(items.into()))
+                        let arr: crate::array::JsArray = items.into();
+                        arr.set_named_property(
+                            crate::vm::random::TYPED_ARRAY_BITS_KEY,
+                            ScriptValue::Number(f64::from(bits)),
+                        );
+                        Ok(ScriptValue::Array(arr))
                     }
+                    HostBuiltin::CryptoGetRandomValues => {
+                        crate::vm::random::get_random_values(args.first())
+                    }
+                    HostBuiltin::PortPostMessage => Ok(self.port_post_message(
+                        this_val,
+                        args.first().cloned().unwrap_or(ScriptValue::Undefined),
+                    )?),
+                    HostBuiltin::PortListener(remove) => {
+                        Ok(self.port_listener(this_val, &args, remove))
+                    }
+                    HostBuiltin::PortNoop => Ok(ScriptValue::Undefined),
+                    HostBuiltin::WindowListener(remove) => {
+                        self.document_listener(doc, true, remove, &args)?;
+                        Ok(ScriptValue::Undefined)
+                    }
+                    HostBuiltin::CssSupports => Ok(ScriptValue::Bool(css_supports(&args))),
+                    HostBuiltin::IntlSupportedLocales => {
+                        Ok(intl::supported_locales_of(args.first()))
+                    }
+                    HostBuiltin::PortDeliver => self.port_deliver(doc, &args, fuel, call_depth),
+                    HostBuiltin::GeneratorRun => {
+                        let body = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+                        self.run_generator(doc, body, fuel, call_depth, event_state)
+                    }
+                    HostBuiltin::GeneratorYield(all) => {
+                        let value = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+                        let values = if all {
+                            self.iterable_values(doc, &value, fuel, call_depth, event_state)?
+                        } else {
+                            vec![value]
+                        };
+                        self.generator_yield(values)
+                    }
+                    HostBuiltin::CryptoRandomUuid => {
+                        Ok(ScriptValue::String(crate::vm::random::random_uuid()))
+                    }
+                    HostBuiltin::BigInt => crate::vm::random::approximate_bigint(args.first()),
                 };
             }
             CallableFn::Class(def) => {
@@ -8642,11 +8992,28 @@ impl ScriptContext {
         if let Some(tv) = this_val {
             frame.insert("this".to_string(), tv);
         }
+        if let Some(target) = self.pending_new_target.take() {
+            frame.insert(
+                NEW_TARGET_BINDING.to_string(),
+                ScriptValue::Function(target),
+            );
+        }
         frame.insert(
             "arguments".to_string(),
             ScriptValue::Array(JsArray::from(args.clone())),
         );
         for (idx, param) in params.iter().enumerate() {
+            if let Some(rest) = param.strip_prefix("...") {
+                let remaining = args
+                    .get(idx..)
+                    .map(<[ScriptValue]>::to_vec)
+                    .unwrap_or_default();
+                frame.insert(
+                    rest.to_string(),
+                    ScriptValue::Array(JsArray::from(remaining)),
+                );
+                break;
+            }
             frame.insert(
                 param.clone(),
                 args.get(idx).cloned().unwrap_or(ScriptValue::Undefined),
@@ -8916,6 +9283,23 @@ impl ScriptContext {
                     ScriptValue::Function(fid) => Some(*fid),
                     _ => None,
                 });
+            let maybe_setter = self
+                .object_properties(descriptor)
+                .and_then(|pairs| pairs.iter().find(|(name, _)| name == "set"))
+                .and_then(|(_, v)| match v {
+                    ScriptValue::Function(fid) => Some(*fid),
+                    _ => None,
+                });
+            if let (ScriptValue::Function(id), Some(setter)) = (&*target, maybe_setter) {
+                self.alloc_heap(key.len().saturating_add(32))?;
+                self.function_setters
+                    .entry(*id)
+                    .or_default()
+                    .insert(key.to_owned(), setter);
+                if let Some(data) = self.function_properties.get_mut(id) {
+                    data.retain(|(name, _)| name != key);
+                }
+            }
             if let (ScriptValue::Function(id), Some(getter)) = (&*target, maybe_getter) {
                 let flags = |name: &str| {
                     self.object_properties(descriptor)
@@ -9545,6 +9929,7 @@ impl ScriptContext {
                 method,
                 headers: req_headers,
                 body: req_body,
+                kind: ScriptFetchKind::Fetch,
             };
             if let Some(authorize) = self
                 .interactive_fetch
@@ -9705,6 +10090,18 @@ impl ScriptContext {
                 self.insert_binding_for_kind(name.clone(), val, is_var, charged);
                 Ok(())
             }
+            BindingPattern::Target(target) => {
+                self.eval_assign(
+                    doc,
+                    target,
+                    AssignOp::Assign,
+                    val,
+                    fuel,
+                    call_depth,
+                    event_state,
+                )?;
+                Ok(())
+            }
             BindingPattern::Array(elems) => {
                 let items = self.extract_iterable_items(&val)?;
                 let mut idx = 0usize;
@@ -9777,11 +10174,24 @@ impl ScriptContext {
                     match prop {
                         ObjectPatternProp::Prop {
                             key,
+                            computed,
                             pattern,
                             default,
                         } => {
+                            let key = match computed {
+                                Some(expr) => self
+                                    .eval_expr(
+                                        doc,
+                                        expr,
+                                        fuel,
+                                        call_depth,
+                                        event_state.as_deref_mut(),
+                                    )?
+                                    .to_js_string(),
+                                None => key.clone(),
+                            };
                             consumed.push(key.clone());
-                            let raw = self.get_member_value(doc, &val, key)?;
+                            let raw = self.get_member_value(doc, &val, &key)?;
                             let bound = if matches!(raw, ScriptValue::Undefined) {
                                 match default {
                                     Some(def_expr) => self.eval_expr(
@@ -9816,6 +10226,24 @@ impl ScriptContext {
                             }
                             let rest = self.alloc_plain_object(rest_pairs)?;
                             self.insert_binding_for_kind(rest_name.clone(), rest, is_var, 0);
+                        }
+                        ObjectPatternProp::RestTarget(target) => {
+                            let mut rest_pairs = Vec::new();
+                            for (k, v) in self.extract_object_spread_pairs(&val) {
+                                if !consumed.iter().any(|ck| ck == &k) {
+                                    rest_pairs.push((k, v));
+                                }
+                            }
+                            let rest = self.alloc_plain_object(rest_pairs)?;
+                            self.eval_assign(
+                                doc,
+                                target,
+                                AssignOp::Assign,
+                                rest,
+                                fuel,
+                                call_depth,
+                                event_state.as_deref_mut(),
+                            )?;
                         }
                     }
                 }
@@ -9942,6 +10370,17 @@ impl ScriptContext {
                     self.charge_array_bytes(&vals)?;
                     Ok(vals)
                 }
+                // An iterator (from a generator or `[Symbol.iterator]()`): what it has left.
+                Some("iterator") => {
+                    let Some((items, pos)) = host_usize_field(pairs, "__lumen_iter_id")
+                        .and_then(|id| self.iterators.get_mut(id))
+                    else {
+                        return Ok(Vec::new());
+                    };
+                    let rest = items.get(*pos..).map(<[_]>::to_vec).unwrap_or_default();
+                    *pos = items.len();
+                    Ok(rest)
+                }
                 _ => Err(record(
                     ErrorTier::Medium,
                     Subsystem::Script,
@@ -9965,7 +10404,7 @@ impl ScriptContext {
                 .get(*id)
                 .into_iter()
                 .flatten()
-                .filter(|(key, _)| !key.starts_with("__lumen_"))
+                .filter(|(key, _)| !crate::object::is_hidden_key(key))
                 .cloned()
                 .collect(),
             ScriptValue::Object(pairs) => {
@@ -9977,7 +10416,7 @@ impl ScriptContext {
                 } else {
                     pairs
                         .iter()
-                        .filter(|(k, _)| !k.starts_with("__lumen_"))
+                        .filter(|(k, _)| !crate::object::is_hidden_key(k))
                         .cloned()
                         .collect()
                 }
@@ -10016,7 +10455,13 @@ impl ScriptContext {
                 CallArg::Spread(e) => {
                     let val =
                         self.eval_expr(doc, e, fuel, call_depth, event_state.as_deref_mut())?;
-                    out.extend(self.extract_iterable_items(&val)?);
+                    out.extend(self.iterable_values(
+                        doc,
+                        &val,
+                        fuel,
+                        call_depth,
+                        event_state.as_deref_mut(),
+                    )?);
                 }
             }
         }
@@ -10031,12 +10476,14 @@ impl ScriptContext {
         super_expr: Option<&Expr>,
         constructor: Option<&ClassMethod>,
         methods: &[ClassMethod],
+        initializers: &ClassInitializers,
         fuel: &mut BudgetCounter,
         call_depth: usize,
-        event_state: Option<&mut EventRuntimeState>,
+        mut event_state: Option<&mut EventRuntimeState>,
     ) -> Result<usize, EvalAbort> {
         let super_class = if let Some(expr) = super_expr {
-            let super_val = self.eval_expr(doc, expr, fuel, call_depth, event_state)?;
+            let super_val =
+                self.eval_expr(doc, expr, fuel, call_depth, event_state.as_deref_mut())?;
             let ScriptValue::Function(super_id) = super_val else {
                 return Err(EvalAbort::Lumen(record(
                     ErrorTier::Medium,
@@ -10081,28 +10528,127 @@ impl ScriptContext {
             id
         });
 
-        let mut method_entries = Vec::with_capacity(methods.len());
-        for m in methods {
-            let m_id = self.functions.len();
-            self.functions.push(CallableFn::User {
+        let user_fn = |ctx: &mut Self, m: &ClassMethod| {
+            let id = ctx.functions.len();
+            ctx.functions.push(CallableFn::User {
                 params: m.params.clone(),
                 body: m.body.clone(),
                 captured: captured.clone(),
                 is_async: m.is_async,
                 super_class,
-                origin: self.code_origin(m.offset),
+                origin: ctx.code_origin(m.offset),
             });
-            method_entries.push((m.name.clone(), m_id));
-        }
+            id
+        };
 
+        let field_init = initializers
+            .field_init
+            .as_ref()
+            .map(|init| user_fn(self, init));
+        let mut method_entries = Vec::new();
+        let mut members = Vec::new();
+        for m in methods {
+            let m_id = user_fn(self, m);
+            if !m.is_static && m.kind == ClassMethodKind::Method && m.computed_key.is_none() {
+                method_entries.push((m.name.clone(), m_id));
+            } else {
+                members.push((m, m_id));
+            }
+        }
         let class_fn_id = self.functions.len();
+        let self_name = name.clone();
         self.functions.push(CallableFn::Class(ClassDef {
             name,
             super_class,
             constructor: ctor_fn_id,
             methods: method_entries,
+            field_init,
         }));
+
+        for (m, m_id) in members {
+            let key = match &m.computed_key {
+                Some(expr) => self
+                    .eval_expr(doc, expr, fuel, call_depth, event_state.as_deref_mut())?
+                    .to_js_string(),
+                None => m.name.clone(),
+            };
+            self.install_class_member(class_fn_id, m, &key, m_id)?;
+        }
+
+        if let Some(init) = &initializers.static_init {
+            // Static initializers already see the class under its name
+            // (`static count = Registry.items.length`).
+            if !self_name.is_empty() {
+                if let Some(scope) = self.scopes.last() {
+                    scope.insert(self_name.clone(), ScriptValue::Function(class_fn_id));
+                }
+            }
+            let init_id = user_fn(self, init);
+            self.call_user_fn_with_this(
+                doc,
+                init_id,
+                Vec::new(),
+                Some(ScriptValue::Function(class_fn_id)),
+                fuel,
+                call_depth,
+                event_state,
+            )?;
+        }
         Ok(class_fn_id)
+    }
+
+    /// Installs a static member, an accessor or a computed-name method of class `class_id`
+    /// under `key`: static members on the class, the others on its prototype.
+    fn install_class_member(
+        &mut self,
+        class_id: usize,
+        member: &ClassMethod,
+        key: &str,
+        fn_id: usize,
+    ) -> Result<(), LumenError> {
+        match (member.is_static, member.kind) {
+            (true, ClassMethodKind::Method) => {
+                self.set_function_property(class_id, key, ScriptValue::Function(fn_id))
+            }
+            (true, ClassMethodKind::Getter) => {
+                self.alloc_heap(key.len().saturating_add(48))?;
+                self.note_accessor_defined();
+                self.function_getters
+                    .entry(class_id)
+                    .or_default()
+                    .insert(key.to_owned(), (fn_id, false, true));
+                Ok(())
+            }
+            (true, ClassMethodKind::Setter) => {
+                self.alloc_heap(key.len().saturating_add(32))?;
+                self.note_accessor_defined();
+                self.function_setters
+                    .entry(class_id)
+                    .or_default()
+                    .insert(key.to_owned(), fn_id);
+                Ok(())
+            }
+            (false, ClassMethodKind::Method) => self.set_fn_prototype_property(
+                class_id,
+                key.to_owned(),
+                ScriptValue::Function(fn_id),
+            ),
+            (false, kind) => {
+                let existing = self
+                    .fn_prototypes
+                    .get(&class_id)
+                    .and_then(|props| props.iter().find(|(k, _)| k == key))
+                    .and_then(|(_, v)| accessors::accessor_parts(v))
+                    .unwrap_or((None, None));
+                let accessor = if kind == ClassMethodKind::Getter {
+                    accessors::make_accessor(Some(fn_id), existing.1)
+                } else {
+                    accessors::make_accessor(existing.0, Some(fn_id))
+                };
+                self.note_accessor_defined();
+                self.set_fn_prototype_property(class_id, key.to_owned(), accessor)
+            }
+        }
     }
 
     fn eval_new(
@@ -10217,7 +10763,7 @@ impl ScriptContext {
                 | HostBuiltin::TextEncoder
                 | HostBuiltin::TextDecoder
                 | HostBuiltin::ArrayBuffer
-                | HostBuiltin::TypedArray => {
+                | HostBuiltin::TypedArray(_) => {
                     self.call_user_fn(doc, fn_id, arg_vals, fuel, call_depth, event_state)
                 }
                 _ => Err(EvalAbort::Lumen(record(
@@ -10237,6 +10783,7 @@ impl ScriptContext {
                     fields: Vec::new(),
                 });
                 let this_val = make_instance_object(inst_id);
+                self.pending_new_target = Some(fn_id);
                 let ret = self.call_class_constructor(
                     doc,
                     fn_id,
@@ -10273,6 +10820,7 @@ impl ScriptContext {
                     fields: Vec::new(),
                 });
                 let this_val = make_instance_object(inst_id);
+                self.pending_new_target = Some(fn_id);
                 let ret = self.call_user_fn_with_this(
                     doc,
                     fn_id,
@@ -10307,14 +10855,28 @@ impl ScriptContext {
         args: Vec<ScriptValue>,
         fuel: &mut BudgetCounter,
         call_depth: usize,
-        event_state: Option<&mut EventRuntimeState>,
+        mut event_state: Option<&mut EventRuntimeState>,
     ) -> Result<ScriptValue, EvalAbort> {
         let next_depth = call_depth.saturating_add(1);
         self.check_call_depth(next_depth)?;
         match self.functions.get(class_fn_id).cloned() {
             Some(CallableFn::Class(def)) => {
+                if def.super_class.is_none() {
+                    self.run_field_init(
+                        doc,
+                        def.field_init,
+                        &this_val,
+                        fuel,
+                        call_depth,
+                        event_state.as_deref_mut(),
+                    )?;
+                }
                 if let Some(ctor_id) = def.constructor {
-                    self.call_user_fn_with_this(
+                    let derived = def.super_class.is_some();
+                    if derived {
+                        self.constructing_classes.push(class_fn_id);
+                    }
+                    let result = self.call_user_fn_with_this(
                         doc,
                         ctor_id,
                         args,
@@ -10322,17 +10884,30 @@ impl ScriptContext {
                         fuel,
                         call_depth,
                         event_state,
-                    )
+                    );
+                    if derived {
+                        self.constructing_classes.pop();
+                    }
+                    result
                 } else if let Some(super_id) = def.super_class {
-                    self.call_class_constructor(
+                    let result = self.call_class_constructor(
                         doc,
                         super_id,
-                        this_val,
+                        this_val.clone(),
                         args,
                         fuel,
                         next_depth,
+                        event_state.as_deref_mut(),
+                    )?;
+                    self.run_field_init(
+                        doc,
+                        def.field_init,
+                        &this_val,
+                        fuel,
+                        call_depth,
                         event_state,
-                    )
+                    )?;
+                    Ok(result)
                 } else {
                     Ok(ScriptValue::Undefined)
                 }
@@ -10346,6 +10921,25 @@ impl ScriptContext {
                 call_depth,
                 event_state,
             ),
+            Some(CallableFn::Host(HostBuiltin::Error | HostBuiltin::NamedError(_))) => {
+                // `class AppError extends Error { constructor(m) { super(m); } }` keeps the
+                // message on the instance, as the `Error` constructor does.
+                if let Some(message) = args
+                    .first()
+                    .filter(|m| !matches!(m, ScriptValue::Undefined))
+                {
+                    if let ScriptValue::Object(pairs) = &this_val {
+                        if let Some(inst_id) = host_usize_field(pairs, "__lumen_instance_id") {
+                            self.set_instance_field(
+                                inst_id,
+                                "message".to_string(),
+                                ScriptValue::String(message.to_js_string()),
+                            )?;
+                        }
+                    }
+                }
+                Ok(this_val)
+            }
             Some(CallableFn::Host(_)) => Ok(this_val),
             _ => Err(EvalAbort::Lumen(record(
                 ErrorTier::Medium,
@@ -10354,6 +10948,33 @@ impl ScriptContext {
                 "superclass is not a constructor",
             ))),
         }
+    }
+
+    /// Assigns a class's instance fields on `this_val` by running its field initializer.
+    fn run_field_init(
+        &mut self,
+        doc: &mut Document,
+        field_init: Option<usize>,
+        this_val: &ScriptValue,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<(), EvalAbort> {
+        let Some(init_id) = field_init else {
+            return Ok(());
+        };
+        let new_target = self.pending_new_target.take();
+        let result = self.call_user_fn_with_this(
+            doc,
+            init_id,
+            Vec::new(),
+            Some(this_val.clone()),
+            fuel,
+            call_depth,
+            event_state,
+        );
+        self.pending_new_target = new_target;
+        result.map(|_| ())
     }
 
     fn eval_super_call(
@@ -10375,6 +10996,9 @@ impl ScriptContext {
         let arg_vals =
             self.eval_call_args(doc, args, fuel, call_depth, event_state.as_deref_mut())?;
         let this_val = self.lookup_var("this").unwrap_or(ScriptValue::Undefined);
+        if let Some(ScriptValue::Function(target)) = self.lookup_var(NEW_TARGET_BINDING) {
+            self.pending_new_target = Some(target);
+        }
         let _ = self.call_class_constructor(
             doc,
             super_id,
@@ -10382,8 +11006,15 @@ impl ScriptContext {
             arg_vals,
             fuel,
             call_depth,
-            event_state,
+            event_state.as_deref_mut(),
         )?;
+        let field_init = self.constructing_classes.last().and_then(|&class_id| {
+            match self.functions.get(class_id) {
+                Some(CallableFn::Class(def)) => def.field_init,
+                _ => None,
+            }
+        });
+        self.run_field_init(doc, field_init, &this_val, fuel, call_depth, event_state)?;
         Ok(this_val)
     }
 
@@ -11168,16 +11799,47 @@ fn make_navigator_object() -> ScriptValue {
     ScriptValue::Object(vec![
         (
             "userAgent".to_string(),
-            ScriptValue::String(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Lumen/0.16 Spark/0.2.3".to_string(),
-            ),
+            ScriptValue::String(crate::identity::NAVIGATOR_USER_AGENT.to_string()),
         ),
-        ("language".to_string(), ScriptValue::String("en-US".to_string())),
+        (
+            "appVersion".to_string(),
+            ScriptValue::String(crate::identity::navigator_app_version().to_string()),
+        ),
+        (
+            "appName".to_string(),
+            ScriptValue::String("Netscape".to_string()),
+        ),
+        (
+            "appCodeName".to_string(),
+            ScriptValue::String("Mozilla".to_string()),
+        ),
+        (
+            "product".to_string(),
+            ScriptValue::String("Gecko".to_string()),
+        ),
+        (
+            "productSub".to_string(),
+            ScriptValue::String("20030107".to_string()),
+        ),
+        (
+            "vendor".to_string(),
+            ScriptValue::String("Google Inc.".to_string()),
+        ),
+        ("vendorSub".to_string(), ScriptValue::String(String::new())),
+        (
+            "language".to_string(),
+            ScriptValue::String("en-US".to_string()),
+        ),
         (
             "languages".to_string(),
-            ScriptValue::Array(JsArray::from(vec![ScriptValue::String("en-US".to_string())])),
+            ScriptValue::Array(JsArray::from(vec![ScriptValue::String(
+                "en-US".to_string(),
+            )])),
         ),
-        ("platform".to_string(), ScriptValue::String("Win32".to_string())),
+        (
+            "platform".to_string(),
+            ScriptValue::String(crate::identity::NAVIGATOR_PLATFORM.to_string()),
+        ),
         ("onLine".to_string(), ScriptValue::Bool(true)),
         ("cookieEnabled".to_string(), ScriptValue::Bool(true)),
         ("hardwareConcurrency".to_string(), ScriptValue::Number(4.0)),
@@ -11304,11 +11966,33 @@ fn not_supported_error(message: String) -> EvalAbort {
 /// The script exception a Lumen error becomes inside `try`, or `None` when it must stop the
 /// script: resource limits and internal failures are never catchable. The error has already
 /// been written to the log when it was raised.
+/// `CSS.supports(property, value)` or `CSS.supports("(property: value)")`: whether Lumen's
+/// style engine knows the property. Values are not checked.
+fn css_supports(args: &[ScriptValue]) -> bool {
+    let first = args
+        .first()
+        .map(ScriptValue::to_js_string)
+        .unwrap_or_default();
+    let property = if args.len() >= 2 {
+        first.trim().to_string()
+    } else {
+        let condition = first.trim().trim_start_matches('(').trim_end_matches(')');
+        match condition.split_once(':') {
+            Some((property, _)) => property.trim().to_string(),
+            // `selector(...)` and other functional conditions.
+            None => return false,
+        }
+    };
+    property.starts_with("--") || lumen_css::is_known_property(&property)
+}
+
 fn catchable_error_value(err: &LumenError) -> Option<ScriptValue> {
     let name = match err.code {
         "SCRIPT_TYPE_ERROR" => "TypeError",
         "SCRIPT_SYNTAX_ERROR" | "JSON_SYNTAX_ERROR" => "SyntaxError",
         "SCRIPT_DOM_ERROR" => "Error",
+        "SCRIPT_RANGE_ERROR" => "RangeError",
+        "SCRIPT_QUOTA_EXCEEDED" => "QuotaExceededError",
         _ => return None,
     };
     Some(ScriptValue::Object(vec![

@@ -12,6 +12,8 @@ pub(crate) enum TokenKind {
     Str(String),
     Regex(String, String),
     Ident(String),
+    /// A private name such as `#count`, kept with its `#`.
+    PrivateName(String),
 
     Let,
     Const,
@@ -196,8 +198,42 @@ impl<'a> Lexer<'a> {
                 || (b == b'.' && self.bytes.get(self.pos + 1).is_some_and(u8::is_ascii_digit))
             {
                 let num = self.scan_number()?;
+                // A BigInt literal (`10n`) is read as the Number it names: `BigInt` values are
+                // approximated by Numbers (exact up to 2^53).
+                if self.bytes.get(self.pos) == Some(&b'n')
+                    && !self
+                        .bytes
+                        .get(self.pos + 1)
+                        .is_some_and(|&c| is_ident_continue(c))
+                {
+                    self.pos += 1;
+                }
                 out.push(Token {
                     kind: TokenKind::Number(num),
+                    offset,
+                });
+                continue;
+            }
+
+            if b == b'#' && offset == 0 && self.bytes.get(1) == Some(&b'!') {
+                // Hashbang line (`#!/usr/bin/env node`): a comment at the start of a script.
+                while self.pos < self.bytes.len() && !matches!(self.bytes[self.pos], b'\n' | b'\r')
+                {
+                    self.pos += 1;
+                }
+                continue;
+            }
+
+            if b == b'#'
+                && self
+                    .bytes
+                    .get(self.pos + 1)
+                    .is_some_and(|&next| is_ident_start(next) || next == b'\\')
+            {
+                self.pos += 1;
+                let name = self.scan_ident_owned();
+                out.push(Token {
+                    kind: TokenKind::PrivateName(format!("#{name}")),
                     offset,
                 });
                 continue;
@@ -557,8 +593,26 @@ impl<'a> Lexer<'a> {
             return Ok(val as f64);
         }
 
+        let int_start = self.pos;
         while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
             self.pos += 1;
+        }
+        if self.pos > int_start
+            && self.bytes.get(self.pos) == Some(&b'.')
+            && self.bytes.get(self.pos + 1) == Some(&b'.')
+            && self.bytes.get(self.pos + 2) != Some(&b'.')
+        {
+            // `1..toString()`: the first dot ends the literal `1.`, the second reads a member.
+            self.pos += 1;
+            let raw = &self.src[start..self.pos - 1];
+            return raw.parse::<f64>().map_err(|_| {
+                record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_SYNTAX_ERROR",
+                    format!("invalid number literal '{raw}' at offset {start}"),
+                )
+            });
         }
         if self.pos < self.bytes.len()
             && self.bytes[self.pos] == b'.'

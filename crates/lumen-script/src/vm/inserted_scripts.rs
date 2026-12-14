@@ -1,0 +1,269 @@
+//! `<script>` elements that scripts insert into the document (`appendChild(script)`), which is
+//! how bundles load their chunks and how loaders such as WhatsApp's bootloader start the app.
+//!
+//! An inserted script runs once, after the script that inserted it and its microtasks, like an
+//! `async` script: its `src` is fetched through the host's fetch resolver as a no-cors script
+//! request (`data:` sources are decoded in memory), or its text is run when it has no `src`.
+//! `document.currentScript` is the element while it runs, and then the element's `onload`
+//! handler and `load` listeners run (`error` when the source could not be loaded). Scripts the
+//! document's parser created are marked as started by the host and never run again here.
+
+use lumen_dom::{Document, NodeId};
+use lumen_error::{record, report_error, ErrorTier, LumenError, Subsystem};
+use lumen_limits::{check_limit, BudgetCounter, LimitKind};
+
+use super::{
+    construct_event, decode_fetch_data_url, ScriptContext, ScriptFetchKind, ScriptFetchRequest,
+    ScriptValue,
+};
+
+/// Whether the `type` attribute of a script element names JavaScript (as the parser checks).
+fn is_javascript_type(raw_type: Option<&str>) -> bool {
+    raw_type.is_none_or(|raw| {
+        let t = raw.trim();
+        t.is_empty()
+            || t.eq_ignore_ascii_case("text/javascript")
+            || t.eq_ignore_ascii_case("application/javascript")
+            || t.eq_ignore_ascii_case("application/x-javascript")
+            || t.eq_ignore_ascii_case("javascript")
+            || t.eq_ignore_ascii_case("module")
+    })
+}
+
+/// FNV-1a hash of a script URL without its query, so logs name a source without the URL.
+fn source_id(src: &str) -> u64 {
+    let reference = src.split(['?', '#']).next().unwrap_or_default();
+    reference.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+impl ScriptContext {
+    /// Marks script elements as already started: the host runs the parser's scripts itself.
+    pub fn mark_scripts_started(&mut self, nodes: impl IntoIterator<Item = NodeId>) {
+        self.started_scripts.extend(nodes);
+    }
+
+    /// Errors of inserted scripts not yet handed to the host.
+    pub(super) fn take_inserted_script_errors(&mut self) -> Vec<LumenError> {
+        std::mem::take(&mut self.inserted_script_errors)
+    }
+
+    /// Queues the script elements that `added` brought into the document.
+    pub(super) fn note_inserted_scripts(&mut self, doc: &Document, added: &[NodeId]) {
+        for &root in added {
+            if !doc.is_connected(root) {
+                continue;
+            }
+            for node in std::iter::once(root).chain(doc.descendants(root)) {
+                let is_script = doc
+                    .tag_name(node)
+                    .is_some_and(|name| name.eq_ignore_ascii_case("script"));
+                if is_script && self.started_scripts.insert(node) {
+                    self.pending_scripts.push(node);
+                }
+            }
+        }
+    }
+
+    pub(super) fn has_pending_scripts(&self) -> bool {
+        !self.pending_scripts.is_empty() && !self.running_inserted_scripts
+    }
+
+    /// Runs the scripts inserted since the last call, in insertion order.
+    pub(super) fn run_inserted_scripts(&mut self, doc: &mut Document) {
+        if self.running_inserted_scripts {
+            return;
+        }
+        self.running_inserted_scripts = true;
+        while !self.pending_scripts.is_empty() {
+            for node in std::mem::take(&mut self.pending_scripts) {
+                self.run_inserted_script(doc, node);
+            }
+        }
+        self.running_inserted_scripts = false;
+    }
+
+    fn run_inserted_script(&mut self, doc: &mut Document, node: NodeId) {
+        // `script.type = ...` may be stored as a property instead of the attribute.
+        let type_property = match self.node_script_property(doc, node, "type") {
+            Some(ScriptValue::String(value)) => Some(value),
+            _ => None,
+        };
+        let script_type = doc.get_attribute(node, "type").or(type_property.as_deref());
+        if !is_javascript_type(script_type) {
+            return;
+        }
+        let src = doc
+            .get_attribute(node, "src")
+            .map(str::trim)
+            .filter(|src| !src.is_empty())
+            .map(str::to_string);
+        let number = self.inserted_script_count.saturating_add(1);
+        let label = match &src {
+            Some(src) => format!("inserted script #{number} (source {:016x})", source_id(src)),
+            None => format!("inserted script #{number}"),
+        };
+        if let Err(violation) = check_limit(
+            LimitKind::ExternalScripts,
+            number,
+            self.limits.max_external_scripts,
+        ) {
+            if !self.inserted_script_limit_logged {
+                self.inserted_script_limit_logged = true;
+                self.note_inserted_error(LumenError::new(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    violation.kind.as_str(),
+                    format!("{label} did not run: {violation}"),
+                ));
+            }
+            return;
+        }
+        self.inserted_script_count = number;
+        let source = match &src {
+            Some(src) => match self.load_inserted_script(src) {
+                Ok(source) => source,
+                Err(err) => {
+                    self.note_inserted_error(LumenError::new(
+                        ErrorTier::Low,
+                        err.subsystem,
+                        err.code,
+                        format!("{label} was not loaded and did not run: {}", err.message),
+                    ));
+                    self.fire_script_event(doc, node, "error");
+                    return;
+                }
+            },
+            None => doc.text_content(node),
+        };
+        if !source.trim().is_empty() {
+            self.set_next_script_name(label.clone());
+            let previous = self.current_script_element.replace(node);
+            let result = self.eval_inserted_source(doc, &source);
+            self.current_script_element = previous;
+            if let Err(err) = result {
+                let err = LumenError::new(
+                    err.tier,
+                    err.subsystem,
+                    err.code,
+                    format!("{label}: {}", err.message),
+                );
+                self.note_inserted_error(err);
+            }
+        }
+        if src.is_some() {
+            self.fire_script_event(doc, node, "load");
+        }
+    }
+
+    fn eval_inserted_source(
+        &mut self,
+        doc: &mut Document,
+        source: &str,
+    ) -> Result<ScriptValue, LumenError> {
+        let name = self
+            .next_script_name
+            .take()
+            .unwrap_or_else(|| "inserted script".to_string());
+        let previous = self.current_script;
+        self.current_script = u32::try_from(self.script_names.len()).unwrap_or(u32::MAX);
+        self.script_names.push(name);
+        let result = self.eval_script_source(doc, source);
+        self.current_script = previous;
+        result
+    }
+
+    /// The text of the script at `src`: decoded from a `data:` URL, or fetched by the host.
+    fn load_inserted_script(&mut self, src: &str) -> Result<String, LumenError> {
+        if src
+            .get(..5)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+        {
+            return decode_fetch_data_url(src, self.limits.max_script_bytes)
+                .map(|(_, body)| body)
+                .map_err(|(code, message)| {
+                    record(ErrorTier::Medium, Subsystem::Script, code, message)
+                });
+        }
+        let Some(resolver) = self.fetch_resolver.0.clone() else {
+            return Err(record(
+                ErrorTier::Low,
+                Subsystem::Script,
+                "INSERTED_SCRIPT_NO_NETWORK",
+                "no network is available to load an inserted script",
+            ));
+        };
+        let request = ScriptFetchRequest {
+            url: src.to_string(),
+            method: "GET".to_string(),
+            headers: Vec::new(),
+            body: None,
+            kind: ScriptFetchKind::Script,
+        };
+        let response = resolver(&self.origin, &request)?;
+        if !(200..300).contains(&response.status) {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "INSERTED_SCRIPT_HTTP_STATUS",
+                format!("the server answered HTTP {}", response.status),
+            ));
+        }
+        Ok(response.body)
+    }
+
+    /// Runs the element's `on<kind>` handler, then its `kind` listeners.
+    fn fire_script_event(&mut self, doc: &mut Document, node: NodeId, kind: &str) {
+        let mut fuel = BudgetCounter::new(LimitKind::ScriptSteps, self.limits.max_script_steps);
+        let event = match construct_event(self, &[ScriptValue::String(kind.to_string())], false) {
+            Ok(event) => event,
+            Err(err) => {
+                report_error(&err);
+                return;
+            }
+        };
+        if let Some(ScriptValue::Function(handler)) =
+            self.node_script_property(doc, node, &format!("on{kind}"))
+        {
+            let result = self.call_user_fn_with_this(
+                doc,
+                handler,
+                vec![event.clone()],
+                Some(ScriptValue::Element(node)),
+                &mut fuel,
+                0,
+                None,
+            );
+            if let Err(err) = result {
+                self.report_inserted_script_abort(err, kind);
+            }
+        }
+        if let Err(err) = self.dispatch_script_event(doc, node, &[event], &mut fuel, 0, None) {
+            self.report_inserted_script_abort(err, kind);
+        }
+    }
+
+    fn report_inserted_script_abort(&mut self, err: super::EvalAbort, kind: &str) {
+        let err = match err {
+            super::EvalAbort::Lumen(err) => err,
+            super::EvalAbort::JsThrow(value) => super::uncaught_throw_error(self, &value),
+        };
+        let err = LumenError::new(
+            err.tier,
+            err.subsystem,
+            err.code,
+            format!("'{kind}' handler of an inserted script: {}", err.message),
+        );
+        self.note_inserted_error(err);
+    }
+
+    /// Logs an error of an inserted script, saying which one; while the document loads it is
+    /// also handed to the host with the document's other warnings.
+    fn note_inserted_error(&mut self, err: LumenError) {
+        report_error(&err);
+        if !self.readiness.started {
+            self.inserted_script_errors.push(err);
+        }
+    }
+}

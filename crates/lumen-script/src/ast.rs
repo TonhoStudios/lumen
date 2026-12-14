@@ -14,6 +14,9 @@ pub(crate) enum BindingPattern {
     Ident(String),
     Array(Vec<ArrayPatternElem>),
     Object(Vec<ObjectPatternProp>),
+    /// A leaf of a destructuring assignment (`[a, obj.b] = pair`): assigns to an existing
+    /// variable or property instead of declaring a binding.
+    Target(Box<AssignTarget>),
 }
 
 /// Single element slot inside an array destructuring pattern.
@@ -31,8 +34,12 @@ pub(crate) enum ArrayPatternElem {
 #[derive(Debug, Clone)]
 pub(crate) enum ObjectPatternProp {
     Rest(String),
+    /// `...target` in a destructuring assignment: assigns the remaining properties.
+    RestTarget(Box<AssignTarget>),
     Prop {
         key: String,
+        /// A computed key (`{ [k]: v } = obj`), evaluated when binding; `key` is empty then.
+        computed: Option<Box<Expr>>,
         pattern: BindingPattern,
         default: Option<Expr>,
     },
@@ -54,6 +61,31 @@ pub(crate) struct ClassMethod {
     pub(crate) is_async: bool,
     /// Byte offset of the body in its script, for error messages.
     pub(crate) offset: usize,
+    /// `static` members belong to the class itself instead of its prototype.
+    pub(crate) is_static: bool,
+    pub(crate) kind: ClassMethodKind,
+    /// Key of a computed member (`[Symbol.iterator]() {}`); `name` is empty then.
+    pub(crate) computed_key: Option<Box<Expr>>,
+}
+
+/// Whether a class member is a plain method or an accessor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClassMethodKind {
+    Method,
+    Getter,
+    Setter,
+}
+
+/// Members of a class body besides its constructor and methods.
+///
+/// Field declarations are lowered to assignments on `this`: `field_init` runs on each new
+/// instance (before the constructor body of a base class, right after `super()` in a derived
+/// class), and `static_init` runs once with the class as `this`, together with `static {}`
+/// blocks in source order.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ClassInitializers {
+    pub(crate) field_init: Option<ClassMethod>,
+    pub(crate) static_init: Option<ClassMethod>,
 }
 
 /// Element inside an array literal (`[a, ...b]`).
@@ -115,6 +147,7 @@ pub(crate) enum Stmt {
         super_class: Option<Expr>,
         constructor: Option<ClassMethod>,
         methods: Vec<ClassMethod>,
+        initializers: Box<ClassInitializers>,
     },
     Block(Vec<Stmt>),
     If {
@@ -221,6 +254,8 @@ impl BindingPattern {
     fn visit_names(&self, visit: &mut impl FnMut(&str)) {
         match self {
             Self::Ident(name) => visit(name),
+            // Assignment targets name existing bindings; they declare nothing.
+            Self::Target(_) => {}
             Self::Array(items) => {
                 for item in items {
                     match item {
@@ -234,6 +269,7 @@ impl BindingPattern {
                 for prop in props {
                     match prop {
                         ObjectPatternProp::Rest(name) => visit(name),
+                        ObjectPatternProp::RestTarget(_) => {}
                         ObjectPatternProp::Prop { pattern, .. } => pattern.visit_names(visit),
                     }
                 }
@@ -321,8 +357,16 @@ pub(crate) enum AssignOp {
 #[derive(Debug, Clone)]
 pub(crate) enum AssignTarget {
     Ident(String),
-    Member { object: Box<Expr>, property: String },
-    Index { object: Box<Expr>, index: Box<Expr> },
+    Member {
+        object: Box<Expr>,
+        property: String,
+    },
+    Index {
+        object: Box<Expr>,
+        index: Box<Expr>,
+    },
+    /// `[a, b] = value` or `({ a, b: c } = value)`.
+    Pattern(Box<BindingPattern>),
 }
 
 /// Expression node in the script AST.
@@ -355,6 +399,7 @@ pub(crate) enum Expr {
         super_class: Option<Box<Expr>>,
         constructor: Option<ClassMethod>,
         methods: Vec<ClassMethod>,
+        initializers: Box<ClassInitializers>,
     },
     Await(Box<Expr>),
     Sequence(Vec<Expr>),
@@ -387,6 +432,8 @@ pub(crate) enum Expr {
         args: Vec<CallArg>,
     },
     SuperCall(Vec<CallArg>),
+    /// `new.target`: the constructor `new` was applied to, or `undefined` in a plain call.
+    NewTarget,
     SuperMember {
         property: String,
     },

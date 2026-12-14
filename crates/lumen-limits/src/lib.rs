@@ -263,11 +263,14 @@ impl ResourceLimits {
             max_inner_html_bytes: Some(32 * 1024 * 1024),
             max_css_bytes: 8 * 1024 * 1024,
             max_http_body_bytes: 32 * 1024 * 1024,
-            max_script_bytes: 16 * 1024 * 1024,
-            max_web_fonts: 64,
+            // Discord's largest chunk is 18 MiB.
+            max_script_bytes: 64 * 1024 * 1024,
+            // Icon and CJK fonts are split into dozens of `unicode-range` faces per family.
+            max_web_fonts: 512,
             max_keyframes_rules: 512,
             max_css_rules: 65_536,
-            max_declarations_per_rule: 1_024,
+            // Design systems put a thousand or more custom properties in one `:root` rule.
+            max_declarations_per_rule: 16_384,
             // Design systems define thousands of custom properties on the root element.
             max_css_custom_properties: 4_096,
             // Page data travels as large strings (JSON payloads, inline data, serialized
@@ -290,6 +293,39 @@ impl ResourceLimits {
             max_dom_nodes: 100_000,
             max_script_heap_bytes: 128 * 1024 * 1024,
             max_sandbox_memory_bytes: 512 * 1024 * 1024,
+            // Single-page applications ship their code in dozens to hundreds of chunks
+            // (Discord loads more than 32 scripts before it draws anything), and pages load
+            // hundreds of images, icons, fonts and stylesheets.
+            max_external_scripts: 512,
+            max_subresources_per_document: 2_048,
+            max_images_per_document: 1_024,
+            // Generated stylesheets group many selectors in one rule (Wikipedia's skin has
+            // rules of more than 64) and animations with dozens of stops (WhatsApp Web).
+            max_selectors_per_rule: 1_024,
+            max_keyframes_stops: 256,
+            // Long articles and feeds: tens of thousands of boxes and glyphs per frame.
+            max_layout_boxes: 200_000,
+            max_layout_steps: 2_000_000,
+            max_display_items: 500_000,
+            max_positioned_glyphs: 1_000_000,
+            max_accessibility_nodes: 100_000,
+            max_dom_depth: 512,
+            // Icon systems inline hundreds of `<svg>` elements per page.
+            max_svg_elements: 16_384,
+            max_svg_path_segments: 65_536,
+            // Application frameworks keep many observers, timers and stored values.
+            max_mutation_observers: 1_024,
+            max_pending_timers: 4_096,
+            max_storage_entries: 4_096,
+            max_storage_bytes: 5 * 1024 * 1024,
+            // Browsers keep about 180 cookies per site and follow up to 20 redirects (sign-in
+            // flows chain several); URLs of applications carry state and reach tens of KiB.
+            max_cookies_per_origin: 180,
+            max_redirects: 20,
+            max_url_bytes: 64 * 1024,
+            max_http_cache_entries: 1_024,
+            max_http_cache_bytes: 64 * 1024 * 1024,
+            max_form_text_bytes: 512 * 1024,
             ..Self::default()
         }
     }
@@ -718,6 +754,90 @@ impl BudgetCounter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browsing_limits_cover_real_world_pages_and_stay_above_default() {
+        let browsing = ResourceLimits::browsing();
+        let default = ResourceLimits::default();
+        // Measured on real pages: Discord loads 33+ scripts before drawing, Wikipedia's skin
+        // has a rule of 65 selectors, WhatsApp Web an animation of 17 stops.
+        assert!(browsing.max_external_scripts > 33);
+        assert!(browsing.max_selectors_per_rule > 65);
+        assert!(browsing.max_keyframes_stops > 17);
+        assert!(browsing.max_subresources_per_document >= browsing.max_external_scripts);
+        assert!(browsing.max_redirects >= 20);
+        assert!(browsing.max_web_fonts > 65);
+        assert!(browsing.max_script_bytes > 18_626_863);
+        assert!(browsing.max_declarations_per_rule > 1_025);
+        for (name, raised, base) in [
+            (
+                "external scripts",
+                browsing.max_external_scripts,
+                default.max_external_scripts,
+            ),
+            (
+                "subresources",
+                browsing.max_subresources_per_document,
+                default.max_subresources_per_document,
+            ),
+            (
+                "images",
+                browsing.max_images_per_document,
+                default.max_images_per_document,
+            ),
+            (
+                "selectors",
+                browsing.max_selectors_per_rule,
+                default.max_selectors_per_rule,
+            ),
+            (
+                "keyframe stops",
+                browsing.max_keyframes_stops,
+                default.max_keyframes_stops,
+            ),
+            (
+                "layout boxes",
+                browsing.max_layout_boxes,
+                default.max_layout_boxes,
+            ),
+            (
+                "layout steps",
+                browsing.max_layout_steps,
+                default.max_layout_steps,
+            ),
+            (
+                "display items",
+                browsing.max_display_items,
+                default.max_display_items,
+            ),
+            (
+                "glyphs",
+                browsing.max_positioned_glyphs,
+                default.max_positioned_glyphs,
+            ),
+            (
+                "svg elements",
+                browsing.max_svg_elements,
+                default.max_svg_elements,
+            ),
+            (
+                "timers",
+                browsing.max_pending_timers,
+                default.max_pending_timers,
+            ),
+            ("url bytes", browsing.max_url_bytes, default.max_url_bytes),
+            (
+                "cookies",
+                browsing.max_cookies_per_origin,
+                default.max_cookies_per_origin,
+            ),
+        ] {
+            assert!(
+                raised >= base,
+                "browsing {name} budget is below the default"
+            );
+        }
+    }
 
     #[test]
     fn default_limits_have_expected_values() {

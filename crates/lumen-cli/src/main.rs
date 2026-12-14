@@ -32,6 +32,8 @@ enum CliCommand {
         output: String,
         width: u32,
         height: u32,
+        /// Virtual milliseconds of timers to run before capturing a URL (0: capture at load).
+        settle_ms: u64,
     },
     Open {
         input: String,
@@ -82,7 +84,8 @@ fn run(args: &[String]) -> Result<(), String> {
             output,
             width,
             height,
-        } => run_render(&input, &output, width, height),
+            settle_ms,
+        } => run_render(&input, &output, width, height, settle_ms),
         CliCommand::Open {
             input,
             width,
@@ -136,6 +139,7 @@ fn parse_cli_args(args: &[String]) -> Result<CliCommand, String> {
 fn parse_render_args(args: &[String]) -> Result<CliCommand, String> {
     let mut width = 800u32;
     let mut height = 600u32;
+    let mut settle_ms = 0u64;
     let mut positional: Vec<String> = Vec::new();
     let mut idx = 0usize;
 
@@ -158,6 +162,10 @@ fn parse_render_args(args: &[String]) -> Result<CliCommand, String> {
         } else if let Some(val) = arg.strip_prefix("--height=") {
             height = parse_positive_u32(val, "--height")?;
             idx += 1;
+        } else if arg == "--settle" {
+            let val = args.get(idx + 1).ok_or("missing value for --settle")?;
+            settle_ms = u64::from(parse_positive_u32(val, "--settle")?);
+            idx += 2;
         } else if arg.starts_with('-') {
             return Err(format!("unknown flag '{arg}' for 'render'"));
         } else {
@@ -175,6 +183,7 @@ fn parse_render_args(args: &[String]) -> Result<CliCommand, String> {
         output: positional.remove(0),
         width,
         height,
+        settle_ms,
     })
 }
 
@@ -348,13 +357,49 @@ fn looks_like_url(input: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("file://")
 }
 
-fn run_render(input: &str, output: &str, width: u32, height: u32) -> Result<(), String> {
+/// Loads `input` in a navigation session and runs its timers for `settle_ms` of virtual time in
+/// 16 ms frames, so pages that build themselves after loading are captured.
+fn render_settled(
+    input: &str,
+    options: RenderOptions,
+    settle_ms: u64,
+) -> Result<lumen_engine::RenderOutput, String> {
+    let mut session = NavigatorSession::new(options);
+    let mut warnings = session
+        .load_url(input)
+        .map_err(|err| format!("failed to render '{input}': {err}"))?
+        .warnings
+        .clone();
+    let mut elapsed = 0u64;
+    while elapsed < settle_ms {
+        if let Err(err) = session.tick_timers(16) {
+            warnings.push(err);
+        }
+        elapsed += 16;
+    }
+    let mut rendered = session
+        .last_output()
+        .cloned()
+        .ok_or_else(|| format!("failed to render '{input}': no output after settling"))?;
+    rendered.warnings = warnings;
+    Ok(rendered)
+}
+
+fn run_render(
+    input: &str,
+    output: &str,
+    width: u32,
+    height: u32,
+    settle_ms: u64,
+) -> Result<(), String> {
     let options = RenderOptions {
         width,
         height,
         limits: ResourceLimits::browsing(),
     };
-    let rendered = if looks_like_url(input) {
+    let rendered = if settle_ms > 0 && looks_like_url(input) {
+        render_settled(input, options, settle_ms)?
+    } else if looks_like_url(input) {
         render_url_to_png(input, &options)
             .map_err(|err| format!("failed to render '{input}': {err}"))?
     } else {
@@ -901,7 +946,7 @@ fn print_help() {
         "lumen-cli {VERSION} — Lumen rendering, window viewer & benchmark tool
 
 USAGE:
-  lumen-cli render <input.html|url> <output.png> [--width <W>] [--height <H>]
+  lumen-cli render <input.html|url> <output.png> [--width <W>] [--height <H>] [--settle <MS>]
   lumen-cli open <input.html|url> [--width <W>] [--height <H>]
   lumen-cli bench [--iterations <N>] [--width <W>] [--height <H>]
   lumen-cli wpt [--suite <dir>] [--output-json <path>] [--output-md <path>] [--strict]
@@ -930,6 +975,7 @@ mod tests {
                 output: "out.png".to_string(),
                 width: 1024,
                 height: 600,
+                settle_ms: 0,
             }
         );
 
@@ -948,6 +994,11 @@ mod tests {
         let ver_args = vec_args(&["--version"]);
         assert_eq!(parse_cli_args(&ver_args), Ok(CliCommand::Version));
         assert!(parse_cli_args(&vec_args(&["render", "only_one.html"])).is_err());
+        let settled = vec_args(&["render", "https://a.test/", "o.png", "--settle", "500"]);
+        assert!(matches!(
+            parse_cli_args(&settled),
+            Ok(CliCommand::Render { settle_ms: 500, .. })
+        ));
         assert!(parse_cli_args(&vec_args(&["bench", "--iterations", "0"])).is_err());
         let bad_w = vec_args(&["render", "a.html", "b.png", "--width", "0"]);
         assert!(parse_cli_args(&bad_w).is_err());

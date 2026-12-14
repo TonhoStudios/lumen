@@ -556,6 +556,10 @@ pub struct Stylesheet {
     /// Arena index of the shadow root whose `<style>` this sheet came from: its rules apply
     /// only inside that shadow tree, plus `:host` rules to the host. `None` is a document sheet.
     pub scope: Option<usize>,
+    /// Rules left out because they broke a per-rule limit (selectors, declarations or
+    /// `@keyframes` stops in one rule, or the size of one selector). As in browsers, only
+    /// the offending rule is dropped; the rest of the sheet still applies.
+    pub dropped_rules: Vec<lumen_error::LumenError>,
 }
 
 /// Viewport and environment properties used when evaluating `@media` rules.

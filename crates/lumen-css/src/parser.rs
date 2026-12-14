@@ -62,6 +62,26 @@ fn limit_error(violation: LimitViolation) -> LumenError {
     )
 }
 
+/// Whether `err` is a limit that only drops the rule that broke it.
+///
+/// Rules over their own size budgets (selectors, declarations, `@keyframes` stops, the size
+/// of one selector) are dropped, and so are `@keyframes` and `@font-face` rules past the
+/// sheet's count of them, as browsers ignore rules they cannot use. `CSS_BYTES` and
+/// `CSS_RULES` still stop parsing the sheet.
+fn is_per_rule_limit(err: &LumenError) -> bool {
+    [
+        LimitKind::SelectorsPerRule,
+        LimitKind::DeclarationsPerRule,
+        LimitKind::KeyframesStops,
+        LimitKind::StringBytes,
+        LimitKind::SelectorNestingDepth,
+        LimitKind::KeyframesRules,
+        LimitKind::WebFonts,
+    ]
+    .iter()
+    .any(|kind| err.code == kind.as_str())
+}
+
 pub(crate) fn record_unknown_property(prop: &str, seen: Option<&mut HashSet<String>>) {
     if let Some(set) = seen {
         if set.contains(prop) {
@@ -107,6 +127,7 @@ pub fn parse_stylesheet_with_media(
         BudgetCounter::new(LimitKind::KeyframesRules, limits.max_keyframes_rules);
     let mut font_face_budget = BudgetCounter::new(LimitKind::WebFonts, limits.max_web_fonts);
     let mut unknown_seen = HashSet::new();
+    let mut dropped_rules = Vec::new();
 
     parse_stylesheet_into(
         &cleaned,
@@ -119,6 +140,7 @@ pub fn parse_stylesheet_with_media(
         &mut keyframes_budget,
         &mut font_face_budget,
         &mut unknown_seen,
+        &mut dropped_rules,
         0,
     )?;
 
@@ -127,6 +149,7 @@ pub fn parse_stylesheet_with_media(
         keyframes,
         font_faces,
         scope: None,
+        dropped_rules,
     })
 }
 
@@ -157,6 +180,7 @@ fn parse_stylesheet_into(
     keyframes_budget: &mut BudgetCounter,
     font_face_budget: &mut BudgetCounter,
     unknown_seen: &mut HashSet<String>,
+    dropped_rules: &mut Vec<LumenError>,
     media_depth: usize,
 ) -> Result<(), LumenError> {
     let mut pos = 0usize;
@@ -203,23 +227,30 @@ fn parse_stylesheet_into(
                         keyframes_budget,
                         font_face_budget,
                         unknown_seen,
+                        dropped_rules,
                         media_depth + 1,
                     )?;
                 } else if name.eq_ignore_ascii_case("keyframes")
                     || name.eq_ignore_ascii_case("-webkit-keyframes")
                 {
-                    if let Some(kf_rule) = parse_keyframes_rule(
+                    match parse_keyframes_rule(
                         prelude,
                         block,
                         limits,
                         keyframes_budget,
                         unknown_seen,
-                    )? {
-                        keyframes.push(kf_rule);
+                    ) {
+                        Ok(Some(kf_rule)) => keyframes.push(kf_rule),
+                        Ok(None) => {}
+                        Err(err) if is_per_rule_limit(&err) => dropped_rules.push(err),
+                        Err(err) => return Err(err),
                     }
                 } else if name.eq_ignore_ascii_case("font-face") {
-                    if let Some(ff_rule) = parse_font_face_rule(block, limits, font_face_budget)? {
-                        font_faces.push(ff_rule);
+                    match parse_font_face_rule(block, limits, font_face_budget) {
+                        Ok(Some(ff_rule)) => font_faces.push(ff_rule),
+                        Ok(None) => {}
+                        Err(err) if is_per_rule_limit(&err) => dropped_rules.push(err),
+                        Err(err) => return Err(err),
                     }
                 }
             }
@@ -234,7 +265,14 @@ fn parse_stylesheet_into(
                 let (decl_block, after_block) = read_balanced_block(src, pos);
                 pos = after_block;
 
-                let selectors = parse_selector_list(selector_text, limits)?;
+                let selectors = match parse_selector_list(selector_text, limits) {
+                    Ok(selectors) => selectors,
+                    Err(err) if is_per_rule_limit(&err) => {
+                        dropped_rules.push(err);
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
                 if selectors.is_empty() {
                     continue;
                 }
@@ -243,7 +281,15 @@ fn parse_stylesheet_into(
                     return Err(limit_error(v));
                 }
 
-                let declarations = parse_declarations_block(decl_block, limits, unknown_seen)?;
+                let declarations = match parse_declarations_block(decl_block, limits, unknown_seen)
+                {
+                    Ok(declarations) => declarations,
+                    Err(err) if is_per_rule_limit(&err) => {
+                        dropped_rules.push(err);
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
                 rules.push(Rule {
                     selectors,
                     declarations,
@@ -824,7 +870,8 @@ pub(crate) fn split_top_level_whitespace(input: &str) -> Vec<&str> {
 
 /// Returns `true` if `name` (already lowercase ASCII) is a recognized CSS property in Lumen.
 #[must_use]
-pub(crate) fn is_known_property(name: &str) -> bool {
+/// Whether Lumen's style engine knows the CSS property `name` (lowercase).
+pub fn is_known_property(name: &str) -> bool {
     (name.starts_with("--") && name.len() > 2)
         || matches!(
             name,
@@ -3203,6 +3250,45 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_over_a_per_rule_limit_is_dropped_and_the_sheet_still_applies() {
+        let limits = ResourceLimits {
+            max_selectors_per_rule: 2,
+            max_declarations_per_rule: 2,
+            ..ResourceLimits::strict_for_tests()
+        };
+        let css = "
+            a, b, c { color: red; }
+            p { color: blue; margin: 0; padding: 0; }
+            @media (min-width: 1px) { i, u, s { color: green; } }
+            em, strong { color: black; }
+        ";
+        let sheet = parse_stylesheet(css, &limits).expect("sheet keeps its valid rules");
+        assert_eq!(sheet.rules.len(), 1);
+        assert_eq!(sheet.rules[0].selectors.len(), 2);
+        let codes: Vec<&str> = sheet.dropped_rules.iter().map(|e| e.code).collect();
+        assert_eq!(
+            codes,
+            [
+                "SELECTORS_PER_RULE",
+                "DECLARATIONS_PER_RULE",
+                "SELECTORS_PER_RULE"
+            ]
+        );
+        assert!(sheet
+            .dropped_rules
+            .iter()
+            .all(|e| e.subsystem == Subsystem::Css && e.tier == ErrorTier::Medium));
+
+        let too_many_rules = ResourceLimits {
+            max_css_rules: 1,
+            ..ResourceLimits::strict_for_tests()
+        };
+        let err = parse_stylesheet("p { color: red; } i { color: blue; }", &too_many_rules)
+            .expect_err("the whole-sheet rule budget still stops parsing");
+        assert_eq!(err.code, "CSS_RULES");
+    }
+
+    #[test]
     fn parses_keyframes_webkit_and_enforces_keyframes_limits() {
         let scope = ScopedThreadLogDir::new_temp("css_keyframes_limits");
         let limits = ResourceLimits {
@@ -3241,18 +3327,29 @@ mod tests {
             @keyframes b { from { opacity: 0; } }
             @keyframes c { from { opacity: 0; } }
         ";
-        let err_rules = parse_stylesheet(too_many_rules, &limits).unwrap_err();
+        let sheet_rules = parse_stylesheet(too_many_rules, &limits).unwrap();
+        assert_eq!(sheet_rules.keyframes.len(), 2);
+        assert_eq!(sheet_rules.dropped_rules.len(), 1);
+        let err_rules = &sheet_rules.dropped_rules[0];
         assert_eq!(err_rules.tier, ErrorTier::Medium);
         assert_eq!(err_rules.subsystem, Subsystem::Css);
         assert_eq!(err_rules.code, "KEYFRAMES_RULES");
 
-        // Exceed max_keyframes_stops (3) via comma-separated selector list
+        // Exceed max_keyframes_stops (3) via comma-separated selector list: only that
+        // `@keyframes` rule is dropped, and the rest of the sheet still applies.
         let too_many_stops = "
             @keyframes many {
                 0%, 25%, 75%, 100% { opacity: 1; }
             }
+            @keyframes few { from { opacity: 0; } }
+            p { color: red; }
         ";
-        let err_stops = parse_stylesheet(too_many_stops, &limits).unwrap_err();
+        let sheet = parse_stylesheet(too_many_stops, &limits).unwrap();
+        assert_eq!(sheet.keyframes.len(), 1);
+        assert_eq!(sheet.keyframes[0].name, "few");
+        assert_eq!(sheet.rules.len(), 1);
+        assert_eq!(sheet.dropped_rules.len(), 1);
+        let err_stops = &sheet.dropped_rules[0];
         assert_eq!(err_stops.tier, ErrorTier::Medium);
         assert_eq!(err_stops.subsystem, Subsystem::Css);
         assert_eq!(err_stops.code, "KEYFRAMES_STOPS");
@@ -3394,8 +3491,14 @@ mod tests {
             max_selector_nesting_depth: 2,
             ..ResourceLimits::strict_for_tests()
         };
-        let err = parse_stylesheet("div:not(:is(:not(.a))) { color: red; }", &limits)
-            .expect_err("stylesheet must enforce SELECTOR_NESTING_DEPTH");
+        let sheet = parse_stylesheet(
+            "div:not(:is(:not(.a))) { color: red; } p { color: blue; }",
+            &limits,
+        )
+        .expect("a rule over SELECTOR_NESTING_DEPTH is dropped, not the sheet");
+        assert_eq!(sheet.rules.len(), 1);
+        assert_eq!(sheet.dropped_rules.len(), 1);
+        let err = &sheet.dropped_rules[0];
         assert_eq!(err.tier, ErrorTier::Medium);
         assert_eq!(err.subsystem, Subsystem::Css);
         assert_eq!(err.code, "SELECTOR_NESTING_DEPTH");
