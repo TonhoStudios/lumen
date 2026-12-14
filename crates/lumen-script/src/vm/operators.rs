@@ -1,0 +1,355 @@
+//! Binary operators and the `in` test.
+
+use super::*;
+
+impl ScriptContext {
+    /// The `in` operator: own and inherited properties, static accessors of functions and
+    /// classes, and the members the engine provides for elements and host objects.
+    pub(super) fn has_property(&self, doc: &Document, obj: &ScriptValue, key: &str) -> bool {
+        let has_member = || {
+            !matches!(
+                self.get_member_value(doc, obj, key),
+                Ok(ScriptValue::Undefined) | Err(_)
+            )
+        };
+        // Every object inherits these from `Object.prototype`.
+        let object_prototype_member = matches!(
+            key,
+            "constructor"
+                | "toString"
+                | "toLocaleString"
+                | "valueOf"
+                | "hasOwnProperty"
+                | "isPrototypeOf"
+                | "propertyIsEnumerable"
+                | "__proto__"
+        );
+        if object_prototype_member
+            && matches!(
+                obj,
+                ScriptValue::Object(_)
+                    | ScriptValue::ObjectRef(_)
+                    | ScriptValue::Array(_)
+                    | ScriptValue::Function(_)
+                    | ScriptValue::Element(_)
+            )
+        {
+            return true;
+        }
+        match obj {
+            // A class instance has a field even while its value is `undefined` (`field;`).
+            ScriptValue::Object(pairs) if host_object_tag(pairs) == Some("instance") => {
+                host_usize_field(pairs, "__lumen_instance_id")
+                    .and_then(|id| self.instances.get(id))
+                    .is_some_and(|inst| inst.fields.iter().any(|(k, _)| k == key))
+                    || has_member()
+            }
+            ScriptValue::Object(_) | ScriptValue::ObjectRef(_) => {
+                self.object_properties(obj)
+                    .is_some_and(|entries| entries.iter().any(|(k, _)| k == key))
+                    || self.inherited_key_exists(obj, key)
+                    || has_member()
+            }
+            ScriptValue::Array(items) => {
+                key == "length"
+                    || array_has_key(&items.items(), key)
+                    || items.named_property(key).is_some()
+                    || self.native_array_method(key).is_some()
+            }
+            ScriptValue::Function(id) => {
+                matches!(key, "prototype" | "name" | "length")
+                    || self.static_member(*id, key).is_some()
+                    || has_member()
+            }
+            ScriptValue::Element(_) => has_member(),
+            _ => false,
+        }
+    }
+
+    pub(super) fn eval_binary(
+        &mut self,
+        op: BinaryOp,
+        left: ScriptValue,
+        right: ScriptValue,
+    ) -> Result<ScriptValue, LumenError> {
+        match op {
+            BinaryOp::Add => {
+                if matches!(left, ScriptValue::String(_)) || matches!(right, ScriptValue::String(_))
+                {
+                    let mut combined = left.to_js_string();
+                    let r = right.to_js_string();
+                    self.ensure_heap_room(combined.len().saturating_add(r.len()))?;
+                    combined.push_str(&r);
+                    Ok(ScriptValue::String(combined))
+                } else {
+                    Ok(ScriptValue::Number(left.to_number() + right.to_number()))
+                }
+            }
+            BinaryOp::Pow => Ok(ScriptValue::Number(
+                left.to_number().powf(right.to_number()),
+            )),
+            BinaryOp::Sub => Ok(ScriptValue::Number(left.to_number() - right.to_number())),
+            BinaryOp::Mul => Ok(ScriptValue::Number(left.to_number() * right.to_number())),
+            BinaryOp::Div => Ok(ScriptValue::Number(left.to_number() / right.to_number())),
+            BinaryOp::Mod => Ok(ScriptValue::Number(left.to_number() % right.to_number())),
+            BinaryOp::Shl => {
+                let l = js_to_i32(&left);
+                let r = js_to_u32(&right) & 0x1f;
+                Ok(ScriptValue::Number(f64::from(l.wrapping_shl(r))))
+            }
+            BinaryOp::Shr => {
+                let l = js_to_i32(&left);
+                let r = js_to_u32(&right) & 0x1f;
+                Ok(ScriptValue::Number(f64::from(l.wrapping_shr(r))))
+            }
+            BinaryOp::UShr => {
+                let l = js_to_u32(&left);
+                let r = js_to_u32(&right) & 0x1f;
+                Ok(ScriptValue::Number(f64::from(l.wrapping_shr(r))))
+            }
+            BinaryOp::Lt => Ok(ScriptValue::Bool(compare_lt(&left, &right))),
+            BinaryOp::Le => Ok(ScriptValue::Bool(compare_le(&left, &right))),
+            BinaryOp::Gt => Ok(ScriptValue::Bool(compare_lt(&right, &left))),
+            BinaryOp::Ge => Ok(ScriptValue::Bool(compare_le(&right, &left))),
+            BinaryOp::In => {
+                let key = left.to_js_string();
+                let found = match &right {
+                    ScriptValue::Object(_) | ScriptValue::ObjectRef(_) => {
+                        self.object_properties(&right)
+                            .is_some_and(|entries| entries.iter().any(|(k, _)| k == &key))
+                            || self.inherited_key_exists(&right, &key)
+                    }
+                    ScriptValue::Array(items) => array_has_key(&items.items(), &key),
+                    _ => false,
+                };
+                Ok(ScriptValue::Bool(found))
+            }
+            BinaryOp::StrictEq => Ok(ScriptValue::Bool(strict_eq(&left, &right))),
+            BinaryOp::StrictNe => Ok(ScriptValue::Bool(!strict_eq(&left, &right))),
+            BinaryOp::Eq => Ok(ScriptValue::Bool(loose_eq(&left, &right))),
+            BinaryOp::Ne => Ok(ScriptValue::Bool(!loose_eq(&left, &right))),
+            BinaryOp::BitAnd => Ok(ScriptValue::Number(f64::from(
+                js_to_i32(&left) & js_to_i32(&right),
+            ))),
+            BinaryOp::BitXor => Ok(ScriptValue::Number(f64::from(
+                js_to_i32(&left) ^ js_to_i32(&right),
+            ))),
+            BinaryOp::BitOr => Ok(ScriptValue::Number(f64::from(
+                js_to_i32(&left) | js_to_i32(&right),
+            ))),
+            BinaryOp::Instanceof => {
+                let matched = match (&left, &right) {
+                    (ScriptValue::Array(_), ScriptValue::Function(fid))
+                        if *fid == self.host_fns.array =>
+                    {
+                        true
+                    }
+                    (ScriptValue::Element(_), ScriptValue::Function(fid)) => {
+                        // Expr::Binary answers with the node's prototype chain before this.
+                        *fid == self.host_fns.node
+                            || *fid == self.host_fns.object
+                            || *fid == self.host_fns.event_target
+                    }
+                    (ScriptValue::Function(_), ScriptValue::Function(fid)) => {
+                        *fid == self.host_fns.function || *fid == self.host_fns.object
+                    }
+                    (
+                        obj @ (ScriptValue::ObjectRef(_) | ScriptValue::Object(_)),
+                        ScriptValue::Function(fid),
+                    ) if *fid == self.host_fns.object
+                        || self.object_class(obj).is_some_and(|class| {
+                            self.class_chain_contains(class, *fid)
+                                || self
+                                    .fn_prototype_objects
+                                    .get(&self.prototype_owner(class))
+                                    .is_some_and(|a| {
+                                        self.fn_prototype_objects.get(&self.prototype_owner(*fid))
+                                            == Some(a)
+                                    })
+                        }) =>
+                    {
+                        true
+                    }
+                    (ScriptValue::ObjectRef(id), ScriptValue::Function(fid)) => {
+                        let tag = self
+                            .plain_objects
+                            .get(*id)
+                            .and_then(|pairs| host_object_tag(pairs));
+                        match (self.functions.get(*fid), tag) {
+                            (Some(CallableFn::Host(builtin)), Some(tag)) => matches!(
+                                (builtin, tag),
+                                (HostBuiltin::Request, "request")
+                                    | (HostBuiltin::Headers, "headers")
+                                    | (HostBuiltin::FormData, "form_data")
+                                    | (HostBuiltin::Url, "url")
+                                    | (HostBuiltin::UrlSearchParams, "search_params")
+                                    | (HostBuiltin::Promise, "promise" | "arena_promise")
+                                    | (HostBuiltin::Event, "event" | "custom_event")
+                                    | (HostBuiltin::CustomEvent, "custom_event")
+                                    | (HostBuiltin::AbortController, "abort_controller")
+                                    | (HostBuiltin::MutationObserver, "mutation_observer")
+                                    | (HostBuiltin::Error | HostBuiltin::NamedError(_), "error")
+                            ),
+                            _ => false,
+                        }
+                    }
+                    (ScriptValue::Object(pairs), ScriptValue::Function(fid)) => {
+                        if *fid == self.host_fns.event_target {
+                            matches!(
+                                host_object_tag(pairs),
+                                Some("window" | "document" | "abort_signal" | "media_query_list")
+                            )
+                        } else if *fid == self.host_fns.regexp {
+                            host_object_tag(pairs) == Some("regexp")
+                        } else if *fid == self.host_fns.date {
+                            host_object_tag(pairs) == Some("date")
+                        } else if *fid == self.host_fns.map {
+                            host_object_tag(pairs) == Some("map")
+                        } else if *fid == self.host_fns.set {
+                            host_object_tag(pairs) == Some("set")
+                        } else if let Some(CallableFn::Host(builtin)) = self.functions.get(*fid) {
+                            matches!(
+                                (builtin, host_object_tag(pairs)),
+                                (HostBuiltin::Request, Some("request"))
+                                    | (HostBuiltin::Headers, Some("headers"))
+                                    | (HostBuiltin::FormData, Some("form_data"))
+                                    | (HostBuiltin::Url, Some("url"))
+                                    | (HostBuiltin::UrlSearchParams, Some("search_params"))
+                                    | (HostBuiltin::Promise, Some("promise" | "arena_promise"))
+                                    | (HostBuiltin::Event, Some("event" | "custom_event"))
+                                    | (HostBuiltin::CustomEvent, Some("custom_event"))
+                                    | (HostBuiltin::AbortController, Some("abort_controller"))
+                                    | (HostBuiltin::MutationObserver, Some("mutation_observer"))
+                                    | (
+                                        HostBuiltin::Error | HostBuiltin::NamedError(_),
+                                        Some("error"),
+                                    )
+                            )
+                        } else if let Some(inst_id) = host_usize_field(pairs, "__lumen_instance_id")
+                        {
+                            self.instances
+                                .get(inst_id)
+                                .is_some_and(|st| st.class_fn_id == *fid)
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                };
+                Ok(ScriptValue::Bool(matched))
+            }
+        }
+    }
+}
+
+fn compare_lt(left: &ScriptValue, right: &ScriptValue) -> bool {
+    match (left, right) {
+        (ScriptValue::String(a), ScriptValue::String(b)) => a < b,
+        _ => left.to_number() < right.to_number(),
+    }
+}
+
+fn compare_le(left: &ScriptValue, right: &ScriptValue) -> bool {
+    match (left, right) {
+        (ScriptValue::String(a), ScriptValue::String(b)) => a <= b,
+        _ => left.to_number() <= right.to_number(),
+    }
+}
+
+pub(super) fn same_value_zero(left: &ScriptValue, right: &ScriptValue) -> bool {
+    if let (ScriptValue::Number(a), ScriptValue::Number(b)) = (left, right) {
+        if a.is_nan() && b.is_nan() {
+            return true;
+        }
+        return a == b;
+    }
+    strict_eq(left, right)
+}
+
+pub(super) fn strict_eq(left: &ScriptValue, right: &ScriptValue) -> bool {
+    match (left, right) {
+        (ScriptValue::Undefined, ScriptValue::Undefined) => true,
+        (ScriptValue::Null, ScriptValue::Null) => true,
+        (ScriptValue::Bool(a), ScriptValue::Bool(b)) => a == b,
+        (ScriptValue::Number(a), ScriptValue::Number(b)) => a == b,
+        (ScriptValue::String(a), ScriptValue::String(b)) => a == b,
+        (ScriptValue::Element(a), ScriptValue::Element(b)) => a == b,
+        (ScriptValue::Function(a), ScriptValue::Function(b)) => a == b,
+        (ScriptValue::ObjectRef(a), ScriptValue::ObjectRef(b)) => a == b,
+        (ScriptValue::Array(a), ScriptValue::Array(b)) => a.same_array(b),
+        (ScriptValue::Object(a), ScriptValue::Object(b)) => host_object_identity_eq(a, b),
+        _ => false,
+    }
+}
+
+fn loose_eq(left: &ScriptValue, right: &ScriptValue) -> bool {
+    match (left, right) {
+        (ScriptValue::Null, ScriptValue::Undefined)
+        | (ScriptValue::Undefined, ScriptValue::Null) => true,
+        (ScriptValue::Number(_), ScriptValue::String(_))
+        | (ScriptValue::String(_), ScriptValue::Number(_))
+        | (ScriptValue::Bool(_), _)
+        | (_, ScriptValue::Bool(_)) => left.to_number() == right.to_number(),
+        _ => strict_eq(left, right),
+    }
+}
+
+pub(super) fn assign_op_to_binary(op: AssignOp) -> BinaryOp {
+    match op {
+        AssignOp::AddAssign => BinaryOp::Add,
+        AssignOp::SubAssign => BinaryOp::Sub,
+        AssignOp::MulAssign => BinaryOp::Mul,
+        AssignOp::PowAssign => BinaryOp::Pow,
+        AssignOp::DivAssign => BinaryOp::Div,
+        AssignOp::ModAssign => BinaryOp::Mod,
+        AssignOp::BitAndAssign => BinaryOp::BitAnd,
+        AssignOp::BitXorAssign => BinaryOp::BitXor,
+        AssignOp::BitOrAssign => BinaryOp::BitOr,
+        AssignOp::ShlAssign => BinaryOp::Shl,
+        AssignOp::ShrAssign => BinaryOp::Shr,
+        AssignOp::UShrAssign => BinaryOp::UShr,
+        AssignOp::Assign | AssignOp::AndAssign | AssignOp::OrAssign | AssignOp::NullishAssign => {
+            BinaryOp::Add
+        }
+    }
+}
+
+pub(super) fn js_to_u32(val: &ScriptValue) -> u32 {
+    let n = val.to_number();
+    if !n.is_finite() || n == 0.0 {
+        return 0;
+    }
+    n.trunc().rem_euclid(4_294_967_296.0) as u32
+}
+
+pub(super) fn js_to_i32(val: &ScriptValue) -> i32 {
+    js_to_u32(val) as i32
+}
+
+pub(super) fn format_int_radix(n: i64, radix: u32) -> String {
+    const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    if n == 0 {
+        return "0".to_string();
+    }
+    let neg = n < 0;
+    let mut mag = n.unsigned_abs();
+    let base = u64::from(radix);
+    let mut buf = Vec::new();
+    while mag > 0 {
+        buf.push(DIGITS[(mag % base) as usize] as char);
+        mag /= base;
+    }
+    if neg {
+        buf.push('-');
+    }
+    buf.into_iter().rev().collect()
+}
+
+pub(super) fn array_has_key(items: &[ScriptValue], key: &str) -> bool {
+    key == "length"
+        || key
+            .parse::<usize>()
+            .ok()
+            .and_then(|index| items.get(index))
+            .is_some_and(|value| !value.is_array_hole())
+}

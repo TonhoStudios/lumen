@@ -1,0 +1,507 @@
+//! `receiver.method(...)` calls and writing receivers back after a call.
+
+use super::*;
+
+impl ScriptContext {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn call_method(
+        &mut self,
+        doc: &mut Document,
+        receiver: ScriptValue,
+        method: &str,
+        args: Vec<ScriptValue>,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<(ScriptValue, Option<ScriptValue>), EvalAbort> {
+        let own_method = match &receiver {
+            ScriptValue::Function(id) => {
+                self.function_property(*id, method).cloned().or_else(|| {
+                    self.function_parents.get(id).and_then(|parent| {
+                        match self.static_member(*parent, method) {
+                            Some(StaticMember::Value(value)) => Some(value),
+                            _ => None,
+                        }
+                    })
+                })
+            }
+            ScriptValue::Element(node_id) => self.node_script_property(doc, *node_id, method),
+            ScriptValue::Object(pairs) if host_object_tag(pairs) == Some("document") => {
+                self.document_script_property(method)
+            }
+            // A page may wrap `customElements.define` (and the other registry methods);
+            // the wrapper must run instead of the native method it replaced.
+            ScriptValue::Object(pairs) if host_object_tag(pairs) == Some("custom_elements") => {
+                pairs
+                    .iter()
+                    .find(|(key, _)| key == method)
+                    .and_then(|(_, value)| match value {
+                        ScriptValue::Function(id)
+                            if !matches!(
+                                self.functions.get(*id),
+                                Some(CallableFn::Host(HostBuiltin::RegistryMethod(_)))
+                            ) =>
+                        {
+                            Some(value.clone())
+                        }
+                        _ => None,
+                    })
+            }
+            _ => None,
+        };
+        if let Some(property) = own_method {
+            let ScriptValue::Function(fn_id) = property else {
+                return Err(EvalAbort::Lumen(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_TYPE_ERROR",
+                    format!(
+                        "property '{method}' is not a function {}",
+                        self.describe_origin()
+                    ),
+                )));
+            };
+            let result = self.call_user_fn_with_this(
+                doc,
+                fn_id,
+                args,
+                Some(receiver),
+                fuel,
+                call_depth,
+                event_state,
+            )?;
+            return Ok((result, None));
+        }
+
+        // ShadyDOM aliases the browser's original method as `__shady_native_<name>` before it
+        // patches the DOM; without that patching the alias is the unmodified native method.
+        if let Some(native_name) = method.strip_prefix("__shady_native_") {
+            if !native_name.is_empty() {
+                return self.call_method(
+                    doc,
+                    receiver,
+                    native_name,
+                    args,
+                    fuel,
+                    call_depth,
+                    event_state,
+                );
+            }
+        }
+
+        let result =
+            self.call_builtin_method(doc, receiver, method, args, fuel, call_depth, event_state)?;
+        if self.has_pending_reactions() {
+            self.flush_elements(doc, fuel, call_depth)?;
+        }
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn eval_member_call(
+        &mut self,
+        doc: &mut Document,
+        object: &Expr,
+        key: ReceiverKey<'_, &Expr>,
+        args: &[CallArg],
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        let (receiver, location) =
+            self.eval_method_receiver(doc, object, fuel, call_depth, event_state.as_deref_mut())?;
+
+        let computed;
+        let property = match key {
+            ReceiverKey::Named(name) => name,
+            ReceiverKey::Indexed(index) => {
+                let value =
+                    self.eval_expr(doc, index, fuel, call_depth, event_state.as_deref_mut())?;
+                computed = value.to_js_string();
+                if let ScriptValue::Array(items) = &receiver {
+                    if let Ok(i) = computed.parse::<usize>() {
+                        let function = items.items().get(i).cloned();
+                        let values = self.eval_call_args(
+                            doc,
+                            args,
+                            fuel,
+                            call_depth,
+                            event_state.as_deref_mut(),
+                        )?;
+                        if let Some(ScriptValue::Function(id)) = function {
+                            return self.call_user_fn_with_this(
+                                doc,
+                                id,
+                                values,
+                                Some(receiver),
+                                fuel,
+                                call_depth,
+                                event_state,
+                            );
+                        }
+                        return Err(EvalAbort::Lumen(record(
+                            ErrorTier::Medium,
+                            Subsystem::Script,
+                            "SCRIPT_TYPE_ERROR",
+                            "array item is not callable",
+                        )));
+                    }
+                }
+                computed.as_str()
+            }
+        };
+
+        // An extracted array method still updates the array used as its explicit receiver.
+        if let Some((name, this_expr, remaining)) =
+            self.explicit_array_call(&receiver, property, args)
+        {
+            let (target, location) = self.eval_method_receiver(
+                doc,
+                this_expr,
+                fuel,
+                call_depth,
+                event_state.as_deref_mut(),
+            )?;
+            let mut args =
+                self.eval_call_args(doc, remaining, fuel, call_depth, event_state.as_deref_mut())?;
+            if property == "apply" {
+                args = match args.first() {
+                    Some(ScriptValue::Array(items)) => items
+                        .items()
+                        .iter()
+                        .map(|value| value.array_item_value().clone())
+                        .collect(),
+                    None | Some(ScriptValue::Null | ScriptValue::Undefined) => Vec::new(),
+                    _ => {
+                        return Err(EvalAbort::Lumen(record(
+                            ErrorTier::Medium,
+                            Subsystem::Script,
+                            "SCRIPT_TYPE_ERROR",
+                            "Array method apply expects an array of arguments",
+                        )))
+                    }
+                };
+            }
+            let (result, updated) = self.invoke_array_method(
+                doc,
+                name,
+                Some(target),
+                args,
+                fuel,
+                call_depth,
+                event_state,
+            )?;
+            if let Some(updated) = updated {
+                self.store_method_receiver(doc, location, updated)?;
+            }
+            return Ok(result);
+        }
+
+        let args = self.eval_call_args(doc, args, fuel, call_depth, event_state.as_deref_mut())?;
+        let (result, updated) =
+            match self.call_method(doc, receiver, property, args, fuel, call_depth, event_state) {
+                Ok(res) => res,
+                Err(EvalAbort::Lumen(mut err)) if err.code == "SCRIPT_TYPE_ERROR" => {
+                    err.message = format!(
+                        "{} (calling {}.{})",
+                        err.message,
+                        describe_expr(object, 4),
+                        truncate_chars(property, 64)
+                    );
+                    return Err(EvalAbort::Lumen(err));
+                }
+                Err(err) => return Err(err),
+            };
+        if let Some(updated) = updated {
+            self.store_method_receiver(doc, location, updated)?;
+        }
+        Ok(result)
+    }
+
+    pub(super) fn explicit_array_call<'a>(
+        &self,
+        receiver: &ScriptValue,
+        property: &str,
+        args: &'a [CallArg],
+    ) -> Option<(&'static str, &'a Expr, &'a [CallArg])> {
+        let ScriptValue::Function(id) = receiver else {
+            return None;
+        };
+        if !matches!(property, "call" | "apply") || self.function_property(*id, property).is_some()
+        {
+            return None;
+        }
+        let CallableFn::Host(HostBuiltin::ArrayMethod(name)) = self.functions.get(*id)? else {
+            return None;
+        };
+        let (CallArg::Expr(this_expr), rest) = args.split_first()? else {
+            return None;
+        };
+        Some((name, this_expr, rest))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn invoke_array_method(
+        &mut self,
+        doc: &mut Document,
+        name: &str,
+        receiver: Option<ScriptValue>,
+        args: Vec<ScriptValue>,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<(ScriptValue, Option<ScriptValue>), EvalAbort> {
+        let receiver = match receiver {
+            Some(arr @ ScriptValue::Array(_)) => arr,
+            Some(ScriptValue::String(s)) => {
+                let items: Vec<ScriptValue> = s
+                    .chars()
+                    .map(|c| ScriptValue::String(c.to_string()))
+                    .collect();
+                self.charge_array_bytes(&items)?;
+                ScriptValue::Array(JsArray::from(items))
+            }
+            Some(ref obj @ (ScriptValue::Object(_) | ScriptValue::ObjectRef(_))) => {
+                let len = self
+                    .get_member_value(doc, obj, "length")
+                    .ok()
+                    .map_or(0usize, |v| {
+                        let n = v.to_number();
+                        if n.is_finite() && n > 0.0 {
+                            (n.trunc() as usize).min(65_536)
+                        } else {
+                            0
+                        }
+                    });
+                let mut items = Vec::with_capacity(len);
+                for idx in 0..len {
+                    let key = idx.to_string();
+                    let val = self
+                        .get_member_value(doc, obj, &key)
+                        .unwrap_or(ScriptValue::Undefined);
+                    items.push(val);
+                }
+                self.charge_array_bytes(&items)?;
+                ScriptValue::Array(JsArray::from(items))
+            }
+            _ => {
+                return Err(EvalAbort::Lumen(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_TYPE_ERROR",
+                    format!("Array method '{name}' requires an array receiver"),
+                )));
+            }
+        };
+        // The native method itself (`Array.prototype.push.call(a)`, a bound `a.push`): never
+        // an override stored on the array.
+        if let ScriptValue::Array(array) = receiver {
+            return self.call_array_method(doc, array, name, args, fuel, call_depth, event_state);
+        }
+        self.call_method(doc, receiver, name, args, fuel, call_depth, event_state)
+    }
+
+    pub(super) fn eval_method_receiver<'a>(
+        &mut self,
+        doc: &mut Document,
+        expr: &'a Expr,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<(ScriptValue, Option<ReceiverLocation<'a>>), EvalAbort> {
+        let (object, member, index) = match expr {
+            Expr::Member { object, property } => (object, Some(property.as_str()), None),
+            Expr::Index { object, index } => (object, None, Some(index)),
+            _ => {
+                let location = match expr {
+                    Expr::Ident(name) => Some(ReceiverLocation::Binding(name)),
+                    Expr::This => Some(ReceiverLocation::Binding("this")),
+                    _ => None,
+                };
+                return Ok((
+                    self.eval_expr(doc, expr, fuel, call_depth, event_state)?,
+                    location,
+                ));
+            }
+        };
+        self.step_fuel(fuel)?;
+        let (owner, outer) =
+            self.eval_method_receiver(doc, object, fuel, call_depth, event_state.as_deref_mut())?;
+        let key = if let Some(index) = index {
+            ReceiverKey::Indexed(self.eval_expr(doc, index, fuel, call_depth, event_state)?)
+        } else {
+            ReceiverKey::Named(member.unwrap_or_default())
+        };
+        let value = self.read_script_property(doc, &owner, &key, fuel, call_depth, None)?;
+        Ok((
+            value,
+            Some(ReceiverLocation::Property {
+                owner,
+                key,
+                outer: outer.map(Box::new),
+            }),
+        ))
+    }
+
+    pub(super) fn store_method_receiver(
+        &mut self,
+        doc: &mut Document,
+        mut location: Option<ReceiverLocation<'_>>,
+        mut updated: ScriptValue,
+    ) -> Result<(), LumenError> {
+        while let Some(target) = location {
+            match target {
+                ReceiverLocation::Binding(name) => {
+                    self.assign_existing_or_global(name, updated)?;
+                    return Ok(());
+                }
+                ReceiverLocation::Property { owner, key, outer } => {
+                    let property = match &key {
+                        ReceiverKey::Named(name) => std::borrow::Cow::Borrowed(*name),
+                        ReceiverKey::Indexed(index) => {
+                            std::borrow::Cow::Owned(index.to_js_string())
+                        }
+                    };
+                    updated = match owner {
+                        ScriptValue::Function(id) => {
+                            return self.set_function_property(id, &property, updated);
+                        }
+                        ScriptValue::Element(node_id) => {
+                            return set_element_property(self, doc, node_id, &property, updated);
+                        }
+                        ScriptValue::ObjectRef(id) => {
+                            return self.set_plain_property(id, &property, updated);
+                        }
+                        ScriptValue::Object(mut pairs) => {
+                            if set_host_object_property(
+                                self,
+                                doc,
+                                &pairs,
+                                &property,
+                                updated.clone(),
+                            )? {
+                                return Ok(());
+                            }
+                            if let Some((_, slot)) =
+                                pairs.iter_mut().find(|(name, _)| name == property.as_ref())
+                            {
+                                *slot = updated;
+                            } else {
+                                self.alloc_heap(
+                                    property
+                                        .len()
+                                        .saturating_add(estimate_value_bytes(&updated)),
+                                )?;
+                                pairs.push((property.into_owned(), updated));
+                            }
+                            ScriptValue::Object(pairs)
+                        }
+                        ScriptValue::Array(items) => {
+                            let ReceiverKey::Indexed(index) = key else {
+                                return Ok(());
+                            };
+                            let index = index.to_number();
+                            if !index.is_finite() || index < 0.0 {
+                                return Ok(());
+                            }
+                            if let Some(slot) = items.items().get_mut(index as usize) {
+                                *slot = updated;
+                            }
+                            // The array is shared, so the change is already visible to its holders.
+                            return Ok(());
+                        }
+                        _ => return Ok(()),
+                    };
+                    location = outer.map(|location| *location);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn write_back_expr(
+        &mut self,
+        doc: &mut Document,
+        target: &Expr,
+        updated: ScriptValue,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<(), EvalAbort> {
+        match target {
+            Expr::Ident(name) => {
+                self.assign_existing_or_global(name, updated)?;
+                Ok(())
+            }
+            Expr::This => {
+                self.assign_existing_or_global("this", updated)?;
+                Ok(())
+            }
+            Expr::Member { object, property } => {
+                let parent =
+                    self.eval_expr(doc, object, fuel, call_depth, event_state.as_deref_mut())?;
+                if let ScriptValue::ObjectRef(id) = parent {
+                    self.set_plain_property(id, property, updated)?;
+                } else if let ScriptValue::Object(mut pairs) = parent {
+                    if !set_host_object_property(self, doc, &pairs, property, updated.clone())? {
+                        if let Some((_, slot)) = pairs.iter_mut().find(|(k, _)| k == property) {
+                            *slot = updated;
+                        } else {
+                            pairs.push((property.clone(), updated));
+                        }
+                        self.write_back_expr(
+                            doc,
+                            object,
+                            ScriptValue::Object(pairs),
+                            fuel,
+                            call_depth,
+                            event_state,
+                        )?;
+                    }
+                }
+                Ok(())
+            }
+            Expr::Index { object, index } => {
+                let mut parent =
+                    self.eval_expr(doc, object, fuel, call_depth, event_state.as_deref_mut())?;
+                let idx_val =
+                    self.eval_expr(doc, index, fuel, call_depth, event_state.as_deref_mut())?;
+                match &mut parent {
+                    ScriptValue::Array(items) => {
+                        let idx_f = idx_val.to_number();
+                        if idx_f >= 0.0 && idx_f.is_finite() {
+                            if let Some(slot) = items.items().get_mut(idx_f as usize) {
+                                *slot = updated;
+                            }
+                        }
+                    }
+                    ScriptValue::ObjectRef(id) => {
+                        self.set_plain_property(*id, &idx_val.to_js_string(), updated)?;
+                    }
+                    ScriptValue::Object(pairs) => {
+                        let key = idx_val.to_js_string();
+                        if !set_host_object_property(self, doc, pairs, &key, updated.clone())? {
+                            if let Some((_, slot)) = pairs.iter_mut().find(|(k, _)| k == &key) {
+                                *slot = updated;
+                            } else {
+                                pairs.push((key, updated));
+                            }
+                            self.write_back_expr(
+                                doc,
+                                object,
+                                parent,
+                                fuel,
+                                call_depth,
+                                event_state,
+                            )?;
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}

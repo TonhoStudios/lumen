@@ -1,0 +1,797 @@
+//! Construction of a `ScriptContext` and its built-in tables.
+
+use super::*;
+
+impl ScriptContext {
+    /// Creates an empty sandboxed scripting context initialized with built-in globals (`window`,
+    /// `document`, `location`, `history`, `console`, `Math`, `JSON`, `localStorage`,
+    /// `sessionStorage`, `URL`, `URLSearchParams`, `MutationObserver`, `Map`, `Set`, `Event`,
+    /// `CustomEvent`, `AbortController`, and timer/fetch builtins).
+    #[must_use]
+    pub fn new(limits: ResourceLimits) -> Self {
+        let mut functions = Vec::new();
+        let mut reg_host = |kind: HostBuiltin| -> usize {
+            let id = functions.len();
+            functions.push(CallableFn::Host(kind));
+            id
+        };
+        let host_fns = HostFnIds {
+            url: reg_host(HostBuiltin::Url),
+            url_search_params: reg_host(HostBuiltin::UrlSearchParams),
+            mutation_observer: reg_host(HostBuiltin::MutationObserver),
+            promise: reg_host(HostBuiltin::Promise),
+            set_timeout: reg_host(HostBuiltin::SetTimeout),
+            set_interval: reg_host(HostBuiltin::SetInterval),
+            clear_timeout: reg_host(HostBuiltin::ClearTimeout),
+            request_animation_frame: reg_host(HostBuiltin::RequestAnimationFrame),
+            cancel_animation_frame: reg_host(HostBuiltin::CancelAnimationFrame),
+            fetch: reg_host(HostBuiltin::Fetch),
+            map: reg_host(HostBuiltin::Map),
+            set: reg_host(HostBuiltin::Set),
+            event: reg_host(HostBuiltin::Event),
+            custom_event: reg_host(HostBuiltin::CustomEvent),
+            abort_controller: reg_host(HostBuiltin::AbortController),
+            date: reg_host(HostBuiltin::Date),
+            regexp: reg_host(HostBuiltin::RegExp),
+            number: reg_host(HostBuiltin::Number),
+            string: reg_host(HostBuiltin::GlobalFn("String")),
+            string_from_char_code: reg_host(HostBuiltin::StringStaticMethod("fromCharCode")),
+            string_from_code_point: reg_host(HostBuiltin::StringStaticMethod("fromCodePoint")),
+            function: reg_host(HostBuiltin::Object),
+            object: reg_host(HostBuiltin::Object),
+            event_target: reg_host(HostBuiltin::Object),
+            element: reg_host(HostBuiltin::Object),
+            html_element: reg_host(HostBuiltin::Object),
+            node: reg_host(HostBuiltin::Object),
+            document: reg_host(HostBuiltin::Object),
+            document_fragment: reg_host(HostBuiltin::Object),
+            character_data: reg_host(HostBuiltin::Object),
+            array: reg_host(HostBuiltin::Array),
+            symbol: reg_host(HostBuiltin::Symbol),
+            obj_has_own_property: reg_host(HostBuiltin::ObjHasOwnProperty),
+            obj_to_string: reg_host(HostBuiltin::ObjToString),
+            obj_property_is_enumerable: reg_host(HostBuiltin::ObjPropertyIsEnumerable),
+            obj_is_prototype_of: reg_host(HostBuiltin::ObjIsPrototypeOf),
+            obj_value_of: reg_host(HostBuiltin::ObjValueOf),
+            obj_to_locale_string: reg_host(HostBuiltin::ObjToLocaleString),
+            make_iterator: reg_host(HostBuiltin::MakeIterator),
+            iterator: reg_host(HostBuiltin::Object),
+            port_post_message: reg_host(HostBuiltin::PortPostMessage),
+            port_add_listener: reg_host(HostBuiltin::PortListener(false)),
+            port_remove_listener: reg_host(HostBuiltin::PortListener(true)),
+            port_noop: reg_host(HostBuiltin::PortNoop),
+            port_deliver: reg_host(HostBuiltin::PortDeliver),
+            xhr: xhr::XhrMethod::ALL.map(|method| reg_host(HostBuiltin::Xhr(method))),
+            get_computed_style: reg_host(HostBuiltin::GetComputedStyle),
+            json_parse: reg_host(HostBuiltin::JsonParse),
+            json_stringify: reg_host(HostBuiltin::JsonStringify),
+        };
+
+        let math_methods = MATH_METHODS
+            .iter()
+            .map(|&name| (name, reg_host(HostBuiltin::MathMethod(name))))
+            .collect();
+        let reflect_methods = reflect::REFLECT_METHODS
+            .iter()
+            .map(|&name| (name, reg_host(HostBuiltin::ReflectMethod(name))))
+            .collect();
+        let node_methods = ["appendChild", "insertBefore", "removeChild", "contains"]
+            .into_iter()
+            .map(|name| (name, reg_host(HostBuiltin::NodeMethod(name))))
+            .collect();
+        let dom_methods = crate::dom_api::ELEMENT_PROTOTYPE_METHODS
+            .iter()
+            .chain(crate::dom_api::DOCUMENT_PROTOTYPE_METHODS.iter())
+            .chain(media::METHODS.iter())
+            .map(|&name| (name, reg_host(HostBuiltin::DomMethod(name))))
+            .collect();
+        let object_methods = [
+            "keys",
+            "getOwnPropertyNames",
+            "getOwnPropertyDescriptors",
+            "values",
+            "entries",
+            "fromEntries",
+            "assign",
+            "create",
+            "defineProperty",
+            "defineProperties",
+            "freeze",
+            "seal",
+            "preventExtensions",
+            "isExtensible",
+            "isFrozen",
+            "isSealed",
+            "setPrototypeOf",
+            "getOwnPropertyDescriptor",
+            "getOwnPropertySymbols",
+            "hasOwn",
+            "is",
+            "getPrototypeOf",
+        ]
+        .into_iter()
+        .map(|name| (name, reg_host(HostBuiltin::ObjectStaticMethod(name))))
+        .collect();
+        let number_methods = [
+            "isNaN",
+            "isFinite",
+            "isInteger",
+            "isSafeInteger",
+            "parseInt",
+            "parseFloat",
+        ]
+        .into_iter()
+        .map(|name| (name, reg_host(HostBuiltin::NumberStaticMethod(name))))
+        .collect();
+        let array_static_methods = ["isArray", "from", "of"]
+            .into_iter()
+            .map(|name| (name, reg_host(HostBuiltin::ArrayStaticMethod(name))))
+            .collect();
+        let array_methods = [
+            "push",
+            "pop",
+            "shift",
+            "unshift",
+            "slice",
+            "splice",
+            "concat",
+            "reverse",
+            "sort",
+            "indexOf",
+            "lastIndexOf",
+            "map",
+            "filter",
+            "some",
+            "every",
+            "find",
+            "findIndex",
+            "reduce",
+            "flat",
+            "flatMap",
+            "toSorted",
+            "toReversed",
+            "fill",
+            "join",
+            "includes",
+            "forEach",
+            "at",
+            "findLast",
+            "findLastIndex",
+            "reduceRight",
+            "with",
+            "toSpliced",
+            "copyWithin",
+            "keys",
+            "values",
+            "entries",
+            "toString",
+            "toLocaleString",
+        ]
+        .into_iter()
+        .map(|name| (name, reg_host(HostBuiltin::ArrayMethod(name))))
+        .collect();
+        let this_methods = THIS_METHODS
+            .iter()
+            .map(|&name| (name, reg_host(HostBuiltin::ThisMethod(name))))
+            .collect();
+        let promise_statics = PROMISE_STATICS
+            .iter()
+            .map(|&name| (name, reg_host(HostBuiltin::PromiseStaticMethod(name))))
+            .collect();
+        let collection_methods = COLLECTION_METHODS
+            .into_iter()
+            .map(|name| (name, reg_host(HostBuiltin::CollectionMethod(name))))
+            .collect();
+        let string_methods = [
+            "trim",
+            "trimStart",
+            "trimLeft",
+            "trimEnd",
+            "trimRight",
+            "toUpperCase",
+            "toLowerCase",
+            "includes",
+            "startsWith",
+            "endsWith",
+            "split",
+            "replace",
+            "replaceAll",
+            "match",
+            "search",
+            "indexOf",
+            "lastIndexOf",
+            "charAt",
+            "charCodeAt",
+            "codePointAt",
+            "substring",
+            "substr",
+            "repeat",
+            "slice",
+            "padStart",
+            "padEnd",
+            "concat",
+            "localeCompare",
+            "normalize",
+            "at",
+            "toString",
+            "valueOf",
+        ]
+        .into_iter()
+        .map(|name| (name, reg_host(HostBuiltin::StringMethod(name))))
+        .collect();
+        let date_getters = crate::date::GETTERS
+            .iter()
+            .map(|&name| (name, reg_host(HostBuiltin::DateGetter(name))))
+            .collect();
+        let regexp_methods = ["exec", "test", "toString"]
+            .into_iter()
+            .map(|name| (name, reg_host(HostBuiltin::RegExpMethod(name))))
+            .collect();
+        let function_methods = ["call", "apply", "bind", "toString"]
+            .into_iter()
+            .map(|name| (name, reg_host(HostBuiltin::FunctionMethod(name))))
+            .collect();
+        let mut globals = HashMap::new();
+        globals.insert("this".to_string(), make_window_object());
+        globals.insert("window".to_string(), make_window_object());
+        globals.insert("self".to_string(), make_window_object());
+        globals.insert("globalThis".to_string(), make_window_object());
+        globals.insert("top".to_string(), make_window_object());
+        globals.insert("parent".to_string(), make_window_object());
+        globals.insert("document".to_string(), make_document_object());
+        globals.insert("location".to_string(), make_location_object());
+        globals.insert("history".to_string(), make_history_object());
+        globals.insert("console".to_string(), make_console_object());
+        globals.insert("Math".to_string(), make_math_object());
+        let proxy_fn = reg_host(HostBuiltin::Proxy);
+        globals.insert("Proxy".to_string(), ScriptValue::Function(proxy_fn));
+        globals.insert(
+            "queueMicrotask".to_string(),
+            ScriptValue::Function(reg_host(HostBuiltin::QueueMicrotask)),
+        );
+        globals.insert("Reflect".to_string(), crate::dom_api::make_reflect_object());
+        globals.insert(
+            "isNaN".to_owned(),
+            ScriptValue::Function(reg_host(HostBuiltin::IsNaN)),
+        );
+        globals.insert(
+            "isFinite".to_owned(),
+            ScriptValue::Function(reg_host(HostBuiltin::IsFinite)),
+        );
+        for name in [
+            "encodeURI",
+            "decodeURI",
+            "encodeURIComponent",
+            "decodeURIComponent",
+            "atob",
+            "btoa",
+            "parseInt",
+            "parseFloat",
+            "Boolean",
+            "scrollTo",
+            "scroll",
+            "scrollBy",
+            "focus",
+            "blur",
+            "postMessage",
+            "getSelection",
+            "matchMedia",
+            "eval",
+            "structuredClone",
+            "requestIdleCallback",
+            "cancelIdleCallback",
+            "open",
+            "close",
+            "stop",
+            "print",
+            "alert",
+            "confirm",
+            "prompt",
+            "reportError",
+            "moveTo",
+            "resizeTo",
+        ] {
+            globals.insert(
+                name.to_owned(),
+                ScriptValue::Function(reg_host(HostBuiltin::GlobalFn(name))),
+            );
+        }
+        globals.insert("String".to_owned(), ScriptValue::Function(host_fns.string));
+        globals.insert(
+            "Function".to_owned(),
+            ScriptValue::Function(host_fns.function),
+        );
+        globals.insert(
+            "getComputedStyle".to_owned(),
+            ScriptValue::Function(host_fns.get_computed_style),
+        );
+        globals.insert("JSON".to_string(), make_json_object());
+        let number_format = reg_host(HostBuiltin::Intl(intl::IntlKind::NumberFormat));
+        let date_time_format = reg_host(HostBuiltin::Intl(intl::IntlKind::DateTimeFormat));
+        let supported_locales = reg_host(HostBuiltin::IntlSupportedLocales);
+        let locale = reg_host(HostBuiltin::Intl(intl::IntlKind::Locale));
+        let plural_rules = reg_host(HostBuiltin::Intl(intl::IntlKind::PluralRules));
+        globals.insert(
+            "Intl".to_string(),
+            ScriptValue::Object(vec![
+                (
+                    "NumberFormat".to_string(),
+                    ScriptValue::Function(number_format),
+                ),
+                (
+                    "DateTimeFormat".to_string(),
+                    ScriptValue::Function(date_time_format),
+                ),
+                ("Locale".to_string(), ScriptValue::Function(locale)),
+                (
+                    "PluralRules".to_string(),
+                    ScriptValue::Function(plural_rules),
+                ),
+            ]),
+        );
+        globals.insert("localStorage".to_string(), make_storage_object("local"));
+        globals.insert("sessionStorage".to_string(), make_storage_object("session"));
+        globals.insert("performance".to_string(), make_performance_object());
+        let mut navigator = make_navigator_object();
+        if let ScriptValue::Object(pairs) = &mut navigator {
+            for name in ["sendBeacon", "javaEnabled", "vibrate", "getGamepads"] {
+                pairs.push((
+                    name.to_string(),
+                    ScriptValue::Function(reg_host(HostBuiltin::GlobalFn(name))),
+                ));
+            }
+        }
+        globals.insert("navigator".to_string(), navigator);
+        globals.insert("URL".to_string(), ScriptValue::Function(host_fns.url));
+        globals.insert(
+            "URLSearchParams".to_string(),
+            ScriptValue::Function(host_fns.url_search_params),
+        );
+        globals.insert(
+            "MutationObserver".to_string(),
+            ScriptValue::Function(host_fns.mutation_observer),
+        );
+        globals.insert(
+            "Promise".to_string(),
+            ScriptValue::Function(host_fns.promise),
+        );
+        globals.insert("Date".to_string(), ScriptValue::Function(host_fns.date));
+        globals.insert("RegExp".to_string(), ScriptValue::Function(host_fns.regexp));
+        globals.insert("Number".to_string(), ScriptValue::Function(host_fns.number));
+        globals.insert("Object".to_string(), ScriptValue::Function(host_fns.object));
+        globals.insert("Array".to_string(), ScriptValue::Function(host_fns.array));
+        globals.insert("Symbol".to_string(), ScriptValue::Function(host_fns.symbol));
+        globals.insert(
+            "customElements".to_string(),
+            make_custom_elements_object(&mut reg_host),
+        );
+        for (name, id) in [
+            ("Document", host_fns.document),
+            ("DocumentFragment", host_fns.document_fragment),
+            ("CharacterData", host_fns.character_data),
+            ("Element", host_fns.element),
+            ("Node", host_fns.node),
+            ("HTMLElement", host_fns.html_element),
+            ("EventTarget", host_fns.event_target),
+        ] {
+            globals.insert(name.to_string(), ScriptValue::Function(id));
+        }
+        let mut host_fn_names: HashMap<usize, &'static str> = HashMap::new();
+        for (name, id) in [
+            ("Object", host_fns.object),
+            ("EventTarget", host_fns.event_target),
+            ("Array", host_fns.array),
+            ("Symbol", host_fns.symbol),
+            ("Iterator", host_fns.iterator),
+            ("Map", host_fns.map),
+            ("Set", host_fns.set),
+            ("Event", host_fns.event),
+            ("Document", host_fns.document),
+            ("DocumentFragment", host_fns.document_fragment),
+            ("CharacterData", host_fns.character_data),
+            ("Element", host_fns.element),
+            ("Node", host_fns.node),
+            ("HTMLElement", host_fns.html_element),
+        ] {
+            host_fn_names.insert(id, name);
+        }
+        let interfaces = interfaces::register(&mut reg_host, &host_fns);
+        host_fn_names.extend(interfaces.globals.iter().map(|&(name, id)| (id, name)));
+        let shadow_root_interface = interfaces
+            .globals
+            .iter()
+            .find(|(name, _)| *name == "ShadowRoot")
+            .map_or(host_fns.document_fragment, |&(_, id)| id);
+        for &(name, id) in &interfaces.globals {
+            globals.insert(name.to_string(), ScriptValue::Function(id));
+        }
+        globals.insert("NodeFilter".to_string(), make_node_filter_object());
+        globals.insert("Map".to_string(), ScriptValue::Function(host_fns.map));
+        globals.insert("Set".to_string(), ScriptValue::Function(host_fns.set));
+        globals.insert(
+            "WeakMap".to_string(),
+            ScriptValue::Function(reg_host(HostBuiltin::WeakMap)),
+        );
+        globals.insert(
+            "WeakSet".to_string(),
+            ScriptValue::Function(reg_host(HostBuiltin::WeakSet)),
+        );
+        globals.insert("Event".to_string(), ScriptValue::Function(host_fns.event));
+        for ev_ctor in [
+            "UIEvent",
+            "MouseEvent",
+            "KeyboardEvent",
+            "PointerEvent",
+            "FocusEvent",
+            "InputEvent",
+            "TouchEvent",
+            "WheelEvent",
+            "ErrorEvent",
+            "MessageEvent",
+            "HashChangeEvent",
+            "PopStateEvent",
+            "TransitionEvent",
+            "AnimationEvent",
+        ] {
+            globals.insert(ev_ctor.to_string(), ScriptValue::Function(host_fns.event));
+        }
+        globals.insert(
+            "CustomEvent".to_string(),
+            ScriptValue::Function(host_fns.custom_event),
+        );
+        globals.insert(
+            "AbortController".to_string(),
+            ScriptValue::Function(host_fns.abort_controller),
+        );
+        globals.insert(
+            "setInterval".to_string(),
+            ScriptValue::Function(host_fns.set_interval),
+        );
+        globals.insert(
+            "clearInterval".to_string(),
+            ScriptValue::Function(host_fns.clear_timeout),
+        );
+        globals.insert(
+            "setTimeout".to_string(),
+            ScriptValue::Function(host_fns.set_timeout),
+        );
+        globals.insert(
+            "clearTimeout".to_string(),
+            ScriptValue::Function(host_fns.clear_timeout),
+        );
+        globals.insert(
+            "requestAnimationFrame".to_string(),
+            ScriptValue::Function(host_fns.request_animation_frame),
+        );
+        globals.insert(
+            "cancelAnimationFrame".to_string(),
+            ScriptValue::Function(host_fns.cancel_animation_frame),
+        );
+        globals.insert("fetch".to_string(), ScriptValue::Function(host_fns.fetch));
+        globals.insert(
+            "Error".to_string(),
+            ScriptValue::Function(reg_host(HostBuiltin::Error)),
+        );
+        for err_name in [
+            "TypeError",
+            "RangeError",
+            "SyntaxError",
+            "ReferenceError",
+            "URIError",
+            "EvalError",
+            "DOMException",
+        ] {
+            globals.insert(
+                err_name.to_string(),
+                ScriptValue::Function(reg_host(HostBuiltin::NamedError(err_name))),
+            );
+        }
+        globals.insert(
+            "Image".to_string(),
+            ScriptValue::Function(reg_host(HostBuiltin::Image)),
+        );
+        globals.insert(
+            "XMLHttpRequest".to_string(),
+            ScriptValue::Function(reg_host(HostBuiltin::XmlHttpRequest)),
+        );
+        globals.insert(
+            "Headers".to_string(),
+            ScriptValue::Function(reg_host(HostBuiltin::Headers)),
+        );
+        globals.insert(
+            "Request".to_string(),
+            ScriptValue::Function(reg_host(HostBuiltin::Request)),
+        );
+        globals.insert(
+            "FormData".to_string(),
+            ScriptValue::Function(reg_host(HostBuiltin::FormData)),
+        );
+        // Lumen records no performance entries: `PerformanceObserver.supportedEntryTypes` is [].
+        let performance_observer = reg_host(HostBuiltin::NoopObserver);
+        globals.insert(
+            "PerformanceObserver".to_string(),
+            ScriptValue::Function(performance_observer),
+        );
+        for obs_name in [
+            "IntersectionObserver",
+            "ResizeObserver",
+            "ReportingObserver",
+            "BroadcastChannel",
+            "FileReader",
+            "Blob",
+            "Response",
+            "FinalizationRegistry",
+            "WeakRef",
+            "ReadableStream",
+            "WritableStream",
+            "TransformStream",
+            "XMLSerializer",
+        ] {
+            globals.insert(
+                obs_name.to_string(),
+                ScriptValue::Function(reg_host(HostBuiltin::NoopObserver)),
+            );
+        }
+        globals.insert(
+            "MessageChannel".to_string(),
+            ScriptValue::Function(reg_host(HostBuiltin::MessageChannel)),
+        );
+        globals.insert(
+            "DOMParser".to_string(),
+            ScriptValue::Function(reg_host(HostBuiltin::DomParser)),
+        );
+        globals.insert(
+            "TextEncoder".to_string(),
+            ScriptValue::Function(reg_host(HostBuiltin::TextEncoder)),
+        );
+        globals.insert(
+            "TextDecoder".to_string(),
+            ScriptValue::Function(reg_host(HostBuiltin::TextDecoder)),
+        );
+        globals.insert(
+            "ArrayBuffer".to_string(),
+            ScriptValue::Function(reg_host(HostBuiltin::ArrayBuffer)),
+        );
+        globals.insert(
+            "SharedArrayBuffer".to_string(),
+            ScriptValue::Function(reg_host(HostBuiltin::ArrayBuffer)),
+        );
+        globals.insert(
+            "DataView".to_string(),
+            ScriptValue::Function(reg_host(HostBuiltin::NoopObserver)),
+        );
+        for (ta_name, bits) in [
+            ("Uint8Array", 8),
+            ("Uint8ClampedArray", 8),
+            ("Int8Array", 8),
+            ("Uint16Array", 16),
+            ("Int16Array", 16),
+            ("Uint32Array", 32),
+            ("Int32Array", 32),
+            ("Float32Array", 0),
+            ("Float64Array", 0),
+            ("BigInt64Array", 64),
+            ("BigUint64Array", 64),
+        ] {
+            globals.insert(
+                ta_name.to_string(),
+                ScriptValue::Function(reg_host(HostBuiltin::TypedArray(bits))),
+            );
+        }
+        let crypto = ScriptValue::Object(vec![
+            (
+                "getRandomValues".to_string(),
+                ScriptValue::Function(reg_host(HostBuiltin::CryptoGetRandomValues)),
+            ),
+            (
+                "randomUUID".to_string(),
+                ScriptValue::Function(reg_host(HostBuiltin::CryptoRandomUuid)),
+            ),
+        ]);
+        globals.insert("crypto".to_string(), crypto);
+        for (name, remove) in [("addEventListener", false), ("removeEventListener", true)] {
+            globals.insert(
+                name.to_string(),
+                ScriptValue::Function(reg_host(HostBuiltin::WindowListener(remove))),
+            );
+        }
+        globals.insert(
+            "CSS".to_string(),
+            ScriptValue::Object(vec![(
+                "supports".to_string(),
+                ScriptValue::Function(reg_host(HostBuiltin::CssSupports)),
+            )]),
+        );
+        globals.insert(
+            "Iterator".to_string(),
+            ScriptValue::Function(host_fns.iterator),
+        );
+        for (name, builtin) in [
+            (generators::RUN_BINDING, HostBuiltin::GeneratorRun),
+            (
+                generators::YIELD_BINDING,
+                HostBuiltin::GeneratorYield(false),
+            ),
+            (
+                generators::YIELD_ALL_BINDING,
+                HostBuiltin::GeneratorYield(true),
+            ),
+        ] {
+            globals.insert(name.to_string(), ScriptValue::Function(reg_host(builtin)));
+        }
+        globals.insert(
+            "BigInt".to_string(),
+            ScriptValue::Function(reg_host(HostBuiltin::BigInt)),
+        );
+
+        let history_methods: Vec<(&'static str, usize)> =
+            ["pushState", "replaceState", "back", "forward", "go"]
+                .into_iter()
+                .map(|name| (name, reg_host(HostBuiltin::HistoryMethod(name))))
+                .collect();
+        let initial_href = "local://document/".to_owned();
+        Self {
+            history_methods,
+            limits,
+            scopes: vec![Scope::new(globals)],
+            functions,
+            host_fns,
+            math_methods,
+            reflect_methods,
+            computed_styles: crate::computed_style::ComputedStyles::default(),
+            node_methods,
+            dom_methods,
+            dom_getters: HashMap::new(),
+            dom_setters: HashMap::new(),
+            object_methods,
+            number_methods,
+            array_static_methods,
+            array_methods,
+            string_methods,
+            collection_methods,
+            this_methods,
+            promise_statics,
+            date_getters,
+            regexp_methods,
+            function_methods,
+            listeners: Vec::new(),
+            readiness: readiness::Readiness::default(),
+            timers: Vec::new(),
+            promises: Vec::new(),
+            combinators: Vec::new(),
+            microtasks: VecDeque::new(),
+            fetch_resources: HashMap::new(),
+            fetch_resolver: HostFetchHook(None),
+            interactive_fetch: None,
+            pending_fetches: Vec::new(),
+            origin: "local://document".to_owned(),
+            location_href: initial_href.clone(),
+            viewport_width: 800,
+            viewport_height: 600,
+            history_entries: vec![(initial_href, ScriptValue::Null)],
+            history_index: 0,
+            urls: Vec::new(),
+            search_params: Vec::new(),
+            mutation_observers: Vec::new(),
+            proxies: Vec::new(),
+            instances: Vec::new(),
+            maps: Vec::new(),
+            sets: Vec::new(),
+            walkers: Vec::new(),
+            iterators: Vec::new(),
+            abort_signals: Vec::new(),
+            script_events: Vec::new(),
+            cookies: HashMap::new(),
+            cookie_bridge: HostCookieBridge(None),
+            active_super_class: None,
+            constructing_classes: Vec::new(),
+            pending_new_target: None,
+            generator_buffers: Vec::new(),
+            user_fn_names: HashMap::new(),
+            local_storage: HashMap::new(),
+            session_storage: HashMap::new(),
+            console_logs: Vec::new(),
+            total_script_bytes: 0,
+            heap_bytes_used: 0,
+            heap_released: HeapReleaseSink::default(),
+            dom_mutated: false,
+            next_event_id: 1,
+            next_timer_id: 1,
+            timer_nesting: 0,
+            next_symbol_id: 1,
+            plain_objects: Vec::new(),
+            node_properties: HashMap::new(),
+            document_fragments: HashSet::new(),
+            closed_shadow_roots: HashSet::new(),
+            node_prototypes: HashMap::new(),
+            shadow_root_interface,
+            tag_interfaces: interfaces.tag_interfaces,
+            text_interface: interfaces.text,
+            comment_interface: interfaces.comment,
+            stack_guard: stack_guard::StackGuard::default(),
+            stack_budget: stack_guard::DEFAULT_STACK_BUDGET,
+            template_contents: HashMap::new(),
+            template_content_roots: HashSet::new(),
+            custom_elements: HashMap::new(),
+            custom_element_names: HashMap::new(),
+            upgraded: HashMap::new(),
+            pending_elements: Vec::new(),
+            attribute_reactions: elements::AttributeReactions::default(),
+            pending_definitions: HashMap::new(),
+            host_fn_names,
+            fn_prototypes: HashMap::from([(host_fns.node, node_type_constants())]),
+            fn_prototype_objects: HashMap::new(),
+            object_prototypes: HashMap::new(),
+            fn_prototype_aliases: HashMap::new(),
+            fn_prototype_parents: [
+                (host_fns.node, host_fns.event_target),
+                (host_fns.html_element, host_fns.element),
+                (host_fns.element, host_fns.node),
+                (host_fns.document_fragment, host_fns.node),
+                (host_fns.document, host_fns.node),
+                (host_fns.character_data, host_fns.node),
+            ]
+            .into_iter()
+            .chain(interfaces.prototype_parents)
+            .collect(),
+            node_interfaces: interfaces.node_interfaces,
+            active_origins: Vec::new(),
+            script_names: Vec::new(),
+            next_script_name: None,
+            current_script: 0,
+            current_script_url: None,
+            modules: HashMap::new(),
+            import_map: import_map::ImportMap::default(),
+            non_enumerable: HashMap::new(),
+            idle_time_remaining: None,
+            module_exports_stack: Vec::new(),
+            module_live_exports: HashMap::new(),
+            current_script_element: None,
+            started_scripts: HashSet::new(),
+            pending_scripts: Vec::new(),
+            running_inserted_scripts: false,
+            inserted_script_count: 0,
+            inserted_script_limit_logged: false,
+            inserted_script_errors: Vec::new(),
+            function_properties: HashMap::from([
+                (host_fns.node, node_type_constants()),
+                (
+                    number_format,
+                    vec![(
+                        "supportedLocalesOf".to_string(),
+                        ScriptValue::Function(supported_locales),
+                    )],
+                ),
+                (
+                    date_time_format,
+                    vec![(
+                        "supportedLocalesOf".to_string(),
+                        ScriptValue::Function(supported_locales),
+                    )],
+                ),
+                (
+                    plural_rules,
+                    vec![(
+                        "supportedLocalesOf".to_string(),
+                        ScriptValue::Function(supported_locales),
+                    )],
+                ),
+                (
+                    performance_observer,
+                    vec![(
+                        "supportedEntryTypes".to_string(),
+                        ScriptValue::Array(Vec::new().into()),
+                    )],
+                ),
+            ]),
+            function_getters: HashMap::new(),
+            function_setters: HashMap::new(),
+            function_parents: HashMap::new(),
+            accessors_defined: false,
+            reported_dom_members: dom_support::ReportedDomMembers::default(),
+            virtual_time_ms: 0,
+            gc: gc::GcState::default(),
+            string_cache: std::cell::RefCell::new(StringIndexCache::default()),
+        }
+    }
+}

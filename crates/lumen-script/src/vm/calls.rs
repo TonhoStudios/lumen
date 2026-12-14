@@ -1,0 +1,1066 @@
+//! Calling functions: user functions, bound functions and host built-ins.
+
+use super::*;
+
+impl ScriptContext {
+    pub(super) fn call_user_fn(
+        &mut self,
+        doc: &mut Document,
+        fn_id: usize,
+        args: Vec<ScriptValue>,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        self.call_user_fn_with_this(doc, fn_id, args, None, fuel, call_depth, event_state)
+    }
+
+    /// Calls a function. While a script function runs, the offset of its body stays on
+    /// `active_origins`, so errors can say where they happened.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn call_user_fn_with_this(
+        &mut self,
+        doc: &mut Document,
+        fn_id: usize,
+        args: Vec<ScriptValue>,
+        this_val: Option<ScriptValue>,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        let active = self.active_origins.len();
+        let result =
+            self.call_fn_with_this(doc, fn_id, args, this_val, fuel, call_depth, event_state);
+        self.active_origins.truncate(active);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn call_fn_with_this(
+        &mut self,
+        doc: &mut Document,
+        fn_id: usize,
+        args: Vec<ScriptValue>,
+        this_val: Option<ScriptValue>,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        let next_depth = call_depth.saturating_add(1);
+        self.check_call_depth(next_depth)?;
+
+        let Some(func) = self.functions.get(fn_id).cloned() else {
+            return Err(EvalAbort::Lumen(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "SCRIPT_TYPE_ERROR",
+                "referenced function does not exist",
+            )));
+        };
+        if matches!(func, CallableFn::Host(HostBuiltin::Collected)) {
+            return Err(EvalAbort::Lumen(self.collected_function_error(fn_id)));
+        }
+
+        let (params, body, captured, is_async, fn_super_class) = match func {
+            CallableFn::Host(builtin) => {
+                return match builtin {
+                    HostBuiltin::Collected => {
+                        Err(EvalAbort::Lumen(self.collected_function_error(fn_id)))
+                    }
+                    HostBuiltin::Url => {
+                        let mut resolved_args = args;
+                        for arg in &mut resolved_args {
+                            if matches!(arg, ScriptValue::Object(_) | ScriptValue::ObjectRef(_)) {
+                                let is_url_or_loc = matches!(
+                                    arg,
+                                    ScriptValue::Object(pairs)
+                                        if matches!(host_object_tag(pairs), Some("url" | "location"))
+                                );
+                                if !is_url_or_loc {
+                                    if let Ok(ScriptValue::Function(fn_id)) = self
+                                        .read_script_property(
+                                            doc,
+                                            arg,
+                                            &ReceiverKey::Named("toString"),
+                                            fuel,
+                                            call_depth,
+                                            event_state.as_deref_mut(),
+                                        )
+                                    {
+                                        if fn_id != self.host_fns.obj_to_string {
+                                            if let Ok(str_val) = self.call_fn_with_this(
+                                                doc,
+                                                fn_id,
+                                                Vec::new(),
+                                                Some(arg.clone()),
+                                                fuel,
+                                                call_depth,
+                                                event_state.as_deref_mut(),
+                                            ) {
+                                                *arg = str_val;
+                                            }
+                                        } else if let Ok(ScriptValue::String(href)) = self
+                                            .read_script_property(
+                                                doc,
+                                                arg,
+                                                &ReceiverKey::Named("href"),
+                                                fuel,
+                                                call_depth,
+                                                event_state.as_deref_mut(),
+                                            )
+                                        {
+                                            *arg = ScriptValue::String(href);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        match construct_url(self, &resolved_args) {
+                            Ok(v) => Ok(v),
+                            Err(mut err) => {
+                                err.message =
+                                    format!("{} ({})", err.message, self.describe_origin());
+                                Err(EvalAbort::Lumen(err))
+                            }
+                        }
+                    }
+                    HostBuiltin::UrlSearchParams => Ok(construct_url_search_params(self, &args)?),
+                    HostBuiltin::MutationObserver => Ok(construct_mutation_observer(self, &args)?),
+                    HostBuiltin::Proxy => {
+                        let target = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+                        let handler = args.get(1).cloned().unwrap_or(ScriptValue::Undefined);
+                        let is_obj = |v: &ScriptValue| {
+                            matches!(
+                                v,
+                                ScriptValue::Object(_)
+                                    | ScriptValue::ObjectRef(_)
+                                    | ScriptValue::Array(_)
+                                    | ScriptValue::Function(_)
+                            )
+                        };
+                        if !is_obj(&target) || !is_obj(&handler) {
+                            return Err(EvalAbort::Lumen(record(
+                                ErrorTier::Medium,
+                                Subsystem::Script,
+                                "SCRIPT_TYPE_ERROR",
+                                "Cannot create proxy with a non-object as target or handler",
+                            )));
+                        }
+                        self.alloc_heap(48)?;
+                        let id = self.proxies.len();
+                        self.proxies.push((target, handler));
+                        Ok(ScriptValue::Object(vec![
+                            (
+                                "__lumen_kind".to_string(),
+                                ScriptValue::String("proxy".to_string()),
+                            ),
+                            (
+                                "__lumen_proxy_id".to_string(),
+                                ScriptValue::Number(id as f64),
+                            ),
+                        ]))
+                    }
+                    HostBuiltin::Promise => {
+                        self.builtin_promise(doc, &args, fuel, next_depth, event_state)
+                    }
+                    HostBuiltin::PromiseResolve(pid) => {
+                        let val = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+                        self.resolve_promise_with(pid, val)?;
+                        Ok(ScriptValue::Undefined)
+                    }
+                    HostBuiltin::CombinatorSlot(state, index, mode) => {
+                        let val = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+                        self.combinator_slot(state, index, mode, val)?;
+                        Ok(ScriptValue::Undefined)
+                    }
+                    HostBuiltin::PromiseReject(pid) => {
+                        let err = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+                        self.settle_promise(pid, false, err)?;
+                        Ok(ScriptValue::Undefined)
+                    }
+                    HostBuiltin::SetTimeout => Ok(self.schedule_timer(&args, false)?),
+                    HostBuiltin::SetInterval => Ok(self.schedule_timer(&args, true)?),
+                    HostBuiltin::ClearTimeout | HostBuiltin::CancelAnimationFrame => {
+                        Ok(self.builtin_clear_timer(&args))
+                    }
+                    HostBuiltin::QueueMicrotask => {
+                        let Some(ScriptValue::Function(cb_id)) = args.first() else {
+                            return Err(EvalAbort::Lumen(record(
+                                ErrorTier::Medium,
+                                Subsystem::Script,
+                                "SCRIPT_TYPE_ERROR",
+                                "queueMicrotask requires a function callback",
+                            )));
+                        };
+                        let child_id = self.alloc_promise(PromiseStatus::Pending)?;
+                        self.enqueue_microtask(Microtask {
+                            reaction: PromiseReaction {
+                                on_fulfilled: Some(*cb_id),
+                                on_rejected: None,
+                                on_finally: None,
+                                child_promise_id: child_id,
+                            },
+                            settled_ok: true,
+                            settled_value: ScriptValue::Undefined,
+                        })?;
+                        Ok(ScriptValue::Undefined)
+                    }
+                    HostBuiltin::RequestAnimationFrame => Ok(self.builtin_raf(&args)?),
+                    HostBuiltin::Fetch => {
+                        self.execute_fetch_builtin(doc, &args, fuel, call_depth, event_state)
+                    }
+                    HostBuiltin::Error => Ok(ScriptValue::Object(vec![
+                        ("name".to_string(), ScriptValue::String("Error".to_string())),
+                        (
+                            "message".to_string(),
+                            ScriptValue::String(
+                                args.first()
+                                    .map_or_else(String::new, ScriptValue::to_js_string),
+                            ),
+                        ),
+                    ])),
+                    HostBuiltin::MathMethod(name) => Ok(call_math_method(name, &args)),
+                    HostBuiltin::JsonParse => {
+                        let raw = args
+                            .first()
+                            .map(ScriptValue::to_js_string)
+                            .unwrap_or_default();
+                        crate::dom_api::parse_json_value(self, &raw).map_err(json_error_to_abort)
+                    }
+                    HostBuiltin::JsonStringify => {
+                        let target = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+                        let target = self.json_ready(doc, &target, fuel, next_depth, 0)?;
+                        Ok(crate::dom_api::stringify_json_value(self, &target)?)
+                    }
+                    HostBuiltin::GetComputedStyle => Ok(self.get_computed_style(doc, &args)?),
+                    test @ (HostBuiltin::IsNaN | HostBuiltin::IsFinite) => {
+                        let number = args.first().map_or(f64::NAN, |value| match value {
+                            ScriptValue::Array(_) => {
+                                ScriptValue::String(value.to_js_string()).to_number()
+                            }
+                            _ => value.to_number(),
+                        });
+                        let result = if matches!(test, HostBuiltin::IsNaN) {
+                            number.is_nan()
+                        } else {
+                            number.is_finite()
+                        };
+                        Ok(ScriptValue::Bool(result))
+                    }
+                    HostBuiltin::GlobalFn("eval") => {
+                        self.indirect_eval(doc, args.first(), fuel, next_depth)
+                    }
+                    HostBuiltin::GlobalFn("requestIdleCallback") => {
+                        // Runs as a short timer, told it has a full idle period.
+                        let callback = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+                        let time_remaining = self.idle_time_remaining_fn();
+                        let deadline = self.alloc_plain_object(vec![
+                            ("didTimeout".to_string(), ScriptValue::Bool(false)),
+                            ("timeRemaining".to_string(), time_remaining),
+                        ])?;
+                        Ok(self.schedule_timer(
+                            &[callback, ScriptValue::Number(1.0), deadline],
+                            false,
+                        )?)
+                    }
+                    HostBuiltin::GlobalFn("cancelIdleCallback") => {
+                        Ok(self.builtin_clear_timer(&args))
+                    }
+                    HostBuiltin::GlobalFn("structuredClone") => {
+                        let value = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+                        Ok(self.structured_clone(&value, 0)?)
+                    }
+                    HostBuiltin::GlobalFn(name) => {
+                        Ok(call_global_builtin(self, name, &args)?
+                            .unwrap_or(ScriptValue::Undefined))
+                    }
+                    HostBuiltin::ArrayMethod(name) => self
+                        .invoke_array_method(
+                            doc,
+                            name,
+                            this_val,
+                            args,
+                            fuel,
+                            next_depth,
+                            event_state,
+                        )
+                        .map(|(value, _)| value),
+                    HostBuiltin::ThisMethod(name) => self
+                        .call_method(
+                            doc,
+                            this_val.unwrap_or(ScriptValue::Undefined),
+                            name,
+                            args,
+                            fuel,
+                            next_depth,
+                            event_state,
+                        )
+                        .map(|(value, _)| value),
+                    HostBuiltin::PromiseStaticMethod(name) => self
+                        .call_method(
+                            doc,
+                            ScriptValue::Function(self.host_fns.promise),
+                            name,
+                            args,
+                            fuel,
+                            next_depth,
+                            event_state,
+                        )
+                        .map(|(value, _)| value),
+                    HostBuiltin::CollectionMethod(name) => self
+                        .call_method(
+                            doc,
+                            this_val.unwrap_or(ScriptValue::Undefined),
+                            name,
+                            args,
+                            fuel,
+                            next_depth,
+                            event_state,
+                        )
+                        .map(|(value, _)| value),
+                    HostBuiltin::StringStaticMethod(name) => self
+                        .call_method(
+                            doc,
+                            ScriptValue::Function(self.host_fns.string),
+                            name,
+                            args,
+                            fuel,
+                            next_depth,
+                            event_state,
+                        )
+                        .map(|(value, _)| value),
+                    HostBuiltin::StringMethod(name) => {
+                        let s = this_val.map_or_else(String::new, |v| v.to_js_string());
+                        self.call_method(
+                            doc,
+                            ScriptValue::String(s),
+                            name,
+                            args,
+                            fuel,
+                            next_depth,
+                            event_state,
+                        )
+                        .map(|(value, _)| value)
+                    }
+                    HostBuiltin::DateGetter(name) => {
+                        if !matches!(&this_val, Some(ScriptValue::Object(pairs)) if host_object_tag(pairs) == Some("date"))
+                        {
+                            return Err(EvalAbort::Lumen(record(
+                                ErrorTier::Medium,
+                                Subsystem::Script,
+                                "SCRIPT_TYPE_ERROR",
+                                "Date getter requires a Date receiver",
+                            )));
+                        }
+                        self.call_builtin_method(
+                            doc,
+                            this_val.unwrap_or(ScriptValue::Undefined),
+                            name,
+                            args,
+                            fuel,
+                            next_depth,
+                            event_state,
+                        )
+                        .map(|(value, _)| value)
+                    }
+                    HostBuiltin::RegExpMethod(name) => {
+                        let recv = this_val.unwrap_or(ScriptValue::Undefined);
+                        self.call_method(doc, recv, name, args, fuel, next_depth, event_state)
+                            .map(|(value, _)| value)
+                    }
+                    HostBuiltin::FunctionMethod(name) => {
+                        let recv = this_val.unwrap_or(ScriptValue::Undefined);
+                        self.call_method(doc, recv, name, args, fuel, next_depth, event_state)
+                            .map(|(value, _)| value)
+                    }
+                    HostBuiltin::NumberStaticMethod(name) => self
+                        .call_builtin_method(
+                            doc,
+                            ScriptValue::Function(self.host_fns.number),
+                            name,
+                            args,
+                            fuel,
+                            next_depth,
+                            event_state,
+                        )
+                        .map(|(value, _)| value),
+                    HostBuiltin::ArrayStaticMethod(name) => self
+                        .call_builtin_method(
+                            doc,
+                            ScriptValue::Function(self.host_fns.array),
+                            name,
+                            args,
+                            fuel,
+                            next_depth,
+                            event_state,
+                        )
+                        .map(|(value, _)| value),
+                    HostBuiltin::ReflectMethod(name) => {
+                        self.call_reflect_method(doc, name, args, fuel, next_depth, event_state)
+                    }
+                    HostBuiltin::ObjectStaticMethod(name) => self
+                        .call_builtin_method(
+                            doc,
+                            ScriptValue::Function(self.host_fns.object),
+                            name,
+                            args,
+                            fuel,
+                            next_depth,
+                            event_state,
+                        )
+                        .map(|(value, _)| value),
+                    HostBuiltin::HistoryMethod(name) => {
+                        Ok(crate::dom_api::call_history_method(self, name, &args)?)
+                    }
+                    HostBuiltin::RegistryMethod(name) => {
+                        let Some(receiver @ ScriptValue::Object(_)) = this_val else {
+                            return Err(EvalAbort::Lumen(record(
+                                ErrorTier::Medium,
+                                Subsystem::Script,
+                                "SCRIPT_TYPE_ERROR",
+                                "custom element method needs a registry",
+                            )));
+                        };
+                        if !matches!(&receiver,ScriptValue::Object(p) if host_object_tag(p)==Some("custom_elements"))
+                        {
+                            return Err(EvalAbort::Lumen(record(
+                                ErrorTier::Medium,
+                                Subsystem::Script,
+                                "SCRIPT_TYPE_ERROR",
+                                "invalid custom element registry",
+                            )));
+                        }
+                        // Straight to the native method: `call_method` would find a page
+                        // wrapper stored under the same name and call it again.
+                        let (value, _) = self.call_builtin_method(
+                            doc,
+                            receiver,
+                            name,
+                            args,
+                            fuel,
+                            next_depth,
+                            event_state,
+                        )?;
+                        if self.has_pending_reactions() {
+                            self.flush_elements(doc, fuel, next_depth)?;
+                        }
+                        Ok(value)
+                    }
+                    HostBuiltin::DomGetter(name) => {
+                        let value = match this_val {
+                            Some(ScriptValue::Element(node)) => {
+                                get_element_property(self, doc, node, name)?
+                            }
+                            Some(ScriptValue::Object(pairs))
+                                if host_object_tag(&pairs) == Some("document") =>
+                            {
+                                let root = doc.root();
+                                get_element_property(self, doc, root, name)?
+                            }
+                            _ => ScriptValue::Undefined,
+                        };
+                        Ok(value)
+                    }
+                    HostBuiltin::DomSetter(name) => {
+                        let val = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+                        match this_val {
+                            Some(ScriptValue::Element(node)) => {
+                                set_element_property(self, doc, node, name, val)?;
+                            }
+                            Some(ScriptValue::Object(pairs))
+                                if host_object_tag(&pairs) == Some("document") =>
+                            {
+                                let root = doc.root();
+                                set_element_property(self, doc, root, name, val)?;
+                            }
+                            _ => {}
+                        }
+                        Ok(ScriptValue::Undefined)
+                    }
+                    HostBuiltin::DomMethod(name) => {
+                        let value = match this_val {
+                            // `EventTarget.prototype.dispatchEvent.call(window, event)`.
+                            Some(ScriptValue::Object(pairs))
+                                if name == "dispatchEvent"
+                                    && dispatches_at_document_root(&pairs) =>
+                            {
+                                let root = doc.root();
+                                return self.dispatch_script_event(
+                                    doc,
+                                    root,
+                                    &args,
+                                    fuel,
+                                    call_depth,
+                                    event_state,
+                                );
+                            }
+                            Some(ScriptValue::Element(node)) if name == "dispatchEvent" => {
+                                return self.dispatch_script_event(
+                                    doc,
+                                    node,
+                                    &args,
+                                    fuel,
+                                    call_depth,
+                                    event_state,
+                                );
+                            }
+                            Some(ScriptValue::Object(pairs))
+                                if host_object_tag(&pairs) == Some("document")
+                                    && crate::dom_api::DOCUMENT_PROTOTYPE_METHODS
+                                        .contains(&name) =>
+                            {
+                                crate::dom_api::call_document_method(self, doc, name, args)?
+                            }
+                            Some(ScriptValue::Object(pairs))
+                                if host_object_tag(&pairs) == Some("document") =>
+                            {
+                                let root = doc.root();
+                                call_element_method(self, doc, root, name, args)?
+                            }
+                            Some(ScriptValue::Element(node)) => {
+                                call_element_method(self, doc, node, name, args)?
+                            }
+                            // `EventTarget.prototype.addEventListener.call(window, ...)`.
+                            Some(ScriptValue::Object(pairs))
+                                if matches!(
+                                    name,
+                                    "addEventListener" | "removeEventListener" | "dispatchEvent"
+                                ) && matches!(
+                                    host_object_tag(&pairs),
+                                    Some("window" | "abort_signal" | "media_query_list")
+                                ) =>
+                            {
+                                call_host_object_method(self, doc, &pairs, name, args, event_state)?
+                                    .unwrap_or(ScriptValue::Undefined)
+                            }
+                            other => {
+                                let receiver = match &other {
+                                    None => "no receiver".to_string(),
+                                    Some(ScriptValue::Object(pairs)) => host_object_tag(pairs)
+                                        .map_or_else(
+                                            || "a plain object".to_string(),
+                                            |tag| format!("a {tag} host object"),
+                                        ),
+                                    Some(ScriptValue::Null) => "null".to_string(),
+                                    Some(ScriptValue::ObjectRef(_)) => {
+                                        "a script object that is not a node".to_string()
+                                    }
+                                    Some(value) => format!("a value of type {}", value.type_of()),
+                                };
+                                return Err(EvalAbort::Lumen(record(
+                                    ErrorTier::Medium,
+                                    Subsystem::Script,
+                                    "SCRIPT_TYPE_ERROR",
+                                    format!(
+                                        "{name} called on an incompatible receiver ({receiver}) {}",
+                                        self.describe_origin()
+                                    ),
+                                )));
+                            }
+                        };
+                        // Custom element reactions run when a DOM method returns, however
+                        // it was called (`Element.prototype.setAttribute.call(el, ...)`).
+                        if self.has_pending_reactions() {
+                            self.flush_elements(doc, fuel, next_depth)?;
+                        }
+                        Ok(value)
+                    }
+                    HostBuiltin::NodeMethod(name) => {
+                        let node = match this_val {
+                            Some(ScriptValue::Element(node)) => node,
+                            Some(ScriptValue::Object(pairs))
+                                if host_object_tag(&pairs) == Some("document") =>
+                            {
+                                doc.root()
+                            }
+                            _ => {
+                                return Err(EvalAbort::Lumen(record(
+                                    ErrorTier::Medium,
+                                    Subsystem::Script,
+                                    "SCRIPT_TYPE_ERROR",
+                                    format!("{name} requires a DOM node receiver"),
+                                )))
+                            }
+                        };
+                        let value = call_element_method(self, doc, node, name, args)?;
+                        if self.has_pending_reactions() {
+                            self.flush_elements(doc, fuel, next_depth)?;
+                        }
+                        Ok(value)
+                    }
+                    HostBuiltin::NamedError(name) => Ok(ScriptValue::Object(vec![
+                        ("name".to_string(), ScriptValue::String(name.to_string())),
+                        (
+                            "message".to_string(),
+                            ScriptValue::String(
+                                args.first()
+                                    .map_or_else(String::new, ScriptValue::to_js_string),
+                            ),
+                        ),
+                    ])),
+                    HostBuiltin::MakeIterator => {
+                        if let Some(ScriptValue::Object(ref pairs)) = this_val {
+                            if host_object_tag(pairs) == Some("iterator") {
+                                return Ok(this_val.unwrap_or(ScriptValue::Undefined));
+                            }
+                        }
+                        let items = match &this_val {
+                            Some(val) => self.extract_iterable_items(val)?,
+                            None => Vec::new(),
+                        };
+                        let iter_id = self.iterator_new(items);
+                        Ok(ScriptValue::Object(vec![
+                            (
+                                "__lumen_kind".to_string(),
+                                ScriptValue::String("iterator".to_string()),
+                            ),
+                            (
+                                "__lumen_iter_id".to_string(),
+                                ScriptValue::Number(iter_id as f64),
+                            ),
+                        ]))
+                    }
+                    HostBuiltin::Number => {
+                        let n = args.first().map_or(0.0, ScriptValue::to_number);
+                        Ok(ScriptValue::Number(n))
+                    }
+                    HostBuiltin::Date => {
+                        let ms = match args.first() {
+                            None => current_epoch_ms(),
+                            Some(v) => v.to_number(),
+                        };
+                        Ok(make_date_object(ms))
+                    }
+                    HostBuiltin::RegExp => {
+                        let (pat, flags) = match args.first() {
+                            Some(ScriptValue::Object(re_pairs))
+                                if host_object_tag(re_pairs) == Some("regexp") =>
+                            {
+                                let (p, f) = extract_regexp_parts(re_pairs);
+                                let override_f = args.get(1).map(ScriptValue::to_js_string);
+                                (p, override_f.unwrap_or(f))
+                            }
+                            Some(v) => (
+                                v.to_js_string(),
+                                args.get(1)
+                                    .map(ScriptValue::to_js_string)
+                                    .unwrap_or_default(),
+                            ),
+                            None => (String::new(), String::new()),
+                        };
+                        self.alloc_heap(pat.len().saturating_add(flags.len()).saturating_add(48))?;
+                        Ok(make_regexp_object(pat, flags))
+                    }
+                    HostBuiltin::Object
+                        if fn_id == self.host_fns.html_element
+                            && matches!(this_val, Some(ScriptValue::Element(_))) =>
+                    {
+                        Ok(this_val.unwrap_or(ScriptValue::Undefined))
+                    }
+                    HostBuiltin::Object if fn_id == self.host_fns.function => {
+                        self.construct_function_from_source(doc, &args, fuel, next_depth)
+                    }
+                    HostBuiltin::Object if fn_id == self.host_fns.object => match args.first() {
+                        // `Object(value)` returns objects and functions themselves.
+                        Some(
+                            v @ (ScriptValue::Object(_)
+                            | ScriptValue::ObjectRef(_)
+                            | ScriptValue::Function(_)
+                            | ScriptValue::Array(_)
+                            | ScriptValue::Element(_)),
+                        ) => Ok(v.clone()),
+                        _ => Ok(self.alloc_plain_object(Vec::new())?),
+                    },
+                    HostBuiltin::Object => match args.first() {
+                        Some(v @ (ScriptValue::Object(_) | ScriptValue::ObjectRef(_))) => {
+                            Ok(v.clone())
+                        }
+                        _ => Ok(self.alloc_plain_object(Vec::new())?),
+                    },
+
+                    HostBuiltin::Array => {
+                        let items = if args.len() == 1 {
+                            if let ScriptValue::Number(n) = args[0] {
+                                let len = (n.max(0.0) as usize).min(65_536);
+                                vec![ScriptValue::ArrayHole; len]
+                            } else {
+                                args
+                            }
+                        } else {
+                            args
+                        };
+                        self.charge_array_bytes(&items)?;
+                        Ok(ScriptValue::Array(JsArray::from(items)))
+                    }
+                    HostBuiltin::Symbol => {
+                        let desc = args
+                            .first()
+                            .map(ScriptValue::to_js_string)
+                            .unwrap_or_default();
+                        let id = self.next_symbol_id;
+                        self.next_symbol_id = self.next_symbol_id.saturating_add(1);
+                        Ok(ScriptValue::String(format!("Symbol({desc}#{id})")))
+                    }
+                    HostBuiltin::Map | HostBuiltin::WeakMap => Ok(self.construct_map(&args)?),
+                    HostBuiltin::Set | HostBuiltin::WeakSet => Ok(self.construct_set(&args)?),
+                    HostBuiltin::Event => Ok(construct_event(self, &args, false)?),
+                    HostBuiltin::CustomEvent => Ok(construct_event(self, &args, true)?),
+                    HostBuiltin::AbortController => Ok(construct_abort_controller(self)?),
+                    HostBuiltin::Image => Ok(ScriptValue::Object(vec![
+                        (
+                            "tagName".to_string(),
+                            ScriptValue::String("IMG".to_string()),
+                        ),
+                        ("src".to_string(), ScriptValue::String(String::new())),
+                        (
+                            "width".to_string(),
+                            args.first().cloned().unwrap_or(ScriptValue::Number(0.0)),
+                        ),
+                        (
+                            "height".to_string(),
+                            args.get(1).cloned().unwrap_or(ScriptValue::Number(0.0)),
+                        ),
+                        ("complete".to_string(), ScriptValue::Bool(false)),
+                    ])),
+                    HostBuiltin::XmlHttpRequest => Ok(self.construct_xhr()?),
+                    HostBuiltin::Request => Ok(self.construct_request(&args)?),
+                    HostBuiltin::Intl(kind) => {
+                        let options = args
+                            .get(1)
+                            .and_then(|value| self.object_properties(value))
+                            .map(<[(String, ScriptValue)]>::to_vec)
+                            .unwrap_or_default();
+                        Ok(intl::construct(kind, args.first(), &options))
+                    }
+                    HostBuiltin::Headers | HostBuiltin::FormData => Ok(self.construct_map(&[])?),
+                    HostBuiltin::NoopObserver => Ok(ScriptValue::Object(vec![(
+                        "__lumen_kind".to_string(),
+                        ScriptValue::String("noop_observer".to_string()),
+                    )])),
+                    HostBuiltin::MessageChannel => Ok(self.construct_message_channel()?),
+                    HostBuiltin::DomParser => Ok(ScriptValue::Object(vec![(
+                        "__lumen_kind".to_string(),
+                        ScriptValue::String("dom_parser".to_string()),
+                    )])),
+                    HostBuiltin::TextEncoder => Ok(ScriptValue::Object(vec![
+                        (
+                            "__lumen_kind".to_string(),
+                            ScriptValue::String("text_encoder".to_string()),
+                        ),
+                        (
+                            "encoding".to_string(),
+                            ScriptValue::String("utf-8".to_string()),
+                        ),
+                    ])),
+                    HostBuiltin::TextDecoder => Ok(ScriptValue::Object(vec![
+                        (
+                            "__lumen_kind".to_string(),
+                            ScriptValue::String("text_decoder".to_string()),
+                        ),
+                        (
+                            "encoding".to_string(),
+                            ScriptValue::String(
+                                args.first()
+                                    .map(ScriptValue::to_js_string)
+                                    .unwrap_or_else(|| "utf-8".to_string()),
+                            ),
+                        ),
+                    ])),
+                    HostBuiltin::ArrayBuffer => {
+                        let byte_len = args
+                            .first()
+                            .map_or(0usize, |v| v.to_number().max(0.0) as usize)
+                            .min(65_536);
+                        Ok(ScriptValue::Object(vec![(
+                            "byteLength".to_string(),
+                            ScriptValue::Number(byte_len as f64),
+                        )]))
+                    }
+                    HostBuiltin::ObjHasOwnProperty | HostBuiltin::ObjPropertyIsEnumerable => {
+                        let key = args
+                            .first()
+                            .map(ScriptValue::to_js_string)
+                            .unwrap_or_default();
+                        // Built-in own properties that are not enumerable.
+                        let hidden = matches!(builtin, HostBuiltin::ObjPropertyIsEnumerable)
+                            && match this_val.as_ref() {
+                                Some(ScriptValue::Array(_)) => key == "length",
+                                Some(ScriptValue::Function(_)) => {
+                                    matches!(key.as_str(), "length" | "name" | "prototype")
+                                }
+                                _ => false,
+                            };
+                        let found = !hidden
+                            && match this_val.as_ref() {
+                                Some(ScriptValue::Object(pairs)) => {
+                                    if host_object_tag(pairs) == Some("instance") {
+                                        host_usize_field(pairs, "__lumen_instance_id")
+                                            .and_then(|id| self.instances.get(id))
+                                            .is_some_and(|st| {
+                                                st.fields.iter().any(|(k, _)| k == &key)
+                                            })
+                                    } else if host_object_tag(pairs) == Some("fn_prototype") {
+                                        host_usize_field(pairs, "__lumen_fn_id")
+                                            .is_some_and(|fid| self.prototype_has_own(fid, &key))
+                                    } else {
+                                        pairs
+                                            .iter()
+                                            .any(|(k, _)| !k.starts_with("__lumen_") && k == &key)
+                                    }
+                                }
+                                Some(value @ ScriptValue::ObjectRef(_)) => {
+                                    self.object_properties(value).is_some_and(|pairs| {
+                                        pairs.iter().any(|(name, _)| name == &key)
+                                    })
+                                }
+                                Some(ScriptValue::Array(items)) => {
+                                    array_has_key(&items.items(), &key)
+                                        || items.named_property(&key).is_some()
+                                }
+                                Some(ScriptValue::Function(id)) => self.function_has_own(*id, &key),
+                                _ => false,
+                            };
+                        Ok(ScriptValue::Bool(found))
+                    }
+                    HostBuiltin::ObjIsPrototypeOf => {
+                        let owner = match this_val.as_ref() {
+                            Some(ScriptValue::Object(pairs))
+                                if host_object_tag(pairs) == Some("fn_prototype") =>
+                            {
+                                host_usize_field(pairs, "__lumen_fn_id")
+                            }
+                            Some(ScriptValue::ObjectRef(obj_id)) => self
+                                .fn_prototype_objects
+                                .iter()
+                                .find(|&(_, &oid)| oid == *obj_id)
+                                .map(|(&fid, _)| fid),
+                            _ => None,
+                        };
+                        let target = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+                        if let Some(proto) = this_val.as_ref().filter(|p| self.is_data_prototype(p))
+                        {
+                            return Ok(ScriptValue::Bool(
+                                self.data_prototype_chain_contains(&target, proto),
+                            ));
+                        }
+                        let is_object = matches!(
+                            target,
+                            ScriptValue::Object(_)
+                                | ScriptValue::ObjectRef(_)
+                                | ScriptValue::Array(_)
+                                | ScriptValue::Function(_)
+                                | ScriptValue::Element(_)
+                        );
+                        match owner {
+                            Some(fid) if is_object => Ok(self.eval_binary(
+                                BinaryOp::Instanceof,
+                                target,
+                                ScriptValue::Function(fid),
+                            )?),
+                            _ => Ok(ScriptValue::Bool(false)),
+                        }
+                    }
+                    HostBuiltin::ObjValueOf => {
+                        Ok(this_val.clone().unwrap_or(ScriptValue::Undefined))
+                    }
+                    HostBuiltin::ObjToString | HostBuiltin::ObjToLocaleString => {
+                        let tag = match this_val.as_ref() {
+                            None | Some(ScriptValue::Undefined | ScriptValue::ArrayHole) => {
+                                "[object Undefined]"
+                            }
+                            Some(ScriptValue::Null) => "[object Null]",
+                            Some(ScriptValue::Bool(_)) => "[object Boolean]",
+                            Some(ScriptValue::Number(_)) => "[object Number]",
+                            Some(ScriptValue::String(_)) => "[object String]",
+                            Some(ScriptValue::Array(_)) => "[object Array]",
+                            Some(ScriptValue::Function(_)) => "[object Function]",
+                            Some(ScriptValue::Object(pairs)) => match host_object_tag(pairs) {
+                                Some("regexp") => "[object RegExp]",
+                                Some("date") => "[object Date]",
+                                Some("map") => "[object Map]",
+                                Some("set") => "[object Set]",
+                                Some("promise" | "arena_promise") => "[object Promise]",
+                                _ => "[object Object]",
+                            },
+                            Some(ScriptValue::ObjectRef(_)) => "[object Object]",
+                            Some(ScriptValue::Element(_)) => "[object HTMLElement]",
+                        };
+                        Ok(ScriptValue::String(tag.to_string()))
+                    }
+                    HostBuiltin::TypedArray(bits) => {
+                        let items = match args.first() {
+                            Some(ScriptValue::Number(n)) => {
+                                let len = (n.max(0.0) as usize).min(65_536);
+                                vec![ScriptValue::Number(0.0); len]
+                            }
+                            Some(ScriptValue::Array(arr)) => arr.snapshot(),
+                            _ => Vec::new(),
+                        };
+                        self.charge_array_bytes(&items)?;
+                        let arr: crate::array::JsArray = items.into();
+                        arr.set_named_property(
+                            crate::vm::random::TYPED_ARRAY_BITS_KEY,
+                            ScriptValue::Number(f64::from(bits)),
+                        );
+                        Ok(ScriptValue::Array(arr))
+                    }
+                    HostBuiltin::CryptoGetRandomValues => {
+                        crate::vm::random::get_random_values(args.first())
+                    }
+                    HostBuiltin::PortPostMessage => Ok(self.port_post_message(
+                        this_val,
+                        args.first().cloned().unwrap_or(ScriptValue::Undefined),
+                    )?),
+                    HostBuiltin::PortListener(remove) => {
+                        Ok(self.port_listener(this_val, &args, remove))
+                    }
+                    HostBuiltin::PortNoop => Ok(ScriptValue::Undefined),
+                    HostBuiltin::WindowListener(remove) => {
+                        self.document_listener(doc, true, remove, &args)?;
+                        Ok(ScriptValue::Undefined)
+                    }
+                    HostBuiltin::CssSupports => Ok(ScriptValue::Bool(css_supports(&args))),
+                    HostBuiltin::IntlSupportedLocales => {
+                        Ok(intl::supported_locales_of(args.first()))
+                    }
+                    HostBuiltin::PortDeliver => self.port_deliver(doc, &args, fuel, call_depth),
+                    HostBuiltin::Xhr(method) => {
+                        self.call_xhr_method(doc, method, this_val, &args, fuel, call_depth)
+                    }
+                    HostBuiltin::GeneratorRun => {
+                        let body = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+                        self.run_generator(doc, body, fuel, call_depth, event_state)
+                    }
+                    HostBuiltin::GeneratorYield(all) => {
+                        let value = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+                        let values = if all {
+                            self.iterable_values(doc, &value, fuel, call_depth, event_state)?
+                        } else {
+                            vec![value]
+                        };
+                        self.generator_yield(values)
+                    }
+                    HostBuiltin::CryptoRandomUuid => {
+                        Ok(ScriptValue::String(crate::vm::random::random_uuid()))
+                    }
+                    HostBuiltin::BigInt => crate::vm::random::approximate_bigint(args.first()),
+                };
+            }
+            CallableFn::Class(def) => {
+                return Err(EvalAbort::Lumen(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_TYPE_ERROR",
+                    format!(
+                        "Class constructor '{}' cannot be invoked without 'new'",
+                        def.name
+                    ),
+                )));
+            }
+            CallableFn::Bound {
+                target,
+                this_arg,
+                bound_args,
+            } => {
+                let mut combined = bound_args;
+                combined.extend(args);
+                return self.call_user_fn_with_this(
+                    doc,
+                    target,
+                    combined,
+                    Some(this_arg),
+                    fuel,
+                    next_depth,
+                    event_state,
+                );
+            }
+            CallableFn::User {
+                params,
+                body,
+                captured,
+                is_async,
+                super_class,
+                origin,
+            } => {
+                self.active_origins.push(origin);
+                (params, body, captured, is_async, super_class)
+            }
+        };
+
+        let mut frame = HashMap::new();
+        if let Some(tv) = this_val {
+            frame.insert("this".to_string(), tv);
+        }
+        if let Some(target) = self.pending_new_target.take() {
+            frame.insert(
+                NEW_TARGET_BINDING.to_string(),
+                ScriptValue::Function(target),
+            );
+        }
+        frame.insert(
+            "arguments".to_string(),
+            ScriptValue::Array(JsArray::from(args.clone())),
+        );
+        for (idx, param) in params.iter().enumerate() {
+            if let Some(rest) = param.strip_prefix("...") {
+                let remaining = args
+                    .get(idx..)
+                    .map(<[ScriptValue]>::to_vec)
+                    .unwrap_or_default();
+                frame.insert(
+                    rest.to_string(),
+                    ScriptValue::Array(JsArray::from(remaining)),
+                );
+                break;
+            }
+            frame.insert(
+                param.clone(),
+                args.get(idx).cloned().unwrap_or(ScriptValue::Undefined),
+            );
+        }
+
+        let prev_super = self.active_super_class;
+        self.active_super_class = fn_super_class;
+        let caller_scopes = self.scopes.split_off(1);
+        self.scopes.extend(captured);
+        crate::ast::visit_var_names(&body, |name| {
+            frame
+                .entry(name.to_owned())
+                .or_insert(ScriptValue::Undefined);
+        });
+        self.scopes.push(Scope::new(frame));
+        let exec_res = self.exec_stmt_list(doc, &body, fuel, next_depth, event_state, true);
+        self.scopes.truncate(1);
+        self.scopes.extend(caller_scopes);
+        self.active_super_class = prev_super;
+
+        let (cf, _) = match exec_res {
+            // Inside an async function the error rejects its promise, as a throw would.
+            Err(err) if is_async => match catchable_error_value(&err) {
+                Some(value) => (ControlFlow::Throw(value), ScriptValue::Undefined),
+                None => return Err(EvalAbort::Lumen(err)),
+            },
+            other => other?,
+        };
+        if is_async {
+            let pid = match cf {
+                ControlFlow::Return(val) => {
+                    let pid = self.alloc_promise(PromiseStatus::Pending)?;
+                    self.resolve_promise_with(pid, val)?;
+                    pid
+                }
+                ControlFlow::Throw(err_val) => {
+                    self.alloc_promise(PromiseStatus::Rejected(err_val))?
+                }
+                _ => self.alloc_promise(PromiseStatus::Fulfilled(ScriptValue::Undefined))?,
+            };
+            return Ok(make_arena_promise_object(pid));
+        }
+
+        match cf {
+            ControlFlow::Return(val) => Ok(val),
+            ControlFlow::Throw(err_val) => Err(EvalAbort::JsThrow(err_val)),
+            _ => Ok(ScriptValue::Undefined),
+        }
+    }
+}

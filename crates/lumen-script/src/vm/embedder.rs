@@ -1,0 +1,134 @@
+//! Accessors the engine uses to configure a context and read its state.
+
+use super::*;
+
+impl ScriptContext {
+    /// Sets the layout viewport dimensions exposed via `window.innerWidth` and
+    /// `window.innerHeight`.
+    pub fn set_viewport_size(&mut self, width: u32, height: u32) {
+        if self.viewport_size() != (width, height) {
+            self.computed_styles.invalidate();
+        }
+        self.viewport_width = width;
+        self.viewport_height = height;
+    }
+
+    /// Supplies local external stylesheets fetched for this document.
+    pub fn set_external_stylesheets(&mut self, stylesheets: &HashMap<String, String>) {
+        self.computed_styles.set_external(stylesheets);
+    }
+
+    pub(crate) fn get_computed_style(
+        &mut self,
+        doc: &Document,
+        args: &[ScriptValue],
+    ) -> Result<ScriptValue, LumenError> {
+        let Some(ScriptValue::Element(node)) = args.first() else {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "SCRIPT_TYPE_ERROR",
+                "getComputedStyle expects an element",
+            ));
+        };
+        if doc.tag_name(*node).is_none() {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "SCRIPT_TYPE_ERROR",
+                "getComputedStyle expects an element node",
+            ));
+        }
+        let properties = self
+            .computed_styles
+            .for_element(doc, *node, self.viewport_size())?;
+        let bytes = properties.iter().fold(24usize, |size, (key, value)| {
+            size.saturating_add(key.len())
+                .saturating_add(estimate_value_bytes(value))
+        });
+        self.alloc_heap(bytes)?;
+        Ok(ScriptValue::Object(properties))
+    }
+
+    /// Returns the layout viewport dimensions `(width, height)` in CSS pixels.
+    #[must_use]
+    pub const fn viewport_size(&self) -> (u32, u32) {
+        (self.viewport_width, self.viewport_height)
+    }
+
+    /// Returns the active Web Storage origin key.
+    #[must_use]
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    /// Sets the active Web Storage origin used to isolate `localStorage` and `sessionStorage`.
+    pub fn set_origin(&mut self, origin: &str) {
+        let trimmed = origin.trim();
+        self.origin = if trimmed.is_empty() {
+            "local://document".to_owned()
+        } else {
+            trimmed.to_owned()
+        };
+    }
+
+    /// Returns the [`ResourceLimits`] enforced by this scripting context.
+    #[must_use]
+    pub const fn limits(&self) -> &ResourceLimits {
+        &self.limits
+    }
+
+    /// Returns `true` if any DOM mutation occurred during the most recent evaluation or dispatch.
+    #[must_use]
+    pub const fn dom_mutated(&self) -> bool {
+        self.dom_mutated
+    }
+
+    /// Clears the dirty DOM mutation flag after the host re-renders.
+    pub fn clear_dom_mutated(&mut self) {
+        self.dom_mutated = false;
+    }
+
+    /// Returns captured `console.log`/`warn`/`error` output messages.
+    #[must_use]
+    pub fn console_logs(&self) -> &[String] {
+        &self.console_logs
+    }
+
+    /// Returns tracked dynamic heap bytes consumed within this scripting context.
+    #[must_use]
+    pub fn heap_bytes_used(&self) -> usize {
+        self.heap_bytes_used.saturating_sub(
+            self.heap_released
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    pub(crate) const fn host_fn_ids(&self) -> HostFnIds {
+        self.host_fns
+    }
+
+    pub(crate) fn global_var(&self, name: &str) -> Option<ScriptValue> {
+        self.scopes.first().and_then(|scope| scope.get(name))
+    }
+
+    pub(crate) fn set_global_var(
+        &mut self,
+        name: &str,
+        val: ScriptValue,
+    ) -> Result<(), LumenError> {
+        self.alloc_heap(name.len().saturating_add(estimate_value_bytes(&val)))?;
+        let replaced = self
+            .scopes
+            .first()
+            .and_then(|global_scope| global_scope.insert(name.to_owned(), val));
+        if let Some(old) = replaced {
+            self.release_heap(name.len().saturating_add(estimate_value_bytes(&old)));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn set_runtime_location_href(&mut self, href: String) {
+        self.location_href = href;
+    }
+}

@@ -1,0 +1,480 @@
+//! Event listeners, script events, `AbortSignal` and event dispatch.
+
+use super::*;
+
+impl ScriptContext {
+    /// Returns whether any DOM event listeners are currently registered in this context.
+    #[must_use]
+    pub fn has_listeners(&self) -> bool {
+        !self.listeners.is_empty()
+    }
+
+    pub(crate) fn alloc_abort_signal(&mut self) -> Result<usize, LumenError> {
+        self.alloc_heap(48)?;
+        let id = self.abort_signals.len();
+        self.abort_signals.push(AbortSignalState {
+            aborted: false,
+            reason: ScriptValue::Undefined,
+            listeners: Vec::new(),
+        });
+        Ok(id)
+    }
+
+    pub(crate) fn abort_signal_state(&self, sig_id: usize) -> Option<&AbortSignalState> {
+        self.abort_signals.get(sig_id)
+    }
+
+    pub(crate) fn add_abort_listener(
+        &mut self,
+        sig_id: usize,
+        fn_id: usize,
+    ) -> Result<(), LumenError> {
+        self.alloc_heap(16)?;
+        if let Some(sig) = self.abort_signals.get_mut(sig_id) {
+            sig.listeners.push(fn_id);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn alloc_script_event(
+        &mut self,
+        event_type: String,
+        bubbles: bool,
+        cancelable: bool,
+        detail: Option<ScriptValue>,
+    ) -> Result<usize, LumenError> {
+        self.alloc_heap(
+            event_type
+                .len()
+                .saturating_add(detail.as_ref().map_or(0, estimate_value_bytes))
+                .saturating_add(48),
+        )?;
+        let id = self.script_events.len();
+        self.script_events.push(ScriptEventState {
+            event_type,
+            bubbles,
+            cancelable,
+            detail,
+            target: None,
+            current_target: None,
+            default_prevented: false,
+            propagation_stopped: false,
+            expandos: Vec::new(),
+        });
+        Ok(id)
+    }
+
+    /// Stores a property a script assigned to an event object.
+    pub(crate) fn set_script_event_expando(
+        &mut self,
+        ev_id: usize,
+        prop: &str,
+        value: ScriptValue,
+    ) -> Result<(), LumenError> {
+        let Some(ev) = self.script_events.get_mut(ev_id) else {
+            return Ok(());
+        };
+        if let Some((_, slot)) = ev.expandos.iter_mut().find(|(name, _)| name == prop) {
+            *slot = value;
+            return Ok(());
+        }
+        let bytes = prop.len().saturating_add(estimate_value_bytes(&value));
+        ev.expandos.push((prop.to_string(), value));
+        self.alloc_heap(bytes)
+    }
+
+    pub(crate) fn script_event_state(&self, ev_id: usize) -> Option<&ScriptEventState> {
+        self.script_events.get(ev_id)
+    }
+
+    /// `initEvent` / `initCustomEvent`: sets up an event made by `document.createEvent`.
+    /// Like browsers, it does nothing to an event that is being dispatched.
+    pub(crate) fn init_script_event(
+        &mut self,
+        ev_id: usize,
+        event_type: String,
+        bubbles: bool,
+        cancelable: bool,
+        detail: Option<ScriptValue>,
+    ) -> Result<(), LumenError> {
+        let Some(ev) = self.script_events.get(ev_id) else {
+            return Ok(());
+        };
+        if ev.current_target.is_some() {
+            return Ok(());
+        }
+        self.alloc_heap(
+            event_type
+                .len()
+                .saturating_add(detail.as_ref().map_or(0, estimate_value_bytes)),
+        )?;
+        if let Some(ev) = self.script_events.get_mut(ev_id) {
+            ev.event_type = event_type;
+            ev.bubbles = bubbles;
+            ev.cancelable = cancelable;
+            ev.default_prevented = false;
+            ev.propagation_stopped = false;
+            if detail.is_some() {
+                ev.detail = detail;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn prevent_script_event_default(&mut self, ev_id: usize) {
+        if let Some(ev) = self.script_events.get_mut(ev_id) {
+            if ev.cancelable {
+                ev.default_prevented = true;
+            }
+        }
+    }
+
+    pub(crate) fn stop_script_event_propagation(&mut self, ev_id: usize) {
+        if let Some(ev) = self.script_events.get_mut(ev_id) {
+            ev.propagation_stopped = true;
+        }
+    }
+
+    pub(crate) fn register_listener(&mut self, node_id: NodeId, event_type: String, fn_id: usize) {
+        self.register_listener_with(node_id, event_type, fn_id, false);
+    }
+
+    /// Adds a listener unless the same one is already registered (DOM Standard).
+    pub(crate) fn register_listener_with(
+        &mut self,
+        node_id: NodeId,
+        event_type: String,
+        fn_id: usize,
+        once: bool,
+    ) {
+        if self
+            .listeners
+            .iter()
+            .any(|l| l.node_id == node_id && l.event_type == event_type && l.fn_id == fn_id)
+        {
+            return;
+        }
+        self.listeners.push(RegisteredListener {
+            node_id,
+            event_type,
+            fn_id,
+            once,
+        });
+    }
+
+    /// The function to call for an event listener argument: a function, or an object's
+    /// `handleEvent` method bound to that object. `None` for `null` and other values, which
+    /// the DOM Standard ignores.
+    pub(crate) fn listener_callback(
+        &mut self,
+        doc: &Document,
+        listener: &ScriptValue,
+    ) -> Result<Option<usize>, LumenError> {
+        match listener {
+            ScriptValue::Function(id) => Ok(Some(*id)),
+            ScriptValue::Object(_) | ScriptValue::ObjectRef(_) => {
+                if let Some(existing) = self
+                    .listeners
+                    .iter()
+                    .map(|l| l.fn_id)
+                    .find(|&id| self.is_listener_binding(id, listener))
+                {
+                    return Ok(Some(existing));
+                }
+                let ScriptValue::Function(target) =
+                    self.get_member_value(doc, listener, "handleEvent")?
+                else {
+                    return Ok(None);
+                };
+                self.alloc_heap(64)?;
+                let id = self.functions.len();
+                self.functions.push(CallableFn::Bound {
+                    target,
+                    this_arg: listener.clone(),
+                    bound_args: Vec::new(),
+                });
+                Ok(Some(id))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Whether `fn_id` is the binding made for the listener object `listener`.
+    pub(super) fn is_listener_binding(&self, fn_id: usize, listener: &ScriptValue) -> bool {
+        let ScriptValue::ObjectRef(object) = listener else {
+            return false;
+        };
+        matches!(
+            self.functions.get(fn_id),
+            Some(CallableFn::Bound {
+                this_arg: ScriptValue::ObjectRef(bound),
+                bound_args,
+                ..
+            }) if bound == object && bound_args.is_empty()
+        )
+    }
+
+    /// Removes the listener `listener` (a function or listener object) for `event_type`.
+    pub(crate) fn unregister_listener(
+        &mut self,
+        node_id: NodeId,
+        event_type: &str,
+        listener: &ScriptValue,
+    ) {
+        let matches = |ctx: &Self, l: &RegisteredListener| {
+            l.node_id == node_id
+                && l.event_type == event_type
+                && match listener {
+                    ScriptValue::Function(id) => l.fn_id == *id,
+                    other => ctx.is_listener_binding(l.fn_id, other),
+                }
+        };
+        if let Some(index) = self.listeners.iter().position(|l| matches(self, l)) {
+            self.listeners.remove(index);
+        }
+    }
+
+    /// The listeners of `event_type` on `node_id`, in registration order; `once` listeners
+    /// are removed before they run.
+    pub(super) fn take_listeners(&mut self, node_id: NodeId, event_type: &str) -> Vec<usize> {
+        let fns = self
+            .listeners
+            .iter()
+            .filter(|l| l.node_id == node_id && l.event_type == event_type)
+            .map(|l| l.fn_id)
+            .collect();
+        self.listeners
+            .retain(|l| !(l.once && l.node_id == node_id && l.event_type == event_type));
+        fns
+    }
+
+    /// Dispatches `event` from `event.target` bubbling up through ancestor elements, invoking any
+    /// registered matching listeners and returning `Ok(true)` if `preventDefault()` was called.
+    pub fn dispatch_event(
+        &mut self,
+        doc: &mut Document,
+        event: &ScriptEvent,
+    ) -> Result<bool, LumenError> {
+        self.enter_script_task(doc);
+        let result = self.dispatch_event_task(doc, event);
+        self.leave_script_task();
+        result
+    }
+
+    pub(super) fn dispatch_event_task(
+        &mut self,
+        doc: &mut Document,
+        event: &ScriptEvent,
+    ) -> Result<bool, LumenError> {
+        let event_type = event.kind.as_str().to_string();
+        let event_id = self.next_event_id;
+        self.next_event_id = self.next_event_id.saturating_add(1);
+
+        let mut state = EventRuntimeState {
+            id: event_id,
+            default_prevented: false,
+            propagation_stopped: false,
+        };
+        let mut fuel = BudgetCounter::new(LimitKind::ScriptSteps, self.limits.max_script_steps);
+        let mut micro_budget =
+            BudgetCounter::new(LimitKind::Microtasks, self.limits.max_microtasks);
+
+        let mut path = Vec::new();
+        let mut cursor = Some(event.target);
+        let max_ancestors = doc.node_count();
+        for _ in 0..=max_ancestors {
+            let Some(cid) = cursor else {
+                break;
+            };
+            path.push(cid);
+            // Events from the page (clicks, input, ...) are composed: they leave a shadow
+            // tree through its root to the host.
+            cursor = doc
+                .node(cid)
+                .and_then(|n| n.parent)
+                .or_else(|| doc.shadow_host(cid));
+        }
+
+        for current_target in path {
+            if state.propagation_stopped {
+                break;
+            }
+            let matching_fns = self.take_listeners(current_target, &event_type);
+
+            for fn_id in matching_fns {
+                let evt_obj = make_event_object(
+                    event_id,
+                    &event_type,
+                    event.target,
+                    current_target,
+                    event.key.as_deref(),
+                    event.value.as_deref(),
+                );
+                let _ = self
+                    .call_user_fn(doc, fn_id, vec![evt_obj], &mut fuel, 0, Some(&mut state))
+                    .map_err(|abort| abort_to_lumen_error(self, abort))?;
+            }
+        }
+
+        let _ = self.drain_microtasks_and_observers(
+            doc,
+            &mut fuel,
+            &mut micro_budget,
+            Some(&mut state),
+        )?;
+        Ok(state.default_prevented)
+    }
+
+    pub(super) fn trigger_abort(
+        &mut self,
+        doc: &mut Document,
+        sig_id: usize,
+        reason: Option<ScriptValue>,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<(), EvalAbort> {
+        let listeners = {
+            let Some(sig) = self.abort_signals.get_mut(sig_id) else {
+                return Ok(());
+            };
+            if sig.aborted {
+                return Ok(());
+            }
+            sig.aborted = true;
+            sig.reason = match reason {
+                Some(r) if !matches!(r, ScriptValue::Undefined) => r,
+                _ => ScriptValue::String("AbortError: The operation was aborted".to_string()),
+            };
+            sig.listeners.clone()
+        };
+
+        let signal_obj = make_abort_signal_object(sig_id);
+        for fn_id in listeners {
+            self.step_fuel(fuel)?;
+            let ev_obj = ScriptValue::Object(vec![
+                ("type".to_string(), ScriptValue::String("abort".to_string())),
+                ("target".to_string(), signal_obj.clone()),
+                ("currentTarget".to_string(), signal_obj.clone()),
+            ]);
+            let _ = self.call_user_fn(
+                doc,
+                fn_id,
+                vec![ev_obj],
+                fuel,
+                call_depth,
+                event_state.as_deref_mut(),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn dispatch_script_event(
+        &mut self,
+        doc: &mut Document,
+        target: NodeId,
+        args: &[ScriptValue],
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        let ev_pairs = match args.first() {
+            Some(ScriptValue::Object(pairs)) if host_object_tag(pairs) == Some("script_event") => {
+                pairs
+            }
+            other => {
+                let given = match other {
+                    None => "nothing".to_string(),
+                    Some(ScriptValue::Object(pairs)) => host_object_tag(pairs).map_or_else(
+                        || "a plain object".to_string(),
+                        |tag| format!("a {tag} host object"),
+                    ),
+                    Some(ScriptValue::ObjectRef(_)) => "a script object".to_string(),
+                    Some(value) => format!("a value of type {}", value.type_of()),
+                };
+                return Err(EvalAbort::Lumen(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_TYPE_ERROR",
+                    format!(
+                        "dispatchEvent argument must be an Event object, got {given} {}",
+                        self.describe_origin()
+                    ),
+                )));
+            }
+        };
+        let Some(ev_id) = host_usize_field(ev_pairs, "__lumen_event_id") else {
+            return Err(EvalAbort::Lumen(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "SCRIPT_TYPE_ERROR",
+                "invalid Event handle",
+            )));
+        };
+
+        let (event_type, bubbles) = {
+            let Some(ev) = self.script_events.get_mut(ev_id) else {
+                return Ok(ScriptValue::Bool(true));
+            };
+            ev.target = Some(target);
+            ev.current_target = None;
+            ev.propagation_stopped = false;
+            (ev.event_type.to_ascii_lowercase(), ev.bubbles)
+        };
+
+        let mut path = Vec::new();
+        if bubbles {
+            let mut cursor = Some(target);
+            let max_ancestors = doc.node_count();
+            for _ in 0..=max_ancestors {
+                let Some(cid) = cursor else {
+                    break;
+                };
+                path.push(cid);
+                cursor = doc.node(cid).and_then(|n| n.parent);
+            }
+        } else {
+            path.push(target);
+        }
+
+        let ev_obj = make_script_event_object(ev_id);
+        for current_target in path {
+            if self
+                .script_events
+                .get(ev_id)
+                .is_some_and(|e| e.propagation_stopped)
+            {
+                break;
+            }
+            if let Some(ev) = self.script_events.get_mut(ev_id) {
+                ev.current_target = Some(current_target);
+            }
+            let matching_fns = self.take_listeners(current_target, &event_type);
+
+            for fn_id in matching_fns {
+                self.step_fuel(fuel)?;
+                let _ = self.call_user_fn(
+                    doc,
+                    fn_id,
+                    vec![ev_obj.clone()],
+                    fuel,
+                    call_depth,
+                    event_state.as_deref_mut(),
+                )?;
+            }
+        }
+
+        if let Some(ev) = self.script_events.get_mut(ev_id) {
+            ev.current_target = None;
+        }
+        let mut micro_budget =
+            BudgetCounter::new(LimitKind::Microtasks, self.limits.max_microtasks);
+        let _ = self.drain_microtasks_and_observers(doc, fuel, &mut micro_budget, event_state)?;
+
+        let default_prevented = self
+            .script_events
+            .get(ev_id)
+            .is_some_and(|e| e.default_prevented);
+        Ok(ScriptValue::Bool(!default_prevented))
+    }
+}

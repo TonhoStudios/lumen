@@ -1,0 +1,202 @@
+//! Running classic scripts, `eval` and `new Function`.
+
+use super::*;
+
+impl ScriptContext {
+    /// `Function(p1, ..., body)`: compiles a function whose scope is the global one.
+    pub(super) fn construct_function_from_source(
+        &mut self,
+        doc: &mut Document,
+        args: &[ScriptValue],
+        fuel: &mut BudgetCounter,
+        depth: usize,
+    ) -> Result<ScriptValue, EvalAbort> {
+        let (body, params) = match args.split_last() {
+            Some((body, params)) => (body.to_js_string(), params),
+            None => (String::new(), &[][..]),
+        };
+        let params: Vec<String> = params.iter().map(ScriptValue::to_js_string).collect();
+        let source = format!(
+            "(function anonymous({}\n) {{\n{body}\n}})",
+            params.join(",")
+        );
+        self.run_in_global_scope(doc, &source, "Function constructor", fuel, depth)
+    }
+
+    /// Global (indirect) `eval(source)`: runs `source` as a script in the global scope and
+    /// returns its completion value. A non-string argument is returned as is.
+    pub(super) fn indirect_eval(
+        &mut self,
+        doc: &mut Document,
+        source: Option<&ScriptValue>,
+        fuel: &mut BudgetCounter,
+        depth: usize,
+    ) -> Result<ScriptValue, EvalAbort> {
+        let Some(ScriptValue::String(source)) = source else {
+            return Ok(source.cloned().unwrap_or(ScriptValue::Undefined));
+        };
+        let source = source.clone();
+        self.run_in_global_scope(doc, &source, "eval code", fuel, depth)
+    }
+
+    pub(super) fn run_in_global_scope(
+        &mut self,
+        doc: &mut Document,
+        source: &str,
+        what: &str,
+        fuel: &mut BudgetCounter,
+        depth: usize,
+    ) -> Result<ScriptValue, EvalAbort> {
+        let next_bytes = self.total_script_bytes.saturating_add(source.len());
+        if let Err(violation) = check_limit(
+            LimitKind::ScriptBytes,
+            next_bytes,
+            self.limits.max_script_bytes,
+        ) {
+            return Err(EvalAbort::Lumen(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                violation.kind.as_str(),
+                violation.to_string(),
+            )));
+        }
+        self.total_script_bytes = next_bytes;
+        let program = tokenize(source, &self.limits)
+            .and_then(|tokens| parse_program(&tokens, &self.limits))
+            .map_err(|mut err| {
+                enrich_error_line_col(&mut err.message, source);
+                err.message = format!("{} (in {what} {})", err.message, self.describe_origin());
+                EvalAbort::Lumen(err)
+            })?;
+        let script = u32::try_from(self.script_names.len()).unwrap_or(u32::MAX);
+        self.script_names
+            .push(format!("{what} #{}", self.script_names.len() + 1));
+        // Only the global scope is visible to the code, as for indirect eval.
+        let global_only = self.scopes.first().cloned().into_iter().collect();
+        let saved_scopes = std::mem::replace(&mut self.scopes, global_only);
+        let saved_script = std::mem::replace(&mut self.current_script, script);
+        let saved_origins = std::mem::take(&mut self.active_origins);
+        let result = (|| -> Result<ScriptValue, EvalAbort> {
+            crate::ast::visit_var_names(&program.statements, |name| {
+                self.declare_undefined_for_kind(name, true)
+            });
+            self.hoist_fn_decls(&program.statements)?;
+            let mut last = ScriptValue::Undefined;
+            for stmt in &program.statements {
+                if matches!(stmt, Stmt::FnDecl { .. }) {
+                    continue;
+                }
+                let (cf, val) = self.exec_stmt(doc, stmt, fuel, depth, None, false)?;
+                last = val;
+                match cf {
+                    ControlFlow::None => {}
+                    ControlFlow::Throw(err_val) => return Err(EvalAbort::JsThrow(err_val)),
+                    _ => break,
+                }
+            }
+            Ok(last)
+        })();
+        self.scopes = saved_scopes;
+        self.current_script = saved_script;
+        self.active_origins = saved_origins;
+        result
+    }
+
+    /// Parses and evaluates `source` against `doc`, consuming fuel against `max_script_steps` and
+    /// tracking cumulative script bytes and heap allocations.
+    pub fn eval_script(
+        &mut self,
+        doc: &mut Document,
+        source: &str,
+    ) -> Result<ScriptValue, LumenError> {
+        let mut res = self.eval_script_inner(doc, source);
+        if let Err(ref mut err) = res {
+            enrich_error_line_col(&mut err.message, source);
+        }
+        res
+    }
+
+    pub(super) fn eval_script_inner(
+        &mut self,
+        doc: &mut Document,
+        source: &str,
+    ) -> Result<ScriptValue, LumenError> {
+        self.enter_script_task(doc);
+        let result = self.eval_script_task(doc, source);
+        self.leave_script_task();
+        result
+    }
+
+    pub(super) fn eval_script_task(
+        &mut self,
+        doc: &mut Document,
+        source: &str,
+    ) -> Result<ScriptValue, LumenError> {
+        let name = self
+            .next_script_name
+            .take()
+            .unwrap_or_else(|| format!("script #{}", self.script_names.len() + 1));
+        let previous = self.current_script;
+        self.current_script = u32::try_from(self.script_names.len()).unwrap_or(u32::MAX);
+        self.script_names.push(name);
+        let result = self.eval_script_source(doc, source);
+        self.current_script = previous;
+        result
+    }
+
+    /// Sets the `<script>` element `document.currentScript` returns; `None` once it has run.
+    pub fn set_current_script_element(&mut self, element: Option<NodeId>) {
+        self.current_script_element = element;
+    }
+
+    pub(crate) fn current_script_element(&self) -> Option<NodeId> {
+        self.current_script_element
+    }
+
+    pub(super) fn eval_script_source(
+        &mut self,
+        doc: &mut Document,
+        source: &str,
+    ) -> Result<ScriptValue, LumenError> {
+        let next_bytes = self.total_script_bytes.saturating_add(source.len());
+        if let Err(violation) = check_limit(
+            LimitKind::ScriptBytes,
+            next_bytes,
+            self.limits.max_script_bytes,
+        ) {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                violation.kind.as_str(),
+                violation.to_string(),
+            ));
+        }
+        self.total_script_bytes = next_bytes;
+
+        let tokens = tokenize(source, &self.limits)?;
+        let program = parse_program(&tokens, &self.limits)?;
+
+        let mut fuel = BudgetCounter::new(LimitKind::ScriptSteps, self.limits.max_script_steps);
+        let mut micro_budget =
+            BudgetCounter::new(LimitKind::Microtasks, self.limits.max_microtasks);
+        crate::ast::visit_var_names(&program.statements, |name| {
+            self.declare_undefined_for_kind(name, true)
+        });
+        self.hoist_fn_decls(&program.statements)?;
+        let mut last = ScriptValue::Undefined;
+        for stmt in &program.statements {
+            if matches!(stmt, Stmt::FnDecl { .. }) {
+                continue;
+            }
+            let (cf, val) = self.exec_stmt(doc, stmt, &mut fuel, 0, None, false)?;
+            last = val;
+            match cf {
+                ControlFlow::None => {}
+                ControlFlow::Throw(err_val) => return Err(uncaught_throw_error(self, &err_val)),
+                ControlFlow::Return(_) | ControlFlow::Break(_) | ControlFlow::Continue(_) => break,
+            }
+        }
+        let _ = self.drain_microtasks_and_observers(doc, &mut fuel, &mut micro_budget, None)?;
+        Ok(last)
+    }
+}
