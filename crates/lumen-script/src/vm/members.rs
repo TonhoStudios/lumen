@@ -113,6 +113,7 @@ impl ScriptContext {
                 "length" => Ok(ScriptValue::Number(items.len() as f64)),
                 "raw" => Ok(ScriptValue::Array(items.clone())),
                 "@@iterator" => Ok(ScriptValue::Function(self.host_fns.make_iterator)),
+                "constructor" => Ok(ScriptValue::Function(self.host_fns.array)),
                 _ => Ok(self
                     .native_array_method(prop)
                     .unwrap_or(ScriptValue::Undefined)),
@@ -120,11 +121,16 @@ impl ScriptContext {
             ScriptValue::String(s) => match prop {
                 "length" => Ok(ScriptValue::Number(self.str_char_len_cached(s) as f64)),
                 "@@iterator" => Ok(ScriptValue::Function(self.host_fns.make_iterator)),
+                "constructor" => Ok(ScriptValue::Function(self.host_fns.string)),
                 _ => Ok(self
-                    .string_methods
-                    .get(prop)
-                    .copied()
-                    .map_or(ScriptValue::Undefined, ScriptValue::Function)),
+                    .primitive_prototype_method(obj, prop)
+                    .or_else(|| {
+                        self.string_methods
+                            .get(prop)
+                            .copied()
+                            .map(ScriptValue::Function)
+                    })
+                    .unwrap_or(ScriptValue::Undefined)),
             },
             ScriptValue::ObjectRef(id) => {
                 if let Some((src_scope, src_name)) =
@@ -212,7 +218,9 @@ impl ScriptContext {
                 "constructor" if matches!(obj, ScriptValue::Number(_)) => {
                     ScriptValue::Function(self.host_fns.number)
                 }
-                _ => ScriptValue::Undefined,
+                _ => self
+                    .primitive_prototype_method(obj, prop)
+                    .unwrap_or(ScriptValue::Undefined),
             }),
             ScriptValue::Function(fn_id) if *fn_id == self.host_fns.object => match prop {
                 "prototype" => Ok(make_fn_prototype_object(*fn_id)),
@@ -252,6 +260,16 @@ impl ScriptContext {
                     .copied()
                     .map_or(ScriptValue::Undefined, ScriptValue::Function)),
             },
+            ScriptValue::Function(fn_id)
+                if *fn_id == self.host_fns.date && self.date_statics.contains_key(prop) =>
+            {
+                Ok(ScriptValue::Function(self.date_statics[prop]))
+            }
+            ScriptValue::Function(fn_id)
+                if *fn_id == self.host_fns.symbol && self.symbol_statics.contains_key(prop) =>
+            {
+                Ok(ScriptValue::Function(self.symbol_statics[prop]))
+            }
             ScriptValue::Function(fn_id) if *fn_id == self.host_fns.symbol => match prop {
                 "iterator" => Ok(ScriptValue::String("@@iterator".to_string())),
                 "asyncIterator" => Ok(ScriptValue::String("@@asyncIterator".to_string())),
@@ -337,8 +355,8 @@ impl ScriptContext {
         depth: usize,
         event: Option<&mut EventRuntimeState>,
     ) -> Result<ScriptValue, EvalAbort> {
-        if let ScriptValue::Object(pairs) = obj {
-            if host_object_tag(pairs) == Some("proxy") {
+        if self.proxy_id(obj).is_some() {
+            {
                 let computed;
                 let name = match key {
                     ReceiverKey::Named(n) => *n,

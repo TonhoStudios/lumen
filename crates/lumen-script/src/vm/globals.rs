@@ -31,7 +31,7 @@ pub(super) fn call_global_builtin(
         "String" => {
             let s = args
                 .first()
-                .map_or_else(String::new, ScriptValue::to_js_string);
+                .map_or_else(String::new, |value| ctx.coerce_string(value));
             ctx.ensure_heap_room(s.len())?;
             Ok(Some(ScriptValue::String(s)))
         }
@@ -105,6 +105,30 @@ pub(super) fn call_global_builtin(
         "sendBeacon" => Ok(Some(ScriptValue::Bool(true))),
         "javaEnabled" | "vibrate" => Ok(Some(ScriptValue::Bool(false))),
         "getGamepads" => Ok(Some(ScriptValue::Array(JsArray::from(Vec::new())))),
+        "serviceWorker.register" => {
+            let error = ScriptValue::Object(vec![
+                (
+                    "name".to_string(),
+                    ScriptValue::String("NotSupportedError".to_string()),
+                ),
+                (
+                    "message".to_string(),
+                    ScriptValue::String("Service workers are not supported".to_string()),
+                ),
+            ]);
+            let pid = ctx.alloc_promise(PromiseStatus::Rejected(error))?;
+            Ok(Some(make_arena_promise_object(pid)))
+        }
+        "serviceWorker.getRegistration" => {
+            let pid = ctx.alloc_promise(PromiseStatus::Fulfilled(ScriptValue::Undefined))?;
+            Ok(Some(make_arena_promise_object(pid)))
+        }
+        "serviceWorker.getRegistrations" => {
+            let empty = ScriptValue::Array(JsArray::from(Vec::new()));
+            let pid = ctx.alloc_promise(PromiseStatus::Fulfilled(empty))?;
+            Ok(Some(make_arena_promise_object(pid)))
+        }
+        "serviceWorker.noop" => Ok(Some(ScriptValue::Undefined)),
         "reportError" => {
             let message = args
                 .first()

@@ -25,6 +25,7 @@ pub(super) fn catchable_error_value(err: &LumenError) -> Option<ScriptValue> {
         "SCRIPT_SYNTAX_ERROR" | "JSON_SYNTAX_ERROR" => "SyntaxError",
         "SCRIPT_DOM_ERROR" => "Error",
         "SCRIPT_RANGE_ERROR" => "RangeError",
+        "SCRIPT_INDEX_SIZE_ERROR" => "IndexSizeError",
         "SCRIPT_QUOTA_EXCEEDED" => "QuotaExceededError",
         "SCRIPT_DATA_CLONE_ERROR" => "DataCloneError",
         _ => return None,

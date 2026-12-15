@@ -30,7 +30,7 @@ use crate::dom_api::{
     make_storage_object, make_window_object, parse_absolute_url, serialize_query_entries,
     set_element_property, set_host_object_property, MutationKind, MutationObserverOptions,
     MutationObserverState, ObservedTarget, ParsedUrl, QueuedMutationRecord, SearchParamsState,
-    UrlState, MATH_METHODS,
+    UrlState, CONSOLE_METHODS, MATH_METHODS,
 };
 use crate::lexer::tokenize;
 use crate::parser::parse_program;
@@ -175,7 +175,9 @@ impl ScriptValue {
                         .join(",")
                 }),
             Self::Object(pairs) => {
-                if let Some(tag) = host_object_tag(pairs) {
+                if host_object_tag(pairs) == Some("date") {
+                    crate::date::format(self.to_number(), "toString")
+                } else if let Some(tag) = host_object_tag(pairs) {
                     format!("[Host:{tag}]")
                 } else {
                     "[object Object]".to_string()
@@ -342,6 +344,8 @@ enum HostBuiltin {
     UrlSearchParams,
     MutationObserver,
     Proxy,
+    /// A callable proxy whose target is a function: the index into `proxies`.
+    ProxyCall(usize),
     Promise,
     PromiseResolve(usize),
     PromiseReject(usize),
@@ -377,6 +381,12 @@ enum HostBuiltin {
     /// `Reflect.apply`, `Reflect.construct` and the other `Reflect` methods.
     ReflectMethod(&'static str),
     NumberStaticMethod(&'static str),
+    /// `Date.now`, `Date.parse` and `Date.UTC` read as values.
+    DateStaticMethod(&'static str),
+    /// A `console` method read as a value (`var log = console.log`).
+    ConsoleMethod(&'static str),
+    /// `Symbol.for` and `Symbol.keyFor` read as values.
+    SymbolStaticMethod(&'static str),
     ArrayStaticMethod(&'static str),
     ArrayMethod(&'static str),
     StringMethod(&'static str),
@@ -608,6 +618,7 @@ pub struct ScriptContext {
     functions: Vec<CallableFn>,
     host_fns: HostFnIds,
     math_methods: HashMap<&'static str, usize>,
+    console_methods: HashMap<&'static str, usize>,
     reflect_methods: HashMap<&'static str, usize>,
     computed_styles: crate::computed_style::ComputedStyles,
     node_methods: HashMap<&'static str, usize>,
@@ -617,6 +628,9 @@ pub struct ScriptContext {
     dom_setters: HashMap<&'static str, usize>,
     object_methods: HashMap<&'static str, usize>,
     number_methods: HashMap<&'static str, usize>,
+    /// `Date` and `Symbol` statics as function values, by name.
+    date_statics: HashMap<&'static str, usize>,
+    symbol_statics: HashMap<&'static str, usize>,
     array_static_methods: HashMap<&'static str, usize>,
     array_methods: HashMap<&'static str, usize>,
     string_methods: HashMap<&'static str, usize>,
@@ -853,6 +867,7 @@ mod import_map;
 mod inserted_scripts;
 mod interfaces;
 mod intl;
+mod intl_text;
 mod iteration;
 pub(crate) mod media;
 mod message_channel;

@@ -37,6 +37,10 @@
 - PNG images with 1, 2, 4 or 16 bits per sample and Adam7-interlaced PNGs decode. Before, only 8-bit, non-interlaced PNGs did; the BBC home page alone had 71 `PNG_UNSUPPORTED_FORMAT` warnings.
 - CSS `text-transform` (`uppercase`, `lowercase`, `capitalize`) changes how text is drawn and measured.
 - CSS `white-space` (`normal`, `nowrap`, `pre`, `pre-wrap`, `pre-line`, plus `white-space-collapse` and `text-wrap-mode`): `nowrap` keeps text and inline boxes on one line, `pre` keeps spaces, tabs and newlines, and `<pre>`, `<listing>`, `<xmp>`, `<textarea>` and `<nobr>` get their default `white-space`. A newline right after `<pre>`, `<listing>` or `<textarea>` is dropped as in HTML.
+- `Promise.withResolvers()` and `Promise.try(fn, ...args)`. GitHub stopped with `unknown Promise method 'withResolvers'`.
+- `Date` parses date strings (`Date.parse` and `new Date(string)`: ISO 8601, `Thu, 29 Feb 2024 12:30:00 GMT`, `Feb 29, 2024 12:30 PM`, `2/29/2024` and the form `toString` gives), builds dates from fields (`new Date(2024, 1, 29)`, `Date.UTC`), has the `set...` methods, and formats with `toISOString`, `toUTCString`, `toString`, `toDateString`, `toTimeString` and the `toLocale...` methods. `JSON.stringify` writes dates as ISO strings. Before, any string gave `NaN`, extra fields were ignored and dates printed as `Date(1709209800000)`.
+- CSSOM: `document.styleSheets`, `style.sheet`, and a sheet's `cssRules`, `insertRule`, `deleteRule` and `ownerNode`. Rules inserted with `insertRule`, as CSS-in-JS libraries do in production, style the page. The New York Times stopped reading `length` of `document.styleSheets`.
+- `Intl.Segmenter` (graphemes, words and sentences), `Intl.RelativeTimeFormat` (`3 days ago`, `yesterday`) and `Intl.ListFormat` (`a, b, and c`), in English. GitHub stopped with `new target '.Segmenter' is not a constructor`.
 
 ## Improvements
 
@@ -173,3 +177,9 @@
 - Identifiers may contain combining marks and connector punctuation beyond ASCII (Unicode `Mn`, `Mc`, `Pc`), such as the Devanagari nukta: The New York Times stopped with `unexpected character '़' (U+093C)`.
 - `undefined` may name a parameter or variable, as in `(function (window, document, undefined) { ... })`: UOL's tag manager failed with `expected parameter identifier`.
 - Calling a method that a prototype defines as a getter works on class instances (`schema.optional()` in Zod 4, which GitHub uses); it failed with `method 'optional' not found`.
+- `navigator.serviceWorker` exists and reports that no service worker runs: `controller` is `null`, `ready` never settles, `register()` rejects with `NotSupportedError` and `getRegistrations()` gives `[]`. Globo stopped reading `controller` of `undefined`.
+- A `Proxy` whose target is a function can be called and constructed: `typeof` is `"function"`, calls go through the `apply` trap (or to the target) and `new` through `construct`. Prebid.js, used for ads by UOL and Terra, stopped with `s(...) is not a function (it is object)`.
+- `Date.now`, `Date.parse`, `Date.UTC`, `Symbol.for`, `Symbol.keyFor` and the `console` methods can be read as values (`var now = Date.now; now()`). GSAP, which GitHub uses, stopped with `'p' is not a function`.
+- A call reads its function before evaluating its arguments, so `e(e = 0)` calls the old `e`; The New York Times' bundler runtime stopped with `'e' is not a function (binding type number)`. A page's own function named like a global built-in (`parseInt`, `open`, `scroll`) now runs instead of the built-in.
+- Functions, arrays, strings and numbers report their `constructor` (`Function`, `Array`, `String`, `Number`), built-in constructors have names in `toString()` (`function Array() { [native code] }`), and only built-ins say `[native code]`, also through `String(fn)` and `'' + fn`. UOL's tag manager stopped with `cannot call method 'toString'` while checking types.
+- Methods a page adds to `String.prototype` or `Number.prototype` work on strings and numbers. Terra stopped with `unknown string method 'supplant'`.

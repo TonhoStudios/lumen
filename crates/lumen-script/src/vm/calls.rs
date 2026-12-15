@@ -148,7 +148,16 @@ impl ScriptContext {
                         }
                         self.alloc_heap(48)?;
                         let id = self.proxies.len();
+                        let callable = matches!(target, ScriptValue::Function(_));
                         self.proxies.push((target, handler));
+                        if callable {
+                            // A proxy of a function stays callable, and `typeof` reports it
+                            // as a function; its traps are looked up at each use.
+                            let fid = self.functions.len();
+                            self.functions
+                                .push(CallableFn::Host(HostBuiltin::ProxyCall(id)));
+                            return Ok(ScriptValue::Function(fid));
+                        }
                         Ok(ScriptValue::Object(vec![
                             (
                                 "__lumen_kind".to_string(),
@@ -162,6 +171,9 @@ impl ScriptContext {
                     }
                     HostBuiltin::Promise => {
                         self.builtin_promise(doc, &args, fuel, next_depth, event_state)
+                    }
+                    HostBuiltin::ProxyCall(pid) => {
+                        self.proxy_apply(doc, pid, args, this_val, fuel, next_depth, event_state)
                     }
                     HostBuiltin::PromiseResolve(pid) => {
                         let val = args.first().cloned().unwrap_or(ScriptValue::Undefined);
@@ -373,6 +385,23 @@ impl ScriptContext {
                         self.call_method(doc, recv, name, args, fuel, next_depth, event_state)
                             .map(|(value, _)| value)
                     }
+                    HostBuiltin::ConsoleMethod(name) => self
+                        .call_method(
+                            doc,
+                            make_console_object(),
+                            name,
+                            args,
+                            fuel,
+                            next_depth,
+                            event_state,
+                        )
+                        .map(|(value, _)| value),
+                    HostBuiltin::DateStaticMethod(name) => {
+                        self.date_static_method(name, args).map(|(value, _)| value)
+                    }
+                    HostBuiltin::SymbolStaticMethod(name) => self
+                        .symbol_static_method(name, args)
+                        .map(|(value, _)| value),
                     HostBuiltin::NumberStaticMethod(name) => self
                         .call_builtin_method(
                             doc,
@@ -625,9 +654,17 @@ impl ScriptContext {
                         Ok(ScriptValue::Number(n))
                     }
                     HostBuiltin::Date => {
-                        let ms = match args.first() {
-                            None => current_epoch_ms(),
-                            Some(v) => v.to_number(),
+                        let ms = match args.as_slice() {
+                            [] => current_epoch_ms(),
+                            [ScriptValue::String(text)] => crate::date::parse(text),
+                            [value] => crate::date::time_clip(value.to_number()),
+                            fields => crate::date::make_date(
+                                &fields
+                                    .iter()
+                                    .take(7)
+                                    .map(ScriptValue::to_number)
+                                    .collect::<Vec<_>>(),
+                            ),
                         };
                         Ok(make_date_object(ms))
                     }

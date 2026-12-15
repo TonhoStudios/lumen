@@ -16,6 +16,30 @@ impl ScriptContext {
         event_state: Option<&mut EventRuntimeState>,
     ) -> Result<(ScriptValue, Option<ScriptValue>), EvalAbort> {
         match receiver {
+            // `Array.toString()` and the other constructors use `Function.prototype.toString`.
+            ScriptValue::Function(fn_id)
+                if method == "toString"
+                    && [
+                        self.host_fns.date,
+                        self.host_fns.array,
+                        self.host_fns.object,
+                        self.host_fns.string,
+                        self.host_fns.number,
+                        self.host_fns.promise,
+                    ]
+                    .contains(&fn_id) =>
+            {
+                self.function_method(
+                    doc,
+                    fn_id,
+                    receiver,
+                    method,
+                    args,
+                    fuel,
+                    call_depth,
+                    event_state,
+                )
+            }
             ScriptValue::Function(fn_id) if fn_id == self.host_fns.date => {
                 self.date_static_method(method, args)
             }

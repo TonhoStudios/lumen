@@ -10,6 +10,7 @@ use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 use crate::interner::{Atom, StringInterner};
 
 mod collect;
+mod cssom;
 mod shadow;
 
 pub use shadow::SHADOW_ROOT_TAG;
@@ -451,6 +452,10 @@ pub struct Document {
     freed: Vec<bool>,
     /// How many entries of `freed` are `true`.
     freed_count: usize,
+    /// Rules inserted through the CSSOM into each `<style>` element's sheet.
+    sheet_rules: HashMap<NodeId, Vec<String>>,
+    /// Total bytes of `sheet_rules`, bounded by `max_css_bytes`.
+    sheet_rule_bytes: usize,
 }
 
 impl Document {
@@ -479,6 +484,8 @@ impl Document {
             shadow_hosts: HashMap::new(),
             freed: Vec::new(),
             freed_count: 0,
+            sheet_rules: HashMap::new(),
+            sheet_rule_bytes: 0,
         }
     }
 
@@ -974,7 +981,7 @@ impl Document {
             };
             let tag = self.interner.resolve(data.tag_name);
             if tag.eq_ignore_ascii_case("style") {
-                let css = self.collect_text_children(id);
+                let css = self.style_element_css(id);
                 if !css.is_empty() {
                     sources.push(StylesheetSource::Inline(css));
                 }

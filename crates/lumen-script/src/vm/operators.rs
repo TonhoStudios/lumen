@@ -76,8 +76,8 @@ impl ScriptContext {
             BinaryOp::Add => {
                 if matches!(left, ScriptValue::String(_)) || matches!(right, ScriptValue::String(_))
                 {
-                    let mut combined = left.to_js_string();
-                    let r = right.to_js_string();
+                    let mut combined = self.coerce_string(&left);
+                    let r = self.coerce_string(&right);
                     self.ensure_heap_room(combined.len().saturating_add(r.len()))?;
                     combined.push_str(&r);
                     Ok(ScriptValue::String(combined))

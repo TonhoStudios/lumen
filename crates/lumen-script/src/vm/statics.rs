@@ -15,8 +15,11 @@ impl ScriptContext {
                     .first()
                     .map(ScriptValue::to_js_string)
                     .unwrap_or_default();
-                let n = s.trim().parse::<f64>().unwrap_or(f64::NAN);
-                Ok((ScriptValue::Number(n), None))
+                Ok((ScriptValue::Number(crate::date::parse(&s)), None))
+            }
+            "UTC" => {
+                let fields: Vec<f64> = args.iter().take(7).map(ScriptValue::to_number).collect();
+                Ok((ScriptValue::Number(crate::date::make_date(&fields)), None))
             }
             _ => Ok((ScriptValue::Undefined, None)),
         }
@@ -243,6 +246,46 @@ impl ScriptContext {
                 let pid = self.promise_combinator(method, items)?;
                 Ok((make_arena_promise_object(pid), None))
             }
+            // `{ promise, resolve, reject }`: the promise and the functions that settle it.
+            "withResolvers" => {
+                let pid = self.alloc_promise(PromiseStatus::Pending)?;
+                let resolve = self.functions.len();
+                self.functions
+                    .push(CallableFn::Host(HostBuiltin::PromiseResolve(pid)));
+                let reject = self.functions.len();
+                self.functions
+                    .push(CallableFn::Host(HostBuiltin::PromiseReject(pid)));
+                let object = self.alloc_plain_object(vec![
+                    ("promise".to_string(), make_arena_promise_object(pid)),
+                    ("resolve".to_string(), ScriptValue::Function(resolve)),
+                    ("reject".to_string(), ScriptValue::Function(reject)),
+                ])?;
+                Ok((object, None))
+            }
+            // `Promise.try(f, ...args)`: calls `f` now; its result or exception settles the
+            // returned promise.
+            "try" => {
+                let mut args = args.into_iter();
+                let callback = args.next().unwrap_or(ScriptValue::Undefined);
+                let ScriptValue::Function(fn_id) = callback else {
+                    return Err(EvalAbort::Lumen(record(
+                        ErrorTier::Medium,
+                        Subsystem::Script,
+                        "SCRIPT_TYPE_ERROR",
+                        format!("Promise.try expects a function {}", self.describe_origin()),
+                    )));
+                };
+                let pid = self.alloc_promise(PromiseStatus::Pending)?;
+                match self.call_user_fn(doc, fn_id, args.collect(), fuel, call_depth, event_state) {
+                    Ok(value) => self.resolve_promise_with(pid, value)?,
+                    Err(EvalAbort::JsThrow(error)) => self.settle_promise(pid, false, error)?,
+                    Err(EvalAbort::Lumen(e)) => match catchable_error_value(&e) {
+                        Some(value) => self.settle_promise(pid, false, value)?,
+                        None => return Err(EvalAbort::Lumen(e)),
+                    },
+                }
+                Ok((make_arena_promise_object(pid), None))
+            }
             "toString" => Ok((
                 ScriptValue::String("function Promise() { [native code] }".to_string()),
                 None,
@@ -319,10 +362,11 @@ impl ScriptContext {
                 let found = self.function_has_own(fn_id, &key);
                 Ok((ScriptValue::Bool(found), None))
             }
-            "toString" => Ok((
-                ScriptValue::String("function () { [native code] }".to_string()),
-                None,
-            )),
+            "toString" => {
+                let text = self.function_text(fn_id);
+                self.ensure_heap_room(text.len())?;
+                Ok((ScriptValue::String(text), None))
+            }
             // Methods scripts installed on `Function.prototype` or `Object.prototype`.
             _ => match self.inherited_function_member(method) {
                 ScriptValue::Function(inherited) => {

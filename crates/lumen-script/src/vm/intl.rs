@@ -4,13 +4,21 @@
 //! minimumIntegerDigits: 2 }).format(5)` gives `"05"`) and to read the time zone
 //! (`new Intl.DateTimeFormat().resolvedOptions().timeZone`). Other locales are formatted the
 //! English way; options Lumen does not know are ignored. `Intl.Locale` parses a language tag
-//! (`new Intl.Locale("pt-BR").region` is `"BR"`).
+//! (`new Intl.Locale("pt-BR").region` is `"BR"`). `Intl.Segmenter`, `Intl.RelativeTimeFormat`
+//! and `Intl.ListFormat` work in English too (see `intl_text`).
+use super::intl_text::{self, Granularity, ListKind};
 use super::{host_object_tag, ScriptValue};
 
 const NUMBER_FORMAT_TAG: &str = "intl_number_format";
 const DATE_TIME_FORMAT_TAG: &str = "intl_date_time_format";
 const LOCALE_TAG: &str = "intl_locale";
 const PLURAL_RULES_TAG: &str = "intl_plural_rules";
+const SEGMENTER_TAG: &str = "intl_segmenter";
+const RELATIVE_TIME_TAG: &str = "intl_relative_time_format";
+const LIST_FORMAT_TAG: &str = "intl_list_format";
+
+/// The most segments one `segment()` call gives.
+const MAX_SEGMENTS: usize = 1 << 16;
 
 /// Which `Intl` constructor is called.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +27,9 @@ pub(super) enum IntlKind {
     DateTimeFormat,
     Locale,
     PluralRules,
+    Segmenter,
+    RelativeTimeFormat,
+    ListFormat,
 }
 
 /// Builds a formatter from the constructor's options (`options` are the own properties of its
@@ -96,6 +107,30 @@ pub(super) fn construct(
             ScriptValue::String(DATE_TIME_FORMAT_TAG.to_string()),
         )]),
         IntlKind::Locale => locale(first, &option),
+        IntlKind::Segmenter => tagged(
+            SEGMENTER_TAG,
+            "__lumen_granularity",
+            Granularity::parse(
+                &option("granularity")
+                    .map(|v| v.to_js_string())
+                    .unwrap_or_default(),
+            )
+            .name(),
+        ),
+        IntlKind::RelativeTimeFormat => tagged(
+            RELATIVE_TIME_TAG,
+            "__lumen_numeric",
+            if option("numeric").is_some_and(|v| v.to_js_string() == "auto") {
+                "auto"
+            } else {
+                "always"
+            },
+        ),
+        IntlKind::ListFormat => tagged(
+            LIST_FORMAT_TAG,
+            "__lumen_list_type",
+            ListKind::parse(&option("type").map(|v| v.to_js_string()).unwrap_or_default()).name(),
+        ),
         IntlKind::PluralRules => ScriptValue::Object(vec![
             (
                 crate::dom_api::TAG_KEY.to_string(),
@@ -109,6 +144,37 @@ pub(super) fn construct(
             ),
         ]),
     }
+}
+
+/// A formatter object with one option.
+fn tagged(tag: &str, field: &str, value: &str) -> ScriptValue {
+    ScriptValue::Object(vec![
+        (
+            crate::dom_api::TAG_KEY.to_string(),
+            ScriptValue::String(tag.to_string()),
+        ),
+        (field.to_string(), ScriptValue::String(value.to_string())),
+    ])
+}
+
+/// `segmenter.segment(text)`: the segments as `{ segment, index, input[, isWordLike] }`
+/// objects, in an array (which `for...of`, spread and `Array.from` iterate).
+fn segment(text: &str, granularity: Granularity) -> ScriptValue {
+    let items: Vec<ScriptValue> = intl_text::segments(text, granularity, MAX_SEGMENTS)
+        .into_iter()
+        .map(|piece| {
+            let mut pairs = vec![
+                ("segment".to_string(), ScriptValue::String(piece.text)),
+                ("index".to_string(), ScriptValue::Number(piece.index as f64)),
+                ("input".to_string(), ScriptValue::String(text.to_string())),
+            ];
+            if let Some(word_like) = piece.word_like {
+                pairs.push(("isWordLike".to_string(), ScriptValue::Bool(word_like)));
+            }
+            ScriptValue::Object(pairs)
+        })
+        .collect();
+    ScriptValue::Array(items.into())
 }
 
 /// `new Intl.Locale(tag, options)`: the language, script and region of a BCP 47 tag; options
@@ -203,6 +269,53 @@ pub(super) fn call_method(
             }),
         ))),
         (LOCALE_TAG, "toString" | "valueOf") => field("baseName"),
+        (SEGMENTER_TAG, "segment") => Some(segment(
+            &args
+                .first()
+                .map(ScriptValue::to_js_string)
+                .unwrap_or_default(),
+            Granularity::parse(&field("__lumen_granularity")?.to_js_string()),
+        )),
+        (RELATIVE_TIME_TAG, "format") => intl_text::relative_time(
+            args.first().map_or(f64::NAN, ScriptValue::to_number),
+            &args
+                .get(1)
+                .map(ScriptValue::to_js_string)
+                .unwrap_or_default(),
+            field("__lumen_numeric").is_some_and(|v| v.to_js_string() == "auto"),
+        )
+        .map(ScriptValue::String),
+        (LIST_FORMAT_TAG, "format") => {
+            let items: Vec<String> = match args.first() {
+                Some(ScriptValue::Array(list)) => list
+                    .snapshot()
+                    .iter()
+                    .map(ScriptValue::to_js_string)
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let kind = ListKind::parse(&field("__lumen_list_type")?.to_js_string());
+            Some(ScriptValue::String(intl_text::list_format(&items, kind)))
+        }
+        (SEGMENTER_TAG | RELATIVE_TIME_TAG | LIST_FORMAT_TAG, "resolvedOptions") => {
+            let mut options = vec![(
+                "locale".to_string(),
+                ScriptValue::String("en-US".to_string()),
+            )];
+            for (name, key) in [
+                ("granularity", "__lumen_granularity"),
+                ("numeric", "__lumen_numeric"),
+                ("type", "__lumen_list_type"),
+            ] {
+                if let Some(value) = field(key) {
+                    options.push((name.to_string(), value));
+                }
+            }
+            if host_object_tag(pairs) == Some(RELATIVE_TIME_TAG) {
+                options.push(("style".to_string(), ScriptValue::String("long".to_string())));
+            }
+            Some(ScriptValue::Object(options))
+        }
         (PLURAL_RULES_TAG, "select") => Some(ScriptValue::String(
             plural_category(
                 args.first().map_or(f64::NAN, ScriptValue::to_number),
@@ -298,7 +411,7 @@ fn plural_category(n: f64, ordinal: bool) -> &'static str {
 
 /// English number formatting: grouping commas, a `.` decimal point, at least `min_int`
 /// integer digits and between `min_frac` and `max_frac` fraction digits.
-fn format_number(
+pub(super) fn format_number(
     value: f64,
     min_int: usize,
     min_frac: usize,

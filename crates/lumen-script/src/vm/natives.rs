@@ -119,6 +119,13 @@ impl ScriptContext {
             .map(ScriptValue::Function)
     }
 
+    pub(crate) fn console_method(&self, name: &str) -> Option<ScriptValue> {
+        self.console_methods
+            .get(name)
+            .copied()
+            .map(ScriptValue::Function)
+    }
+
     pub(crate) fn math_method(&self, name: &str) -> Option<ScriptValue> {
         self.math_methods
             .get(name)

@@ -498,6 +498,27 @@ impl ScriptContext {
 
     /// The `name` of a function: host functions and classes by their name, script functions
     /// by the name they were declared or defined with.
+    /// `Function.prototype.toString`. Built-ins say `[native code]`, which pages test to tell
+    /// them from their own functions; Lumen keeps no source text for a script's functions.
+    pub(crate) fn function_text(&self, id: usize) -> String {
+        let name = self.function_name(id);
+        match self.functions.get(id) {
+            Some(CallableFn::User { params, .. }) => {
+                format!("function {name}({}) {{ }}", params.join(", "))
+            }
+            Some(CallableFn::Class(_)) => format!("class {name} {{ }}"),
+            _ => format!("function {name}() {{ [native code] }}"),
+        }
+    }
+
+    /// `ToString` with the context a function's text needs.
+    pub(crate) fn coerce_string(&self, value: &ScriptValue) -> String {
+        match value {
+            ScriptValue::Function(id) => self.function_text(*id),
+            other => other.to_js_string(),
+        }
+    }
+
     pub(super) fn function_name(&self, id: usize) -> String {
         if let Some(name) = self.host_fn_names.get(&id) {
             return (*name).to_string();
@@ -925,7 +946,29 @@ impl ScriptContext {
         }
         match prop {
             "toString" => ScriptValue::Function(self.host_fns.obj_to_string),
+            "constructor" => ScriptValue::Function(self.host_fns.function),
             _ => self.object_prototype_member(prop),
         }
+    }
+
+    /// A method a page installed on `String.prototype` or `Number.prototype`, for a
+    /// string or number receiver: `String.prototype.supplant = function () { ... }`.
+    pub(super) fn primitive_prototype_method(
+        &self,
+        receiver: &ScriptValue,
+        prop: &str,
+    ) -> Option<ScriptValue> {
+        let owner = match receiver {
+            ScriptValue::String(_) => self.host_fns.string,
+            ScriptValue::Number(_) => self.host_fns.number,
+            _ => return None,
+        };
+        if !self.fn_prototypes.contains_key(&owner)
+            && !self.fn_prototype_objects.contains_key(&owner)
+        {
+            return None;
+        }
+        self.fn_prototype_raw_property(owner, prop)
+            .filter(|value| matches!(value, ScriptValue::Function(_)))
     }
 }

@@ -577,6 +577,9 @@ impl ScriptContext {
                         self.call_user_fn(doc, fn_id, arg_vals, fuel, call_depth, event_state)
                     }
                     Expr::Ident(fn_name) => {
+                        // The callee is read before the arguments run: `e(e = 0)` calls the
+                        // old `e`.
+                        let binding = self.lookup_var(fn_name);
                         let arg_vals = self.eval_call_args(
                             doc,
                             args,
@@ -584,10 +587,22 @@ impl ScriptContext {
                             call_depth,
                             event_state.as_deref_mut(),
                         )?;
-                        if let Some(val) = call_global_builtin(self, fn_name, &arg_vals)? {
-                            return Ok(val);
+                        // A global built-in by name only while the name still refers to it,
+                        // so a page's own `open` or `scroll` function runs instead.
+                        let is_builtin = match &binding {
+                            None => true,
+                            Some(ScriptValue::Function(id)) => matches!(
+                                self.functions.get(*id),
+                                Some(CallableFn::Host(HostBuiltin::GlobalFn(name))) if *name == fn_name.as_str()
+                            ),
+                            Some(_) => false,
+                        };
+                        if is_builtin {
+                            if let Some(val) = call_global_builtin(self, fn_name, &arg_vals)? {
+                                return Ok(val);
+                            }
                         }
-                        let callee_val = self.lookup_var(fn_name).unwrap_or(ScriptValue::Undefined);
+                        let callee_val = binding.unwrap_or(ScriptValue::Undefined);
                         let ScriptValue::Function(fn_id) = callee_val else {
                             return Err(EvalAbort::Lumen(record(
                                 ErrorTier::Medium,
@@ -898,8 +913,8 @@ impl ScriptContext {
                     )?;
                     self.apply_compound_assign(op, cur, rhs)?
                 };
-                if let ScriptValue::Object(ref pairs) = obj {
-                    if host_object_tag(pairs) == Some("proxy") {
+                if self.proxy_id(&obj).is_some() {
+                    {
                         self.proxy_set(
                             doc,
                             &obj,

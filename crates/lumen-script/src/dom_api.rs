@@ -12,6 +12,7 @@ use crate::vm::tree_walker::WalkerMove;
 use crate::vm::{EventRuntimeState, ScriptContext, ScriptValue};
 
 mod adjacent;
+mod cssom;
 mod shadow;
 
 pub(crate) const TAG_KEY: &str = "__lumen_kind";
@@ -816,6 +817,11 @@ pub(crate) fn get_element_property(
 ) -> Result<ScriptValue, LumenError> {
     if let Some(value) = shadow::shadow_property(ctx, doc, node_id, prop) {
         return Ok(value);
+    }
+    if prop == "sheet" {
+        if let Some(sheet) = cssom::element_sheet(doc, node_id) {
+            return Ok(sheet);
+        }
     }
     match prop {
         "isConnected" => Ok(ScriptValue::Bool(doc.is_connected(node_id))),
@@ -1962,6 +1968,8 @@ pub(crate) fn get_host_object_property(
             )),
         },
         "math" => Ok(ctx.math_method(prop)),
+        "css_sheet" => Ok(cssom::sheet_property(doc, pairs, prop)),
+        "console" => Ok(ctx.console_method(prop)),
         "reflect" => Ok(ctx.reflect_method(prop)),
         "json" => Ok(match prop {
             "parse" => Some(ScriptValue::Function(ctx.host_fn_ids().json_parse)),
@@ -2056,6 +2064,7 @@ pub(crate) fn get_host_object_property(
             "onreadystatechange" => Ok(Some(ctx.change_handler())),
             "readyState" => Ok(Some(ScriptValue::String(ctx.ready_state().to_string()))),
             "visibilityState" => Ok(Some(ScriptValue::String("visible".to_string()))),
+            "styleSheets" => Ok(Some(cssom::document_style_sheets(doc))),
             "hidden" => Ok(Some(ScriptValue::Bool(false))),
             "compatMode" => Ok(Some(ScriptValue::String("CSS1Compat".to_string()))),
             "characterSet" | "charset" => Ok(Some(ScriptValue::String("UTF-8".to_string()))),
@@ -2505,6 +2514,7 @@ pub(crate) fn call_host_object_method(
         return Ok(None);
     };
     match tag {
+        "css_sheet" => cssom::call_sheet_method(doc, pairs, method, &args),
         "location" => match method {
             "toString" => Ok(Some(ScriptValue::String(ctx.location_href().to_string()))),
             "reload" => Ok(Some(ScriptValue::Undefined)),
@@ -3522,6 +3532,32 @@ fn call_storage_method(
     }
 }
 
+/// The `console` methods; all but `log`, `info`, `debug`, `warn` and `error` do nothing.
+pub(crate) const CONSOLE_METHODS: &[&str] = &[
+    "log",
+    "info",
+    "debug",
+    "warn",
+    "error",
+    "trace",
+    "dir",
+    "dirxml",
+    "table",
+    "group",
+    "groupCollapsed",
+    "groupEnd",
+    "time",
+    "timeEnd",
+    "timeLog",
+    "timeStamp",
+    "count",
+    "countReset",
+    "assert",
+    "clear",
+    "profile",
+    "profileEnd",
+];
+
 pub(crate) const MATH_METHODS: &[&str] = &[
     "abs", "floor", "ceil", "round", "trunc", "sign", "sqrt", "cbrt", "sin", "cos", "tan", "asin",
     "acos", "atan", "atan2", "pow", "exp", "log", "log2", "log10", "min", "max", "random", "hypot",
@@ -4061,6 +4097,13 @@ fn stringify_json_rec(
             }
         }
         ScriptValue::String(s) => push_json_escaped_str(s, out),
+        // `Date.prototype.toJSON`: the ISO string, or `null` for an invalid date.
+        ScriptValue::Object(pairs) if host_object_tag(pairs) == Some("date") => {
+            match crate::date::iso_string(val.to_number()) {
+                Some(iso) => push_json_escaped_str(&iso, out),
+                None => out.push_str("null"),
+            }
+        }
         ScriptValue::Element(_) => out.push_str("{}"),
         ScriptValue::Array(items) => {
             let next_depth = depth.saturating_add(1);

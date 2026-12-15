@@ -453,7 +453,7 @@ impl ScriptContext {
                     "test" | "exec" if flags.contains(['g', 'y']) => {
                         let input = args
                             .first()
-                            .map(ScriptValue::to_js_string)
+                            .map(|value| self.coerce_string(value))
                             .unwrap_or_default();
                         return Ok(self.exec_from_last_index(
                             pairs,
@@ -466,7 +466,7 @@ impl ScriptContext {
                     "test" => {
                         let input = args
                             .first()
-                            .map(ScriptValue::to_js_string)
+                            .map(|value| self.coerce_string(value))
                             .unwrap_or_default();
                         let matched = regex_test(&pattern, &flags, &input, DEFAULT_REGEX_STEPS)
                             .unwrap_or(false);
@@ -475,7 +475,7 @@ impl ScriptContext {
                     "exec" => {
                         let input = args
                             .first()
-                            .map(ScriptValue::to_js_string)
+                            .map(|value| self.coerce_string(value))
                             .unwrap_or_default();
                         return Ok((self.match_with_groups(&pattern, &flags, &input)?, None));
                     }
@@ -494,8 +494,38 @@ impl ScriptContext {
                     name if self.date_getters.contains_key(name) => {
                         Ok((ScriptValue::Number(crate::date::read(ms, name)), None))
                     }
-                    "toISOString" | "toUTCString" | "toString" | "toJSON" => {
-                        Ok((ScriptValue::String(format!("Date({ms})")), None))
+                    "toISOString" => match crate::date::iso_string(ms) {
+                        Some(text) => Ok((ScriptValue::String(text), None)),
+                        None => Err(EvalAbort::Lumen(record(
+                            ErrorTier::Low,
+                            Subsystem::Script,
+                            "SCRIPT_RANGE_ERROR",
+                            format!("Invalid time value {}", self.describe_origin()),
+                        ))),
+                    },
+                    "toJSON" => Ok((
+                        crate::date::iso_string(ms).map_or(ScriptValue::Null, ScriptValue::String),
+                        None,
+                    )),
+                    "toString" | "toUTCString" | "toGMTString" | "toDateString"
+                    | "toTimeString" | "toLocaleString" | "toLocaleDateString"
+                    | "toLocaleTimeString" => {
+                        Ok((ScriptValue::String(crate::date::format(ms, method)), None))
+                    }
+                    "getYear" => Ok((
+                        ScriptValue::Number(crate::date::read(ms, "getFullYear") - 1900.0),
+                        None,
+                    )),
+                    setter if setter.starts_with("set") => {
+                        let field = setter.strip_prefix("setUTC").unwrap_or(&setter[3..]);
+                        let values: Vec<f64> =
+                            args.iter().take(4).map(ScriptValue::to_number).collect();
+                        let updated = crate::date::apply_setter(ms, field, &values);
+                        // The new time is written back to the receiver.
+                        Ok((
+                            ScriptValue::Number(updated),
+                            Some(make_date_object(updated)),
+                        ))
                     }
                     _ => Ok((ScriptValue::Undefined, None)),
                 };
@@ -658,6 +688,7 @@ impl ScriptContext {
                 return Ok((ScriptValue::Bool(found), None));
             }
             if let Some(value) = intl::call_method(&pairs, method, &args) {
+                self.alloc_heap(estimate_value_bytes(&value))?;
                 return Ok((value, None));
             }
             if method == "dispatchEvent" && dispatches_at_document_root(&pairs) {

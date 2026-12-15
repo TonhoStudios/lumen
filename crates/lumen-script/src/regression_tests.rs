@@ -1130,3 +1130,273 @@ fn prototype_accessors_may_return_the_method_called() {
         var s = new S(1), c = new C(2); [s.optional(), s.optional(), c.optional(), c.optional()].join();");
     assert_eq!(value, text("opt:1,opt:1,c:2,c:2"));
 }
+
+#[test]
+fn promise_with_resolvers_and_try_settle_their_promises() {
+    let limits = ResourceLimits::strict_for_tests();
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    ctx.eval_script(
+        &mut doc,
+        "var seen = [], d = Promise.withResolvers(), e = Promise.withResolvers(); \
+         d.promise.then(function (v) { seen.push('d:' + v); }); \
+         e.promise.catch(function (v) { seen.push('e:' + v); }); \
+         d.resolve(1); e.reject(2); \
+         Promise.try(function (a, b) { return a + b; }, 3, 4).then(function (v) { seen.push('t:' + v); }); \
+         Promise.try(function () { throw 5; }).catch(function (v) { seen.push('c:' + v); }); \
+         seen.push(typeof Promise.withResolvers, typeof Promise.try);",
+    )
+    .unwrap();
+    ctx.drain_microtasks(&mut doc).unwrap();
+    let value = ctx.eval_script(&mut doc, "seen.join();").unwrap();
+    assert_eq!(value, text("function,function,d:1,e:2,t:7,c:5"));
+}
+
+#[test]
+fn navigator_service_worker_reports_no_worker() {
+    let limits = ResourceLimits::strict_for_tests();
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    ctx.eval_script(
+        &mut doc,
+        "var sw = navigator.serviceWorker, seen = [sw.controller, 'serviceWorker' in navigator]; \
+         sw.ready.then(function () { seen.push('ready'); }); \
+         sw.register('/sw.js').catch(function (e) { seen.push(e.name); }); \
+         sw.getRegistrations().then(function (r) { seen.push('regs:' + r.length); }); \
+         sw.addEventListener('controllerchange', function () {});",
+    )
+    .unwrap();
+    ctx.drain_microtasks(&mut doc).unwrap();
+    let value = ctx.eval_script(&mut doc, "seen.join();").unwrap();
+    assert_eq!(value, text(",true,NotSupportedError,regs:0"));
+}
+
+#[test]
+fn proxy_of_a_function_is_callable_through_its_traps() {
+    let limits = ResourceLimits::strict_for_tests();
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    let value = ctx
+        .eval_script(
+        &mut doc,
+        "function add(a, b) { return a + b; } \
+         var extra = { after: 'hook' }; \
+         var handler = { get: function (t, k) { return extra[k] || Reflect.get.apply(Reflect, arguments); } }; \
+         var p = new Proxy(add, handler); \
+         var plain = p(1, 2); \
+         handler.apply = function (t, self, args) { return 'trap:' + t.apply(self, args) + ':' + args.length; }; \
+         var trapped = p(3, 4); \
+         function Point(x) { this.x = x; } \
+         var P = new Proxy(Point, {}); \
+         [typeof p, plain, trapped, p.after, p.name, new P(5).x, p.call(null, 1, 1)].join();",
+        )
+        .unwrap();
+    assert_eq!(value, text("function,3,trap:7:2,hook,add,5,trap:2:2"));
+}
+
+#[test]
+fn proxy_construct_trap_runs_for_new() {
+    let limits = ResourceLimits::strict_for_tests();
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    let value = ctx
+        .eval_script(
+        &mut doc,
+        "function Base() {} \
+         var P = new Proxy(Base, { construct: function (t, args, nt) { return { made: args[0], same: nt === P }; } }); \
+         var o = new P(9); [o.made, o.same].join();",
+        )
+        .unwrap();
+    assert_eq!(value, text("9,true"));
+}
+
+#[test]
+fn functions_and_primitives_report_their_constructor() {
+    let limits = ResourceLimits::strict_for_tests();
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    let value = ctx
+        .eval_script(
+            &mut doc,
+            "function f() {} \
+             var isFn = function (v) { return !!v && v.constructor.toString().indexOf('function') >= 0; }; \
+             [f.constructor === Function, (() => 1).constructor === Function, isFn(f), \
+              'a'.constructor === String, (1).constructor === Number, [].constructor === Array, \
+              [1].constructor.toString().indexOf('function') === 0].join();",
+        )
+        .unwrap();
+    assert_eq!(value, text("true,true,true,true,true,true,true"));
+}
+
+#[test]
+fn methods_added_to_string_and_number_prototypes_apply_to_primitives() {
+    let limits = ResourceLimits::strict_for_tests();
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    let value = ctx
+        .eval_script(
+            &mut doc,
+            "String.prototype.supplant = function (o) { \
+               return this.replace(/{([^{}]*)}/g, function (a, b) { return o[b]; }); }; \
+             Number.prototype.double = function () { return this * 2; }; \
+             var s = 'x'; \
+             ['a{v}b'.supplant({ v: 1 }), typeof s.supplant, (21).double(), 'ab'.toUpperCase()].join();",
+        )
+        .unwrap();
+    assert_eq!(value, text("a1b,function,42,AB"));
+}
+
+#[test]
+fn call_reads_the_callee_before_its_arguments_and_respects_shadowed_globals() {
+    let limits = ResourceLimits::strict_for_tests();
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    let value = ctx
+        .eval_script(
+            &mut doc,
+            "var once = (e, t) => () => (e && (t = e(e = 0)), t); \
+             var init = once(function (z) { return 'ran:' + z; }); \
+             function parseInt(v) { return 'own:' + v; } \
+             var scroll = function () { return 'page scroll'; }; \
+             [init(), init(), parseInt('7'), scroll()].join();",
+        )
+        .unwrap();
+    assert_eq!(value, text("ran:0,ran:0,own:7,page scroll"));
+}
+
+#[test]
+fn dates_parse_build_format_and_update() {
+    let limits = ResourceLimits::strict_for_tests();
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    let value = ctx
+        .eval_script(
+            &mut doc,
+            "var now = Date.now, d = new Date('2024-02-29T12:30:00Z'), out = []; \
+             out.push(typeof now(), typeof Date.parse, Date.UTC(2024, 1, 29, 12, 30) === d.getTime()); \
+             out.push(d.toISOString(), JSON.stringify({ d: d }), String(d).slice(0, 15)); \
+             out.push(new Date(2024, 0, 31).getDate(), Date.parse('Thu, 29 Feb 2024 12:30:00 GMT') === +d); \
+             d.setMonth(0); d.setUTCHours(1, 2); out.push(d.toISOString()); \
+             var bad = new Date('nope'); out.push(isNaN(bad.getTime()), String(bad), bad.toJSON()); \
+             try { bad.toISOString(); } catch (e) { out.push(e.name); } \
+             out.join('|');",
+        )
+        .unwrap();
+    assert_eq!(
+        value,
+        text(
+            "number|function|true|2024-02-29T12:30:00.000Z|{\"d\":\"2024-02-29T12:30:00.000Z\"}|\
+             Thu Feb 29 2024|31|true|2024-01-29T01:02:00.000Z|true|Invalid Date||RangeError"
+        )
+    );
+}
+
+#[test]
+fn symbol_and_date_statics_are_function_values() {
+    let limits = ResourceLimits::strict_for_tests();
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    let value = ctx
+        .eval_script(
+            &mut doc,
+            "var f = Symbol.for, u = Date.UTC; [typeof f, f('k') === Symbol.for('k'), u(1970, 0, 2)].join();",
+        )
+        .unwrap();
+    assert_eq!(value, text("function,true,86400000"));
+}
+
+#[test]
+fn console_methods_can_be_read_and_called_as_values() {
+    let limits = ResourceLimits::strict_for_tests();
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    let value = ctx
+        .eval_script(
+            &mut doc,
+            "var log = console.log, warn = console.warn.bind(console); \
+             log('a', 1); warn('b'); \
+             [typeof log, typeof console.groupCollapsed, typeof console.nope].join();",
+        )
+        .unwrap();
+    assert_eq!(value, text("function,function,undefined"));
+}
+
+#[test]
+fn cssom_insert_rule_reaches_the_document_sheets() {
+    let limits = ResourceLimits::strict_for_tests();
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    let value = ctx
+        .eval_script(
+            &mut doc,
+            "var html = document.createElement('html'); document.appendChild(html); \
+             var style = document.createElement('style'), out = [style.sheet]; \
+             html.appendChild(style); \
+             var sheet = style.sheet; \
+             out.push(document.styleSheets.length, document.styleSheets[0].ownerNode === style); \
+             out.push(sheet.insertRule('.b { color: red }', sheet.cssRules.length)); \
+             out.push(sheet.insertRule('@media (min-width: 1px) { .a { color: blue } }', 0)); \
+             out.push(sheet.cssRules.length, sheet.cssRules[0].type, sheet.cssRules[1].selectorText); \
+             try { sheet.insertRule('.c { color: red } .d {}'); } catch (e) { out.push(e.name); } \
+             try { sheet.insertRule('.c {}', 9); } catch (e) { out.push(e.name); } \
+             sheet.deleteRule(0); out.push(sheet.cssRules.length, sheet.cssRules[0].cssText); \
+             out.join('|');",
+        )
+        .unwrap();
+    assert_eq!(
+        value,
+        text("|1|true|0|0|2|4|.b|SyntaxError|IndexSizeError|1|.b { color: red }")
+    );
+    assert_eq!(
+        doc.collect_stylesheet_sources(),
+        vec![lumen_dom::StylesheetSource::Inline(
+            ".b { color: red }".to_string()
+        )]
+    );
+}
+
+#[test]
+fn function_to_string_names_builtins_and_marks_only_them_native() {
+    let limits = ResourceLimits::strict_for_tests();
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    let value = ctx
+        .eval_script(
+            &mut doc,
+            "function own(a, b) {} \
+             [Array.toString(), String.toString(), own.toString(), \
+              /native code/.test(own), /native code/.test(Math.max)].join('|');",
+        )
+        .unwrap();
+    assert_eq!(
+        value,
+        text(
+            "function Array() { [native code] }|function String() { [native code] }|\
+             function own(a, b) { }|false|true"
+        )
+    );
+}
+
+#[test]
+fn intl_segmenter_relative_time_and_list_format_work_in_english() {
+    let limits = ResourceLimits::strict_for_tests();
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    let value = ctx
+        .eval_script(
+            &mut doc,
+            "var words = []; \
+             for (var s of new Intl.Segmenter('en', { granularity: 'word' }).segment('Hi, you')) { \
+               if (s.isWordLike) words.push(s.segment + '@' + s.index); } \
+             var chars = [...new Intl.Segmenter().segment('ab')].map(function (s) { return s.segment; }); \
+             var rtf = new Intl.RelativeTimeFormat('en', { numeric: 'auto' }); \
+             [words.join(' '), chars.join('+'), rtf.format(-1, 'day'), rtf.format(-5, 'minutes'), \
+              new Intl.ListFormat('en', { type: 'disjunction' }).format(['x', 'y', 'z']), \
+              new Intl.Segmenter('en', { granularity: 'sentence' }).resolvedOptions().granularity].join('|');",
+        )
+        .unwrap();
+    assert_eq!(
+        value,
+        text("Hi@0 you@4|a+b|yesterday|5 minutes ago|x, y, or z|sentence")
+    );
+}

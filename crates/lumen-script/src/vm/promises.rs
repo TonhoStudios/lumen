@@ -510,5 +510,13 @@ pub(super) fn arena_promise_id(val: &ScriptValue) -> Option<usize> {
 }
 
 /// `Promise` static methods read as values.
-pub(super) const PROMISE_STATICS: &[&str] =
-    &["resolve", "reject", "all", "allSettled", "race", "any"];
+pub(super) const PROMISE_STATICS: &[&str] = &[
+    "resolve",
+    "reject",
+    "all",
+    "allSettled",
+    "race",
+    "any",
+    "withResolvers",
+    "try",
+];

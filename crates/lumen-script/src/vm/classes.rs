@@ -279,6 +279,15 @@ impl ScriptContext {
         };
         match self.functions.get(fn_id).cloned() {
             Some(CallableFn::Host(builtin)) => match builtin {
+                HostBuiltin::ProxyCall(proxy_id) => self.proxy_construct(
+                    doc,
+                    fn_id,
+                    proxy_id,
+                    arg_vals,
+                    fuel,
+                    call_depth,
+                    event_state,
+                ),
                 HostBuiltin::Url
                 | HostBuiltin::UrlSearchParams
                 | HostBuiltin::MutationObserver

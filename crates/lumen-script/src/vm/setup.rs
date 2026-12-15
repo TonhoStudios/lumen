@@ -67,6 +67,10 @@ impl ScriptContext {
             json_stringify: reg_host(HostBuiltin::JsonStringify),
         };
 
+        let console_methods = CONSOLE_METHODS
+            .iter()
+            .map(|&name| (name, reg_host(HostBuiltin::ConsoleMethod(name))))
+            .collect();
         let math_methods = MATH_METHODS
             .iter()
             .map(|&name| (name, reg_host(HostBuiltin::MathMethod(name))))
@@ -123,6 +127,14 @@ impl ScriptContext {
         .into_iter()
         .map(|name| (name, reg_host(HostBuiltin::NumberStaticMethod(name))))
         .collect();
+        let date_statics = ["now", "parse", "UTC"]
+            .into_iter()
+            .map(|name| (name, reg_host(HostBuiltin::DateStaticMethod(name))))
+            .collect();
+        let symbol_statics = ["for", "keyFor"]
+            .into_iter()
+            .map(|name| (name, reg_host(HostBuiltin::SymbolStaticMethod(name))))
+            .collect();
         let array_static_methods = ["isArray", "from", "of"]
             .into_iter()
             .map(|name| (name, reg_host(HostBuiltin::ArrayStaticMethod(name))))
@@ -311,6 +323,9 @@ impl ScriptContext {
         let supported_locales = reg_host(HostBuiltin::IntlSupportedLocales);
         let locale = reg_host(HostBuiltin::Intl(intl::IntlKind::Locale));
         let plural_rules = reg_host(HostBuiltin::Intl(intl::IntlKind::PluralRules));
+        let segmenter = reg_host(HostBuiltin::Intl(intl::IntlKind::Segmenter));
+        let relative_time_format = reg_host(HostBuiltin::Intl(intl::IntlKind::RelativeTimeFormat));
+        let list_format = reg_host(HostBuiltin::Intl(intl::IntlKind::ListFormat));
         globals.insert(
             "Intl".to_string(),
             ScriptValue::Object(vec![
@@ -327,6 +342,12 @@ impl ScriptContext {
                     "PluralRules".to_string(),
                     ScriptValue::Function(plural_rules),
                 ),
+                ("Segmenter".to_string(), ScriptValue::Function(segmenter)),
+                (
+                    "RelativeTimeFormat".to_string(),
+                    ScriptValue::Function(relative_time_format),
+                ),
+                ("ListFormat".to_string(), ScriptValue::Function(list_format)),
             ]),
         );
         globals.insert("localStorage".to_string(), make_storage_object("local"));
@@ -340,6 +361,38 @@ impl ScriptContext {
                     ScriptValue::Function(reg_host(HostBuiltin::GlobalFn(name))),
                 ));
             }
+        }
+        // Lumen runs no service workers: `navigator.serviceWorker` reports none, as a browser
+        // does before any registration. `ready` is promise 0, pending forever (and handled, so
+        // it never counts as an unhandled rejection); `register` rejects.
+        let service_worker_ready = PromiseEntry {
+            status: PromiseStatus::Pending,
+            reactions: Vec::new(),
+            handled: true,
+            reported_unhandled: false,
+        };
+        if let ScriptValue::Object(pairs) = &mut navigator {
+            let mut container = vec![
+                ("controller".to_string(), ScriptValue::Null),
+                ("ready".to_string(), make_arena_promise_object(0)),
+                ("oncontrollerchange".to_string(), ScriptValue::Null),
+                ("onmessage".to_string(), ScriptValue::Null),
+                ("onmessageerror".to_string(), ScriptValue::Null),
+            ];
+            for (name, builtin) in [
+                ("register", "serviceWorker.register"),
+                ("getRegistration", "serviceWorker.getRegistration"),
+                ("getRegistrations", "serviceWorker.getRegistrations"),
+                ("startMessages", "serviceWorker.noop"),
+                ("addEventListener", "serviceWorker.noop"),
+                ("removeEventListener", "serviceWorker.noop"),
+            ] {
+                container.push((
+                    name.to_string(),
+                    ScriptValue::Function(reg_host(HostBuiltin::GlobalFn(builtin))),
+                ));
+            }
+            pairs.push(("serviceWorker".to_string(), ScriptValue::Object(container)));
         }
         globals.insert("navigator".to_string(), navigator);
         globals.insert("URL".to_string(), ScriptValue::Function(host_fns.url));
@@ -381,6 +434,12 @@ impl ScriptContext {
             ("Object", host_fns.object),
             ("EventTarget", host_fns.event_target),
             ("Array", host_fns.array),
+            ("String", host_fns.string),
+            ("Number", host_fns.number),
+            ("Function", host_fns.function),
+            ("Date", host_fns.date),
+            ("RegExp", host_fns.regexp),
+            ("Promise", host_fns.promise),
             ("Symbol", host_fns.symbol),
             ("Iterator", host_fns.iterator),
             ("Map", host_fns.map),
@@ -637,6 +696,7 @@ impl ScriptContext {
             functions,
             host_fns,
             math_methods,
+            console_methods,
             reflect_methods,
             computed_styles: crate::computed_style::ComputedStyles::default(),
             node_methods,
@@ -645,6 +705,8 @@ impl ScriptContext {
             dom_setters: HashMap::new(),
             object_methods,
             number_methods,
+            date_statics,
+            symbol_statics,
             array_static_methods,
             array_methods,
             string_methods,
@@ -657,7 +719,7 @@ impl ScriptContext {
             listeners: Vec::new(),
             readiness: readiness::Readiness::default(),
             timers: Vec::new(),
-            promises: Vec::new(),
+            promises: vec![service_worker_ready],
             combinators: Vec::new(),
             microtasks: VecDeque::new(),
             fetch_resources: HashMap::new(),

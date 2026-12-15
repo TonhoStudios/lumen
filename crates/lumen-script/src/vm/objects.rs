@@ -185,14 +185,138 @@ impl ScriptContext {
         &self,
         proxy_val: &ScriptValue,
     ) -> Option<(ScriptValue, ScriptValue)> {
-        let ScriptValue::Object(pairs) = proxy_val else {
-            return None;
-        };
-        if host_object_tag(pairs) != Some("proxy") {
-            return None;
-        }
-        let id = host_usize_field(pairs, "__lumen_proxy_id")?;
+        let id = self.proxy_id(proxy_val)?;
         self.proxies.get(id).cloned()
+    }
+
+    /// The index into `proxies` of a proxy value, whether an object proxy or a
+    /// callable proxy of a function.
+    pub(crate) fn proxy_id(&self, value: &ScriptValue) -> Option<usize> {
+        match value {
+            ScriptValue::Object(pairs) if host_object_tag(pairs) == Some("proxy") => {
+                host_usize_field(pairs, "__lumen_proxy_id")
+            }
+            ScriptValue::Function(fid) => match self.functions.get(*fid) {
+                Some(CallableFn::Host(HostBuiltin::ProxyCall(id))) => Some(*id),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Calls a callable proxy: its handler's `apply` trap when it has one, otherwise
+    /// the target with the same `this` and arguments.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn proxy_apply(
+        &mut self,
+        doc: &mut Document,
+        proxy_id: usize,
+        args: Vec<ScriptValue>,
+        this_val: Option<ScriptValue>,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        let Some((target, handler)) = self.proxies.get(proxy_id).cloned() else {
+            return Ok(ScriptValue::Undefined);
+        };
+        let trap = self.read_script_property(
+            doc,
+            &handler,
+            &ReceiverKey::Named("apply"),
+            fuel,
+            call_depth,
+            event_state.as_deref_mut(),
+        )?;
+        if let ScriptValue::Function(trap_id) = trap {
+            self.alloc_heap(args.len().saturating_mul(16).saturating_add(32))?;
+            let call_args = vec![
+                target,
+                this_val.unwrap_or(ScriptValue::Undefined),
+                ScriptValue::Array(JsArray::from(args)),
+            ];
+            return self.call_fn_with_this(
+                doc,
+                trap_id,
+                call_args,
+                Some(handler),
+                fuel,
+                call_depth,
+                event_state,
+            );
+        }
+        let ScriptValue::Function(target_id) = target else {
+            return Err(EvalAbort::Lumen(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "SCRIPT_TYPE_ERROR",
+                format!("proxy target is not a function {}", self.describe_origin()),
+            )));
+        };
+        self.call_fn_with_this(
+            doc,
+            target_id,
+            args,
+            this_val,
+            fuel,
+            call_depth,
+            event_state,
+        )
+    }
+
+    /// Runs `new` on a callable proxy: its handler's `construct` trap when it has
+    /// one, otherwise `new` on the target.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn proxy_construct(
+        &mut self,
+        doc: &mut Document,
+        proxy_fn: usize,
+        proxy_id: usize,
+        args: Vec<ScriptValue>,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        let Some((target, handler)) = self.proxies.get(proxy_id).cloned() else {
+            return Ok(ScriptValue::Undefined);
+        };
+        let trap = self.read_script_property(
+            doc,
+            &handler,
+            &ReceiverKey::Named("construct"),
+            fuel,
+            call_depth,
+            event_state.as_deref_mut(),
+        )?;
+        if let ScriptValue::Function(trap_id) = trap {
+            self.alloc_heap(args.len().saturating_mul(16).saturating_add(32))?;
+            let call_args = vec![
+                target,
+                ScriptValue::Array(JsArray::from(args)),
+                ScriptValue::Function(proxy_fn),
+            ];
+            return self.call_fn_with_this(
+                doc,
+                trap_id,
+                call_args,
+                Some(handler),
+                fuel,
+                call_depth,
+                event_state,
+            );
+        }
+        let ScriptValue::Function(target_id) = target else {
+            return Err(EvalAbort::Lumen(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "SCRIPT_TYPE_ERROR",
+                format!(
+                    "proxy target is not a constructor {}",
+                    self.describe_origin()
+                ),
+            )));
+        };
+        self.construct_function(doc, target_id, args, fuel, call_depth, event_state)
     }
 
     pub(super) fn proxy_get(

@@ -37,6 +37,10 @@
 - Imagens PNG com 1, 2, 4 ou 16 bits por amostra e PNGs entrelaçados (Adam7) são decodificados. Antes, só PNGs de 8 bits não entrelaçados eram; só a página inicial da BBC tinha 71 avisos `PNG_UNSUPPORTED_FORMAT`.
 - CSS `text-transform` (`uppercase`, `lowercase`, `capitalize`) muda como o texto é desenhado e medido.
 - CSS `white-space` (`normal`, `nowrap`, `pre`, `pre-wrap`, `pre-line`, além de `white-space-collapse` e `text-wrap-mode`): `nowrap` mantém texto e caixas inline numa linha, `pre` preserva espaços, tabulações e quebras de linha, e `<pre>`, `<listing>`, `<xmp>`, `<textarea>` e `<nobr>` recebem seu `white-space` padrão. Uma quebra de linha logo após `<pre>`, `<listing>` ou `<textarea>` é descartada como no HTML.
+- `Promise.withResolvers()` e `Promise.try(fn, ...args)`. O GitHub parava com `unknown Promise method 'withResolvers'`.
+- `Date` interpreta textos de data (`Date.parse` e `new Date(texto)`: ISO 8601, `Thu, 29 Feb 2024 12:30:00 GMT`, `Feb 29, 2024 12:30 PM`, `2/29/2024` e a forma que `toString` gera), monta datas a partir de campos (`new Date(2024, 1, 29)`, `Date.UTC`), tem os métodos `set...` e formata com `toISOString`, `toUTCString`, `toString`, `toDateString`, `toTimeString` e os métodos `toLocale...`. `JSON.stringify` escreve datas como texto ISO. Antes, qualquer texto dava `NaN`, campos extras eram ignorados e datas apareciam como `Date(1709209800000)`.
+- CSSOM: `document.styleSheets`, `style.sheet` e, numa folha, `cssRules`, `insertRule`, `deleteRule` e `ownerNode`. Regras inseridas com `insertRule`, como as bibliotecas de CSS-in-JS fazem em produção, estilizam a página. O The New York Times parava lendo `length` de `document.styleSheets`.
+- `Intl.Segmenter` (grafemas, palavras e frases), `Intl.RelativeTimeFormat` (`3 days ago`, `yesterday`) e `Intl.ListFormat` (`a, b, and c`), em inglês. O GitHub parava com `new target '.Segmenter' is not a constructor`.
 
 ## Melhorias
 
@@ -173,3 +177,9 @@
 - Identificadores podem conter marcas combinantes e pontuação conectora além do ASCII (Unicode `Mn`, `Mc`, `Pc`), como o nukta devanágari: o The New York Times parava com `unexpected character '़' (U+093C)`.
 - `undefined` pode nomear um parâmetro ou variável, como em `(function (window, document, undefined) { ... })`: o gerenciador de tags do UOL falhava com `expected parameter identifier`.
 - Chamar um método que o protótipo define como getter funciona em instâncias de classe (`schema.optional()` no Zod 4, usado pelo GitHub); falhava com `method 'optional' not found`.
+- `navigator.serviceWorker` existe e informa que nenhum service worker roda: `controller` é `null`, `ready` nunca se resolve, `register()` rejeita com `NotSupportedError` e `getRegistrations()` dá `[]`. O Globo parava lendo `controller` de `undefined`.
+- Um `Proxy` cujo alvo é uma função pode ser chamado e construído: `typeof` é `"function"`, chamadas passam pelo trap `apply` (ou vão ao alvo) e `new` pelo `construct`. O Prebid.js, usado em anúncios pelo UOL e pelo Terra, parava com `s(...) is not a function (it is object)`.
+- `Date.now`, `Date.parse`, `Date.UTC`, `Symbol.for`, `Symbol.keyFor` e os métodos de `console` podem ser lidos como valores (`var now = Date.now; now()`). O GSAP, usado pelo GitHub, parava com `'p' is not a function`.
+- Uma chamada lê a função antes de avaliar os argumentos, então `e(e = 0)` chama o `e` antigo; o runtime do bundler do The New York Times parava com `'e' is not a function (binding type number)`. Uma função da própria página com nome de built-in global (`parseInt`, `open`, `scroll`) agora roda no lugar do built-in.
+- Funções, arrays, textos e números informam seu `constructor` (`Function`, `Array`, `String`, `Number`), construtores nativos têm nome em `toString()` (`function Array() { [native code] }`), e só os nativos dizem `[native code]`, também via `String(fn)` e `'' + fn`. O gerenciador de tags do UOL parava com `cannot call method 'toString'` ao checar tipos.
+- Métodos que a página adiciona a `String.prototype` ou `Number.prototype` funcionam em textos e números. O Terra parava com `unknown string method 'supplant'`.

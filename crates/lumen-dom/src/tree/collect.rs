@@ -48,6 +48,7 @@ impl Document {
             node.depth = 0;
             self.canvases.remove(&id);
             self.layout_rects.remove(&id);
+            self.drop_sheet_rules(id);
             if let Some(root) = self.shadow_roots.remove(&id) {
                 self.shadow_hosts.remove(&root);
             }

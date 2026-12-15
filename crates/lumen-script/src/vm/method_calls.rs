@@ -26,6 +26,9 @@ impl ScriptContext {
                 })
             }
             ScriptValue::Element(node_id) => self.node_script_property(doc, *node_id, method),
+            ScriptValue::String(_) | ScriptValue::Number(_) => {
+                self.primitive_prototype_method(&receiver, method)
+            }
             ScriptValue::Object(pairs) if host_object_tag(pairs) == Some("document") => {
                 self.document_script_property(method)
             }
