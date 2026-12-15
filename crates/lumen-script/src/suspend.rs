@@ -173,6 +173,7 @@ const fn is_constant(expr: &Expr) -> bool {
             | Expr::Null
             | Expr::Bool(_)
             | Expr::Number(_)
+            | Expr::BigInt(_)
             | Expr::Str(_)
             | Expr::This
             | Expr::Function(_)

@@ -16,8 +16,13 @@ pub(super) fn not_supported_error(message: String) -> EvalAbort {
 pub(super) fn catchable_error_name(err: &LumenError) -> Option<&'static str> {
     Some(match err.code {
         "SCRIPT_TYPE_ERROR" => "TypeError",
-        "SCRIPT_SYNTAX_ERROR" | "JSON_SYNTAX_ERROR" => "SyntaxError",
-        "SCRIPT_DOM_ERROR" => "Error",
+        "SCRIPT_REFERENCE_ERROR" => "ReferenceError",
+        "SCRIPT_SYNTAX_ERROR" | "JSON_SYNTAX_ERROR" | "DOM_SELECTOR_SYNTAX" => "SyntaxError",
+        "INVALID_URL" => "TypeError",
+        "SCRIPT_DOM_ERROR" | "DOM_ERROR" | "INVALID_COOKIE" => "Error",
+        "HISTORY_ORIGIN_DENIED" => "SecurityError",
+        "DOM_CYCLE" => "HierarchyRequestError",
+        "DOM_REFERENCE_NOT_CHILD" => "NotFoundError",
         "SCRIPT_RANGE_ERROR" | "SCRIPT_CALL_DEPTH" | "SCRIPT_REGEX_LIMIT" => "RangeError",
         "SCRIPT_INDEX_SIZE_ERROR" => "IndexSizeError",
         "SCRIPT_QUOTA_EXCEEDED" => "QuotaExceededError",

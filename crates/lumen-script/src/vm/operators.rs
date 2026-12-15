@@ -30,6 +30,7 @@ impl ScriptContext {
                 ScriptValue::Object(_)
                     | ScriptValue::ObjectRef(_)
                     | ScriptValue::Array(_)
+                    | ScriptValue::Binary(_)
                     | ScriptValue::Function(_)
                     | ScriptValue::Element(_)
             )
@@ -56,6 +57,7 @@ impl ScriptContext {
                     || items.named_property(key).is_some()
                     || self.native_array_method(key).is_some()
             }
+            ScriptValue::Binary(value) => Self::binary_has_own(value, key) || has_member(),
             ScriptValue::Function(id) => {
                 matches!(key, "prototype" | "name" | "length")
                     || self.static_member(*id, key).is_some()
@@ -72,6 +74,11 @@ impl ScriptContext {
         left: ScriptValue,
         right: ScriptValue,
     ) -> Result<ScriptValue, LumenError> {
+        if matches!(left, ScriptValue::BigInt(_)) || matches!(right, ScriptValue::BigInt(_)) {
+            if let Some(result) = self.bigint_binary(op, &left, &right)? {
+                return Ok(result);
+            }
+        }
         match op {
             BinaryOp::Add => {
                 if matches!(left, ScriptValue::String(_)) || matches!(right, ScriptValue::String(_))
@@ -120,6 +127,7 @@ impl ScriptContext {
                             || self.inherited_key_exists(&right, &key)
                     }
                     ScriptValue::Array(items) => array_has_key(&items.items(), &key),
+                    ScriptValue::Binary(value) => Self::binary_has_own(value, &key),
                     _ => false,
                 };
                 Ok(ScriptValue::Bool(found))
@@ -151,14 +159,18 @@ impl ScriptContext {
                 }
                 let host_class = match &left {
                     ScriptValue::Object(pairs) => self.host_class(pairs),
+                    ScriptValue::Binary(value) => Some(self.binary_prototype_class(value)),
                     _ => None,
                 };
                 let matched = match (&left, &right) {
-                    (ScriptValue::Object(_), ScriptValue::Function(fid))
-                        if host_class
-                            .is_some_and(|class| self.class_chain_contains(class, *fid)) =>
-                    {
+                    (
+                        ScriptValue::Object(_) | ScriptValue::Binary(_),
+                        ScriptValue::Function(fid),
+                    ) if host_class.is_some_and(|class| self.class_chain_contains(class, *fid)) => {
                         true
+                    }
+                    (ScriptValue::Binary(_), ScriptValue::Function(fid)) => {
+                        *fid == self.host_fns.object
                     }
                     (ScriptValue::Array(_), ScriptValue::Function(fid))
                         if *fid == self.host_fns.array =>
@@ -264,6 +276,9 @@ impl ScriptContext {
 fn compare_lt(left: &ScriptValue, right: &ScriptValue) -> bool {
     match (left, right) {
         (ScriptValue::String(a), ScriptValue::String(b)) => a < b,
+        (ScriptValue::BigInt(_), _) | (_, ScriptValue::BigInt(_)) => {
+            bigints::compare(left, right).is_some_and(std::cmp::Ordering::is_lt)
+        }
         _ => left.to_number() < right.to_number(),
     }
 }
@@ -271,6 +286,9 @@ fn compare_lt(left: &ScriptValue, right: &ScriptValue) -> bool {
 fn compare_le(left: &ScriptValue, right: &ScriptValue) -> bool {
     match (left, right) {
         (ScriptValue::String(a), ScriptValue::String(b)) => a <= b,
+        (ScriptValue::BigInt(_), _) | (_, ScriptValue::BigInt(_)) => {
+            bigints::compare(left, right).is_some_and(std::cmp::Ordering::is_le)
+        }
         _ => left.to_number() <= right.to_number(),
     }
 }
@@ -291,11 +309,13 @@ pub(super) fn strict_eq(left: &ScriptValue, right: &ScriptValue) -> bool {
         (ScriptValue::Null, ScriptValue::Null) => true,
         (ScriptValue::Bool(a), ScriptValue::Bool(b)) => a == b,
         (ScriptValue::Number(a), ScriptValue::Number(b)) => a == b,
+        (ScriptValue::BigInt(a), ScriptValue::BigInt(b)) => a == b,
         (ScriptValue::String(a), ScriptValue::String(b)) => a == b,
         (ScriptValue::Element(a), ScriptValue::Element(b)) => a == b,
         (ScriptValue::Function(a), ScriptValue::Function(b)) => a == b,
         (ScriptValue::ObjectRef(a), ScriptValue::ObjectRef(b)) => a == b,
         (ScriptValue::Array(a), ScriptValue::Array(b)) => a.same_array(b),
+        (ScriptValue::Binary(a), ScriptValue::Binary(b)) => a.same(b),
         (ScriptValue::Object(a), ScriptValue::Object(b)) => host_object_identity_eq(a, b),
         _ => false,
     }
@@ -305,6 +325,14 @@ fn loose_eq(left: &ScriptValue, right: &ScriptValue) -> bool {
     match (left, right) {
         (ScriptValue::Null, ScriptValue::Undefined)
         | (ScriptValue::Undefined, ScriptValue::Null) => true,
+        (
+            ScriptValue::BigInt(_),
+            ScriptValue::Number(_) | ScriptValue::String(_) | ScriptValue::Bool(_),
+        )
+        | (
+            ScriptValue::Number(_) | ScriptValue::String(_) | ScriptValue::Bool(_),
+            ScriptValue::BigInt(_),
+        ) => bigints::compare(left, right).is_some_and(std::cmp::Ordering::is_eq),
         (ScriptValue::Number(_), ScriptValue::String(_))
         | (ScriptValue::String(_), ScriptValue::Number(_))
         | (ScriptValue::Bool(_), _)

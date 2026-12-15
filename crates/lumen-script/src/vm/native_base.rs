@@ -16,7 +16,7 @@ pub(super) fn holds_contents(builtin: HostBuiltin) -> bool {
             | HostBuiltin::WeakMap
             | HostBuiltin::WeakSet
             | HostBuiltin::Array
-            | HostBuiltin::TypedArray(_)
+            | HostBuiltin::Binary(_)
             | HostBuiltin::Promise
             | HostBuiltin::Date
             | HostBuiltin::Url
@@ -36,6 +36,7 @@ pub(super) fn reads_contents(builtin: HostBuiltin) -> bool {
     matches!(
         builtin,
         HostBuiltin::ArrayMethod(_)
+            | HostBuiltin::BinaryMethod(_)
             | HostBuiltin::CollectionMethod(_)
             | HostBuiltin::ThisMethod(_)
             | HostBuiltin::DateGetter(_)
@@ -105,6 +106,13 @@ impl ScriptContext {
         };
         match &base {
             ScriptValue::Array(items) => self.store_array_element(items, prop, value),
+            ScriptValue::Binary(target) => {
+                let Some(index) = property_ops::array_index(prop) else {
+                    return Ok(false);
+                };
+                target.set(index, value);
+                Ok(true)
+            }
             ScriptValue::Object(pairs)
                 if matches!(host_object_tag(pairs), Some("url" | "xhr"))
                     && get_host_object_property(self, doc, pairs, prop)?.is_some() =>

@@ -18,14 +18,26 @@ impl ScriptContext {
             Expr::Null => Ok(ScriptValue::Null),
             Expr::Bool(b) => Ok(ScriptValue::Bool(*b)),
             Expr::Number(n) => Ok(ScriptValue::Number(*n)),
+            Expr::BigInt(value) => Ok(ScriptValue::BigInt(Arc::clone(value))),
             Expr::Str(s) => {
                 self.ensure_heap_room(s.len())?;
                 Ok(ScriptValue::String(s.clone()))
             }
             Expr::Ident(name) => match self.lookup_var(name) {
+                Some(value) if accessors::accessor_parts(&value).is_some() => self
+                    .resolve_accessor_read(
+                        doc,
+                        &make_window_object(),
+                        value,
+                        fuel,
+                        call_depth,
+                        event_state,
+                    ),
                 Some(value) => Ok(value),
                 // Properties of `window` are global names too (`innerWidth`, `scrollY`, ...).
-                None => Ok(self.get_member_value(doc, &make_window_object(), name)?),
+                None => self
+                    .undeclared_name(doc, name)?
+                    .ok_or_else(|| self.not_defined_error(name)),
             },
             Expr::This => Ok(self.lookup_var("this").unwrap_or(ScriptValue::Undefined)),
             Expr::Array(items) => {
@@ -197,7 +209,8 @@ impl ScriptContext {
                         proto @ (ScriptValue::Object(_)
                         | ScriptValue::ObjectRef(_)
                         | ScriptValue::Function(_)
-                        | ScriptValue::Array(_)),
+                        | ScriptValue::Array(_)
+                        | ScriptValue::Binary(_)),
                     ) => {
                         self.set_object_prototype(&object, proto)?;
                     }
@@ -525,7 +538,19 @@ impl ScriptContext {
                     Expr::Ident(fn_name) => {
                         // The callee is read before the arguments run: `e(e = 0)` calls the
                         // old `e`.
-                        let binding = self.lookup_var(fn_name);
+                        let mut binding = self.lookup_var(fn_name);
+                        if let Some(stored) =
+                            binding.take_if(|held| accessors::accessor_parts(held).is_some())
+                        {
+                            binding = Some(self.resolve_accessor_read(
+                                doc,
+                                &make_window_object(),
+                                stored,
+                                fuel,
+                                call_depth,
+                                event_state.as_deref_mut(),
+                            )?);
+                        }
                         let arg_vals = self.eval_call_args(
                             doc,
                             args,
@@ -556,7 +581,12 @@ impl ScriptContext {
                                 return Ok(val);
                             }
                         }
-                        let callee_val = binding.unwrap_or(ScriptValue::Undefined);
+                        let callee_val = match binding {
+                            Some(value) => value,
+                            None => self
+                                .undeclared_name(doc, fn_name)?
+                                .ok_or_else(|| self.not_defined_error(fn_name))?,
+                        };
                         let ScriptValue::Function(fn_id) = callee_val else {
                             return Err(EvalAbort::Lumen(record(
                                 ErrorTier::Medium,
@@ -597,12 +627,40 @@ impl ScriptContext {
                 if matches!(op, UnaryOp::Delete) {
                     return self.eval_delete(doc, expr, fuel, call_depth, event_state);
                 }
+                if let (UnaryOp::Typeof, Expr::Ident(name)) = (op, &**expr) {
+                    // `typeof` is the one way to ask about a name that may not exist.
+                    if self.lookup_var(name).is_none() {
+                        let value = self.undeclared_name(doc, name)?;
+                        return Ok(ScriptValue::String(
+                            value
+                                .map_or("undefined", |value| value.type_of())
+                                .to_string(),
+                        ));
+                    }
+                }
                 let v = self.eval_expr(doc, expr, fuel, call_depth, event_state)?;
                 let v = if matches!(op, UnaryOp::Neg | UnaryOp::Pos | UnaryOp::BitNot) {
                     self.to_primitive(doc, v, Hint::Number, fuel, call_depth, None)?
                 } else {
                     v
                 };
+                if let ScriptValue::BigInt(value) = &v {
+                    match op {
+                        UnaryOp::Neg => return Ok(ScriptValue::BigInt(Arc::new(value.negated()))),
+                        UnaryOp::BitNot => {
+                            return Ok(ScriptValue::BigInt(Arc::new(value.bit_not())));
+                        }
+                        UnaryOp::Pos => {
+                            return Err(EvalAbort::Lumen(record(
+                                ErrorTier::Medium,
+                                Subsystem::Script,
+                                "SCRIPT_TYPE_ERROR",
+                                "Cannot convert a BigInt value to a number",
+                            )));
+                        }
+                        _ => {}
+                    }
+                }
                 Ok(match op {
                     UnaryOp::Not => ScriptValue::Bool(!v.is_truthy()),
                     UnaryOp::Neg => ScriptValue::Number(-v.to_number()),
@@ -655,6 +713,13 @@ impl ScriptContext {
                             )?;
                             return Ok(ScriptValue::Bool(result.is_truthy()));
                         }
+                    }
+                }
+                if let (BinaryOp::Instanceof, ScriptValue::Function(fid)) = (*op, &rv) {
+                    let on_chain = self.prototype_chain_has(doc, &lv, *fid);
+                    // The class of an instance says nothing about a prototype set later.
+                    if on_chain || self.linked_prototypes.contains_key(fid) {
+                        return Ok(ScriptValue::Bool(on_chain));
                     }
                 }
                 let (lv, rv) = self.primitive_operands(doc, *op, lv, rv, fuel, call_depth)?;

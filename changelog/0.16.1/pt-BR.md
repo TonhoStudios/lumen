@@ -7,12 +7,12 @@
 - Scripts têm `insertAdjacentHTML`, `insertAdjacentElement` e `insertAdjacentText`.
 - Classes modernas: campos, métodos, campos e blocos `static`, acessores `get`/`set`, nomes de membros computados, campos e métodos privados (`#x`, `#x in obj`) e `new.target`. Antes, qualquer um deles parava o script inteiro com um erro de sintaxe, o que quebrava os bundles principais do GitHub, do Discord e do YouTube.
 - Funções geradoras (`function*`, `*metodo()`, `yield`, `yield*`) e `for await...of`. Geradores rodam até o fim quando chamados e entregam seus valores por um iterador (`next()`, `for...of`, spread, `Array.from`); antes, chamar um devolvia `undefined`. Objetos que definem `[Symbol.iterator]()` agora podem ser iterados, espalhados e passados a `Array.from`.
-- `crypto.getRandomValues`, `crypto.randomUUID`, `BigInt` (aproximado por Number, exato até 2^53), `document.currentScript` enquanto um `<script>` roda, `Set.prototype.entries` e o global `Iterator`, cujo protótipo os iteradores compartilham.
+- `crypto.getRandomValues`, `crypto.randomUUID`, `BigInt`, `document.currentScript` enquanto um `<script>` roda, `Set.prototype.entries` e o global `Iterator`, cujo protótipo os iteradores compartilham.
 - `<script src="data:...">` roda: o script é decodificado da URL (base64 ou percent-encoding) em vez de ser recusado. O WhatsApp Web carrega seus primeiros scripts assim.
 - Scripts que a página insere (`document.head.appendChild(script)`) rodam: uma vez, depois do script que os inseriu, com `document.currentScript` definido, seguidos do handler `onload` e dos listeners de `load` do elemento (`error` quando a fonte não pode ser carregada). Fontes de outra origem são buscadas como scripts, sem checagem de CORS. Os bundles carregam seus chunks assim.
 - `MessageChannel` entrega mensagens: `port.postMessage(data)` roda o `onmessage` e os listeners de `message` da outra porta como uma tarefa. O agendador do React depende disso, então aplicações React agora conseguem renderizar.
 - `document.write`/`writeln` enquanto os scripts rodam: a marcação entra depois do script em execução, e os `<script>` escritos rodam como scripts inseridos (o DuckDuckGo carrega o polyfill de idioma assim). Também a interface `DocumentType`, `addEventListener`/`removeEventListener` globais, `CSS.supports`, as propriedades `lang`, `dir` e `title` dos elementos e `scrollTo`/`scrollBy` em elementos.
-- Setters estáticos (`static set x(v)`, também herdados, e `Object.defineProperty(F, k, { set })`), literais BigInt (`10n`, aproximados por Number), chaves computadas em desestruturação (`{ [k]: v } = obj`), `append`, `prepend`, `replaceChildren`, `toggleAttribute`, `Element.scroll` e `Intl.NumberFormat.supportedLocalesOf`/`Intl.DateTimeFormat.supportedLocalesOf`.
+- Setters estáticos (`static set x(v)`, também herdados, e `Object.defineProperty(F, k, { set })`), literais BigInt (`10n`), chaves computadas em desestruturação (`{ [k]: v } = obj`), `append`, `prepend`, `replaceChildren`, `toggleAttribute`, `Element.scroll` e `Intl.NumberFormat.supportedLocalesOf`/`Intl.DateTimeFormat.supportedLocalesOf`.
 - `lumen-cli render --settle <ms>` roda os timers da página por esse tempo virtual antes de capturar, para ver páginas que se montam depois de carregar.
 - Parâmetros de função com valor padrão, padrões de desestruturação e rest (`...args`), também em arrows e métodos, e atribuição com desestruturação (`[a, b] = [b, a]`, `({ x: y, ...rest } = obj)`). Antes, os valores padrão eram ignorados, um parâmetro rest recebia só um argumento e arrows com parâmetros desestruturados eram erro de sintaxe.
 - Scripts podem usar `document.createTreeWalker`, `document.createNodeIterator`, `document.implementation`, `document.head`, `document.dispatchEvent` e propriedades padrão do documento (`readyState`, `visibilityState`, `defaultView`, `location`, `nodeType`, `nodeName`).
@@ -41,6 +41,15 @@
 - `Date` interpreta textos de data (`Date.parse` e `new Date(texto)`: ISO 8601, `Thu, 29 Feb 2024 12:30:00 GMT`, `Feb 29, 2024 12:30 PM`, `2/29/2024` e a forma que `toString` gera), monta datas a partir de campos (`new Date(2024, 1, 29)`, `Date.UTC`), tem os métodos `set...` e formata com `toISOString`, `toUTCString`, `toString`, `toDateString`, `toTimeString` e os métodos `toLocale...`. `JSON.stringify` escreve datas como texto ISO. Antes, qualquer texto dava `NaN`, campos extras eram ignorados e datas apareciam como `Date(1709209800000)`.
 - CSSOM: `document.styleSheets`, `style.sheet` e, numa folha, `cssRules`, `insertRule`, `deleteRule` e `ownerNode`. Regras inseridas com `insertRule`, como as bibliotecas de CSS-in-JS fazem em produção, estilizam a página. O The New York Times parava lendo `length` de `document.styleSheets`.
 - `Intl.Segmenter` (grafemas, palavras e frases), `Intl.RelativeTimeFormat` (`3 days ago`, `yesterday`) e `Intl.ListFormat` (`a, b, and c`), em inglês. O GitHub parava com `new target '.Segmenter' is not a constructor`.
+- Valores `BigInt` têm qualquer tamanho e seguem a linguagem: aritmética exata, comparação com números, `typeof` igual a `"bigint"`, e misturá-los com números em contas é um `TypeError`.
+- `ArrayBuffer`, typed arrays e `DataView` guardam bytes de verdade. Views do mesmo buffer compartilham a memória, os valores são convertidos para o tipo do elemento, e typed arrays têm `from`, `of`, `subarray`, `set` e podem ser estendidos por classes. Antes, eram listas comuns que guardavam qualquer valor. `SharedArrayBuffer` não é mais definido, como nos navegadores em páginas sem isolamento entre origens.
+- `fetch`, `XMLHttpRequest`, `Blob` e `FileReader` preservam corpos binários byte a byte. `TextDecoder` lê UTF-8, UTF-16 e windows-1252 e aceita `fatal`; `TextEncoder` tem `encodeInto`.
+- Módulos aceitam `await` no nível superior e importações circulares, e cada um dos vários módulos inline de uma página é executado. Scripts de módulo que a página insere rodam com o próprio endereço.
+- Mais objetos da plataforma web para scripts: `Headers`, `Response`, `FormData`, `File`, `ReadableStream` e streams relacionados, `DOMParser`, `XMLSerializer`, `document.implementation.createHTMLDocument`, `FontFace`, folhas de estilo construídas com `adoptedStyleSheets`, ranges, propriedades de tabelas e formulários, e `crypto.subtle.digest` (SHA-1 e SHA-256).
+- URLs são interpretadas como descreve o URL Standard, incluindo nomes de domínio internacionais, endereços IPv4 e IPv6 e codificação percentual. O interpretador é um crate próprio, `lumen-url`, usado pela rede e pelos scripts.
+- Aninhamento de CSS, `:has()`, `:is()`, `:where()`, camadas de cascata com sua ordem, propriedades lógicas, `display: contents` e `display: inline-flex`.
+- Expressões regulares conhecem mais propriedades Unicode (`\p{...}`): `Default_Ignorable_Code_Point`, `Pattern_Syntax`, `Currency_Symbol`, `Dash`, `Emoji_Component`, `Hex_Digit` e outras, além de mais 18 sistemas de escrita.
+- Elementos SVG têm interfaces próprias (`SVGCircleElement`, `SVGUseElement` e outras), e seu `tagName` mantém a grafia, como em `svg`.
 
 ## Melhorias
 
@@ -70,6 +79,11 @@
 - Números são convertidos de e para strings como o ECMAScript especifica (`0.1 + 0.2`, `1e21`, `5e-7`, strings hexadecimais, binárias e octais), e `parseInt`/`parseFloat` seguem os algoritmos padrão.
 - Erros de sintaxe de script nomeiam o caractere e seu código (`unexpected character '…' (U+2026) at byte N`) e onde começa uma string, template ou `${...}` não terminado. Espaços Unicode (espaço sem quebra, BOM, separadores de linha e parágrafo) e letras Unicode em identificadores são aceitos.
 - Itens flex não encolhem mais abaixo do conteúdo: `min-width: auto` (e `min-height: auto` em colunas) mantém o item pelo menos tão largo quanto sua palavra mais longa ou filho mais largo, como o CSS Flexbox exige, então menus e barras de ferramentas não espremem mais os rótulos em texto sobreposto. `min-width: 0` ou um contêiner de rolagem ainda permitem encolher.
+- Folhas de estilo, scripts, fontes e imagens são baixados em paralelo. Os recursos da página inicial da CNN levaram 1,2 segundo em vez de 5,5 em uma medição.
+- `getComputedStyle` calcula apenas o elemento pedido e seus ancestrais, e as regras de estilo são indexadas por id, classe e tag. Páginas que leem estilos enquanto mudam, como a da Apple, respondem muito mais rápido.
+- Fontes web são escolhidas por família, peso, estilo e `unicode-range`.
+- Erros de sintaxe em módulos informam o endereço do módulo.
+- Novas variáveis de ambiente ajudam a descobrir por que uma página falha: `LUMEN_DUMP_SCRIPTS`, `LUMEN_TRACE_ERRORS`, `LUMEN_EVAL` e `LUMEN_SCRIPT_OVERRIDES`. Os despejos contêm conteúdo da página e só são gravados a pedido.
 
 ## Correções
 
@@ -183,3 +197,11 @@
 - Uma chamada lê a função antes de avaliar os argumentos, então `e(e = 0)` chama o `e` antigo; o runtime do bundler do The New York Times parava com `'e' is not a function (binding type number)`. Uma função da própria página com nome de built-in global (`parseInt`, `open`, `scroll`) agora roda no lugar do built-in.
 - Funções, arrays, textos e números informam seu `constructor` (`Function`, `Array`, `String`, `Number`), construtores nativos têm nome em `toString()` (`function Array() { [native code] }`), e só os nativos dizem `[native code]`, também via `String(fn)` e `'' + fn`. O gerenciador de tags do UOL parava com `cannot call method 'toString'` ao checar tipos.
 - Métodos que a página adiciona a `String.prototype` ou `Number.prototype` funcionam em textos e números. O Terra parava com `unknown string method 'supplant'`.
+- O X (x.com) abre: sua página de login é desenhada por completo.
+- Ler um nome que nunca foi declarado lança um `ReferenceError`, e o `typeof` desse nome é `"undefined"`.
+- `Reflect` é um objeto comum, então bibliotecas como `reflect-metadata` podem adicionar funções a ele.
+- Objetos mantêm o protótipo com que foram criados quando o `prototype` do construtor muda depois, e uma instância pode ser um protótipo. Páginas podem envolver métodos nativos e chamar o original.
+- Classes herdam membros estáticos da classe que estendem.
+- Scripts rodam na ordem padrão (clássicos, depois `defer` e módulos, depois `async`), e scripts `nomodule` são ignorados.
+- Métodos de `Date` como `toISOString` e `setHours` podem ser lidos como valores, e `Math` tem todas as suas constantes.
+- `document.getRootNode`, e `append`, `prepend`, `replaceChildren` e `getElementById` em fragmentos e shadow roots funcionam, assim como `before`, `after` e `replaceWith` em nós de texto.

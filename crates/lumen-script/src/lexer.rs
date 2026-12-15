@@ -5,10 +5,13 @@
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 
+use crate::bigint::BigInt;
+
 /// Lexical token emitted by [`tokenize`].
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum TokenKind {
     Number(f64),
+    BigInt(BigInt),
     Str(String),
     /// Pieces of a template literal: the text with escapes read, then as written.
     TemplateSimple(String, String),
@@ -235,18 +238,28 @@ impl<'a> Lexer<'a> {
                 || (b == b'.' && self.bytes.get(self.pos + 1).is_some_and(u8::is_ascii_digit))
             {
                 let num = self.scan_number()?;
-                // A BigInt literal (`10n`) is read as the Number it names: `BigInt` values are
-                // approximated by Numbers (exact up to 2^53).
+                let mut kind = TokenKind::Number(num);
+                // A BigInt literal: `10n`.
                 if self.bytes.get(self.pos) == Some(&b'n')
                     && !self
                         .bytes
                         .get(self.pos + 1)
                         .is_some_and(|&c| is_ident_continue(c))
                 {
+                    let digits = String::from_utf8_lossy(&self.bytes[offset..self.pos]);
+                    let value = BigInt::parse(&digits.replace('_', "")).map_err(|err| {
+                        record(
+                            ErrorTier::Medium,
+                            Subsystem::Script,
+                            "SCRIPT_SYNTAX_ERROR",
+                            format!("invalid BigInt literal at byte {offset}: {err}"),
+                        )
+                    })?;
                     self.pos += 1;
+                    kind = TokenKind::BigInt(value);
                 }
                 out.push(Token {
-                    kind: TokenKind::Number(num),
+                    kind,
                     offset,
                     newline_before: self.newline,
                 });
@@ -644,10 +657,11 @@ impl<'a> Lexer<'a> {
 
         let mut text = self.scan_digits(10);
         // `017` is octal in sloppy scripts, while `08` and `09` stay decimal.
-        if text.len() > 1 && text.starts_with('0') && text.bytes().all(|b| b.is_ascii_digit()) {
-            if text.bytes().all(|b| b < b'8') {
-                return Ok(radix_value(&text, 8));
-            }
+        if text.len() > 1
+            && text.starts_with('0')
+            && text.bytes().all(|b| (b'0'..b'8').contains(&b))
+        {
+            return Ok(radix_value(&text, 8));
         }
         if self.bytes.get(self.pos) == Some(&b'.') {
             // The first dot always belongs to the literal: `1..toString()` reads a member of
@@ -956,7 +970,8 @@ impl<'a> Lexer<'a> {
             | TokenKind::Ident(_)
             | TokenKind::Str(_)
             | TokenKind::PrivateName(_)
-            | TokenKind::Number(_) => false,
+            | TokenKind::Number(_)
+            | TokenKind::BigInt(_) => false,
             _ => !is_member_name(before),
         }
     }
@@ -971,6 +986,7 @@ impl<'a> Lexer<'a> {
             TokenKind::Ident(_)
             | TokenKind::PrivateName(_)
             | TokenKind::Number(_)
+            | TokenKind::BigInt(_)
             | TokenKind::Str(_)
             | TokenKind::TemplateSimple(..)
             | TokenKind::TemplateEnd(..)

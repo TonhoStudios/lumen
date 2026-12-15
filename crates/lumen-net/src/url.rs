@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
+use lumen_url::{percent_encode, Component};
 
 /// URL schemes permitted by Lumen's parser and navigation policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -638,7 +639,9 @@ fn validate_and_normalize_host(raw_host: &str) -> Result<String, LumenError> {
         return Ok(ipv4.to_string());
     }
 
-    let lower = raw_host.to_ascii_lowercase();
+    // Internationalized names travel as Punycode.
+    let lower = lumen_url::host_to_ascii(raw_host)
+        .map_err(|error| record(ErrorTier::Medium, Subsystem::Net, "INVALID_URL", error.0))?;
     for label in lower.split('.') {
         if label.is_empty()
             || label.len() > 63
@@ -646,7 +649,7 @@ fn validate_and_normalize_host(raw_host: &str) -> Result<String, LumenError> {
             || label.ends_with('-')
             || !label
                 .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
         {
             return Err(record(
                 ErrorTier::Medium,
@@ -714,6 +717,9 @@ fn build_parsed_url(
     query: Option<String>,
     limits: &ResourceLimits,
 ) -> Result<ParsedUrl, LumenError> {
+    // Only ASCII travels in a request; what is already escaped stays as it is.
+    let path = percent_encode(&path, Component::Path);
+    let query = query.map(|query| percent_encode(&query, Component::SpecialQuery));
     let mut canonical = String::with_capacity(
         scheme.as_str().len()
             + 3

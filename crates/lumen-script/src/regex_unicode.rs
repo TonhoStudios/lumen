@@ -309,6 +309,188 @@ const EMOJI_TEXT: Ranges = &[
     (0x1_F170, 0x1_F171),
     (0x1_F17E, 0x1_F17F),
 ];
+/// Characters that stay invisible in text.
+const DEFAULT_IGNORABLE: Ranges = &[
+    (0xAD, 0xAD),
+    (0x34F, 0x34F),
+    (0x61C, 0x61C),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x202A, 0x202E),
+    (0x2060, 0x206F),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0),
+    (0xFFF0, 0xFFF8),
+    (0x1_BCA0, 0x1_BCA3),
+    (0x1_D173, 0x1_D17A),
+    (0xE_0000, 0xE_0FFF),
+];
+const PATTERN_SYNTAX: Ranges = &[
+    (0x21, 0x2F),
+    (0x3A, 0x40),
+    (0x5B, 0x5E),
+    (0x60, 0x60),
+    (0x7B, 0x7E),
+    (0xA1, 0xA7),
+    (0xA9, 0xA9),
+    (0xAB, 0xAC),
+    (0xAE, 0xAE),
+    (0xB0, 0xB1),
+    (0xB6, 0xB6),
+    (0xBB, 0xBB),
+    (0xBF, 0xBF),
+    (0xD7, 0xD7),
+    (0xF7, 0xF7),
+    (0x2010, 0x2027),
+    (0x2030, 0x203E),
+    (0x2041, 0x2053),
+    (0x2055, 0x205E),
+    (0x2190, 0x245F),
+    (0x2500, 0x2775),
+    (0x2794, 0x2BFF),
+    (0x2E00, 0x2E7F),
+    (0x3001, 0x3003),
+    (0x3008, 0x3020),
+    (0x3030, 0x3030),
+    (0xFD3E, 0xFD3F),
+    (0xFE45, 0xFE46),
+];
+const PATTERN_WHITE_SPACE: Ranges = &[
+    (0x9, 0xD),
+    (0x20, 0x20),
+    (0x85, 0x85),
+    (0x200E, 0x200F),
+    (0x2028, 0x2029),
+];
+const CURRENCY: Ranges = &[
+    (0x24, 0x24),
+    (0xA2, 0xA5),
+    (0x58F, 0x58F),
+    (0x60B, 0x60B),
+    (0x9F2, 0x9F3),
+    (0x9FB, 0x9FB),
+    (0xAF1, 0xAF1),
+    (0xBF9, 0xBF9),
+    (0xE3F, 0xE3F),
+    (0x17DB, 0x17DB),
+    (0x20A0, 0x20C0),
+    (0xA838, 0xA838),
+    (0xFDFC, 0xFDFC),
+    (0xFE69, 0xFE69),
+    (0xFF04, 0xFF04),
+    (0xFFE0, 0xFFE1),
+    (0xFFE5, 0xFFE6),
+];
+const EMOJI_COMPONENT: Ranges = &[
+    (0x23, 0x23),
+    (0x2A, 0x2A),
+    (0x30, 0x39),
+    (0x200D, 0x200D),
+    (0x20E3, 0x20E3),
+    (0xFE0F, 0xFE0F),
+    (0x1_F1E6, 0x1_F1FF),
+    (0x1_F3FB, 0x1_F3FF),
+    (0x1_F9B0, 0x1_F9B3),
+    (0xE_0020, 0xE_007F),
+];
+const EMOJI_MODIFIER_BASE: Ranges = &[
+    (0x261D, 0x261D),
+    (0x26F9, 0x26F9),
+    (0x270A, 0x270D),
+    (0x1_F385, 0x1_F385),
+    (0x1_F3C2, 0x1_F3C4),
+    (0x1_F3C7, 0x1_F3C7),
+    (0x1_F3CA, 0x1_F3CC),
+    (0x1_F442, 0x1_F443),
+    (0x1_F446, 0x1_F450),
+    (0x1_F466, 0x1_F478),
+    (0x1_F47C, 0x1_F47C),
+    (0x1_F481, 0x1_F483),
+    (0x1_F485, 0x1_F487),
+    (0x1_F48F, 0x1_F48F),
+    (0x1_F491, 0x1_F491),
+    (0x1_F4AA, 0x1_F4AA),
+    (0x1_F574, 0x1_F575),
+    (0x1_F57A, 0x1_F57A),
+    (0x1_F590, 0x1_F590),
+    (0x1_F595, 0x1_F596),
+    (0x1_F645, 0x1_F647),
+    (0x1_F64B, 0x1_F64F),
+    (0x1_F6A3, 0x1_F6A3),
+    (0x1_F6B4, 0x1_F6B6),
+    (0x1_F6C0, 0x1_F6C0),
+    (0x1_F6CC, 0x1_F6CC),
+    (0x1_F90C, 0x1_F90C),
+    (0x1_F90F, 0x1_F90F),
+    (0x1_F918, 0x1_F91F),
+    (0x1_F926, 0x1_F926),
+    (0x1_F930, 0x1_F939),
+    (0x1_F93C, 0x1_F93E),
+    (0x1_F977, 0x1_F977),
+    (0x1_F9B5, 0x1_F9B6),
+    (0x1_F9B8, 0x1_F9B9),
+    (0x1_F9BB, 0x1_F9BB),
+    (0x1_F9CD, 0x1_F9CF),
+    (0x1_F9D1, 0x1_F9DD),
+    (0x1_FAC3, 0x1_FAC5),
+    (0x1_FAF0, 0x1_FAF8),
+];
+const VARIATION_SELECTOR: Ranges = &[
+    (0x180B, 0x180D),
+    (0x180F, 0x180F),
+    (0xFE00, 0xFE0F),
+    (0xE_0100, 0xE_01EF),
+];
+const DASH: Ranges = &[
+    (0x2D, 0x2D),
+    (0x58A, 0x58A),
+    (0x5BE, 0x5BE),
+    (0x1400, 0x1400),
+    (0x1806, 0x1806),
+    (0x2010, 0x2015),
+    (0x2E17, 0x2E17),
+    (0x2E1A, 0x2E1A),
+    (0x2E3A, 0x2E3B),
+    (0x2E40, 0x2E40),
+    (0x301C, 0x301C),
+    (0x3030, 0x3030),
+    (0x30A0, 0x30A0),
+    (0xFE31, 0xFE32),
+    (0xFE58, 0xFE58),
+    (0xFE63, 0xFE63),
+    (0xFF0D, 0xFF0D),
+];
+const ASCII_HEX_DIGIT: Ranges = &[(0x30, 0x39), (0x41, 0x46), (0x61, 0x66)];
+const HEX_DIGIT: Ranges = &[
+    (0x30, 0x39),
+    (0x41, 0x46),
+    (0x61, 0x66),
+    (0xFF10, 0xFF19),
+    (0xFF21, 0xFF26),
+    (0xFF41, 0xFF46),
+];
+const TAMIL: Ranges = &[(0xB82, 0xBFA)];
+const TELUGU: Ranges = &[(0xC00, 0xC7F)];
+const KANNADA: Ranges = &[(0xC80, 0xCF3)];
+const MALAYALAM: Ranges = &[(0xD00, 0xD7F)];
+const GUJARATI: Ranges = &[(0xA81, 0xAFF)];
+const GURMUKHI: Ranges = &[(0xA01, 0xA76)];
+const ORIYA: Ranges = &[(0xB01, 0xB77)];
+const SINHALA: Ranges = &[(0xD81, 0xDF4)];
+const LAO: Ranges = &[(0xE81, 0xEDF)];
+const TIBETAN: Ranges = &[(0xF00, 0xFDA)];
+const MYANMAR: Ranges = &[(0x1000, 0x109F), (0xA9E0, 0xA9FE), (0xAA60, 0xAA7F)];
+const KHMER: Ranges = &[(0x1780, 0x17F9), (0x19E0, 0x19FF)];
+const MONGOLIAN: Ranges = &[(0x1800, 0x18AA)];
+const ETHIOPIC: Ranges = &[(0x1200, 0x139F), (0x2D80, 0x2DDE), (0xAB01, 0xAB2E)];
+const BOPOMOFO: Ranges = &[(0x2EA, 0x2EB), (0x3105, 0x312F), (0x31A0, 0x31BF)];
+const THAANA: Ranges = &[(0x780, 0x7B1)];
+const SYRIAC: Ranges = &[(0x700, 0x74F), (0x860, 0x86A)];
+const CHEROKEE: Ranges = &[(0x13A0, 0x13FD), (0xAB70, 0xABBF)];
 
 fn in_ranges(ranges: &[(u32, u32)], code: u32) -> bool {
     ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&code))
@@ -341,8 +523,6 @@ impl UnicodeProperty {
             "P"
             | "Punctuation"
             | "punct"
-            | "Pd"
-            | "Dash_Punctuation"
             | "Ps"
             | "Open_Punctuation"
             | "Pe"
@@ -355,10 +535,21 @@ impl UnicodeProperty {
             | "Initial_Punctuation"
             | "Pf"
             | "Final_Punctuation" => Self::Punctuation,
-            "S" | "Symbol" | "Sm" | "Math_Symbol" | "Sc" | "Currency_Symbol" | "Sk"
-            | "Modifier_Symbol" | "So" | "Other_Symbol" => Self::Symbol,
+            "S" | "Symbol" | "Sm" | "Math_Symbol" | "Sk" | "Modifier_Symbol" | "So"
+            | "Other_Symbol" => Self::Symbol,
             "Z" | "Separator" | "Zs" | "Space_Separator" | "Zl" | "Zp" => Self::Separator,
-            "C" | "Other" | "Cc" | "Control" | "cntrl" | "Cf" | "Format" => Self::Control,
+            "C" | "Other" | "Cc" | "Control" | "cntrl" => Self::Control,
+            "Cf" | "Format" => Self::Ranges(FORMAT),
+            "Sc" | "Currency_Symbol" => Self::Ranges(CURRENCY),
+            "Pd" | "Dash_Punctuation" | "Dash" => Self::Ranges(DASH),
+            "Default_Ignorable_Code_Point" | "DI" => Self::Ranges(DEFAULT_IGNORABLE),
+            "Pattern_Syntax" | "Pat_Syn" => Self::Ranges(PATTERN_SYNTAX),
+            "Pattern_White_Space" | "Pat_WS" => Self::Ranges(PATTERN_WHITE_SPACE),
+            "Emoji_Component" | "EComp" => Self::Ranges(EMOJI_COMPONENT),
+            "Emoji_Modifier_Base" | "EBase" => Self::Ranges(EMOJI_MODIFIER_BASE),
+            "Variation_Selector" | "VS" => Self::Ranges(VARIATION_SELECTOR),
+            "ASCII_Hex_Digit" | "AHex" => Self::Ranges(ASCII_HEX_DIGIT),
+            "Hex_Digit" | "Hex" => Self::Ranges(HEX_DIGIT),
             "Alphanumeric" => Self::Alphanumeric,
             "ID_Continue" | "IDC" | "XID_Continue" | "XIDC" => Self::IdContinue,
             "White_Space" | "space" => Self::WhiteSpace,
@@ -388,6 +579,24 @@ impl UnicodeProperty {
             "Han" | "Hani" => HAN,
             "Armenian" | "Armn" => ARMENIAN,
             "Georgian" | "Geor" => GEORGIAN,
+            "Tamil" | "Taml" => TAMIL,
+            "Telugu" | "Telu" => TELUGU,
+            "Kannada" | "Knda" => KANNADA,
+            "Malayalam" | "Mlym" => MALAYALAM,
+            "Gujarati" | "Gujr" => GUJARATI,
+            "Gurmukhi" | "Guru" => GURMUKHI,
+            "Oriya" | "Orya" => ORIYA,
+            "Sinhala" | "Sinh" => SINHALA,
+            "Lao" | "Laoo" => LAO,
+            "Tibetan" | "Tibt" => TIBETAN,
+            "Myanmar" | "Mymr" => MYANMAR,
+            "Khmer" | "Khmr" => KHMER,
+            "Mongolian" | "Mong" => MONGOLIAN,
+            "Ethiopic" | "Ethi" => ETHIOPIC,
+            "Bopomofo" | "Bopo" => BOPOMOFO,
+            "Thaana" | "Thaa" => THAANA,
+            "Syriac" | "Syrc" => SYRIAC,
+            "Cherokee" | "Cher" => CHEROKEE,
             _ => return None,
         }))
     }

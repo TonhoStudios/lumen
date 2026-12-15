@@ -15,6 +15,7 @@ impl ScriptContext {
                 ScriptValue::Object(_)
                     | ScriptValue::ObjectRef(_)
                     | ScriptValue::Function(_)
+                    | ScriptValue::Binary(_)
                     | ScriptValue::Array(_)
             )
         {
@@ -125,6 +126,7 @@ impl ScriptContext {
                     .native_array_method(prop)
                     .unwrap_or(ScriptValue::Undefined)),
             },
+            ScriptValue::Binary(value) => self.binary_member(doc, value, prop),
             ScriptValue::String(s) if crate::symbols::is_symbol(s) => Ok(match prop {
                 "description" => crate::symbols::description(s)
                     .map_or(ScriptValue::Undefined, ScriptValue::String),
@@ -211,7 +213,7 @@ impl ScriptContext {
                         return Ok(ScriptValue::Function(id));
                     }
                 }
-                if let Some(value) = self.patched_class_member(pairs, prop) {
+                if let Some(value) = self.patched_class_member(doc, pairs, prop) {
                     return Ok(value);
                 }
                 if let Some(host_val) = get_host_object_property(self, doc, pairs, prop)? {
@@ -221,6 +223,12 @@ impl ScriptContext {
                     return Ok(v.clone());
                 }
                 if let Some(value) = self.host_class_member(pairs, prop) {
+                    return Ok(value);
+                }
+                if let Some(value) = self
+                    .host_class(pairs)
+                    .and_then(|class| self.host_class_method(class, prop))
+                {
                     return Ok(value);
                 }
                 Ok(match prop {
@@ -242,25 +250,30 @@ impl ScriptContext {
             {
                 Ok(ScriptValue::Function(self.promise_statics[prop]))
             }
-            ScriptValue::Number(_) | ScriptValue::Bool(_) => Ok(match prop {
-                "toFixed" | "toPrecision" | "toExponential" | "toLocaleString"
-                    if matches!(obj, ScriptValue::Number(_)) =>
-                {
-                    self.this_methods
+            ScriptValue::Number(_) | ScriptValue::BigInt(_) | ScriptValue::Bool(_) => {
+                Ok(match prop {
+                    "toFixed" | "toPrecision" | "toExponential" | "toLocaleString"
+                        if matches!(obj, ScriptValue::Number(_)) =>
+                    {
+                        self.this_methods
+                            .get(prop)
+                            .map_or(ScriptValue::Undefined, |&id| ScriptValue::Function(id))
+                    }
+                    "toString" | "valueOf" => self
+                        .this_methods
                         .get(prop)
-                        .map_or(ScriptValue::Undefined, |&id| ScriptValue::Function(id))
-                }
-                "toString" | "valueOf" => self
-                    .this_methods
-                    .get(prop)
-                    .map_or(ScriptValue::Undefined, |&id| ScriptValue::Function(id)),
-                "constructor" if matches!(obj, ScriptValue::Number(_)) => {
-                    ScriptValue::Function(self.host_fns.number)
-                }
-                _ => self
-                    .primitive_prototype_method(obj, prop)
-                    .unwrap_or(ScriptValue::Undefined),
-            }),
+                        .map_or(ScriptValue::Undefined, |&id| ScriptValue::Function(id)),
+                    "constructor" if matches!(obj, ScriptValue::Number(_)) => {
+                        ScriptValue::Function(self.host_fns.number)
+                    }
+                    "constructor" if matches!(obj, ScriptValue::BigInt(_)) => {
+                        self.lookup_var("BigInt").unwrap_or(ScriptValue::Undefined)
+                    }
+                    _ => self
+                        .primitive_prototype_method(obj, prop)
+                        .unwrap_or(ScriptValue::Undefined),
+                })
+            }
             ScriptValue::Function(fn_id) if *fn_id == self.host_fns.object => match prop {
                 "prototype" => Ok(make_fn_prototype_object(*fn_id)),
                 "length" => Ok(ScriptValue::Number(1.0)),
@@ -321,10 +334,14 @@ impl ScriptContext {
                 "length" => Ok(ScriptValue::Number(self.function_length(*fn_id) as f64)),
                 "name" => Ok(ScriptValue::String(self.function_name(*fn_id))),
                 _ => Ok(self
-                    .function_methods
-                    .get(prop)
-                    .copied()
-                    .map_or(ScriptValue::Undefined, ScriptValue::Function)),
+                    .binary_class_static(*fn_id, prop)
+                    .or_else(|| {
+                        self.function_methods
+                            .get(prop)
+                            .copied()
+                            .map(ScriptValue::Function)
+                    })
+                    .unwrap_or(ScriptValue::Undefined)),
             },
             _ => Ok(ScriptValue::Undefined),
         }
@@ -356,6 +373,12 @@ impl ScriptContext {
                     Ok(ScriptValue::Undefined)
                 }
             }
+            ScriptValue::Binary(value) => match idx_val {
+                ScriptValue::Number(n) if *n >= 0.0 && n.fract() == 0.0 => {
+                    Ok(value.get(*n as usize).unwrap_or(ScriptValue::Undefined))
+                }
+                _ => self.get_member_value(doc, obj, &idx_val.to_js_string()),
+            },
             // `"text"["length"]`, `""[method]`: a key that is not an index names a property.
             ScriptValue::String(_) | ScriptValue::Number(_) | ScriptValue::Bool(_)
                 if !matches!(idx_val, ScriptValue::Number(_))

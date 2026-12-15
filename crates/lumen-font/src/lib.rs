@@ -5,20 +5,28 @@
 
 mod builtin_font;
 mod rasterizer;
+mod registry;
 mod ttf;
 mod woff;
 
 use std::collections::{HashMap, VecDeque};
+use std::ops::RangeInclusive;
 use std::sync::{Arc, Mutex};
 
 use lumen_error::{ErrorTier, LumenError, Subsystem};
 use lumen_limits::ResourceLimits;
 
 use crate::builtin_font::lumen_test_sans_bytes;
-use crate::rasterizer::rasterize_contours;
+use crate::rasterizer::{embolden, rasterize_contours};
+pub use crate::registry::{normalize_font_family_key, FaceDescriptors, FontRegistry, FontRequest};
+
 use crate::ttf::{font_error, parse_ttf, ParsedFontData};
 
 const MAX_RASTER_CACHE_ENTRIES: usize = 4096;
+/// Horizontal shift per unit of height of text slanted for want of an italic face (14°).
+const OBLIQUE_SLANT: f32 = 0.25;
+/// Width, in ems, added to the strokes of text thickened for want of a bold face.
+const BOLD_STROKE: f32 = 0.04;
 
 /// Scaled horizontal metrics and unscaled TrueType bounding box for a single glyph.
 ///
@@ -55,18 +63,21 @@ pub struct RasterizedGlyph {
     pub coverage: Vec<u8>,
 }
 
+/// Glyph, size bits, and whether it is drawn bolder or slanted.
+type RasterKey = (u16, u32, bool, bool);
+
 #[derive(Debug, Default)]
 struct RasterCache {
-    entries: HashMap<(u16, u32), RasterizedGlyph>,
-    order: VecDeque<(u16, u32)>,
+    entries: HashMap<RasterKey, RasterizedGlyph>,
+    order: VecDeque<RasterKey>,
 }
 
 impl RasterCache {
-    fn get(&self, key: (u16, u32)) -> Option<RasterizedGlyph> {
+    fn get(&self, key: RasterKey) -> Option<RasterizedGlyph> {
         self.entries.get(&key).cloned()
     }
 
-    fn insert(&mut self, key: (u16, u32), value: RasterizedGlyph) {
+    fn insert(&mut self, key: RasterKey, value: RasterizedGlyph) {
         if self.entries.contains_key(&key) {
             return;
         }
@@ -90,12 +101,56 @@ struct FontInner {
     cache: Mutex<RasterCache>,
 }
 
-/// Thread-safe (`Send + Sync`), cheaply cloneable parsed TrueType font with an
-/// internal bounded glyph rasterization cache.
+/// One font file in a [`Font`], with the characters it may draw and how its outlines are
+/// changed to stand in for a missing bold or italic face.
+#[derive(Debug, Clone)]
+struct FontLink {
+    inner: Arc<FontInner>,
+    /// Code points the file may draw; empty for all of them.
+    ranges: Arc<[RangeInclusive<u32>]>,
+    bold: bool,
+    oblique: bool,
+}
+
+impl FontLink {
+    fn allows(&self, ch: char) -> bool {
+        self.ranges.is_empty() || self.ranges.iter().any(|range| range.contains(&(ch as u32)))
+    }
+
+    fn glyph_id(&self, ch: char) -> u16 {
+        let data = &self.inner.data;
+        data.cmap.lookup(ch, data.glyphs.len() as u16)
+    }
+
+    fn scale_for(&self, font_size_px: f32) -> f32 {
+        if !font_size_px.is_finite() || font_size_px <= 0.0 {
+            return 0.0;
+        }
+        font_size_px / f32::from(self.inner.data.units_per_em)
+    }
+
+    fn advance(&self, glyph_id: u16, font_size_px: f32) -> f32 {
+        let metrics = self.inner.data.hmetrics.get(usize::from(glyph_id));
+        metrics.map_or(0.0, |m| f32::from(m.advance_width)) * self.scale_for(font_size_px)
+    }
+}
+
+/// Thread-safe (`Send + Sync`), cheaply cloneable font with an internal bounded glyph
+/// rasterization cache: one parsed TrueType file, or a list of them tried in order for each
+/// character (see [`FontRegistry::resolve`]).
 #[derive(Debug, Clone)]
 pub struct Font {
-    inner: Arc<FontInner>,
+    chain: Arc<[FontLink]>,
 }
+
+/// Fonts are equal when they are clones of the same one.
+impl PartialEq for Font {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.chain, &other.chain)
+    }
+}
+
+impl Eq for Font {}
 
 impl Font {
     /// Parses a TrueType font (`.ttf`, or one packed as `.woff`/`.woff2`) while enforcing
@@ -106,13 +161,64 @@ impl Font {
     /// `ErrorTier::Medium` under `Subsystem::Font`.
     pub fn from_ttf_bytes(bytes: &[u8], limits: &ResourceLimits) -> Result<Self, LumenError> {
         let data = parse_ttf(bytes, limits)?;
-        Ok(Self {
+        Ok(Self::from_chain(vec![FontLink {
             inner: Arc::new(FontInner {
                 data,
                 limits: *limits,
                 cache: Mutex::new(RasterCache::default()),
             }),
-        })
+            ranges: Arc::from([]),
+            bold: false,
+            oblique: false,
+        }]))
+    }
+
+    /// `chain` must not be empty.
+    fn from_chain(chain: Vec<FontLink>) -> Self {
+        Self {
+            chain: chain.into(),
+        }
+    }
+
+    /// The file that gives line metrics: the first one that may draw a space.
+    fn primary(&self) -> &FontLink {
+        let spacing = self.chain.iter().find(|link| link.allows(' '));
+        spacing.unwrap_or(&self.chain[0])
+    }
+
+    /// The file that draws `ch`, with its glyph there: the first one that may draw it and has
+    /// a glyph for it, or else `.notdef` of the last.
+    fn pick(&self, ch: char) -> (&FontLink, u16) {
+        let drawable = self.chain.iter().filter(|link| link.allows(ch));
+        let mut last = None;
+        for link in drawable {
+            let glyph_id = link.glyph_id(ch);
+            if glyph_id != 0 {
+                return (link, glyph_id);
+            }
+            last = Some((link, 0));
+        }
+        last.unwrap_or((&self.chain[0], 0))
+    }
+
+    /// A number that tells this font from every other one alive.
+    #[must_use]
+    pub fn identity(&self) -> usize {
+        Arc::as_ptr(&self.chain).cast::<u8>() as usize
+    }
+
+    #[cfg(test)]
+    fn chain_len(&self) -> usize {
+        self.chain.len()
+    }
+
+    #[cfg(test)]
+    fn link_index(&self, ch: char) -> usize {
+        let picked = self.pick(ch).0;
+        self.chain
+            .iter()
+            .position(|link| std::ptr::eq(link, picked))
+            .unwrap()
     }
 
     /// Loads the built-in authorial `LumenTestSans` geometric sans-serif font
@@ -136,48 +242,48 @@ impl Font {
     /// Returns the font's `unitsPerEm` value from the `head` table.
     #[must_use]
     pub fn units_per_em(&self) -> u16 {
-        self.inner.data.units_per_em
+        self.primary().inner.data.units_per_em
     }
 
     /// Returns the scaled typographic ascender in pixels (positive above baseline).
     #[must_use]
     pub fn ascender(&self, font_size_px: f32) -> f32 {
-        (self.inner.data.ascender as f32) * self.scale_for(font_size_px)
+        (self.primary().inner.data.ascender as f32) * self.primary().scale_for(font_size_px)
     }
 
     /// Returns the scaled typographic descender in pixels (typically negative below baseline).
     #[must_use]
     pub fn descender(&self, font_size_px: f32) -> f32 {
-        (self.inner.data.descender as f32) * self.scale_for(font_size_px)
+        (self.primary().inner.data.descender as f32) * self.primary().scale_for(font_size_px)
     }
 
     /// Returns the scaled recommended line gap in pixels.
     #[must_use]
     pub fn line_gap(&self, font_size_px: f32) -> f32 {
-        (self.inner.data.line_gap as f32) * self.scale_for(font_size_px)
+        (self.primary().inner.data.line_gap as f32) * self.primary().scale_for(font_size_px)
     }
 
     /// Resolves a Unicode character to its TrueType glyph ID (`0` = `.notdef` if unmapped).
     #[must_use]
     pub fn glyph_id_for_char(&self, ch: char) -> u16 {
-        let num_glyphs = self.inner.data.glyphs.len() as u16;
-        self.inner.data.cmap.lookup(ch, num_glyphs)
+        self.pick(ch).1
     }
 
     /// Returns the scaled horizontal advance width in pixels for `ch`.
     #[must_use]
     pub fn glyph_advance(&self, ch: char, font_size_px: f32) -> f32 {
-        let gid = self.glyph_id_for_char(ch);
-        self.advance_for_glyph(gid, font_size_px)
+        let (link, glyph_id) = self.pick(ch);
+        link.advance(glyph_id, font_size_px)
     }
 
     /// Returns scaled horizontal metrics and unscaled glyph bounds for `glyph_id`.
     #[must_use]
     pub fn glyph_metrics(&self, glyph_id: u16, font_size_px: f32) -> Option<GlyphMetrics> {
         let idx = glyph_id as usize;
-        let glyph = self.inner.data.glyphs.get(idx)?;
-        let hm = self.inner.data.hmetrics.get(idx)?;
-        let scale = self.scale_for(font_size_px);
+        let link = self.primary();
+        let glyph = link.inner.data.glyphs.get(idx)?;
+        let hm = link.inner.data.hmetrics.get(idx)?;
+        let scale = link.scale_for(font_size_px);
 
         Some(GlyphMetrics {
             glyph_id,
@@ -193,23 +299,9 @@ impl Font {
     /// Sums the horizontal pixel advance across all characters in `text`.
     #[must_use]
     pub fn measure_text(&self, text: &str, font_size_px: f32) -> f32 {
-        let scale = self.scale_for(font_size_px);
-        if scale == 0.0 {
-            return 0.0;
-        }
-        let num_glyphs = self.inner.data.glyphs.len() as u16;
-        let mut total = 0.0f32;
-        for ch in text.chars() {
-            let gid = self.inner.data.cmap.lookup(ch, num_glyphs);
-            let adv = self
-                .inner
-                .data
-                .hmetrics
-                .get(gid as usize)
-                .map_or(0, |m| m.advance_width);
-            total += (adv as f32) * scale;
-        }
-        total
+        text.chars()
+            .map(|ch| self.glyph_advance(ch, font_size_px))
+            .sum()
     }
 
     /// Rasterizes `glyph_id` at `font_size_px` using deterministic 8x8 supersampling,
@@ -219,6 +311,22 @@ impl Font {
         glyph_id: u16,
         font_size_px: f32,
     ) -> Result<RasterizedGlyph, LumenError> {
+        self.primary().rasterize(glyph_id, font_size_px)
+    }
+
+    /// Resolves `ch` to its glyph ID and rasterizes it at `font_size_px`.
+    pub fn rasterize_char(
+        &self,
+        ch: char,
+        font_size_px: f32,
+    ) -> Result<RasterizedGlyph, LumenError> {
+        let (link, glyph_id) = self.pick(ch);
+        link.rasterize(glyph_id, font_size_px)
+    }
+}
+
+impl FontLink {
+    fn rasterize(&self, glyph_id: u16, font_size_px: f32) -> Result<RasterizedGlyph, LumenError> {
         if !font_size_px.is_finite() || font_size_px < 0.0 {
             return Err(font_error(
                 "INVALID_FONT_SIZE",
@@ -250,7 +358,12 @@ impl Font {
             });
         }
 
-        let cache_key = (glyph_id, canonical_px_bits(font_size_px));
+        let cache_key = (
+            glyph_id,
+            canonical_px_bits(font_size_px),
+            self.bold,
+            self.oblique,
+        );
         {
             let guard = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cached) = guard.get(cache_key) {
@@ -259,8 +372,13 @@ impl Font {
         }
 
         let scale = font_size_px / (self.inner.data.units_per_em as f32);
-        let advance_x = self.advance_for_glyph(glyph_id, font_size_px);
-        let rasterized = rasterize_contours(&glyph.contours, scale, advance_x, &self.inner.limits)?;
+        let advance_x = self.advance(glyph_id, font_size_px);
+        let slant = if self.oblique { OBLIQUE_SLANT } else { 0.0 };
+        let mut rasterized =
+            rasterize_contours(&glyph.contours, scale, slant, advance_x, &self.inner.limits)?;
+        if self.bold {
+            embolden(&mut rasterized, font_size_px * BOLD_STROKE);
+        }
 
         {
             let mut guard = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -269,145 +387,6 @@ impl Font {
 
         Ok(rasterized)
     }
-
-    /// Resolves `ch` to its glyph ID and rasterizes it at `font_size_px`.
-    pub fn rasterize_char(
-        &self,
-        ch: char,
-        font_size_px: f32,
-    ) -> Result<RasterizedGlyph, LumenError> {
-        let gid = self.glyph_id_for_char(ch);
-        self.rasterize_glyph(gid, font_size_px)
-    }
-
-    fn scale_for(&self, font_size_px: f32) -> f32 {
-        if !font_size_px.is_finite() || font_size_px <= 0.0 {
-            return 0.0;
-        }
-        font_size_px / (self.inner.data.units_per_em as f32)
-    }
-
-    fn advance_for_glyph(&self, glyph_id: u16, font_size_px: f32) -> f32 {
-        let scale = self.scale_for(font_size_px);
-        if scale == 0.0 {
-            return 0.0;
-        }
-        self.inner
-            .data
-            .hmetrics
-            .get(glyph_id as usize)
-            .map_or(0.0, |m| (m.advance_width as f32) * scale)
-    }
-}
-
-/// Thread-safe registry mapping CSS `font-family` names to parsed [`Font`] instances
-/// with a built-in fallback font.
-#[derive(Debug, Clone)]
-pub struct FontRegistry {
-    fallback: Font,
-    families: HashMap<String, Font>,
-}
-
-impl FontRegistry {
-    /// Creates a registry backed by `fallback` when no requested web font matches.
-    #[must_use]
-    pub fn new(fallback: Font) -> Self {
-        Self {
-            fallback,
-            families: HashMap::new(),
-        }
-    }
-
-    /// Registers an already-parsed [`Font`] under `family` (normalized to trimmed ASCII lowercase).
-    pub fn register_font(&mut self, family: &str, font: Font) {
-        let key = normalize_font_family_key(family);
-        if !key.is_empty() {
-            self.families.insert(key, font);
-        }
-    }
-
-    /// Parses and registers a TrueType `.ttf` font payload under `family`, enforcing
-    /// `limits.max_web_fonts` (`LimitKind::WebFonts`) and `limits.max_font_bytes`.
-    pub fn register_ttf_bytes(
-        &mut self,
-        family: &str,
-        bytes: &[u8],
-        limits: &ResourceLimits,
-    ) -> Result<(), LumenError> {
-        let key = normalize_font_family_key(family);
-        if key.is_empty() {
-            return Err(font_error(
-                "INVALID_FONT_FAMILY",
-                "web font family name must not be empty",
-            ));
-        }
-        if !self.families.contains_key(&key) {
-            if let Err(violation) = lumen_limits::check_limit(
-                lumen_limits::LimitKind::WebFonts,
-                self.families.len().saturating_add(1),
-                limits.max_web_fonts,
-            ) {
-                return Err(lumen_error::record(
-                    ErrorTier::Medium,
-                    Subsystem::Font,
-                    violation.kind.as_str(),
-                    violation.to_string(),
-                ));
-            }
-        }
-        let font = Font::from_ttf_bytes(bytes, limits)?;
-        self.families.insert(key, font);
-        Ok(())
-    }
-
-    /// Resolves a CSS `font-family` list (comma-separated, optional quotes) to the first
-    /// registered web font, or returns [`FontRegistry::fallback`] if none match.
-    #[must_use]
-    pub fn resolve(&self, font_family: Option<&str>) -> &Font {
-        let Some(raw) = font_family else {
-            return &self.fallback;
-        };
-        for part in raw.split(',') {
-            let key = normalize_font_family_key(part);
-            if let Some(font) = self.families.get(&key) {
-                return font;
-            }
-        }
-        &self.fallback
-    }
-
-    /// Returns the fallback [`Font`].
-    #[must_use]
-    pub const fn fallback(&self) -> &Font {
-        &self.fallback
-    }
-
-    /// Returns the number of registered custom web font families.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.families.len()
-    }
-
-    /// Returns `true` when no custom web fonts are registered.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.families.is_empty()
-    }
-}
-
-/// Normalizes a single CSS font-family token by trimming whitespace and surrounding quotes and
-/// converting ASCII letters to lowercase.
-#[must_use]
-pub fn normalize_font_family_key(raw: &str) -> String {
-    let t = raw.trim();
-    let unquoted = if t.len() >= 2
-        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
-    {
-        &t[1..t.len() - 1]
-    } else {
-        t
-    };
-    unquoted.trim().to_ascii_lowercase()
 }
 
 fn canonical_px_bits(px: f32) -> u32 {
@@ -1383,11 +1362,13 @@ mod tests {
         assert_eq!(reg.len(), 2);
 
         // Comma-separated quoted font-family resolves case-insensitively.
-        let resolved = reg.resolve(Some("'MissingFont', \"customone\", sans-serif"));
+        let resolved = reg.resolve(&FontRequest::regular(Some(
+            "'MissingFont', \"customone\", sans-serif",
+        )));
         assert_eq!(resolved.units_per_em(), fallback.units_per_em());
 
         // Unknown font falls back cleanly.
-        let fb = reg.resolve(Some("NonExistent"));
+        let fb = reg.resolve(&FontRequest::regular(Some("NonExistent")));
         assert_eq!(fb.units_per_em(), fallback.units_per_em());
 
         // Exceeding max_web_fonts (2 in strict_for_tests) fails closed with WEB_FONTS.

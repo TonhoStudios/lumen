@@ -1070,6 +1070,19 @@ impl Document {
             .collect()
     }
 
+    /// Whether a script is only for browsers without modules (`<script nomodule>`). Most are
+    /// polyfills, which would replace what the engine has.
+    #[must_use]
+    pub fn is_fallback_script(&self, script: NodeId) -> bool {
+        !self.is_module_script(script) && self.get_attribute(script, "nomodule").is_some()
+    }
+
+    #[must_use]
+    pub fn is_module_script(&self, script: NodeId) -> bool {
+        self.get_attribute(script, "type")
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("module"))
+    }
+
     /// Like [`Self::collect_script_sources`], with the `<script>` element of each source, so the
     /// host can expose it as `document.currentScript` while it runs.
     #[must_use]
@@ -1101,7 +1114,7 @@ impl Document {
                         || trimmed.eq_ignore_ascii_case("module")
                 }
             };
-            if !mime_ok {
+            if !mime_ok || self.is_fallback_script(id) {
                 continue;
             }
             if let Some(src) = data

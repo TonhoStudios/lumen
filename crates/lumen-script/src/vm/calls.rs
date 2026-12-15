@@ -158,6 +158,7 @@ impl ScriptContext {
                                 ScriptValue::Object(_)
                                     | ScriptValue::ObjectRef(_)
                                     | ScriptValue::Array(_)
+                                    | ScriptValue::Binary(_)
                                     | ScriptValue::Function(_)
                             )
                         };
@@ -352,17 +353,21 @@ impl ScriptContext {
                             event_state,
                         )
                         .map(|(value, _)| value),
-                    HostBuiltin::CollectionMethod(name) => self
-                        .call_method(
+                    HostBuiltin::CollectionMethod(name) => {
+                        let receiver = this_val.unwrap_or(ScriptValue::Undefined);
+                        self.calling_native = matches!(receiver, ScriptValue::Object(_));
+                        let result = self.call_method(
                             doc,
-                            this_val.unwrap_or(ScriptValue::Undefined),
+                            receiver,
                             name,
                             args,
                             fuel,
                             next_depth,
                             event_state,
-                        )
-                        .map(|(value, _)| value),
+                        );
+                        self.calling_native = false;
+                        result.map(|(value, _)| value)
+                    }
                     HostBuiltin::StringStaticMethod(name) => self
                         .call_method(
                             doc,
@@ -760,6 +765,7 @@ impl ScriptContext {
                             | ScriptValue::ObjectRef(_)
                             | ScriptValue::Function(_)
                             | ScriptValue::Array(_)
+                            | ScriptValue::Binary(_)
                             | ScriptValue::Element(_)),
                         ) => Ok(v.clone()),
                         _ => Ok(self.alloc_plain_object(Vec::new())?),
@@ -856,10 +862,6 @@ impl ScriptContext {
                         ScriptValue::String("noop_observer".to_string()),
                     )])),
                     HostBuiltin::MessageChannel => Ok(self.construct_message_channel()?),
-                    HostBuiltin::DomParser => Ok(ScriptValue::Object(vec![(
-                        "__lumen_kind".to_string(),
-                        ScriptValue::String("dom_parser".to_string()),
-                    )])),
                     HostBuiltin::TextEncoder => Ok(ScriptValue::Object(vec![
                         (
                             "__lumen_kind".to_string(),
@@ -870,30 +872,64 @@ impl ScriptContext {
                             ScriptValue::String("utf-8".to_string()),
                         ),
                     ])),
-                    HostBuiltin::TextDecoder => Ok(ScriptValue::Object(vec![
-                        (
-                            "__lumen_kind".to_string(),
-                            ScriptValue::String("text_decoder".to_string()),
-                        ),
-                        (
-                            "encoding".to_string(),
-                            ScriptValue::String(
-                                args.first()
-                                    .map(ScriptValue::to_js_string)
-                                    .unwrap_or_else(|| "utf-8".to_string()),
+                    HostBuiltin::TextDecoder => {
+                        let label = match args.first() {
+                            None | Some(ScriptValue::Undefined) => "utf-8".to_string(),
+                            Some(label) => label.to_js_string(),
+                        };
+                        let Some(encoding) = encoding::text_encoding(&label) else {
+                            return Err(EvalAbort::Lumen(record(
+                                ErrorTier::Medium,
+                                Subsystem::Script,
+                                "SCRIPT_RANGE_ERROR",
+                                format!(
+                                    "The encoding label provided ('{}') is invalid",
+                                    truncate_chars(&label, 64)
+                                ),
+                            )));
+                        };
+                        let mut fields = vec![
+                            (
+                                "__lumen_kind".to_string(),
+                                ScriptValue::String("text_decoder".to_string()),
                             ),
-                        ),
-                    ])),
-                    HostBuiltin::ArrayBuffer => {
-                        let byte_len = args
-                            .first()
-                            .map_or(0usize, |v| v.to_number().max(0.0) as usize)
-                            .min(65_536);
-                        Ok(ScriptValue::Object(vec![(
-                            "byteLength".to_string(),
-                            ScriptValue::Number(byte_len as f64),
-                        )]))
+                            (
+                                "encoding".to_string(),
+                                ScriptValue::String(encoding.to_string()),
+                            ),
+                        ];
+                        for name in ["fatal", "ignoreBOM"] {
+                            let given = match args.get(1) {
+                                Some(options) => {
+                                    self.get_member_value(doc, options, name)?.is_truthy()
+                                }
+                                None => false,
+                            };
+                            fields.push((name.to_string(), ScriptValue::Bool(given)));
+                        }
+                        Ok(ScriptValue::Object(fields))
                     }
+                    HostBuiltin::Binary(kind) => {
+                        self.construct_binary(doc, kind, &args, fuel, next_depth, event_state)
+                    }
+                    HostBuiltin::TypedArrayBase => Err(EvalAbort::Lumen(record(
+                        ErrorTier::Medium,
+                        Subsystem::Script,
+                        "SCRIPT_TYPE_ERROR",
+                        "Abstract class TypedArray not directly constructable",
+                    ))),
+                    HostBuiltin::BinaryMethod(name) => self.call_binary_native(
+                        doc,
+                        &this_val.unwrap_or(ScriptValue::Undefined),
+                        name,
+                        args,
+                        fuel,
+                        next_depth,
+                        event_state,
+                    ),
+                    HostBuiltin::IsBinaryView => Ok(ScriptValue::Bool(
+                        args.first().is_some_and(|value| self.is_binary_view(value)),
+                    )),
                     HostBuiltin::ObjHasOwnProperty | HostBuiltin::ObjPropertyIsEnumerable => {
                         let key = args
                             .first()
@@ -935,6 +971,9 @@ impl ScriptContext {
                                     array_has_key(&items.items(), &key)
                                         || items.named_property(&key).is_some()
                                 }
+                                Some(ScriptValue::Binary(value)) => {
+                                    Self::binary_has_own(value, &key)
+                                }
                                 Some(ScriptValue::Function(id)) => self.function_has_own(*id, &key),
                                 _ => false,
                             };
@@ -966,6 +1005,7 @@ impl ScriptContext {
                             ScriptValue::Object(_)
                                 | ScriptValue::ObjectRef(_)
                                 | ScriptValue::Array(_)
+                                | ScriptValue::Binary(_)
                                 | ScriptValue::Function(_)
                                 | ScriptValue::Element(_)
                         );
@@ -1002,23 +1042,6 @@ impl ScriptContext {
                         };
                         Ok(ScriptValue::String(format!("[object {name}]")))
                     }
-                    HostBuiltin::TypedArray(bits) => {
-                        let items = match args.first() {
-                            Some(ScriptValue::Number(n)) => {
-                                let len = (n.max(0.0) as usize).min(65_536);
-                                vec![ScriptValue::Number(0.0); len]
-                            }
-                            Some(ScriptValue::Array(arr)) => arr.snapshot(),
-                            _ => Vec::new(),
-                        };
-                        self.charge_array_bytes(&items)?;
-                        let arr: crate::array::JsArray = items.into();
-                        arr.set_named_property(
-                            crate::vm::random::TYPED_ARRAY_BITS_KEY,
-                            ScriptValue::Number(f64::from(bits)),
-                        );
-                        Ok(ScriptValue::Array(arr))
-                    }
                     HostBuiltin::CryptoGetRandomValues => {
                         crate::vm::random::get_random_values(args.first())
                     }
@@ -1045,7 +1068,7 @@ impl ScriptContext {
                     HostBuiltin::CryptoRandomUuid => {
                         Ok(ScriptValue::String(crate::vm::random::random_uuid()))
                     }
-                    HostBuiltin::BigInt => crate::vm::random::approximate_bigint(args.first()),
+                    HostBuiltin::BigInt => self.make_bigint(args.first()),
                 };
             }
             CallableFn::Class(def) => {
@@ -1136,6 +1159,7 @@ impl ScriptContext {
                 scopes,
                 fn_super_class,
                 origin,
+                None,
                 fuel,
                 next_depth,
                 event_state,

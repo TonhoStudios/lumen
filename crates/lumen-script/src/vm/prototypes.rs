@@ -79,13 +79,52 @@ impl ScriptContext {
     /// The same for names scripts stored, which come before the native member they replace.
     pub(super) fn patched_class_member(
         &self,
+        doc: &Document,
         pairs: &[(String, ScriptValue)],
         prop: &str,
     ) -> Option<ScriptValue> {
-        if prop == "constructor" || pairs.iter().any(|(name, _)| name == prop) {
+        if prop == "constructor" {
             return None;
         }
+        // The only object of its class keeps what scripts store on it with the class.
+        let single = self.single_object_class(pairs).is_some();
+        if !single && pairs.iter().any(|(name, _)| name == prop) {
+            return None;
+        }
+        if host_object_tag(pairs) == Some("document") && !crate::dom_api::is_inert_document(pairs) {
+            if let Some(own) = self.document_own_property(doc, prop) {
+                return Some(own);
+            }
+        }
+        if host_object_tag(pairs) == Some("window") {
+            if let Some(global) = self.replaced_global(prop) {
+                return Some(global);
+            }
+        }
         self.host_class_member(pairs, prop)
+    }
+
+    /// The class of a host object that is the only one of its kind (`history`,
+    /// `performance`). Such objects are held by value, so the class keeps their properties.
+    pub(crate) fn single_object_class(&self, pairs: &[(String, ScriptValue)]) -> Option<usize> {
+        matches!(
+            host_object_tag(pairs),
+            Some("history" | "location" | "performance" | "custom_elements")
+        )
+        .then(|| self.host_class(pairs))
+        .flatten()
+    }
+
+    /// The global variable `name` when a script set it. Built-in functions are left to the
+    /// native member of `window` with their name.
+    fn replaced_global(&self, name: &str) -> Option<ScriptValue> {
+        if crate::dom_api::is_protected_window_prop(name) {
+            return None;
+        }
+        let value = self.scopes.first()?.get(name)?;
+        let built_in = matches!(&value, ScriptValue::Function(id)
+            if matches!(self.functions.get(*id), Some(CallableFn::Host(_))));
+        (!built_in).then_some(value)
     }
 
     /// The interface (or upgraded custom element class) a node is an instance of.
@@ -334,14 +373,7 @@ impl ScriptContext {
                 if fn_id == Some(self.host_fns.object) {
                     ScriptValue::Null
                 } else {
-                    let parent = fn_id.and_then(|id| {
-                        self.fn_prototype_parents.get(&id).copied().or_else(|| {
-                            match self.functions.get(id) {
-                                Some(CallableFn::Class(def)) => def.super_class,
-                                _ => None,
-                            }
-                        })
-                    });
+                    let parent = fn_id.and_then(|id| self.prototype_parent(id));
                     make_fn_prototype_object(parent.unwrap_or(self.host_fns.object))
                 }
             }
@@ -350,9 +382,10 @@ impl ScriptContext {
                     .and_then(|id| self.instances.get(id))
                     .map_or_else(
                         || make_fn_prototype_object(self.host_fns.object),
-                        |inst| self.fn_prototype_value(inst.class_fn_id),
+                        |inst| self.table_prototype_value(inst.class_fn_id),
                     )
             }
+            Some(ScriptValue::Binary(value)) => self.binary_prototype(value),
             Some(ScriptValue::Array(_)) => make_fn_prototype_object(self.host_fns.array),
             Some(ScriptValue::Object(pairs))
                 if matches!(
@@ -404,6 +437,7 @@ impl ScriptContext {
             ScriptValue::Element(node) => {
                 self.set_node_prototype(*node, proto)?;
             }
+            ScriptValue::Binary(value) => self.set_binary_prototype(value, proto)?,
             ScriptValue::Function(child) => match proto {
                 ScriptValue::Function(parent) if parent != child => {
                     self.alloc_heap(16)?;
@@ -527,9 +561,41 @@ impl ScriptContext {
             if let Some(value) = self.function_property(cur, key) {
                 return Some(StaticMember::Value(value.clone()));
             }
+            if let Some(value) = self.inherited_native_static(cur, key) {
+                return Some(StaticMember::Value(value));
+            }
             cur = self.function_parent(cur).filter(|&parent| parent != cur)?;
         }
         None
+    }
+
+    /// A static method classes inherit from the built-in constructor `id` (`class List extends
+    /// Array {}`, `List.from`). The prelude keeps the ones that make instances of the class
+    /// they are called on in `__lib_statics`.
+    fn inherited_native_static(&self, id: usize, key: &str) -> Option<ScriptValue> {
+        if !matches!(self.functions.get(id), Some(CallableFn::Host(_))) {
+            return None;
+        }
+        if let Some(ScriptValue::ObjectRef(statics)) = self.function_property(id, "__lib_statics") {
+            let members = self.plain_objects.get(*statics)?;
+            if let Some((_, value)) = members.iter().find(|(name, _)| name == key) {
+                return Some(value.clone());
+            }
+        }
+        let natives = if id == self.host_fns.array {
+            &self.array_static_methods
+        } else if id == self.host_fns.promise {
+            &self.promise_statics
+        } else if id == self.host_fns.date {
+            &self.date_statics
+        } else if id == self.host_fns.number {
+            &self.number_methods
+        } else if id == self.host_fns.object {
+            &self.object_methods
+        } else {
+            return None;
+        };
+        natives.get(key).copied().map(ScriptValue::Function)
     }
 
     /// The static setter that a write of `key` on function `id` runs: its own or one inherited
@@ -570,9 +636,7 @@ impl ScriptContext {
     pub(crate) fn function_text(&self, id: usize) -> String {
         let name = self.function_name(id);
         match self.functions.get(id) {
-            Some(CallableFn::User { origin, .. })
-                if origin.script == prelude::PRELUDE_SCRIPT =>
-            {
+            Some(CallableFn::User { origin, .. }) if origin.script == prelude::PRELUDE_SCRIPT => {
                 format!("function {name}() {{ [native code] }}")
             }
             Some(CallableFn::User { node, .. }) => {
@@ -653,6 +717,74 @@ impl ScriptContext {
             .map(|(_, value)| value)
     }
 
+    /// Links `F.prototype = value` as a value when the tables of `F` cannot hold it: see
+    /// `linked_prototypes`. Returns whether the tables must stay as they are, for the
+    /// instances that `F` already made.
+    fn link_prototype(&mut self, id: usize, value: &ScriptValue) -> Result<bool, LumenError> {
+        self.linked_prototypes.remove(&id);
+        if !matches!(self.functions.get(id), Some(CallableFn::User { .. })) {
+            return Ok(false);
+        }
+        let made_instances = self.constructed.contains(&id);
+        let link = match value {
+            ScriptValue::Object(pairs) => host_object_tag(pairs) == Some("instance"),
+            ScriptValue::ObjectRef(object) => {
+                made_instances && self.fn_prototype_objects.get(&id) != Some(object)
+            }
+            ScriptValue::Array(_) => true,
+            _ => false,
+        };
+        if link {
+            self.alloc_heap(32)?;
+            self.linked_prototypes.insert(id, value.clone());
+        }
+        Ok(link && made_instances)
+    }
+
+    /// The object `new F` starts with when the prototype of `F` is linked as a value.
+    pub(super) fn linked_instance(
+        &mut self,
+        fn_id: usize,
+    ) -> Result<Option<ScriptValue>, EvalAbort> {
+        match self.linked_prototypes.get(&fn_id).cloned() {
+            Some(proto) => self.create_with_prototype(&proto).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether `fid.prototype` is on the prototype chain of `value`, link by link.
+    pub(super) fn prototype_chain_has(
+        &self,
+        doc: &Document,
+        value: &ScriptValue,
+        fid: usize,
+    ) -> bool {
+        if !matches!(value, ScriptValue::Object(_) | ScriptValue::ObjectRef(_)) {
+            return false;
+        }
+        // The prototype object of a function has two forms: its tag, and the object a script
+        // assigned.
+        let canonical = |proto: ScriptValue| match &proto {
+            ScriptValue::Object(pairs) if host_object_tag(pairs) == Some("fn_prototype") => {
+                host_usize_field(pairs, "__lumen_fn_id")
+                    .map_or(proto.clone(), |owner| self.table_prototype_value(owner))
+            }
+            _ => proto,
+        };
+        let wanted = canonical(self.fn_prototype_value(fid));
+        let mut current = value.clone();
+        for _ in 0..64 {
+            current = canonical(self.prototype_of(doc, &current));
+            if matches!(current, ScriptValue::Null) {
+                return false;
+            }
+            if strict_eq(&current, &wanted) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(super) fn set_function_property(
         &mut self,
         id: usize,
@@ -660,6 +792,9 @@ impl ScriptContext {
         value: ScriptValue,
     ) -> Result<(), LumenError> {
         if key == "prototype" {
+            if self.link_prototype(id, &value)? {
+                return Ok(());
+            }
             if let ScriptValue::ObjectRef(obj_id) = value {
                 let parent_fn_id = self
                     .plain_objects
@@ -766,6 +901,14 @@ impl ScriptContext {
     }
 
     pub(crate) fn fn_prototype_value(&self, fn_id: usize) -> ScriptValue {
+        match self.linked_prototypes.get(&fn_id) {
+            Some(linked) => linked.clone(),
+            None => self.table_prototype_value(fn_id),
+        }
+    }
+
+    /// The prototype of the instances that keep `fn_id` as their class.
+    fn table_prototype_value(&self, fn_id: usize) -> ScriptValue {
         let owner = self.prototype_owner(fn_id);
         if let Some(&obj_id) = self.fn_prototype_objects.get(&owner) {
             ScriptValue::ObjectRef(obj_id)
@@ -779,6 +922,11 @@ impl ScriptContext {
         fn_id: usize,
         prop: &str,
     ) -> Option<ScriptValue> {
+        self.raw_class_property(fn_id, prop, 0)
+    }
+
+    /// `nested` counts the objects between functions that led here, which bounds the recursion.
+    fn raw_class_property(&self, fn_id: usize, prop: &str, nested: usize) -> Option<ScriptValue> {
         let mut cur = self.prototype_owner(fn_id);
         for _ in 0..=self.limits.max_script_call_depth {
             if let Some(&obj_id) = self.fn_prototype_objects.get(&cur) {
@@ -789,6 +937,10 @@ impl ScriptContext {
                         .map(|(_, v)| v.clone())
                 }) {
                     return Some(val);
+                }
+                // `Sub.prototype = Object.create(object)`: the chain goes on through the object.
+                if let Some(link) = self.object_prototypes.get(&obj_id) {
+                    return self.raw_property_through(link, prop, nested + 1);
                 }
             }
             if let Some(val) = self.fn_prototypes.get(&cur).and_then(|entries| {
@@ -820,6 +972,45 @@ impl ScriptContext {
                 break;
             }
             cur = parent;
+        }
+        None
+    }
+
+    /// `prop` as script data on `start` or on an object of its prototype chain.
+    fn raw_property_through(
+        &self,
+        start: &ScriptValue,
+        prop: &str,
+        nested: usize,
+    ) -> Option<ScriptValue> {
+        let mut current = start;
+        for _ in 0..64 {
+            let own = match current {
+                ScriptValue::Object(pairs) if host_object_tag(pairs) == Some("instance") => {
+                    host_usize_field(pairs, "__lumen_instance_id")
+                        .and_then(|id| self.instances.get(id))
+                        .map(|instance| instance.fields.as_slice())
+                }
+                ScriptValue::ObjectRef(id) => self.plain_objects.get(*id).map(Vec::as_slice),
+                ScriptValue::Object(pairs) => Some(pairs.as_slice()),
+                _ => None,
+            };
+            if let Some((_, value)) =
+                own.and_then(|pairs| pairs.iter().find(|(name, _)| name == prop))
+            {
+                return Some(value.clone());
+            }
+            let link = match current {
+                ScriptValue::ObjectRef(id) => self.object_prototypes.get(id),
+                _ => None,
+            };
+            let Some(next) = link else {
+                return self
+                    .object_class(current)
+                    .filter(|_| nested < 64)
+                    .and_then(|class| self.raw_class_property(class, prop, nested));
+            };
+            current = next;
         }
         None
     }
@@ -879,6 +1070,9 @@ impl ScriptContext {
                 return native;
             }
         }
+        if let Some(native) = self.binary_class_method(fn_id, prop) {
+            return native;
+        }
         if fn_id == self.host_fns.string {
             if let Some(native) = self
                 .string_methods
@@ -914,6 +1108,9 @@ impl ScriptContext {
             if let Some(native) = self.collection_method(prop, fn_id == self.host_fns.set) {
                 return native;
             }
+        }
+        if let Some(native) = self.host_class_method(fn_id, prop) {
+            return native;
         }
         if fn_id == self.host_fns.regexp {
             if let Some(native) = self

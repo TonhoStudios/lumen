@@ -106,6 +106,7 @@ const INTERFACES: &[(&str, Parent)] = &[
     ("Window", Parent::EventTarget),
     ("AbortSignal", Parent::EventTarget),
     ("History", Parent::None),
+    ("DOMImplementation", Parent::None),
     ("CSSStyleSheet", Parent::None),
     ("File", Parent::None),
     ("DOMTokenList", Parent::None),
@@ -123,7 +124,56 @@ const INTERFACES: &[(&str, Parent)] = &[
     ("DOMMatrix", Parent::Listed("DOMMatrixReadOnly")),
     ("SVGGraphicsElement", Parent::Listed("SVGElement")),
     ("SVGSVGElement", Parent::Listed("SVGGraphicsElement")),
-    ("SVGPathElement", Parent::Listed("SVGGraphicsElement")),
+    ("SVGGeometryElement", Parent::Listed("SVGGraphicsElement")),
+    ("SVGGradientElement", Parent::Listed("SVGElement")),
+    (
+        "SVGTextContentElement",
+        Parent::Listed("SVGGraphicsElement"),
+    ),
+    (
+        "SVGTextPositioningElement",
+        Parent::Listed("SVGTextContentElement"),
+    ),
+    ("SVGAElement", Parent::Listed("SVGGraphicsElement")),
+    ("SVGCircleElement", Parent::Listed("SVGGeometryElement")),
+    ("SVGClipPathElement", Parent::Listed("SVGElement")),
+    ("SVGDefsElement", Parent::Listed("SVGGraphicsElement")),
+    ("SVGDescElement", Parent::Listed("SVGElement")),
+    ("SVGEllipseElement", Parent::Listed("SVGGeometryElement")),
+    ("SVGFilterElement", Parent::Listed("SVGElement")),
+    (
+        "SVGForeignObjectElement",
+        Parent::Listed("SVGGraphicsElement"),
+    ),
+    ("SVGGElement", Parent::Listed("SVGGraphicsElement")),
+    ("SVGImageElement", Parent::Listed("SVGGraphicsElement")),
+    ("SVGLineElement", Parent::Listed("SVGGeometryElement")),
+    (
+        "SVGLinearGradientElement",
+        Parent::Listed("SVGGradientElement"),
+    ),
+    ("SVGMarkerElement", Parent::Listed("SVGElement")),
+    ("SVGMaskElement", Parent::Listed("SVGElement")),
+    ("SVGPatternElement", Parent::Listed("SVGElement")),
+    ("SVGPolygonElement", Parent::Listed("SVGGeometryElement")),
+    ("SVGPolylineElement", Parent::Listed("SVGGeometryElement")),
+    (
+        "SVGRadialGradientElement",
+        Parent::Listed("SVGGradientElement"),
+    ),
+    ("SVGRectElement", Parent::Listed("SVGGeometryElement")),
+    ("SVGStopElement", Parent::Listed("SVGElement")),
+    ("SVGSymbolElement", Parent::Listed("SVGGraphicsElement")),
+    (
+        "SVGTSpanElement",
+        Parent::Listed("SVGTextPositioningElement"),
+    ),
+    (
+        "SVGTextElement",
+        Parent::Listed("SVGTextPositioningElement"),
+    ),
+    ("SVGUseElement", Parent::Listed("SVGGraphicsElement")),
+    ("SVGPathElement", Parent::Listed("SVGGeometryElement")),
     (
         "HTMLFormControlsCollection",
         Parent::Listed("HTMLCollection"),
@@ -135,6 +185,10 @@ const INTERFACES: &[(&str, Parent)] = &[
     ("Screen", Parent::EventTarget),
     ("XMLDocument", Parent::None),
     ("ElementInternals", Parent::None),
+    ("Performance", Parent::EventTarget),
+    ("CustomElementRegistry", Parent::None),
+    ("CanvasRenderingContext2D", Parent::None),
+    ("DOMStringMap", Parent::None),
 ];
 
 /// The interface of each HTML element tag that has its own (`<button>` is an
@@ -215,6 +269,51 @@ const TAG_INTERFACES: &[(&str, &str)] = &[
     ("video", "HTMLVideoElement"),
 ];
 
+/// The interface of each SVG element whose tag no HTML element shares, by lowercase tag.
+const SVG_TAG_INTERFACES: &[(&str, &str)] = &[
+    ("animate", "SVGElement"),
+    ("circle", "SVGCircleElement"),
+    ("clippath", "SVGClipPathElement"),
+    ("defs", "SVGDefsElement"),
+    ("desc", "SVGDescElement"),
+    ("ellipse", "SVGEllipseElement"),
+    ("feblend", "SVGElement"),
+    ("fecolormatrix", "SVGElement"),
+    ("fecomposite", "SVGElement"),
+    ("feflood", "SVGElement"),
+    ("fegaussianblur", "SVGElement"),
+    ("femerge", "SVGElement"),
+    ("femergenode", "SVGElement"),
+    ("feoffset", "SVGElement"),
+    ("filter", "SVGFilterElement"),
+    ("foreignobject", "SVGForeignObjectElement"),
+    ("g", "SVGGElement"),
+    ("line", "SVGLineElement"),
+    ("lineargradient", "SVGLinearGradientElement"),
+    ("marker", "SVGMarkerElement"),
+    ("mask", "SVGMaskElement"),
+    ("path", "SVGPathElement"),
+    ("pattern", "SVGPatternElement"),
+    ("polygon", "SVGPolygonElement"),
+    ("polyline", "SVGPolylineElement"),
+    ("radialgradient", "SVGRadialGradientElement"),
+    ("rect", "SVGRectElement"),
+    ("stop", "SVGStopElement"),
+    ("svg", "SVGSVGElement"),
+    ("symbol", "SVGSymbolElement"),
+    ("text", "SVGTextElement"),
+    ("tspan", "SVGTSpanElement"),
+    ("use", "SVGUseElement"),
+];
+
+/// Whether `tag` names an SVG element. Such elements keep the spelling of their tag in
+/// `tagName`, where HTML elements show theirs in uppercase.
+pub(crate) fn is_svg_tag(tag: &str) -> bool {
+    SVG_TAG_INTERFACES
+        .iter()
+        .any(|(svg, _)| svg.eq_ignore_ascii_case(tag))
+}
+
 /// The registered interfaces: their global names, their prototype parents, and which of them
 /// descend from `Node` (their prototypes resolve the native node and element methods).
 pub(super) struct Interfaces {
@@ -268,7 +367,7 @@ pub(super) fn register(
             registered.node_interfaces.insert(id);
         }
     }
-    for &(tag, interface) in TAG_INTERFACES {
+    for &(tag, interface) in TAG_INTERFACES.iter().chain(SVG_TAG_INTERFACES) {
         if let Some(&id) = ids.get(interface) {
             registered.tag_interfaces.insert(tag, id);
         }

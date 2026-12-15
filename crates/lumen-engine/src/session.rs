@@ -6,9 +6,11 @@ mod forms;
 mod text_area;
 use crate::script_thread::with_script_stack;
 use crate::text_edit::Selection;
+use crate::trace;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use lumen_css::{
     apply_keyframes_at_progress, compute_pseudo_styles_with_state, compute_styles_with_state,
@@ -542,6 +544,7 @@ impl NavigatorSession {
             let delta = step.min(total_ms - elapsed);
             elapsed += delta;
 
+            let frame_started = Instant::now();
             let has_pending = self.pending_timer_count() > 0;
             if has_pending {
                 self.ensure_layout_rects_synced();
@@ -566,6 +569,13 @@ impl NavigatorSession {
                 ctx.clear_dom_mutated();
                 (tick_res, mutated)
             };
+
+            trace!(
+                "frame at {elapsed} ms: {:?} callbacks in {:.1} ms (mutated={mutated}, error={})",
+                tick_res.as_ref().ok(),
+                frame_started.elapsed().as_secs_f64() * 1000.0,
+                tick_res.is_err()
+            );
 
             if let Err(err) = tick_res {
                 warnings.push(err);

@@ -99,11 +99,15 @@ impl ScriptContext {
             ScriptValue::Array(array) => {
                 self.array_receiver_method(doc, array, method, args, fuel, call_depth, event_state)
             }
+            ScriptValue::Binary(value) => {
+                self.binary_receiver_method(doc, value, method, args, fuel, call_depth, event_state)
+            }
             ScriptValue::String(s) => {
                 self.string_method(doc, s, method, args, fuel, call_depth, event_state)
             }
             ScriptValue::Number(n) => self.number_method(n, method, args),
             ScriptValue::Bool(b) => self.bool_method(b, method),
+            ScriptValue::BigInt(value) => self.bigint_method(value, method, &args),
             other => Err(EvalAbort::Lumen(record(
                 ErrorTier::Medium,
                 Subsystem::Script,

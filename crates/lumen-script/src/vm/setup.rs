@@ -31,7 +31,40 @@ const HOST_CLASSES: &[(&str, &str)] = &[
     ("custom_elements", "CustomElementRegistry"),
     ("text_encoder", "TextEncoder"),
     ("text_decoder", "TextDecoder"),
-    ("dom_parser", "DOMParser"),
+    ("dom_implementation", "DOMImplementation"),
+];
+
+/// Methods of host classes that scripts can read as functions, to wrap or to call on another
+/// object of the class (`Storage.prototype.setItem.call(...)`).
+const HOST_CLASS_METHODS: &[(&str, &[&str])] = &[
+    ("URL", &["toString"]),
+    (
+        "URLSearchParams",
+        &[
+            "append", "delete", "get", "getAll", "has", "set", "sort", "toString",
+        ],
+    ),
+    (
+        "DOMTokenList",
+        &[
+            "add", "contains", "item", "remove", "replace", "supports", "toggle", "toString",
+        ],
+    ),
+    (
+        "Storage",
+        &["clear", "getItem", "key", "removeItem", "setItem"],
+    ),
+    (
+        "CSSStyleDeclaration",
+        &["getPropertyValue", "removeProperty", "setProperty"],
+    ),
+    (
+        "MutationObserver",
+        &["disconnect", "observe", "takeRecords"],
+    ),
+    ("AbortController", &["abort"]),
+    ("TextEncoder", &["encode"]),
+    ("TextDecoder", &["decode"]),
 ];
 
 impl ScriptContext {
@@ -226,6 +259,17 @@ impl ScriptContext {
             .into_iter()
             .map(|name| (name, reg_host(HostBuiltin::CollectionMethod(name))))
             .collect();
+        let mut class_method_ids: HashMap<&'static str, usize> = HashMap::new();
+        let class_methods: Vec<(&'static str, &'static str, usize)> = HOST_CLASS_METHODS
+            .iter()
+            .flat_map(|(class, names)| names.iter().map(move |name| (*class, *name)))
+            .map(|(class, name)| {
+                let id = *class_method_ids
+                    .entry(name)
+                    .or_insert_with(|| reg_host(HostBuiltin::CollectionMethod(name)));
+                (class, name, id)
+            })
+            .collect();
         let string_methods = [
             "trim",
             "trimStart",
@@ -270,7 +314,13 @@ impl ScriptContext {
         .collect();
         let date_getters = crate::date::GETTERS
             .iter()
-            .map(|&name| (name, reg_host(HostBuiltin::DateGetter(name))))
+            .map(|&name| (name, HostBuiltin::DateGetter(name)))
+            .chain(
+                crate::date::OTHER_METHODS
+                    .iter()
+                    .map(|&name| (name, HostBuiltin::ThisMethod(name))),
+            )
+            .map(|(name, builtin)| (name, reg_host(builtin)))
             .collect();
         let regexp_methods = super::regexp::REGEXP_METHODS
             .into_iter()
@@ -643,10 +693,6 @@ impl ScriptContext {
             ScriptValue::Function(reg_host(HostBuiltin::MessageChannel)),
         );
         globals.insert(
-            "DOMParser".to_string(),
-            ScriptValue::Function(reg_host(HostBuiltin::DomParser)),
-        );
-        globals.insert(
             "TextEncoder".to_string(),
             ScriptValue::Function(reg_host(HostBuiltin::TextEncoder)),
         );
@@ -654,36 +700,11 @@ impl ScriptContext {
             "TextDecoder".to_string(),
             ScriptValue::Function(reg_host(HostBuiltin::TextDecoder)),
         );
-        globals.insert(
-            "ArrayBuffer".to_string(),
-            ScriptValue::Function(reg_host(HostBuiltin::ArrayBuffer)),
-        );
-        globals.insert(
-            "SharedArrayBuffer".to_string(),
-            ScriptValue::Function(reg_host(HostBuiltin::ArrayBuffer)),
-        );
-        globals.insert(
-            "DataView".to_string(),
-            ScriptValue::Function(reg_host(HostBuiltin::NoopObserver)),
-        );
-        for (ta_name, bits) in [
-            ("Uint8Array", 8),
-            ("Uint8ClampedArray", 8),
-            ("Int8Array", 8),
-            ("Uint16Array", 16),
-            ("Int16Array", 16),
-            ("Uint32Array", 32),
-            ("Int32Array", 32),
-            ("Float32Array", 0),
-            ("Float64Array", 0),
-            ("BigInt64Array", 64),
-            ("BigUint64Array", 64),
-        ] {
-            globals.insert(
-                ta_name.to_string(),
-                ScriptValue::Function(reg_host(HostBuiltin::TypedArray(bits))),
-            );
+        let binary_classes = binaries::BinaryClasses::register(&mut reg_host);
+        for (name, id) in binary_classes.globals() {
+            globals.insert(name.to_string(), ScriptValue::Function(id));
         }
+        host_fn_names.extend(binary_classes.names());
         let crypto = ScriptValue::Object(vec![
             (
                 "getRandomValues".to_string(),
@@ -730,6 +751,15 @@ impl ScriptContext {
                 _ => None,
             })
             .collect();
+        let mut host_class_methods: HashMap<usize, HashMap<&'static str, usize>> = HashMap::new();
+        for (class, name, method) in class_methods {
+            if let Some(ScriptValue::Function(id)) = globals.get(class) {
+                host_class_methods
+                    .entry(*id)
+                    .or_default()
+                    .insert(name, method);
+            }
+        }
         Self {
             history_methods,
             limits,
@@ -752,6 +782,8 @@ impl ScriptContext {
             array_methods,
             string_methods,
             collection_methods,
+            host_class_methods,
+            calling_native: false,
             this_methods,
             promise_statics,
             date_getters,
@@ -823,10 +855,14 @@ impl ScriptContext {
             pending_definitions: HashMap::new(),
             host_fn_names,
             tag_classes,
+            function_parents: binary_classes.parents().collect(),
+            binary_classes,
             fn_prototypes: std::iter::once((host_fns.node, node_type_constants()))
                 .chain(error_prototypes)
                 .collect(),
             fn_prototype_objects: HashMap::new(),
+            linked_prototypes: HashMap::new(),
+            constructed: std::collections::HashSet::new(),
             object_prototypes: HashMap::new(),
             fn_prototype_aliases: HashMap::new(),
             fn_prototype_parents: [
@@ -900,11 +936,11 @@ impl ScriptContext {
             ]),
             function_getters: HashMap::new(),
             function_setters: HashMap::new(),
-            function_parents: HashMap::new(),
             accessors_defined: false,
             reported_dom_members: dom_support::ReportedDomMembers::default(),
             virtual_time_ms: 0,
             prelude_loaded: false,
+            prelude_bytes: 0,
             gc: gc::GcState::default(),
             string_cache: std::cell::RefCell::new(StringIndexCache::default()),
         }

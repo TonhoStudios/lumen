@@ -310,7 +310,10 @@ impl ScriptContext {
     }
 
     /// `Object.create(proto)`.
-    fn create_with_prototype(&mut self, proto: &ScriptValue) -> Result<ScriptValue, EvalAbort> {
+    pub(super) fn create_with_prototype(
+        &mut self,
+        proto: &ScriptValue,
+    ) -> Result<ScriptValue, EvalAbort> {
         // Instances of functions name the function; other prototypes are linked below and
         // read through, not copied.
         let class = match proto {
@@ -341,6 +344,7 @@ impl ScriptContext {
                     | ScriptValue::Object(_)
                     | ScriptValue::ObjectRef(_)
                     | ScriptValue::Array(_)
+                    | ScriptValue::Binary(_)
             ) {
                 self.alloc_heap(16)?;
                 self.object_prototypes.insert(*id, proto.clone());

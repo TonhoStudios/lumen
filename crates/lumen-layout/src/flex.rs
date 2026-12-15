@@ -365,7 +365,7 @@ fn collect_flex_sources(
 ) -> (Vec<FlexItemSource>, Vec<NodeId>) {
     let mut sources = Vec::new();
     let mut out_of_flow = Vec::new();
-    for child_id in ctx.doc.flat_children(node_id) {
+    for child_id in ctx.children(node_id) {
         if !budget.try_step() {
             break;
         }

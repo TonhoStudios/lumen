@@ -9,5 +9,8 @@ lumen-limits = { path = "../lumen-limits" }
 lumen-error = { path = "../lumen-error" }
 lumen-dom = { path = "../lumen-dom" }
 
+[dev-dependencies]
+lumen-html = { path = "../lumen-html" }
+
 [lints]
 workspace = true

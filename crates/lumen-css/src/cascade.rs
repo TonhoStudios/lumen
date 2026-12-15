@@ -3,13 +3,14 @@
 //! CSS cascade, specificity, `!important`, unit resolution, shorthands, and inheritance.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use lumen_dom::{Document, NodeId};
 use lumen_error::{ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, LimitKind, LimitViolation, ResourceLimits};
 
 use crate::hints::presentational_hints;
+use crate::layers::LayerRanks;
 use crate::parser::{
     check_css_math_depth, find_matching_paren, parse_animation_direction_list,
     parse_animation_duration_list, parse_animation_iteration_count_list, parse_animation_name_list,
@@ -20,8 +21,10 @@ use crate::parser::{
     record_unknown_property, split_top_level_whitespace, ColorValue, CssLength, ParsedBoxShadow,
     ParsedTextShadow, TransformOp,
 };
+use crate::rule_index::RuleIndex;
 use crate::selectors::{
     CompoundSelector, DomView, InteractionState, PseudoClass, PseudoElement, Selector,
+    SelectorTarget,
 };
 use crate::types::{
     AlignItems, AnimationDirection, AnimationIterationCount, AutoEdges, BoxShadowSpec, BoxSizing,
@@ -32,7 +35,7 @@ use crate::types::{
 };
 use crate::ua::default_ua_stylesheet;
 
-const PROP_COUNT: usize = 63;
+const PROP_COUNT: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum CascadeOrigin {
@@ -47,6 +50,8 @@ enum CascadeOrigin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct Priority {
     origin: CascadeOrigin,
+    /// Rank of the cascade layer (see [`LayerRanks`]).
+    layer: u32,
     specificity: Specificity,
     order: u64,
 }
@@ -90,6 +95,7 @@ enum PropertyId {
     FontSize,
     LineHeight,
     FontWeight,
+    FontStyle,
     TextAlign,
     TextTransform,
     WhiteSpace,
@@ -151,6 +157,8 @@ enum CascadedValue {
     Inherit,
     Initial,
     Display(Display),
+    /// `inline-flex`, `inline-grid`, `inline-table`.
+    InlineDisplay(Display),
     Visibility(Visibility),
     Float(Float),
     Clear(Clear),
@@ -164,6 +172,7 @@ enum CascadedValue {
     FontSizeKeyword(f32),
     FontSizeRelative(f32),
     FontWeight(u16),
+    FontItalic(bool),
     FontWeightRelative(i16),
     Overflow(Overflow),
     ObjectFit(ObjectFit),
@@ -180,7 +189,7 @@ enum CascadedValue {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum LineHeightSpec {
+pub(crate) enum LineHeightSpec {
     Normal,
     Number(f32),
     FixedPx(f32),
@@ -401,6 +410,129 @@ pub(crate) fn compute_styles_view<D: DomView>(
     compute_styles_view_with_state(dom, stylesheets, &InteractionState::default(), limits)
 }
 
+/// What the cascade of one element after another shares: the order of the layers and an index of
+/// the rules, the root font size of `rem` lengths and the limits that were already reported.
+#[derive(Debug, Clone)]
+pub(crate) struct ElementCascade {
+    layers: LayerRanks,
+    /// One index for each author sheet.
+    indexes: Vec<RuleIndex>,
+    sheets_have_custom_props: bool,
+    max_span: u16,
+    root_font_size: f32,
+    grid_limit_logged: bool,
+    custom_prop_limit_logged: bool,
+    var_depth_logged: bool,
+    math_depth_logged: bool,
+    shadow_blur_limit_logged: bool,
+}
+
+impl ElementCascade {
+    pub(crate) fn new(stylesheets: &[Stylesheet], limits: &ResourceLimits) -> Self {
+        Self {
+            layers: LayerRanks::new(stylesheets),
+            indexes: stylesheets.iter().map(RuleIndex::new).collect(),
+            sheets_have_custom_props: stylesheets.iter().any(|s| {
+                s.rules
+                    .iter()
+                    .any(|r| r.declarations.iter().any(|d| d.property.starts_with("--")))
+            }),
+            max_span: limits.max_grid_tracks.clamp(1, u16::MAX as usize) as u16,
+            root_font_size: 16.0,
+            grid_limit_logged: false,
+            custom_prop_limit_logged: false,
+            var_depth_logged: false,
+            math_depth_logged: false,
+            shadow_blur_limit_logged: false,
+        }
+    }
+
+    /// Forgets the root font size of the last document state.
+    pub(crate) const fn reset(&mut self) {
+        self.root_font_size = 16.0;
+    }
+
+    /// The style of the element `node_id`, whose `parent` was computed before it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compute<D: DomView>(
+        &mut self,
+        dom: &D,
+        node_id: D::Id,
+        stylesheets: &[Stylesheet],
+        state: &InteractionState,
+        limits: &ResourceLimits,
+        parent: Option<(&ComputedStyle, LineHeightSpec)>,
+    ) -> Result<(ComputedStyle, LineHeightSpec), LumenError> {
+        let default_parent_style;
+        let (parent_style, parent_lh) = match parent {
+            Some(parent) => parent,
+            None => {
+                default_parent_style = ComputedStyle::default();
+                (&default_parent_style, LineHeightSpec::Normal)
+            }
+        };
+        let inline_decls = match dom.inline_style(node_id) {
+            Some(inline_css) => parse_inline_declarations(inline_css, limits)?,
+            None => Vec::new(),
+        };
+        let hint_decls = presentational_hints(dom, node_id, limits)?;
+        let matched_decls = collect_all_matched_decls(
+            dom,
+            node_id,
+            stylesheets,
+            &self.indexes,
+            &self.layers,
+            state,
+            &hint_decls,
+            &inline_decls,
+        );
+
+        // Shared between a parent and every descendant that declares no custom property of its
+        // own, so a page with thousands of them does not copy the whole set onto every element.
+        let inherited_custom = Arc::clone(&parent_style.custom_properties);
+        let custom_properties = if self.sheets_have_custom_props
+            || !inherited_custom.is_empty()
+            || inline_decls.iter().any(|d| d.property.starts_with("--"))
+        {
+            resolve_node_custom_properties(
+                inherited_custom,
+                &matched_decls,
+                limits,
+                &mut self.custom_prop_limit_logged,
+                &mut self.var_depth_logged,
+            )
+        } else {
+            inherited_custom
+        };
+
+        let winners = resolve_cascade_winners(
+            &matched_decls,
+            &custom_properties,
+            limits,
+            &mut self.var_depth_logged,
+            &mut self.grid_limit_logged,
+            &mut self.math_depth_logged,
+        );
+        let (mut computed, resolved_lh) = resolve_element_style(
+            &winners,
+            parent_style,
+            parent_lh,
+            self.root_font_size,
+            self.max_span,
+            limits,
+            &mut self.shadow_blur_limit_logged,
+        );
+        if dom
+            .tag_name(node_id)
+            .is_some_and(|t| t.eq_ignore_ascii_case("html"))
+        {
+            self.root_font_size = computed.font_size;
+        }
+        computed.custom_properties = custom_properties;
+        Ok((computed, resolved_lh))
+    }
+}
+
 pub(crate) fn compute_styles_view_with_state<D: DomView>(
     dom: &D,
     stylesheets: &[Stylesheet],
@@ -421,25 +553,8 @@ pub(crate) fn compute_styles_view_with_state<D: DomView>(
 
     let mut styles = vec![ComputedStyle::default(); node_count];
     let mut lh_specs = vec![LineHeightSpec::Normal; node_count];
-    // Shared between a parent and every descendant that declares no custom property of its
-    // own, so a page with thousands of them does not copy the whole set onto every element.
-    let no_custom_props: Arc<HashMap<String, String>> = Arc::new(HashMap::new());
-    let mut custom_props_per_node = vec![no_custom_props; node_count];
-
     let order = build_top_down_order(dom, node_count);
-    let ua_sheet = default_ua_stylesheet();
-    let sheets_have_custom_props = stylesheets.iter().any(|s| {
-        s.rules
-            .iter()
-            .any(|r| r.declarations.iter().any(|d| d.property.starts_with("--")))
-    });
-    let mut root_font_size = 16.0_f32;
-    let mut grid_limit_logged = false;
-    let mut custom_prop_limit_logged = false;
-    let mut var_depth_logged = false;
-    let mut math_depth_logged = false;
-    let mut shadow_blur_limit_logged = false;
-    let max_span = limits.max_grid_tracks.clamp(1, u16::MAX as usize) as u16;
+    let mut cascade = ElementCascade::new(stylesheets, limits);
 
     for node_id in order {
         let idx = D::index(node_id);
@@ -455,6 +570,7 @@ pub(crate) fn compute_styles_view_with_state<D: DomView>(
                     let font_size = styles[p_idx].font_size;
                     let line_height = styles[p_idx].line_height;
                     let font_weight = styles[p_idx].font_weight;
+                    let font_italic = styles[p_idx].font_italic;
                     let text_align = styles[p_idx].text_align;
                     let text_transform = styles[p_idx].text_transform;
                     let white_space = styles[p_idx].white_space;
@@ -464,6 +580,7 @@ pub(crate) fn compute_styles_view_with_state<D: DomView>(
                     styles[idx].font_size = font_size;
                     styles[idx].line_height = line_height;
                     styles[idx].font_weight = font_weight;
+                    styles[idx].font_italic = font_italic;
                     styles[idx].text_align = text_align;
                     styles[idx].text_transform = text_transform;
                     styles[idx].white_space = white_space;
@@ -479,80 +596,13 @@ pub(crate) fn compute_styles_view_with_state<D: DomView>(
             continue;
         }
 
-        let default_parent_style;
-        let (parent_idx, parent_style, parent_lh) = match dom.parent(node_id) {
-            Some(pid) if D::index(pid) < node_count => {
-                let p_idx = D::index(pid);
-                (Some(p_idx), &styles[p_idx], lh_specs[p_idx])
-            }
-            _ => {
-                default_parent_style = ComputedStyle::default();
-                (None, &default_parent_style, LineHeightSpec::Normal)
-            }
-        };
-
-        let inline_decls = if let Some(inline_css) = dom.inline_style(node_id) {
-            parse_inline_declarations(inline_css, limits)?
-        } else {
-            Vec::new()
-        };
-
-        let hint_decls = presentational_hints(dom, node_id, limits)?;
-        let mut matched_decls = collect_all_matched_decls(
-            dom,
-            node_id,
-            ua_sheet,
-            stylesheets,
-            state,
-            &hint_decls,
-            &inline_decls,
-        );
-
-        let parent_has_custom =
-            parent_idx.is_some_and(|p_idx| !custom_props_per_node[p_idx].is_empty());
-        let inline_has_custom = inline_decls.iter().any(|d| d.property.starts_with("--"));
-        if sheets_have_custom_props || parent_has_custom || inline_has_custom {
-            let inherited_custom = parent_idx.map_or_else(
-                || Arc::new(HashMap::new()),
-                |p_idx| Arc::clone(&custom_props_per_node[p_idx]),
-            );
-            custom_props_per_node[idx] = resolve_node_custom_properties(
-                inherited_custom,
-                &matched_decls,
-                limits,
-                &mut custom_prop_limit_logged,
-                &mut var_depth_logged,
-            );
-        }
-        let current_custom = &custom_props_per_node[idx];
-
-        let winners = resolve_cascade_winners(
-            &matched_decls,
-            current_custom,
-            limits,
-            &mut var_depth_logged,
-            &mut grid_limit_logged,
-            &mut math_depth_logged,
-        );
-        matched_decls.clear();
-
-        let (computed, resolved_lh) = resolve_element_style(
-            &winners,
-            parent_style,
-            parent_lh,
-            root_font_size,
-            max_span,
-            limits,
-            &mut shadow_blur_limit_logged,
-        );
-
-        if dom
-            .tag_name(node_id)
-            .is_some_and(|t| t.eq_ignore_ascii_case("html"))
-        {
-            root_font_size = computed.font_size;
-        }
-
+        let parent = dom
+            .parent(node_id)
+            .map(D::index)
+            .filter(|&p_idx| p_idx < node_count)
+            .map(|p_idx| (&styles[p_idx], lh_specs[p_idx]));
+        let (computed, resolved_lh) =
+            cascade.compute(dom, node_id, stylesheets, state, limits, parent)?;
         styles[idx] = computed;
         lh_specs[idx] = resolved_lh;
     }
@@ -598,8 +648,13 @@ pub fn compute_pseudo_styles_with_state(
         .and_then(|id| element_styles.get(id.0 as usize))
         .map_or(16.0_f32, |s| s.font_size);
 
+    let layers = LayerRanks::new(stylesheets);
+    let indexes: Vec<RuleIndex> = stylesheets
+        .iter()
+        .map(RuleIndex::for_pseudo_elements)
+        .collect();
     let default_style = ComputedStyle::default();
-    let empty_custom = HashMap::new();
+    let mut custom_prop_limit_logged = false;
     let mut grid_limit_logged = false;
     let mut var_depth_logged = false;
     let mut math_depth_logged = false;
@@ -618,18 +673,26 @@ pub fn compute_pseudo_styles_with_state(
 
         let node_scope = DomView::style_scope(doc, node_id);
         let hosted = DomView::hosted_scope(doc, node_id);
+        let slotting = DomView::slotting_scope(doc, node_id);
+        let candidates: Vec<Vec<usize>> = indexes
+            .iter()
+            .map(|index| index.candidates(doc, node_id))
+            .collect();
+        if candidates.iter().all(Vec::is_empty) {
+            continue;
+        }
         for pe in [PseudoElement::Before, PseudoElement::After] {
             let mut decl_seq = 0_u64;
             let mut matched_decls: Vec<(Priority, &Declaration)> = Vec::new();
-            for sheet in stylesheets {
-                let Some(host_only) = sheet_reach(sheet, node_scope, hosted) else {
+            for (index, sheet) in stylesheets.iter().enumerate() {
+                let Some(target) = sheet_reach(sheet, node_scope, hosted, slotting) else {
                     continue;
                 };
-                for rule in &sheet.rules {
+                for rule in candidates[index].iter().map(|&at| &sheet.rules[at]) {
                     let mut best_spec: Option<Specificity> = None;
                     for sel in &rule.selectors {
                         if sel.pseudo_element == Some(pe)
-                            && sel.targets_host() == host_only
+                            && sel.target() == target
                             && sel.matches_element_ignoring_pseudo_view(doc, node_id, state)
                         {
                             let spec = sel.specificity();
@@ -652,6 +715,7 @@ pub fn compute_pseudo_styles_with_state(
                         matched_decls.push((
                             Priority {
                                 origin,
+                                layer: layers.rank(index, rule.layer, decl.important),
                                 specificity,
                                 order: decl_seq,
                             },
@@ -663,9 +727,16 @@ pub fn compute_pseudo_styles_with_state(
             if matched_decls.is_empty() {
                 continue;
             }
+            let custom_properties = resolve_node_custom_properties(
+                Arc::clone(&parent_style.custom_properties),
+                &matched_decls,
+                limits,
+                &mut custom_prop_limit_logged,
+                &mut var_depth_logged,
+            );
             let winners = resolve_cascade_winners(
                 &matched_decls,
-                &empty_custom,
+                &custom_properties,
                 limits,
                 &mut var_depth_logged,
                 &mut grid_limit_logged,
@@ -697,25 +768,20 @@ fn compound_has_dynamic_pseudo(compound: &CompoundSelector) -> bool {
 }
 
 fn pseudo_has_dynamic_pseudo(pseudo: &PseudoClass) -> bool {
-    match pseudo {
-        PseudoClass::Focus | PseudoClass::Hover | PseudoClass::Active | PseudoClass::Checked => {
-            true
-        }
-        PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Host(list) => {
-            list.iter().any(|sel| {
-                sel.parts
-                    .iter()
-                    .any(|part| compound_has_dynamic_pseudo(&part.compound))
-            })
-        }
-        PseudoClass::FirstChild
-        | PseudoClass::LastChild
-        | PseudoClass::OnlyChild
-        | PseudoClass::Empty
-        | PseudoClass::Disabled
-        | PseudoClass::AnyLink
-        | PseudoClass::NthChild { .. } => false,
-    }
+    matches!(
+        pseudo,
+        PseudoClass::Focus
+            | PseudoClass::FocusWithin
+            | PseudoClass::Hover
+            | PseudoClass::Active
+            | PseudoClass::Checked
+            | PseudoClass::Valid
+            | PseudoClass::Invalid
+    ) || pseudo.inner().iter().any(|sel| {
+        sel.parts
+            .iter()
+            .any(|part| compound_has_dynamic_pseudo(&part.compound))
+    })
 }
 
 fn selector_requires_full_cascade(sel: &Selector) -> bool {
@@ -728,10 +794,10 @@ fn selector_requires_full_cascade(sel: &Selector) -> bool {
     }
     sel.parts.last().is_some_and(|last| {
         last.compound.pseudo_classes.iter().any(|p| match p {
-            PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Host(list) => {
-                list.iter().any(selector_requires_full_cascade)
-            }
-            _ => false,
+            // Their match depends on the state of other elements.
+            PseudoClass::FocusWithin => true,
+            PseudoClass::Has(_) | PseudoClass::Nth(_) => pseudo_has_dynamic_pseudo(p),
+            _ => p.inner().iter().any(selector_requires_full_cascade),
         })
     })
 }
@@ -760,8 +826,7 @@ pub fn recompute_styles_for_state_change(
         return Ok(Vec::new());
     }
 
-    let ua_sheet = default_ua_stylesheet();
-    let requires_full_cascade = std::iter::once(ua_sheet)
+    let requires_full_cascade = std::iter::once(default_ua_stylesheet())
         .chain(stylesheets.iter())
         .any(|sheet| {
             sheet.rules.iter().any(|rule| {
@@ -859,8 +924,8 @@ pub fn recompute_styles_for_state_change(
 
     let mut styles = prev_styles.to_vec();
     let mut lh_specs: Vec<Option<LineHeightSpec>> = vec![None; node_count];
-    let empty_custom: HashMap<String, String> = HashMap::new();
-    let mut root_font_size = doc
+    let mut cascade = ElementCascade::new(stylesheets, limits);
+    cascade.root_font_size = doc
         .descendants(doc.root())
         .into_iter()
         .find(|&id| {
@@ -869,12 +934,6 @@ pub fn recompute_styles_for_state_change(
         })
         .and_then(|id| prev_styles.get(id.0 as usize))
         .map_or(16.0_f32, |s| s.font_size);
-
-    let mut grid_limit_logged = false;
-    let mut var_depth_logged = false;
-    let mut math_depth_logged = false;
-    let mut shadow_blur_limit_logged = false;
-    let max_span = limits.max_grid_tracks.clamp(1, u16::MAX as usize) as u16;
 
     for node_id in dirty_nodes {
         let idx = node_id.0 as usize;
@@ -889,6 +948,7 @@ pub fn recompute_styles_for_state_change(
                     styles[idx].font_size = styles[p_idx].font_size;
                     styles[idx].line_height = styles[p_idx].line_height;
                     styles[idx].font_weight = styles[p_idx].font_weight;
+                    styles[idx].font_italic = styles[p_idx].font_italic;
                     styles[idx].text_align = styles[p_idx].text_align;
                     styles[idx].text_transform = styles[p_idx].text_transform;
                     styles[idx].white_space = styles[p_idx].white_space;
@@ -903,62 +963,17 @@ pub fn recompute_styles_for_state_change(
             continue;
         }
 
-        let default_parent_style;
-        let (parent_style, parent_lh) = match doc.parent(node_id) {
-            Some(pid) if (pid.0 as usize) < node_count => {
-                let p_idx = pid.0 as usize;
-                let plh =
+        let parent = doc
+            .parent(node_id)
+            .map(|parent| parent.0 as usize)
+            .filter(|&p_idx| p_idx < node_count)
+            .map(|p_idx| {
+                let line_height =
                     lh_specs[p_idx].unwrap_or(LineHeightSpec::FixedPx(styles[p_idx].line_height));
-                (&styles[p_idx], plh)
-            }
-            _ => {
-                default_parent_style = ComputedStyle::default();
-                (&default_parent_style, LineHeightSpec::Normal)
-            }
-        };
-
-        let inline_decls = if let Some(inline_css) = doc.inline_style(node_id) {
-            parse_inline_declarations(inline_css, limits)?
-        } else {
-            Vec::new()
-        };
-        if inline_decls.iter().any(|d| d.property.starts_with("--")) {
-            return compute_styles_with_state(doc, stylesheets, new_state, limits);
-        }
-
-        let hint_decls = presentational_hints(doc, node_id, limits)?;
-        let matched_decls = collect_all_matched_decls(
-            doc,
-            node_id,
-            ua_sheet,
-            stylesheets,
-            new_state,
-            &hint_decls,
-            &inline_decls,
-        );
-        let winners = resolve_cascade_winners(
-            &matched_decls,
-            &empty_custom,
-            limits,
-            &mut var_depth_logged,
-            &mut grid_limit_logged,
-            &mut math_depth_logged,
-        );
-        let (computed, resolved_lh) = resolve_element_style(
-            &winners,
-            parent_style,
-            parent_lh,
-            root_font_size,
-            max_span,
-            limits,
-            &mut shadow_blur_limit_logged,
-        );
-        if doc
-            .tag_name(node_id)
-            .is_some_and(|t| t.eq_ignore_ascii_case("html"))
-        {
-            root_font_size = computed.font_size;
-        }
+                (&styles[p_idx], line_height)
+            });
+        let (computed, resolved_lh) =
+            cascade.compute(doc, node_id, stylesheets, new_state, limits, parent)?;
         styles[idx] = computed;
         lh_specs[idx] = Some(resolved_lh);
     }
@@ -969,8 +984,9 @@ pub fn recompute_styles_for_state_change(
 fn collect_all_matched_decls<'a, D: DomView>(
     dom: &D,
     node_id: D::Id,
-    ua_sheet: &'a Stylesheet,
     stylesheets: &'a [Stylesheet],
+    indexes: &[RuleIndex],
+    layers: &LayerRanks,
     state: &InteractionState,
     hint_decls: &'a [Declaration],
     inline_decls: &'a [Declaration],
@@ -980,10 +996,13 @@ fn collect_all_matched_decls<'a, D: DomView>(
     collect_stylesheet_declarations(
         dom,
         node_id,
-        ua_sheet,
+        default_ua_stylesheet(),
+        ua_rule_index(),
         SheetUse {
             is_ua: true,
-            host_only: false,
+            index: usize::MAX,
+            layers,
+            target: SelectorTarget::Tree,
         },
         state,
         &mut decl_seq,
@@ -994,6 +1013,7 @@ fn collect_all_matched_decls<'a, D: DomView>(
         decl_seq += 1;
         let priority = Priority {
             origin: CascadeOrigin::AuthorNormal,
+            layer: LayerRanks::LOWEST,
             specificity: Specificity::ZERO,
             order: decl_seq,
         };
@@ -1001,17 +1021,21 @@ fn collect_all_matched_decls<'a, D: DomView>(
     }
     let node_scope = dom.style_scope(node_id);
     let hosted = dom.hosted_scope(node_id);
-    for sheet in stylesheets {
-        let Some(host_only) = sheet_reach(sheet, node_scope, hosted) else {
+    let slotting = dom.slotting_scope(node_id);
+    for (index, (sheet, rules)) in stylesheets.iter().zip(indexes).enumerate() {
+        let Some(target) = sheet_reach(sheet, node_scope, hosted, slotting) else {
             continue;
         };
         collect_stylesheet_declarations(
             dom,
             node_id,
             sheet,
+            rules,
             SheetUse {
                 is_ua: false,
-                host_only,
+                index,
+                layers,
+                target,
             },
             state,
             &mut decl_seq,
@@ -1027,6 +1051,7 @@ fn collect_all_matched_decls<'a, D: DomView>(
         decl_seq += 1;
         let priority = Priority {
             origin,
+            layer: LayerRanks::LOWEST,
             specificity: Specificity::ZERO,
             order: decl_seq,
         };
@@ -1642,17 +1667,20 @@ fn build_top_down_order<D: DomView>(dom: &D, node_count: usize) -> Vec<D::Id> {
 }
 
 /// Whether the rules of `sheet` reach an element in tree `node_scope` (hosting `hosted`):
-/// `Some(false)` when all of them do, `Some(true)` when only its `:host` rules do (the element
-/// hosts the sheet's shadow tree), `None` when none do. Sheets apply only inside their own tree.
+/// sheets apply inside their own tree, except that their `:host` rules reach the element that
+/// hosts the tree and their `::slotted()` rules its light children (`slotting`).
 fn sheet_reach(
     sheet: &Stylesheet,
     node_scope: Option<usize>,
     hosted: Option<usize>,
-) -> Option<bool> {
+    slotting: Option<usize>,
+) -> Option<SelectorTarget> {
     if sheet.scope == node_scope {
-        Some(false)
+        Some(SelectorTarget::Tree)
     } else if sheet.scope.is_some() && sheet.scope == hosted {
-        Some(true)
+        Some(SelectorTarget::Host)
+    } else if sheet.scope.is_some() && sheet.scope == slotting {
+        Some(SelectorTarget::Slotted)
     } else {
         None
     }
@@ -1660,18 +1688,26 @@ fn sheet_reach(
 
 /// How the rules of one sheet are matched against an element.
 #[derive(Clone, Copy)]
-struct SheetUse {
+struct SheetUse<'a> {
     is_ua: bool,
-    /// Only `:host` selectors apply (the element is the host of the sheet's shadow tree);
-    /// otherwise those selectors are skipped, since they never pick an element of the tree.
-    host_only: bool,
+    /// The position of the sheet among the author sheets, which `layers` ranks.
+    index: usize,
+    layers: &'a LayerRanks,
+    /// The selectors that apply: the others pick elements of another tree.
+    target: SelectorTarget,
+}
+
+fn ua_rule_index() -> &'static RuleIndex {
+    static INDEX: OnceLock<RuleIndex> = OnceLock::new();
+    INDEX.get_or_init(|| RuleIndex::new(default_ua_stylesheet()))
 }
 
 fn collect_stylesheet_declarations<'a, D: DomView>(
     dom: &D,
     node_id: D::Id,
     stylesheet: &'a Stylesheet,
-    usage: SheetUse,
+    index: &RuleIndex,
+    usage: SheetUse<'_>,
     state: &InteractionState,
     decl_seq: &mut u64,
     out: &mut Vec<(Priority, &'a Declaration)>,
@@ -1682,12 +1718,11 @@ fn collect_stylesheet_declarations<'a, D: DomView>(
         (CascadeOrigin::AuthorNormal, CascadeOrigin::AuthorImportant)
     };
 
-    for rule in &stylesheet.rules {
+    for position in index.candidates(dom, node_id) {
+        let rule = &stylesheet.rules[position];
         let mut best_spec: Option<Specificity> = None;
         for sel in &rule.selectors {
-            if sel.targets_host() == usage.host_only
-                && sel.matches_view_with_state(dom, node_id, state)
-            {
+            if sel.target() == usage.target && sel.matches_view_with_state(dom, node_id, state) {
                 let spec = sel.specificity();
                 best_spec = Some(match best_spec {
                     Some(prev) if prev >= spec => prev,
@@ -1709,6 +1744,7 @@ fn collect_stylesheet_declarations<'a, D: DomView>(
             *decl_seq += 1;
             let priority = Priority {
                 origin,
+                layer: usage.layers.rank(usage.index, rule.layer, decl.important),
                 specificity,
                 order: *decl_seq,
             };
@@ -1960,6 +1996,7 @@ fn resolve_element_style(
         color: parent.color,
         font_size: parent.font_size,
         font_weight: parent.font_weight,
+        font_italic: parent.font_italic,
         text_align: parent.text_align,
         text_transform: parent.text_transform,
         white_space: parent.white_space,
@@ -2020,6 +2057,12 @@ fn resolve_element_style(
         _ => parent.font_weight,
     };
 
+    style.font_italic = match winners[PropertyId::FontStyle as usize] {
+        Some((_, CascadedValue::Initial)) => default.font_italic,
+        Some((_, CascadedValue::FontItalic(italic))) => italic,
+        _ => parent.font_italic,
+    };
+
     style.text_align = match winners[PropertyId::TextAlign as usize] {
         Some((_, CascadedValue::Inherit)) => parent.text_align,
         Some((_, CascadedValue::Initial)) => default.text_align,
@@ -2048,8 +2091,13 @@ fn resolve_element_style(
     style.display = match winners[PropertyId::Display as usize] {
         Some((_, CascadedValue::Inherit)) => parent.display,
         Some((_, CascadedValue::Initial)) => default.display,
-        Some((_, CascadedValue::Display(v))) => v,
+        Some((_, CascadedValue::Display(v) | CascadedValue::InlineDisplay(v))) => v,
         _ => default.display,
+    };
+    style.display_inline = match winners[PropertyId::Display as usize] {
+        Some((_, CascadedValue::InlineDisplay(_))) => true,
+        Some((_, CascadedValue::Inherit)) => parent.display_inline,
+        _ => false,
     };
 
     style.box_sizing = match winners[PropertyId::BoxSizing as usize] {
@@ -3006,9 +3054,26 @@ fn apply_declaration(
                 "table-row" => Some(Display::TableRow),
                 "table-cell" => Some(Display::TableCell),
                 "none" => Some(Display::None),
+                "contents" => Some(Display::Contents),
+                // Lumen draws no list markers; the other values differ from `block` only there.
+                "flow-root" | "list-item" | "-webkit-box" => Some(Display::Block),
+                "-webkit-flex" => Some(Display::Flex),
                 _ => None,
             };
-            if let Some(d) = parsed {
+            let inline = match lower.as_str() {
+                "inline-flex" | "-webkit-inline-flex" => Some(Display::Flex),
+                "inline-grid" => Some(Display::Grid),
+                "inline-table" => Some(Display::Table),
+                _ => None,
+            };
+            if let Some(d) = inline {
+                set_winner(
+                    winners,
+                    PropertyId::Display,
+                    priority,
+                    CascadedValue::InlineDisplay(d),
+                );
+            } else if let Some(d) = parsed {
                 set_winner(
                     winners,
                     PropertyId::Display,
@@ -3391,6 +3456,18 @@ fn apply_declaration(
         "font-size" => apply_font_size(val, &lower, priority, winners),
         "line-height" => apply_line_height(val, &lower, priority, winners),
         "font-weight" => apply_font_weight(&lower, priority, winners),
+        "font-style" => {
+            if let Some(italic) = parse_font_style(&lower) {
+                let value = CascadedValue::FontItalic(italic);
+                set_winner(winners, PropertyId::FontStyle, priority, value);
+            }
+        }
+        "font" => {
+            if let Some(family) = apply_font_shorthand(val, priority, winners) {
+                let family = FontFamilyValue::Family(family.to_owned());
+                set_slot_winner(&mut cascade_winners.font_family, priority, family);
+            }
+        }
         "text-align" => {
             let parsed = match lower.as_str() {
                 "left" | "start" => Some(TextAlign::Left),
@@ -3896,6 +3973,8 @@ fn is_inherited_property(prop: &str) -> bool {
             | "font-size"
             | "line-height"
             | "font-weight"
+            | "font-style"
+            | "font"
             | "font-family"
             | "text-align"
             | "text-shadow"
@@ -4077,6 +4156,23 @@ fn apply_keyword_to_property(
         "font-size" => set_winner(winners, PropertyId::FontSize, priority, kw),
         "line-height" => set_winner(winners, PropertyId::LineHeight, priority, kw),
         "font-weight" => set_winner(winners, PropertyId::FontWeight, priority, kw),
+        "font-style" => set_winner(winners, PropertyId::FontStyle, priority, kw),
+        "font" => {
+            for property in [
+                PropertyId::FontStyle,
+                PropertyId::FontWeight,
+                PropertyId::FontSize,
+                PropertyId::LineHeight,
+            ] {
+                set_winner(winners, property, priority, kw);
+            }
+            let family = if matches!(kw, CascadedValue::Inherit) {
+                FontFamilyValue::Inherit
+            } else {
+                FontFamilyValue::Initial
+            };
+            set_slot_winner(&mut cascade_winners.font_family, priority, family);
+        }
         "text-align" => set_winner(winners, PropertyId::TextAlign, priority, kw),
         "text-transform" => set_winner(winners, PropertyId::TextTransform, priority, kw),
         "white-space" | "white-space-collapse" | "text-wrap-mode" => {
@@ -4831,7 +4927,13 @@ fn apply_background_shorthand(val: &str, priority: Priority, cascade_winners: &m
 }
 
 fn apply_font_size(val: &str, lower: &str, priority: Priority, winners: &mut Winners) {
-    let kw = match lower {
+    if let Some(value) = font_size_value(val, lower) {
+        set_winner(winners, PropertyId::FontSize, priority, value);
+    }
+}
+
+fn font_size_value(val: &str, lower: &str) -> Option<CascadedValue> {
+    let keyword = match lower {
         "xx-small" => Some(CascadedValue::FontSizeKeyword(9.0)),
         "x-small" => Some(CascadedValue::FontSizeKeyword(10.0)),
         "small" => Some(CascadedValue::FontSizeKeyword(13.0)),
@@ -4843,18 +4945,7 @@ fn apply_font_size(val: &str, lower: &str, priority: Priority, winners: &mut Win
         "larger" => Some(CascadedValue::FontSizeRelative(1.2)),
         _ => None,
     };
-    if let Some(cv) = kw {
-        set_winner(winners, PropertyId::FontSize, priority, cv);
-        return;
-    }
-    if let Some(len) = parse_non_negative_length(val, false) {
-        set_winner(
-            winners,
-            PropertyId::FontSize,
-            priority,
-            CascadedValue::Length(len),
-        );
-    }
+    keyword.or_else(|| parse_non_negative_length(val, false).map(CascadedValue::Length))
 }
 
 fn apply_line_height(val: &str, lower: &str, priority: Priority, winners: &mut Winners) {
@@ -4884,6 +4975,68 @@ fn apply_line_height(val: &str, lower: &str, priority: Priority, winners: &mut W
             CascadedValue::Length(len),
         );
     }
+}
+
+/// Whether a `font-style` value slants text; `None` when it is not one.
+pub(crate) fn parse_font_style(lower: &str) -> Option<bool> {
+    match lower.split_ascii_whitespace().next()? {
+        "normal" => Some(false),
+        "italic" | "oblique" => Some(true),
+        _ => None,
+    }
+}
+
+/// `font: [style || variant || weight || stretch]? size[/line-height]? family`. Everything
+/// left out is reset. Returns the family list; a value of another shape (`font: caption`)
+/// sets nothing.
+fn apply_font_shorthand<'a>(
+    val: &'a str,
+    priority: Priority,
+    winners: &mut Winners,
+) -> Option<&'a str> {
+    let (mut weight, mut italic) = ("normal".to_owned(), false);
+    let mut rest = val.trim();
+    let size = loop {
+        let token = *split_top_level_whitespace(rest).first()?;
+        rest = rest[token.len()..].trim_start();
+        let lower = token.to_ascii_lowercase();
+        match lower.as_str() {
+            "normal" | "small-caps" | "condensed" | "expanded" | "semi-condensed"
+            | "semi-expanded" | "extra-condensed" | "extra-expanded" | "ultra-condensed"
+            | "ultra-expanded" => {}
+            "italic" | "oblique" => italic = true,
+            "bold" | "bolder" | "lighter" => weight = lower,
+            _ if lower.bytes().all(|b| b.is_ascii_digit()) => weight = lower,
+            _ => break token,
+        }
+    };
+    // Spaces may stand around the slash: `12px / 1.5 serif`.
+    let (size, mut line_height) = match size.split_once('/') {
+        Some((size, height)) => (size, Some(height)),
+        None => (size, None),
+    };
+    if line_height.is_none() {
+        if let Some(after) = rest.strip_prefix('/') {
+            rest = after.trim_start();
+            line_height = Some("");
+        }
+    }
+    if line_height == Some("") {
+        let height = *split_top_level_whitespace(rest).first()?;
+        rest = rest[height.len()..].trim_start();
+        line_height = Some(height);
+    }
+    if rest.is_empty() {
+        return None;
+    }
+    let size = font_size_value(size, &size.to_ascii_lowercase())?;
+    set_winner(winners, PropertyId::FontSize, priority, size);
+    let height = line_height.unwrap_or("normal");
+    apply_line_height(height, &height.to_ascii_lowercase(), priority, winners);
+    apply_font_weight(&weight, priority, winners);
+    let style = CascadedValue::FontItalic(italic);
+    set_winner(winners, PropertyId::FontStyle, priority, style);
+    Some(rest)
 }
 
 fn apply_font_weight(lower: &str, priority: Priority, winners: &mut Winners) {

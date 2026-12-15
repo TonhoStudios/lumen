@@ -10,18 +10,15 @@
 //!   level node of a shadow tree is the host. Style inheritance, selector ancestors and
 //!   connectedness follow it.
 //! - The **flat** tree is what gets rendered: a host shows its shadow tree instead of its light
-//!   children, and every `<slot>` in a shadow tree is replaced by the light children assigned
-//!   to it (by their `slot` attribute), or by its own children when none is assigned. Slots
-//!   themselves get no box, like `display: contents`.
+//!   children, and every `<slot>` in a shadow tree holds the light children assigned to it (by
+//!   their `slot` attribute), or its own children when none is assigned. Slots themselves get
+//!   no box by default: they are `display: contents`.
 use lumen_error::{ErrorTier, LumenError, Subsystem};
 
 use super::{Document, NodeId, NodeKind, StylesheetSource};
 
 /// Tag of the node that holds a shadow tree. No stylesheet targets it and it never gets a box.
 pub const SHADOW_ROOT_TAG: &str = "#shadow-root";
-
-/// Bound on nested slot forwarding (a slot assigned to a slot of another shadow tree).
-const MAX_SLOT_FORWARDING: usize = 32;
 
 impl Document {
     /// Attaches a new, empty shadow root to `host` and returns it.
@@ -193,31 +190,29 @@ impl Document {
         if self.shadow_roots.is_empty() {
             return self.children(node);
         }
-        let source = self.shadow_root(node).unwrap_or(node);
-        let mut out = Vec::new();
-        for child in self.children(source) {
-            self.push_flat_node(child, &mut out, 0);
+        if let Some(root) = self.shadow_root(node) {
+            return self.children(root);
         }
-        out
-    }
-
-    /// Appends `node` to `out`, or what replaces it when it is a slot of a shadow tree.
-    fn push_flat_node(&self, node: NodeId, out: &mut Vec<NodeId>, forwarding: usize) {
-        if forwarding < MAX_SLOT_FORWARDING && self.tag_name(node) == Some("slot") {
+        if self.tag_name(node) == Some("slot") {
             if let Some(host) = self.shadow_host(self.tree_root(node)) {
                 let assigned = self.assigned_nodes(host, node);
-                let replacement = if assigned.is_empty() {
-                    self.children(node)
-                } else {
-                    assigned
-                };
-                for item in replacement {
-                    self.push_flat_node(item, out, forwarding + 1);
+                if !assigned.is_empty() {
+                    return assigned;
                 }
-                return;
             }
         }
-        out.push(node);
+        self.children(node)
+    }
+
+    /// The slot that shows `node`, a child of a shadow host.
+    #[must_use]
+    pub fn assigned_slot(&self, node: NodeId) -> Option<NodeId> {
+        let root = self.shadow_root(self.node(node)?.parent?)?;
+        let name = self.get_attribute(node, "slot").unwrap_or("");
+        self.descendants(root).into_iter().find(|&id| {
+            self.tag_name(id) == Some("slot")
+                && self.get_attribute(id, "name").unwrap_or("") == name
+        })
     }
 
     /// The light children of `host` assigned to `slot`: those whose `slot` attribute equals the
@@ -273,14 +268,15 @@ mod tests {
         let header = element(&mut doc, shadow, "header", &[]);
         let title_slot = element(&mut doc, header, "slot", &[("name", "title")]);
         let main = element(&mut doc, shadow, "main", &[]);
-        let _default_slot = element(&mut doc, main, "slot", &[]);
+        let default_slot = element(&mut doc, main, "slot", &[]);
         let footer_slot = element(&mut doc, shadow, "slot", &[("name", "footer")]);
         let fallback = element(&mut doc, footer_slot, "span", &[]);
 
         assert_eq!(doc.children(host), vec![title, body]);
-        assert_eq!(doc.flat_children(host), vec![header, main, fallback]);
-        assert_eq!(doc.flat_children(header), vec![title]);
-        assert_eq!(doc.flat_children(main), vec![body]);
+        assert_eq!(doc.flat_children(host), vec![header, main, footer_slot]);
+        assert_eq!(doc.flat_children(footer_slot), vec![fallback]);
+        assert_eq!(doc.flat_children(title_slot), vec![title]);
+        assert_eq!(doc.flat_children(default_slot), vec![body]);
         assert_eq!(doc.assigned_nodes(host, title_slot), vec![title]);
     }
 

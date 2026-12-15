@@ -11,7 +11,7 @@ use lumen_css::{
 use lumen_display::{BorderRadii, BorderWidths, Color, Rect};
 use lumen_dom::{Document, NodeId, NodeKind};
 use lumen_error::{ErrorTier, Subsystem};
-use lumen_font::{Font, FontRegistry};
+use lumen_font::{Font, FontRegistry, FontRequest};
 use lumen_limits::{check_limit, BudgetCounter, LimitKind, ResourceLimits};
 
 use crate::{BoxGeometry, LayoutBox, LayoutImage, LayoutInteractionState};
@@ -28,10 +28,48 @@ pub(crate) struct LayoutReadCtx<'a> {
     pub state: &'a LayoutInteractionState,
 }
 
+/// The [`Font`] for the family, weight and slope of `style`.
+pub(crate) fn font_for_style(fonts: &FontRegistry, style: &ComputedStyle) -> Font {
+    fonts.resolve(&FontRequest {
+        family: style.font_family.as_deref(),
+        weight: style.font_weight,
+        italic: style.font_italic,
+    })
+}
+
 impl<'a> LayoutReadCtx<'a> {
+    /// The nodes laid out as children of `node_id`: its shadow tree when it hosts one, with each
+    /// element that makes no box (`display: contents`, as slots by default) replaced by what it
+    /// holds.
+    pub fn children(&self, node_id: NodeId) -> Vec<NodeId> {
+        let children = self.doc.flat_children(node_id);
+        if !children.iter().any(|child| self.makes_no_box(*child)) {
+            return children;
+        }
+        let mut out = Vec::new();
+        let mut open: Vec<NodeId> = children.into_iter().rev().collect();
+        // Each node is in the flat tree once.
+        for _ in 0..self.doc.node_count() {
+            let Some(child) = open.pop() else {
+                break;
+            };
+            if self.makes_no_box(child) {
+                open.extend(self.doc.flat_children(child).into_iter().rev());
+            } else {
+                out.push(child);
+            }
+        }
+        out
+    }
+
+    fn makes_no_box(&self, node_id: NodeId) -> bool {
+        self.doc.tag_name(node_id).is_some()
+            && self.style_of(node_id).display == lumen_css::Display::Contents
+    }
+
     /// Resolves the active [`Font`] for `style.font_family` (falling back to the default font).
-    pub fn font_for_style(&self, style: &ComputedStyle) -> &'a Font {
-        self.fonts.resolve(style.font_family.as_deref())
+    pub fn font_for_style(&self, style: &ComputedStyle) -> Font {
+        font_for_style(self.fonts, style)
     }
 
     /// Returns the computed pseudo-element style (`::before` / `::after`) for `node_id`, if any.
@@ -45,64 +83,8 @@ impl<'a> LayoutReadCtx<'a> {
     /// Returns the resolved [`ComputedStyle`] for `node_id`, falling back to
     /// [`ComputedStyle::default`] if `styles` is shorter than the DOM arena.
     pub fn style_of(&self, node_id: NodeId) -> &ComputedStyle {
-        static DEFAULT_STYLE: ComputedStyle = ComputedStyle {
-            display: lumen_css::Display::Inline,
-            visibility: lumen_css::Visibility::Visible,
-            float: lumen_css::Float::None,
-            clear: lumen_css::Clear::None,
-            box_sizing: BoxSizing::ContentBox,
-            width: Dimension::Auto,
-            height: Dimension::Auto,
-            min_width: Dimension::Auto,
-            min_height: Dimension::Auto,
-            max_width: Dimension::Auto,
-            max_height: Dimension::Auto,
-            margin: lumen_css::AutoEdges::ZERO,
-            padding: Edges::ZERO,
-            border_width: Edges::ZERO,
-            border_color: ColorRgba::BLACK,
-            border_radius: lumen_css::CornerRadii::ZERO,
-            background_color: ColorRgba::TRANSPARENT,
-            background_gradient: None,
-            background_radial_gradient: None,
-            object_fit: lumen_css::ObjectFit::Fill,
-            color: ColorRgba::BLACK,
-            opacity: 1.0,
-            overflow: Overflow::Visible,
-            font_size: 16.0,
-            line_height: 20.0,
-            font_weight: 400,
-            text_align: lumen_css::TextAlign::Left,
-            text_transform: lumen_css::TextTransform::None,
-            white_space: lumen_css::WhiteSpace::Normal,
-            flex_direction: lumen_css::FlexDirection::Row,
-            flex_wrap: lumen_css::FlexWrap::NoWrap,
-            justify_content: lumen_css::JustifyContent::FlexStart,
-            align_items: lumen_css::AlignItems::Stretch,
-            gap: 0.0,
-            row_gap: 0.0,
-            column_gap: 0.0,
-            flex_grow: 0.0,
-            flex_shrink: 1.0,
-            flex_basis: Dimension::Auto,
-            position: Position::Static,
-            top: Dimension::Auto,
-            right: Dimension::Auto,
-            bottom: Dimension::Auto,
-            left: Dimension::Auto,
-            z_index: 0,
-            grid_template_columns: Vec::new(),
-            grid_template_rows: Vec::new(),
-            grid_column_span: 1,
-            grid_row_span: 1,
-            transform: lumen_css::CssTransform2D::IDENTITY,
-            transitions: Vec::new(),
-            box_shadow: None,
-            text_shadow: None,
-            animations: Vec::new(),
-            font_family: None,
-            content: None,
-        };
+        static DEFAULT_STYLE: std::sync::LazyLock<ComputedStyle> =
+            std::sync::LazyLock::new(ComputedStyle::default);
         self.styles
             .get(node_id.0 as usize)
             .unwrap_or(&DEFAULT_STYLE)
@@ -277,6 +259,8 @@ pub(crate) struct PaintStyle {
     pub box_shadow: Option<lumen_css::BoxShadowSpec>,
     pub text_shadow: Option<lumen_css::TextShadowSpec>,
     pub font_family: Option<String>,
+    pub font_weight: u16,
+    pub font_italic: bool,
 }
 
 impl Default for PaintStyle {
@@ -309,6 +293,8 @@ impl Default for PaintStyle {
             box_shadow: None,
             text_shadow: None,
             font_family: None,
+            font_weight: 400,
+            font_italic: false,
         }
     }
 }
@@ -452,6 +438,8 @@ impl PaintStyle {
             box_shadow: style.box_shadow,
             text_shadow: style.text_shadow,
             font_family: style.font_family.clone(),
+            font_weight: style.font_weight,
+            font_italic: style.font_italic,
         }
     }
 }
@@ -494,7 +482,7 @@ pub(crate) enum LineCommand {
         text: String,
         font_size: f32,
         color: Color,
-        font_family: Option<String>,
+        font: Font,
     },
     InlineBox(usize),
 }

@@ -34,22 +34,19 @@ impl ScriptContext {
             }
             // A page may wrap `customElements.define` (and the other registry methods);
             // the wrapper must run instead of the native method it replaced.
-            ScriptValue::Object(pairs) if host_object_tag(pairs) == Some("custom_elements") => {
-                pairs
-                    .iter()
-                    .find(|(key, _)| key == method)
-                    .and_then(|(_, value)| match value {
-                        ScriptValue::Function(id)
-                            if !matches!(
-                                self.functions.get(*id),
-                                Some(CallableFn::Host(HostBuiltin::RegistryMethod(_)))
-                            ) =>
-                        {
-                            Some(value.clone())
-                        }
-                        _ => None,
-                    })
-            }
+            ScriptValue::Object(pairs) if host_object_tag(pairs) == Some("custom_elements") => self
+                .patched_class_member(doc, pairs, method)
+                .and_then(|value| match value {
+                    ScriptValue::Function(id)
+                        if !matches!(
+                            self.functions.get(id),
+                            Some(CallableFn::Host(HostBuiltin::RegistryMethod(_)))
+                        ) =>
+                    {
+                        Some(value)
+                    }
+                    _ => None,
+                }),
             _ => None,
         };
         if let Some(property) = own_method {

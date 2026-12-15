@@ -208,10 +208,16 @@ pub(crate) fn active_pseudo_style<'a>(
 }
 
 fn is_pseudo_block_level(style: &ComputedStyle) -> bool {
-    matches!(
-        style.display,
-        Display::Block | Display::Flex | Display::Grid | Display::Table | Display::TableRow
-    )
+    is_block_level(style)
+}
+
+/// Whether a box of this style stands on its own line rather than in a line of text.
+fn is_block_level(style: &ComputedStyle) -> bool {
+    !style.display_inline
+        && matches!(
+            style.display,
+            Display::Block | Display::Flex | Display::Grid | Display::Table | Display::TableRow
+        )
 }
 
 /// Entry point building the internal layout tree from `doc.root()`.
@@ -220,7 +226,7 @@ pub(crate) fn build_root_layout(
     tree: &mut InternalTree,
     budget: &mut BudgetTracker,
 ) {
-    let raw_children = ctx.doc.flat_children(ctx.doc.root());
+    let raw_children = ctx.children(ctx.doc.root());
     let mut visible_children = Vec::new();
     for child_id in raw_children {
         if !budget.try_step() {
@@ -596,7 +602,7 @@ pub(crate) fn measure_children_intrinsic_widths(
     node_id: NodeId,
     budget: &mut BudgetTracker,
 ) -> (f32, f32) {
-    let children = ctx.doc.flat_children(node_id);
+    let children = ctx.children(node_id);
     let runs = partition_block_children(ctx, Some(node_id), &children, budget);
     let mut min_content = 0.0_f32;
     let mut max_content = 0.0_f32;
@@ -898,7 +904,7 @@ pub(crate) fn measure_node_border_height_at_border_width(
         return ch + v_pad_border;
     }
 
-    let children = ctx.doc.flat_children(node_id);
+    let children = ctx.children(node_id);
     let runs = partition_block_children(ctx, Some(node_id), &children, budget);
     let mut cursor_y = 0.0_f32;
     let mut pending_margin: Option<f32> = None;
@@ -1123,7 +1129,7 @@ pub(crate) fn layout_box_commit_at_position(
             budget,
         )?;
 
-        let raw_children = ctx.doc.flat_children(node_id);
+        let raw_children = ctx.children(node_id);
         let (children_indices, contents, natural_h) = layout_block_children_commit(
             ctx,
             Some(node_id),
@@ -2156,10 +2162,7 @@ fn is_block_level_node(ctx: &LayoutReadCtx<'_>, node_id: NodeId) -> bool {
         return false;
     };
     match &node.kind {
-        NodeKind::Element(_) => matches!(
-            ctx.style_of(node_id).display,
-            Display::Block | Display::Flex | Display::Grid | Display::Table | Display::TableRow
-        ),
+        NodeKind::Element(_) => is_block_level(ctx.style_of(node_id)),
         _ => false,
     }
 }

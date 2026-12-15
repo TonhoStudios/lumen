@@ -84,10 +84,37 @@ impl BBox {
     }
 }
 
-/// Rasterizes decoded TrueType contours scaled by `scale = font_size_px / units_per_em`.
+/// Thickens the strokes of a glyph by `stroke` pixels, half to each side, keeping its advance.
+pub(crate) fn embolden(glyph: &mut RasterizedGlyph, stroke: f32) {
+    let old_width = glyph.width as usize;
+    if old_width == 0 || !stroke.is_finite() || stroke <= 0.0 {
+        return;
+    }
+    let whole = stroke as usize;
+    let part = stroke - whole as f32;
+    let width = old_width + whole + 1;
+    let mut coverage = Vec::with_capacity(width * glyph.height as usize);
+    for row in glyph.coverage.chunks_exact(old_width) {
+        // `row` drawn again at every offset up to `stroke`, the last one partly covered.
+        let at = |x: usize| row.get(x).copied().unwrap_or(0);
+        for x in 0..width {
+            let full = (0..=whole.min(x)).map(|back| at(x - back)).max();
+            let full = f32::from(full.unwrap_or(0));
+            let last = x.checked_sub(whole + 1).map_or(0, at);
+            coverage.push((full + f32::from(last) * part).min(255.0).round() as u8);
+        }
+    }
+    glyph.width = width as u32;
+    glyph.bearing_x -= (stroke * 0.5).round() as i32;
+    glyph.coverage = coverage;
+}
+
+/// Rasterizes decoded TrueType contours scaled by `scale = font_size_px / units_per_em` and
+/// leaning to the right by `slant` pixels per pixel of height.
 pub(crate) fn rasterize_contours(
     contours: &[Contour],
     scale: f32,
+    slant: f32,
     advance_x: f32,
     limits: &ResourceLimits,
 ) -> Result<RasterizedGlyph, LumenError> {
@@ -106,7 +133,7 @@ pub(crate) fn rasterize_contours(
     let mut bbox = BBox::empty();
 
     for contour in contours {
-        contour_to_segments(contour, scale, &mut segments, &mut bbox);
+        contour_to_segments(contour, scale, slant, &mut segments, &mut bbox);
     }
 
     if segments.is_empty() || !bbox.is_valid() {
@@ -287,6 +314,7 @@ fn accumulate_span(row_hits: &mut [u16], s0: i32, s1: i32) {
 fn contour_to_segments(
     contour: &Contour,
     scale: f32,
+    slant: f32,
     segments: &mut Vec<RawSegment>,
     bbox: &mut BBox,
 ) {
@@ -301,7 +329,7 @@ fn contour_to_segments(
         .map(|p| {
             (
                 Point2D {
-                    x: p.x * scale,
+                    x: (p.x + p.y * slant) * scale,
                     y: -p.y * scale,
                 },
                 p.on_curve,

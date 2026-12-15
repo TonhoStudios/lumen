@@ -10,8 +10,8 @@
   <canvas id="bars" width="180" height="60"></canvas>
   <script>
     const ctx = document.getElementById("bars").getContext("2d");
-    fetch("data:application/json,%7B%22a%22%3A64%2C%22b%22%3A110%7D").then((res) => {
-      const cfg = res.json();
+    fetch("data:application/json,%7B%22a%22%3A64%2C%22b%22%3A110%7D").then(async (res) => {
+      const cfg = await res.json();
       ctx.fillStyle = "#e2e8f0";
       ctx.fillRect(0, 0, 180, 60);
       ctx.fillStyle = "#2563eb";

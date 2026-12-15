@@ -22,6 +22,36 @@ pub(crate) const GETTERS: &[&str] = &[
     "getUTCMilliseconds",
 ];
 
+/// The methods of dates that do more than read one field.
+pub(crate) const OTHER_METHODS: &[&str] = &[
+    "getYear",
+    "setDate",
+    "setFullYear",
+    "setHours",
+    "setMilliseconds",
+    "setMinutes",
+    "setMonth",
+    "setSeconds",
+    "setTime",
+    "setUTCDate",
+    "setUTCFullYear",
+    "setUTCHours",
+    "setUTCMilliseconds",
+    "setUTCMinutes",
+    "setUTCMonth",
+    "setUTCSeconds",
+    "toDateString",
+    "toGMTString",
+    "toISOString",
+    "toJSON",
+    "toLocaleDateString",
+    "toLocaleString",
+    "toLocaleTimeString",
+    "toString",
+    "toTimeString",
+    "toUTCString",
+];
+
 pub(crate) fn read(ms: f64, method: &str) -> f64 {
     if !ms.is_finite() || ms.abs() > 8.64e15 {
         return f64::NAN;

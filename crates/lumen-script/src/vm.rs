@@ -7,6 +7,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::array::JsArray;
+use crate::bigint::BigInt;
+use crate::binary::{Binary, BinaryKind};
 use crate::scope::{HeapReleaseSink, Scope};
 
 use lumen_dom::{Document, NodeId, NodeKind};
@@ -27,13 +29,13 @@ use crate::dom_api::{
     make_fetch_response_object, make_history_object, make_instance_object, make_json_object,
     make_location_object, make_map_object, make_math_object, make_mutation_observer_object,
     make_rejected_promise, make_set_object, make_settled_promise, make_storage_object,
-    make_window_object, parse_absolute_url, serialize_query_entries, set_element_property,
-    set_host_object_property, MutationKind, MutationObserverOptions, MutationObserverState,
-    ObservedTarget, ParsedUrl, QueuedMutationRecord, SearchParamsState, UrlState, CONSOLE_METHODS,
-    MATH_METHODS,
+    make_window_object, serialize_query_entries, set_element_property, set_host_object_property,
+    MutationKind, MutationObserverOptions, MutationObserverState, ObservedTarget,
+    QueuedMutationRecord, SearchParamsState, UrlState, CONSOLE_METHODS, MATH_METHODS,
 };
 use crate::lexer::tokenize;
 use crate::parser::parse_program;
+use crate::url_api::{parse_absolute_url, resolve_url, ParsedUrl};
 
 /// Supported DOM event categories for scripted dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,10 +79,13 @@ pub enum ScriptValue {
     Null,
     Bool(bool),
     Number(f64),
+    BigInt(Arc<BigInt>),
     String(String),
     Element(NodeId),
     /// A JavaScript array, shared by every value that refers to it.
     Array(JsArray),
+    /// An `ArrayBuffer`, a typed array or a `DataView`.
+    Binary(Binary),
     /// Internal marker for an absent index in an array.
     ArrayHole,
     Object(Vec<(String, ScriptValue)>),
@@ -117,9 +122,11 @@ impl ScriptValue {
             Self::Undefined | Self::Null | Self::ArrayHole => false,
             Self::Bool(b) => *b,
             Self::Number(n) => *n != 0.0 && !n.is_nan(),
+            Self::BigInt(value) => !value.is_zero(),
             Self::String(s) => !s.is_empty(),
             Self::Element(_)
             | Self::Array(_)
+            | Self::Binary(_)
             | Self::Object(_)
             | Self::ObjectRef(_)
             | Self::Function(_) => true,
@@ -135,6 +142,7 @@ impl ScriptValue {
             Self::Bool(true) => 1.0,
             Self::Bool(false) => 0.0,
             Self::Number(n) => *n,
+            Self::BigInt(value) => value.to_f64(),
             Self::String(s) => crate::numconv::string_to_number(s),
             Self::Object(pairs) => {
                 if host_object_tag(pairs) == Some("date") {
@@ -146,7 +154,9 @@ impl ScriptValue {
                 }
             }
             // `[]` is 0 and `[5]` is 5: an array converts through its text.
-            Self::Array(_) => crate::numconv::string_to_number(&self.to_js_string()),
+            Self::Array(_) | Self::Binary(_) => {
+                crate::numconv::string_to_number(&self.to_js_string())
+            }
             Self::Element(_) | Self::ObjectRef(_) | Self::Function(_) => f64::NAN,
         }
     }
@@ -160,6 +170,7 @@ impl ScriptValue {
             Self::Bool(true) => "true".to_string(),
             Self::Bool(false) => "false".to_string(),
             Self::Number(n) => crate::numconv::number_to_string(*n),
+            Self::BigInt(value) => value.to_text(10),
             Self::String(s) => s.clone(),
             Self::Element(id) => format!("[Element#{}]", id.0),
             // An array that contains itself contributes an empty string, as in JavaScript.
@@ -176,11 +187,21 @@ impl ScriptValue {
                 if host_object_tag(pairs) == Some("date") {
                     crate::date::format(self.to_number(), "toString")
                 } else if let Some(tag) = host_object_tag(pairs) {
-                    format!("[Host:{tag}]")
+                    match tag {
+                        "instance" | "fn_prototype" => "[object Object]".to_string(),
+                        _ => format!("[object {tag}]"),
+                    }
                 } else {
                     "[object Object]".to_string()
                 }
             }
+            Self::Binary(value) if value.element_kind().is_some() => value
+                .values()
+                .iter()
+                .map(Self::to_js_string)
+                .collect::<Vec<_>>()
+                .join(","),
+            Self::Binary(value) => format!("[object {}]", value.kind().class_name()),
             Self::ObjectRef(_) => "[object Object]".to_string(),
             Self::Function(id) => format!("[Function#{id}]"),
         }
@@ -194,10 +215,12 @@ impl ScriptValue {
             Self::Null
             | Self::Element(_)
             | Self::Array(_)
+            | Self::Binary(_)
             | Self::Object(_)
             | Self::ObjectRef(_) => "object",
             Self::Bool(_) => "boolean",
             Self::Number(_) => "number",
+            Self::BigInt(_) => "bigint",
             Self::String(text) if crate::symbols::is_symbol(text) => "symbol",
             Self::String(_) => "string",
             Self::Function(_) => "function",
@@ -222,7 +245,7 @@ pub struct ScriptFetchRequest {
     pub url: String,
     pub method: String,
     pub headers: Vec<(String, String)>,
-    pub body: Option<String>,
+    pub body: Option<Vec<u8>>,
     /// What the request is for: `fetch()` is checked against CORS, a script is not.
     pub kind: ScriptFetchKind,
 }
@@ -242,7 +265,30 @@ pub enum ScriptFetchKind {
 pub struct ScriptFetchResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
+    /// The body as text, with replacement characters where it is not UTF-8.
     pub body: String,
+    /// The bytes received, when `body` cannot stand for them.
+    pub binary_body: Option<Vec<u8>>,
+}
+
+impl ScriptFetchResponse {
+    /// A response whose body is `bytes`, kept as they are when they are not UTF-8 text.
+    #[must_use]
+    pub fn from_bytes(status: u16, headers: Vec<(String, String)>, bytes: Vec<u8>) -> Self {
+        let (body, binary_body) = match String::from_utf8(bytes) {
+            Ok(text) => (text, None),
+            Err(error) => {
+                let bytes = error.into_bytes();
+                (String::from_utf8_lossy(&bytes).into_owned(), Some(bytes))
+            }
+        };
+        Self {
+            status,
+            headers,
+            body,
+            binary_body,
+        }
+    }
 }
 
 /// Callback invoked by `lumen-script` to satisfy live `http://`/`https://` `fetch()` calls via the
@@ -447,12 +493,16 @@ enum HostBuiltin {
     FormData,
     NoopObserver,
     MessageChannel,
-    DomParser,
     TextEncoder,
     TextDecoder,
-    ArrayBuffer,
-    /// A typed array constructor; the value is the element width in bits (0 for floats).
-    TypedArray(u8),
+    /// `ArrayBuffer`, `DataView` and the typed array constructors.
+    Binary(BinaryKind),
+    /// `%TypedArray%`, the parent of the typed array constructors.
+    TypedArrayBase,
+    /// A method of a buffer, typed array or `DataView` (see `vm::binaries`).
+    BinaryMethod(&'static str),
+    /// `ArrayBuffer.isView`.
+    IsBinaryView,
     CryptoGetRandomValues,
     /// `MessagePort` members (see `vm::message_channel`).
     PortPostMessage,
@@ -657,6 +707,12 @@ pub struct ScriptContext {
     array_methods: HashMap<&'static str, usize>,
     string_methods: HashMap<&'static str, usize>,
     collection_methods: HashMap<&'static str, usize>,
+    /// Native methods of the other host classes, by constructor and name (`URL`, `Storage`,
+    /// `DOMTokenList`...).
+    host_class_methods: HashMap<usize, HashMap<&'static str, usize>>,
+    /// The next host method call runs the native method even when a page replaced it: it is
+    /// the page calling the original it kept.
+    calling_native: bool,
     /// Native methods of promises, numbers and booleans as function values.
     this_methods: HashMap<&'static str, usize>,
     /// `Promise` static methods as function values.
@@ -756,9 +812,16 @@ pub struct ScriptContext {
     host_fn_names: HashMap<usize, &'static str>,
     /// The constructor of each kind of host object, by the tag the objects carry.
     tag_classes: HashMap<&'static str, usize>,
+    binary_classes: binaries::BinaryClasses,
     fn_prototypes: HashMap<usize, ObjectProperties>,
     /// Live `ObjectRef` prototypes assigned via `F.prototype = obj`.
     fn_prototype_objects: HashMap<usize, usize>,
+    /// Functions whose `prototype` is read through as a value: an instance
+    /// (`Sub.prototype = new Base()`), or an object set after the function already made
+    /// instances, which keep the prototype they were made with.
+    linked_prototypes: HashMap<usize, ScriptValue>,
+    /// Script functions that made an instance with the prototype in the tables above.
+    constructed: std::collections::HashSet<usize>,
     /// `[[Prototype]]` links of plain objects whose prototype is itself a data object (an
     /// object or array that is not a function's prototype): `Object.create(obj)`,
     /// `Object.setPrototypeOf(o, obj)`. Read through when a property is not found.
@@ -821,6 +884,8 @@ pub struct ScriptContext {
     virtual_time_ms: u64,
     /// Whether the built-in JavaScript library has run: see `vm::prelude`.
     prelude_loaded: bool,
+    /// Live heap bytes the prelude holds, which no page is charged for.
+    prelude_bytes: usize,
     /// When the next garbage collection runs.
     gc: gc::GcState,
     /// Small LRU/ring cache of char lengths and UTF-8 checkpoints for large strings.
@@ -851,6 +916,8 @@ enum ReceiverLocation<'a> {
 mod accessors;
 mod array_methods;
 mod assignment;
+mod bigints;
+mod binaries;
 mod bindings;
 mod builtin_methods;
 mod calls;
@@ -897,7 +964,7 @@ pub use gc::GcStats;
 mod coroutines;
 mod import_map;
 mod inserted_scripts;
-mod interfaces;
+pub(crate) mod interfaces;
 mod intl;
 mod intl_text;
 mod iteration;

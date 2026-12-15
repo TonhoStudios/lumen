@@ -9,10 +9,11 @@ use crate::ast::Program;
 use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
 
-const SOURCES: [(&str, &str); 3] = [
+const SOURCES: [(&str, &str); 4] = [
     ("language.js", include_str!("../prelude/language.js")),
     ("web.js", include_str!("../prelude/web.js")),
     ("dom.js", include_str!("../prelude/dom.js")),
+    ("documents.js", include_str!("../prelude/documents.js")),
 ];
 
 /// The script number of prelude functions; page scripts are numbered from zero.
@@ -47,7 +48,13 @@ impl ScriptContext {
         }
         let limits = std::mem::take(&mut self.limits);
         let heap = self.heap_bytes_used;
+        // The same code holds the same amount in every context, so one measurement does.
+        static HELD: OnceLock<usize> = OnceLock::new();
+        let before = HELD.get().is_none().then(|| self.reachable_bytes(doc));
         let script = std::mem::replace(&mut self.current_script, PRELUDE_SCRIPT);
+        if let Err(err) = self.share_global_objects() {
+            let _logged = record(ErrorTier::High, Subsystem::Script, err.code, err.message);
+        }
         for (name, program) in programs() {
             let outcome = match program {
                 Ok(program) => self.run_prelude_program(doc, program),
@@ -63,9 +70,31 @@ impl ScriptContext {
             }
         }
         self.current_script = script;
+        self.prelude_bytes = *HELD.get_or_init(|| {
+            self.reachable_bytes(doc)
+                .saturating_sub(before.unwrap_or_default())
+        });
         self.heap_released.swap(0, Ordering::Relaxed);
         self.heap_bytes_used = heap;
         self.limits = limits;
+    }
+
+    /// Gives built-in objects without a kind of their own (`navigator`, `Intl`, `crypto`,
+    /// `CSS`) an identity, so what scripts add to them stays.
+    fn share_global_objects(&mut self) -> Result<(), LumenError> {
+        let Some(global) = self.scopes.first().cloned() else {
+            return Ok(());
+        };
+        for name in ["navigator", "Intl", "crypto", "CSS"] {
+            let Some(ScriptValue::Object(pairs)) = global.get(name) else {
+                continue;
+            };
+            if host_object_tag(&pairs).is_none() {
+                let shared = self.alloc_plain_object(pairs)?;
+                global.insert(name.to_owned(), shared);
+            }
+        }
+        Ok(())
     }
 
     fn run_prelude_program(&mut self, doc: &mut Document, program: &Program) -> Result<(), String> {
@@ -80,5 +109,39 @@ impl ScriptContext {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{ScriptContext, ScriptValue};
+    use lumen_dom::Document;
+    use lumen_error::ScopedThreadLogDir;
+    use lumen_limits::ResourceLimits;
+
+    #[test]
+    fn every_prelude_file_runs_to_its_end() {
+        let logs = ScopedThreadLogDir::new_temp("prelude");
+        let limits = ResourceLimits::default();
+        let mut doc = Document::new(limits);
+        let mut ctx = ScriptContext::new(limits);
+        ctx.eval_script(&mut doc, "1").unwrap();
+        let high = std::fs::read_to_string(logs.path().join("high.jsonl")).unwrap_or_default();
+        assert_eq!(high, "");
+    }
+
+    #[test]
+    fn prelude_functions_look_native_and_cost_the_page_nothing() {
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = Document::new(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let value = ctx
+            .eval_script(&mut doc, "Document.prototype.getElementsByName.toString()")
+            .unwrap();
+        assert_eq!(
+            value,
+            ScriptValue::String("function getElementsByName() { [native code] }".into())
+        );
+        assert!(ctx.heap_bytes_used < 4096, "{}", ctx.heap_bytes_used);
     }
 }

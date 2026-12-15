@@ -16,6 +16,43 @@ impl ScriptContext {
         self.scopes.iter().rev().find_map(|scope| scope.get(name))
     }
 
+    /// The value of `name` when no scope declares it: a property of `window`, a method every
+    /// object inherits (`hasOwnProperty`), or the element with that `id`. `None` when there is
+    /// nothing with that name.
+    pub(super) fn undeclared_name(
+        &self,
+        doc: &Document,
+        name: &str,
+    ) -> Result<Option<ScriptValue>, LumenError> {
+        let window = make_window_object();
+        let value = self.get_member_value(doc, &window, name)?;
+        if !matches!(value, ScriptValue::Undefined) {
+            return Ok(Some(value));
+        }
+        if name == "toString" {
+            return Ok(Some(ScriptValue::Function(self.host_fns.obj_to_string)));
+        }
+        let inherited = self.object_prototype_member(name);
+        if !matches!(inherited, ScriptValue::Undefined) {
+            return Ok(Some(inherited));
+        }
+        if let Some(element) = doc.get_element_by_id(name) {
+            return Ok(Some(ScriptValue::Element(element)));
+        }
+        // `event` exists on `window` and is undefined outside an event listener.
+        Ok(matches!(name, "undefined" | "event").then_some(ScriptValue::Undefined))
+    }
+
+    /// The `ReferenceError` of using a name that does not exist.
+    pub(super) fn not_defined_error(&self, name: &str) -> EvalAbort {
+        EvalAbort::Lumen(record(
+            ErrorTier::Medium,
+            Subsystem::Script,
+            "SCRIPT_REFERENCE_ERROR",
+            format!("{name} is not defined {}", self.describe_origin()),
+        ))
+    }
+
     /// Assigns to the nearest binding called `name`, or creates a global one. The new value is
     /// charged to the heap and owned by that binding's scope; the replaced value's charge is
     /// returned.
@@ -333,6 +370,7 @@ impl ScriptContext {
                         .collect(),
                 ))
             }
+            ScriptValue::Binary(value) if value.element_kind().is_some() => value.values(),
             ScriptValue::String(text) => text
                 .chars()
                 .map(|c| ScriptValue::String(c.to_string()))

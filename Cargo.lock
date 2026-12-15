@@ -66,6 +66,7 @@ version = "0.16.0"
 dependencies = [
  "lumen-dom",
  "lumen-error",
+ "lumen-html",
  "lumen-limits",
 ]
 
@@ -171,6 +172,7 @@ dependencies = [
  "lumen-compress",
  "lumen-error",
  "lumen-limits",
+ "lumen-url",
  "rustls",
  "webpki-roots",
 ]
@@ -194,7 +196,12 @@ dependencies = [
  "lumen-error",
  "lumen-html",
  "lumen-limits",
+ "lumen-url",
 ]
+
+[[package]]
+name = "lumen-url"
+version = "0.16.0"
 
 [[package]]
 name = "lumen-window"

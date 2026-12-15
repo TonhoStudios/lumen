@@ -1415,8 +1415,8 @@ fn reftest_20_canvas_2d_css_math_linear_gradients_json_and_fetch() {
     session
         .eval_script(
             r##"
-            fetch("/live/stats.json").then((res) => {
-                const stats = res.json();
+            fetch("/live/stats.json").then(async (res) => {
+                const stats = await res.json();
                 const ctx = document.getElementById("scene").getContext("2d");
                 ctx.fillStyle = "#22c55e";
                 ctx.fillRect(220, 90, stats.w, stats.h);
@@ -3068,7 +3068,11 @@ fn reftest_24_modern_web_apps_http_cookies_js_and_css() {
         let _ = stream.write_all(hdr.as_bytes());
     });
 
-    let mut net_session = NavigatorSession::new(strict_opts);
+    // Seven requests in one script: the parts of `fetch` written in JavaScript count as steps.
+    let mut net_opts = strict_opts;
+    net_opts.limits.max_script_steps = 32_768;
+    net_opts.limits.max_microtasks = 256;
+    let mut net_session = NavigatorSession::new(net_opts);
     let loaded = net_session
         .load_url(&format!("http://127.0.0.1:{main_port}/index.html"))
         .expect("load M12 HTTP app");

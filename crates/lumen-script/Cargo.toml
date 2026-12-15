@@ -10,6 +10,7 @@ workspace = true
 [dependencies]
 lumen-limits = { path = "../lumen-limits" }
 lumen-error = { path = "../lumen-error" }
+lumen-url = { path = "../lumen-url" }
 lumen-dom = { path = "../lumen-dom" }
 lumen-html = { path = "../lumen-html" }
 lumen-css = { path = "../lumen-css" }

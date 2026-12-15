@@ -92,25 +92,11 @@ impl ScriptContext {
         let serialized = serialize_query_entries(&next_entries);
         if let Some(url_id) = linked_url_id {
             if let Some(url_state) = self.urls.get(url_id) {
-                let mut next_parsed = url_state.parsed.clone();
-                next_parsed.search = if serialized.is_empty() {
-                    String::new()
-                } else {
-                    format!("?{serialized}")
-                };
-                next_parsed.recompute_href();
-                if let Err(violation) = check_limit(
-                    LimitKind::UrlBytes,
-                    next_parsed.href.len(),
+                let next_parsed = url_state.parsed.with_component(
+                    "search",
+                    &serialized,
                     self.limits.max_url_bytes,
-                ) {
-                    return Err(record(
-                        ErrorTier::Medium,
-                        Subsystem::Script,
-                        violation.kind.as_str(),
-                        violation.to_string(),
-                    ));
-                }
+                )?;
                 self.urls[url_id].parsed = next_parsed;
             }
         } else if let Err(violation) = check_limit(
@@ -133,54 +119,9 @@ impl ScriptContext {
     }
 }
 
+/// `rel` resolved against the address of a page loaded from the network.
 pub(super) fn resolve_relative_http_url(base: &str, rel: &str) -> Option<String> {
-    let lower_base = base.to_ascii_lowercase();
-    if !(lower_base.starts_with("http://") || lower_base.starts_with("https://")) {
-        return None;
-    }
-    let parsed_base = parse_absolute_url(base, 65_536).ok()?;
-    let origin = &parsed_base.origin;
-    if origin == "null" {
-        return None;
-    }
-    if rel.starts_with("//") {
-        return Some(format!("{}{rel}", parsed_base.protocol));
-    }
-    if rel.starts_with('/') {
-        return Some(format!("{origin}{rel}"));
-    }
-    if rel.starts_with('?') {
-        return Some(format!("{origin}{}{rel}", parsed_base.pathname));
-    }
-    let dir = match parsed_base.pathname.rfind('/') {
-        Some(idx) => &parsed_base.pathname[..=idx],
-        None => "/",
-    };
-    let (rel_path, rel_suffix) = match rel.find(['?', '#']) {
-        Some(idx) => (&rel[..idx], &rel[idx..]),
-        None => (rel, ""),
-    };
-    let combined = format!("{dir}{rel_path}");
-    let normalized = normalize_url_path(&combined);
-    Some(format!("{origin}{normalized}{rel_suffix}"))
-}
-
-fn normalize_url_path(path: &str) -> String {
-    let mut stack: Vec<&str> = Vec::new();
-    for seg in path.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                stack.pop();
-            }
-            s => stack.push(s),
-        }
-    }
-    let trailing_slash = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
-    let mut out = String::from("/");
-    out.push_str(&stack.join("/"));
-    if trailing_slash && !stack.is_empty() {
-        out.push('/');
-    }
-    out
+    let resolved = resolve_url(rel, Some(base), "", 65_536).ok()?;
+    let base = parse_absolute_url(base, 65_536).ok()?;
+    matches!(base.protocol().as_str(), "http:" | "https:").then_some(resolved.href)
 }

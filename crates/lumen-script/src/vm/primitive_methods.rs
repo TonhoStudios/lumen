@@ -60,6 +60,22 @@ impl ScriptContext {
             }
         }
         match method {
+            // `text[Symbol.iterator]()` goes over the characters.
+            "@@iterator" => {
+                let characters: Vec<ScriptValue> = s
+                    .chars()
+                    .map(|c| ScriptValue::String(c.to_string()))
+                    .collect();
+                self.call_array_method(
+                    doc,
+                    JsArray::from(characters),
+                    method,
+                    args,
+                    fuel,
+                    call_depth,
+                    event_state,
+                )
+            }
             "hasOwnProperty" | "propertyIsEnumerable" => {
                 let key = args
                     .first()

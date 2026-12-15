@@ -238,10 +238,10 @@ fn fetch_uses_the_url_a_request_was_built_with() {
          var seen = [r.method, r.url.slice(0, 5), new Request(r).method]; \
          Object.defineProperty(r, 'url', { get: function () { return 'https://x.invalid/'; } }); \
          fetch(r).then(function (res) { return res.json(); }) \
-           .then(function (json) { seen.push(json.a); }, function (e) { seen.push('ERR ' + e); }); \
+           .then(function (json) { seen[3] = json.a; }, function (e) { seen.push('ERR ' + e); }); \
          var long = new Request('data:text/plain,' + new Array(6001).join('x')); \
          fetch(long).then(function (res) { return res.text(); }) \
-           .then(function (body) { seen.push(body.length); }, function (e) { seen.push('ERR ' + e); });",
+           .then(function (body) { seen[4] = body.length; }, function (e) { seen.push('ERR ' + e); });",
     )
     .unwrap();
     let value = ctx.eval_script(&mut doc, "seen.join();").unwrap();
@@ -854,7 +854,8 @@ fn es_modules_static_reexport_and_dynamic_import_work() {
             status: 200,
             headers: Vec::new(),
             body: body.to_string(),
-        })
+                    binary_body: None,
+                })
     })));
     ctx.eval_script(
         &mut doc,
@@ -902,7 +903,8 @@ fn es_modules_vite_preload_pattern_works() {
             status: 200,
             headers: Vec::new(),
             body: body.to_string(),
-        })
+                    binary_body: None,
+                })
     })));
     ctx.eval_script(
         &mut doc,

@@ -60,6 +60,7 @@ impl ScriptContext {
 pub(super) fn estimate_value_bytes(val: &ScriptValue) -> usize {
     match val {
         ScriptValue::String(s) => s.len().saturating_add(24),
+        ScriptValue::BigInt(value) => value.byte_len().saturating_add(24),
         // Storing an array stores a reference; its elements were charged when it was built.
         ScriptValue::Array(_) => 16,
         ScriptValue::Object(pairs) => 24usize.saturating_add(pairs.len().saturating_mul(24)),

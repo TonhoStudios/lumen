@@ -1885,6 +1885,7 @@ impl<'a> Parser<'a> {
             TokenKind::True => Ok(Expr::Bool(true)),
             TokenKind::False => Ok(Expr::Bool(false)),
             TokenKind::Number(n) => Ok(Expr::Number(n)),
+            TokenKind::BigInt(value) => Ok(Expr::BigInt(std::sync::Arc::new(value))),
             TokenKind::Str(s) => Ok(Expr::Str(s)),
             TokenKind::TemplateSimple(s, _) => Ok(Expr::Str(s)),
             TokenKind::TemplateStart(..) => {
@@ -2360,6 +2361,7 @@ fn token_to_prop_name(tok: TokenKind) -> Option<String> {
     match tok {
         TokenKind::Ident(s) | TokenKind::Str(s) | TokenKind::PrivateName(s) => Some(s),
         TokenKind::Number(n) => Some(crate::numconv::number_to_string(n)),
+        TokenKind::BigInt(value) => Some(value.to_text(10)),
         TokenKind::For => Some("for".to_string()),
         TokenKind::Do => Some("do".to_string()),
         TokenKind::In => Some("in".to_string()),

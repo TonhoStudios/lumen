@@ -2,6 +2,63 @@
 
 use super::*;
 
+/// The module whose body is running: what its `export` statements and relative `import()`
+/// specifiers refer to.
+#[derive(Debug, Clone)]
+pub(super) struct RunningModule {
+    /// The namespace object that receives the exports.
+    pub(super) exports: usize,
+    pub(super) url: String,
+}
+
+/// Whether `stmt` names another module, which runs first.
+const fn requests_module(stmt: &Stmt) -> bool {
+    matches!(
+        stmt,
+        Stmt::ImportDecl { .. }
+            | Stmt::ExportAll { .. }
+            | Stmt::ExportNamed {
+                source: Some(_),
+                ..
+            }
+    )
+}
+
+/// Separates what an `export` statement runs from the names it exports, as only ordinary
+/// statements can hold an `await`.
+fn split_export(stmt: Stmt) -> Vec<Stmt> {
+    /// Not a name scripts can write.
+    const DEFAULT: &str = "%default";
+    match stmt {
+        Stmt::ExportDecl { stmt, names } => {
+            let export = Stmt::ExportNamed {
+                specifiers: names,
+                source: None,
+            };
+            if matches!(*stmt, Stmt::FnDecl(_)) {
+                vec![export]
+            } else {
+                vec![*stmt, export]
+            }
+        }
+        Stmt::ExportDefault(value) => vec![
+            Stmt::VarDecl {
+                pattern: BindingPattern::Ident(DEFAULT.to_string()),
+                init: Some(*value),
+                is_var: false,
+            },
+            Stmt::ExportNamed {
+                specifiers: vec![ExportSpecifier {
+                    local: DEFAULT.to_string(),
+                    exported: "default".to_string(),
+                }],
+                source: None,
+            },
+        ],
+        other => vec![other],
+    }
+}
+
 impl ScriptContext {
     /// Evaluates an ES module from `source` with optional `url`, returning its namespace object.
     pub fn eval_module(
@@ -18,12 +75,34 @@ impl ScriptContext {
             None => self.location_href.clone(),
         };
         self.enter_script_task(doc);
-        let mut res = self.eval_module_inner(doc, source, &module_url);
+        let mut res = self.eval_module_source(doc, source, &module_url, url.is_none());
         if let Err(ref mut err) = res {
             enrich_error_line_col(&mut err.message, source);
         }
         self.leave_script_task();
         res
+    }
+
+    /// Evaluates the module at `module_url`, or the text of a `<script type="module">` of the
+    /// document at that URL when it is `inline`. Each inline module runs, though all of them
+    /// have the URL of the document, and none can be imported.
+    pub(super) fn eval_module_source(
+        &mut self,
+        doc: &mut Document,
+        source: &str,
+        module_url: &str,
+        inline: bool,
+    ) -> Result<ScriptValue, LumenError> {
+        if !inline {
+            return self.eval_module_inner(doc, source, module_url);
+        }
+        let document = self.modules.remove(module_url);
+        let result = self.eval_module_inner(doc, source, module_url);
+        match document {
+            Some(module) => self.modules.insert(module_url.to_string(), module),
+            None => self.modules.remove(module_url),
+        };
+        result
     }
 
     pub(super) fn eval_module_inner(
@@ -66,8 +145,14 @@ impl ScriptContext {
         self.scopes.push(Scope::new(HashMap::new()));
 
         let result = (|| -> Result<ScriptValue, LumenError> {
-            let tokens = tokenize(source, &self.limits)?;
-            let program = crate::parser::parse_module(&tokens, &self.limits)?;
+            // A script that imports this module reports the error: name the module it is in.
+            let program = tokenize(source, &self.limits)
+                .and_then(|tokens| crate::parser::parse_module(&tokens, &self.limits))
+                .map_err(|mut err| {
+                    enrich_error_line_col(&mut err.message, source);
+                    let name = module_url.split(['?', '#']).next().unwrap_or(module_url);
+                    err.with_context(format!("module {name}"))
+                })?;
             let mut fuel = BudgetCounter::new(LimitKind::ScriptSteps, self.limits.max_script_steps);
             let mut micro_budget =
                 BudgetCounter::new(LimitKind::Microtasks, self.limits.max_microtasks);
@@ -75,19 +160,23 @@ impl ScriptContext {
                 self.declare_undefined_for_kind(name, true)
             });
             self.hoist_fn_decls(&program.statements)?;
-            for stmt in &program.statements {
-                if matches!(stmt, Stmt::FnDecl(_)) {
-                    continue;
-                }
-                let (cf, _) = self.exec_stmt(doc, stmt, &mut fuel, 0, None, false)?;
-                match cf {
-                    ControlFlow::None => {}
-                    ControlFlow::Throw(err_val) => {
-                        return Err(uncaught_throw_error(self, &err_val));
-                    }
-                    ControlFlow::Return(_) | ControlFlow::Break(_) | ControlFlow::Continue(_) => {
-                        break
-                    }
+            self.link_own_exports(&program.statements);
+            // The modules this one needs run before any of its own code.
+            let (requests, body): (Vec<Stmt>, Vec<Stmt>) = program
+                .statements
+                .into_iter()
+                .filter(|stmt| !matches!(stmt, Stmt::FnDecl(_)))
+                .partition(requests_module);
+            self.run_module_statements(doc, &requests, &mut fuel)?;
+            let body: Vec<Stmt> = body.into_iter().flat_map(split_export).collect();
+            match crate::suspend::lower_body(&body, true, false) {
+                None => self.run_module_statements(doc, &body, &mut fuel)?,
+                Some(suspendable) => {
+                    let module = RunningModule {
+                        exports: ns_id,
+                        url: module_url.to_string(),
+                    };
+                    self.run_async_module(doc, suspendable, module, &mut fuel, &mut micro_budget)?;
                 }
             }
             // Microtasks run only once the outermost module graph has finished evaluating, so
@@ -108,6 +197,104 @@ impl ScriptContext {
             self.modules.remove(module_url);
         }
         result
+    }
+
+    fn run_module_statements(
+        &mut self,
+        doc: &mut Document,
+        statements: &[Stmt],
+        fuel: &mut BudgetCounter,
+    ) -> Result<(), LumenError> {
+        for stmt in statements {
+            match self.exec_stmt(doc, stmt, fuel, 0, None, false)?.0 {
+                ControlFlow::None => {}
+                ControlFlow::Throw(err_val) => return Err(uncaught_throw_error(self, &err_val)),
+                ControlFlow::Return(_) | ControlFlow::Break(_) | ControlFlow::Continue(_) => break,
+            }
+        }
+        Ok(())
+    }
+
+    fn set_promise_handled(&mut self, promise: &ScriptValue, handled: bool) {
+        if let Some(entry) = arena_promise_id(promise).and_then(|id| self.promises.get_mut(id)) {
+            entry.handled = handled;
+        }
+    }
+
+    /// Makes the exports of the module about to run point at its variables, so modules that
+    /// import each other in a circle see functions at once and other values once they are set.
+    fn link_own_exports(&mut self, statements: &[Stmt]) {
+        let Some(scope) = self.scopes.last().cloned() else {
+            return;
+        };
+        for stmt in statements {
+            let (Stmt::ExportDecl { names, .. }
+            | Stmt::ExportNamed {
+                specifiers: names,
+                source: None,
+            }) = stmt
+            else {
+                continue;
+            };
+            for ExportSpecifier { local, exported } in names {
+                self.set_active_module_live_export(exported, scope.clone(), local);
+            }
+        }
+    }
+
+    /// Runs a module body with an `await` at its top level, like the body of an async
+    /// function. It waits for downloads, as the modules that import it need its exports, but
+    /// not for timers and events: then the module goes on when they come.
+    fn run_async_module(
+        &mut self,
+        doc: &mut Document,
+        suspendable: Arc<crate::ast::CoList>,
+        module: RunningModule,
+        fuel: &mut BudgetCounter,
+        micro_budget: &mut BudgetCounter,
+    ) -> Result<(), LumenError> {
+        let function = Arc::new(crate::ast::FnNode {
+            suspendable: Some(suspendable),
+            is_async: true,
+            is_strict: true,
+            ..crate::ast::FnNode::default()
+        });
+        let scopes = self.scopes[1..].to_vec();
+        let origin = self.code_origin(0);
+        let promise = self
+            .start_coroutine(
+                doc,
+                function,
+                scopes,
+                None,
+                origin,
+                Some(module),
+                fuel,
+                0,
+                None,
+            )
+            .map_err(|abort| abort_to_lumen_error(self, abort))?;
+        // A failure while this waits is the error of the module, not an unhandled rejection.
+        self.set_promise_handled(&promise, true);
+        loop {
+            self.drain_microtasks_and_observers(doc, fuel, micro_budget, None)?;
+            match self.inspect_settled_promise(&promise) {
+                Some((true, _)) => return Ok(()),
+                Some((false, reason)) => {
+                    return Err(uncaught_throw_error(self, &reason));
+                }
+                None if self.has_pending_fetches() => {
+                    self.poll_fetches()?;
+                    if self.has_pending_fetches() {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                }
+                None => {
+                    self.set_promise_handled(&promise, false);
+                    return Ok(());
+                }
+            }
+        }
     }
 
     pub(super) fn active_module_base_url(&self) -> &str {

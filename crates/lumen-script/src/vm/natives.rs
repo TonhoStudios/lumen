@@ -24,6 +24,20 @@ impl ScriptContext {
             .map(ScriptValue::Function)
     }
 
+    /// A native method of the host class `class` or of one it descends from.
+    pub(crate) fn host_class_method(&self, class: usize, name: &str) -> Option<ScriptValue> {
+        let mut current = Some(class);
+        for _ in 0..8 {
+            let id = current?;
+            let methods = self.host_class_methods.get(&id);
+            if let Some(&method) = methods.and_then(|methods| methods.get(name)) {
+                return Some(ScriptValue::Function(method));
+            }
+            current = self.prototype_parent(id);
+        }
+        None
+    }
+
     pub(crate) fn native_node_method(&self, name: &str) -> Option<ScriptValue> {
         self.node_methods
             .get(name)

@@ -559,6 +559,7 @@ pub(crate) enum Expr {
     Null,
     Bool(bool),
     Number(f64),
+    BigInt(std::sync::Arc<crate::bigint::BigInt>),
     Str(String),
     Regex {
         pattern: String,

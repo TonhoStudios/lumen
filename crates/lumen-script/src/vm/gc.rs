@@ -222,6 +222,14 @@ impl Marker {
                     self.work.push(Work::Array(array.clone()));
                 }
             }
+            ScriptValue::Binary(value) => {
+                if self.arrays.insert(value.storage_identity()) {
+                    self.add(value.owner().byte_len());
+                }
+                // Properties scripts added to the view, and to its buffer.
+                self.value(&ScriptValue::Array(value.named().clone()));
+                self.value(&ScriptValue::Array(value.owner().named().clone()));
+            }
             ScriptValue::Object(pairs) => {
                 for (key, field) in pairs {
                     if key.starts_with("__lumen_") && key.ends_with("_id") {
@@ -301,11 +309,21 @@ impl ScriptContext {
         Some(self.run_collection(doc))
     }
 
+    /// Heap bytes of everything reachable, as a collection measures them.
+    pub(super) fn reachable_bytes(&self, doc: &Document) -> usize {
+        let mut marker = Marker::new(self, doc);
+        self.mark_roots(doc, &mut marker);
+        self.trace(doc, &mut marker);
+        marker.live_bytes
+    }
+
     fn run_collection(&mut self, doc: &mut Document) -> GcStats {
         let heap_before = self.heap_bytes_used;
         let mut marker = Marker::new(self, doc);
         self.mark_roots(doc, &mut marker);
         self.trace(doc, &mut marker);
+        // What the prelude holds is not the page's.
+        let live = marker.live_bytes.saturating_sub(self.prelude_bytes);
         let mut stats = self.sweep(&marker);
         stats.nodes_freed = self.free_nodes(doc, &marker);
         let live_nodes = doc.live_node_count();
@@ -317,11 +335,10 @@ impl ScriptContext {
         // Environments dropped by the sweep returned their old charges; the measurement
         // below replaces them.
         self.heap_released.swap(0, Ordering::Relaxed);
-        self.heap_bytes_used = marker.live_bytes;
+        self.heap_bytes_used = live;
         stats.heap_before = heap_before;
-        stats.heap_after = marker.live_bytes;
+        stats.heap_after = live;
         let limit = self.limits.max_script_heap_bytes;
-        let live = marker.live_bytes;
         let headroom = limit.saturating_sub(live) / 2;
         self.gc.next_collection = live
             .saturating_mul(2)
@@ -366,6 +383,8 @@ impl ScriptContext {
             array_methods: _,
             string_methods: _,
             collection_methods: _,
+            host_class_methods: _,
+            calling_native: _,
             this_methods: _,
             promise_statics: _,
             date_getters: _,
@@ -441,9 +460,12 @@ impl ScriptContext {
             attribute_reactions,
             pending_definitions,
             tag_classes: _,
+            binary_classes: _,
             host_fn_names: _,
             fn_prototypes: _,
             fn_prototype_objects: _,
+            linked_prototypes: _,
+            constructed: _,
             // Traced with the objects that own the links.
             object_prototypes: _,
             fn_prototype_parents: _,
@@ -476,6 +498,7 @@ impl ScriptContext {
             reported_dom_members: _,
             virtual_time_ms: _,
             prelude_loaded: _,
+            prelude_bytes: _,
             gc: _,
             string_cache: _,
         } = self;
@@ -741,6 +764,7 @@ impl ScriptContext {
                             ScriptValue::ObjectRef(_)
                                 | ScriptValue::Function(_)
                                 | ScriptValue::Array(_)
+                                | ScriptValue::Binary(_)
                                 | ScriptValue::Object(_)
                         ) {
                             found.push(value.clone());
@@ -882,6 +906,10 @@ impl ScriptContext {
         if let Some(&obj_id) = self.fn_prototype_objects.get(&id) {
             marker.value(&ScriptValue::ObjectRef(obj_id));
         }
+        if let Some(prototype) = self.linked_prototypes.get(&id) {
+            marker.add(32);
+            marker.value(prototype);
+        }
         if let Some(getters) = self.function_getters.get(&id) {
             for (name, (getter, _, _)) in getters {
                 marker.add(name.len() + 48);
@@ -929,6 +957,8 @@ impl ScriptContext {
             self.function_properties.remove(&id);
             self.fn_prototypes.remove(&id);
             self.fn_prototype_objects.remove(&id);
+            self.linked_prototypes.remove(&id);
+            self.constructed.remove(&id);
             self.function_getters.remove(&id);
             self.function_setters.remove(&id);
             self.fn_prototype_parents.remove(&id);

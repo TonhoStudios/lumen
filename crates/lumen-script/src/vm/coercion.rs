@@ -46,7 +46,7 @@ impl ScriptContext {
 
     /// `ToPrimitive(value, hint)`. Values that convert without running script are returned as
     /// they are.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::wrong_self_convention)]
     pub(super) fn to_primitive(
         &mut self,
         doc: &mut Document,
@@ -56,6 +56,23 @@ impl ScriptContext {
         depth: usize,
         mut event: Option<&mut EventRuntimeState>,
     ) -> Result<ScriptValue, EvalAbort> {
+        if let ScriptValue::Object(pairs) = &value {
+            let textual = matches!(
+                host_object_tag(pairs),
+                Some("url" | "url_search_params" | "location" | "classList" | "relList")
+            );
+            if textual && self.patched_class_member(doc, pairs, "toString").is_none() {
+                let text = crate::dom_api::call_host_object_method(
+                    self,
+                    doc,
+                    pairs,
+                    "toString",
+                    Vec::new(),
+                    None,
+                )?;
+                return Ok(text.unwrap_or(value));
+            }
+        }
         if !self.converts_through_methods(&value) {
             return Ok(match &value {
                 ScriptValue::Array(_) => ScriptValue::String(value.to_js_string()),
@@ -163,7 +180,7 @@ impl ScriptContext {
     }
 
     /// `ToString(value)`, running the object's own conversion methods.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::wrong_self_convention)]
     pub(super) fn to_text(
         &mut self,
         doc: &mut Document,
@@ -262,9 +279,11 @@ impl ScriptContext {
             ScriptValue::Null => "Null",
             ScriptValue::Bool(_) => "Boolean",
             ScriptValue::Number(_) => "Number",
+            ScriptValue::BigInt(_) => "BigInt",
             ScriptValue::String(text) if crate::symbols::is_symbol(text) => "Symbol",
             ScriptValue::String(_) => "String",
             ScriptValue::Array(_) => "Array",
+            ScriptValue::Binary(value) => value.kind().class_name(),
             ScriptValue::Function(_) => "Function",
             ScriptValue::Element(node) => self
                 .host_fn_names

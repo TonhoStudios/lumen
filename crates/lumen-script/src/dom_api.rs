@@ -8,6 +8,9 @@ use lumen_dom::{Document, NodeId, NodeKind};
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 
+use crate::url_api::{
+    check_url_bytes_limit, parse_absolute_url, parse_location_or_fallback, resolve_url, ParsedUrl,
+};
 use crate::vm::tree_walker::WalkerMove;
 use crate::vm::{EventRuntimeState, ScriptContext, ScriptValue};
 
@@ -16,20 +19,6 @@ mod cssom;
 mod shadow;
 
 pub(crate) const TAG_KEY: &str = "__lumen_kind";
-
-/// Parsed URL components matching browser `URL` / `location` semantics.
-#[derive(Debug, Clone)]
-pub(crate) struct ParsedUrl {
-    pub(crate) protocol: String,
-    pub(crate) hostname: String,
-    pub(crate) port: String,
-    pub(crate) host: String,
-    pub(crate) origin: String,
-    pub(crate) pathname: String,
-    pub(crate) search: String,
-    pub(crate) hash: String,
-    pub(crate) href: String,
-}
 
 /// Arena entry backing a live `URL` host object.
 #[derive(Debug, Clone)]
@@ -260,6 +249,30 @@ pub(crate) fn make_math_object() -> ScriptValue {
         (TAG_KEY.to_string(), ScriptValue::String("math".to_string())),
         ("PI".to_string(), ScriptValue::Number(std::f64::consts::PI)),
         ("E".to_string(), ScriptValue::Number(std::f64::consts::E)),
+        (
+            "LN10".to_string(),
+            ScriptValue::Number(std::f64::consts::LN_10),
+        ),
+        (
+            "LN2".to_string(),
+            ScriptValue::Number(std::f64::consts::LN_2),
+        ),
+        (
+            "LOG10E".to_string(),
+            ScriptValue::Number(std::f64::consts::LOG10_E),
+        ),
+        (
+            "LOG2E".to_string(),
+            ScriptValue::Number(std::f64::consts::LOG2_E),
+        ),
+        (
+            "SQRT1_2".to_string(),
+            ScriptValue::Number(std::f64::consts::FRAC_1_SQRT_2),
+        ),
+        (
+            "SQRT2".to_string(),
+            ScriptValue::Number(std::f64::consts::SQRT_2),
+        ),
     ])
 }
 
@@ -907,22 +920,12 @@ pub(crate) fn get_element_property(
                 }
                 Err(e) => return Err(e),
             };
-            Ok(ScriptValue::String(match prop {
-                "hostname" => url.hostname,
-                "origin" => url.origin,
-                "protocol" => url.protocol,
-                "host" => url.host,
-                "port" => url.port,
-                "pathname" => url.pathname,
-                "search" => url.search,
-                "hash" => url.hash,
-                _ => url.href,
-            }))
+            Ok(ScriptValue::String(url.component(prop).unwrap_or(url.href)))
         }
         "tagName" if ctx.is_fragment(node_id) => Ok(ScriptValue::Undefined),
         "tagName" => Ok(doc
             .tag_name(node_id)
-            .map(|t| ScriptValue::String(t.to_ascii_uppercase()))
+            .map(|tag| ScriptValue::String(shown_tag_name(tag)))
             .unwrap_or(ScriptValue::Undefined)),
         "textContent" | "innerText" => Ok(ScriptValue::String(doc.text_content(node_id))),
         // CharacterData: the text of a text or comment node; `nodeValue` is null elsewhere.
@@ -1103,9 +1106,7 @@ pub(crate) fn get_element_property(
         }
         "nodeName" => {
             let name = match doc.node(node_id).map(|n| &n.kind) {
-                Some(NodeKind::Element(_)) => {
-                    doc.tag_name(node_id).unwrap_or("").to_ascii_uppercase()
-                }
+                Some(NodeKind::Element(_)) => shown_tag_name(doc.tag_name(node_id).unwrap_or("")),
                 Some(NodeKind::Text(_)) => "#text".to_string(),
                 Some(NodeKind::Comment(_)) => "#comment".to_string(),
                 Some(NodeKind::Document) => "#document".to_string(),
@@ -1812,10 +1813,12 @@ pub(crate) fn call_element_method(
                 .first()
                 .map(ScriptValue::to_js_string)
                 .unwrap_or_default();
-            let selectors = parse_selector_list(&source, ctx.limits())?;
+            let selectors = parse_query(&source, ctx.limits())?;
             let matches = |id| {
                 doc.tag_name(id).is_some()
-                    && selectors.iter().any(|selector| selector.matches(doc, id))
+                    && selectors
+                        .iter()
+                        .any(|selector| selector.matches_in_scope(doc, id, node_id))
             };
             if method != "closest" {
                 return Ok(ScriptValue::Bool(matches(node_id)));
@@ -1893,12 +1896,9 @@ pub(crate) fn get_host_object_property(
             "localStorage" => Ok(Some(make_storage_object("local"))),
             "sessionStorage" => Ok(Some(make_storage_object("session"))),
             "console" => Ok(Some(make_console_object())),
-            "Math" => Ok(Some(make_math_object())),
-            "Reflect" => Ok(Some(make_reflect_object())),
             "getComputedStyle" => Ok(Some(ScriptValue::Function(
                 ctx.host_fn_ids().get_computed_style,
             ))),
-            "JSON" => Ok(Some(make_json_object())),
             "innerWidth" => Ok(Some(ScriptValue::Number(f64::from(ctx.viewport_size().0)))),
             "innerHeight" => Ok(Some(ScriptValue::Number(f64::from(ctx.viewport_size().1)))),
             // Lumen renders into the viewport only, so the screen is the size of the viewport.
@@ -1986,19 +1986,10 @@ pub(crate) fn get_host_object_property(
         "computed_style" => Ok(crate::computed_style::read_property(pairs, prop)),
         "location" => {
             let parsed = parse_location_or_fallback(ctx.location_href());
-            let val = match prop {
-                "href" => ScriptValue::String(ctx.location_href().to_string()),
-                "origin" => ScriptValue::String(parsed.origin),
-                "protocol" => ScriptValue::String(parsed.protocol),
-                "host" => ScriptValue::String(parsed.host),
-                "hostname" => ScriptValue::String(parsed.hostname),
-                "port" => ScriptValue::String(parsed.port),
-                "pathname" => ScriptValue::String(parsed.pathname),
-                "search" => ScriptValue::String(parsed.search),
-                "hash" => ScriptValue::String(parsed.hash),
-                _ => return Ok(None),
-            };
-            Ok(Some(val))
+            if prop == "href" {
+                return Ok(Some(ScriptValue::String(ctx.location_href().to_string())));
+            }
+            Ok(parsed.component(prop).map(ScriptValue::String))
         }
         "history" => match prop {
             "length" => Ok(Some(ScriptValue::Number(ctx.history_length() as f64))),
@@ -2012,20 +2003,10 @@ pub(crate) fn get_host_object_property(
             let Some(state) = ctx.url_state(url_id) else {
                 return Ok(Some(ScriptValue::Undefined));
             };
-            let val = match prop {
-                "href" => ScriptValue::String(state.parsed.href.clone()),
-                "origin" => ScriptValue::String(state.parsed.origin.clone()),
-                "protocol" => ScriptValue::String(state.parsed.protocol.clone()),
-                "host" => ScriptValue::String(state.parsed.host.clone()),
-                "hostname" => ScriptValue::String(state.parsed.hostname.clone()),
-                "port" => ScriptValue::String(state.parsed.port.clone()),
-                "pathname" => ScriptValue::String(state.parsed.pathname.clone()),
-                "search" => ScriptValue::String(state.parsed.search.clone()),
-                "hash" => ScriptValue::String(state.parsed.hash.clone()),
-                "searchParams" => make_url_search_params_object(state.search_params_id),
-                _ => return Ok(None),
-            };
-            Ok(Some(val))
+            if prop == "searchParams" {
+                return Ok(Some(make_url_search_params_object(state.search_params_id)));
+            }
+            Ok(state.parsed.component(prop).map(ScriptValue::String))
         }
         "url_search_params" => {
             let Some(sp_id) = host_usize_field(pairs, "__lumen_sp_id") else {
@@ -2398,8 +2379,14 @@ pub(crate) fn set_host_object_property(
             }
             Ok(true)
         }
-        "history" | "url_search_params" | "mutation_observer" | "map" | "set"
-        | "abort_controller" | "abort_signal" => Ok(true),
+        "history" | "performance" | "custom_elements" => {
+            if let Some(class) = ctx.single_object_class(pairs) {
+                ctx.set_fn_prototype_property(class, prop.to_string(), val)?;
+            }
+            Ok(true)
+        }
+        "url_search_params" | "mutation_observer" | "map" | "set" | "abort_controller"
+        | "abort_signal" => Ok(true),
         "script_event" => {
             let builtin = matches!(
                 prop,
@@ -2437,11 +2424,10 @@ pub(crate) fn set_host_object_property(
             };
             let s = val.to_js_string();
             match prop {
-                "pathname" => set_url_pathname(ctx, url_id, &s)?,
-                "search" => set_url_search(ctx, url_id, &s)?,
-                "hash" => set_url_hash(ctx, url_id, &s)?,
                 "href" => set_url_href(ctx, url_id, &s)?,
-                _ => {}
+                // Read-only, as `searchParams` is: assigning does nothing.
+                "origin" => {}
+                _ => set_url_component(ctx, url_id, prop, &s)?,
             }
             Ok(true)
         }
@@ -2874,11 +2860,6 @@ pub(crate) fn call_host_object_method(
                 None => Ok(None),
             }
         }
-        "dom_implementation" => match method {
-            "createHTMLDocument" | "createDocument" => Ok(Some(make_document_object())),
-            "hasFeature" => Ok(Some(ScriptValue::Bool(true))),
-            _ => Ok(None),
-        },
         "iterator" => {
             let Some(iter_id) = host_usize_field(pairs, "__lumen_iter_id") else {
                 return Ok(Some(ScriptValue::Undefined));
@@ -2892,10 +2873,6 @@ pub(crate) fn call_host_object_method(
                 _ => Ok(None),
             }
         }
-        "dom_parser" => match method {
-            "parseFromString" => Ok(Some(make_document_object())),
-            _ => Ok(None),
-        },
         "abort_signal" => {
             let Some(sig_id) = host_usize_field(pairs, "__lumen_signal_id") else {
                 return Ok(Some(ScriptValue::Undefined));
@@ -3076,6 +3053,15 @@ pub(crate) const DOCUMENT_PROTOTYPE_METHODS: &[&str] = &[
     "hasFocus",
     "dispatchEvent",
 ];
+
+/// `tagName`: uppercase for HTML elements, as written for SVG ones.
+fn shown_tag_name(tag: &str) -> String {
+    if crate::vm::interfaces::is_svg_tag(tag) {
+        tag.to_string()
+    } else {
+        tag.to_ascii_uppercase()
+    }
+}
 
 pub(crate) fn call_document_method(
     ctx: &mut ScriptContext,
@@ -3294,6 +3280,28 @@ fn query_elements(
     Ok(ScriptValue::Array(JsArray::from(elements)))
 }
 
+/// The selectors of `querySelector`, `matches` and `closest`: invalid ones throw a `SyntaxError`,
+/// which libraries rely on to fall back to their own matching.
+fn parse_query(
+    source: &str,
+    limits: &ResourceLimits,
+) -> Result<Vec<lumen_css::Selector>, LumenError> {
+    let selectors = parse_selector_list(source, limits)?;
+    if selectors.is_empty() {
+        return Err(record(
+            ErrorTier::Low,
+            Subsystem::Script,
+            "DOM_SELECTOR_SYNTAX",
+            format!("'{}' is not a valid selector", clip(source, 80)),
+        ));
+    }
+    Ok(selectors)
+}
+
+fn clip(text: &str, most: usize) -> String {
+    text.chars().take(most).collect()
+}
+
 fn query_selector_matches(
     doc: &Document,
     root: NodeId,
@@ -3301,16 +3309,16 @@ fn query_selector_matches(
     limits: &ResourceLimits,
     first_only: bool,
 ) -> Result<Vec<NodeId>, LumenError> {
-    let selectors = parse_selector_list(selector_src, limits)?;
-    if selectors.is_empty() {
-        return Ok(Vec::new());
-    }
+    let selectors = parse_query(selector_src, limits)?;
     let mut matches = Vec::new();
     for id in doc.descendants(root) {
         if !matches!(doc.node(id).map(|n| &n.kind), Some(NodeKind::Element(_))) {
             continue;
         }
-        if selectors.iter().any(|sel| sel.matches(doc, id)) {
+        if selectors
+            .iter()
+            .any(|sel| sel.matches_in_scope(doc, id, root))
+        {
             matches.push(id);
             if first_only {
                 break;
@@ -3384,10 +3392,17 @@ fn call_classlist_method(
                 .first()
                 .map(ScriptValue::to_js_string)
                 .unwrap_or_default();
-            let now_present = doc.toggle_class(node_id, &cls)?;
-            ctx.mark_dom_mutated();
-            record_attr_mutation(ctx, doc, node_id, "class")?;
-            Ok(ScriptValue::Bool(now_present))
+            let present = doc.has_class(node_id, &cls);
+            let wanted = match args.get(1) {
+                None | Some(ScriptValue::Undefined) => !present,
+                Some(force) => force.is_truthy(),
+            };
+            if wanted != present {
+                doc.toggle_class(node_id, &cls)?;
+                ctx.mark_dom_mutated();
+                record_attr_mutation(ctx, doc, node_id, "class")?;
+            }
+            Ok(ScriptValue::Bool(wanted))
         }
         "contains" => {
             let cls = args
@@ -4122,55 +4137,14 @@ pub(crate) fn push_json_escaped_str(s: &str, out: &mut String) {
     out.push('"');
 }
 
-fn is_protected_window_prop(prop: &str) -> bool {
-    matches!(
-        prop,
-        "window"
-            | "self"
-            | "document"
-            | "location"
-            | "history"
-            | "localStorage"
-            | "sessionStorage"
-            | "console"
-            | "Math"
-            | "JSON"
-            | "innerWidth"
-            | "innerHeight"
-            | "URL"
-            | "URLSearchParams"
-            | "MutationObserver"
-            | "Promise"
-            | "Error"
-            | "Map"
-            | "Set"
-            | "Event"
-            | "CustomEvent"
-            | "AbortController"
-            | "setTimeout"
-            | "clearTimeout"
-            | "setInterval"
-            | "clearInterval"
-            | "requestAnimationFrame"
-            | "cancelAnimationFrame"
-            | "fetch"
-    )
+/// Properties of `window` that pages cannot replace. Everything else (`fetch`, `Promise`,
+/// `localStorage`, ...) is an ordinary global they may wrap or polyfill.
+pub(crate) fn is_protected_window_prop(prop: &str) -> bool {
+    matches!(prop, "window" | "document" | "location" | "top")
 }
 
 fn invalid_url_error(msg: impl AsRef<str>) -> LumenError {
     record(ErrorTier::Medium, Subsystem::Script, "INVALID_URL", msg)
-}
-
-fn check_url_bytes_limit(len: usize, max_url_bytes: usize) -> Result<(), LumenError> {
-    if let Err(violation) = check_limit(LimitKind::UrlBytes, len, max_url_bytes) {
-        return Err(record(
-            ErrorTier::Medium,
-            Subsystem::Script,
-            violation.kind.as_str(),
-            violation.to_string(),
-        ));
-    }
-    Ok(())
 }
 
 fn check_string_bytes_limit(len: usize, max_string_bytes: usize) -> Result<(), LumenError> {
@@ -4183,436 +4157,6 @@ fn check_string_bytes_limit(len: usize, max_string_bytes: usize) -> Result<(), L
         ));
     }
     Ok(())
-}
-
-fn validate_url_input(raw: &str, max_url_bytes: usize) -> Result<&str, LumenError> {
-    check_url_bytes_limit(raw.len(), max_url_bytes)?;
-    if raw.chars().any(char::is_control) {
-        return Err(invalid_url_error("URL contains control characters"));
-    }
-    let trimmed = raw.trim_matches(' ');
-    if trimmed.is_empty() {
-        return Err(invalid_url_error("URL must not be empty"));
-    }
-    Ok(trimmed)
-}
-
-fn parse_scheme_prefix(input: &str) -> Option<(&str, &str)> {
-    let bytes = input.as_bytes();
-    let first = *bytes.first()?;
-    if !first.is_ascii_alphabetic() {
-        return None;
-    }
-    let mut idx = 1;
-    while idx < bytes.len() {
-        let b = bytes[idx];
-        if b == b':' {
-            return Some((&input[..idx], &input[idx + 1..]));
-        }
-        if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.') {
-            idx += 1;
-        } else {
-            return None;
-        }
-    }
-    None
-}
-
-fn split_path_query_hash(tail: &str) -> (&str, Option<&str>, Option<&str>) {
-    let (before_hash, hash_part) = match tail.find('#') {
-        Some(idx) => (&tail[..idx], Some(&tail[idx + 1..])),
-        None => (tail, None),
-    };
-    let (path_part, query_part) = match before_hash.find('?') {
-        Some(idx) => (&before_hash[..idx], Some(&before_hash[idx + 1..])),
-        None => (before_hash, None),
-    };
-    (path_part, query_part, hash_part)
-}
-
-fn normalize_path(raw: &str) -> String {
-    let mut stack: Vec<&str> = Vec::new();
-    let ends_with_slash = raw == "/"
-        || raw.ends_with('/')
-        || raw.ends_with("/.")
-        || raw.ends_with("/..")
-        || raw == "."
-        || raw == "..";
-    for seg in raw.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                stack.pop();
-            }
-            s => stack.push(s),
-        }
-    }
-    if stack.is_empty() {
-        "/".to_string()
-    } else {
-        let mut out = String::new();
-        for s in &stack {
-            out.push('/');
-            out.push_str(s);
-        }
-        if ends_with_slash {
-            out.push('/');
-        }
-        out
-    }
-}
-
-fn parse_authority(auth: &str, scheme: &str) -> Result<(String, String, String), LumenError> {
-    if auth.is_empty() || auth.contains(' ') || auth.contains('\\') {
-        return Err(invalid_url_error("URL authority is empty or malformed"));
-    }
-    let host_port = match auth.rsplit_once('@') {
-        Some((_, hp)) => hp,
-        None => auth,
-    };
-    if host_port.is_empty() {
-        return Err(invalid_url_error("URL host is empty"));
-    }
-    let (hostname, raw_port) = if let Some(after_open) = host_port.strip_prefix('[') {
-        let Some(close_idx) = after_open.find(']') else {
-            return Err(invalid_url_error("unclosed IPv6 host in URL"));
-        };
-        let host_inner = &after_open[..close_idx];
-        if host_inner.is_empty() || host_inner.contains(' ') {
-            return Err(invalid_url_error("invalid IPv6 host in URL"));
-        }
-        let rest = &after_open[close_idx + 1..];
-        let port_str = if rest.is_empty() {
-            ""
-        } else if let Some(p) = rest.strip_prefix(':') {
-            p
-        } else {
-            return Err(invalid_url_error("invalid trailing host characters in URL"));
-        };
-        (format!("[{}]", host_inner.to_ascii_lowercase()), port_str)
-    } else {
-        let (h, p) = match host_port.split_once(':') {
-            Some((h, p)) => (h, p),
-            None => (host_port, ""),
-        };
-        if h.is_empty()
-            || p.contains(':')
-            || h.chars().any(|c| {
-                matches!(
-                    c,
-                    ' ' | '<'
-                        | '>'
-                        | '"'
-                        | '{'
-                        | '}'
-                        | '|'
-                        | '\\'
-                        | '^'
-                        | '`'
-                        | '['
-                        | ']'
-                        | '/'
-                        | '?'
-                        | '#'
-                        | '@'
-                )
-            })
-        {
-            return Err(invalid_url_error("invalid hostname in URL"));
-        }
-        (h.to_ascii_lowercase(), p)
-    };
-
-    let port = if raw_port.is_empty() {
-        String::new()
-    } else {
-        if !raw_port.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(invalid_url_error("invalid port in URL"));
-        }
-        let Ok(port_num) = raw_port.parse::<u16>() else {
-            return Err(invalid_url_error("out-of-range port in URL"));
-        };
-        let is_default =
-            (scheme == "http" && port_num == 80) || (scheme == "https" && port_num == 443);
-        if is_default {
-            String::new()
-        } else {
-            port_num.to_string()
-        }
-    };
-
-    let host = if port.is_empty() {
-        hostname.clone()
-    } else {
-        format!("{hostname}:{port}")
-    };
-    Ok((hostname, port, host))
-}
-
-impl ParsedUrl {
-    pub(crate) fn recompute_href(&mut self) {
-        self.href = if self.protocol == "data:" {
-            format!("data:{}{}{}", self.pathname, self.search, self.hash)
-        } else {
-            format!(
-                "{}//{}{}{}{}",
-                self.protocol, self.host, self.pathname, self.search, self.hash
-            )
-        };
-    }
-
-    fn with_pathname(&self, raw: &str, max_url_bytes: usize) -> Result<Self, LumenError> {
-        if raw.chars().any(char::is_control) {
-            return Err(invalid_url_error("pathname contains control characters"));
-        }
-        if self.protocol == "data:" {
-            return Ok(self.clone());
-        }
-        if raw.contains(' ') {
-            return Err(invalid_url_error("pathname contains invalid whitespace"));
-        }
-        let candidate = if raw.starts_with('/') {
-            raw.to_string()
-        } else {
-            format!("/{raw}")
-        };
-        let mut next = self.clone();
-        next.pathname = normalize_path(&candidate);
-        next.recompute_href();
-        check_url_bytes_limit(next.href.len(), max_url_bytes)?;
-        Ok(next)
-    }
-
-    fn with_search(&self, raw: &str, max_url_bytes: usize) -> Result<Self, LumenError> {
-        if raw.chars().any(char::is_control) {
-            return Err(invalid_url_error("search contains control characters"));
-        }
-        check_url_bytes_limit(raw.len(), max_url_bytes)?;
-        let stripped = raw.strip_prefix('?').unwrap_or(raw);
-        let mut next = self.clone();
-        next.search = if stripped.is_empty() {
-            String::new()
-        } else {
-            format!("?{stripped}")
-        };
-        next.recompute_href();
-        check_url_bytes_limit(next.href.len(), max_url_bytes)?;
-        Ok(next)
-    }
-
-    fn with_hash(&self, raw: &str, max_url_bytes: usize) -> Result<Self, LumenError> {
-        if raw.chars().any(char::is_control) {
-            return Err(invalid_url_error("hash contains control characters"));
-        }
-        check_url_bytes_limit(raw.len(), max_url_bytes)?;
-        let stripped = raw.strip_prefix('#').unwrap_or(raw);
-        let mut next = self.clone();
-        next.hash = if stripped.is_empty() {
-            String::new()
-        } else {
-            format!("#{stripped}")
-        };
-        next.recompute_href();
-        check_url_bytes_limit(next.href.len(), max_url_bytes)?;
-        Ok(next)
-    }
-}
-
-pub(crate) fn parse_absolute_url(raw: &str, max_url_bytes: usize) -> Result<ParsedUrl, LumenError> {
-    let trimmed = validate_url_input(raw, max_url_bytes)?;
-    let Some((scheme_raw, rest)) = parse_scheme_prefix(trimmed) else {
-        let preview: String = trimmed.chars().take(80).collect();
-        return Err(invalid_url_error(format!(
-            "URL is missing a valid scheme: '{preview}'"
-        )));
-    };
-    let scheme = scheme_raw.to_ascii_lowercase();
-    match scheme.as_str() {
-        "data" => {
-            let (path_part, query_part, hash_part) = split_path_query_hash(rest);
-            if path_part.is_empty() {
-                return Err(invalid_url_error("data: URL payload must not be empty"));
-            }
-            let search = match query_part {
-                Some(q) if !q.is_empty() => format!("?{q}"),
-                _ => String::new(),
-            };
-            let hash = match hash_part {
-                Some(h) if !h.is_empty() => format!("#{h}"),
-                _ => String::new(),
-            };
-            let mut parsed = ParsedUrl {
-                protocol: "data:".to_string(),
-                hostname: String::new(),
-                port: String::new(),
-                host: String::new(),
-                origin: "null".to_string(),
-                pathname: path_part.to_string(),
-                search,
-                hash,
-                href: String::new(),
-            };
-            parsed.recompute_href();
-            check_url_bytes_limit(parsed.href.len(), max_url_bytes)?;
-            Ok(parsed)
-        }
-        "http" | "https" | "local" => {
-            let Some(after_slashes) = rest.strip_prefix("//") else {
-                return Err(invalid_url_error("hierarchical URL requires '//'"));
-            };
-            let auth_end = after_slashes
-                .find(['/', '?', '#'])
-                .unwrap_or(after_slashes.len());
-            let (auth, tail) = after_slashes.split_at(auth_end);
-            let (hostname, port, host) = parse_authority(auth, &scheme)?;
-            let (path_raw, query_part, hash_part) = split_path_query_hash(tail);
-            if path_raw.contains(' ') {
-                return Err(invalid_url_error("URL path contains invalid whitespace"));
-            }
-            let pathname = normalize_path(path_raw);
-            let search = match query_part {
-                Some(q) if !q.is_empty() => format!("?{q}"),
-                _ => String::new(),
-            };
-            let hash = match hash_part {
-                Some(h) if !h.is_empty() => format!("#{h}"),
-                _ => String::new(),
-            };
-            let protocol = format!("{scheme}:");
-            let origin = format!("{protocol}//{host}");
-            let mut parsed = ParsedUrl {
-                protocol,
-                hostname,
-                port,
-                host,
-                origin,
-                pathname,
-                search,
-                hash,
-                href: String::new(),
-            };
-            parsed.recompute_href();
-            check_url_bytes_limit(parsed.href.len(), max_url_bytes)?;
-            Ok(parsed)
-        }
-        "javascript" | "vbscript" => Err(invalid_url_error(format!(
-            "disallowed or unsupported URL scheme '{scheme}'"
-        ))),
-        _ => {
-            let (path_part, query_part, hash_part) = split_path_query_hash(rest);
-            let search = match query_part {
-                Some(q) if !q.is_empty() => format!("?{q}"),
-                _ => String::new(),
-            };
-            let hash = match hash_part {
-                Some(h) if !h.is_empty() => format!("#{h}"),
-                _ => String::new(),
-            };
-            let mut parsed = ParsedUrl {
-                protocol: format!("{scheme}:"),
-                hostname: String::new(),
-                port: String::new(),
-                host: String::new(),
-                origin: "null".to_string(),
-                pathname: path_part.to_string(),
-                search,
-                hash,
-                href: String::new(),
-            };
-            parsed.recompute_href();
-            check_url_bytes_limit(parsed.href.len(), max_url_bytes)?;
-            Ok(parsed)
-        }
-    }
-}
-
-pub(crate) fn resolve_url(
-    raw_input: &str,
-    base_raw: Option<&str>,
-    fallback_base: &str,
-    max_url_bytes: usize,
-) -> Result<ParsedUrl, LumenError> {
-    let input = validate_url_input(raw_input, max_url_bytes)?;
-    let explicit_base = match base_raw {
-        Some(b) => Some(parse_absolute_url(b, max_url_bytes)?),
-        None => None,
-    };
-    if parse_scheme_prefix(input).is_some() {
-        return parse_absolute_url(input, max_url_bytes);
-    }
-
-    let base = match explicit_base {
-        Some(b) => b,
-        None => parse_absolute_url(fallback_base, max_url_bytes)?,
-    };
-    if base.protocol == "data:" {
-        return Err(invalid_url_error(
-            "cannot resolve relative URL against opaque data: base",
-        ));
-    }
-
-    if input.starts_with("//") {
-        let combined = format!("{}{}", base.protocol, input);
-        check_url_bytes_limit(combined.len(), max_url_bytes)?;
-        return parse_absolute_url(&combined, max_url_bytes);
-    }
-    if let Some(frag) = input.strip_prefix('#') {
-        return base.with_hash(frag, max_url_bytes);
-    }
-    if let Some(rest) = input.strip_prefix('?') {
-        let (q_part, h_part) = match rest.find('#') {
-            Some(idx) => (&rest[..idx], Some(&rest[idx + 1..])),
-            None => (rest, None),
-        };
-        let mut next = base.with_search(q_part, max_url_bytes)?;
-        next = next.with_hash(h_part.unwrap_or(""), max_url_bytes)?;
-        return Ok(next);
-    }
-
-    let (path_raw, query_part, hash_part) = split_path_query_hash(input);
-    if path_raw.contains(' ') || path_raw.starts_with(':') {
-        let preview: String = input.chars().take(80).collect();
-        return Err(invalid_url_error(format!(
-            "invalid relative URL syntax: '{preview}'"
-        )));
-    }
-    let resolved_path = if path_raw.starts_with('/') {
-        normalize_path(path_raw)
-    } else {
-        let dir = match base.pathname.rfind('/') {
-            Some(idx) => &base.pathname[..=idx],
-            None => "/",
-        };
-        let combined = format!("{dir}{path_raw}");
-        normalize_path(&combined)
-    };
-    let mut next = base;
-    next.pathname = resolved_path;
-    next.search = match query_part {
-        Some(q) if !q.is_empty() => format!("?{q}"),
-        _ => String::new(),
-    };
-    next.hash = match hash_part {
-        Some(h) if !h.is_empty() => format!("#{h}"),
-        _ => String::new(),
-    };
-    next.recompute_href();
-    check_url_bytes_limit(next.href.len(), max_url_bytes)?;
-    Ok(next)
-}
-
-fn parse_location_or_fallback(href: &str) -> ParsedUrl {
-    parse_absolute_url(href, usize::MAX).unwrap_or_else(|_| ParsedUrl {
-        protocol: "local:".to_string(),
-        hostname: "document".to_string(),
-        port: String::new(),
-        host: "document".to_string(),
-        origin: "local://document".to_string(),
-        pathname: "/".to_string(),
-        search: String::new(),
-        hash: String::new(),
-        href: "local://document/".to_string(),
-    })
 }
 
 const fn hex_digit_val(b: u8) -> Option<u8> {
@@ -4768,14 +4312,15 @@ pub(crate) fn construct_url(
         .get(1)
         .filter(|v| !matches!(v, ScriptValue::Undefined))
         .map(|v| value_to_url_string(ctx, v));
+    // Without a base the input has to be absolute: relative URLs fail here, as in browsers.
     let parsed = resolve_url(
         &raw_input,
         base_str.as_deref(),
-        ctx.location_href(),
+        "",
         ctx.limits().max_url_bytes,
     )?;
     let entries = parse_query_entries(
-        &parsed.search,
+        &parsed.search(),
         ctx.limits().max_url_bytes,
         ctx.limits().max_string_bytes,
     )?;
@@ -4867,39 +4412,28 @@ pub(crate) fn construct_url_search_params(
     Ok(make_url_search_params_object(sp_id))
 }
 
-fn set_url_pathname(ctx: &mut ScriptContext, url_id: usize, raw: &str) -> Result<(), LumenError> {
+fn set_url_component(
+    ctx: &mut ScriptContext,
+    url_id: usize,
+    name: &str,
+    value: &str,
+) -> Result<(), LumenError> {
     let Some(cur) = ctx.url_state(url_id) else {
         return Ok(());
     };
-    let next = cur.parsed.with_pathname(raw, ctx.limits().max_url_bytes)?;
-    ctx.alloc_heap(next.href.len().saturating_add(16))?;
-    ctx.update_url_parsed(url_id, next);
-    Ok(())
-}
-
-fn set_url_search(ctx: &mut ScriptContext, url_id: usize, raw: &str) -> Result<(), LumenError> {
-    let Some(cur) = ctx.url_state(url_id) else {
-        return Ok(());
-    };
-    let next = cur.parsed.with_search(raw, ctx.limits().max_url_bytes)?;
-    let entries = parse_query_entries(
-        &next.search,
-        ctx.limits().max_url_bytes,
-        ctx.limits().max_string_bytes,
-    )?;
+    let next = cur
+        .parsed
+        .with_component(name, value, ctx.limits().max_url_bytes)?;
     let sp_id = cur.search_params_id;
     ctx.alloc_heap(next.href.len().saturating_add(32))?;
-    ctx.update_url_parsed(url_id, next);
-    ctx.replace_search_params_entries(sp_id, entries);
-    Ok(())
-}
-
-fn set_url_hash(ctx: &mut ScriptContext, url_id: usize, raw: &str) -> Result<(), LumenError> {
-    let Some(cur) = ctx.url_state(url_id) else {
-        return Ok(());
-    };
-    let next = cur.parsed.with_hash(raw, ctx.limits().max_url_bytes)?;
-    ctx.alloc_heap(next.href.len().saturating_add(16))?;
+    if name == "search" {
+        let entries = parse_query_entries(
+            &next.search(),
+            ctx.limits().max_url_bytes,
+            ctx.limits().max_string_bytes,
+        )?;
+        ctx.replace_search_params_entries(sp_id, entries);
+    }
     ctx.update_url_parsed(url_id, next);
     Ok(())
 }
@@ -4911,7 +4445,7 @@ fn set_url_href(ctx: &mut ScriptContext, url_id: usize, raw: &str) -> Result<(),
     let sp_id = cur.search_params_id;
     let next = parse_absolute_url(raw, ctx.limits().max_url_bytes)?;
     let entries = parse_query_entries(
-        &next.search,
+        &next.search(),
         ctx.limits().max_url_bytes,
         ctx.limits().max_string_bytes,
     )?;
@@ -4923,21 +4457,21 @@ fn set_url_href(ctx: &mut ScriptContext, url_id: usize, raw: &str) -> Result<(),
 
 fn set_location_hash(ctx: &mut ScriptContext, raw: &str) -> Result<(), LumenError> {
     let cur = parse_location_or_fallback(ctx.location_href());
-    let next = cur.with_hash(raw, ctx.limits().max_url_bytes)?;
+    let next = cur.with_component("hash", raw, ctx.limits().max_url_bytes)?;
     ctx.set_runtime_location_href(next.href);
     Ok(())
 }
 
 fn set_location_search(ctx: &mut ScriptContext, raw: &str) -> Result<(), LumenError> {
     let cur = parse_location_or_fallback(ctx.location_href());
-    let next = cur.with_search(raw, ctx.limits().max_url_bytes)?;
+    let next = cur.with_component("search", raw, ctx.limits().max_url_bytes)?;
     ctx.set_runtime_location_href(next.href);
     Ok(())
 }
 
 fn set_location_pathname(ctx: &mut ScriptContext, raw: &str) -> Result<(), LumenError> {
     let cur = parse_location_or_fallback(ctx.location_href());
-    let next = cur.with_pathname(raw, ctx.limits().max_url_bytes)?;
+    let next = cur.with_component("pathname", raw, ctx.limits().max_url_bytes)?;
     ctx.set_runtime_location_href(next.href);
     Ok(())
 }

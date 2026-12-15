@@ -71,7 +71,10 @@ impl ScriptContext {
         event: Option<&mut EventRuntimeState>,
     ) -> Result<ScriptValue, EvalAbort> {
         match place {
-            Place::Binding(name) => Ok(self.lookup_var(name).unwrap_or(ScriptValue::Undefined)),
+            Place::Binding(name) => {
+                let held = self.lookup_var(name).unwrap_or(ScriptValue::Undefined);
+                self.resolve_accessor_read(doc, &make_window_object(), held, fuel, depth, event)
+            }
             Place::Property { object, key, .. } => {
                 self.read_script_property(doc, object, key, fuel, depth, event)
             }
@@ -88,7 +91,21 @@ impl ScriptContext {
         event: Option<&mut EventRuntimeState>,
     ) -> Result<(), EvalAbort> {
         let (object, key, location) = match place {
-            Place::Binding(name) => return Ok(self.assign_existing_or_global(name, value)?),
+            Place::Binding(name) => {
+                let held = self
+                    .accessors_defined
+                    .then(|| self.lookup_var(name))
+                    .flatten();
+                let Some((_, setter)) = held.as_ref().and_then(accessors::accessor_parts) else {
+                    return Ok(self.assign_existing_or_global(name, value)?);
+                };
+                if let Some(setter) = setter {
+                    let window = Some(make_window_object());
+                    let args = vec![value];
+                    self.call_user_fn_with_this(doc, setter, args, window, fuel, depth, event)?;
+                }
+                return Ok(());
+            }
             Place::Property {
                 object,
                 key,
@@ -104,6 +121,18 @@ impl ScriptContext {
                     *slot = value;
                     return Ok(());
                 }
+            }
+        }
+        if let (ScriptValue::Binary(target), ReceiverKey::Indexed(ScriptValue::Number(position))) =
+            (&object, &key)
+        {
+            if *position >= 0.0
+                && position.fract() == 0.0
+                && matches!(value, ScriptValue::Number(_))
+                && target.element_kind().is_some_and(|kind| !kind.is_bigint())
+            {
+                target.set(*position as usize, &value);
+                return Ok(());
             }
         }
         let name = match &key {
@@ -203,6 +232,24 @@ impl ScriptContext {
         let current = self.read_place(doc, &place, fuel, depth, event.as_deref_mut())?;
         let old = match current {
             ScriptValue::Number(number) => number,
+            ScriptValue::BigInt(old) => {
+                let one = Arc::new(BigInt::one());
+                let new = self.eval_binary(
+                    if delta > 0.0 {
+                        BinaryOp::Add
+                    } else {
+                        BinaryOp::Sub
+                    },
+                    ScriptValue::BigInt(Arc::clone(&old)),
+                    ScriptValue::BigInt(one),
+                )?;
+                self.write_place(doc, place, new.clone(), fuel, depth, event)?;
+                return Ok(if prefix {
+                    new
+                } else {
+                    ScriptValue::BigInt(old)
+                });
+            }
             other => self
                 .to_primitive(doc, other, Hint::Number, fuel, depth, event.as_deref_mut())?
                 .to_number(),

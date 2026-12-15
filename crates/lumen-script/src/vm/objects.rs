@@ -117,6 +117,17 @@ impl ScriptContext {
                 self.charge_array_bytes(&out)?;
                 Ok(ScriptValue::Array(JsArray::from(out)))
             }
+            ScriptValue::Binary(value) => {
+                let bytes = value.to_bytes();
+                self.alloc_heap(bytes.len().saturating_add(64))?;
+                let length = value.element_kind().map_or(bytes.len(), |_| value.len());
+                let buffer = Binary::buffer(bytes);
+                buffer.release_to(&self.heap_released);
+                Ok(ScriptValue::Binary(match value.kind() {
+                    BinaryKind::Buffer => buffer,
+                    kind => Binary::view(&buffer, kind, 0, length),
+                }))
+            }
             ScriptValue::ObjectRef(_) if self.is_regexp(value) => {
                 let (source, flags) = self.regexp_parts(value).unwrap_or_default();
                 Ok(self.new_regexp(&source, &flags)?)
@@ -562,7 +573,7 @@ impl ScriptContext {
                 }
             }
             None
-        } else if self.own_value(target, key).is_none() {
+        } else if self.own_value(target, key).is_none() && !self.is_global_of(target, key) {
             // A descriptor without a value still creates the property.
             Some(ScriptValue::Undefined)
         } else {
@@ -591,6 +602,17 @@ impl ScriptContext {
             {
                 self.set_document_own_property(doc, key, value)?;
             }
+            ScriptValue::Object(pairs) if self.single_object_class(pairs).is_some() => {
+                if let Some(class) = self.single_object_class(pairs) {
+                    self.set_fn_prototype_property(class, key.to_owned(), value)?;
+                }
+            }
+            // Properties of `window` are the global variables.
+            ScriptValue::Object(pairs) if host_object_tag(pairs) == Some("window") => {
+                if !crate::dom_api::is_protected_window_prop(key) {
+                    self.set_global_var(key, value)?;
+                }
+            }
             ScriptValue::Object(pairs) => {
                 if let Some((_, slot)) = pairs.iter_mut().find(|(name, _)| name == key) {
                     *slot = value;
@@ -603,6 +625,15 @@ impl ScriptContext {
             _ => {}
         }
         Ok(())
+    }
+
+    /// Whether `target` is the window and `key` one of the global variables.
+    fn is_global_of(&self, target: &ScriptValue, key: &str) -> bool {
+        matches!(target, ScriptValue::Object(pairs) if host_object_tag(pairs) == Some("window"))
+            && self
+                .scopes
+                .first()
+                .is_some_and(|globals| globals.get(key).is_some())
     }
 
     /// The own enumerable properties that `{...value}`, `{a, ...rest} = value` and
@@ -678,6 +709,7 @@ impl ScriptContext {
                 );
                 keys
             }
+            ScriptValue::Binary(value) => Self::binary_keys(value),
             ScriptValue::String(s) => (0..s.chars().count()).map(|i| i.to_string()).collect(),
             ScriptValue::Object(_)
             | ScriptValue::ObjectRef(_)
@@ -723,6 +755,12 @@ impl ScriptContext {
                         .collect()
                 }
             }
+            ScriptValue::Binary(value) => value
+                .values()
+                .into_iter()
+                .enumerate()
+                .map(|(index, element)| (index.to_string(), element))
+                .collect(),
             ScriptValue::Array(items) => items
                 .items()
                 .iter()

@@ -82,14 +82,14 @@ enum InlineAtomKind {
         font_size: f32,
         line_height: f32,
         color: Color,
-        font_family: Option<String>,
+        font: Font,
     },
     Space {
         width: f32,
         font_size: f32,
         line_height: f32,
         color: Color,
-        font_family: Option<String>,
+        font: Font,
     },
     SpanEdge {
         span_idx: usize,
@@ -683,7 +683,7 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
     }
 
     fn collect_inline_element(&mut self, node_id: NodeId, style: &ComputedStyle) {
-        let children = self.ctx.doc.flat_children(node_id);
+        let children = self.ctx.children(node_id);
         self.collect_inline_span(SpanOwner::Dom(node_id), style, &children, None);
     }
 
@@ -823,7 +823,7 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
         let font_size = sanitize_font_size(style.font_size);
         let line_height = sanitize_line_height(style);
         let color = to_display_color(style.color);
-        let font = self.ctx.font_for_style(style);
+        let font = &self.ctx.font_for_style(style);
         let white_space = style.white_space;
         // A word starts here unless the text continues a word from an earlier node
         // (`<b>H</b>ello`).
@@ -843,7 +843,7 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
         for ch in text.chars() {
             let is_newline = ch == '\n' || ch == '\r';
             if is_newline && white_space.preserves_newlines() {
-                self.flush_word(&mut word_buf, style, font, font_size, line_height, color);
+                self.flush_word(&mut word_buf, font, font_size, line_height, color);
                 self.flush_space_run(&mut space_run, style, font, font_size, line_height, color);
                 if ch == '\r' {
                     // `\r\n` counts once: the `\n` that follows makes the break.
@@ -856,7 +856,7 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
                 });
                 self.last_was_space = true;
             } else if ch.is_ascii_whitespace() {
-                self.flush_word(&mut word_buf, style, font, font_size, line_height, color);
+                self.flush_word(&mut word_buf, font, font_size, line_height, color);
                 if !white_space.collapses_spaces() {
                     if ch == '\t' {
                         space_run.push_str("        ");
@@ -873,7 +873,7 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
                                 font_size,
                                 line_height,
                                 color,
-                                font_family: style.font_family.clone(),
+                                font: font.clone(),
                             },
                             span_stack: self.span_stack.clone(),
                             nowrap: false,
@@ -881,7 +881,7 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
                     } else {
                         // `nowrap`: the space joins its neighbours into one unbreakable unit.
                         word_buf.push(' ');
-                        self.flush_word(&mut word_buf, style, font, font_size, line_height, color);
+                        self.flush_word(&mut word_buf, font, font_size, line_height, color);
                     }
                     self.last_was_space = true;
                 }
@@ -891,7 +891,7 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
                 self.last_was_space = false;
             }
         }
-        self.flush_word(&mut word_buf, style, font, font_size, line_height, color);
+        self.flush_word(&mut word_buf, font, font_size, line_height, color);
         self.flush_space_run(&mut space_run, style, font, font_size, line_height, color);
     }
 
@@ -899,7 +899,6 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
     fn flush_word(
         &mut self,
         buf: &mut String,
-        style: &ComputedStyle,
         font: &Font,
         font_size: f32,
         line_height: f32,
@@ -916,7 +915,7 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
                 font_size,
                 line_height,
                 color,
-                font_family: style.font_family.clone(),
+                font: font.clone(),
             },
             span_stack: self.span_stack.clone(),
             nowrap: false,
@@ -947,14 +946,14 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
                     font_size,
                     line_height,
                     color,
-                    font_family: style.font_family.clone(),
+                    font: font.clone(),
                 },
                 span_stack: self.span_stack.clone(),
                 nowrap: false,
             });
             self.last_was_space = false;
         } else {
-            self.flush_word(run, style, font, font_size, line_height, color);
+            self.flush_word(run, font, font_size, line_height, color);
         }
     }
 }
@@ -1177,20 +1176,15 @@ fn compute_line_baseline(
 
     let mut saw_text = false;
     for item in &line.items {
-        let (fs, font_family) = match &item.atom.kind {
+        let (fs, font) = match &item.atom.kind {
             InlineAtomKind::Word {
-                font_size,
-                font_family,
-                ..
+                font_size, font, ..
             }
             | InlineAtomKind::Space {
-                font_size,
-                font_family,
-                ..
-            } => (*font_size, font_family.as_deref()),
+                font_size, font, ..
+            } => (*font_size, font),
             _ => continue,
         };
-        let font = ctx.fonts.resolve(font_family);
         let asc = font.ascender(fs);
         let desc = font.descender(fs);
         let half_leading = (line_height - (asc - desc)) * 0.5;
@@ -1213,7 +1207,7 @@ struct PendingTextRun {
     font_size: f32,
     color: Color,
     opacity: f32,
-    font_family: Option<String>,
+    font: Font,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1344,7 +1338,7 @@ fn emit_line_commands(
                 text,
                 font_size,
                 color,
-                font_family,
+                font,
                 ..
             } => {
                 let target_baseline = baseline_y + rel_dy;
@@ -1362,7 +1356,7 @@ fn emit_line_commands(
                         && (run.font_size - *font_size).abs() < 1e-5
                         && run.color == *color
                         && (run.opacity - item_opacity).abs() < 1e-5
-                        && run.font_family == *font_family
+                        && run.font == *font
                 });
                 if can_merge {
                     if let Some(run) = &mut pending_run {
@@ -1377,14 +1371,14 @@ fn emit_line_commands(
                         font_size: *font_size,
                         color: *color,
                         opacity: item_opacity,
-                        font_family: font_family.clone(),
+                        font: font.clone(),
                     });
                 }
             }
             InlineAtomKind::Space {
                 font_size,
                 color,
-                font_family,
+                font,
                 ..
             } => {
                 let target_baseline = baseline_y + rel_dy;
@@ -1402,7 +1396,7 @@ fn emit_line_commands(
                         && (run.font_size - *font_size).abs() < 1e-5
                         && run.color == *color
                         && (run.opacity - item_opacity).abs() < 1e-5
-                        && run.font_family == *font_family
+                        && run.font == *font
                 });
                 if can_merge {
                     if let Some(run) = &mut pending_run {
@@ -1417,7 +1411,7 @@ fn emit_line_commands(
                         font_size: *font_size,
                         color: *color,
                         opacity: item_opacity,
-                        font_family: font_family.clone(),
+                        font: font.clone(),
                     });
                 }
             }
@@ -1548,7 +1542,7 @@ fn flush_text_run(pending: &mut Option<PendingTextRun>, commands: &mut Vec<LineC
         text: run.text,
         font_size: run.font_size,
         color: run.color,
-        font_family: run.font_family,
+        font: run.font,
     });
     if needs_opacity {
         commands.push(LineCommand::PopOpacity);

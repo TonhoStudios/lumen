@@ -147,7 +147,12 @@ impl ScriptContext {
                 }
             }
             if property.is_none() {
-                if let ScriptValue::Function(fn_id) = self.object_prototype_member(method) {
+                let inherited = if method == "toString" {
+                    ScriptValue::Function(self.host_fns.obj_to_string)
+                } else {
+                    self.object_prototype_member(method)
+                };
+                if let ScriptValue::Function(fn_id) = inherited {
                     let result = self.call_user_fn_with_this(
                         doc,
                         fn_id,
@@ -195,6 +200,25 @@ impl ScriptContext {
         mut event_state: Option<&mut EventRuntimeState>,
     ) -> Result<(ScriptValue, Option<ScriptValue>), EvalAbort> {
         {
+            // What a page stored on the class or the object replaces the native method. The
+            // registry is looked up before this point: its wrappers call this method.
+            let calling_native = std::mem::take(&mut self.calling_native);
+            let replacement = (!calling_native
+                && host_object_tag(&pairs) != Some("custom_elements"))
+            .then(|| self.patched_class_member(doc, &pairs, method))
+            .flatten();
+            if let Some(ScriptValue::Function(fn_id)) = replacement {
+                let res = self.call_user_fn_with_this(
+                    doc,
+                    fn_id,
+                    args,
+                    Some(ScriptValue::Object(pairs)),
+                    fuel,
+                    call_depth,
+                    event_state,
+                )?;
+                return Ok((res, None));
+            }
             if matches!(
                 host_object_tag(&pairs),
                 Some("generator" | "async_generator")
@@ -464,22 +488,10 @@ impl ScriptContext {
                 }
                 return Ok((ScriptValue::Undefined, None));
             }
-            if let Some(ScriptValue::Function(fn_id)) = self.patched_class_member(&pairs, method) {
-                let res = self.call_user_fn_with_this(
-                    doc,
-                    fn_id,
-                    args,
-                    Some(ScriptValue::Object(pairs)),
-                    fuel,
-                    call_depth,
-                    event_state,
-                )?;
-                return Ok((res, None));
-            }
             if host_object_tag(&pairs) == Some("date") {
                 let ms = ScriptValue::Object(pairs.clone()).to_number();
                 return match method {
-                    name if self.date_getters.contains_key(name) => {
+                    name if crate::date::GETTERS.contains(&name) => {
                         Ok((ScriptValue::Number(crate::date::read(ms, name)), None))
                     }
                     "toISOString" => match crate::date::iso_string(ms) {
@@ -546,26 +558,13 @@ impl ScriptContext {
                     .first()
                     .map(ScriptValue::to_js_string)
                     .unwrap_or_default();
-                let bytes: Vec<ScriptValue> = text
-                    .as_bytes()
-                    .iter()
-                    .map(|&b| ScriptValue::Number(f64::from(b)))
-                    .collect();
-                self.charge_array_bytes(&bytes)?;
-                return Ok((ScriptValue::Array(JsArray::from(bytes)), None));
+                return Ok((self.uint8_array(text.into_bytes())?, None));
+            }
+            if host_object_tag(&pairs) == Some("text_encoder") && method == "encodeInto" {
+                return Ok((self.encode_into(&args)?, None));
             }
             if host_object_tag(&pairs) == Some("text_decoder") && method == "decode" {
-                let bytes: Vec<u8> = match args.first() {
-                    Some(ScriptValue::Array(items)) => items
-                        .items()
-                        .iter()
-                        .map(|v| (js_to_u32(v) & 0xff) as u8)
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                let decoded = String::from_utf8_lossy(&bytes).into_owned();
-                self.ensure_heap_room(decoded.len())?;
-                return Ok((ScriptValue::String(decoded), None));
+                return Ok((self.decode_text(&pairs, &args)?, None));
             }
             if host_object_tag(&pairs) == Some("noop_observer") {
                 return match method {

@@ -120,6 +120,9 @@ fn unreachable_nodes_are_freed_and_reachable_ones_survive() {
     let limits = ResourceLimits::browsing();
     let mut doc = Document::new(limits);
     let mut ctx = ScriptContext::new(limits);
+    // Nodes the built-in library made for itself are not what this counts.
+    ctx.eval_script(&mut doc, "1").unwrap();
+    collect(&mut ctx, &mut doc);
     ctx.eval_script(
         &mut doc,
         r"

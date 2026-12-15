@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/lumen-limits",
     "crates/lumen-error",
+    "crates/lumen-url",
     "crates/lumen-dom",
     "crates/lumen-html",
     "crates/lumen-css",

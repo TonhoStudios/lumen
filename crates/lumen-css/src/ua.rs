@@ -29,9 +29,54 @@ dialog[open] {
 }
 
 html, body, div, p, header, main, footer, section, article, nav, aside,
-blockquote, pre, figure, figcaption, ul, ol, li,
-h1, h2, h3, h4, h5, h6, hr {
+blockquote, pre, figure, figcaption, ul, ol, li, menu, dl, dt, dd,
+h1, h2, h3, h4, h5, h6, hr, hgroup, form, fieldset, legend, address, center,
+details, summary, search, listing, plaintext, xmp, optgroup {
     display: block;
+}
+
+slot {
+    display: contents;
+}
+
+details:not([open]) > :not(summary), [popover]:not(:popover-open) {
+    display: none;
+}
+
+center {
+    text-align: center;
+}
+
+dl, menu {
+    margin-top: 1em;
+    margin-bottom: 1em;
+}
+
+dd {
+    margin-left: 40px;
+}
+
+menu {
+    padding-left: 40px;
+}
+
+blockquote, figure {
+    margin: 1em 40px;
+}
+
+fieldset {
+    margin: 0 2px;
+    padding: 0.35em 0.75em 0.625em;
+    border: 2px solid #c0c0c0;
+}
+
+small, sub, sup {
+    font-size: 0.83em;
+}
+
+mark {
+    background-color: #ffff00;
+    color: #000000;
 }
 
 span {
@@ -125,6 +170,10 @@ strong, b {
     font-weight: 700;
 }
 
+i, em, cite, var, dfn, address {
+    font-style: italic;
+}
+
 table {
     display: table;
 }
@@ -140,6 +189,7 @@ td, th {
 
 th {
     font-weight: 700;
+    text-align: center;
 }
 
 button {

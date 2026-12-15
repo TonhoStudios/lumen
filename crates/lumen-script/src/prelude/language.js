@@ -22,6 +22,40 @@
     return (typeof value === "object" && value !== null) || typeof value === "function";
   };
 
+  // `Reflect` is an ordinary object that libraries add their own functions to.
+  var reflect = {};
+  ["apply", "construct", "defineProperty", "deleteProperty", "get", "getOwnPropertyDescriptor",
+    "getPrototypeOf", "has", "isExtensible", "ownKeys", "preventExtensions", "set",
+    "setPrototypeOf"].forEach(function (name) {
+    Object.defineProperty(reflect, name, {
+      value: Reflect[name], writable: true, enumerable: false, configurable: true
+    });
+  });
+  Object.defineProperty(reflect, Symbol.toStringTag, { value: "Reflect", configurable: true });
+  global.Reflect = reflect;
+
+  var bitCount = function (bits) {
+    bits = Math.trunc(Number(bits)) || 0;
+    if (bits < 0 || bits > Number.MAX_SAFE_INTEGER) throw new RangeError("Invalid value: not (convertible to) a safe integer");
+    return BigInt(bits);
+  };
+  var asUintN = function (bits, value) {
+    if (typeof value !== "bigint") throw new TypeError("Cannot convert " + String(value) + " to a BigInt");
+    // Only a negative value needs all the bits; the others may be short already.
+    bits = bitCount(bits);
+    if (value >= 0n && value >> bits === 0n) return value;
+    var rest = value % (1n << bits);
+    return rest < 0n ? rest + (1n << bits) : rest;
+  };
+  define(BigInt, {
+    asUintN(bits, value) { return asUintN(bits, value); },
+    asIntN(bits, value) {
+      var rest = asUintN(bits, value);
+      bits = bitCount(bits);
+      return bits > 0n && rest >> (bits - 1n) === 1n ? rest - (1n << bits) : rest;
+    }
+  });
+
   define(String, {
     raw(strings, ...values) {
       var raw = strings.raw, text = "";
@@ -82,9 +116,9 @@
   global.WeakRef = class WeakRef {
     constructor(target) {
       if (!isObject(target)) throw new TypeError("WeakRef: target must be an object");
-      this.__lumen_target = target;
+      this.__lib_target = target;
     }
-    deref() { return this.__lumen_target; }
+    deref() { return this.__lib_target; }
   };
   global.FinalizationRegistry = class FinalizationRegistry {
     constructor(cleanup) {
@@ -106,6 +140,28 @@
       };
     }
   });
+  // What classes that extend `Array` and `Promise` inherit: these make instances of the class.
+  Array.__lib_statics = {
+    from(items, map, self) {
+      var made = new this();
+      (map ? Array.from(items, map, self) : Array.from(items)).forEach(function (item) { made.push(item); });
+      return made;
+    },
+    of() { return this.from(arguments); }
+  };
+  var settled = function (name) {
+    return function (list) {
+      return new this(function (resolve, reject) { Promise[name](list).then(resolve, reject); });
+    };
+  };
+  Promise.__lib_statics = {
+    resolve(value) { return value instanceof this ? value : new this(function (resolve) { resolve(value); }); },
+    reject(reason) { return new this(function (_, reject) { reject(reason); }); },
+    all: settled("all"),
+    allSettled: settled("allSettled"),
+    any: settled("any"),
+    race: settled("race")
+  };
   define(Promise, {
     withResolvers() {
       var out = {};
@@ -182,7 +238,11 @@
       out.stack = value.stack;
       return out;
     }
-    if (ArrayBuffer.isView && ArrayBuffer.isView(value)) return value.slice();
+    if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
+      out = nativeClone(value);
+      seen.set(value, out);
+      return out;
+    }
     if (value instanceof Promise || value === global) throw new DOMException("a host object could not be cloned", "DataCloneError");
     if (Array.isArray(value)) {
       seen.set(value, out = new Array(value.length));
@@ -192,7 +252,24 @@
     Object.keys(value).forEach(function (key) { out[key] = clone(value[key], seen); });
     return out;
   };
+  var nativeClone = global.structuredClone;
   global.structuredClone = function structuredClone(value) { return clone(value, new Map()); };
+
+  // ---- Typed arrays ----------------------------------------------------------------------
+  var TypedArray = Object.getPrototypeOf(Uint8Array);
+  replace(TypedArray, {
+    from(source, map, self) { return new this(Array.from(source, map, self)); },
+    of(...values) { return new this(values); }
+  });
+  replace(ArrayBuffer, { isView: ArrayBuffer.isView });
+  // Reads of these on an instance are answered natively; polyfills look the getters up.
+  "buffer byteLength byteOffset length".split(" ").forEach(function (name) {
+    Object.defineProperty(TypedArray.prototype, name, { configurable: true, get() { return this[name]; } });
+  });
+  "buffer byteLength byteOffset".split(" ").forEach(function (name) {
+    Object.defineProperty(DataView.prototype, name, { configurable: true, get() { return this[name]; } });
+  });
+  Object.defineProperty(ArrayBuffer.prototype, "byteLength", { configurable: true, get() { return this.byteLength; } });
 
   // ---- Intl ----------------------------------------------------------------------------
   var symbols = {
@@ -220,7 +297,7 @@
   };
   var languageOf = function (locale) { return locale.split("-")[0]; };
   var supported = function (locales) {
-    return Intl.getCanonicalLocales(locales);
+    return Intl.getCanonicalLocales(locales).filter(function (tag) { return names[languageOf(tag)] !== undefined; });
   };
   define(Intl, {
     getCanonicalLocales(locales) {
@@ -248,25 +325,25 @@
       var base = style === "currency" ? (/^(JPY|KRW|VND)$/.test(options.currency) ? 0 : 2) : 0;
       if (low === undefined) low = high === undefined ? base : Math.min(base, high);
       if (high === undefined) high = Math.max(low, style === "currency" ? base : style === "percent" || compact ? 0 : 3);
-      this.__lumen_options = {
+      this.__lib_options = {
         locale: localeOf(locales), numberingSystem: "latn", style: style,
         minimumIntegerDigits: options.minimumIntegerDigits || 1,
         minimumFractionDigits: low, maximumFractionDigits: high,
         useGrouping: options.useGrouping === undefined ? "auto" : options.useGrouping,
         notation: options.notation || "standard", signDisplay: options.signDisplay || "auto"
       };
-      var held = this.__lumen_options;
+      var held = this.__lib_options;
       ["currency", "currencyDisplay", "compactDisplay", "unit", "unitDisplay", "minimumSignificantDigits", "maximumSignificantDigits"].forEach(function (name) {
         if (options[name] !== undefined) held[name] = options[name];
       });
       if (held.currency) held.currency = String(held.currency).toUpperCase();
-      this.__lumen_explicit = options.maximumFractionDigits !== undefined || options.minimumFractionDigits !== undefined;
+      this.__lib_explicit = options.maximumFractionDigits !== undefined || options.minimumFractionDigits !== undefined;
       this.format = this.format.bind(this);
     }
     static supportedLocalesOf(locales) { return supported(locales); }
-    resolvedOptions() { return Object.assign({}, this.__lumen_options); }
+    resolvedOptions() { return Object.assign({}, this.__lib_options); }
     formatToParts(value) {
-      var o = this.__lumen_options, number = typeof value === "bigint" ? value : Number(value), parts = [];
+      var o = this.__lib_options, number = typeof value === "bigint" ? value : Number(value), parts = [];
       var put = function (type, text) { parts.push({ type: type, value: text }); };
       var marks = separators[languageOf(o.locale)] || [".", ","];
       var negative = number < 0 || Object.is(number, -0), size = negative ? -number : number;
@@ -288,7 +365,7 @@
           for (var i = 0; i < steps.length; i++) {
             if (size >= steps[i][0] * 0.9995) { size = size / steps[i][0]; suffix = steps[i][1]; break; }
           }
-          if (!this.__lumen_explicit) { low = 0; high = size < 100 && size % 1 ? (size < 10 ? 1 : 0) : 0; }
+          if (!this.__lib_explicit) { low = 0; high = size < 100 && size % 1 ? (size < 10 ? 1 : 0) : 0; }
         }
         var digits;
         if (o.maximumSignificantDigits !== undefined || o.minimumSignificantDigits !== undefined) {
@@ -323,7 +400,11 @@
 
   // `Intl.NumberFormat()` works without `new`.
   function callable(type) {
-    return new Proxy(type, { apply: function (target, self, args) { return new type(...args); } });
+    var made = { [type.name]: function (...args) { return new type(...args); } }[type.name];
+    made.prototype = type.prototype;
+    replace(type.prototype, { constructor: made });
+    replace(made, { supportedLocalesOf: type.supportedLocalesOf });
+    return made;
   }
 
   var names = {
@@ -376,13 +457,13 @@
         o.hour12 = options.hour12 !== undefined ? !!options.hour12 : options.hourCycle ? /^h1[12]$/.test(options.hourCycle) : english;
         o.hourCycle = o.hour12 ? "h12" : "h23";
       }
-      this.__lumen_options = o;
+      this.__lib_options = o;
       this.format = this.format.bind(this);
     }
     static supportedLocalesOf(locales) { return supported(locales); }
-    resolvedOptions() { return Object.assign({}, this.__lumen_options); }
+    resolvedOptions() { return Object.assign({}, this.__lib_options); }
     formatToParts(value) {
-      var o = this.__lumen_options, date = value === undefined ? new Date() : new Date(Number(value));
+      var o = this.__lib_options, date = value === undefined ? new Date() : new Date(Number(value));
       if (isNaN(date.getTime())) throw new RangeError("Invalid time value");
       var language = languageOf(o.locale), words = names[language] || names.en, parts = [];
       var put = function (type, text) { parts.push({ type: type, value: String(text) }); };
@@ -463,17 +544,17 @@
     DisplayNames: class DisplayNames {
       constructor(locales, options) {
         if (!options || !options.type) throw new TypeError("Required option 'type' must not be undefined");
-        this.__lumen_options = { locale: localeOf(locales), style: options.style || "long", type: options.type, fallback: options.fallback || "code" };
+        this.__lib_options = { locale: localeOf(locales), style: options.style || "long", type: options.type, fallback: options.fallback || "code" };
       }
       static supportedLocalesOf(locales) { return supported(locales); }
-      resolvedOptions() { return Object.assign({}, this.__lumen_options); }
+      resolvedOptions() { return Object.assign({}, this.__lib_options); }
       of(code) {
         var known = {
           language: { en: "English", pt: "Portuguese", es: "Spanish", fr: "French", de: "German", it: "Italian", ja: "Japanese", zh: "Chinese", ko: "Korean", ru: "Russian", ar: "Arabic", hi: "Hindi", nl: "Dutch", pl: "Polish", tr: "Turkish", sv: "Swedish" },
           region: { US: "United States", BR: "Brazil", GB: "United Kingdom", PT: "Portugal", ES: "Spain", FR: "France", DE: "Germany", IT: "Italy", JP: "Japan", CN: "China", KR: "South Korea", RU: "Russia", IN: "India", CA: "Canada", MX: "Mexico", AU: "Australia", AR: "Argentina" },
           currency: { USD: "US Dollar", EUR: "Euro", GBP: "British Pound", JPY: "Japanese Yen", BRL: "Brazilian Real" }
-        }[this.__lumen_options.type] || {};
-        return known[code] || (this.__lumen_options.fallback === "none" ? undefined : String(code));
+        }[this.__lib_options.type] || {};
+        return known[code] || (this.__lib_options.fallback === "none" ? undefined : String(code));
       }
     }
   });

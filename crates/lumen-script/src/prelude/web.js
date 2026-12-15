@@ -32,7 +32,7 @@
   // An `on<type>` property that runs after the listeners, as a listener of its own.
   var handlers = function (type, names) {
     names.split(" ").forEach(function (name) {
-      var slot = "__lumen_on" + name;
+      var slot = "__lib_on" + name;
       Object.defineProperty(type.prototype, "on" + name, {
         configurable: true, enumerable: true,
         get() { return this[slot] ? this[slot].handler : null; },
@@ -58,7 +58,7 @@
     set returnValue(value) { if (!value) this.preventDefault(); },
     get cancelBubble() { return false; },
     set cancelBubble(value) { if (value) this.stopPropagation(); },
-    get composed() { return !!this.__lumen_composed; }
+    get composed() { return !!this.__lib_composed; }
   });
   [Event, Event.prototype].forEach(function (holder) {
     missing(holder, { NONE: 0, CAPTURING_PHASE: 1, AT_TARGET: 2, BUBBLING_PHASE: 3 });
@@ -132,7 +132,7 @@
 
   // ---- URLSearchParams and URL ---------------------------------------------------------
   var pairsOf = function (params) {
-    var text = String(params);
+    var text = params.toString();
     if (!text) return [];
     var read = function (part) { return decodeURIComponent(part.replace(/\+/g, " ")); };
     return text.split("&").map(function (pair) {
@@ -145,17 +145,20 @@
       entries() { return pairs(this)[Symbol.iterator](); },
       keys() { return pairs(this).map(function (pair) { return pair[0]; })[Symbol.iterator](); },
       values() { return pairs(this).map(function (pair) { return pair[1]; })[Symbol.iterator](); },
+      // What the callback adds or removes counts for the rest of the walk.
       forEach(callback, self) {
-        var owner = this;
-        pairs(this).forEach(function (pair) { callback.call(self, pair[1], pair[0], owner); });
+        for (var at = 0, list = pairs(this); at < list.length; at++, list = pairs(this)) callback.call(self, list[at][1], list[at][0], this);
       },
       [Symbol.iterator]() { return pairs(this)[Symbol.iterator](); }
     };
   };
   hidden(URLSearchParams.prototype, listed(pairsOf));
   hidden(URLSearchParams.prototype, {
-    get size() { return pairsOf(this).length; },
     get [Symbol.toStringTag]() { return "URLSearchParams"; }
+  });
+  hidden(URL.prototype, {
+    toJSON() { return this.href; },
+    get [Symbol.toStringTag]() { return "URL"; }
   });
   var blobs = new Map();
   missing(URL, {
@@ -175,24 +178,38 @@
 
   // ---- Blob, File and FileReader -------------------------------------------------------
   var utf8 = new TextEncoder(), textOf = new TextDecoder();
-  var partText = function (part) {
-    if (part instanceof Blob) return part.__lumen_text;
-    if (part && typeof part === "object" && (Array.isArray(part) || "byteLength" in part)) return textOf.decode(part);
-    return String(part);
+  // A body is held as text or, when it is not text, as a Uint8Array.
+  var isBinary = function (value) { return value instanceof ArrayBuffer || ArrayBuffer.isView(value); };
+  var asText = function (held) { return typeof held === "string" ? held : textOf.decode(held); };
+  var asBytes = function (held) {
+    if (typeof held === "string") return utf8.encode(held);
+    if (held instanceof ArrayBuffer) return new Uint8Array(held);
+    return held instanceof Uint8Array ? held : new Uint8Array(held.buffer, held.byteOffset, held.byteLength);
+  };
+  var partOf = function (part) {
+    if (part instanceof Blob) return part.__lib_data;
+    return isBinary(part) ? asBytes(part) : String(part);
+  };
+  var joined = function (parts) {
+    if (parts.every(function (part) { return typeof part === "string"; })) return parts.join("");
+    parts = parts.map(asBytes);
+    var out = new Uint8Array(parts.reduce(function (sum, part) { return sum + part.length; }, 0)), at = 0;
+    parts.forEach(function (part) { out.set(part, at); at += part.length; });
+    return out;
   };
   var Blob = class Blob {
     constructor(parts, options) {
-      this.__lumen_text = parts ? Array.from(parts, partText).join("") : "";
-      this.__lumen_type = options && options.type ? String(options.type).toLowerCase() : "";
+      this.__lib_data = parts ? joined(Array.from(parts, partOf)) : "";
+      this.__lib_type = options && options.type ? String(options.type).toLowerCase() : "";
     }
-    get size() { return utf8.encode(this.__lumen_text).length; }
-    get type() { return this.__lumen_type; }
-    text() { return Promise.resolve(this.__lumen_text); }
-    bytes() { return Promise.resolve(utf8.encode(this.__lumen_text)); }
-    arrayBuffer() { return this.bytes().then(function (bytes) { return bytes.buffer || bytes; }); }
+    get size() { return asBytes(this.__lib_data).length; }
+    get type() { return this.__lib_type; }
+    text() { return Promise.resolve(asText(this.__lib_data)); }
+    bytes() { return Promise.resolve(asBytes(this.__lib_data).slice()); }
+    arrayBuffer() { return this.bytes().then(function (bytes) { return bytes.buffer; }); }
     slice(start, end, type) {
       var part = new Blob([], { type: type || "" });
-      part.__lumen_text = this.__lumen_text.slice(start, end);
+      part.__lib_data = asBytes(this.__lib_data).slice(start, end);
       return part;
     }
     stream() { return new Response(this).body; }
@@ -201,33 +218,38 @@
   var File = class File extends Blob {
     constructor(parts, name, options) {
       super(parts, options);
-      this.__lumen_name = String(name);
-      this.__lumen_modified = options && options.lastModified !== undefined ? options.lastModified : Date.now();
+      this.__lib_name = String(name);
+      this.__lib_modified = options && options.lastModified !== undefined ? options.lastModified : Date.now();
     }
-    get name() { return this.__lumen_name; }
-    get lastModified() { return this.__lumen_modified; }
+    get name() { return this.__lib_name; }
+    get lastModified() { return this.__lib_modified; }
     get webkitRelativePath() { return ""; }
     get [Symbol.toStringTag]() { return "File"; }
   };
+  var binaryString = function (held) {
+    var bytes = asBytes(held), out = "";
+    for (var i = 0; i < bytes.length; i += 4096) out += String.fromCharCode.apply(null, bytes.subarray(i, i + 4096));
+    return out;
+  };
   var FileReader = class FileReader extends EventTarget {
     constructor() { super(); this.readyState = 0; this.result = null; this.error = null; }
-    __lumen_read(blob, make) {
+    __lib_read(blob, make) {
       var reader = this;
       reader.readyState = 1;
       later(function () {
         reader.readyState = 2;
-        reader.result = make(blob.__lumen_text);
+        reader.result = make(blob.__lib_data);
         ["load", "loadend"].forEach(function (kind) {
           reader.dispatchEvent(new ProgressEvent(kind, { loaded: blob.size, total: blob.size }));
         });
       });
     }
-    readAsText(blob) { this.__lumen_read(blob, function (text) { return text; }); }
-    readAsBinaryString(blob) { this.readAsText(blob); }
-    readAsArrayBuffer(blob) { this.__lumen_read(blob, function (text) { var bytes = utf8.encode(text); return bytes.buffer || bytes; }); }
+    readAsText(blob) { this.__lib_read(blob, asText); }
+    readAsBinaryString(blob) { this.__lib_read(blob, binaryString); }
+    readAsArrayBuffer(blob) { this.__lib_read(blob, function (held) { return asBytes(held).slice().buffer; }); }
     readAsDataURL(blob) {
-      this.__lumen_read(blob, function (text) {
-        return "data:" + (blob.type || "application/octet-stream") + ";base64," + btoa(unescape(encodeURIComponent(text)));
+      this.__lib_read(blob, function (held) {
+        return "data:" + (blob.type || "application/octet-stream") + ";base64," + btoa(binaryString(held));
       });
     }
     abort() { this.readyState = 2; }
@@ -239,7 +261,7 @@
   // ---- Headers, FormData, Request, Response and fetch ----------------------------------
   var Headers = class Headers {
     constructor(init) {
-      this.__lumen_map = new Map();
+      this.__lib_map = new Map();
       if (init === undefined || init === null) return;
       var self = this;
       if (init instanceof Headers) init.forEach(function (value, name) { self.append(name, value); });
@@ -250,21 +272,21 @@
       name = String(name).toLowerCase();
       if (!/^[!#$%&'*+\-.^_`|~0-9a-z]+$/.test(name)) throw new TypeError("Invalid header name: " + name);
       value = String(value).trim();
-      this.__lumen_map.set(name, this.__lumen_map.has(name) ? this.__lumen_map.get(name) + ", " + value : value);
+      this.__lib_map.set(name, this.__lib_map.has(name) ? this.__lib_map.get(name) + ", " + value : value);
     }
     set(name, value) { this.delete(name); this.append(name, value); }
-    get(name) { var held = this.__lumen_map.get(String(name).toLowerCase()); return held === undefined ? null : held; }
-    has(name) { return this.__lumen_map.has(String(name).toLowerCase()); }
-    delete(name) { this.__lumen_map.delete(String(name).toLowerCase()); }
+    get(name) { var held = this.__lib_map.get(String(name).toLowerCase()); return held === undefined ? null : held; }
+    has(name) { return this.__lib_map.has(String(name).toLowerCase()); }
+    delete(name) { this.__lib_map.delete(String(name).toLowerCase()); }
     getSetCookie() { var held = this.get("set-cookie"); return held === null ? [] : [held]; }
     get [Symbol.toStringTag]() { return "Headers"; }
   };
   hidden(Headers.prototype, listed(function (headers) {
-    return [...headers.__lumen_map].sort(function (a, b) { return a[0] < b[0] ? -1 : 1; });
+    return [...headers.__lib_map].sort(function (a, b) { return a[0] < b[0] ? -1 : 1; });
   }));
   var FormData = class FormData {
     constructor(form, submitter) {
-      this.__lumen_list = [];
+      this.__lib_list = [];
       if (!form) return;
       var self = this;
       Array.from(form.elements).forEach(function (field) {
@@ -278,73 +300,75 @@
     }
     append(name, value, file) {
       if (value instanceof Blob && !(value instanceof File)) value = new File([value], file || "blob", { type: value.type });
-      this.__lumen_list.push([String(name), value instanceof Blob ? value : String(value)]);
+      this.__lib_list.push([String(name), value instanceof Blob ? value : String(value)]);
     }
-    delete(name) { this.__lumen_list = this.__lumen_list.filter(function (pair) { return pair[0] !== String(name); }); }
-    get(name) { var found = this.__lumen_list.find(function (pair) { return pair[0] === String(name); }); return found ? found[1] : null; }
-    getAll(name) { return this.__lumen_list.filter(function (pair) { return pair[0] === String(name); }).map(function (pair) { return pair[1]; }); }
+    delete(name) { this.__lib_list = this.__lib_list.filter(function (pair) { return pair[0] !== String(name); }); }
+    get(name) { var found = this.__lib_list.find(function (pair) { return pair[0] === String(name); }); return found ? found[1] : null; }
+    getAll(name) { return this.__lib_list.filter(function (pair) { return pair[0] === String(name); }).map(function (pair) { return pair[1]; }); }
     has(name) { return this.get(name) !== null; }
     set(name, value, file) {
-      var at = this.__lumen_list.findIndex(function (pair) { return pair[0] === String(name); });
+      var at = this.__lib_list.findIndex(function (pair) { return pair[0] === String(name); });
       this.delete(name);
       this.append(name, value, file);
-      if (at >= 0) this.__lumen_list.splice(at, 0, this.__lumen_list.pop());
+      if (at >= 0) this.__lib_list.splice(at, 0, this.__lib_list.pop());
     }
     get [Symbol.toStringTag]() { return "FormData"; }
   };
-  hidden(FormData.prototype, listed(function (data) { return data.__lumen_list.slice(); }));
+  hidden(FormData.prototype, listed(function (data) { return data.__lib_list.slice(); }));
 
   // The text and the media type a request or response body is sent as.
   var bodyOf = function (body) {
     if (body === undefined || body === null) return { text: null, type: null };
-    if (body instanceof Blob) return { text: body.__lumen_text, type: body.type || null };
+    if (body instanceof Blob) return { text: body.__lib_data, type: body.type || null };
     if (body instanceof ReadableStream) return { text: null, type: null, stream: body };
     if (body instanceof URLSearchParams) return { text: String(body), type: "application/x-www-form-urlencoded;charset=UTF-8" };
     if (body instanceof FormData) {
-      var mark = "----LumenFormBoundary" + crypto.randomUUID().replace(/-/g, "").slice(0, 16), text = "";
+      var mark = "----LumenFormBoundary" + crypto.randomUUID().replace(/-/g, "").slice(0, 16), parts = [];
       body.forEach(function (value, name) {
-        text += "--" + mark + "\r\nContent-Disposition: form-data; name=\"" + name + "\"";
+        var text = "--" + mark + "\r\nContent-Disposition: form-data; name=\"" + name + "\"";
         if (value instanceof Blob) text += "; filename=\"" + value.name + "\"\r\nContent-Type: " + (value.type || "application/octet-stream");
-        text += "\r\n\r\n" + (value instanceof Blob ? value.__lumen_text : value) + "\r\n";
+        parts.push(text + "\r\n\r\n", partOf(value), "\r\n");
       });
-      return { text: text + "--" + mark + "--\r\n", type: "multipart/form-data; boundary=" + mark };
+      return { text: joined(parts.concat("--" + mark + "--\r\n")), type: "multipart/form-data; boundary=" + mark };
     }
-    if (typeof body === "object" && (Array.isArray(body) || "byteLength" in body)) return { text: textOf.decode(body), type: null };
+    if (isBinary(body)) return { text: asBytes(body).slice(), type: null };
     return { text: String(body), type: "text/plain;charset=UTF-8" };
+  };
+  // The body of a request or response, which can be read once.
+  var takeBody = function (owner) {
+    if (owner.__lib_used) return Promise.reject(new TypeError("body stream already read"));
+    owner.__lib_used = true;
+    if (owner.__lib_body === null && owner.__lib_stream) {
+      var reader = owner.__lib_stream.getReader(), out = [];
+      var step = function (chunk) {
+        if (chunk.done) return joined(out);
+        out.push(partOf(chunk.value));
+        return reader.read().then(step);
+      };
+      return reader.read().then(step);
+    }
+    return Promise.resolve(owner.__lib_body || "");
   };
   // `text()`, `json()` and the other ways to read a body, once.
   var readable = {
-    get bodyUsed() { return !!this.__lumen_used; },
+    get bodyUsed() { return !!this.__lib_used; },
     get body() {
-      if (this.__lumen_stream) return this.__lumen_stream;
-      var text = this.__lumen_body, owner = this;
+      if (this.__lib_stream) return this.__lib_stream;
+      var text = this.__lib_body, owner = this;
       if (text === null) return null;
-      return this.__lumen_stream = new ReadableStream({
+      return this.__lib_stream = new ReadableStream({
         start(controller) {
-          owner.__lumen_used = true;
-          if (text) controller.enqueue(utf8.encode(text));
+          owner.__lib_used = true;
+          if (text.length) controller.enqueue(asBytes(text));
           controller.close();
         }
       });
     },
-    text() {
-      if (this.__lumen_used) return Promise.reject(new TypeError("body stream already read"));
-      this.__lumen_used = true;
-      if (this.__lumen_body === null && this.__lumen_stream) {
-        var reader = this.__lumen_stream.getReader(), out = "";
-        var step = function (chunk) {
-          if (chunk.done) return out;
-          out += partText(chunk.value);
-          return reader.read().then(step);
-        };
-        return reader.read().then(step);
-      }
-      return Promise.resolve(this.__lumen_body || "");
-    },
+    text() { return takeBody(this).then(asText); },
     json() { return this.text().then(function (text) { return JSON.parse(text); }); },
-    bytes() { return this.text().then(function (text) { return utf8.encode(text); }); },
-    arrayBuffer() { return this.bytes().then(function (bytes) { return bytes.buffer || bytes; }); },
-    blob() { var type = this.headers.get("content-type") || ""; return this.text().then(function (text) { return new Blob([text], { type: type }); }); },
+    bytes() { return takeBody(this).then(function (held) { return asBytes(held).slice(); }); },
+    arrayBuffer() { return this.bytes().then(function (bytes) { return bytes.buffer; }); },
+    blob() { var type = this.headers.get("content-type") || ""; return takeBody(this).then(function (held) { return new Blob([held], { type: type }); }); },
     formData() {
       return this.text().then(function (text) {
         var data = new FormData();
@@ -357,7 +381,9 @@
     constructor(input, init) {
       init = init || {};
       var from = input instanceof Request ? input : {};
-      this.url = from.url || new URL(String(input), document.baseURI).href;
+      // A `data:` URL is already absolute, and may be longer than other URLs can be.
+      var address = from.__lib_url || String(input);
+      this.url = this.__lib_url = /^\s*data:/i.test(address) ? address.trim() : new URL(address, document.baseURI).href;
       this.method = String(init.method || from.method || "GET").toUpperCase();
       this.headers = new Headers(init.headers || from.headers);
       this.signal = init.signal || from.signal || new AbortController().signal;
@@ -365,9 +391,9 @@
       Object.entries({ mode: "cors", credentials: "same-origin", cache: "default", redirect: "follow", referrer: "about:client", referrerPolicy: "", integrity: "", keepalive: false, priority: "auto", destination: "", duplex: "half" }).forEach(function (pair) {
         self[pair[0]] = init[pair[0]] !== undefined ? init[pair[0]] : from[pair[0]] !== undefined ? from[pair[0]] : pair[1];
       });
-      var body = init.body !== undefined ? bodyOf(init.body) : { text: from.__lumen_body === undefined ? null : from.__lumen_body, type: null };
+      var body = init.body !== undefined ? bodyOf(init.body) : { text: from.__lib_body === undefined ? null : from.__lib_body, type: null };
       if (body.text !== null && /^(GET|HEAD)$/.test(this.method)) throw new TypeError("Request with GET/HEAD method cannot have body.");
-      this.__lumen_body = body.text;
+      this.__lib_body = body.text;
       if (body.type && !this.headers.has("content-type")) this.headers.set("content-type", body.type);
     }
     clone() { return new Request(this); }
@@ -386,13 +412,13 @@
       this.type = "default";
       this.url = "";
       var held = bodyOf(body);
-      this.__lumen_body = held.text;
-      if (held.stream) this.__lumen_stream = held.stream;
+      this.__lib_body = held.text;
+      if (held.stream) this.__lib_stream = held.stream;
       if (held.type && !this.headers.has("content-type")) this.headers.set("content-type", held.type);
     }
     clone() {
-      if (this.__lumen_used) throw new TypeError("Response body is already used");
-      var copied = new Response(this.__lumen_body, { status: this.status, statusText: this.statusText, headers: this.headers });
+      if (this.__lib_used) throw new TypeError("Response body is already used");
+      var copied = new Response(this.__lib_body, { status: this.status, statusText: this.statusText, headers: this.headers });
       copied.url = this.url; copied.type = this.type; copied.redirected = this.redirected;
       return copied;
     }
@@ -407,33 +433,37 @@
   };
   hidden(Request.prototype, readable);
   hidden(Response.prototype, readable);
-  var nativeFetch = global.fetch;
+  var nativeFetch = global.fetch, NativeController = global.AbortController;
   var fetch = function fetch(input, init) {
     return new Promise(function (resolve, reject) {
       var request = new Request(input, init), signal = request.signal;
       if (signal.aborted) return reject(signal.reason);
-      signal.addEventListener("abort", function () { reject(signal.reason); });
-      if (request.url.startsWith("blob:")) {
-        var blob = blobs.get(request.url);
+      // What the request was built with: pages may redefine `request.url`.
+      var url = request.__lib_url, running = new NativeController();
+      signal.addEventListener("abort", function () { running.abort(); reject(signal.reason); });
+      if (url.startsWith("blob:")) {
+        var blob = blobs.get(url);
         if (!blob) return reject(new TypeError("Failed to fetch"));
         return resolve(new Response(blob));
       }
       var headers = {};
       request.headers.forEach(function (value, name) { headers[name] = value; });
-      var options = { method: request.method, headers: headers, credentials: request.credentials, mode: request.mode };
-      if (request.__lumen_body !== null) options.body = request.__lumen_body;
-      nativeFetch(request.url, options).then(function (got) {
-        return got.text().then(function (text) {
-          var bare = /^(204|205|304)$/.test(got.status);
-          var made = new Response(bare ? null : text, { status: got.status, statusText: got.statusText || "", headers: got.headers.__lumen_headers });
-          made.url = got.url || request.url;
-          made.type = "basic";
-          made.redirected = made.url !== request.url;
-          resolve(made);
-        });
-      }).catch(function (error) {
+      var options = { method: request.method, headers: headers, credentials: request.credentials, mode: request.mode, signal: running.signal };
+      if (request.__lib_body !== null) options.body = request.__lib_body;
+      var failed = function (error) {
         reject(error instanceof Error ? error : new TypeError("Failed to fetch: " + error));
-      });
+      };
+      nativeFetch(url, options).then(function (got) {
+        got.text().then(function (text) {
+          var bare = /^(204|205|304)$/.test(got.status);
+          var made = new Response(bare ? null : got.__lumen_bytes || text, { status: got.status, statusText: got.statusText || "", headers: got.headers.__lumen_headers });
+          if (!got.headers.has("content-type")) made.headers.delete("content-type");
+          made.url = got.url || url;
+          made.type = "basic";
+          made.redirected = made.url !== url;
+          resolve(made);
+        }, failed);
+      }, failed);
     });
   };
   expose({ Headers: Headers, FormData: FormData, Request: Request, Response: Response });
@@ -471,10 +501,10 @@
   };
   handlers(AbortSignal, "abort");
   var AbortController = class AbortController {
-    constructor() { this.__lumen_signal = new AbortSignal(key); }
-    get signal() { return this.__lumen_signal; }
+    constructor() { this.__lib_signal = new AbortSignal(key); }
+    get signal() { return this.__lib_signal; }
     abort(reason) {
-      var signal = this.__lumen_signal;
+      var signal = this.__lib_signal;
       if (signal.aborted) return;
       signal.aborted = true;
       signal.reason = abortReason(reason);
@@ -489,47 +519,52 @@
     constructor(source, strategy) {
       var stream = this;
       source = source || {};
-      Object.assign(this, { __lumen_queue: [], __lumen_state: "readable", __lumen_waiting: [], __lumen_source: source, __lumen_closed: Promise.withResolvers(), locked: false });
-      this.__lumen_closed.promise.catch(function () {});
-      var controller = this.__lumen_controller = {
-        get desiredSize() { return stream.__lumen_state === "readable" ? 1 - stream.__lumen_queue.length : 0; },
+      this.__lib_queue = [];
+      this.__lib_state = "readable";
+      this.__lib_waiting = [];
+      this.__lib_source = source;
+      this.__lib_closed = Promise.withResolvers();
+      this.locked = false;
+      this.__lib_closed.promise.catch(function () {});
+      var controller = this.__lib_controller = {
+        get desiredSize() { return stream.__lib_state === "readable" ? 1 - stream.__lib_queue.length : 0; },
         enqueue(chunk) {
-          if (stream.__lumen_state !== "readable") throw new TypeError("the stream is closed");
-          var waiting = stream.__lumen_waiting.shift();
-          if (waiting) waiting.resolve({ value: chunk, done: false }); else stream.__lumen_queue.push(chunk);
+          if (stream.__lib_state !== "readable") throw new TypeError("the stream is closed");
+          var waiting = stream.__lib_waiting.shift();
+          if (waiting) waiting.resolve({ value: chunk, done: false }); else stream.__lib_queue.push(chunk);
         },
         close() {
-          if (stream.__lumen_state !== "readable") return;
-          stream.__lumen_state = "closed";
-          stream.__lumen_waiting.splice(0).forEach(function (waiting) { waiting.resolve({ value: undefined, done: true }); });
-          stream.__lumen_closed.resolve();
+          if (stream.__lib_state !== "readable") return;
+          stream.__lib_state = "closed";
+          stream.__lib_waiting.splice(0).forEach(function (waiting) { waiting.resolve({ value: undefined, done: true }); });
+          stream.__lib_closed.resolve();
         },
         error(reason) {
-          if (stream.__lumen_state !== "readable") return;
-          stream.__lumen_state = "errored";
-          stream.__lumen_error = reason;
-          stream.__lumen_waiting.splice(0).forEach(function (waiting) { waiting.reject(reason); });
-          stream.__lumen_closed.reject(reason);
+          if (stream.__lib_state !== "readable") return;
+          stream.__lib_state = "errored";
+          stream.__lib_error = reason;
+          stream.__lib_waiting.splice(0).forEach(function (waiting) { waiting.reject(reason); });
+          stream.__lib_closed.reject(reason);
         }
       };
       var begun = source.start ? source.start(controller) : undefined;
-      this.__lumen_ready = Promise.resolve(begun).catch(function (error) { controller.error(error); });
+      this.__lib_ready = Promise.resolve(begun).catch(function (error) { controller.error(error); });
     }
     static from(items) {
       var iterator = (items[Symbol.asyncIterator] || items[Symbol.iterator]).call(items);
       return new ReadableStream({ async pull(c) { var step = await iterator.next(); if (step.done) c.close(); else c.enqueue(step.value); } });
     }
-    __lumen_read() {
+    __lib_read() {
       var stream = this;
-      if (stream.__lumen_queue.length) return Promise.resolve({ value: stream.__lumen_queue.shift(), done: false });
-      if (stream.__lumen_state === "closed") return Promise.resolve({ value: undefined, done: true });
-      if (stream.__lumen_state === "errored") return Promise.reject(stream.__lumen_error);
+      if (stream.__lib_queue.length) return Promise.resolve({ value: stream.__lib_queue.shift(), done: false });
+      if (stream.__lib_state === "closed") return Promise.resolve({ value: undefined, done: true });
+      if (stream.__lib_state === "errored") return Promise.reject(stream.__lib_error);
       var waiting = Promise.withResolvers();
-      stream.__lumen_waiting.push(waiting);
-      if (stream.__lumen_source.pull) {
-        stream.__lumen_ready.then(function () {
-          if (stream.__lumen_state === "readable") return stream.__lumen_source.pull(stream.__lumen_controller);
-        }).catch(function (error) { stream.__lumen_controller.error(error); });
+      stream.__lib_waiting.push(waiting);
+      if (stream.__lib_source.pull) {
+        stream.__lib_ready.then(function () {
+          if (stream.__lib_state === "readable") return stream.__lib_source.pull(stream.__lib_controller);
+        }).catch(function (error) { stream.__lib_controller.error(error); });
       }
       return waiting.promise;
     }
@@ -538,16 +573,16 @@
       this.locked = true;
       var stream = this;
       return {
-        read() { return stream.__lumen_read(); },
+        read() { return stream.__lib_read(); },
         releaseLock() { stream.locked = false; },
         cancel(reason) { return stream.cancel(reason); },
-        get closed() { return stream.__lumen_closed.promise; }
+        get closed() { return stream.__lib_closed.promise; }
       };
     }
     cancel(reason) {
-      this.__lumen_controller.close();
-      this.__lumen_queue = [];
-      return Promise.resolve(this.__lumen_source.cancel && this.__lumen_source.cancel(reason));
+      this.__lib_controller.close();
+      this.__lib_queue = [];
+      return Promise.resolve(this.__lib_source.cancel && this.__lib_source.cancel(reason));
     }
     tee() {
       var reader = this.getReader(), halves = [], pending = null;
@@ -585,14 +620,14 @@
   };
   var WritableStream = class WritableStream {
     constructor(sink) {
-      this.__lumen_sink = sink || {};
+      this.__lib_sink = sink || {};
       this.locked = false;
-      this.__lumen_tail = Promise.resolve(this.__lumen_sink.start && this.__lumen_sink.start({ error() {} }));
+      this.__lib_tail = Promise.resolve(this.__lib_sink.start && this.__lib_sink.start({ error() {} }));
     }
     getWriter() {
-      var stream = this, sink = this.__lumen_sink, done = Promise.withResolvers();
+      var stream = this, sink = this.__lib_sink, done = Promise.withResolvers();
       stream.locked = true;
-      var next = function (step) { return stream.__lumen_tail = stream.__lumen_tail.then(step); };
+      var next = function (step) { return stream.__lib_tail = stream.__lib_tail.then(step); };
       return {
         desiredSize: 1, ready: Promise.resolve(), closed: done.promise,
         write(chunk) { return next(function () { return sink.write && sink.write(chunk, {}); }); },
@@ -638,9 +673,9 @@
     constructor() {
       super();
       var self = this, inner = new NativeRequest();
-      this.__lumen_inner = inner;
-      this.__lumen_upload = new XMLHttpRequestUpload();
-      this.__lumen_settings = { timeout: 0, withCredentials: false, responseType: "" };
+      this.__lib_inner = inner;
+      this.__lib_upload = new XMLHttpRequestUpload();
+      this.__lib_settings = { timeout: 0, withCredentials: false, responseType: "" };
       inner.onreadystatechange = function () { self.dispatchEvent(new Event("readystatechange")); };
       xhrEvents.split(" ").forEach(function (kind) {
         inner["on" + kind] = function () {
@@ -649,55 +684,55 @@
         };
       });
     }
-    get readyState() { return this.__lumen_inner.readyState; }
-    get status() { return this.__lumen_inner.status; }
-    get statusText() { return this.__lumen_inner.statusText; }
-    get responseURL() { return this.__lumen_inner.responseURL; }
-    get upload() { return this.__lumen_upload; }
+    get readyState() { return this.__lib_inner.readyState; }
+    get status() { return this.__lib_inner.status; }
+    get statusText() { return this.__lib_inner.statusText; }
+    get responseURL() { return this.__lib_inner.responseURL; }
+    get upload() { return this.__lib_upload; }
     get responseText() {
       var type = this.responseType;
       if (type !== "" && type !== "text") throw new DOMException("The value is only accessible if the object's 'responseType' is '' or 'text'", "InvalidStateError");
-      return this.__lumen_inner.responseText;
+      return this.__lib_inner.responseText;
     }
     get response() {
-      var type = this.responseType, text = this.__lumen_inner.responseText;
+      var type = this.responseType, text = this.__lib_inner.responseText;
       if (type === "" || type === "text") return text;
       if (this.readyState !== 4 || this.status === 0) return null;
-      if (this.__lumen_parsed !== undefined) return this.__lumen_parsed;
-      var value = null;
+      if (this.__lib_parsed !== undefined) return this.__lib_parsed;
+      var value = null, bytes = this.__lib_inner.__lumen_xhr_bytes || text;
       if (type === "json") { try { value = JSON.parse(text); } catch (_) { value = null; } }
       else if (type === "document") value = this.responseXML;
-      else if (type === "blob") value = new Blob([text], { type: this.getResponseHeader("content-type") || "" });
-      else if (type === "arraybuffer") { var bytes = utf8.encode(text); value = bytes.buffer || bytes; }
-      return this.__lumen_parsed = value;
+      else if (type === "blob") value = new Blob([bytes], { type: this.getResponseHeader("content-type") || "" });
+      else if (type === "arraybuffer") value = asBytes(bytes).slice().buffer;
+      return this.__lib_parsed = value;
     }
     get responseXML() {
       var type = (this.getResponseHeader("content-type") || "").split(";")[0];
       if (this.readyState !== 4 || !/xml$|html$/.test(type)) return null;
-      return new DOMParser().parseFromString(this.__lumen_inner.responseText, type);
+      return new DOMParser().parseFromString(this.__lib_inner.responseText, type);
     }
-    get responseType() { return this.__lumen_settings.responseType; }
-    set responseType(value) { if (/^(arraybuffer|blob|document|json|text|)$/.test(value)) this.__lumen_settings.responseType = String(value); }
-    get timeout() { return this.__lumen_settings.timeout; }
-    set timeout(value) { this.__lumen_settings.timeout = Number(value); this.__lumen_inner.timeout = Number(value); }
-    get withCredentials() { return this.__lumen_settings.withCredentials; }
-    set withCredentials(value) { this.__lumen_settings.withCredentials = !!value; this.__lumen_inner.withCredentials = !!value; }
+    get responseType() { return this.__lib_settings.responseType; }
+    set responseType(value) { if (/^(arraybuffer|blob|document|json|text|)$/.test(value)) this.__lib_settings.responseType = String(value); }
+    get timeout() { return this.__lib_settings.timeout; }
+    set timeout(value) { this.__lib_settings.timeout = Number(value); this.__lib_inner.timeout = Number(value); }
+    get withCredentials() { return this.__lib_settings.withCredentials; }
+    set withCredentials(value) { this.__lib_settings.withCredentials = !!value; this.__lib_inner.withCredentials = !!value; }
     open(method, url, async, user, password) {
-      this.__lumen_parsed = undefined;
-      return this.__lumen_inner.open(method, String(url), async === undefined ? true : !!async, user, password);
+      this.__lib_parsed = undefined;
+      return this.__lib_inner.open(method, String(url), async === undefined ? true : !!async, user, password);
     }
     setRequestHeader(name, value) {
-      if (String(name).toLowerCase() === "content-type") this.__lumen_typed = true;
-      return this.__lumen_inner.setRequestHeader(String(name), String(value));
+      if (String(name).toLowerCase() === "content-type") this.__lib_typed = true;
+      return this.__lib_inner.setRequestHeader(String(name), String(value));
     }
     send(body) {
       var held = body instanceof Node ? { text: new XMLSerializer().serializeToString(body), type: "application/xml" } : bodyOf(body);
-      if (held.type && !this.__lumen_typed) this.setRequestHeader("content-type", held.type);
-      return this.__lumen_inner.send(held.text);
+      if (held.type && !this.__lib_typed) this.setRequestHeader("content-type", held.type);
+      return this.__lib_inner.send(held.text);
     }
-    abort() { return this.__lumen_inner.abort(); }
-    getResponseHeader(name) { return this.__lumen_inner.getResponseHeader(String(name)); }
-    getAllResponseHeaders() { return this.__lumen_inner.getAllResponseHeaders(); }
+    abort() { return this.__lib_inner.abort(); }
+    getResponseHeader(name) { return this.__lib_inner.getResponseHeader(String(name)); }
+    getAllResponseHeaders() { return this.__lib_inner.getAllResponseHeaders(); }
     overrideMimeType() {}
     get [Symbol.toStringTag]() { return "XMLHttpRequest"; }
   };
@@ -837,10 +872,10 @@
       var run = name === "SHA-256" ? sha256 : name === "SHA-1" ? sha1 : null;
       if (!run) return unsupported();
       var out = new Uint8Array(run === sha1 ? 20 : 32);
-      run(Array.from(data instanceof ArrayBuffer ? new Uint8Array(data) : data)).forEach(function (word, n) {
+      run(Array.from(asBytes(data))).forEach(function (word, n) {
         for (var i = 0; i < 4; i++) out[n * 4 + i] = (word >>> (24 - i * 8)) & 255;
       });
-      return Promise.resolve(out.buffer || out);
+      return Promise.resolve(out.buffer);
     }
   };
   "encrypt decrypt sign verify generateKey deriveKey deriveBits importKey exportKey wrapKey unwrapKey".split(" ").forEach(function (name) { subtle[name] = unsupported; });
@@ -880,6 +915,12 @@
     requestMediaKeySystemAccess: refused("NotSupportedError"),
     registerProtocolHandler() {}
   });
+  Object.setPrototypeOf(navigator, Navigator.prototype);
+  // The page is drawn into the window only, so the screen is the size of the window.
+  var screen = plain({ availLeft: 0, availTop: 0, colorDepth: 24, pixelDepth: 24, onchange: null });
+  ["width", "availWidth"].forEach(function (name) { Object.defineProperty(screen, name, { get() { return global.innerWidth; }, enumerable: true, configurable: true }); });
+  ["height", "availHeight"].forEach(function (name) { Object.defineProperty(screen, name, { get() { return global.innerHeight; }, enumerable: true, configurable: true }); });
+  global.screen = screen;
   missing(screen, {
     orientation: plain({ type: "landscape-primary", angle: 0, onchange: null, lock: refused("NotSupportedError"), unlock() {} }),
     isExtended: false
@@ -970,11 +1011,11 @@
     },
     // Paths are recorded; filling them draws nothing yet.
     Path2D: class Path2D {
-      constructor(from) { this.__lumen_steps = from && from.__lumen_steps ? from.__lumen_steps.slice() : []; }
-      addPath(other) { this.__lumen_steps.push(...other.__lumen_steps); }
+      constructor(from) { this.__lib_steps = from && from.__lib_steps ? from.__lib_steps.slice() : []; }
+      addPath(other) { this.__lib_steps.push(...other.__lib_steps); }
     }
   });
   "moveTo lineTo closePath rect arc arcTo ellipse quadraticCurveTo bezierCurveTo roundRect".split(" ").forEach(function (step) {
-    hidden(Path2D.prototype, { [step](...args) { this.__lumen_steps.push([step, args]); } });
+    hidden(Path2D.prototype, { [step](...args) { this.__lib_steps.push([step, args]); } });
   });
 })(globalThis);

@@ -43,7 +43,7 @@ fn type_error(message: String) -> EvalAbort {
 }
 
 /// The position of an index key: `"7"` but not `"07"`.
-fn array_index(key: &str) -> Option<usize> {
+pub(super) fn array_index(key: &str) -> Option<usize> {
     key.parse::<u32>()
         .ok()
         .filter(|index| index.to_string() == key)
@@ -107,6 +107,7 @@ impl ScriptContext {
                     self.set_array_named_property(array, key, value)?;
                 }
             }
+            ScriptValue::Binary(target) => self.set_binary_member(target, key, value)?,
             ScriptValue::ObjectRef(id) => {
                 if !self.accepts_write(*id, key) {
                     return Ok(Written::Refused);
@@ -262,6 +263,12 @@ impl ScriptContext {
                     }
                 }
             }
+            ScriptValue::Binary(value) => {
+                if array_index(key).is_some_and(|index| index < value.len()) {
+                    return Ok((false, None));
+                }
+                value.named().remove_named_property(key);
+            }
             ScriptValue::Function(id) => {
                 if let Some(pairs) = self.function_properties.get_mut(id) {
                     pairs.retain(|(name, _)| name != key);
@@ -412,6 +419,7 @@ impl ScriptContext {
                 names.extend(items.named_keys());
                 names
             }
+            ScriptValue::Binary(value) => Self::binary_keys(value),
             ScriptValue::String(text) => (0..text.chars().count())
                 .map(|index| index.to_string())
                 .chain(std::iter::once("length".to_string()))
@@ -438,6 +446,10 @@ impl ScriptContext {
                     .filter(|value| !value.is_array_hole())
                     .cloned(),
                 None => items.named_property(key),
+            },
+            ScriptValue::Binary(value) => match array_index(key) {
+                Some(index) => value.get(index),
+                None => value.named().named_property(key),
             },
             ScriptValue::String(text) if key == "length" => {
                 Some(ScriptValue::Number(text.chars().count() as f64))

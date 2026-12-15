@@ -739,11 +739,11 @@ pub(crate) fn build_fetch_resolver(
                 if !is_script {
                     validate_cors_access(effective_origin, &cached_resp)?;
                 }
-                return Ok(ScriptFetchResponse {
-                    status: cached_resp.status,
-                    headers: cached_resp.headers,
-                    body: decode_utf8_html(&cached_resp.body),
-                });
+                return Ok(ScriptFetchResponse::from_bytes(
+                    cached_resp.status,
+                    cached_resp.headers,
+                    cached_resp.body,
+                ));
             }
         }
 
@@ -833,7 +833,7 @@ pub(crate) fn build_fetch_resolver(
             &target,
             method,
             &outgoing_headers,
-            req.body.as_deref().map(str::as_bytes),
+            req.body.as_deref(),
             None,
             &limits,
         )?;
@@ -865,11 +865,11 @@ pub(crate) fn build_fetch_resolver(
             }
         }
 
-        Ok(ScriptFetchResponse {
-            status: resp.status,
-            headers: resp.headers,
-            body: decode_utf8_html(&resp.body),
-        })
+        Ok(ScriptFetchResponse::from_bytes(
+            resp.status,
+            resp.headers,
+            resp.body,
+        ))
     })
 }
 
@@ -936,7 +936,7 @@ fn fetch_limited_network_bytes(
     limit_kind: LimitKind,
     max_bytes: usize,
     cancel: &CancellationToken,
-    next_request_id: &mut u64,
+    request_id: u64,
     options: &RenderOptions,
     cookie_jar: Option<&Arc<Mutex<CookieJar>>>,
     warnings: &mut Vec<LumenError>,
@@ -960,7 +960,6 @@ fn fetch_limited_network_bytes(
         }
         return Ok(None);
     }
-    let req_id = allocate_request_id(next_request_id);
     let base_origin = base_url.origin_string();
     let target_origin = target.origin_string();
     let mut req_headers = fetch_metadata_headers(
@@ -978,7 +977,7 @@ fn fetch_limited_network_bytes(
         }
     }
     let res = fetch_request_via_ipc(
-        req_id,
+        request_id,
         &target,
         HttpMethod::Get,
         &req_headers,
@@ -1185,6 +1184,126 @@ fn unsupported_webfont_ext(src: &str) -> Option<&'static str> {
     }
 }
 
+/// The subresource downloads of one page, which share its limits, cookies and request numbers.
+struct SubresourceLoader<'a> {
+    base_url: &'a ParsedUrl,
+    cancel: &'a CancellationToken,
+    next_request_id: &'a mut u64,
+    options: &'a RenderOptions,
+    cookie_jar: Option<&'a Arc<Mutex<CookieJar>>>,
+    /// How many downloads the page has started.
+    started: usize,
+    warnings: Vec<LumenError>,
+}
+
+/// What [`SubresourceLoader::load`] downloads for.
+#[derive(Clone, Copy)]
+struct SubresourceKind {
+    subsystem: Subsystem,
+    /// The limit on the size of one resource.
+    bytes: (LimitKind, usize),
+    /// The limit on how many resources of this kind a page may have, if there is one.
+    count: Option<(LimitKind, usize)>,
+}
+
+impl SubresourceLoader<'_> {
+    /// Downloads `srcs` at the same time and passes the bytes of each through `decode`, also
+    /// in parallel. Resources that fail leave a warning and do not count against the limit on
+    /// their number. Returns the decoded resources in the order of `srcs`, and `false` when
+    /// the page may not download anything else.
+    fn load<T: Send>(
+        &mut self,
+        srcs: Vec<String>,
+        kind: SubresourceKind,
+        already_loaded: usize,
+        decode: impl Fn(&str, Vec<u8>) -> Result<T, LumenError> + Sync,
+    ) -> Result<(Vec<(String, T)>, bool), LumenError> {
+        let limits = &self.options.limits;
+        let mut loaded = Vec::new();
+        let mut waiting = srcs.into_iter().peekable();
+        while waiting.peek().is_some() {
+            let mut jobs = Vec::new();
+            let mut may_continue = true;
+            while waiting.peek().is_some() {
+                if let Some((limit, max)) = kind.count {
+                    let count = already_loaded + loaded.len() + jobs.len() + 1;
+                    if let Err(violation) = check_limit(limit, count, max) {
+                        // Some of `jobs` may fail and leave room for the resources after them.
+                        if jobs.is_empty() {
+                            self.warnings.push(record(
+                                ErrorTier::Medium,
+                                Subsystem::Engine,
+                                violation.kind.as_str(),
+                                violation.to_string(),
+                            ));
+                            return Ok((loaded, true));
+                        }
+                        break;
+                    }
+                }
+                if !consume_subresource_slot(&mut self.started, limits, &mut self.warnings) {
+                    may_continue = false;
+                    break;
+                }
+                jobs.extend(
+                    waiting
+                        .next()
+                        .map(|src| (src, allocate_request_id(self.next_request_id))),
+                );
+            }
+            let (base_url, options) = (self.base_url, self.options);
+            let (cancel, cookie_jar) = (self.cancel, self.cookie_jar);
+            let results = crate::parallel::run_in_parallel(&jobs, |(src, request_id)| {
+                let mut warnings = Vec::new();
+                let fetched = if cancel.is_cancelled() {
+                    Err(record(
+                        ErrorTier::Medium,
+                        Subsystem::Net,
+                        "FETCH_CANCELLED",
+                        "subresource loading cancelled",
+                    ))
+                } else {
+                    fetch_limited_network_bytes(
+                        base_url,
+                        src,
+                        kind.subsystem,
+                        kind.bytes.0,
+                        kind.bytes.1,
+                        cancel,
+                        *request_id,
+                        options,
+                        cookie_jar,
+                        &mut warnings,
+                    )
+                };
+                let decoded = fetched.map(|bytes| {
+                    bytes
+                        .and_then(|bytes| decode(src, bytes).map_err(|err| warnings.push(err)).ok())
+                });
+                (decoded, warnings)
+            });
+            for ((src, _), (result, warnings)) in jobs.into_iter().zip(results) {
+                self.warnings.extend(warnings);
+                if let Some(resource) = result? {
+                    loaded.push((src, resource));
+                }
+            }
+            if !may_continue {
+                return Ok((loaded, false));
+            }
+        }
+        Ok((loaded, true))
+    }
+}
+
+/// The items of `srcs` without the repeated ones.
+fn unique(srcs: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    srcs.into_iter()
+        .filter(|src| seen.insert(src.clone()))
+        .collect()
+}
+
 fn load_network_subresources(
     html: &str,
     base_url: &ParsedUrl,
@@ -1197,67 +1316,74 @@ fn load_network_subresources(
     let Ok(parsed) = parse_html(html, &options.limits) else {
         return Ok(loaded);
     };
+    let mut loader = SubresourceLoader {
+        base_url,
+        cancel,
+        next_request_id,
+        options,
+        cookie_jar,
+        started: 0,
+        warnings: Vec::new(),
+    };
+    let outcome = load_page_resources(&parsed, &mut loader, &mut loaded);
+    loaded.warnings.append(&mut loader.warnings);
+    outcome.map(|()| loaded)
+}
 
-    let mut subresource_count = 0usize;
-    let mut seen_css = HashSet::new();
+fn load_page_resources(
+    parsed: &lumen_html::HtmlParseOutput,
+    loader: &mut SubresourceLoader<'_>,
+    loaded: &mut LoadedSubresources,
+) -> Result<(), LumenError> {
+    let (base_url, options) = (loader.base_url, loader.options);
+    let limits = &options.limits;
 
-    for source in &parsed.stylesheet_sources {
-        let StylesheetSource::ExternalHref(href) = source else {
-            continue;
-        };
-        if cancel.is_cancelled() {
-            return Err(record(
-                ErrorTier::Medium,
-                Subsystem::Net,
-                "FETCH_CANCELLED",
-                "subresource stylesheet loading cancelled",
-            ));
-        }
-        if !seen_css.insert(href.clone()) {
-            continue;
-        }
-        if !consume_subresource_slot(
-            &mut subresource_count,
-            &options.limits,
-            &mut loaded.warnings,
-        ) {
-            return Ok(loaded);
-        }
-        if let Some(bytes) = fetch_limited_network_bytes(
-            base_url,
-            href,
-            Subsystem::Css,
-            LimitKind::CssBytes,
-            options.limits.max_css_bytes,
-            cancel,
-            next_request_id,
-            options,
-            cookie_jar,
-            &mut loaded.warnings,
-        )? {
-            let mut css = decode_utf8_html(&bytes);
-            if let Ok(sheet_url) = base_url.resolve(href, &options.limits) {
-                css = rebase_css_urls(&css, &sheet_url, &options.limits);
-            }
-            loaded.external_stylesheets.insert(href.clone(), css);
-        }
+    let sheets = unique(
+        parsed
+            .stylesheet_sources
+            .iter()
+            .filter_map(|source| match source {
+                StylesheetSource::ExternalHref(href) => Some(href.clone()),
+                StylesheetSource::Inline(_) => None,
+            }),
+    );
+    let kind = SubresourceKind {
+        subsystem: Subsystem::Css,
+        bytes: (LimitKind::CssBytes, limits.max_css_bytes),
+        count: None,
+    };
+    let (sheets, may_continue) = loader.load(sheets, kind, 0, |href, bytes| {
+        let css = decode_utf8_html(&bytes);
+        Ok(match base_url.resolve(href, limits) {
+            Ok(sheet_url) => rebase_css_urls(&css, &sheet_url, limits),
+            Err(_) => css,
+        })
+    })?;
+    loaded.external_stylesheets.extend(sheets);
+    if !may_continue {
+        return Ok(());
     }
 
-    let mut script_count = 0usize;
-    let mut seen_scripts = HashSet::new();
-    for source in parsed.document.collect_script_sources() {
-        let ScriptSource::External(src) = source else {
-            continue;
-        };
-        if !seen_scripts.insert(src.clone()) {
-            continue;
-        }
+    let scripts = unique(
+        parsed
+            .document
+            .collect_script_sources()
+            .into_iter()
+            .filter_map(|source| match source {
+                ScriptSource::External(src) => Some(src),
+                ScriptSource::Inline(_) => None,
+            }),
+    );
+    let (embedded, remote): (Vec<String>, Vec<String>) = scripts
+        .into_iter()
+        .partition(|src| crate::data_url::is_data_url(src));
+    for src in embedded {
         if let Err(violation) = check_limit(
             LimitKind::ExternalScripts,
-            script_count.saturating_add(1),
-            options.limits.max_external_scripts,
+            loaded.external_scripts.len() + 1,
+            limits.max_external_scripts,
         ) {
-            loaded.warnings.push(record(
+            loader.warnings.push(record(
                 ErrorTier::Medium,
                 Subsystem::Engine,
                 violation.kind.as_str(),
@@ -1265,171 +1391,85 @@ fn load_network_subresources(
             ));
             break;
         }
-        if crate::data_url::is_data_url(&src) {
-            match crate::data_url::decode_data_url(
-                &src,
-                Subsystem::Script,
-                LimitKind::ScriptBytes,
-                options.limits.max_script_bytes,
-            ) {
-                Ok(bytes) => {
-                    loaded
-                        .external_scripts
-                        .insert(src, decode_utf8_html(&bytes));
-                    script_count += 1;
-                }
-                Err(err) => loaded.warnings.push(err),
-            }
-            continue;
-        }
-        if !consume_subresource_slot(
-            &mut subresource_count,
-            &options.limits,
-            &mut loaded.warnings,
-        ) {
-            return Ok(loaded);
-        }
-        if let Some(bytes) = fetch_limited_network_bytes(
-            base_url,
+        match crate::data_url::decode_data_url(
             &src,
             Subsystem::Script,
             LimitKind::ScriptBytes,
-            options.limits.max_script_bytes,
-            cancel,
-            next_request_id,
-            options,
-            cookie_jar,
-            &mut loaded.warnings,
-        )? {
-            loaded
-                .external_scripts
-                .insert(src, decode_utf8_html(&bytes));
-            script_count += 1;
+            limits.max_script_bytes,
+        ) {
+            Ok(bytes) => {
+                loaded
+                    .external_scripts
+                    .insert(src, decode_utf8_html(&bytes));
+            }
+            Err(err) => loader.warnings.push(err),
         }
     }
+    let kind = SubresourceKind {
+        subsystem: Subsystem::Script,
+        bytes: (LimitKind::ScriptBytes, limits.max_script_bytes),
+        count: Some((LimitKind::ExternalScripts, limits.max_external_scripts)),
+    };
+    let (scripts, may_continue) =
+        loader.load(remote, kind, loaded.external_scripts.len(), |_, bytes| {
+            Ok(decode_utf8_html(&bytes))
+        })?;
+    loaded.external_scripts.extend(scripts);
+    if !may_continue {
+        return Ok(());
+    }
 
-    let font_srcs = collect_font_face_srcs(
+    let mut fonts = collect_font_face_srcs(
         &parsed.document,
         &loaded.external_stylesheets,
         options,
-        &mut loaded.warnings,
+        &mut loader.warnings,
     );
-    let mut font_count = 0usize;
-    for src in font_srcs {
-        if let Some(ext) = unsupported_webfont_ext(&src) {
-            loaded.warnings.push(record(
-                ErrorTier::Medium,
-                Subsystem::Font,
-                "FONT_UNSUPPORTED_FORMAT",
-                format!(
-                    "{ext} web fonts are not supported; TrueType/OpenType, WOFF or WOFF2 \
-                     required ({src})"
-                ),
-            ));
-            continue;
-        }
-        if let Err(violation) = check_limit(
-            LimitKind::WebFonts,
-            font_count.saturating_add(1),
-            options.limits.max_web_fonts,
-        ) {
-            loaded.warnings.push(record(
-                ErrorTier::Medium,
-                Subsystem::Font,
-                violation.kind.as_str(),
-                violation.to_string(),
-            ));
-            break;
-        }
-        if !consume_subresource_slot(
-            &mut subresource_count,
-            &options.limits,
-            &mut loaded.warnings,
-        ) {
-            return Ok(loaded);
-        }
-        if let Some(bytes) = fetch_limited_network_bytes(
-            base_url,
-            &src,
+    fonts.retain(|src| {
+        let Some(ext) = unsupported_webfont_ext(src) else {
+            return true;
+        };
+        loader.warnings.push(record(
+            ErrorTier::Medium,
             Subsystem::Font,
-            LimitKind::FontBytes,
-            options.limits.max_font_bytes,
-            cancel,
-            next_request_id,
-            options,
-            cookie_jar,
-            &mut loaded.warnings,
-        )? {
-            loaded.web_fonts.insert(src, bytes);
-            font_count += 1;
-        }
+            "FONT_UNSUPPORTED_FORMAT",
+            format!(
+                "{ext} web fonts are not supported; TrueType/OpenType, WOFF or WOFF2 \
+                 required ({src})"
+            ),
+        ));
+        false
+    });
+    let kind = SubresourceKind {
+        subsystem: Subsystem::Font,
+        bytes: (LimitKind::FontBytes, limits.max_font_bytes),
+        count: Some((LimitKind::WebFonts, limits.max_web_fonts)),
+    };
+    let (fonts, may_continue) = loader.load(fonts, kind, 0, |_, bytes| Ok(bytes))?;
+    loaded.web_fonts.extend(fonts);
+    if !may_continue {
+        return Ok(());
     }
 
-    let mut image_count = 0usize;
-    for src in parsed.document.collect_image_srcs() {
-        if cancel.is_cancelled() {
-            return Err(record(
-                ErrorTier::Medium,
-                Subsystem::Net,
-                "FETCH_CANCELLED",
-                "subresource image loading cancelled",
-            ));
-        }
-        if loaded.images.contains_key(&src) {
-            continue;
-        }
-        if let Err(violation) = check_limit(
-            LimitKind::ImagesPerDocument,
-            image_count.saturating_add(1),
-            options.limits.max_images_per_document,
-        ) {
-            loaded.warnings.push(record(
-                ErrorTier::Medium,
-                Subsystem::Engine,
-                violation.kind.as_str(),
-                violation.to_string(),
-            ));
-            break;
-        }
-        if !consume_subresource_slot(
-            &mut subresource_count,
-            &options.limits,
-            &mut loaded.warnings,
-        ) {
-            break;
-        }
-
-        if let Some(bytes) = fetch_limited_network_bytes(
-            base_url,
-            &src,
-            Subsystem::Image,
-            LimitKind::ImageBytes,
-            options.limits.max_image_bytes,
-            cancel,
-            next_request_id,
-            options,
-            cookie_jar,
-            &mut loaded.warnings,
-        )? {
-            match decode_image_or_svg(&bytes, &options.limits) {
-                Ok(img) => {
-                    loaded.images.insert(src, img);
-                    image_count += 1;
-                }
-                Err(err) => {
-                    let resource = base_url.resolve(&src, &options.limits).map_or_else(
-                        |_| "image".to_string(),
-                        |url| resource_label(Subsystem::Image, &url),
-                    );
-                    let err = err.with_context(resource);
-                    report_error(&err);
-                    loaded.warnings.push(err);
-                }
-            }
-        }
-    }
-
-    Ok(loaded)
+    let kind = SubresourceKind {
+        subsystem: Subsystem::Image,
+        bytes: (LimitKind::ImageBytes, limits.max_image_bytes),
+        count: Some((LimitKind::ImagesPerDocument, limits.max_images_per_document)),
+    };
+    let images = unique(parsed.document.collect_image_srcs());
+    let (images, _) = loader.load(images, kind, 0, |src, bytes| {
+        decode_image_or_svg(&bytes, limits).map_err(|err| {
+            let resource = base_url.resolve(src, limits).map_or_else(
+                |_| "image".to_string(),
+                |url| resource_label(Subsystem::Image, &url),
+            );
+            let err = err.with_context(resource);
+            report_error(&err);
+            err
+        })
+    })?;
+    loaded.images.extend(images);
+    Ok(())
 }
 
 fn load_local_subresources(

@@ -13,6 +13,7 @@ use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_limits::BudgetCounter;
 
 use super::iteration::ScriptIterator;
+use super::modules::RunningModule;
 use super::{
     host_object_tag, host_usize_field, make_arena_promise_object, CodeOrigin, ControlFlow,
     EvalAbort, EventRuntimeState, PromiseReaction, PromiseStatus, ReceiverKey, Scope,
@@ -40,6 +41,8 @@ pub(super) struct Coroutine {
     frames: Vec<Frame>,
     super_class: Option<usize>,
     origin: CodeOrigin,
+    /// Set when the body is the one of a module.
+    module: Option<RunningModule>,
     /// The promise an async function returned.
     promise: Option<usize>,
     started: bool,
@@ -204,6 +207,9 @@ pub(super) fn loop_flow(flow: ControlFlow, labels: &[String]) -> LoopFlow {
 impl Coroutine {
     /// Calls `visit` with every value the coroutine keeps, for the garbage collector.
     pub(super) fn visit_values(&self, mut visit: impl FnMut(&ScriptValue)) {
+        if let Some(module) = &self.module {
+            visit(&ScriptValue::ObjectRef(module.exports));
+        }
         let mut resume = |resume: &Resume| {
             let (Resume::Next(value) | Resume::Throw(value) | Resume::Return(value)) = resume;
             visit(value);
@@ -291,6 +297,7 @@ impl ScriptContext {
         scopes: Vec<Scope>,
         super_class: Option<usize>,
         origin: CodeOrigin,
+        module: Option<RunningModule>,
         fuel: &mut BudgetCounter,
         depth: usize,
         event: Option<&mut EventRuntimeState>,
@@ -314,6 +321,7 @@ impl ScriptContext {
                 frames: Vec::new(),
                 super_class,
                 origin,
+                module,
                 promise,
                 started: false,
                 into: None,
@@ -610,7 +618,16 @@ impl ScriptContext {
         let caller_super = std::mem::replace(&mut self.active_super_class, coroutine.super_class);
         let active = self.active_origins.len();
         self.active_origins.push(coroutine.origin);
+        let caller_url = self.current_script_url.clone();
+        if let Some(module) = &coroutine.module {
+            self.module_exports_stack.push(module.exports);
+            self.current_script_url = Some(module.url.clone());
+        }
         let result = self.drive_frames(doc, coroutine, resume, fuel, depth, event);
+        if coroutine.module.is_some() {
+            self.module_exports_stack.pop();
+            self.current_script_url = caller_url;
+        }
         self.active_origins.truncate(active);
         self.active_super_class = caller_super;
         coroutine.scopes = self.scopes.split_off(1);
@@ -1145,13 +1162,7 @@ impl ScriptContext {
                     }
                     iterator => match resume {
                         Resume::Next(_) => {
-                            let value = self.iterator_step(
-                                doc,
-                                iterator,
-                                fuel,
-                                depth,
-                                event.as_deref_mut(),
-                            )?;
+                            let value = self.iterator_step(doc, iterator, fuel, depth, event)?;
                             let done = value.is_none();
                             (value.unwrap_or(ScriptValue::Undefined), done, false)
                         }

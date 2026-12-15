@@ -138,7 +138,7 @@
   reflect(types("Script"), "defer noModule", flag);
   accessor(HTMLScriptElement, "text", function () { return this.textContent; }, function (value) { this.textContent = value; });
   accessor(HTMLScriptElement, "async", function () {
-    return this.hasAttribute("async") || (this.__lumen_made === true && !this.hasAttribute("src") ? true : false);
+    return this.hasAttribute("async") || (this.__lib_made === true && !this.hasAttribute("src") ? true : false);
   }, function (value) { if (value) this.setAttribute("async", ""); else this.removeAttribute("async"); });
   hidden(HTMLScriptElement, { supports(kind) { return /^(classic|module|importmap)$/.test(kind); } });
   reflect(types("Link"), "as type media integrity hreflang imageSrcset imageSizes referrerPolicy sizes", text);
@@ -157,7 +157,7 @@
     accessor(HTMLMediaElement, name, function () { return { length: 0, start() { throw new DOMException("no range", "IndexSizeError"); }, end() { throw new DOMException("no range", "IndexSizeError"); } }; });
   });
   each("textTracks audioTracks videoTracks", function (name) {
-    accessor(HTMLMediaElement, name, function () { return this["__lumen_" + name] || (this["__lumen_" + name] = Object.assign(new EventTarget(), { length: 0 })); });
+    accessor(HTMLMediaElement, name, function () { return this["__lib_" + name] || (this["__lib_" + name] = Object.assign(new EventTarget(), { length: 0 })); });
   });
   reflect(types("OList"), "type", text);
   reflect(types("OList"), "start", number(1));
@@ -222,12 +222,12 @@
   var labelable = "input:not([type=hidden]),button,select,textarea,output,meter,progress";
   accessor(HTMLLabelElement, "control", function () { return this.htmlFor ? document.getElementById(this.htmlFor) : this.querySelector(labelable); });
   accessor(HTMLInputElement, "list", function () { var id = this.getAttribute("list"); return id ? document.getElementById(id) : null; });
-  accessor(HTMLInputElement, "files", function () { return this.type === "file" ? this.__lumen_files || [] : null; }, function (value) { this.__lumen_files = value; });
-  accessor(HTMLInputElement, "indeterminate", function () { return !!this.__lumen_indeterminate; }, function (value) { this.__lumen_indeterminate = !!value; });
+  accessor(HTMLInputElement, "files", function () { return this.type === "file" ? this.__lib_files || [] : null; }, function (value) { this.__lib_files = value; });
+  accessor(HTMLInputElement, "indeterminate", function () { return !!this.__lib_indeterminate; }, function (value) { this.__lib_indeterminate = !!value; });
   accessor(HTMLInputElement, "valueAsNumber", function () { return this.value === "" ? NaN : /^(date|month|datetime-local)$/.test(this.type) ? Date.parse(this.value) : Number(this.value); }, function (value) { this.value = isNaN(value) ? "" : String(value); });
   accessor(HTMLInputElement, "valueAsDate", function () { var time = Date.parse(this.value); return isNaN(time) ? null : new Date(time); }, function (value) { this.value = value ? value.toISOString().slice(0, 10) : ""; });
   types("Input TextArea").forEach(function (type) {
-    var range = function (field) { return field.__lumen_range || [field.value.length, field.value.length, "none"]; };
+    var range = function (field) { return field.__lib_range || [field.value.length, field.value.length, "none"]; };
     accessor(type, "selectionStart", function () { return range(this)[0]; }, function (value) { this.setSelectionRange(value, Math.max(value, range(this)[1])); });
     accessor(type, "selectionEnd", function () { return range(this)[1]; }, function (value) { this.setSelectionRange(Math.min(value, range(this)[0]), value); });
     accessor(type, "selectionDirection", function () { return range(this)[2]; }, function (value) { range(this)[2] = value; });
@@ -235,7 +235,7 @@
       select() { this.setSelectionRange(0, this.value.length); },
       setSelectionRange(start, end, direction) {
         var size = this.value.length;
-        this.__lumen_range = [Math.min(start, size), Math.min(Math.max(start, end), size), direction || "none"];
+        this.__lib_range = [Math.min(start, size), Math.min(Math.max(start, end), size), direction || "none"];
       },
       setRangeText(replacement, start, end) {
         if (start === undefined) { start = this.selectionStart; end = this.selectionEnd; }
@@ -268,14 +268,14 @@
       if (kind === "email") out.typeMismatch = !/^[^\s@]+@[^\s@]+$/.test(value);
       if (kind === "url") out.typeMismatch = !URL.canParse(value);
       if (field.pattern) { try { out.patternMismatch = !new RegExp("^(?:" + field.pattern + ")$").test(value); } catch (_) { out.patternMismatch = false; } }
-      if (field.maxLength >= 0) out.tooLong = value.length > field.maxLength && !!field.__lumen_edited;
+      if (field.maxLength >= 0) out.tooLong = value.length > field.maxLength && !!field.__lib_edited;
       if (kind === "number" || kind === "range") {
         out.badInput = isNaN(Number(value));
         if (field.min) out.rangeUnderflow = Number(value) < Number(field.min);
         if (field.max) out.rangeOverflow = Number(value) > Number(field.max);
       }
     }
-    out.customError = !!field.__lumen_message;
+    out.customError = !!field.__lib_message;
     out.valid = !flaws.some(function (flaw) { return out[flaw]; });
     return out;
   };
@@ -284,7 +284,7 @@
     accessor(type, "willValidate", function () { return !this.disabled && !this.readOnly && !/^(hidden|button|reset)$/.test(this.type); });
     accessor(type, "validationMessage", function () {
       var state = judge(this);
-      return state.valid ? "" : this.__lumen_message || (state.valueMissing ? "Please fill out this field." : "Please match the requested format.");
+      return state.valid ? "" : this.__lib_message || (state.valueMissing ? "Please fill out this field." : "Please match the requested format.");
     });
     hidden(type.prototype, {
       checkValidity() {
@@ -293,7 +293,7 @@
         return false;
       },
       reportValidity() { return this.checkValidity(); },
-      setCustomValidity(message) { this.__lumen_message = String(message); }
+      setCustomValidity(message) { this.__lib_message = String(message); }
     });
   });
 
@@ -349,16 +349,16 @@
   var optionsOf = function (select) { return named(Array.from(select.querySelectorAll("option"))); };
   var chosen = function (select) {
     var all = Array.from(select.querySelectorAll("option"));
-    var picked = all.filter(function (option) { return option.__lumen_selected === undefined ? option.hasAttribute("selected") : option.__lumen_selected; });
+    var picked = all.filter(function (option) { return option.__lib_selected === undefined ? option.hasAttribute("selected") : option.__lib_selected; });
     if (select.multiple) return picked;
     if (picked.length) return [picked[picked.length - 1]];
-    if (select.__lumen_cleared) return [];
+    if (select.__lib_cleared) return [];
     var first = all.find(function (option) { return !option.hasAttribute("disabled"); });
     return first && select.size <= 1 ? [first] : [];
   };
   var pick = function (select, option) {
-    Array.from(select.querySelectorAll("option")).forEach(function (other) { other.__lumen_selected = other === option; });
-    select.__lumen_cleared = !option;
+    Array.from(select.querySelectorAll("option")).forEach(function (other) { other.__lib_selected = other === option; });
+    select.__lib_cleared = !option;
   };
   accessor(HTMLSelectElement, "type", function () { return this.multiple ? "select-multiple" : "select-one"; });
   accessor(HTMLSelectElement, "options", function () {
@@ -394,10 +394,10 @@
   reflect(types("Option"), "defaultSelected:selected", flag);
   accessor(HTMLOptionElement, "selected", function () {
     var select = this.closest("select");
-    return select ? chosen(select).indexOf(this) >= 0 : this.__lumen_selected === undefined ? this.defaultSelected : this.__lumen_selected;
+    return select ? chosen(select).indexOf(this) >= 0 : this.__lib_selected === undefined ? this.defaultSelected : this.__lib_selected;
   }, function (value) {
     var select = this.closest("select");
-    if (value && select && !select.multiple) pick(select, this); else this.__lumen_selected = !!value;
+    if (value && select && !select.multiple) pick(select, this); else this.__lib_selected = !!value;
   });
   accessor(HTMLOptionElement, "index", function () { var select = this.closest("select"); return select ? optionsOf(select).indexOf(this) : 0; });
   reflect(types("OptGroup"), "label", text);
@@ -471,7 +471,7 @@
       this.dispatchEvent(new Event("close"));
     }
   });
-  accessor(HTMLDialogElement, "returnValue", function () { return this.__lumen_return || ""; }, function (value) { this.__lumen_return = String(value); });
+  accessor(HTMLDialogElement, "returnValue", function () { return this.__lib_return || ""; }, function (value) { this.__lib_return = String(value); });
 
   // ---- Nodes -----------------------------------------------------------------------------
   var chain = function (node) { var out = []; for (; node; node = node.parentNode) out.unshift(node); return out; };
@@ -509,6 +509,7 @@
       }
     },
     lookupNamespaceURI(prefix) { return prefix ? null : this.namespaceURI || htmlSpace; },
+    lookupPrefix() { return null; },
     isDefaultNamespace(space) { return space === (this.namespaceURI || htmlSpace); }
   });
   each("DISCONNECTED:1 PRECEDING:2 FOLLOWING:4 CONTAINS:8 CONTAINED_BY:16 IMPLEMENTATION_SPECIFIC:32", function (entry) {
@@ -517,7 +518,7 @@
     hidden(Node.prototype, { [name]: Number(at[1]) });
   });
   accessor(Node, "baseURI", function () { return document.baseURI; });
-  accessor(Element, "namespaceURI", function () { return this.closest("svg") ? svgSpace : this.closest("math") ? "http://www.w3.org/1998/Math/MathML" : htmlSpace; });
+  accessor(Element, "namespaceURI", function () { return this instanceof SVGElement || this.closest("svg") ? svgSpace : this.closest("math") ? "http://www.w3.org/1998/Math/MathML" : htmlSpace; });
   accessor(Element, "prefix", function () { return null; });
   accessor(Element, "childElementCount", function () { return this.children.length; });
   var markup = function (node) {
@@ -533,7 +534,7 @@
     parent.replaceChild(holder.content, this);
   });
   each("scrollTop scrollLeft", function (name) {
-    var slot = "__lumen_" + name;
+    var slot = "__lib_" + name;
     accessor(Element, name, function () { return this[slot] || 0; }, function (value) {
       var limit = name === "scrollTop" ? this.scrollHeight - this.clientHeight : this.scrollWidth - this.clientWidth;
       this[slot] = Math.max(0, Math.min(Number(value) || 0, Math.max(0, limit || 0)));
@@ -541,9 +542,9 @@
   });
   var attributeNode = function (element, name) {
     var made = {
-      name: name, localName: name, nodeName: name, nodeType: 2, specified: true, ownerElement: element, namespaceURI: null, prefix: null, __lumen_value: "",
-      get value() { return element ? element.getAttribute(name) || "" : this.__lumen_value; },
-      set value(value) { if (element) element.setAttribute(name, String(value)); else this.__lumen_value = String(value); },
+      name: name, localName: name, nodeName: name, nodeType: 2, specified: true, ownerElement: element, namespaceURI: null, prefix: null, __lib_value: "",
+      get value() { return element ? element.getAttribute(name) || "" : this.__lib_value; },
+      set value(value) { if (element) element.setAttribute(name, String(value)); else this.__lib_value = String(value); },
       get nodeValue() { return this.value; }, set nodeValue(value) { this.value = value; },
       get textContent() { return this.value; }, set textContent(value) { this.value = value; }
     };
@@ -597,15 +598,15 @@
     moveBefore(node, before) { this.insertBefore(node, before); }
   });
   hidden(HTMLElement.prototype, {
-    showPopover() { this.__lumen_popover = true; this.style.display = "block"; this.dispatchEvent(new ToggleEvent("toggle", { oldState: "closed", newState: "open" })); },
-    hidePopover() { this.__lumen_popover = false; this.style.display = ""; this.dispatchEvent(new ToggleEvent("toggle", { oldState: "open", newState: "closed" })); },
-    togglePopover() { if (this.__lumen_popover) this.hidePopover(); else this.showPopover(); return !!this.__lumen_popover; },
+    showPopover() { this.__lib_popover = true; this.style.display = "block"; this.dispatchEvent(new ToggleEvent("toggle", { oldState: "closed", newState: "open" })); },
+    hidePopover() { this.__lib_popover = false; this.style.display = ""; this.dispatchEvent(new ToggleEvent("toggle", { oldState: "open", newState: "closed" })); },
+    togglePopover() { if (this.__lib_popover) this.hidePopover(); else this.showPopover(); return !!this.__lib_popover; },
     attachInternals() {
       var host = this;
       return {
         get shadowRoot() { return host.shadowRoot; }, get form() { return host.closest("form"); }, states: new Set(), labels: [],
         willValidate: true, validity: { valid: true }, validationMessage: "",
-        setFormValue(value) { host.__lumen_form_value = value; }, setValidity(flags) { this.validity = Object.assign({ valid: !Object.keys(flags || {}).length }, flags); },
+        setFormValue(value) { host.__lib_form_value = value; }, setValidity(flags) { this.validity = Object.assign({ valid: !Object.keys(flags || {}).length }, flags); },
         checkValidity() { return this.validity.valid; }, reportValidity() { return this.validity.valid; }
       };
     }
@@ -675,6 +676,19 @@
   };
   [Image, Audio, Option].forEach(function (type) { type.prototype = Object.getPrototypeOf(type).prototype; });
 
+  // ---- DOMTokenList --------------------------------------------------------------------
+  hidden(DOMTokenList.prototype, {
+    entries() { return Array.from(this).entries(); },
+    keys() { return Array.from(this).keys(); },
+    values() { return Array.from(this)[Symbol.iterator](); },
+    forEach(callback, self) { for (var at = 0; at < this.length; at++) callback.call(self, this[at], at, this); },
+    [Symbol.iterator]() {
+      var list = this, at = 0;
+      return { next() { return at < list.length ? { value: list[at++], done: false } : { value: undefined, done: true }; }, [Symbol.iterator]() { return this; } };
+    },
+    get [Symbol.toStringTag]() { return "DOMTokenList"; }
+  });
+
   // ---- Document ----------------------------------------------------------------------------
   var root = function (name, get, set) { accessor(Document, name, get, set); };
   each("images:img links:a[href],area[href] forms:form embeds:embed anchors:a[name] scripts:script", function (entry) {
@@ -688,7 +702,7 @@
   root("children", function () { return this.documentElement ? [this.documentElement] : []; });
   root("doctype", function () {
     if (this.compatMode !== "CSS1Compat") return null;
-    return this.__lumen_doctype || (this.__lumen_doctype = { name: "html", publicId: "", systemId: "", nodeType: 10, nodeName: "html", ownerDocument: this });
+    return this.__lib_doctype || (this.__lib_doctype = Object.assign(Object.create(DocumentType.prototype), { name: "html", publicId: "", systemId: "", nodeType: 10, nodeName: "html", nodeValue: null, textContent: null, ownerDocument: this, childNodes: [], firstChild: null }));
   });
   root("childNodes", function () { return [this.doctype, this.documentElement].filter(Boolean); });
   root("firstChild", function () { return this.childNodes[0] || null; });
@@ -730,17 +744,10 @@
     Object.defineProperty(fonts, "size", { get() { return faces.size; } });
     return fonts;
   });
-  var place = function (doc, markup) {
-    var script = doc.currentScript, fragment = doc.createRange().createContextualFragment(markup);
-    if (script && script.parentNode) {
-      // Consecutive writes of one script follow each other.
-      var mark = script.__lumen_written && script.__lumen_written.parentNode ? script.__lumen_written : script;
-      var last = fragment.lastChild;
-      mark.parentNode.insertBefore(fragment, mark.nextSibling);
-      if (last) script.__lumen_written = last;
-    } else if (doc.body && doc.readyState === "loading") doc.body.appendChild(fragment);
-  };
   hidden(Document.prototype, {
+    getRootNode() { return this; },
+    captureEvents() {}, releaseEvents() {},
+    caretRangeFromPoint() { return null; }, caretPositionFromPoint() { return null; },
     getElementsByName(name) { name = String(name); return Array.from(this.querySelectorAll("[name]")).filter(function (node) { return node.getAttribute("name") === name; }); },
     getElementsByTagNameNS(_, name) { return this.getElementsByTagName(name); },
     elementFromPoint(x, y) { return this.elementsFromPoint(x, y)[0] || null; },
@@ -758,8 +765,6 @@
     createAttributeNS(_, name) { return attributeNode(null, String(name)); },
     createCDATASection(value) { return this.createTextNode(value); },
     createProcessingInstruction(target, data) { return this.createComment("?" + target + " " + data + "?"); },
-    write(...parts) { place(this, parts.join("")); },
-    writeln(...parts) { place(this, parts.join("") + "\n"); },
     open() { return this; },
     close() {},
     execCommand() { return false; }, queryCommandSupported() { return false; }, queryCommandEnabled() { return false; }, queryCommandState() { return false; },
@@ -770,7 +775,37 @@
       return { updateCallbackDone: run, ready: run, finished: run, skipTransition() {}, types: new Set() };
     }
   });
+  root("wasDiscarded", function () { return false; });
   hidden(global, { HTMLDocument: Document });
+
+  // ---- Fragments, shadow roots and text: what elements do natively -------------------------
+  var fragmentOf = function (items) {
+    if (items.length === 1 && items[0] instanceof Node) return items[0];
+    var made = document.createDocumentFragment();
+    items.forEach(function (item) { made.appendChild(item instanceof Node ? item : document.createTextNode(String(item))); });
+    return made;
+  };
+  hidden(DocumentFragment.prototype, {
+    append(...items) { this.appendChild(fragmentOf(items)); },
+    prepend(...items) { this.insertBefore(fragmentOf(items), this.firstChild); },
+    replaceChildren(...items) {
+      while (this.firstChild) this.removeChild(this.firstChild);
+      if (items.length) this.appendChild(fragmentOf(items));
+    },
+    getElementById(id) { return id ? this.querySelector("#" + CSS.escape(String(id))) : null; }
+  });
+  accessor(DocumentFragment, "childElementCount", function () { return this.children.length; });
+  hidden(ShadowRoot.prototype, {
+    elementFromPoint(x, y) { return this.elementsFromPoint(x, y)[0] || null; },
+    elementsFromPoint(x, y) { var own = this; return document.elementsFromPoint(x, y).filter(function (node) { return node.getRootNode() === own; }); },
+    getSelection() { return document.getSelection(); }, getAnimations() { return []; }
+  });
+  accessor(ShadowRoot, "styleSheets", function () { return Array.from(this.querySelectorAll("style")).map(function (style) { return style.sheet; }).filter(Boolean); });
+  hidden(CharacterData.prototype, {
+    before(...items) { if (this.parentNode) this.parentNode.insertBefore(fragmentOf(items), this); },
+    after(...items) { if (this.parentNode) this.parentNode.insertBefore(fragmentOf(items), this.nextSibling); },
+    replaceWith(...items) { if (this.parentNode) this.parentNode.replaceChild(fragmentOf(items), this); }
+  });
 
   // ---- Lists that are arrays here ------------------------------------------------------------
   hidden(Array.prototype, {
@@ -802,26 +837,26 @@
   };
   var CSSStyleSheet = class CSSStyleSheet {
     constructor(options) {
-      this.__lumen_rules = [];
-      this.__lumen_uses = [];
+      this.__lib_rules = [];
+      this.__lib_uses = [];
       this.media = { mediaText: options && options.media ? String(options.media.mediaText || options.media) : "", length: 0 };
       this.disabled = !!(options && options.disabled);
       this.ownerNode = null; this.ownerRule = null; this.parentStyleSheet = null; this.href = null; this.title = null; this.type = "text/css";
     }
-    get cssRules() { var sheet = this; return this.__lumen_rules.map(function (rule) { return describe(rule, sheet); }); }
+    get cssRules() { var sheet = this; return this.__lib_rules.map(function (rule) { return describe(rule, sheet); }); }
     get rules() { return this.cssRules; }
-    replaceSync(css) { this.__lumen_rules = rulesOf(String(css)).filter(function (rule) { return !/^@import/i.test(rule); }); this.__lumen_update(); }
+    replaceSync(css) { this.__lib_rules = rulesOf(String(css)).filter(function (rule) { return !/^@import/i.test(rule); }); this.__lib_update(); }
     replace(css) { this.replaceSync(css); return Promise.resolve(this); }
-    insertRule(rule, index) { index = index || 0; this.__lumen_rules.splice(index, 0, String(rule)); this.__lumen_update(); return index; }
-    addRule(selector, body, index) { this.insertRule(selector + "{" + body + "}", index === undefined ? this.__lumen_rules.length : index); return -1; }
-    deleteRule(index) { this.__lumen_rules.splice(index, 1); this.__lumen_update(); }
+    insertRule(rule, index) { index = index || 0; this.__lib_rules.splice(index, 0, String(rule)); this.__lib_update(); return index; }
+    addRule(selector, body, index) { this.insertRule(selector + "{" + body + "}", index === undefined ? this.__lib_rules.length : index); return -1; }
+    deleteRule(index) { this.__lib_rules.splice(index, 1); this.__lib_update(); }
     removeRule(index) { this.deleteRule(index || 0); }
-    __lumen_text() {
+    __lib_text() {
       if (this.disabled) return "";
-      var css = this.__lumen_rules.join("\n");
+      var css = this.__lib_rules.join("\n");
       return this.media.mediaText ? "@media " + this.media.mediaText + "{" + css + "}" : css;
     }
-    __lumen_update() { var css = this.__lumen_text(); this.__lumen_uses.forEach(function (style) { style.textContent = css; }); }
+    __lib_update() { var css = this.__lib_text(); this.__lib_uses.forEach(function (style) { style.textContent = css; }); }
     get [Symbol.toStringTag]() { return "CSSStyleSheet"; }
   };
   hidden(global, { CSSStyleSheet: CSSStyleSheet, StyleSheet: class StyleSheet {}, StyleSheetList: class StyleSheetList {} });
@@ -830,23 +865,23 @@
   });
   // Each adopted sheet is kept as a `<style>` element at the end of the tree that adopts it.
   var adopt = function (owner, parent, sheets) {
-    var held = owner.__lumen_adopted || [];
+    var held = owner.__lib_adopted || [];
     held.forEach(function (entry) {
       if (entry.style.parentNode) entry.style.parentNode.removeChild(entry.style);
-      entry.sheet.__lumen_uses = entry.sheet.__lumen_uses.filter(function (style) { return style !== entry.style; });
+      entry.sheet.__lib_uses = entry.sheet.__lib_uses.filter(function (style) { return style !== entry.style; });
     });
-    owner.__lumen_adopted = sheets.map(function (sheet) {
+    owner.__lib_adopted = sheets.map(function (sheet) {
       if (!(sheet instanceof CSSStyleSheet)) throw new TypeError("Failed to convert value to 'CSSStyleSheet'.");
       var style = document.createElement("style");
-      style.textContent = sheet.__lumen_text();
-      sheet.__lumen_uses.push(style);
+      style.textContent = sheet.__lib_text();
+      sheet.__lib_uses.push(style);
       parent.appendChild(style);
       return { sheet: sheet, style: style };
     });
   };
   [[Document, function (owner) { return owner.head || owner.documentElement; }], [ShadowRoot, function (owner) { return owner; }]].forEach(function (entry) {
     accessor(entry[0], "adoptedStyleSheets", function () {
-      var owner = this, list = (this.__lumen_adopted || []).map(function (held) { return held.sheet; });
+      var owner = this, list = (this.__lib_adopted || []).map(function (held) { return held.sheet; });
       each("push unshift splice pop shift", function (name) {
         hidden(list, {
           [name](...args) {
@@ -886,9 +921,9 @@
       while (node && node !== this.endContainer && !node.contains(this.endContainer)) node = node.parentNode;
       return node || document;
     }
-    setStart(node, at) { this.startContainer = node; this.startOffset = at; if (this.__lumen_order() > 0) this.setEnd(node, at); }
-    setEnd(node, at) { this.endContainer = node; this.endOffset = at; if (this.__lumen_order() > 0) this.setStart(node, at); }
-    __lumen_order() {
+    setStart(node, at) { this.startContainer = node; this.startOffset = at; if (this.__lib_order() > 0) this.setEnd(node, at); }
+    setEnd(node, at) { this.endContainer = node; this.endOffset = at; if (this.__lib_order() > 0) this.setStart(node, at); }
+    __lib_order() {
       if (this.startContainer === this.endContainer) return this.startOffset - this.endOffset;
       if (!this.startContainer.compareDocumentPosition || this.startContainer === document) return -1;
       return this.startContainer.compareDocumentPosition(this.endContainer) & 2 ? (this.endContainer.contains(this.startContainer) ? -1 : 1) : -1;
@@ -903,7 +938,7 @@
     cloneRange() { var made = new Range(); ["startContainer", "startOffset", "endContainer", "endOffset"].forEach((name) => { made[name] = this[name]; }); return made; }
     detach() {}
     // Splits the text at both ends, so the range covers whole children of one parent.
-    __lumen_nodes() {
+    __lib_nodes() {
       var start = this.startContainer, end = this.endContainer;
       if (start === end && start.nodeType === 3) {
         var middle = start.splitText(this.startOffset);
@@ -916,8 +951,8 @@
       var last = end === common ? this.endOffset : children.findIndex(function (child) { return child.contains(end); }) + 1;
       return children.slice(first, last);
     }
-    cloneContents() { var out = document.createDocumentFragment(); if (!this.collapsed) this.cloneRange().__lumen_nodes().forEach(function (node) { out.appendChild(node.cloneNode(true)); }); return out; }
-    extractContents() { var out = document.createDocumentFragment(); if (!this.collapsed) { this.__lumen_nodes().forEach(function (node) { out.appendChild(node); }); this.collapse(true); } return out; }
+    cloneContents() { var out = document.createDocumentFragment(); if (!this.collapsed) this.cloneRange().__lib_nodes().forEach(function (node) { out.appendChild(node.cloneNode(true)); }); return out; }
+    extractContents() { var out = document.createDocumentFragment(); if (!this.collapsed) { this.__lib_nodes().forEach(function (node) { out.appendChild(node); }); this.collapse(true); } return out; }
     deleteContents() { this.extractContents(); }
     insertNode(node) {
       if (this.startContainer.nodeType === 3) { var rest = this.startContainer.splitText(this.startOffset); rest.parentNode.insertBefore(node, rest); }
@@ -956,15 +991,15 @@
       serializeToString(node) { return node.nodeType === 9 ? "<!DOCTYPE html>" + node.documentElement.outerHTML : node.nodeType === 1 ? node.outerHTML : markup(node); }
     },
     DataTransfer: class DataTransfer {
-      constructor() { this.__lumen_data = new Map(); this.dropEffect = "none"; this.effectAllowed = "none"; this.files = []; this.items = []; }
-      get types() { return [...this.__lumen_data.keys()]; }
-      getData(type) { return this.__lumen_data.get(type) || ""; }
-      setData(type, value) { this.__lumen_data.set(type, String(value)); }
-      clearData(type) { if (type === undefined) this.__lumen_data.clear(); else this.__lumen_data.delete(type); }
+      constructor() { this.__lib_data = new Map(); this.dropEffect = "none"; this.effectAllowed = "none"; this.files = []; this.items = []; }
+      get types() { return [...this.__lib_data.keys()]; }
+      getData(type) { return this.__lib_data.get(type) || ""; }
+      setData(type, value) { this.__lib_data.set(type, String(value)); }
+      clearData(type) { if (type === undefined) this.__lib_data.clear(); else this.__lib_data.delete(type); }
       setDragImage() {}
     },
     CSSStyleValue: class CSSStyleValue {},
     ValidityState: class ValidityState {}, FileList: class FileList {}, HTMLAllCollection: class HTMLAllCollection {},
-    DOMImplementation: class DOMImplementation {}, DOMStringMap: class DOMStringMap {}, TreeWalker: class TreeWalker {}, NodeIterator: class NodeIterator {}
+    TreeWalker: class TreeWalker {}, NodeIterator: class NodeIterator {}
   });
 })(globalThis);

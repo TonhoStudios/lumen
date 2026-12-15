@@ -1,23 +1,17 @@
-//! `crypto.getRandomValues`, `crypto.randomUUID` and the `BigInt` approximation.
+//! `crypto.getRandomValues` and `crypto.randomUUID`.
 //!
 //! Random values come from the standard library's per-process random hash keys (seeded by the
 //! operating system), mixed with a counter, so no external dependency is needed. `Math.random`
 //! keeps its own deterministic generator.
-//!
-//! Lumen has no arbitrary-precision integers: `BigInt(x)` returns `x` as an integral Number,
-//! which is exact up to 2^53 and logged once as an unsupported feature.
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Once, OnceLock};
+use std::sync::OnceLock;
 
-use lumen_error::{record, report_error, ErrorTier, LumenError, Subsystem};
+use lumen_error::{record, ErrorTier, Subsystem};
 
 use super::{EvalAbort, ScriptValue};
-
-/// Hidden named property of a typed array: its element width in bits (0 for floats).
-pub(super) const TYPED_ARRAY_BITS_KEY: &str = "__lumen_ta_bits";
 
 /// The most bytes one `getRandomValues` call fills, as in browsers.
 const MAX_RANDOM_BYTES: usize = 65_536;
@@ -42,20 +36,15 @@ fn type_mismatch(message: &'static str) -> EvalAbort {
 
 /// `crypto.getRandomValues(typedArray)`: fills the integer typed array in place and returns it.
 pub(super) fn get_random_values(target: Option<&ScriptValue>) -> Result<ScriptValue, EvalAbort> {
-    let Some(ScriptValue::Array(arr)) = target else {
+    let Some(ScriptValue::Binary(target)) = target.filter(|value| {
+        matches!(value, ScriptValue::Binary(target)
+            if target.element_kind().is_some_and(|kind| !kind.is_float()))
+    }) else {
         return Err(type_mismatch(
             "crypto.getRandomValues: the argument is not an integer typed array",
         ));
     };
-    let bits = match arr.named_property(TYPED_ARRAY_BITS_KEY) {
-        Some(ScriptValue::Number(n)) if n > 0.0 => n as u32,
-        _ => {
-            return Err(type_mismatch(
-                "crypto.getRandomValues: the argument is not an integer typed array",
-            ))
-        }
-    };
-    let byte_len = arr.len().saturating_mul((bits / 8) as usize);
+    let byte_len = target.byte_len();
     if byte_len > MAX_RANDOM_BYTES {
         return Err(EvalAbort::Lumen(record(
             ErrorTier::Medium,
@@ -66,17 +55,13 @@ pub(super) fn get_random_values(target: Option<&ScriptValue>) -> Result<ScriptVa
             ),
         )));
     }
-    {
-        let mut items = arr.items();
-        for item in items.iter_mut() {
-            let value = match bits {
-                64 => (random_u64() >> 11) as f64,
-                b => (random_u64() & ((1u64 << b) - 1)) as f64,
-            };
-            *item = ScriptValue::Number(value);
-        }
-    }
-    Ok(ScriptValue::Array(arr.clone()))
+    let bytes: Vec<u8> = std::iter::repeat_with(random_u64)
+        .take(byte_len.div_ceil(8))
+        .flat_map(u64::to_le_bytes)
+        .take(byte_len)
+        .collect();
+    target.write_bytes(0, &bytes);
+    Ok(ScriptValue::Binary(target.clone()))
 }
 
 /// `crypto.randomUUID()`: a version 4 UUID.
@@ -97,38 +82,4 @@ pub(super) fn random_uuid() -> String {
         &hex[16..20],
         &hex[20..32]
     )
-}
-
-/// `BigInt(x)`, approximated by an integral Number.
-pub(super) fn approximate_bigint(arg: Option<&ScriptValue>) -> Result<ScriptValue, EvalAbort> {
-    static REPORTED: Once = Once::new();
-    REPORTED.call_once(|| {
-        report_error(&LumenError::new(
-            ErrorTier::Low,
-            Subsystem::Script,
-            "SCRIPT_UNSUPPORTED_FEATURE",
-            "BigInt is approximated by Number; values above 2^53 lose precision",
-        ));
-    });
-    let n = match arg {
-        Some(ScriptValue::String(s)) => {
-            let t = s.trim();
-            if t.is_empty() {
-                0.0
-            } else {
-                t.parse::<f64>().unwrap_or(f64::NAN)
-            }
-        }
-        Some(v) => v.to_number(),
-        None => f64::NAN,
-    };
-    if !n.is_finite() || n.fract() != 0.0 {
-        return Err(EvalAbort::Lumen(record(
-            ErrorTier::Medium,
-            Subsystem::Script,
-            "SCRIPT_RANGE_ERROR",
-            "BigInt: the value is not an integer",
-        )));
-    }
-    Ok(ScriptValue::Number(n))
 }

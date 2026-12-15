@@ -61,3 +61,36 @@ fn shadow_sheets_reach_their_tree_and_host_and_inheritance_crosses_into_it() {
     );
     assert_ne!(format!("{:?}", styles[host.0 as usize].height), "Px(9.0)");
 }
+
+#[test]
+fn slotted_rules_reach_the_light_children_shown_in_the_slot_they_name() {
+    let limits = ResourceLimits::strict_for_tests();
+    let mut doc = Document::new(limits);
+    let root = doc.root();
+    let host = doc.create_element("x-menu", &[]).unwrap();
+    doc.append_child(root, host).unwrap();
+    let shown = doc.create_element("p", &[("slot", "panel")]).unwrap();
+    doc.append_child(host, shown).unwrap();
+    let other = doc.create_element("p", &[]).unwrap();
+    doc.append_child(host, other).unwrap();
+    let shadow = doc.attach_shadow(host).unwrap();
+    for attrs in [&[("name", "panel")][..], &[]] {
+        let slot = doc.create_element("slot", attrs).unwrap();
+        doc.append_child(shadow, slot).unwrap();
+    }
+    let mut scoped = parse_stylesheet(
+        "slot[name=panel]::slotted(p) { height: 7px } ::slotted(*) { width: 5px } p { width: 1px }",
+        &limits,
+    )
+    .unwrap();
+    scoped.scope = Some(shadow.0 as usize);
+    let styles = compute_styles(&doc, &[scoped], &limits).unwrap();
+    let height = |id: lumen_dom::NodeId| format!("{:?}", styles[id.0 as usize].height);
+    let width = |id: lumen_dom::NodeId| format!("{:?}", styles[id.0 as usize].width);
+    assert_eq!(height(shown), "Px(7.0)");
+    assert_ne!(height(other), "Px(7.0)");
+    assert_eq!(
+        (width(shown), width(other)),
+        ("Px(5.0)".into(), "Px(5.0)".into())
+    );
+}

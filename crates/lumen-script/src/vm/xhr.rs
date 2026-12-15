@@ -22,6 +22,8 @@ const REQUEST_HEADERS_KEY: &str = "__lumen_xhr_request_headers";
 const RESPONSE_HEADERS_KEY: &str = "__lumen_xhr_response_headers";
 const PENDING_STATUS_KEY: &str = "__lumen_xhr_pending_status";
 const PENDING_BODY_KEY: &str = "__lumen_xhr_pending_body";
+/// The bytes of a body that is not text.
+const BYTES_KEY: &str = "__lumen_xhr_bytes";
 const PENDING_URL_KEY: &str = "__lumen_xhr_pending_url";
 const ACTIVE_KEY: &str = "__lumen_xhr_active";
 const LISTENERS_KEY: &str = "__lumen_xhr_listeners";
@@ -327,7 +329,10 @@ impl ScriptContext {
         };
         let body = body
             .filter(|body| !matches!(body, ScriptValue::Undefined | ScriptValue::Null))
-            .map(ScriptValue::to_js_string)
+            .map(|body| {
+                self.bytes_of(body)
+                    .unwrap_or_else(|| body.to_js_string().into_bytes())
+            })
             .filter(|_| !matches!(method.as_str(), "GET" | "HEAD"));
         if let Some(body) = &body {
             self.alloc_heap(body.len())?;
@@ -354,9 +359,14 @@ impl ScriptContext {
                 (0, String::new(), None)
             }
         };
-        let (body, headers) = response.map_or((None, Vec::new()), |response| {
-            (Some(response.body), response.headers)
+        let (body, bytes, headers) = response.map_or((None, None, Vec::new()), |response| {
+            (Some(response.body), response.binary_body, response.headers)
         });
+        let bytes = match bytes {
+            Some(bytes) => self.uint8_array(bytes)?,
+            None => ScriptValue::Null,
+        };
+        self.set_xhr_field(xhr, BYTES_KEY, bytes)?;
         self.alloc_heap(body.as_ref().map_or(0, String::len))?;
         let header_values: Vec<ScriptValue> = headers
             .into_iter()
@@ -425,7 +435,7 @@ impl ScriptContext {
         method: &str,
         url: &str,
         headers: Vec<(String, String)>,
-        body: Option<String>,
+        body: Option<Vec<u8>>,
     ) -> Result<(String, ScriptFetchResponse), LumenError> {
         let trimmed = url.trim();
         let lower = trimmed.to_ascii_lowercase();
@@ -441,6 +451,7 @@ impl ScriptContext {
                     status,
                     headers,
                     body,
+                    binary_body: None,
                 },
             ));
         }
@@ -449,6 +460,7 @@ impl ScriptContext {
                 status: *status,
                 headers: Vec::new(),
                 body: body.clone(),
+                binary_body: None,
             };
             return Ok((trimmed.to_string(), response));
         }

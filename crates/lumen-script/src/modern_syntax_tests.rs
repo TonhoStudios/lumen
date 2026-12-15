@@ -266,7 +266,7 @@ fn bigint_literals_and_computed_keys_in_patterns() {
          var z; ({ [k]: z } = { b: 'zz' }); \
          [x, y, Object.keys(rest).join(''), z, 2n ** 10n, 0xffn, typeof 1n].join();",
     );
-    assert_eq!(value, text("2,9,a,zz,1024,255,number"));
+    assert_eq!(value, text("2,9,a,zz,1024,255,bigint"));
 }
 
 #[test]

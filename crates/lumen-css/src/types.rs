@@ -68,6 +68,8 @@ pub enum Display {
     Table,
     TableRow,
     TableCell,
+    /// The element makes no box; its children are laid out in its place.
+    Contents,
     None,
 }
 
@@ -457,12 +459,21 @@ pub struct KeyframesRule {
 pub struct FontFaceRule {
     pub font_family: String,
     pub src_url: String,
+    /// Lowest and highest `font-weight` the file covers.
+    pub weights: (u16, u16),
+    pub italic: bool,
+    /// First and last code points of each `unicode-range`; empty when the rule has none.
+    pub unicode_ranges: Vec<(u32, u32)>,
 }
 
 /// Fully cascaded and resolved computed style for a DOM node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComputedStyle {
+    /// Values of the custom properties (`--name`) in effect, with `var()` resolved.
+    pub custom_properties: std::sync::Arc<std::collections::HashMap<String, String>>,
     pub display: Display,
+    /// Whether a `Flex`, `Grid` or `Table` box stands in a line of text (`inline-flex`).
+    pub display_inline: bool,
     pub visibility: Visibility,
     pub float: Float,
     pub clear: Clear,
@@ -488,6 +499,8 @@ pub struct ComputedStyle {
     pub font_size: f32,
     pub line_height: f32,
     pub font_weight: u16,
+    /// Inherited `font-style`: `true` for `italic` and `oblique`.
+    pub font_italic: bool,
     pub text_align: TextAlign,
     /// Inherited `text-transform`.
     pub text_transform: TextTransform,
@@ -525,7 +538,9 @@ pub struct ComputedStyle {
 impl Default for ComputedStyle {
     fn default() -> Self {
         Self {
+            custom_properties: std::sync::Arc::default(),
             display: Display::Inline,
+            display_inline: false,
             visibility: Visibility::Visible,
             float: Float::None,
             clear: Clear::None,
@@ -551,6 +566,7 @@ impl Default for ComputedStyle {
             font_size: 16.0,
             line_height: 20.0,
             font_weight: 400,
+            font_italic: false,
             text_align: TextAlign::Left,
             text_transform: TextTransform::None,
             white_space: WhiteSpace::Normal,
@@ -637,6 +653,8 @@ pub struct Declaration {
 pub struct Rule {
     pub selectors: Vec<Selector>,
     pub declarations: Vec<Declaration>,
+    /// Index into [`Stylesheet::layers`] of the cascade layer the rule is in.
+    pub layer: Option<usize>,
 }
 
 /// A parsed CSS stylesheet containing ordered rules, `@keyframes`, and `@font-face` definitions.
@@ -645,6 +663,8 @@ pub struct Stylesheet {
     pub rules: Vec<Rule>,
     pub keyframes: Vec<KeyframesRule>,
     pub font_faces: Vec<FontFaceRule>,
+    /// Full names (`outer.inner`) of the `@layer`s of this sheet, in the order they are named.
+    pub layers: Vec<String>,
     /// Arena index of the shadow root whose `<style>` this sheet came from: its rules apply
     /// only inside that shadow tree, plus `:host` rules to the host. `None` is a document sheet.
     pub scope: Option<usize>,

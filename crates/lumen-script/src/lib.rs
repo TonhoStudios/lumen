@@ -9,6 +9,10 @@
 mod array;
 mod ast;
 mod background_fetch;
+mod bigint;
+mod binary;
+#[cfg(test)]
+mod binary_tests;
 mod computed_style;
 mod date;
 mod dom_api;
@@ -33,13 +37,18 @@ mod runtime_builtins_tests;
 mod scope;
 mod suspend;
 mod symbols;
+mod url_api;
 mod vm;
+#[cfg(test)]
+mod web_api_tests;
 
 use lumen_dom::Document;
 use lumen_error::LumenError;
 use lumen_limits::ResourceLimits;
 
 pub use array::JsArray;
+pub use bigint::BigInt;
+pub use binary::{Binary, BinaryKind, ElementKind};
 pub use vm::{
     CookieReadFn, CookieWriteFn, FetchResolver, GcStats, ScriptContext, ScriptEvent,
     ScriptEventKind, ScriptFetchKind, ScriptFetchRequest, ScriptFetchResponse, ScriptValue,
@@ -734,32 +743,34 @@ mod tests {
 
             const calc = Math.round(Math.sqrt(144) + Math.pow(2, 3));
             let fetchedData = "";
-            fetch("data:application/json,%7B%22n%22%3A7%7D").then((r) => {
-                const parsed = r.json();
-                fetchedData = String(parsed.n) + ":" + String(calc);
+            const data = fetch("data:application/json,%7B%22n%22%3A7%7D").then(async (r) => {
+                const parsed = await r.json();
+                fetchedData = String(parsed.n) + ":" + String(calc) + ":" + r.headers.get("content-type");
             });
 
             let fetchedCb = "";
-            fetch("/api/metrics.json", (r) => {
+            const metrics = fetch("/api/metrics.json").then(async (r) => {
                 if (r.ok && r.status === 200) {
-                    const m = r.json();
+                    const m = await r.json();
                     fetchedCb = JSON.stringify({ len: m.bars.length, ok: m.ok });
                 }
             });
 
             let denied = "";
-            fetch("file:///etc/passwd").catch((err) => {
+            const refused = fetch("file:///etc/passwd").catch((err) => {
                 denied = err;
             });
 
-            document.getElementById("out").textContent = fetchedData + "|" + fetchedCb + "|" + denied;
+            Promise.all([data, metrics, refused]).then(() => {
+                document.getElementById("out").textContent = fetchedData + "|" + fetchedCb + "|" + denied;
+            });
             "##,
         )
         .expect("canvas, math, json and fetch script must succeed");
 
         let out_text = doc.text_content(out);
         assert!(
-            out_text.starts_with("7:20|{\"len\":2,\"ok\":true}|FETCH_ORIGIN_DENIED"),
+            out_text.starts_with("7:20:application/json|{\"len\":2,\"ok\":true}|TypeError: Failed to fetch: FETCH_ORIGIN_DENIED"),
             "unexpected output text: {out_text}"
         );
         let surface = doc
@@ -1094,7 +1105,7 @@ mod tests {
                 const portUrl = URL("https://api.example:8443/v1");
                 const dataUrl = new URL("data:text/plain,hello%20world#frag");
                 const relFromBase = new URL("/a?b=1#c", "https://site.example/dir/page.html");
-                const relDefault = new URL("rel.html");
+                const relDefault = new URL("rel.html", location.href);
                 const relQuery = new URL("?x=1", "https://site.example/dir/page.html#old");
                 const relHash = new URL("#h", "https://site.example/dir/page.html?keep=1");
                 const chainVal = new window.URL("https://chain.example/p?x=42").searchParams.get("x");
@@ -1221,7 +1232,8 @@ mod tests {
             r#"new URL("javascript:alert(1)")"#,
             r#"new URL("vbscript:msgbox(1)")"#,
             r#"new URL("")"#,
-            r#"new URL("https://example.com/\n")"#,
+            r#"new URL("https://example.com/\u0001x")"#,
+            r#"new URL("rel.html")"#,
             r#"new URL("https://")"#,
             r#"new URL("://broken")"#,
             r#"new URL("not a valid url")"#,
@@ -1300,7 +1312,7 @@ mod tests {
                 const tid = window.setTimeout(() => { timerRan = true; }, 0);
                 const rafId = window.requestAnimationFrame(() => {});
                 window.cancelAnimationFrame(rafId);
-                window.fetch("/ping.json").then((r) => { fetchRes = r.json().pong; });
+                window.fetch("/ping.json").then((r) => r.json()).then((r) => { fetchRes = r.pong; });
 
                 const initialProps = [
                     window.innerWidth,
@@ -1363,7 +1375,7 @@ mod tests {
                 const replacedHref = location.href;
 
                 [
-                    [fetchRes, tid > 0],
+                    [tid > 0],
                     initialProps,
                     [
                         afterLocAssign,
@@ -1388,6 +1400,10 @@ mod tests {
             )
             .expect("window, location, and history flow must succeed");
 
+        assert_eq!(
+            ctx.eval_script(&mut doc, "fetchRes").unwrap(),
+            ScriptValue::Number(1.0)
+        );
         assert_eq!(ctx.tick_timers(&mut doc, 0).expect("tick window timer"), 1);
         assert_eq!(
             ctx.eval_script(&mut doc, "timerRan").unwrap(),
@@ -1403,10 +1419,7 @@ mod tests {
         assert_eq!(
             res,
             ScriptValue::Array(JsArray::from(vec![
-                ScriptValue::Array(JsArray::from(vec![
-                    ScriptValue::Number(1.0),
-                    ScriptValue::Bool(true)
-                ])),
+                ScriptValue::Array(JsArray::from(vec![ScriptValue::Bool(true)])),
                 ScriptValue::Array(JsArray::from(vec![
                     ScriptValue::Number(1280.0),
                     ScriptValue::Number(720.0),
@@ -1767,6 +1780,7 @@ mod tests {
                         ("X-Lumen".to_string(), "m11".to_string()),
                     ],
                     body: "{\"msg\":\"hello\"}".to_string(),
+                    binary_body: None,
                 })
             } else {
                 Err(lumen_error::record(
@@ -1818,7 +1832,9 @@ mod tests {
 
         let hero_text = doc.text_content(doc.get_element_by_id("hero").unwrap());
         assert!(
-            hero_text.starts_with("hello|application/json|true|CORS_ORIGIN_DENIED"),
+            hero_text.starts_with(
+                "hello|application/json|true|TypeError: Failed to fetch: CORS_ORIGIN_DENIED"
+            ),
             "unexpected hero text: {hero_text}"
         );
         let log_val = async_ctx
@@ -2162,6 +2178,7 @@ mod tests {
                 status: 200,
                 headers: Vec::new(),
                 body: "oversized response".into(),
+                binary_body: None,
             })
         })));
         ctx.enable_interactive_fetch(|| Ok(()));
@@ -2171,8 +2188,8 @@ mod tests {
             let reason = "";
             let busy = "";
             const ctrl = new AbortController();
-            fetch("/first", {signal: ctrl.signal}).catch((e) => { reason = e; });
-            fetch("/second").catch((e) => { busy = e; });
+            fetch("/first", {signal: ctrl.signal}).catch((e) => { reason = e.name; });
+            fetch("/second").catch((e) => { busy = String(e); });
             ctrl.abort();
         "#,
         )
@@ -2180,19 +2197,22 @@ mod tests {
         ctx.tick_timers(&mut doc, 0).unwrap();
         assert_eq!(
             ctx.eval_script(&mut doc, "busy").unwrap(),
-            ScriptValue::String("FETCH_BUSY".into())
+            ScriptValue::String("TypeError: Failed to fetch: FETCH_BUSY".into())
         );
         assert_eq!(
             ctx.eval_script(&mut doc, "reason").unwrap(),
-            ScriptValue::String("AbortError: The operation was aborted".into())
+            ScriptValue::String("AbortError".into())
         );
         let rejected = ctx
             .eval_script(
                 &mut doc,
-                r#"try { await fetch("/large"); } catch(e) { reason = e; } reason;"#,
+                r#"try { await fetch("/large"); } catch(e) { reason = String(e); } reason;"#,
             )
             .unwrap();
-        assert_eq!(rejected, ScriptValue::String("HTTP_BODY_BYTES".into()));
+        assert_eq!(
+            rejected,
+            ScriptValue::String("TypeError: Failed to fetch: HTTP_BODY_BYTES".into())
+        );
     }
 
     #[test]
@@ -2222,6 +2242,7 @@ mod tests {
                     ("X-Echo".to_string(), "ok".to_string()),
                 ],
                 body: "{\"created\":true}".to_string(),
+                binary_body: None,
             })
         })));
 
@@ -2267,7 +2288,6 @@ mod tests {
                     ac1.signal.aborted,
                     ac1.signal.reason,
                     abortEvents,
-                    abortedErr,
                 ];
                 "#,
             )
@@ -2281,8 +2301,12 @@ mod tests {
                 ScriptValue::Bool(true),
                 ScriptValue::String("user-cancelled".to_string()),
                 ScriptValue::Number(1.0),
-                ScriptValue::String("AbortError: The operation was aborted".to_string()),
             ]))
+        );
+        // `fetch` rejects with the reason given to `abort`.
+        assert_eq!(
+            ctx.eval_script(&mut doc, "abortedErr").unwrap(),
+            ScriptValue::String("user-cancelled".to_string())
         );
         // Resolver must only be invoked once (for ac2, NOT for aborted ac1).
         assert_eq!(resolver_calls.load(Ordering::SeqCst), 1);
@@ -2295,9 +2319,15 @@ mod tests {
         assert_eq!(req.method, "POST");
         assert_eq!(
             req.headers,
-            vec![("X-Token".to_string(), "secret-123".to_string())]
+            vec![
+                (
+                    "content-type".to_string(),
+                    "text/plain;charset=UTF-8".to_string()
+                ),
+                ("x-token".to_string(), "secret-123".to_string())
+            ]
         );
-        assert_eq!(req.body.as_deref(), Some("{\"name\":\"widget\"}"));
+        assert_eq!(req.body.as_deref(), Some(&b"{\"name\":\"widget\"}"[..]));
 
         let async_fetch_out = ctx
             .eval_script(&mut doc, "[okStatus, okEcho, okCreated]")
@@ -2667,7 +2697,7 @@ mod tests {
                 "#,
             )
             .expect("eval stage 6 hoisting, generator, createElementNS");
-        assert_eq!(val, ScriptValue::String("42|function|SVG|true".to_string()));
+        assert_eq!(val, ScriptValue::String("42|function|svg|true".to_string()));
 
         let err = ctx
             .eval_script(&mut doc, r#"throw new TypeError("boom");"#)

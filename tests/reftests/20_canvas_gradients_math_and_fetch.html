@@ -43,8 +43,8 @@
     g.fillStyle = "#ffffff";
     g.fillText("OK", 210, 40);
 
-    fetch("data:application/json,%7B%22ok%22%3Atrue%2C%22score%22%3A95%7D").then((res) => {
-      const data = res.json();
+    fetch("data:application/json,%7B%22ok%22%3Atrue%2C%22score%22%3A95%7D").then(async (res) => {
+      const data = await res.json();
       const summary = document.getElementById("summary");
       summary.textContent = JSON.stringify({
         ok: data.ok,

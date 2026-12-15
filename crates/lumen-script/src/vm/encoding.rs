@@ -2,6 +2,129 @@
 
 use super::*;
 
+impl ScriptContext {
+    /// `decoder.decode(bytes)`.
+    pub(super) fn decode_text(
+        &mut self,
+        decoder: &[(String, ScriptValue)],
+        args: &[ScriptValue],
+    ) -> Result<ScriptValue, EvalAbort> {
+        let bytes = args
+            .first()
+            .and_then(|value| self.bytes_of(value))
+            .unwrap_or_default();
+        let field = |name: &str| decoder.iter().find(|(key, _)| key == name).map(|(_, v)| v);
+        let encoding = field("encoding").map_or_else(String::new, ScriptValue::to_js_string);
+        let flag = |name: &str| field(name).is_some_and(ScriptValue::is_truthy);
+        let (text, valid) = decode_bytes(&bytes, &encoding);
+        if !valid && flag("fatal") {
+            return Err(EvalAbort::Lumen(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "SCRIPT_TYPE_ERROR",
+                format!("The encoded data was not valid {encoding}"),
+            )));
+        }
+        let text = match text.strip_prefix('\u{feff}') {
+            Some(rest) if !flag("ignoreBOM") => rest.to_owned(),
+            _ => text,
+        };
+        self.ensure_heap_room(text.len())?;
+        Ok(ScriptValue::String(text))
+    }
+
+    /// `encoder.encodeInto(text, view)`: writes whole characters while they fit.
+    pub(super) fn encode_into(&mut self, args: &[ScriptValue]) -> Result<ScriptValue, EvalAbort> {
+        let text = args
+            .first()
+            .map_or_else(String::new, ScriptValue::to_js_string);
+        let target = match args.get(1) {
+            Some(ScriptValue::Binary(target)) => target.clone(),
+            other => match other.and_then(|value| self.native_base(value)) {
+                Some(ScriptValue::Binary(target)) => target,
+                _ => {
+                    return Err(EvalAbort::Lumen(record(
+                        ErrorTier::Medium,
+                        Subsystem::Script,
+                        "SCRIPT_TYPE_ERROR",
+                        "TextEncoder.encodeInto: the second argument is not a Uint8Array",
+                    )))
+                }
+            },
+        };
+        let mut end = text.len().min(target.byte_len());
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        target.write_bytes(0, &text.as_bytes()[..end]);
+        let read = text[..end].encode_utf16().count();
+        Ok(self.alloc_plain_object(vec![
+            ("read".to_string(), ScriptValue::Number(read as f64)),
+            ("written".to_string(), ScriptValue::Number(end as f64)),
+        ])?)
+    }
+}
+
+/// The name of the encoding a `TextDecoder` label stands for; `None` when Lumen has no decoder.
+pub(super) fn text_encoding(label: &str) -> Option<&'static str> {
+    Some(match label.trim().to_ascii_lowercase().as_str() {
+        "utf-8" | "utf8" | "unicode-1-1-utf-8" => "utf-8",
+        "utf-16" | "utf-16le" | "ucs-2" | "unicode" => "utf-16le",
+        "utf-16be" | "unicodefffe" => "utf-16be",
+        "ascii" | "us-ascii" | "latin1" | "iso-8859-1" | "iso8859-1" | "l1" | "cp1252"
+        | "windows-1252" => "windows-1252",
+        _ => return None,
+    })
+}
+
+/// Decodes `bytes`; the flag is `false` when some of them stand for no character.
+fn decode_bytes(bytes: &[u8], encoding: &str) -> (String, bool) {
+    /// What windows-1252 has where Latin-1 has control characters, from 0x80.
+    const WINDOWS_1252: [char; 32] = [
+        '\u{20ac}', '\u{81}', '\u{201a}', '\u{192}', '\u{201e}', '\u{2026}', '\u{2020}',
+        '\u{2021}', '\u{2c6}', '\u{2030}', '\u{160}', '\u{2039}', '\u{152}', '\u{8d}', '\u{17d}',
+        '\u{8f}', '\u{90}', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}', '\u{2022}', '\u{2013}',
+        '\u{2014}', '\u{2dc}', '\u{2122}', '\u{161}', '\u{203a}', '\u{153}', '\u{9d}', '\u{17e}',
+        '\u{178}',
+    ];
+    match encoding {
+        "windows-1252" => {
+            let text = bytes
+                .iter()
+                .map(|&byte| match byte {
+                    0x80..=0x9f => WINDOWS_1252[usize::from(byte - 0x80)],
+                    _ => char::from(byte),
+                })
+                .collect();
+            (text, true)
+        }
+        "utf-16le" | "utf-16be" => {
+            let units = bytes.chunks_exact(2).map(|pair| {
+                let pair = [pair[0], pair[1]];
+                if encoding == "utf-16le" {
+                    u16::from_le_bytes(pair)
+                } else {
+                    u16::from_be_bytes(pair)
+                }
+            });
+            let mut valid = bytes.len() % 2 == 0;
+            let text = char::decode_utf16(units)
+                .map(|unit| {
+                    unit.unwrap_or_else(|_| {
+                        valid = false;
+                        char::REPLACEMENT_CHARACTER
+                    })
+                })
+                .collect();
+            (text, valid)
+        }
+        _ => match std::str::from_utf8(bytes) {
+            Ok(text) => (text.to_owned(), true),
+            Err(_) => (String::from_utf8_lossy(bytes).into_owned(), false),
+        },
+    }
+}
+
 pub(super) fn decode_fetch_data_url(
     url: &str,
     max_body_bytes: usize,

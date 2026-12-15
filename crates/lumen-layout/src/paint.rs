@@ -14,7 +14,7 @@ use lumen_display::{
 };
 use lumen_dom::{CanvasSurface, Document, NodeId};
 use lumen_error::{ErrorTier, LumenError, Subsystem};
-use lumen_font::{Font, FontRegistry, RasterizedGlyph};
+use lumen_font::{Font, FontRegistry, FontRequest, RasterizedGlyph};
 use lumen_limits::{check_limit, BudgetCounter, LimitKind, ResourceLimits};
 
 use crate::tree::{
@@ -544,7 +544,11 @@ fn paint_box_replaced_and_forms(
             emit_form_control_text(
                 ctx,
                 fc,
-                paint.font_family.as_deref(),
+                &FontRequest {
+                    family: paint.font_family.as_deref(),
+                    weight: paint.font_weight,
+                    italic: paint.font_italic,
+                },
                 paint.text_shadow,
                 border_rect,
                 content_r,
@@ -618,12 +622,11 @@ fn paint_inline_line_cmd(
             text,
             font_size,
             color,
-            font_family,
+            font,
         } => {
-            let resolved_font = ctx.fonts.resolve(font_family.as_deref());
             emit_glyph_run_with_shadow(
                 ctx,
-                resolved_font,
+                font,
                 *x - child_scroll_x,
                 *baseline_y - child_scroll_y,
                 text,
@@ -941,7 +944,7 @@ fn emit_form_control_chrome(
 fn emit_form_control_text(
     ctx: &mut PaintCtx<'_>,
     fc: &FormControlPaint,
-    font_family: Option<&str>,
+    font_request: &FontRequest<'_>,
     text_shadow: Option<lumen_css::TextShadowSpec>,
     border_rect: Rect,
     content_rect: Rect,
@@ -1004,7 +1007,7 @@ fn emit_form_control_text(
         ctx.limits,
     )?;
 
-    let resolved_font = ctx.fonts.resolve(font_family);
+    let resolved_font = &ctx.fonts.resolve(font_request);
     let asc = resolved_font.ascender(fc.font_size);
     let desc = resolved_font.descender(fc.font_size);
 
@@ -2500,7 +2503,7 @@ fn emit_glyph_run(
     let mut glyph_count = 0_u32;
     let mut pen_x = start_x;
     let size_bits = font_size_px.to_bits();
-    let font_key = std::ptr::from_ref(font) as usize;
+    let font_key = font.identity();
 
     for ch in text.chars() {
         if pen_x >= vp_w {

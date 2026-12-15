@@ -318,6 +318,10 @@ impl ScriptContext {
 
     /// Returns the arena promise that stands for `item` (`Promise.resolve(item)`).
     pub(super) fn promise_for_value(&mut self, item: ScriptValue) -> Result<usize, LumenError> {
+        // An instance of a class that extends `Promise` settles with the promise behind it.
+        if let Some(pid) = self.native_base(&item).as_ref().and_then(arena_promise_id) {
+            return Ok(pid);
+        }
         if let Some(pid) = arena_promise_id(&item) {
             return Ok(pid);
         }

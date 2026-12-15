@@ -2,6 +2,22 @@
 
 use super::*;
 
+/// The media type a `data:` URL declares (`data:image/png;base64,...`), or the default one.
+fn data_url_media_type(url: &str) -> String {
+    let declared = url.get(5..).and_then(|rest| rest.split(',').next());
+    let mut declared = declared.unwrap_or_default().trim();
+    if let Some((before, encoding)) = declared.rsplit_once(';') {
+        if encoding.trim().eq_ignore_ascii_case("base64") {
+            declared = before;
+        }
+    }
+    match declared {
+        "" => "text/plain;charset=US-ASCII".to_string(),
+        parameters if parameters.starts_with(';') => format!("text/plain{parameters}"),
+        declared => declared.to_ascii_lowercase(),
+    }
+}
+
 impl ScriptContext {
     /// Registers an offline or host-fetched response for `fetch(url)` inside the sandboxed VM
     /// within URL, HTTP body, and per-document subresource budgets.
@@ -128,11 +144,12 @@ impl ScriptContext {
             )
         })?;
         self.alloc_heap(response.body.len().saturating_add(64))?;
-        Ok(make_fetch_response_object(
-            response.status,
-            &response.headers,
-            response.body,
-        ))
+        let mut object =
+            make_fetch_response_object(response.status, &response.headers, response.body);
+        if let (ScriptValue::Object(pairs), Some(bytes)) = (&mut object, response.binary_body) {
+            pairs.push(("__lumen_bytes".to_string(), self.uint8_array(bytes)?));
+        }
+        Ok(object)
     }
 
     pub(super) fn execute_fetch_builtin(
@@ -147,7 +164,7 @@ impl ScriptContext {
         let args = from_request.as_deref().unwrap_or(args);
         let mut method = "GET".to_string();
         let mut req_headers: Vec<(String, String)> = Vec::new();
-        let mut req_body: Option<String> = None;
+        let mut req_body: Option<Vec<u8>> = None;
 
         let mut signal = None;
         if let Some(init_pairs) = args.get(1).and_then(|value| self.object_properties(value)) {
@@ -225,10 +242,12 @@ impl ScriptContext {
 
             if let Some((_, b_val)) = init_pairs.iter().find(|(k, _)| k == "body") {
                 if !matches!(b_val, ScriptValue::Undefined | ScriptValue::Null) {
-                    let body_str = b_val.to_js_string();
+                    let bytes = self
+                        .bytes_of(b_val)
+                        .unwrap_or_else(|| b_val.to_js_string().into_bytes());
                     if let Err(violation) = check_limit(
                         LimitKind::HttpBodyBytes,
-                        body_str.len(),
+                        bytes.len(),
                         self.limits.max_http_body_bytes,
                     ) {
                         return Err(EvalAbort::Lumen(record(
@@ -238,7 +257,7 @@ impl ScriptContext {
                             violation.to_string(),
                         )));
                     }
-                    req_body = Some(body_str);
+                    req_body = Some(bytes);
                 }
             }
         }
@@ -324,8 +343,9 @@ impl ScriptContext {
             match decode_fetch_data_url(trimmed, self.limits.max_http_body_bytes) {
                 Ok((status, body)) => Ok(ScriptFetchResponse {
                     status,
-                    headers: vec![("content-type".to_string(), "text/plain".to_string())],
+                    headers: vec![("content-type".to_string(), data_url_media_type(trimmed))],
                     body,
+                    binary_body: None,
                 }),
                 Err((code, msg)) => {
                     let err = record(ErrorTier::Medium, Subsystem::Script, code, msg);
@@ -335,11 +355,16 @@ impl ScriptContext {
                     return Ok(make_rejected_promise(format!("{code}: {}", err.message)));
                 }
             }
-        } else if let Some((status, body)) = self.fetch_resources.get(trimmed) {
+        } else if let Some((status, body)) = self.fetch_resources.get(trimmed).or_else(|| {
+            // Resources registered by path are found by their absolute URL too.
+            self.fetch_resources
+                .get(trimmed.strip_prefix(self.origin.as_str())?)
+        }) {
             Ok(ScriptFetchResponse {
                 status: *status,
                 headers: Vec::new(),
                 body: body.clone(),
+                binary_body: None,
             })
         } else if let Some(resolver) = self.fetch_resolver.0.clone() {
             let target_url = if lower.starts_with("http://") || lower.starts_with("https://") {

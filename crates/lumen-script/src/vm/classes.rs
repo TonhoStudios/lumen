@@ -105,6 +105,9 @@ impl ScriptContext {
             methods: method_entries,
             field_init,
         }));
+        if let Some(parent) = super_class {
+            self.function_parents.insert(class_fn_id, parent);
+        }
 
         if let Some(ref scope) = class_scope {
             scope.insert(name.to_string(), ScriptValue::Function(class_fn_id));
@@ -301,11 +304,9 @@ impl ScriptContext {
                 | HostBuiltin::FormData
                 | HostBuiltin::NoopObserver
                 | HostBuiltin::MessageChannel
-                | HostBuiltin::DomParser
                 | HostBuiltin::TextEncoder
                 | HostBuiltin::TextDecoder
-                | HostBuiltin::ArrayBuffer
-                | HostBuiltin::TypedArray(_)
+                | HostBuiltin::Binary(_)
                 | HostBuiltin::GlobalFn("String" | "Boolean" | "Number") => {
                     if builtin == HostBuiltin::Date {
                         self.pending_new_target = Some(fn_id);
@@ -364,13 +365,19 @@ impl ScriptContext {
             ))),
             Some(CallableFn::User { .. }) => {
                 self.alloc_heap(48)?;
-                let inst_id = self.instances.len();
-                self.instances.push(InstanceState {
-                    class_fn_id: fn_id,
-                    fields: Vec::new(),
-                    base: None,
-                });
-                let this_val = make_instance_object(inst_id);
+                let this_val = match self.linked_instance(fn_id)? {
+                    Some(linked) => linked,
+                    None => {
+                        self.constructed.insert(fn_id);
+                        let inst_id = self.instances.len();
+                        self.instances.push(InstanceState {
+                            class_fn_id: fn_id,
+                            fields: Vec::new(),
+                            base: None,
+                        });
+                        make_instance_object(inst_id)
+                    }
+                };
                 self.pending_new_target = Some(fn_id);
                 let ret = self.call_user_fn_with_this(
                     doc,

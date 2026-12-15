@@ -56,7 +56,7 @@ impl ScriptContext {
                 let mut items = Vec::new();
                 self.alloc_heap(16)?;
                 let iterable = match source {
-                    ScriptValue::Array(_) | ScriptValue::String(_) => true,
+                    ScriptValue::Array(_) | ScriptValue::String(_) | ScriptValue::Binary(_) => true,
                     ScriptValue::Object(pairs)
                         if matches!(
                             host_object_tag(pairs),

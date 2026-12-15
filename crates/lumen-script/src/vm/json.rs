@@ -23,6 +23,7 @@ struct Serializer {
 fn same_object(left: &ScriptValue, right: &ScriptValue) -> bool {
     match (left, right) {
         (ScriptValue::Array(a), ScriptValue::Array(b)) => a.same_array(b),
+        (ScriptValue::Binary(a), ScriptValue::Binary(b)) => a.same(b),
         (ScriptValue::ObjectRef(a), ScriptValue::ObjectRef(b)) => a == b,
         (ScriptValue::Object(a), ScriptValue::Object(b)) => {
             let id = |pairs| host_usize_field(pairs, "__lumen_instance_id");
@@ -167,9 +168,20 @@ impl ScriptContext {
                 job.out.push_str(&crate::numconv::number_to_string(*n));
             }
             ScriptValue::Number(_) => job.out.push_str("null"),
+            ScriptValue::BigInt(_) => {
+                return Err(EvalAbort::Lumen(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_TYPE_ERROR",
+                    "Do not know how to serialize a BigInt",
+                )));
+            }
             ScriptValue::String(text) => push_json_escaped_str(text, &mut job.out),
             ScriptValue::Element(_) => job.out.push_str("{}"),
-            ScriptValue::Array(_) | ScriptValue::Object(_) | ScriptValue::ObjectRef(_) => {
+            ScriptValue::Array(_)
+            | ScriptValue::Binary(_)
+            | ScriptValue::Object(_)
+            | ScriptValue::ObjectRef(_) => {
                 self.json_write_object(doc, job, &value, fuel, depth)?;
             }
         }
@@ -331,6 +343,7 @@ impl ScriptContext {
                 .iter()
                 .map(|value| value.array_item_value().clone())
                 .collect(),
+            ScriptValue::Binary(value) => value.values(),
             ScriptValue::Object(_) | ScriptValue::ObjectRef(_) => {
                 let length = self
                     .read_script_property(

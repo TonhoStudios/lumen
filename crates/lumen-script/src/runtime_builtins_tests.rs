@@ -191,12 +191,14 @@ fn append_prepend_replace_children_and_toggle_attribute() {
 }
 
 #[test]
-fn intl_supported_locales_of_lists_english_locales() {
+fn intl_formats_in_the_locales_it_says_it_supports() {
     let value = run(
         "[Intl.NumberFormat.supportedLocalesOf(['en-US', 'pt-BR', 'en']).join('|'), \
-          Intl.DateTimeFormat.supportedLocalesOf('fr').length].join();",
+          Intl.DateTimeFormat.supportedLocalesOf(['fr', 'vo']).join('|'), \
+          new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' }).format(1234.5), \
+          new Intl.DateTimeFormat('en-US', { timeZone: 'UTC' }).format(new Date(0))].join(';');",
     );
-    assert_eq!(value, text("en-US|en,0"));
+    assert_eq!(value, text("en-US|pt-BR|en;fr;R$\u{a0}1.234,50;1/1/1970"));
 }
 
 #[test]
@@ -269,8 +271,9 @@ fn xhr_context() -> (Document, ScriptContext) {
                 "{{\"url\":\"{}\",\"method\":\"{}\",\"body\":\"{}\"}}",
                 req.url,
                 req.method,
-                req.body.clone().unwrap_or_default()
+                String::from_utf8(req.body.clone().unwrap_or_default()).unwrap()
             ),
+            binary_body: None,
         })
     })));
     (doc, ctx)
@@ -295,7 +298,7 @@ fn xhr_sends_through_the_resolver_and_completes_as_a_task() {
     let log = ctx.eval_script(&mut doc, "log.join('|')").unwrap();
     assert_eq!(
         log,
-        text("sync:1|rs4|load:200:https://app.example/home/country.json:POST:q=1|end:X-A=1:0")
+        text("sync:1|rs4|load:200:https://app.example/home/country.json:POST:q=1|end:X-A=1&content-type=text/plain;charset=UTF-8:0")
     );
 }
 

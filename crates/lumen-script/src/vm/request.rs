@@ -36,7 +36,7 @@ impl ScriptContext {
         let url = if is_data_url {
             raw_url
         } else {
-            crate::dom_api::resolve_url(
+            crate::url_api::resolve_url(
                 &raw_url,
                 None,
                 self.location_href(),

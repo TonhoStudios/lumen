@@ -5,6 +5,7 @@
 mod css_urls;
 mod data_url;
 mod net_loader;
+mod parallel;
 pub mod sandbox;
 mod script_thread;
 mod session;
@@ -24,7 +25,7 @@ use lumen_css::{
 use lumen_display::{DisplayList, Framebuffer, PaintBackend};
 use lumen_dom::{Document, NodeId, NodeKind, ScriptSource, StylesheetSource};
 use lumen_error::{record, report_error, ErrorTier, LumenError, Subsystem};
-use lumen_font::{Font, FontRegistry};
+use lumen_font::{FaceDescriptors, Font, FontRegistry};
 use lumen_html::parse_html;
 use lumen_ipc::{os_ipc_pair, ContentToHost, HostToContent, IpcChannel, OsIpcChannel, OsIpcPair};
 use lumen_layout::{
@@ -574,7 +575,12 @@ pub(crate) fn build_font_registry(
             if lower.starts_with("data:") {
                 match decode_base64_data_bytes(src, limits.max_font_bytes) {
                     Ok(bytes) => {
-                        match registry.register_ttf_bytes(&face.font_family, &bytes, limits) {
+                        match registry.register_face(
+                            &face.font_family,
+                            &bytes,
+                            &face_descriptors(face),
+                            limits,
+                        ) {
                             Ok(()) => registered_count += 1,
                             Err(err) => warnings.push(font_context(&err, face, "data: URL")),
                         }
@@ -593,7 +599,12 @@ pub(crate) fn build_font_registry(
                     ));
                     continue;
                 }
-                match registry.register_ttf_bytes(&face.font_family, bytes, limits) {
+                match registry.register_face(
+                    &face.font_family,
+                    bytes,
+                    &face_descriptors(face),
+                    limits,
+                ) {
                     Ok(()) => registered_count += 1,
                     Err(err) => {
                         let shown = src.split(['?', '#']).next().unwrap_or(src);
@@ -605,6 +616,18 @@ pub(crate) fn build_font_registry(
     }
 
     registry
+}
+
+fn face_descriptors(face: &FontFaceRule) -> FaceDescriptors {
+    FaceDescriptors {
+        weights: face.weights.0..=face.weights.1,
+        italic: face.italic,
+        unicode_ranges: face
+            .unicode_ranges
+            .iter()
+            .map(|&(first, last)| first..=last)
+            .collect(),
+    }
 }
 
 /// Adds the `@font-face` family and source to a font loading error.
@@ -838,17 +861,17 @@ fn run_script_batch(
         }
     }
 
-    for (index, (element, source)) in sources.into_iter().enumerate() {
-        let script_number = index + 1;
+    // Scripts keep the number of their place in the document, not of their turn.
+    let mut turns: Vec<_> = (1..).zip(sources).collect();
+    turns.sort_by_key(|(_, (element, source))| script_turn(doc, *element, source));
+    for (script_number, (element, source)) in turns {
         match source {
             ScriptSource::Inline(code) => {
                 ctx.set_next_script_name(format!("inline script #{script_number}"));
                 trace!("exec inline script #{script_number} ({} bytes)", code.len());
                 let script_t0 = Instant::now();
                 ctx.set_current_script_element(Some(element));
-                let is_module = doc
-                    .get_attribute(element, "type")
-                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("module"));
+                let is_module = doc.is_module_script(element);
                 let result = if is_module {
                     ctx.eval_module(doc, &code, None)
                         .map(|_| lumen_script::ScriptValue::Undefined)
@@ -912,9 +935,7 @@ fn run_script_batch(
                 );
                 let script_t0 = Instant::now();
                 ctx.set_current_script_element(Some(element));
-                let is_module = doc
-                    .get_attribute(element, "type")
-                    .is_some_and(|t| t.trim().eq_ignore_ascii_case("module"));
+                let is_module = doc.is_module_script(element);
                 let result = if is_module {
                     ctx.eval_module(doc, code, Some(&src))
                         .map(|_| lumen_script::ScriptValue::Undefined)
@@ -948,6 +969,20 @@ fn run_script_batch(
         }
     }
     (ctx, warnings)
+}
+
+/// When a script of the document runs: scripts that hold the parser first, then modules and
+/// `defer` scripts, then `async` ones, each group in document order.
+fn script_turn(doc: &Document, element: NodeId, source: &ScriptSource) -> u8 {
+    let is_module = doc.is_module_script(element);
+    if !is_module && matches!(source, ScriptSource::Inline(_)) {
+        return 0;
+    }
+    if doc.get_attribute(element, "async").is_some() {
+        2
+    } else {
+        u8::from(is_module || doc.get_attribute(element, "defer").is_some())
+    }
 }
 
 fn record_document_script_error(error: &LumenError, source: std::fmt::Arguments<'_>) -> LumenError {

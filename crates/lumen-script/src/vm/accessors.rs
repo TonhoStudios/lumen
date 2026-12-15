@@ -133,10 +133,7 @@ impl ScriptContext {
                     .and_then(|id| self.fn_prototype_raw_property(id, key)),
                 Some("instance") => host_usize_field(pairs, "__lumen_instance_id")
                     .map(|id| self.instance_property(id, key)),
-                Some("document") if !crate::dom_api::is_inert_document(pairs) => {
-                    self.document_own_property(doc, key)
-                }
-                Some(_) => None,
+                Some(_) => self.patched_class_member(doc, pairs, key),
                 None => pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()),
             },
             _ => None,

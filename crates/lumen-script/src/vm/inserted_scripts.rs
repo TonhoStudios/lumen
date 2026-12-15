@@ -98,9 +98,11 @@ impl ScriptContext {
             _ => None,
         };
         let script_type = doc.get_attribute(node, "type").or(type_property.as_deref());
-        if !is_javascript_type(script_type) {
+        if !is_javascript_type(script_type) || doc.is_fallback_script(node) {
             return;
         }
+        let is_module =
+            script_type.is_some_and(|value| value.trim().eq_ignore_ascii_case("module"));
         let src = doc
             .get_attribute(node, "src")
             .map(str::trim)
@@ -146,8 +148,22 @@ impl ScriptContext {
         };
         if !source.trim().is_empty() {
             self.set_next_script_name(label.clone());
-            let previous = self.current_script_element.replace(node);
-            let result = self.eval_inserted_source(doc, &source);
+            // `document.currentScript` is null while a module runs.
+            let previous = std::mem::replace(
+                &mut self.current_script_element,
+                (!is_module).then_some(node),
+            );
+            let result = if is_module {
+                self.next_script_name = None;
+                let url = match &src {
+                    Some(src) => super::resolve_relative_http_url(&self.location_href, src)
+                        .unwrap_or_else(|| src.clone()),
+                    None => self.location_href.clone(),
+                };
+                self.eval_module_source(doc, &source, &url, src.is_none())
+            } else {
+                self.eval_inserted_source(doc, &source)
+            };
             self.current_script_element = previous;
             if let Err(err) = result {
                 let err = LumenError::new(

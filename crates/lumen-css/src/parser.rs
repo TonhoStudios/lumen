@@ -7,12 +7,18 @@ use std::collections::HashSet;
 use lumen_error::{ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, BudgetCounter, LimitKind, LimitViolation, ResourceLimits};
 
-use crate::selectors::parse_selector_list;
+use crate::layers::ANONYMOUS_LAYER;
+use crate::selectors::{parse_selector_list, split_top_level_commas as split_selector_list};
 use crate::types::{
     AnimationDirection, AnimationIterationCount, ColorRgba, CssAnimationSpec, CssTransitionSpec,
     Declaration, FontFaceRule, GradientStop, KeyframeStop, KeyframesRule, LinearGradient,
     MediaContext, ObjectFit, RadialGradient, Rule, Stylesheet,
 };
+
+mod aliases;
+mod rules;
+
+use rules::SheetParser;
 
 const MAX_MEDIA_NESTING_DEPTH: usize = 16;
 const MAX_UNKNOWN_LOG_DEDUP: usize = 64;
@@ -200,38 +206,7 @@ pub fn parse_stylesheet_with_media(
 
     let trimmed = css.trim_start_matches('\u{feff}');
     let cleaned = strip_css_comments(trimmed);
-    let mut rules = Vec::new();
-    let mut keyframes = Vec::new();
-    let mut font_faces = Vec::new();
-    let mut rule_budget = BudgetCounter::new(LimitKind::CssRules, limits.max_css_rules);
-    let mut keyframes_budget =
-        BudgetCounter::new(LimitKind::KeyframesRules, limits.max_keyframes_rules);
-    let mut font_face_budget = BudgetCounter::new(LimitKind::WebFonts, limits.max_web_fonts);
-    let mut unknown_seen = HashSet::new();
-    let mut dropped_rules = Vec::new();
-
-    parse_stylesheet_into(
-        &cleaned,
-        media,
-        limits,
-        &mut rules,
-        &mut keyframes,
-        &mut font_faces,
-        &mut rule_budget,
-        &mut keyframes_budget,
-        &mut font_face_budget,
-        &mut unknown_seen,
-        &mut dropped_rules,
-        0,
-    )?;
-
-    Ok(Stylesheet {
-        rules,
-        keyframes,
-        font_faces,
-        scope: None,
-        dropped_rules,
-    })
+    SheetParser::new(media, limits).parse(&cleaned)
 }
 
 /// Parses an inline `style="..."` declaration list while enforcing declaration and size limits.
@@ -247,150 +222,6 @@ pub fn parse_inline_declarations(
     let cleaned = strip_css_comments(trimmed);
     let mut unknown_seen = HashSet::new();
     parse_declarations_block(&cleaned, limits, &mut unknown_seen)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn parse_stylesheet_into(
-    src: &str,
-    media: &MediaContext,
-    limits: &ResourceLimits,
-    rules: &mut Vec<Rule>,
-    keyframes: &mut Vec<KeyframesRule>,
-    font_faces: &mut Vec<FontFaceRule>,
-    rule_budget: &mut BudgetCounter,
-    keyframes_budget: &mut BudgetCounter,
-    font_face_budget: &mut BudgetCounter,
-    unknown_seen: &mut HashSet<String>,
-    dropped_rules: &mut Vec<LumenError>,
-    media_depth: usize,
-) -> Result<(), LumenError> {
-    let mut pos = 0usize;
-    let len = src.len();
-
-    while pos < len {
-        pos = skip_ws_and_semicolons(src, pos);
-        if pos >= len {
-            break;
-        }
-
-        let Some(ch) = src[pos..].chars().next() else {
-            break;
-        };
-
-        // Recover gracefully from stray closing braces at top level.
-        if ch == '}' {
-            pos += 1;
-            continue;
-        }
-
-        if ch == '@' {
-            pos += 1;
-            let (name, after_name) = read_at_rule_name(src, pos);
-            let (prelude, sep, after_prelude) = read_until_brace_or_semicolon(src, after_name);
-            pos = after_prelude;
-
-            if sep == Some('{') {
-                let (block, after_block) = read_balanced_block(src, pos);
-                pos = after_block;
-
-                if (name.eq_ignore_ascii_case("media")
-                    && media_depth < MAX_MEDIA_NESTING_DEPTH
-                    && is_active_media_query(prelude, media))
-                    || (name.eq_ignore_ascii_case("layer") && media_depth < MAX_MEDIA_NESTING_DEPTH)
-                    || (name.eq_ignore_ascii_case("supports")
-                        && media_depth < MAX_MEDIA_NESTING_DEPTH
-                        && is_active_supports_query(prelude, limits, 0))
-                {
-                    parse_stylesheet_into(
-                        block,
-                        media,
-                        limits,
-                        rules,
-                        keyframes,
-                        font_faces,
-                        rule_budget,
-                        keyframes_budget,
-                        font_face_budget,
-                        unknown_seen,
-                        dropped_rules,
-                        media_depth + 1,
-                    )?;
-                } else if name.eq_ignore_ascii_case("keyframes")
-                    || name.eq_ignore_ascii_case("-webkit-keyframes")
-                {
-                    match parse_keyframes_rule(
-                        prelude,
-                        block,
-                        limits,
-                        keyframes_budget,
-                        unknown_seen,
-                    ) {
-                        Ok(Some(kf_rule)) => keyframes.push(kf_rule),
-                        Ok(None) => {}
-                        Err(err) if is_per_rule_limit(&err) => dropped_rules.push(err),
-                        Err(err) => return Err(err),
-                    }
-                } else if name.eq_ignore_ascii_case("font-face") {
-                    match parse_font_face_rule(block, limits, font_face_budget) {
-                        Ok(Some(ff_rule)) => font_faces.push(ff_rule),
-                        Ok(None) => {}
-                        Err(err) if is_per_rule_limit(&err) => dropped_rules.push(err),
-                        Err(err) => return Err(err),
-                    }
-                }
-            }
-            continue;
-        }
-
-        let (selector_text, sep, after_sel) = read_until_brace_or_semicolon_or_close(src, pos);
-        pos = after_sel;
-
-        match sep {
-            Some('{') => {
-                let (decl_block, after_block) = read_balanced_block(src, pos);
-                pos = after_block;
-
-                let selectors = match parse_selector_list(selector_text, limits) {
-                    Ok(selectors) => selectors,
-                    Err(err) if is_per_rule_limit(&err) => {
-                        dropped_rules.push(err);
-                        continue;
-                    }
-                    Err(err) => return Err(err),
-                };
-                if selectors.is_empty() {
-                    continue;
-                }
-
-                if let Err(v) = rule_budget.step() {
-                    return Err(limit_error(v));
-                }
-
-                let declarations = match parse_declarations_block(decl_block, limits, unknown_seen)
-                {
-                    Ok(declarations) => declarations,
-                    Err(err) if is_per_rule_limit(&err) => {
-                        dropped_rules.push(err);
-                        continue;
-                    }
-                    Err(err) => return Err(err),
-                };
-                rules.push(Rule {
-                    selectors,
-                    declarations,
-                });
-            }
-            Some(';') | Some('}') => {
-                // Malformed top-level statement without a rule block; skip safely.
-            }
-            _ => {
-                // Reached EOF without opening `{`.
-                break;
-            }
-        }
-    }
-
-    Ok(())
 }
 
 fn parse_declarations_block(
@@ -441,6 +272,15 @@ fn parse_declarations_block(
             limits.max_string_bytes,
         ) {
             return Err(limit_error(v));
+        }
+
+        if let Some(expanded) = aliases::expand(&prop, val_slice) {
+            declarations.extend(expanded.into_iter().map(|(property, value)| Declaration {
+                property,
+                value,
+                important,
+            }));
+            continue;
         }
 
         if !is_known_property(&prop) {
@@ -593,7 +433,13 @@ fn read_until_brace_or_semicolon(src: &str, start: usize) -> (&str, Option<char>
             continue;
         }
 
+        if escaped {
+            escaped = false;
+            pos += ch.len_utf8();
+            continue;
+        }
         match ch {
+            '\\' => escaped = true,
             '\'' | '"' => quote = Some(ch),
             '(' => paren_depth += 1,
             ')' => paren_depth = paren_depth.saturating_sub(1),
@@ -631,7 +477,13 @@ fn read_until_brace_or_semicolon_or_close(src: &str, start: usize) -> (&str, Opt
             continue;
         }
 
+        if escaped {
+            escaped = false;
+            pos += ch.len_utf8();
+            continue;
+        }
         match ch {
+            '\\' => escaped = true,
             '\'' | '"' => quote = Some(ch),
             '(' => paren_depth += 1,
             ')' => paren_depth = paren_depth.saturating_sub(1),
@@ -671,7 +523,13 @@ fn read_balanced_block(src: &str, start: usize) -> (&str, usize) {
             continue;
         }
 
+        if escaped {
+            escaped = false;
+            pos += ch.len_utf8();
+            continue;
+        }
         match ch {
+            '\\' => escaped = true,
             '\'' | '"' => quote = Some(ch),
             '{' => depth += 1,
             '}' => {
@@ -888,6 +746,8 @@ pub fn is_known_property(name: &str) -> bool {
                 | "font-size"
                 | "line-height"
                 | "font-weight"
+                | "font-style"
+                | "font"
                 | "font-family"
                 | "content"
                 | "text-align"
@@ -2031,6 +1891,9 @@ fn parse_font_face_rule(
     );
     let mut font_family: Option<String> = None;
     let mut src_url: Option<String> = None;
+    let mut weights = (400, 400);
+    let mut italic = false;
+    let mut unicode_ranges = Vec::new();
 
     for raw_item in items {
         let trimmed = raw_item.trim();
@@ -2072,6 +1935,19 @@ fn parse_font_face_rule(
                     src_url = Some(url);
                 }
             }
+            "font-weight" => weights = parse_face_weights(val_slice).unwrap_or(weights),
+            "font-style" => {
+                let lower = val_slice.trim().to_ascii_lowercase();
+                italic = crate::cascade::parse_font_style(&lower).unwrap_or(false);
+            }
+            // One invalid range makes the descriptor invalid, so it is left out.
+            "unicode-range" => {
+                unicode_ranges = split_top_level_commas(val_slice)
+                    .into_iter()
+                    .map(parse_unicode_range)
+                    .collect::<Option<Vec<_>>>()
+                    .unwrap_or_default();
+            }
             _ => {}
         }
     }
@@ -2080,9 +1956,65 @@ fn parse_font_face_rule(
         (Some(ff), Some(url)) => Some(FontFaceRule {
             font_family: ff,
             src_url: url,
+            weights,
+            italic,
+            unicode_ranges,
         }),
         _ => None,
     })
+}
+
+/// The `font-weight` descriptor: one weight, or the two ends of a variable font's range.
+fn parse_face_weights(value: &str) -> Option<(u16, u16)> {
+    let mut ends =
+        value
+            .split_ascii_whitespace()
+            .map(|word| match word.to_ascii_lowercase().as_str() {
+                "normal" | "auto" => Some(400),
+                "bold" => Some(700),
+                number => number
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|weight| (1.0..=1000.0).contains(weight))
+                    .map(|weight| weight.round() as u16),
+            });
+    let first = ends.next()??;
+    let second = match ends.next() {
+        Some(end) => end?,
+        None => first,
+    };
+    ends.next()
+        .is_none()
+        .then_some((first.min(second), first.max(second)))
+}
+
+/// One `unicode-range` entry: `U+26`, `U+0-7F` or `U+4??`.
+fn parse_unicode_range(value: &str) -> Option<(u32, u32)> {
+    const LAST: u32 = 0x10_FFFF;
+    let value = value.trim();
+    let range = value
+        .strip_prefix("U+")
+        .or_else(|| value.strip_prefix("u+"))?;
+    let hex = |digits: &str| {
+        (!digits.is_empty() && digits.len() <= 6)
+            .then(|| u32::from_str_radix(digits, 16).ok())
+            .flatten()
+    };
+    let (first, last) = match range.split_once('-') {
+        Some((first, last)) => (hex(first)?, hex(last)?),
+        None => {
+            let digits = range.trim_end_matches('?');
+            if digits.len() == range.len() {
+                (hex(range)?, hex(range)?)
+            } else {
+                (
+                    hex(&range.replace('?', "0"))?,
+                    hex(&range.replace('?', "F"))?,
+                )
+            }
+        }
+    };
+    (first <= last && first <= LAST).then_some((first, last.min(LAST)))
 }
 
 fn strip_css_quotes(raw: &str) -> &str {

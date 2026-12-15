@@ -20,6 +20,7 @@ pub(crate) const STANDARD_ELEMENT_METHODS: &[&str] = &[
     "animate",
     "append",
     "appendChild",
+    "ariaNotify",
     "attachShadow",
     "before",
     "blur",
@@ -241,7 +242,7 @@ mod tests {
             .eval_script(
                 &mut doc,
                 "var b = document.body; \
-                 [typeof b.animate, typeof b.animate, typeof Element.prototype.animate].join();",
+                 [typeof b.ariaNotify, typeof b.ariaNotify, typeof Element.prototype.ariaNotify].join();",
             )
             .unwrap();
         assert_eq!(
@@ -250,7 +251,7 @@ mod tests {
         );
         let reports = unsupported_reports(&logs);
         assert_eq!(reports.len(), 1, "{reports:?}");
-        assert!(reports[0].contains("'animate' on <body>"), "{reports:?}");
+        assert!(reports[0].contains("'ariaNotify' on <body>"), "{reports:?}");
     }
 
     #[test]
