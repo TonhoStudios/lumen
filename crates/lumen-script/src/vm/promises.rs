@@ -36,6 +36,7 @@ impl ScriptContext {
             reactions: Vec::new(),
             handled: false,
             reported_unhandled: false,
+            locked: false,
         });
         Ok(id)
     }
@@ -184,6 +185,44 @@ impl ScriptContext {
         event_state: Option<&mut EventRuntimeState>,
     ) -> Result<(), LumenError> {
         let reaction = task.reaction;
+        if let Some(id) = reaction.coroutine {
+            return self.resume_awaiting(
+                doc,
+                id,
+                task.settled_ok,
+                task.settled_value,
+                fuel,
+                event_state,
+            );
+        }
+        if let Some(then) = reaction.then_method {
+            let resolve = self.functions.len();
+            self.functions
+                .push(CallableFn::Host(HostBuiltin::PromiseResolve(
+                    reaction.child_promise_id,
+                )));
+            let reject = self.functions.len();
+            self.functions
+                .push(CallableFn::Host(HostBuiltin::PromiseReject(
+                    reaction.child_promise_id,
+                )));
+            let result = self.call_user_fn_with_this(
+                doc,
+                then,
+                vec![
+                    ScriptValue::Function(resolve),
+                    ScriptValue::Function(reject),
+                ],
+                Some(task.settled_value),
+                fuel,
+                0,
+                event_state,
+            );
+            return match result {
+                Ok(_) => Ok(()),
+                Err(abort) => self.reject_with_abort(reaction.child_promise_id, abort),
+            };
+        }
         if let Some(fin_id) = reaction.on_finally {
             let fin_res = self.call_user_fn(doc, fin_id, Vec::new(), fuel, 0, event_state);
             match fin_res {
@@ -194,13 +233,7 @@ impl ScriptContext {
                         task.settled_value,
                     )?;
                 }
-                Err(EvalAbort::JsThrow(err_val)) => {
-                    self.settle_promise(reaction.child_promise_id, false, err_val)?;
-                }
-                Err(EvalAbort::Lumen(err)) => match catchable_error_value(&err) {
-                    Some(value) => self.settle_promise(reaction.child_promise_id, false, value)?,
-                    None => return Err(err),
-                },
+                Err(abort) => self.reject_with_abort(reaction.child_promise_id, abort)?,
             }
             return Ok(());
         }
@@ -224,16 +257,63 @@ impl ScriptContext {
             self.call_user_fn(doc, fn_id, vec![task.settled_value], fuel, 0, event_state);
         match call_res {
             Ok(next_val) => self.resolve_promise_with(reaction.child_promise_id, next_val)?,
-            Err(EvalAbort::JsThrow(err_val)) => {
-                self.settle_promise(reaction.child_promise_id, false, err_val)?;
-            }
-            // A TypeError and the like in a callback rejects the derived promise.
-            Err(EvalAbort::Lumen(err)) => match catchable_error_value(&err) {
-                Some(value) => self.settle_promise(reaction.child_promise_id, false, value)?,
-                None => return Err(err),
-            },
+            Err(abort) => self.reject_with_abort(reaction.child_promise_id, abort)?,
         }
         Ok(())
+    }
+
+    /// Rejects a promise with what a script threw; an error scripts cannot catch is passed on.
+    pub(super) fn reject_with_abort(
+        &mut self,
+        promise_id: usize,
+        abort: EvalAbort,
+    ) -> Result<(), LumenError> {
+        let reason = match abort {
+            EvalAbort::JsThrow(value) => value,
+            EvalAbort::Lumen(err) => match self.caught_error(&err) {
+                Some(value) => value,
+                None => return Err(err),
+            },
+        };
+        self.settle_promise(promise_id, false, reason)
+    }
+
+    /// The `then` method of a value that is not a promise of this engine but works like one.
+    fn then_method(&self, value: &ScriptValue) -> Option<usize> {
+        let method = match value {
+            ScriptValue::Object(pairs) if host_object_tag(pairs) == Some("instance") => {
+                host_usize_field(pairs, "__lumen_instance_id")
+                    .map(|id| self.instance_property(id, "then"))
+            }
+            ScriptValue::ObjectRef(id) => {
+                let mut current = Some(*id);
+                let mut found = None;
+                for _ in 0..64 {
+                    let Some(id) = current else {
+                        break;
+                    };
+                    found = self
+                        .plain_objects
+                        .get(id)
+                        .and_then(|pairs| pairs.iter().find(|(key, _)| key == "then"))
+                        .map(|(_, method)| method.clone())
+                        .or_else(|| {
+                            let class = self.object_class(&ScriptValue::ObjectRef(id))?;
+                            self.fn_prototype_raw_property(class, "then")
+                        });
+                    current = match self.object_prototypes.get(&id) {
+                        Some(ScriptValue::ObjectRef(parent)) if found.is_none() => Some(*parent),
+                        _ => None,
+                    };
+                }
+                found
+            }
+            _ => None,
+        };
+        match method {
+            Some(ScriptValue::Function(id)) => Some(id),
+            _ => None,
+        }
     }
 
     /// Returns the arena promise that stands for `item` (`Promise.resolve(item)`).
@@ -248,6 +328,11 @@ impl ScriptContext {
                 PromiseStatus::Rejected(value)
             };
             return self.alloc_promise(status);
+        }
+        if self.then_method(&item).is_some() {
+            let promise = self.alloc_promise(PromiseStatus::Pending)?;
+            self.resolve_promise_with(promise, item)?;
+            return Ok(promise);
         }
         self.alloc_promise(PromiseStatus::Fulfilled(item))
     }
@@ -277,7 +362,7 @@ impl ScriptContext {
                     )?;
                 }
                 "any" => {
-                    let err = aggregate_error(Vec::new());
+                    let err = self.aggregate_error(Vec::new(), "All promises were rejected")?;
                     self.settle_promise(result, false, err)?;
                 }
                 _ => {}
@@ -311,8 +396,8 @@ impl ScriptContext {
                 PromiseReaction {
                     on_fulfilled: Some(on_fulfilled),
                     on_rejected: Some(on_rejected),
-                    on_finally: None,
                     child_promise_id: child,
+                    ..PromiseReaction::default()
                 },
             )?;
         }
@@ -359,7 +444,8 @@ impl ScriptContext {
         }
         let values = std::mem::take(&mut entry.values);
         if mode == CombinatorMode::AnyRejected {
-            self.settle_promise(result, false, aggregate_error(values))
+            let err = self.aggregate_error(values, "All promises were rejected")?;
+            self.settle_promise(result, false, err)
         } else {
             self.alloc_heap(values.len().saturating_mul(16))?;
             self.settle_promise(result, true, ScriptValue::Array(JsArray::from(values)))
@@ -372,31 +458,58 @@ impl ScriptContext {
         promise_id: usize,
         value: ScriptValue,
     ) -> Result<(), LumenError> {
+        if self
+            .promises
+            .get(promise_id)
+            .is_some_and(|entry| entry.locked)
+        {
+            return Ok(());
+        }
+        let value = match self.native_base(&value) {
+            Some(base) if arena_promise_id(&base).is_some() => base,
+            _ => value,
+        };
         if let Some((ok, resolved)) = self.inspect_settled_promise(&value) {
+            if let Some(entry) = arena_promise_id(&value).and_then(|id| self.promises.get_mut(id)) {
+                entry.handled = true;
+            }
             self.settle_promise(promise_id, ok, resolved)
         } else if let Some(inner_pid) = arena_promise_id(&value) {
             if inner_pid == promise_id {
-                let err = ScriptValue::Object(vec![
-                    ("name".into(), ScriptValue::String("TypeError".into())),
-                    (
-                        "message".into(),
-                        ScriptValue::String("a promise cannot be resolved with itself".into()),
-                    ),
-                ]);
+                let err =
+                    self.error_value("TypeError", "a promise cannot be resolved with itself")?;
                 return self.settle_promise(promise_id, false, err);
             }
-            self.attach_promise_reaction(
-                inner_pid,
-                PromiseReaction {
-                    on_fulfilled: None,
-                    on_rejected: None,
-                    on_finally: None,
-                    child_promise_id: promise_id,
+            self.follow_promise(promise_id, inner_pid)
+        } else if let Some(then) = self.then_method(&value) {
+            let inner = self.alloc_promise(PromiseStatus::Pending)?;
+            self.follow_promise(promise_id, inner)?;
+            self.enqueue_microtask(Microtask {
+                reaction: PromiseReaction {
+                    child_promise_id: inner,
+                    then_method: Some(then),
+                    ..PromiseReaction::default()
                 },
-            )
+                settled_ok: true,
+                settled_value: value,
+            })
         } else {
             self.settle_promise(promise_id, true, value)
         }
+    }
+
+    /// Makes a promise settle as `inner` does, whatever else is done to it.
+    fn follow_promise(&mut self, promise_id: usize, inner: usize) -> Result<(), LumenError> {
+        if let Some(entry) = self.promises.get_mut(promise_id) {
+            entry.locked = true;
+        }
+        self.attach_promise_reaction(
+            inner,
+            PromiseReaction {
+                child_promise_id: promise_id,
+                ..PromiseReaction::default()
+            },
+        )
     }
 
     pub(super) fn inspect_settled_promise(&self, val: &ScriptValue) -> Option<(bool, ScriptValue)> {
@@ -481,13 +594,7 @@ impl ScriptContext {
             event_state,
         ) {
             Ok(_) => {}
-            Err(EvalAbort::JsThrow(err_val)) => {
-                self.settle_promise(pid, false, err_val)?;
-            }
-            Err(EvalAbort::Lumen(e)) => match catchable_error_value(&e) {
-                Some(value) => self.settle_promise(pid, false, value)?,
-                None => return Err(EvalAbort::Lumen(e)),
-            },
+            Err(abort) => self.reject_with_abort(pid, abort)?,
         }
         Ok(make_arena_promise_object(pid))
     }

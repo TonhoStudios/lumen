@@ -24,8 +24,10 @@ use std::sync::atomic::Ordering;
 use lumen_dom::{Document, NodeId};
 use lumen_error::{record, ErrorTier, Subsystem};
 
+use super::coroutines::CoroutineSlot;
 use super::{
-    array_heap_bytes, estimate_value_bytes, CallableFn, HostBuiltin, ScriptContext, ScriptValue,
+    array_heap_bytes, estimate_value_bytes, CallableFn, HostBuiltin, PromiseReaction,
+    ScriptContext, ScriptValue,
 };
 use crate::array::JsArray;
 use crate::scope::Scope;
@@ -69,6 +71,7 @@ enum Work {
     Map(usize),
     Set(usize),
     Iterator(usize),
+    Coroutine(usize),
     Env(Scope),
     Array(JsArray),
 }
@@ -81,6 +84,7 @@ struct Marker {
     maps: Vec<bool>,
     sets: Vec<bool>,
     iterators: Vec<bool>,
+    coroutines: Vec<bool>,
     envs: HashSet<usize>,
     arrays: HashSet<usize>,
     work: Vec<Work>,
@@ -116,6 +120,7 @@ impl Marker {
             maps: vec![false; ctx.maps.len()],
             sets: vec![false; ctx.sets.len()],
             iterators: vec![false; ctx.iterators.len()],
+            coroutines: vec![false; ctx.coroutines.len()],
             envs: HashSet::new(),
             arrays: HashSet::new(),
             work: Vec::new(),
@@ -170,8 +175,36 @@ impl Marker {
         if mark(&mut self.sets, id) {
             self.work.push(Work::Set(id));
         }
+        self.iterator(id);
+        self.coroutine(id);
+    }
+
+    fn iterator(&mut self, id: usize) {
         if mark(&mut self.iterators, id) {
             self.work.push(Work::Iterator(id));
+        }
+    }
+
+    fn coroutine(&mut self, id: usize) {
+        if mark(&mut self.coroutines, id) {
+            self.work.push(Work::Coroutine(id));
+        }
+    }
+
+    fn reaction(&mut self, reaction: &PromiseReaction) {
+        self.add(48);
+        self.functions(
+            [
+                reaction.on_fulfilled,
+                reaction.on_rejected,
+                reaction.on_finally,
+                reaction.then_method,
+            ]
+            .into_iter()
+            .flatten(),
+        );
+        if let Some(id) = reaction.coroutine {
+            self.coroutine(id);
         }
     }
 
@@ -227,6 +260,7 @@ impl ScriptContext {
             self.run_collection(doc);
         }
         self.gc.entries += 1;
+        self.load_prelude(doc);
     }
 
     /// Collects garbage, when due, between two callbacks of one entry point (timers of one
@@ -369,8 +403,10 @@ impl ScriptContext {
             active_super_class,
             constructing_classes,
             pending_new_target,
-            generator_buffers,
-            user_fn_names: _,
+            // Traced from the promises and generator objects that resume them.
+            coroutines: _,
+            error_constructors,
+            loop_labels: _,
             local_storage,
             session_storage,
             console_logs,
@@ -404,6 +440,7 @@ impl ScriptContext {
             pending_elements,
             attribute_reactions,
             pending_definitions,
+            tag_classes: _,
             host_fn_names: _,
             fn_prototypes: _,
             fn_prototype_objects: _,
@@ -420,6 +457,7 @@ impl ScriptContext {
             modules,
             import_map: _,
             non_enumerable: _,
+            restrictions: _,
             idle_time_remaining,
             module_exports_stack,
             module_live_exports,
@@ -437,6 +475,7 @@ impl ScriptContext {
             accessors_defined: _,
             reported_dom_members: _,
             virtual_time_ms: _,
+            prelude_loaded: _,
             gc: _,
             string_cache: _,
         } = self;
@@ -481,30 +520,13 @@ impl ScriptContext {
                 marker.value(value);
             }
             for reaction in &promise.reactions {
-                marker.add(48);
-                marker.functions(
-                    [
-                        reaction.on_fulfilled,
-                        reaction.on_rejected,
-                        reaction.on_finally,
-                    ]
-                    .into_iter()
-                    .flatten(),
-                );
+                marker.reaction(reaction);
             }
         }
         for task in microtasks {
-            marker.add(48 + estimate_value_bytes(&task.settled_value));
+            marker.add(estimate_value_bytes(&task.settled_value));
             marker.value(&task.settled_value);
-            marker.functions(
-                [
-                    task.reaction.on_fulfilled,
-                    task.reaction.on_rejected,
-                    task.reaction.on_finally,
-                ]
-                .into_iter()
-                .flatten(),
-            );
+            marker.reaction(&task.reaction);
         }
         for (url, (_, body)) in fetch_resources {
             marker.add(url.len() + body.len() + 64);
@@ -572,6 +594,9 @@ impl ScriptContext {
             if let Some(detail) = &event.detail {
                 marker.value(detail);
             }
+            if let Some(target) = &event.target_object {
+                marker.value(target);
+            }
             marker.pairs(&event.expandos);
             for node in event.target.iter().chain(&event.current_target) {
                 marker.node(*node);
@@ -590,9 +615,7 @@ impl ScriptContext {
         marker.function(active_super_class.unwrap_or(usize::MAX));
         marker.functions(constructing_classes.iter().copied());
         marker.functions(*pending_new_target);
-        for buffer in generator_buffers {
-            marker.values(buffer);
-        }
+        marker.functions(error_constructors.values().copied());
         for node in pending_scripts {
             marker.node(*node);
         }
@@ -646,6 +669,9 @@ impl ScriptContext {
                         marker.add(48);
                         marker.function(instance.class_fn_id);
                         marker.pairs(&instance.fields);
+                        if let Some(base) = &instance.base {
+                            marker.value(base);
+                        }
                     }
                 }
                 Work::Map(id) => {
@@ -668,6 +694,25 @@ impl ScriptContext {
                     if let Some((items, _)) = self.iterators.get(id) {
                         marker.add(48 + array_heap_bytes(items));
                         marker.values(items);
+                    }
+                }
+                Work::Coroutine(id) => {
+                    let Some(CoroutineSlot::Suspended(coroutine)) = self.coroutines.get(id) else {
+                        continue;
+                    };
+                    marker.add(std::mem::size_of_val(&**coroutine));
+                    for scope in coroutine.scopes() {
+                        marker.env(scope);
+                    }
+                    marker.functions(coroutine.super_class());
+                    coroutine.visit_values(|value| marker.value(value));
+                    for (iterator, generator) in coroutine.iterator_ids() {
+                        if let Some(id) = iterator {
+                            marker.iterator(id);
+                        }
+                        if let Some(id) = generator {
+                            marker.coroutine(id);
+                        }
                     }
                 }
                 Work::Env(scope) => {
@@ -788,13 +833,13 @@ impl ScriptContext {
     fn trace_function(&self, marker: &mut Marker, id: usize) {
         match self.functions.get(id) {
             Some(CallableFn::User {
-                params,
+                node,
                 captured,
                 super_class,
                 ..
             }) => {
                 marker.add(
-                    64 + params.iter().map(String::len).sum::<usize>()
+                    64 + node.params.iter().map(String::len).sum::<usize>()
                         + captured.len() * std::mem::size_of::<Scope>(),
                 );
                 for scope in captured {
@@ -872,6 +917,8 @@ impl ScriptContext {
         let objects = &marker.objects;
         self.non_enumerable
             .retain(|id, _| objects.get(*id).copied().unwrap_or(false));
+        self.restrictions
+            .retain(|id, _| objects.get(*id).copied().unwrap_or(false));
         self.object_prototypes
             .retain(|id, _| objects.get(*id).copied().unwrap_or(false));
         for id in 0..self.functions.len() {
@@ -884,15 +931,16 @@ impl ScriptContext {
             self.fn_prototype_objects.remove(&id);
             self.function_getters.remove(&id);
             self.function_setters.remove(&id);
-            self.user_fn_names.remove(&id);
             self.fn_prototype_parents.remove(&id);
             self.fn_prototype_aliases.remove(&id);
             self.function_parents.remove(&id);
             stats.functions_freed += 1;
         }
         for (id, instance) in self.instances.iter_mut().enumerate() {
-            if !marker.instances[id] && instance.fields.capacity() > 0 {
+            if !marker.instances[id] && (instance.fields.capacity() > 0 || instance.base.is_some())
+            {
                 instance.fields = Vec::new();
+                instance.base = None;
                 stats.others_freed += 1;
             }
         }
@@ -911,6 +959,12 @@ impl ScriptContext {
         for (id, (items, _)) in self.iterators.iter_mut().enumerate() {
             if !marker.iterators[id] && items.capacity() > 0 {
                 *items = Vec::new();
+                stats.others_freed += 1;
+            }
+        }
+        for (id, slot) in self.coroutines.iter_mut().enumerate() {
+            if !marker.coroutines[id] && matches!(slot, CoroutineSlot::Suspended(_)) {
+                *slot = CoroutineSlot::Finished;
                 stats.others_freed += 1;
             }
         }

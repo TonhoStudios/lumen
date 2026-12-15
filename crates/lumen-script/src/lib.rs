@@ -25,11 +25,14 @@ mod object;
 mod parse_probe;
 mod parser;
 mod regex_lite;
+mod regex_unicode;
 #[cfg(test)]
 mod regression_tests;
 #[cfg(test)]
 mod runtime_builtins_tests;
 mod scope;
+mod suspend;
+mod symbols;
 mod vm;
 
 use lumen_dom::Document;
@@ -129,7 +132,7 @@ mod tests {
             const nestedAlias = [registry.container.nested][0];
             nestedAlias.value += 1;
             const before = Object.keys(registry).join(",");
-            Object.defineProperty(alias, "defined", {value: 5});
+            Object.defineProperty(alias, "defined", {value: 5, configurable: true});
             const assigned = Object.assign(alias, {copied: 4});
             delete assigned["extra"];
             delete alias.defined;
@@ -187,7 +190,7 @@ mod tests {
             ctx.eval_script(&mut doc, "JSON.stringify(cycle)")
                 .unwrap_err()
                 .code,
-            LimitKind::JsonDepth.as_str()
+            "SCRIPT_TYPE_ERROR"
         );
     }
 

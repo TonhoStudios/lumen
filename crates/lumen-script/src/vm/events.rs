@@ -56,9 +56,11 @@ impl ScriptContext {
             cancelable,
             detail,
             target: None,
+            target_object: None,
             current_target: None,
             default_prevented: false,
             propagation_stopped: false,
+            immediately_stopped: false,
             expandos: Vec::new(),
         });
         Ok(id)
@@ -129,9 +131,10 @@ impl ScriptContext {
         }
     }
 
-    pub(crate) fn stop_script_event_propagation(&mut self, ev_id: usize) {
+    pub(crate) fn stop_script_event_propagation(&mut self, ev_id: usize, immediately: bool) {
         if let Some(ev) = self.script_events.get_mut(ev_id) {
             ev.propagation_stopped = true;
+            ev.immediately_stopped |= immediately;
         }
     }
 
@@ -310,8 +313,18 @@ impl ScriptContext {
                     event.key.as_deref(),
                     event.value.as_deref(),
                 );
-                let _ = self
-                    .call_user_fn(doc, fn_id, vec![evt_obj], &mut fuel, 0, Some(&mut state))
+                let this =
+                    (current_target != doc.root()).then_some(ScriptValue::Element(current_target));
+                let result = self.call_user_fn_with_this(
+                    doc,
+                    fn_id,
+                    vec![evt_obj],
+                    this,
+                    &mut fuel,
+                    0,
+                    Some(&mut state),
+                );
+                self.report_listener_result(&event_type, result)
                     .map_err(|abort| abort_to_lumen_error(self, abort))?;
             }
         }
@@ -378,19 +391,19 @@ impl ScriptContext {
         call_depth: usize,
         mut event_state: Option<&mut EventRuntimeState>,
     ) -> Result<ScriptValue, EvalAbort> {
-        let ev_pairs = match args.first() {
-            Some(ScriptValue::Object(pairs)) if host_object_tag(pairs) == Some("script_event") => {
-                pairs
-            }
+        let given = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+        let event = self.native_base(&given).unwrap_or_else(|| given.clone());
+        let ev_pairs = match &event {
+            ScriptValue::Object(pairs) if host_object_tag(pairs) == Some("script_event") => pairs,
             other => {
                 let given = match other {
-                    None => "nothing".to_string(),
-                    Some(ScriptValue::Object(pairs)) => host_object_tag(pairs).map_or_else(
+                    ScriptValue::Undefined => "nothing".to_string(),
+                    ScriptValue::Object(pairs) => host_object_tag(pairs).map_or_else(
                         || "a plain object".to_string(),
                         |tag| format!("a {tag} host object"),
                     ),
-                    Some(ScriptValue::ObjectRef(_)) => "a script object".to_string(),
-                    Some(value) => format!("a value of type {}", value.type_of()),
+                    ScriptValue::ObjectRef(_) => "a script object".to_string(),
+                    value => format!("a value of type {}", value.type_of()),
                 };
                 return Err(EvalAbort::Lumen(record(
                     ErrorTier::Medium,
@@ -417,8 +430,10 @@ impl ScriptContext {
                 return Ok(ScriptValue::Bool(true));
             };
             ev.target = Some(target);
+            ev.target_object = None;
             ev.current_target = None;
             ev.propagation_stopped = false;
+            ev.immediately_stopped = false;
             (ev.event_type.to_ascii_lowercase(), ev.bubbles)
         };
 
@@ -437,7 +452,7 @@ impl ScriptContext {
             path.push(target);
         }
 
-        let ev_obj = make_script_event_object(ev_id);
+        let root = doc.root();
         for current_target in path {
             if self
                 .script_events
@@ -453,14 +468,21 @@ impl ScriptContext {
 
             for fn_id in matching_fns {
                 self.step_fuel(fuel)?;
-                let _ = self.call_user_fn(
+                if self.script_event_halted(ev_id) {
+                    break;
+                }
+                // The listeners of `window` and `document` are kept on the root.
+                let this = (current_target != root).then_some(ScriptValue::Element(current_target));
+                let result = self.call_user_fn_with_this(
                     doc,
                     fn_id,
-                    vec![ev_obj.clone()],
+                    vec![given.clone()],
+                    this,
                     fuel,
                     call_depth,
                     event_state.as_deref_mut(),
-                )?;
+                );
+                self.report_listener_result(&event_type, result)?;
             }
         }
 

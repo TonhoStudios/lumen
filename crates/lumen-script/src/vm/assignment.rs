@@ -1,0 +1,247 @@
+//! Assignment, `++`/`--` and `delete`.
+//!
+//! The target is resolved to a [`Place`] before the assigned value is computed, and only
+//! once: `(e = {}).self = e` stores the new object, `a[i++] += 1` advances `i` once, and
+//! `x ??= make()` calls `make` only when it is needed.
+
+use super::*;
+
+/// Where an assignment stores its value.
+enum Place<'a> {
+    Binding(&'a str),
+    Property {
+        object: ScriptValue,
+        key: ReceiverKey<'a>,
+        /// Where `object` came from, to store a new version of a host object held by value.
+        location: Option<ReceiverLocation<'a>>,
+    },
+}
+
+impl ScriptContext {
+    fn syntax_error(message: &str) -> EvalAbort {
+        EvalAbort::Lumen(record(
+            ErrorTier::Medium,
+            Subsystem::Script,
+            "SCRIPT_SYNTAX_ERROR",
+            message,
+        ))
+    }
+
+    /// Evaluates the object and the key of `target`, in the order they are written.
+    fn resolve_place<'a>(
+        &mut self,
+        doc: &mut Document,
+        target: &'a AssignTarget,
+        fuel: &mut BudgetCounter,
+        depth: usize,
+        mut event: Option<&mut EventRuntimeState>,
+    ) -> Result<Place<'a>, EvalAbort> {
+        let object = match target {
+            AssignTarget::Ident(name) => return Ok(Place::Binding(name)),
+            AssignTarget::Member { object, .. } | AssignTarget::Index { object, .. } => object,
+            AssignTarget::Pattern(_) => {
+                return Err(Self::syntax_error("invalid destructuring target"))
+            }
+        };
+        let (object, location) =
+            self.eval_method_receiver(doc, object, fuel, depth, event.as_deref_mut())?;
+        let key = match target {
+            AssignTarget::Index { index, .. } => {
+                ReceiverKey::Indexed(match self.eval_expr(doc, index, fuel, depth, event)? {
+                    number @ ScriptValue::Number(_) => number,
+                    other => ScriptValue::String(other.to_js_string()),
+                })
+            }
+            AssignTarget::Member { property, .. } => ReceiverKey::Named(property),
+            _ => ReceiverKey::Named(""),
+        };
+        Ok(Place::Property {
+            object,
+            key,
+            location,
+        })
+    }
+
+    fn read_place(
+        &mut self,
+        doc: &mut Document,
+        place: &Place<'_>,
+        fuel: &mut BudgetCounter,
+        depth: usize,
+        event: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        match place {
+            Place::Binding(name) => Ok(self.lookup_var(name).unwrap_or(ScriptValue::Undefined)),
+            Place::Property { object, key, .. } => {
+                self.read_script_property(doc, object, key, fuel, depth, event)
+            }
+        }
+    }
+
+    fn write_place(
+        &mut self,
+        doc: &mut Document,
+        place: Place<'_>,
+        value: ScriptValue,
+        fuel: &mut BudgetCounter,
+        depth: usize,
+        event: Option<&mut EventRuntimeState>,
+    ) -> Result<(), EvalAbort> {
+        let (object, key, location) = match place {
+            Place::Binding(name) => return Ok(self.assign_existing_or_global(name, value)?),
+            Place::Property {
+                object,
+                key,
+                location,
+            } => (object, key, location),
+        };
+        // The common case first: an existing element of an array.
+        if let (ScriptValue::Array(array), ReceiverKey::Indexed(ScriptValue::Number(position))) =
+            (&object, &key)
+        {
+            if *position >= 0.0 && position.fract() == 0.0 && array.restriction() == 0 {
+                if let Some(slot) = array.items().get_mut(*position as usize) {
+                    *slot = value;
+                    return Ok(());
+                }
+            }
+        }
+        let name = match &key {
+            ReceiverKey::Named(name) => std::borrow::Cow::Borrowed(*name),
+            ReceiverKey::Indexed(index) => std::borrow::Cow::Owned(index.to_js_string()),
+        };
+        let written = self.write_property(doc, &object, &name, value, fuel, depth, event)?;
+        if let property_ops::Written::Replaced(updated) = written {
+            self.store_method_receiver(doc, location, updated)?;
+        }
+        Ok(())
+    }
+
+    /// `target op value`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn eval_assignment(
+        &mut self,
+        doc: &mut Document,
+        target: &AssignTarget,
+        op: AssignOp,
+        value: &Expr,
+        fuel: &mut BudgetCounter,
+        depth: usize,
+        mut event: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        if matches!(target, AssignTarget::Pattern(_)) {
+            if op != AssignOp::Assign {
+                return Err(Self::syntax_error("destructuring assignment must use '='"));
+            }
+            let value = self.eval_expr(doc, value, fuel, depth, event.as_deref_mut())?;
+            self.store_value(doc, target, value.clone(), fuel, depth, event)?;
+            return Ok(value);
+        }
+        let place = self.resolve_place(doc, target, fuel, depth, event.as_deref_mut())?;
+        let result = if op == AssignOp::Assign {
+            self.eval_expr(doc, value, fuel, depth, event.as_deref_mut())?
+        } else {
+            let current = self.read_place(doc, &place, fuel, depth, event.as_deref_mut())?;
+            let settled = match op {
+                AssignOp::AndAssign => !current.is_truthy(),
+                AssignOp::OrAssign => current.is_truthy(),
+                AssignOp::NullishAssign => {
+                    !matches!(current, ScriptValue::Null | ScriptValue::Undefined)
+                }
+                _ => false,
+            };
+            if settled {
+                return Ok(current);
+            }
+            let value = self.eval_expr(doc, value, fuel, depth, event.as_deref_mut())?;
+            if matches!(
+                op,
+                AssignOp::AndAssign | AssignOp::OrAssign | AssignOp::NullishAssign
+            ) {
+                value
+            } else {
+                let op = assign_op_to_binary(op);
+                let (left, right) =
+                    self.primitive_operands(doc, op, current, value, fuel, depth)?;
+                self.eval_binary(op, left, right)?
+            }
+        };
+        self.write_place(doc, place, result.clone(), fuel, depth, event)?;
+        Ok(result)
+    }
+
+    /// Stores a value that is already computed in `target` (destructuring, loops).
+    pub(super) fn store_value(
+        &mut self,
+        doc: &mut Document,
+        target: &AssignTarget,
+        value: ScriptValue,
+        fuel: &mut BudgetCounter,
+        depth: usize,
+        mut event: Option<&mut EventRuntimeState>,
+    ) -> Result<(), EvalAbort> {
+        if let AssignTarget::Pattern(pattern) = target {
+            return self.bind_pattern_in_scope(doc, pattern, value, false, fuel, depth, event, 0);
+        }
+        let place = self.resolve_place(doc, target, fuel, depth, event.as_deref_mut())?;
+        self.write_place(doc, place, value, fuel, depth, event)
+    }
+
+    /// `++target`, `target++` and the same with `--`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn eval_update(
+        &mut self,
+        doc: &mut Document,
+        target: &AssignTarget,
+        delta: f64,
+        prefix: bool,
+        fuel: &mut BudgetCounter,
+        depth: usize,
+        mut event: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        let place = self.resolve_place(doc, target, fuel, depth, event.as_deref_mut())?;
+        let current = self.read_place(doc, &place, fuel, depth, event.as_deref_mut())?;
+        let old = match current {
+            ScriptValue::Number(number) => number,
+            other => self
+                .to_primitive(doc, other, Hint::Number, fuel, depth, event.as_deref_mut())?
+                .to_number(),
+        };
+        let new = ScriptValue::Number(old + delta);
+        self.write_place(doc, place, new.clone(), fuel, depth, event)?;
+        Ok(if prefix {
+            new
+        } else {
+            ScriptValue::Number(old)
+        })
+    }
+
+    /// `delete target`: removes a property; anything else is evaluated and kept.
+    pub(super) fn eval_delete(
+        &mut self,
+        doc: &mut Document,
+        target: &Expr,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        let (Expr::Member { object, .. } | Expr::Index { object, .. }) = target else {
+            self.eval_expr(doc, target, fuel, call_depth, event_state)?;
+            return Ok(ScriptValue::Bool(true));
+        };
+        let receiver = self.eval_expr(doc, object, fuel, call_depth, event_state.as_deref_mut())?;
+        let key = match target {
+            Expr::Member { property, .. } => property.clone(),
+            Expr::Index { index, .. } => self
+                .eval_expr(doc, index, fuel, call_depth, event_state.as_deref_mut())?
+                .to_js_string(),
+            _ => String::new(),
+        };
+        let (gone, updated) =
+            self.delete_property(doc, &receiver, &key, fuel, call_depth, event_state)?;
+        if let (Some(updated), Expr::Ident(name)) = (updated, &**object) {
+            self.assign_existing_or_global(name, updated)?;
+        }
+        Ok(ScriptValue::Bool(gone))
+    }
+}

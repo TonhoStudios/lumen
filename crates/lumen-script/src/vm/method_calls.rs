@@ -111,9 +111,76 @@ impl ScriptContext {
         call_depth: usize,
         mut event_state: Option<&mut EventRuntimeState>,
     ) -> Result<ScriptValue, EvalAbort> {
+        let (receiver, location) = match (object, &key) {
+            (Expr::Regex { pattern, flags }, ReceiverKey::Named(name))
+                if super::regexp::consumes_regexp(name) =>
+            {
+                (self.literal_regexp(pattern, flags)?, None)
+            }
+            _ => self.eval_method_receiver(
+                doc,
+                object,
+                fuel,
+                call_depth,
+                event_state.as_deref_mut(),
+            )?,
+        };
+        self.call_member(
+            doc,
+            (object, receiver, location),
+            key,
+            args,
+            false,
+            fuel,
+            call_depth,
+            event_state,
+        )
+    }
+
+    /// `object?.method(...)` (`optional_call` false) and `object.method?.(...)`: gives
+    /// `undefined` when the object, or the method of an optional call, is null or undefined.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn eval_optional_member_call(
+        &mut self,
+        doc: &mut Document,
+        object: &Expr,
+        key: ReceiverKey<'_, &Expr>,
+        args: &[CallArg],
+        optional_call: bool,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
         let (receiver, location) =
             self.eval_method_receiver(doc, object, fuel, call_depth, event_state.as_deref_mut())?;
+        if nullish_kind(&receiver).is_some() {
+            return Ok(ScriptValue::Undefined);
+        }
+        self.call_member(
+            doc,
+            (object, receiver, location),
+            key,
+            args,
+            optional_call,
+            fuel,
+            call_depth,
+            event_state,
+        )
+    }
 
+    /// Calls the method `key` of a receiver already evaluated from the expression `object`.
+    #[allow(clippy::too_many_arguments)]
+    fn call_member(
+        &mut self,
+        doc: &mut Document,
+        (object, receiver, location): (&Expr, ScriptValue, Option<ReceiverLocation<'_>>),
+        key: ReceiverKey<'_, &Expr>,
+        args: &[CallArg],
+        optional_call: bool,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
         let computed;
         let property = match key {
             ReceiverKey::Named(name) => name,
@@ -154,6 +221,27 @@ impl ScriptContext {
             }
         };
 
+        // Some methods of built-in objects can be called without being readable as values.
+        let readable = match &receiver {
+            ScriptValue::Object(pairs) => {
+                matches!(host_object_tag(pairs), None | Some("instance" | "window"))
+            }
+            _ => true,
+        };
+        if optional_call && readable {
+            let method = self.read_script_property(
+                doc,
+                &receiver,
+                &ReceiverKey::Named(property),
+                fuel,
+                call_depth,
+                event_state.as_deref_mut(),
+            )?;
+            if nullish_kind(&method).is_some() {
+                return Ok(ScriptValue::Undefined);
+            }
+        }
+
         // An extracted array method still updates the array used as its explicit receiver.
         if let Some((name, this_expr, remaining)) =
             self.explicit_array_call(&receiver, property, args)
@@ -175,6 +263,10 @@ impl ScriptContext {
                         .map(|value| value.array_item_value().clone())
                         .collect(),
                     None | Some(ScriptValue::Null | ScriptValue::Undefined) => Vec::new(),
+                    Some(list @ (ScriptValue::Object(_) | ScriptValue::ObjectRef(_))) => {
+                        let list = list.clone();
+                        self.array_like_items(doc, &list, fuel, call_depth)?
+                    }
                     _ => {
                         return Err(EvalAbort::Lumen(record(
                             ErrorTier::Medium,
@@ -200,7 +292,24 @@ impl ScriptContext {
             return Ok(result);
         }
 
-        let args = self.eval_call_args(doc, args, fuel, call_depth, event_state.as_deref_mut())?;
+        // `text.replace(/x/g, f)`: the literal is used by this call only.
+        let args = match args.split_first() {
+            Some((CallArg::Expr(Expr::Regex { pattern, flags }), rest))
+                if super::regexp::consumes_regexp(property)
+                    && matches!(receiver, ScriptValue::String(_)) =>
+            {
+                let mut values = vec![self.literal_regexp(pattern, flags)?];
+                values.extend(self.eval_call_args(
+                    doc,
+                    rest,
+                    fuel,
+                    call_depth,
+                    event_state.as_deref_mut(),
+                )?);
+                values
+            }
+            _ => self.eval_call_args(doc, args, fuel, call_depth, event_state.as_deref_mut())?,
+        };
         let (result, updated) =
             match self.call_method(doc, receiver, property, args, fuel, call_depth, event_state) {
                 Ok(res) => res,
@@ -264,26 +373,13 @@ impl ScriptContext {
                 self.charge_array_bytes(&items)?;
                 ScriptValue::Array(JsArray::from(items))
             }
+            Some(ref obj) if self.proxy_id(obj).is_some() => {
+                return self
+                    .array_method_through_proxy(doc, obj, name, args, fuel, call_depth)
+                    .map(|value| (value, None));
+            }
             Some(ref obj @ (ScriptValue::Object(_) | ScriptValue::ObjectRef(_))) => {
-                let len = self
-                    .get_member_value(doc, obj, "length")
-                    .ok()
-                    .map_or(0usize, |v| {
-                        let n = v.to_number();
-                        if n.is_finite() && n > 0.0 {
-                            (n.trunc() as usize).min(65_536)
-                        } else {
-                            0
-                        }
-                    });
-                let mut items = Vec::with_capacity(len);
-                for idx in 0..len {
-                    let key = idx.to_string();
-                    let val = self
-                        .get_member_value(doc, obj, &key)
-                        .unwrap_or(ScriptValue::Undefined);
-                    items.push(val);
-                }
+                let items = self.array_like_items(doc, obj, fuel, call_depth)?;
                 self.charge_array_bytes(&items)?;
                 ScriptValue::Array(JsArray::from(items))
             }
@@ -335,6 +431,12 @@ impl ScriptContext {
         } else {
             ReceiverKey::Named(member.unwrap_or_default())
         };
+        match &key {
+            ReceiverKey::Named(name) => self.reject_nullish_read(&owner, object, name)?,
+            ReceiverKey::Indexed(index) => {
+                self.reject_nullish_read(&owner, object, &index.to_js_string())?;
+            }
+        }
         let value = self.read_script_property(doc, &owner, &key, fuel, call_depth, None)?;
         Ok((
             value,
@@ -420,91 +522,5 @@ impl ScriptContext {
             }
         }
         Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn write_back_expr(
-        &mut self,
-        doc: &mut Document,
-        target: &Expr,
-        updated: ScriptValue,
-        fuel: &mut BudgetCounter,
-        call_depth: usize,
-        mut event_state: Option<&mut EventRuntimeState>,
-    ) -> Result<(), EvalAbort> {
-        match target {
-            Expr::Ident(name) => {
-                self.assign_existing_or_global(name, updated)?;
-                Ok(())
-            }
-            Expr::This => {
-                self.assign_existing_or_global("this", updated)?;
-                Ok(())
-            }
-            Expr::Member { object, property } => {
-                let parent =
-                    self.eval_expr(doc, object, fuel, call_depth, event_state.as_deref_mut())?;
-                if let ScriptValue::ObjectRef(id) = parent {
-                    self.set_plain_property(id, property, updated)?;
-                } else if let ScriptValue::Object(mut pairs) = parent {
-                    if !set_host_object_property(self, doc, &pairs, property, updated.clone())? {
-                        if let Some((_, slot)) = pairs.iter_mut().find(|(k, _)| k == property) {
-                            *slot = updated;
-                        } else {
-                            pairs.push((property.clone(), updated));
-                        }
-                        self.write_back_expr(
-                            doc,
-                            object,
-                            ScriptValue::Object(pairs),
-                            fuel,
-                            call_depth,
-                            event_state,
-                        )?;
-                    }
-                }
-                Ok(())
-            }
-            Expr::Index { object, index } => {
-                let mut parent =
-                    self.eval_expr(doc, object, fuel, call_depth, event_state.as_deref_mut())?;
-                let idx_val =
-                    self.eval_expr(doc, index, fuel, call_depth, event_state.as_deref_mut())?;
-                match &mut parent {
-                    ScriptValue::Array(items) => {
-                        let idx_f = idx_val.to_number();
-                        if idx_f >= 0.0 && idx_f.is_finite() {
-                            if let Some(slot) = items.items().get_mut(idx_f as usize) {
-                                *slot = updated;
-                            }
-                        }
-                    }
-                    ScriptValue::ObjectRef(id) => {
-                        self.set_plain_property(*id, &idx_val.to_js_string(), updated)?;
-                    }
-                    ScriptValue::Object(pairs) => {
-                        let key = idx_val.to_js_string();
-                        if !set_host_object_property(self, doc, pairs, &key, updated.clone())? {
-                            if let Some((_, slot)) = pairs.iter_mut().find(|(k, _)| k == &key) {
-                                *slot = updated;
-                            } else {
-                                pairs.push((key, updated));
-                            }
-                            self.write_back_expr(
-                                doc,
-                                object,
-                                parent,
-                                fuel,
-                                call_depth,
-                                event_state,
-                            )?;
-                        }
-                    }
-                    _ => {}
-                }
-                Ok(())
-            }
-            _ => Ok(()),
-        }
     }
 }

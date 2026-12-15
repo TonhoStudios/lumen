@@ -10,10 +10,11 @@ use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 pub(crate) enum TokenKind {
     Number(f64),
     Str(String),
-    TemplateSimple(String),
-    TemplateStart(String),
-    TemplateMid(String),
-    TemplateEnd(String),
+    /// Pieces of a template literal: the text with escapes read, then as written.
+    TemplateSimple(String, String),
+    TemplateStart(String, String),
+    TemplateMid(String, String),
+    TemplateEnd(String, String),
     Regex(String, String),
     Ident(String),
     /// A private name such as `#count`, kept with its `#`.
@@ -123,6 +124,9 @@ pub(crate) enum TokenKind {
 pub(crate) struct Token {
     pub(crate) kind: TokenKind,
     pub(crate) offset: usize,
+    /// Whether a line break separates this token from the previous one, which ends
+    /// statements such as `return` and keeps a following `++` from applying to this line.
+    pub(crate) newline_before: bool,
 }
 
 /// Tokenizes `src` after checking `limits.max_script_bytes` and bounding template nesting by
@@ -143,14 +147,26 @@ pub(crate) fn tokenize(src: &str, limits: &ResourceLimits) -> Result<Vec<Token>,
         bytes: src.as_bytes(),
         pos: 0,
         limits,
+        newline: true,
+        groups: Vec::new(),
+        closed: Group::default(),
     };
     let mut tokens = Vec::new();
     lexer.lex_into(&mut tokens, 0, false)?;
     tokens.push(Token {
         kind: TokenKind::Eof,
         offset: lexer.bytes.len(),
+        newline_before: lexer.newline,
     });
     Ok(tokens)
+}
+
+/// What an open `(`, `[` or `{` started, which decides how a `/` after its closing
+/// delimiter reads: a division after a value, a regular expression after a statement.
+#[derive(Debug, Clone, Copy, Default)]
+struct Group {
+    /// `{` of an object literal, or any `(` and `[`: what follows it continues a value.
+    is_value: bool,
 }
 
 struct Lexer<'a> {
@@ -158,6 +174,12 @@ struct Lexer<'a> {
     bytes: &'a [u8],
     pos: usize,
     limits: &'a ResourceLimits,
+    /// Whether a line break was skipped since the last token.
+    newline: bool,
+    /// Delimiters still open.
+    groups: Vec<Group>,
+    /// The group the last closing delimiter ended.
+    closed: Group,
 }
 
 impl<'a> Lexer<'a> {
@@ -185,6 +207,7 @@ impl<'a> Lexer<'a> {
         }
 
         while self.pos < self.bytes.len() {
+            self.newline = out.is_empty();
             self.skip_whitespace_and_comments()?;
             if self.pos >= self.bytes.len() {
                 break;
@@ -198,6 +221,7 @@ impl<'a> Lexer<'a> {
                 out.push(Token {
                     kind: TokenKind::Str(s),
                     offset,
+                    newline_before: self.newline,
                 });
                 continue;
             }
@@ -224,6 +248,7 @@ impl<'a> Lexer<'a> {
                 out.push(Token {
                     kind: TokenKind::Number(num),
                     offset,
+                    newline_before: self.newline,
                 });
                 continue;
             }
@@ -248,6 +273,7 @@ impl<'a> Lexer<'a> {
                 out.push(Token {
                     kind: TokenKind::PrivateName(format!("#{name}")),
                     offset,
+                    newline_before: self.newline,
                 });
                 continue;
             }
@@ -255,19 +281,24 @@ impl<'a> Lexer<'a> {
             if is_ident_start(b) || (b == b'\\' && self.bytes.get(self.pos + 1) == Some(&b'u')) {
                 let ident = self.scan_ident_owned();
                 let kind = keyword_or_ident(&ident);
-                out.push(Token { kind, offset });
+                out.push(Token {
+                    kind,
+                    offset,
+                    newline_before: self.newline,
+                });
                 continue;
             }
 
             if b == b'/'
                 && !self.bytes[self.pos..].starts_with(b"//")
                 && !self.bytes[self.pos..].starts_with(b"/*")
-                && can_start_regex(out)
+                && self.can_start_regex(out)
             {
                 let (pattern, flags) = self.scan_regex_literal()?;
                 out.push(Token {
                     kind: TokenKind::Regex(pattern, flags),
                     offset,
+                    newline_before: self.newline,
                 });
                 continue;
             }
@@ -279,17 +310,23 @@ impl<'a> Lexer<'a> {
                     TokenKind::RBrace => brace_depth = brace_depth.saturating_sub(1),
                     _ => {}
                 }
-                out.push(Token { kind: tok, offset });
+                self.track_group(&tok, out);
+                out.push(Token {
+                    kind: tok,
+                    offset,
+                    newline_before: self.newline,
+                });
                 continue;
             }
 
             if b >= 0x80 {
                 let ch = self.src[self.pos..].chars().next().unwrap_or('\u{fffd}');
-                if ch.is_alphabetic() {
+                if ch.is_alphabetic() || crate::ident_chars::is_id_start_extra(ch) {
                     let ident = self.scan_ident_owned();
                     out.push(Token {
                         kind: keyword_or_ident(&ident),
                         offset,
+                        newline_before: self.newline,
                     });
                     continue;
                 }
@@ -331,10 +368,12 @@ impl<'a> Lexer<'a> {
             while self.pos < self.bytes.len() {
                 let b = self.bytes[self.pos];
                 if b.is_ascii_whitespace() || b == 0x0b {
+                    self.newline |= matches!(b, b'\n' | b'\r');
                     self.pos += 1;
                 } else if b >= 0x80 {
                     let ch = self.src[self.pos..].chars().next().unwrap_or('\0');
                     if is_js_space(ch) {
+                        self.newline |= matches!(ch, '\u{2028}' | '\u{2029}');
                         self.pos += ch.len_utf8();
                     } else {
                         break;
@@ -343,18 +382,24 @@ impl<'a> Lexer<'a> {
                     break;
                 }
             }
-            if self.pos + 1 < self.bytes.len() && &self.bytes[self.pos..self.pos + 2] == b"//" {
-                self.pos += 2;
+            let rest = &self.bytes[self.pos..];
+            // `<!--` opens a comment anywhere and `-->` at the start of a line: both hide
+            // scripts from browsers without scripting, and old pages still carry them.
+            if rest.starts_with(b"//")
+                || rest.starts_with(b"<!--")
+                || (self.newline && rest.starts_with(b"-->"))
+            {
                 while self.pos < self.bytes.len() && !matches!(self.bytes[self.pos], b'\n' | b'\r')
                 {
                     self.pos += 1;
                 }
                 continue;
             }
-            if self.pos + 1 < self.bytes.len() && &self.bytes[self.pos..self.pos + 2] == b"/*" {
+            if rest.starts_with(b"/*") {
                 self.pos += 2;
                 let rest = &self.src[self.pos..];
                 if let Some(rel) = rest.find("*/") {
+                    self.newline |= rest[..rel].contains(['\n', '\r', '\u{2028}', '\u{2029}']);
                     self.pos += rel + 2;
                     continue;
                 }
@@ -382,7 +427,14 @@ impl<'a> Lexer<'a> {
             }
             if b == b'\\' {
                 self.pos += 1;
-                self.scan_escape(&mut out)?;
+                self.scan_escape(&mut out).map_err(|err| {
+                    record(
+                        ErrorTier::Medium,
+                        Subsystem::Script,
+                        "SCRIPT_SYNTAX_ERROR",
+                        format!("{} at byte {}", err.message, self.pos),
+                    )
+                })?;
                 continue;
             }
             if matches!(b, b'\n' | b'\r') {
@@ -408,45 +460,65 @@ impl<'a> Lexer<'a> {
         self.pos += 1; // skip opening '`'
 
         let mut cur_lit = String::new();
+        let mut raw_start = self.pos;
         let mut has_expr = false;
 
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if b == b'`' {
+                let raw = template_raw(&self.src[raw_start..self.pos]);
                 self.pos += 1;
                 let kind = if has_expr {
-                    TokenKind::TemplateEnd(cur_lit)
+                    TokenKind::TemplateEnd(cur_lit, raw)
                 } else {
-                    TokenKind::TemplateSimple(cur_lit)
+                    TokenKind::TemplateSimple(cur_lit, raw)
                 };
                 out.push(Token {
                     kind,
                     offset: if has_expr { self.pos } else { start_offset },
+                    newline_before: self.newline && !has_expr,
                 });
                 return Ok(());
             }
             if b == b'\\' {
                 self.pos += 1;
-                self.scan_escape(&mut cur_lit)?;
+                let escape = self.pos;
+                // Tags such as `String.raw` accept escapes that name no character; they see
+                // them as written.
+                if self.scan_escape(&mut cur_lit).is_err() {
+                    self.pos = escape;
+                    cur_lit.push('\\');
+                }
                 continue;
             }
             if b == b'$' && self.bytes.get(self.pos + 1) == Some(&b'{') {
                 let lit = std::mem::take(&mut cur_lit);
+                let raw = template_raw(&self.src[raw_start..self.pos]);
                 let kind = if has_expr {
-                    TokenKind::TemplateMid(lit)
+                    TokenKind::TemplateMid(lit, raw)
                 } else {
-                    TokenKind::TemplateStart(lit)
+                    TokenKind::TemplateStart(lit, raw)
                 };
                 out.push(Token {
                     kind,
                     offset: if has_expr { self.pos } else { start_offset },
+                    newline_before: self.newline && !has_expr,
                 });
                 has_expr = true;
                 self.pos += 2; // skip "${"
                 self.lex_into(out, template_depth + 1, true)?;
+                raw_start = self.pos;
                 continue;
             }
-            cur_lit.push(self.next_char());
+            match self.next_char() {
+                '\r' => {
+                    if self.bytes.get(self.pos) == Some(&b'\n') {
+                        self.pos += 1;
+                    }
+                    cur_lit.push('\n');
+                }
+                ch => cur_lit.push(ch),
+            }
         }
 
         Err(record(
@@ -459,7 +531,7 @@ impl<'a> Lexer<'a> {
 
     fn scan_escape(&mut self, out: &mut String) -> Result<(), LumenError> {
         if self.pos >= self.bytes.len() {
-            return Err(record(
+            return Err(LumenError::new(
                 ErrorTier::Medium,
                 Subsystem::Script,
                 "SCRIPT_SYNTAX_ERROR",
@@ -475,7 +547,20 @@ impl<'a> Lexer<'a> {
             '\'' => out.push('\''),
             '"' => out.push('"'),
             '`' => out.push('`'),
-            '0' => out.push('\0'),
+            // `\0` is NUL; more octal digits name a character in sloppy scripts (`\033`).
+            '0'..='7' => {
+                let mut code = ch as u32 - '0' as u32;
+                for _ in 0..2 {
+                    match self.bytes.get(self.pos) {
+                        Some(&b @ b'0'..=b'7') if code * 8 + u32::from(b - b'0') <= 0xff => {
+                            code = code * 8 + u32::from(b - b'0');
+                            self.pos += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                out.push(char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER));
+            }
             'b' => out.push('\u{8}'),
             'f' => out.push('\u{c}'),
             'v' => out.push('\u{b}'),
@@ -536,139 +621,87 @@ impl<'a> Lexer<'a> {
 
     fn scan_number(&mut self) -> Result<f64, LumenError> {
         let start = self.pos;
-        if self.src[self.pos..].starts_with("0x") || self.src[self.pos..].starts_with("0X") {
+        let rest = &self.bytes[start..];
+        let radix = match (rest.first(), rest.get(1)) {
+            (Some(b'0'), Some(b'x' | b'X')) => Some((16, "hex")),
+            (Some(b'0'), Some(b'o' | b'O')) => Some((8, "octal")),
+            (Some(b'0'), Some(b'b' | b'B')) => Some((2, "binary")),
+            _ => None,
+        };
+        if let Some((radix, name)) = radix {
             self.pos += 2;
-            let hex_start = self.pos;
-            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_hexdigit() {
-                self.pos += 1;
-            }
-            let hex_str = &self.src[hex_start..self.pos];
-            if hex_str.is_empty() {
+            let digits = self.scan_digits(radix);
+            if digits.is_empty() {
                 return Err(record(
                     ErrorTier::Medium,
                     Subsystem::Script,
                     "SCRIPT_SYNTAX_ERROR",
-                    "invalid hex literal '0x'",
+                    format!("invalid {name} literal at byte {start}"),
                 ));
             }
-            if let Ok(val) = u64::from_str_radix(hex_str, 16) {
-                return Ok(val as f64);
-            }
-            let mut acc = 0.0_f64;
-            for &b in hex_str.as_bytes() {
-                let d = match b {
-                    b'0'..=b'9' => b - b'0',
-                    b'a'..=b'f' => b - b'a' + 10,
-                    b'A'..=b'F' => b - b'A' + 10,
-                    _ => unreachable!(),
-                };
-                acc = acc * 16.0 + f64::from(d);
-            }
-            return Ok(acc);
+            return Ok(radix_value(&digits, radix));
         }
 
-        if self.src[self.pos..].starts_with("0b") || self.src[self.pos..].starts_with("0B") {
-            self.pos += 2;
-            let bin_start = self.pos;
-            while self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'0' | b'1') {
-                self.pos += 1;
+        let mut text = self.scan_digits(10);
+        // `017` is octal in sloppy scripts, while `08` and `09` stay decimal.
+        if text.len() > 1 && text.starts_with('0') && text.bytes().all(|b| b.is_ascii_digit()) {
+            if text.bytes().all(|b| b < b'8') {
+                return Ok(radix_value(&text, 8));
             }
-            let bin_str = &self.src[bin_start..self.pos];
-            if bin_str.is_empty() {
-                return Err(record(
-                    ErrorTier::Medium,
-                    Subsystem::Script,
-                    "SCRIPT_SYNTAX_ERROR",
-                    "invalid binary literal '0b'",
-                ));
-            }
-            if let Ok(val) = u64::from_str_radix(bin_str, 2) {
-                return Ok(val as f64);
-            }
-            let mut acc = 0.0_f64;
-            for &b in bin_str.as_bytes() {
-                acc = acc * 2.0 + f64::from(b - b'0');
-            }
-            return Ok(acc);
         }
-        if self.src[self.pos..].starts_with("0o") || self.src[self.pos..].starts_with("0O") {
-            self.pos += 2;
-            let oct_start = self.pos;
-            while self.pos < self.bytes.len() && (b'0'..=b'7').contains(&self.bytes[self.pos]) {
-                self.pos += 1;
-            }
-            let oct_str = &self.src[oct_start..self.pos];
-            if oct_str.is_empty() {
-                return Err(record(
-                    ErrorTier::Medium,
-                    Subsystem::Script,
-                    "SCRIPT_SYNTAX_ERROR",
-                    "invalid octal literal '0o'",
-                ));
-            }
-            if let Ok(val) = u64::from_str_radix(oct_str, 8) {
-                return Ok(val as f64);
-            }
-            let mut acc = 0.0_f64;
-            for &b in oct_str.as_bytes() {
-                acc = acc * 8.0 + f64::from(b - b'0');
-            }
-            return Ok(acc);
-        }
-
-        let int_start = self.pos;
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+        if self.bytes.get(self.pos) == Some(&b'.') {
+            // The first dot always belongs to the literal: `1..toString()` reads a member of
+            // `1.`.
             self.pos += 1;
-        }
-        if self.pos > int_start
-            && self.bytes.get(self.pos) == Some(&b'.')
-            && self.bytes.get(self.pos + 1) == Some(&b'.')
-            && self.bytes.get(self.pos + 2) != Some(&b'.')
-        {
-            // `1..toString()`: the first dot ends the literal `1.`, the second reads a member.
-            self.pos += 1;
-            let raw = &self.src[start..self.pos - 1];
-            return raw.parse::<f64>().map_err(|_| {
-                record(
-                    ErrorTier::Medium,
-                    Subsystem::Script,
-                    "SCRIPT_SYNTAX_ERROR",
-                    format!("invalid number literal '{raw}' at offset {start}"),
-                )
-            });
-        }
-        if self.pos < self.bytes.len()
-            && self.bytes[self.pos] == b'.'
-            && self.bytes.get(self.pos + 1).is_some_and(u8::is_ascii_digit)
-        {
-            self.pos += 1;
-            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
-                self.pos += 1;
+            text.push('.');
+            let fraction = self.scan_digits(10);
+            if text == "." {
+                text.insert(0, '0');
             }
+            text.push_str(if fraction.is_empty() { "0" } else { &fraction });
         }
-        if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'e' | b'E') {
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
             let exp_pos = self.pos;
             self.pos += 1;
-            if self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'+' | b'-') {
+            let mut exponent = String::from("e");
+            if let Some(&sign @ (b'+' | b'-')) = self.bytes.get(self.pos) {
+                exponent.push(sign as char);
                 self.pos += 1;
             }
-            let digits_start = self.pos;
-            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
-                self.pos += 1;
-            }
-            if self.pos == digits_start {
+            let digits = self.scan_digits(10);
+            if digits.is_empty() {
                 self.pos = exp_pos;
+            } else {
+                text.push_str(&exponent);
+                text.push_str(&digits);
             }
         }
-        let raw = &self.src[start..self.pos];
-        raw.parse::<f64>().map_err(|_| {
+        text.parse::<f64>().map_err(|_| {
             record(
                 ErrorTier::Medium,
                 Subsystem::Script,
                 "SCRIPT_SYNTAX_ERROR",
-                format!("invalid number literal '{raw}'"),
+                format!("invalid number literal '{text}' at byte {start}"),
             )
         })
+    }
+
+    /// Reads digits of `radix`, dropping the `_` separators between them (`1_000`).
+    fn scan_digits(&mut self, radix: u32) -> String {
+        let mut digits = String::new();
+        while let Some(&b) = self.bytes.get(self.pos) {
+            let is_digit = |b: u8| char::from(b).is_digit(radix);
+            if is_digit(b) {
+                digits.push(b as char);
+            } else if b != b'_'
+                || digits.is_empty()
+                || !self.bytes.get(self.pos + 1).is_some_and(|&b| is_digit(b))
+            {
+                break;
+            }
+            self.pos += 1;
+        }
+        digits
     }
 
     fn scan_ident_owned(&mut self) -> String {
@@ -878,45 +911,69 @@ impl<'a> Lexer<'a> {
         Some(kind)
     }
 
-    fn next_char(&mut self) -> char {
-        let ch = self.src[self.pos..].chars().next().unwrap_or('\0');
-        self.pos += ch.len_utf8();
-        ch
-    }
-}
-
-fn can_start_regex(tokens: &[Token]) -> bool {
-    let Some(prev) = tokens.last() else {
-        return true;
-    };
-    if matches!(prev.kind, TokenKind::RParen) {
-        // After `if (...)`, `while (...)`, or `for (...)`, `/` starts a RegExp literal.
-        let mut depth = 0usize;
-        for idx in (0..tokens.len()).rev() {
-            match tokens[idx].kind {
-                TokenKind::RParen => depth += 1,
-                TokenKind::LParen => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        return idx > 0
-                            && matches!(
-                                tokens[idx - 1].kind,
-                                TokenKind::If | TokenKind::While | TokenKind::For
-                            );
-                    }
-                }
-                _ => {}
+    /// Notes what `tok` opens or closes, given the tokens before it.
+    fn track_group(&mut self, tok: &TokenKind, before: &[Token]) {
+        match tok {
+            TokenKind::LParen => self.groups.push(Group {
+                // `/` after `if (...)`, `while (...)` or `for (...)` starts a statement.
+                is_value: !matches!(
+                    before.last().map(|t| &t.kind),
+                    Some(TokenKind::If | TokenKind::While | TokenKind::For)
+                ) || is_member_name(before),
+            }),
+            TokenKind::LBracket => self.groups.push(Group { is_value: true }),
+            TokenKind::LBrace => {
+                let is_value = self.opens_object(before);
+                self.groups.push(Group { is_value });
             }
+            TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace => {
+                self.closed = self.groups.pop().unwrap_or_default();
+            }
+            _ => {}
         }
-        return false;
     }
-    !matches!(
-        prev.kind,
-        TokenKind::Ident(_)
+
+    /// Whether a `{` after the tokens `before` opens an object literal rather than a block.
+    fn opens_object(&self, before: &[Token]) -> bool {
+        let Some(prev) = before.last() else {
+            return false;
+        };
+        match &prev.kind {
+            TokenKind::Colon => self.groups.last().is_some_and(|group| group.is_value),
+            TokenKind::Return | TokenKind::Throw => !self.newline,
+            TokenKind::Semicolon
+            | TokenKind::LBrace
+            | TokenKind::RBrace
+            | TokenKind::RParen
+            | TokenKind::RBracket
+            | TokenKind::Arrow
+            | TokenKind::Else
+            | TokenKind::Do
+            | TokenKind::Try
+            | TokenKind::Catch
+            | TokenKind::Finally
+            | TokenKind::Class
+            | TokenKind::Ident(_)
+            | TokenKind::Str(_)
+            | TokenKind::PrivateName(_)
+            | TokenKind::Number(_) => false,
+            _ => !is_member_name(before),
+        }
+    }
+
+    /// Whether a `/` after the tokens `before` starts a regular expression literal.
+    fn can_start_regex(&self, before: &[Token]) -> bool {
+        let Some(prev) = before.last() else {
+            return true;
+        };
+        match prev.kind {
+            TokenKind::RParen | TokenKind::RBrace => !self.closed.is_value,
+            TokenKind::Ident(_)
+            | TokenKind::PrivateName(_)
             | TokenKind::Number(_)
             | TokenKind::Str(_)
-            | TokenKind::TemplateSimple(_)
-            | TokenKind::TemplateEnd(_)
+            | TokenKind::TemplateSimple(..)
+            | TokenKind::TemplateEnd(..)
             | TokenKind::Regex(_, _)
             | TokenKind::RBracket
             | TokenKind::True
@@ -924,8 +981,54 @@ fn can_start_regex(tokens: &[Token]) -> bool {
             | TokenKind::Null
             | TokenKind::Undefined
             | TokenKind::This
+            | TokenKind::Super
+            | TokenKind::Of
+            | TokenKind::Async
             | TokenKind::PlusPlus
-            | TokenKind::MinusMinus
+            | TokenKind::MinusMinus => {
+                // `for (x of /re/...)`: `of` between a binding and a value.
+                matches!(prev.kind, TokenKind::Of)
+                    && before.len() > 1
+                    && matches!(
+                        before[before.len() - 2].kind,
+                        TokenKind::Ident(_) | TokenKind::RBracket | TokenKind::RBrace
+                    )
+            }
+            _ => !is_member_name(before),
+        }
+    }
+
+    fn next_char(&mut self) -> char {
+        let ch = self.src[self.pos..].chars().next().unwrap_or('\0');
+        self.pos += ch.len_utf8();
+        ch
+    }
+}
+
+/// Whether the last token names a property (`a.return`, `a?.in`), whatever keyword it spells.
+fn is_member_name(tokens: &[Token]) -> bool {
+    tokens.len() > 1
+        && matches!(
+            tokens[tokens.len() - 2].kind,
+            TokenKind::Dot | TokenKind::QuestionDot
+        )
+}
+
+/// The raw text of a template piece: as written, with line breaks normalised to `\n`.
+fn template_raw(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// The value of `digits` in `radix`, rounded once the exact value does not fit.
+fn radix_value(digits: &str, radix: u32) -> f64 {
+    u64::from_str_radix(digits, radix).map_or_else(
+        |_| {
+            digits
+                .chars()
+                .filter_map(|c| c.to_digit(radix))
+                .fold(0.0, |acc, d| acc * f64::from(radix) + f64::from(d))
+        },
+        |value| value as f64,
     )
 }
 
@@ -933,8 +1036,9 @@ fn is_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || matches!(b, b'_' | b'$')
 }
 
+/// The caller records it, or keeps the escape as written in a tagged template.
 fn invalid_escape() -> LumenError {
-    record(
+    LumenError::new(
         ErrorTier::Medium,
         Subsystem::Script,
         "SCRIPT_SYNTAX_ERROR",

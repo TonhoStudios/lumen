@@ -2,6 +2,38 @@
 
 use super::*;
 
+/// Which global constructor makes the host objects with each tag.
+const HOST_CLASSES: &[(&str, &str)] = &[
+    ("map", "Map"),
+    ("set", "Set"),
+    ("date", "Date"),
+    ("promise", "Promise"),
+    ("arena_promise", "Promise"),
+    ("url", "URL"),
+    ("url_search_params", "URLSearchParams"),
+    ("script_event", "Event"),
+    ("event", "Event"),
+    ("abort_controller", "AbortController"),
+    ("abort_signal", "AbortSignal"),
+    ("mutation_observer", "MutationObserver"),
+    ("window", "Window"),
+    ("document", "Document"),
+    ("location", "Location"),
+    ("history", "History"),
+    ("navigator", "Navigator"),
+    ("storage", "Storage"),
+    ("classList", "DOMTokenList"),
+    ("relList", "DOMTokenList"),
+    ("style", "CSSStyleDeclaration"),
+    ("dataset", "DOMStringMap"),
+    ("performance", "Performance"),
+    ("canvas2d", "CanvasRenderingContext2D"),
+    ("custom_elements", "CustomElementRegistry"),
+    ("text_encoder", "TextEncoder"),
+    ("text_decoder", "TextDecoder"),
+    ("dom_parser", "DOMParser"),
+];
+
 impl ScriptContext {
     /// Creates an empty sandboxed scripting context initialized with built-in globals (`window`,
     /// `document`, `location`, `history`, `console`, `Math`, `JSON`, `localStorage`,
@@ -39,7 +71,7 @@ impl ScriptContext {
             string_from_code_point: reg_host(HostBuiltin::StringStaticMethod("fromCodePoint")),
             function: reg_host(HostBuiltin::Object),
             object: reg_host(HostBuiltin::Object),
-            event_target: reg_host(HostBuiltin::Object),
+            event_target: reg_host(HostBuiltin::EventTarget),
             element: reg_host(HostBuiltin::Object),
             html_element: reg_host(HostBuiltin::Object),
             node: reg_host(HostBuiltin::Object),
@@ -202,6 +234,10 @@ impl ScriptContext {
             "trimRight",
             "toUpperCase",
             "toLowerCase",
+            "toLocaleUpperCase",
+            "toLocaleLowerCase",
+            "isWellFormed",
+            "toWellFormed",
             "includes",
             "startsWith",
             "endsWith",
@@ -209,6 +245,7 @@ impl ScriptContext {
             "replace",
             "replaceAll",
             "match",
+            "matchAll",
             "search",
             "indexOf",
             "lastIndexOf",
@@ -235,7 +272,7 @@ impl ScriptContext {
             .iter()
             .map(|&name| (name, reg_host(HostBuiltin::DateGetter(name))))
             .collect();
-        let regexp_methods = ["exec", "test", "toString"]
+        let regexp_methods = super::regexp::REGEXP_METHODS
             .into_iter()
             .map(|name| (name, reg_host(HostBuiltin::RegExpMethod(name))))
             .collect();
@@ -248,6 +285,9 @@ impl ScriptContext {
         globals.insert("window".to_string(), make_window_object());
         globals.insert("self".to_string(), make_window_object());
         globals.insert("globalThis".to_string(), make_window_object());
+        globals.insert("NaN".to_string(), ScriptValue::Number(f64::NAN));
+        globals.insert("Infinity".to_string(), ScriptValue::Number(f64::INFINITY));
+        globals.insert("undefined".to_string(), ScriptValue::Undefined);
         globals.insert("top".to_string(), make_window_object());
         globals.insert("parent".to_string(), make_window_object());
         globals.insert("document".to_string(), make_document_object());
@@ -370,6 +410,7 @@ impl ScriptContext {
             reactions: Vec::new(),
             handled: true,
             reported_unhandled: false,
+            locked: false,
         };
         if let ScriptValue::Object(pairs) = &mut navigator {
             let mut container = vec![
@@ -527,23 +568,29 @@ impl ScriptContext {
             ScriptValue::Function(host_fns.cancel_animation_frame),
         );
         globals.insert("fetch".to_string(), ScriptValue::Function(host_fns.fetch));
-        globals.insert(
-            "Error".to_string(),
-            ScriptValue::Function(reg_host(HostBuiltin::Error)),
-        );
-        for err_name in [
-            "TypeError",
-            "RangeError",
-            "SyntaxError",
-            "ReferenceError",
-            "URIError",
-            "EvalError",
-            "DOMException",
-        ] {
-            globals.insert(
-                err_name.to_string(),
-                ScriptValue::Function(reg_host(HostBuiltin::NamedError(err_name))),
-            );
+        let error = reg_host(HostBuiltin::Error);
+        let mut error_constructors = HashMap::from([("Error", error)]);
+        for name in errors::ERROR_NAMES {
+            error_constructors.insert(name, reg_host(HostBuiltin::NamedError(name)));
+        }
+        let error_to_string = ScriptValue::Function(reg_host(HostBuiltin::ErrorToString));
+        let mut error_prototypes = Vec::new();
+        for (&name, &id) in &error_constructors {
+            globals.insert(name.to_string(), ScriptValue::Function(id));
+            host_fn_names.insert(id, name);
+            let shown = if name == "DOMException" {
+                "Error"
+            } else {
+                name
+            };
+            let mut properties = vec![
+                ("name".to_string(), ScriptValue::String(shown.to_string())),
+                ("message".to_string(), ScriptValue::String(String::new())),
+            ];
+            if id == error {
+                properties.push(("toString".to_string(), error_to_string.clone()));
+            }
+            error_prototypes.push((id, properties));
         }
         globals.insert(
             "Image".to_string(),
@@ -665,19 +712,6 @@ impl ScriptContext {
             "Iterator".to_string(),
             ScriptValue::Function(host_fns.iterator),
         );
-        for (name, builtin) in [
-            (generators::RUN_BINDING, HostBuiltin::GeneratorRun),
-            (
-                generators::YIELD_BINDING,
-                HostBuiltin::GeneratorYield(false),
-            ),
-            (
-                generators::YIELD_ALL_BINDING,
-                HostBuiltin::GeneratorYield(true),
-            ),
-        ] {
-            globals.insert(name.to_string(), ScriptValue::Function(reg_host(builtin)));
-        }
         globals.insert(
             "BigInt".to_string(),
             ScriptValue::Function(reg_host(HostBuiltin::BigInt)),
@@ -689,6 +723,13 @@ impl ScriptContext {
                 .map(|name| (name, reg_host(HostBuiltin::HistoryMethod(name))))
                 .collect();
         let initial_href = "local://document/".to_owned();
+        let tag_classes = HOST_CLASSES
+            .iter()
+            .filter_map(|&(tag, name)| match globals.get(name) {
+                Some(ScriptValue::Function(id)) => Some((tag, *id)),
+                _ => None,
+            })
+            .collect();
         Self {
             history_methods,
             limits,
@@ -748,8 +789,8 @@ impl ScriptContext {
             active_super_class: None,
             constructing_classes: Vec::new(),
             pending_new_target: None,
-            generator_buffers: Vec::new(),
-            user_fn_names: HashMap::new(),
+            coroutines: Vec::new(),
+            loop_labels: Vec::new(),
             local_storage: HashMap::new(),
             session_storage: HashMap::new(),
             console_logs: Vec::new(),
@@ -781,7 +822,10 @@ impl ScriptContext {
             attribute_reactions: elements::AttributeReactions::default(),
             pending_definitions: HashMap::new(),
             host_fn_names,
-            fn_prototypes: HashMap::from([(host_fns.node, node_type_constants())]),
+            tag_classes,
+            fn_prototypes: std::iter::once((host_fns.node, node_type_constants()))
+                .chain(error_prototypes)
+                .collect(),
             fn_prototype_objects: HashMap::new(),
             object_prototypes: HashMap::new(),
             fn_prototype_aliases: HashMap::new(),
@@ -795,7 +839,14 @@ impl ScriptContext {
             ]
             .into_iter()
             .chain(interfaces.prototype_parents)
+            .chain(
+                error_constructors
+                    .values()
+                    .filter(|&&id| id != error)
+                    .map(|&id| (id, error)),
+            )
             .collect(),
+            error_constructors,
             node_interfaces: interfaces.node_interfaces,
             active_origins: Vec::new(),
             script_names: Vec::new(),
@@ -805,6 +856,7 @@ impl ScriptContext {
             modules: HashMap::new(),
             import_map: import_map::ImportMap::default(),
             non_enumerable: HashMap::new(),
+            restrictions: HashMap::new(),
             idle_time_remaining: None,
             module_exports_stack: Vec::new(),
             module_live_exports: HashMap::new(),
@@ -852,6 +904,7 @@ impl ScriptContext {
             accessors_defined: false,
             reported_dom_members: dom_support::ReportedDomMembers::default(),
             virtual_time_ms: 0,
+            prelude_loaded: false,
             gc: gc::GcState::default(),
             string_cache: std::cell::RefCell::new(StringIndexCache::default()),
         }

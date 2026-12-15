@@ -9,7 +9,11 @@ use lumen_dom::Document;
 use lumen_error::{record, ErrorTier, Subsystem};
 use lumen_limits::BudgetCounter;
 
-use super::{EvalAbort, EventRuntimeState, ReceiverKey, ScriptContext, ScriptValue};
+use super::property_ops::Written;
+use super::{
+    native_base, CallableFn, EvalAbort, EventRuntimeState, ReceiverKey, ScriptContext, ScriptValue,
+};
+use crate::array::JsArray;
 
 /// The methods `Reflect` offers.
 pub(super) const REFLECT_METHODS: [&str; 13] = [
@@ -35,14 +39,6 @@ fn type_error(message: String) -> EvalAbort {
         "SCRIPT_TYPE_ERROR",
         message,
     ))
-}
-
-/// The elements of an argument list (`Reflect.apply(f, this, list)`).
-fn list_items(value: Option<&ScriptValue>) -> Vec<ScriptValue> {
-    match value {
-        Some(ScriptValue::Array(array)) => array.snapshot(),
-        _ => Vec::new(),
-    }
 }
 
 impl ScriptContext {
@@ -76,16 +72,31 @@ impl ScriptContext {
                         return Ok(element);
                     }
                 }
+                let values = match args.get(1) {
+                    Some(list) => self.array_like_items(doc, list, fuel, depth)?,
+                    None => Vec::new(),
+                };
                 let created = self.construct_function(
                     doc,
                     fn_id,
-                    list_items(args.get(1)),
+                    values,
                     fuel,
                     depth,
                     event_state.as_deref_mut(),
                 )?;
                 // A different `newTarget` gives the object that constructor's prototype.
                 if let Some(ScriptValue::Function(new_target)) = args.get(2) {
+                    let is_class = matches!(
+                        self.functions.get(*new_target),
+                        Some(CallableFn::Class(_) | CallableFn::User { .. })
+                    );
+                    let builtin = match self.functions.get(fn_id) {
+                        Some(CallableFn::Host(builtin)) => Some(*builtin),
+                        _ => None,
+                    };
+                    if is_class && builtin.is_some_and(native_base::holds_contents) {
+                        return Ok(self.instance_with_base(*new_target, created)?);
+                    }
                     if *new_target != fn_id {
                         let prototype = self.read_script_property(
                             doc,
@@ -116,10 +127,14 @@ impl ScriptContext {
                     )));
                 };
                 let this = args.get(1).cloned().unwrap_or(ScriptValue::Undefined);
+                let values = match args.get(2) {
+                    Some(list) => self.array_like_items(doc, list, fuel, depth)?,
+                    None => Vec::new(),
+                };
                 self.call_user_fn_with_this(
                     doc,
                     fn_id,
-                    list_items(args.get(2)),
+                    values,
                     Some(this),
                     fuel,
                     depth,
@@ -137,27 +152,25 @@ impl ScriptContext {
                     event_state,
                 )
             }
-            "has" => Ok(ScriptValue::Bool(self.has_property(doc, &target, &key()))),
+            "has" => self
+                .contains_property(doc, &target, &key(), fuel, depth, event_state)
+                .map(ScriptValue::Bool),
             "set" => {
                 let value = args.get(2).cloned().unwrap_or(ScriptValue::Undefined);
-                Ok(ScriptValue::Bool(self.reflect_set(
-                    doc,
-                    &target,
-                    &key(),
-                    value,
-                )?))
+                let written =
+                    self.write_property(doc, &target, &key(), value, fuel, depth, event_state)?;
+                Ok(ScriptValue::Bool(!matches!(written, Written::Refused)))
             }
             "deleteProperty" => {
-                if let ScriptValue::ObjectRef(id) = target {
-                    let key = key();
-                    if let Some(pairs) = self.plain_objects.get_mut(id) {
-                        pairs.retain(|(name, _)| name != &key);
-                    }
-                }
-                Ok(ScriptValue::Bool(true))
+                let (gone, _) =
+                    self.delete_property(doc, &target, &key(), fuel, depth, event_state)?;
+                Ok(ScriptValue::Bool(gone))
             }
             "ownKeys" => {
-                self.object_static(doc, "getOwnPropertyNames", args, fuel, depth, event_state)
+                let names = self.all_own_names(doc, &target, fuel, depth, event_state)?;
+                let names: Vec<ScriptValue> = names.into_iter().map(ScriptValue::String).collect();
+                self.charge_array_bytes(&names)?;
+                Ok(ScriptValue::Array(JsArray::from(names)))
             }
             "getPrototypeOf" | "getOwnPropertyDescriptor" => {
                 self.object_static(doc, name, args, fuel, depth, event_state)
@@ -166,7 +179,7 @@ impl ScriptContext {
                 self.object_static(doc, name, args, fuel, depth, event_state)?;
                 Ok(ScriptValue::Bool(true))
             }
-            "isExtensible" => Ok(ScriptValue::Bool(true)),
+            "isExtensible" => self.object_static(doc, name, args, fuel, depth, event_state),
             _ => Err(type_error(format!(
                 "Reflect.{name} is not a function {}",
                 self.describe_origin()
@@ -193,30 +206,5 @@ impl ScriptContext {
             event_state,
         )
         .map(|(value, _)| value)
-    }
-
-    /// `Reflect.set` on the kinds of objects scripts can store properties on.
-    fn reflect_set(
-        &mut self,
-        doc: &mut Document,
-        target: &ScriptValue,
-        key: &str,
-        value: ScriptValue,
-    ) -> Result<bool, EvalAbort> {
-        match target {
-            ScriptValue::ObjectRef(id) => self.set_plain_property(*id, key, value)?,
-            ScriptValue::Function(id) => self.set_function_property(*id, key, value)?,
-            ScriptValue::Array(array) => self.set_array_named_property(array, key, value)?,
-            ScriptValue::Element(node) => {
-                crate::dom_api::set_element_property(self, doc, *node, key, value)?;
-            }
-            ScriptValue::Object(pairs) => {
-                if !crate::dom_api::set_host_object_property(self, doc, pairs, key, value)? {
-                    return Ok(false);
-                }
-            }
-            _ => return Ok(false),
-        }
-        Ok(true)
     }
 }

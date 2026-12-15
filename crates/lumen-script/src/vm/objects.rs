@@ -117,6 +117,10 @@ impl ScriptContext {
                 self.charge_array_bytes(&out)?;
                 Ok(ScriptValue::Array(JsArray::from(out)))
             }
+            ScriptValue::ObjectRef(_) if self.is_regexp(value) => {
+                let (source, flags) = self.regexp_parts(value).unwrap_or_default();
+                Ok(self.new_regexp(&source, &flags)?)
+            }
             ScriptValue::ObjectRef(id) => {
                 let entries: Vec<(String, ScriptValue)> = self
                     .plain_objects
@@ -176,7 +180,32 @@ impl ScriptContext {
             return false;
         }
         match object {
-            ScriptValue::ObjectRef(id) => !self.is_non_enumerable(*id, key),
+            ScriptValue::ObjectRef(id) => {
+                !self.is_non_enumerable(*id, key) && !(key == "lastIndex" && self.is_regexp(object))
+            }
+            // Methods written in a `class` body are not enumerable, nor is `constructor`.
+            ScriptValue::Object(pairs) if host_object_tag(pairs) == Some("fn_prototype") => {
+                key != "constructor"
+                    && host_usize_field(pairs, "__lumen_fn_id").is_none_or(|id| {
+                        !matches!(
+                            self.functions.get(id),
+                            Some(CallableFn::Class(def))
+                                if def.methods.iter().any(|(name, _)| name == key)
+                        )
+                    })
+            }
+            ScriptValue::Function(id) => !self
+                .function_getters
+                .get(id)
+                .and_then(|getters| getters.get(key))
+                .is_some_and(|&(_, enumerable, _)| !enumerable),
+            // What `super(message)` stored on an instance of a class that extends `Error`.
+            ScriptValue::Object(pairs)
+                if matches!(key, "message" | "stack" | "cause")
+                    && host_object_tag(pairs) == Some("instance") =>
+            {
+                !self.is_error(object)
+            }
             _ => true,
         }
     }
@@ -371,9 +400,9 @@ impl ScriptContext {
         fuel: &mut BudgetCounter,
         call_depth: usize,
         mut event_state: Option<&mut EventRuntimeState>,
-    ) -> Result<(), EvalAbort> {
+    ) -> Result<bool, EvalAbort> {
         let Some((target, handler)) = self.proxy_target_handler(proxy_val) else {
-            return Ok(());
+            return Ok(true);
         };
         let trap = self.read_script_property(
             doc,
@@ -385,21 +414,29 @@ impl ScriptContext {
         )?;
         if let ScriptValue::Function(fn_id) = trap {
             let prop_val = ScriptValue::String(prop.to_string());
-            self.call_fn_with_this(
-                doc,
-                fn_id,
-                vec![target, prop_val, value, proxy_val.clone()],
-                Some(handler),
-                fuel,
-                call_depth,
-                event_state,
-            )?;
-            return Ok(());
+            let trap_args = vec![target, prop_val, value, proxy_val.clone()];
+            return self
+                .call_fn_with_this(
+                    doc,
+                    fn_id,
+                    trap_args,
+                    Some(handler),
+                    fuel,
+                    call_depth,
+                    event_state,
+                )
+                .map(|accepted| accepted.is_truthy());
         }
-        if let ScriptValue::ObjectRef(id) = target {
-            self.set_plain_property(id, prop, value)?;
-        }
-        Ok(())
+        Ok(
+            match self.write_property(doc, &target, prop, value, fuel, call_depth, event_state)? {
+                property_ops::Written::Done => true,
+                property_ops::Written::Refused => false,
+                property_ops::Written::Replaced(updated) => {
+                    self.replace_proxy_target(proxy_val, Some(updated));
+                    true
+                }
+            },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -425,6 +462,31 @@ impl ScriptContext {
                 Some(false) => self.mark_non_enumerable(id, key),
                 None if !existed => self.mark_non_enumerable(id, key),
                 None => {}
+            }
+            let given = |name: &str| {
+                self.object_properties(descriptor)
+                    .and_then(|pairs| pairs.iter().find(|(k, _)| k == name))
+                    .map(|(_, v)| v.is_truthy())
+            };
+            // Accessors have no `writable`: whether a write works depends on the setter.
+            let accessor = given("get").is_some() || given("set").is_some();
+            let writable = accessor || given("writable").unwrap_or(existed);
+            let configurable = given("configurable").unwrap_or(existed);
+            let kept = existed && given("writable").is_none() && given("configurable").is_none();
+            let unrestricted = writable && configurable && !self.restrictions.contains_key(&id);
+            if !kept && !unrestricted {
+                self.alloc_heap(key.len().saturating_add(32))?;
+                let limits = self.restrictions.entry(id).or_default();
+                for (allowed, names) in [
+                    (writable, &mut limits.read_only),
+                    (configurable, &mut limits.permanent),
+                ] {
+                    if allowed {
+                        names.remove(key);
+                    } else {
+                        names.insert(key.to_owned());
+                    }
+                }
             }
         }
         let maybe_value = self
@@ -500,6 +562,9 @@ impl ScriptContext {
                 }
             }
             None
+        } else if self.own_value(target, key).is_none() {
+            // A descriptor without a value still creates the property.
+            Some(ScriptValue::Undefined)
         } else {
             None
         };
@@ -540,19 +605,109 @@ impl ScriptContext {
         Ok(())
     }
 
+    /// The own enumerable properties that `{...value}`, `{a, ...rest} = value` and
+    /// `Object.assign` copy, without those named in `skip`. Getters run, as a copy holds
+    /// what a read gives.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn copied_properties(
+        &mut self,
+        doc: &mut Document,
+        value: &ScriptValue,
+        skip: &[String],
+        fuel: &mut BudgetCounter,
+        depth: usize,
+        mut event: Option<&mut EventRuntimeState>,
+    ) -> Result<Vec<(String, ScriptValue)>, EvalAbort> {
+        if self.proxy_id(value).is_some() {
+            let mut out = Vec::new();
+            for key in self.proxy_own_keys(doc, value, fuel, depth, event.as_deref_mut())? {
+                if skip.contains(&key) {
+                    continue;
+                }
+                self.step_fuel(fuel)?;
+                let read = self.proxy_get(doc, value, &key, fuel, depth, event.as_deref_mut())?;
+                out.push((key, read));
+            }
+            return Ok(out);
+        }
+        let mut pairs = match value {
+            ScriptValue::Function(_) => self
+                .own_property_entries(value)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(key, _)| self.is_enumerable_own(value, key))
+                .collect(),
+            _ => self.extract_object_spread_pairs(value),
+        };
+        pairs.retain(|(key, _)| !skip.contains(key));
+        if self.accessors_defined {
+            for (_, slot) in &mut pairs {
+                if accessors::accessor_parts(slot).is_some() {
+                    self.step_fuel(fuel)?;
+                    let held = std::mem::replace(slot, ScriptValue::Undefined);
+                    *slot = self.resolve_accessor_read(
+                        doc,
+                        value,
+                        held,
+                        fuel,
+                        depth,
+                        event.as_deref_mut(),
+                    )?;
+                }
+            }
+        }
+        Ok(pairs)
+    }
+
+    /// The own enumerable string keys of any value (`Object.keys`), in order.
+    pub(super) fn own_enumerable_keys(&self, value: &ScriptValue) -> Vec<String> {
+        match value {
+            ScriptValue::Array(items) => {
+                let mut keys: Vec<String> = items
+                    .items()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, value)| !value.is_array_hole())
+                    .map(|(i, _)| i.to_string())
+                    .collect();
+                keys.extend(
+                    items
+                        .named_keys()
+                        .into_iter()
+                        .filter(|key| !key.starts_with("@@")),
+                );
+                keys
+            }
+            ScriptValue::String(s) => (0..s.chars().count()).map(|i| i.to_string()).collect(),
+            ScriptValue::Object(_)
+            | ScriptValue::ObjectRef(_)
+            | ScriptValue::Function(_)
+            | ScriptValue::Element(_) => self
+                .own_property_entries(value)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(k, _)| k)
+                .filter(|k| self.is_enumerable_own(value, k))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     pub(super) fn extract_object_spread_pairs(
         &self,
         val: &ScriptValue,
     ) -> Vec<(String, ScriptValue)> {
         match val {
             ScriptValue::ObjectRef(id) => self
-                .plain_objects
-                .get(*id)
+                .own_property_entries(val)
+                .unwrap_or_default()
                 .into_iter()
-                .flatten()
-                .filter(|(key, _)| !crate::object::is_hidden_key(key))
                 .filter(|(key, _)| !self.is_non_enumerable(*id, key))
-                .cloned()
+                .collect(),
+            ScriptValue::String(text) => text
+                .chars()
+                .enumerate()
+                .map(|(i, c)| (i.to_string(), ScriptValue::String(c.to_string())))
                 .collect(),
             ScriptValue::Object(pairs) => {
                 if host_object_tag(pairs) == Some("instance") {

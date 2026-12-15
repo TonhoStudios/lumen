@@ -53,6 +53,21 @@ impl ScriptContext {
         }
     }
 
+    /// An iterator object over `items`.
+    pub(crate) fn iterator_over(&mut self, items: Vec<ScriptValue>) -> ScriptValue {
+        let id = self.iterator_new(items);
+        ScriptValue::Object(vec![
+            (
+                "__lumen_kind".to_string(),
+                ScriptValue::String("iterator".to_string()),
+            ),
+            (
+                "__lumen_iter_id".to_string(),
+                ScriptValue::Number(id as f64),
+            ),
+        ])
+    }
+
     pub(crate) fn iterator_new(&mut self, items: Vec<ScriptValue>) -> usize {
         self.iterators.push((items, 0));
         self.iterators.len() - 1
@@ -150,56 +165,43 @@ impl ScriptContext {
         self.sets.get(set_id).cloned().unwrap_or_default()
     }
 
+    /// A new `Map` of the `[key, value]` entries `items`.
     pub(super) fn construct_map(
         &mut self,
-        args: &[ScriptValue],
+        items: Vec<ScriptValue>,
     ) -> Result<ScriptValue, LumenError> {
         self.alloc_heap(48)?;
         let map_id = self.maps.len();
         self.maps.push(Vec::new());
-        if let Some(init) = args.first() {
-            if !matches!(init, ScriptValue::Undefined | ScriptValue::Null) {
-                let items = self.extract_iterable_items(init)?;
-                for item in items {
-                    let ScriptValue::Array(pair) = item else {
-                        return Err(record(
-                            ErrorTier::Medium,
-                            Subsystem::Script,
-                            "SCRIPT_TYPE_ERROR",
-                            "Map iterable entry must be a [key, value] array",
-                        ));
-                    };
-                    let k = pair
-                        .items()
-                        .first()
-                        .cloned()
-                        .unwrap_or(ScriptValue::Undefined);
-                    let v = pair
-                        .items()
-                        .get(1)
-                        .cloned()
-                        .unwrap_or(ScriptValue::Undefined);
-                    self.map_set(map_id, k, v)?;
-                }
-            }
+        for item in items {
+            let ScriptValue::Array(pair) = item else {
+                return Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_TYPE_ERROR",
+                    "Map iterable entry must be a [key, value] array",
+                ));
+            };
+            let entry = |index: usize| {
+                pair.items()
+                    .get(index)
+                    .map_or(ScriptValue::Undefined, |v| v.array_item_value().clone())
+            };
+            self.map_set(map_id, entry(0), entry(1))?;
         }
         Ok(make_map_object(map_id))
     }
 
+    /// A new `Set` of `items`.
     pub(super) fn construct_set(
         &mut self,
-        args: &[ScriptValue],
+        items: Vec<ScriptValue>,
     ) -> Result<ScriptValue, LumenError> {
         self.alloc_heap(48)?;
         let set_id = self.sets.len();
         self.sets.push(Vec::new());
-        if let Some(init) = args.first() {
-            if !matches!(init, ScriptValue::Undefined | ScriptValue::Null) {
-                let items = self.extract_iterable_items(init)?;
-                for item in items {
-                    self.set_add(set_id, item)?;
-                }
-            }
+        for item in items {
+            self.set_add(set_id, item)?;
         }
         Ok(make_set_object(set_id))
     }

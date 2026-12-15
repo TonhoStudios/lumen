@@ -106,16 +106,8 @@ pub(super) fn call_global_builtin(
         "javaEnabled" | "vibrate" => Ok(Some(ScriptValue::Bool(false))),
         "getGamepads" => Ok(Some(ScriptValue::Array(JsArray::from(Vec::new())))),
         "serviceWorker.register" => {
-            let error = ScriptValue::Object(vec![
-                (
-                    "name".to_string(),
-                    ScriptValue::String("NotSupportedError".to_string()),
-                ),
-                (
-                    "message".to_string(),
-                    ScriptValue::String("Service workers are not supported".to_string()),
-                ),
-            ]);
+            let error =
+                ctx.error_value("NotSupportedError", "Service workers are not supported")?;
             let pid = ctx.alloc_promise(PromiseStatus::Rejected(error))?;
             Ok(Some(make_arena_promise_object(pid)))
         }
@@ -160,40 +152,12 @@ pub(super) fn make_date_object(ms: f64) -> ScriptValue {
             "__lumen_kind".to_string(),
             ScriptValue::String("date".to_string()),
         ),
-        ("__lumen_epoch_ms".to_string(), ScriptValue::Number(ms)),
-    ])
-}
-
-pub(super) fn make_regexp_object(pattern: String, flags: String) -> ScriptValue {
-    let global = flags.contains('g');
-    let ignore_case = flags.contains('i');
-    let multiline = flags.contains('m');
-    ScriptValue::Object(vec![
+        // Shared by every reference to the date, so setters are seen by all of them.
         (
-            "__lumen_kind".to_string(),
-            ScriptValue::String("regexp".to_string()),
+            "__lumen_epoch_ms".to_string(),
+            ScriptValue::Array(JsArray::from(vec![ScriptValue::Number(ms)])),
         ),
-        ("source".to_string(), ScriptValue::String(pattern)),
-        ("flags".to_string(), ScriptValue::String(flags)),
-        ("global".to_string(), ScriptValue::Bool(global)),
-        ("ignoreCase".to_string(), ScriptValue::Bool(ignore_case)),
-        ("multiline".to_string(), ScriptValue::Bool(multiline)),
-        ("lastIndex".to_string(), ScriptValue::Number(0.0)),
     ])
-}
-
-pub(super) fn extract_regexp_parts(pairs: &[(String, ScriptValue)]) -> (String, String) {
-    let pat = pairs
-        .iter()
-        .find(|(k, _)| k == "source")
-        .map(|(_, v)| v.to_js_string())
-        .unwrap_or_default();
-    let flags = pairs
-        .iter()
-        .find(|(k, _)| k == "flags")
-        .map(|(_, v)| v.to_js_string())
-        .unwrap_or_default();
-    (pat, flags)
 }
 
 /// Whether `dispatchEvent` on this host object reaches the listeners `window` and the live

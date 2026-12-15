@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use lumen_error::{record, ErrorTier, Subsystem};
 
 use super::{
-    catchable_error_value, format_js_exception, BudgetCounter, Document, EvalAbort, NodeId,
+    catchable_error_name, format_js_exception, BudgetCounter, Document, EvalAbort, NodeId,
     ReceiverKey, ScriptContext, ScriptValue,
 };
 
@@ -398,7 +398,7 @@ impl ScriptContext {
         let exception = match result {
             Ok(_) => return Ok(true),
             Err(EvalAbort::JsThrow(value)) => format_js_exception(self, &value),
-            Err(EvalAbort::Lumen(err)) if catchable_error_value(&err).is_some() => err.message,
+            Err(EvalAbort::Lumen(err)) if catchable_error_name(&err).is_some() => err.message,
             Err(abort) => return Err(abort),
         };
         let tag = doc.tag_name(node).unwrap_or("element").to_string();

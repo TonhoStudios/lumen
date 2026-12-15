@@ -15,7 +15,57 @@ impl ScriptContext {
         }
     }
 
+    /// Gives a script about to run the number its functions are located by in messages. With
+    /// `LUMEN_DUMP_SCRIPTS` set to a directory, its text is also saved there, so the byte
+    /// offsets of an error can be looked up in the code that really ran.
+    pub(super) fn register_script(&mut self, name: String, source: &str) -> u32 {
+        let number = self.script_names.len();
+        if let Some(directory) = std::env::var_os("LUMEN_DUMP_SCRIPTS") {
+            let label: String = name
+                .chars()
+                .rev()
+                .take(80)
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let path = std::path::Path::new(&directory).join(format!("{number:04}-{label}.js"));
+            let saved =
+                std::fs::create_dir_all(&directory).and_then(|()| std::fs::write(path, source));
+            if let Err(err) = saved {
+                let _logged = record(
+                    ErrorTier::Low,
+                    Subsystem::Script,
+                    "SCRIPT_DUMP_FAILED",
+                    format!("could not save script #{}: {err}", number + 1),
+                );
+            }
+        }
+        self.script_names.push(name);
+        u32::try_from(number).unwrap_or(u32::MAX)
+    }
+
+    /// The replacement for a script named by its URL when `LUMEN_SCRIPT_OVERRIDES` names a
+    /// directory that holds a file with the URL's last path segment. Lets a developer add
+    /// logging to a page's own code while looking for an error.
+    pub(super) fn script_override(name: &str) -> Option<String> {
+        let directory = std::env::var_os("LUMEN_SCRIPT_OVERRIDES").filter(|v| !v.is_empty())?;
+        let path = name.split(['?', '#']).next().unwrap_or_default();
+        let file = path.rsplit('/').next().filter(|file| {
+            !file.is_empty()
+                && !file.starts_with('.')
+                && file
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        })?;
+        std::fs::read_to_string(std::path::Path::new(&directory).join(file)).ok()
+    }
+
     pub(super) fn script_name(&self, script: u32) -> &str {
+        if script == prelude::PRELUDE_SCRIPT {
+            return "the built-in library";
+        }
         self.script_names
             .get(script as usize)
             .map_or("its script", String::as_str)

@@ -69,13 +69,7 @@ impl ScriptContext {
                     "MEDIA_NOT_SUPPORTED",
                     message,
                 );
-                let error = self.alloc_plain_object(vec![
-                    (
-                        "name".into(),
-                        ScriptValue::String("NotSupportedError".into()),
-                    ),
-                    ("message".into(), ScriptValue::String(failure.message)),
-                ])?;
+                let error = self.error_value("NotSupportedError", &failure.message)?;
                 let pid = self.alloc_promise(PromiseStatus::Rejected(error))?;
                 make_arena_promise_object(pid)
             }

@@ -165,7 +165,8 @@ impl ScriptContext {
                     .get(1)
                     .map_or(0usize, |v| v.to_number().max(0.0).trunc() as usize);
                 if let Some(src) = args.first() {
-                    let src_items = self.extract_iterable_items(src)?;
+                    let src_items =
+                        self.iterable_values(doc, src, fuel, call_depth, event_state)?;
                     let mut items = array.items();
                     for (i, v) in src_items.into_iter().enumerate() {
                         if let Some(slot) = items.get_mut(offset.saturating_add(i)) {
@@ -202,10 +203,14 @@ impl ScriptContext {
             }
             "includes" => {
                 let target = args.first().cloned().unwrap_or(ScriptValue::Undefined);
-                let found = array
-                    .items()
-                    .iter()
-                    .any(|item| strict_eq(item.array_item_value(), &target));
+                let found = array.items().iter().any(|item| {
+                    let item = item.array_item_value();
+                    let both_nan = |a: &ScriptValue, b: &ScriptValue| {
+                        matches!((a, b), (ScriptValue::Number(a), ScriptValue::Number(b))
+                                if a.is_nan() && b.is_nan())
+                    };
+                    strict_eq(item, &target) || both_nan(item, &target)
+                });
                 Ok((ScriptValue::Bool(found), None))
             }
             "hasOwnProperty" => {
@@ -290,19 +295,12 @@ impl ScriptContext {
                 Ok((ScriptValue::Array(out.into()), None))
             }
             "flat" => {
+                let depth = args
+                    .first()
+                    .filter(|value| !matches!(value, ScriptValue::Undefined))
+                    .map_or(1.0, ScriptValue::to_number);
                 let mut out = Vec::new();
-                for item in array.snapshot() {
-                    match item {
-                        ScriptValue::Array(inner) => out.extend(
-                            inner
-                                .snapshot()
-                                .into_iter()
-                                .filter(|value| !value.is_array_hole()),
-                        ),
-                        ScriptValue::ArrayHole => {}
-                        other => out.push(other),
-                    }
-                }
+                flatten_into(&array, depth, self.limits.max_json_depth, &mut out);
                 self.charge_array_bytes(&out)?;
                 Ok((ScriptValue::Array(out.into()), None))
             }
@@ -695,5 +693,18 @@ impl ScriptContext {
         values.extend(std::iter::repeat_n(ScriptValue::Undefined, undefined));
         values.extend(std::iter::repeat_n(ScriptValue::ArrayHole, holes));
         Ok(values)
+    }
+}
+
+/// `array.flat(depth)`. `nesting` bounds `flat(Infinity)` on arrays that contain themselves.
+fn flatten_into(array: &JsArray, depth: f64, nesting: usize, out: &mut Vec<ScriptValue>) {
+    for item in array.snapshot() {
+        match item {
+            ScriptValue::Array(inner) if depth >= 1.0 && nesting > 0 => {
+                flatten_into(&inner, depth - 1.0, nesting - 1, out);
+            }
+            ScriptValue::ArrayHole => {}
+            other => out.push(other),
+        }
     }
 }

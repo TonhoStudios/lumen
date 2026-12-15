@@ -15,7 +15,7 @@ use lumen_limits::{check_limit, BudgetCounter, LimitKind, LimitViolation, Resour
 
 use crate::ast::{
     AccessorKey, ArrayItem, ArrayPatternElem, AssignOp, AssignTarget, BinaryOp, BindingPattern,
-    CallArg, ClassInitializers, ClassMethod, ClassMethodKind, ExportSpecifier, Expr,
+    CallArg, ClassInitializers, ClassMethod, ClassMethodKind, ExportSpecifier, Expr, FnNode,
     ImportSpecifier, LogicalOp, ObjectPatternProp, ObjectProp, Stmt, UnaryOp, UpdateOp,
 };
 use crate::dom_api::{
@@ -26,17 +26,14 @@ use crate::dom_api::{
     make_arena_promise_object, make_console_object, make_document_object, make_event_object,
     make_fetch_response_object, make_history_object, make_instance_object, make_json_object,
     make_location_object, make_map_object, make_math_object, make_mutation_observer_object,
-    make_rejected_promise, make_script_event_object, make_set_object, make_settled_promise,
-    make_storage_object, make_window_object, parse_absolute_url, serialize_query_entries,
-    set_element_property, set_host_object_property, MutationKind, MutationObserverOptions,
-    MutationObserverState, ObservedTarget, ParsedUrl, QueuedMutationRecord, SearchParamsState,
-    UrlState, CONSOLE_METHODS, MATH_METHODS,
+    make_rejected_promise, make_set_object, make_settled_promise, make_storage_object,
+    make_window_object, parse_absolute_url, serialize_query_entries, set_element_property,
+    set_host_object_property, MutationKind, MutationObserverOptions, MutationObserverState,
+    ObservedTarget, ParsedUrl, QueuedMutationRecord, SearchParamsState, UrlState, CONSOLE_METHODS,
+    MATH_METHODS,
 };
 use crate::lexer::tokenize;
 use crate::parser::parse_program;
-use crate::regex_lite::{
-    regex_find_chars, regex_match_all, regex_split, regex_test, DEFAULT_REGEX_STEPS,
-};
 
 /// Supported DOM event categories for scripted dispatch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,15 +138,16 @@ impl ScriptValue {
             Self::String(s) => crate::numconv::string_to_number(s),
             Self::Object(pairs) => {
                 if host_object_tag(pairs) == Some("date") {
-                    pairs
-                        .iter()
-                        .find(|(k, _)| k == "__lumen_epoch_ms")
-                        .map_or(f64::NAN, |(_, v)| v.to_number())
+                    date_epoch(pairs).map_or(f64::NAN, |epoch| {
+                        epoch.items().first().map_or(f64::NAN, Self::to_number)
+                    })
                 } else {
                     f64::NAN
                 }
             }
-            Self::Element(_) | Self::Array(_) | Self::ObjectRef(_) | Self::Function(_) => f64::NAN,
+            // `[]` is 0 and `[5]` is 5: an array converts through its text.
+            Self::Array(_) => crate::numconv::string_to_number(&self.to_js_string()),
+            Self::Element(_) | Self::ObjectRef(_) | Self::Function(_) => f64::NAN,
         }
     }
 
@@ -200,10 +198,22 @@ impl ScriptValue {
             | Self::ObjectRef(_) => "object",
             Self::Bool(_) => "boolean",
             Self::Number(_) => "number",
+            Self::String(text) if crate::symbols::is_symbol(text) => "symbol",
             Self::String(_) => "string",
             Self::Function(_) => "function",
         }
     }
+}
+
+/// The cell that holds the time of a date object.
+pub(crate) fn date_epoch(pairs: &[(String, ScriptValue)]) -> Option<&JsArray> {
+    pairs
+        .iter()
+        .find(|(key, _)| key == "__lumen_epoch_ms")
+        .and_then(|(_, value)| match value {
+            ScriptValue::Array(cell) => Some(cell),
+            _ => None,
+        })
 }
 
 /// Request payload passed to a host-supplied live `fetch()` resolver.
@@ -279,12 +289,17 @@ enum PromiseStatus {
     Rejected(ScriptValue),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 struct PromiseReaction {
     on_fulfilled: Option<usize>,
     on_rejected: Option<usize>,
     on_finally: Option<usize>,
     child_promise_id: usize,
+    /// The coroutine that awaits the promise; the other fields are unused then.
+    coroutine: Option<usize>,
+    /// The `then` method of the settled value, an object the child promise takes its state
+    /// from.
+    then_method: Option<usize>,
 }
 
 /// State shared by the settle callbacks of one `Promise.all`-style combinator call.
@@ -318,6 +333,9 @@ struct PromiseEntry {
     reactions: Vec<PromiseReaction>,
     handled: bool,
     reported_unhandled: bool,
+    /// Resolved with another promise or thenable, so later calls of its resolving functions do
+    /// nothing.
+    locked: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -405,6 +423,7 @@ enum HostBuiltin {
     RegExp,
     Number,
     Object,
+    EventTarget,
     Array,
     Symbol,
     Map,
@@ -442,10 +461,8 @@ enum HostBuiltin {
     PortDeliver,
     /// `XMLHttpRequest` members (see `vm::xhr`).
     Xhr(xhr::XhrMethod),
-    /// `__lumen_generator(body)`: runs a generator's body (see `vm::generators`).
-    GeneratorRun,
-    /// `__lumen_yield(value)` and, with `true`, `__lumen_yield_all(iterable)`.
-    GeneratorYield(bool),
+    /// `Error.prototype.toString`.
+    ErrorToString,
     CryptoRandomUuid,
     BigInt,
     ObjHasOwnProperty,
@@ -475,10 +492,8 @@ struct ClassDef {
 #[derive(Debug, Clone)]
 enum CallableFn {
     User {
-        params: Vec<String>,
-        body: Arc<[Stmt]>,
+        node: Arc<FnNode>,
         captured: Vec<Scope>,
-        is_async: bool,
         super_class: Option<usize>,
         /// Where the body starts (script and byte offset), for error messages.
         origin: CodeOrigin,
@@ -551,6 +566,9 @@ pub(crate) struct HostFnIds {
 pub(crate) struct InstanceState {
     pub(crate) class_fn_id: usize,
     pub(crate) fields: Vec<(String, ScriptValue)>,
+    /// The built-in object an instance of a class that extends `Map`, `Array`, `Promise`...
+    /// keeps its contents in.
+    pub(crate) base: Option<ScriptValue>,
 }
 
 #[derive(Debug, Clone)]
@@ -567,9 +585,13 @@ pub(crate) struct ScriptEventState {
     pub(crate) cancelable: bool,
     pub(crate) detail: Option<ScriptValue>,
     pub(crate) target: Option<NodeId>,
+    /// The target when it is an object that is not a node.
+    pub(crate) target_object: Option<ScriptValue>,
     pub(crate) current_target: Option<NodeId>,
     pub(crate) default_prevented: bool,
     pub(crate) propagation_stopped: bool,
+    /// `stopImmediatePropagation()`: no other listener runs, even of the same target.
+    pub(crate) immediately_stopped: bool,
     /// Properties a script stored on the event (ShadyDOM keeps `__target` and the path here).
     pub(crate) expandos: Vec<(String, ScriptValue)>,
 }
@@ -680,11 +702,12 @@ pub struct ScriptContext {
     constructing_classes: Vec<usize>,
     /// Constructor that the next function frame runs for, read there as `new.target`.
     pending_new_target: Option<usize>,
-    /// Values yielded by the generator bodies running now, innermost last.
-    generator_buffers: Vec<Vec<ScriptValue>>,
-    /// Declared names of script functions (`function f() {}`, `var g = function h() {}`),
-    /// for `Function.prototype.name`.
-    user_fn_names: HashMap<usize, Arc<str>>,
+    /// Calls of generators and async functions.
+    coroutines: Vec<coroutines::CoroutineSlot>,
+    /// The error constructors by name.
+    error_constructors: HashMap<&'static str, usize>,
+    /// The labels written before the loop about to start.
+    loop_labels: Vec<String>,
     local_storage: HashMap<String, Vec<(String, String)>>,
     session_storage: HashMap<String, Vec<(String, String)>>,
     console_logs: Vec<String>,
@@ -731,6 +754,8 @@ pub struct ScriptContext {
     pending_definitions: HashMap<String, usize>,
     /// Global names of the host constructors (`HTMLElement.name`).
     host_fn_names: HashMap<usize, &'static str>,
+    /// The constructor of each kind of host object, by the tag the objects carry.
+    tag_classes: HashMap<&'static str, usize>,
     fn_prototypes: HashMap<usize, ObjectProperties>,
     /// Live `ObjectRef` prototypes assigned via `F.prototype = obj`.
     fn_prototype_objects: HashMap<usize, usize>,
@@ -763,6 +788,8 @@ pub struct ScriptContext {
     /// Keys of plain objects defined non-enumerable (`Object.defineProperty` without
     /// `enumerable: true`), keyed by object id.
     non_enumerable: HashMap<usize, std::collections::HashSet<String>>,
+    /// What `Object.freeze`, `Object.defineProperty` and the like forbid, by object id.
+    restrictions: HashMap<usize, property_ops::Restrictions>,
     /// The shared `timeRemaining` function of idle deadlines, made on first use.
     idle_time_remaining: Option<usize>,
     /// Stack of active module namespace `plain_objects` IDs for `export` statements.
@@ -792,6 +819,8 @@ pub struct ScriptContext {
     /// Standard DOM members already logged as missing: see `vm::dom_support`.
     reported_dom_members: dom_support::ReportedDomMembers,
     virtual_time_ms: u64,
+    /// Whether the built-in JavaScript library has run: see `vm::prelude`.
+    prelude_loaded: bool,
     /// When the next garbage collection runs.
     gc: gc::GcState,
     /// Small LRU/ring cache of char lengths and UTF-8 checkpoints for large strings.
@@ -821,10 +850,12 @@ enum ReceiverLocation<'a> {
 
 mod accessors;
 mod array_methods;
+mod assignment;
 mod bindings;
 mod builtin_methods;
 mod calls;
 mod classes;
+mod coercion;
 mod collections;
 mod diagnostics;
 mod dom_support;
@@ -852,8 +883,9 @@ mod objects;
 mod operators;
 mod primitive_methods;
 mod promises;
+mod property_ops;
 mod prototypes;
-mod regexp_exec;
+mod regexp;
 mod scripts;
 mod setup;
 mod statics;
@@ -862,15 +894,19 @@ mod string_index;
 mod timers;
 mod urls;
 pub use gc::GcStats;
-pub(crate) mod generators;
+mod coroutines;
 mod import_map;
 mod inserted_scripts;
 mod interfaces;
 mod intl;
 mod intl_text;
 mod iteration;
+mod json;
 pub(crate) mod media;
 mod message_channel;
+mod native_base;
+mod object_events;
+mod prelude;
 mod random;
 mod readiness;
 mod reflect;
@@ -880,20 +916,21 @@ mod string_replace;
 pub(crate) mod tree_walker;
 mod xhr;
 
+use self::coercion::Hint;
 use self::encoding::{
     decode_base64_bounded, decode_fetch_data_url, encode_base64, percent_decode_uri,
     percent_encode_uri,
 };
 use self::errors::{
-    abort_to_lumen_error, aggregate_error, catchable_error_value, describe_expr,
-    enrich_error_line_col, format_js_exception, json_error_to_abort, not_supported_error,
-    nullish_kind, truncate_chars, uncaught_throw_error, CodeOrigin,
+    abort_to_lumen_error, catchable_error_name, describe_expr, enrich_error_line_col,
+    format_js_exception, not_supported_error, nullish_kind, truncate_chars, uncaught_throw_error,
+    CodeOrigin,
 };
 use self::globals::{
     call_global_builtin, css_supports, current_epoch_ms, dispatches_at_document_root,
-    extract_regexp_parts, make_custom_elements_object, make_date_object, make_fn_prototype_object,
-    make_navigator_object, make_node_filter_object, make_performance_object, make_regexp_object,
-    node_type_constants, MAX_CUSTOM_ELEMENT_DEFINITIONS,
+    make_custom_elements_object, make_date_object, make_fn_prototype_object, make_navigator_object,
+    make_node_filter_object, make_performance_object, node_type_constants,
+    MAX_CUSTOM_ELEMENT_DEFINITIONS,
 };
 use self::heap::{array_heap_bytes, estimate_value_bytes};
 use self::natives::{COLLECTION_METHODS, THIS_METHODS};

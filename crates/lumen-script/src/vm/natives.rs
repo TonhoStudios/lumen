@@ -133,6 +133,15 @@ impl ScriptContext {
             .map(ScriptValue::Function)
     }
 
+    /// `next`, `return` or `throw` of an iterator or generator as a function value.
+    pub(crate) fn iterator_method(&self, name: &str) -> Option<ScriptValue> {
+        self.this_methods
+            .get(name)
+            .filter(|_| matches!(name, "next" | "return" | "throw"))
+            .copied()
+            .map(ScriptValue::Function)
+    }
+
     pub(crate) fn history_method(&self, name: &str) -> Option<ScriptValue> {
         self.history_methods
             .iter()
@@ -151,6 +160,9 @@ pub(super) const THIS_METHODS: &[&str] = &[
     "getEntriesByType",
     "clearMarks",
     "clearMeasures",
+    "next",
+    "return",
+    "throw",
     "then",
     "catch",
     "finally",

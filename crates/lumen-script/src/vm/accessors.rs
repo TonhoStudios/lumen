@@ -151,11 +151,13 @@ impl ScriptContext {
         value: &ScriptValue,
     ) -> Option<Vec<(String, ScriptValue)>> {
         let visible = |pairs: &[(String, ScriptValue)]| -> Vec<(String, ScriptValue)> {
-            pairs
+            let mut out: Vec<(String, ScriptValue)> = pairs
                 .iter()
                 .filter(|(k, _)| !crate::object::is_hidden_key(k))
                 .cloned()
-                .collect()
+                .collect();
+            super::property_ops::sort_index_keys(&mut out);
+            out
         };
         match value {
             ScriptValue::ObjectRef(id) => self.plain_objects.get(*id).map(|p| visible(p)),
@@ -211,16 +213,31 @@ impl ScriptContext {
     /// `Object.getOwnPropertyDescriptor` for an own property, or `None` when there is none.
     pub(super) fn own_property_descriptor(
         &mut self,
+        doc: &Document,
         object: &ScriptValue,
         key: &str,
     ) -> Result<Option<ScriptValue>, LumenError> {
-        let Some(value) = self
-            .own_property_entries(object)
-            .and_then(|entries| entries.into_iter().find(|(k, _)| k == key))
-            .map(|(_, v)| v)
-        else {
+        let Some(value) = self.own_value(object, key) else {
+            if matches!(object, ScriptValue::Function(_))
+                && matches!(key, "prototype" | "name" | "length")
+            {
+                let own = key == "prototype";
+                let value = self.get_member_value(doc, object, key)?;
+                return self
+                    .alloc_plain_object(vec![
+                        ("value".to_string(), value),
+                        ("writable".to_string(), ScriptValue::Bool(own)),
+                        ("enumerable".to_string(), ScriptValue::Bool(false)),
+                        ("configurable".to_string(), ScriptValue::Bool(!own)),
+                    ])
+                    .map(Some);
+            }
             return self.native_method_descriptor(object, key);
         };
+        let is_length =
+            key == "length" && matches!(object, ScriptValue::Array(_) | ScriptValue::String(_));
+        let enumerable = !is_length && self.is_enumerable_own(object, key);
+        let (writable, configurable) = self.property_attributes(object, key);
         let descriptor = match accessor_parts(&value) {
             Some((getter, setter)) => {
                 let slot =
@@ -228,15 +245,15 @@ impl ScriptContext {
                 vec![
                     ("get".to_string(), slot(getter)),
                     ("set".to_string(), slot(setter)),
-                    ("enumerable".to_string(), ScriptValue::Bool(true)),
-                    ("configurable".to_string(), ScriptValue::Bool(true)),
+                    ("enumerable".to_string(), ScriptValue::Bool(enumerable)),
+                    ("configurable".to_string(), ScriptValue::Bool(configurable)),
                 ]
             }
             None => vec![
                 ("value".to_string(), value),
-                ("writable".to_string(), ScriptValue::Bool(true)),
-                ("enumerable".to_string(), ScriptValue::Bool(true)),
-                ("configurable".to_string(), ScriptValue::Bool(true)),
+                ("writable".to_string(), ScriptValue::Bool(writable)),
+                ("enumerable".to_string(), ScriptValue::Bool(enumerable)),
+                ("configurable".to_string(), ScriptValue::Bool(configurable)),
             ],
         };
         self.alloc_plain_object(descriptor).map(Some)
@@ -455,86 +472,5 @@ impl ScriptContext {
             entries.push((key.to_string(), value));
         }
         Ok(())
-    }
-}
-
-/// Deepest nesting `json_ready` rewrites; deeper values are left as they are.
-const JSON_ACCESSOR_DEPTH: usize = 64;
-
-impl ScriptContext {
-    /// A copy of `value` in which every accessor of a plain object holds its getter's result,
-    /// so `JSON.stringify` serializes what a read would return. Values without accessors are
-    /// returned unchanged, keeping their identity.
-    pub(super) fn json_ready(
-        &mut self,
-        doc: &mut Document,
-        value: &ScriptValue,
-        fuel: &mut BudgetCounter,
-        depth: usize,
-        nesting: usize,
-    ) -> Result<ScriptValue, EvalAbort> {
-        if !self.accessors_defined || nesting > JSON_ACCESSOR_DEPTH {
-            return Ok(value.clone());
-        }
-        match value {
-            ScriptValue::Array(items) => {
-                let snapshot = items.snapshot();
-                let mut changed = false;
-                let mut out = Vec::with_capacity(snapshot.len());
-                for item in &snapshot {
-                    self.step_fuel(fuel)?;
-                    let ready = self.json_ready(doc, item, fuel, depth, nesting + 1)?;
-                    changed |= !same_json_identity(item, &ready);
-                    out.push(ready);
-                }
-                Ok(if changed {
-                    ScriptValue::Array(crate::array::JsArray::from(out))
-                } else {
-                    value.clone()
-                })
-            }
-            ScriptValue::ObjectRef(_) => {
-                let Some(mut entries) = self.own_property_entries(value) else {
-                    return Ok(value.clone());
-                };
-                entries.retain(|(k, _)| self.is_enumerable_own(value, k));
-                let nested = entries.iter().any(|(_, v)| {
-                    matches!(v, ScriptValue::ObjectRef(_) | ScriptValue::Array(_))
-                        || accessor_parts(v).is_some()
-                });
-                if !nested {
-                    return Ok(value.clone());
-                }
-                let mut changed = false;
-                let mut out = Vec::with_capacity(entries.len());
-                for (key, item) in entries {
-                    self.step_fuel(fuel)?;
-                    let read = if accessor_parts(&item).is_some() {
-                        changed = true;
-                        self.resolve_accessor_read(doc, value, item.clone(), fuel, depth, None)?
-                    } else {
-                        item.clone()
-                    };
-                    let ready = self.json_ready(doc, &read, fuel, depth, nesting + 1)?;
-                    changed |= !same_json_identity(&read, &ready);
-                    out.push((key, ready));
-                }
-                if changed {
-                    Ok(self.alloc_plain_object(out)?)
-                } else {
-                    Ok(value.clone())
-                }
-            }
-            _ => Ok(value.clone()),
-        }
-    }
-}
-
-fn same_json_identity(a: &ScriptValue, b: &ScriptValue) -> bool {
-    match (a, b) {
-        (ScriptValue::Array(x), ScriptValue::Array(y)) => x.same_array(y),
-        (ScriptValue::ObjectRef(x), ScriptValue::ObjectRef(y)) => x == y,
-        (ScriptValue::Array(_) | ScriptValue::ObjectRef(_), _) => false,
-        _ => true,
     }
 }

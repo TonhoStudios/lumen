@@ -1,9 +1,38 @@
 //! Statement execution.
 
+use super::coroutines::{loop_flow, LoopFlow};
+use super::iteration::ScriptIterator;
 use super::*;
+use crate::ast::{FnNode, SwitchCase};
+
+/// How a statement ended, with its completion value.
+type Completion = (ControlFlow, ScriptValue);
+
+const DONE: Completion = (ControlFlow::None, ScriptValue::Undefined);
 
 impl ScriptContext {
+    /// Runs a statement. What it throws is returned as [`ControlFlow::Throw`]; an `Err` is an
+    /// engine error, which `try` may still turn into one scripts can catch.
     pub(super) fn exec_stmt(
+        &mut self,
+        doc: &mut Document,
+        stmt: &Stmt,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        event_state: Option<&mut EventRuntimeState>,
+        in_function: bool,
+    ) -> Result<Completion, LumenError> {
+        self.step_fuel(fuel)?;
+        match self.run_stmt(doc, stmt, fuel, call_depth, event_state, in_function) {
+            Ok(done) => Ok(done),
+            Err(EvalAbort::JsThrow(value)) => {
+                Ok((ControlFlow::Throw(value), ScriptValue::Undefined))
+            }
+            Err(EvalAbort::Lumen(err)) => Err(err),
+        }
+    }
+
+    fn run_stmt(
         &mut self,
         doc: &mut Document,
         stmt: &Stmt,
@@ -11,90 +40,42 @@ impl ScriptContext {
         call_depth: usize,
         mut event_state: Option<&mut EventRuntimeState>,
         in_function: bool,
-    ) -> Result<(ControlFlow, ScriptValue), LumenError> {
-        self.step_fuel(fuel)?;
-
+    ) -> Result<Completion, EvalAbort> {
+        // The labels before a loop belong to it and to nothing else.
+        let labels = std::mem::take(&mut self.loop_labels);
         match stmt {
-            Stmt::Empty => Ok((ControlFlow::None, ScriptValue::Undefined)),
+            Stmt::Empty => Ok(DONE),
+            Stmt::Expr(expr) => {
+                let value = self.eval_expr(doc, expr, fuel, call_depth, event_state)?;
+                Ok((ControlFlow::None, value))
+            }
             Stmt::VarDecl {
                 pattern,
                 init,
                 is_var,
             } => {
-                if *is_var && init.is_none() {
-                    return Ok((ControlFlow::None, ScriptValue::Undefined));
-                }
-                let val = match init {
-                    Some(expr) => match self.eval_expr(
-                        doc,
-                        expr,
-                        fuel,
-                        call_depth,
-                        event_state.as_deref_mut(),
-                    ) {
-                        Ok(v) => v,
-                        Err(EvalAbort::JsThrow(tv)) => {
-                            return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
-                        }
-                        Err(EvalAbort::Lumen(e)) => return Err(e),
-                    },
+                let value = match init {
+                    Some(expr) => {
+                        self.eval_expr(doc, expr, fuel, call_depth, event_state.as_deref_mut())?
+                    }
+                    None if *is_var => return Ok(DONE),
                     None => ScriptValue::Undefined,
                 };
-                match self.bind_pattern_in_scope(
+                self.bind_pattern_in_scope(
                     doc,
                     pattern,
-                    val,
+                    value,
                     *is_var,
                     fuel,
                     call_depth,
                     event_state,
                     0,
-                ) {
-                    Ok(()) => Ok((ControlFlow::None, ScriptValue::Undefined)),
-                    Err(EvalAbort::JsThrow(tv)) => {
-                        Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
-                    }
-                    Err(EvalAbort::Lumen(e)) => Err(e),
-                }
+                )?;
+                Ok(DONE)
             }
-            Stmt::FnDecl {
-                name,
-                params,
-                body,
-                is_async,
-                offset,
-            } => {
-                let class_scope = if !name.is_empty() {
-                    let s = Scope::default();
-                    s.declare_undefined(name);
-                    self.scopes.push(s.clone());
-                    Some(s)
-                } else {
-                    None
-                };
-                let captured = match self.capture_scopes() {
-                    Ok(c) => c,
-                    Err(e) => {
-                        if class_scope.is_some() {
-                            self.scopes.pop();
-                        }
-                        return Err(e);
-                    }
-                };
-                let fn_id = self.functions.len();
-                self.functions.push(CallableFn::User {
-                    params: params.clone(),
-                    body: body.clone(),
-                    captured,
-                    is_async: *is_async,
-                    super_class: self.active_super_class,
-                    origin: self.code_origin(*offset),
-                });
-                self.user_fn_names.insert(fn_id, Arc::from(name.as_str()));
-                if let Some(scope) = self.scopes.last() {
-                    scope.insert(name.clone(), ScriptValue::Function(fn_id));
-                }
-                Ok((ControlFlow::None, ScriptValue::Undefined))
+            Stmt::FnDecl(node) => {
+                self.declare_function(node)?;
+                Ok(DONE)
             }
             Stmt::ClassDecl {
                 name,
@@ -103,9 +84,9 @@ impl ScriptContext {
                 methods,
                 initializers,
             } => {
-                let class_fn_id = match self.build_class_fn(
+                let class = self.build_class_fn(
                     doc,
-                    name.clone(),
+                    (name, true),
                     super_class.as_ref(),
                     constructor.as_ref(),
                     methods,
@@ -113,547 +94,145 @@ impl ScriptContext {
                     fuel,
                     call_depth,
                     event_state,
-                ) {
-                    Ok(id) => id,
-                    Err(EvalAbort::JsThrow(tv)) => {
-                        return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
-                    }
-                    Err(EvalAbort::Lumen(e)) => return Err(e),
-                };
+                )?;
                 if let Some(scope) = self.scopes.last() {
-                    scope.insert(name.clone(), ScriptValue::Function(class_fn_id));
+                    scope.insert(name.clone(), ScriptValue::Function(class));
                 }
-                Ok((ControlFlow::None, ScriptValue::Undefined))
+                Ok(DONE)
             }
             Stmt::Block(stmts) => {
                 self.scopes.push(Scope::default());
-                let res = self.exec_stmt_list(
-                    doc,
-                    stmts,
-                    fuel,
-                    call_depth,
-                    event_state.as_deref_mut(),
-                    in_function,
-                );
+                let result =
+                    self.exec_stmt_list(doc, stmts, fuel, call_depth, event_state, in_function);
                 self.scopes.pop();
-                res
+                Ok(result?)
             }
             Stmt::If {
                 cond,
                 then_branch,
                 else_branch,
             } => {
-                let c =
-                    match self.eval_expr(doc, cond, fuel, call_depth, event_state.as_deref_mut()) {
-                        Ok(v) => v,
-                        Err(EvalAbort::JsThrow(tv)) => {
-                            return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
-                        }
-                        Err(EvalAbort::Lumen(e)) => return Err(e),
-                    };
-                if c.is_truthy() {
-                    self.exec_stmt(doc, then_branch, fuel, call_depth, event_state, in_function)
-                } else if let Some(else_stmt) = else_branch {
-                    self.exec_stmt(doc, else_stmt, fuel, call_depth, event_state, in_function)
+                let branch = if self
+                    .eval_expr(doc, cond, fuel, call_depth, event_state.as_deref_mut())?
+                    .is_truthy()
+                {
+                    Some(then_branch)
                 } else {
-                    Ok((ControlFlow::None, ScriptValue::Undefined))
+                    else_branch.as_ref()
+                };
+                match branch {
+                    Some(stmt) => {
+                        Ok(self.exec_stmt(doc, stmt, fuel, call_depth, event_state, in_function)?)
+                    }
+                    None => Ok(DONE),
                 }
             }
             Stmt::Switch {
                 discriminant,
                 cases,
-            } => {
-                let disc_val = match self.eval_expr(
-                    doc,
-                    discriminant,
-                    fuel,
-                    call_depth,
-                    event_state.as_deref_mut(),
-                ) {
-                    Ok(v) => v,
-                    Err(EvalAbort::JsThrow(tv)) => {
-                        return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
-                    }
-                    Err(EvalAbort::Lumen(e)) => return Err(e),
-                };
-
-                self.scopes.push(Scope::default());
-                let switch_res = (|| -> Result<(ControlFlow, ScriptValue), LumenError> {
-                    let mut matched_idx = None;
-                    let mut default_idx = None;
-                    for (idx, case) in cases.iter().enumerate() {
-                        self.step_fuel(fuel)?;
-                        match &case.test {
-                            Some(test_expr) => {
-                                let test_val = match self.eval_expr(
-                                    doc,
-                                    test_expr,
-                                    fuel,
-                                    call_depth,
-                                    event_state.as_deref_mut(),
-                                ) {
-                                    Ok(v) => v,
-                                    Err(EvalAbort::JsThrow(tv)) => {
-                                        return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
-                                    }
-                                    Err(EvalAbort::Lumen(e)) => return Err(e),
-                                };
-                                if strict_eq(&disc_val, &test_val) {
-                                    matched_idx = Some(idx);
-                                    break;
-                                }
-                            }
-                            None => {
-                                if default_idx.is_none() {
-                                    default_idx = Some(idx);
-                                }
-                            }
-                        }
-                    }
-
-                    let mut last = ScriptValue::Undefined;
-                    if let Some(start_idx) = matched_idx.or(default_idx) {
-                        for case in &cases[start_idx..] {
-                            let (cf, val) = self.exec_stmt_list(
-                                doc,
-                                &case.body,
-                                fuel,
-                                call_depth,
-                                event_state.as_deref_mut(),
-                                in_function,
-                            )?;
-                            last = val;
-                            match cf {
-                                ControlFlow::None => {}
-                                ControlFlow::Break(None) => break,
-                                ControlFlow::Break(Some(_))
-                                | ControlFlow::Continue(_)
-                                | ControlFlow::Return(_)
-                                | ControlFlow::Throw(_) => return Ok((cf, last)),
-                            }
-                        }
-                    }
-                    Ok((ControlFlow::None, last))
-                })();
-                self.scopes.pop();
-                switch_res
-            }
+            } => self.run_switch(
+                doc,
+                discriminant,
+                cases,
+                fuel,
+                call_depth,
+                event_state,
+                in_function,
+            ),
             Stmt::VarDeclList(decls) => {
-                self.exec_stmt_list(doc, decls, fuel, call_depth, event_state, in_function)
+                Ok(self.exec_stmt_list(doc, decls, fuel, call_depth, event_state, in_function)?)
             }
-            Stmt::DoWhile { body, cond } => {
-                let mut last;
-                loop {
-                    self.step_fuel(fuel)?;
-                    let (cf, val) = self.exec_stmt(
-                        doc,
-                        body,
-                        fuel,
-                        call_depth,
-                        event_state.as_deref_mut(),
-                        in_function,
-                    )?;
-                    last = val;
-                    match cf {
-                        ControlFlow::None | ControlFlow::Continue(None) => {}
-                        ControlFlow::Break(None) => break,
-                        ControlFlow::Break(Some(l)) => {
-                            return Ok((ControlFlow::Break(Some(l)), last))
-                        }
-                        ControlFlow::Continue(Some(l)) => {
-                            return Ok((ControlFlow::Continue(Some(l)), last))
-                        }
-                        ControlFlow::Return(rv) => {
-                            return Ok((ControlFlow::Return(rv), ScriptValue::Undefined))
-                        }
-                        ControlFlow::Throw(tv) => {
-                            return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
-                        }
-                    }
-                    let c = match self.eval_expr(
-                        doc,
-                        cond,
-                        fuel,
-                        call_depth,
-                        event_state.as_deref_mut(),
-                    ) {
-                        Ok(v) => v,
-                        Err(EvalAbort::JsThrow(tv)) => {
-                            return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
-                        }
-                        Err(EvalAbort::Lumen(e)) => return Err(e),
-                    };
-                    if !c.is_truthy() {
-                        break;
-                    }
-                }
-                Ok((ControlFlow::None, last))
-            }
-            Stmt::While { cond, body } => {
-                let mut last = ScriptValue::Undefined;
-                loop {
-                    self.step_fuel(fuel)?;
-                    let c = match self.eval_expr(
-                        doc,
-                        cond,
-                        fuel,
-                        call_depth,
-                        event_state.as_deref_mut(),
-                    ) {
-                        Ok(v) => v,
-                        Err(EvalAbort::JsThrow(tv)) => {
-                            return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
-                        }
-                        Err(EvalAbort::Lumen(e)) => return Err(e),
-                    };
-                    if !c.is_truthy() {
-                        break;
-                    }
-                    let (cf, val) = self.exec_stmt(
-                        doc,
-                        body,
-                        fuel,
-                        call_depth,
-                        event_state.as_deref_mut(),
-                        in_function,
-                    )?;
-                    last = val;
-                    match cf {
-                        ControlFlow::None | ControlFlow::Continue(None) => {}
-                        ControlFlow::Break(None) => break,
-                        ControlFlow::Break(Some(l)) => {
-                            return Ok((ControlFlow::Break(Some(l)), last))
-                        }
-                        ControlFlow::Continue(Some(l)) => {
-                            return Ok((ControlFlow::Continue(Some(l)), last))
-                        }
-                        ControlFlow::Return(rv) => {
-                            return Ok((ControlFlow::Return(rv), ScriptValue::Undefined))
-                        }
-                        ControlFlow::Throw(tv) => {
-                            return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
-                        }
-                    }
-                }
-                Ok((ControlFlow::None, last))
-            }
+            Stmt::DoWhile { body, cond } => self.run_loop(
+                doc,
+                (None, Some(cond), None, body),
+                (&labels, true, false),
+                fuel,
+                call_depth,
+                event_state,
+                in_function,
+            ),
+            Stmt::While { cond, body } => self.run_loop(
+                doc,
+                (None, Some(cond), None, body),
+                (&labels, false, false),
+                fuel,
+                call_depth,
+                event_state,
+                in_function,
+            ),
             Stmt::For {
                 init,
                 cond,
                 update,
                 body,
+                fresh_scope,
             } => {
                 self.scopes.push(Scope::default());
-                let loop_res = (|| -> Result<(ControlFlow, ScriptValue), LumenError> {
-                    if let Some(init_stmt) = init {
-                        let (cf, _) = self.exec_stmt(
-                            doc,
-                            init_stmt,
-                            fuel,
-                            call_depth,
-                            event_state.as_deref_mut(),
-                            in_function,
-                        )?;
-                        if !matches!(cf, ControlFlow::None) {
-                            return Ok((cf, ScriptValue::Undefined));
-                        }
-                    }
-                    let mut last = ScriptValue::Undefined;
-                    loop {
-                        self.step_fuel(fuel)?;
-                        if let Some(cond_expr) = cond {
-                            let c = match self.eval_expr(
-                                doc,
-                                cond_expr,
-                                fuel,
-                                call_depth,
-                                event_state.as_deref_mut(),
-                            ) {
-                                Ok(v) => v,
-                                Err(EvalAbort::JsThrow(tv)) => {
-                                    return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
-                                }
-                                Err(EvalAbort::Lumen(e)) => return Err(e),
-                            };
-                            if !c.is_truthy() {
-                                break;
-                            }
-                        }
-                        let (cf, val) = self.exec_stmt(
-                            doc,
-                            body,
-                            fuel,
-                            call_depth,
-                            event_state.as_deref_mut(),
-                            in_function,
-                        )?;
-                        last = val;
-                        match cf {
-                            ControlFlow::None | ControlFlow::Continue(None) => {}
-                            ControlFlow::Break(None) => break,
-                            ControlFlow::Break(Some(l)) => {
-                                return Ok((ControlFlow::Break(Some(l)), last))
-                            }
-                            ControlFlow::Continue(Some(l)) => {
-                                return Ok((ControlFlow::Continue(Some(l)), last))
-                            }
-                            ControlFlow::Return(rv) => {
-                                return Ok((ControlFlow::Return(rv), ScriptValue::Undefined));
-                            }
-                            ControlFlow::Throw(tv) => {
-                                return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined));
-                            }
-                        }
-                        if let Some(upd_expr) = update {
-                            match self.eval_expr(
-                                doc,
-                                upd_expr,
-                                fuel,
-                                call_depth,
-                                event_state.as_deref_mut(),
-                            ) {
-                                Ok(_) => {}
-                                Err(EvalAbort::JsThrow(tv)) => {
-                                    return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
-                                }
-                                Err(EvalAbort::Lumen(e)) => return Err(e),
-                            }
-                        }
-                    }
-                    Ok((ControlFlow::None, last))
-                })();
-                self.scopes.pop();
-                loop_res
+                let depth = self.scopes.len();
+                let result = self.run_loop(
+                    doc,
+                    (init.as_deref(), cond.as_ref(), update.as_ref(), body),
+                    (&labels, false, *fresh_scope),
+                    fuel,
+                    call_depth,
+                    event_state,
+                    in_function,
+                );
+                self.scopes.truncate(depth - 1);
+                result
             }
             Stmt::ForIn {
                 pattern,
                 iterable,
                 body,
             } => {
-                let obj_val = match self.eval_expr(
+                let object =
+                    self.eval_expr(doc, iterable, fuel, call_depth, event_state.as_deref_mut())?;
+                let keys: Vec<ScriptValue> = self
+                    .enumerable_keys(&object)
+                    .into_iter()
+                    .map(ScriptValue::String)
+                    .collect();
+                self.run_each(
                     doc,
-                    iterable,
+                    (pattern, body, &labels),
+                    ScriptIterator::Values(keys.into_iter()),
                     fuel,
                     call_depth,
-                    event_state.as_deref_mut(),
-                ) {
-                    Ok(v) => v,
-                    Err(EvalAbort::JsThrow(tv)) => {
-                        return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
-                    }
-                    Err(EvalAbort::Lumen(e)) => return Err(e),
-                };
-                let mut keys: Vec<String> = match &obj_val {
-                    ScriptValue::Object(_)
-                    | ScriptValue::ObjectRef(_)
-                    | ScriptValue::Function(_)
-                    | ScriptValue::Element(_) => self
-                        .own_property_entries(&obj_val)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|(k, _)| k)
-                        .filter(|k| self.is_enumerable_own(&obj_val, k))
-                        .filter(|k| {
-                            k != "constructor"
-                                || !matches!(&obj_val, ScriptValue::Object(p) if host_object_tag(p) == Some("fn_prototype"))
-                        })
-                        .collect(),
-                    ScriptValue::Array(items) => items
-                        .items()
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, value)| !value.is_array_hole())
-                        .map(|(i, _)| i.to_string())
-                        .collect(),
-                    ScriptValue::String(s) => {
-                        (0..s.chars().count()).map(|i| i.to_string()).collect()
-                    }
-                    _ => Vec::new(),
-                };
-                // Enumerable keys inherited along the data-prototype chain, unless shadowed.
-                let mut link = match &obj_val {
-                    ScriptValue::ObjectRef(id) => self.object_prototypes.get(id).cloned(),
-                    _ => None,
-                };
-                for _ in 0..64 {
-                    let Some(proto) = link.take() else {
-                        break;
-                    };
-                    let inherited: Vec<String> = match &proto {
-                        ScriptValue::Array(items) => items
-                            .items()
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, value)| !value.is_array_hole())
-                            .map(|(i, _)| i.to_string())
-                            .collect(),
-                        _ => self
-                            .own_property_entries(&proto)
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|(k, _)| k)
-                            .filter(|k| self.is_enumerable_own(&proto, k))
-                            .collect(),
-                    };
-                    for key in inherited {
-                        if !keys.contains(&key) {
-                            keys.push(key);
-                        }
-                    }
-                    link = match proto {
-                        ScriptValue::ObjectRef(id) => self.object_prototypes.get(&id).cloned(),
-                        _ => None,
-                    };
-                }
-                let mut last = ScriptValue::Undefined;
-                for key in keys {
-                    self.step_fuel(fuel)?;
-                    self.scopes.push(Scope::default());
-                    let bind_res = self.bind_pattern_in_current_scope(
-                        doc,
-                        pattern,
-                        ScriptValue::String(key),
-                        fuel,
-                        call_depth,
-                        event_state.as_deref_mut(),
-                        0,
-                    );
-                    let res = match bind_res {
-                        Ok(()) => self.exec_stmt(
-                            doc,
-                            body,
-                            fuel,
-                            call_depth,
-                            event_state.as_deref_mut(),
-                            in_function,
-                        ),
-                        Err(EvalAbort::JsThrow(tv)) => {
-                            Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
-                        }
-                        Err(EvalAbort::Lumen(e)) => Err(e),
-                    };
-                    self.scopes.pop();
-                    let (cf, val) = res?;
-                    last = val;
-                    match cf {
-                        ControlFlow::None | ControlFlow::Continue(None) => {}
-                        ControlFlow::Break(None) => break,
-                        ControlFlow::Break(Some(l)) => {
-                            return Ok((ControlFlow::Break(Some(l)), last))
-                        }
-                        ControlFlow::Continue(Some(l)) => {
-                            return Ok((ControlFlow::Continue(Some(l)), last))
-                        }
-                        ControlFlow::Return(rv) => {
-                            return Ok((ControlFlow::Return(rv), ScriptValue::Undefined))
-                        }
-                        ControlFlow::Throw(tv) => {
-                            return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
-                        }
-                    }
-                }
-                Ok((ControlFlow::None, last))
+                    event_state,
+                    in_function,
+                )
             }
             Stmt::ForOf {
                 pattern,
                 iterable,
                 body,
+                ..
             } => {
-                let iter_val = match self.eval_expr(
+                let value =
+                    self.eval_expr(doc, iterable, fuel, call_depth, event_state.as_deref_mut())?;
+                let iterator =
+                    self.open_iterator(doc, &value, fuel, call_depth, event_state.as_deref_mut())?;
+                self.run_each(
                     doc,
-                    iterable,
+                    (pattern, body, &labels),
+                    iterator,
                     fuel,
                     call_depth,
-                    event_state.as_deref_mut(),
-                ) {
-                    Ok(v) => v,
-                    Err(EvalAbort::JsThrow(tv)) => {
-                        return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
-                    }
-                    Err(EvalAbort::Lumen(e)) => return Err(e),
-                };
-                let items = match self.iterable_values(
-                    doc,
-                    &iter_val,
-                    fuel,
-                    call_depth,
-                    event_state.as_deref_mut(),
-                ) {
-                    Ok(items) => items,
-                    Err(EvalAbort::JsThrow(tv)) => {
-                        return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
-                    }
-                    Err(EvalAbort::Lumen(e)) => return Err(e),
-                };
-                let mut last = ScriptValue::Undefined;
-                for item in items {
-                    self.step_fuel(fuel)?;
-                    self.scopes.push(Scope::default());
-                    let bind_res = self.bind_pattern_in_current_scope(
-                        doc,
-                        pattern,
-                        item,
-                        fuel,
-                        call_depth,
-                        event_state.as_deref_mut(),
-                        0,
-                    );
-                    let res = match bind_res {
-                        Ok(()) => self.exec_stmt(
-                            doc,
-                            body,
-                            fuel,
-                            call_depth,
-                            event_state.as_deref_mut(),
-                            in_function,
-                        ),
-                        Err(EvalAbort::JsThrow(tv)) => {
-                            Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
-                        }
-                        Err(EvalAbort::Lumen(e)) => Err(e),
-                    };
-                    self.scopes.pop();
-                    let (cf, val) = res?;
-                    last = val;
-                    match cf {
-                        ControlFlow::None | ControlFlow::Continue(None) => {}
-                        ControlFlow::Break(None) => break,
-                        ControlFlow::Break(Some(l)) => {
-                            return Ok((ControlFlow::Break(Some(l)), last))
-                        }
-                        ControlFlow::Continue(Some(l)) => {
-                            return Ok((ControlFlow::Continue(Some(l)), last))
-                        }
-                        ControlFlow::Return(rv) => {
-                            return Ok((ControlFlow::Return(rv), ScriptValue::Undefined))
-                        }
-                        ControlFlow::Throw(tv) => {
-                            return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
-                        }
-                    }
-                }
-                Ok((ControlFlow::None, last))
+                    event_state,
+                    in_function,
+                )
             }
-            Stmt::Return(expr_opt) => {
-                let val = match expr_opt {
-                    Some(expr) => match self.eval_expr(doc, expr, fuel, call_depth, event_state) {
-                        Ok(v) => v,
-                        Err(EvalAbort::JsThrow(tv)) => {
-                            return Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
-                        }
-                        Err(EvalAbort::Lumen(e)) => return Err(e),
-                    },
+            Stmt::Return(expr) => {
+                let value = match expr {
+                    Some(expr) => self.eval_expr(doc, expr, fuel, call_depth, event_state)?,
                     None => ScriptValue::Undefined,
                 };
-                Ok((ControlFlow::Return(val), ScriptValue::Undefined))
+                Ok((ControlFlow::Return(value), ScriptValue::Undefined))
             }
             Stmt::Throw(expr) => {
-                let val = match self.eval_expr(doc, expr, fuel, call_depth, event_state) {
-                    Ok(v) => v,
-                    Err(EvalAbort::JsThrow(tv)) => tv,
-                    Err(EvalAbort::Lumen(e)) => return Err(e),
-                };
-                Ok((ControlFlow::Throw(val), ScriptValue::Undefined))
+                let value = self.eval_expr(doc, expr, fuel, call_depth, event_state)?;
+                Ok((ControlFlow::Throw(value), ScriptValue::Undefined))
             }
             Stmt::Try {
                 try_block,
@@ -663,7 +242,7 @@ impl ScriptContext {
             } => {
                 let scope_depth = self.scopes.len();
                 self.scopes.push(Scope::default());
-                let try_res = self.exec_stmt_list(
+                let result = self.exec_stmt_list(
                     doc,
                     try_block,
                     fuel,
@@ -673,71 +252,71 @@ impl ScriptContext {
                 );
                 // An error can leave scopes of the blocks it left behind on the stack.
                 self.scopes.truncate(scope_depth);
-                let (mut cf, mut last) = match try_res {
-                    Err(err) => match catchable_error_value(&err) {
-                        Some(value) => (ControlFlow::Throw(value), ScriptValue::Undefined),
-                        None => return Err(err),
-                    },
-                    Ok(done) => done,
-                };
+                let mut done = self.catchable(result);
 
-                if let ControlFlow::Throw(err_val) = cf {
-                    if let Some(cb) = catch_block {
-                        let mut catch_scope = HashMap::new();
-                        if let Some(param) = catch_param {
-                            catch_scope.insert(param.clone(), err_val);
+                if let (Ok((ControlFlow::Throw(_), _)), Some(block)) = (&done, catch_block) {
+                    let scope = Scope::default();
+                    if let Ok((ControlFlow::Throw(value), _)) = done {
+                        if let Some(name) = catch_param {
+                            scope.insert(name.clone(), value);
                         }
-                        self.scopes.push(Scope::new(catch_scope));
-                        let catch_res = self.exec_stmt_list(
-                            doc,
-                            cb,
-                            fuel,
-                            call_depth,
-                            event_state.as_deref_mut(),
-                            in_function,
-                        );
-                        self.scopes.pop();
-                        let (c_cf, c_val) = catch_res?;
-                        cf = c_cf;
-                        last = c_val;
-                    } else {
-                        cf = ControlFlow::Throw(err_val);
                     }
-                }
-
-                if let Some(fb) = finally_block {
+                    self.scopes.push(scope);
                     self.scopes.push(Scope::default());
-                    let fin_res =
-                        self.exec_stmt_list(doc, fb, fuel, call_depth, event_state, in_function);
-                    self.scopes.pop();
-                    let (f_cf, _) = fin_res?;
-                    if !matches!(f_cf, ControlFlow::None) {
-                        cf = f_cf;
-                    }
+                    let result = self.exec_stmt_list(
+                        doc,
+                        block,
+                        fuel,
+                        call_depth,
+                        event_state.as_deref_mut(),
+                        in_function,
+                    );
+                    self.scopes.truncate(scope_depth);
+                    done = self.catchable(result);
                 }
 
-                Ok((cf, last))
+                if let Some(block) = finally_block {
+                    // The budgets that stop a script also keep it from running `finally`.
+                    let done = done?;
+                    self.scopes.push(Scope::default());
+                    let result =
+                        self.exec_stmt_list(doc, block, fuel, call_depth, event_state, in_function);
+                    self.scopes.truncate(scope_depth);
+                    let (flow, _) = result?;
+                    return Ok(if matches!(flow, ControlFlow::None) {
+                        done
+                    } else {
+                        (flow, ScriptValue::Undefined)
+                    });
+                }
+                Ok(done?)
             }
             Stmt::Labeled { label, body } => {
-                let (cf, val) =
-                    self.exec_stmt(doc, body, fuel, call_depth, event_state, in_function)?;
-                match cf {
-                    ControlFlow::Break(Some(ref l)) if l == label => Ok((ControlFlow::None, val)),
-                    ControlFlow::Continue(Some(ref l)) if l == label => {
-                        Ok((ControlFlow::None, val))
-                    }
-                    other => Ok((other, val)),
+                if matches!(
+                    **body,
+                    Stmt::While { .. }
+                        | Stmt::DoWhile { .. }
+                        | Stmt::For { .. }
+                        | Stmt::ForOf { .. }
+                        | Stmt::ForIn { .. }
+                        | Stmt::Labeled { .. }
+                ) {
+                    self.loop_labels = labels;
+                    self.loop_labels.push(label.clone());
                 }
+                let (flow, value) =
+                    self.exec_stmt(doc, body, fuel, call_depth, event_state, in_function)?;
+                Ok(match flow {
+                    ControlFlow::Break(Some(target)) if target == *label => {
+                        (ControlFlow::None, value)
+                    }
+                    other => (other, value),
+                })
             }
             Stmt::Break(label) => Ok((ControlFlow::Break(label.clone()), ScriptValue::Undefined)),
             Stmt::Continue(label) => {
                 Ok((ControlFlow::Continue(label.clone()), ScriptValue::Undefined))
             }
-            Stmt::Expr(expr) => match self.eval_expr(doc, expr, fuel, call_depth, event_state) {
-                Ok(val) => Ok((ControlFlow::None, val)),
-                Err(EvalAbort::JsThrow(tv)) => Ok((ControlFlow::Throw(tv), ScriptValue::Undefined)),
-                Err(EvalAbort::Lumen(e)) => Err(e),
-            },
             Stmt::ImportDecl { specifiers, source } => {
                 let ns_val = self.load_module_by_specifier(doc, source)?;
                 for spec in specifiers {
@@ -777,37 +356,30 @@ impl ScriptContext {
                         }
                     }
                 }
-                Ok((ControlFlow::None, ScriptValue::Undefined))
+                Ok(DONE)
             }
             Stmt::ExportDecl { stmt, names } => {
-                let (cf, val) = if matches!(**stmt, Stmt::FnDecl { .. }) {
+                let (cf, val) = if matches!(**stmt, Stmt::FnDecl(_)) {
                     (ControlFlow::None, ScriptValue::Undefined)
                 } else {
                     self.exec_stmt(doc, stmt, fuel, call_depth, event_state, in_function)?
                 };
                 if matches!(cf, ControlFlow::None) {
                     let cur_scope = self.scopes.last().cloned();
-                    for name in names {
-                        let exported_val = self.lookup_var(name).unwrap_or(ScriptValue::Undefined);
-                        self.set_active_module_export(name, exported_val)?;
+                    for ExportSpecifier { local, exported } in names {
+                        let value = self.lookup_var(local).unwrap_or(ScriptValue::Undefined);
+                        self.set_active_module_export(exported, value)?;
                         if let Some(ref scope) = cur_scope {
-                            self.set_active_module_live_export(name, scope.clone(), name);
+                            self.set_active_module_live_export(exported, scope.clone(), local);
                         }
                     }
                 }
                 Ok((cf, val))
             }
             Stmt::ExportDefault(expr) => {
-                match self.eval_expr(doc, expr, fuel, call_depth, event_state) {
-                    Ok(val) => {
-                        self.set_active_module_export("default", val)?;
-                        Ok((ControlFlow::None, ScriptValue::Undefined))
-                    }
-                    Err(EvalAbort::JsThrow(tv)) => {
-                        Ok((ControlFlow::Throw(tv), ScriptValue::Undefined))
-                    }
-                    Err(EvalAbort::Lumen(e)) => Err(e),
-                }
+                let value = self.eval_expr(doc, expr, fuel, call_depth, event_state)?;
+                self.set_active_module_export("default", value)?;
+                Ok(DONE)
             }
             Stmt::ExportNamed { specifiers, source } => {
                 if let Some(src) = source {
@@ -831,7 +403,7 @@ impl ScriptContext {
                         }
                     }
                 }
-                Ok((ControlFlow::None, ScriptValue::Undefined))
+                Ok(DONE)
             }
             Stmt::ExportAll { source, alias } => {
                 let ns_val = self.load_module_by_specifier(doc, source)?;
@@ -852,9 +424,301 @@ impl ScriptContext {
                         }
                     }
                 }
-                Ok((ControlFlow::None, ScriptValue::Undefined))
+                Ok(DONE)
             }
         }
+    }
+
+    /// Turns an engine error scripts can catch into what they catch.
+    fn catchable(
+        &mut self,
+        result: Result<Completion, LumenError>,
+    ) -> Result<Completion, LumenError> {
+        result.or_else(|err| match self.caught_error(&err) {
+            Some(value) => Ok((ControlFlow::Throw(value), ScriptValue::Undefined)),
+            None => Err(err),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_switch(
+        &mut self,
+        doc: &mut Document,
+        discriminant: &Expr,
+        cases: &[SwitchCase],
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+        in_function: bool,
+    ) -> Result<Completion, EvalAbort> {
+        let value = self.eval_expr(
+            doc,
+            discriminant,
+            fuel,
+            call_depth,
+            event_state.as_deref_mut(),
+        )?;
+        let depth = self.scopes.len();
+        self.scopes.push(Scope::default());
+        let result = (|| {
+            for case in cases {
+                self.hoist_fn_decls(&case.body)?;
+            }
+            let tests: Vec<&Option<Expr>> = cases.iter().map(|case| &case.test).collect();
+            let Some(start) = self.matching_case(
+                doc,
+                &value,
+                &tests,
+                fuel,
+                call_depth,
+                event_state.as_deref_mut(),
+            )?
+            else {
+                return Ok(DONE);
+            };
+            let mut last = ScriptValue::Undefined;
+            for stmt in cases[start..].iter().flat_map(|case| &case.body) {
+                if matches!(stmt, Stmt::FnDecl(_)) {
+                    continue;
+                }
+                let (flow, value) = self.exec_stmt(
+                    doc,
+                    stmt,
+                    fuel,
+                    call_depth,
+                    event_state.as_deref_mut(),
+                    in_function,
+                )?;
+                last = value;
+                match flow {
+                    ControlFlow::None => {}
+                    ControlFlow::Break(None) => break,
+                    other => return Ok((other, last)),
+                }
+            }
+            Ok((ControlFlow::None, last))
+        })();
+        self.scopes.truncate(depth);
+        result
+    }
+
+    /// The case of a `switch` that `value` selects, by its position in `tests`; `None` in
+    /// `tests` stands for `default`.
+    pub(super) fn matching_case(
+        &mut self,
+        doc: &mut Document,
+        value: &ScriptValue,
+        tests: &[&Option<Expr>],
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<Option<usize>, EvalAbort> {
+        for (index, test) in tests.iter().enumerate() {
+            if let Some(test) = test {
+                let candidate =
+                    self.eval_expr(doc, test, fuel, call_depth, event_state.as_deref_mut())?;
+                if strict_eq(value, &candidate) {
+                    return Ok(Some(index));
+                }
+            }
+        }
+        Ok(tests.iter().position(|test| test.is_none()))
+    }
+
+    /// Runs `while`, `do...while` and `for`, given as `(init, test, update, body)`, with the
+    /// labels before it, whether the body runs before the first test, and whether each
+    /// iteration gets its own copy of the variables of the head.
+    #[allow(clippy::too_many_arguments)]
+    fn run_loop(
+        &mut self,
+        doc: &mut Document,
+        (init, cond, update, body): (Option<&Stmt>, Option<&Expr>, Option<&Expr>, &Stmt),
+        (labels, body_first, fresh_scope): (&[String], bool, bool),
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+        in_function: bool,
+    ) -> Result<Completion, EvalAbort> {
+        if let Some(init) = init {
+            let (flow, _) = self.exec_stmt(
+                doc,
+                init,
+                fuel,
+                call_depth,
+                event_state.as_deref_mut(),
+                in_function,
+            )?;
+            if !matches!(flow, ControlFlow::None) {
+                return Ok((flow, ScriptValue::Undefined));
+            }
+        }
+        let mut last = ScriptValue::Undefined;
+        let mut skip_test = body_first;
+        loop {
+            self.step_fuel(fuel)?;
+            if let (Some(cond), false) = (cond, skip_test) {
+                if !self
+                    .eval_expr(doc, cond, fuel, call_depth, event_state.as_deref_mut())?
+                    .is_truthy()
+                {
+                    break;
+                }
+            }
+            skip_test = false;
+            let (flow, value) = self.exec_stmt(
+                doc,
+                body,
+                fuel,
+                call_depth,
+                event_state.as_deref_mut(),
+                in_function,
+            )?;
+            last = value;
+            match loop_flow(flow, labels) {
+                LoopFlow::NextIteration => {}
+                LoopFlow::Stop => break,
+                LoopFlow::Exit(flow) => return Ok((flow, last)),
+            }
+            if fresh_scope {
+                self.refresh_loop_scope();
+            }
+            if let Some(update) = update {
+                self.eval_expr(doc, update, fuel, call_depth, event_state.as_deref_mut())?;
+            }
+        }
+        Ok((ControlFlow::None, last))
+    }
+
+    /// Gives the next iteration of a `for` its own copy of the variables of the head, so
+    /// functions made in this one keep the values they saw.
+    pub(super) fn refresh_loop_scope(&mut self) {
+        if let Some(scope) = self.scopes.last_mut() {
+            let copy = Scope::default();
+            scope.for_each_binding(|name, value| {
+                copy.insert(name.to_string(), value.clone());
+            });
+            *scope = copy;
+        }
+    }
+
+    /// Runs the body of `for...of` or `for...in`, given as `(pattern, body, labels)`, once per
+    /// value of `iterator`.
+    #[allow(clippy::too_many_arguments)]
+    fn run_each(
+        &mut self,
+        doc: &mut Document,
+        (pattern, body, labels): (&BindingPattern, &Stmt, &[String]),
+        mut iterator: ScriptIterator,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+        in_function: bool,
+    ) -> Result<Completion, EvalAbort> {
+        let depth = self.scopes.len();
+        let mut last = ScriptValue::Undefined;
+        while let Some(item) = self.iterator_step(
+            doc,
+            &mut iterator,
+            fuel,
+            call_depth,
+            event_state.as_deref_mut(),
+        )? {
+            self.step_fuel(fuel)?;
+            self.scopes.push(Scope::default());
+            let result = self
+                .bind_pattern_in_current_scope(
+                    doc,
+                    pattern,
+                    item,
+                    fuel,
+                    call_depth,
+                    event_state.as_deref_mut(),
+                    0,
+                )
+                .and_then(|()| {
+                    Ok(self.exec_stmt(
+                        doc,
+                        body,
+                        fuel,
+                        call_depth,
+                        event_state.as_deref_mut(),
+                        in_function,
+                    )?)
+                });
+            self.scopes.truncate(depth);
+            let after = match result {
+                Ok((flow, value)) => {
+                    last = value;
+                    match loop_flow(flow, labels) {
+                        LoopFlow::NextIteration => continue,
+                        LoopFlow::Stop => Ok(ControlFlow::None),
+                        LoopFlow::Exit(flow) => Ok(flow),
+                    }
+                }
+                Err(abort) => Err(abort),
+            };
+            // The loop ends early: the iterator hears about it, and an error from the body
+            // wins over one thrown while closing.
+            let closed = self.close_iterator(doc, &iterator, fuel, call_depth, event_state);
+            let after = after?;
+            if !matches!(after, ControlFlow::Throw(_)) {
+                closed?;
+            }
+            return Ok((after, last));
+        }
+        Ok((ControlFlow::None, last))
+    }
+
+    /// The keys `for...in` goes over: the enumerable ones of `object` and then those it
+    /// inherits, unless shadowed.
+    pub(super) fn enumerable_keys(&self, object: &ScriptValue) -> Vec<String> {
+        let mut keys = self.own_enumerable_keys(object);
+        let link = |value: &ScriptValue| match value {
+            ScriptValue::ObjectRef(id) => self.object_prototypes.get(id).cloned(),
+            _ => None,
+        };
+        let mut next = link(object);
+        for _ in 0..64 {
+            let Some(proto) = next else {
+                break;
+            };
+            for key in self.own_enumerable_keys(&proto) {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+            next = link(&proto);
+        }
+        keys
+    }
+
+    /// Makes a function of `node` that sees the current scopes.
+    pub(super) fn make_closure(&mut self, node: &Arc<FnNode>) -> Result<usize, LumenError> {
+        let mut captured = self.capture_scopes()?;
+        let fn_id = self.functions.len();
+        // A named function expression sees its own name inside its body, in a scope of its own
+        // that parameters and local variables can shadow.
+        if node.binds_name {
+            self.alloc_heap(node.name.len().saturating_add(64))?;
+            let scope = Scope::default();
+            scope.insert(node.name.clone(), ScriptValue::Function(fn_id));
+            captured.push(scope);
+        }
+        self.functions.push(CallableFn::User {
+            node: Arc::clone(node),
+            captured,
+            super_class: self.active_super_class,
+            origin: self.code_origin(node.offset),
+        });
+        Ok(fn_id)
+    }
+
+    fn declare_function(&mut self, node: &Arc<FnNode>) -> Result<(), LumenError> {
+        let fn_id = self.make_closure(node)?;
+        if let Some(scope) = self.scopes.last() {
+            scope.insert(node.name.clone(), ScriptValue::Function(fn_id));
+        }
+        Ok(())
     }
 
     pub(super) fn hoist_fn_decls(&mut self, stmts: &[Stmt]) -> Result<(), LumenError> {
@@ -877,28 +741,7 @@ impl ScriptContext {
                         }
                     }
                 }
-                Stmt::FnDecl {
-                    name,
-                    params,
-                    body,
-                    is_async,
-                    offset,
-                } => {
-                    let captured = self.capture_scopes()?;
-                    let fn_id = self.functions.len();
-                    self.functions.push(CallableFn::User {
-                        params: params.clone(),
-                        body: body.clone(),
-                        captured,
-                        is_async: *is_async,
-                        super_class: self.active_super_class,
-                        origin: self.code_origin(*offset),
-                    });
-                    self.user_fn_names.insert(fn_id, Arc::from(name.as_str()));
-                    if let Some(scope) = self.scopes.last() {
-                        scope.insert(name.clone(), ScriptValue::Function(fn_id));
-                    }
-                }
+                Stmt::FnDecl(node) => self.declare_function(node)?,
                 Stmt::ExportDecl { stmt, .. } => {
                     self.hoist_fn_decls(std::slice::from_ref(stmt.as_ref()))?;
                 }
@@ -917,11 +760,11 @@ impl ScriptContext {
         call_depth: usize,
         mut event_state: Option<&mut EventRuntimeState>,
         in_function: bool,
-    ) -> Result<(ControlFlow, ScriptValue), LumenError> {
+    ) -> Result<Completion, LumenError> {
         self.hoist_fn_decls(stmts)?;
         let mut last = ScriptValue::Undefined;
         for stmt in stmts {
-            if matches!(stmt, Stmt::FnDecl { .. }) {
+            if matches!(stmt, Stmt::FnDecl(_)) {
                 continue;
             }
             let (cf, val) = self.exec_stmt(

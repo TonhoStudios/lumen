@@ -68,9 +68,8 @@ impl ScriptContext {
                 err.message = format!("{} (in {what} {})", err.message, self.describe_origin());
                 EvalAbort::Lumen(err)
             })?;
-        let script = u32::try_from(self.script_names.len()).unwrap_or(u32::MAX);
-        self.script_names
-            .push(format!("{what} #{}", self.script_names.len() + 1));
+        let name = format!("{what} #{}", self.script_names.len() + 1);
+        let script = self.register_script(name, source);
         // Only the global scope is visible to the code, as for indirect eval.
         let global_only = self.scopes.first().cloned().into_iter().collect();
         let saved_scopes = std::mem::replace(&mut self.scopes, global_only);
@@ -83,7 +82,7 @@ impl ScriptContext {
             self.hoist_fn_decls(&program.statements)?;
             let mut last = ScriptValue::Undefined;
             for stmt in &program.statements {
-                if matches!(stmt, Stmt::FnDecl { .. }) {
+                if matches!(stmt, Stmt::FnDecl(_)) {
                     continue;
                 }
                 let (cf, val) = self.exec_stmt(doc, stmt, fuel, depth, None, false)?;
@@ -137,8 +136,9 @@ impl ScriptContext {
             .take()
             .unwrap_or_else(|| format!("script #{}", self.script_names.len() + 1));
         let previous = self.current_script;
-        self.current_script = u32::try_from(self.script_names.len()).unwrap_or(u32::MAX);
-        self.script_names.push(name);
+        let replacement = Self::script_override(&name);
+        let source = replacement.as_deref().unwrap_or(source);
+        self.current_script = self.register_script(name, source);
         let result = self.eval_script_source(doc, source);
         self.current_script = previous;
         result
@@ -185,7 +185,7 @@ impl ScriptContext {
         self.hoist_fn_decls(&program.statements)?;
         let mut last = ScriptValue::Undefined;
         for stmt in &program.statements {
-            if matches!(stmt, Stmt::FnDecl { .. }) {
+            if matches!(stmt, Stmt::FnDecl(_)) {
                 continue;
             }
             let (cf, val) = self.exec_stmt(doc, stmt, &mut fuel, 0, None, false)?;

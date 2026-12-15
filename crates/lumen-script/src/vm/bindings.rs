@@ -139,73 +139,78 @@ impl ScriptContext {
                 Ok(())
             }
             BindingPattern::Target(target) => {
-                self.eval_assign(
-                    doc,
-                    target,
-                    AssignOp::Assign,
-                    val,
-                    fuel,
-                    call_depth,
-                    event_state,
-                )?;
+                self.store_value(doc, target, val, fuel, call_depth, event_state)?;
                 Ok(())
             }
             BindingPattern::Array(elems) => {
-                let items =
-                    self.iterable_values(doc, &val, fuel, call_depth, event_state.as_deref_mut())?;
-                let mut idx = 0usize;
+                let mut iterator =
+                    self.open_iterator(doc, &val, fuel, call_depth, event_state.as_deref_mut())?;
+                let mut done = false;
                 for elem in elems {
-                    match elem {
-                        ArrayPatternElem::Hole => {
-                            idx = idx.saturating_add(1);
+                    if let ArrayPatternElem::Rest(pattern) = elem {
+                        let mut rest = Vec::new();
+                        while let Some(value) = self.iterator_step(
+                            doc,
+                            &mut iterator,
+                            fuel,
+                            call_depth,
+                            event_state.as_deref_mut(),
+                        )? {
+                            self.step_fuel(fuel)?;
+                            rest.push(value);
                         }
-                        ArrayPatternElem::Rest(rest_pat) => {
-                            let rest_items = if idx < items.len() {
-                                items[idx..].to_vec()
-                            } else {
-                                Vec::new()
-                            };
-                            self.charge_array_bytes(&rest_items)?;
-                            self.bind_pattern_in_scope(
-                                doc,
-                                rest_pat,
-                                ScriptValue::Array(JsArray::from(rest_items)),
-                                is_var,
-                                fuel,
-                                call_depth,
-                                event_state.as_deref_mut(),
-                                next_depth,
-                            )?;
-                        }
-                        ArrayPatternElem::Elem { pattern, default } => {
-                            let raw = items.get(idx).cloned().unwrap_or(ScriptValue::Undefined);
-                            idx = idx.saturating_add(1);
-                            let bound = if matches!(raw, ScriptValue::Undefined) {
-                                match default {
-                                    Some(def_expr) => self.eval_expr(
-                                        doc,
-                                        def_expr,
-                                        fuel,
-                                        call_depth,
-                                        event_state.as_deref_mut(),
-                                    )?,
-                                    None => ScriptValue::Undefined,
-                                }
-                            } else {
-                                raw
-                            };
-                            self.bind_pattern_in_scope(
-                                doc,
-                                pattern,
-                                bound,
-                                is_var,
-                                fuel,
-                                call_depth,
-                                event_state.as_deref_mut(),
-                                next_depth,
-                            )?;
-                        }
+                        done = true;
+                        self.charge_array_bytes(&rest)?;
+                        self.bind_pattern_in_scope(
+                            doc,
+                            pattern,
+                            ScriptValue::Array(JsArray::from(rest)),
+                            is_var,
+                            fuel,
+                            call_depth,
+                            event_state.as_deref_mut(),
+                            next_depth,
+                        )?;
+                        continue;
                     }
+                    let step = if done {
+                        None
+                    } else {
+                        self.iterator_step(
+                            doc,
+                            &mut iterator,
+                            fuel,
+                            call_depth,
+                            event_state.as_deref_mut(),
+                        )?
+                    };
+                    done = step.is_none();
+                    let ArrayPatternElem::Elem { pattern, default } = elem else {
+                        continue;
+                    };
+                    let value = match (step, default) {
+                        (None | Some(ScriptValue::Undefined), Some(default)) => self.eval_expr(
+                            doc,
+                            default,
+                            fuel,
+                            call_depth,
+                            event_state.as_deref_mut(),
+                        )?,
+                        (step, _) => step.unwrap_or(ScriptValue::Undefined),
+                    };
+                    self.bind_pattern_in_scope(
+                        doc,
+                        pattern,
+                        value,
+                        is_var,
+                        fuel,
+                        call_depth,
+                        event_state.as_deref_mut(),
+                        next_depth,
+                    )?;
+                }
+                if !done {
+                    self.close_iterator(doc, &iterator, fuel, call_depth, event_state)?;
                 }
                 Ok(())
             }
@@ -240,7 +245,15 @@ impl ScriptContext {
                                 None => key.clone(),
                             };
                             consumed.push(key.clone());
-                            let raw = self.get_member_value(doc, &val, &key)?;
+                            // Through getters and proxies: bundlers export modules as getters.
+                            let raw = self.read_script_property(
+                                doc,
+                                &val,
+                                &ReceiverKey::Named(&key),
+                                fuel,
+                                call_depth,
+                                event_state.as_deref_mut(),
+                            )?;
                             let bound = if matches!(raw, ScriptValue::Undefined) {
                                 match default {
                                     Some(def_expr) => self.eval_expr(
@@ -267,27 +280,30 @@ impl ScriptContext {
                             )?;
                         }
                         ObjectPatternProp::Rest(rest_name) => {
-                            let mut rest_pairs = Vec::new();
-                            for (k, v) in self.extract_object_spread_pairs(&val) {
-                                if !consumed.iter().any(|ck| ck == &k) {
-                                    rest_pairs.push((k, v));
-                                }
-                            }
+                            let rest_pairs = self.copied_properties(
+                                doc,
+                                &val,
+                                &consumed,
+                                fuel,
+                                call_depth,
+                                event_state.as_deref_mut(),
+                            )?;
                             let rest = self.alloc_plain_object(rest_pairs)?;
                             self.insert_binding_for_kind(rest_name.clone(), rest, is_var, 0);
                         }
                         ObjectPatternProp::RestTarget(target) => {
-                            let mut rest_pairs = Vec::new();
-                            for (k, v) in self.extract_object_spread_pairs(&val) {
-                                if !consumed.iter().any(|ck| ck == &k) {
-                                    rest_pairs.push((k, v));
-                                }
-                            }
+                            let rest_pairs = self.copied_properties(
+                                doc,
+                                &val,
+                                &consumed,
+                                fuel,
+                                call_depth,
+                                event_state.as_deref_mut(),
+                            )?;
                             let rest = self.alloc_plain_object(rest_pairs)?;
-                            self.eval_assign(
+                            self.store_value(
                                 doc,
                                 target,
-                                AssignOp::Assign,
                                 rest,
                                 fuel,
                                 call_depth,
@@ -301,82 +317,36 @@ impl ScriptContext {
         }
     }
 
-    pub(super) fn extract_iterable_items(
+    /// The values of a built-in iterable; `None` when `value` is not one. An iterator gives
+    /// the values it has left.
+    pub(super) fn builtin_iterable_items(
         &mut self,
-        val: &ScriptValue,
-    ) -> Result<Vec<ScriptValue>, LumenError> {
-        match val {
-            ScriptValue::Array(items) => Ok(items
-                .items()
-                .iter()
-                .map(|value| value.array_item_value().clone())
-                .collect()),
-            ScriptValue::String(s) => {
-                let chars: Vec<ScriptValue> = s
-                    .chars()
-                    .map(|c| ScriptValue::String(c.to_string()))
-                    .collect();
-                self.charge_array_bytes(&chars)?;
-                Ok(chars)
+        value: &ScriptValue,
+    ) -> Result<Option<Vec<ScriptValue>>, LumenError> {
+        let items = match value {
+            ScriptValue::Array(items) => {
+                return Ok(Some(
+                    items
+                        .items()
+                        .iter()
+                        .map(|value| value.array_item_value().clone())
+                        .collect(),
+                ))
             }
+            ScriptValue::String(text) => text
+                .chars()
+                .map(|c| ScriptValue::String(c.to_string()))
+                .collect(),
             ScriptValue::Object(pairs) => match host_object_tag(pairs) {
-                Some("map") => {
-                    let Some(map_id) = host_usize_field(pairs, "__lumen_map_id") else {
-                        return Ok(Vec::new());
-                    };
-                    let entries = self.map_entries(map_id);
-                    self.charge_array_bytes(&entries)?;
-                    Ok(entries)
-                }
-                Some("set") => {
-                    let Some(set_id) = host_usize_field(pairs, "__lumen_set_id") else {
-                        return Ok(Vec::new());
-                    };
-                    let vals = self.set_values(set_id);
-                    self.charge_array_bytes(&vals)?;
-                    Ok(vals)
-                }
-                // An iterator (from a generator or `[Symbol.iterator]()`): what it has left.
-                Some("iterator") => {
-                    let Some((items, pos)) = host_usize_field(pairs, "__lumen_iter_id")
-                        .and_then(|id| self.iterators.get_mut(id))
-                    else {
-                        return Ok(Vec::new());
-                    };
-                    let rest = items.get(*pos..).map(<[_]>::to_vec).unwrap_or_default();
-                    *pos = items.len();
-                    Ok(rest)
-                }
-                other => Err(record(
-                    ErrorTier::Medium,
-                    Subsystem::Script,
-                    "SCRIPT_TYPE_ERROR",
-                    format!(
-                        "value is not iterable (object tag: {}) {}",
-                        other.unwrap_or("none"),
-                        self.describe_origin()
-                    ),
-                )),
+                Some("map") => host_usize_field(pairs, "__lumen_map_id")
+                    .map_or_else(Vec::new, |id| self.map_entries(id)),
+                Some("set") => host_usize_field(pairs, "__lumen_set_id")
+                    .map_or_else(Vec::new, |id| self.set_values(id)),
+                _ => return Ok(None),
             },
-            ScriptValue::Null => Err(record(
-                ErrorTier::Medium,
-                Subsystem::Script,
-                "SCRIPT_TYPE_ERROR",
-                format!(
-                    "value is not iterable (type: null) {}",
-                    self.describe_origin()
-                ),
-            )),
-            other => Err(record(
-                ErrorTier::Medium,
-                Subsystem::Script,
-                "SCRIPT_TYPE_ERROR",
-                format!(
-                    "value is not iterable (type: {}) {}",
-                    other.type_of(),
-                    self.describe_origin()
-                ),
-            )),
-        }
+            _ => return Ok(None),
+        };
+        self.charge_array_bytes(&items)?;
+        Ok(Some(items))
     }
 }

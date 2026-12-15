@@ -1,24 +1,71 @@
-//! `String.prototype.replace` and `replaceAll`.
+//! `String.prototype.replace` and `replaceAll`, and the string methods that accept a regular
+//! expression or any object implementing the matching `Symbol` protocol.
 //!
-//! The pattern is a string or a regular expression; the replacement is a string with `$`
-//! substitutions (`$$`, `$&`, `` $` ``, `$'`, `$1`–`$99`, `$<name>`) or a function called once
-//! per match with the match, its groups, the match offset and the whole string.
+//! The replacement is a string with `$` substitutions (`$$`, `$&`, `` $` ``, `$'`, `$1`–`$99`,
+//! `$<name>`) or a function called once per match with the match, its groups, the match offset,
+//! the whole string and the named groups.
 
-use super::{
-    extract_regexp_parts, host_object_tag, EvalAbort, EventRuntimeState, ScriptContext, ScriptValue,
-};
-use crate::regex_lite::{regex_replace_matches, CaptureSpans, DEFAULT_REGEX_STEPS};
+use super::regexp::MatchText;
+use super::{EvalAbort, EventRuntimeState, ReceiverKey, ScriptContext, ScriptValue};
 use lumen_dom::Document;
 use lumen_error::{record, ErrorTier, Subsystem};
 use lumen_limits::BudgetCounter;
 
-/// The matches one call replaces, with spans counted in characters.
-struct Matches {
-    spans: Vec<CaptureSpans>,
-    group_names: Vec<(String, usize)>,
-}
-
 impl ScriptContext {
+    /// `text.replace(pattern, ...)`, `match`, `split`, ...: an object that implements the
+    /// protocol `symbol` handles the call. Returns `None` for other patterns.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn delegate_to_symbol(
+        &mut self,
+        doc: &mut Document,
+        text: &str,
+        args: &[ScriptValue],
+        symbol: &'static str,
+        fuel: &mut BudgetCounter,
+        depth: usize,
+        mut event: Option<&mut EventRuntimeState>,
+    ) -> Result<Option<ScriptValue>, EvalAbort> {
+        let Some(pattern) = args.first().filter(|value| {
+            matches!(
+                value,
+                ScriptValue::Object(_)
+                    | ScriptValue::ObjectRef(_)
+                    | ScriptValue::Function(_)
+                    | ScriptValue::Array(_)
+            )
+        }) else {
+            return Ok(None);
+        };
+        let mut call_args = vec![ScriptValue::String(text.to_string())];
+        call_args.extend(args.iter().skip(1).cloned());
+        if self.is_regexp(pattern) {
+            let (value, _) =
+                self.regexp_method(doc, pattern.clone(), symbol, call_args, fuel, depth, event)?;
+            return Ok(Some(value));
+        }
+        let method = self.read_script_property(
+            doc,
+            pattern,
+            &ReceiverKey::Named(symbol),
+            fuel,
+            depth,
+            event.as_deref_mut(),
+        )?;
+        let ScriptValue::Function(id) = method else {
+            return Ok(None);
+        };
+        self.call_user_fn_with_this(
+            doc,
+            id,
+            call_args,
+            Some(pattern.clone()),
+            fuel,
+            depth,
+            event,
+        )
+        .map(Some)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn string_replace(
         &mut self,
@@ -29,89 +76,158 @@ impl ScriptContext {
         fuel: &mut BudgetCounter,
         call_depth: usize,
         mut event_state: Option<&mut EventRuntimeState>,
-    ) -> Result<String, EvalAbort> {
-        let chars: Vec<char> = subject.chars().collect();
-        let matches = match args.first() {
-            Some(ScriptValue::Object(pairs)) if host_object_tag(pairs) == Some("regexp") => {
-                let (pattern, mut flags) = extract_regexp_parts(pairs);
-                if replace_all && !flags.contains('g') {
-                    flags.push('g');
-                }
-                let (spans, group_names) =
-                    regex_replace_matches(&pattern, &flags, subject, DEFAULT_REGEX_STEPS).map_err(
-                        |()| {
-                            EvalAbort::Lumen(record(
-                                ErrorTier::Medium,
-                                Subsystem::Script,
-                                "SCRIPT_REGEX_LIMIT",
-                                format!(
-                                    "String.prototype.{}: /{pattern}/{flags} exceeded the \
-                                     regular expression parser or match budget",
-                                    if replace_all { "replaceAll" } else { "replace" }
-                                ),
-                            ))
-                        },
-                    )?;
-                Matches { spans, group_names }
-            }
-            pattern => {
-                let needle: Vec<char> = pattern
-                    .map(ScriptValue::to_js_string)
-                    .unwrap_or_else(|| "undefined".to_string())
-                    .chars()
-                    .collect();
-                Matches {
-                    spans: literal_matches(&chars, &needle, replace_all),
-                    group_names: Vec::new(),
+    ) -> Result<ScriptValue, EvalAbort> {
+        if replace_all {
+            if let Some((_, flags)) = args.first().and_then(|value| self.regexp_parts(value)) {
+                if !flags.contains('g') {
+                    return Err(EvalAbort::Lumen(record(
+                        ErrorTier::Medium,
+                        Subsystem::Script,
+                        "SCRIPT_TYPE_ERROR",
+                        format!(
+                            "replaceAll must be called with a global RegExp {}",
+                            self.describe_origin()
+                        ),
+                    )));
                 }
             }
+        }
+        if let Some(value) = self.delegate_to_symbol(
+            doc,
+            subject,
+            args,
+            "@@replace",
+            fuel,
+            call_depth,
+            event_state.as_deref_mut(),
+        )? {
+            return Ok(value);
+        }
+        let needle = match args.first() {
+            Some(value) => self.to_text(
+                doc,
+                value.clone(),
+                fuel,
+                call_depth,
+                event_state.as_deref_mut(),
+            )?,
+            None => "undefined".to_string(),
         };
-        if matches.spans.is_empty() {
+        let chars: Vec<char> = subject.chars().collect();
+        let needle_chars: Vec<char> = needle.chars().collect();
+        let matches = literal_matches(&chars, &needle_chars, replace_all)
+            .into_iter()
+            .map(|start| MatchText {
+                start,
+                text: needle.clone(),
+                groups: Vec::new(),
+                names: Vec::new(),
+                named: None,
+            })
+            .collect();
+        let replacement = args.get(1).cloned().unwrap_or(ScriptValue::Undefined);
+        self.replace_matches(
+            doc,
+            subject,
+            matches,
+            replacement,
+            fuel,
+            call_depth,
+            event_state,
+        )
+        .map(ScriptValue::String)
+    }
+
+    /// `RegExp.prototype[Symbol.replace]`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn regexp_replace(
+        &mut self,
+        doc: &mut Document,
+        regexp: &mut ScriptValue,
+        subject: &str,
+        replacement: ScriptValue,
+        fuel: &mut BudgetCounter,
+        depth: usize,
+        mut event: Option<&mut EventRuntimeState>,
+    ) -> Result<String, EvalAbort> {
+        let matches =
+            self.regexp_results(doc, regexp, subject, fuel, depth, event.as_deref_mut())?;
+        self.replace_matches(doc, subject, matches, replacement, fuel, depth, event)
+    }
+
+    /// Rebuilds `subject` with every match replaced.
+    #[allow(clippy::too_many_arguments)]
+    fn replace_matches(
+        &mut self,
+        doc: &mut Document,
+        subject: &str,
+        matches: Vec<MatchText>,
+        replacement: ScriptValue,
+        fuel: &mut BudgetCounter,
+        depth: usize,
+        mut event: Option<&mut EventRuntimeState>,
+    ) -> Result<String, EvalAbort> {
+        if matches.is_empty() {
             return Ok(subject.to_string());
         }
-
-        let replacement = args.get(1).cloned().unwrap_or(ScriptValue::Undefined);
-        let template = match &replacement {
-            ScriptValue::Function(_) => None,
-            other => Some(other.to_js_string().chars().collect::<Vec<char>>()),
+        let function = match &replacement {
+            ScriptValue::Function(id) => Some(*id),
+            _ => None,
         };
-        let text = |span: Option<(usize, usize)>| -> Option<String> {
-            span.map(|(from, to)| chars[from..to].iter().collect())
+        let template: Vec<char> = if function.is_some() {
+            Vec::new()
+        } else {
+            self.to_text(doc, replacement, fuel, depth, event.as_deref_mut())?
+                .chars()
+                .collect()
         };
-
+        let chars: Vec<char> = subject.chars().collect();
         let mut out = String::with_capacity(subject.len());
         let mut cursor = 0usize;
-        for groups in &matches.spans {
+        for found in matches {
             self.step_fuel(fuel)?;
-            let Some(Some((start, end))) = groups.first().copied() else {
-                continue;
+            let start = found.start.min(chars.len());
+            let end = start
+                .saturating_add(found.text.chars().count())
+                .min(chars.len());
+            let named = match found.named.clone() {
+                Some(named) => named,
+                None => self.groups_object(&found.names, |slot| {
+                    slot.checked_sub(1)
+                        .and_then(|at| found.groups.get(at).cloned().flatten())
+                        .map_or(ScriptValue::Undefined, ScriptValue::String)
+                })?,
             };
-            out.extend(&chars[cursor..start]);
-            match (&template, &replacement) {
-                (Some(template), _) => {
-                    expand_template(&mut out, template, &chars, groups, &matches.group_names);
+            let text = if let Some(id) = function {
+                let mut call_args = Vec::with_capacity(found.groups.len() + 4);
+                call_args.push(ScriptValue::String(found.text.clone()));
+                call_args.extend(found.groups.iter().map(|group| {
+                    group
+                        .clone()
+                        .map_or(ScriptValue::Undefined, ScriptValue::String)
+                }));
+                call_args.push(ScriptValue::Number(start as f64));
+                call_args.push(ScriptValue::String(subject.to_string()));
+                if !matches!(named, ScriptValue::Undefined) {
+                    call_args.push(named);
                 }
-                (None, ScriptValue::Function(fn_id)) => {
-                    let mut call_args = Vec::with_capacity(groups.len() + 3);
-                    call_args.extend(groups.iter().map(|span| {
-                        text(*span).map_or(ScriptValue::Undefined, ScriptValue::String)
-                    }));
-                    call_args.push(ScriptValue::Number(start as f64));
-                    call_args.push(ScriptValue::String(subject.to_string()));
-                    let value = self.call_user_fn(
-                        doc,
-                        *fn_id,
-                        call_args,
-                        fuel,
-                        call_depth,
-                        event_state.as_deref_mut(),
-                    )?;
-                    out.push_str(&value.to_js_string());
-                }
-                (None, _) => {}
+                let value =
+                    self.call_user_fn(doc, id, call_args, fuel, depth, event.as_deref_mut())?;
+                self.to_text(doc, value, fuel, depth, event.as_deref_mut())?
+            } else {
+                let named = match &named {
+                    ScriptValue::Undefined => None,
+                    groups => Some(self.object_properties(groups).unwrap_or_default().to_vec()),
+                };
+                expand_template(&template, &chars, &found, (start, end), named.as_deref())
+            };
+            // A script's own `exec` may report matches out of order: those are dropped.
+            if start >= cursor {
+                out.extend(&chars[cursor..start]);
+                out.push_str(&text);
+                self.ensure_heap_room(out.len())?;
+                cursor = end;
             }
-            self.ensure_heap_room(out.len())?;
-            cursor = end;
         }
         out.extend(&chars[cursor..]);
         self.ensure_heap_room(out.len())?;
@@ -121,8 +237,8 @@ impl ScriptContext {
 
 /// Where a literal string occurs: the first place, or every place when `all` is set. An
 /// empty needle matches before every character and at the end, as in browsers.
-fn literal_matches(haystack: &[char], needle: &[char], all: bool) -> Vec<CaptureSpans> {
-    let mut spans = Vec::new();
+fn literal_matches(haystack: &[char], needle: &[char], all: bool) -> Vec<usize> {
+    let mut starts = Vec::new();
     let mut from = 0usize;
     while from <= haystack.len() {
         let found = if needle.is_empty() {
@@ -136,30 +252,24 @@ fn literal_matches(haystack: &[char], needle: &[char], all: bool) -> Vec<Capture
         let Some(start) = found else {
             break;
         };
-        let end = start + needle.len();
-        spans.push(vec![Some((start, end))]);
+        starts.push(start);
         if !all {
             break;
         }
-        from = if needle.is_empty() { start + 1 } else { end };
+        from = start + needle.len().max(1);
     }
-    spans
+    starts
 }
 
-/// Appends `template` with its `$` substitutions for one match.
+/// `template` with its `$` substitutions for one match, which covers `start..end` of `subject`.
 fn expand_template(
-    out: &mut String,
     template: &[char],
     subject: &[char],
-    groups: &CaptureSpans,
-    group_names: &[(String, usize)],
-) {
-    let push_span = |out: &mut String, span: Option<(usize, usize)>| {
-        if let Some((from, to)) = span {
-            out.extend(&subject[from..to]);
-        }
-    };
-    let whole = groups.first().copied().flatten().unwrap_or((0, 0));
+    found: &MatchText,
+    (start, end): (usize, usize),
+    named: Option<&[(String, ScriptValue)]>,
+) -> String {
+    let mut out = String::with_capacity(template.len());
     let mut i = 0usize;
     while i < template.len() {
         let ch = template[i];
@@ -175,42 +285,50 @@ fn expand_template(
                 i += 2;
             }
             '&' => {
-                push_span(out, Some(whole));
+                out.push_str(&found.text);
                 i += 2;
             }
             '`' => {
-                push_span(out, Some((0, whole.0)));
+                out.extend(&subject[..start]);
                 i += 2;
             }
             '\'' => {
-                push_span(out, Some((whole.1, subject.len())));
+                out.extend(&subject[end..]);
                 i += 2;
             }
             '0'..='9' => {
-                let group_count = groups.len().saturating_sub(1);
+                let group_count = found.groups.len();
                 let one = next.to_digit(10).unwrap_or(0) as usize;
                 let two = template
                     .get(i + 2)
                     .and_then(|c| c.to_digit(10))
                     .map(|d| one * 10 + d as usize);
                 // Two digits win when they name an existing group, as in browsers.
-                if let Some(index) = two.filter(|&n| n >= 1 && n <= group_count) {
-                    push_span(out, groups[index]);
-                    i += 3;
-                } else if one >= 1 && one <= group_count {
-                    push_span(out, groups[one]);
-                    i += 2;
+                let (index, width) = match two.filter(|&n| n >= 1 && n <= group_count) {
+                    Some(index) => (index, 3),
+                    None => (one, 2),
+                };
+                if index >= 1 && index <= group_count {
+                    if let Some(text) = &found.groups[index - 1] {
+                        out.push_str(text);
+                    }
+                    i += width;
                 } else {
                     out.push('$');
                     i += 1;
                 }
             }
-            '<' if !group_names.is_empty() => {
+            '<' if named.is_some() => {
                 let rest = &template[i + 2..];
                 if let Some(close) = rest.iter().position(|&c| c == '>') {
                     let name: String = rest[..close].iter().collect();
-                    if let Some((_, slot)) = group_names.iter().find(|(n, _)| *n == name) {
-                        push_span(out, groups.get(*slot).copied().flatten());
+                    let value = named
+                        .unwrap_or_default()
+                        .iter()
+                        .find(|(key, _)| *key == name)
+                        .map(|(_, value)| value);
+                    if let Some(value) = value.filter(|v| !matches!(v, ScriptValue::Undefined)) {
+                        out.push_str(&value.to_js_string());
                     }
                     i += close + 3;
                 } else {
@@ -224,4 +342,5 @@ fn expand_template(
             }
         }
     }
+    out
 }

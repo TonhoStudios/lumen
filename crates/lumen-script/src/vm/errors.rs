@@ -2,42 +2,81 @@
 
 use super::*;
 
-/// Logs a refused DOM operation and turns it into a catchable `NotSupportedError`.
+/// Logs a refused DOM operation; scripts catch it as a `NotSupportedError`.
 pub(super) fn not_supported_error(message: String) -> EvalAbort {
-    let err = record(
+    EvalAbort::Lumen(record(
         ErrorTier::Low,
         Subsystem::Script,
         "SCRIPT_NOT_SUPPORTED",
         message,
-    );
-    EvalAbort::JsThrow(ScriptValue::Object(vec![
-        (
-            "name".into(),
-            ScriptValue::String("NotSupportedError".into()),
-        ),
-        ("message".into(), ScriptValue::String(err.message)),
-    ]))
+    ))
 }
 
-pub(super) fn catchable_error_value(err: &LumenError) -> Option<ScriptValue> {
-    let name = match err.code {
+/// The name of the exception scripts catch for `err`; `None` when they cannot catch it.
+pub(super) fn catchable_error_name(err: &LumenError) -> Option<&'static str> {
+    Some(match err.code {
         "SCRIPT_TYPE_ERROR" => "TypeError",
         "SCRIPT_SYNTAX_ERROR" | "JSON_SYNTAX_ERROR" => "SyntaxError",
         "SCRIPT_DOM_ERROR" => "Error",
-        "SCRIPT_RANGE_ERROR" => "RangeError",
+        "SCRIPT_RANGE_ERROR" | "SCRIPT_CALL_DEPTH" | "SCRIPT_REGEX_LIMIT" => "RangeError",
         "SCRIPT_INDEX_SIZE_ERROR" => "IndexSizeError",
         "SCRIPT_QUOTA_EXCEEDED" => "QuotaExceededError",
         "SCRIPT_DATA_CLONE_ERROR" => "DataCloneError",
+        "SCRIPT_NOT_SUPPORTED" => "NotSupportedError",
         _ => return None,
-    };
-    Some(ScriptValue::Object(vec![
-        ("name".into(), ScriptValue::String(name.into())),
-        ("message".into(), ScriptValue::String(err.message.clone())),
-        (
-            "stack".into(),
-            ScriptValue::String(format!("{name}: {}", err.message)),
-        ),
-    ]))
+    })
+}
+
+/// The `code` of a `DOMException` called `name`.
+fn dom_exception_code(name: &str) -> u8 {
+    match name {
+        "IndexSizeError" => 1,
+        "HierarchyRequestError" => 3,
+        "WrongDocumentError" => 4,
+        "InvalidCharacterError" => 5,
+        "NoModificationAllowedError" => 7,
+        "NotFoundError" => 8,
+        "NotSupportedError" => 9,
+        "InUseAttributeError" => 10,
+        "InvalidStateError" => 11,
+        "SyntaxError" => 12,
+        "InvalidModificationError" => 13,
+        "NamespaceError" => 14,
+        "InvalidAccessError" => 15,
+        "TypeMismatchError" => 17,
+        "SecurityError" => 18,
+        "NetworkError" => 19,
+        "AbortError" => 20,
+        "URLMismatchError" => 21,
+        "QuotaExceededError" => 22,
+        "TimeoutError" => 23,
+        "InvalidNodeTypeError" => 24,
+        "DataCloneError" => 25,
+        _ => 0,
+    }
+}
+
+/// The error constructors scripts see, besides `Error` itself.
+pub(super) const ERROR_NAMES: [&str; 8] = [
+    "TypeError",
+    "RangeError",
+    "SyntaxError",
+    "ReferenceError",
+    "URIError",
+    "EvalError",
+    "AggregateError",
+    "DOMException",
+];
+
+/// Own properties of an error that `Object.keys` does not list.
+pub(super) const HIDDEN_ERROR_FIELDS: [&str; 6] =
+    ["stack", "message", "cause", "errors", "name", "code"];
+
+/// Whether `LUMEN_TRACE_ERRORS` asks for every error object to be printed, also those a page
+/// catches and keeps to itself.
+fn traces_errors() -> bool {
+    static TRACES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TRACES.get_or_init(|| std::env::var_os("LUMEN_TRACE_ERRORS").is_some_and(|v| !v.is_empty()))
 }
 
 pub(super) fn nullish_kind(obj: &ScriptValue) -> Option<&'static str> {
@@ -64,6 +103,8 @@ pub(super) fn describe_expr(expr: &Expr, depth: usize) -> String {
     match expr {
         Expr::Ident(name) => truncate_chars(name, 64),
         Expr::This => "this".to_string(),
+        Expr::SuperMember { property } => format!("super.{}", truncate_chars(property, 64)),
+        Expr::SuperIndex(_) => "super[...]".to_string(),
         Expr::Member { object, property } => {
             format!(
                 "{}.{}",
@@ -88,17 +129,6 @@ pub(super) fn truncate_chars(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         Some((cut, _)) => format!("{}...", &text[..cut]),
         None => text.to_string(),
-    }
-}
-
-pub(super) fn json_error_to_abort(err: LumenError) -> EvalAbort {
-    if err.code == "JSON_SYNTAX_ERROR" {
-        EvalAbort::JsThrow(ScriptValue::Object(vec![
-            ("name".into(), ScriptValue::String("SyntaxError".into())),
-            ("message".into(), ScriptValue::String(err.message)),
-        ]))
-    } else {
-        EvalAbort::Lumen(err)
     }
 }
 
@@ -153,38 +183,178 @@ pub(super) fn uncaught_throw_error(ctx: &ScriptContext, val: &ScriptValue) -> Lu
 }
 
 pub(super) fn format_js_exception(ctx: &ScriptContext, val: &ScriptValue) -> String {
-    if let Some(pairs) = ctx.object_properties(val) {
-        let name = pairs
-            .iter()
-            .find(|(k, _)| k == "name")
-            .map(|(_, v)| v.to_js_string());
-        let msg = pairs
-            .iter()
-            .find(|(k, _)| k == "message")
-            .map(|(_, v)| v.to_js_string());
-        match (name, msg) {
-            (Some(n), Some(m)) if !m.is_empty() => return format!("{n}: {m}"),
-            (Some(n), _) => return n,
-            (None, Some(m)) if !m.is_empty() => return m,
-            _ => {}
-        }
-    }
-    val.to_js_string()
-}
-
-/// The `AggregateError` that `Promise.any` rejects with when every item rejected.
-pub(super) fn aggregate_error(errors: Vec<ScriptValue>) -> ScriptValue {
-    ScriptValue::Object(vec![
-        ("name".into(), ScriptValue::String("AggregateError".into())),
-        (
-            "message".into(),
-            ScriptValue::String("All promises were rejected".into()),
-        ),
-        ("errors".into(), ScriptValue::Array(JsArray::from(errors))),
-    ])
+    ctx.error_text(val).unwrap_or_else(|| val.to_js_string())
 }
 
 impl ScriptContext {
+    /// Makes the error object scripts catch. `name` is an error constructor or the name of a
+    /// `DOMException`.
+    pub(super) fn error_value(
+        &mut self,
+        name: &str,
+        message: &str,
+    ) -> Result<ScriptValue, LumenError> {
+        let mut fields = vec![
+            (
+                "stack".to_string(),
+                ScriptValue::String(self.error_stack(name, message)),
+            ),
+            (
+                "message".to_string(),
+                ScriptValue::String(message.to_string()),
+            ),
+        ];
+        let class = match self.error_constructors.get(name) {
+            Some(&class) => class,
+            None => {
+                fields.push(("name".to_string(), ScriptValue::String(name.to_string())));
+                fields.push((
+                    "code".to_string(),
+                    ScriptValue::Number(f64::from(dom_exception_code(name))),
+                ));
+                self.error_constructors
+                    .get("DOMException")
+                    .copied()
+                    .unwrap_or(self.host_fns.object)
+            }
+        };
+        self.alloc_error(class, fields)
+    }
+
+    fn alloc_error(
+        &mut self,
+        class: usize,
+        mut fields: Vec<(String, ScriptValue)>,
+    ) -> Result<ScriptValue, LumenError> {
+        if traces_errors() {
+            if let Some((_, stack)) = fields.iter().find(|(key, _)| key == "stack") {
+                eprintln!("[lumen-trace] error made: {}", stack.to_js_string());
+            }
+        }
+        fields.push((
+            "__lumen_proto_fn_id".to_string(),
+            ScriptValue::Number(class as f64),
+        ));
+        let error = self.alloc_plain_object(fields)?;
+        if let ScriptValue::ObjectRef(id) = error {
+            for name in HIDDEN_ERROR_FIELDS {
+                self.mark_non_enumerable(id, name);
+            }
+        }
+        Ok(error)
+    }
+
+    /// The text of `error.stack`: the error, then the functions running now.
+    pub(super) fn error_stack(&self, name: &str, message: &str) -> String {
+        let mut stack = if message.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name}: {message}")
+        };
+        for origin in self.active_origins.iter().rev().take(10) {
+            stack.push_str(&format!(
+                "\n    at {} (byte {})",
+                self.script_name(origin.script),
+                origin.offset
+            ));
+        }
+        if self.active_origins.is_empty() {
+            stack.push_str(&format!(
+                "\n    at {}",
+                self.script_name(self.current_script)
+            ));
+        }
+        stack
+    }
+
+    /// `new Error(message, { cause })` and the other error constructors, with the text of the
+    /// message already computed.
+    pub(super) fn construct_error(
+        &mut self,
+        name: &str,
+        args: &[ScriptValue],
+        message: &str,
+    ) -> Result<ScriptValue, LumenError> {
+        if name == "DOMException" {
+            let given = match args.get(1) {
+                Some(ScriptValue::String(given)) => given.as_str(),
+                _ => "Error",
+            };
+            let error = self.error_value("DOMException", message)?;
+            if let ScriptValue::ObjectRef(id) = error {
+                let code = f64::from(dom_exception_code(given));
+                self.set_plain_property(id, "name", ScriptValue::String(given.to_string()))?;
+                self.set_plain_property(id, "code", ScriptValue::Number(code))?;
+            }
+            return Ok(error);
+        }
+        let error = self.error_value(name, message)?;
+        let options = if name == "AggregateError" { 2 } else { 1 };
+        let cause = args
+            .get(options)
+            .and_then(|options| self.object_properties(options))
+            .and_then(|pairs| pairs.iter().find(|(key, _)| key == "cause"))
+            .map(|(_, cause)| cause.clone());
+        if let (ScriptValue::ObjectRef(id), Some(cause)) = (&error, cause) {
+            self.set_plain_property(*id, "cause", cause)?;
+        }
+        Ok(error)
+    }
+
+    /// The `AggregateError` that `Promise.any` rejects with when every item rejected.
+    pub(super) fn aggregate_error(
+        &mut self,
+        errors: Vec<ScriptValue>,
+        message: &str,
+    ) -> Result<ScriptValue, LumenError> {
+        let error = self.error_value("AggregateError", message)?;
+        if let ScriptValue::ObjectRef(id) = error {
+            let errors = ScriptValue::Array(JsArray::from(errors));
+            self.set_plain_property(id, "errors", errors)?;
+        }
+        Ok(error)
+    }
+
+    /// What a script catches for `err`; `None` when scripts cannot catch it (a budget ran
+    /// out).
+    pub(super) fn caught_error(&mut self, err: &LumenError) -> Option<ScriptValue> {
+        let name = catchable_error_name(err)?;
+        self.error_value(name, &err.message).ok()
+    }
+
+    /// Whether `value` is an error: its prototype chain reaches `Error.prototype`.
+    pub(super) fn is_error(&self, value: &ScriptValue) -> bool {
+        let Some(&root) = self.error_constructors.get("Error") else {
+            return false;
+        };
+        self.object_class(value)
+            .is_some_and(|class| self.class_chain_contains(class, root))
+    }
+
+    /// The text of an exception as `name: message`, from what the object has or inherits;
+    /// `None` when it has neither.
+    pub(crate) fn error_text(&self, value: &ScriptValue) -> Option<String> {
+        let field = |key: &str| -> Option<String> {
+            let found = self
+                .own_property_entries(value)
+                .and_then(|pairs| pairs.into_iter().find(|(name, _)| name == key))
+                .map(|(_, value)| value)
+                .or_else(|| self.fn_prototype_raw_property(self.object_class(value)?, key))?;
+            match found {
+                ScriptValue::String(text) => Some(text),
+                ScriptValue::Number(_) | ScriptValue::Bool(_) => Some(found.to_js_string()),
+                _ => None,
+            }
+        };
+        if !matches!(value, ScriptValue::Object(_) | ScriptValue::ObjectRef(_)) {
+            return None;
+        }
+        match (field("name"), field("message").filter(|m| !m.is_empty())) {
+            (Some(name), Some(message)) => Some(format!("{name}: {message}")),
+            (name, message) => name.or(message),
+        }
+    }
+
     /// A script reached a function the garbage collector freed: one of its roots is missing.
     pub(super) fn collected_function_error(&self, fn_id: usize) -> LumenError {
         record(

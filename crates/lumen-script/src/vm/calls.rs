@@ -61,7 +61,30 @@ impl ScriptContext {
             return Err(EvalAbort::Lumen(self.collected_function_error(fn_id)));
         }
 
-        let (params, body, captured, is_async, fn_super_class) = match func {
+        if let CallableFn::Host(builtin) = &func {
+            if let Some(base) = this_val
+                .as_ref()
+                .filter(|_| native_base::reads_contents(*builtin))
+                .and_then(|this| self.native_base(this))
+            {
+                let result = self.call_user_fn_with_this(
+                    doc,
+                    fn_id,
+                    args,
+                    Some(base.clone()),
+                    fuel,
+                    call_depth,
+                    event_state,
+                )?;
+                // `map.set(...)` and `array.sort()` return the object they were called on.
+                return Ok(match this_val {
+                    Some(this) if operators::strict_eq(&result, &base) => this,
+                    _ => result,
+                });
+            }
+        }
+
+        let (node, captured, fn_super_class, origin) = match func {
             CallableFn::Host(builtin) => {
                 return match builtin {
                     HostBuiltin::Collected => {
@@ -187,7 +210,9 @@ impl ScriptContext {
                     }
                     HostBuiltin::PromiseReject(pid) => {
                         let err = args.first().cloned().unwrap_or(ScriptValue::Undefined);
-                        self.settle_promise(pid, false, err)?;
+                        if !self.promises.get(pid).is_some_and(|entry| entry.locked) {
+                            self.settle_promise(pid, false, err)?;
+                        }
                         Ok(ScriptValue::Undefined)
                     }
                     HostBuiltin::SetTimeout => Ok(self.schedule_timer(&args, false)?),
@@ -208,9 +233,8 @@ impl ScriptContext {
                         self.enqueue_microtask(Microtask {
                             reaction: PromiseReaction {
                                 on_fulfilled: Some(*cb_id),
-                                on_rejected: None,
-                                on_finally: None,
                                 child_promise_id: child_id,
+                                ..PromiseReaction::default()
                             },
                             settled_ok: true,
                             settled_value: ScriptValue::Undefined,
@@ -221,29 +245,22 @@ impl ScriptContext {
                     HostBuiltin::Fetch => {
                         self.execute_fetch_builtin(doc, &args, fuel, call_depth, event_state)
                     }
-                    HostBuiltin::Error => Ok(ScriptValue::Object(vec![
-                        ("name".to_string(), ScriptValue::String("Error".to_string())),
-                        (
-                            "message".to_string(),
-                            ScriptValue::String(
-                                args.first()
-                                    .map_or_else(String::new, ScriptValue::to_js_string),
-                            ),
-                        ),
-                    ])),
+                    HostBuiltin::Error => {
+                        self.make_error(doc, "Error", args, fuel, next_depth, event_state)
+                    }
+                    HostBuiltin::NamedError(name) => {
+                        self.make_error(doc, name, args, fuel, next_depth, event_state)
+                    }
+                    HostBuiltin::ErrorToString => {
+                        let this = this_val.unwrap_or(ScriptValue::Undefined);
+                        Ok(ScriptValue::String(
+                            self.error_text(&this)
+                                .unwrap_or_else(|| "Error".to_string()),
+                        ))
+                    }
                     HostBuiltin::MathMethod(name) => Ok(call_math_method(name, &args)),
-                    HostBuiltin::JsonParse => {
-                        let raw = args
-                            .first()
-                            .map(ScriptValue::to_js_string)
-                            .unwrap_or_default();
-                        crate::dom_api::parse_json_value(self, &raw).map_err(json_error_to_abort)
-                    }
-                    HostBuiltin::JsonStringify => {
-                        let target = args.first().cloned().unwrap_or(ScriptValue::Undefined);
-                        let target = self.json_ready(doc, &target, fuel, next_depth, 0)?;
-                        Ok(crate::dom_api::stringify_json_value(self, &target)?)
-                    }
+                    HostBuiltin::JsonParse => self.json_parse(doc, &args, fuel, next_depth),
+                    HostBuiltin::JsonStringify => self.json_stringify(doc, &args, fuel, next_depth),
                     HostBuiltin::GetComputedStyle => Ok(self.get_computed_style(doc, &args)?),
                     test @ (HostBuiltin::IsNaN | HostBuiltin::IsFinite) => {
                         let number = args.first().map_or(f64::NAN, |value| match value {
@@ -283,8 +300,24 @@ impl ScriptContext {
                         Ok(self.structured_clone(&value, 0)?)
                     }
                     HostBuiltin::GlobalFn(name) => {
+                        let args = self.primitive_arguments(
+                            doc,
+                            name,
+                            args,
+                            fuel,
+                            next_depth,
+                            event_state,
+                        )?;
                         Ok(call_global_builtin(self, name, &args)?
                             .unwrap_or(ScriptValue::Undefined))
+                    }
+                    HostBuiltin::ArrayMethod(name)
+                        if this_val
+                            .as_ref()
+                            .is_some_and(|this| self.proxy_id(this).is_some()) =>
+                    {
+                        let this = this_val.unwrap_or(ScriptValue::Undefined);
+                        self.array_method_through_proxy(doc, &this, name, args, fuel, next_depth)
                     }
                     HostBuiltin::ArrayMethod(name) => self
                         .invoke_array_method(
@@ -342,17 +375,34 @@ impl ScriptContext {
                         )
                         .map(|(value, _)| value),
                     HostBuiltin::StringMethod(name) => {
-                        let s = this_val.map_or_else(String::new, |v| v.to_js_string());
-                        self.call_method(
+                        let receiver = match this_val {
+                            Some(value)
+                                if !matches!(value, ScriptValue::Undefined | ScriptValue::Null) =>
+                            {
+                                value
+                            }
+                            _ => {
+                                return Err(EvalAbort::Lumen(record(
+                                    ErrorTier::Medium,
+                                    Subsystem::Script,
+                                    "SCRIPT_TYPE_ERROR",
+                                    format!(
+                                        "String.prototype.{name} called on null or undefined {}",
+                                        self.describe_origin()
+                                    ),
+                                )))
+                            }
+                        };
+                        let text = self.to_text(
                             doc,
-                            ScriptValue::String(s),
-                            name,
-                            args,
+                            receiver,
                             fuel,
                             next_depth,
-                            event_state,
-                        )
-                        .map(|(value, _)| value)
+                            event_state.as_deref_mut(),
+                        )?;
+                        // The native method itself, not a replacement on `String.prototype`.
+                        self.string_method(doc, text, name, args, fuel, next_depth, event_state)
+                            .map(|(value, _)| value)
                     }
                     HostBuiltin::DateGetter(name) => {
                         if !matches!(&this_val, Some(ScriptValue::Object(pairs)) if host_object_tag(pairs) == Some("date"))
@@ -377,8 +427,16 @@ impl ScriptContext {
                     }
                     HostBuiltin::RegExpMethod(name) => {
                         let recv = this_val.unwrap_or(ScriptValue::Undefined);
-                        self.call_method(doc, recv, name, args, fuel, next_depth, event_state)
-                            .map(|(value, _)| value)
+                        self.native_regexp_method(
+                            doc,
+                            recv,
+                            name,
+                            args,
+                            fuel,
+                            next_depth,
+                            event_state,
+                        )
+                        .map(|(value, _)| value)
                     }
                     HostBuiltin::FunctionMethod(name) => {
                         let recv = this_val.unwrap_or(ScriptValue::Undefined);
@@ -562,6 +620,16 @@ impl ScriptContext {
                                 call_host_object_method(self, doc, &pairs, name, args, event_state)?
                                     .unwrap_or(ScriptValue::Undefined)
                             }
+                            Some(target)
+                                if matches!(
+                                    name,
+                                    "addEventListener" | "removeEventListener" | "dispatchEvent"
+                                ) && object_events::can_listen(&target) =>
+                            {
+                                return self.object_event_method(
+                                    doc, &target, name, &args, fuel, next_depth,
+                                );
+                            }
                             other => {
                                 let receiver = match &other {
                                     None => "no receiver".to_string(),
@@ -617,42 +685,46 @@ impl ScriptContext {
                         }
                         Ok(value)
                     }
-                    HostBuiltin::NamedError(name) => Ok(ScriptValue::Object(vec![
-                        ("name".to_string(), ScriptValue::String(name.to_string())),
-                        (
-                            "message".to_string(),
-                            ScriptValue::String(
-                                args.first()
-                                    .map_or_else(String::new, ScriptValue::to_js_string),
-                            ),
-                        ),
-                    ])),
                     HostBuiltin::MakeIterator => {
                         if let Some(ScriptValue::Object(ref pairs)) = this_val {
-                            if host_object_tag(pairs) == Some("iterator") {
+                            if matches!(
+                                host_object_tag(pairs),
+                                Some("iterator" | "generator" | "async_generator")
+                            ) {
                                 return Ok(this_val.unwrap_or(ScriptValue::Undefined));
                             }
                         }
                         let items = match &this_val {
-                            Some(val) => self.extract_iterable_items(val)?,
+                            Some(value) if self.proxy_id(value).is_some() => {
+                                self.array_like_items(doc, value, fuel, next_depth)?
+                            }
+                            Some(value) => {
+                                self.iterable_values(doc, value, fuel, next_depth, event_state)?
+                            }
                             None => Vec::new(),
                         };
-                        let iter_id = self.iterator_new(items);
-                        Ok(ScriptValue::Object(vec![
-                            (
-                                "__lumen_kind".to_string(),
-                                ScriptValue::String("iterator".to_string()),
-                            ),
-                            (
-                                "__lumen_iter_id".to_string(),
-                                ScriptValue::Number(iter_id as f64),
-                            ),
-                        ]))
+                        Ok(self.iterator_over(items))
                     }
                     HostBuiltin::Number => {
-                        let n = args.first().map_or(0.0, ScriptValue::to_number);
+                        let n = match args.into_iter().next() {
+                            Some(value) => self
+                                .to_primitive(
+                                    doc,
+                                    value,
+                                    Hint::Number,
+                                    fuel,
+                                    next_depth,
+                                    event_state,
+                                )?
+                                .to_number(),
+                            None => 0.0,
+                        };
                         Ok(ScriptValue::Number(n))
                     }
+                    // `Date()` without `new` returns the current time as text.
+                    HostBuiltin::Date if self.pending_new_target.take().is_none() => Ok(
+                        ScriptValue::String(crate::date::format(current_epoch_ms(), "toString")),
+                    ),
                     HostBuiltin::Date => {
                         let ms = match args.as_slice() {
                             [] => current_epoch_ms(),
@@ -669,24 +741,8 @@ impl ScriptContext {
                         Ok(make_date_object(ms))
                     }
                     HostBuiltin::RegExp => {
-                        let (pat, flags) = match args.first() {
-                            Some(ScriptValue::Object(re_pairs))
-                                if host_object_tag(re_pairs) == Some("regexp") =>
-                            {
-                                let (p, f) = extract_regexp_parts(re_pairs);
-                                let override_f = args.get(1).map(ScriptValue::to_js_string);
-                                (p, override_f.unwrap_or(f))
-                            }
-                            Some(v) => (
-                                v.to_js_string(),
-                                args.get(1)
-                                    .map(ScriptValue::to_js_string)
-                                    .unwrap_or_default(),
-                            ),
-                            None => (String::new(), String::new()),
-                        };
-                        self.alloc_heap(pat.len().saturating_add(flags.len()).saturating_add(48))?;
-                        Ok(make_regexp_object(pat, flags))
+                        let (source, flags) = self.regexp_arguments(&args);
+                        Ok(self.new_regexp(&source, &flags)?)
                     }
                     HostBuiltin::Object
                         if fn_id == self.host_fns.html_element
@@ -715,6 +771,10 @@ impl ScriptContext {
                         _ => Ok(self.alloc_plain_object(Vec::new())?),
                     },
 
+                    HostBuiltin::EventTarget => Ok(self.alloc_plain_object(vec![(
+                        "__lumen_proto_fn_id".to_string(),
+                        ScriptValue::Number(self.host_fns.event_target as f64),
+                    )])?),
                     HostBuiltin::Array => {
                         let items = if args.len() == 1 {
                             if let ScriptValue::Number(n) = args[0] {
@@ -730,16 +790,35 @@ impl ScriptContext {
                         Ok(ScriptValue::Array(JsArray::from(items)))
                     }
                     HostBuiltin::Symbol => {
-                        let desc = args
+                        let description = args
                             .first()
-                            .map(ScriptValue::to_js_string)
-                            .unwrap_or_default();
+                            .filter(|value| !matches!(value, ScriptValue::Undefined))
+                            .map(ScriptValue::to_js_string);
                         let id = self.next_symbol_id;
                         self.next_symbol_id = self.next_symbol_id.saturating_add(1);
-                        Ok(ScriptValue::String(format!("Symbol({desc}#{id})")))
+                        Ok(ScriptValue::String(crate::symbols::unique(
+                            id,
+                            description.as_deref(),
+                        )))
                     }
-                    HostBuiltin::Map | HostBuiltin::WeakMap => Ok(self.construct_map(&args)?),
-                    HostBuiltin::Set | HostBuiltin::WeakSet => Ok(self.construct_set(&args)?),
+                    HostBuiltin::Map | HostBuiltin::WeakMap => {
+                        let items = match args.first() {
+                            None | Some(ScriptValue::Undefined | ScriptValue::Null) => Vec::new(),
+                            Some(source) => {
+                                self.iterable_values(doc, source, fuel, next_depth, event_state)?
+                            }
+                        };
+                        Ok(self.construct_map(items)?)
+                    }
+                    HostBuiltin::Set | HostBuiltin::WeakSet => {
+                        let items = match args.first() {
+                            None | Some(ScriptValue::Undefined | ScriptValue::Null) => Vec::new(),
+                            Some(source) => {
+                                self.iterable_values(doc, source, fuel, next_depth, event_state)?
+                            }
+                        };
+                        Ok(self.construct_set(items)?)
+                    }
                     HostBuiltin::Event => Ok(construct_event(self, &args, false)?),
                     HostBuiltin::CustomEvent => Ok(construct_event(self, &args, true)?),
                     HostBuiltin::AbortController => Ok(construct_abort_controller(self)?),
@@ -769,7 +848,9 @@ impl ScriptContext {
                             .unwrap_or_default();
                         Ok(intl::construct(kind, args.first(), &options))
                     }
-                    HostBuiltin::Headers | HostBuiltin::FormData => Ok(self.construct_map(&[])?),
+                    HostBuiltin::Headers | HostBuiltin::FormData => {
+                        Ok(self.construct_map(Vec::new())?)
+                    }
                     HostBuiltin::NoopObserver => Ok(ScriptValue::Object(vec![(
                         "__lumen_kind".to_string(),
                         ScriptValue::String("noop_observer".to_string()),
@@ -901,28 +982,25 @@ impl ScriptContext {
                         Ok(this_val.clone().unwrap_or(ScriptValue::Undefined))
                     }
                     HostBuiltin::ObjToString | HostBuiltin::ObjToLocaleString => {
-                        let tag = match this_val.as_ref() {
-                            None | Some(ScriptValue::Undefined | ScriptValue::ArrayHole) => {
-                                "[object Undefined]"
-                            }
-                            Some(ScriptValue::Null) => "[object Null]",
-                            Some(ScriptValue::Bool(_)) => "[object Boolean]",
-                            Some(ScriptValue::Number(_)) => "[object Number]",
-                            Some(ScriptValue::String(_)) => "[object String]",
-                            Some(ScriptValue::Array(_)) => "[object Array]",
-                            Some(ScriptValue::Function(_)) => "[object Function]",
-                            Some(ScriptValue::Object(pairs)) => match host_object_tag(pairs) {
-                                Some("regexp") => "[object RegExp]",
-                                Some("date") => "[object Date]",
-                                Some("map") => "[object Map]",
-                                Some("set") => "[object Set]",
-                                Some("promise" | "arena_promise") => "[object Promise]",
-                                _ => "[object Object]",
-                            },
-                            Some(ScriptValue::ObjectRef(_)) => "[object Object]",
-                            Some(ScriptValue::Element(_)) => "[object HTMLElement]",
+                        let this = this_val.unwrap_or(ScriptValue::Undefined);
+                        let own_tag = match &this {
+                            ScriptValue::Object(_)
+                            | ScriptValue::ObjectRef(_)
+                            | ScriptValue::Array(_) => self.read_script_property(
+                                doc,
+                                &this,
+                                &ReceiverKey::Named("@@toStringTag"),
+                                fuel,
+                                next_depth,
+                                event_state,
+                            )?,
+                            _ => ScriptValue::Undefined,
                         };
-                        Ok(ScriptValue::String(tag.to_string()))
+                        let name = match &own_tag {
+                            ScriptValue::String(tag) => tag.as_str(),
+                            _ => self.builtin_class_name(doc, &this),
+                        };
+                        Ok(ScriptValue::String(format!("[object {name}]")))
                     }
                     HostBuiltin::TypedArray(bits) => {
                         let items = match args.first() {
@@ -964,19 +1042,6 @@ impl ScriptContext {
                     HostBuiltin::Xhr(method) => {
                         self.call_xhr_method(doc, method, this_val, &args, fuel, call_depth)
                     }
-                    HostBuiltin::GeneratorRun => {
-                        let body = args.first().cloned().unwrap_or(ScriptValue::Undefined);
-                        self.run_generator(doc, body, fuel, call_depth, event_state)
-                    }
-                    HostBuiltin::GeneratorYield(all) => {
-                        let value = args.first().cloned().unwrap_or(ScriptValue::Undefined);
-                        let values = if all {
-                            self.iterable_values(doc, &value, fuel, call_depth, event_state)?
-                        } else {
-                            vec![value]
-                        };
-                        self.generator_yield(values)
-                    }
                     HostBuiltin::CryptoRandomUuid => {
                         Ok(ScriptValue::String(crate::vm::random::random_uuid()))
                     }
@@ -1012,92 +1077,144 @@ impl ScriptContext {
                 );
             }
             CallableFn::User {
-                params,
-                body,
+                node,
                 captured,
-                is_async,
                 super_class,
                 origin,
             } => {
                 self.active_origins.push(origin);
-                (params, body, captured, is_async, super_class)
+                (node, captured, super_class, origin)
             }
         };
 
-        let mut frame = HashMap::new();
-        if let Some(tv) = this_val {
-            frame.insert("this".to_string(), tv);
-        }
-        if let Some(target) = self.pending_new_target.take() {
+        let mut frame = HashMap::with_capacity(node.params.len() + node.vars.len() + 2);
+        // Arrow functions see `this`, `new.target` and `arguments` of the code around them.
+        let new_target = self.pending_new_target.take();
+        if !node.is_arrow {
+            let this = match this_val {
+                None | Some(ScriptValue::Undefined | ScriptValue::Null) if !node.is_strict => {
+                    make_window_object()
+                }
+                given => given.unwrap_or(ScriptValue::Undefined),
+            };
+            frame.insert("this".to_string(), this);
             frame.insert(
                 NEW_TARGET_BINDING.to_string(),
-                ScriptValue::Function(target),
+                new_target.map_or(ScriptValue::Undefined, ScriptValue::Function),
             );
+            if node.uses_arguments {
+                frame.insert(
+                    "arguments".to_string(),
+                    ScriptValue::Array(JsArray::from(args.clone())),
+                );
+            }
         }
-        frame.insert(
-            "arguments".to_string(),
-            ScriptValue::Array(JsArray::from(args.clone())),
-        );
-        for (idx, param) in params.iter().enumerate() {
+        let mut args = args.into_iter();
+        for param in &node.params {
             if let Some(rest) = param.strip_prefix("...") {
-                let remaining = args
-                    .get(idx..)
-                    .map(<[ScriptValue]>::to_vec)
-                    .unwrap_or_default();
+                let remaining: Vec<ScriptValue> = args.collect();
                 frame.insert(
                     rest.to_string(),
                     ScriptValue::Array(JsArray::from(remaining)),
                 );
                 break;
             }
-            frame.insert(
-                param.clone(),
-                args.get(idx).cloned().unwrap_or(ScriptValue::Undefined),
+            frame.insert(param.clone(), args.next().unwrap_or(ScriptValue::Undefined));
+        }
+        for name in &node.vars {
+            if !frame.contains_key(name) {
+                frame.insert(name.clone(), ScriptValue::Undefined);
+            }
+        }
+
+        if node.suspendable.is_some() {
+            let mut scopes = captured;
+            scopes.push(Scope::new(frame));
+            return self.start_coroutine(
+                doc,
+                node,
+                scopes,
+                fn_super_class,
+                origin,
+                fuel,
+                next_depth,
+                event_state,
             );
         }
 
-        let prev_super = self.active_super_class;
-        self.active_super_class = fn_super_class;
+        let prev_super = std::mem::replace(&mut self.active_super_class, fn_super_class);
         let caller_scopes = self.scopes.split_off(1);
         self.scopes.extend(captured);
-        crate::ast::visit_var_names(&body, |name| {
-            frame
-                .entry(name.to_owned())
-                .or_insert(ScriptValue::Undefined);
-        });
         self.scopes.push(Scope::new(frame));
-        let exec_res = self.exec_stmt_list(doc, &body, fuel, next_depth, event_state, true);
+        let result = self.exec_stmt_list(doc, &node.body, fuel, next_depth, event_state, true);
         self.scopes.truncate(1);
         self.scopes.extend(caller_scopes);
         self.active_super_class = prev_super;
 
-        let (cf, _) = match exec_res {
-            // Inside an async function the error rejects its promise, as a throw would.
-            Err(err) if is_async => match catchable_error_value(&err) {
-                Some(value) => (ControlFlow::Throw(value), ScriptValue::Undefined),
+        let result = result
+            .map_err(EvalAbort::from)
+            .and_then(|(flow, _)| match flow {
+                ControlFlow::Return(value) => Ok(value),
+                ControlFlow::Throw(error) => Err(EvalAbort::JsThrow(error)),
+                _ => Ok(ScriptValue::Undefined),
+            });
+        if node.is_async {
+            return self.settled_by(result);
+        }
+        result
+    }
+
+    /// The promise an async function that never awaits returns: settled with what its body
+    /// returned or threw.
+    fn settled_by(
+        &mut self,
+        result: Result<ScriptValue, EvalAbort>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        let outcome = match result {
+            Ok(value) => Ok(value),
+            Err(EvalAbort::JsThrow(error)) => Err(error),
+            Err(EvalAbort::Lumen(err)) => match self.caught_error(&err) {
+                Some(error) => Err(error),
                 None => return Err(EvalAbort::Lumen(err)),
             },
-            other => other?,
         };
-        if is_async {
-            let pid = match cf {
-                ControlFlow::Return(val) => {
-                    let pid = self.alloc_promise(PromiseStatus::Pending)?;
-                    self.resolve_promise_with(pid, val)?;
-                    pid
-                }
-                ControlFlow::Throw(err_val) => {
-                    self.alloc_promise(PromiseStatus::Rejected(err_val))?
-                }
-                _ => self.alloc_promise(PromiseStatus::Fulfilled(ScriptValue::Undefined))?,
-            };
-            return Ok(make_arena_promise_object(pid));
+        let promise = self.alloc_promise(PromiseStatus::Pending)?;
+        match outcome {
+            Ok(value) => self.resolve_promise_with(promise, value)?,
+            Err(error) => self.settle_promise(promise, false, error)?,
         }
+        Ok(make_arena_promise_object(promise))
+    }
 
-        match cf {
-            ControlFlow::Return(val) => Ok(val),
-            ControlFlow::Throw(err_val) => Err(EvalAbort::JsThrow(err_val)),
-            _ => Ok(ScriptValue::Undefined),
+    /// Runs an error constructor.
+    fn make_error(
+        &mut self,
+        doc: &mut Document,
+        name: &str,
+        args: Vec<ScriptValue>,
+        fuel: &mut BudgetCounter,
+        depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        let is_aggregate = name == "AggregateError";
+        let message = match args.get(usize::from(is_aggregate)) {
+            None | Some(ScriptValue::Undefined) => String::new(),
+            Some(message) => self.to_text(
+                doc,
+                message.clone(),
+                fuel,
+                depth,
+                event_state.as_deref_mut(),
+            )?,
+        };
+        let error = self.construct_error(name, &args, &message)?;
+        if let (true, ScriptValue::ObjectRef(id), Some(errors)) =
+            (is_aggregate, &error, args.first())
+        {
+            let errors = self.iterable_values(doc, errors, fuel, depth, event_state)?;
+            let errors = ScriptValue::Array(JsArray::from(errors));
+            self.set_plain_property(*id, "errors", errors)?;
         }
+        Ok(error)
     }
 }

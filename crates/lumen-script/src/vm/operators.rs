@@ -138,7 +138,28 @@ impl ScriptContext {
                 js_to_i32(&left) | js_to_i32(&right),
             ))),
             BinaryOp::Instanceof => {
+                // A proxy is an instance of what its target is an instance of.
+                let mut left = left;
+                let mut right = right;
+                for side in [&mut left, &mut right] {
+                    for _ in 0..8 {
+                        match self.proxy_target_handler(side) {
+                            Some((target, _)) => *side = target,
+                            None => break,
+                        }
+                    }
+                }
+                let host_class = match &left {
+                    ScriptValue::Object(pairs) => self.host_class(pairs),
+                    _ => None,
+                };
                 let matched = match (&left, &right) {
+                    (ScriptValue::Object(_), ScriptValue::Function(fid))
+                        if host_class
+                            .is_some_and(|class| self.class_chain_contains(class, *fid)) =>
+                    {
+                        true
+                    }
                     (ScriptValue::Array(_), ScriptValue::Function(fid))
                         if *fid == self.host_fns.array =>
                     {
@@ -199,8 +220,6 @@ impl ScriptContext {
                                 host_object_tag(pairs),
                                 Some("window" | "document" | "abort_signal" | "media_query_list")
                             )
-                        } else if *fid == self.host_fns.regexp {
-                            host_object_tag(pairs) == Some("regexp")
                         } else if *fid == self.host_fns.date {
                             host_object_tag(pairs) == Some("date")
                         } else if *fid == self.host_fns.map {
@@ -289,7 +308,18 @@ fn loose_eq(left: &ScriptValue, right: &ScriptValue) -> bool {
         (ScriptValue::Number(_), ScriptValue::String(_))
         | (ScriptValue::String(_), ScriptValue::Number(_))
         | (ScriptValue::Bool(_), _)
-        | (_, ScriptValue::Bool(_)) => left.to_number() == right.to_number(),
+        | (_, ScriptValue::Bool(_))
+        | (ScriptValue::Array(_), ScriptValue::Number(_))
+        | (ScriptValue::Number(_), ScriptValue::Array(_)) => left.to_number() == right.to_number(),
+        (ScriptValue::Array(_), ScriptValue::String(text))
+        | (ScriptValue::String(text), ScriptValue::Array(_)) => {
+            let array = if matches!(left, ScriptValue::Array(_)) {
+                left
+            } else {
+                right
+            };
+            array.to_js_string() == *text
+        }
         _ => strict_eq(left, right),
     }
 }

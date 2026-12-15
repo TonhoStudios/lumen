@@ -7,6 +7,19 @@
 //! greedy and lazy modes, grouping `(...)` / `(?:...)`, alternation `|`, and flags `i`, `m`,
 //! `s`, `g`) while enforcing a strict step budget to prevent catastrophic backtracking (ReDoS).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use crate::regex_unicode::UnicodeProperty;
+
+/// Groups nested deeper than this are refused.
+const MAX_GROUP_NESTING: usize = 64;
+/// Compiled patterns kept for reuse; the cache is emptied when it is full.
+const MAX_CACHED_PATTERNS: usize = 512;
+/// Subjects at least this long (in bytes) are kept decoded between calls on the same text.
+const MIN_CACHED_SUBJECT: usize = 64;
+
 /// Default backtracking step budget per match operation.
 pub const DEFAULT_REGEX_STEPS: usize = 25_000;
 /// Matching work allowed per input character on top of the fixed budget, so long inputs can
@@ -19,13 +32,20 @@ const REGEX_STEPS_PER_SQUARED_CHAR: usize = 8;
 /// Upper bound of the budget of one regular expression call, whatever the input length.
 const MAX_REGEX_STEPS: usize = 64_000_000;
 
-fn scaled_budget(max_steps: usize, text_len: usize) -> usize {
+fn scaled_budget(max_steps: usize, pattern_len: usize, text_len: usize) -> usize {
     let quadratic = text_len
         .saturating_mul(text_len)
         .saturating_mul(REGEX_STEPS_PER_SQUARED_CHAR);
     max_steps
         .max(text_len.saturating_mul(REGEX_STEPS_PER_CHAR))
         .max(quadratic)
+        // A list of hundreds of alternatives is tried at every position.
+        .max(
+            text_len
+                .saturating_add(1)
+                .saturating_mul(pattern_len)
+                .saturating_mul(4),
+        )
         .min(MAX_REGEX_STEPS.max(max_steps))
 }
 
@@ -37,6 +57,10 @@ struct Flags {
     global: bool,
     /// `y`: a match must start exactly at the search position.
     sticky: bool,
+    /// `u` or `v`: enables `\p{...}` and `\u{...}`.
+    unicode: bool,
+    /// `v`: character classes may nest.
+    unicode_sets: bool,
 }
 
 impl Flags {
@@ -47,6 +71,8 @@ impl Flags {
             dot_all: raw.contains('s'),
             global: raw.contains('g'),
             sticky: raw.contains('y'),
+            unicode: raw.contains(['u', 'v']),
+            unicode_sets: raw.contains('v'),
         }
     }
 }
@@ -58,6 +84,8 @@ enum CharMatcher {
     Digit(bool),
     Word(bool),
     Space(bool),
+    /// `\p{...}`, or `\P{...}` when `true`.
+    Property(UnicodeProperty, bool),
     Class {
         negated: bool,
         items: Vec<ClassItem>,
@@ -71,6 +99,12 @@ enum ClassItem {
     Digit(bool),
     Word(bool),
     Space(bool),
+    Property(UnicodeProperty, bool),
+    /// UTF-16 surrogate code units (first, last). Lumen strings hold whole characters, so
+    /// these match the characters outside the basic plane whose pair has such a unit.
+    Surrogates(u32, u32),
+    /// A nested class of the `v` flag.
+    Nested(Box<CharMatcher>),
 }
 
 #[derive(Debug, Clone)]
@@ -108,24 +142,34 @@ struct Node {
     lazy: bool,
 }
 
-struct Parser<'a> {
+struct Parser {
     chars: Vec<char>,
     pos: usize,
     groups: usize,
     /// Names of `(?<name>...)` groups with the capture slot each one fills.
     group_names: Vec<(String, usize)>,
-    _marker: std::marker::PhantomData<&'a str>,
+    flags: Flags,
+    /// Why the pattern was rejected, for the `SyntaxError` a script sees.
+    error: Option<&'static str>,
 }
 
-impl<'a> Parser<'a> {
-    fn new(pattern: &'a str) -> Self {
+impl Parser {
+    fn new(pattern: &str, flags: Flags) -> Self {
+        let chars: Vec<char> = pattern.chars().collect();
+        let group_names = scan_group_names(&chars);
         Self {
-            chars: pattern.chars().collect(),
+            chars,
             pos: 0,
             groups: 0,
-            group_names: Vec::new(),
-            _marker: std::marker::PhantomData,
+            group_names,
+            flags,
+            error: None,
         }
+    }
+
+    fn fail<T>(&mut self, why: &'static str) -> Result<T, ()> {
+        self.error.get_or_insert(why);
+        Err(())
     }
 
     fn peek(&self) -> Option<char> {
@@ -139,7 +183,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_alternation(&mut self, depth: usize) -> Result<Vec<Vec<Node>>, ()> {
-        if depth > 32 {
+        if depth > MAX_GROUP_NESTING {
             return Err(());
         }
         let mut branches = Vec::new();
@@ -192,17 +236,15 @@ impl<'a> Parser<'a> {
                                     look = Some((false, c == '!'));
                                 } else {
                                     capture = true;
-                                    let mut name = String::new();
-                                    while let Some(nc) = self.next() {
-                                        if nc == '>' {
-                                            break;
-                                        }
-                                        name.push(nc);
-                                    }
-                                    self.group_names.push((name, self.groups + 1));
+                                    // The names were collected before parsing.
+                                    while self.next().is_some_and(|c| c != '>') {}
                                 }
                             }
-                            _ => {}
+                            // Inline modifiers: `(?i:...)`, `(?-s:...)`.
+                            Some('i' | 'm' | 's' | '-') => {
+                                while self.next().is_some_and(|c| c != ':') {}
+                            }
+                            _ => return self.fail("Invalid group"),
                         }
                     }
                     let slot = capture.then(|| {
@@ -210,8 +252,8 @@ impl<'a> Parser<'a> {
                         self.groups
                     });
                     let inner = self.parse_alternation(depth + 1)?;
-                    if self.peek() == Some(')') {
-                        self.next();
+                    if self.next() != Some(')') {
+                        return self.fail("Unterminated group");
                     }
                     match look {
                         Some((ahead, negated)) => Atom::Look {
@@ -222,13 +264,9 @@ impl<'a> Parser<'a> {
                         None => Atom::Group(inner, slot),
                     }
                 }
-                '[' => Atom::Char(self.parse_char_class()?),
+                '[' => Atom::Char(self.parse_char_class(0)?),
                 '\\' => self.parse_escape_atom()?,
-                '*' | '+' | '?' => {
-                    // Stray quantifier without atom — treat as literal to avoid panicking.
-                    self.next();
-                    Atom::Char(CharMatcher::Literal(ch))
-                }
+                '*' | '+' | '?' => return self.fail("Nothing to repeat"),
                 _ => {
                     self.next();
                     Atom::Char(CharMatcher::Literal(ch))
@@ -242,6 +280,7 @@ impl<'a> Parser<'a> {
                 lazy,
             });
         }
+        merge_surrogate_pairs(&mut nodes);
         Ok(nodes)
     }
 
@@ -287,36 +326,89 @@ impl<'a> Parser<'a> {
                     None => Atom::Char(CharMatcher::Literal('k')),
                 }
             }
-            'x' => {
-                if let Some(c) = self.parse_hex_char(2) {
-                    Atom::Char(CharMatcher::Literal(c))
-                } else {
-                    Atom::Char(CharMatcher::Literal('x'))
-                }
-            }
-            'u' => {
-                if let Some(c) = self.parse_hex_char(4) {
-                    Atom::Char(CharMatcher::Literal(c))
-                } else {
-                    Atom::Char(CharMatcher::Literal('u'))
-                }
-            }
+            'p' | 'P' if self.flags.unicode => match self.parse_property() {
+                Some(property) => Atom::Char(CharMatcher::Property(property, ch == 'P')),
+                None => return self.fail("Invalid property name"),
+            },
+            'x' | 'u' | 'c' => match self.parse_code_escape(ch) {
+                Some(code) => Atom::Char(match char::from_u32(code) {
+                    Some(c) => CharMatcher::Literal(c),
+                    None => CharMatcher::Class {
+                        negated: false,
+                        items: vec![ClassItem::Surrogates(code, code)],
+                    },
+                }),
+                None => Atom::Char(CharMatcher::Literal(ch)),
+            },
             other => Atom::Char(CharMatcher::Literal(other)),
         })
     }
 
-    fn parse_hex_char(&mut self, count: usize) -> Option<char> {
-        if self.pos + count > self.chars.len() {
-            return None;
+    /// Reads `count` hexadecimal digits at the cursor, or leaves it in place.
+    fn parse_hex(&mut self, count: usize) -> Option<u32> {
+        let digits = self.chars.get(self.pos..self.pos + count)?;
+        let mut code = 0u32;
+        for digit in digits {
+            code = code * 16 + digit.to_digit(16)?;
         }
-        let hex: String = self.chars[self.pos..self.pos + count].iter().collect();
-        let code = u32::from_str_radix(&hex, 16).ok()?;
-        let ch = char::from_u32(code)?;
         self.pos += count;
-        Some(ch)
+        Some(code)
     }
 
-    fn parse_char_class(&mut self) -> Result<CharMatcher, ()> {
+    /// The code point of `\xHH`, `\uHHHH` (joining a surrogate pair), `\u{H...}` or `\cX`,
+    /// with the cursor after the escape letter `kind`.
+    fn parse_code_escape(&mut self, kind: char) -> Option<u32> {
+        match kind {
+            'x' => self.parse_hex(2),
+            'c' => {
+                let letter = self.peek().filter(char::is_ascii_alphabetic)?;
+                self.next();
+                Some(letter as u32 % 32)
+            }
+            _ => {
+                if self.flags.unicode && self.peek() == Some('{') {
+                    let close = self.chars[self.pos..].iter().position(|&c| c == '}')?;
+                    let digits: String =
+                        self.chars[self.pos + 1..self.pos + close].iter().collect();
+                    let code = u32::from_str_radix(&digits, 16).ok()?;
+                    self.pos += close + 1;
+                    return Some(code);
+                }
+                let code = self.parse_hex(4)?;
+                if (0xD800..0xDC00).contains(&code)
+                    && self.chars.get(self.pos) == Some(&'\\')
+                    && self.chars.get(self.pos + 1) == Some(&'u')
+                {
+                    let saved = self.pos;
+                    self.pos += 2;
+                    if let Some(low) = self
+                        .parse_hex(4)
+                        .filter(|low| (0xDC00..0xE000).contains(low))
+                    {
+                        return Some(0x1_0000 + ((code - 0xD800) << 10) + (low - 0xDC00));
+                    }
+                    self.pos = saved;
+                }
+                Some(code)
+            }
+        }
+    }
+
+    /// `{Name}` or `{Name=Value}` after `\p`.
+    fn parse_property(&mut self) -> Option<UnicodeProperty> {
+        if self.peek() != Some('{') {
+            return None;
+        }
+        let close = self.chars[self.pos..].iter().position(|&c| c == '}')?;
+        let name: String = self.chars[self.pos + 1..self.pos + close].iter().collect();
+        self.pos += close + 1;
+        UnicodeProperty::parse(&name)
+    }
+
+    fn parse_char_class(&mut self, depth: usize) -> Result<CharMatcher, ()> {
+        if depth > MAX_GROUP_NESTING {
+            return Err(());
+        }
         self.next(); // consume '['
         let negated = if self.peek() == Some('^') {
             self.next();
@@ -330,37 +422,44 @@ impl<'a> Parser<'a> {
                 self.next();
                 return Ok(CharMatcher::Class { negated, items });
             }
-            let first = self.parse_class_atom();
-            if self.peek() == Some('-') && self.chars.get(self.pos + 1).copied() != Some(']') {
-                if let ClassItem::Single(start_ch) = first {
-                    self.next(); // consume '-'
-                    let second = self.parse_class_atom();
-                    if let ClassItem::Single(end_ch) = second {
-                        items.push(ClassItem::Range(start_ch, end_ch));
-                    } else {
-                        items.push(ClassItem::Single(start_ch));
-                        items.push(ClassItem::Single('-'));
-                        items.push(second);
+            let first = self.parse_class_atom(depth)?;
+            if self.peek() == Some('-')
+                && self.chars.get(self.pos + 1).is_some_and(|&c| c != ']')
+                && class_item_bounds(&first).is_some()
+            {
+                self.next(); // consume '-'
+                let second = self.parse_class_atom(depth)?;
+                match (class_item_bounds(&first), class_item_bounds(&second)) {
+                    (Some(low), Some(high)) if low <= high => push_range(&mut items, low, high),
+                    (Some(_), Some(_)) => {
+                        return self.fail("Range out of order in character class")
                     }
-                    continue;
+                    _ => items.extend([first, ClassItem::Single('-'), second]),
                 }
+                continue;
             }
             items.push(first);
         }
-        Ok(CharMatcher::Class { negated, items })
+        self.fail("Unterminated character class")
     }
 
-    fn parse_class_atom(&mut self) -> ClassItem {
+    fn parse_class_atom(&mut self, depth: usize) -> Result<ClassItem, ()> {
         let Some(ch) = self.next() else {
-            return ClassItem::Single('\0');
+            return self.fail("Unterminated character class");
         };
+        if ch == '[' && self.flags.unicode_sets {
+            self.pos -= 1;
+            return Ok(ClassItem::Nested(Box::new(
+                self.parse_char_class(depth + 1)?,
+            )));
+        }
         if ch != '\\' {
-            return ClassItem::Single(ch);
+            return Ok(ClassItem::Single(ch));
         }
         let Some(esc) = self.next() else {
-            return ClassItem::Single('\\');
+            return self.fail("\\ at end of pattern");
         };
-        match esc {
+        Ok(match esc {
             'd' => ClassItem::Digit(false),
             'D' => ClassItem::Digit(true),
             'w' => ClassItem::Word(false),
@@ -370,9 +469,23 @@ impl<'a> Parser<'a> {
             'n' => ClassItem::Single('\n'),
             'r' => ClassItem::Single('\r'),
             't' => ClassItem::Single('\t'),
+            'f' => ClassItem::Single('\x0C'),
+            'v' => ClassItem::Single('\x0B'),
+            'b' => ClassItem::Single('\x08'),
             '0' => ClassItem::Single('\0'),
+            'p' | 'P' if self.flags.unicode => match self.parse_property() {
+                Some(property) => ClassItem::Property(property, esc == 'P'),
+                None => return self.fail("Invalid property name in character class"),
+            },
+            'x' | 'u' | 'c' => match self.parse_code_escape(esc) {
+                Some(code) => match char::from_u32(code) {
+                    Some(c) => ClassItem::Single(c),
+                    None => ClassItem::Surrogates(code, code),
+                },
+                None => ClassItem::Single(esc),
+            },
             other => ClassItem::Single(other),
-        }
+        })
     }
 
     fn parse_quantifier(&mut self) -> (usize, Option<usize>, bool) {
@@ -459,39 +572,85 @@ fn is_word_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || ch == '_'
 }
 
+/// `\s`: JavaScript white space and line terminators.
+fn is_space_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\t'..='\r'
+            | ' '
+            | '\u{A0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200A}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202F}'
+            | '\u{205F}'
+            | '\u{3000}'
+            | '\u{FEFF}'
+    )
+}
+
+fn is_line_terminator(ch: char) -> bool {
+    matches!(ch, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+}
+
+/// The lowercase form used to compare without case, when it is a single character.
+fn fold(ch: char) -> char {
+    if ch.is_ascii() {
+        return ch.to_ascii_lowercase();
+    }
+    let mut lower = ch.to_lowercase();
+    match (lower.next(), lower.next()) {
+        (Some(one), None) => one,
+        _ => ch,
+    }
+}
+
+fn unfold(ch: char) -> char {
+    let mut upper = ch.to_uppercase();
+    match (upper.next(), upper.next()) {
+        (Some(one), None) => one,
+        _ => ch,
+    }
+}
+
 fn char_eq(a: char, b: char, ignore_case: bool) -> bool {
-    if ignore_case {
-        a.eq_ignore_ascii_case(&b)
-    } else {
-        a == b
+    a == b || (ignore_case && fold(a) == fold(b))
+}
+
+/// The UTF-16 surrogates of a character outside the basic plane.
+fn surrogates_of(ch: char) -> Option<(u32, u32)> {
+    let code = (ch as u32).checked_sub(0x1_0000)?;
+    Some((0xD800 + (code >> 10), 0xDC00 + (code & 0x3FF)))
+}
+
+fn class_item_matches(item: &ClassItem, ch: char, flags: &Flags) -> bool {
+    match item {
+        ClassItem::Single(c) => char_eq(ch, *c, flags.ignore_case),
+        ClassItem::Range(lo, hi) => {
+            let within = |c: char| c >= *lo && c <= *hi;
+            within(ch) || (flags.ignore_case && (within(fold(ch)) || within(unfold(ch))))
+        }
+        ClassItem::Digit(neg) => ch.is_ascii_digit() ^ neg,
+        ClassItem::Word(neg) => is_word_char(ch) ^ neg,
+        ClassItem::Space(neg) => is_space_char(ch) ^ neg,
+        ClassItem::Property(property, neg) => property.contains(ch) ^ neg,
+        ClassItem::Surrogates(lo, hi) => surrogates_of(ch)
+            .is_some_and(|(high, low)| (*lo..=*hi).contains(&high) || (*lo..=*hi).contains(&low)),
+        ClassItem::Nested(inner) => matches_char_matcher(inner, ch, flags),
     }
 }
 
 fn matches_char_matcher(matcher: &CharMatcher, ch: char, flags: &Flags) -> bool {
     match matcher {
-        CharMatcher::Any => flags.dot_all || (ch != '\n' && ch != '\r'),
+        CharMatcher::Any => flags.dot_all || !is_line_terminator(ch),
         CharMatcher::Literal(lit) => char_eq(ch, *lit, flags.ignore_case),
         CharMatcher::Digit(neg) => ch.is_ascii_digit() ^ neg,
         CharMatcher::Word(neg) => is_word_char(ch) ^ neg,
-        CharMatcher::Space(neg) => ch.is_whitespace() ^ neg,
+        CharMatcher::Space(neg) => is_space_char(ch) ^ neg,
+        CharMatcher::Property(property, neg) => property.contains(ch) ^ neg,
         CharMatcher::Class { negated, items } => {
-            let hit = items.iter().any(|item| match item {
-                ClassItem::Single(c) => char_eq(ch, *c, flags.ignore_case),
-                ClassItem::Range(lo, hi) => {
-                    if flags.ignore_case {
-                        let c = ch.to_ascii_lowercase();
-                        let l = lo.to_ascii_lowercase();
-                        let h = hi.to_ascii_lowercase();
-                        c >= l && c <= h
-                    } else {
-                        ch >= *lo && ch <= *hi
-                    }
-                }
-                ClassItem::Digit(neg) => ch.is_ascii_digit() ^ neg,
-                ClassItem::Word(neg) => is_word_char(ch) ^ neg,
-                ClassItem::Space(neg) => ch.is_whitespace() ^ neg,
-            });
-            hit ^ negated
+            items.iter().any(|item| class_item_matches(item, ch, flags)) ^ negated
         }
     }
 }
@@ -526,6 +685,9 @@ impl<'a> Matcher<'a> {
         k: Cont<'_, 'a>,
     ) -> Result<Option<usize>, ()> {
         for branch in branches {
+            if !self.may_start(branch, pos) {
+                continue;
+            }
             self.step()?;
             let checkpoint = self.captures.len();
             if let Some(end) = self.match_seq_k(branch, 0, pos, &mut *k)? {
@@ -534,6 +696,22 @@ impl<'a> Matcher<'a> {
             self.captures.truncate(checkpoint);
         }
         Ok(None)
+    }
+
+    /// Whether the first thing `branch` needs is at `pos`: a quick look that spares the full
+    /// attempt for most alternatives of a long list.
+    fn may_start(&self, branch: &[Node], pos: usize) -> bool {
+        match branch.first() {
+            Some(Node { atom, min, .. }) if *min > 0 => match atom {
+                Atom::Char(matcher) => self
+                    .text
+                    .get(pos)
+                    .is_some_and(|&ch| matches_char_matcher(matcher, ch, &self.flags)),
+                Atom::StartAnchor => pos == 0 || self.flags.multiline,
+                _ => true,
+            },
+            _ => true,
+        }
     }
 
     fn match_seq_k(
@@ -721,7 +899,14 @@ impl<'a> Matcher<'a> {
                     self.match_branches(branches, pos)?.is_some()
                 } else {
                     let mut found = false;
-                    for start in (0..=pos).rev() {
+                    // Branches that all match one length can only start at one place.
+                    let first = match fixed_width(branches) {
+                        Some(width) if width > pos => pos + 1,
+                        Some(width) => pos - width,
+                        None => 0,
+                    };
+                    let last = fixed_width(branches).map_or(pos, |width| pos.saturating_sub(width));
+                    for start in (first..=last).rev() {
                         let hit = self.match_branches_k(branches, start, &mut |_, end| {
                             Ok((end == pos).then_some(end))
                         })?;
@@ -793,12 +978,13 @@ impl<'a> Matcher<'a> {
             }
             Atom::StartAnchor => {
                 let ok =
-                    pos == 0 || (self.flags.multiline && pos > 0 && self.text[pos - 1] == '\n');
+                    pos == 0 || (self.flags.multiline && is_line_terminator(self.text[pos - 1]));
                 Ok(ok.then_some(pos))
             }
             Atom::EndAnchor => {
                 let ok = pos == self.text.len()
-                    || (self.flags.multiline && self.text.get(pos) == Some(&'\n'));
+                    || (self.flags.multiline
+                        && self.text.get(pos).is_some_and(|&c| is_line_terminator(c)));
                 Ok(ok.then_some(pos))
             }
             Atom::WordBoundary(negated) => {
@@ -818,15 +1004,312 @@ type Cont<'c, 'a> = &'c mut dyn FnMut(&mut Matcher<'a>, usize) -> Result<Option<
 /// Nested repetitions of one group that may still be backtracked into.
 const MAX_REPEAT_DEPTH: usize = 256;
 
-/// Finds the first match `(char_start, char_end)` in `haystack` starting at `start_char`.
-pub fn regex_find_chars(
-    pattern: &str,
-    flags_str: &str,
-    haystack: &str,
-    start_char: usize,
-    max_steps: usize,
-) -> Result<Option<(usize, usize)>, ()> {
-    find_match(pattern, flags_str, haystack, start_char, max_steps, None)
+/// The number of characters every way to match `branches` takes, when there is only one.
+fn fixed_width(branches: &[Vec<Node>]) -> Option<usize> {
+    let mut common = None;
+    for branch in branches {
+        let mut width = 0usize;
+        for node in branch {
+            let atom = match &node.atom {
+                Atom::Char(_) => 1,
+                Atom::StartAnchor | Atom::EndAnchor | Atom::WordBoundary(_) | Atom::Look { .. } => {
+                    0
+                }
+                Atom::Group(inner, _) => fixed_width(inner)?,
+                Atom::Backref(_) => return None,
+            };
+            if node.max != Some(node.min) {
+                return None;
+            }
+            width = width.saturating_add(atom.saturating_mul(node.min));
+        }
+        if common.is_some_and(|known| known != width) {
+            return None;
+        }
+        common = Some(width);
+    }
+    common
+}
+
+/// Capture spans of one regex match: slot 0 is the whole match, then each group in order.
+pub(crate) type CaptureSpans = Vec<Option<(usize, usize)>>;
+
+/// The names of a pattern's named groups, with their group numbers.
+pub(crate) type GroupNames = Vec<(String, usize)>;
+
+/// Why a regular expression call failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegexError {
+    /// The pattern or its flags are not valid: a `SyntaxError`.
+    Syntax(&'static str),
+    /// The match ran out of its step budget.
+    Budget,
+}
+
+/// A parsed pattern.
+#[derive(Debug)]
+struct Compiled {
+    branches: Vec<Vec<Node>>,
+    groups: usize,
+    group_names: GroupNames,
+    flags: Flags,
+}
+
+type CompiledResult = Result<Rc<Compiled>, RegexError>;
+
+thread_local! {
+    static PATTERNS: RefCell<HashMap<(String, String), CompiledResult>> =
+        RefCell::new(HashMap::new());
+    /// The last long subject, decoded. Tokenizers run many searches over one text.
+    static SUBJECT: RefCell<Option<(String, Rc<[char]>)>> = const { RefCell::new(None) };
+}
+
+fn compile(pattern: &str, flags: &str) -> CompiledResult {
+    let key = (pattern.to_owned(), flags.to_owned());
+    if let Some(found) = PATTERNS.with(|cache| cache.borrow().get(&key).cloned()) {
+        return found;
+    }
+    let compiled = compile_uncached(pattern, flags);
+    PATTERNS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= MAX_CACHED_PATTERNS {
+            cache.clear();
+        }
+        cache.insert(key, compiled.clone());
+    });
+    compiled
+}
+
+fn compile_uncached(pattern: &str, raw_flags: &str) -> CompiledResult {
+    let known = |c: char| "dgimsuvy".contains(c);
+    if raw_flags
+        .chars()
+        .enumerate()
+        .any(|(at, c)| !known(c) || raw_flags.chars().take(at).any(|seen| seen == c))
+    {
+        return Err(RegexError::Syntax("Invalid flags"));
+    }
+    let flags = Flags::parse(raw_flags);
+    let mut parser = Parser::new(pattern, flags.clone());
+    let branches = parser.parse_alternation(0).and_then(|branches| {
+        if parser.pos < parser.chars.len() {
+            parser.fail("Unmatched ')'")
+        } else {
+            Ok(branches)
+        }
+    });
+    match branches {
+        Ok(branches) => Ok(Rc::new(Compiled {
+            branches,
+            groups: parser.groups,
+            group_names: parser.group_names,
+            flags,
+        })),
+        Err(()) => Err(RegexError::Syntax(
+            parser.error.unwrap_or("Regular expression too large"),
+        )),
+    }
+}
+
+fn decode(text: &str) -> Rc<[char]> {
+    if text.len() < MIN_CACHED_SUBJECT {
+        return text.chars().collect();
+    }
+    SUBJECT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some((cached, chars)) = slot.as_ref() {
+            if cached == text {
+                return chars.clone();
+            }
+        }
+        let chars: Rc<[char]> = text.chars().collect();
+        *slot = Some((text.to_owned(), chars.clone()));
+        chars
+    })
+}
+
+/// Checks that `pattern` and `flags` make a valid regular expression.
+pub(crate) fn regex_validate(pattern: &str, flags: &str) -> Result<(), RegexError> {
+    compile(pattern, flags).map(|_| ())
+}
+
+/// The named groups of `pattern`, in the order they appear.
+pub(crate) fn regex_group_names(pattern: &str, flags: &str) -> GroupNames {
+    compile(pattern, flags)
+        .map(|compiled| compiled.group_names.clone())
+        .unwrap_or_default()
+}
+
+/// Collects `(?<name>` groups with their numbers before parsing, so `\k<name>` may come first.
+fn scan_group_names(chars: &[char]) -> GroupNames {
+    let mut names = Vec::new();
+    let mut groups = 0usize;
+    let mut in_class = false;
+    let mut at = 0usize;
+    while let Some(&ch) = chars.get(at) {
+        match ch {
+            '\\' => at += 1,
+            '[' => in_class = true,
+            ']' => in_class = false,
+            '(' if !in_class => {
+                if chars.get(at + 1) != Some(&'?') {
+                    groups += 1;
+                } else if chars.get(at + 2) == Some(&'<')
+                    && !matches!(chars.get(at + 3), Some('=' | '!'))
+                {
+                    groups += 1;
+                    let name = chars
+                        .iter()
+                        .skip(at + 3)
+                        .take_while(|&&c| c != '>')
+                        .collect();
+                    names.push((name, groups));
+                }
+            }
+            _ => {}
+        }
+        at += 1;
+    }
+    names
+}
+
+/// The code point a class item stands for, when it can bound a range.
+fn class_item_bounds(item: &ClassItem) -> Option<u32> {
+    match item {
+        ClassItem::Single(c) => Some(*c as u32),
+        ClassItem::Surrogates(lo, hi) if lo == hi => Some(*lo),
+        _ => None,
+    }
+}
+
+/// Adds the code points `low..=high`. A range that starts or ends at a surrogate code unit
+/// covers surrogates; one that only passes over them (`\0-￿`) does not need to.
+fn push_range(items: &mut Vec<ClassItem>, low: u32, high: u32) {
+    let is_surrogate = |code: u32| (0xD800..0xE000).contains(&code);
+    if is_surrogate(low) || is_surrogate(high) {
+        items.push(ClassItem::Surrogates(low.max(0xD800), high.min(0xDFFF)));
+    }
+    for (lo, hi) in [(low, high.min(0xD7FF)), (low.max(0xE000), high)] {
+        if lo <= hi {
+            if let (Some(lo), Some(hi)) = (char::from_u32(lo), char::from_u32(hi)) {
+                items.push(ClassItem::Range(lo, hi));
+            }
+        }
+    }
+}
+
+/// The surrogate ranges of a node that matches surrogate code units only.
+fn surrogate_ranges(node: &Node) -> Option<Vec<(u32, u32)>> {
+    let Atom::Char(CharMatcher::Class {
+        negated: false,
+        items,
+    }) = &node.atom
+    else {
+        return None;
+    };
+    items
+        .iter()
+        .map(|item| match item {
+            ClassItem::Surrogates(lo, hi) => Some((*lo, *hi)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Joins `[high surrogates][low surrogates]` into the characters such pairs encode. Patterns
+/// written for UTF-16 strings use that form for emoji and other characters outside the basic
+/// plane.
+fn merge_surrogate_pairs(nodes: &mut Vec<Node>) {
+    let mut at = 0usize;
+    while at + 1 < nodes.len() {
+        let pair = match (
+            surrogate_ranges(&nodes[at]),
+            surrogate_ranges(&nodes[at + 1]),
+        ) {
+            (Some(high), Some(low))
+                if (nodes[at].min, nodes[at].max) == (1, Some(1))
+                    && high.iter().all(|&(_, hi)| hi < 0xDC00)
+                    && low.iter().all(|&(lo, _)| lo >= 0xDC00) =>
+            {
+                Some((high, low))
+            }
+            _ => None,
+        };
+        let Some((high, low)) = pair else {
+            at += 1;
+            continue;
+        };
+        let start = |unit: u32| 0x1_0000 + ((unit - 0xD800) << 10);
+        let mut items = Vec::new();
+        for &(from, to) in &high {
+            for &(lo, hi) in &low {
+                if (lo, hi) == (0xDC00, 0xDFFF) {
+                    push_range(&mut items, start(from), start(to) + 0x3FF);
+                } else {
+                    for unit in from..=to {
+                        let base = start(unit);
+                        push_range(&mut items, base + (lo - 0xDC00), base + (hi - 0xDC00));
+                    }
+                }
+            }
+        }
+        let second = nodes.remove(at + 1);
+        nodes[at] = Node {
+            atom: Atom::Char(CharMatcher::Class {
+                negated: false,
+                items,
+            }),
+            ..second
+        };
+        at += 1;
+    }
+}
+
+/// Runs `compiled` over the matcher's text, trying each start from `from`.
+fn search(
+    compiled: &Compiled,
+    matcher: &mut Matcher<'_>,
+    from: usize,
+) -> Result<Option<CaptureSpans>, ()> {
+    let text = matcher.text;
+    if from > text.len() {
+        return Ok(None);
+    }
+    let last = if compiled.flags.sticky {
+        from
+    } else {
+        text.len()
+    };
+    // Most patterns start with one required character: skip the starts it rules out.
+    let first = match compiled.branches.as_slice() {
+        [branch] => branch.first().and_then(|node| match &node.atom {
+            Atom::Char(first) if node.min >= 1 => Some(first),
+            _ => None,
+        }),
+        _ => None,
+    };
+    for start in from..=last {
+        if let Some(first) = first {
+            let possible = text
+                .get(start)
+                .is_some_and(|&ch| matches_char_matcher(first, ch, &compiled.flags));
+            if !possible {
+                continue;
+            }
+        }
+        matcher.captures.clear();
+        if let Some(end) = matcher.match_branches(&compiled.branches, start)? {
+            let mut groups = vec![None; compiled.groups + 1];
+            groups[0] = Some((start, end));
+            for &(slot, left, right) in &matcher.captures {
+                if let Some(entry) = groups.get_mut(slot) {
+                    *entry = Some((left, right));
+                }
+            }
+            return Ok(Some(groups));
+        }
+    }
+    Ok(None)
 }
 
 /// Returns the capture spans of the first match at or after character `start_char` (a regex's
@@ -837,182 +1320,97 @@ pub(crate) fn regex_captures_at(
     input: &str,
     start_char: usize,
     max_steps: usize,
-) -> Result<Vec<Option<(usize, usize)>>, ()> {
-    let mut groups = Vec::new();
-    find_match(
-        pattern,
-        flags,
-        input,
-        start_char,
-        max_steps,
-        Some(&mut groups),
-    )?;
-    Ok(groups)
-}
-
-fn find_match(
-    pattern: &str,
-    flags_str: &str,
-    haystack: &str,
-    start_char: usize,
-    max_steps: usize,
-    mut groups: Option<&mut Vec<Option<(usize, usize)>>>,
-) -> Result<Option<(usize, usize)>, ()> {
-    let flags = Flags::parse(flags_str);
-    let mut parser = Parser::new(pattern);
-    let branches = parser.parse_alternation(0)?;
-    let text: Vec<char> = haystack.chars().collect();
-    if start_char > text.len() {
-        return Ok(None);
-    }
-    let last_start = if flags.sticky { start_char } else { text.len() };
+) -> Result<CaptureSpans, RegexError> {
+    let compiled = compile(pattern, flags)?;
+    let text = decode(input);
     let mut matcher = Matcher {
         text: &text,
-        flags,
-        steps_left: scaled_budget(max_steps, text.len()),
+        flags: compiled.flags.clone(),
+        steps_left: scaled_budget(max_steps, pattern.len(), text.len()),
         captures: Vec::new(),
     };
-    for start in start_char..=last_start {
-        if let Some(end) = matcher.match_branches(&branches, start)? {
-            if let Some(groups) = groups.take() {
-                if parser.groups > max_steps {
-                    return Err(());
-                }
-                groups.resize(parser.groups + 1, None);
-                groups[0] = Some((start, end));
-                for (slot, left, right) in matcher.captures {
-                    groups[slot] = Some((left, right));
-                }
-            }
-            return Ok(Some((start, end)));
-        }
-    }
-    Ok(None)
+    Ok(search(&compiled, &mut matcher, start_char)
+        .map_err(|()| RegexError::Budget)?
+        .unwrap_or_default())
 }
 
-/// Returns `true` if `pattern` matches anywhere in `haystack`.
-pub fn regex_test(
+/// Every match a `replace`, `match` or `matchAll` visits from character `from` (all of them
+/// with the `g` flag, otherwise the first), as character spans, plus the names of the
+/// pattern's named groups. Every match starts with at least the fixed budget, so a long text
+/// with many ordinary matches is processed whole.
+pub(crate) fn regex_find_matches(
     pattern: &str,
     flags_str: &str,
     haystack: &str,
+    from: usize,
     max_steps: usize,
-) -> Result<bool, ()> {
-    Ok(regex_find_chars(pattern, flags_str, haystack, 0, max_steps)?.is_some())
-}
-
-/// Returns the first matched substring (or all matches when `g` flag is set).
-pub fn regex_match_all(
-    pattern: &str,
-    flags_str: &str,
-    haystack: &str,
-    max_steps: usize,
-) -> Result<Vec<String>, ()> {
-    let flags = Flags::parse(flags_str);
-    let text: Vec<char> = haystack.chars().collect();
-    let mut out = Vec::new();
-    let mut cursor = 0usize;
-    let mut budget = max_steps;
-    while cursor <= text.len() {
-        let Some((s, e)) = regex_find_chars(pattern, flags_str, haystack, cursor, budget)? else {
-            break;
-        };
-        out.push(text[s..e].iter().collect());
-        if !flags.global {
-            break;
-        }
-        cursor = if e > s { e } else { s + 1 };
-        budget = budget.saturating_sub(16);
-        if budget == 0 {
-            break;
-        }
-    }
-    Ok(out)
-}
-
-/// Capture spans of one regex match: slot 0 is the whole match, then each group in order.
-pub(crate) type CaptureSpans = Vec<Option<(usize, usize)>>;
-
-/// The names of a pattern's named groups, with their group numbers.
-pub(crate) type GroupNames = Vec<(String, usize)>;
-
-/// Every match a `replace` visits (all of them with the `g` flag, otherwise the first),
-/// as character spans, plus the names of the pattern's named groups.
-pub(crate) fn regex_replace_matches(
-    pattern: &str,
-    flags_str: &str,
-    haystack: &str,
-    max_steps: usize,
-) -> Result<(Vec<CaptureSpans>, GroupNames), ()> {
-    let flags = Flags::parse(flags_str);
-    let global = flags.global;
-    let sticky = flags.sticky;
-    let mut parser = Parser::new(pattern);
-    let branches = parser.parse_alternation(0)?;
-    let text: Vec<char> = haystack.chars().collect();
+) -> Result<(Vec<CaptureSpans>, GroupNames), RegexError> {
+    let compiled = compile(pattern, flags_str)?;
+    let text = decode(haystack);
     let mut matcher = Matcher {
         text: &text,
-        flags,
-        steps_left: scaled_budget(max_steps, text.len()),
+        flags: compiled.flags.clone(),
+        steps_left: scaled_budget(max_steps, pattern.len(), text.len()),
         captures: Vec::new(),
     };
     let mut matches = Vec::new();
-    let mut cursor = 0usize;
+    let mut cursor = from;
     while cursor <= text.len() {
-        let last_start = if sticky { cursor } else { text.len() };
-        let mut found = None;
-        for start in cursor..=last_start {
-            matcher.captures.clear();
-            if let Some(end) = matcher.match_branches(&branches, start)? {
-                found = Some((start, end));
-                break;
-            }
-        }
-        let Some((start, end)) = found else {
+        let Some(groups) =
+            search(&compiled, &mut matcher, cursor).map_err(|()| RegexError::Budget)?
+        else {
             break;
         };
-        let mut groups = vec![None; parser.groups + 1];
-        groups[0] = Some((start, end));
-        for &(slot, left, right) in &matcher.captures {
-            if let Some(entry) = groups.get_mut(slot) {
-                *entry = Some((left, right));
-            }
-        }
+        let (start, end) = groups[0].unwrap_or((cursor, cursor));
         matches.push(groups);
-        if !global {
+        matcher.steps_left = matcher.steps_left.max(max_steps);
+        if !compiled.flags.global {
             break;
         }
-        cursor = if end > start { end } else { start + 1 };
+        cursor = if end > start { end } else { end + 1 };
     }
-    Ok((matches, parser.group_names))
+    Ok((matches, compiled.group_names.clone()))
 }
 
-/// Splits `haystack` by `pattern`.
-pub fn regex_split(
+/// Splits `haystack` by `pattern`, as `RegExp.prototype[Symbol.split]` does: an empty match
+/// splits between characters, and captured groups are added to the result.
+pub(crate) fn regex_split(
     pattern: &str,
     flags_str: &str,
     haystack: &str,
     max_steps: usize,
-) -> Result<Vec<Option<String>>, ()> {
-    let text: Vec<char> = haystack.chars().collect();
+) -> Result<Vec<Option<String>>, RegexError> {
+    let mut flags: String = flags_str.chars().filter(|&c| c != 'y').collect();
+    if !flags.contains('g') {
+        flags.push('g');
+    }
+    let (matches, _) = regex_find_matches(pattern, &flags, haystack, 0, max_steps)?;
+    let text = decode(haystack);
+    if text.is_empty() {
+        return Ok(if matches.is_empty() {
+            vec![Some(String::new())]
+        } else {
+            Vec::new()
+        });
+    }
+    let piece = |from: usize, to: usize| Some(text[from..to].iter().collect::<String>());
     let mut out = Vec::new();
     let mut cursor = 0usize;
-    let mut budget = max_steps;
-    while cursor <= text.len() {
-        let groups = regex_captures_at(pattern, flags_str, haystack, cursor, budget)?;
-        let Some(Some((s, e))) = groups.first().copied() else {
-            out.push(Some(text[cursor..].iter().collect()));
-            break;
-        };
-        out.push(Some(text[cursor..s].iter().collect()));
-        for cap in groups.iter().skip(1) {
-            out.push(cap.map(|(cs, ce)| text[cs..ce].iter().collect()));
+    for groups in &matches {
+        let (start, end) = groups[0].unwrap_or_default();
+        // An empty match at the end of the previous piece or of the text splits nothing.
+        if start >= text.len() || (end == start && start == cursor) {
+            continue;
         }
-        cursor = if e > s { e } else { s + 1 };
-        budget = budget.saturating_sub(16);
-        if budget == 0 {
-            out.push(Some(text[cursor.min(text.len())..].iter().collect()));
-            break;
-        }
+        out.push(piece(cursor, start));
+        out.extend(
+            groups
+                .iter()
+                .skip(1)
+                .map(|group| group.and_then(|(from, to)| piece(from, to))),
+        );
+        cursor = end;
     }
+    out.push(piece(cursor, text.len()));
     Ok(out)
 }

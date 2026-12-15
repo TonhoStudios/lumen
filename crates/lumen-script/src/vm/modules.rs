@@ -35,6 +35,8 @@ impl ScriptContext {
         if let Some(cached) = self.modules.get(module_url).cloned() {
             return Ok(cached);
         }
+        let replacement = Self::script_override(module_url);
+        let source = replacement.as_deref().unwrap_or(source);
         let next_bytes = self.total_script_bytes.saturating_add(source.len());
         if let Err(violation) = check_limit(
             LimitKind::ScriptBytes,
@@ -57,8 +59,7 @@ impl ScriptContext {
         self.modules.insert(module_url.to_string(), ns_val.clone());
 
         let prev_script_name = self.current_script;
-        self.current_script = u32::try_from(self.script_names.len()).unwrap_or(u32::MAX);
-        self.script_names.push(module_url.to_string());
+        self.current_script = self.register_script(module_url.to_string(), source);
         let prev_url = self.current_script_url.replace(module_url.to_string());
         let prev_origins = std::mem::take(&mut self.active_origins);
         self.module_exports_stack.push(ns_id);
@@ -66,7 +67,7 @@ impl ScriptContext {
 
         let result = (|| -> Result<ScriptValue, LumenError> {
             let tokens = tokenize(source, &self.limits)?;
-            let program = parse_program(&tokens, &self.limits)?;
+            let program = crate::parser::parse_module(&tokens, &self.limits)?;
             let mut fuel = BudgetCounter::new(LimitKind::ScriptSteps, self.limits.max_script_steps);
             let mut micro_budget =
                 BudgetCounter::new(LimitKind::Microtasks, self.limits.max_microtasks);
@@ -75,7 +76,7 @@ impl ScriptContext {
             });
             self.hoist_fn_decls(&program.statements)?;
             for stmt in &program.statements {
-                if matches!(stmt, Stmt::FnDecl { .. }) {
+                if matches!(stmt, Stmt::FnDecl(_)) {
                     continue;
                 }
                 let (cf, _) = self.exec_stmt(doc, stmt, &mut fuel, 0, None, false)?;

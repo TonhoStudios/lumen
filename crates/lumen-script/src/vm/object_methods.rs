@@ -128,9 +128,11 @@ impl ScriptContext {
             }
             // A prototype given later (`o.__proto__ = P.prototype`, `setPrototypeOf`).
             if property.is_none() {
-                if let Some(ScriptValue::Function(fn_id)) = self
-                    .object_class(&receiver)
-                    .and_then(|class| self.fn_prototype_raw_property(class, method))
+                if let Some(ScriptValue::Function(fn_id)) =
+                    self.object_class(&receiver).and_then(|class| {
+                        self.fn_prototype_raw_property(class, method)
+                            .or_else(|| self.native_class_member(class, method))
+                    })
                 {
                     let result = self.call_user_fn_with_this(
                         doc,
@@ -193,6 +195,23 @@ impl ScriptContext {
         mut event_state: Option<&mut EventRuntimeState>,
     ) -> Result<(ScriptValue, Option<ScriptValue>), EvalAbort> {
         {
+            if matches!(
+                host_object_tag(&pairs),
+                Some("generator" | "async_generator")
+            ) {
+                let generator = ScriptValue::Object(pairs.clone());
+                if let Some(result) = self.generator_method(
+                    doc,
+                    &generator,
+                    method,
+                    args.clone(),
+                    fuel,
+                    call_depth,
+                    event_state.as_deref_mut(),
+                )? {
+                    return Ok((result, None));
+                }
+            }
             if host_object_tag(&pairs) == Some("proxy") {
                 let proxy_val = ScriptValue::Object(pairs);
                 let prop_val = self.proxy_get(
@@ -241,8 +260,8 @@ impl ScriptContext {
                                 PromiseReaction {
                                     on_fulfilled: fn_arg(0),
                                     on_rejected: fn_arg(1),
-                                    on_finally: None,
                                     child_promise_id: child_id,
+                                    ..PromiseReaction::default()
                                 },
                             )?;
                             return Ok((make_arena_promise_object(child_id), None));
@@ -252,10 +271,9 @@ impl ScriptContext {
                             self.attach_promise_reaction(
                                 pid,
                                 PromiseReaction {
-                                    on_fulfilled: None,
                                     on_rejected: fn_arg(0),
-                                    on_finally: None,
                                     child_promise_id: child_id,
+                                    ..PromiseReaction::default()
                                 },
                             )?;
                             return Ok((make_arena_promise_object(child_id), None));
@@ -265,10 +283,9 @@ impl ScriptContext {
                             self.attach_promise_reaction(
                                 pid,
                                 PromiseReaction {
-                                    on_fulfilled: None,
-                                    on_rejected: None,
                                     on_finally: fn_arg(0),
                                     child_promise_id: child_id,
+                                    ..PromiseReaction::default()
                                 },
                             )?;
                             return Ok((make_arena_promise_object(child_id), None));
@@ -447,49 +464,20 @@ impl ScriptContext {
                 }
                 return Ok((ScriptValue::Undefined, None));
             }
-            if host_object_tag(&pairs) == Some("regexp") {
-                let (pattern, flags) = extract_regexp_parts(&pairs);
-                match method {
-                    "test" | "exec" if flags.contains(['g', 'y']) => {
-                        let input = args
-                            .first()
-                            .map(|value| self.coerce_string(value))
-                            .unwrap_or_default();
-                        return Ok(self.exec_from_last_index(
-                            pairs,
-                            &pattern,
-                            &flags,
-                            &input,
-                            method == "test",
-                        )?);
-                    }
-                    "test" => {
-                        let input = args
-                            .first()
-                            .map(|value| self.coerce_string(value))
-                            .unwrap_or_default();
-                        let matched = regex_test(&pattern, &flags, &input, DEFAULT_REGEX_STEPS)
-                            .unwrap_or(false);
-                        return Ok((ScriptValue::Bool(matched), None));
-                    }
-                    "exec" => {
-                        let input = args
-                            .first()
-                            .map(|value| self.coerce_string(value))
-                            .unwrap_or_default();
-                        return Ok((self.match_with_groups(&pattern, &flags, &input)?, None));
-                    }
-                    "toString" => {
-                        return Ok((ScriptValue::String(format!("/{pattern}/{flags}")), None));
-                    }
-                    _ => return Ok((ScriptValue::Undefined, None)),
-                }
+            if let Some(ScriptValue::Function(fn_id)) = self.patched_class_member(&pairs, method) {
+                let res = self.call_user_fn_with_this(
+                    doc,
+                    fn_id,
+                    args,
+                    Some(ScriptValue::Object(pairs)),
+                    fuel,
+                    call_depth,
+                    event_state,
+                )?;
+                return Ok((res, None));
             }
             if host_object_tag(&pairs) == Some("date") {
-                let ms = pairs
-                    .iter()
-                    .find(|(k, _)| k == "__lumen_epoch_ms")
-                    .map_or(0.0, |(_, v)| v.to_number());
+                let ms = ScriptValue::Object(pairs.clone()).to_number();
                 return match method {
                     name if self.date_getters.contains_key(name) => {
                         Ok((ScriptValue::Number(crate::date::read(ms, name)), None))
@@ -521,11 +509,12 @@ impl ScriptContext {
                         let values: Vec<f64> =
                             args.iter().take(4).map(ScriptValue::to_number).collect();
                         let updated = crate::date::apply_setter(ms, field, &values);
-                        // The new time is written back to the receiver.
-                        Ok((
-                            ScriptValue::Number(updated),
-                            Some(make_date_object(updated)),
-                        ))
+                        if let Some(cell) = date_epoch(&pairs) {
+                            if let Some(slot) = cell.items().first_mut() {
+                                *slot = ScriptValue::Number(updated);
+                            }
+                        }
+                        Ok((ScriptValue::Number(updated), None))
                     }
                     _ => Ok((ScriptValue::Undefined, None)),
                 };
@@ -697,10 +686,14 @@ impl ScriptContext {
                     self.dispatch_script_event(doc, root, &args, fuel, call_depth, event_state)?;
                 return Ok((res, None));
             }
-            let mut args = args;
-            if method == "stringify" && host_object_tag(&pairs) == Some("json") {
-                if let Some(first) = args.first_mut() {
-                    *first = self.json_ready(doc, first, fuel, call_depth, 0)?;
+            if host_object_tag(&pairs) == Some("json") {
+                let result = match method {
+                    "stringify" => Some(self.json_stringify(doc, &args, fuel, call_depth)?),
+                    "parse" => Some(self.json_parse(doc, &args, fuel, call_depth)?),
+                    _ => None,
+                };
+                if let Some(result) = result {
+                    return Ok((result, None));
                 }
             }
             if let Some(res) = call_host_object_method(
@@ -710,9 +703,7 @@ impl ScriptContext {
                 method,
                 args.clone(),
                 event_state.as_deref_mut(),
-            )
-            .map_err(json_error_to_abort)?
-            {
+            )? {
                 return Ok((res, None));
             }
             let host_property = get_host_object_property(self, doc, &pairs, method)?;
@@ -789,6 +780,32 @@ impl ScriptContext {
                     )?;
                     return Ok((res, None));
                 }
+            }
+            if let Some(base) = self
+                .native_base(&ScriptValue::Object(pairs.clone()))
+                .filter(|base| !matches!(base, ScriptValue::Array(_)))
+            {
+                return self.call_builtin_method(
+                    doc,
+                    base,
+                    method,
+                    args,
+                    fuel,
+                    call_depth,
+                    event_state,
+                );
+            }
+            if let Some(ScriptValue::Function(fn_id)) = self.host_class_member(&pairs, method) {
+                let res = self.call_user_fn_with_this(
+                    doc,
+                    fn_id,
+                    args,
+                    Some(ScriptValue::Object(pairs)),
+                    fuel,
+                    call_depth,
+                    event_state,
+                )?;
+                return Ok((res, None));
             }
             let receiver_kind = match host_object_tag(&pairs) {
                 Some("instance") => "instance".to_string(),

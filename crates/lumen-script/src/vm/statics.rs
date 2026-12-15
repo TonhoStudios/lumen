@@ -36,7 +36,7 @@ impl ScriptContext {
     ) -> Result<(ScriptValue, Option<ScriptValue>), EvalAbort> {
         match method {
             "isArray" => Ok((
-                ScriptValue::Bool(matches!(args.first(), Some(ScriptValue::Array(_)))),
+                ScriptValue::Bool(args.first().is_some_and(|value| self.is_array(value))),
                 None,
             )),
             "from" => {
@@ -58,7 +58,10 @@ impl ScriptContext {
                 let iterable = match source {
                     ScriptValue::Array(_) | ScriptValue::String(_) => true,
                     ScriptValue::Object(pairs)
-                        if matches!(host_object_tag(pairs), Some("map" | "set" | "iterator")) =>
+                        if matches!(
+                            host_object_tag(pairs),
+                            Some("map" | "set" | "iterator" | "generator")
+                        ) =>
                     {
                         true
                     }
@@ -203,9 +206,18 @@ impl ScriptContext {
                     .first()
                     .map(ScriptValue::to_js_string)
                     .unwrap_or_default();
-                Ok((ScriptValue::String(format!("Symbol.for({key})")), None))
+                Ok((ScriptValue::String(crate::symbols::registered(&key)), None))
             }
-            "keyFor" => Ok((ScriptValue::Undefined, None)),
+            "keyFor" => Ok((
+                match args.first() {
+                    Some(ScriptValue::String(symbol)) => crate::symbols::registered_key(symbol)
+                        .map_or(ScriptValue::Undefined, |key| {
+                            ScriptValue::String(key.to_string())
+                        }),
+                    _ => ScriptValue::Undefined,
+                },
+                None,
+            )),
             "toString" => Ok((
                 ScriptValue::String("function Symbol() { [native code] }".to_string()),
                 None,
@@ -278,11 +290,7 @@ impl ScriptContext {
                 let pid = self.alloc_promise(PromiseStatus::Pending)?;
                 match self.call_user_fn(doc, fn_id, args.collect(), fuel, call_depth, event_state) {
                     Ok(value) => self.resolve_promise_with(pid, value)?,
-                    Err(EvalAbort::JsThrow(error)) => self.settle_promise(pid, false, error)?,
-                    Err(EvalAbort::Lumen(e)) => match catchable_error_value(&e) {
-                        Some(value) => self.settle_promise(pid, false, value)?,
-                        None => return Err(EvalAbort::Lumen(e)),
-                    },
+                    Err(abort) => self.reject_with_abort(pid, abort)?,
                 }
                 Ok((make_arena_promise_object(pid), None))
             }
@@ -329,8 +337,8 @@ impl ScriptContext {
             "apply" => {
                 let this_arg = args.first().cloned().unwrap_or(ScriptValue::Undefined);
                 let call_args = match args.get(1) {
-                    Some(ScriptValue::Array(items)) => items.snapshot(),
-                    _ => Vec::new(),
+                    Some(list) => self.array_like_items(doc, list, fuel, call_depth)?,
+                    None => Vec::new(),
                 };
                 let res = self.call_user_fn_with_this(
                     doc,

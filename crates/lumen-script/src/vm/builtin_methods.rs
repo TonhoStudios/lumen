@@ -15,6 +15,9 @@ impl ScriptContext {
         call_depth: usize,
         event_state: Option<&mut EventRuntimeState>,
     ) -> Result<(ScriptValue, Option<ScriptValue>), EvalAbort> {
+        if self.is_regexp(&receiver) {
+            return self.regexp_method(doc, receiver, method, args, fuel, call_depth, event_state);
+        }
         match receiver {
             // `Array.toString()` and the other constructors use `Function.prototype.toString`.
             ScriptValue::Function(fn_id)

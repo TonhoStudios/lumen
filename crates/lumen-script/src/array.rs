@@ -5,6 +5,7 @@
 //! [`JsArray`] gives `lumen-script` that behaviour while keeping the VM `Send`.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use lumen_error::{record, ErrorTier, Subsystem};
@@ -21,6 +22,8 @@ pub struct JsArray(Arc<ArrayCell>);
 struct ArrayCell {
     items: Mutex<Vec<ScriptValue>>,
     named: Mutex<Vec<(String, ScriptValue)>>,
+    /// 1 after `Object.preventExtensions`, 2 after `Object.seal`, 3 after `Object.freeze`.
+    restriction: AtomicU8,
 }
 
 impl JsArray {
@@ -30,6 +33,7 @@ impl JsArray {
         Self(Arc::new(ArrayCell {
             items: Mutex::new(items),
             named: Mutex::new(Vec::new()),
+            restriction: AtomicU8::new(0),
         }))
     }
 
@@ -73,6 +77,31 @@ impl JsArray {
         let before = named.len();
         named.retain(|(name, _)| name != key);
         named.len() != before
+    }
+
+    /// How far scripts restricted the array: 1 no additions, 2 sealed, 3 frozen.
+    pub(crate) fn restriction(&self) -> u8 {
+        self.0.restriction.load(Ordering::Relaxed)
+    }
+
+    /// Restricts the array; a restriction is never taken back.
+    pub(crate) fn restrict(&self, level: u8) {
+        self.0.restriction.fetch_max(level, Ordering::Relaxed);
+    }
+
+    /// Whether writing `key` is refused: always when frozen, otherwise for new properties.
+    pub(crate) fn is_restricted(&self, key: &str) -> bool {
+        match self.restriction() {
+            0 => false,
+            3 => true,
+            _ => {
+                key != "length"
+                    && self.named_property(key).is_none()
+                    && key
+                        .parse::<usize>()
+                        .map_or(true, |index| index >= self.len())
+            }
+        }
     }
 
     /// The names of the named properties, in creation order.

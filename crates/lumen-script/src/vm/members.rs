@@ -114,10 +114,28 @@ impl ScriptContext {
                 "raw" => Ok(ScriptValue::Array(items.clone())),
                 "@@iterator" => Ok(ScriptValue::Function(self.host_fns.make_iterator)),
                 "constructor" => Ok(ScriptValue::Function(self.host_fns.array)),
+                _ if prop.as_bytes().first().is_some_and(u8::is_ascii_digit) => Ok(prop
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|index| items.items().get(index).cloned())
+                    .map_or(ScriptValue::Undefined, |value| {
+                        value.array_item_value().clone()
+                    })),
                 _ => Ok(self
                     .native_array_method(prop)
                     .unwrap_or(ScriptValue::Undefined)),
             },
+            ScriptValue::String(s) if crate::symbols::is_symbol(s) => Ok(match prop {
+                "description" => crate::symbols::description(s)
+                    .map_or(ScriptValue::Undefined, ScriptValue::String),
+                "constructor" => ScriptValue::Function(self.host_fns.symbol),
+                "toString" | "valueOf" => self
+                    .this_methods
+                    .get(prop)
+                    .copied()
+                    .map_or(ScriptValue::Undefined, ScriptValue::Function),
+                _ => ScriptValue::Undefined,
+            }),
             ScriptValue::String(s) => match prop {
                 "length" => Ok(ScriptValue::Number(self.str_char_len_cached(s) as f64)),
                 "@@iterator" => Ok(ScriptValue::Function(self.host_fns.make_iterator)),
@@ -154,6 +172,18 @@ impl ScriptContext {
                 if let Some((_, value)) = self.linked_prototype_property(doc, *id, prop)? {
                     return Ok(value);
                 }
+                if self.object_prototypes.get(id) == Some(&ScriptValue::Null) {
+                    return Ok(ScriptValue::Undefined);
+                }
+                if let Some(value) = self
+                    .object_class(obj)
+                    .and_then(|class| self.native_class_member(class, prop))
+                {
+                    return Ok(value);
+                }
+                if let Some(value) = self.regexp_member(obj, prop) {
+                    return Ok(value);
+                }
                 Ok(match prop {
                     "toString" => ScriptValue::Function(self.host_fns.obj_to_string),
                     "constructor" => ScriptValue::Function(self.host_fns.object),
@@ -161,6 +191,9 @@ impl ScriptContext {
                 })
             }
             ScriptValue::Object(pairs) => {
+                if let Some(value) = self.regexp_member(obj, prop) {
+                    return Ok(value);
+                }
                 if host_object_tag(pairs) == Some("date") {
                     if let Some(id) = self.date_getters.get(prop) {
                         return Ok(ScriptValue::Function(*id));
@@ -178,11 +211,17 @@ impl ScriptContext {
                         return Ok(ScriptValue::Function(id));
                     }
                 }
+                if let Some(value) = self.patched_class_member(pairs, prop) {
+                    return Ok(value);
+                }
                 if let Some(host_val) = get_host_object_property(self, doc, pairs, prop)? {
                     return Ok(host_val);
                 }
                 if let Some((_, v)) = pairs.iter().find(|(k, _)| k == prop) {
                     return Ok(v.clone());
+                }
+                if let Some(value) = self.host_class_member(pairs, prop) {
+                    return Ok(value);
                 }
                 Ok(match prop {
                     "toString" => ScriptValue::Function(self.host_fns.obj_to_string),
@@ -271,24 +310,15 @@ impl ScriptContext {
                 Ok(ScriptValue::Function(self.symbol_statics[prop]))
             }
             ScriptValue::Function(fn_id) if *fn_id == self.host_fns.symbol => match prop {
-                "iterator" => Ok(ScriptValue::String("@@iterator".to_string())),
-                "asyncIterator" => Ok(ScriptValue::String("@@asyncIterator".to_string())),
-                "toStringTag" => Ok(ScriptValue::String("@@toStringTag".to_string())),
-                "hasInstance" => Ok(ScriptValue::String("@@hasInstance".to_string())),
-                "toPrimitive" => Ok(ScriptValue::String("@@toPrimitive".to_string())),
-                "species" => Ok(ScriptValue::String("@@species".to_string())),
+                _ if crate::symbols::WELL_KNOWN.contains(&prop) => {
+                    Ok(ScriptValue::String(format!("@@{prop}")))
+                }
                 "prototype" => Ok(make_fn_prototype_object(*fn_id)),
                 _ => Ok(ScriptValue::Undefined),
             },
             ScriptValue::Function(fn_id) => match prop {
                 "prototype" => Ok(self.fn_prototype_value(*fn_id)),
-                "length" => Ok(ScriptValue::Number(match self.functions.get(*fn_id) {
-                    // Parameters before a rest parameter; defaults are not told apart.
-                    Some(CallableFn::User { params, .. }) => {
-                        params.iter().take_while(|p| !p.starts_with("...")).count() as f64
-                    }
-                    _ => 0.0,
-                })),
+                "length" => Ok(ScriptValue::Number(self.function_length(*fn_id) as f64)),
                 "name" => Ok(ScriptValue::String(self.function_name(*fn_id))),
                 _ => Ok(self
                     .function_methods
@@ -325,6 +355,13 @@ impl ScriptContext {
                 } else {
                     Ok(ScriptValue::Undefined)
                 }
+            }
+            // `"text"["length"]`, `""[method]`: a key that is not an index names a property.
+            ScriptValue::String(_) | ScriptValue::Number(_) | ScriptValue::Bool(_)
+                if !matches!(idx_val, ScriptValue::Number(_))
+                    && idx_val.to_js_string().parse::<u32>().is_err() =>
+            {
+                self.get_member_value(doc, obj, &idx_val.to_js_string())
             }
             ScriptValue::String(s) => {
                 let n = idx_val.to_number();

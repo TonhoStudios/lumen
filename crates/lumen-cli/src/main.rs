@@ -375,8 +375,19 @@ fn render_settled(
         Err(err) => warnings.push(err),
     }
     if std::env::var_os("LUMEN_DUMP_BODY").is_some() {
-        if let Ok(v) = session.eval_script("JSON.stringify({colorScheme: document.documentElement.dataset.colorScheme, title: document.title, fav: document.getElementById('favicon')?.type, body: document.body ? document.body.innerHTML : ''})") {
-            eprintln!("DUMP: {}", v.to_js_string());
+        for line in session.console_logs() {
+            eprintln!("CONSOLE: {line}");
+        }
+        match session.eval_script("JSON.stringify({title: document.title, body: document.body ? document.body.innerHTML : ''})") {
+            Ok(dump) => eprintln!("DUMP: {}", dump.to_js_string()),
+            Err(err) => eprintln!("DUMP failed: {err}"),
+        }
+    }
+    // An expression to look at the loaded page with, for diagnosing how it was laid out.
+    if let Ok(expression) = std::env::var("LUMEN_EVAL") {
+        match session.eval_script(&expression) {
+            Ok(value) => eprintln!("EVAL: {}", value.to_js_string()),
+            Err(err) => eprintln!("EVAL failed: {err}"),
         }
     }
     let mut rendered = session

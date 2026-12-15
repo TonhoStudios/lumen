@@ -23,7 +23,69 @@ impl ScriptContext {
         if prop == "constructor" {
             return ScriptValue::Function(inst.class_fn_id);
         }
+        if inst.base.is_none() {
+            if let Some(value) = self.native_class_member(inst.class_fn_id, prop) {
+                return value;
+            }
+        }
         ScriptValue::Undefined
+    }
+
+    /// A native method (`addEventListener`) that objects of a class inherit from a built-in
+    /// constructor the class descends from.
+    pub(crate) fn native_class_member(&self, class: usize, prop: &str) -> Option<ScriptValue> {
+        let mut current = Some(class);
+        for _ in 0..64 {
+            let id = current?;
+            if id == self.host_fns.object {
+                return None;
+            }
+            if matches!(self.functions.get(id), Some(CallableFn::Host(_))) {
+                return Some(self.fn_prototype_property(id, prop))
+                    .filter(|value| !matches!(value, ScriptValue::Undefined));
+            }
+            current = self.prototype_parent(id);
+        }
+        None
+    }
+
+    /// The constructor a host object is an instance of.
+    pub(super) fn host_class(&self, pairs: &[(String, ScriptValue)]) -> Option<usize> {
+        self.tag_classes.get(host_object_tag(pairs)?).copied()
+    }
+
+    /// What scripts stored on the prototype of a host object's constructor
+    /// (`Set.prototype.union = ...`), and `constructor` itself.
+    pub(crate) fn host_class_member(
+        &self,
+        pairs: &[(String, ScriptValue)],
+        prop: &str,
+    ) -> Option<ScriptValue> {
+        let class = self.host_class(pairs)?;
+        if prop == "constructor" {
+            return Some(ScriptValue::Function(class));
+        }
+        let mut current = Some(class);
+        for _ in 0..16 {
+            let id = current?;
+            if let Some(value) = self.fn_prototype_raw_property(id, prop) {
+                return Some(value);
+            }
+            current = self.prototype_parent(id);
+        }
+        None
+    }
+
+    /// The same for names scripts stored, which come before the native member they replace.
+    pub(super) fn patched_class_member(
+        &self,
+        pairs: &[(String, ScriptValue)],
+        prop: &str,
+    ) -> Option<ScriptValue> {
+        if prop == "constructor" || pairs.iter().any(|(name, _)| name == prop) {
+            return None;
+        }
+        self.host_class_member(pairs, prop)
     }
 
     /// The interface (or upgraded custom element class) a node is an instance of.
@@ -292,7 +354,12 @@ impl ScriptContext {
                     )
             }
             Some(ScriptValue::Array(_)) => make_fn_prototype_object(self.host_fns.array),
-            Some(ScriptValue::Object(pairs)) if host_object_tag(pairs) == Some("iterator") => {
+            Some(ScriptValue::Object(pairs))
+                if matches!(
+                    host_object_tag(pairs),
+                    Some("iterator" | "generator" | "async_generator")
+                ) =>
+            {
                 make_fn_prototype_object(self.host_fns.iterator)
             }
             Some(ScriptValue::Element(node)) => {
@@ -503,8 +570,26 @@ impl ScriptContext {
     pub(crate) fn function_text(&self, id: usize) -> String {
         let name = self.function_name(id);
         match self.functions.get(id) {
-            Some(CallableFn::User { params, .. }) => {
-                format!("function {name}({}) {{ }}", params.join(", "))
+            Some(CallableFn::User { origin, .. })
+                if origin.script == prelude::PRELUDE_SCRIPT =>
+            {
+                format!("function {name}() {{ [native code] }}")
+            }
+            Some(CallableFn::User { node, .. }) => {
+                let params: Vec<&str> = node
+                    .params
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|param| !param.contains("__lumen_"))
+                    .collect();
+                let params = params.join(", ");
+                let prefix = if node.is_async { "async " } else { "" };
+                if node.is_arrow {
+                    format!("{prefix}({params}) => {{ }}")
+                } else {
+                    let star = if node.is_generator { "*" } else { "" };
+                    format!("{prefix}function{star} {name}({params}) {{ }}")
+                }
             }
             Some(CallableFn::Class(_)) => format!("class {name} {{ }}"),
             _ => format!("function {name}() {{ [native code] }}"),
@@ -515,8 +600,36 @@ impl ScriptContext {
     pub(crate) fn coerce_string(&self, value: &ScriptValue) -> String {
         match value {
             ScriptValue::Function(id) => self.function_text(*id),
+            ScriptValue::String(text) if crate::symbols::is_symbol(text) => {
+                crate::symbols::display(text)
+            }
+            ScriptValue::Object(_) | ScriptValue::ObjectRef(_) => self
+                .regexp_text(value)
+                .unwrap_or_else(|| value.to_js_string()),
             other => other.to_js_string(),
         }
+    }
+
+    /// `fn.length`: the parameters before the first with a default, less the bound ones.
+    pub(super) fn function_length(&self, mut id: usize) -> usize {
+        let mut bound = 0usize;
+        for _ in 0..64 {
+            match self.functions.get(id) {
+                Some(CallableFn::User { node, .. }) => return node.length.saturating_sub(bound),
+                Some(CallableFn::Class(ClassDef {
+                    constructor: Some(constructor),
+                    ..
+                })) => id = *constructor,
+                Some(CallableFn::Bound {
+                    target, bound_args, ..
+                }) => {
+                    bound = bound.saturating_add(bound_args.len());
+                    id = *target;
+                }
+                _ => return 0,
+            }
+        }
+        0
     }
 
     pub(super) fn function_name(&self, id: usize) -> String {
@@ -528,10 +641,8 @@ impl ScriptContext {
             Some(CallableFn::Bound { target, .. }) => {
                 format!("bound {}", self.function_name(*target))
             }
-            _ => self
-                .user_fn_names
-                .get(&id)
-                .map_or_else(String::new, ToString::to_string),
+            Some(CallableFn::User { node, .. }) => node.name.clone(),
+            _ => String::new(),
         }
     }
 
@@ -688,7 +799,21 @@ impl ScriptContext {
             }) {
                 return Some(val);
             }
-            let Some(&parent) = self.fn_prototype_parents.get(&cur) else {
+            let class = match self.functions.get(cur) {
+                Some(CallableFn::Class(class)) => Some(class),
+                _ => None,
+            };
+            if let Some((_, method)) =
+                class.and_then(|class| class.methods.iter().find(|(name, _)| name == prop))
+            {
+                return Some(ScriptValue::Function(*method));
+            }
+            let Some(parent) = self
+                .fn_prototype_parents
+                .get(&cur)
+                .copied()
+                .or_else(|| class.and_then(|class| class.super_class))
+            else {
                 break;
             };
             if parent == cur {

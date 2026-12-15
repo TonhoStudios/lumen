@@ -48,8 +48,17 @@ impl ScriptContext {
         args: Vec<ScriptValue>,
         fuel: &mut BudgetCounter,
         call_depth: usize,
-        event_state: Option<&mut EventRuntimeState>,
+        mut event_state: Option<&mut EventRuntimeState>,
     ) -> Result<(ScriptValue, Option<ScriptValue>), EvalAbort> {
+        if crate::symbols::is_symbol(&s) {
+            match method {
+                "toString" => {
+                    return Ok((ScriptValue::String(crate::symbols::display(&s)), None));
+                }
+                "valueOf" => return Ok((ScriptValue::String(s), None)),
+                _ => {}
+            }
+        }
         match method {
             "hasOwnProperty" | "propertyIsEnumerable" => {
                 let key = args
@@ -67,67 +76,86 @@ impl ScriptContext {
                 self.ensure_heap_room(res.len())?;
                 Ok((ScriptValue::String(res), None))
             }
-            "toUpperCase" => {
+            "toUpperCase" | "toLocaleUpperCase" => {
                 let res = s.to_uppercase();
                 self.ensure_heap_room(res.len())?;
                 Ok((ScriptValue::String(res), None))
             }
-            "toLowerCase" => {
+            "toLowerCase" | "toLocaleLowerCase" => {
                 let res = s.to_lowercase();
                 self.ensure_heap_room(res.len())?;
                 Ok((ScriptValue::String(res), None))
             }
-            "includes" => {
-                let sub = args
-                    .first()
-                    .map(ScriptValue::to_js_string)
-                    .unwrap_or_default();
-                Ok((ScriptValue::Bool(s.contains(&sub)), None))
-            }
-            "startsWith" => {
-                let pre = args
-                    .first()
-                    .map(ScriptValue::to_js_string)
-                    .unwrap_or_default();
-                Ok((ScriptValue::Bool(s.starts_with(&pre)), None))
-            }
-            "endsWith" => {
-                let suf = args
-                    .first()
-                    .map(ScriptValue::to_js_string)
-                    .unwrap_or_default();
-                Ok((ScriptValue::Bool(s.ends_with(&suf)), None))
+            "includes" | "startsWith" | "endsWith" => {
+                if args.first().is_some_and(|value| self.is_regexp(value)) {
+                    return Err(EvalAbort::Lumen(record(
+                        ErrorTier::Medium,
+                        Subsystem::Script,
+                        "SCRIPT_TYPE_ERROR",
+                        format!(
+                            "First argument to String.prototype.{method} must not be a regular \
+                             expression {}",
+                            self.describe_origin()
+                        ),
+                    )));
+                }
+                let needle =
+                    self.text_argument(doc, &args, 0, fuel, call_depth, event_state.take())?;
+                let position = args
+                    .get(1)
+                    .filter(|value| !matches!(value, ScriptValue::Undefined))
+                    .map(|value| value.to_number().max(0.0) as usize);
+                let found = match (method, position) {
+                    ("endsWith", None) => s.ends_with(&needle),
+                    ("endsWith", Some(end)) => {
+                        self.str_slice_chars_cached(&s, 0, end).ends_with(&needle)
+                    }
+                    ("startsWith", None | Some(0)) => s.starts_with(&needle),
+                    ("includes", None | Some(0)) => s.contains(&needle),
+                    (_, position) => {
+                        let len = self.str_char_len_cached(&s);
+                        let rest =
+                            self.str_slice_chars_cached(&s, position.unwrap_or(0).min(len), len);
+                        if method == "startsWith" {
+                            rest.starts_with(&needle)
+                        } else {
+                            rest.contains(&needle)
+                        }
+                    }
+                };
+                Ok((ScriptValue::Bool(found), None))
             }
             "split" => {
-                let parts: Vec<ScriptValue> = if let Some(ScriptValue::Object(re_pairs)) =
-                    args.first()
-                {
-                    if host_object_tag(re_pairs) == Some("regexp") {
-                        let (pat, flags) = extract_regexp_parts(re_pairs);
-                        regex_split(&pat, &flags, &s, DEFAULT_REGEX_STEPS)
-                            .unwrap_or_else(|()| vec![Some(s.clone())])
-                            .into_iter()
-                            .map(|part| part.map_or(ScriptValue::Undefined, ScriptValue::String))
-                            .collect()
-                    } else {
-                        let sep = ScriptValue::Object(re_pairs.clone()).to_js_string();
-                        s.split(&sep)
-                            .map(|part| ScriptValue::String(part.to_string()))
-                            .collect()
-                    }
-                } else {
-                    let sep = args
-                        .first()
-                        .map(ScriptValue::to_js_string)
-                        .unwrap_or_default();
-                    if sep.is_empty() {
-                        s.chars()
-                            .map(|c| ScriptValue::String(c.to_string()))
-                            .collect()
-                    } else {
-                        s.split(&sep)
-                            .map(|part| ScriptValue::String(part.to_string()))
-                            .collect()
+                if let Some(value) = self.delegate_to_symbol(
+                    doc,
+                    &s,
+                    &args,
+                    "@@split",
+                    fuel,
+                    call_depth,
+                    event_state.as_deref_mut(),
+                )? {
+                    return Ok((value, None));
+                }
+                let limit = super::regexp::split_limit(args.get(1));
+                let parts: Vec<ScriptValue> = match args.first() {
+                    None | Some(ScriptValue::Undefined) => std::iter::once(ScriptValue::String(s))
+                        .take(limit)
+                        .collect(),
+                    Some(_) => {
+                        let separator =
+                            self.text_argument(doc, &args, 0, fuel, call_depth, event_state)?;
+                        if separator.is_empty() {
+                            s.chars()
+                                .take(limit)
+                                .map(|c| ScriptValue::String(c.to_string()))
+                                .collect()
+                        } else {
+                            s.split(&separator)
+                                .take(limit)
+                                .map(|part| ScriptValue::String(part.to_string()))
+                                .collect()
+                        }
                     }
                 };
                 self.charge_array_bytes(&parts)?;
@@ -143,62 +171,67 @@ impl ScriptContext {
                     call_depth,
                     event_state,
                 )?;
-                Ok((ScriptValue::String(out), None))
+                Ok((out, None))
             }
-            "match" => {
-                let (pat, flags) = match args.first() {
-                    Some(ScriptValue::Object(re_pairs))
-                        if host_object_tag(re_pairs) == Some("regexp") =>
-                    {
-                        extract_regexp_parts(re_pairs)
-                    }
-                    Some(v) => (v.to_js_string(), String::new()),
-                    None => (String::new(), String::new()),
+            "match" | "matchAll" | "search" => {
+                let symbol = match method {
+                    "match" => "@@match",
+                    "matchAll" => "@@matchAll",
+                    _ => "@@search",
                 };
-                if !flags.contains('g') {
-                    return Ok((self.match_with_groups(&pat, &flags, &s)?, None));
+                if let Some(value) = self.delegate_to_symbol(
+                    doc,
+                    &s,
+                    &args,
+                    symbol,
+                    fuel,
+                    call_depth,
+                    event_state.as_deref_mut(),
+                )? {
+                    return Ok((value, None));
                 }
-                let hits =
-                    regex_match_all(&pat, &flags, &s, DEFAULT_REGEX_STEPS).unwrap_or_default();
-                if hits.is_empty() {
-                    Ok((ScriptValue::Null, None))
-                } else {
-                    let arr: Vec<ScriptValue> = hits.into_iter().map(ScriptValue::String).collect();
-                    self.charge_array_bytes(&arr)?;
-                    Ok((ScriptValue::Array(JsArray::from(arr)), None))
-                }
-            }
-            "search" => {
-                let (pat, flags) = match args.first() {
-                    Some(ScriptValue::Object(re_pairs))
-                        if host_object_tag(re_pairs) == Some("regexp") =>
-                    {
-                        extract_regexp_parts(re_pairs)
-                    }
-                    Some(v) => (v.to_js_string(), String::new()),
-                    None => (String::new(), String::new()),
+                // Anything else is the source of a regular expression.
+                let source = match args.first() {
+                    None | Some(ScriptValue::Undefined) => String::new(),
+                    Some(_) => self.text_argument(
+                        doc,
+                        &args,
+                        0,
+                        fuel,
+                        call_depth,
+                        event_state.as_deref_mut(),
+                    )?,
                 };
-                let idx = regex_find_chars(&pat, &flags, &s, 0, DEFAULT_REGEX_STEPS)
-                    .unwrap_or(None)
-                    .map_or(-1.0, |(start, _)| start as f64);
-                Ok((ScriptValue::Number(idx), None))
+                let flags = if method == "matchAll" { "g" } else { "" };
+                let regexp = self.literal_regexp(&source, flags)?;
+                self.regexp_method(
+                    doc,
+                    regexp,
+                    symbol,
+                    vec![ScriptValue::String(s)],
+                    fuel,
+                    call_depth,
+                    event_state,
+                )
             }
             "indexOf" => {
-                let needle = args
-                    .first()
-                    .map(ScriptValue::to_js_string)
-                    .unwrap_or_default();
+                let needle = self.text_argument(doc, &args, 0, fuel, call_depth, event_state)?;
                 let from = args
                     .get(1)
                     .map_or(0usize, |v| v.to_number().max(0.0) as usize);
                 Ok((ScriptValue::Number(str_index_of(&s, &needle, from)), None))
             }
             "lastIndexOf" => {
-                let needle = args
-                    .first()
-                    .map(ScriptValue::to_js_string)
-                    .unwrap_or_default();
-                Ok((ScriptValue::Number(str_last_index_of(&s, &needle)), None))
+                let needle = self.text_argument(doc, &args, 0, fuel, call_depth, event_state)?;
+                let from = args.get(1).map_or(f64::NAN, ScriptValue::to_number);
+                let found = if from.is_nan() {
+                    str_last_index_of(&s, &needle)
+                } else {
+                    // The match may start at `from` and run past it.
+                    let end = (from.max(0.0) as usize).saturating_add(needle.chars().count());
+                    str_last_index_of(&self.str_slice_chars_cached(&s, 0, end), &needle)
+                };
+                Ok((ScriptValue::Number(found), None))
             }
             "charAt" => {
                 let idx = args
@@ -335,7 +368,10 @@ impl ScriptContext {
                 };
                 Ok((ScriptValue::Number(cmp), None))
             }
-            "normalize" | "toString" | "valueOf" => Ok((ScriptValue::String(s), None)),
+            "isWellFormed" => Ok((ScriptValue::Bool(true), None)),
+            "normalize" | "toString" | "valueOf" | "toWellFormed" => {
+                Ok((ScriptValue::String(s), None))
+            }
             "at" => {
                 let len = self.str_char_len_cached(&s) as isize;
                 let idx = args.first().map_or(0isize, |v| v.to_number() as isize);

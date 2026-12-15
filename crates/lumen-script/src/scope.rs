@@ -134,6 +134,11 @@ impl Scope {
         None
     }
 
+    /// Removes a binding (`delete window.name`).
+    pub(crate) fn remove(&self, name: &str) -> Option<ScriptValue> {
+        self.bindings().remove(name)
+    }
+
     fn get_direct(&self, name: &str) -> Option<ScriptValue> {
         self.bindings().get(name).cloned()
     }

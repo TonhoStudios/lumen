@@ -7,12 +7,11 @@ use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 
 use crate::ast::{
     AccessorKey, ArrayItem, ArrayPatternElem, AssignOp, AssignTarget, BinaryOp, BindingPattern,
-    CallArg, ClassInitializers, ClassMethod, ClassMethodKind, ExportSpecifier, Expr,
-    ImportSpecifier, LogicalOp, ObjectPatternProp, ObjectProp, Program, Stmt, SwitchCase, UnaryOp,
-    UpdateOp,
+    CallArg, ClassInitializers, ClassMethod, ClassMethodKind, ExportSpecifier, Expr, FnNode,
+    ImportSpecifier, LogicalOp, ObjectPatternProp, ObjectProp, Program, Stmt, SwitchCase,
+    TemplateStrings, UnaryOp, UpdateOp,
 };
 use crate::lexer::{Token, TokenKind};
-use crate::vm::generators;
 
 /// Precomputes the matching closing delimiter index for every `(`, `[`, and `{` token in O(N).
 fn compute_matching_parens(tokens: &[Token]) -> Vec<u32> {
@@ -40,6 +39,18 @@ pub(crate) fn parse_program(
     tokens: &[Token],
     limits: &ResourceLimits,
 ) -> Result<Program, LumenError> {
+    parse(tokens, limits, false)
+}
+
+/// Like [`parse_program`], for the code of an ES module, which is always strict.
+pub(crate) fn parse_module(
+    tokens: &[Token],
+    limits: &ResourceLimits,
+) -> Result<Program, LumenError> {
+    parse(tokens, limits, true)
+}
+
+fn parse(tokens: &[Token], limits: &ResourceLimits, strict: bool) -> Result<Program, LumenError> {
     let matching_paren = compute_matching_parens(tokens);
     let mut parser = Parser {
         tokens,
@@ -48,7 +59,11 @@ pub(crate) fn parse_program(
         depth: 0,
         max_depth: limits.max_script_call_depth,
         speculative: 0,
+        strict,
+        uses_arguments: false,
+        functions: 0,
     };
+    parser.strict |= parser.at_use_strict();
     let mut statements = Vec::new();
     while !parser.at_eof() {
         statements.push(parser.parse_stmt()?);
@@ -73,6 +88,26 @@ struct Parser<'a> {
     /// of a `for...of`/`for...in` head. Errors from such attempts are not logged: the parser
     /// rewinds and either succeeds another way or reports the real error from there.
     speculative: usize,
+    /// Whether the code being read is strict: by `"use strict"`, or inside a class or module.
+    strict: bool,
+    /// Whether the function being read mentions `arguments`.
+    uses_arguments: bool,
+    /// Functions read so far.
+    functions: usize,
+}
+
+/// What a function is, besides its parameters and body.
+#[derive(Clone, Copy, Default)]
+struct FnKind {
+    is_async: bool,
+    is_generator: bool,
+}
+
+/// Parameter names with the statements that lower their defaults and patterns.
+struct Params {
+    names: Vec<String>,
+    prologue: Vec<Stmt>,
+    length: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -103,6 +138,18 @@ impl<'a> Parser<'a> {
         self.tokens
             .get(self.pos)
             .map_or(&TokenKind::Eof, |t| &t.kind)
+    }
+
+    /// The kind of the token `ahead` of the current one.
+    fn peek_at(&self, ahead: usize) -> Option<&TokenKind> {
+        self.tokens.get(self.pos + ahead).map(|t| &t.kind)
+    }
+
+    /// Whether a line break comes before the current token.
+    fn at_new_line(&self) -> bool {
+        self.tokens
+            .get(self.pos)
+            .is_some_and(|token| token.newline_before)
     }
 
     fn at_eof(&self) -> bool {
@@ -171,12 +218,7 @@ impl<'a> Parser<'a> {
                 self.parse_var_decl_list(true, is_var)
             }
             TokenKind::Function => self.parse_fn_decl(false),
-            TokenKind::Async
-                if matches!(
-                    self.tokens.get(self.pos + 1).map(|t| &t.kind),
-                    Some(TokenKind::Function)
-                ) =>
-            {
+            TokenKind::Async if self.at_async_function() => {
                 self.advance();
                 self.parse_fn_decl(true)
             }
@@ -195,10 +237,11 @@ impl<'a> Parser<'a> {
             TokenKind::For => self.parse_for(),
             TokenKind::Return => {
                 self.advance();
-                let val = if matches!(
-                    self.peek(),
-                    TokenKind::Semicolon | TokenKind::RBrace | TokenKind::Eof
-                ) {
+                let val = if self.at_new_line()
+                    || matches!(
+                        self.peek(),
+                        TokenKind::Semicolon | TokenKind::RBrace | TokenKind::Eof
+                    ) {
                     None
                 } else {
                     Some(self.parse_expr()?)
@@ -208,23 +251,13 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Break => {
                 self.advance();
-                let label = if let TokenKind::Ident(l) = self.peek().clone() {
-                    self.advance();
-                    Some(l)
-                } else {
-                    None
-                };
+                let label = self.parse_jump_label();
                 self.consume_semi_optional();
                 Ok(Stmt::Break(label))
             }
             TokenKind::Continue => {
                 self.advance();
-                let label = if let TokenKind::Ident(l) = self.peek().clone() {
-                    self.advance();
-                    Some(l)
-                } else {
-                    None
-                };
+                let label = self.parse_jump_label();
                 self.consume_semi_optional();
                 Ok(Stmt::Continue(label))
             }
@@ -258,6 +291,16 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// The label of a `break` or `continue`, which must be on the same line.
+    fn parse_jump_label(&mut self) -> Option<String> {
+        if self.at_new_line() {
+            return None;
+        }
+        let label = token_as_ident(self.peek())?;
+        self.advance();
+        Some(label)
+    }
+
     fn parse_block(&mut self) -> Result<Stmt, LumenError> {
         let stmts = self.parse_block_stmts()?;
         Ok(Stmt::Block(stmts))
@@ -283,7 +326,11 @@ impl<'a> Parser<'a> {
             let pattern = self.parse_binding_pattern()?;
             let init = if matches!(self.peek(), TokenKind::Assign) {
                 self.advance();
-                Some(self.parse_assignment()?)
+                let mut value = self.parse_assignment()?;
+                if let BindingPattern::Ident(name) = &pattern {
+                    name_value(&mut value, name);
+                }
+                Some(value)
             } else {
                 if !matches!(pattern, BindingPattern::Ident(_)) {
                     return Err(
@@ -323,10 +370,6 @@ impl<'a> Parser<'a> {
     fn parse_binding_pattern_inner(&mut self) -> Result<BindingPattern, LumenError> {
         let tok = self.advance();
         match tok {
-            TokenKind::Ident(name) => Ok(BindingPattern::Ident(name)),
-            TokenKind::Of => Ok(BindingPattern::Ident("of".to_string())),
-            TokenKind::Async => Ok(BindingPattern::Ident("async".to_string())),
-            TokenKind::Yield => Ok(BindingPattern::Ident("yield".to_string())),
             // `undefined` is a global property, not a keyword: `(function (w, undefined) {})`
             // names a parameter after it. References still read the `undefined` value, which
             // is what such a parameter holds when no argument is passed.
@@ -367,18 +410,14 @@ impl<'a> Parser<'a> {
                 while !self.at_eof() && !matches!(self.peek(), TokenKind::RBrace) {
                     if matches!(self.peek(), TokenKind::DotDotDot) {
                         self.advance();
-                        let TokenKind::Ident(rest_name) = self.advance() else {
-                            return Err(self
-                                .syntax_err("expected identifier after '...' in object pattern"));
-                        };
+                        let rest_name = self.expect_ident_name(
+                            "expected identifier after '...' in object pattern",
+                        )?;
                         props.push(ObjectPatternProp::Rest(rest_name));
                         break;
                     }
-                    if let TokenKind::Ident(k) = self.peek().clone() {
-                        if !matches!(
-                            self.tokens.get(self.pos + 1).map(|t| &t.kind),
-                            Some(TokenKind::Colon)
-                        ) {
+                    if let Some(k) = token_as_ident(self.peek()) {
+                        if !matches!(self.peek_at(1), Some(TokenKind::Colon)) {
                             self.advance();
                             let default = if matches!(self.peek(), TokenKind::Assign) {
                                 self.advance();
@@ -435,46 +474,50 @@ impl<'a> Parser<'a> {
                 self.expect(&TokenKind::RBrace, "expected '}' in object pattern")?;
                 Ok(BindingPattern::Object(props))
             }
-            _ => Err(self.syntax_err("expected variable name or destructuring pattern")),
+            tok => match token_as_ident(&tok) {
+                Some(name) => Ok(BindingPattern::Ident(name)),
+                None => {
+                    self.pos = self.pos.saturating_sub(1);
+                    Err(self.syntax_err("expected variable name or destructuring pattern"))
+                }
+            },
         }
     }
 
     fn parse_fn_decl(&mut self, is_async: bool) -> Result<Stmt, LumenError> {
         self.advance(); // 'function'
-        let is_generator = matches!(self.peek(), TokenKind::Star);
-        if is_generator {
-            self.advance(); // generator function*
-        }
-        let Some(name) = token_as_ident(&self.advance()) else {
-            return Err(self.syntax_err("expected function name"));
-        };
-        // Async generators run as plain async functions.
-        let (params, body, body_offset) = self.parse_maybe_generator(is_generator && !is_async)?;
-        Ok(Stmt::FnDecl {
-            name,
-            params,
-            body: body.into(),
+        let is_generator = self.take_star();
+        let name = self.expect_ident_name("expected function name")?;
+        let kind = FnKind {
             is_async,
-            offset: body_offset,
-        })
+            is_generator,
+        };
+        Ok(Stmt::FnDecl(self.parse_function(name, kind)?.into()))
+    }
+
+    /// Consumes the `*` of a generator, if there is one.
+    fn take_star(&mut self) -> bool {
+        let found = matches!(self.peek(), TokenKind::Star);
+        if found {
+            self.advance();
+        }
+        found
+    }
+
+    /// Whether the next statement is the directive `"use strict"`.
+    fn at_use_strict(&self) -> bool {
+        matches!(self.peek(), TokenKind::Str(text) if text == "use strict")
     }
 
     fn parse_class_decl(&mut self) -> Result<Stmt, LumenError> {
         self.advance(); // 'class'
-        let TokenKind::Ident(name) = self.advance() else {
-            return Err(self.syntax_err("expected class name"));
-        };
-        let super_class = if matches!(self.peek(), TokenKind::Extends) {
-            self.advance();
-            Some(self.parse_postfix()?)
-        } else {
-            None
-        };
+        let name = self.expect_ident_name("expected class name")?;
+        let (super_class, body) = self.parse_class_tail()?;
         let ClassBody {
             constructor,
             methods,
             initializers,
-        } = self.parse_class_body()?;
+        } = body;
         Ok(Stmt::ClassDecl {
             name,
             super_class,
@@ -482,6 +525,22 @@ impl<'a> Parser<'a> {
             methods,
             initializers,
         })
+    }
+
+    /// Parses `extends Base { ... }`. All of it is strict code.
+    fn parse_class_tail(&mut self) -> Result<(Option<Expr>, ClassBody), LumenError> {
+        let outer_strict = std::mem::replace(&mut self.strict, true);
+        let result = (|| {
+            let super_class = if matches!(self.peek(), TokenKind::Extends) {
+                self.advance();
+                Some(self.parse_postfix()?)
+            } else {
+                None
+            };
+            Ok((super_class, self.parse_class_body()?))
+        })();
+        self.strict = outer_strict;
+        result
     }
 
     fn parse_class_body(&mut self) -> Result<ClassBody, LumenError> {
@@ -507,10 +566,7 @@ impl<'a> Parser<'a> {
             if is_async {
                 self.advance();
             }
-            let is_generator = matches!(self.peek(), TokenKind::Star);
-            if is_generator {
-                self.advance();
-            }
+            let is_generator = self.take_star();
             let kind = if self.class_modifier("get") {
                 ClassMethodKind::Getter
             } else if self.class_modifier("set") {
@@ -540,7 +596,9 @@ impl<'a> Parser<'a> {
                 // Field declaration: `name;` or `name = value;`.
                 let value = if matches!(self.peek(), TokenKind::Assign) {
                     self.advance();
-                    self.parse_assignment()?
+                    let mut value = self.parse_assignment()?;
+                    name_value(&mut value, &name);
+                    value
                 } else {
                     Expr::Undefined
                 };
@@ -570,13 +628,14 @@ impl<'a> Parser<'a> {
                 continue;
             }
 
-            let (params, body, offset) = self.parse_maybe_generator(is_generator && !is_async)?;
+            let fn_kind = FnKind {
+                is_async,
+                is_generator,
+            };
+            let function = self.parse_function(name.clone(), fn_kind)?;
             let method = ClassMethod {
                 name,
-                params,
-                body: body.into(),
-                is_async,
-                offset,
+                function: function.into(),
                 is_static,
                 kind,
                 computed_key,
@@ -601,10 +660,13 @@ impl<'a> Parser<'a> {
         let initializer = |stmts: Vec<Stmt>| {
             (!stmts.is_empty()).then(|| ClassMethod {
                 name: String::new(),
-                params: Vec::new(),
-                body: stmts.into(),
-                is_async: false,
-                offset: body_offset,
+                function: FnNode {
+                    body: stmts.into(),
+                    is_strict: true,
+                    offset: body_offset,
+                    ..FnNode::default()
+                }
+                .into(),
                 is_static: false,
                 kind: ClassMethodKind::Method,
                 computed_key: None,
@@ -696,17 +758,32 @@ impl<'a> Parser<'a> {
         let try_block = self.parse_block_stmts()?;
         let mut catch_param = None;
         let mut catch_block = None;
+        let mut destructure = None;
         if matches!(self.peek(), TokenKind::Catch) {
             self.advance();
             if matches!(self.peek(), TokenKind::LParen) {
                 self.advance();
-                let TokenKind::Ident(param) = self.advance() else {
-                    return Err(self.syntax_err("expected catch parameter identifier"));
-                };
-                catch_param = Some(param);
+                match self.parse_binding_pattern()? {
+                    BindingPattern::Ident(param) => catch_param = Some(param),
+                    // `catch ({ message })` binds the error to a hidden name and takes it apart
+                    // at the start of the block.
+                    pattern => {
+                        let hidden = "__lumen_caught".to_string();
+                        destructure = Some(Stmt::VarDecl {
+                            pattern,
+                            init: Some(Expr::Ident(hidden.clone())),
+                            is_var: false,
+                        });
+                        catch_param = Some(hidden);
+                    }
+                }
                 self.expect(&TokenKind::RParen, "expected ')' after catch parameter")?;
             }
-            catch_block = Some(self.parse_block_stmts()?);
+            let mut block = self.parse_block_stmts()?;
+            if let Some(stmt) = destructure {
+                block = vec![stmt, Stmt::Block(block)];
+            }
+            catch_block = Some(block);
         }
         let finally_block = if matches!(self.peek(), TokenKind::Finally) {
             self.advance();
@@ -725,71 +802,90 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Parses `(params) { body }`. Defaults, destructuring patterns and rest parameters are
-    /// lowered to plain parameter names plus statements at the start of the body:
-    /// `a = 1` checks `a === undefined`, a pattern binds a hidden `__lumen_argN` parameter
-    /// and destructures it with `let`, and a rest parameter is named `...name`, which calls
-    /// bind to an array of the remaining arguments.
-    /// [`Self::parse_params_and_body`] for a function that may be a generator (`function*`):
-    /// the body of a generator becomes `return __lumen_generator(() => { body })`, which the
-    /// runtime runs eagerly (see `vm::generators`).
-    fn parse_maybe_generator(
-        &mut self,
-        is_generator: bool,
-    ) -> Result<(Vec<String>, Vec<Stmt>, usize), LumenError> {
-        let (params, body, offset) = self.parse_params_and_body()?;
-        if !is_generator {
-            return Ok((params, body, offset));
-        }
-        let run = Expr::Function {
-            name: None,
-            params: Vec::new(),
-            body: body.into(),
-            is_async: false,
+    /// Parses `(params) { body }` of a function other than an arrow function.
+    fn parse_function(&mut self, name: String, kind: FnKind) -> Result<FnNode, LumenError> {
+        let outer_arguments = std::mem::take(&mut self.uses_arguments);
+        let outer_strict = self.strict;
+        let result = (|| -> Result<_, LumenError> {
+            let params = self.parse_params()?;
+            let offset = self.here();
+            let body = self.parse_fn_body()?;
+            Ok((params, body, offset))
+        })();
+        let is_strict = std::mem::replace(&mut self.strict, outer_strict);
+        let uses_arguments = std::mem::replace(&mut self.uses_arguments, outer_arguments);
+        let (params, body, offset) = result?;
+        let node = FnNode {
+            name,
+            is_strict,
+            uses_arguments,
             offset,
+            ..FnNode::default()
         };
-        let call = Expr::Call {
-            callee: Box::new(Expr::Ident(generators::RUN_BINDING.to_string())),
-            args: vec![CallArg::Expr(run)],
-        };
-        Ok((params, vec![Stmt::Return(Some(call))], offset))
+        Ok(self.finish_function(node, params, body, kind))
     }
 
-    fn parse_params_and_body(&mut self) -> Result<(Vec<String>, Vec<Stmt>, usize), LumenError> {
-        let (params, mut prologue) = self.parse_params()?;
-        let body_offset = self.here();
-        let body = self.parse_block_stmts()?;
-        if prologue.is_empty() {
-            return Ok((params, body, body_offset));
+    /// Parses the `{ ... }` of a function, which becomes strict with a `"use strict"` in it.
+    /// The caller restores the strictness of the code around.
+    fn parse_fn_body(&mut self) -> Result<Vec<Stmt>, LumenError> {
+        if matches!(self.peek_at(1), Some(TokenKind::Str(text)) if text == "use strict") {
+            self.strict = true;
         }
-        prologue.extend(body);
-        Ok((params, prologue, body_offset))
+        self.parse_block_stmts()
     }
 
-    fn parse_params(&mut self) -> Result<(Vec<String>, Vec<Stmt>), LumenError> {
+    /// Completes `node` with its parameters and body.
+    fn finish_function(
+        &mut self,
+        mut node: FnNode,
+        params: Params,
+        mut body: Vec<Stmt>,
+        kind: FnKind,
+    ) -> FnNode {
+        self.functions += 1;
+        if !params.prologue.is_empty() {
+            let mut full = params.prologue;
+            full.append(&mut body);
+            body = full;
+        }
+        node.params = params.names;
+        node.length = params.length;
+        node.is_async = kind.is_async;
+        node.is_generator = kind.is_generator;
+        crate::ast::visit_var_names(&body, |name| {
+            if !node.vars.iter().any(|known| known == name) {
+                node.vars.push(name.to_string());
+            }
+        });
+        if kind.is_generator || kind.is_async {
+            node.suspendable = crate::suspend::lower_body(&body, kind.is_async, kind.is_generator);
+        }
+        node.body = body.into();
+        node
+    }
+
+    /// Parses `(params)`. Defaults, destructuring patterns and rest parameters are lowered to
+    /// plain parameter names plus statements at the start of the body: `a = 1` checks
+    /// `a === undefined`, a pattern binds a hidden `__lumen_argN` parameter and destructures it
+    /// with `let`, and a rest parameter is named `...name`, which calls bind to an array of the
+    /// remaining arguments.
+    fn parse_params(&mut self) -> Result<Params, LumenError> {
         self.expect(&TokenKind::LParen, "expected '('")?;
         let mut params = Vec::new();
         let mut prologue = Vec::new();
+        let mut length = None;
         while !self.at_eof() && !matches!(self.peek(), TokenKind::RParen) {
             let is_rest = matches!(self.peek(), TokenKind::DotDotDot);
             if is_rest {
                 self.advance();
             }
             let pattern = match self.peek() {
-                TokenKind::Ident(_)
-                | TokenKind::Of
-                | TokenKind::Async
-                | TokenKind::Yield
-                | TokenKind::Undefined
-                | TokenKind::LBracket
-                | TokenKind::LBrace => self.parse_binding_pattern()?,
-                _ => match token_as_ident(self.peek()) {
-                    Some(name) => {
-                        self.advance();
-                        BindingPattern::Ident(name)
-                    }
-                    None => return Err(self.syntax_err("expected parameter identifier")),
-                },
+                TokenKind::Undefined | TokenKind::LBracket | TokenKind::LBrace => {
+                    self.parse_binding_pattern()?
+                }
+                _ => {
+                    BindingPattern::Ident(self.expect_ident_name("expected parameter identifier")?)
+                }
             };
             let default = if !is_rest && matches!(self.peek(), TokenKind::Assign) {
                 self.advance();
@@ -797,9 +893,13 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
+            if is_rest || default.is_some() {
+                length.get_or_insert(params.len());
+            }
             let name = match pattern {
                 BindingPattern::Ident(name) => {
-                    if let Some(default) = default {
+                    if let Some(mut default) = default {
+                        name_value(&mut default, &name);
                         prologue.push(default_param_stmt(&name, default));
                     }
                     name
@@ -831,7 +931,11 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(&TokenKind::RParen, "expected ')'")?;
-        Ok((params, prologue))
+        Ok(Params {
+            length: length.unwrap_or(params.len()),
+            names: params,
+            prologue,
+        })
     }
 
     fn parse_if(&mut self) -> Result<Stmt, LumenError> {
@@ -875,9 +979,7 @@ impl<'a> Parser<'a> {
 
     fn parse_for(&mut self) -> Result<Stmt, LumenError> {
         self.advance(); // 'for'
-                        // `for await (x of xs)` iterates `xs` and awaits each value: it is lowered to
-                        // `for (const v of xs) { let x = await v; body }`. Objects that only offer
-                        // `Symbol.asyncIterator` are not iterated.
+        let functions_before = self.functions;
         let is_await = matches!(self.peek(), TokenKind::Await);
         if is_await {
             self.advance();
@@ -903,19 +1005,6 @@ impl<'a> Parser<'a> {
                 let iterable = self.parse_expr()?;
                 self.expect(&TokenKind::RParen, "expected ')' after for..of/in")?;
                 let body = Box::new(self.parse_stmt()?);
-                if is_await && !is_in {
-                    let hidden = "__lumen_for_await".to_string();
-                    let bind = Stmt::VarDecl {
-                        pattern,
-                        init: Some(Expr::Await(Box::new(Expr::Ident(hidden.clone())))),
-                        is_var: !has_decl,
-                    };
-                    return Ok(Stmt::ForOf {
-                        pattern: BindingPattern::Ident(hidden),
-                        iterable,
-                        body: Box::new(Stmt::Block(vec![bind, *body])),
-                    });
-                }
                 // `var x` and a bare `x` name a variable outside the loop: each value goes
                 // through a per-iteration binding and is then assigned to it, so it keeps the
                 // last value after the loop (`for (var k in o); use(k)`).
@@ -957,12 +1046,14 @@ impl<'a> Parser<'a> {
                         pattern,
                         iterable,
                         body,
+                        is_await,
                     }
                 });
             }
         }
         self.pos = saved_pos;
 
+        let has_let = matches!(self.peek(), TokenKind::Let);
         let init = if matches!(self.peek(), TokenKind::Semicolon) {
             self.advance();
             None
@@ -1001,6 +1092,7 @@ impl<'a> Parser<'a> {
             cond,
             update,
             body,
+            fresh_scope: has_let && self.functions > functions_before,
         })
     }
 
@@ -1045,7 +1137,10 @@ impl<'a> Parser<'a> {
         };
         if let Some(op) = op {
             self.advance();
-            let value = self.parse_assignment()?;
+            let mut value = self.parse_assignment()?;
+            if let Expr::Ident(name) = &lhs {
+                name_value(&mut value, name);
+            }
             let target = expr_to_assign_target(lhs).ok_or_else(|| {
                 self.syntax_err("invalid left-hand side in assignment expression")
             })?;
@@ -1274,32 +1369,30 @@ impl<'a> Parser<'a> {
         }
         if matches!(self.peek(), TokenKind::Yield) {
             self.advance();
-            let delegate = matches!(self.peek(), TokenKind::Star);
-            if delegate {
-                self.advance();
-            }
-            let binding = if delegate {
-                generators::YIELD_ALL_BINDING
+            let delegate = !self.at_new_line() && self.take_star();
+            let value = if self.at_new_line()
+                || matches!(
+                    self.peek(),
+                    TokenKind::Semicolon
+                        | TokenKind::RBrace
+                        | TokenKind::RParen
+                        | TokenKind::RBracket
+                        | TokenKind::Comma
+                        | TokenKind::Colon
+                        | TokenKind::In
+                        | TokenKind::Of
+                        | TokenKind::TemplateMid(..)
+                        | TokenKind::TemplateEnd(..)
+                        | TokenKind::Eof
+                ) {
+                Expr::Undefined
             } else {
-                generators::YIELD_BINDING
+                self.parse_assignment()?
             };
-            let call = |arg: Expr| Expr::Call {
-                callee: Box::new(Expr::Ident(binding.to_string())),
-                args: vec![CallArg::Expr(arg)],
-            };
-            if matches!(
-                self.peek(),
-                TokenKind::Semicolon
-                    | TokenKind::RBrace
-                    | TokenKind::RParen
-                    | TokenKind::RBracket
-                    | TokenKind::Comma
-                    | TokenKind::Colon
-                    | TokenKind::Eof
-            ) {
-                return Ok(call(Expr::Undefined));
-            }
-            return Ok(call(self.parse_assignment()?));
+            return Ok(Expr::Yield {
+                value: Box::new(value),
+                delegate,
+            });
         }
         let op = match self.peek() {
             TokenKind::Bang => Some(UnaryOp::Not),
@@ -1433,14 +1526,10 @@ impl<'a> Parser<'a> {
                         args,
                     };
                 }
-                TokenKind::TemplateSimple(_) | TokenKind::TemplateStart(_) => {
+                TokenKind::TemplateSimple(..) | TokenKind::TemplateStart(..) => {
                     let (strings, exprs) = self.parse_template_parts()?;
-                    let array_items = strings
-                        .into_iter()
-                        .map(|s| ArrayItem::Expr(Expr::Str(s)))
-                        .collect();
                     let mut args = Vec::with_capacity(1 + exprs.len());
-                    args.push(CallArg::Expr(Expr::Array(array_items)));
+                    args.push(CallArg::Expr(Expr::TemplateObject(strings.into())));
                     for e in exprs {
                         args.push(CallArg::Expr(e));
                     }
@@ -1449,7 +1538,7 @@ impl<'a> Parser<'a> {
                         args,
                     };
                 }
-                TokenKind::PlusPlus | TokenKind::MinusMinus => {
+                TokenKind::PlusPlus | TokenKind::MinusMinus if !self.at_new_line() => {
                     let upd = if matches!(self.peek(), TokenKind::PlusPlus) {
                         UpdateOp::Inc
                     } else {
@@ -1468,6 +1557,15 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(expr)
+    }
+
+    /// Whether the next tokens are `async function`, on one line.
+    fn at_async_function(&self) -> bool {
+        matches!(self.peek(), TokenKind::Async)
+            && self
+                .tokens
+                .get(self.pos + 1)
+                .is_some_and(|next| next.kind == TokenKind::Function && !next.newline_before)
     }
 
     /// Whether the next tokens are the meta property `new.target`.
@@ -1562,7 +1660,11 @@ impl<'a> Parser<'a> {
         match self.peek() {
             TokenKind::Default => {
                 self.advance();
-                let expr = self.parse_assignment()?;
+                if let Some(stmt) = self.parse_default_declaration()? {
+                    return Ok(stmt);
+                }
+                let mut expr = self.parse_assignment()?;
+                name_value(&mut expr, "default");
                 self.consume_semi_optional();
                 Ok(Stmt::ExportDefault(Box::new(expr)))
             }
@@ -1623,21 +1725,11 @@ impl<'a> Parser<'a> {
                 let is_var = matches!(self.peek(), TokenKind::Var);
                 self.advance();
                 let stmt = self.parse_var_decl_list(true, is_var)?;
-                let mut names = Vec::new();
-                collect_stmt_decl_names(&stmt, &mut names);
-                Ok(Stmt::ExportDecl {
-                    stmt: Box::new(stmt),
-                    names,
-                })
+                Ok(export_declaration(stmt))
             }
             TokenKind::Function => {
                 let stmt = self.parse_fn_decl(false)?;
-                let mut names = Vec::new();
-                collect_stmt_decl_names(&stmt, &mut names);
-                Ok(Stmt::ExportDecl {
-                    stmt: Box::new(stmt),
-                    names,
-                })
+                Ok(export_declaration(stmt))
             }
             TokenKind::Async
                 if matches!(
@@ -1647,24 +1739,47 @@ impl<'a> Parser<'a> {
             {
                 self.advance();
                 let stmt = self.parse_fn_decl(true)?;
-                let mut names = Vec::new();
-                collect_stmt_decl_names(&stmt, &mut names);
-                Ok(Stmt::ExportDecl {
-                    stmt: Box::new(stmt),
-                    names,
-                })
+                Ok(export_declaration(stmt))
             }
             TokenKind::Class => {
                 let stmt = self.parse_class_decl()?;
-                let mut names = Vec::new();
-                collect_stmt_decl_names(&stmt, &mut names);
-                Ok(Stmt::ExportDecl {
-                    stmt: Box::new(stmt),
-                    names,
-                })
+                Ok(export_declaration(stmt))
             }
             _ => Err(self.syntax_err("unexpected token in export declaration")),
         }
+    }
+
+    /// `export default function f() {}` and `export default class C {}` also declare their name
+    /// in the module. Without a name they are ordinary expressions.
+    fn parse_default_declaration(&mut self) -> Result<Option<Stmt>, LumenError> {
+        let is_async = self.at_async_function();
+        let keyword = usize::from(is_async);
+        let name_at = match self.peek_at(keyword) {
+            Some(TokenKind::Class) => 1,
+            Some(TokenKind::Function) => match self.peek_at(keyword + 1) {
+                Some(TokenKind::Star) => keyword + 2,
+                _ => keyword + 1,
+            },
+            _ => return Ok(None),
+        };
+        let Some(local) = self.peek_at(name_at).and_then(token_as_ident) else {
+            return Ok(None);
+        };
+        let stmt = if matches!(self.peek(), TokenKind::Class) {
+            self.parse_class_decl()?
+        } else {
+            if is_async {
+                self.advance();
+            }
+            self.parse_fn_decl(is_async)?
+        };
+        Ok(Some(Stmt::ExportDecl {
+            stmt: Box::new(stmt),
+            names: vec![ExportSpecifier {
+                local,
+                exported: "default".to_string(),
+            }],
+        }))
     }
 
     fn expect_ident_kw(&mut self, kw: &str) -> Result<(), LumenError> {
@@ -1771,11 +1886,22 @@ impl<'a> Parser<'a> {
             TokenKind::False => Ok(Expr::Bool(false)),
             TokenKind::Number(n) => Ok(Expr::Number(n)),
             TokenKind::Str(s) => Ok(Expr::Str(s)),
-            TokenKind::TemplateSimple(s) => Ok(Expr::Str(s)),
-            TokenKind::TemplateStart(first) => self.parse_template_expr(first),
+            TokenKind::TemplateSimple(s, _) => Ok(Expr::Str(s)),
+            TokenKind::TemplateStart(..) => {
+                self.pos -= 1;
+                let (strings, exprs) = self.parse_template_parts()?;
+                Ok(Expr::Template {
+                    strings: strings.into_cooked(),
+                    exprs,
+                })
+            }
             TokenKind::Regex(pattern, flags) => Ok(Expr::Regex { pattern, flags }),
-            TokenKind::Ident(name) => Ok(Expr::Ident(name)),
+            TokenKind::Ident(name) => {
+                self.uses_arguments |= name == "arguments";
+                Ok(Expr::Ident(name))
+            }
             TokenKind::Of => Ok(Expr::Ident("of".to_string())),
+            TokenKind::Let => Ok(Expr::Ident("let".to_string())),
             TokenKind::This => Ok(Expr::This),
             TokenKind::Super => {
                 if matches!(self.peek(), TokenKind::LParen) {
@@ -1789,33 +1915,32 @@ impl<'a> Parser<'a> {
                         );
                     };
                     Ok(Expr::SuperMember { property })
+                } else if matches!(self.peek(), TokenKind::LBracket) {
+                    self.advance();
+                    let key = self.parse_expr()?;
+                    self.expect(&TokenKind::RBracket, "expected ']' after 'super['")?;
+                    Ok(Expr::SuperIndex(Box::new(key)))
                 } else {
-                    Err(self.syntax_err("'super' must be followed by '(' or '.'"))
+                    Err(self.syntax_err("'super' must be followed by '(', '.' or '['"))
                 }
             }
             // `#field in object` tests for a private member, stored under its `#` name.
             TokenKind::PrivateName(name) => Ok(Expr::Str(name)),
             TokenKind::Class => {
-                let name = if let TokenKind::Ident(n) = self.peek().clone() {
+                let name = token_as_ident(self.peek());
+                if name.is_some() {
                     self.advance();
-                    Some(n)
-                } else {
-                    None
-                };
-                let super_class = if matches!(self.peek(), TokenKind::Extends) {
-                    self.advance();
-                    Some(Box::new(self.parse_postfix()?))
-                } else {
-                    None
-                };
+                }
+                let (super_class, body) = self.parse_class_tail()?;
                 let ClassBody {
                     constructor,
                     methods,
                     initializers,
-                } = self.parse_class_body()?;
+                } = body;
                 Ok(Expr::Class {
                     name,
-                    super_class,
+                    inferred_name: String::new(),
+                    super_class: super_class.map(Box::new),
                     constructor,
                     methods,
                     initializers,
@@ -1860,16 +1985,10 @@ impl<'a> Parser<'a> {
                         let key_expr = self.parse_expr()?;
                         self.expect(&TokenKind::RBracket, "expected ']' in computed property")?;
                         if matches!(self.peek(), TokenKind::LParen) {
-                            let (params, body, body_offset) = self.parse_params_and_body()?;
+                            let method = self.parse_function(String::new(), FnKind::default())?;
                             pairs.push(ObjectProp::Computed(
                                 key_expr,
-                                Expr::Function {
-                                    name: None,
-                                    params,
-                                    body: body.into(),
-                                    is_async: false,
-                                    offset: body_offset,
-                                },
+                                Expr::Function(method.into()),
                             ));
                         } else {
                             self.expect(&TokenKind::Colon, "expected ':' in object literal")?;
@@ -1890,11 +2009,11 @@ impl<'a> Parser<'a> {
                         if is_async {
                             self.advance();
                         }
-                        let is_generator = matches!(self.peek(), TokenKind::Star);
-                        if is_generator {
-                            self.advance();
-                        }
-                        let is_generator = is_generator && !is_async;
+                        let is_generator = self.take_star();
+                        let fn_kind = FnKind {
+                            is_async,
+                            is_generator,
+                        };
                         let is_accessor = matches!(self.peek(), TokenKind::Ident(s) if s == "get" || s == "set")
                             && !matches!(
                                 self.tokens.get(self.pos + 1).map(|t| &t.kind),
@@ -1914,15 +2033,8 @@ impl<'a> Parser<'a> {
                             self.advance();
                             let key_expr = self.parse_expr()?;
                             self.expect(&TokenKind::RBracket, "expected ']' in computed property")?;
-                            let (params, body, body_offset) =
-                                self.parse_maybe_generator(is_generator)?;
-                            let function = Expr::Function {
-                                name: None,
-                                params,
-                                body: body.into(),
-                                is_async,
-                                offset: body_offset,
-                            };
+                            let function =
+                                Expr::Function(self.parse_function(String::new(), fn_kind)?.into());
                             pairs.push(if is_accessor {
                                 ObjectProp::Accessor {
                                     key: AccessorKey::Computed(key_expr),
@@ -1938,15 +2050,9 @@ impl<'a> Parser<'a> {
                                 return Err(self.syntax_err("expected object property key"));
                             };
                             if matches!(self.peek(), TokenKind::LParen) {
-                                let (params, body, body_offset) =
-                                    self.parse_maybe_generator(is_generator)?;
-                                let function = Expr::Function {
-                                    name: None,
-                                    params,
-                                    body: body.into(),
-                                    is_async,
-                                    offset: body_offset,
-                                };
+                                let function = Expr::Function(
+                                    self.parse_function(key.clone(), fn_kind)?.into(),
+                                );
                                 pairs.push(if is_accessor {
                                     ObjectProp::Accessor {
                                         key: AccessorKey::Named(key),
@@ -1958,9 +2064,11 @@ impl<'a> Parser<'a> {
                                 });
                             } else if matches!(self.peek(), TokenKind::Colon) {
                                 self.advance();
-                                let val = self.parse_assignment()?;
+                                let mut val = self.parse_assignment()?;
+                                name_value(&mut val, &key);
                                 pairs.push(ObjectProp::KeyValue(key, val));
-                            } else if matches!(key_tok, TokenKind::Ident(_)) {
+                            } else if token_as_ident(&key_tok).is_some() {
+                                self.uses_arguments |= key == "arguments";
                                 pairs.push(ObjectProp::KeyValue(key.clone(), Expr::Ident(key)));
                             } else {
                                 return Err(self.syntax_err("expected ':' in object literal"));
@@ -1977,114 +2085,58 @@ impl<'a> Parser<'a> {
                 Ok(Expr::Object(pairs))
             }
             TokenKind::Async => {
-                if !matches!(self.peek(), TokenKind::Function) {
+                if !matches!(self.peek(), TokenKind::Function) || self.at_new_line() {
                     return Ok(Expr::Ident("async".to_string()));
                 }
                 self.advance(); // 'function'
-                if matches!(self.peek(), TokenKind::Star) {
-                    self.advance();
-                }
-                let name = token_as_ident(self.peek());
-                if name.is_some() {
-                    self.advance();
-                }
-                let (params, body, body_offset) = self.parse_params_and_body()?;
-                Ok(Expr::Function {
-                    name,
-                    params,
-                    body: body.into(),
-                    is_async: true,
-                    offset: body_offset,
-                })
+                self.parse_fn_expr(true)
             }
-            TokenKind::Function => {
-                let is_generator = matches!(self.peek(), TokenKind::Star);
-                if is_generator {
-                    self.advance();
-                }
-                let name = token_as_ident(self.peek());
-                if name.is_some() {
-                    self.advance();
-                }
-                let (params, body, body_offset) = self.parse_maybe_generator(is_generator)?;
-                Ok(Expr::Function {
-                    name,
-                    params,
-                    body: body.into(),
-                    is_async: false,
-                    offset: body_offset,
-                })
+            TokenKind::Function => self.parse_fn_expr(false),
+            other => {
+                self.pos = self.pos.saturating_sub(1);
+                Err(self.syntax_err(format!("unexpected token {other:?} in expression")))
             }
-            other => Err(self.syntax_err(format!("unexpected token {other:?} in expression"))),
         }
     }
 
-    fn parse_template_parts(&mut self) -> Result<(Vec<String>, Vec<Expr>), LumenError> {
-        match self.advance() {
-            TokenKind::TemplateSimple(s) => Ok((vec![s], Vec::new())),
-            TokenKind::TemplateStart(first) => {
-                let mut strings = vec![first];
-                let mut exprs = Vec::new();
-                loop {
-                    self.enter_depth()?;
-                    let expr = self.parse_expr();
-                    self.exit_depth();
-                    exprs.push(expr?);
-                    match self.advance() {
-                        TokenKind::TemplateMid(s) => strings.push(s),
-                        TokenKind::TemplateEnd(s) => {
-                            strings.push(s);
-                            break;
-                        }
-                        _ => {
-                            return Err(
-                                self.syntax_err("expected template continuation or closing '`'")
-                            )
-                        }
-                    }
-                }
-                Ok((strings, exprs))
-            }
-            _ => Err(self.syntax_err("expected template literal")),
+    /// Parses a function expression after its `function` keyword.
+    fn parse_fn_expr(&mut self, is_async: bool) -> Result<Expr, LumenError> {
+        let is_generator = self.take_star();
+        let name = token_as_ident(self.peek());
+        if name.is_some() {
+            self.advance();
         }
+        let kind = FnKind {
+            is_async,
+            is_generator,
+        };
+        let binds_name = name.is_some();
+        let mut node = self.parse_function(name.unwrap_or_default(), kind)?;
+        node.binds_name = binds_name;
+        Ok(Expr::Function(node.into()))
     }
 
-    fn parse_template_expr(&mut self, first: String) -> Result<Expr, LumenError> {
-        let mut acc = Expr::Str(first);
+    /// Parses a template literal from its first piece: its texts (with escapes read, and as
+    /// written) and the expressions between them.
+    fn parse_template_parts(&mut self) -> Result<(TemplateStrings, Vec<Expr>), LumenError> {
+        let mut cooked = Vec::new();
+        let mut raw = Vec::new();
+        let mut exprs = Vec::new();
         loop {
-            self.enter_depth()?;
-            let expr = self.parse_expr();
-            self.exit_depth();
-            let expr = expr?;
-            acc = Expr::Binary {
-                op: BinaryOp::Add,
-                left: Box::new(acc),
-                right: Box::new(expr),
+            let (text, as_written, last) = match self.advance() {
+                TokenKind::TemplateSimple(s, r) | TokenKind::TemplateEnd(s, r) => (s, r, true),
+                TokenKind::TemplateStart(s, r) | TokenKind::TemplateMid(s, r) => (s, r, false),
+                _ => {
+                    return Err(self.syntax_err("expected template continuation or closing '`'"));
+                }
             };
-            match self.advance() {
-                TokenKind::TemplateMid(s) => {
-                    if !s.is_empty() {
-                        acc = Expr::Binary {
-                            op: BinaryOp::Add,
-                            left: Box::new(acc),
-                            right: Box::new(Expr::Str(s)),
-                        };
-                    }
-                }
-                TokenKind::TemplateEnd(s) => {
-                    if !s.is_empty() {
-                        acc = Expr::Binary {
-                            op: BinaryOp::Add,
-                            left: Box::new(acc),
-                            right: Box::new(Expr::Str(s)),
-                        };
-                    }
-                    break;
-                }
-                _ => return Err(self.syntax_err("expected template continuation or closing '`'")),
+            cooked.push(text);
+            raw.push(as_written);
+            if last {
+                return Ok((TemplateStrings::new(cooked, raw), exprs));
             }
+            exprs.push(self.parse_expr()?);
         }
-        Ok(acc)
     }
 
     fn try_parse_arrow_fn(&mut self) -> Result<Option<Expr>, LumenError> {
@@ -2095,52 +2147,55 @@ impl<'a> Parser<'a> {
         } else {
             false
         };
-        if let TokenKind::Ident(param) = self.peek().clone() {
+        if let (Some(param), Some(TokenKind::Arrow)) =
+            (token_as_ident(self.peek()), self.peek_at(1))
+        {
             self.advance();
-            if matches!(self.peek(), TokenKind::Arrow) {
-                self.advance();
-                let body_offset = self.here();
-                let body = self.parse_arrow_body()?;
-                return Ok(Some(Expr::Function {
-                    name: None,
-                    params: vec![param],
-                    body: body.into(),
-                    is_async,
-                    offset: body_offset,
-                }));
-            }
-            self.pos = saved;
-            return Ok(None);
+            self.advance(); // '=>'
+            let params = Params {
+                names: vec![param],
+                prologue: Vec::new(),
+                length: 1,
+            };
+            return self.parse_arrow_rest(params, is_async).map(Some);
         }
 
         if matches!(self.peek(), TokenKind::LParen) && self.parens_close_before_arrow() {
-            self.speculative += 1;
-            let parsed = self.parse_params();
-            self.speculative -= 1;
-            if let Ok((params, prologue)) = parsed {
-                if matches!(self.peek(), TokenKind::Arrow) {
-                    self.advance();
-                    let body_offset = self.here();
-                    let mut body = self.parse_arrow_body()?;
-                    if !prologue.is_empty() {
-                        let mut full = prologue;
-                        full.append(&mut body);
-                        body = full;
-                    }
-                    return Ok(Some(Expr::Function {
-                        name: None,
-                        params,
-                        body: body.into(),
-                        is_async,
-                        offset: body_offset,
-                    }));
-                }
-            }
-            self.pos = saved;
-        } else if is_async {
-            self.pos = saved;
+            let params = self.parse_params()?;
+            self.expect(
+                &TokenKind::Arrow,
+                "expected '=>' after arrow function parameters",
+            )?;
+            return self.parse_arrow_rest(params, is_async).map(Some);
         }
+        self.pos = saved;
         Ok(None)
+    }
+
+    /// Parses what follows the `=>` of an arrow function.
+    fn parse_arrow_rest(&mut self, params: Params, is_async: bool) -> Result<Expr, LumenError> {
+        let offset = self.here();
+        let outer_strict = self.strict;
+        let body = if matches!(self.peek(), TokenKind::LBrace) {
+            self.parse_fn_body()
+        } else {
+            self.parse_assignment()
+                .map(|expr| vec![Stmt::Return(Some(expr))])
+        };
+        let is_strict = std::mem::replace(&mut self.strict, outer_strict);
+        let node = FnNode {
+            is_arrow: true,
+            is_strict,
+            offset,
+            ..FnNode::default()
+        };
+        let kind = FnKind {
+            is_async,
+            is_generator: false,
+        };
+        Ok(Expr::Function(
+            self.finish_function(node, params, body?, kind).into(),
+        ))
     }
 
     /// Whether the `(` at the current token has its matching `)` followed by `=>`.
@@ -2158,14 +2213,23 @@ impl<'a> Parser<'a> {
             Some(TokenKind::Arrow)
         )
     }
+}
 
-    fn parse_arrow_body(&mut self) -> Result<Vec<Stmt>, LumenError> {
-        if matches!(self.peek(), TokenKind::LBrace) {
-            self.parse_block_stmts()
-        } else {
-            let expr = self.parse_assignment()?;
-            Ok(vec![Stmt::Return(Some(expr))])
+/// Gives an anonymous function or class the name of the variable or property it is the value
+/// of.
+fn name_value(value: &mut Expr, name: &str) {
+    match value {
+        Expr::Function(node) if node.name.is_empty() => {
+            if let Some(node) = std::sync::Arc::get_mut(node) {
+                node.name = name.to_string();
+            }
         }
+        Expr::Class {
+            name: None,
+            inferred_name,
+            ..
+        } => *inferred_name = name.to_string(),
+        _ => {}
     }
 }
 
@@ -2264,6 +2328,8 @@ fn token_as_ident(tok: &TokenKind) -> Option<String> {
         TokenKind::Of => Some("of".to_string()),
         TokenKind::Async => Some("async".to_string()),
         TokenKind::Yield => Some("yield".to_string()),
+        TokenKind::Let => Some("let".to_string()),
+        TokenKind::Await => Some("await".to_string()),
         _ => None,
     }
 }
@@ -2293,7 +2359,7 @@ fn is_undefined(expr: Expr) -> Expr {
 fn token_to_prop_name(tok: TokenKind) -> Option<String> {
     match tok {
         TokenKind::Ident(s) | TokenKind::Str(s) | TokenKind::PrivateName(s) => Some(s),
-        TokenKind::Number(n) => Some(n.to_string()),
+        TokenKind::Number(n) => Some(crate::numconv::number_to_string(n)),
         TokenKind::For => Some("for".to_string()),
         TokenKind::Do => Some("do".to_string()),
         TokenKind::In => Some("in".to_string()),
@@ -2335,6 +2401,22 @@ fn token_to_prop_name(tok: TokenKind) -> Option<String> {
     }
 }
 
+/// `export` before a declaration: exports every name it declares.
+fn export_declaration(stmt: Stmt) -> Stmt {
+    let mut names = Vec::new();
+    collect_stmt_decl_names(&stmt, &mut names);
+    Stmt::ExportDecl {
+        stmt: Box::new(stmt),
+        names: names
+            .into_iter()
+            .map(|name| ExportSpecifier {
+                local: name.clone(),
+                exported: name,
+            })
+            .collect(),
+    }
+}
+
 fn collect_stmt_decl_names(stmt: &Stmt, out: &mut Vec<String>) {
     match stmt {
         Stmt::VarDecl { pattern, .. } => {
@@ -2345,9 +2427,8 @@ fn collect_stmt_decl_names(stmt: &Stmt, out: &mut Vec<String>) {
                 collect_stmt_decl_names(s, out);
             }
         }
-        Stmt::FnDecl { name, .. } | Stmt::ClassDecl { name, .. } => {
-            out.push(name.clone());
-        }
+        Stmt::FnDecl(node) => out.push(node.name.clone()),
+        Stmt::ClassDecl { name, .. } => out.push(name.clone()),
         _ => {}
     }
 }

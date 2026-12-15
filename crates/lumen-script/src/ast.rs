@@ -52,15 +52,124 @@ pub(crate) struct SwitchCase {
     pub(crate) body: Vec<Stmt>,
 }
 
+/// Code of one function, shared by every closure made from it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FnNode {
+    /// Declared name, or the one its position gives it (`const f = () => {}`).
+    pub(crate) name: String,
+    /// Whether `name` is also a variable inside the body (`(function f() {})`).
+    pub(crate) binds_name: bool,
+    /// Parameter names; a rest parameter is written `...name`.
+    pub(crate) params: Vec<String>,
+    /// Parameters before the first default or rest one: `Function.prototype.length`.
+    pub(crate) length: usize,
+    pub(crate) body: std::sync::Arc<[Stmt]>,
+    /// Names the body declares with `var`, at any block depth.
+    pub(crate) vars: Vec<String>,
+    /// The body in the form that can suspend: set for generators, and for async functions
+    /// that contain an `await`.
+    pub(crate) suspendable: Option<std::sync::Arc<CoList>>,
+    pub(crate) is_async: bool,
+    pub(crate) is_generator: bool,
+    /// Arrow functions use the `this` and `arguments` around them.
+    pub(crate) is_arrow: bool,
+    pub(crate) is_strict: bool,
+    pub(crate) uses_arguments: bool,
+    /// Byte offset of the body in its script, for error messages.
+    pub(crate) offset: usize,
+}
+
+/// Statements of a body that can suspend, with what they declare.
+#[derive(Debug, Clone)]
+pub(crate) struct CoList {
+    /// Declarations to make when the list is entered (functions, `let` names).
+    pub(crate) declarations: Vec<Stmt>,
+    pub(crate) statements: Vec<CoStmt>,
+}
+
+/// A statement of a body that can suspend. Every `await` and `yield` is a
+/// [`CoStmt::Suspend`] of its own: the parser moves them out of expressions, keeping the
+/// values computed before them in hidden variables.
+#[derive(Debug, Clone)]
+pub(crate) enum CoStmt {
+    /// Runs without suspending.
+    Plain(Stmt),
+    Suspend {
+        kind: SuspendKind,
+        value: Expr,
+        /// The hidden variable that receives the result.
+        into: Option<String>,
+    },
+    Block(std::sync::Arc<CoList>),
+    If {
+        cond: Expr,
+        then_branch: std::sync::Arc<CoList>,
+        else_branch: Option<std::sync::Arc<CoList>>,
+    },
+    Loop(std::sync::Arc<CoLoop>),
+    Each(std::sync::Arc<CoEach>),
+    Switch(std::sync::Arc<CoSwitch>),
+    Try(std::sync::Arc<CoTry>),
+    Labeled(String, std::sync::Arc<CoList>),
+}
+
+/// Why a body suspends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SuspendKind {
+    Await,
+    Yield,
+    /// `yield*`.
+    Delegate,
+}
+
+/// `while`, `do...while` and `for`.
+#[derive(Debug, Clone)]
+pub(crate) struct CoLoop {
+    pub(crate) labels: Vec<String>,
+    /// Computes what `test` reads.
+    pub(crate) before_test: std::sync::Arc<CoList>,
+    pub(crate) test: Option<Expr>,
+    /// `do...while` runs its body before the first test.
+    pub(crate) body_first: bool,
+    pub(crate) body: std::sync::Arc<CoList>,
+    pub(crate) update: std::sync::Arc<CoList>,
+    /// Whether each iteration gets its own copy of the variables of the `for` head.
+    pub(crate) fresh_scope: bool,
+}
+
+/// `for...of`, `for await...of` and `for...in`.
+#[derive(Debug, Clone)]
+pub(crate) struct CoEach {
+    pub(crate) labels: Vec<String>,
+    pub(crate) pattern: BindingPattern,
+    pub(crate) iterable: Expr,
+    pub(crate) body: std::sync::Arc<CoList>,
+    pub(crate) is_await: bool,
+    /// `for...in`: goes over the keys of the object.
+    pub(crate) over_keys: bool,
+}
+
+/// `switch`: the statements of all cases in one list, and where each case starts in it.
+#[derive(Debug, Clone)]
+pub(crate) struct CoSwitch {
+    pub(crate) discriminant: Expr,
+    pub(crate) cases: Vec<(Option<Expr>, usize)>,
+    pub(crate) body: std::sync::Arc<CoList>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CoTry {
+    pub(crate) block: std::sync::Arc<CoList>,
+    pub(crate) catch_param: Option<String>,
+    pub(crate) catch_block: Option<std::sync::Arc<CoList>>,
+    pub(crate) finally_block: Option<std::sync::Arc<CoList>>,
+}
+
 /// Method definition inside a `class` declaration or expression.
 #[derive(Debug, Clone)]
 pub(crate) struct ClassMethod {
     pub(crate) name: String,
-    pub(crate) params: Vec<String>,
-    pub(crate) body: std::sync::Arc<[Stmt]>,
-    pub(crate) is_async: bool,
-    /// Byte offset of the body in its script, for error messages.
-    pub(crate) offset: usize,
+    pub(crate) function: std::sync::Arc<FnNode>,
     /// `static` members belong to the class itself instead of its prototype.
     pub(crate) is_static: bool,
     pub(crate) kind: ClassMethodKind,
@@ -134,14 +243,7 @@ pub(crate) enum Stmt {
         is_var: bool,
     },
     VarDeclList(Vec<Stmt>),
-    FnDecl {
-        name: String,
-        params: Vec<String>,
-        body: std::sync::Arc<[Stmt]>,
-        is_async: bool,
-        /// Byte offset of the body in its script, for error messages.
-        offset: usize,
-    },
+    FnDecl(std::sync::Arc<FnNode>),
     ClassDecl {
         name: String,
         super_class: Option<Expr>,
@@ -172,11 +274,15 @@ pub(crate) enum Stmt {
         cond: Option<Expr>,
         update: Option<Expr>,
         body: Box<Stmt>,
+        /// Whether the head declares `let` variables that functions in the loop may capture:
+        /// each iteration then gets its own copy of them.
+        fresh_scope: bool,
     },
     ForOf {
         pattern: BindingPattern,
         iterable: Expr,
         body: Box<Stmt>,
+        is_await: bool,
     },
     ForIn {
         pattern: BindingPattern,
@@ -205,7 +311,7 @@ pub(crate) enum Stmt {
     },
     ExportDecl {
         stmt: Box<Stmt>,
-        names: Vec<String>,
+        names: Vec<ExportSpecifier>,
     },
     ExportDefault(Box<Expr>),
     ExportNamed {
@@ -402,6 +508,50 @@ pub(crate) enum AssignTarget {
     Pattern(Box<BindingPattern>),
 }
 
+/// The texts of one tagged template in the source.
+#[derive(Debug, Clone)]
+pub(crate) struct TemplateStrings {
+    cooked: Vec<String>,
+    raw: Vec<String>,
+    /// The array passed to the tag: every evaluation of the same template passes the same one,
+    /// which libraries rely on to cache what they compile from it.
+    object: std::sync::OnceLock<crate::ScriptValue>,
+}
+
+impl TemplateStrings {
+    pub(crate) const fn new(cooked: Vec<String>, raw: Vec<String>) -> Self {
+        Self {
+            cooked,
+            raw,
+            object: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn into_cooked(self) -> Vec<String> {
+        self.cooked
+    }
+
+    /// The strings array of this template, with its `raw` property.
+    pub(crate) fn object(&self) -> crate::ScriptValue {
+        let array = |texts: &[String]| {
+            crate::JsArray::from(
+                texts
+                    .iter()
+                    .cloned()
+                    .map(crate::ScriptValue::String)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        self.object
+            .get_or_init(|| {
+                let strings = array(&self.cooked);
+                strings.set_named_property("raw", crate::ScriptValue::Array(array(&self.raw)));
+                crate::ScriptValue::Array(strings)
+            })
+            .clone()
+    }
+}
+
 /// Expression node in the script AST.
 #[derive(Debug, Clone)]
 pub(crate) enum Expr {
@@ -416,25 +566,31 @@ pub(crate) enum Expr {
     },
     Ident(String),
     This,
+    /// `` `a${b}c` ``: one more string than expressions.
+    Template {
+        strings: Vec<String>,
+        exprs: Vec<Expr>,
+    },
+    /// The first argument of a tagged template call.
+    TemplateObject(std::sync::Arc<TemplateStrings>),
     Array(Vec<ArrayItem>),
     Object(Vec<ObjectProp>),
-    Function {
-        /// The name of a named function expression, bound to the function inside its body.
-        name: Option<String>,
-        params: Vec<String>,
-        body: std::sync::Arc<[Stmt]>,
-        is_async: bool,
-        /// Byte offset of the body in its script, for error messages.
-        offset: usize,
-    },
+    Function(std::sync::Arc<FnNode>),
     Class {
         name: Option<String>,
+        /// The name its position gives an anonymous class; not a variable inside it.
+        inferred_name: String,
         super_class: Option<Box<Expr>>,
         constructor: Option<ClassMethod>,
         methods: Vec<ClassMethod>,
         initializers: Box<ClassInitializers>,
     },
     Await(Box<Expr>),
+    /// `yield value`, or `yield* iterable` when `delegate` is set.
+    Yield {
+        value: Box<Expr>,
+        delegate: bool,
+    },
     Sequence(Vec<Expr>),
     OptionalMember {
         object: Box<Expr>,
@@ -472,6 +628,8 @@ pub(crate) enum Expr {
     SuperMember {
         property: String,
     },
+    /// `super[key]`.
+    SuperIndex(Box<Expr>),
     Unary {
         op: UnaryOp,
         expr: Box<Expr>,

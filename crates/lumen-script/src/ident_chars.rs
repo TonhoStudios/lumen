@@ -6,6 +6,15 @@
 //! `Other_ID_Continue` code points and ZWNJ/ZWJ. The ranges were derived from the Unicode
 //! Character Database, version 14.0.0 (Unicode License V3; see `LICENSE-unicode`).
 
+/// Whether `ch` starts an identifier although `char::is_alphabetic` does not cover it: the
+/// `Other_ID_Start` code points.
+pub(crate) const fn is_id_start_extra(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{1885}' | '\u{1886}' | '\u{2118}' | '\u{212E}' | '\u{309B}' | '\u{309C}'
+    )
+}
+
 /// Sorted, non-overlapping inclusive ranges.
 const ID_CONTINUE_EXTRA: &[(char, char)] = &[
     ('\u{00B7}', '\u{00B7}'),
@@ -324,7 +333,7 @@ const ID_CONTINUE_EXTRA: &[(char, char)] = &[
 
 /// Whether `ch` (beyond ASCII) continues an identifier.
 pub(crate) fn is_id_continue(ch: char) -> bool {
-    if ch.is_alphanumeric() {
+    if ch.is_alphanumeric() || is_id_start_extra(ch) {
         return true;
     }
     ID_CONTINUE_EXTRA

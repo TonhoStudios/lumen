@@ -7,7 +7,7 @@ impl ScriptContext {
     pub(super) fn build_class_fn(
         &mut self,
         doc: &mut Document,
-        name: String,
+        (name, binds_name): (&str, bool),
         super_expr: Option<&Expr>,
         constructor: Option<&ClassMethod>,
         methods: &[ClassMethod],
@@ -47,9 +47,9 @@ impl ScriptContext {
             None
         };
 
-        let class_scope = if !name.is_empty() {
+        let class_scope = if binds_name {
             let s = Scope::default();
-            s.declare_undefined(&name);
+            s.declare_undefined(name);
             self.scopes.push(s.clone());
             Some(s)
         } else {
@@ -70,31 +70,18 @@ impl ScriptContext {
                 .saturating_add(48),
         )?;
 
-        let ctor_fn_id = constructor.map(|ctor| {
-            let id = self.functions.len();
-            self.functions.push(CallableFn::User {
-                params: ctor.params.clone(),
-                body: ctor.body.clone(),
-                captured: captured.clone(),
-                is_async: false,
-                super_class,
-                origin: self.code_origin(ctor.offset),
-            });
-            id
-        });
-
         let user_fn = |ctx: &mut Self, m: &ClassMethod| {
             let id = ctx.functions.len();
+            let origin = ctx.code_origin(m.function.offset);
             ctx.functions.push(CallableFn::User {
-                params: m.params.clone(),
-                body: m.body.clone(),
+                node: Arc::clone(&m.function),
                 captured: captured.clone(),
-                is_async: m.is_async,
                 super_class,
-                origin: ctx.code_origin(m.offset),
+                origin,
             });
             id
         };
+        let ctor_fn_id = constructor.map(|ctor| user_fn(self, ctor));
 
         let field_init = initializers
             .field_init
@@ -111,9 +98,8 @@ impl ScriptContext {
             }
         }
         let class_fn_id = self.functions.len();
-        let self_name = name.clone();
         self.functions.push(CallableFn::Class(ClassDef {
-            name,
+            name: name.to_string(),
             super_class,
             constructor: ctor_fn_id,
             methods: method_entries,
@@ -121,7 +107,7 @@ impl ScriptContext {
         }));
 
         if let Some(ref scope) = class_scope {
-            scope.insert(self_name.clone(), ScriptValue::Function(class_fn_id));
+            scope.insert(name.to_string(), ScriptValue::Function(class_fn_id));
         }
 
         for (m, m_id) in members {
@@ -298,6 +284,7 @@ impl ScriptContext {
                 | HostBuiltin::Date
                 | HostBuiltin::RegExp
                 | HostBuiltin::Object
+                | HostBuiltin::EventTarget
                 | HostBuiltin::Array
                 | HostBuiltin::Map
                 | HostBuiltin::Set
@@ -320,6 +307,9 @@ impl ScriptContext {
                 | HostBuiltin::ArrayBuffer
                 | HostBuiltin::TypedArray(_)
                 | HostBuiltin::GlobalFn("String" | "Boolean" | "Number") => {
+                    if builtin == HostBuiltin::Date {
+                        self.pending_new_target = Some(fn_id);
+                    }
                     self.call_user_fn(doc, fn_id, arg_vals, fuel, call_depth, event_state)
                 }
                 other => Err(EvalAbort::Lumen(record(
@@ -340,6 +330,7 @@ impl ScriptContext {
                 self.instances.push(InstanceState {
                     class_fn_id: fn_id,
                     fields: Vec::new(),
+                    base: None,
                 });
                 let this_val = make_instance_object(inst_id);
                 self.pending_new_target = Some(fn_id);
@@ -377,6 +368,7 @@ impl ScriptContext {
                 self.instances.push(InstanceState {
                     class_fn_id: fn_id,
                     fields: Vec::new(),
+                    base: None,
                 });
                 let this_val = make_instance_object(inst_id);
                 self.pending_new_target = Some(fn_id);
@@ -483,23 +475,52 @@ impl ScriptContext {
             Some(CallableFn::Host(HostBuiltin::Error | HostBuiltin::NamedError(_))) => {
                 // `class AppError extends Error { constructor(m) { super(m); } }` keeps the
                 // message on the instance, as the `Error` constructor does.
-                if let Some(message) = args
+                let instance = match &this_val {
+                    ScriptValue::Object(pairs) => host_usize_field(pairs, "__lumen_instance_id"),
+                    _ => None,
+                };
+                let Some(inst_id) = instance else {
+                    return Ok(this_val);
+                };
+                let message = args
                     .first()
                     .filter(|m| !matches!(m, ScriptValue::Undefined))
-                {
-                    if let ScriptValue::Object(pairs) = &this_val {
-                        if let Some(inst_id) = host_usize_field(pairs, "__lumen_instance_id") {
-                            self.set_instance_field(
-                                inst_id,
-                                "message".to_string(),
-                                ScriptValue::String(message.to_js_string()),
-                            )?;
-                        }
-                    }
+                    .map(|m| self.coerce_string(m));
+                let name = self
+                    .instances
+                    .get(inst_id)
+                    .map(|instance| self.function_name(instance.class_fn_id))
+                    .unwrap_or_default();
+                let stack = self.error_stack(&name, message.as_deref().unwrap_or_default());
+                self.set_instance_field(inst_id, "stack".to_string(), ScriptValue::String(stack))?;
+                if let Some(message) = message {
+                    self.set_instance_field(
+                        inst_id,
+                        "message".to_string(),
+                        ScriptValue::String(message),
+                    )?;
+                }
+                let cause = args
+                    .get(1)
+                    .and_then(|options| self.object_properties(options))
+                    .and_then(|pairs| pairs.iter().find(|(key, _)| key == "cause"))
+                    .map(|(_, cause)| cause.clone());
+                if let Some(cause) = cause {
+                    self.set_instance_field(inst_id, "cause".to_string(), cause)?;
                 }
                 Ok(this_val)
             }
-            Some(CallableFn::Host(_)) => Ok(this_val),
+            Some(CallableFn::Host(builtin)) => {
+                if native_base::holds_contents(builtin) {
+                    if builtin == HostBuiltin::Date {
+                        self.pending_new_target = Some(class_fn_id);
+                    }
+                    let base =
+                        self.call_user_fn(doc, class_fn_id, args, fuel, call_depth, event_state)?;
+                    self.set_native_base(&this_val, base)?;
+                }
+                Ok(this_val)
+            }
             _ => Err(EvalAbort::Lumen(record(
                 ErrorTier::Medium,
                 Subsystem::Script,

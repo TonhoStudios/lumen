@@ -174,8 +174,9 @@ impl ScriptContext {
             .take()
             .unwrap_or_else(|| "inserted script".to_string());
         let previous = self.current_script;
-        self.current_script = u32::try_from(self.script_names.len()).unwrap_or(u32::MAX);
-        self.script_names.push(name);
+        let replacement = Self::script_override(&name);
+        let source = replacement.as_deref().unwrap_or(source);
+        self.current_script = self.register_script(name, source);
         let result = self.eval_script_source(doc, source);
         self.current_script = previous;
         result
