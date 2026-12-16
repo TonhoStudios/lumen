@@ -1,0 +1,2 @@
+# Brotli reference streams and their expected output are byte-exact fixtures.
+crates/lumen-compress/src/brotli/testdata/* -text

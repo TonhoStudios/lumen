@@ -65,7 +65,7 @@ O Lumen trata todas as entradas de documentos, folhas de estilos, scripts, fonte
 | `max_form_text_bytes` | `FORM_TEXT_BYTES` | `4.096` | `256` |
 | `max_worker_restarts` | `WORKER_RESTARTS` | `4` | `2` |
 | `worker_timeout_ms` | *— (timeout)* | `5.000` ms | `1.000` ms |
-| `max_sandbox_memory_bytes` | `SANDBOX_MEMORY_BYTES` | 48 MiB (`50.331.648`) | 8 MiB (`8.388.608`) |
+| `max_sandbox_memory_bytes` | `SANDBOX_MEMORY_BYTES` | 48 MiB (`50.331.648`) | 16 MiB (`16.777.216`) |
 | `max_script_bytes` | `SCRIPT_BYTES` | 512 KiB (`524.288`) | 16 KiB (`16.384`) |
 | `max_script_steps` | `SCRIPT_STEPS` | `50.000` | `4.096` |
 | `max_script_call_depth` | `SCRIPT_CALL_DEPTH` | `64` | `16` |

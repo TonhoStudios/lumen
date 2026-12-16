@@ -377,7 +377,8 @@ impl ResourceLimits {
             max_form_text_bytes: 256,
             max_worker_restarts: 2,
             worker_timeout_ms: 1_000,
-            max_sandbox_memory_bytes: 8 * 1024 * 1024,
+            // Linux accounts for the entire debug test process in VmRSS at startup.
+            max_sandbox_memory_bytes: 16 * 1024 * 1024,
             max_script_bytes: 16 * 1024,
             max_script_steps: 4_096,
             max_script_call_depth: 16,
@@ -1111,7 +1112,8 @@ mod tests {
         let strict = ResourceLimits::strict_for_tests();
         assert_eq!(strict.max_worker_restarts, 2);
         assert_eq!(strict.worker_timeout_ms, 1_000);
-        assert_eq!(strict.max_sandbox_memory_bytes, 8 * 1024 * 1024);
+        assert_eq!(strict.max_sandbox_memory_bytes, 16 * 1024 * 1024);
+        assert!(strict.max_sandbox_memory_bytes < def.max_sandbox_memory_bytes);
     }
 
     #[test]
