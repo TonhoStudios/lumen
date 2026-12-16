@@ -21,7 +21,7 @@ HTML · CSS · JavaScript · images · fonts · networking · process isolation 
 
 Browser engines parse hostile input all day: HTML, CSS, scripts, fonts, images and network traffic from anyone on the internet. Lumen is built on the idea that this should not require giving up memory safety or predictability.
 
-- **Memory safe by construction.** Every crate forbids `unsafe` code, except the OS-specific Win32 window backend, whose unsafe blocks are isolated and audited in [`UNSAFE_AUDIT.md`](UNSAFE_AUDIT.md).
+- **Memory safe by construction.** The content pipeline forbids `unsafe` code. The Win32 backend and native SDK boundary are documented in [`UNSAFE_AUDIT.md`](UNSAFE_AUDIT.md).
 - **Tiny dependency surface.** Parsers, layout, scripting, image/font decoding and compression are written from scratch on top of `std`. The only external dependencies are the audited TLS stack (`rustls` + `webpki-roots`) inside `lumen-net`; see [`DEPENDENCIES.md`](DEPENDENCIES.md).
 - **Bounded by design.** Every parser, decoder, script and network stage checks explicit ceilings (`ResourceLimits`) *before* it allocates or recurses, so hostile input fails closed instead of exhausting memory or CPU.
 - **Process-isolated.** Content, network and host run behind typed, length-bounded IPC frames, with sandboxed worker processes and crash recovery.
@@ -77,6 +77,30 @@ Scroll, click links, fill in forms and navigate back and forward. Try the intera
 [forms](docs/en/guides/forms.md) ·
 [field notebook](docs/en/guides/live-list.md)
 
+### Distribute Lumen WebView
+
+The [experimental runtime and SDKs](docs/en/architecture/distribution.md) support standalone, embedded and offscreen use. To create local packages from the workspace root, run the following commands with the [build prerequisites](docs/en/architecture/distribution.md) installed.
+
+```sh
+cargo build --workspace --release --locked
+python tools/distribution/package.py
+python tools/distribution/smoke.py
+python tools/distribution/registries.py
+```
+
+Find portable binaries and archives under `target/distribution/0.16.1/`. Keep the content helper beside the runtime. This preview may change its APIs.
+
+### Embed HTML in a Rust application
+
+The experimental [Lumen WebView](docs/en/architecture/webview.md) displays self-contained HTML in a host window or provides an RGBA8 buffer. The application owns the event loop.
+
+```sh
+cargo run -p lumen-webview --example windowed
+cargo run -p lumen-webview --example offscreen
+```
+
+Press Escape to close the view and Enter to reopen it. The offscreen example writes `target/webview.png`.
+
 ### Benchmarks and WPT reftests
 
 ```bash
@@ -112,6 +136,8 @@ flowchart LR
     IMG["lumen-image<br/>lumen-font<br/>lumen-compress"] --> LAYOUT
     ENGINE["lumen-engine<br/>orchestration + sandbox"] -. "typed IPC (lumen-ipc)" .- NET
     ENGINE -. orchestrates .- LAYOUT
+    VIEW["lumen-webview"] --> ENGINE
+    VIEW --> WIN
 ```
 
 Every crate is listed, with its responsibility, in [Workspace crates](docs/en/architecture/crates.md). Cross-cutting crates are `lumen-limits` (resource budgets) and `lumen-error` (sanitized error logging); `lumen-cli` is the command-line front end.
@@ -134,6 +160,8 @@ All documentation is modular and kept in sync in **English** (primary) and **Bra
 | Workspace crates | [crates](docs/en/architecture/crates.md) | [crates](docs/pt-BR/architecture/crates.md) |
 | IPC and process isolation | [ipc-and-processes](docs/en/architecture/ipc-and-processes.md) | [ipc-and-processes](docs/pt-BR/architecture/ipc-and-processes.md) |
 | Roadmap and milestones | [milestones](docs/en/roadmap/milestones.md) | [milestones](docs/pt-BR/roadmap/milestones.md) |
+| Runtime and SDKs | [Distribution](docs/en/architecture/distribution.md) | [Distribuição](docs/pt-BR/architecture/distribution.md) |
+| Lumen WebView | [WebView](docs/en/roadmap/webview.md) | [WebView](docs/pt-BR/roadmap/webview.md) |
 | Security limits and logging | [limits-and-logging](docs/en/security/limits-and-logging.md) | [limits-and-logging](docs/pt-BR/security/limits-and-logging.md) |
 | Contributor guide | [development-guide](docs/en/contributing/development-guide.md) | [development-guide](docs/pt-BR/contributing/development-guide.md) |
 

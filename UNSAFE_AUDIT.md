@@ -1,5 +1,19 @@
 # `unsafe` Code Audit
 
+## Runtime preview 0.16.1
+
+The native SDK adds a second audited boundary in `crates/lumen-ffi`. The content pipeline still forbids unsafe code. The Win32 backend passes an optional caller-provided parent HWND to the operating system as an opaque handle without dereferencing it.
+
+| Boundary | Caller obligation | Implementation |
+| --- | --- | --- |
+| `lumen_open`, `lumen_call` | A nonempty buffer must remain readable and immutable for its byte length until return. | Validate null, length and UTF-8 before use. The raw slice exists only for the synchronous call. |
+| Reply callback | Supply a valid C callback, copy reply bytes during the callback and never unwind through C. | Rust owns the reply. The callback receives no ownership and runs after the handle table borrow ends. |
+| Handle lifetime | Use the creating thread and close exactly once. | Thread-local map with numeric IDs. No foreign pointer is cast to a Rust object. Invalid IDs return an error. |
+
+The earlier milestone inventory below describes its original release.
+
+## Historical inventory
+
 Lumen isolates memory-unsafe system boundaries from all parsing, scripting, timers, `MutationObserver` microtasks, `URL`/`window.history`, `Promise`/`async`/`await`, `class`/`Map`/`Set`/`innerHTML`/`CustomEvent`, `CookieJar`/`HttpCache`/CORS preflight, canvas drawing, inline `<svg>` rasterization, `box-shadow`/`text-shadow`, 2D `transform`/`transition`/`@keyframes` evaluation, Web Storage, JSON parsing, styling, layout, form handling (`<select>`, `<input type="radio">`), accessibility export, rasterization, tile compositing, networking policy, WPT testing, multi-process sandboxing, and IPC logic. Across the **16** workspace crates, **15 crates enforce `#![forbid(unsafe_code)]`**, and all repository-authored `unsafe` code resides exclusively inside **`crates/lumen-window/src/win32.rs`** (compiled only under `#[cfg(target_os = "windows")]`). External TLS cryptographic primitives (`ring`) introduced in Milestone 3 are confined strictly behind the `lumen-net` network boundary and are never linked into core content parsers. Milestone 12 (`v0.12.0`) introduces **`0` new `unsafe` blocks** and **`0` new FFI declarations** across the entire workspace.
 
 ---

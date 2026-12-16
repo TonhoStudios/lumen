@@ -54,7 +54,10 @@ pub(crate) struct X11Window {
 }
 
 impl X11Window {
-    pub(crate) fn open(config: WindowConfig) -> Result<Self, LumenError> {
+    pub(crate) fn open(
+        config: WindowConfig,
+        placement: crate::Placement,
+    ) -> Result<Self, LumenError> {
         let display_env = env::var("DISPLAY").map_err(|_| {
             record(
                 ErrorTier::Critical,
@@ -149,9 +152,21 @@ impl X11Window {
         let cursor_font = alloc_xid(&setup, &mut next_xid)?;
         let pointer_cursor = alloc_xid(&setup, &mut next_xid)?;
 
-        let create_win = encode_create_window(
+        let parent = if placement.parent == 0 {
+            setup.root_window
+        } else {
+            u32::try_from(placement.parent).map_err(|_| {
+                record(
+                    ErrorTier::Medium,
+                    Subsystem::Window,
+                    "X11_PARENT",
+                    "invalid XID",
+                )
+            })?
+        };
+        let mut create_win = encode_create_window(
             window,
-            setup.root_window,
+            parent,
             setup.root_depth,
             setup.root_visual,
             config.width,
@@ -166,6 +181,14 @@ impl X11Window {
                 "invalid X11 window geometry",
             )
         })?;
+        create_win[12..14].copy_from_slice(&placement.x.to_le_bytes());
+        create_win[14..16].copy_from_slice(&placement.y.to_le_bytes());
+        if placement.frameless && placement.parent == 0 {
+            // Include CWOverrideRedirect before CWEventMask.
+            create_win[2..4].copy_from_slice(&11u16.to_le_bytes());
+            create_win[29] |= 1 << 1;
+            create_win.splice(36..36, 1u32.to_le_bytes());
+        }
         write_all_critical(&mut stream, &create_win, "X11_CREATE_WINDOW_FAILED")?;
 
         let create_gc = encode_create_gc(gc, window);

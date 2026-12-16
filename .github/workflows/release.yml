@@ -1,0 +1,129 @@
+name: Lumen preview release
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: windows-x64
+          - os: ubuntu-latest
+            name: linux-x64
+    runs-on: ${{ matrix.os }}
+    env:
+      LUMEN_UPDATE_PUBLIC_KEY: ${{ vars.LUMEN_UPDATE_PUBLIC_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache: false
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y rpm
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Get-Command iscc -ErrorAction SilentlyContinue)) {
+            choco install innosetup --yes
+            'C:\Program Files (x86)\Inno Setup 6' >> $env:GITHUB_PATH
+          }
+      - run: python -m pip install cryptography
+      - shell: bash
+        run: |
+          set -euo pipefail
+          python -c 'import sys; sys.path.insert(0,"tools/distribution"); import release; release.check_tag()'
+          cargo fetch --locked
+          cargo fmt --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+          cargo build --workspace --release --locked
+          python tools/distribution/integration.py
+          python tools/distribution/test_update.py
+          python tools/distribution/package.py
+          python tools/distribution/smoke.py
+      - if: runner.os == 'Windows'
+        shell: powershell
+        run: ./packaging/windows/test-install.ps1
+      - if: runner.os == 'Linux'
+        run: |
+          python tools/distribution/registries.py
+          python tools/distribution/test_packages.py
+      - id: version
+        shell: bash
+        run: echo "number=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: target/distribution/${{ steps.version.outputs.number }}/${{ matrix.name }}/
+          if-no-files-found: error
+      - if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk
+          path: target/distribution/${{ steps.version.outputs.number }}/sdk/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    environment: release
+    env:
+      GH_TOKEN: ${{ github.token }}
+      LUMEN_REGISTRY_NAMES_VERIFIED: ${{ vars.LUMEN_REGISTRY_NAMES_VERIFIED }}
+      LUMEN_UPDATE_PUBLIC_KEY: ${{ vars.LUMEN_UPDATE_PUBLIC_KEY }}
+      LUMEN_UPDATE_KEY_B64: ${{ secrets.LUMEN_UPDATE_KEY_B64 }}
+      GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+      CENTRAL_TOKEN: ${{ secrets.CENTRAL_TOKEN }}
+      CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+      NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+      TWINE_USERNAME: __token__
+      TWINE_PASSWORD: ${{ secrets.PYPI_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: target/publish
+      - name: Validate release and sign artifacts
+        run: |
+          set -euo pipefail
+          python tools/distribution/release.py preflight
+          python -m pip install cryptography twine
+          for part in windows-x64 linux-x64 sdk; do
+            (cd "target/publish/$part" && sha256sum -c SHA256SUMS)
+          done
+          printf '%s' "$GPG_PRIVATE_KEY" | gpg --batch --import
+          python tools/distribution/sign_update.py target/publish
+          python tools/distribution/release.py draft
+      - name: Publish SDKs and release
+        run: |
+          set -euo pipefail
+          for channel in java rust python npm dotnet go; do
+            python tools/distribution/release.py publish "$channel"
+          done
+          python tools/distribution/vcpkg_registry.py
+          gh release edit "$GITHUB_REF_NAME" --draft=false --prerelease

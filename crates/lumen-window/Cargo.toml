@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+# The audited Win32 module must opt into unsafe FFI locally.
+[lints]
+
 [dependencies]
 lumen-limits = { path = "../lumen-limits" }
 lumen-error = { path = "../lumen-error" }

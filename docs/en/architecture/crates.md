@@ -32,4 +32,8 @@ Lumen is a Cargo workspace of small crates with one responsibility each. For how
 | `lumen-ipc` | Typed `LIPC` protocol between host, content and network, header-first stream framing and the `OsIpcChannel` / `InProcessChannel` transports. |
 | `lumen-window` | Native window backend: Win32 (audited FFI, see [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md)), X11 over `UnixStream` and a `HeadlessWindow`. Emits resize, scroll, pointer, key, text-input and focus events. |
 | `lumen-engine` | High-level embedding API: orchestrates the IPC pipelines, `SandboxSupervisor` process isolation and crash recovery, navigation sessions, script execution, live `fetch()`, web fonts, animations, subresource loading, accessibility snapshots and WPT evaluation. |
+| [`lumen-webview`](webview.md) | Experimental Rust API for self-contained HTML, input and windowed or offscreen rendering. |
 | `lumen-cli` | Command-line front end: `render`, `open`, `bench`, `wpt` and the sandboxed `worker`. |
+| `lumen-runtime`, `lumen-content` | Runtime host and dedicated content executable. |
+| `lumen-runtime-client`, `lumen-ffi` | Process client and thread-bound C ABI. |
+| `lumen-updater` | Offline verification, installation and rollback of signed updates. |

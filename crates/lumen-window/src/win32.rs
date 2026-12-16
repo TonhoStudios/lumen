@@ -3,7 +3,7 @@
 
 //! Win32 FFI window backend for Windows (`user32` / `gdi32` / `kernel32`).
 //!
-//! All `unsafe` code in the entire workspace is isolated exclusively to this module.
+//! All `unsafe` code in the window crate is isolated exclusively to this module.
 //! Every `unsafe` block carries an inline `// SAFETY: ...` justification and is audited
 //! in `UNSAFE_AUDIT.md`.
 
@@ -336,7 +336,10 @@ pub(crate) struct Win32Window {
 }
 
 impl Win32Window {
-    pub(crate) fn open(config: WindowConfig) -> Result<Self, LumenError> {
+    pub(crate) fn open(
+        config: WindowConfig,
+        placement: crate::Placement,
+    ) -> Result<Self, LumenError> {
         let req_w = i32::try_from(config.width).map_err(|_| {
             record(
                 ErrorTier::Critical,
@@ -401,6 +404,14 @@ impl Win32Window {
             }
         }
 
+        let child = placement.parent != 0;
+        let style = if child {
+            0x40000000 | 0x04000000
+        } else if placement.frameless {
+            0x80000000
+        } else {
+            WS_OVERLAPPEDWINDOW
+        };
         let mut rect = RECT {
             left: 0,
             top: 0,
@@ -408,7 +419,7 @@ impl Win32Window {
             bottom: req_h,
         };
         // SAFETY: `rect` is a valid stack-allocated `RECT` passed to `AdjustWindowRectEx`.
-        let adjusted = unsafe { AdjustWindowRectEx(&mut rect, WS_OVERLAPPEDWINDOW, 0, 0) };
+        let adjusted = unsafe { AdjustWindowRectEx(&mut rect, style, 0, 0) };
         let (outer_w, outer_h) = if adjusted != 0 {
             (
                 rect.right.saturating_sub(rect.left),
@@ -442,12 +453,20 @@ impl Win32Window {
                 0,
                 class_name.as_ptr(),
                 title_wide.as_ptr(),
-                WS_OVERLAPPEDWINDOW,
-                CW_USEDEFAULT,
-                CW_USEDEFAULT,
+                style,
+                if child {
+                    i32::from(placement.x)
+                } else {
+                    CW_USEDEFAULT
+                },
+                if child {
+                    i32::from(placement.y)
+                } else {
+                    CW_USEDEFAULT
+                },
                 outer_w,
                 outer_h,
-                null_mut(),
+                placement.parent as HWND,
                 null_mut(),
                 hinstance,
                 state_ptr.cast::<c_void>(),

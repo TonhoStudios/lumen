@@ -2,7 +2,7 @@
 
 //! Cross-platform native window backend (Win32 FFI / safe X11 / headless) for Lumen.
 //!
-//! All `unsafe` code in this crate (and across the entire Lumen workspace) is strictly isolated
+//! All `unsafe` code in this crate is strictly isolated
 //! inside `#[cfg(target_os = "windows")] mod win32;`. The crate root denies `unsafe_code`, while
 //! `headless`, `x11_proto`, and `x11` enforce `#![forbid(unsafe_code)]`.
 
@@ -145,12 +145,24 @@ pub struct NativeWindow {
     _unsupported: (),
 }
 
+/// Parent window handle (HWND or XID) and client-area position in physical pixels.
+#[derive(Clone, Copy, Default)]
+pub struct Placement {
+    pub parent: usize,
+    pub x: i16,
+    pub y: i16,
+    pub frameless: bool,
+}
+
 impl NativeWindow {
     /// Opens a native OS window with the requested dimensions, title, and resource limits.
     ///
     /// Records an [`ErrorTier::Critical`] diagnostic under [`Subsystem::Window`] if dimensions
     /// are invalid, no display server is reachable, or native window creation fails.
     pub fn open(config: WindowConfig) -> Result<Self, LumenError> {
+        Self::open_at(config, Placement::default())
+    }
+    pub fn open_at(config: WindowConfig, placement: Placement) -> Result<Self, LumenError> {
         if config.width == 0 || config.height == 0 {
             return Err(record(
                 ErrorTier::Critical,
@@ -177,13 +189,13 @@ impl NativeWindow {
 
         #[cfg(target_os = "windows")]
         {
-            let inner = win32::Win32Window::open(config)?;
+            let inner = win32::Win32Window::open(config, placement)?;
             Ok(Self { inner })
         }
 
         #[cfg(target_os = "linux")]
         {
-            let inner = x11::X11Window::open(config)?;
+            let inner = x11::X11Window::open(config, placement)?;
             Ok(Self { inner })
         }
 

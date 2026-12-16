@@ -1,0 +1,11 @@
+{
+  "name": "lumen-webview",
+  "version": "0.16.1",
+  "description": "Experimental Lumen WebView SDK for Node.js",
+  "type": "module",
+  "exports": "./index.js",
+  "files": ["index.js"],
+  "license": "Apache-2.0",
+  "repository": "https://github.com/TonhoStudios/lumen",
+  "engines": { "node": ">=18" }
+}

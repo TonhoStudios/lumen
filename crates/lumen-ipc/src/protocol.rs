@@ -9,6 +9,10 @@ use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 const FRAME_MAGIC: [u8; 4] = *b"LIPC";
 const FRAME_HEADER_BYTES: usize = 8;
 
+mod webview;
+pub use webview::{ViewAsset, ViewDocument, ViewInfo, ViewRequest};
+const HTC_VIEW: u8 = 12;
+const CTH_VIEW_ACK: u8 = 5;
 const HTC_LOAD_DOCUMENT: u8 = 0;
 const HTC_RESIZE: u8 = 1;
 const HTC_SCROLL: u8 = 2;
@@ -39,6 +43,7 @@ const NTH_FETCH_ERROR: u8 = 2;
 /// Commands sent from the browser host process to an isolated content process.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HostToContent {
+    View(ViewRequest),
     LoadDocument {
         html: String,
         viewport_width: u32,
@@ -78,6 +83,11 @@ pub enum HostToContent {
 /// Messages sent from a content process back to the browser host process.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ContentToHost {
+    ViewAck {
+        info: ViewInfo,
+        redraw: bool,
+        pointer: bool,
+    },
     FrameReady(DisplayList),
     RequestResource {
         url: String,
@@ -216,6 +226,10 @@ pub fn encode_host_to_content(
             writer.write_f32(*y)?;
             writer.write_bool(*pressed)?;
         }
+        HostToContent::View(request) => {
+            writer.write_u8(HTC_VIEW)?;
+            request.encode(&mut writer)?;
+        }
         HostToContent::Shutdown => {
             writer.write_u8(HTC_SHUTDOWN)?;
         }
@@ -287,6 +301,7 @@ pub fn decode_host_to_content(
             y: reader.read_f32()?,
             pressed: reader.read_bool()?,
         },
+        HTC_VIEW => HostToContent::View(ViewRequest::decode(&mut reader)?),
         HTC_SHUTDOWN => HostToContent::Shutdown,
         HTC_NAVIGATE_BACK => HostToContent::NavigateBack,
         HTC_NAVIGATE_FORWARD => HostToContent::NavigateForward,
@@ -324,6 +339,18 @@ pub fn encode_content_to_host(
 ) -> Result<Vec<u8>, LumenError> {
     let mut writer = PayloadWriter::new(limits)?;
     match msg {
+        ContentToHost::ViewAck {
+            redraw,
+            pointer,
+            info,
+        } => {
+            writer.write_u8(CTH_VIEW_ACK)?;
+            writer.write_bool(*redraw)?;
+            writer.write_bool(*pointer)?;
+            writer.write_str(&info.title)?;
+            writer.write_str(&info.value)?;
+            writer.write_str(&info.navigate)?;
+        }
         ContentToHost::FrameReady(list) => {
             let encoded_list = list.encode_binary(limits).map_err(|err| {
                 if err.code == LimitKind::IpcFrameBytes.as_str() {
@@ -381,6 +408,15 @@ pub fn decode_content_to_host(
     let payload = decode_frame(frame, limits)?;
     let mut reader = PayloadReader::new(payload);
     let msg = match reader.read_u8()? {
+        CTH_VIEW_ACK => ContentToHost::ViewAck {
+            redraw: reader.read_bool()?,
+            pointer: reader.read_bool()?,
+            info: ViewInfo {
+                title: reader.read_string()?,
+                value: reader.read_string()?,
+                navigate: reader.read_string()?,
+            },
+        },
         CTH_FRAME_READY => {
             let list_bytes = reader.read_bytes_with_len()?;
             let list = DisplayList::decode_binary(list_bytes, limits).map_err(|err| {

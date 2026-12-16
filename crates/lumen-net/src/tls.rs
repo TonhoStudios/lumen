@@ -92,3 +92,32 @@ pub fn connect_tls(
 
     Ok(StreamOwned::new(conn, stream))
 }
+
+/// Verify a signed runtime distribution using the project's existing crypto provider.
+pub fn verify_distribution(
+    key: &[u8; 32],
+    message: &[u8],
+    signature: &[u8],
+) -> Result<(), LumenError> {
+    let provider = rustls::crypto::ring::default_provider();
+    let verified = provider
+        .signature_verification_algorithms
+        .mapping
+        .iter()
+        .any(|(scheme, algorithms)| {
+            *scheme == rustls::SignatureScheme::ED25519
+                && algorithms
+                    .iter()
+                    .any(|algorithm| algorithm.verify_signature(key, message, signature).is_ok())
+        });
+    if verified {
+        Ok(())
+    } else {
+        Err(record(
+            ErrorTier::High,
+            Subsystem::Engine,
+            "UPDATE_SIGNATURE",
+            "distribution signature rejected",
+        ))
+    }
+}

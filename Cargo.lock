@@ -43,7 +43,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "lumen-cli"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "lumen-display",
  "lumen-engine",
@@ -55,14 +55,21 @@ dependencies = [
 
 [[package]]
 name = "lumen-compress"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "lumen-error",
 ]
 
 [[package]]
+name = "lumen-content"
+version = "0.16.1"
+dependencies = [
+ "lumen-engine",
+]
+
+[[package]]
 name = "lumen-css"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "lumen-dom",
  "lumen-error",
@@ -72,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-display"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "lumen-error",
  "lumen-limits",
@@ -80,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-dom"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "lumen-error",
  "lumen-limits",
@@ -88,7 +95,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-engine"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "lumen-css",
  "lumen-display",
@@ -108,14 +115,22 @@ dependencies = [
 
 [[package]]
 name = "lumen-error"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "lumen-limits",
 ]
 
 [[package]]
+name = "lumen-ffi"
+version = "0.16.1"
+dependencies = [
+ "lumen-error",
+ "lumen-runtime-client",
+]
+
+[[package]]
 name = "lumen-font"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "lumen-compress",
  "lumen-error",
@@ -124,7 +139,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-html"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "lumen-dom",
  "lumen-error",
@@ -133,7 +148,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-image"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "lumen-compress",
  "lumen-error",
@@ -142,16 +157,17 @@ dependencies = [
 
 [[package]]
 name = "lumen-ipc"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "lumen-display",
  "lumen-error",
  "lumen-limits",
+ "lumen-window",
 ]
 
 [[package]]
 name = "lumen-layout"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "lumen-css",
  "lumen-display",
@@ -164,11 +180,11 @@ dependencies = [
 
 [[package]]
 name = "lumen-limits"
-version = "0.16.0"
+version = "0.16.1"
 
 [[package]]
 name = "lumen-net"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "lumen-compress",
  "lumen-error",
@@ -180,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "lumen-raster-cpu"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "lumen-display",
  "lumen-error",
@@ -188,8 +204,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "lumen-runtime"
+version = "0.16.1"
+dependencies = [
+ "lumen-display",
+ "lumen-engine",
+ "lumen-error",
+ "lumen-raster-cpu",
+ "lumen-webview",
+ "lumen-window",
+]
+
+[[package]]
+name = "lumen-runtime-client"
+version = "0.16.1"
+
+[[package]]
 name = "lumen-script"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "lumen-css",
  "lumen-dom",
@@ -200,12 +232,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "lumen-updater"
+version = "0.16.1"
+dependencies = [
+ "lumen-error",
+ "lumen-net",
+]
+
+[[package]]
 name = "lumen-url"
-version = "0.16.0"
+version = "0.16.1"
+
+[[package]]
+name = "lumen-webview"
+version = "0.16.1"
+dependencies = [
+ "lumen-display",
+ "lumen-engine",
+ "lumen-error",
+ "lumen-ipc",
+ "lumen-limits",
+ "lumen-net",
+ "lumen-raster-cpu",
+ "lumen-window",
+]
 
 [[package]]
 name = "lumen-window"
-version = "0.16.0"
+version = "0.16.1"
 dependencies = [
  "lumen-display",
  "lumen-error",

@@ -1,0 +1,16 @@
+[package]
+name = "lumen-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "LumenWebView"
+crate-type = ["cdylib"]
+
+[dependencies]
+lumen-runtime-client = { path = "../../sdk/rust" }
+lumen-error = { path = "../lumen-error" }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

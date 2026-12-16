@@ -1,0 +1,20 @@
+[package]
+name = "lumen-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "LumenRuntime"
+path = "src/main.rs"
+
+[dependencies]
+lumen-engine = { path = "../../crates/lumen-engine" }
+lumen-webview = { path = "../../crates/lumen-webview" }
+lumen-window = { path = "../../crates/lumen-window" }
+lumen-display = { path = "../../crates/lumen-display" }
+lumen-error = { path = "../../crates/lumen-error" }
+lumen-raster-cpu = { path = "../../crates/lumen-raster-cpu" }
+
+[lints]
+workspace = true

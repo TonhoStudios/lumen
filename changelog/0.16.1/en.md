@@ -2,6 +2,8 @@
 
 ## New features
 
+- The experimental WebView runtime launches independently, embeds in native windows and returns offscreen pixels. It loads files and web URLs, provides origin-controlled script messages and supports eight SDKs, portable packages, a Windows installer and signed offline updates.
+- Rust applications can embed interactive HTML with `lumen-webview`, drive the event loop and read RGBA8 frames without opening a window.
 - The `:link` and `:any-link` selectors match links (`a`, `area` and `link` with `href`); `:visited` matches none, since Lumen keeps no history. Before, rules such as `a:link { color: #000 }` were ignored and links stayed blue.
 - Legacy HTML attributes that set style now apply: `bgcolor` on `body`, tables, rows and cells, `text` on `body`, `color` on `<font>`, `width` and `height` on tables and cells, and `align` on rows and cells. Stylesheets still override them. Hacker News showed neither its orange header nor its beige background.
 - Scripts have `insertAdjacentHTML`, `insertAdjacentElement` and `insertAdjacentText`.

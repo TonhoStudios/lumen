@@ -251,6 +251,7 @@ impl NavigatorSession {
                 .unwrap_or("")
                 .trim()
         };
+        self.check_navigation_allowed()?;
         let action = attr("formaction", "action");
         let post = attr("formmethod", "method").eq_ignore_ascii_case("post");
         let enctype = attr("formenctype", "enctype");

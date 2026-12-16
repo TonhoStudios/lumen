@@ -2,6 +2,8 @@
 
 ## Novas funcionalidades
 
+- O runtime experimental do WebView funciona de forma independente, pode ser incorporado a janelas nativas e fornece pixels fora da tela. Carrega arquivos e URLs, controla mensagens de scripts por origem e oferece oito SDKs, pacotes portáteis, instalador do Windows e atualizações offline assinadas.
+- Aplicações Rust podem incorporar HTML interativo com `lumen-webview`, controlar o ciclo de eventos e ler quadros RGBA8 sem abrir uma janela.
 - Os seletores `:link` e `:any-link` casam com links (`a`, `area` e `link` com `href`); `:visited` não casa com nenhum, pois o Lumen não guarda histórico. Antes, regras como `a:link { color: #000 }` eram ignoradas e os links ficavam azuis.
 - Atributos HTML antigos que definem estilo agora valem: `bgcolor` em `body`, tabelas, linhas e células, `text` em `body`, `color` em `<font>`, `width` e `height` em tabelas e células, e `align` em linhas e células. As folhas de estilo continuam prevalecendo sobre eles. O Hacker News não mostrava o cabeçalho laranja nem o fundo bege.
 - Scripts têm `insertAdjacentHTML`, `insertAdjacentElement` e `insertAdjacentText`.

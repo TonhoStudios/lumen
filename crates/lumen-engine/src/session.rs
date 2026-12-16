@@ -2,6 +2,7 @@
 
 //! Stateful navigation, local asset resolution, scrolling, and window event driving.
 
+mod embedded;
 mod forms;
 mod text_area;
 use crate::script_thread::with_script_stack;
@@ -89,6 +90,8 @@ struct HistoryEntry {
 /// management, accessibility export, and link hit-testing.
 #[derive(Debug)]
 pub struct NavigatorSession {
+    embedded: bool,
+    pending_navigation: String,
     options: RenderOptions,
     root_dir: Option<PathBuf>,
     base_dir: Option<PathBuf>,
@@ -146,6 +149,8 @@ impl NavigatorSession {
     pub fn new(options: RenderOptions) -> Self {
         Self {
             options,
+            embedded: false,
+            pending_navigation: String::new(),
             root_dir: None,
             base_dir: None,
             base_url: None,
@@ -251,8 +256,8 @@ impl NavigatorSession {
                 select_values: HashMap::new(),
                 container_scrolls: HashMap::new(),
             },
-            true,
-            true,
+            !self.embedded,
+            !self.embedded,
         )
     }
 
@@ -343,7 +348,7 @@ impl NavigatorSession {
     /// re-renders when the script mutates DOM structure, attributes, classes, or inline styles.
     pub fn eval_script(&mut self, source: &str) -> Result<ScriptValue, LumenError> {
         self.ensure_layout_rects_synced();
-        let origin = origin_for_url(self.base_url.as_ref());
+        let origin = self.document_origin(self.base_url.as_ref());
         let (value, dom_mutated) = {
             let (Some(doc), Some(ctx)) = (self.current_doc.as_mut(), self.script_ctx.as_mut())
             else {
@@ -373,7 +378,7 @@ impl NavigatorSession {
         }
         if dom_mutated {
             self.document_mutated();
-            let _ = self.render_current_internal(true, true)?;
+            let _ = self.render_current_internal(!self.embedded, true)?;
         }
         value
     }
@@ -387,7 +392,7 @@ impl NavigatorSession {
         key: Option<&str>,
     ) -> Result<bool, LumenError> {
         self.ensure_layout_rects_synced();
-        let origin = origin_for_url(self.base_url.as_ref());
+        let origin = self.document_origin(self.base_url.as_ref());
         let (default_prevented, dom_mutated) = {
             let (Some(doc), Some(ctx)) = (self.current_doc.as_mut(), self.script_ctx.as_mut())
             else {
@@ -475,7 +480,7 @@ impl NavigatorSession {
     /// animations by `delta_ms`, executes ready `setTimeout` / `requestAnimationFrame` callbacks,
     /// and re-renders when the DOM or any transition/animation progressed.
     pub fn tick_timers(&mut self, delta_ms: u64) -> Result<usize, LumenError> {
-        let origin = origin_for_url(self.base_url.as_ref());
+        let origin = self.document_origin(self.base_url.as_ref());
         if self.current_doc.is_none() || self.script_ctx.is_none() {
             return Err(record(
                 ErrorTier::Medium,
@@ -524,7 +529,7 @@ impl NavigatorSession {
         total_ms: u64,
         step_ms: u64,
     ) -> Result<Vec<LumenError>, LumenError> {
-        let origin = origin_for_url(self.base_url.as_ref());
+        let origin = self.document_origin(self.base_url.as_ref());
         if self.current_doc.is_none() || self.script_ctx.is_none() {
             return Err(record(
                 ErrorTier::Medium,
@@ -763,18 +768,37 @@ impl NavigatorSession {
         }
         let events = window.poll_events()?;
         let handled = events.len();
-        if handled == 0
+        let (dirty, cursor_changed) = self.process_events(events, 16)?;
+        if dirty {
+            if let Some(output) = &self.last_output {
+                window.present(&output.framebuffer)?;
+                window.set_title(&self.window_title())?;
+            }
+        }
+        if cursor_changed {
+            window.set_cursor(self.cursor)?;
+        }
+        Ok(handled)
+    }
+
+    fn process_events(
+        &mut self,
+        events: Vec<WindowEvent>,
+        delta_ms: u64,
+    ) -> Result<(bool, bool), LumenError> {
+        if events.is_empty()
             && self.active_transitions.is_empty()
             && self.active_animation_count() == 0
             && self.pending_timer_count() == 0
             && !self.has_pending_fetches()
         {
-            return Ok(0);
+            return Ok((false, false));
         }
 
         let mut transition_progressed =
-            advance_active_transitions(&mut self.active_transitions, 16);
-        let mut animation_progressed = advance_active_animations(&mut self.active_animations, 16);
+            advance_active_transitions(&mut self.active_transitions, delta_ms);
+        let mut animation_progressed =
+            advance_active_animations(&mut self.active_animations, delta_ms);
         let mut dirty_present = false;
         let mut needs_rerender = false;
         let mut sync_transitions = false;
@@ -1048,18 +1072,24 @@ impl NavigatorSession {
                         }
                     }
                 }
+                WindowEvent::FocusChanged { focused: false } if self.embedded => {
+                    self.active_node = None;
+                    self.focused_node = None;
+                    needs_rerender = true;
+                    sync_transitions = true;
+                }
                 WindowEvent::FocusChanged { .. } => {}
             }
         }
 
         if self.pending_timer_count() > 0 || self.has_pending_fetches() {
             self.ensure_layout_rects_synced();
-            let origin = origin_for_url(self.base_url.as_ref());
+            let origin = self.document_origin(self.base_url.as_ref());
             if let (Some(doc), Some(ctx)) = (self.current_doc.as_mut(), self.script_ctx.as_mut()) {
                 ctx.set_origin(&origin);
                 ctx.set_viewport_size(self.options.width, self.options.height);
                 ctx.clear_dom_mutated();
-                match with_script_stack(ctx, "timers", |ctx| ctx.tick_timers(doc, 16))
+                match with_script_stack(ctx, "timers", |ctx| ctx.tick_timers(doc, delta_ms))
                     .and_then(|result| result)
                 {
                     Ok(_) => {}
@@ -1092,16 +1122,8 @@ impl NavigatorSession {
             if self.cursor != prev_cursor {
                 cursor_changed = true;
             }
-            if let Some(output) = &self.last_output {
-                window.present(&output.framebuffer)?;
-                window.set_title(&self.window_title())?;
-            }
         }
-        if cursor_changed {
-            window.set_cursor(self.cursor)?;
-        }
-
-        Ok(handled)
+        Ok((dirty_present, cursor_changed))
     }
 
     /// Returns `true` if a `WindowEvent::CloseRequested` was observed by `drive_window`.
@@ -1215,6 +1237,16 @@ impl NavigatorSession {
     }
 
     fn navigate_href_with_png(&mut self, href: &str, include_png: bool) -> Result<(), LumenError> {
+        if self.embedded {
+            if let Some(base) = &self.base_url {
+                let target = base.resolve(href.trim(), &self.options.limits)?;
+                if matches!(target.scheme(), UrlScheme::Http | UrlScheme::Https) {
+                    self.pending_navigation = target.as_str().to_owned();
+                    return Ok(());
+                }
+            }
+            self.check_navigation_allowed()?;
+        }
         let trimmed = href.trim();
         if trimmed.is_empty() {
             return Ok(());
@@ -1426,8 +1458,13 @@ impl NavigatorSession {
         entry: HistoryEntry,
         include_png: bool,
     ) -> Result<&RenderOutput, LumenError> {
-        let origin = origin_for_url(entry.base_url.as_ref());
-        let location_href = location_href_for_url(entry.base_url.as_ref()).to_string();
+        let origin = self.document_origin(entry.base_url.as_ref());
+        let location_href = if self.embedded && entry.base_url.is_none() {
+            "about:blank"
+        } else {
+            location_href_for_url(entry.base_url.as_ref())
+        }
+        .to_string();
         let css_state =
             build_css_interaction_state(entry.focused_node, None, None, &entry.checked_overrides);
         let layout_state = LayoutInteractionState {
@@ -1459,7 +1496,7 @@ impl NavigatorSession {
             Some(Arc::clone(&self.http_cache)),
             &self.options,
             include_png,
-            &mut self.compositor,
+            &mut embedded::SessionPaint((!self.embedded).then_some(&mut self.compositor)),
         )?;
         let output = res.output;
         let mut doc = res.document;
@@ -1745,7 +1782,7 @@ impl NavigatorSession {
                 &layout_state,
                 &self.options,
                 include_png,
-                &mut self.compositor,
+                &mut embedded::SessionPaint((!self.embedded).then_some(&mut self.compositor)),
             )?
         };
 
@@ -1849,7 +1886,7 @@ impl NavigatorSession {
             return (true, false);
         }
         self.ensure_layout_rects_synced();
-        let origin = origin_for_url(self.base_url.as_ref());
+        let origin = self.document_origin(self.base_url.as_ref());
         let (Some(doc), Some(ctx)) = (self.current_doc.as_mut(), self.script_ctx.as_mut()) else {
             return (true, false);
         };

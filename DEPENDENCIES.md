@@ -1,5 +1,11 @@
 # Dependencies & Third-Party Attribution
 
+## Distribution preview 0.16.1
+
+The runtime, updater and SDKs add no external Rust dependency. The updater verifies Ed25519 signatures through the existing rustls provider in `lumen-net`. The package builder includes a component inventory, upstream license files and the embedded data notices in each runtime archive.
+
+Release tooling uses Inno Setup by Jordan Russell and Martijn Laan for the Windows installer and Python cryptography by the Python Cryptographic Authority for signing and verification tests. These are build tools. Their source packages are not shipped with the SDK. See the [Inno Setup license](packaging/common/licenses/inno-setup-license.txt) and [cryptography licenses](packaging/common/licenses/cryptography-LICENSE).
+
 ## Strict Dependency Policy
 
 Lumen enforces a minimalist, security-audited dependency policy across all workspace crates:

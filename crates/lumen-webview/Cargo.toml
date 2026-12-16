@@ -1,0 +1,24 @@
+[package]
+name = "lumen-webview"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lumen-net = {path="../lumen-net"}
+lumen-engine = { path = "../lumen-engine" }
+lumen-ipc = { path = "../lumen-ipc" }
+lumen-window = { path = "../lumen-window" }
+lumen-display = { path = "../lumen-display" }
+lumen-error = { path = "../lumen-error" }
+lumen-limits = { path = "../lumen-limits" }
+
+[dev-dependencies]
+lumen-raster-cpu = { path = "../lumen-raster-cpu" }
+
+[[test]]
+name = "embedded_host"
+harness = false
+
+[lints]
+workspace = true

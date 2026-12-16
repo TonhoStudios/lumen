@@ -1,0 +1,15 @@
+[package]
+name = "lumen-content"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "LumenContent"
+path = "src/main.rs"
+
+[dependencies]
+lumen-engine = { path = "../../crates/lumen-engine" }
+
+[lints]
+workspace = true

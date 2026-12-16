@@ -5,6 +5,8 @@
 mod css_urls;
 mod data_url;
 mod net_loader;
+mod view_loader;
+pub use view_loader::ViewLoader;
 mod parallel;
 pub mod sandbox;
 mod script_thread;

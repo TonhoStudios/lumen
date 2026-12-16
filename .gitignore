@@ -31,3 +31,12 @@ Desktop.ini
 .idea/
 *.swp
 *.swo
+
+
+# Local SDK build outputs
+/sdk/csharp/bin/
+/sdk/csharp/obj/
+/sdk/python/build/
+/sdk/python/*.egg-info/
+/sdk/java/target/
+__pycache__/

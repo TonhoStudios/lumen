@@ -8,6 +8,7 @@
 //! [`OsIpcChannel`] streams, records `ErrorTier::Critical` / `ErrorTier::High` diagnostics on
 //! worker failure, and recovers automatically up to `ResourceLimits::max_worker_restarts`.
 
+mod webview;
 use std::cell::RefCell;
 use std::env;
 use std::ffi::OsStr;
@@ -219,8 +220,13 @@ pub fn maybe_run_sandbox_worker_from_env() -> bool {
         if let Ok(stream) = TcpStream::connect(&addr) {
             let _ = stream.set_nodelay(true);
             if let Ok(reader) = stream.try_clone() {
-                let _ = run_content_worker_over_streams(reader, stream, limits);
-                std::process::exit(0);
+                // Reserve the script stack before entering the sandbox. Inside it the
+                // interpreter runs on this same thread, including event callbacks.
+                let result =
+                    crate::script_thread::run_on_script_stack("content worker", move || {
+                        run_content_worker_over_streams(reader, stream, limits)
+                    });
+                std::process::exit(if matches!(result, Ok(Ok(()))) { 0 } else { 103 });
             }
         }
         std::process::exit(102);
@@ -241,6 +247,7 @@ pub fn run_content_worker_over_streams<R: Read, W: Write>(
 ) -> Result<(), LumenError> {
     enter_content_sandbox(SandboxPolicy::strict_content(&limits))?;
 
+    let mut view = webview::WorkerView::default();
     let mut last_html: Option<String> = None;
     let mut vp_w: u32 = 800;
     let mut vp_h: u32 = 600;
@@ -256,6 +263,11 @@ pub fn run_content_worker_over_streams<R: Read, W: Write>(
         let msg = HostToContent::decode_ipc(&frame, &limits)?;
 
         match msg {
+            HostToContent::View(request) => {
+                if let Err(err) = view.update(request, &mut writer, &limits) {
+                    send_error_event(&mut writer, &err, &limits)?;
+                }
+            }
             HostToContent::LoadDocument {
                 html,
                 viewport_width,
@@ -582,26 +594,42 @@ pub struct SandboxSupervisor {
     crash_count: usize,
     restart_count: usize,
     test_filter: Option<String>,
+    executable: Option<PathBuf>,
+    pub(super) view_info: lumen_ipc::protocol::ViewInfo,
 }
 
 impl SandboxSupervisor {
     /// Spawns a fresh sandboxed content worker subprocess from the current executable.
     pub fn spawn(options: RenderOptions) -> Result<Self, LumenError> {
-        Self::spawn_internal(options, None)
+        Self::spawn_internal(options, None, None)
     }
 
     /// Spawns a sandboxed content worker using a test binary filter (`--exact <test_name>`) so
     /// integration tests can spawn self-contained sandboxed worker processes without relying on an
     /// external helper binary.
     pub fn spawn_for_test(options: RenderOptions, test_name: &str) -> Result<Self, LumenError> {
-        Self::spawn_internal(options, Some(test_name.to_string()))
+        Self::spawn_internal(options, Some(test_name.to_string()), None)
+    }
+
+    /// Start a dedicated worker at a caller-selected absolute path.
+    pub fn spawn_executable(options: RenderOptions, path: &Path) -> Result<Self, LumenError> {
+        if !path.is_absolute() || !path.is_file() {
+            return Err(record(
+                ErrorTier::Critical,
+                Subsystem::Engine,
+                "WORKER_PATH",
+                "missing absolute content executable",
+            ));
+        }
+        Self::spawn_internal(options, None, Some(path.to_owned()))
     }
 
     fn spawn_internal(
         options: RenderOptions,
         test_filter: Option<String>,
+        executable: Option<PathBuf>,
     ) -> Result<Self, LumenError> {
-        let worker = spawn_worker_process(options, test_filter.as_deref())?;
+        let worker = spawn_worker_process(options, test_filter.as_deref(), executable.as_deref())?;
         let last_worker_pid = worker.worker_pid;
         let last_startup_micros = worker.startup_micros;
         Ok(Self {
@@ -612,6 +640,8 @@ impl SandboxSupervisor {
             crash_count: 0,
             restart_count: 0,
             test_filter,
+            executable,
+            view_info: Default::default(),
         })
     }
 
@@ -787,7 +817,11 @@ impl SandboxSupervisor {
             ));
         }
 
-        let replacement = spawn_worker_process(self.options, self.test_filter.as_deref())?;
+        let replacement = spawn_worker_process(
+            self.options,
+            self.test_filter.as_deref(),
+            self.executable.as_deref(),
+        )?;
         let new_pid = replacement.worker_pid;
         self.last_worker_pid = new_pid;
         self.last_startup_micros = replacement.startup_micros;
@@ -808,6 +842,7 @@ impl Drop for SandboxSupervisor {
 fn spawn_worker_process(
     options: RenderOptions,
     test_filter: Option<&str>,
+    executable: Option<&Path>,
 ) -> Result<ActiveWorker, LumenError> {
     let start = Instant::now();
     let jail_dir = create_readonly_jail_dir()?;
@@ -837,7 +872,7 @@ fn spawn_worker_process(
         }
     };
 
-    let exe_path = match env::current_exe() {
+    let exe_path = match executable.map_or_else(env::current_exe, |p| Ok(p.to_owned())) {
         Ok(p) => p,
         Err(err) => {
             cleanup_jail_dir(&jail_dir);
@@ -860,6 +895,9 @@ fn spawn_worker_process(
         cmd.env("SystemRoot", sys_root);
     }
 
+    if executable.is_some() {
+        cmd.env("LUMEN_CONTENT_VERSION", env!("CARGO_PKG_VERSION"));
+    }
     cmd.env(ENV_SANDBOX_WORKER, "content")
         .env(ENV_SANDBOX_IPC_ADDR, local_addr.to_string());
     if options.limits == ResourceLimits::strict_for_tests() {
@@ -953,7 +991,7 @@ fn verify_worker_handshake(
             gpu_blocked,
             estimated_mem_bytes,
         } => {
-            if !sandboxed || !fs_blocked || !net_blocked || !gpu_blocked {
+            if pid != fallback_pid || !sandboxed || !fs_blocked || !net_blocked || !gpu_blocked {
                 return Err(record(
                     ErrorTier::Critical,
                     Subsystem::Engine,

@@ -19,10 +19,16 @@ members = [
     "crates/lumen-engine",
     "crates/lumen-script",
     "crates/lumen-cli",
+    "crates/lumen-webview",
+    "apps/lumen-content",
+    "apps/lumen-runtime",
+    "apps/lumen-updater",
+    "crates/lumen-ffi",
+    "sdk/rust",
 ]
 
 [workspace.package]
-version = "0.16.0"
+version = "0.16.1"
 edition = "2021"
 license = "Apache-2.0"
 

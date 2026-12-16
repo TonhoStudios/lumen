@@ -55,11 +55,12 @@ jobs:
             exit 1
           fi
 
-          cargo metadata --format-version 1 --locked | "${PYTHON_BIN}" - << 'PY'
+          "${PYTHON_BIN}" - << 'PY'
           import json
           import sys
 
-          metadata = json.load(sys.stdin)
+          import subprocess
+          metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1", "--locked"]))
           packages = {pkg["id"]: pkg for pkg in metadata["packages"]}
           resolve_nodes = {
               node["id"]: node["dependencies"]
