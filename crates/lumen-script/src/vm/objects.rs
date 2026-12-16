@@ -205,6 +205,7 @@ impl ScriptContext {
                         )
                     })
             }
+            ScriptValue::Array(items) => key != "length" && items.is_named_enumerable(key),
             ScriptValue::Function(id) => !self
                 .function_getters
                 .get(id)
@@ -500,6 +501,10 @@ impl ScriptContext {
                 }
             }
         }
+        let enumerable_flag = self
+            .object_properties(descriptor)
+            .and_then(|pairs| pairs.iter().find(|(name, _)| name == "enumerable"))
+            .map(|(_, value)| value.is_truthy());
         let maybe_value = self
             .object_properties(descriptor)
             .and_then(|pairs| pairs.iter().find(|(name, _)| name == "value"))
@@ -622,6 +627,19 @@ impl ScriptContext {
                 }
             }
             ScriptValue::Element(node) => self.define_node_property(doc, *node, key, value)?,
+            ScriptValue::Array(array) if key == "length" => {
+                self.set_array_length(array, &value)?;
+            }
+            ScriptValue::Array(array) => {
+                let enumerable = enumerable_flag.unwrap_or_else(|| {
+                    array.named_property(key).is_some() && array.is_named_enumerable(key)
+                });
+                self.set_array_named_property(array, key, value)?;
+                if property_ops::array_index(key).is_none() {
+                    array.set_named_enumerable(key, enumerable);
+                }
+            }
+            ScriptValue::Binary(view) => self.set_binary_member(view, key, value)?,
             _ => {}
         }
         Ok(())
@@ -705,11 +723,19 @@ impl ScriptContext {
                     items
                         .named_keys()
                         .into_iter()
-                        .filter(|key| !key.starts_with("@@")),
+                        .filter(|key| !key.starts_with("@@") && items.is_named_enumerable(key)),
                 );
                 keys
             }
             ScriptValue::Binary(value) => Self::binary_keys(value),
+            ScriptValue::Object(pairs) if host_object_tag(pairs) == Some("window") => self
+                .native_own_names(value)
+                .into_iter()
+                .filter(|key| self.is_enumerable_global(key))
+                .collect(),
+            ScriptValue::Object(pairs) if boxed::holds_text(pairs) => boxed::unboxed(pairs)
+                .map(|text| self.own_enumerable_keys(text))
+                .unwrap_or_default(),
             ScriptValue::String(s) => (0..s.chars().count()).map(|i| i.to_string()).collect(),
             ScriptValue::Object(_)
             | ScriptValue::ObjectRef(_)

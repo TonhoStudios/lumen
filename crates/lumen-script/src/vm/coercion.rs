@@ -1,9 +1,10 @@
 //! `ToPrimitive`: converting objects with `Symbol.toPrimitive`, `valueOf` and `toString`.
 
 use super::{
-    host_object_tag, BinaryOp, EvalAbort, EventRuntimeState, ReceiverKey, ScriptContext,
+    boxed, host_object_tag, BinaryOp, EvalAbort, EventRuntimeState, ReceiverKey, ScriptContext,
     ScriptValue,
 };
+use crate::array::{ArrayKind, JsArray};
 use lumen_dom::Document;
 use lumen_error::{record, ErrorTier, Subsystem};
 use lumen_limits::BudgetCounter;
@@ -29,7 +30,7 @@ fn is_primitive(value: &ScriptValue) -> bool {
 
 impl ScriptContext {
     /// Whether converting `value` may run script code or needs the object's own methods.
-    fn converts_through_methods(&self, value: &ScriptValue) -> bool {
+    pub(super) fn converts_through_methods(&self, value: &ScriptValue) -> bool {
         match value {
             ScriptValue::ObjectRef(_) => true,
             ScriptValue::Object(pairs) => {
@@ -56,6 +57,9 @@ impl ScriptContext {
         depth: usize,
         mut event: Option<&mut EventRuntimeState>,
     ) -> Result<ScriptValue, EvalAbort> {
+        if let Some(primitive) = boxed::primitive_of(&value) {
+            return Ok(primitive.clone());
+        }
         if let ScriptValue::Object(pairs) = &value {
             let textual = matches!(
                 host_object_tag(pairs),
@@ -75,7 +79,9 @@ impl ScriptContext {
         }
         if !self.converts_through_methods(&value) {
             return Ok(match &value {
-                ScriptValue::Array(_) => ScriptValue::String(value.to_js_string()),
+                ScriptValue::Array(array) => {
+                    ScriptValue::String(self.array_text(doc, array, ",", fuel, depth, event)?)
+                }
                 ScriptValue::Function(id) => ScriptValue::String(self.function_text(*id)),
                 // A date converts to its text unless a number is asked for.
                 ScriptValue::Object(pairs)
@@ -167,6 +173,61 @@ impl ScriptContext {
         Ok(value)
     }
 
+    /// The elements of an array as text, with `separator` between them. Holes, `null` and
+    /// `undefined` are empty, and so is an array inside itself.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn array_text(
+        &mut self,
+        doc: &mut Document,
+        array: &JsArray,
+        separator: &str,
+        fuel: &mut BudgetCounter,
+        depth: usize,
+        mut event: Option<&mut EventRuntimeState>,
+    ) -> Result<String, EvalAbort> {
+        let plain = {
+            let items = array.items();
+            (!items.iter().any(ScriptValue::is_object)).then(|| {
+                items
+                    .iter()
+                    .map(ScriptValue::array_item_string)
+                    .collect::<Vec<_>>()
+                    .join(separator)
+            })
+        };
+        if let Some(text) = plain {
+            return Ok(text);
+        }
+        if self.joining.contains(&array.identity()) {
+            return Ok(String::new());
+        }
+        self.check_call_depth(depth)?;
+        self.joining.push(array.identity());
+        let mut text = String::new();
+        let mut outcome = Ok(());
+        for (index, item) in array.snapshot().into_iter().enumerate() {
+            if index > 0 {
+                text.push_str(separator);
+            }
+            if item.is_object() {
+                match self.to_text(doc, item, fuel, depth + 1, event.as_deref_mut()) {
+                    Ok(part) => text.push_str(&part),
+                    Err(err) => outcome = Err(err),
+                }
+            } else {
+                text.push_str(&item.array_item_string());
+            }
+            if let (Ok(()), Err(err)) = (&outcome, self.ensure_heap_room(text.len())) {
+                outcome = Err(err.into());
+            }
+            if outcome.is_err() {
+                break;
+            }
+        }
+        self.joining.pop();
+        outcome.map(|()| text)
+    }
+
     fn no_primitive_value(&self) -> EvalAbort {
         EvalAbort::Lumen(record(
             ErrorTier::Medium,
@@ -197,6 +258,38 @@ impl ScriptContext {
             ScriptValue::String(text) => Ok(text),
             primitive => Ok(self.coerce_string(&primitive)),
         }
+    }
+}
+
+impl ScriptContext {
+    /// `value` as a property key (`object[value]`): an object becomes the text its own
+    /// conversion methods give. Primitives are left as they are, so array indices stay numbers.
+    pub(super) fn property_key(
+        &mut self,
+        doc: &mut Document,
+        value: ScriptValue,
+        fuel: &mut BudgetCounter,
+        depth: usize,
+        event: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        if !value.is_object() {
+            return Ok(value);
+        }
+        self.to_text(doc, value, fuel, depth, event)
+            .map(ScriptValue::String)
+    }
+
+    /// Evaluates `key`, the expression of a computed property name.
+    pub(super) fn eval_property_key(
+        &mut self,
+        doc: &mut Document,
+        key: &crate::ast::Expr,
+        fuel: &mut BudgetCounter,
+        depth: usize,
+        mut event: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        let value = self.eval_expr(doc, key, fuel, depth, event.as_deref_mut())?;
+        self.property_key(doc, value, fuel, depth, event)
     }
 }
 
@@ -282,7 +375,13 @@ impl ScriptContext {
             ScriptValue::BigInt(_) => "BigInt",
             ScriptValue::String(text) if crate::symbols::is_symbol(text) => "Symbol",
             ScriptValue::String(_) => "String",
-            ScriptValue::Array(_) => "Array",
+            ScriptValue::Array(array) => match array.kind() {
+                ArrayKind::Array => "Array",
+                ArrayKind::Arguments => "Arguments",
+                ArrayKind::NodeList => "NodeList",
+                ArrayKind::HtmlCollection => "HTMLCollection",
+                ArrayKind::NamedNodeMap => "NamedNodeMap",
+            },
             ScriptValue::Binary(value) => value.kind().class_name(),
             ScriptValue::Function(_) => "Function",
             ScriptValue::Element(node) => self
@@ -291,6 +390,9 @@ impl ScriptContext {
                 .copied()
                 .unwrap_or("HTMLElement"),
             ScriptValue::Object(_) | ScriptValue::ObjectRef(_) => {
+                if let Some(primitive) = boxed::primitive_of(value) {
+                    return self.builtin_class_name(doc, primitive);
+                }
                 if self.is_error(value) {
                     return "Error";
                 }

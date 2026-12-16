@@ -359,6 +359,18 @@ impl ScriptContext {
             .map(ScriptValue::Function)
     }
 
+    /// The native methods on the prototype of a constructor of this module. Typed arrays
+    /// inherit theirs from `%TypedArray%`.
+    pub(super) fn binary_prototype_names(&self, class: usize) -> Vec<String> {
+        let names = match self.functions.get(class) {
+            Some(CallableFn::Host(HostBuiltin::Binary(BinaryKind::Buffer))) => BUFFER_METHODS,
+            Some(CallableFn::Host(HostBuiltin::Binary(BinaryKind::DataView))) => DATA_VIEW_METHODS,
+            Some(CallableFn::Host(HostBuiltin::TypedArrayBase)) => VIEW_METHODS,
+            _ => &[],
+        };
+        names.iter().map(|&name| name.to_owned()).collect()
+    }
+
     /// `BYTES_PER_ELEMENT` of a typed array constructor and `ArrayBuffer.isView`.
     pub(super) fn binary_class_static(&self, class: usize, name: &str) -> Option<ScriptValue> {
         match self.functions.get(class) {

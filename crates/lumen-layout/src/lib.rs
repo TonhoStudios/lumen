@@ -5,13 +5,24 @@
 
 mod a11y;
 mod block;
+mod distribution;
 mod flex;
 mod grid;
+mod grid_placement;
+mod grid_tracks;
 mod inline;
+mod measured;
 mod paint;
+mod svg;
 mod table;
 mod tree;
 
+#[cfg(test)]
+mod alignment_tests;
+#[cfg(test)]
+mod control_tests;
+#[cfg(test)]
+mod test_page;
 #[cfg(test)]
 mod tests;
 
@@ -424,6 +435,7 @@ pub fn layout_with_state_and_fonts(
     let (parent_boxes, clip_boxes) = compute_clip_metadata(&internal_tree);
     let display_list = emit_display_list(
         doc,
+        styles,
         &internal_tree,
         fonts,
         images,

@@ -101,8 +101,14 @@
     addEventListener: function () {},
     removeEventListener: function () {},
     dispatchEvent: function () { return true; },
-    open: function () { return this; },
-    close: function () {},
+    open: function () { this.__lib_written = ""; return this; },
+    write: function () {
+      this.__lib_written = (this.__lib_written || "") + Array.prototype.join.call(arguments, "");
+      var next = html(this.__lib_written), holder = this.__lib_holder;
+      holder.replaceChildren.apply(holder, Array.from(next.childNodes));
+    },
+    writeln: function () { this.write(Array.prototype.join.call(arguments, "") + "\n"); },
+    close: function () { this.__lib_written = ""; },
     cloneNode: function (deep) {
       var copy = begin(this.__lib_type);
       if (deep) Array.from(this.childNodes).forEach(function (node) { copy.appendChild(node.cloneNode(true)); });
@@ -209,5 +215,45 @@
       return result;
     },
     hasFeature: function hasFeature() { return true; }
+  });
+
+  // ---- Frames --------------------------------------------------------------------------------
+  // Lumen does not load documents into frames. A frame without an address has the empty document
+  // pages write to or take untouched built-ins from; the window of any other frame only takes
+  // messages, like one of another origin.
+  var frames = new WeakMap();
+  var nothing = function () {};
+  var frameOf = function (element) {
+    var address = element.getAttribute("src") || "", blank = !address || /^(about:|javascript:)/i.test(address);
+    var held = frames.get(element);
+    if (held && held.blank === blank) return held;
+    var inner = blank ? html("") : null, view;
+    var members = {
+      frameElement: blank ? element : null, parent: global, top: global.top, opener: null, length: 0, closed: false,
+      postMessage: nothing, focus: nothing, blur: nothing, close: nothing,
+      addEventListener: nothing, removeEventListener: nothing, dispatchEvent: function () { return true; }
+    };
+    if (blank) {
+      members.document = inner;
+      members.name = element.getAttribute("name") || "";
+      members.location = { href: "about:blank", protocol: "about:", host: "", hostname: "", pathname: "blank", search: "", hash: "", origin: "null", reload: nothing, replace: nothing, assign: nothing, toString: function () { return "about:blank"; } };
+    }
+    view = new Proxy(members, {
+      get: function (own, name) {
+        if (name === "window" || name === "self" || name === "globalThis" || name === "frames") return view;
+        if (name in own) return own[name];
+        return blank && typeof global[name] === "function" || name === "Math" || name === "JSON" ? global[name] : undefined;
+      },
+      has: function (own, name) { return name in own || (blank && typeof global[name] === "function"); }
+    });
+    if (inner) Object.defineProperty(inner, "defaultView", { value: view, configurable: true });
+    held = { blank: blank, document: inner, view: view };
+    frames.set(element, held);
+    return held;
+  };
+  define(global.HTMLIFrameElement.prototype, {
+    get contentWindow() { return this.isConnected ? frameOf(this).view : null; },
+    get contentDocument() { return this.isConnected ? frameOf(this).document : null; },
+    getSVGDocument: function getSVGDocument() { return null; }
   });
 })(globalThis);

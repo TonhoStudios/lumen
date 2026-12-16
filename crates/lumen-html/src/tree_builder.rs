@@ -131,6 +131,7 @@ impl TreeBuilder {
                 name,
                 attrs,
                 attr_limit_exceeded,
+                ..
             } if name == "html" => {
                 self.insert_html(attrs, *attr_limit_exceeded);
                 self.mode = InsertionMode::BeforeHead;
@@ -160,6 +161,7 @@ impl TreeBuilder {
                 name,
                 attrs,
                 attr_limit_exceeded,
+                ..
             } if name == "head" => {
                 self.insert_head(attrs, *attr_limit_exceeded);
                 self.mode = InsertionMode::InHead;
@@ -200,6 +202,7 @@ impl TreeBuilder {
                 name,
                 attrs,
                 attr_limit_exceeded,
+                ..
             } => {
                 if matches!(name.as_str(), "html" | "head") {
                     return StepOutcome::Done;
@@ -255,6 +258,7 @@ impl TreeBuilder {
                 name,
                 attrs,
                 attr_limit_exceeded,
+                ..
             } if name == "body" => {
                 self.insert_body(attrs, *attr_limit_exceeded);
                 self.mode = InsertionMode::InBody;
@@ -302,6 +306,7 @@ impl TreeBuilder {
                 name,
                 attrs,
                 attr_limit_exceeded,
+                self_closing,
             } => {
                 if matches!(name.as_str(), "html" | "head" | "body") {
                     return StepOutcome::Done;
@@ -324,7 +329,8 @@ impl TreeBuilder {
                 let Some(el) = inserted else {
                     return StepOutcome::Done;
                 };
-                if !is_void_element(name) {
+                let closed = is_void_element(name) || (*self_closing && self.is_foreign(name));
+                if !closed {
                     self.open_elements.push(el);
                 }
                 self.skip_leading_newline = matches!(name.as_str(), "pre" | "listing" | "textarea");
@@ -390,6 +396,18 @@ impl TreeBuilder {
             .last()
             .copied()
             .unwrap_or_else(|| self.document.root())
+    }
+
+    /// Whether an element called `name` would be an SVG or MathML one if it opened here.
+    fn is_foreign(&self, name: &str) -> bool {
+        is_svg_element(name)
+            || self
+                .open_elements
+                .iter()
+                .rev()
+                .filter_map(|id| self.document.tag_name(*id))
+                .find(|tag| matches!(*tag, "svg" | "math" | "foreignobject"))
+                .is_some_and(|tag| tag != "foreignobject")
     }
 
     fn pop_head_from_stack(&mut self) {
@@ -692,12 +710,32 @@ fn is_void_element(tag: &str) -> bool {
             | "source"
             | "track"
             | "wbr"
-            | "rect"
+    )
+}
+
+/// Tags that only SVG has, so that they can end in `/>` in a fragment without its `<svg>` too.
+fn is_svg_element(tag: &str) -> bool {
+    matches!(
+        tag,
+        "animate"
+            | "animatetransform"
             | "circle"
+            | "clippath"
+            | "defs"
+            | "ellipse"
+            | "g"
             | "line"
-            | "polyline"
-            | "polygon"
+            | "lineargradient"
+            | "mask"
             | "path"
+            | "polygon"
+            | "polyline"
+            | "radialgradient"
+            | "rect"
+            | "stop"
+            | "svg"
+            | "symbol"
+            | "use"
     )
 }
 

@@ -2,7 +2,9 @@
 
 //! Safe arena DOM and CSS selector bindings exposed to `lumen-script`.
 
-use crate::array::JsArray;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::array::{ArrayKind, JsArray};
 use lumen_css::{parse_css_color, parse_selector_list};
 use lumen_dom::{Document, NodeId, NodeKind};
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
@@ -235,6 +237,15 @@ pub(crate) fn make_document_object() -> ScriptValue {
         TAG_KEY.to_string(),
         ScriptValue::String("document".to_string()),
     )])
+}
+
+/// The value scripts see for `node`: the `document` object for the root of the tree.
+fn node_or_document(doc: &Document, node: NodeId) -> ScriptValue {
+    if node == doc.root() {
+        make_document_object()
+    } else {
+        ScriptValue::Element(node)
+    }
 }
 
 pub(crate) fn make_console_object() -> ScriptValue {
@@ -678,64 +689,73 @@ pub(crate) fn host_usize_field(pairs: &[(String, ScriptValue)], field: &str) -> 
         })
 }
 
-/// Compares identity-bearing host objects (singletons and arena-backed handles) for `===`.
+/// The field that tells two host objects of the same kind apart when nothing else does.
+const IDENTITY_KEY: &str = "__lumen_identity";
+
+/// A field no other object has, for host objects held by value. Copies of the object keep it, so
+/// they stay equal to each other and differ from every other object.
+pub(crate) fn new_identity() -> (String, ScriptValue) {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, Ordering::Relaxed);
+    (IDENTITY_KEY.to_owned(), ScriptValue::Number(id as f64))
+}
+
+/// The identity of the attribute `name` of `node`, the same each time it is read.
+fn attribute_identity(node: NodeId, name: &str) -> (String, ScriptValue) {
+    (
+        IDENTITY_KEY.to_owned(),
+        ScriptValue::String(format!("{} {name}", node.0)),
+    )
+}
+
+/// Whether two host objects, which scripts hold by value, stand for the same object (`===`).
 pub(crate) fn host_object_identity_eq(
     left: &[(String, ScriptValue)],
     right: &[(String, ScriptValue)],
 ) -> bool {
-    let (Some(lt), Some(rt)) = (host_object_tag(left), host_object_tag(right)) else {
-        return false;
-    };
-    if lt != rt {
+    let kind = host_object_tag(left);
+    if kind != host_object_tag(right) {
         return false;
     }
-    match lt {
+    let same_field = |field: &str| {
+        let id = host_usize_field(left, field);
+        id.is_some() && id == host_usize_field(right, field)
+    };
+    match kind.unwrap_or_default() {
         "document" => is_inert_document(left) == is_inert_document(right),
-        "window" | "location" | "history" | "console" | "math" | "json" => true,
+        "window" | "location" | "history" | "console" | "math" | "json" | "performance"
+        | "custom_elements" | "reflect" | "dom_implementation" | "selection" => true,
         "date" => match (crate::vm::date_epoch(left), crate::vm::date_epoch(right)) {
             (Some(a), Some(b)) => a.same_array(b),
             _ => false,
         },
         "storage" => host_storage_is_local(left) == host_storage_is_local(right),
-        "url" => {
-            host_usize_field(left, "__lumen_url_id") == host_usize_field(right, "__lumen_url_id")
-        }
-        "url_search_params" => {
-            host_usize_field(left, "__lumen_sp_id") == host_usize_field(right, "__lumen_sp_id")
-        }
-        "mutation_observer" => {
-            host_usize_field(left, "__lumen_observer_id")
-                == host_usize_field(right, "__lumen_observer_id")
-        }
-        "arena_promise" => {
-            host_usize_field(left, "__lumen_promise_id")
-                == host_usize_field(right, "__lumen_promise_id")
-        }
-        "fn_prototype" => {
-            host_usize_field(left, "__lumen_fn_id") == host_usize_field(right, "__lumen_fn_id")
-        }
-        "instance" => {
-            host_usize_field(left, "__lumen_instance_id")
-                == host_usize_field(right, "__lumen_instance_id")
-        }
-        "map" => {
-            host_usize_field(left, "__lumen_map_id") == host_usize_field(right, "__lumen_map_id")
-        }
-        "set" => {
-            host_usize_field(left, "__lumen_set_id") == host_usize_field(right, "__lumen_set_id")
-        }
-        "abort_controller" | "abort_signal" => {
-            host_usize_field(left, "__lumen_signal_id")
-                == host_usize_field(right, "__lumen_signal_id")
-        }
-        "script_event" => {
-            host_usize_field(left, "__lumen_event_id")
-                == host_usize_field(right, "__lumen_event_id")
-        }
+        "url" => same_field("__lumen_url_id"),
+        "url_search_params" => same_field("__lumen_sp_id"),
+        "mutation_observer" => same_field("__lumen_observer_id"),
+        "arena_promise" => same_field("__lumen_promise_id"),
+        "fn_prototype" => same_field("__lumen_fn_id"),
+        "instance" => same_field("__lumen_instance_id"),
+        "map" => same_field("__lumen_map_id"),
+        "set" => same_field("__lumen_set_id"),
+        "proxy" => same_field("__lumen_proxy_id"),
+        "iterator" => same_field("__lumen_iter_id"),
+        "generator" | "async_generator" => same_field("__lumen_coroutine_id"),
+        "tree_walker" => same_field("__lumen_walker_id"),
+        "abort_controller" | "abort_signal" => same_field("__lumen_signal_id"),
+        "script_event" => same_field("__lumen_event_id"),
         "classList" | "relList" | "style" | "dataset" | "canvas2d" => {
             host_node_id(left).is_some() && host_node_id(left) == host_node_id(right)
         }
-        _ => false,
+        _ => {
+            let identity = |pairs: &[(String, ScriptValue)]| {
+                pairs.iter().position(|(key, _)| key == IDENTITY_KEY)
+            };
+            match (identity(left), identity(right)) {
+                (Some(a), Some(b)) => left[a].1 == right[b].1,
+                _ => false,
+            }
+        }
     }
 }
 
@@ -760,10 +780,8 @@ fn event_path(doc: &Document, target: Option<NodeId>) -> Vec<ScriptValue> {
 }
 
 fn direct_child_nodes(doc: &Document, parent: NodeId) -> Vec<NodeId> {
-    doc.descendants(parent)
-        .into_iter()
-        .filter(|&id| id != parent && doc.node(id).and_then(|n| n.parent) == Some(parent))
-        .collect()
+    let first = doc.node(parent).and_then(|node| node.first_child);
+    std::iter::successors(first, |&id| doc.node(id).and_then(|node| node.next_sibling)).collect()
 }
 
 fn record_attr_mutation(
@@ -854,21 +872,25 @@ pub(crate) fn get_element_property(
             )))
         }
         // A snapshot of `Attr`-like objects; it is charged to the heap if a script keeps it.
-        "attributes" if doc.tag_name(node_id).is_some() => Ok(ScriptValue::Array(
-            element_attributes(doc, node_id)
-                .into_iter()
-                .map(|(name, value)| {
-                    ScriptValue::Object(vec![
-                        ("name".to_string(), ScriptValue::String(name.clone())),
-                        ("localName".to_string(), ScriptValue::String(name.clone())),
-                        ("nodeName".to_string(), ScriptValue::String(name)),
-                        ("value".to_string(), ScriptValue::String(value.clone())),
-                        ("nodeValue".to_string(), ScriptValue::String(value)),
-                        ("specified".to_string(), ScriptValue::Bool(true)),
-                    ])
-                })
-                .collect(),
-        )),
+        "attributes" if doc.tag_name(node_id).is_some() => {
+            Ok(ScriptValue::Array(JsArray::of_kind(
+                element_attributes(doc, node_id)
+                    .into_iter()
+                    .map(|(name, value)| {
+                        ScriptValue::Object(vec![
+                            attribute_identity(node_id, &name),
+                            ("name".to_string(), ScriptValue::String(name.clone())),
+                            ("localName".to_string(), ScriptValue::String(name.clone())),
+                            ("nodeName".to_string(), ScriptValue::String(name)),
+                            ("value".to_string(), ScriptValue::String(value.clone())),
+                            ("nodeValue".to_string(), ScriptValue::String(value)),
+                            ("specified".to_string(), ScriptValue::Bool(true)),
+                        ])
+                    })
+                    .collect(),
+                ArrayKind::NamedNodeMap,
+            )))
+        }
         "id" => Ok(ScriptValue::String(
             doc.get_attribute(node_id, "id").unwrap_or("").to_string(),
         )),
@@ -955,7 +977,7 @@ pub(crate) fn get_element_property(
             )?;
             Ok(ScriptValue::String(html))
         }
-        "value" => Ok(ScriptValue::String(
+        "value" if !is_custom_element(doc, node_id) => Ok(ScriptValue::String(
             if doc.tag_name(node_id) == Some("textarea") {
                 doc.textarea_value(node_id)
             } else {
@@ -977,7 +999,10 @@ pub(crate) fn get_element_property(
                 .into_iter()
                 .map(ScriptValue::Element)
                 .collect();
-            Ok(ScriptValue::Array(children))
+            Ok(ScriptValue::Array(JsArray::of_kind(
+                children,
+                ArrayKind::HtmlCollection,
+            )))
         }
         "firstElementChild" => Ok(doc
             .element_children(node_id)
@@ -1052,7 +1077,10 @@ pub(crate) fn get_element_property(
                 .into_iter()
                 .map(ScriptValue::Element)
                 .collect();
-            Ok(ScriptValue::Array(children))
+            Ok(ScriptValue::Array(JsArray::of_kind(
+                children,
+                ArrayKind::NodeList,
+            )))
         }
         "firstChild" => Ok(doc
             .node(node_id)
@@ -1119,6 +1147,12 @@ pub(crate) fn get_element_property(
         })),
         _ => Ok(ScriptValue::Undefined),
     }
+}
+
+/// Whether the tag of `node` has the form of a custom element's: such elements use names like
+/// `value` for properties of their own.
+fn is_custom_element(doc: &Document, node: NodeId) -> bool {
+    doc.tag_name(node).is_some_and(|tag| tag.contains('-'))
 }
 
 pub(crate) fn set_element_property(
@@ -1212,6 +1246,36 @@ pub(crate) fn set_element_property(
                 ctx.record_mutation(doc, node_id, MutationKind::CharacterData)?;
             }
         }
+        // The content of these is text, not markup.
+        "innerHTML"
+            if matches!(
+                doc.tag_name(node_id),
+                Some(
+                    "script"
+                        | "style"
+                        | "textarea"
+                        | "title"
+                        | "xmp"
+                        | "iframe"
+                        | "noembed"
+                        | "noframes"
+                )
+            ) =>
+        {
+            let html = val.to_js_string();
+            let text = if matches!(doc.tag_name(node_id), Some("textarea" | "title")) {
+                lumen_html::decode_text(&html).into_owned()
+            } else {
+                html
+            };
+            return set_element_property(
+                ctx,
+                doc,
+                node_id,
+                "textContent",
+                ScriptValue::String(text),
+            );
+        }
         "innerHTML" => {
             let s = val.to_js_string();
             let target = if doc.tag_name(node_id) == Some("template") {
@@ -1221,7 +1285,7 @@ pub(crate) fn set_element_property(
             };
             set_element_inner_html(ctx, doc, target, &s)?;
         }
-        "value" => {
+        "value" if !is_custom_element(doc, node_id) => {
             let s = val.to_js_string();
             doc.set_attribute(node_id, "value", &s)?;
             if doc
@@ -1673,7 +1737,10 @@ pub(crate) fn call_element_method(
                 .map(ScriptValue::Element)
                 .collect();
             ctx.charge_array_bytes(&arr)?;
-            Ok(ScriptValue::Array(JsArray::from(arr)))
+            Ok(ScriptValue::Array(JsArray::of_kind(
+                arr,
+                ArrayKind::HtmlCollection,
+            )))
         }
         "getElementsByClassName" => {
             let cls = args
@@ -1690,7 +1757,10 @@ pub(crate) fn call_element_method(
                     .collect()
             };
             ctx.charge_array_bytes(&arr)?;
-            Ok(ScriptValue::Array(JsArray::from(arr)))
+            Ok(ScriptValue::Array(JsArray::of_kind(
+                arr,
+                ArrayKind::HtmlCollection,
+            )))
         }
         "replaceChild" => {
             let Some(ScriptValue::Element(new_child)) = args.first() else {
@@ -1840,6 +1910,7 @@ pub(crate) fn call_element_method(
             let height = f64::from(h);
             ctx.alloc_heap(24 + 8 * 24)?;
             Ok(ScriptValue::Object(vec![
+                new_identity(),
                 ("x".to_string(), ScriptValue::Number(x)),
                 ("y".to_string(), ScriptValue::Number(y)),
                 ("width".to_string(), ScriptValue::Number(width)),
@@ -1887,7 +1958,7 @@ pub(crate) fn get_host_object_property(
     match tag {
         "tree_walker" if prop == "currentNode" => Ok(host_usize_field(pairs, "__lumen_walker_id")
             .and_then(|id| ctx.walker_current(id))
-            .map(ScriptValue::Element)),
+            .map(|node| node_or_document(doc, node))),
         "window" => match prop {
             "window" | "self" | "globalThis" | "top" | "parent" => Ok(Some(make_window_object())),
             "document" => Ok(Some(make_document_object())),
@@ -2346,6 +2417,11 @@ pub(crate) fn set_host_object_property(
             let walker = host_usize_field(pairs, "__lumen_walker_id");
             match (walker, &val) {
                 (Some(id), ScriptValue::Element(node)) => ctx.walker_set_current(id, *node),
+                (Some(id), ScriptValue::Object(node))
+                    if host_object_tag(node) == Some("document") =>
+                {
+                    ctx.walker_set_current(id, doc.root());
+                }
                 _ => {
                     return Err(record(
                         ErrorTier::Medium,
@@ -2379,7 +2455,9 @@ pub(crate) fn set_host_object_property(
             }
             Ok(true)
         }
-        "history" | "performance" | "custom_elements" => {
+        // The constants of `Math` cannot change.
+        "math" if pairs.iter().any(|(name, _)| name == prop) => Ok(true),
+        "history" | "performance" | "custom_elements" | "math" | "json" => {
             if let Some(class) = ctx.single_object_class(pairs) {
                 ctx.set_fn_prototype_property(class, prop.to_string(), val)?;
             }
@@ -2764,6 +2842,7 @@ pub(crate) fn call_host_object_method(
                     .unwrap_or_else(|| ScriptValue::String(String::new())),
             ))
         }
+        "math" if !MATH_METHODS.contains(&method) => Ok(None),
         "math" => {
             let val = call_math_method(method, &args);
             Ok(Some(val))
@@ -2854,7 +2933,7 @@ pub(crate) fn call_host_object_method(
             match WalkerMove::from_method(method) {
                 Some(step) => Ok(Some(
                     ctx.walker_move(doc, walker_id, step)
-                        .map_or(ScriptValue::Null, ScriptValue::Element),
+                        .map_or(ScriptValue::Null, |node| node_or_document(doc, node)),
                 )),
                 None if method == "detach" => Ok(Some(ScriptValue::Undefined)),
                 None => Ok(None),
@@ -2925,17 +3004,17 @@ pub(crate) fn call_host_object_method(
                 "keys" => {
                     let vals = ctx.map_keys(map_id);
                     ctx.charge_array_bytes(&vals)?;
-                    Ok(Some(ScriptValue::Array(JsArray::from(vals))))
+                    Ok(Some(ctx.iterator_over(vals, "map_iterator")))
                 }
                 "values" => {
                     let vals = ctx.map_values(map_id);
                     ctx.charge_array_bytes(&vals)?;
-                    Ok(Some(ScriptValue::Array(JsArray::from(vals))))
+                    Ok(Some(ctx.iterator_over(vals, "map_iterator")))
                 }
                 "entries" => {
                     let vals = ctx.map_entries(map_id);
                     ctx.charge_array_bytes(&vals)?;
-                    Ok(Some(ScriptValue::Array(JsArray::from(vals))))
+                    Ok(Some(ctx.iterator_over(vals, "map_iterator")))
                 }
                 _ => Ok(None),
             }
@@ -2965,7 +3044,7 @@ pub(crate) fn call_host_object_method(
                 "values" | "keys" => {
                     let vals = ctx.set_values(set_id);
                     ctx.charge_array_bytes(&vals)?;
-                    Ok(Some(ScriptValue::Array(JsArray::from(vals))))
+                    Ok(Some(ctx.iterator_over(vals, "set_iterator")))
                 }
                 "entries" => {
                     let entries: Vec<ScriptValue> = ctx
@@ -2974,7 +3053,7 @@ pub(crate) fn call_host_object_method(
                         .map(|v| ScriptValue::Array(JsArray::from(vec![v.clone(), v])))
                         .collect();
                     ctx.charge_array_bytes(&entries)?;
-                    Ok(Some(ScriptValue::Array(JsArray::from(entries))))
+                    Ok(Some(ctx.iterator_over(entries, "set_iterator")))
                 }
                 _ => Ok(None),
             }
@@ -3097,7 +3176,10 @@ pub(crate) fn call_document_method(
                 .map(ScriptValue::Element)
                 .collect();
             ctx.charge_array_bytes(&arr)?;
-            Ok(ScriptValue::Array(JsArray::from(arr)))
+            Ok(ScriptValue::Array(JsArray::of_kind(
+                arr,
+                ArrayKind::HtmlCollection,
+            )))
         }
         "write" | "writeln" => {
             let mut html: String = args.iter().map(ScriptValue::to_js_string).collect();
@@ -3153,7 +3235,10 @@ pub(crate) fn call_document_method(
                     .map(ScriptValue::Element)
                     .collect()
             };
-            Ok(ScriptValue::Array(JsArray::from(nodes)))
+            Ok(ScriptValue::Array(JsArray::of_kind(
+                nodes,
+                ArrayKind::HtmlCollection,
+            )))
         }
         // `importNode` copies (Polymer stamps every instance from the same template this way);
         // `adoptNode` hands back the node itself, as Lumen has a single document.
@@ -3248,8 +3333,8 @@ pub(crate) fn call_document_method(
                     "whatToShow".to_string(),
                     ScriptValue::Number(f64::from(show)),
                 ),
-                ("root".to_string(), ScriptValue::Element(root)),
-                ("currentNode".to_string(), ScriptValue::Element(root)),
+                ("root".to_string(), node_or_document(doc, root)),
+                ("currentNode".to_string(), node_or_document(doc, root)),
             ]))
         }
         _ => Err(record(
@@ -3277,7 +3362,10 @@ fn query_elements(
     }
     let elements: Vec<_> = ids.into_iter().map(ScriptValue::Element).collect();
     ctx.charge_array_bytes(&elements)?;
-    Ok(ScriptValue::Array(JsArray::from(elements)))
+    Ok(ScriptValue::Array(JsArray::of_kind(
+        elements,
+        ArrayKind::NodeList,
+    )))
 }
 
 /// The selectors of `querySelector`, `matches` and `closest`: invalid ones throw a `SyntaxError`,
@@ -3702,7 +3790,11 @@ pub(crate) fn call_math_method(method: &str, args: &[ScriptValue]) -> ScriptValu
         "random" => ScriptValue::Number(next_math_random()),
         "hypot" => {
             let sum_sq: f64 = nums.iter().map(|v| v * v).sum();
-            ScriptValue::Number(sum_sq.sqrt())
+            ScriptValue::Number(if nums.iter().any(|v| v.is_infinite()) {
+                f64::INFINITY
+            } else {
+                sum_sq.sqrt()
+            })
         }
         "imul" => {
             let a = (n0() as i64) as i32;
@@ -3827,6 +3919,7 @@ pub(crate) fn make_media_query_list(ctx: &ScriptContext, query: String) -> Scrip
             TAG_KEY.to_string(),
             ScriptValue::String("media_query_list".to_string()),
         ),
+        new_identity(),
         ("matches".to_string(), ScriptValue::Bool(matches)),
         ("media".to_string(), ScriptValue::String(query)),
         ("onchange".to_string(), ScriptValue::Null),
@@ -4630,17 +4723,7 @@ fn call_url_search_params_method(
                         .collect()
                 })
                 .unwrap_or_default();
-            let iter_id = ctx.iterator_new(items);
-            Ok(ScriptValue::Object(vec![
-                (
-                    "__lumen_kind".to_string(),
-                    ScriptValue::String("iterator".to_string()),
-                ),
-                (
-                    "__lumen_iter_id".to_string(),
-                    ScriptValue::Number(iter_id as f64),
-                ),
-            ]))
+            Ok(ctx.iterator_over(items, "array_iterator"))
         }
         "values" => {
             let items: Vec<ScriptValue> = ctx
@@ -4652,17 +4735,7 @@ fn call_url_search_params_method(
                         .collect()
                 })
                 .unwrap_or_default();
-            let iter_id = ctx.iterator_new(items);
-            Ok(ScriptValue::Object(vec![
-                (
-                    "__lumen_kind".to_string(),
-                    ScriptValue::String("iterator".to_string()),
-                ),
-                (
-                    "__lumen_iter_id".to_string(),
-                    ScriptValue::Number(iter_id as f64),
-                ),
-            ]))
+            Ok(ctx.iterator_over(items, "array_iterator"))
         }
         "entries" | "@@iterator" => {
             let items: Vec<ScriptValue> = ctx
@@ -4679,17 +4752,7 @@ fn call_url_search_params_method(
                         .collect()
                 })
                 .unwrap_or_default();
-            let iter_id = ctx.iterator_new(items);
-            Ok(ScriptValue::Object(vec![
-                (
-                    "__lumen_kind".to_string(),
-                    ScriptValue::String("iterator".to_string()),
-                ),
-                (
-                    "__lumen_iter_id".to_string(),
-                    ScriptValue::Number(iter_id as f64),
-                ),
-            ]))
+            Ok(ctx.iterator_over(items, "array_iterator"))
         }
         "sort" => {
             ctx.mutate_search_params(sp_id, |entries| {
@@ -5044,7 +5107,15 @@ fn serialize_inner_html(
                 };
                 match &node.kind {
                     NodeKind::Text(text) => {
-                        push_html_escaped_text(text, &mut out);
+                        let raw = node.parent.and_then(|parent| doc.tag_name(parent));
+                        if matches!(
+                            raw,
+                            Some("script" | "style" | "xmp" | "iframe" | "noembed" | "noframes")
+                        ) {
+                            out.push_str(text);
+                        } else {
+                            push_html_escaped_text(text, &mut out);
+                        }
                     }
                     NodeKind::Comment(comment) => {
                         out.push_str("<!--");
@@ -5263,6 +5334,7 @@ fn set_element_inner_html(
 
 fn make_zero_dom_rect() -> ScriptValue {
     ScriptValue::Object(vec![
+        new_identity(),
         ("x".to_string(), ScriptValue::Number(0.0)),
         ("y".to_string(), ScriptValue::Number(0.0)),
         ("width".to_string(), ScriptValue::Number(0.0)),
@@ -5296,6 +5368,7 @@ fn make_range_object(root: NodeId) -> ScriptValue {
             TAG_KEY.to_string(),
             ScriptValue::String("range".to_string()),
         ),
+        new_identity(),
         ("collapsed".to_string(), ScriptValue::Bool(true)),
         ("startContainer".to_string(), ScriptValue::Element(root)),
         ("startOffset".to_string(), ScriptValue::Number(0.0)),

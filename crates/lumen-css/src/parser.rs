@@ -11,8 +11,8 @@ use crate::layers::ANONYMOUS_LAYER;
 use crate::selectors::{parse_selector_list, split_top_level_commas as split_selector_list};
 use crate::types::{
     AnimationDirection, AnimationIterationCount, ColorRgba, CssAnimationSpec, CssTransitionSpec,
-    Declaration, FontFaceRule, GradientStop, KeyframeStop, KeyframesRule, LinearGradient,
-    MediaContext, ObjectFit, RadialGradient, Rule, Stylesheet,
+    Declaration, Dimension, FontFaceRule, GradientStop, KeyframeStop, KeyframesRule,
+    LinearGradient, MediaContext, ObjectFit, RadialGradient, Rule, Stylesheet,
 };
 
 mod aliases;
@@ -38,7 +38,12 @@ pub(crate) enum CssLength {
     Em(f32),
     Rem(f32),
     Percent(f32),
-    Calc { px: f32, em: f32, rem: f32 },
+    Calc {
+        px: f32,
+        em: f32,
+        rem: f32,
+        percent: f32,
+    },
 }
 
 impl CssLength {
@@ -49,12 +54,56 @@ impl CssLength {
             Self::Px(px) => px,
             Self::Em(em) => em * em_base,
             Self::Rem(rem) => rem * rem_base,
-            Self::Calc { px, em, rem } => px + em * em_base + rem * rem_base,
+            Self::Calc {
+                px,
+                em,
+                rem,
+                percent: 0.0,
+            } => px + em * em_base + rem * rem_base,
+            Self::Calc { .. } => return None,
         };
         if val.is_finite() {
             Some(val)
         } else {
             None
+        }
+    }
+
+    /// The pixels and the percentage of the container that make up the length.
+    #[must_use]
+    pub(crate) fn resolve_parts(self, em_base: f32, rem_base: f32) -> Option<(f32, f32)> {
+        match self {
+            Self::Percent(percent) => Some((0.0, percent)),
+            Self::Calc {
+                px,
+                em,
+                rem,
+                percent,
+            } => {
+                let length = Self::Calc {
+                    px,
+                    em,
+                    rem,
+                    percent: 0.0,
+                };
+                length.resolve_px(em_base, rem_base).map(|px| (px, percent))
+            }
+            _ => self.resolve_px(em_base, rem_base).map(|px| (px, 0.0)),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn resolve_dimension(self, em_base: f32, rem_base: f32) -> Option<Dimension> {
+        match self {
+            Self::Auto => Some(Dimension::Auto),
+            Self::Percent(percent) => Some(Dimension::Percent(percent)),
+            _ => self.resolve_parts(em_base, rem_base).map(|(px, percent)| {
+                if percent == 0.0 {
+                    Dimension::Px(px)
+                } else {
+                    Dimension::Calc { px, percent }
+                }
+            }),
         }
     }
 }
@@ -686,6 +735,7 @@ pub(crate) fn split_top_level_whitespace(input: &str) -> Vec<&str> {
 /// Whether Lumen's style engine knows the CSS property `name` (lowercase).
 pub fn is_known_property(name: &str) -> bool {
     (name.starts_with("--") && name.len() > 2)
+        || crate::svg_properties::svg_property(name).is_some()
         || matches!(
             name,
             "display"
@@ -742,6 +792,7 @@ pub fn is_known_property(name: &str) -> bool {
                 | "overflow"
                 | "overflow-x"
                 | "overflow-y"
+                | "appearance"
                 | "object-fit"
                 | "font-size"
                 | "line-height"
@@ -760,6 +811,21 @@ pub fn is_known_property(name: &str) -> bool {
                 | "flex-wrap"
                 | "justify-content"
                 | "align-items"
+                | "justify-items"
+                | "align-self"
+                | "justify-self"
+                | "place-items"
+                | "place-self"
+                | "place-content"
+                | "order"
+                | "align-content"
+                | "grid"
+                | "grid-template"
+                | "grid-auto-flow"
+                | "grid-auto-columns"
+                | "grid-auto-rows"
+                | "grid-template-areas"
+                | "grid-area"
                 | "gap"
                 | "row-gap"
                 | "column-gap"
@@ -911,7 +977,13 @@ fn is_css_math_expr(lower: &str) -> bool {
 enum MathUnitKind {
     Number(f32),
     Percent(f32),
-    Length { px: f32, em: f32, rem: f32 },
+    /// A length, and the percentage added to it.
+    Length {
+        px: f32,
+        em: f32,
+        rem: f32,
+        percent: f32,
+    },
 }
 
 impl MathUnitKind {
@@ -926,21 +998,25 @@ impl MathUnitKind {
                 px: val,
                 em: 0.0,
                 rem: 0.0,
+                percent: 0.0,
             }),
             "em" => Some(Self::Length {
                 px: 0.0,
                 em: val,
                 rem: 0.0,
+                percent: 0.0,
             }),
             "rem" => Some(Self::Length {
                 px: 0.0,
                 em: 0.0,
                 rem: val,
+                percent: 0.0,
             }),
             "pt" => Some(Self::Length {
                 px: val * (96.0 / 72.0),
                 em: 0.0,
                 rem: 0.0,
+                percent: 0.0,
             }),
             _ => None,
         }
@@ -949,7 +1025,12 @@ impl MathUnitKind {
     fn is_finite(self) -> bool {
         match self {
             Self::Number(v) | Self::Percent(v) => v.is_finite(),
-            Self::Length { px, em, rem } => px.is_finite() && em.is_finite() && rem.is_finite(),
+            Self::Length {
+                px,
+                em,
+                rem,
+                percent,
+            } => [px, em, rem, percent].iter().all(|v| v.is_finite()),
         }
     }
 
@@ -957,16 +1038,38 @@ impl MathUnitKind {
         match self {
             Self::Number(v) => Self::Number(-v),
             Self::Percent(p) => Self::Percent(-p),
-            Self::Length { px, em, rem } => Self::Length {
+            Self::Length {
+                px,
+                em,
+                rem,
+                percent,
+            } => Self::Length {
                 px: -px,
                 em: -em,
                 rem: -rem,
+                percent: -percent,
             },
         }
     }
 
     fn add(self, rhs: Self, sign: f32) -> Option<Self> {
-        let out = match (self, rhs) {
+        // A percentage and a length add up to a length that depends on its container.
+        let mixed = |value: Self| match value {
+            Self::Percent(percent) => Self::Length {
+                px: 0.0,
+                em: 0.0,
+                rem: 0.0,
+                percent,
+            },
+            other => other,
+        };
+        let (lhs, rhs) = match (self, rhs) {
+            (Self::Percent(_), Self::Length { .. }) | (Self::Length { .. }, Self::Percent(_)) => {
+                (mixed(self), mixed(rhs))
+            }
+            same => same,
+        };
+        let out = match (lhs, rhs) {
             (Self::Number(a), Self::Number(b)) => Self::Number(a + sign * b),
             (Self::Percent(a), Self::Percent(b)) => Self::Percent(a + sign * b),
             (
@@ -974,16 +1077,19 @@ impl MathUnitKind {
                     px: p1,
                     em: e1,
                     rem: r1,
+                    percent: c1,
                 },
                 Self::Length {
                     px: p2,
                     em: e2,
                     rem: r2,
+                    percent: c2,
                 },
             ) => Self::Length {
                 px: p1 + sign * p2,
                 em: e1 + sign * e2,
                 rem: r1 + sign * r2,
+                percent: c1 + sign * c2,
             },
             _ => return None,
         };
@@ -1003,10 +1109,16 @@ impl MathUnitKind {
         let out = match target {
             Self::Number(v) => Self::Number(v * k),
             Self::Percent(p) => Self::Percent(p * k),
-            Self::Length { px, em, rem } => Self::Length {
+            Self::Length {
+                px,
+                em,
+                rem,
+                percent,
+            } => Self::Length {
                 px: px * k,
                 em: em * k,
                 rem: rem * k,
+                percent: percent * k,
             },
         };
         if out.is_finite() {
@@ -1026,10 +1138,16 @@ impl MathUnitKind {
         let out = match self {
             Self::Number(v) => Self::Number(v / d),
             Self::Percent(p) => Self::Percent(p / d),
-            Self::Length { px, em, rem } => Self::Length {
+            Self::Length {
+                px,
+                em,
+                rem,
+                percent,
+            } => Self::Length {
                 px: px / d,
                 em: em / d,
                 rem: rem / d,
+                percent: percent / d,
             },
         };
         if out.is_finite() {
@@ -1044,7 +1162,12 @@ impl MathUnitKind {
             match v {
                 Self::Number(n) => Some((0, n)),
                 Self::Percent(p) => Some((1, p)),
-                Self::Length { px, em, rem } => Some((2, px + em * 16.0 + rem * 16.0)),
+                Self::Length {
+                    px,
+                    em,
+                    rem,
+                    percent,
+                } => (percent == 0.0).then_some((2, px + em * 16.0 + rem * 16.0)),
             }
         };
         let (k1, s1) = score(self)?;
@@ -1063,15 +1186,32 @@ impl MathUnitKind {
             Self::Percent(p) => Some(CssLength::Percent(p)),
             Self::Number(0.0) => Some(CssLength::Px(0.0)),
             Self::Number(_) => None,
-            Self::Length { px, em, rem } => {
-                if em == 0.0 && rem == 0.0 {
+            Self::Length {
+                px,
+                em,
+                rem,
+                percent,
+            } => {
+                if percent != 0.0 {
+                    Some(CssLength::Calc {
+                        px,
+                        em,
+                        rem,
+                        percent,
+                    })
+                } else if em == 0.0 && rem == 0.0 {
                     Some(CssLength::Px(px))
                 } else if px == 0.0 && rem == 0.0 {
                     Some(CssLength::Em(em))
                 } else if px == 0.0 && em == 0.0 {
                     Some(CssLength::Rem(rem))
                 } else {
-                    Some(CssLength::Calc { px, em, rem })
+                    Some(CssLength::Calc {
+                        px,
+                        em,
+                        rem,
+                        percent,
+                    })
                 }
             }
         }
@@ -1600,10 +1740,7 @@ pub(crate) fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
 
 fn parse_translate_length(raw: &str) -> Option<CssLength> {
     let len = parse_length(raw, false)?;
-    if matches!(len, CssLength::Percent(_)) {
-        return Some(len);
-    }
-    len.resolve_px(16.0, 16.0)?;
+    len.resolve_parts(16.0, 16.0)?;
     Some(len)
 }
 
@@ -1927,10 +2064,14 @@ fn parse_font_face_rule(
             }
             "src" => {
                 if let Some(url) = select_font_face_src(val_slice) {
-                    if let Err(v) =
+                    // A `data:` URL holds the font itself: the length of the value, checked
+                    // above, bounds it.
+                    let embedded = url
+                        .get(..5)
+                        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"));
+                    if !embedded {
                         check_limit(LimitKind::UrlBytes, url.len(), limits.max_url_bytes)
-                    {
-                        return Err(limit_error(v));
+                            .map_err(limit_error)?;
                     }
                     src_url = Some(url);
                 }
@@ -2540,7 +2681,7 @@ pub(crate) fn parse_animation_direction_list(input: &str) -> Option<Vec<Animatio
     Some(dirs)
 }
 
-fn split_top_level_commas(input: &str) -> Vec<&str> {
+pub(crate) fn split_top_level_commas(input: &str) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut start = 0usize;
     let mut paren_depth = 0usize;
@@ -2900,6 +3041,23 @@ mod tests {
     use super::*;
     use lumen_error::ScopedThreadLogDir;
     use std::fs;
+
+    #[test]
+    fn font_faces_may_embed_fonts_longer_than_a_url() {
+        let _log_scope = ScopedThreadLogDir::new_temp("css_embedded_font");
+        let limits = ResourceLimits::strict_for_tests();
+        let long = "A".repeat(limits.max_url_bytes + 1);
+        let embedded = format!(
+            "@font-face {{ font-family: Icons; src: url(data:font/woff2;base64,{long}) format('woff2'); }}"
+        );
+        let sheet = parse_stylesheet(&embedded, &limits).unwrap();
+        assert_eq!(sheet.font_faces.len(), 1);
+
+        let remote = format!(
+            "@font-face {{ font-family: Icons; src: url(https://example.com/{long}) format('woff2'); }}"
+        );
+        assert!(parse_stylesheet(&remote, &limits).is_err());
+    }
 
     #[test]
     fn parses_stylesheet_with_comments_media_and_recovery() {

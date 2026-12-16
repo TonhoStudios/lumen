@@ -831,9 +831,14 @@
     }
     return rules;
   };
+  var ruleType = function (head) {
+    if (head[0] !== "@") return 1;
+    var name = /^@(?:-\w+-)?([\w-]+)/.exec(head);
+    return { import: 3, media: 4, "font-face": 5, page: 6, keyframes: 7, namespace: 10, supports: 12 }[name && name[1].toLowerCase()] || 0;
+  };
   var describe = function (cssText, sheet) {
     var head = cssText.slice(0, cssText.indexOf("{")).trim();
-    return { cssText: cssText, selectorText: head, type: head[0] === "@" ? 4 : 1, parentStyleSheet: sheet, parentRule: null };
+    return { cssText: cssText, selectorText: head, type: ruleType(head), parentStyleSheet: sheet, parentRule: null };
   };
   var CSSStyleSheet = class CSSStyleSheet {
     constructor(options) {
@@ -860,9 +865,24 @@
     get [Symbol.toStringTag]() { return "CSSStyleSheet"; }
   };
   hidden(global, { CSSStyleSheet: CSSStyleSheet, StyleSheet: class StyleSheet {}, StyleSheetList: class StyleSheetList {} });
-  each("CSSRule CSSStyleRule CSSMediaRule CSSKeyframesRule CSSKeyframeRule CSSFontFaceRule CSSImportRule CSSSupportsRule CSSGroupingRule MediaList", function (name) {
-    if (global[name] === undefined) hidden(global, { [name]: class {} });
+  // A rule is known by its `type`.
+  var ruleTypes = {
+    CSSRule: null, CSSStyleRule: [1], CSSImportRule: [3], CSSMediaRule: [4], CSSFontFaceRule: [5],
+    CSSKeyframesRule: [7], CSSKeyframeRule: [8], CSSSupportsRule: [12], CSSGroupingRule: [4, 12]
+  };
+  Object.keys(ruleTypes).forEach(function (name) {
+    var types = ruleTypes[name];
+    hidden(global, {
+      [name]: class {
+        static [Symbol.hasInstance](value) {
+          return !!value && typeof value === "object" && typeof value.cssText === "string"
+            && typeof value.type === "number" && (!types || types.includes(value.type));
+        }
+      }
+    });
+    Object.defineProperty(global[name], "name", { value: name, configurable: true });
   });
+  hidden(global, { MediaList: class MediaList {} });
   // Each adopted sheet is kept as a `<style>` element at the end of the tree that adopts it.
   var adopt = function (owner, parent, sheets) {
     var held = owner.__lib_adopted || [];

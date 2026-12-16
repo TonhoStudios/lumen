@@ -9,11 +9,12 @@ use crate::ast::Program;
 use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
 
-const SOURCES: [(&str, &str); 4] = [
+const SOURCES: [(&str, &str); 5] = [
     ("language.js", include_str!("../prelude/language.js")),
     ("web.js", include_str!("../prelude/web.js")),
     ("dom.js", include_str!("../prelude/dom.js")),
     ("documents.js", include_str!("../prelude/documents.js")),
+    ("conformance.js", include_str!("../prelude/conformance.js")),
 ];
 
 /// The script number of prelude functions; page scripts are numbered from zero.
@@ -69,6 +70,7 @@ impl ScriptContext {
                 );
             }
         }
+        self.note_built_in_globals();
         self.current_script = script;
         self.prelude_bytes = *HELD.get_or_init(|| {
             self.reachable_bytes(doc)

@@ -250,6 +250,48 @@ impl ScriptContext {
         Ok(())
     }
 
+    /// `Array.from(value, mapper)`: each value is mapped as soon as it is read, and the
+    /// iterator is told to stop when the mapper throws.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn map_iterable(
+        &mut self,
+        doc: &mut Document,
+        value: &ScriptValue,
+        (mapper, this): (usize, Option<ScriptValue>),
+        fuel: &mut BudgetCounter,
+        depth: usize,
+        mut event: Option<&mut EventRuntimeState>,
+    ) -> Result<Vec<ScriptValue>, EvalAbort> {
+        let mut iterator = self.open_iterator(doc, value, fuel, depth, event.as_deref_mut())?;
+        let mut mapped = Vec::new();
+        while let Some(item) =
+            self.iterator_step(doc, &mut iterator, fuel, depth, event.as_deref_mut())?
+        {
+            self.step_fuel(fuel)?;
+            let outcome = self.call_user_fn_with_this(
+                doc,
+                mapper,
+                vec![item, ScriptValue::Number(mapped.len() as f64)],
+                this.clone(),
+                fuel,
+                depth,
+                event.as_deref_mut(),
+            );
+            match outcome {
+                Ok(value) => {
+                    self.alloc_heap(super::estimate_value_bytes(&value))?;
+                    mapped.push(value);
+                }
+                Err(err) => {
+                    // The error of the mapper is the one the caller sees.
+                    let _closed = self.close_iterator(doc, &iterator, fuel, depth, event);
+                    return Err(err);
+                }
+            }
+        }
+        Ok(mapped)
+    }
+
     /// All the values `[...value]` and `Array.from(value)` see.
     pub(super) fn iterable_values(
         &mut self,

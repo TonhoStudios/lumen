@@ -12,6 +12,8 @@ pub(crate) enum Token {
         name: String,
         attrs: Vec<(String, String)>,
         attr_limit_exceeded: bool,
+        /// Whether the tag ends in `/>`, which only means something in SVG and MathML.
+        self_closing: bool,
     },
     EndTag {
         name: String,
@@ -145,7 +147,11 @@ impl<'a> Tokenizer<'a> {
         }
 
         let after_bang = &self.input[self.pos + 2..];
-        if after_bang.len() >= 7 && after_bang[..7].eq_ignore_ascii_case("doctype") {
+        // `get`: byte 7 may fall inside a character of malformed markup.
+        if after_bang
+            .get(..7)
+            .is_some_and(|word| word.eq_ignore_ascii_case("doctype"))
+        {
             self.pos += 9;
             if let Some(rel) = self.input[self.pos..].find('>') {
                 self.pos += rel + 1;
@@ -159,8 +165,9 @@ impl<'a> Tokenizer<'a> {
         self.consume_bogus_comment()
     }
 
+    /// `<?name ...>` is a comment in HTML, and the `?` belongs to its text.
     fn parse_pi_comment(&mut self) -> Token {
-        self.pos += 2;
+        self.pos += 1;
         self.consume_bogus_comment()
     }
 
@@ -221,6 +228,7 @@ impl<'a> Tokenizer<'a> {
         let mut attrs: Vec<(String, String)> = Vec::new();
         let mut attr_limit_exceeded = false;
         let mut seen_attrs = 0usize;
+        let mut self_closing = false;
 
         loop {
             self.skip_whitespace();
@@ -235,6 +243,7 @@ impl<'a> Tokenizer<'a> {
                 self.pos += 1;
                 if self.pos < self.bytes.len() && self.bytes[self.pos] == b'>' {
                     self.pos += 1;
+                    self_closing = true;
                     break;
                 }
                 continue;
@@ -306,6 +315,7 @@ impl<'a> Tokenizer<'a> {
             name,
             attrs,
             attr_limit_exceeded,
+            self_closing,
         })
     }
 
@@ -403,11 +413,13 @@ mod tests {
                         ("disabled".to_string(), String::new()),
                     ],
                     attr_limit_exceeded: false,
+                    self_closing: false,
                 },
                 Token::StartTag {
                     name: "br".to_string(),
                     attrs: vec![],
                     attr_limit_exceeded: false,
+                    self_closing: true,
                 },
                 Token::EndTag {
                     name: "div".to_string(),
@@ -430,6 +442,7 @@ mod tests {
                     name: "style".to_string(),
                     attrs: vec![],
                     attr_limit_exceeded: false,
+                    self_closing: false,
                 },
                 Token::Text("div > p & span { content: \"</styles>\"; }".to_string()),
                 Token::EndTag {
@@ -439,6 +452,7 @@ mod tests {
                     name: "script".to_string(),
                     attrs: vec![],
                     attr_limit_exceeded: false,
+                    self_closing: false,
                 },
                 Token::Text("if (a < b && c > d) {}".to_string()),
                 Token::EndTag {
@@ -446,6 +460,23 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn processing_instructions_are_comments_that_keep_the_question_mark() {
+        let comments = |html: &str| -> Vec<String> {
+            collect_tokens(html, 16)
+                .into_iter()
+                .filter_map(|token| match token {
+                    Token::Comment(text) => Some(text),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(comments("<?part$1$><b><?x ?></b>"), ["?part$1$", "?x ?"]);
+        // Unfinished, and with a character across the length of `doctype`.
+        assert_eq!(comments("<?x"), ["?x"]);
+        assert_eq!(comments("<!abcdef\u{e9}g>"), ["abcdef\u{e9}g"]);
     }
 
     #[test]
@@ -460,6 +491,7 @@ mod tests {
                     name: "div".to_string(),
                     attrs: vec![("a".to_string(), "1".to_string())],
                     attr_limit_exceeded: true,
+                    self_closing: false,
                 },
             ]
         );
@@ -475,6 +507,7 @@ mod tests {
                         ("b".to_string(), "3".to_string()),
                     ],
                     attr_limit_exceeded: false,
+                    self_closing: false,
                 },
                 Token::Text("ok".to_string()),
                 Token::EndTag {

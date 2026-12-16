@@ -78,6 +78,17 @@ impl ScriptContext {
                     }
                     _ => false,
                 };
+                if let (true, Some(mapper)) = (iterable, mapper) {
+                    let mapped = self.map_iterable(
+                        doc,
+                        source,
+                        (mapper, args.get(2).cloned()),
+                        fuel,
+                        call_depth,
+                        event_state,
+                    )?;
+                    return Ok((ScriptValue::Array(JsArray::from(mapped)), None));
+                }
                 let values = if iterable {
                     Some(self.iterable_values(
                         doc,
@@ -125,6 +136,56 @@ impl ScriptContext {
         }
     }
 
+    /// Whether function `id` was written by a script and can be called with `new`.
+    pub(super) fn is_script_class(&self, id: usize) -> bool {
+        match self.functions.get(id) {
+            Some(CallableFn::Class(_)) => true,
+            Some(CallableFn::User { node, .. }) => {
+                !node.is_arrow && !node.is_async && !node.is_generator
+            }
+            _ => false,
+        }
+    }
+
+    /// `Array.from` and `Array.of` called on another constructor: a new object of `class`
+    /// that holds `items`.
+    pub(super) fn collect_into(
+        &mut self,
+        doc: &mut Document,
+        class: usize,
+        items: Vec<ScriptValue>,
+        fuel: &mut BudgetCounter,
+        depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        let made = self.construct_function(
+            doc,
+            class,
+            Vec::new(),
+            fuel,
+            depth,
+            event_state.as_deref_mut(),
+        )?;
+        let length = ScriptValue::Number(items.len() as f64);
+        let entries = items
+            .into_iter()
+            .enumerate()
+            .map(|(index, item)| (index.to_string(), item))
+            .chain([("length".to_owned(), length)]);
+        for (key, value) in entries {
+            self.step_fuel(fuel)?;
+            self.call_reflect_method(
+                doc,
+                "set",
+                vec![made.clone(), ScriptValue::String(key), value],
+                fuel,
+                depth,
+                event_state.as_deref_mut(),
+            )?;
+        }
+        Ok(made)
+    }
+
     pub(super) fn string_static_method(
         &mut self,
         method: &str,
@@ -132,12 +193,10 @@ impl ScriptContext {
     ) -> Result<(ScriptValue, Option<ScriptValue>), EvalAbort> {
         match method {
             "fromCharCode" => {
-                let s: String = args
-                    .iter()
-                    .filter_map(|v| {
-                        let code = (v.to_number() as i64 as u16) as u32;
-                        char::from_u32(code).or(Some('\u{FFFD}'))
-                    })
+                // Two halves of a surrogate pair given together make one character.
+                let units = args.iter().map(|v| v.to_number() as i64 as u16);
+                let s: String = char::decode_utf16(units)
+                    .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
                     .collect();
                 self.ensure_heap_room(s.len())?;
                 Ok((ScriptValue::String(s), None))
@@ -362,14 +421,18 @@ impl ScriptContext {
                 });
                 Ok((ScriptValue::Function(bound_id), None))
             }
-            "hasOwnProperty" | "propertyIsEnumerable" => {
-                let key = args
-                    .first()
-                    .map(ScriptValue::to_js_string)
-                    .unwrap_or_default();
-                let found = self.function_has_own(fn_id, &key);
-                Ok((ScriptValue::Bool(found), None))
-            }
+            "hasOwnProperty" | "propertyIsEnumerable" => Ok((
+                self.own_property_test(
+                    doc,
+                    &receiver,
+                    method,
+                    &args,
+                    fuel,
+                    call_depth,
+                    event_state,
+                )?,
+                None,
+            )),
             "toString" => {
                 let text = self.function_text(fn_id);
                 self.ensure_heap_room(text.len())?;
@@ -389,7 +452,16 @@ impl ScriptContext {
                     )?;
                     Ok((result, None))
                 }
-                _ => Ok((ScriptValue::Undefined, None)),
+                _ => Err(EvalAbort::Lumen(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_TYPE_ERROR",
+                    format!(
+                        "{}.{method} is not a function {}",
+                        self.function_name(fn_id),
+                        self.describe_origin()
+                    ),
+                ))),
             },
         }
     }

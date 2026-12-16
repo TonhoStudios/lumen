@@ -1009,6 +1009,7 @@ fn layout_and_transfer_display_list_with_styles(
     content: &OsIpcChannel<ContentToHost, HostToContent>,
     host: &OsIpcChannel<HostToContent, ContentToHost>,
 ) -> Result<FramePipelineData, LumenError> {
+    let layout_t0 = Instant::now();
     let (layout_tree, display_list) = layout_with_state_and_fonts(
         doc,
         styles,
@@ -1020,6 +1021,12 @@ fn layout_and_transfer_display_list_with_styles(
         layout_state,
         &options.limits,
     )?;
+    trace!(
+        "layout: {} boxes, {} items in {:.1} ms",
+        layout_tree.box_count(),
+        display_list.items.len(),
+        layout_t0.elapsed().as_secs_f64() * 1000.0
+    );
 
     let ipc_frame_bytes = content.send(&ContentToHost::FrameReady(display_list))?;
     let display_list = match host.recv()? {
@@ -1054,7 +1061,12 @@ fn finalize_render_output_with_backend<B: PaintBackend>(
     let display_items = frame.display_list.items.len();
     let positioned_glyphs = frame.display_list.glyphs.len();
 
+    let paint_t0 = Instant::now();
     let framebuffer = backend.paint(&frame.display_list, &options.limits)?;
+    trace!(
+        "paint: {display_items} items in {:.1} ms",
+        paint_t0.elapsed().as_secs_f64() * 1000.0
+    );
     let png_data = if include_png {
         encode_png(&framebuffer)?
     } else {
@@ -1458,6 +1470,40 @@ mod tests {
         );
         assert!(warnings.is_empty(), "{warnings:?}");
         assert!(doc.get_element_by_id("ready").is_some());
+    }
+
+    #[test]
+    fn scripts_run_in_the_standard_order_without_fallback_scripts() {
+        let _logs = ScopedThreadLogDir::new_temp("script_order");
+        let limits = ResourceLimits::browsing();
+        let html = "<body><script>var order = '';</script>\
+            <script async src='/async.js'></script><script defer src='/defer.js'></script>\
+            <script nomodule src='/old.js'></script><script type='module'>order += 'm';</script>\
+            <script src='/plain.js'></script><script nomodule>order += 'n';</script>\
+            <script async src='/last.js'></script>";
+        let mut doc = parse_html(html, &limits).unwrap().document;
+        let scripts = [
+            ("/async.js", "order += 'a';"),
+            ("/defer.js", "order += 'd';"),
+            ("/old.js", "order += 'o';"),
+            ("/plain.js", "order += 'p';"),
+            ("/last.js", "document.body.id = order;"),
+        ]
+        .map(|(url, code)| (url.to_string(), code.to_string()));
+        let (_, warnings) = execute_document_scripts_with_context(
+            &mut doc,
+            true,
+            &HashMap::from(scripts),
+            &HashMap::new(),
+            320,
+            240,
+            "https://example.test/",
+            None,
+            None,
+            &limits,
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(doc.get_element_by_id("pdma").is_some());
     }
 
     #[test]

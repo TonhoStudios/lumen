@@ -2,7 +2,12 @@
 
 //! Core CSS computed style types, AST definitions, and measurement primitives.
 
+pub use crate::grid::{
+    GridArea, GridAreas, GridAutoFlow, GridAutoRepeat, GridLine, GridLineNames, GridNamedLines,
+    GridPlacement, GridTrack, GridTrackSize,
+};
 use crate::selectors::Selector;
+use crate::svg_properties::SvgProperties;
 
 /// An 8-bit per channel RGBA color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,15 +116,6 @@ pub enum Position {
     Sticky,
 }
 
-/// Supported CSS Grid track sizing definitions.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum GridTrackSize {
-    Auto,
-    Px(f32),
-    Percent(f32),
-    Fr(f32),
-}
-
 /// Supported CSS `box-sizing` models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoxSizing {
@@ -213,14 +209,17 @@ pub enum FlexWrap {
     Wrap,
 }
 
-/// Supported CSS `justify-content` values.
+/// Supported CSS `justify-content` and `align-content` values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JustifyContent {
+    /// `normal` and `stretch`: `auto` tracks of grids grow, and the rest is at the start.
+    Normal,
     FlexStart,
     Center,
     FlexEnd,
     SpaceBetween,
     SpaceAround,
+    SpaceEvenly,
 }
 
 /// Supported CSS `align-items` values.
@@ -238,6 +237,11 @@ pub enum Dimension {
     Auto,
     Px(f32),
     Percent(f32),
+    /// `calc()` of a length and a percentage.
+    Calc {
+        px: f32,
+        percent: f32,
+    },
 }
 
 /// Four-sided pixel distances used for padding and border widths.
@@ -496,6 +500,8 @@ pub struct ComputedStyle {
     pub opacity: f32,
     pub overflow: Overflow,
     pub object_fit: ObjectFit,
+    /// Whether `appearance: none` takes the look of a check box or radio button away.
+    pub appearance_none: bool,
     pub font_size: f32,
     pub line_height: f32,
     pub font_weight: u16,
@@ -509,7 +515,13 @@ pub struct ComputedStyle {
     pub flex_direction: FlexDirection,
     pub flex_wrap: FlexWrap,
     pub justify_content: JustifyContent,
+    pub align_content: JustifyContent,
     pub align_items: AlignItems,
+    pub justify_items: AlignItems,
+    /// `None` is `auto`: what the container says.
+    pub align_self: Option<AlignItems>,
+    pub justify_self: Option<AlignItems>,
+    pub order: i32,
     pub gap: f32,
     pub row_gap: f32,
     pub column_gap: f32,
@@ -522,10 +534,21 @@ pub struct ComputedStyle {
     pub bottom: Dimension,
     pub left: Dimension,
     pub z_index: i32,
-    pub grid_template_columns: Vec<GridTrackSize>,
-    pub grid_template_rows: Vec<GridTrackSize>,
-    pub grid_column_span: u16,
-    pub grid_row_span: u16,
+    pub grid_template_columns: Vec<GridTrack>,
+    pub grid_template_rows: Vec<GridTrack>,
+    pub grid_column_names: GridLineNames,
+    pub grid_row_names: GridLineNames,
+    /// The tracks that items outside the template add, in turns.
+    pub grid_auto_columns: Vec<GridTrack>,
+    pub grid_auto_rows: Vec<GridTrack>,
+    /// The tracks of `grid_template_columns` that repeat to fill the container.
+    pub grid_auto_repeat: Option<GridAutoRepeat>,
+    pub grid_template_areas: Option<std::sync::Arc<GridAreas>>,
+    pub grid_auto_flow: GridAutoFlow,
+    pub grid_column: GridPlacement,
+    pub grid_row: GridPlacement,
+    /// The sides of the item that are at lines with a name.
+    pub grid_named_lines: GridNamedLines,
     pub transform: CssTransform2D,
     pub transitions: Vec<CssTransitionSpec>,
     pub box_shadow: Option<BoxShadowSpec>,
@@ -533,6 +556,8 @@ pub struct ComputedStyle {
     pub animations: Vec<CssAnimationSpec>,
     pub font_family: Option<String>,
     pub content: Option<String>,
+    /// What style rules say about drawing SVG shapes. Not inherited.
+    pub svg: Option<std::sync::Arc<SvgProperties>>,
 }
 
 impl Default for ComputedStyle {
@@ -563,6 +588,7 @@ impl Default for ComputedStyle {
             opacity: 1.0,
             overflow: Overflow::Visible,
             object_fit: ObjectFit::Fill,
+            appearance_none: false,
             font_size: 16.0,
             line_height: 20.0,
             font_weight: 400,
@@ -572,8 +598,13 @@ impl Default for ComputedStyle {
             white_space: WhiteSpace::Normal,
             flex_direction: FlexDirection::Row,
             flex_wrap: FlexWrap::NoWrap,
-            justify_content: JustifyContent::FlexStart,
+            justify_content: JustifyContent::Normal,
+            align_content: JustifyContent::Normal,
             align_items: AlignItems::Stretch,
+            justify_items: AlignItems::Stretch,
+            align_self: None,
+            justify_self: None,
+            order: 0,
             gap: 0.0,
             row_gap: 0.0,
             column_gap: 0.0,
@@ -588,8 +619,16 @@ impl Default for ComputedStyle {
             z_index: 0,
             grid_template_columns: Vec::new(),
             grid_template_rows: Vec::new(),
-            grid_column_span: 1,
-            grid_row_span: 1,
+            grid_column_names: None,
+            grid_row_names: None,
+            grid_auto_columns: Vec::new(),
+            grid_auto_rows: Vec::new(),
+            grid_auto_repeat: None,
+            grid_template_areas: None,
+            grid_auto_flow: GridAutoFlow::default(),
+            grid_column: GridPlacement::default(),
+            grid_row: GridPlacement::default(),
+            grid_named_lines: GridNamedLines::default(),
             transform: CssTransform2D::IDENTITY,
             transitions: Vec::new(),
             box_shadow: None,
@@ -597,6 +636,7 @@ impl Default for ComputedStyle {
             animations: Vec::new(),
             font_family: None,
             content: None,
+            svg: None,
         }
     }
 }

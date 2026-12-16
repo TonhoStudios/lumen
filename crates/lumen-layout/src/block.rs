@@ -21,13 +21,13 @@ use crate::table::{
 };
 use crate::tree::{
     build_box_geometry, clamp_border_size, clamp_content_size, collapse_margins,
-    dimension_to_content, is_body_tag, is_form_control_tag, is_html_tag, is_ignored_node,
-    is_img_tag, is_out_of_flow, is_whitespace_only, resolve_block_level_width_and_h_margins,
-    resolve_border_widths, resolve_dimension, resolve_form_control_content_size,
-    resolve_img_content_size, resolve_img_height_at_content_width, resolve_margins_zero_auto,
-    resolve_padding, resolve_relative_offset, shift_box_subtree_recursive, BoxContent,
-    BudgetTracker, DeferredPositioned, InternalTree, LayoutQueues, LayoutReadCtx, MeasuredSize,
-    PaintStyle,
+    dimension_to_content, is_body_tag, is_button_tag, is_form_control_tag, is_html_tag,
+    is_ignored_node, is_img_tag, is_out_of_flow, is_whitespace_only,
+    resolve_block_level_width_and_h_margins, resolve_border_widths, resolve_dimension,
+    resolve_form_control_content_size, resolve_img_content_size,
+    resolve_img_height_at_content_width, resolve_margins_zero_auto, resolve_padding,
+    resolve_relative_offset, shift_box_subtree_recursive, BoxContent, BudgetTracker,
+    DeferredPositioned, InternalTree, LayoutQueues, LayoutReadCtx, MeasuredSize, PaintStyle,
 };
 
 #[derive(Debug)]
@@ -468,7 +468,9 @@ pub(crate) fn commit_positioned_box_only(
             h_pb,
             style.box_sizing,
         )
-    } else if let (Some(l), Some(r)) = (left_opt, right_opt) {
+    } else if let (Some(l), Some(r), false) =
+        (left_opt, right_opt, is_button_tag(ctx.doc, entry.node_id))
+    {
         let stretched = (cb_rect.width - l - r - ml - mr).max(h_pb);
         clamp_border_size(
             stretched,
@@ -650,6 +652,21 @@ pub(crate) fn measure_node_intrinsic_widths(
     if !budget.try_step() || is_ignored_node(ctx, node_id) {
         return IntrinsicWidths::default();
     }
+    if let Some(widths) = budget.measured.widths(node_id) {
+        return widths;
+    }
+    let widths = intrinsic_widths(ctx, node_id, budget);
+    if !budget.is_exhausted() {
+        budget.measured.keep_widths(node_id, widths);
+    }
+    widths
+}
+
+fn intrinsic_widths(
+    ctx: &LayoutReadCtx<'_>,
+    node_id: NodeId,
+    budget: &mut BudgetTracker,
+) -> IntrinsicWidths {
     let style = ctx.style_of(node_id);
     match style.display {
         Display::Flex => return measure_flex_intrinsic_widths(ctx, node_id, style, budget),
@@ -667,8 +684,12 @@ pub(crate) fn measure_node_intrinsic_widths(
         let (cw, _) =
             resolve_img_content_size(ctx, node_id, style, None, None, h_pad_border, v_pad_border);
         let border_w = cw + h_pad_border;
+        // An image sized by its container does not make the container wider.
+        let shrinks = [style.width, style.max_width]
+            .iter()
+            .any(|width| matches!(width, Dimension::Percent(_) | Dimension::Calc { .. }));
         return IntrinsicWidths {
-            min_content: border_w,
+            min_content: if shrinks { h_pad_border } else { border_w },
             max_content: border_w,
         };
     }
@@ -792,6 +813,19 @@ pub(crate) fn measure_box_for_inline_block(
             h_pad_border,
             style.box_sizing,
         )
+    } else if is_block_level(style)
+        && style.display != Display::Table
+        && !is_button_tag(ctx.doc, node_id)
+    {
+        // A block among inline elements is as wide as the line.
+        clamp_border_size(
+            (avail_width - margins.1 - margins.3).max(h_pad_border),
+            style.min_width,
+            style.max_width,
+            Some(avail_width),
+            h_pad_border,
+            style.box_sizing,
+        )
     } else {
         let intr = measure_node_intrinsic_widths(ctx, node_id, budget);
         let avail_border = (avail_width - margins.1 - margins.3).max(h_pad_border);
@@ -824,7 +858,25 @@ pub(crate) fn measure_node_border_height_at_border_width(
     if !budget.try_step() || is_ignored_node(ctx, node_id) {
         return 0.0;
     }
+    if let Some(height) = budget.measured.height(node_id, border_w, containing_h) {
+        return height;
+    }
+    let height = border_height(ctx, node_id, border_w, containing_h, budget);
+    if !budget.is_exhausted() {
+        budget
+            .measured
+            .keep_height(node_id, border_w, containing_h, height);
+    }
+    height
+}
 
+fn border_height(
+    ctx: &LayoutReadCtx<'_>,
+    node_id: NodeId,
+    border_w: f32,
+    containing_h: Option<f32>,
+    budget: &mut BudgetTracker,
+) -> f32 {
     let style = ctx.style_of(node_id);
     let padding = resolve_padding(style);
     let border = resolve_border_widths(style);
@@ -1156,6 +1208,11 @@ pub(crate) fn layout_box_commit_at_position(
             )
         });
 
+        tree.boxes[idx].children = children_indices;
+        tree.internal[idx].contents = contents;
+        if is_button_tag(ctx.doc, node_id) && final_content_h > natural_h {
+            shift_box_subtree_recursive(tree, idx, 0.0, (final_content_h - natural_h) * 0.5);
+        }
         tree.boxes[idx].geometry = build_box_geometry(
             content_x,
             content_y,
@@ -1165,8 +1222,6 @@ pub(crate) fn layout_box_commit_at_position(
             border,
             margins,
         );
-        tree.boxes[idx].children = children_indices;
-        tree.internal[idx].contents = contents;
         idx
     };
 

@@ -271,7 +271,7 @@ impl ScriptContext {
                         } => {
                             let key = match computed {
                                 Some(expr) => self
-                                    .eval_expr(
+                                    .eval_property_key(
                                         doc,
                                         expr,
                                         fuel,

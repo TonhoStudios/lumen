@@ -53,8 +53,8 @@ impl ScriptContext {
         }
     }
 
-    /// An iterator object over `items`.
-    pub(crate) fn iterator_over(&mut self, items: Vec<ScriptValue>) -> ScriptValue {
+    /// An iterator object over `items`. `class` names its prototype (`array_iterator`).
+    pub(crate) fn iterator_over(&mut self, items: Vec<ScriptValue>, class: &str) -> ScriptValue {
         let id = self.iterator_new(items);
         ScriptValue::Object(vec![
             (
@@ -64,6 +64,10 @@ impl ScriptContext {
             (
                 "__lumen_iter_id".to_string(),
                 ScriptValue::Number(id as f64),
+            ),
+            (
+                "__lumen_iter_class".to_string(),
+                ScriptValue::String(class.to_string()),
             ),
         ])
     }

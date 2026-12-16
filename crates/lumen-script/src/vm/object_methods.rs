@@ -20,6 +20,9 @@ impl ScriptContext {
                     self.dispatch_script_event(doc, node_id, &args, fuel, call_depth, event_state)?;
                 return Ok((res, None));
             }
+            let receiver = ScriptValue::Element(node_id);
+            let args =
+                self.dom_method_text(doc, &receiver, method, args, fuel, call_depth, event_state)?;
             let res = call_element_method(self, doc, node_id, method, args)?;
             Ok((res, None))
         }
@@ -93,15 +96,16 @@ impl ScriptContext {
             if (method == "hasOwnProperty" || method == "propertyIsEnumerable")
                 && property.is_none()
             {
-                let key = args
-                    .first()
-                    .map(ScriptValue::to_js_string)
-                    .unwrap_or_default();
-                let found = self
-                    .plain_objects
-                    .get(id)
-                    .is_some_and(|pairs| pairs.iter().any(|(name, _)| name == &key));
-                return Ok((ScriptValue::Bool(found), None));
+                let found = self.own_property_test(
+                    doc,
+                    &ScriptValue::ObjectRef(id),
+                    method,
+                    &args,
+                    fuel,
+                    call_depth,
+                    event_state,
+                )?;
+                return Ok((found, None));
             }
             // A data prototype (`Object.create(obj)`): an array prototype's methods act
             // on the array itself, which holds every element the object can see.
@@ -655,25 +659,16 @@ impl ScriptContext {
                 };
             }
             if method == "hasOwnProperty" || method == "propertyIsEnumerable" {
-                let key = args
-                    .first()
-                    .map(ScriptValue::to_js_string)
-                    .unwrap_or_default();
-                let found = if host_object_tag(&pairs) == Some("fn_prototype") {
-                    host_usize_field(&pairs, "__lumen_fn_id").is_some_and(|id| {
-                        self.fn_prototype_raw_property(id, &key).is_some()
-                            || self.prototype_has_own(id, &key)
-                    })
-                } else if host_object_tag(&pairs) == Some("instance") {
-                    host_usize_field(&pairs, "__lumen_instance_id")
-                        .and_then(|id| self.instances.get(id))
-                        .is_some_and(|st| st.fields.iter().any(|(k, _)| k == &key))
-                } else {
-                    pairs
-                        .iter()
-                        .any(|(k, _)| !k.starts_with("__lumen_") && k == &key)
-                };
-                return Ok((ScriptValue::Bool(found), None));
+                let found = self.own_property_test(
+                    doc,
+                    &ScriptValue::Object(pairs),
+                    method,
+                    &args,
+                    fuel,
+                    call_depth,
+                    event_state,
+                )?;
+                return Ok((found, None));
             }
             if let Some(value) = intl::call_method(&pairs, method, &args) {
                 self.alloc_heap(estimate_value_bytes(&value))?;
@@ -695,6 +690,19 @@ impl ScriptContext {
                     return Ok((result, None));
                 }
             }
+            let receiver = ScriptValue::Object(pairs);
+            let args = self.dom_method_text(
+                doc,
+                &receiver,
+                method,
+                args,
+                fuel,
+                call_depth,
+                event_state.as_deref_mut(),
+            )?;
+            let ScriptValue::Object(pairs) = receiver else {
+                return Ok((ScriptValue::Undefined, None));
+            };
             if let Some(res) = call_host_object_method(
                 self,
                 doc,

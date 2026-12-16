@@ -14,7 +14,7 @@ use crate::block::{
     measure_node_intrinsic_widths, measure_pseudo_inline_block,
 };
 use crate::tree::{
-    build_box_geometry, is_br_tag, is_form_control_tag, is_ignored_node, is_img_tag,
+    build_box_geometry, is_br_tag, is_button_tag, is_form_control_tag, is_ignored_node, is_img_tag,
     is_out_of_flow, resolve_border_radii, resolve_border_widths, resolve_dimension,
     resolve_margins_zero_auto, resolve_padding, resolve_relative_offset, sanitize_non_neg,
     to_display_color, BudgetTracker, DeferredPositioned, InlineLine, InternalTree, LayoutQueues,
@@ -213,8 +213,23 @@ pub(crate) fn measure_inline_nodes_intrinsic_widths(
 ) -> IntrinsicWidths {
     let mut collector = InlineCollector::new(ctx, 0.0, false, budget);
     collector.collect_nodes(nodes);
+    let atoms = std::mem::take(&mut collector.atoms);
 
-    let chunks = build_wrap_chunks(&collector.atoms);
+    // Boxes were measured with their widest content; on lines as narrow as can be they shrink.
+    let mut least_width = |atom: &InlineAtom| match atom.kind {
+        InlineAtomKind::InlineBlock {
+            node_id,
+            outer_width,
+            border_width,
+            ..
+        } => {
+            let least = measure_node_intrinsic_widths(ctx, node_id, budget).min_content;
+            (outer_width - border_width + least).clamp(0.0, outer_width)
+        }
+        _ => atom.width(),
+    };
+
+    let chunks = build_wrap_chunks(&atoms);
     let mut max_w = 0.0_f32;
     let mut min_w = 0.0_f32;
     let mut cur_line_w = 0.0_f32;
@@ -236,7 +251,7 @@ pub(crate) fn measure_inline_nodes_intrinsic_widths(
             }
             WrapChunk::InlineBlock(atom) => {
                 let w = atom.width();
-                min_w = min_w.max(w);
+                min_w = min_w.max(least_width(&atom));
                 if line_started {
                     cur_line_w += pending_space_w + w;
                 } else {
@@ -248,7 +263,7 @@ pub(crate) fn measure_inline_nodes_intrinsic_widths(
             WrapChunk::OutOfFlow(_) => {}
             WrapChunk::Cluster(atoms) => {
                 let w: f32 = atoms.iter().map(InlineAtom::width).sum();
-                min_w = min_w.max(w);
+                min_w = min_w.max(atoms.iter().map(&mut least_width).sum());
                 if line_started {
                     cur_line_w += pending_space_w + w;
                 } else {
@@ -587,6 +602,7 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
                 }
                 if is_img_tag(self.ctx.doc, node_id)
                     || is_form_control_tag(self.ctx.doc, node_id)
+                    || is_button_tag(self.ctx.doc, node_id)
                     || matches!(
                         style.display,
                         Display::InlineBlock

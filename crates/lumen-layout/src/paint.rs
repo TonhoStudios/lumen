@@ -9,17 +9,18 @@ mod text_area;
 
 use std::collections::{HashMap, HashSet};
 
+use lumen_css::ComputedStyle;
 use lumen_display::{
     BorderRadii, BorderWidths, Color, DisplayItem, DisplayList, PositionedGlyph, Rect,
 };
-use lumen_dom::{CanvasSurface, Document, NodeId};
+use lumen_dom::{Document, NodeId};
 use lumen_error::{ErrorTier, LumenError, Subsystem};
 use lumen_font::{Font, FontRegistry, FontRequest, RasterizedGlyph};
-use lumen_limits::{check_limit, BudgetCounter, LimitKind, ResourceLimits};
+use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 
 use crate::tree::{
-    parse_svg_viewbox, sanitize_finite, svg_intrinsic_dimensions, BoxContent, FormControlKind,
-    FormControlPaint, InternalTree, LineCommand, PaintStyle,
+    sanitize_finite, svg_intrinsic_dimensions, BoxContent, FormControlKind, FormControlPaint,
+    InternalTree, LineCommand, PaintStyle,
 };
 use crate::{BoxGeometry, LayoutImage, ViewportScroll};
 
@@ -27,6 +28,7 @@ type FrameGlyphCache = HashMap<(usize, char, u32), (u16, RasterizedGlyph)>;
 
 struct PaintCtx<'a> {
     doc: &'a Document,
+    styles: &'a [ComputedStyle],
     tree: &'a InternalTree,
     fonts: &'a FontRegistry,
     images: &'a HashMap<String, LayoutImage>,
@@ -262,6 +264,7 @@ fn record_box_order(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_display_list(
     doc: &lumen_dom::Document,
+    styles: &[ComputedStyle],
     tree: &InternalTree,
     fonts: &FontRegistry,
     images: &HashMap<String, LayoutImage>,
@@ -279,6 +282,7 @@ pub(crate) fn emit_display_list(
     let mut glyph_cache = FrameGlyphCache::with_capacity(128);
     let mut ctx = PaintCtx {
         doc,
+        styles,
         tree,
         fonts,
         images,
@@ -842,39 +846,28 @@ fn emit_form_control_chrome(
         default_radii
     };
 
-    if paint.background_color.a == 0 {
-        let bg = match fc.kind {
-            FormControlKind::Button => Color::rgba(226, 232, 240, 255),
-            FormControlKind::Checkbox { .. }
-            | FormControlKind::Radio { .. }
-            | FormControlKind::TextInput
-            | FormControlKind::TextArea
-            | FormControlKind::Select => Color::WHITE,
-        };
+    // Check boxes and radio buttons can always be seen; the look of the others is all in the style
+    // sheets, so that pages can take it away.
+    let is_mark = matches!(
+        fc.kind,
+        FormControlKind::Checkbox { .. } | FormControlKind::Radio { .. }
+    );
+    if is_mark && paint.background_color.a == 0 {
         list.push_item(
             DisplayItem::FillRect {
                 rect: border_rect,
-                color: bg,
+                color: Color::WHITE,
                 radii,
             },
             limits,
         )?;
     }
-
-    if !has_border(&paint.border_widths) {
-        let border_col = match fc.kind {
-            FormControlKind::Checkbox { .. }
-            | FormControlKind::Radio { .. }
-            | FormControlKind::Select => Color::rgba(100, 116, 139, 255),
-            FormControlKind::Button | FormControlKind::TextInput | FormControlKind::TextArea => {
-                Color::rgba(148, 163, 184, 255)
-            }
-        };
+    if is_mark && !has_border(&paint.border_widths) {
         list.push_item(
             DisplayItem::StrokeBorder {
                 rect: border_rect,
                 widths: BorderWidths::uniform(1.0),
-                color: border_col,
+                color: Color::rgba(100, 116, 139, 255),
                 radii,
             },
             limits,
@@ -1398,623 +1391,6 @@ fn emit_raw_image_item(
     Ok(())
 }
 
-#[derive(Clone, Copy)]
-struct SvgViewTransform {
-    vb_x: f32,
-    vb_y: f32,
-    scale_x: f32,
-    scale_y: f32,
-}
-
-impl SvgViewTransform {
-    fn map_x(self, px: f32) -> f32 {
-        (px - self.vb_x) * self.scale_x
-    }
-
-    fn map_y(self, py: f32) -> f32 {
-        (py - self.vb_y) * self.scale_y
-    }
-
-    fn map_w(self, pw: f32) -> f32 {
-        pw * self.scale_x
-    }
-
-    fn map_h(self, ph: f32) -> f32 {
-        ph * self.scale_y
-    }
-
-    fn map_radius(self, r: f32) -> f32 {
-        r * ((self.scale_x + self.scale_y) * 0.5).max(0.0)
-    }
-
-    fn map_stroke_width(self, sw: f32) -> f32 {
-        (sw * self.scale_x.min(self.scale_y)).clamp(1e-3, 64.0)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct SvgStyleState {
-    fill: Option<lumen_css::ColorRgba>,
-    stroke: Option<lumen_css::ColorRgba>,
-    stroke_width: f32,
-    opacity: f32,
-}
-
-impl SvgStyleState {
-    fn root_default() -> Self {
-        Self {
-            fill: Some(lumen_css::ColorRgba::BLACK),
-            stroke: None,
-            stroke_width: 1.0,
-            opacity: 1.0,
-        }
-    }
-
-    fn fill_rgba(self) -> Option<[u8; 4]> {
-        self.fill.map(|c| apply_svg_opacity(c, self.opacity))
-    }
-
-    fn stroke_rgba(self) -> Option<[u8; 4]> {
-        self.stroke.map(|c| apply_svg_opacity(c, self.opacity))
-    }
-}
-
-fn apply_svg_opacity(c: lumen_css::ColorRgba, opacity: f32) -> [u8; 4] {
-    let eff_a = (f32::from(c.a) * opacity.clamp(0.0, 1.0))
-        .round()
-        .clamp(0.0, 255.0) as u8;
-    [c.r, c.g, c.b, eff_a]
-}
-
-fn parse_svg_paint_color(spec: &str) -> Option<Option<lumen_css::ColorRgba>> {
-    let trimmed = spec.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("inherit") {
-        return None;
-    }
-    if trimmed.eq_ignore_ascii_case("none") {
-        return Some(None);
-    }
-    if trimmed.eq_ignore_ascii_case("transparent") {
-        return Some(Some(lumen_css::ColorRgba::TRANSPARENT));
-    }
-    lumen_css::parse_css_color(trimmed).map(Some)
-}
-
-fn parse_svg_number(raw: &str) -> Option<f32> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let slice = if trimmed.len() >= 2
-        && trimmed.is_char_boundary(trimmed.len() - 2)
-        && trimmed[trimmed.len() - 2..].eq_ignore_ascii_case("px")
-    {
-        trimmed[..trimmed.len() - 2].trim()
-    } else {
-        trimmed
-    };
-    let val = slice.parse::<f32>().ok()?;
-    val.is_finite().then_some(val)
-}
-
-fn svg_prop(
-    doc: &Document,
-    node_id: NodeId,
-    prop: &str,
-    check_inline_style: bool,
-) -> Option<String> {
-    if check_inline_style {
-        if let Some(v) = doc.get_inline_style_property(node_id, prop) {
-            return Some(v);
-        }
-    }
-    doc.get_attribute(node_id, prop).map(str::to_owned)
-}
-
-fn resolve_svg_style(
-    doc: &Document,
-    node_id: NodeId,
-    parent: SvgStyleState,
-    check_inline_opacity: bool,
-) -> SvgStyleState {
-    let mut next = parent;
-    if let Some(fill_spec) = svg_prop(doc, node_id, "fill", true) {
-        if let Some(parsed) = parse_svg_paint_color(&fill_spec) {
-            next.fill = parsed;
-        }
-    }
-    if let Some(stroke_spec) = svg_prop(doc, node_id, "stroke", true) {
-        if let Some(parsed) = parse_svg_paint_color(&stroke_spec) {
-            next.stroke = parsed;
-        }
-    }
-    if let Some(sw_spec) = svg_prop(doc, node_id, "stroke-width", true) {
-        if let Some(sw) = parse_svg_number(&sw_spec) {
-            if sw >= 0.0 {
-                next.stroke_width = sw;
-            }
-        }
-    }
-    if let Some(op_spec) = svg_prop(doc, node_id, "opacity", check_inline_opacity) {
-        if let Some(op) = parse_svg_number(&op_spec) {
-            next.opacity = (next.opacity * op.clamp(0.0, 1.0)).clamp(0.0, 1.0);
-        }
-    }
-    next
-}
-
-fn step_svg_segment(ctx: &mut PaintCtx<'_>, seg_budget: &mut BudgetCounter) -> bool {
-    if let Err(violation) = seg_budget.step() {
-        if !ctx.svg_segments_logged {
-            ctx.svg_segments_logged = true;
-            let _ = lumen_error::record(
-                ErrorTier::Medium,
-                Subsystem::Layout,
-                violation.kind.as_str(),
-                violation.to_string(),
-            );
-        }
-        return false;
-    }
-    true
-}
-
-fn svg_attr_num(doc: &Document, node_id: NodeId, name: &str) -> Option<f32> {
-    doc.get_attribute(node_id, name).and_then(parse_svg_number)
-}
-
-fn is_non_rendered_svg_container(tag: &str) -> bool {
-    tag.eq_ignore_ascii_case("defs")
-        || tag.eq_ignore_ascii_case("title")
-        || tag.eq_ignore_ascii_case("desc")
-        || tag.eq_ignore_ascii_case("metadata")
-        || tag.eq_ignore_ascii_case("style")
-        || tag.eq_ignore_ascii_case("script")
-        || tag.eq_ignore_ascii_case("clippath")
-        || tag.eq_ignore_ascii_case("mask")
-        || tag.eq_ignore_ascii_case("lineargradient")
-        || tag.eq_ignore_ascii_case("radialgradient")
-        || tag.eq_ignore_ascii_case("pattern")
-}
-
-struct SvgNumberScanner<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> SvgNumberScanner<'a> {
-    fn new(src: &'a str) -> Self {
-        Self {
-            bytes: src.as_bytes(),
-            pos: 0,
-        }
-    }
-
-    fn skip_ws_commas(&mut self) {
-        while self.pos < self.bytes.len() {
-            let b = self.bytes[self.pos];
-            if b.is_ascii_whitespace() || b == b',' {
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn is_eof(&mut self) -> bool {
-        self.skip_ws_commas();
-        self.pos >= self.bytes.len()
-    }
-
-    fn take_cmd(&mut self) -> Option<u8> {
-        self.skip_ws_commas();
-        let &b = self.bytes.get(self.pos)?;
-        if b.is_ascii_alphabetic() {
-            self.pos += 1;
-            Some(b)
-        } else {
-            None
-        }
-    }
-
-    fn next_number(&mut self) -> Option<f32> {
-        self.skip_ws_commas();
-        let start = self.pos;
-        let &first = self.bytes.get(self.pos)?;
-        if first.is_ascii_alphabetic() {
-            return None;
-        }
-        if first == b'+' || first == b'-' {
-            self.pos += 1;
-        }
-        let mut saw_digit = false;
-        let mut saw_dot = false;
-        while let Some(&b) = self.bytes.get(self.pos) {
-            if b.is_ascii_digit() {
-                saw_digit = true;
-                self.pos += 1;
-            } else if b == b'.' && !saw_dot {
-                saw_dot = true;
-                self.pos += 1;
-            } else {
-                break;
-            }
-        }
-        if !saw_digit {
-            self.pos = start;
-            return None;
-        }
-        if let Some(&e) = self.bytes.get(self.pos) {
-            if e == b'e' || e == b'E' {
-                let exp_mark = self.pos;
-                self.pos += 1;
-                if let Some(&sign) = self.bytes.get(self.pos) {
-                    if sign == b'+' || sign == b'-' {
-                        self.pos += 1;
-                    }
-                }
-                let mut exp_digits = 0usize;
-                while let Some(&d) = self.bytes.get(self.pos) {
-                    if d.is_ascii_digit() {
-                        exp_digits += 1;
-                        self.pos += 1;
-                    } else {
-                        break;
-                    }
-                }
-                if exp_digits == 0 {
-                    self.pos = exp_mark;
-                }
-            }
-        }
-        let s = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
-        let val = s.parse::<f32>().ok()?;
-        if val.is_finite() {
-            Some(val)
-        } else {
-            self.pos = start;
-            None
-        }
-    }
-}
-
-fn finish_svg_path_paint(surface: &mut CanvasSurface, style: SvgStyleState, xf: SvgViewTransform) {
-    if let Some(fill) = style.fill_rgba() {
-        surface.fill_rgba = fill;
-        surface.fill_path();
-    }
-    if style.stroke_width > 0.0 {
-        if let Some(stroke) = style.stroke_rgba() {
-            surface.stroke_rgba = stroke;
-            surface.line_width = xf.map_stroke_width(style.stroke_width);
-            surface.stroke_path();
-        }
-    }
-}
-
-fn rasterize_svg_rect(
-    ctx: &mut PaintCtx<'_>,
-    node_id: NodeId,
-    style: SvgStyleState,
-    xf: SvgViewTransform,
-    seg_budget: &mut BudgetCounter,
-    surface: &mut CanvasSurface,
-) -> bool {
-    let doc = ctx.doc;
-    let x = svg_attr_num(doc, node_id, "x").unwrap_or(0.0);
-    let y = svg_attr_num(doc, node_id, "y").unwrap_or(0.0);
-    let w = svg_attr_num(doc, node_id, "width").unwrap_or(0.0);
-    let h = svg_attr_num(doc, node_id, "height").unwrap_or(0.0);
-    if w <= 0.0 || h <= 0.0 {
-        return true;
-    }
-    if !step_svg_segment(ctx, seg_budget) {
-        return false;
-    }
-    let rx = xf.map_x(x);
-    let ry = xf.map_y(y);
-    let rw = xf.map_w(w);
-    let rh = xf.map_h(h);
-    if let Some(fill) = style.fill_rgba() {
-        surface.fill_rgba = fill;
-        surface.fill_rect(rx, ry, rw, rh);
-    }
-    if style.stroke_width > 0.0 {
-        if let Some(stroke) = style.stroke_rgba() {
-            surface.stroke_rgba = stroke;
-            surface.line_width = xf.map_stroke_width(style.stroke_width);
-            surface.stroke_rect(rx, ry, rw, rh);
-        }
-    }
-    true
-}
-
-fn rasterize_svg_circle(
-    ctx: &mut PaintCtx<'_>,
-    node_id: NodeId,
-    style: SvgStyleState,
-    xf: SvgViewTransform,
-    seg_budget: &mut BudgetCounter,
-    surface: &mut CanvasSurface,
-) -> bool {
-    let doc = ctx.doc;
-    let cx = svg_attr_num(doc, node_id, "cx").unwrap_or(0.0);
-    let cy = svg_attr_num(doc, node_id, "cy").unwrap_or(0.0);
-    let r = svg_attr_num(doc, node_id, "r").unwrap_or(0.0);
-    if r <= 0.0 {
-        return true;
-    }
-    let mapped_r = xf.map_radius(r);
-    if mapped_r <= 0.0 {
-        return true;
-    }
-    if !step_svg_segment(ctx, seg_budget) {
-        return false;
-    }
-    surface.begin_path();
-    surface.arc(
-        xf.map_x(cx),
-        xf.map_y(cy),
-        mapped_r,
-        0.0,
-        std::f32::consts::TAU,
-    );
-    finish_svg_path_paint(surface, style, xf);
-    true
-}
-
-fn rasterize_svg_line(
-    ctx: &mut PaintCtx<'_>,
-    node_id: NodeId,
-    style: SvgStyleState,
-    xf: SvgViewTransform,
-    seg_budget: &mut BudgetCounter,
-    surface: &mut CanvasSurface,
-) -> bool {
-    let doc = ctx.doc;
-    let x1 = svg_attr_num(doc, node_id, "x1").unwrap_or(0.0);
-    let y1 = svg_attr_num(doc, node_id, "y1").unwrap_or(0.0);
-    let x2 = svg_attr_num(doc, node_id, "x2").unwrap_or(0.0);
-    let y2 = svg_attr_num(doc, node_id, "y2").unwrap_or(0.0);
-    if !step_svg_segment(ctx, seg_budget) {
-        return false;
-    }
-    if style.stroke_width > 0.0 {
-        if let Some(stroke) = style.stroke_rgba() {
-            surface.begin_path();
-            surface.move_to(xf.map_x(x1), xf.map_y(y1));
-            surface.line_to(xf.map_x(x2), xf.map_y(y2));
-            surface.stroke_rgba = stroke;
-            surface.line_width = xf.map_stroke_width(style.stroke_width);
-            surface.stroke_path();
-        }
-    }
-    true
-}
-
-fn rasterize_svg_poly(
-    ctx: &mut PaintCtx<'_>,
-    node_id: NodeId,
-    style: SvgStyleState,
-    xf: SvgViewTransform,
-    close: bool,
-    seg_budget: &mut BudgetCounter,
-    surface: &mut CanvasSurface,
-) -> bool {
-    let Some(raw_points) = ctx.doc.get_attribute(node_id, "points") else {
-        return true;
-    };
-    let mut scanner = SvgNumberScanner::new(raw_points);
-    let Some(first_x) = scanner.next_number() else {
-        return true;
-    };
-    let Some(first_y) = scanner.next_number() else {
-        return true;
-    };
-
-    surface.begin_path();
-    surface.move_to(xf.map_x(first_x), xf.map_y(first_y));
-    let mut count = 1usize;
-    let mut ok = true;
-    while let (Some(px), Some(py)) = (scanner.next_number(), scanner.next_number()) {
-        if !step_svg_segment(ctx, seg_budget) {
-            ok = false;
-            break;
-        }
-        surface.line_to(xf.map_x(px), xf.map_y(py));
-        count += 1;
-    }
-    if ok && close && count >= 2 {
-        if step_svg_segment(ctx, seg_budget) {
-            surface.line_to(xf.map_x(first_x), xf.map_y(first_y));
-        } else {
-            ok = false;
-        }
-    }
-    finish_svg_path_paint(surface, style, xf);
-    ok
-}
-
-fn rasterize_svg_path(
-    ctx: &mut PaintCtx<'_>,
-    node_id: NodeId,
-    style: SvgStyleState,
-    xf: SvgViewTransform,
-    seg_budget: &mut BudgetCounter,
-    surface: &mut CanvasSurface,
-) -> bool {
-    let Some(d_attr) = ctx.doc.get_attribute(node_id, "d") else {
-        return true;
-    };
-    let mut scanner = SvgNumberScanner::new(d_attr);
-    surface.begin_path();
-
-    let mut cur_x = 0.0_f32;
-    let mut cur_y = 0.0_f32;
-    let mut start_x = 0.0_f32;
-    let mut start_y = 0.0_f32;
-    let mut has_subpath = false;
-    let mut pending_moveto = false;
-    let mut active_cmd: Option<u8> = None;
-    let mut ok = true;
-
-    while !scanner.is_eof() {
-        if let Some(cmd) = scanner.take_cmd() {
-            if cmd == b'Z' || cmd == b'z' {
-                if !step_svg_segment(ctx, seg_budget) {
-                    ok = false;
-                    break;
-                }
-                pending_moveto = false;
-                if has_subpath {
-                    surface.line_to(xf.map_x(start_x), xf.map_y(start_y));
-                    cur_x = start_x;
-                    cur_y = start_y;
-                }
-                active_cmd = None;
-                continue;
-            }
-            active_cmd = Some(cmd);
-        }
-
-        let Some(cmd) = active_cmd else {
-            break;
-        };
-
-        match cmd {
-            b'M' | b'm' => {
-                let (Some(x), Some(y)) = (scanner.next_number(), scanner.next_number()) else {
-                    break;
-                };
-                if pending_moveto && !step_svg_segment(ctx, seg_budget) {
-                    ok = false;
-                    break;
-                }
-                let (nx, ny) = if cmd == b'm' {
-                    (cur_x + x, cur_y + y)
-                } else {
-                    (x, y)
-                };
-                surface.move_to(xf.map_x(nx), xf.map_y(ny));
-                cur_x = nx;
-                cur_y = ny;
-                start_x = nx;
-                start_y = ny;
-                has_subpath = true;
-                pending_moveto = true;
-                active_cmd = Some(if cmd == b'm' { b'l' } else { b'L' });
-            }
-            b'L' | b'l' => {
-                let (Some(x), Some(y)) = (scanner.next_number(), scanner.next_number()) else {
-                    break;
-                };
-                if !step_svg_segment(ctx, seg_budget) {
-                    ok = false;
-                    break;
-                }
-                pending_moveto = false;
-                if !has_subpath {
-                    surface.move_to(xf.map_x(cur_x), xf.map_y(cur_y));
-                    start_x = cur_x;
-                    start_y = cur_y;
-                    has_subpath = true;
-                }
-                let (nx, ny) = if cmd == b'l' {
-                    (cur_x + x, cur_y + y)
-                } else {
-                    (x, y)
-                };
-                surface.line_to(xf.map_x(nx), xf.map_y(ny));
-                cur_x = nx;
-                cur_y = ny;
-            }
-            b'H' | b'h' => {
-                let Some(x) = scanner.next_number() else {
-                    break;
-                };
-                if !step_svg_segment(ctx, seg_budget) {
-                    ok = false;
-                    break;
-                }
-                pending_moveto = false;
-                if !has_subpath {
-                    surface.move_to(xf.map_x(cur_x), xf.map_y(cur_y));
-                    start_x = cur_x;
-                    start_y = cur_y;
-                    has_subpath = true;
-                }
-                let nx = if cmd == b'h' { cur_x + x } else { x };
-                surface.line_to(xf.map_x(nx), xf.map_y(cur_y));
-                cur_x = nx;
-            }
-            b'V' | b'v' => {
-                let Some(y) = scanner.next_number() else {
-                    break;
-                };
-                if !step_svg_segment(ctx, seg_budget) {
-                    ok = false;
-                    break;
-                }
-                pending_moveto = false;
-                if !has_subpath {
-                    surface.move_to(xf.map_x(cur_x), xf.map_y(cur_y));
-                    start_x = cur_x;
-                    start_y = cur_y;
-                    has_subpath = true;
-                }
-                let ny = if cmd == b'v' { cur_y + y } else { y };
-                surface.line_to(xf.map_x(cur_x), xf.map_y(ny));
-                cur_y = ny;
-            }
-            b'C' | b'c' | b'S' | b's' | b'Q' | b'q' | b'T' | b't' | b'A' | b'a' => {
-                let skip_count = match cmd {
-                    b'C' | b'c' => 4,
-                    b'S' | b's' | b'Q' | b'q' => 2,
-                    b'A' | b'a' => 5,
-                    _ => 0,
-                };
-                let mut valid = true;
-                for _ in 0..skip_count {
-                    if scanner.next_number().is_none() {
-                        valid = false;
-                        break;
-                    }
-                }
-                if !valid {
-                    break;
-                }
-                let (Some(x), Some(y)) = (scanner.next_number(), scanner.next_number()) else {
-                    break;
-                };
-                if !step_svg_segment(ctx, seg_budget) {
-                    ok = false;
-                    break;
-                }
-                pending_moveto = false;
-                if !has_subpath {
-                    surface.move_to(xf.map_x(cur_x), xf.map_y(cur_y));
-                    start_x = cur_x;
-                    start_y = cur_y;
-                    has_subpath = true;
-                }
-                let is_rel = cmd.is_ascii_lowercase();
-                let (nx, ny) = if is_rel {
-                    (cur_x + x, cur_y + y)
-                } else {
-                    (x, y)
-                };
-                surface.line_to(xf.map_x(nx), xf.map_y(ny));
-                cur_x = nx;
-                cur_y = ny;
-            }
-            _ => break,
-        }
-    }
-
-    finish_svg_path_paint(surface, style, xf);
-    ok
-}
-
 /// Rasterizes an `<svg>` element from `doc` into a bounded [`LayoutImage`] at its intrinsic
 /// dimensions. Returns `None` if dimensions exceed `limits`.
 pub(crate) fn rasterize_svg_document(
@@ -2022,110 +1398,25 @@ pub(crate) fn rasterize_svg_document(
     svg_id: NodeId,
     limits: &ResourceLimits,
 ) -> Option<LayoutImage> {
-    let (w, h) = svg_intrinsic_dimensions(doc, svg_id);
-    let tree = InternalTree::default();
-    let fonts = FontRegistry::new(Font::builtin_test_font());
-    let images = HashMap::new();
-    let mut ctx = PaintCtx {
-        doc,
-        tree: &tree,
-        fonts: &fonts,
-        images: &images,
-        canvas_bg: Color::rgba(0, 0, 0, 0),
-        vp_w: w as f32,
-        vp_h: h as f32,
-        limits,
-        svg_elements_seen: 0,
-        svg_elements_logged: false,
-        svg_segments_logged: false,
-        shadow_blur_logged: false,
-    };
-    let surface = rasterize_svg_into_surface(&mut ctx, svg_id, w, h)?;
+    let (width, height) = svg_intrinsic_dimensions(doc, svg_id);
+    validate_raster_buffer(limits, width, height)?;
+    // The file's own `<style>`; a sheet over the limits is recorded and left out.
+    let sheets: Vec<lumen_css::Stylesheet> = doc
+        .collect_style_texts()
+        .iter()
+        .filter_map(|text| lumen_css::parse_stylesheet(text, limits).ok())
+        .collect();
+    let styles = lumen_css::compute_styles(doc, &sheets, limits).unwrap_or_default();
+    let (rgba_pixels, exceeded) =
+        crate::svg::rasterize(doc, &styles, svg_id, (width, height), limits);
+    if let Some(violation) = exceeded {
+        crate::svg::record_exceeded(&violation);
+    }
     Some(LayoutImage {
-        width: surface.width,
-        height: surface.height,
-        rgba_pixels: surface.rgba_pixels,
+        width,
+        height,
+        rgba_pixels,
     })
-}
-
-fn rasterize_svg_into_surface(
-    ctx: &mut PaintCtx<'_>,
-    svg_id: NodeId,
-    w: u32,
-    h: u32,
-) -> Option<CanvasSurface> {
-    let doc = ctx.doc;
-    let byte_len = validate_raster_buffer(ctx.limits, w, h)?;
-    let mut surface = CanvasSurface::new(w, h, byte_len);
-
-    let xf = match parse_svg_viewbox(doc, svg_id) {
-        Some((vx, vy, vw, vh)) if vw > 0.0 && vh > 0.0 => SvgViewTransform {
-            vb_x: vx,
-            vb_y: vy,
-            scale_x: w as f32 / vw,
-            scale_y: h as f32 / vh,
-        },
-        _ => SvgViewTransform {
-            vb_x: 0.0,
-            vb_y: 0.0,
-            scale_x: 1.0,
-            scale_y: 1.0,
-        },
-    };
-
-    let root_style = resolve_svg_style(doc, svg_id, SvgStyleState::root_default(), false);
-    let mut seg_budget =
-        BudgetCounter::new(LimitKind::SvgPathSegments, ctx.limits.max_svg_path_segments);
-    let mut stack: Vec<(NodeId, SvgStyleState)> = Vec::new();
-    for child in doc.children(svg_id).into_iter().rev() {
-        stack.push((child, root_style));
-    }
-
-    let max_visits = doc.node_count();
-    let mut visited = 0usize;
-    while let Some((node_id, parent_style)) = stack.pop() {
-        if visited >= max_visits {
-            break;
-        }
-        visited += 1;
-        let Some(tag) = doc.tag_name(node_id) else {
-            continue;
-        };
-        if is_non_rendered_svg_container(tag) {
-            continue;
-        }
-        let style = resolve_svg_style(doc, node_id, parent_style, true);
-        let keep_going = if tag.eq_ignore_ascii_case("rect") {
-            rasterize_svg_rect(ctx, node_id, style, xf, &mut seg_budget, &mut surface)
-        } else if tag.eq_ignore_ascii_case("circle") {
-            rasterize_svg_circle(ctx, node_id, style, xf, &mut seg_budget, &mut surface)
-        } else if tag.eq_ignore_ascii_case("line") {
-            rasterize_svg_line(ctx, node_id, style, xf, &mut seg_budget, &mut surface)
-        } else if tag.eq_ignore_ascii_case("polyline") {
-            rasterize_svg_poly(
-                ctx,
-                node_id,
-                style,
-                xf,
-                false,
-                &mut seg_budget,
-                &mut surface,
-            )
-        } else if tag.eq_ignore_ascii_case("polygon") {
-            rasterize_svg_poly(ctx, node_id, style, xf, true, &mut seg_budget, &mut surface)
-        } else if tag.eq_ignore_ascii_case("path") {
-            rasterize_svg_path(ctx, node_id, style, xf, &mut seg_budget, &mut surface)
-        } else {
-            for child in doc.children(node_id).into_iter().rev() {
-                stack.push((child, style));
-            }
-            true
-        };
-        if !keep_going {
-            break;
-        }
-    }
-    Some(surface)
 }
 
 fn emit_inline_svg_item(
@@ -2168,9 +1459,14 @@ fn emit_inline_svg_item(
         intr_h
     };
 
-    let Some(surface) = rasterize_svg_into_surface(ctx, svg_id, w, h) else {
+    if validate_raster_buffer(ctx.limits, w, h).is_none() {
         return Ok(());
-    };
+    }
+    let (pixels, exceeded) = crate::svg::rasterize(ctx.doc, ctx.styles, svg_id, (w, h), ctx.limits);
+    if let Some(violation) = exceeded.filter(|_| !ctx.svg_segments_logged) {
+        ctx.svg_segments_logged = true;
+        crate::svg::record_exceeded(&violation);
+    }
 
     emit_object_fit_image(
         ctx,
@@ -2179,9 +1475,9 @@ fn emit_inline_svg_item(
         needs_clip,
         scroll_x,
         scroll_y,
-        surface.width,
-        surface.height,
-        &surface.rgba_pixels,
+        w,
+        h,
+        &pixels,
         list,
     )
 }

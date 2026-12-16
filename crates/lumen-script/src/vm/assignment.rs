@@ -46,12 +46,12 @@ impl ScriptContext {
         let (object, location) =
             self.eval_method_receiver(doc, object, fuel, depth, event.as_deref_mut())?;
         let key = match target {
-            AssignTarget::Index { index, .. } => {
-                ReceiverKey::Indexed(match self.eval_expr(doc, index, fuel, depth, event)? {
+            AssignTarget::Index { index, .. } => ReceiverKey::Indexed(
+                match self.eval_property_key(doc, index, fuel, depth, event)? {
                     number @ ScriptValue::Number(_) => number,
                     other => ScriptValue::String(other.to_js_string()),
-                })
-            }
+                },
+            ),
             AssignTarget::Member { property, .. } => ReceiverKey::Named(property),
             _ => ReceiverKey::Named(""),
         };
@@ -280,7 +280,7 @@ impl ScriptContext {
         let key = match target {
             Expr::Member { property, .. } => property.clone(),
             Expr::Index { index, .. } => self
-                .eval_expr(doc, index, fuel, call_depth, event_state.as_deref_mut())?
+                .eval_property_key(doc, index, fuel, call_depth, event_state.as_deref_mut())?
                 .to_js_string(),
             _ => String::new(),
         };

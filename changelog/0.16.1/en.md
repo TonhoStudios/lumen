@@ -50,6 +50,12 @@
 - CSS nesting, `:has()`, `:is()`, `:where()`, cascade layers with their order, logical properties, `display: contents` and `display: inline-flex`.
 - Regular expressions know more Unicode properties (`\p{...}`): `Default_Ignorable_Code_Point`, `Pattern_Syntax`, `Currency_Symbol`, `Dash`, `Emoji_Component`, `Hex_Digit` and others, and 18 more scripts.
 - SVG elements have their own interfaces (`SVGCircleElement`, `SVGUseElement` and others), and their `tagName` keeps its spelling, as in `svg`.
+- SVG images and inline `<svg>` draw groups, transforms, nested `svg`, `<use>` and `<symbol>`, linear and radial gradients, `clipPath`, strokes, `viewBox` and `preserveAspectRatio`, and follow CSS such as `fill` and `stroke`.
+- CSS grid places items by line, by line name and by area (`grid-area`, `grid-template-areas`, `grid-column: content`, `1 / -1`), with `grid-auto-flow`, `grid-auto-rows`, `grid-auto-columns`, and the `grid-template` and `grid` shorthands.
+- Grid tracks take `minmax()`, `min-content`, `max-content`, `repeat(auto-fill, ...)` and `repeat(auto-fit, ...)`. `fit-content()` is accepted and sized like `auto`.
+- `align-self`, `justify-self`, `justify-items`, `align-content`, `place-items`, `place-self`, `place-content`, `order` and `space-evenly` work in flex and grid containers.
+- `calc()` can add percentages and lengths, as in `calc(100% - 20px)`, in sizes, margins, positions, grid tracks, `translate()`, `font-size` and `line-height`. Before, such declarations were dropped.
+- `appearance: none` removes the look of checkboxes and radio buttons.
 
 ## Improvements
 
@@ -84,6 +90,9 @@
 - Web fonts are chosen by family, weight, style and `unicode-range`.
 - Syntax errors in modules name the module's address.
 - New environment variables help to find out why a page fails: `LUMEN_DUMP_SCRIPTS`, `LUMEN_TRACE_ERRORS`, `LUMEN_EVAL` and `LUMEN_SCRIPT_OVERRIDES`. Dumps contain page content and are written only on request.
+- Buttons are laid out as boxes with their own content (icons, several lines, flex), and controls take their look from style sheets, so a page can change all of it.
+- Nested flex and grid containers are measured once instead of again at every level, which keeps deeply nested pages within the layout budget.
+- `LUMEN_TRACE` also shows how long layout and painting take.
 
 ## Fixes
 
@@ -205,3 +214,15 @@
 - Scripts run in the standard order (classic, then `defer` and modules, then `async`), and `nomodule` scripts are skipped.
 - `Date` methods such as `toISOString` and `setHours` can be read as values, and `Math` has all its constants.
 - `document.getRootNode`, and `append`, `prepend`, `replaceChildren` and `getElementById` on fragments and shadow roots work, as do `before`, `after` and `replaceWith` on text nodes.
+- Grid columns and rows are not smaller than their content, `auto` columns shrink before they overflow, and rows share the height of the grid, so `place-items: center` centers in a grid with a height.
+- A block inside a link no longer makes its column as wide as its text on one line. The columns of CNN and The New York Times overlapped because of this.
+- An image sized by a percentage does not widen its container, and a block among inline elements takes the whole line.
+- `<use/>`, `<stop/>`, `<g/>` and other SVG and MathML elements written with `/>` close themselves. What followed them used to be nested in them.
+- `<?...>` in HTML is read as a comment.
+- The `background` shorthand accepts positions, sizes, `url()` and several layers. Before, one part Lumen does not draw made it drop the color too.
+- `data:` URLs of fonts are not held to the URL size limit, and web pages are decoded with the encoding they declare.
+- `document` no longer has methods only elements have, such as `getAttribute` and `closest`, which made scripts take it for an element.
+- Style sheets work in documents made by `createHTMLDocument`, and CSS rules are instances of `CSSStyleRule`, `CSSMediaRule` and the others.
+- Objects and functions given to the DOM are converted with their own `toString`, as are object keys. Custom elements keep the `value` a page sets.
+- Objects read twice are the same object (`document.body.style === document.body.style`), node lists are not arrays, and `RegExp(re)` returns `re`.
+- `document.open`, `write` and `close`, the `contentWindow` of frames, callable proxies, and `super` in object literals behave as in browsers.

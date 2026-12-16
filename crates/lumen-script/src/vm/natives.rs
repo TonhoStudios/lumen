@@ -10,6 +10,18 @@ impl ScriptContext {
             .map(ScriptValue::Function)
     }
 
+    /// The method of `Array.prototype` that `array` has: only some of them for a `NodeList`, an
+    /// `HTMLCollection` or `arguments`, which look like arrays but are not.
+    pub(super) fn array_native_method(&self, array: &JsArray, name: &str) -> Option<ScriptValue> {
+        let has = match array.kind() {
+            ArrayKind::Array => true,
+            _ if matches!(name, "toString" | "toLocaleString") => true,
+            ArrayKind::NodeList => matches!(name, "forEach" | "keys" | "values" | "entries"),
+            _ => false,
+        };
+        has.then(|| self.native_array_method(name)).flatten()
+    }
+
     /// A `Map` (`set: false`) or `Set` (`set: true`) method as a function value.
     pub(crate) fn collection_method(&self, name: &str, set: bool) -> Option<ScriptValue> {
         let member = if set {
@@ -118,6 +130,9 @@ impl ScriptContext {
     /// Resolves a document-level method as a function value (`Document.prototype.x`).
     pub(crate) fn native_document_method(&self, name: &str) -> Option<ScriptValue> {
         if !crate::dom_api::DOCUMENT_PROTOTYPE_METHODS.contains(&name) {
+            if is_only_of_elements(name) {
+                return None;
+            }
             return self.native_element_method(name);
         }
         self.dom_methods
@@ -192,3 +207,28 @@ pub(super) const THIS_METHODS: &[&str] = &[
 pub(super) const COLLECTION_METHODS: [&str; 10] = [
     "get", "set", "has", "delete", "clear", "forEach", "keys", "values", "entries", "add",
 ];
+
+/// Whether documents lack the element method `name`, which pages test for to tell them apart.
+fn is_only_of_elements(name: &str) -> bool {
+    name.contains("Attribute")
+        || name.starts_with("insertAdjacent")
+        || name.starts_with("scroll")
+        || name.ends_with("PointerCapture")
+        || matches!(
+            name,
+            "after"
+                | "animate"
+                | "attachShadow"
+                | "before"
+                | "blur"
+                | "click"
+                | "closest"
+                | "focus"
+                | "getBoundingClientRect"
+                | "getClientRects"
+                | "matches"
+                | "remove"
+                | "replaceWith"
+                | "requestFullscreen"
+        )
+}

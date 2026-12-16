@@ -433,6 +433,22 @@ impl ScriptContext {
             if method == "toString" {
                 return Ok((ScriptValue::String("/(?:)/".to_string()), None));
             }
+            let generic = (method == "@@split" && regexp.is_object())
+                .then(|| self.function_property(self.host_fns.regexp, "__lib_split"))
+                .flatten()
+                .cloned();
+            if let Some(ScriptValue::Function(split)) = generic {
+                let parts = self.call_user_fn_with_this(
+                    doc,
+                    split,
+                    args,
+                    Some(regexp),
+                    fuel,
+                    depth,
+                    event,
+                )?;
+                return Ok((parts, None));
+            }
             return Err(EvalAbort::Lumen(record(
                 ErrorTier::Medium,
                 Subsystem::Script,
@@ -595,7 +611,7 @@ impl ScriptContext {
             }
         }
         self.charge_array_bytes(&items)?;
-        Ok(self.iterator_over(items))
+        Ok(self.iterator_over(items, "regexp_string_iterator"))
     }
 
     fn regexp_split(

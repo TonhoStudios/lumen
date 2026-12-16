@@ -15,6 +15,9 @@ use super::{
 };
 use crate::array::JsArray;
 
+/// What the error of a definition that an object refuses says.
+const NOT_ACCEPTED: &str = "the object does not accept it";
+
 /// The methods `Reflect` offers.
 pub(super) const REFLECT_METHODS: [&str; 13] = [
     "apply",
@@ -53,11 +56,37 @@ impl ScriptContext {
         mut event_state: Option<&mut EventRuntimeState>,
     ) -> Result<ScriptValue, EvalAbort> {
         let target = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+        let mut args = args;
+        if matches!(
+            name,
+            "get"
+                | "set"
+                | "has"
+                | "defineProperty"
+                | "deleteProperty"
+                | "getOwnPropertyDescriptor"
+        ) {
+            if let Some(key) = args.get_mut(1) {
+                let held = std::mem::replace(key, ScriptValue::Undefined);
+                *key = self.property_key(doc, held, fuel, depth, event_state.as_deref_mut())?;
+            }
+        }
         let key = || {
             args.get(1)
                 .map(ScriptValue::to_js_string)
                 .unwrap_or_default()
         };
+        let list_at = match name {
+            "construct" => 1,
+            "apply" => 2,
+            _ => 0,
+        };
+        if list_at > 0 && !args.get(list_at).is_some_and(ScriptValue::is_object) {
+            return Err(type_error(format!(
+                "Reflect.{name}: the arguments list must be an object {}",
+                self.describe_origin()
+            )));
+        }
         match name {
             "construct" => {
                 let ScriptValue::Function(fn_id) = target else {
@@ -157,8 +186,18 @@ impl ScriptContext {
                 .map(ScriptValue::Bool),
             "set" => {
                 let value = args.get(2).cloned().unwrap_or(ScriptValue::Undefined);
+                // Another receiver gets the property. A proxy stands for its target, which is
+                // what a `set` trap that passes its receiver on means.
+                let holder = match args.get(3) {
+                    Some(receiver @ (ScriptValue::ObjectRef(_) | ScriptValue::Object(_)))
+                        if self.proxy_id(receiver).is_none() =>
+                    {
+                        receiver.clone()
+                    }
+                    _ => target,
+                };
                 let written =
-                    self.write_property(doc, &target, &key(), value, fuel, depth, event_state)?;
+                    self.write_property(doc, &holder, &key(), value, fuel, depth, event_state)?;
                 Ok(ScriptValue::Bool(!matches!(written, Written::Refused)))
             }
             "deleteProperty" => {
@@ -175,7 +214,16 @@ impl ScriptContext {
             "getPrototypeOf" | "getOwnPropertyDescriptor" => {
                 self.object_static(doc, name, args, fuel, depth, event_state)
             }
-            "setPrototypeOf" | "defineProperty" | "preventExtensions" => {
+            "defineProperty" => {
+                match self.object_static(doc, name, args, fuel, depth, event_state) {
+                    Ok(_) => Ok(ScriptValue::Bool(true)),
+                    Err(EvalAbort::Lumen(err)) if err.message.contains(NOT_ACCEPTED) => {
+                        Ok(ScriptValue::Bool(false))
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            "setPrototypeOf" | "preventExtensions" => {
                 self.object_static(doc, name, args, fuel, depth, event_state)?;
                 Ok(ScriptValue::Bool(true))
             }

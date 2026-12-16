@@ -14,7 +14,11 @@ mod binary;
 #[cfg(test)]
 mod binary_tests;
 mod computed_style;
+#[cfg(test)]
+mod conformance_tests;
 mod date;
+#[cfg(test)]
+mod document_tests;
 mod dom_api;
 #[cfg(test)]
 mod gc_tests;

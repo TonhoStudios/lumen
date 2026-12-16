@@ -4,12 +4,14 @@
 
 pub mod cascade;
 mod element_styles;
+mod grid;
 mod hints;
 mod layers;
 pub mod media;
 pub mod parser;
 mod rule_index;
 pub mod selectors;
+mod svg_properties;
 pub mod types;
 pub mod ua;
 
@@ -28,13 +30,16 @@ pub use selectors::{
     Combinator, CompoundSelector, InteractionState, Nth, PseudoClass, PseudoElement, Selector,
     SelectorPart, SelectorTarget,
 };
+pub use svg_properties::SvgProperties;
 pub use types::{
     AlignItems, AnimationDirection, AnimationIterationCount, AutoEdges, BoxShadowSpec, BoxSizing,
     Clear, ColorRgba, ComputedStyle, CornerRadii, CssAnimationSpec, CssTransform2D,
     CssTransitionSpec, Declaration, Dimension, Display, Edges, FlexDirection, FlexWrap, Float,
-    FontFaceRule, GradientStop, GridTrackSize, JustifyContent, KeyframeStop, KeyframesRule,
-    LinearGradient, MediaContext, ObjectFit, Overflow, Position, RadialGradient, Rule, Specificity,
-    Stylesheet, TextAlign, TextShadowSpec, TextTransform, Visibility, WhiteSpace,
+    FontFaceRule, GradientStop, GridArea, GridAreas, GridAutoFlow, GridAutoRepeat, GridLine,
+    GridLineNames, GridNamedLines, GridPlacement, GridTrack, GridTrackSize, JustifyContent,
+    KeyframeStop, KeyframesRule, LinearGradient, MediaContext, ObjectFit, Overflow, Position,
+    RadialGradient, Rule, Specificity, Stylesheet, TextAlign, TextShadowSpec, TextTransform,
+    Visibility, WhiteSpace,
 };
 pub use ua::{default_ua_stylesheet, DEFAULT_UA_CSS};
 

@@ -99,15 +99,14 @@ fn decode_bytes(bytes: &[u8], encoding: &str) -> (String, bool) {
             (text, true)
         }
         "utf-16le" | "utf-16be" => {
-            let units = bytes.chunks_exact(2).map(|pair| {
-                let pair = [pair[0], pair[1]];
+            let units = bytes.as_chunks::<2>().0.iter().map(|&pair| {
                 if encoding == "utf-16le" {
                     u16::from_le_bytes(pair)
                 } else {
                     u16::from_be_bytes(pair)
                 }
             });
-            let mut valid = bytes.len() % 2 == 0;
+            let mut valid = bytes.len().is_multiple_of(2);
             let text = char::decode_utf16(units)
                 .map(|unit| {
                     unit.unwrap_or_else(|_| {

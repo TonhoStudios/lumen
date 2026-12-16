@@ -196,14 +196,39 @@ button {
     display: inline-block;
     padding: 4px 10px;
     border: 1px solid #64748b;
+    border-radius: 4px;
     background-color: #e2e8f0;
     color: #0f172a;
+    text-align: center;
 }
 
 input {
     display: inline-block;
     padding: 3px 6px;
     border: 1px solid #94a3b8;
+    background-color: #ffffff;
+    color: #0f172a;
+}
+
+input[type="submit"], input[type="button"], input[type="reset"] {
+    padding: 4px 10px;
+    border: 1px solid #64748b;
+    border-radius: 4px;
+    background-color: #e2e8f0;
+}
+
+input[type="checkbox"], input[type="radio"] {
+    box-sizing: border-box;
+    padding: 0;
+    border: 0;
+    background: none;
+}
+
+select {
+    display: inline-block;
+    padding: 2px 6px;
+    border: 1px solid #64748b;
+    border-radius: 3px;
     background-color: #ffffff;
     color: #0f172a;
 }

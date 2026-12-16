@@ -77,3 +77,60 @@ impl ElementStyles {
         Ok(self.computed.get(&node).map(|(style, _)| style))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cascade::compute_styles;
+    use crate::parser::parse_stylesheet;
+
+    #[test]
+    fn single_styles_equal_those_of_the_whole_cascade() {
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = Document::new(limits);
+        let html = doc.create_element("html", &[]).unwrap();
+        let body = doc.create_element("body", &[("class", "dark")]).unwrap();
+        let list = doc
+            .create_element("ul", &[("style", "font-size: 1.5em")])
+            .unwrap();
+        let item = doc.create_element("li", &[("id", "item")]).unwrap();
+        let link = doc.create_element("a", &[("href", "/")]).unwrap();
+        for (parent, child) in [
+            (doc.root(), html),
+            (html, body),
+            (body, list),
+            (list, item),
+            (item, link),
+        ] {
+            doc.append_child(parent, child).unwrap();
+        }
+        let sheets = [
+            "html { font-size: 20px; --gap: 3px } .dark { color: #eee; line-height: 1.5 }",
+            "#item { padding: var(--gap); width: 2rem } li { padding: 9px } a { color: inherit !important }",
+        ]
+        .map(|css| parse_stylesheet(css, &limits).unwrap());
+
+        let whole = compute_styles(&doc, &sheets, &limits).unwrap();
+        let mut single = ElementStyles::new(&sheets, &limits);
+        for node in [link, html, item, body, list] {
+            let style = single.style(&doc, &sheets, node, &limits).unwrap();
+            assert_eq!(
+                style,
+                whole.get(node.0 as usize),
+                "{:?}",
+                doc.tag_name(node)
+            );
+        }
+        assert_eq!(
+            single.style(&doc, &sheets, doc.root(), &limits).unwrap(),
+            None
+        );
+
+        // A changed document needs the styles computed again.
+        doc.set_attribute(body, "class", "").unwrap();
+        single.clear();
+        let whole = compute_styles(&doc, &sheets, &limits).unwrap();
+        let style = single.style(&doc, &sheets, link, &limits).unwrap();
+        assert_eq!(style, whole.get(link.0 as usize));
+    }
+}

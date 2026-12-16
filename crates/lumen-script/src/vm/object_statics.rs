@@ -82,10 +82,20 @@ impl ScriptContext {
         mut event_state: Option<&mut EventRuntimeState>,
     ) -> Result<(ScriptValue, Option<ScriptValue>), EvalAbort> {
         let first = args.first().cloned().unwrap_or(ScriptValue::Undefined);
-        let key = args
-            .get(1)
-            .map(ScriptValue::to_js_string)
-            .unwrap_or_default();
+        let key = match args.get(1) {
+            Some(key)
+                if matches!(
+                    method,
+                    "defineProperty" | "getOwnPropertyDescriptor" | "hasOwn"
+                ) =>
+            {
+                let key = key.clone();
+                self.property_key(doc, key, fuel, call_depth, event_state.as_deref_mut())?
+                    .to_js_string()
+            }
+            Some(key) => key.to_js_string(),
+            None => String::new(),
+        };
         let value = match method {
             "keys" | "values" | "entries" => {
                 if matches!(first, ScriptValue::Undefined | ScriptValue::Null) {
@@ -285,11 +295,17 @@ impl ScriptContext {
             let descriptor = self.describe_property(doc, object, key, fuel, depth, event)?;
             return Ok(!matches!(descriptor, ScriptValue::Undefined));
         }
-        if self.own_value(object, key).is_some() {
+        if crate::object::is_hidden_key(key) {
+            return Ok(false);
+        }
+        if self.own_value(object, key).is_some() || self.has_native_own(object, key) {
             return Ok(true);
         }
         Ok(match object {
-            ScriptValue::Function(_) => matches!(key, "prototype" | "name" | "length"),
+            ScriptValue::Function(id) => self
+                .function_getters
+                .get(id)
+                .is_some_and(|getters| getters.contains_key(key)),
             ScriptValue::Object(pairs) if host_object_tag(pairs) == Some("fn_prototype") => {
                 host_usize_field(pairs, "__lumen_fn_id")
                     .is_some_and(|id| self.prototype_has_own(id, key))
@@ -307,6 +323,44 @@ impl ScriptContext {
             }
             _ => false,
         })
+    }
+
+    /// `hasOwnProperty`, or `propertyIsEnumerable` when `method` says so, on any receiver.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn own_property_test(
+        &mut self,
+        doc: &mut Document,
+        object: &ScriptValue,
+        method: &str,
+        args: &[ScriptValue],
+        fuel: &mut BudgetCounter,
+        depth: usize,
+        mut event: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        let key = match args.first() {
+            Some(ScriptValue::String(key)) => key.clone(),
+            Some(value) => self.to_text(doc, value.clone(), fuel, depth, event.as_deref_mut())?,
+            None => "undefined".to_owned(),
+        };
+        if !self.owns_property(doc, object, &key, fuel, depth, event.as_deref_mut())? {
+            return Ok(ScriptValue::Bool(false));
+        }
+        if method != "propertyIsEnumerable" {
+            return Ok(ScriptValue::Bool(true));
+        }
+        if let ScriptValue::ObjectRef(id) = object {
+            if self.own_value(object, &key).is_some() && !self.is_regexp(object) {
+                return Ok(ScriptValue::Bool(!self.is_non_enumerable(*id, &key)));
+            }
+        }
+        let descriptor = self.describe_property(doc, object, &key, fuel, depth, event)?;
+        let enumerable = match &descriptor {
+            ScriptValue::Undefined => self.is_enumerable_own(object, &key),
+            _ => self
+                .get_member_value(doc, &descriptor, "enumerable")?
+                .is_truthy(),
+        };
+        Ok(ScriptValue::Bool(enumerable))
     }
 
     /// `Object.create(proto)`.

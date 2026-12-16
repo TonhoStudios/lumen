@@ -331,19 +331,8 @@ impl ScriptContext {
                             event_state,
                         )
                         .map(|(value, _)| value),
-                    HostBuiltin::ThisMethod(name) => self
-                        .call_method(
-                            doc,
-                            this_val.unwrap_or(ScriptValue::Undefined),
-                            name,
-                            args,
-                            fuel,
-                            next_depth,
-                            event_state,
-                        )
-                        .map(|(value, _)| value),
                     HostBuiltin::PromiseStaticMethod(name) => self
-                        .call_method(
+                        .call_builtin_method(
                             doc,
                             ScriptValue::Function(self.host_fns.promise),
                             name,
@@ -353,7 +342,7 @@ impl ScriptContext {
                             event_state,
                         )
                         .map(|(value, _)| value),
-                    HostBuiltin::CollectionMethod(name) => {
+                    HostBuiltin::ThisMethod(name) | HostBuiltin::CollectionMethod(name) => {
                         let receiver = this_val.unwrap_or(ScriptValue::Undefined);
                         self.calling_native = matches!(receiver, ScriptValue::Object(_));
                         let result = self.call_method(
@@ -369,7 +358,7 @@ impl ScriptContext {
                         result.map(|(value, _)| value)
                     }
                     HostBuiltin::StringStaticMethod(name) => self
-                        .call_method(
+                        .call_builtin_method(
                             doc,
                             ScriptValue::Function(self.host_fns.string),
                             name,
@@ -476,17 +465,26 @@ impl ScriptContext {
                             event_state,
                         )
                         .map(|(value, _)| value),
-                    HostBuiltin::ArrayStaticMethod(name) => self
-                        .call_builtin_method(
+                    HostBuiltin::ArrayStaticMethod(name) => {
+                        let (made, _) = self.call_builtin_method(
                             doc,
                             ScriptValue::Function(self.host_fns.array),
                             name,
                             args,
                             fuel,
                             next_depth,
-                            event_state,
-                        )
-                        .map(|(value, _)| value),
+                            event_state.as_deref_mut(),
+                        )?;
+                        match (this_val, &made) {
+                            (Some(ScriptValue::Function(class)), ScriptValue::Array(items))
+                                if matches!(name, "from" | "of") && self.is_script_class(class) =>
+                            {
+                                let items = items.items().to_vec();
+                                self.collect_into(doc, class, items, fuel, next_depth, event_state)
+                            }
+                            _ => Ok(made),
+                        }
+                    }
                     HostBuiltin::ReflectMethod(name) => {
                         self.call_reflect_method(doc, name, args, fuel, next_depth, event_state)
                     }
@@ -554,7 +552,18 @@ impl ScriptContext {
                         Ok(value)
                     }
                     HostBuiltin::DomSetter(name) => {
-                        let val = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+                        let mut val = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+                        if let Some(receiver) = &this_val {
+                            val = self.dom_property_text(
+                                doc,
+                                receiver,
+                                name,
+                                val,
+                                fuel,
+                                call_depth,
+                                event_state.as_deref_mut(),
+                            )?;
+                        }
                         match this_val {
                             Some(ScriptValue::Element(node)) => {
                                 set_element_property(self, doc, node, name, val)?;
@@ -570,6 +579,18 @@ impl ScriptContext {
                         Ok(ScriptValue::Undefined)
                     }
                     HostBuiltin::DomMethod(name) => {
+                        let args = match &this_val {
+                            Some(receiver) => self.dom_method_text(
+                                doc,
+                                receiver,
+                                name,
+                                args,
+                                fuel,
+                                call_depth,
+                                event_state.as_deref_mut(),
+                            )?,
+                            None => args,
+                        };
                         let value = match this_val {
                             // `EventTarget.prototype.dispatchEvent.call(window, event)`.
                             Some(ScriptValue::Object(pairs))
@@ -668,6 +689,18 @@ impl ScriptContext {
                         Ok(value)
                     }
                     HostBuiltin::NodeMethod(name) => {
+                        let args = match &this_val {
+                            Some(receiver) => self.dom_method_text(
+                                doc,
+                                receiver,
+                                name,
+                                args,
+                                fuel,
+                                call_depth,
+                                event_state.as_deref_mut(),
+                            )?,
+                            None => args,
+                        };
                         let node = match this_val {
                             Some(ScriptValue::Element(node)) => node,
                             Some(ScriptValue::Object(pairs))
@@ -708,7 +741,16 @@ impl ScriptContext {
                             }
                             None => Vec::new(),
                         };
-                        Ok(self.iterator_over(items))
+                        let kind = match &this_val {
+                            Some(ScriptValue::String(_)) => "string_iterator",
+                            Some(ScriptValue::Object(pairs)) => match host_object_tag(pairs) {
+                                Some("map") => "map_iterator",
+                                Some("set") => "set_iterator",
+                                _ => "array_iterator",
+                            },
+                            _ => "array_iterator",
+                        };
+                        Ok(self.iterator_over(items, kind))
                     }
                     HostBuiltin::Number => {
                         let n = match args.into_iter().next() {
@@ -746,6 +788,24 @@ impl ScriptContext {
                         Ok(make_date_object(ms))
                     }
                     HostBuiltin::RegExp => {
+                        // Called without `new`, a regular expression comes back as it is.
+                        let constructing = self.pending_new_target.take().is_some();
+                        if let (false, Some(pattern), None | Some(ScriptValue::Undefined)) =
+                            (constructing, args.first(), args.get(1))
+                        {
+                            if self.is_regexp(pattern)
+                                && !matches!(
+                                    self.get_member_value(doc, pattern, "@@match")?,
+                                    ScriptValue::Bool(false)
+                                )
+                                && matches!(
+                                    self.get_member_value(doc, pattern, "constructor")?,
+                                    ScriptValue::Function(class) if class == fn_id
+                                )
+                            {
+                                return Ok(pattern.clone());
+                            }
+                        }
                         let (source, flags) = self.regexp_arguments(&args);
                         Ok(self.new_regexp(&source, &flags)?)
                     }
@@ -758,18 +818,18 @@ impl ScriptContext {
                     HostBuiltin::Object if fn_id == self.host_fns.function => {
                         self.construct_function_from_source(doc, &args, fuel, next_depth)
                     }
-                    HostBuiltin::Object if fn_id == self.host_fns.object => match args.first() {
-                        // `Object(value)` returns objects and functions themselves.
-                        Some(
-                            v @ (ScriptValue::Object(_)
-                            | ScriptValue::ObjectRef(_)
-                            | ScriptValue::Function(_)
-                            | ScriptValue::Array(_)
-                            | ScriptValue::Binary(_)
-                            | ScriptValue::Element(_)),
-                        ) => Ok(v.clone()),
-                        _ => Ok(self.alloc_plain_object(Vec::new())?),
-                    },
+                    HostBuiltin::Object if fn_id == self.host_fns.object => {
+                        Ok(self.object_from(args.into_iter().next())?)
+                    }
+                    // Only classes that extend `Iterator` make one.
+                    HostBuiltin::Object if fn_id == self.host_fns.iterator => {
+                        Err(EvalAbort::Lumen(record(
+                            ErrorTier::Medium,
+                            Subsystem::Script,
+                            "SCRIPT_TYPE_ERROR",
+                            format!("Iterator cannot be called {}", self.describe_origin()),
+                        )))
+                    }
                     HostBuiltin::Object => match args.first() {
                         Some(v @ (ScriptValue::Object(_) | ScriptValue::ObjectRef(_))) => {
                             Ok(v.clone())
@@ -784,7 +844,18 @@ impl ScriptContext {
                     HostBuiltin::Array => {
                         let items = if args.len() == 1 {
                             if let ScriptValue::Number(n) = args[0] {
-                                let len = (n.max(0.0) as usize).min(65_536);
+                                if n < 0.0 || n.fract() != 0.0 || n > f64::from(u32::MAX) {
+                                    return Err(EvalAbort::Lumen(record(
+                                        ErrorTier::Medium,
+                                        Subsystem::Script,
+                                        "SCRIPT_RANGE_ERROR",
+                                        format!("Invalid array length {}", self.describe_origin()),
+                                    )));
+                                }
+                                let len = n as usize;
+                                self.ensure_heap_room(
+                                    len.saturating_mul(std::mem::size_of::<ScriptValue>()),
+                                )?;
                                 vec![ScriptValue::ArrayHole; len]
                             } else {
                                 args
@@ -857,16 +928,20 @@ impl ScriptContext {
                     HostBuiltin::Headers | HostBuiltin::FormData => {
                         Ok(self.construct_map(Vec::new())?)
                     }
-                    HostBuiltin::NoopObserver => Ok(ScriptValue::Object(vec![(
-                        "__lumen_kind".to_string(),
-                        ScriptValue::String("noop_observer".to_string()),
-                    )])),
+                    HostBuiltin::NoopObserver => Ok(ScriptValue::Object(vec![
+                        (
+                            "__lumen_kind".to_string(),
+                            ScriptValue::String("noop_observer".to_string()),
+                        ),
+                        crate::dom_api::new_identity(),
+                    ])),
                     HostBuiltin::MessageChannel => Ok(self.construct_message_channel()?),
                     HostBuiltin::TextEncoder => Ok(ScriptValue::Object(vec![
                         (
                             "__lumen_kind".to_string(),
                             ScriptValue::String("text_encoder".to_string()),
                         ),
+                        crate::dom_api::new_identity(),
                         (
                             "encoding".to_string(),
                             ScriptValue::String("utf-8".to_string()),
@@ -893,6 +968,7 @@ impl ScriptContext {
                                 "__lumen_kind".to_string(),
                                 ScriptValue::String("text_decoder".to_string()),
                             ),
+                            crate::dom_api::new_identity(),
                             (
                                 "encoding".to_string(),
                                 ScriptValue::String(encoding.to_string()),
@@ -908,6 +984,18 @@ impl ScriptContext {
                             fields.push((name.to_string(), ScriptValue::Bool(given)));
                         }
                         Ok(ScriptValue::Object(fields))
+                    }
+                    HostBuiltin::Binary(kind) if self.pending_new_target.take().is_none() => {
+                        Err(EvalAbort::Lumen(record(
+                            ErrorTier::Medium,
+                            Subsystem::Script,
+                            "SCRIPT_TYPE_ERROR",
+                            format!(
+                                "Constructor {} requires 'new' {}",
+                                kind.class_name(),
+                                self.describe_origin()
+                            ),
+                        )))
                     }
                     HostBuiltin::Binary(kind) => {
                         self.construct_binary(doc, kind, &args, fuel, next_depth, event_state)
@@ -931,53 +1019,20 @@ impl ScriptContext {
                         args.first().is_some_and(|value| self.is_binary_view(value)),
                     )),
                     HostBuiltin::ObjHasOwnProperty | HostBuiltin::ObjPropertyIsEnumerable => {
-                        let key = args
-                            .first()
-                            .map(ScriptValue::to_js_string)
-                            .unwrap_or_default();
-                        // Built-in own properties that are not enumerable.
-                        let hidden = matches!(builtin, HostBuiltin::ObjPropertyIsEnumerable)
-                            && match this_val.as_ref() {
-                                Some(ScriptValue::Array(_)) => key == "length",
-                                Some(ScriptValue::Function(_)) => {
-                                    matches!(key.as_str(), "length" | "name" | "prototype")
-                                }
-                                _ => false,
-                            };
-                        let found = !hidden
-                            && match this_val.as_ref() {
-                                Some(ScriptValue::Object(pairs)) => {
-                                    if host_object_tag(pairs) == Some("instance") {
-                                        host_usize_field(pairs, "__lumen_instance_id")
-                                            .and_then(|id| self.instances.get(id))
-                                            .is_some_and(|st| {
-                                                st.fields.iter().any(|(k, _)| k == &key)
-                                            })
-                                    } else if host_object_tag(pairs) == Some("fn_prototype") {
-                                        host_usize_field(pairs, "__lumen_fn_id")
-                                            .is_some_and(|fid| self.prototype_has_own(fid, &key))
-                                    } else {
-                                        pairs
-                                            .iter()
-                                            .any(|(k, _)| !k.starts_with("__lumen_") && k == &key)
-                                    }
-                                }
-                                Some(value @ ScriptValue::ObjectRef(_)) => {
-                                    self.object_properties(value).is_some_and(|pairs| {
-                                        pairs.iter().any(|(name, _)| name == &key)
-                                    })
-                                }
-                                Some(ScriptValue::Array(items)) => {
-                                    array_has_key(&items.items(), &key)
-                                        || items.named_property(&key).is_some()
-                                }
-                                Some(ScriptValue::Binary(value)) => {
-                                    Self::binary_has_own(value, &key)
-                                }
-                                Some(ScriptValue::Function(id)) => self.function_has_own(*id, &key),
-                                _ => false,
-                            };
-                        Ok(ScriptValue::Bool(found))
+                        let method = match builtin {
+                            HostBuiltin::ObjHasOwnProperty => "hasOwnProperty",
+                            _ => "propertyIsEnumerable",
+                        };
+                        let receiver = this_val.unwrap_or(ScriptValue::Undefined);
+                        self.own_property_test(
+                            doc,
+                            &receiver,
+                            method,
+                            &args,
+                            fuel,
+                            next_depth,
+                            event_state,
+                        )
                     }
                     HostBuiltin::ObjIsPrototypeOf => {
                         let owner = match this_val.as_ref() {
@@ -1128,7 +1183,7 @@ impl ScriptContext {
             if node.uses_arguments {
                 frame.insert(
                     "arguments".to_string(),
-                    ScriptValue::Array(JsArray::from(args.clone())),
+                    ScriptValue::Array(JsArray::of_kind(args.clone(), ArrayKind::Arguments)),
                 );
             }
         }

@@ -96,6 +96,8 @@ impl ScriptContext {
         {
             return Ok(Written::Done);
         }
+        let value =
+            self.dom_property_text(doc, object, key, value, fuel, depth, event.as_deref_mut())?;
         match object {
             ScriptValue::Array(array) => {
                 if array.is_restricted(key) {
@@ -168,7 +170,11 @@ impl ScriptContext {
     }
 
     /// `array.length = value` truncates the array or pads it with holes.
-    fn set_array_length(&mut self, array: &JsArray, value: &ScriptValue) -> Result<(), EvalAbort> {
+    pub(super) fn set_array_length(
+        &mut self,
+        array: &JsArray,
+        value: &ScriptValue,
+    ) -> Result<(), EvalAbort> {
         let wanted = value.to_number();
         if !(wanted >= 0.0 && wanted.fract() == 0.0 && wanted <= f64::from(u32::MAX)) {
             return Err(EvalAbort::Lumen(record(
@@ -420,16 +426,23 @@ impl ScriptContext {
                 names
             }
             ScriptValue::Binary(value) => Self::binary_keys(value),
+            ScriptValue::Object(pairs) if boxed::holds_text(pairs) => boxed::unboxed(pairs)
+                .map(|text| self.own_names(text))
+                .unwrap_or_default(),
             ScriptValue::String(text) => (0..text.chars().count())
                 .map(|index| index.to_string())
                 .chain(std::iter::once("length".to_string()))
                 .collect(),
-            _ => self
-                .own_property_entries(object)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(name, _)| name)
-                .collect(),
+            _ => {
+                let mut names = self.native_own_names(object);
+                let natives = names.len();
+                for (name, _) in self.own_property_entries(object).unwrap_or_default() {
+                    if natives == 0 || !names[..natives].contains(&name) {
+                        names.push(name);
+                    }
+                }
+                names
+            }
         }
     }
 
@@ -457,6 +470,9 @@ impl ScriptContext {
             ScriptValue::String(text) => array_index(key)
                 .and_then(|index| text.chars().nth(index))
                 .map(|c| ScriptValue::String(c.to_string())),
+            ScriptValue::Object(pairs) if boxed::holds_text(pairs) => {
+                boxed::unboxed(pairs).and_then(|text| self.own_value(text, key))
+            }
             ScriptValue::ObjectRef(id) => self
                 .plain_objects
                 .get(*id)

@@ -32,7 +32,6 @@ const RENAMED: &[(&str, &str)] = &[
     ("grid-gap", "gap"),
     ("grid-row-gap", "row-gap"),
     ("grid-column-gap", "column-gap"),
-    ("place-items", "align-items"),
 ];
 
 /// The declarations `property: value` stands for, or `None` when it is not another name for
@@ -42,24 +41,12 @@ pub(super) fn expand(property: &str, value: &str) -> Option<Vec<(String, String)
         return None;
     }
     if let Some((_, physical)) = RENAMED.iter().find(|(name, _)| *name == property) {
-        let first = split_top_level_whitespace(value).first().copied();
-        let value = match (property, first) {
-            // The second value is for `justify-items`.
-            ("place-items", Some(first)) => first,
-            _ => value,
-        };
         return Some(vec![((*physical).to_string(), value.to_string())]);
     }
     match property {
         "inset-inline" => return Some(pair(value, "left", "right")),
         "inset-block" => return Some(pair(value, "top", "bottom")),
         "flex-flow" => return Some(flex_flow(value)),
-        "grid-area" => return grid_area(value),
-        "place-content" => {
-            let tokens = split_top_level_whitespace(value);
-            let justify = tokens.last()?;
-            return Some(vec![("justify-content".into(), (*justify).to_string())]);
-        }
         _ => {}
     }
     if let Some(plain) = property
@@ -124,23 +111,6 @@ fn flex_flow(value: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// `row / column / row-end / column-end`. Named areas are not laid out, so they say nothing.
-fn grid_area(value: &str) -> Option<Vec<(String, String)>> {
-    let names = [
-        "grid-row-start",
-        "grid-column-start",
-        "grid-row-end",
-        "grid-column-end",
-    ];
-    value.contains('/').then(|| {
-        names
-            .iter()
-            .zip(value.split('/'))
-            .map(|(name, line)| ((*name).to_string(), line.trim().to_string()))
-            .collect()
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,15 +160,6 @@ mod tests {
             expanded("flex-flow", "column wrap"),
             "flex-direction:column;flex-wrap:wrap;"
         );
-        assert_eq!(
-            expanded("place-content", "center"),
-            "justify-content:center;"
-        );
-        assert_eq!(
-            expanded("grid-area", "1 / 2 / 3 / 4"),
-            "grid-row-start:1;grid-column-start:2;grid-row-end:3;grid-column-end:4;"
-        );
-        assert_eq!(expanded("grid-area", "main"), "");
         assert_eq!(expanded("margin-top", "1px"), "");
         assert_eq!(expanded("--margin-inline", "1px"), "");
     }

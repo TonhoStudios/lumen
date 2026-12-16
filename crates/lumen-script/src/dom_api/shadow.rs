@@ -8,7 +8,7 @@ use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 
 use crate::vm::{ScriptContext, ScriptValue};
 
-use super::make_document_object;
+use super::node_or_document;
 
 /// Elements that accept a shadow root besides autonomous custom elements (per the DOM spec).
 const SHADOW_CAPABLE_TAGS: &[&str] = &[
@@ -172,11 +172,7 @@ fn root_node(doc: &Document, node_id: NodeId, composed: bool) -> ScriptValue {
             }
         }
     }
-    if root == doc.root() {
-        make_document_object()
-    } else {
-        ScriptValue::Element(root)
-    }
+    node_or_document(doc, root)
 }
 
 /// The slot a light child of a shadow host is assigned to.

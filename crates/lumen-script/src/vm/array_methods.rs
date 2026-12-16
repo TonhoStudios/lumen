@@ -6,10 +6,10 @@
 //! array.
 
 use super::{
-    array_has_key, estimate_value_bytes, resolve_slice_index, strict_eq, EvalAbort,
-    EventRuntimeState, ScriptContext, ScriptValue,
+    estimate_value_bytes, resolve_slice_index, strict_eq, EvalAbort, EventRuntimeState,
+    ScriptContext, ScriptValue,
 };
-use crate::array::JsArray;
+use crate::array::{ArrayKind, JsArray};
 use lumen_dom::Document;
 use lumen_error::{record, ErrorTier, Subsystem};
 use lumen_limits::BudgetCounter;
@@ -26,6 +26,23 @@ fn slice_bounds(args: &[ScriptValue], len: usize) -> (usize, usize) {
 }
 
 impl ScriptContext {
+    /// The comparison function given to `sort`.
+    fn comparator(&self, args: &[ScriptValue]) -> Result<Option<usize>, EvalAbort> {
+        match args.first() {
+            None | Some(ScriptValue::Undefined) => Ok(None),
+            Some(ScriptValue::Function(id)) => Ok(Some(*id)),
+            Some(_) => Err(EvalAbort::Lumen(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "SCRIPT_TYPE_ERROR",
+                format!(
+                    "The comparison function must be either a function or undefined {}",
+                    self.describe_origin()
+                ),
+            ))),
+        }
+    }
+
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(super) fn call_array_method(
         &mut self,
@@ -97,7 +114,7 @@ impl ScriptContext {
                 let mut out = array.snapshot();
                 for arg in args {
                     match arg {
-                        ScriptValue::Array(more) => {
+                        ScriptValue::Array(more) if more.kind() == ArrayKind::Array => {
                             let more = more.snapshot();
                             self.charge_array_bytes(&more)?;
                             out.extend(more);
@@ -121,10 +138,7 @@ impl ScriptContext {
                 Ok((ScriptValue::Array(out.into()), None))
             }
             "sort" => {
-                let comparator = match args.first() {
-                    Some(ScriptValue::Function(id)) => Some(*id),
-                    _ => None,
-                };
+                let comparator = self.comparator(&args)?;
                 let items = array.snapshot();
                 let sorted =
                     self.sort_array_items(doc, items, comparator, fuel, call_depth, event_state)?;
@@ -132,10 +146,7 @@ impl ScriptContext {
                 Ok((ScriptValue::Array(array), None))
             }
             "toSorted" => {
-                let comparator = match args.first() {
-                    Some(ScriptValue::Function(id)) => Some(*id),
-                    _ => None,
-                };
+                let comparator = self.comparator(&args)?;
                 let items = array.snapshot();
                 let sorted =
                     self.sort_array_items(doc, items, comparator, fuel, call_depth, event_state)?;
@@ -213,15 +224,18 @@ impl ScriptContext {
                 });
                 Ok((ScriptValue::Bool(found), None))
             }
-            "hasOwnProperty" => {
-                let key = args
-                    .first()
-                    .map(ScriptValue::to_js_string)
-                    .unwrap_or_default();
-                let own =
-                    array_has_key(&array.items(), &key) || array.named_property(&key).is_some();
-                Ok((ScriptValue::Bool(own), None))
-            }
+            "hasOwnProperty" | "propertyIsEnumerable" => Ok((
+                self.own_property_test(
+                    doc,
+                    &ScriptValue::Array(array),
+                    method,
+                    &args,
+                    fuel,
+                    call_depth,
+                    event_state,
+                )?,
+                None,
+            )),
             "join" | "toString" | "toLocaleString" => {
                 let sep = match (method, args.first()) {
                     ("join", Some(value)) if !matches!(value, ScriptValue::Undefined) => {
@@ -229,16 +243,7 @@ impl ScriptContext {
                     }
                     _ => ",".to_owned(),
                 };
-                // Joining an array that contains itself gives an empty string for that element.
-                let joined = array
-                    .items_unless_cyclic()
-                    .map_or_else(String::new, |items| {
-                        items
-                            .iter()
-                            .map(ScriptValue::array_item_string)
-                            .collect::<Vec<_>>()
-                            .join(&sep)
-                    });
+                let joined = self.array_text(doc, &array, &sep, fuel, call_depth, event_state)?;
                 self.ensure_heap_room(joined.len())?;
                 Ok((ScriptValue::String(joined), None))
             }
@@ -254,45 +259,22 @@ impl ScriptContext {
                 };
                 Ok((value, None))
             }
-            // `array[Symbol.iterator]()`: an iterator over a snapshot of the elements.
-            "@@iterator" => {
-                let items: Vec<ScriptValue> = array
-                    .items()
-                    .iter()
-                    .map(|value| value.array_item_value().clone())
-                    .collect();
-                self.charge_array_bytes(&items)?;
-                let iter_id = self.iterator_new(items);
-                Ok((
-                    ScriptValue::Object(vec![
-                        (
-                            "__lumen_kind".to_string(),
-                            ScriptValue::String("iterator".to_string()),
-                        ),
-                        (
-                            "__lumen_iter_id".to_string(),
-                            ScriptValue::Number(iter_id as f64),
-                        ),
-                    ]),
-                    None,
-                ))
-            }
-            "keys" | "values" | "entries" => {
+            "keys" | "values" | "entries" | "@@iterator" => {
                 let out: Vec<ScriptValue> = array
                     .items()
                     .iter()
                     .enumerate()
                     .map(|(i, v)| match method {
                         "keys" => ScriptValue::Number(i as f64),
-                        "values" => v.array_item_value().clone(),
-                        _ => ScriptValue::Array(
+                        "entries" => ScriptValue::Array(
                             vec![ScriptValue::Number(i as f64), v.array_item_value().clone()]
                                 .into(),
                         ),
+                        _ => v.array_item_value().clone(),
                     })
                     .collect();
                 self.charge_array_bytes(&out)?;
-                Ok((ScriptValue::Array(out.into()), None))
+                Ok((self.iterator_over(out, "array_iterator"), None))
             }
             "flat" => {
                 let depth = args

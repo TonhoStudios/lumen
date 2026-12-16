@@ -25,15 +25,7 @@ impl ScriptContext {
         depth: usize,
         mut event: Option<&mut EventRuntimeState>,
     ) -> Result<Option<ScriptValue>, EvalAbort> {
-        let Some(pattern) = args.first().filter(|value| {
-            matches!(
-                value,
-                ScriptValue::Object(_)
-                    | ScriptValue::ObjectRef(_)
-                    | ScriptValue::Function(_)
-                    | ScriptValue::Array(_)
-            )
-        }) else {
+        let Some(pattern) = args.first().filter(|value| value.is_object()) else {
             return Ok(None);
         };
         let mut call_args = vec![ScriptValue::String(text.to_string())];

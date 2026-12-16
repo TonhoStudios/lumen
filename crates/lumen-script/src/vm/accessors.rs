@@ -229,7 +229,25 @@ impl ScriptContext {
                     ])
                     .map(Some);
             }
-            return self.native_method_descriptor(object, key);
+            if let Some(descriptor) = self.native_method_descriptor(object, key)? {
+                return Ok(Some(descriptor));
+            }
+            if !self.has_native_own(object, key) {
+                return Ok(None);
+            }
+            let value = self.get_member_value(doc, object, key)?;
+            let window = matches!(object, ScriptValue::Object(pairs)
+                if host_object_tag(pairs) == Some("window"));
+            let constant = !window && !matches!(value, ScriptValue::Function(_));
+            let enumerable = window && self.is_enumerable_global(key);
+            return self
+                .alloc_plain_object(vec![
+                    ("value".to_string(), value),
+                    ("writable".to_string(), ScriptValue::Bool(!constant)),
+                    ("enumerable".to_string(), ScriptValue::Bool(enumerable)),
+                    ("configurable".to_string(), ScriptValue::Bool(!constant)),
+                ])
+                .map(Some);
         };
         let is_length =
             key == "length" && matches!(object, ScriptValue::Array(_) | ScriptValue::String(_));
@@ -331,79 +349,21 @@ impl ScriptContext {
         owner: usize,
         key: &str,
     ) -> Result<Option<ScriptValue>, LumenError> {
-        let spec: Option<(&'static str, bool)> = if owner == self.host_fns.node {
-            match key {
-                "firstChild" => Some(("firstChild", false)),
-                "lastChild" => Some(("lastChild", false)),
-                "nextSibling" => Some(("nextSibling", false)),
-                "previousSibling" => Some(("previousSibling", false)),
-                "parentNode" => Some(("parentNode", false)),
-                "parentElement" => Some(("parentElement", false)),
-                "childNodes" => Some(("childNodes", false)),
-                "nodeType" => Some(("nodeType", false)),
-                "nodeName" => Some(("nodeName", false)),
-                "nodeValue" => Some(("nodeValue", true)),
-                "textContent" => Some(("textContent", true)),
-                "isConnected" => Some(("isConnected", false)),
-                "ownerDocument" => Some(("ownerDocument", false)),
-                _ => None,
-            }
+        let accessors = if owner == self.host_fns.node {
+            super::native_names::NODE_ACCESSORS
         } else if owner == self.host_fns.element {
-            match key {
-                "innerHTML" => Some(("innerHTML", true)),
-                "outerHTML" => Some(("outerHTML", true)),
-                "children" => Some(("children", false)),
-                "firstElementChild" => Some(("firstElementChild", false)),
-                "lastElementChild" => Some(("lastElementChild", false)),
-                "nextElementSibling" => Some(("nextElementSibling", false)),
-                "previousElementSibling" => Some(("previousElementSibling", false)),
-                "id" => Some(("id", true)),
-                "className" => Some(("className", true)),
-                "classList" => Some(("classList", false)),
-                "tagName" => Some(("tagName", false)),
-                "attributes" => Some(("attributes", false)),
-                "scrollTop" => Some(("scrollTop", true)),
-                "scrollLeft" => Some(("scrollLeft", true)),
-                "scrollWidth" => Some(("scrollWidth", false)),
-                "scrollHeight" => Some(("scrollHeight", false)),
-                "clientWidth" => Some(("clientWidth", false)),
-                "clientHeight" => Some(("clientHeight", false)),
-                _ => None,
-            }
+            super::native_names::ELEMENT_ACCESSORS
         } else if owner == self.host_fns.html_element {
-            match key {
-                "style" => Some(("style", false)),
-                "dataset" => Some(("dataset", false)),
-                "innerText" => Some(("innerText", true)),
-                "hidden" => Some(("hidden", true)),
-                "tabIndex" => Some(("tabIndex", true)),
-                "offsetWidth" => Some(("offsetWidth", false)),
-                "offsetHeight" => Some(("offsetHeight", false)),
-                "offsetTop" => Some(("offsetTop", false)),
-                "offsetLeft" => Some(("offsetLeft", false)),
-                _ => None,
-            }
+            super::native_names::HTML_ELEMENT_ACCESSORS
         } else if owner == self.host_fns.character_data {
-            match key {
-                "data" => Some(("data", true)),
-                "length" => Some(("length", false)),
-                _ => None,
-            }
+            super::native_names::CHARACTER_DATA_ACCESSORS
         } else if owner == self.host_fns.document {
-            match key {
-                "body" => Some(("body", false)),
-                "head" => Some(("head", false)),
-                "documentElement" => Some(("documentElement", false)),
-                "title" => Some(("title", true)),
-                "cookie" => Some(("cookie", true)),
-                "readyState" => Some(("readyState", false)),
-                "activeElement" => Some(("activeElement", false)),
-                _ => None,
-            }
+            super::native_names::DOCUMENT_ACCESSORS
         } else {
-            None
+            &[]
         };
-        let Some((prop, writable)) = spec else {
+        let spec = accessors.iter().find(|(name, _)| *name == key);
+        let Some(&(prop, writable)) = spec else {
             return Ok(None);
         };
         let getter_id = self.ensure_dom_getter(prop);

@@ -262,14 +262,30 @@
     of(...values) { return new this(values); }
   });
   replace(ArrayBuffer, { isView: ArrayBuffer.isView });
-  // Reads of these on an instance are answered natively; polyfills look the getters up.
+  // Reads of these on an instance are answered natively; polyfills look the getters up and call
+  // them on values of any kind.
+  var nativeField = function (proto, name, owns) {
+    Object.defineProperty(proto, name, {
+      configurable: true,
+      get() {
+        if (!owns(this)) throw new TypeError("Illegal invocation of the getter '" + name + "'");
+        return this[name];
+      }
+    });
+  };
+  // Only a real buffer can have a view.
+  var BufferView = DataView;
+  var isBuffer = function (value) {
+    try { return isObject(value) && new BufferView(value) !== null; } catch (e) { return false; }
+  };
+  var isView = ArrayBuffer.isView;
   "buffer byteLength byteOffset length".split(" ").forEach(function (name) {
-    Object.defineProperty(TypedArray.prototype, name, { configurable: true, get() { return this[name]; } });
+    nativeField(TypedArray.prototype, name, function (value) { return isView(value) && !(value instanceof DataView); });
   });
   "buffer byteLength byteOffset".split(" ").forEach(function (name) {
-    Object.defineProperty(DataView.prototype, name, { configurable: true, get() { return this[name]; } });
+    nativeField(DataView.prototype, name, function (value) { return isView(value) && value instanceof DataView; });
   });
-  Object.defineProperty(ArrayBuffer.prototype, "byteLength", { configurable: true, get() { return this.byteLength; } });
+  nativeField(ArrayBuffer.prototype, "byteLength", isBuffer);
 
   // ---- Intl ----------------------------------------------------------------------------
   var symbols = {

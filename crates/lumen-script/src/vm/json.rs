@@ -7,6 +7,9 @@
 use super::*;
 use crate::dom_api::{parse_json_value, push_json_escaped_str};
 
+/// The most elements read from an object that only says its `length`.
+const MAX_ARRAY_LIKE_LENGTH: f64 = 4_194_304.0;
+
 /// What one `JSON.stringify` call works with.
 struct Serializer {
     out: String,
@@ -102,6 +105,14 @@ impl ScriptContext {
                 Some("date") => {
                     value = crate::date::iso_string(value.to_number())
                         .map_or(ScriptValue::Null, ScriptValue::String);
+                }
+                Some("boxed") => {
+                    let held = boxed::unboxed(pairs).filter(|held| {
+                        !matches!(held, ScriptValue::String(text) if crate::symbols::is_symbol(text))
+                    });
+                    if let Some(primitive) = held {
+                        value = primitive.clone();
+                    }
                 }
                 Some("url" | "location") => {
                     value = self.get_member_value(doc, &value, "href")?;
@@ -356,11 +367,11 @@ impl ScriptContext {
                     )?
                     .to_number();
                 let length = if length.is_finite() {
-                    length.clamp(0.0, 65_536.0) as usize
+                    length.clamp(0.0, MAX_ARRAY_LIKE_LENGTH) as usize
                 } else {
                     0
                 };
-                let mut items = Vec::with_capacity(length);
+                let mut items = Vec::with_capacity(length.min(65_536));
                 for index in 0..length {
                     self.step_fuel(fuel)?;
                     items.push(self.read_script_property(

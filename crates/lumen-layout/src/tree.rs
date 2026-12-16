@@ -14,6 +14,7 @@ use lumen_error::{ErrorTier, Subsystem};
 use lumen_font::{Font, FontRegistry, FontRequest};
 use lumen_limits::{check_limit, BudgetCounter, LimitKind, ResourceLimits};
 
+use crate::measured::Measured;
 use crate::{BoxGeometry, LayoutBox, LayoutImage, LayoutInteractionState};
 
 /// Shared read-only context passed across layout passes.
@@ -104,6 +105,7 @@ pub(crate) struct BudgetTracker {
     steps_exhausted: bool,
     grid_tracks_logged: bool,
     form_text_logged: bool,
+    pub measured: Measured,
 }
 
 impl BudgetTracker {
@@ -117,6 +119,7 @@ impl BudgetTracker {
             steps_exhausted: false,
             grid_tracks_logged: false,
             form_text_logged: false,
+            measured: Measured::default(),
         }
     }
 
@@ -353,7 +356,9 @@ impl PaintStyle {
         } else {
             (0.0, 0.0)
         };
-        let form_control = if is_form_control_tag(ctx.doc, node_id) {
+        let is_bare_mark = style.appearance_none
+            && (is_checkbox_input(ctx.doc, node_id) || is_radio_input(ctx.doc, node_id));
+        let form_control = if is_form_control_tag(ctx.doc, node_id) && !is_bare_mark {
             Some(build_form_control_paint(ctx, node_id, style, budget))
         } else {
             None
@@ -736,6 +741,11 @@ pub(crate) fn resolve_dimension(dim: Dimension, reference: Option<f32>) -> Optio
         Dimension::Percent(p) => {
             reference.map(|r| sanitize_finite(r) * (sanitize_finite(p) / 100.0))
         }
+        Dimension::Calc { px, percent } => reference.map(|r| {
+            sanitize_finite(
+                sanitize_finite(px) + sanitize_finite(r) * sanitize_finite(percent) / 100.0,
+            )
+        }),
     }
 }
 
@@ -905,6 +915,11 @@ pub(crate) fn resolve_block_level_width_and_h_margins(
             v_pad_border,
             budget,
         );
+        distribute_block_h_margins(style, avail_width, content_w, h_pad_border, true)
+    } else if is_button_tag(ctx.doc, node_id) && style.width == Dimension::Auto {
+        let widths = crate::block::measure_node_intrinsic_widths(ctx, node_id, budget);
+        let border_w = widths.max_content.min(avail_width).max(widths.min_content);
+        let content_w = (border_w - h_pad_border).max(0.0);
         distribute_block_h_margins(style, avail_width, content_w, h_pad_border, true)
     } else if style.display == lumen_css::Display::Table {
         crate::table::resolve_table_width_and_h_margins(
@@ -1109,12 +1124,20 @@ pub(crate) fn is_img_tag(doc: &Document, node_id: NodeId) -> bool {
     })
 }
 
+/// Whether `node_id` is a `<button>`: a box with its own content, unlike the other controls, that
+/// is as wide as that content and centers it vertically.
+#[must_use]
+pub(crate) fn is_button_tag(doc: &Document, node_id: NodeId) -> bool {
+    doc.tag_name(node_id)
+        .is_some_and(|tag| tag.eq_ignore_ascii_case("button"))
+}
+
+/// Whether `node_id` is a control whose content the engine draws itself.
 #[must_use]
 pub(crate) fn is_form_control_tag(doc: &Document, node_id: NodeId) -> bool {
     doc.tag_name(node_id).is_some_and(|tag| {
         tag.eq_ignore_ascii_case("input")
             || tag.eq_ignore_ascii_case("textarea")
-            || tag.eq_ignore_ascii_case("button")
             || tag.eq_ignore_ascii_case("select")
     })
 }
@@ -1243,16 +1266,6 @@ fn resolve_form_control_text(
     if is_button_like_control(ctx.doc, node_id) {
         let raw = if let Some(val) = ctx.state.text_values.get(&node_id) {
             val.clone()
-        } else if tag.eq_ignore_ascii_case("button") {
-            let desc = collect_descendant_text(ctx.doc, node_id);
-            if !desc.is_empty() {
-                desc
-            } else {
-                elem_data
-                    .and_then(|d| d.attr_value(interner, "value"))
-                    .unwrap_or("")
-                    .to_owned()
-            }
         } else {
             elem_data
                 .and_then(|d| d.attr_value(interner, "value"))

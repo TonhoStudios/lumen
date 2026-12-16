@@ -27,8 +27,30 @@ impl ScriptContext {
             if let Some(value) = self.native_class_member(inst.class_fn_id, prop) {
                 return value;
             }
+            if !self.prototype_ends_early(inst.class_fn_id) {
+                return match prop {
+                    "toString" => ScriptValue::Function(self.host_fns.obj_to_string),
+                    _ => self.object_prototype_member(prop),
+                };
+            }
         }
         ScriptValue::Undefined
+    }
+
+    /// Whether the prototypes of `class` end before `Object.prototype`
+    /// (`C.prototype = Object.create(null)`).
+    fn prototype_ends_early(&self, class: usize) -> bool {
+        let mut current = Some(class);
+        for _ in 0..64 {
+            let Some(id) = current else { return false };
+            if self.fn_prototype_objects.get(&id).is_some_and(|object| {
+                self.object_prototypes.get(object) == Some(&ScriptValue::Null)
+            }) {
+                return true;
+            }
+            current = self.prototype_parent(id);
+        }
+        false
     }
 
     /// A native method (`addEventListener`) that objects of a class inherit from a built-in
@@ -51,7 +73,20 @@ impl ScriptContext {
 
     /// The constructor a host object is an instance of.
     pub(super) fn host_class(&self, pairs: &[(String, ScriptValue)]) -> Option<usize> {
-        self.tag_classes.get(host_object_tag(pairs)?).copied()
+        match host_object_tag(pairs)? {
+            "boxed" => boxed::unboxed(pairs).map(|value| self.boxed_class(value)),
+            "generator" | "async_generator" => Some(self.host_fns.iterator),
+            "iterator" => {
+                let class = pairs.iter().find(|(name, _)| name == "__lumen_iter_class");
+                match class {
+                    Some((_, ScriptValue::String(class))) => self.tag_classes.get(class.as_str()),
+                    _ => None,
+                }
+                .copied()
+                .or(Some(self.host_fns.iterator))
+            }
+            tag => self.tag_classes.get(tag).copied(),
+        }
     }
 
     /// What scripts stored on the prototype of a host object's constructor
@@ -63,7 +98,12 @@ impl ScriptContext {
     ) -> Option<ScriptValue> {
         let class = self.host_class(pairs)?;
         if prop == "constructor" {
-            return Some(ScriptValue::Function(class));
+            let plain = matches!(host_object_tag(pairs), Some("math" | "json"));
+            return Some(ScriptValue::Function(if plain {
+                self.host_fns.object
+            } else {
+                class
+            }));
         }
         let mut current = Some(class);
         for _ in 0..16 {
@@ -109,7 +149,7 @@ impl ScriptContext {
     pub(crate) fn single_object_class(&self, pairs: &[(String, ScriptValue)]) -> Option<usize> {
         matches!(
             host_object_tag(pairs),
-            Some("history" | "location" | "performance" | "custom_elements")
+            Some("history" | "location" | "performance" | "custom_elements" | "math" | "json")
         )
         .then(|| self.host_class(pairs))
         .flatten()
@@ -374,7 +414,11 @@ impl ScriptContext {
                     ScriptValue::Null
                 } else {
                     let parent = fn_id.and_then(|id| self.prototype_parent(id));
-                    make_fn_prototype_object(parent.unwrap_or(self.host_fns.object))
+                    parent
+                        .and_then(|id| self.linked_prototypes.get(&id).cloned())
+                        .unwrap_or_else(|| {
+                            make_fn_prototype_object(parent.unwrap_or(self.host_fns.object))
+                        })
                 }
             }
             Some(ScriptValue::Object(pairs)) if host_object_tag(pairs) == Some("instance") => {
@@ -386,14 +430,14 @@ impl ScriptContext {
                     )
             }
             Some(ScriptValue::Binary(value)) => self.binary_prototype(value),
-            Some(ScriptValue::Array(_)) => make_fn_prototype_object(self.host_fns.array),
+            Some(ScriptValue::Array(array)) => self.fn_prototype_value(self.array_class(array)),
             Some(ScriptValue::Object(pairs))
                 if matches!(
                     host_object_tag(pairs),
-                    Some("iterator" | "generator" | "async_generator")
+                    Some("boxed" | "iterator" | "generator" | "async_generator")
                 ) =>
             {
-                make_fn_prototype_object(self.host_fns.iterator)
+                self.fn_prototype_value(self.host_class(pairs).unwrap_or(self.host_fns.object))
             }
             Some(ScriptValue::Element(node)) => {
                 self.fn_prototype_value(self.node_class(doc, *node))
@@ -618,17 +662,6 @@ impl ScriptContext {
         None
     }
 
-    /// Whether function `id` has `key` as an own property: a data property, a static accessor
-    /// (`Object.defineProperty(F, "x", { get })`) or one of `prototype`, `length` and `name`.
-    pub(super) fn function_has_own(&self, id: usize, key: &str) -> bool {
-        matches!(key, "prototype" | "length" | "name")
-            || self.function_property(id, key).is_some()
-            || self
-                .function_getters
-                .get(&id)
-                .is_some_and(|getters| getters.contains_key(key))
-    }
-
     /// The `name` of a function: host functions and classes by their name, script functions
     /// by the name they were declared or defined with.
     /// `Function.prototype.toString`. Built-ins say `[native code]`, which pages test to tell
@@ -690,6 +723,10 @@ impl ScriptContext {
                     bound = bound.saturating_add(bound_args.len());
                     id = *target;
                 }
+                Some(CallableFn::Host(_)) if id == self.host_fns.function => return 1,
+                Some(CallableFn::Host(builtin)) => {
+                    return native_names::builtin_length(*builtin).saturating_sub(bound)
+                }
                 _ => return 0,
             }
         }
@@ -706,6 +743,7 @@ impl ScriptContext {
                 format!("bound {}", self.function_name(*target))
             }
             Some(CallableFn::User { node, .. }) => node.name.clone(),
+            Some(CallableFn::Host(builtin)) => native_names::builtin_name(*builtin).to_owned(),
             _ => String::new(),
         }
     }
@@ -810,6 +848,9 @@ impl ScriptContext {
                 }
                 self.fn_prototypes.remove(&id);
                 self.fn_prototype_objects.insert(id, obj_id);
+                if matches!(self.functions.get(id), Some(CallableFn::Host(_))) {
+                    self.native_prototype_owners.insert(obj_id, id);
+                }
                 return Ok(());
             }
             self.fn_prototype_objects.remove(&id);
@@ -928,7 +969,15 @@ impl ScriptContext {
     /// `nested` counts the objects between functions that led here, which bounds the recursion.
     fn raw_class_property(&self, fn_id: usize, prop: &str, nested: usize) -> Option<ScriptValue> {
         let mut cur = self.prototype_owner(fn_id);
-        for _ in 0..=self.limits.max_script_call_depth {
+        for step in 0..=self.limits.max_script_call_depth {
+            // `Base.prototype = new Root()`, then `class Sub extends Base`: the methods added
+            // to `Base.prototype` are on that object. Instances that keep `Base` itself as
+            // their class were made before the assignment and use the tables below.
+            if step > 0 && nested < 64 {
+                if let Some(link) = self.linked_prototypes.get(&cur) {
+                    return self.raw_property_through(link, prop, nested + 1);
+                }
+            }
             if let Some(&obj_id) = self.fn_prototype_objects.get(&cur) {
                 if let Some(val) = self.plain_objects.get(obj_id).and_then(|entries| {
                     entries
@@ -1050,6 +1099,15 @@ impl ScriptContext {
         };
         matches!(method, Some(ScriptValue::Function(id))
             if matches!(self.functions.get(id), Some(CallableFn::Host(_))))
+    }
+
+    /// `super.prop` in a class that extends `parent`: a member of `parent.prototype` as it is
+    /// now, also when a script replaced it with another object.
+    pub(super) fn super_member(&self, parent: usize, prop: &str) -> ScriptValue {
+        self.linked_prototypes
+            .get(&parent)
+            .and_then(|link| self.raw_property_through(link, prop, 1))
+            .unwrap_or_else(|| self.fn_prototype_property(parent, prop))
     }
 
     pub(crate) fn fn_prototype_property(&self, fn_id: usize, prop: &str) -> ScriptValue {

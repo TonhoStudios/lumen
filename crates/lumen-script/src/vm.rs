@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
-use crate::array::JsArray;
+use crate::array::{ArrayKind, JsArray};
 use crate::bigint::BigInt;
 use crate::binary::{Binary, BinaryKind};
 use crate::scope::{HeapReleaseSink, Scope};
@@ -115,6 +115,20 @@ impl ScriptValue {
         }
     }
 
+    /// Whether the language counts this value as an object. A constructor that returns one
+    /// replaces the instance `new` made.
+    pub(crate) const fn is_object(&self) -> bool {
+        matches!(
+            self,
+            Self::Element(_)
+                | Self::Array(_)
+                | Self::Binary(_)
+                | Self::Object(_)
+                | Self::ObjectRef(_)
+                | Self::Function(_)
+        )
+    }
+
     /// JavaScript truthiness coercion.
     #[must_use]
     pub fn is_truthy(&self) -> bool {
@@ -145,7 +159,9 @@ impl ScriptValue {
             Self::BigInt(value) => value.to_f64(),
             Self::String(s) => crate::numconv::string_to_number(s),
             Self::Object(pairs) => {
-                if host_object_tag(pairs) == Some("date") {
+                if let Some(value) = boxed::unboxed(pairs) {
+                    value.to_number()
+                } else if host_object_tag(pairs) == Some("date") {
                     date_epoch(pairs).map_or(f64::NAN, |epoch| {
                         epoch.items().first().map_or(f64::NAN, Self::to_number)
                     })
@@ -184,7 +200,9 @@ impl ScriptValue {
                         .join(",")
                 }),
             Self::Object(pairs) => {
-                if host_object_tag(pairs) == Some("date") {
+                if let Some(value) = boxed::unboxed(pairs) {
+                    value.to_js_string()
+                } else if host_object_tag(pairs) == Some("date") {
                     crate::date::format(self.to_number(), "toString")
                 } else if let Some(tag) = host_object_tag(pairs) {
                     match tag {
@@ -756,6 +774,13 @@ pub struct ScriptContext {
     /// Derived classes whose constructor body is running, innermost last: `super()` assigns
     /// the instance fields of the last one once the parent constructor returns.
     constructing_classes: Vec<usize>,
+    /// For each of `constructing_classes`, the object the parent constructor returned in
+    /// place of `this`.
+    constructed_this: Vec<Option<ScriptValue>>,
+    /// The arrays being converted to text, to stop at one that contains itself.
+    joining: Vec<usize>,
+    /// `Boolean`.
+    boolean_class: usize,
     /// Constructor that the next function frame runs for, read there as `new.target`.
     pending_new_target: Option<usize>,
     /// Calls of generators and async functions.
@@ -816,6 +841,8 @@ pub struct ScriptContext {
     fn_prototypes: HashMap<usize, ObjectProperties>,
     /// Live `ObjectRef` prototypes assigned via `F.prototype = obj`.
     fn_prototype_objects: HashMap<usize, usize>,
+    /// The built-in constructor each of those objects stands for, for the built-in ones.
+    native_prototype_owners: HashMap<usize, usize>,
     /// Functions whose `prototype` is read through as a value: an instance
     /// (`Sub.prototype = new Base()`), or an object set after the function already made
     /// instances, which keep the prototype they were made with.
@@ -884,6 +911,8 @@ pub struct ScriptContext {
     virtual_time_ms: u64,
     /// Whether the built-in JavaScript library has run: see `vm::prelude`.
     prelude_loaded: bool,
+    /// The globals that exist before any script of the page runs.
+    built_in_globals: Arc<HashSet<String>>,
     /// Live heap bytes the prelude holds, which no page is charged for.
     prelude_bytes: usize,
     /// When the next garbage collection runs.
@@ -919,6 +948,7 @@ mod assignment;
 mod bigints;
 mod binaries;
 mod bindings;
+mod boxed;
 mod builtin_methods;
 mod calls;
 mod classes;
@@ -926,6 +956,7 @@ mod coercion;
 mod collections;
 mod diagnostics;
 mod dom_support;
+mod dom_text;
 mod elements;
 mod embedder;
 mod encoding;
@@ -942,6 +973,7 @@ mod members;
 mod method_calls;
 mod modules;
 mod mutations;
+mod native_names;
 mod natives;
 mod node_properties;
 mod object_methods;

@@ -110,11 +110,31 @@ impl ScriptContext {
             {
                 Ok(items.named_property(prop).unwrap_or(ScriptValue::Undefined))
             }
+            ScriptValue::Array(items)
+                if items.kind() != ArrayKind::Array && self.list_member(items, prop).is_some() =>
+            {
+                Ok(self
+                    .list_member(items, prop)
+                    .unwrap_or(ScriptValue::Undefined))
+            }
+            ScriptValue::Array(items)
+                if matches!(
+                    items.kind(),
+                    ArrayKind::HtmlCollection | ArrayKind::NamedNodeMap
+                ) && prop != "length"
+                    && self.named_list_item(doc, items, prop).is_some() =>
+            {
+                Ok(self
+                    .named_list_item(doc, items, prop)
+                    .unwrap_or(ScriptValue::Undefined))
+            }
             ScriptValue::Array(items) => match prop {
                 "length" => Ok(ScriptValue::Number(items.len() as f64)),
                 "raw" => Ok(ScriptValue::Array(items.clone())),
-                "@@iterator" => Ok(ScriptValue::Function(self.host_fns.make_iterator)),
-                "constructor" => Ok(ScriptValue::Function(self.host_fns.array)),
+                "@@iterator" => Ok(self
+                    .native_array_method("values")
+                    .unwrap_or(ScriptValue::Undefined)),
+                "constructor" => Ok(ScriptValue::Function(self.array_class(items))),
                 _ if prop.as_bytes().first().is_some_and(u8::is_ascii_digit) => Ok(prop
                     .parse::<usize>()
                     .ok()
@@ -123,7 +143,7 @@ impl ScriptContext {
                         value.array_item_value().clone()
                     })),
                 _ => Ok(self
-                    .native_array_method(prop)
+                    .array_native_method(items, prop)
                     .unwrap_or(ScriptValue::Undefined)),
             },
             ScriptValue::Binary(value) => self.binary_member(doc, value, prop),
@@ -191,6 +211,22 @@ impl ScriptContext {
                     "constructor" => ScriptValue::Function(self.host_fns.object),
                     _ => self.object_prototype_member(prop),
                 })
+            }
+            ScriptValue::Object(pairs) if boxed::unboxed(pairs).is_some() => {
+                let primitive = boxed::unboxed(pairs).unwrap_or(&ScriptValue::Undefined);
+                if let Some((_, value)) = pairs.iter().find(|(k, _)| k == prop) {
+                    return Ok(value.clone());
+                }
+                if property_ops::array_index(prop).is_some() {
+                    return Ok(self
+                        .own_value(primitive, prop)
+                        .unwrap_or(ScriptValue::Undefined));
+                }
+                let held = self.get_member_value(doc, primitive, prop)?;
+                if matches!(held, ScriptValue::Undefined) {
+                    return Ok(self.fn_prototype_property(self.boxed_class(primitive), prop));
+                }
+                Ok(held)
             }
             ScriptValue::Object(pairs) => {
                 if let Some(value) = self.regexp_member(obj, prop) {

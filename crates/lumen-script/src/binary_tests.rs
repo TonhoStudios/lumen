@@ -148,3 +148,30 @@ fn binary_bodies_keep_their_bytes() {
     let value = show(ctx.eval_script(&mut doc, "out.sort().join('|')"));
     assert_eq!(value, "0,255,128,254,1|255,128,120|3|xhr 0,255,128");
 }
+
+#[test]
+fn a_constructor_can_return_a_buffer_in_place_of_its_instance() {
+    // Polyfills wrap the native constructor this way.
+    let value = run("var Native = ArrayBuffer; \
+         function Wrapped(length) { return new Native(length); } \
+         Wrapped.prototype = Native.prototype; \
+         class Held { constructor() { return new Uint8Array([1, 2]); } } \
+         var view = new DataView(new Wrapped(2)); view.setInt8(1, 2147483649); \
+         [view.byteLength, view.getInt8(1), new Held().join()].join('|')");
+    assert_eq!(value, "2|1|1,2");
+}
+
+#[test]
+fn buffers_need_new_and_their_getters_need_a_buffer() {
+    let value = run(
+        "function name(f) { try { f(); return 'none'; } catch (e) { return e.name; } } \
+         class Sub extends Uint8Array {} \
+         var get = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get; \
+         [name(function () { ArrayBuffer(1); }), name(function () { Uint8Array(1); }), \
+          name(function () { return get.call({}); }), \
+          name(function () { return Object.create(ArrayBuffer.prototype).byteLength; }), \
+          get.call(new ArrayBuffer(3)), new Sub(4).length, \
+          Reflect.construct(Uint8Array, [5]).length].join('|')",
+    );
+    assert_eq!(value, "TypeError|TypeError|TypeError|TypeError|3|4|5");
+}

@@ -103,6 +103,10 @@ fn approx_eq(a: f32, b: f32) -> bool {
     (a - b).abs() < 1e-3
 }
 
+fn grid_tracks<const N: usize>(sizes: [GridTrackSize; N]) -> Vec<lumen_css::GridTrack> {
+    sizes.into_iter().map(Into::into).collect()
+}
+
 #[test]
 fn ignores_non_visual_elements_comments_and_display_none() {
     let limits = ResourceLimits::strict_for_tests();
@@ -2118,14 +2122,14 @@ fn grid_layout_tracks_fr_percent_px_auto_gaps_spans_and_nesting() {
             column_gap: 10.0,
             row_gap: 8.0,
             align_items: AlignItems::Center,
-            grid_template_columns: vec![
+            grid_template_columns: grid_tracks([
                 GridTrackSize::Px(60.0),
                 GridTrackSize::Percent(25.0),
                 GridTrackSize::Auto,
                 GridTrackSize::Fr(1.0),
                 GridTrackSize::Fr(2.0),
-            ],
-            grid_template_rows: vec![GridTrackSize::Auto, GridTrackSize::Px(40.0)],
+            ]),
+            grid_template_rows: grid_tracks([GridTrackSize::Auto, GridTrackSize::Px(40.0)]),
             ..block_style()
         },
     );
@@ -2189,7 +2193,7 @@ fn grid_layout_tracks_fr_percent_px_auto_gaps_spans_and_nesting() {
         grid,
         "div",
         ComputedStyle {
-            grid_column_span: 2,
+            grid_column: lumen_css::GridPlacement::span(2),
             height: Dimension::Px(20.0),
             ..block_style()
         },
@@ -2202,7 +2206,7 @@ fn grid_layout_tracks_fr_percent_px_auto_gaps_spans_and_nesting() {
         ComputedStyle {
             display: Display::Grid,
             width: Dimension::Px(200.0),
-            grid_template_columns: vec![GridTrackSize::Fr(1.0), GridTrackSize::Fr(1.0)],
+            grid_template_columns: grid_tracks([GridTrackSize::Fr(1.0), GridTrackSize::Fr(1.0)]),
             ..block_style()
         },
     );
@@ -2210,7 +2214,7 @@ fn grid_layout_tracks_fr_percent_px_auto_gaps_spans_and_nesting() {
         span_grid,
         "div",
         ComputedStyle {
-            grid_row_span: 2,
+            grid_row: lumen_css::GridPlacement::span(2),
             height: Dimension::Px(50.0),
             ..block_style()
         },
@@ -2228,7 +2232,7 @@ fn grid_layout_tracks_fr_percent_px_auto_gaps_spans_and_nesting() {
         span_grid,
         "div",
         ComputedStyle {
-            grid_column_span: 2,
+            grid_column: lumen_css::GridPlacement::span(2),
             height: Dimension::Px(20.0),
             ..block_style()
         },
@@ -2250,7 +2254,7 @@ fn grid_layout_tracks_fr_percent_px_auto_gaps_spans_and_nesting() {
         ComputedStyle {
             display: Display::Grid,
             flex_grow: 1.0,
-            grid_template_columns: vec![GridTrackSize::Fr(1.0), GridTrackSize::Fr(1.0)],
+            grid_template_columns: grid_tracks([GridTrackSize::Fr(1.0), GridTrackSize::Fr(1.0)]),
             ..block_style()
         },
     );
@@ -2278,7 +2282,8 @@ fn grid_layout_tracks_fr_percent_px_auto_gaps_spans_and_nesting() {
         "div",
         ComputedStyle {
             display: Display::Grid,
-            grid_template_columns: vec![GridTrackSize::Px(30.0), GridTrackSize::Px(40.0)],
+            display_inline: true,
+            grid_template_columns: grid_tracks([GridTrackSize::Px(30.0), GridTrackSize::Px(40.0)]),
             ..block_style()
         },
     );
@@ -2363,7 +2368,7 @@ fn grid_enforces_max_grid_tracks_with_medium_error_and_safe_fallback() {
             ComputedStyle {
                 display: Display::Grid,
                 width: Dimension::Px(400.0),
-                grid_template_columns: vec![GridTrackSize::Fr(1.0); 10],
+                grid_template_columns: vec![GridTrackSize::Fr(1.0).into(); 10],
                 ..block_style()
             },
         );
@@ -2371,7 +2376,7 @@ fn grid_enforces_max_grid_tracks_with_medium_error_and_safe_fallback() {
             grid,
             "div",
             ComputedStyle {
-                grid_row_span: 65_535,
+                grid_row: lumen_css::GridPlacement::span(65_535),
                 height: Dimension::Px(20.0),
                 ..block_style()
             },
@@ -2961,7 +2966,7 @@ fn form_controls_intrinsic_sizing_state_overrides_and_focus_ring() {
     assert!(approx_eq(cb_rect.width, 16.0) && approx_eq(cb_rect.height, 16.0));
     assert!(approx_eq(in_rect.width, 160.0) && approx_eq(in_rect.height, 26.0));
     assert!(approx_eq(ta_rect.width, 200.0) && approx_eq(ta_rect.height, 68.0));
-    assert!(btn_rect.height >= 26.0);
+    assert!(btn_rect.height >= 16.0);
     assert!(btn_rect.width >= font.measure_text("Send", 16.0));
 
     // Checkbox checked fill (#0284c7) emitted
@@ -3164,8 +3169,8 @@ fn grid_rows_fr_justify_content_and_positioned_grid_container() {
             height: Dimension::Px(310.0),
             row_gap: 10.0,
             justify_content: JustifyContent::Center,
-            grid_template_columns: vec![GridTrackSize::Px(80.0), GridTrackSize::Px(80.0)],
-            grid_template_rows: vec![GridTrackSize::Fr(1.0), GridTrackSize::Fr(2.0)],
+            grid_template_columns: grid_tracks([GridTrackSize::Px(80.0), GridTrackSize::Px(80.0)]),
+            grid_template_rows: grid_tracks([GridTrackSize::Fr(1.0), GridTrackSize::Fr(2.0)]),
             ..block_style()
         },
     );

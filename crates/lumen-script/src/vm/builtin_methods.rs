@@ -18,21 +18,14 @@ impl ScriptContext {
         if self.is_regexp(&receiver) {
             return self.regexp_method(doc, receiver, method, args, fuel, call_depth, event_state);
         }
+        if let Some(primitive) = boxed::primitive_of(&receiver).cloned() {
+            return self.call_method(doc, primitive, method, args, fuel, call_depth, event_state);
+        }
         match receiver {
-            // `Array.toString()` and the other constructors use `Function.prototype.toString`.
-            ScriptValue::Function(fn_id)
-                if method == "toString"
-                    && [
-                        self.host_fns.date,
-                        self.host_fns.array,
-                        self.host_fns.object,
-                        self.host_fns.string,
-                        self.host_fns.number,
-                        self.host_fns.promise,
-                    ]
-                    .contains(&fn_id) =>
-            {
-                self.function_method(
+            // `Array.apply(...)`, `Object.toString()`: what a constructor has no static method
+            // for comes from `Function.prototype`.
+            ScriptValue::Function(fn_id) if !self.knows_static(fn_id, method) => self
+                .function_method(
                     doc,
                     fn_id,
                     receiver,
@@ -41,8 +34,7 @@ impl ScriptContext {
                     fuel,
                     call_depth,
                     event_state,
-                )
-            }
+                ),
             ScriptValue::Function(fn_id) if fn_id == self.host_fns.date => {
                 self.date_static_method(method, args)
             }

@@ -12,6 +12,7 @@ use crate::block::{
     measure_children_intrinsic_widths, measure_node_border_height_at_border_width,
     measure_node_intrinsic_widths,
 };
+use crate::distribution::distribute;
 use crate::inline::{
     measure_inline_run_height, measure_inline_run_intrinsic_widths, IntrinsicWidths,
 };
@@ -391,6 +392,11 @@ fn collect_flex_sources(
             NodeKind::Document | NodeKind::Comment(_) => {}
         }
     }
+    // Items of the same order stay in the order of the document.
+    sources.sort_by_key(|source| match source {
+        FlexItemSource::Element(id) => ctx.style_of(*id).order,
+        FlexItemSource::AnonText(_) => 0,
+    });
     (sources, out_of_flow)
 }
 
@@ -525,6 +531,8 @@ fn solve_flex_layout(
     }
 
     // Stretch single-line NoWrap container or multi-line Wrap container to definite cross size.
+    // The space before the first line and what is added between lines.
+    let mut line_space = (0.0, 0.0);
     if let Some(c_cross) = container_cross_size {
         if style.flex_wrap == FlexWrap::NoWrap && lines.len() == 1 {
             lines[0].cross_size = c_cross;
@@ -532,10 +540,8 @@ fn solve_flex_layout(
             let gaps_cross = cross_gap * (lines.len().saturating_sub(1) as f32);
             let sum_lines: f32 = lines.iter().map(|l| l.cross_size).sum();
             if c_cross > sum_lines + gaps_cross {
-                let extra = (c_cross - sum_lines - gaps_cross) / lines.len() as f32;
-                for line in &mut lines {
-                    line.cross_size += extra;
-                }
+                let free = c_cross - sum_lines - gaps_cross;
+                line_space = share_between_lines(&mut lines, style, free);
             }
         }
     }
@@ -555,10 +561,7 @@ fn solve_flex_layout(
             )
         });
         if definite_content_h.is_none() && final_h > natural_cross && !lines.is_empty() {
-            let extra = (final_h - natural_cross) / lines.len() as f32;
-            for line in &mut lines {
-                line.cross_size += extra;
-            }
+            line_space = share_between_lines(&mut lines, style, final_h - natural_cross);
         }
         final_h
     } else {
@@ -586,7 +589,7 @@ fn solve_flex_layout(
 
     // Pass 1D: justify-content, align-items, auto margins -> exact FlexPlacements.
     let mut placements = Vec::with_capacity(items.len());
-    let mut cross_cursor = 0.0_f32;
+    let mut cross_cursor = line_space.0;
     let container_main_for_justify = if is_row {
         Some(content_w)
     } else {
@@ -595,7 +598,7 @@ fn solve_flex_layout(
 
     for (line_idx, line) in lines.iter().enumerate() {
         if line_idx > 0 {
-            cross_cursor += cross_gap;
+            cross_cursor += cross_gap + line_space.1;
         }
         let k = line.item_indices.len();
         let gaps_total = main_gap * (k.saturating_sub(1) as f32);
@@ -641,26 +644,7 @@ fn solve_flex_layout(
             leftover = 0.0;
         }
 
-        let (start_offset, extra_between) = match style.justify_content {
-            JustifyContent::FlexStart => (0.0, 0.0),
-            JustifyContent::Center => (leftover * 0.5, 0.0),
-            JustifyContent::FlexEnd => (leftover, 0.0),
-            JustifyContent::SpaceBetween => {
-                if k > 1 {
-                    (0.0, leftover / (k - 1) as f32)
-                } else {
-                    (0.0, 0.0)
-                }
-            }
-            JustifyContent::SpaceAround => {
-                if k > 0 {
-                    let slot = leftover / k as f32;
-                    (slot * 0.5, slot)
-                } else {
-                    (0.0, 0.0)
-                }
-            }
-        };
+        let (start_offset, extra_between) = distribute(style.justify_content, leftover, k);
 
         let mut main_cursor = start_offset;
         for (pos_in_line, &idx) in line.item_indices.iter().enumerate() {
@@ -668,29 +652,33 @@ fn solve_flex_layout(
                 main_cursor += main_gap + extra_between;
             }
             let item = &mut items[idx];
+            let alignment = match item.source {
+                FlexItemSource::Element(id) => ctx.style_of(id).align_self,
+                FlexItemSource::AnonText(_) => None,
+            }
+            .unwrap_or(style.align_items);
             let (m_main_start, _m_main_end, _, _) = item.main_margins(is_row);
             let (mut m_cross_start, mut m_cross_end, cross_start_auto, cross_end_auto) =
                 item.cross_margins(is_row);
 
             // Resolve cross size (`Stretch` if `cross_is_auto` and no cross auto margins).
             let has_cross_auto_margin = cross_start_auto || cross_end_auto;
-            let final_cross = if !has_cross_auto_margin
-                && style.align_items == AlignItems::Stretch
-                && item.cross_is_auto
-            {
-                let stretched =
-                    (line.cross_size - (m_cross_start + m_cross_end)).max(item.cross_pad_border);
-                clamp_border_size(
-                    stretched,
-                    item.min_cross_dim,
-                    item.max_cross_dim,
-                    container_cross_size,
-                    item.cross_pad_border,
-                    item.box_sizing,
-                )
-            } else {
-                item.hypothetical_cross
-            };
+            let final_cross =
+                if !has_cross_auto_margin && alignment == AlignItems::Stretch && item.cross_is_auto
+                {
+                    let stretched = (line.cross_size - (m_cross_start + m_cross_end))
+                        .max(item.cross_pad_border);
+                    clamp_border_size(
+                        stretched,
+                        item.min_cross_dim,
+                        item.max_cross_dim,
+                        container_cross_size,
+                        item.cross_pad_border,
+                        item.box_sizing,
+                    )
+                } else {
+                    item.hypothetical_cross
+                };
             item.final_cross = final_cross;
 
             let cross_free = line.cross_size - (final_cross + m_cross_start + m_cross_end);
@@ -713,7 +701,7 @@ fn solve_flex_layout(
                     (false, false) => 0.0,
                 }
             } else {
-                match style.align_items {
+                match alignment {
                     AlignItems::Stretch | AlignItems::FlexStart => 0.0,
                     AlignItems::Center => cross_free * 0.5,
                     AlignItems::FlexEnd => cross_free,
@@ -1081,7 +1069,8 @@ fn compute_column_item_border_width(
     }
 
     let avail = (container_content_w - h_margins).max(h_pad_border);
-    let raw_w = if !has_h_auto_margin && container_style.align_items == AlignItems::Stretch {
+    let alignment = item_style.align_self.unwrap_or(container_style.align_items);
+    let raw_w = if !has_h_auto_margin && alignment == AlignItems::Stretch {
         avail
     } else {
         let intr = measure_node_intrinsic_widths(ctx, node_id, budget);
@@ -1095,6 +1084,19 @@ fn compute_column_item_border_width(
         h_pad_border,
         item_style.box_sizing,
     )
+}
+
+/// Does what `align-content` says with the `free` space across the lines: they grow, or it goes
+/// before and between them.
+fn share_between_lines(lines: &mut [FlexLine], style: &ComputedStyle, free: f32) -> (f32, f32) {
+    let count = lines.len();
+    if style.flex_wrap == FlexWrap::NoWrap || style.align_content == JustifyContent::Normal {
+        for line in lines {
+            line.cross_size += free / count as f32;
+        }
+        return (0.0, 0.0);
+    }
+    distribute(style.align_content, free, count)
 }
 
 fn collect_flex_lines(

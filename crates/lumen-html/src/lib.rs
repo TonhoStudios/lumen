@@ -11,6 +11,12 @@ pub use lumen_dom::StylesheetSource;
 use lumen_error::{ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 
+/// Replaces the character references (`&amp;`, `&#233;`) of `html` with the characters they name.
+#[must_use]
+pub fn decode_text(html: &str) -> std::borrow::Cow<'_, str> {
+    entities::decode_entities(html)
+}
+
 /// Result of parsing an HTML5 document under configured resource limits.
 #[derive(Debug, Clone)]
 pub struct HtmlParseOutput {
@@ -348,7 +354,31 @@ mod tests {
     }
 
     #[test]
-    fn parses_inline_svg_shape_elements_as_void_siblings() {
+    fn svg_elements_may_close_themselves() {
+        let html = concat!(
+            "<svg><g/><use/><stop/><path><title>name</title></path>",
+            "<foreignobject><div/>text</foreignobject></svg><p/>after",
+        );
+        let out = parse_html(html, &ResourceLimits::default()).expect("parse");
+        let doc = &out.document;
+        let svg = doc.elements_by_tag_name("svg")[0];
+        let tags: Vec<_> = doc
+            .children(svg)
+            .iter()
+            .map(|id| doc.tag_name(*id).unwrap())
+            .collect();
+        assert_eq!(tags, ["g", "use", "stop", "path", "foreignobject"]);
+        let path = doc.elements_by_tag_name("path")[0];
+        assert_eq!(doc.children(path).len(), 1);
+        // HTML elements ignore the slash.
+        for tag in ["div", "p"] {
+            let element = doc.elements_by_tag_name(tag)[0];
+            assert_eq!(doc.children(element).len(), 1, "{tag}");
+        }
+    }
+
+    #[test]
+    fn parses_inline_svg_shape_elements_as_siblings() {
         let html = concat!(
             "<svg width=\"100\" height=\"60\">",
             "<rect width=\"40\" height=\"20\"/>",

@@ -19,6 +19,7 @@ impl ScriptContext {
             // or a method scripts added to `Array.prototype` comes before the native one.
             let custom = array
                 .named_property(method)
+                .or_else(|| self.list_member(&array, method))
                 .or_else(|| {
                     self.fn_prototype_raw_property(self.host_fns.array, method)
                         .filter(|v| matches!(v, ScriptValue::Function(id) if !matches!(self.functions.get(*id), Some(CallableFn::Host(HostBuiltin::ArrayMethod(_))))))
@@ -34,6 +35,19 @@ impl ScriptContext {
                     event_state,
                 )?;
                 return Ok((result, None));
+            }
+            if self.native_array_method(method).is_some()
+                && self.array_native_method(&array, method).is_none()
+            {
+                return Err(EvalAbort::Lumen(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_TYPE_ERROR",
+                    format!(
+                        "{method} is not a function: the list is not an array {}",
+                        self.describe_origin()
+                    ),
+                )));
             }
             self.call_array_method(doc, array, method, args, fuel, call_depth, event_state)
         }
@@ -66,29 +80,23 @@ impl ScriptContext {
                     .chars()
                     .map(|c| ScriptValue::String(c.to_string()))
                     .collect();
-                self.call_array_method(
+                self.charge_array_bytes(&characters)?;
+                Ok((self.iterator_over(characters, "string_iterator"), None))
+            }
+            "hasOwnProperty" | "propertyIsEnumerable" => Ok((
+                self.own_property_test(
                     doc,
-                    JsArray::from(characters),
+                    &ScriptValue::String(s),
                     method,
-                    args,
+                    &args,
                     fuel,
                     call_depth,
                     event_state,
-                )
-            }
-            "hasOwnProperty" | "propertyIsEnumerable" => {
-                let key = args
-                    .first()
-                    .map(ScriptValue::to_js_string)
-                    .unwrap_or_default();
-                let found = key == "length"
-                    || key
-                        .parse::<usize>()
-                        .is_ok_and(|idx| idx < s.chars().count());
-                Ok((ScriptValue::Bool(found), None))
-            }
+                )?,
+                None,
+            )),
             "trim" => {
-                let res = s.trim().to_string();
+                let res = s.trim_matches(is_script_space).to_string();
                 self.ensure_heap_room(res.len())?;
                 Ok((ScriptValue::String(res), None))
             }
@@ -103,7 +111,16 @@ impl ScriptContext {
                 Ok((ScriptValue::String(res), None))
             }
             "includes" | "startsWith" | "endsWith" => {
-                if args.first().is_some_and(|value| self.is_regexp(value)) {
+                // A pattern that says it is not one (`re[Symbol.match] = false`) is text.
+                let pattern = args.first().filter(|value| self.is_regexp(value));
+                let refused = match pattern {
+                    Some(pattern) => !matches!(
+                        self.get_member_value(doc, pattern, "@@match")?,
+                        ScriptValue::Bool(false)
+                    ),
+                    None => false,
+                };
+                if refused {
                     return Err(EvalAbort::Lumen(record(
                         ErrorTier::Medium,
                         Subsystem::Script,
@@ -195,6 +212,19 @@ impl ScriptContext {
                     "matchAll" => "@@matchAll",
                     _ => "@@search",
                 };
+                if let (true, Some(pattern)) = (method == "matchAll", args.first()) {
+                    if self.is_regexp(pattern) {
+                        let flags = self.get_member_value(doc, pattern, "flags")?.to_js_string();
+                        if !flags.contains('g') {
+                            return Err(EvalAbort::Lumen(record(
+                                ErrorTier::Medium,
+                                Subsystem::Script,
+                                "SCRIPT_TYPE_ERROR",
+                                "String.prototype.matchAll needs a regular expression with the g flag",
+                            )));
+                        }
+                    }
+                }
                 if let Some(value) = self.delegate_to_symbol(
                     doc,
                     &s,
@@ -328,12 +358,12 @@ impl ScriptContext {
                 }
             }
             "trimStart" | "trimLeft" => {
-                let res = s.trim_start().to_string();
+                let res = s.trim_start_matches(is_script_space).to_string();
                 self.ensure_heap_room(res.len())?;
                 Ok((ScriptValue::String(res), None))
             }
             "trimEnd" | "trimRight" => {
-                let res = s.trim_end().to_string();
+                let res = s.trim_end_matches(is_script_space).to_string();
                 self.ensure_heap_room(res.len())?;
                 Ok((ScriptValue::String(res), None))
             }
@@ -492,4 +522,10 @@ impl ScriptContext {
             _ => Ok((ScriptValue::Undefined, None)),
         }
     }
+}
+
+/// White space and line ends of the language: what `trim` removes. Unlike
+/// [`char::is_whitespace`], the byte order mark is one and U+0085 is not.
+fn is_script_space(c: char) -> bool {
+    c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}')
 }

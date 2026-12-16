@@ -50,6 +50,12 @@
 - Aninhamento de CSS, `:has()`, `:is()`, `:where()`, camadas de cascata com sua ordem, propriedades lógicas, `display: contents` e `display: inline-flex`.
 - Expressões regulares conhecem mais propriedades Unicode (`\p{...}`): `Default_Ignorable_Code_Point`, `Pattern_Syntax`, `Currency_Symbol`, `Dash`, `Emoji_Component`, `Hex_Digit` e outras, além de mais 18 sistemas de escrita.
 - Elementos SVG têm interfaces próprias (`SVGCircleElement`, `SVGUseElement` e outras), e seu `tagName` mantém a grafia, como em `svg`.
+- Imagens SVG e `<svg>` na página desenham grupos, transformações, `svg` aninhado, `<use>` e `<symbol>`, gradientes lineares e radiais, `clipPath`, traços, `viewBox` e `preserveAspectRatio`, e seguem o CSS, como `fill` e `stroke`.
+- O grid do CSS posiciona itens por linha, por nome de linha e por área (`grid-area`, `grid-template-areas`, `grid-column: content`, `1 / -1`), com `grid-auto-flow`, `grid-auto-rows`, `grid-auto-columns` e os atalhos `grid-template` e `grid`.
+- As faixas do grid aceitam `minmax()`, `min-content`, `max-content`, `repeat(auto-fill, ...)` e `repeat(auto-fit, ...)`. `fit-content()` é aceito e medido como `auto`.
+- `align-self`, `justify-self`, `justify-items`, `align-content`, `place-items`, `place-self`, `place-content`, `order` e `space-evenly` funcionam em contêineres flex e grid.
+- `calc()` pode somar porcentagens e comprimentos, como em `calc(100% - 20px)`, em tamanhos, margens, posições, faixas do grid, `translate()`, `font-size` e `line-height`. Antes, essas declarações eram descartadas.
+- `appearance: none` remove a aparência de caixas de seleção e botões de opção.
 
 ## Melhorias
 
@@ -84,6 +90,9 @@
 - Fontes web são escolhidas por família, peso, estilo e `unicode-range`.
 - Erros de sintaxe em módulos informam o endereço do módulo.
 - Novas variáveis de ambiente ajudam a descobrir por que uma página falha: `LUMEN_DUMP_SCRIPTS`, `LUMEN_TRACE_ERRORS`, `LUMEN_EVAL` e `LUMEN_SCRIPT_OVERRIDES`. Os despejos contêm conteúdo da página e só são gravados a pedido.
+- Botões são dispostos como caixas com o próprio conteúdo (ícones, várias linhas, flex), e os controles tiram a aparência das folhas de estilo, então a página pode mudar tudo.
+- Contêineres flex e grid aninhados são medidos uma vez, e não de novo a cada nível, o que mantém páginas muito aninhadas dentro do orçamento de layout.
+- `LUMEN_TRACE` também mostra quanto tempo levam o layout e a pintura.
 
 ## Correções
 
@@ -205,3 +214,15 @@
 - Scripts rodam na ordem padrão (clássicos, depois `defer` e módulos, depois `async`), e scripts `nomodule` são ignorados.
 - Métodos de `Date` como `toISOString` e `setHours` podem ser lidos como valores, e `Math` tem todas as suas constantes.
 - `document.getRootNode`, e `append`, `prepend`, `replaceChildren` e `getElementById` em fragmentos e shadow roots funcionam, assim como `before`, `after` e `replaceWith` em nós de texto.
+- Colunas e linhas do grid não ficam menores que o conteúdo, colunas `auto` encolhem antes de transbordar, e as linhas dividem a altura do grid, então `place-items: center` centraliza em um grid com altura.
+- Um bloco dentro de um link não deixa mais a coluna tão larga quanto o texto em uma linha só. As colunas da CNN e do The New York Times se sobrepunham por isso.
+- Uma imagem com tamanho em porcentagem não alarga o contêiner, e um bloco entre elementos inline ocupa a linha inteira.
+- `<use/>`, `<stop/>`, `<g/>` e outros elementos SVG e MathML escritos com `/>` se fecham sozinhos. O que vinha depois ficava aninhado neles.
+- `<?...>` no HTML é lido como comentário.
+- O atalho `background` aceita posições, tamanhos, `url()` e várias camadas. Antes, uma parte que o Lumen não desenha fazia a cor ser descartada também.
+- URLs `data:` de fontes não ficam presas ao limite de tamanho de URL, e as páginas são decodificadas com a codificação que declaram.
+- `document` não tem mais métodos que só elementos têm, como `getAttribute` e `closest`, que faziam scripts tomá-lo por um elemento.
+- Folhas de estilo funcionam em documentos criados por `createHTMLDocument`, e as regras CSS são instâncias de `CSSStyleRule`, `CSSMediaRule` e das outras.
+- Objetos e funções entregues ao DOM são convertidos com o próprio `toString`, assim como chaves de objeto. Elementos personalizados mantêm o `value` que a página define.
+- Objetos lidos duas vezes são o mesmo objeto (`document.body.style === document.body.style`), listas de nós não são arrays, e `RegExp(re)` devolve `re`.
+- `document.open`, `write` e `close`, o `contentWindow` de frames, proxies chamáveis e `super` em literais de objeto se comportam como nos navegadores.

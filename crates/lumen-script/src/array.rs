@@ -16,25 +16,59 @@ use crate::ScriptValue;
 #[derive(Clone, Default)]
 pub struct JsArray(Arc<ArrayCell>);
 
+/// What scripts see a list as. Only an [`Array`](ArrayKind::Array) is an array for
+/// `Array.isArray`, `concat` and `instanceof`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArrayKind {
+    /// An ordinary array.
+    #[default]
+    Array,
+    /// The `arguments` of a function call.
+    Arguments,
+    /// What `querySelectorAll` and `childNodes` give.
+    NodeList,
+    /// What `children` and `getElementsByTagName` give.
+    HtmlCollection,
+    /// The `attributes` of an element.
+    NamedNodeMap,
+}
+
 /// The elements of an array and its named (non-index) properties, such as `array.extra = 1`
 /// or the `index` and `input` of a `RegExp` match.
 #[derive(Default)]
 struct ArrayCell {
     items: Mutex<Vec<ScriptValue>>,
     named: Mutex<Vec<(String, ScriptValue)>>,
+    /// Named properties defined as not enumerable; most arrays have none.
+    hidden: Mutex<Vec<String>>,
     /// 1 after `Object.preventExtensions`, 2 after `Object.seal`, 3 after `Object.freeze`.
     restriction: AtomicU8,
+    kind: ArrayKind,
 }
 
 impl JsArray {
     /// Creates a new array that owns `items`.
     #[must_use]
     pub fn new(items: Vec<ScriptValue>) -> Self {
+        Self::of_kind(items, ArrayKind::Array)
+    }
+
+    /// Creates a list that scripts see as `kind`.
+    #[must_use]
+    pub fn of_kind(items: Vec<ScriptValue>, kind: ArrayKind) -> Self {
         Self(Arc::new(ArrayCell {
             items: Mutex::new(items),
             named: Mutex::new(Vec::new()),
+            hidden: Mutex::new(Vec::new()),
             restriction: AtomicU8::new(0),
+            kind,
         }))
+    }
+
+    /// What scripts see this list as.
+    #[must_use]
+    pub fn kind(&self) -> ArrayKind {
+        self.0.kind
     }
 
     fn named(&self) -> MutexGuard<'_, Vec<(String, ScriptValue)>> {
@@ -76,7 +110,11 @@ impl JsArray {
         let mut named = self.named();
         let before = named.len();
         named.retain(|(name, _)| name != key);
-        named.len() != before
+        let removed = named.len() != before;
+        if removed {
+            self.hidden().retain(|name| name != key);
+        }
+        removed
     }
 
     /// How far scripts restricted the array: 1 no additions, 2 sealed, 3 frozen.
@@ -101,6 +139,33 @@ impl JsArray {
                         .parse::<usize>()
                         .map_or(true, |index| index >= self.len())
             }
+        }
+    }
+
+    fn hidden(&self) -> MutexGuard<'_, Vec<String>> {
+        self.0.hidden.lock().unwrap_or_else(|error| {
+            let _diagnostic = record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "SCRIPT_ARRAY_POISONED",
+                "array hidden-name storage mutex was poisoned",
+            );
+            self.0.hidden.clear_poison();
+            error.into_inner()
+        })
+    }
+
+    /// Whether `Object.keys` lists the named property `key`.
+    pub(crate) fn is_named_enumerable(&self, key: &str) -> bool {
+        !self.hidden().iter().any(|name| name == key)
+    }
+
+    /// Sets whether `Object.keys` lists the named property `key`.
+    pub(crate) fn set_named_enumerable(&self, key: &str, enumerable: bool) {
+        let mut hidden = self.hidden();
+        hidden.retain(|name| name != key);
+        if !enumerable {
+            hidden.push(key.to_owned());
         }
     }
 

@@ -299,21 +299,23 @@ fn compute_column_intrinsic_bounds(
                         st.box_sizing,
                     ))
                 }
-                Dimension::Percent(pct) => table_content_w_for_percent.map(|tw| {
-                    let padding = resolve_padding(st);
-                    let border = resolve_border_widths(st);
-                    let h_pb = padding.left + padding.right + border.left + border.right;
-                    let raw = sanitize_non_neg(tw) * (sanitize_non_neg(pct) / 100.0);
-                    let cw = dimension_to_content(raw, h_pb, st.box_sizing);
-                    clamp_border_size(
-                        cw + h_pb,
-                        st.min_width,
-                        st.max_width,
-                        Some(tw),
-                        h_pb,
-                        st.box_sizing,
-                    )
-                }),
+                width @ (Dimension::Percent(_) | Dimension::Calc { .. }) => {
+                    table_content_w_for_percent.map(|tw| {
+                        let padding = resolve_padding(st);
+                        let border = resolve_border_widths(st);
+                        let h_pb = padding.left + padding.right + border.left + border.right;
+                        let raw = resolve_dimension(width, Some(tw)).unwrap_or(0.0);
+                        let cw = dimension_to_content(raw, h_pb, st.box_sizing);
+                        clamp_border_size(
+                            cw + h_pb,
+                            st.min_width,
+                            st.max_width,
+                            Some(tw),
+                            h_pb,
+                            st.box_sizing,
+                        )
+                    })
+                }
                 Dimension::Auto => None,
             };
 

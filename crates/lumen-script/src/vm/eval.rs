@@ -106,7 +106,7 @@ impl ScriptContext {
                         }
                         ObjectProp::Computed(k_expr, v_expr) => {
                             let k = self
-                                .eval_expr(
+                                .eval_property_key(
                                     doc,
                                     k_expr,
                                     fuel,
@@ -135,7 +135,7 @@ impl ScriptContext {
                             let key = match key {
                                 AccessorKey::Named(name) => name.clone(),
                                 AccessorKey::Computed(expr) => self
-                                    .eval_expr(
+                                    .eval_property_key(
                                         doc,
                                         expr,
                                         fuel,
@@ -337,8 +337,13 @@ impl ScriptContext {
                 if matches!(obj, ScriptValue::Null | ScriptValue::Undefined) {
                     Ok(ScriptValue::Undefined)
                 } else {
-                    let idx_val =
-                        self.eval_expr(doc, index, fuel, call_depth, event_state.as_deref_mut())?;
+                    let idx_val = self.eval_property_key(
+                        doc,
+                        index,
+                        fuel,
+                        call_depth,
+                        event_state.as_deref_mut(),
+                    )?;
                     self.read_script_property(
                         doc,
                         &obj,
@@ -400,8 +405,13 @@ impl ScriptContext {
             Expr::Index { object, index } => {
                 let obj =
                     self.eval_expr(doc, object, fuel, call_depth, event_state.as_deref_mut())?;
-                let idx_val =
-                    self.eval_expr(doc, index, fuel, call_depth, event_state.as_deref_mut())?;
+                let idx_val = self.eval_property_key(
+                    doc,
+                    index,
+                    fuel,
+                    call_depth,
+                    event_state.as_deref_mut(),
+                )?;
                 self.reject_nullish_read(&obj, object, &idx_val.to_js_string())?;
                 self.read_script_property(
                     doc,
@@ -459,7 +469,7 @@ impl ScriptContext {
             }
             Expr::SuperIndex(key) => {
                 let key = self
-                    .eval_expr(doc, key, fuel, call_depth, event_state.as_deref_mut())?
+                    .eval_property_key(doc, key, fuel, call_depth, event_state.as_deref_mut())?
                     .to_js_string();
                 self.read_super_member(doc, &key, fuel, call_depth, event_state)
             }
@@ -683,7 +693,9 @@ impl ScriptContext {
                 let rv =
                     self.eval_expr(doc, right, fuel, call_depth, event_state.as_deref_mut())?;
                 if *op == BinaryOp::In {
-                    let key = lv.to_js_string();
+                    let key = self
+                        .property_key(doc, lv, fuel, call_depth, event_state.as_deref_mut())?
+                        .to_js_string();
                     return self
                         .contains_property(doc, &rv, &key, fuel, call_depth, event_state)
                         .map(ScriptValue::Bool);
@@ -804,7 +816,7 @@ impl ScriptContext {
                 None => ScriptValue::Undefined,
             }
         } else {
-            self.fn_prototype_property(super_id, key)
+            self.super_member(super_id, key)
         };
         match accessors::accessor_parts(&value) {
             Some((Some(getter), _)) => self.call_user_fn_with_this(

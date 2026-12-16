@@ -2,6 +2,15 @@
 
 //! CSS cascade, specificity, `!important`, unit resolution, shorthands, and inheritance.
 
+mod background;
+mod grid_lines;
+mod grid_shorthand;
+mod grid_tracks;
+mod placement;
+
+use grid_tracks::GridTracksValue;
+use placement::Named;
+
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
@@ -26,16 +35,18 @@ use crate::selectors::{
     CompoundSelector, DomView, InteractionState, PseudoClass, PseudoElement, Selector,
     SelectorTarget,
 };
+use crate::svg_properties::{svg_property, SvgProperties};
 use crate::types::{
     AlignItems, AnimationDirection, AnimationIterationCount, AutoEdges, BoxShadowSpec, BoxSizing,
     Clear, ColorRgba, ComputedStyle, CornerRadii, CssAnimationSpec, CssTransform2D,
     CssTransitionSpec, Declaration, Dimension, Display, Edges, FlexDirection, FlexWrap, Float,
-    GridTrackSize, JustifyContent, KeyframeStop, KeyframesRule, ObjectFit, Overflow, Position,
-    Specificity, Stylesheet, TextAlign, TextShadowSpec, TextTransform, Visibility, WhiteSpace,
+    GridAreas, GridAutoFlow, GridLine, JustifyContent, KeyframeStop, KeyframesRule, ObjectFit,
+    Overflow, Position, Specificity, Stylesheet, TextAlign, TextShadowSpec, TextTransform,
+    Visibility, WhiteSpace,
 };
 use crate::ua::default_ua_stylesheet;
 
-const PROP_COUNT: usize = 64;
+const PROP_COUNT: usize = PropertyId::Clear as usize + 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum CascadeOrigin {
@@ -102,7 +113,13 @@ enum PropertyId {
     FlexDirection,
     FlexWrap,
     JustifyContent,
+    AlignContent,
     AlignItems,
+    JustifyItems,
+    AlignSelf,
+    JustifySelf,
+    Order,
+    GridAutoFlow,
     RowGap,
     ColumnGap,
     GapSummary,
@@ -120,6 +137,7 @@ enum PropertyId {
     GridRowStart,
     GridRowEnd,
     ObjectFit,
+    Appearance,
     Visibility,
     Float,
     Clear,
@@ -129,27 +147,6 @@ enum PropertyId {
 enum BorderStyleKind {
     None,
     Visible,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GridLineValue {
-    Auto,
-    Line(i32),
-    Span(u16),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum GridTrackSpec {
-    Auto,
-    Length(CssLength),
-    Fr(f32),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-enum GridTracksValue {
-    Inherit,
-    Initial,
-    Tracks(Vec<GridTrackSpec>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -176,6 +173,8 @@ enum CascadedValue {
     FontWeightRelative(i16),
     Overflow(Overflow),
     ObjectFit(ObjectFit),
+    /// Whether `appearance` is `none`.
+    Appearance(bool),
     TextAlign(TextAlign),
     TextTransform(TextTransform),
     WhiteSpace(WhiteSpace),
@@ -183,9 +182,12 @@ enum CascadedValue {
     FlexWrap(FlexWrap),
     JustifyContent(JustifyContent),
     AlignItems(AlignItems),
+    AlignSelf(Option<AlignItems>),
+    Order(i32),
+    GridAutoFlow(GridAutoFlow),
     Position(Position),
     ZIndex(i32),
-    GridLine(GridLineValue),
+    GridLine(GridLine),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -313,7 +315,13 @@ struct CascadeWinners {
     animation_iteration_count: Option<(Priority, AnimationIterationCountValue)>,
     animation_direction: Option<(Priority, AnimationDirectionValue)>,
     font_family: Option<(Priority, FontFamilyValue)>,
+    grid_auto_columns: Option<(Priority, GridTracksValue)>,
+    grid_auto_rows: Option<(Priority, GridTracksValue)>,
+    /// The names of the row start, column start, row end and column end.
+    grid_lines: [Option<(Priority, Named<Arc<str>>)>; 4],
+    grid_template_areas: Option<(Priority, Named<Arc<GridAreas>>)>,
     content: Option<(Priority, ContentValue)>,
+    svg: Vec<(Priority, &'static str, String)>,
 }
 
 impl CascadeWinners {
@@ -333,7 +341,25 @@ impl CascadeWinners {
             animation_iteration_count: None,
             animation_direction: None,
             font_family: None,
+            grid_auto_columns: None,
+            grid_auto_rows: None,
+            grid_lines: [None, None, None, None],
+            grid_template_areas: None,
             content: None,
+            svg: Vec::new(),
+        }
+    }
+
+    /// Adds a declaration of a property SVG shapes have. The one with the highest priority,
+    /// or the last of equal ones, wins.
+    fn set_svg(&mut self, priority: Priority, name: &'static str, value: &str) {
+        match self.svg.iter_mut().find(|(_, held, _)| *held == name) {
+            Some((held, _, text)) if priority >= *held => {
+                *held = priority;
+                value.clone_into(text);
+            }
+            Some(_) => {}
+            None => self.svg.push((priority, name, value.to_owned())),
         }
     }
 }
@@ -358,14 +384,6 @@ fn set_background_gradient_winner(
 
 fn set_winner(winners: &mut Winners, prop: PropertyId, priority: Priority, value: CascadedValue) {
     let slot = &mut winners[prop as usize];
-    set_slot_winner(slot, priority, value);
-}
-
-fn set_grid_tracks_winner(
-    slot: &mut Option<(Priority, GridTracksValue)>,
-    priority: Priority,
-    value: GridTracksValue,
-) {
     set_slot_winner(slot, priority, value);
 }
 
@@ -479,9 +497,11 @@ impl ElementCascade {
         let matched_decls = collect_all_matched_decls(
             dom,
             node_id,
-            stylesheets,
-            &self.indexes,
-            &self.layers,
+            AuthorSheets {
+                stylesheets,
+                indexes: &self.indexes,
+                layers: &self.layers,
+            },
             state,
             &hint_decls,
             &inline_decls,
@@ -981,18 +1001,54 @@ pub fn recompute_styles_for_state_change(
     Ok(styles)
 }
 
+/// The author sheets of a document, with the rule index of each and the order of their layers.
+#[derive(Clone, Copy)]
+struct AuthorSheets<'a, 'i> {
+    stylesheets: &'a [Stylesheet],
+    indexes: &'i [RuleIndex],
+    layers: &'i LayerRanks,
+}
+
+/// The declarations that apply to one element, numbered in the order they were found.
+#[derive(Default)]
+struct MatchedDecls<'a> {
+    decls: Vec<(Priority, &'a Declaration)>,
+    order: u64,
+}
+
+impl<'a> MatchedDecls<'a> {
+    fn push(
+        &mut self,
+        origin: CascadeOrigin,
+        layer: u32,
+        specificity: Specificity,
+        decl: &'a Declaration,
+    ) {
+        self.order += 1;
+        let priority = Priority {
+            origin,
+            layer,
+            specificity,
+            order: self.order,
+        };
+        self.decls.push((priority, decl));
+    }
+}
+
 fn collect_all_matched_decls<'a, D: DomView>(
     dom: &D,
     node_id: D::Id,
-    stylesheets: &'a [Stylesheet],
-    indexes: &[RuleIndex],
-    layers: &LayerRanks,
+    author: AuthorSheets<'a, '_>,
     state: &InteractionState,
     hint_decls: &'a [Declaration],
     inline_decls: &'a [Declaration],
 ) -> Vec<(Priority, &'a Declaration)> {
-    let mut decl_seq = 0_u64;
-    let mut matched_decls: Vec<(Priority, &'a Declaration)> = Vec::new();
+    let AuthorSheets {
+        stylesheets,
+        indexes,
+        layers,
+    } = author;
+    let mut matched = MatchedDecls::default();
     collect_stylesheet_declarations(
         dom,
         node_id,
@@ -1005,19 +1061,16 @@ fn collect_all_matched_decls<'a, D: DomView>(
             target: SelectorTarget::Tree,
         },
         state,
-        &mut decl_seq,
-        &mut matched_decls,
+        &mut matched,
     );
     // Presentational hints: author origin, zero specificity, before every author rule.
     for decl in hint_decls {
-        decl_seq += 1;
-        let priority = Priority {
-            origin: CascadeOrigin::AuthorNormal,
-            layer: LayerRanks::LOWEST,
-            specificity: Specificity::ZERO,
-            order: decl_seq,
-        };
-        matched_decls.push((priority, decl));
+        matched.push(
+            CascadeOrigin::AuthorNormal,
+            LayerRanks::LOWEST,
+            Specificity::ZERO,
+            decl,
+        );
     }
     let node_scope = dom.style_scope(node_id);
     let hosted = dom.hosted_scope(node_id);
@@ -1038,8 +1091,7 @@ fn collect_all_matched_decls<'a, D: DomView>(
                 target,
             },
             state,
-            &mut decl_seq,
-            &mut matched_decls,
+            &mut matched,
         );
     }
     for decl in inline_decls {
@@ -1048,16 +1100,9 @@ fn collect_all_matched_decls<'a, D: DomView>(
         } else {
             CascadeOrigin::InlineNormal
         };
-        decl_seq += 1;
-        let priority = Priority {
-            origin,
-            layer: LayerRanks::LOWEST,
-            specificity: Specificity::ZERO,
-            order: decl_seq,
-        };
-        matched_decls.push((priority, decl));
+        matched.push(origin, LayerRanks::LOWEST, Specificity::ZERO, decl);
     }
-    matched_decls
+    matched.decls
 }
 
 fn resolve_cascade_winners(
@@ -1445,12 +1490,7 @@ fn parse_keyframe_dimension(
     if lower_val == "initial" || lower_val == "unset" {
         return Some(Dimension::Auto);
     }
-    let len = parse_non_negative_length(val, true)?;
-    match len {
-        CssLength::Auto => Some(Dimension::Auto),
-        CssLength::Percent(pct) => Some(Dimension::Percent(pct)),
-        _ => len.resolve_px(self_fs, root_fs).map(Dimension::Px),
-    }
+    parse_non_negative_length(val, true)?.resolve_dimension(self_fs, root_fs)
 }
 
 fn interpolate_track<T: Clone>(
@@ -1709,8 +1749,7 @@ fn collect_stylesheet_declarations<'a, D: DomView>(
     index: &RuleIndex,
     usage: SheetUse<'_>,
     state: &InteractionState,
-    decl_seq: &mut u64,
-    out: &mut Vec<(Priority, &'a Declaration)>,
+    out: &mut MatchedDecls<'a>,
 ) {
     let (normal_origin, important_origin) = if usage.is_ua {
         (CascadeOrigin::UaNormal, CascadeOrigin::UaImportant)
@@ -1741,14 +1780,8 @@ fn collect_stylesheet_declarations<'a, D: DomView>(
             } else {
                 normal_origin
             };
-            *decl_seq += 1;
-            let priority = Priority {
-                origin,
-                layer: usage.layers.rank(usage.index, rule.layer, decl.important),
-                specificity,
-                order: *decl_seq,
-            };
-            out.push((priority, decl));
+            let layer = usage.layers.rank(usage.index, rule.layer, decl.important);
+            out.push(origin, layer, specificity, decl);
         }
     }
 }
@@ -2011,11 +2044,12 @@ fn resolve_element_style(
         Some((_, CascadedValue::FontSizeKeyword(px))) => px,
         Some((_, CascadedValue::FontSizeRelative(factor))) => parent.font_size * factor,
         Some((_, CascadedValue::Length(len))) => match len {
-            CssLength::Percent(pct) => (pct / 100.0) * parent.font_size,
             CssLength::Auto => parent.font_size,
             _ => len
-                .resolve_px(parent.font_size, root_font_size)
-                .unwrap_or(parent.font_size),
+                .resolve_parts(parent.font_size, root_font_size)
+                .map_or(parent.font_size, |(px, percent)| {
+                    (px + percent / 100.0 * parent.font_size).max(0.0)
+                }),
         },
         _ => parent.font_size,
     };
@@ -2037,11 +2071,12 @@ fn resolve_element_style(
         Some((_, CascadedValue::Initial | CascadedValue::NormalKeyword)) => LineHeightSpec::Normal,
         Some((_, CascadedValue::Number(factor))) => LineHeightSpec::Number(factor),
         Some((_, CascadedValue::Length(len))) => match len {
-            CssLength::Percent(pct) => LineHeightSpec::FixedPx((pct / 100.0) * self_fs),
             CssLength::Auto => LineHeightSpec::Normal,
             _ => len
-                .resolve_px(self_fs, root_font_size)
-                .map_or(LineHeightSpec::Normal, LineHeightSpec::FixedPx),
+                .resolve_parts(self_fs, root_font_size)
+                .map_or(LineHeightSpec::Normal, |(px, percent)| {
+                    LineHeightSpec::FixedPx((px + percent / 100.0 * self_fs).max(0.0))
+                }),
         },
         _ => parent_lh,
     };
@@ -2322,6 +2357,11 @@ fn resolve_element_style(
         _ => default.overflow,
     };
 
+    style.appearance_none = match winners[PropertyId::Appearance as usize] {
+        Some((_, CascadedValue::Inherit)) => parent.appearance_none,
+        Some((_, CascadedValue::Appearance(none))) => none,
+        _ => default.appearance_none,
+    };
     style.object_fit = match winners[PropertyId::ObjectFit as usize] {
         Some((_, CascadedValue::Inherit)) => parent.object_fit,
         Some((_, CascadedValue::Initial)) => default.object_fit,
@@ -2355,20 +2395,6 @@ fn resolve_element_style(
         Some((_, CascadedValue::Initial)) => default.flex_wrap,
         Some((_, CascadedValue::FlexWrap(v))) => v,
         _ => default.flex_wrap,
-    };
-
-    style.justify_content = match winners[PropertyId::JustifyContent as usize] {
-        Some((_, CascadedValue::Inherit)) => parent.justify_content,
-        Some((_, CascadedValue::Initial)) => default.justify_content,
-        Some((_, CascadedValue::JustifyContent(v))) => v,
-        _ => default.justify_content,
-    };
-
-    style.align_items = match winners[PropertyId::AlignItems as usize] {
-        Some((_, CascadedValue::Inherit)) => parent.align_items,
-        Some((_, CascadedValue::Initial)) => default.align_items,
-        Some((_, CascadedValue::AlignItems(v))) => v,
-        _ => default.align_items,
     };
 
     style.row_gap = resolve_px_slot(
@@ -2458,31 +2484,8 @@ fn resolve_element_style(
         _ => default.z_index,
     };
 
-    style.grid_template_columns = resolve_grid_tracks_slot(
-        cascade_winners.grid_template_columns.as_ref(),
-        &parent.grid_template_columns,
-        self_fs,
-        root_font_size,
-    );
-    style.grid_template_rows = resolve_grid_tracks_slot(
-        cascade_winners.grid_template_rows.as_ref(),
-        &parent.grid_template_rows,
-        self_fs,
-        root_font_size,
-    );
-
-    style.grid_column_span = resolve_grid_span(
-        winners[PropertyId::GridColumnStart as usize],
-        winners[PropertyId::GridColumnEnd as usize],
-        parent.grid_column_span,
-        max_span,
-    );
-    style.grid_row_span = resolve_grid_span(
-        winners[PropertyId::GridRowStart as usize],
-        winners[PropertyId::GridRowEnd as usize],
-        parent.grid_row_span,
-        max_span,
-    );
+    grid_tracks::resolve(&mut style, parent, cascade_winners, self_fs, root_font_size);
+    placement::resolve(&mut style, parent, cascade_winners, max_span);
 
     style.transform = resolve_transform_slot(
         cascade_winners.transform.as_ref(),
@@ -2525,6 +2528,14 @@ fn resolve_element_style(
         Some((_, FontFamilyValue::Initial)) => None,
         Some((_, FontFamilyValue::Family(ff))) => Some(ff.clone()),
     };
+    if !cascade_winners.svg.is_empty() {
+        let mut properties = SvgProperties::default();
+        for (_, name, value) in &cascade_winners.svg {
+            properties.set(name, value.as_str());
+        }
+        style.svg = Some(std::sync::Arc::new(properties));
+    }
+
     style.content = match &cascade_winners.content {
         Some((_, ContentValue::Inherit)) => parent.content.clone(),
         Some((_, ContentValue::Initial | ContentValue::None)) | None => None,
@@ -2539,24 +2550,16 @@ fn eval_transform_ops(ops: &[TransformOp], self_fs: f32, root_fs: f32) -> CssTra
     for &op in ops {
         match op {
             TransformOp::Translate(lx, ly) => {
-                match lx {
-                    CssLength::Percent(p) => out.translate_x_pct += p / 100.0,
-                    _ => {
-                        let Some(tx) = lx.resolve_px(self_fs, root_fs) else {
-                            return CssTransform2D::IDENTITY;
-                        };
-                        out.translate_x += tx;
-                    }
-                }
-                match ly {
-                    CssLength::Percent(p) => out.translate_y_pct += p / 100.0,
-                    _ => {
-                        let Some(ty) = ly.resolve_px(self_fs, root_fs) else {
-                            return CssTransform2D::IDENTITY;
-                        };
-                        out.translate_y += ty;
-                    }
-                }
+                let Some((px, percent)) = lx.resolve_parts(self_fs, root_fs) else {
+                    return CssTransform2D::IDENTITY;
+                };
+                out.translate_x += px;
+                out.translate_x_pct += percent / 100.0;
+                let Some((px, percent)) = ly.resolve_parts(self_fs, root_fs) else {
+                    return CssTransform2D::IDENTITY;
+                };
+                out.translate_y += px;
+                out.translate_y_pct += percent / 100.0;
             }
             TransformOp::Scale(sx, sy) => {
                 out.scale_x *= sx;
@@ -2846,69 +2849,6 @@ fn resolve_transitions_slot(
         .collect()
 }
 
-fn resolve_grid_tracks_slot(
-    slot: Option<&(Priority, GridTracksValue)>,
-    parent_tracks: &[GridTrackSize],
-    self_fs: f32,
-    root_fs: f32,
-) -> Vec<GridTrackSize> {
-    match slot {
-        Some((_, GridTracksValue::Inherit)) => parent_tracks.to_vec(),
-        Some((_, GridTracksValue::Initial)) | None => Vec::new(),
-        Some((_, GridTracksValue::Tracks(specs))) => specs
-            .iter()
-            .map(|&spec| resolve_grid_track(spec, self_fs, root_fs))
-            .collect(),
-    }
-}
-
-fn resolve_grid_track(spec: GridTrackSpec, self_fs: f32, root_fs: f32) -> GridTrackSize {
-    match spec {
-        GridTrackSpec::Auto => GridTrackSize::Auto,
-        GridTrackSpec::Fr(fr) => GridTrackSize::Fr(fr),
-        GridTrackSpec::Length(len) => match len {
-            CssLength::Auto => GridTrackSize::Auto,
-            CssLength::Percent(pct) => GridTrackSize::Percent(pct),
-            _ => len
-                .resolve_px(self_fs, root_fs)
-                .map_or(GridTrackSize::Auto, GridTrackSize::Px),
-        },
-    }
-}
-
-fn resolve_grid_span(
-    start_slot: Option<(Priority, CascadedValue)>,
-    end_slot: Option<(Priority, CascadedValue)>,
-    parent_span: u16,
-    max_span: u16,
-) -> u16 {
-    if matches!(start_slot, Some((_, CascadedValue::Inherit)))
-        && matches!(end_slot, Some((_, CascadedValue::Inherit)))
-    {
-        return parent_span.clamp(1, max_span);
-    }
-
-    let start = match start_slot {
-        Some((_, CascadedValue::GridLine(line))) => line,
-        _ => GridLineValue::Auto,
-    };
-    let end = match end_slot {
-        Some((_, CascadedValue::GridLine(line))) => line,
-        _ => GridLineValue::Auto,
-    };
-
-    match (start, end) {
-        (_, GridLineValue::Span(n)) => n.clamp(1, max_span),
-        (GridLineValue::Span(n), _) => n.clamp(1, max_span),
-        (GridLineValue::Line(s), GridLineValue::Line(e))
-            if (s > 0 && e > 0) || (s < 0 && e < 0) =>
-        {
-            s.abs_diff(e).clamp(1, u32::from(max_span)) as u16
-        }
-        _ => 1,
-    }
-}
-
 fn resolve_dimension_slot(
     slot: Option<(Priority, CascadedValue)>,
     parent_val: Dimension,
@@ -2919,13 +2859,9 @@ fn resolve_dimension_slot(
     match slot {
         Some((_, CascadedValue::Inherit)) => parent_val,
         Some((_, CascadedValue::Initial)) => initial_val,
-        Some((_, CascadedValue::Length(len))) => match len {
-            CssLength::Auto => Dimension::Auto,
-            CssLength::Percent(pct) => Dimension::Percent(pct),
-            _ => len
-                .resolve_px(self_font_size, root_font_size)
-                .map_or(initial_val, Dimension::Px),
-        },
+        Some((_, CascadedValue::Length(len))) => len
+            .resolve_dimension(self_font_size, root_font_size)
+            .unwrap_or(initial_val),
         _ => initial_val,
     }
 }
@@ -3039,7 +2975,6 @@ fn apply_declaration(
         return;
     }
 
-    let max_span = limits.max_grid_tracks.clamp(1, u16::MAX as usize) as u16;
     let winners = &mut cascade_winners.props;
     let lower = val.to_ascii_lowercase();
     match prop {
@@ -3383,27 +3318,9 @@ fn apply_declaration(
             }
         }
         "background-image" => {
-            if lower == "none" {
-                set_background_gradient_winner(
-                    &mut cascade_winners.background_gradient,
-                    priority,
-                    BackgroundGradientValue::None,
-                );
-            } else if parse_linear_gradient(val, ColorRgba::BLACK).is_some() {
-                set_background_gradient_winner(
-                    &mut cascade_winners.background_gradient,
-                    priority,
-                    BackgroundGradientValue::Linear(val.to_string()),
-                );
-            } else if parse_radial_gradient_with_color(val, ColorRgba::BLACK).is_some() {
-                set_background_gradient_winner(
-                    &mut cascade_winners.background_gradient,
-                    priority,
-                    BackgroundGradientValue::Radial(val.to_string()),
-                );
-            }
+            background::apply_background_image(val, priority, cascade_winners);
         }
-        "background" => apply_background_shorthand(val, priority, cascade_winners),
+        "background" => background::apply_background(val, priority, cascade_winners),
         "color" => {
             if let Some(c) = parse_color(val) {
                 set_winner(
@@ -3442,6 +3359,14 @@ fn apply_declaration(
                     CascadedValue::Overflow(ov),
                 );
             }
+        }
+        "appearance" => {
+            set_winner(
+                winners,
+                PropertyId::Appearance,
+                priority,
+                CascadedValue::Appearance(lower == "none"),
+            );
         }
         "object-fit" => {
             if let Some(fit) = parse_object_fit(&lower) {
@@ -3559,40 +3484,39 @@ fn apply_declaration(
                 );
             }
         }
-        "justify-content" => {
-            let parsed = match lower.as_str() {
-                "flex-start" | "start" => Some(JustifyContent::FlexStart),
-                "center" => Some(JustifyContent::Center),
-                "flex-end" | "end" => Some(JustifyContent::FlexEnd),
-                "space-between" => Some(JustifyContent::SpaceBetween),
-                "space-around" => Some(JustifyContent::SpaceAround),
-                _ => None,
-            };
-            if let Some(jc) = parsed {
-                set_winner(
-                    winners,
-                    PropertyId::JustifyContent,
-                    priority,
-                    CascadedValue::JustifyContent(jc),
-                );
-            }
-        }
-        "align-items" => {
-            let parsed = match lower.as_str() {
-                "stretch" => Some(AlignItems::Stretch),
-                "flex-start" | "start" => Some(AlignItems::FlexStart),
-                "center" => Some(AlignItems::Center),
-                "flex-end" | "end" => Some(AlignItems::FlexEnd),
-                _ => None,
-            };
-            if let Some(ai) = parsed {
-                set_winner(
-                    winners,
-                    PropertyId::AlignItems,
-                    priority,
-                    CascadedValue::AlignItems(ai),
-                );
-            }
+        "align-items"
+        | "justify-items"
+        | "align-self"
+        | "justify-self"
+        | "justify-content"
+        | "place-items"
+        | "place-self"
+        | "place-content"
+        | "order"
+        | "align-content"
+        | "grid"
+        | "grid-template"
+        | "grid-template-columns"
+        | "grid-template-rows"
+        | "grid-template-areas"
+        | "grid-auto-columns"
+        | "grid-auto-rows"
+        | "grid-auto-flow"
+        | "grid-area"
+        | "grid-column"
+        | "grid-column-start"
+        | "grid-column-end"
+        | "grid-row"
+        | "grid-row-start"
+        | "grid-row-end" => {
+            placement::apply(
+                prop,
+                val,
+                limits,
+                grid_limit_logged,
+                priority,
+                cascade_winners,
+            );
         }
         "row-gap" | "column-gap" => {
             let len = if lower == "normal" {
@@ -3706,67 +3630,6 @@ fn apply_declaration(
                     priority,
                     CascadedValue::ZIndex(z),
                 );
-            }
-        }
-        "grid-template-columns" => {
-            if let Some(tracks) = parse_grid_tracks(val, limits, grid_limit_logged) {
-                set_grid_tracks_winner(
-                    &mut cascade_winners.grid_template_columns,
-                    priority,
-                    GridTracksValue::Tracks(tracks),
-                );
-            }
-        }
-        "grid-template-rows" => {
-            if let Some(tracks) = parse_grid_tracks(val, limits, grid_limit_logged) {
-                set_grid_tracks_winner(
-                    &mut cascade_winners.grid_template_rows,
-                    priority,
-                    GridTracksValue::Tracks(tracks),
-                );
-            }
-        }
-        "grid-column" => {
-            if let Some((start, end)) = parse_grid_placement_shorthand(val, max_span) {
-                set_winner(
-                    winners,
-                    PropertyId::GridColumnStart,
-                    priority,
-                    CascadedValue::GridLine(start),
-                );
-                set_winner(
-                    winners,
-                    PropertyId::GridColumnEnd,
-                    priority,
-                    CascadedValue::GridLine(end),
-                );
-            }
-        }
-        "grid-row" => {
-            if let Some((start, end)) = parse_grid_placement_shorthand(val, max_span) {
-                set_winner(
-                    winners,
-                    PropertyId::GridRowStart,
-                    priority,
-                    CascadedValue::GridLine(start),
-                );
-                set_winner(
-                    winners,
-                    PropertyId::GridRowEnd,
-                    priority,
-                    CascadedValue::GridLine(end),
-                );
-            }
-        }
-        "grid-column-start" | "grid-column-end" | "grid-row-start" | "grid-row-end" => {
-            if let Some(line) = parse_grid_line_value(val, max_span) {
-                let target = match prop {
-                    "grid-column-start" => PropertyId::GridColumnStart,
-                    "grid-column-end" => PropertyId::GridColumnEnd,
-                    "grid-row-start" => PropertyId::GridRowStart,
-                    _ => PropertyId::GridRowEnd,
-                };
-                set_winner(winners, target, priority, CascadedValue::GridLine(line));
             }
         }
         "border-collapse" => {}
@@ -3947,9 +3810,10 @@ fn apply_declaration(
                 set_slot_winner(&mut cascade_winners.content, priority, parsed);
             }
         }
-        other => {
-            record_unknown_property(other, None);
-        }
+        other => match svg_property(other) {
+            Some(name) => cascade_winners.set_svg(priority, name, val),
+            None => record_unknown_property(other, None),
+        },
     }
 }
 
@@ -3979,7 +3843,7 @@ fn is_inherited_property(prop: &str) -> bool {
             | "text-align"
             | "text-shadow"
             | "visibility"
-    )
+    ) || (svg_property(prop).is_some() && !prop.starts_with("stop-"))
 }
 
 fn apply_keyword_to_property(
@@ -4150,6 +4014,9 @@ fn apply_keyword_to_property(
         "overflow" | "overflow-x" | "overflow-y" => {
             set_winner(winners, PropertyId::Overflow, priority, kw);
         }
+        "appearance" => {
+            set_winner(winners, PropertyId::Appearance, priority, kw);
+        }
         "object-fit" => {
             set_winner(winners, PropertyId::ObjectFit, priority, kw);
         }
@@ -4180,8 +4047,33 @@ fn apply_keyword_to_property(
         }
         "flex-direction" => set_winner(winners, PropertyId::FlexDirection, priority, kw),
         "flex-wrap" => set_winner(winners, PropertyId::FlexWrap, priority, kw),
-        "justify-content" => set_winner(winners, PropertyId::JustifyContent, priority, kw),
-        "align-items" => set_winner(winners, PropertyId::AlignItems, priority, kw),
+        "align-items"
+        | "justify-items"
+        | "align-self"
+        | "justify-self"
+        | "justify-content"
+        | "place-items"
+        | "place-self"
+        | "place-content"
+        | "order"
+        | "align-content"
+        | "grid"
+        | "grid-template"
+        | "grid-template-columns"
+        | "grid-template-rows"
+        | "grid-template-areas"
+        | "grid-auto-columns"
+        | "grid-auto-rows"
+        | "grid-auto-flow"
+        | "grid-area"
+        | "grid-column"
+        | "grid-column-start"
+        | "grid-column-end"
+        | "grid-row"
+        | "grid-row-start"
+        | "grid-row-end" => {
+            placement::apply_keyword(prop, kw, priority, cascade_winners);
+        }
         "row-gap" => set_winner(winners, PropertyId::RowGap, priority, kw),
         "column-gap" => set_winner(winners, PropertyId::ColumnGap, priority, kw),
         "gap" => {
@@ -4213,38 +4105,6 @@ fn apply_keyword_to_property(
             }
         }
         "z-index" => set_winner(winners, PropertyId::ZIndex, priority, kw),
-        "grid-template-columns" => {
-            let grid_val = if matches!(kw, CascadedValue::Inherit) {
-                GridTracksValue::Inherit
-            } else {
-                GridTracksValue::Initial
-            };
-            set_grid_tracks_winner(
-                &mut cascade_winners.grid_template_columns,
-                priority,
-                grid_val,
-            );
-        }
-        "grid-template-rows" => {
-            let grid_val = if matches!(kw, CascadedValue::Inherit) {
-                GridTracksValue::Inherit
-            } else {
-                GridTracksValue::Initial
-            };
-            set_grid_tracks_winner(&mut cascade_winners.grid_template_rows, priority, grid_val);
-        }
-        "grid-column-start" => set_winner(winners, PropertyId::GridColumnStart, priority, kw),
-        "grid-column-end" => set_winner(winners, PropertyId::GridColumnEnd, priority, kw),
-        "grid-column" => {
-            set_winner(winners, PropertyId::GridColumnStart, priority, kw);
-            set_winner(winners, PropertyId::GridColumnEnd, priority, kw);
-        }
-        "grid-row-start" => set_winner(winners, PropertyId::GridRowStart, priority, kw),
-        "grid-row-end" => set_winner(winners, PropertyId::GridRowEnd, priority, kw),
-        "grid-row" => {
-            set_winner(winners, PropertyId::GridRowStart, priority, kw);
-            set_winner(winners, PropertyId::GridRowEnd, priority, kw);
-        }
         "border-collapse" => {}
         "transform" => {
             let val = if matches!(kw, CascadedValue::Inherit) {
@@ -4378,7 +4238,15 @@ fn apply_keyword_to_property(
             };
             set_slot_winner(&mut cascade_winners.content, priority, val);
         }
-        _ => {}
+        _ => {
+            if let Some(name) = svg_property(prop) {
+                let value = match kw {
+                    CascadedValue::Inherit => "inherit",
+                    _ => "initial",
+                };
+                cascade_winners.set_svg(priority, name, value);
+            }
+        }
     }
 }
 
@@ -4421,205 +4289,6 @@ fn parse_z_index(input: &str) -> Option<i32> {
     }
 }
 
-fn parse_single_track_spec(tok: &str) -> Option<GridTrackSpec> {
-    let trimmed = tok.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.eq_ignore_ascii_case("auto") {
-        return Some(GridTrackSpec::Auto);
-    }
-    if trimmed.len() >= 2 && trimmed.is_char_boundary(trimmed.len() - 2) {
-        let suffix = &trimmed[trimmed.len() - 2..];
-        if suffix.eq_ignore_ascii_case("fr") {
-            let num = parse_non_negative_number(&trimmed[..trimmed.len() - 2])?;
-            return Some(GridTrackSpec::Fr(num));
-        }
-    }
-    let len = parse_non_negative_length(trimmed, false)?;
-    Some(GridTrackSpec::Length(len))
-}
-
-fn parse_repeat_parts(tok: &str) -> Option<(usize, Vec<GridTrackSpec>)> {
-    let head = tok.get(..6)?;
-    if !head.eq_ignore_ascii_case("repeat") {
-        return None;
-    }
-    let rest = tok.get(6..)?.trim_start();
-    let inner = rest.strip_prefix('(')?.strip_suffix(')')?;
-    let (raw_count, raw_pattern) = inner.split_once(',')?;
-    let count_str = raw_count.trim();
-    let count_digits = count_str.strip_prefix('+').unwrap_or(count_str);
-    if count_digits.is_empty() || !count_digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let count = match count_digits.parse::<usize>() {
-        Ok(0) => return None,
-        Ok(n) => n,
-        Err(err) if *err.kind() == std::num::IntErrorKind::PosOverflow => usize::MAX,
-        Err(_) => return None,
-    };
-
-    let pattern_tokens = split_top_level_whitespace(raw_pattern);
-    if pattern_tokens.is_empty() {
-        return None;
-    }
-    let mut pattern = Vec::with_capacity(pattern_tokens.len());
-    for pat_tok in pattern_tokens {
-        pattern.push(parse_single_track_spec(pat_tok)?);
-    }
-    Some((count, pattern))
-}
-
-fn parse_grid_tracks(
-    val: &str,
-    limits: &ResourceLimits,
-    grid_limit_logged: &mut bool,
-) -> Option<Vec<GridTrackSpec>> {
-    let trimmed = val.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.eq_ignore_ascii_case("none") {
-        return Some(Vec::new());
-    }
-
-    let tokens = split_top_level_whitespace(trimmed);
-    if tokens.is_empty() {
-        return None;
-    }
-
-    let max_tracks = limits.max_grid_tracks;
-    let mut tracks = Vec::new();
-    let mut exceeded = false;
-    let mut attempted_total = 0usize;
-
-    for tok in tokens {
-        if tok
-            .get(..6)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("repeat"))
-        {
-            let (count, pattern) = parse_repeat_parts(tok)?;
-            let added = count.saturating_mul(pattern.len());
-            attempted_total = attempted_total.saturating_add(added);
-            if tracks.len().saturating_add(added) > max_tracks {
-                exceeded = true;
-            }
-            if tracks.len() < max_tracks {
-                let target_len = tracks.len().saturating_add(added).min(max_tracks);
-                tracks.reserve(target_len - tracks.len());
-                'outer: for _ in 0..count {
-                    for &spec in &pattern {
-                        if tracks.len() >= max_tracks {
-                            break 'outer;
-                        }
-                        tracks.push(spec);
-                    }
-                }
-            }
-        } else {
-            let spec = parse_single_track_spec(tok)?;
-            attempted_total = attempted_total.saturating_add(1);
-            if tracks.len() < max_tracks {
-                tracks.push(spec);
-            } else {
-                exceeded = true;
-            }
-        }
-    }
-
-    if exceeded && !*grid_limit_logged {
-        *grid_limit_logged = true;
-        let violation = LimitViolation {
-            kind: LimitKind::GridTracks,
-            limit: max_tracks,
-            attempted: attempted_total,
-        };
-        let _ = lumen_error::record(
-            ErrorTier::Medium,
-            Subsystem::Css,
-            violation.kind.as_str(),
-            violation.to_string(),
-        );
-    }
-
-    Some(tracks)
-}
-
-fn parse_non_zero_grid_int(tok: &str) -> Option<i32> {
-    let t = tok.trim();
-    match t.parse::<i32>() {
-        Ok(0) => None,
-        Ok(v) => Some(v),
-        Err(err) => match err.kind() {
-            std::num::IntErrorKind::PosOverflow => Some(i32::MAX),
-            std::num::IntErrorKind::NegOverflow => Some(i32::MIN),
-            _ => None,
-        },
-    }
-}
-
-fn parse_positive_span(tok: &str, max_span: u16) -> Option<u16> {
-    let t = tok.trim();
-    let digits = t.strip_prefix('+').unwrap_or(t);
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    match digits.parse::<u32>() {
-        Ok(0) => None,
-        Ok(n) => Some(n.clamp(1, u32::from(max_span)) as u16),
-        Err(err) if *err.kind() == std::num::IntErrorKind::PosOverflow => Some(max_span),
-        Err(_) => None,
-    }
-}
-
-fn parse_grid_line_value(input: &str, max_span: u16) -> Option<GridLineValue> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.eq_ignore_ascii_case("auto") {
-        return Some(GridLineValue::Auto);
-    }
-
-    let tokens = split_top_level_whitespace(trimmed);
-    match tokens.as_slice() {
-        [single] => {
-            let line = parse_non_zero_grid_int(single)?;
-            Some(GridLineValue::Line(line))
-        }
-        [kw, num_tok] if kw.eq_ignore_ascii_case("span") => {
-            let span = parse_positive_span(num_tok, max_span)?;
-            Some(GridLineValue::Span(span))
-        }
-        [num_tok, kw] if kw.eq_ignore_ascii_case("span") => {
-            let span = parse_positive_span(num_tok, max_span)?;
-            Some(GridLineValue::Span(span))
-        }
-        _ => None,
-    }
-}
-
-fn parse_grid_placement_shorthand(
-    val: &str,
-    max_span: u16,
-) -> Option<(GridLineValue, GridLineValue)> {
-    if let Some((left, right)) = val.split_once('/') {
-        if right.contains('/') {
-            return None;
-        }
-        let start = parse_grid_line_value(left, max_span)?;
-        let end = parse_grid_line_value(right, max_span)?;
-        if matches!(start, GridLineValue::Span(_)) && matches!(end, GridLineValue::Span(_)) {
-            return None;
-        }
-        Some((start, end))
-    } else {
-        let start = parse_grid_line_value(val, max_span)?;
-        Some((start, GridLineValue::Auto))
-    }
-}
-
 fn parse_non_negative_number(input: &str) -> Option<f32> {
     let v = parse_f32_finite(input)?;
     if v >= 0.0 {
@@ -4634,6 +4303,8 @@ fn parse_non_negative_length(input: &str, allow_auto: bool) -> Option<CssLength>
     let valid = match len {
         CssLength::Auto => true,
         CssLength::Px(v) | CssLength::Em(v) | CssLength::Rem(v) | CssLength::Percent(v) => v >= 0.0,
+        // Its sign is only known with the container: a negative one counts as zero.
+        CssLength::Calc { percent, .. } if percent != 0.0 => true,
         CssLength::Calc { .. } => len.resolve_px(16.0, 16.0).is_some_and(|v| v >= 0.0),
     };
     if valid {
@@ -4800,129 +4471,6 @@ fn apply_border_shorthand(
         PropertyId::BorderColor,
         priority,
         CascadedValue::Color(resolved_color),
-    );
-}
-
-fn apply_background_shorthand(val: &str, priority: Priority, cascade_winners: &mut CascadeWinners) {
-    let winners = &mut cascade_winners.props;
-    let lower = val.to_ascii_lowercase();
-    if lower == "none" {
-        set_winner(
-            winners,
-            PropertyId::BackgroundColor,
-            priority,
-            CascadedValue::Color(ColorValue::Rgba(ColorRgba::TRANSPARENT)),
-        );
-        set_background_gradient_winner(
-            &mut cascade_winners.background_gradient,
-            priority,
-            BackgroundGradientValue::None,
-        );
-        return;
-    }
-
-    if parse_linear_gradient(val, ColorRgba::BLACK).is_some() {
-        set_winner(
-            winners,
-            PropertyId::BackgroundColor,
-            priority,
-            CascadedValue::Color(ColorValue::Rgba(ColorRgba::TRANSPARENT)),
-        );
-        set_background_gradient_winner(
-            &mut cascade_winners.background_gradient,
-            priority,
-            BackgroundGradientValue::Linear(val.to_string()),
-        );
-        return;
-    }
-
-    if parse_radial_gradient_with_color(val, ColorRgba::BLACK).is_some() {
-        set_winner(
-            winners,
-            PropertyId::BackgroundColor,
-            priority,
-            CascadedValue::Color(ColorValue::Rgba(ColorRgba::TRANSPARENT)),
-        );
-        set_background_gradient_winner(
-            &mut cascade_winners.background_gradient,
-            priority,
-            BackgroundGradientValue::Radial(val.to_string()),
-        );
-        return;
-    }
-
-    if let Some(c) = parse_color(val) {
-        set_winner(
-            winners,
-            PropertyId::BackgroundColor,
-            priority,
-            CascadedValue::Color(c),
-        );
-        set_background_gradient_winner(
-            &mut cascade_winners.background_gradient,
-            priority,
-            BackgroundGradientValue::None,
-        );
-        return;
-    }
-
-    let tokens = split_top_level_whitespace(val);
-    let mut found_color: Option<ColorValue> = None;
-    let mut found_gradient: Option<BackgroundGradientValue> = None;
-    for tok in tokens {
-        if parse_linear_gradient(tok, ColorRgba::BLACK).is_some() {
-            if found_gradient.is_some() {
-                return;
-            }
-            found_gradient = Some(BackgroundGradientValue::Linear(tok.to_string()));
-        } else if parse_radial_gradient_with_color(tok, ColorRgba::BLACK).is_some() {
-            if found_gradient.is_some() {
-                return;
-            }
-            found_gradient = Some(BackgroundGradientValue::Radial(tok.to_string()));
-        } else if let Some(c) = parse_color(tok) {
-            if found_color.is_some() {
-                return;
-            }
-            found_color = Some(c);
-        } else if !matches!(
-            tok.to_ascii_lowercase().as_str(),
-            "none"
-                | "repeat"
-                | "no-repeat"
-                | "repeat-x"
-                | "repeat-y"
-                | "center"
-                | "top"
-                | "bottom"
-                | "left"
-                | "right"
-                | "cover"
-                | "contain"
-                | "fixed"
-                | "scroll"
-                | "local"
-        ) {
-            return;
-        }
-    }
-
-    if found_color.is_none() && found_gradient.is_none() {
-        return;
-    }
-
-    let final_color = found_color.unwrap_or(ColorValue::Rgba(ColorRgba::TRANSPARENT));
-    set_winner(
-        winners,
-        PropertyId::BackgroundColor,
-        priority,
-        CascadedValue::Color(final_color),
-    );
-    let final_grad = found_gradient.unwrap_or(BackgroundGradientValue::None);
-    set_background_gradient_winner(
-        &mut cascade_winners.background_gradient,
-        priority,
-        final_grad,
     );
 }
 
@@ -5342,6 +4890,7 @@ mod tests {
     use super::*;
     use crate::parser::parse_stylesheet;
     use crate::selectors::test_dom::MockDom;
+    use crate::{GridPlacement, GridTrackSize};
     use lumen_error::ScopedThreadLogDir;
 
     fn assert_approx(actual: f32, expected: f32) {
@@ -5861,15 +5410,15 @@ mod tests {
             ]
         );
 
-        assert_eq!(styles[item_a].grid_column_span, 2);
-        assert_eq!(styles[item_a].grid_row_span, 3);
-        assert_eq!(styles[item_b].grid_column_span, 3);
-        assert_eq!(styles[item_b].grid_row_span, 4);
-        assert_eq!(
-            styles[item_c].grid_column_span,
-            limits.max_grid_tracks as u16
-        );
-        assert_eq!(styles[item_c].grid_row_span, 1);
+        let between = |start, end| GridPlacement { start, end };
+        let (line, span) = (GridLine::Line, GridLine::Span);
+        assert_eq!(styles[item_a].grid_column, GridPlacement::span(2));
+        assert_eq!(styles[item_a].grid_row, between(line(1), line(4)));
+        assert_eq!(styles[item_b].grid_column, between(line(2), span(3)));
+        assert_eq!(styles[item_b].grid_row, between(line(2), line(6)));
+        let most = span(limits.max_grid_tracks as u16);
+        assert_eq!(styles[item_c].grid_column, between(GridLine::Auto, most));
+        assert_eq!(styles[item_c].grid_row, GridPlacement::default());
 
         assert_eq!(
             styles[bomb].grid_template_columns.len(),

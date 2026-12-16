@@ -12,18 +12,78 @@ impl ScriptContext {
         args: Vec<ScriptValue>,
         fuel: &mut BudgetCounter,
         call_depth: usize,
-        event_state: Option<&mut EventRuntimeState>,
+        mut event_state: Option<&mut EventRuntimeState>,
     ) -> Result<(ScriptValue, Option<ScriptValue>), EvalAbort> {
+        // `static get method()`, or a getter defined on a function.
+        let getter = match &receiver {
+            ScriptValue::Function(id)
+                if !self.function_getters.is_empty() && self.proxy_id(&receiver).is_none() =>
+            {
+                match self.static_member(*id, method) {
+                    Some(StaticMember::Getter(getter)) => Some(getter),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let from_getter = match getter {
+            Some(getter) => Some(self.call_user_fn_with_this(
+                doc,
+                getter,
+                Vec::new(),
+                Some(receiver.clone()),
+                fuel,
+                call_depth,
+                event_state.as_deref_mut(),
+            )?),
+            None => None,
+        };
         let own_method = match &receiver {
+            _ if from_getter.is_some() => from_getter,
+            // A method of a callable proxy comes from its `get` trap or its target. The
+            // methods every function has act on the proxy itself, below.
+            ScriptValue::Function(_) if self.proxy_id(&receiver).is_some() => {
+                let found = self.proxy_get(
+                    doc,
+                    &receiver,
+                    method,
+                    fuel,
+                    call_depth,
+                    event_state.as_deref_mut(),
+                )?;
+                match found {
+                    ScriptValue::Function(id)
+                        if matches!(
+                            self.functions.get(id),
+                            Some(CallableFn::Host(HostBuiltin::FunctionMethod(_)))
+                        ) =>
+                    {
+                        None
+                    }
+                    ScriptValue::Undefined => None,
+                    found => Some(found),
+                }
+            }
             ScriptValue::Function(id) => {
-                self.function_property(*id, method).cloned().or_else(|| {
-                    self.function_parents.get(id).and_then(|parent| {
-                        match self.static_member(*parent, method) {
-                            Some(StaticMember::Value(value)) => Some(value),
-                            _ => None,
-                        }
+                self.function_property(*id, method)
+                    .cloned()
+                    .or_else(|| {
+                        self.function_parents.get(id).and_then(|parent| {
+                            match self.static_member(*parent, method) {
+                                Some(StaticMember::Value(value)) => Some(value),
+                                _ => None,
+                            }
+                        })
                     })
-                })
+                    .or_else(|| {
+                        // `Array.hasOwnProperty("from")`: the statics below do not know these.
+                        let inherited = matches!(
+                            method,
+                            "hasOwnProperty" | "propertyIsEnumerable" | "isPrototypeOf"
+                        );
+                        (inherited && matches!(self.functions.get(*id), Some(CallableFn::Host(_))))
+                            .then(|| self.inherited_function_member(method))
+                    })
             }
             ScriptValue::Element(node_id) => self.node_script_property(doc, *node_id, method),
             ScriptValue::String(_) | ScriptValue::Number(_) => {
@@ -182,8 +242,13 @@ impl ScriptContext {
         let property = match key {
             ReceiverKey::Named(name) => name,
             ReceiverKey::Indexed(index) => {
-                let value =
-                    self.eval_expr(doc, index, fuel, call_depth, event_state.as_deref_mut())?;
+                let value = self.eval_property_key(
+                    doc,
+                    index,
+                    fuel,
+                    call_depth,
+                    event_state.as_deref_mut(),
+                )?;
                 computed = value.to_js_string();
                 if let ScriptValue::Array(items) = &receiver {
                     if let Ok(i) = computed.parse::<usize>() {
@@ -424,7 +489,13 @@ impl ScriptContext {
         let (owner, outer) =
             self.eval_method_receiver(doc, object, fuel, call_depth, event_state.as_deref_mut())?;
         let key = if let Some(index) = index {
-            ReceiverKey::Indexed(self.eval_expr(doc, index, fuel, call_depth, event_state)?)
+            ReceiverKey::Indexed(self.eval_property_key(
+                doc,
+                index,
+                fuel,
+                call_depth,
+                event_state,
+            )?)
         } else {
             ReceiverKey::Named(member.unwrap_or_default())
         };

@@ -12,5 +12,8 @@ lumen-css = { path = "../lumen-css" }
 lumen-font = { path = "../lumen-font" }
 lumen-display = { path = "../lumen-display" }
 
+[dev-dependencies]
+lumen-html = { path = "../lumen-html" }
+
 [lints]
 workspace = true

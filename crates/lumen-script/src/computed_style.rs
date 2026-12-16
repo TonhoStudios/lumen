@@ -120,10 +120,13 @@ impl ComputedStyles {
             Position::Fixed => "fixed",
             Position::Sticky => "sticky",
         };
-        let mut properties = vec![(
-            "__lumen_kind".to_owned(),
-            ScriptValue::String("computed_style".to_owned()),
-        )];
+        let mut properties = vec![
+            (
+                "__lumen_kind".to_owned(),
+                ScriptValue::String("computed_style".to_owned()),
+            ),
+            crate::dom_api::new_identity(),
+        ];
         let layout = doc
             .layout_rect(node)
             .filter(|_| style.display != Display::None);
@@ -337,6 +340,10 @@ fn dimension(value: Dimension) -> String {
         Dimension::Auto => "auto".to_owned(),
         Dimension::Px(px) => format!("{px}px"),
         Dimension::Percent(pct) => format!("{pct}%"),
+        Dimension::Calc { px, percent } => {
+            let sign = if px < 0.0 { '-' } else { '+' };
+            format!("calc({percent}% {sign} {}px)", px.abs())
+        }
     }
 }
 

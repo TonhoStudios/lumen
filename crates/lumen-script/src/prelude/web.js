@@ -434,7 +434,8 @@
   hidden(Request.prototype, readable);
   hidden(Response.prototype, readable);
   var nativeFetch = global.fetch, NativeController = global.AbortController;
-  var fetch = function fetch(input, init) {
+  var fetch = function fetch(input) {
+    var init = arguments[1];
     return new Promise(function (resolve, reject) {
       var request = new Request(input, init), signal = request.signal;
       if (signal.aborted) return reject(signal.reason);

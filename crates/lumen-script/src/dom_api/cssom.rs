@@ -40,10 +40,25 @@ pub(crate) fn element_sheet(doc: &Document, node: NodeId) -> Option<ScriptValue>
     if !tag.eq_ignore_ascii_case("style") && !tag.eq_ignore_ascii_case("link") {
         return None;
     }
+    if tag.eq_ignore_ascii_case("style") && in_created_document(doc, node) {
+        return Some(make_sheet_object(node));
+    }
     if !doc.is_connected(node) || !doc.stylesheet_owner_nodes().contains(&node) {
         return Some(ScriptValue::Null);
     }
     Some(make_sheet_object(node))
+}
+
+/// Whether `node` is in a document a script made, whose `<html>` is in no page.
+fn in_created_document(doc: &Document, node: NodeId) -> bool {
+    !doc.is_connected(node)
+        && std::iter::successors(doc.composed_parent(node), |parent| {
+            doc.composed_parent(*parent)
+        })
+        .any(|parent| {
+            doc.tag_name(parent)
+                .is_some_and(|tag| tag.eq_ignore_ascii_case("html"))
+        })
 }
 
 /// `document.styleSheets`: the sheets of the document, in document order.

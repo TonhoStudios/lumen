@@ -55,7 +55,7 @@ impl ScriptContext {
                 key == "length"
                     || array_has_key(&items.items(), key)
                     || items.named_property(key).is_some()
-                    || self.native_array_method(key).is_some()
+                    || self.array_native_method(items, key).is_some()
             }
             ScriptValue::Binary(value) => Self::binary_has_own(value, key) || has_member(),
             ScriptValue::Function(id) => {
@@ -172,8 +172,8 @@ impl ScriptContext {
                     (ScriptValue::Binary(_), ScriptValue::Function(fid)) => {
                         *fid == self.host_fns.object
                     }
-                    (ScriptValue::Array(_), ScriptValue::Function(fid))
-                        if *fid == self.host_fns.array =>
+                    (ScriptValue::Array(array), ScriptValue::Function(fid))
+                        if self.class_chain_contains(self.array_class(array), *fid) =>
                     {
                         true
                     }

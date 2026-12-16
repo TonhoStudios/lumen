@@ -421,6 +421,9 @@ impl ScriptContext {
             cookie_bridge: _,
             active_super_class,
             constructing_classes,
+            constructed_this,
+            joining: _,
+            boolean_class: _,
             pending_new_target,
             // Traced from the promises and generator objects that resume them.
             coroutines: _,
@@ -464,6 +467,7 @@ impl ScriptContext {
             host_fn_names: _,
             fn_prototypes: _,
             fn_prototype_objects: _,
+            native_prototype_owners: _,
             linked_prototypes: _,
             constructed: _,
             // Traced with the objects that own the links.
@@ -498,6 +502,7 @@ impl ScriptContext {
             reported_dom_members: _,
             virtual_time_ms: _,
             prelude_loaded: _,
+            built_in_globals: _,
             prelude_bytes: _,
             gc: _,
             string_cache: _,
@@ -637,6 +642,9 @@ impl ScriptContext {
         }
         marker.function(active_super_class.unwrap_or(usize::MAX));
         marker.functions(constructing_classes.iter().copied());
+        for value in constructed_this.iter().flatten() {
+            marker.value(value);
+        }
         marker.functions(*pending_new_target);
         marker.functions(error_constructors.values().copied());
         for node in pending_scripts {

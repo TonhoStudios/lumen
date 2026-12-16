@@ -158,8 +158,8 @@ impl ScriptContext {
     pub(super) fn is_array(&self, value: &ScriptValue) -> bool {
         let mut current = value.clone();
         for _ in 0..8 {
-            if matches!(current, ScriptValue::Array(_)) {
-                return true;
+            if let ScriptValue::Array(array) = &current {
+                return array.kind() == ArrayKind::Array;
             }
             let inner = self
                 .proxy_target_handler(&current)

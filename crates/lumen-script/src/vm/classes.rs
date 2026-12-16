@@ -116,7 +116,13 @@ impl ScriptContext {
         for (m, m_id) in members {
             let key = match &m.computed_key {
                 Some(expr) => {
-                    match self.eval_expr(doc, expr, fuel, call_depth, event_state.as_deref_mut()) {
+                    match self.eval_property_key(
+                        doc,
+                        expr,
+                        fuel,
+                        call_depth,
+                        event_state.as_deref_mut(),
+                    ) {
                         Ok(v) => v.to_js_string(),
                         Err(e) => {
                             if class_scope.is_some() {
@@ -306,12 +312,19 @@ impl ScriptContext {
                 | HostBuiltin::MessageChannel
                 | HostBuiltin::TextEncoder
                 | HostBuiltin::TextDecoder
-                | HostBuiltin::Binary(_)
-                | HostBuiltin::GlobalFn("String" | "Boolean" | "Number") => {
-                    if builtin == HostBuiltin::Date {
+                | HostBuiltin::Binary(_) => {
+                    if matches!(
+                        builtin,
+                        HostBuiltin::Date | HostBuiltin::RegExp | HostBuiltin::Binary(_)
+                    ) {
                         self.pending_new_target = Some(fn_id);
                     }
                     self.call_user_fn(doc, fn_id, arg_vals, fuel, call_depth, event_state)
+                }
+                HostBuiltin::Number | HostBuiltin::GlobalFn("String" | "Boolean" | "Number") => {
+                    let value =
+                        self.call_user_fn(doc, fn_id, arg_vals, fuel, call_depth, event_state)?;
+                    Ok(boxed::boxed(value))
                 }
                 other => Err(EvalAbort::Lumen(record(
                     ErrorTier::Medium,
@@ -344,14 +357,7 @@ impl ScriptContext {
                     call_depth,
                     event_state,
                 )?;
-                if matches!(
-                    ret,
-                    ScriptValue::Object(_)
-                        | ScriptValue::ObjectRef(_)
-                        | ScriptValue::Array(_)
-                        | ScriptValue::Element(_)
-                        | ScriptValue::Function(_)
-                ) {
+                if ret.is_object() {
                     Ok(ret)
                 } else {
                     Ok(this_val)
@@ -388,14 +394,7 @@ impl ScriptContext {
                     call_depth,
                     event_state,
                 )?;
-                if matches!(
-                    ret,
-                    ScriptValue::Object(_)
-                        | ScriptValue::ObjectRef(_)
-                        | ScriptValue::Array(_)
-                        | ScriptValue::Element(_)
-                        | ScriptValue::Function(_)
-                ) {
+                if ret.is_object() {
                     Ok(ret)
                 } else {
                     Ok(this_val)
@@ -433,6 +432,7 @@ impl ScriptContext {
                     let derived = def.super_class.is_some();
                     if derived {
                         self.constructing_classes.push(class_fn_id);
+                        self.constructed_this.push(None);
                     }
                     let result = self.call_user_fn_with_this(
                         doc,
@@ -445,6 +445,11 @@ impl ScriptContext {
                     );
                     if derived {
                         self.constructing_classes.pop();
+                        // `this` became what the parent constructor returned.
+                        if let Some(Some(replaced)) = self.constructed_this.pop() {
+                            return result
+                                .map(|value| if value.is_object() { value } else { replaced });
+                        }
                     }
                     result
                 } else if let Some(super_id) = def.super_class {
@@ -457,6 +462,11 @@ impl ScriptContext {
                         next_depth,
                         event_state.as_deref_mut(),
                     )?;
+                    let this_val = if result.is_object() {
+                        result.clone()
+                    } else {
+                        this_val
+                    };
                     self.run_field_init(
                         doc,
                         def.field_init,
@@ -519,7 +529,10 @@ impl ScriptContext {
             }
             Some(CallableFn::Host(builtin)) => {
                 if native_base::holds_contents(builtin) {
-                    if builtin == HostBuiltin::Date {
+                    if matches!(
+                        builtin,
+                        HostBuiltin::Date | HostBuiltin::RegExp | HostBuiltin::Binary(_)
+                    ) {
                         self.pending_new_target = Some(class_fn_id);
                     }
                     let base =
@@ -586,7 +599,7 @@ impl ScriptContext {
         if let Some(ScriptValue::Function(target)) = self.lookup_var(NEW_TARGET_BINDING) {
             self.pending_new_target = Some(target);
         }
-        let _ = self.call_class_constructor(
+        let returned = self.call_class_constructor(
             doc,
             super_id,
             this_val.clone(),
@@ -595,6 +608,22 @@ impl ScriptContext {
             call_depth,
             event_state.as_deref_mut(),
         )?;
+        let this_val = if returned.is_object() && !strict_eq(&returned, &this_val) {
+            let frame = self
+                .scopes
+                .iter()
+                .rev()
+                .find(|scope| scope.get("this").is_some());
+            if let Some(scope) = frame {
+                scope.insert("this".to_owned(), returned.clone());
+            }
+            if let Some(slot) = self.constructed_this.last_mut() {
+                *slot = Some(returned.clone());
+            }
+            returned
+        } else {
+            this_val
+        };
         let field_init = self.constructing_classes.last().and_then(|&class_id| {
             match self.functions.get(class_id) {
                 Some(CallableFn::Class(def)) => def.field_init,

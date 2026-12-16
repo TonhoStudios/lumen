@@ -32,6 +32,19 @@ const HOST_CLASSES: &[(&str, &str)] = &[
     ("text_encoder", "TextEncoder"),
     ("text_decoder", "TextDecoder"),
     ("dom_implementation", "DOMImplementation"),
+    ("node_list", "NodeList"),
+    ("html_collection", "HTMLCollection"),
+    ("named_node_map", "NamedNodeMap"),
+];
+
+/// The kinds of built-in iterators: each has a prototype between its objects and
+/// `Iterator.prototype`.
+const ITERATOR_CLASSES: [&str; 5] = [
+    "array_iterator",
+    "map_iterator",
+    "regexp_string_iterator",
+    "set_iterator",
+    "string_iterator",
 ];
 
 /// Methods of host classes that scripts can read as functions, to wrap or to call on another
@@ -247,10 +260,13 @@ impl ScriptContext {
         .into_iter()
         .map(|name| (name, reg_host(HostBuiltin::ArrayMethod(name))))
         .collect();
-        let this_methods = THIS_METHODS
+        let this_methods: HashMap<&'static str, usize> = THIS_METHODS
             .iter()
             .map(|&name| (name, reg_host(HostBuiltin::ThisMethod(name))))
             .collect();
+        // `Math` and `JSON` have no constructor; these keep what scripts store on them.
+        let namespaces = ["math", "json"].map(|name| (name, reg_host(HostBuiltin::Object)));
+        let iterator_classes = ITERATOR_CLASSES.map(|name| (name, reg_host(HostBuiltin::Object)));
         let promise_statics = PROMISE_STATICS
             .iter()
             .map(|&name| (name, reg_host(HostBuiltin::PromiseStaticMethod(name))))
@@ -744,14 +760,28 @@ impl ScriptContext {
                 .map(|name| (name, reg_host(HostBuiltin::HistoryMethod(name))))
                 .collect();
         let initial_href = "local://document/".to_owned();
+        let boolean_class = match globals.get("Boolean") {
+            Some(ScriptValue::Function(id)) => *id,
+            _ => host_fns.object,
+        };
         let tag_classes = HOST_CLASSES
             .iter()
             .filter_map(|&(tag, name)| match globals.get(name) {
                 Some(ScriptValue::Function(id)) => Some((tag, *id)),
                 _ => None,
             })
+            .chain(iterator_classes)
+            .chain(namespaces)
             .collect();
         let mut host_class_methods: HashMap<usize, HashMap<&'static str, usize>> = HashMap::new();
+        if let Some(&next) = this_methods.get("next") {
+            for (_, id) in iterator_classes {
+                host_class_methods
+                    .entry(id)
+                    .or_default()
+                    .insert("next", next);
+            }
+        }
         for (class, name, method) in class_methods {
             if let Some(ScriptValue::Function(id)) = globals.get(class) {
                 host_class_methods
@@ -820,6 +850,9 @@ impl ScriptContext {
             cookie_bridge: HostCookieBridge(None),
             active_super_class: None,
             constructing_classes: Vec::new(),
+            constructed_this: Vec::new(),
+            joining: Vec::new(),
+            boolean_class,
             pending_new_target: None,
             coroutines: Vec::new(),
             loop_labels: Vec::new(),
@@ -861,6 +894,7 @@ impl ScriptContext {
                 .chain(error_prototypes)
                 .collect(),
             fn_prototype_objects: HashMap::new(),
+            native_prototype_owners: HashMap::new(),
             linked_prototypes: HashMap::new(),
             constructed: std::collections::HashSet::new(),
             object_prototypes: HashMap::new(),
@@ -875,6 +909,7 @@ impl ScriptContext {
             ]
             .into_iter()
             .chain(interfaces.prototype_parents)
+            .chain(iterator_classes.map(|(_, id)| (id, host_fns.iterator)))
             .chain(
                 error_constructors
                     .values()
@@ -940,6 +975,7 @@ impl ScriptContext {
             reported_dom_members: dom_support::ReportedDomMembers::default(),
             virtual_time_ms: 0,
             prelude_loaded: false,
+            built_in_globals: Arc::default(),
             prelude_bytes: 0,
             gc: gc::GcState::default(),
             string_cache: std::cell::RefCell::new(StringIndexCache::default()),
