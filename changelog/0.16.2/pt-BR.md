@@ -16,3 +16,4 @@
 - `URL.canParse()` retorna falso para endereços inválidos sem criar objetos URL nem registrar falha do construtor. Os limites de tamanho de URL continuam valendo.
 - Uma tabela diretamente dentro de `<center>` fica centralizada sem centralizar o texto das células comuns. Isso corrige o alinhamento dos títulos no Hacker News.
 - Imagens SVG válidas deixam de gerar avisos de formato incompatível. O diagnóstico de rejeição indica a ausência do elemento SVG ou o limite de tamanho atingido.
+- A restauração do manifesto do SDK Rust agora remove o arquivo reservado que impedia a publicação da crate pelo Cargo.

@@ -1,5 +1,7 @@
 """Offline tests for tag checks, publishing commands and retry markers."""
+import io
 import json
+import tarfile
 import os
 from urllib.error import HTTPError
 from pathlib import Path
@@ -15,6 +17,25 @@ import release
 
 
 class ReleaseTests(unittest.TestCase):
+    def test_cargo_can_repackage_restored_manifest(self):
+        archive = self.sdk / "fixture.crate"
+        for original in (False, True):
+            files = {"Cargo.toml": b"normalized"}
+            if original:
+                files["Cargo.toml.orig"] = b"original"
+            with tarfile.open(archive, "w:gz") as tar:
+                for name, content in files.items():
+                    entry = tarfile.TarInfo(f"lumen-webview-{release.VERSION}/{name}")
+                    entry.size = len(content)
+                    tar.addfile(entry, io.BytesIO(content))
+            if not original:
+                with self.assertRaises(FileNotFoundError):
+                    release.restore_crate(archive, self.out)
+                continue
+            crate = release.restore_crate(archive, self.out)
+            self.assertEqual((crate / "Cargo.toml").read_bytes(), b"original")
+            self.assertFalse((crate / "Cargo.toml.orig").exists())
+
     @patch("package.notices")
     def test_linux_integration_uses_packaged_names(self, notices):
         for name in ("LumenRuntime", "LumenContent", "LumenUpdater", "libLumenWebView.so"):

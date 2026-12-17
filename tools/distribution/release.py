@@ -108,12 +108,19 @@ def maven():
     raise SystemExit("Maven Central deployment still pending")
 
 
+def restore_crate(archive, destination):
+    with tarfile.open(archive) as package:
+        package.extractall(destination, filter="data")
+    crate = destination / f"lumen-webview-{VERSION}"
+    # Cargo creates Cargo.toml.orig itself when it packages the source.
+    (crate / "Cargo.toml.orig").replace(crate / "Cargo.toml")
+    return crate
+
+
 def rust():
-    with tarfile.open(DIST/f"lumen-webview-{VERSION}.crate") as package:
-        package.extractall(OUT/"rust",filter="data")
-    crate=OUT/"rust"/f"lumen-webview-{VERSION}"
-    shutil.copyfile(crate/"Cargo.toml.orig",crate/"Cargo.toml")
-    run("cargo","publish","--allow-dirty",cwd=crate)
+    with tempfile.TemporaryDirectory(dir=OUT) as tmp:
+        crate = restore_crate(DIST / f"lumen-webview-{VERSION}.crate", Path(tmp))
+        run("cargo", "publish", "--allow-dirty", cwd=crate)
 
 
 def publish_oidc(channel):

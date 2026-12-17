@@ -16,3 +16,4 @@
 - `URL.canParse()` returns false for invalid addresses without creating URL objects or logging a constructor failure. URL size limits still apply.
 - A table directly inside `<center>` stays centered without centering ordinary cell text, fixing the headline alignment on Hacker News.
 - Valid SVG images no longer generate unsupported bitmap warnings. Rejected SVGs report a missing element or the actual size limit.
+- Restoring the Rust SDK manifest now removes the reserved file that prevented Cargo from publishing the crate.
