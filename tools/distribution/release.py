@@ -12,6 +12,7 @@ import time
 import urllib.request
 import zipfile
 from package import ROOT, VERSION, run
+from first_publish import check_names
 
 TAG="v"+VERSION
 REPO="TonhoStudios/lumen"
@@ -33,12 +34,16 @@ def check_tag():
 
 def preflight():
     check_tag()
-    for name in ("CENTRAL_TOKEN","GPG_PRIVATE_KEY","CARGO_REGISTRY_TOKEN","NPM_TOKEN","NUGET_API_KEY",
-                 "LUMEN_UPDATE_KEY_B64","LUMEN_UPDATE_PUBLIC_KEY","TWINE_PASSWORD"):
+    for name in ("CENTRAL_TOKEN","GPG_PRIVATE_KEY","CARGO_REGISTRY_TOKEN",
+                 "LUMEN_UPDATE_KEY_B64","LUMEN_UPDATE_PUBLIC_KEY"):
         if not os.getenv(name):
             raise SystemExit("Missing protected setting "+name)
-    if os.environ.get("LUMEN_REGISTRY_NAMES_VERIFIED")!="true":
-        raise SystemExit("Verify ownership of the documented package names before enabling publication")
+    if TAG == "v0.16.1":
+        if os.getenv("LUMEN_FIRST_RELEASE_TAG") != TAG:
+            raise SystemExit("Initial publication requires explicit approval for this tag")
+        check_names(TAG)
+    elif os.getenv("LUMEN_REGISTRY_NAMES_VERIFIED") != "true":
+        raise SystemExit("Verify ownership before publishing further versions")
 
 
 def combine():
@@ -75,7 +80,7 @@ def combine():
 
 def maven():
     folder=OUT/"central"
-    group=folder/"io/github/tonhostudios/lumen/lumen-webview"/VERSION
+    group=folder/"io/github/tonhostudios/lumen-webview"/VERSION
     group.mkdir(parents=True,exist_ok=True)
     for file in [*DIST.glob("*.jar"),*DIST.glob("*.pom")]:
         target=group/file.name
@@ -111,6 +116,29 @@ def rust():
     run("cargo","publish","--allow-dirty",cwd=crate)
 
 
+def publish_oidc(channel):
+    for name in ("ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"):
+        if not os.getenv(name):
+            raise SystemExit("GitHub Actions OIDC unavailable")
+    if channel == "python":
+        run(sys.executable, "-m", "twine", "upload", "--non-interactive",
+            DIST / f"lumen_webview-{VERSION}-py3-none-any.whl")
+    elif channel == "npm":
+        run("npm", "publish", DIST / f"lumen-webview-{VERSION}.tgz",
+            "--access", "public", "--tag", "preview")
+    elif channel == "dotnet":
+        key = os.getenv("NUGET_API_KEY")
+        if not key:
+            raise SystemExit("Missing temporary NuGet key")
+        # Avoid CalledProcessError, which includes the credentials in the command.
+        result = sp.run(["dotnet", "nuget", "push", DIST / f"Lumen.WebView.{VERSION}.nupkg",
+                         "--source", "https://api.nuget.org/v3/index.json", "--api-key", key])
+        if result.returncode:
+            raise SystemExit("NuGet upload failed")
+    else:
+        raise SystemExit("Unknown OIDC registry")
+
+
 def publish(channel):
     if not channel.isalpha():
         raise SystemExit("Invalid registry")
@@ -119,15 +147,7 @@ def publish(channel):
         return
     if channel=="rust":rust()
     elif channel=="java":maven()
-    elif channel=="python":run("python","-m","twine","upload","--non-interactive",*DIST.glob("*.whl"))
-    elif channel=="dotnet":
-        result=sp.run(["dotnet","nuget","push",*DIST.glob("*.nupkg"),"--source","https://api.nuget.org/v3/index.json","--api-key",os.environ["NUGET_API_KEY"]])
-        if result.returncode:raise SystemExit("NuGet upload failed")
-    elif channel=="npm":
-        with tempfile.TemporaryDirectory() as temp:
-            config=Path(temp)/"npmrc"
-            config.write_text("//registry.npmjs.org/:_authToken=$"+ "{NPM_TOKEN}\n")
-            run("npm","publish",*DIST.glob("*.tgz"),"--access","public","--tag","preview","--userconfig",config)
+    elif channel in ("python","npm","dotnet"):publish_oidc(channel)
     elif channel=="go":
         tag="sdk/go/"+TAG
         run("git","push","origin","HEAD:refs/tags/"+tag)

@@ -21,6 +21,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test release safeguards offline
+        run: python tools/distribution/test_release.py
+
       - name: Install Rust stable toolchain (rustfmt, clippy)
         shell: bash
         run: |

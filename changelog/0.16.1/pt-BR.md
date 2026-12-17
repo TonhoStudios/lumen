@@ -61,6 +61,9 @@
 
 ## Melhorias
 
+- O fluxo de lançamento usa OIDC do GitHub Actions para PyPI, npm e NuGet e mantém as chaves de assinatura isoladas desses envios.
+- Antes do primeiro lançamento, o fluxo verifica conflitos de nomes nos cinco registros e interrompe a publicação se alguma consulta falhar.
+
 - Os avisos sobre imagens, fontes, folhas de estilo e scripts dizem qual recurso falhou (o endereço sem a query string). Imagens não suportadas são identificadas pelo formato (AVIF, ICO, BMP e outros) e formatos de fonte não suportados são informados como tal.
 - Os sites agora reconhecem o Lumen como um navegador moderno. Os pedidos enviam um `User-Agent` compatível com Chromium para Windows ou Linux que termina em `Lumen/0.16`, `Accept-Language` e os cabeçalhos Fetch Metadata (`Sec-Fetch-Dest`, `Sec-Fetch-Mode`, `Sec-Fetch-Site`) que os navegadores enviam, com um `Accept` adequado a cada tipo de pedido. Os scripts leem a mesma string em `navigator.userAgent`, e `navigator` ganha `appVersion`, `appName`, `appCodeName`, `product`, `productSub`, `vendor` e `vendorSub`; `navigator.platform` é `Linux x86_64` no Linux. Antes, os pedidos diziam `Lumen/0.3.0`: o WhatsApp Web respondia "Browser not supported" (e `400` a uma identidade Chromium sem Fetch Metadata), e o Google mandava a página antiga em ISO-8859-1, com as letras acentuadas quebradas.
 - `lumen-cli render` imprime cada aviso, em vez de apenas a contagem.
@@ -97,6 +100,8 @@
 - `LUMEN_TRACE` também mostra quanto tempo levam o layout e a pintura.
 
 ## Correções
+
+- Os pacotes do Maven Central agora usam o diretório correspondente ao identificador de grupo declarado pelo SDK Java.
 
 - Seletores `:not(...)` com pseudo-classes não suportadas (como `:has(...)`) são rejeitados em vez de serem invertidos em correspondências.
 - Caminhos compostos de SVG/Canvas agora são preenchidos em conjunto com a regra even-odd entre todos os subcaminhos, preservando recortes e furos em vez de blocos sólidos.

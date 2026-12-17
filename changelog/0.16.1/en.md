@@ -61,6 +61,9 @@
 
 ## Improvements
 
+- The release workflow uses GitHub Actions OIDC for PyPI, npm and NuGet and isolates signing keys from those uploads.
+- Before the first release, the workflow checks for name conflicts in all five registries and stops if any lookup fails.
+
 - Warnings about images, fonts, stylesheets and scripts say which resource failed (its address without the query string). Unsupported images are named by format (AVIF, ICO, BMP and others) and unsupported font formats are reported as such.
 - Sites now recognize Lumen as a modern browser. Requests send a Chromium-compatible `User-Agent` for Windows or Linux that ends in `Lumen/0.16`, `Accept-Language`, and the Fetch Metadata headers (`Sec-Fetch-Dest`, `Sec-Fetch-Mode`, `Sec-Fetch-Site`) browsers send, with an `Accept` value suited to each kind of request. Scripts read the same string in `navigator.userAgent`, and `navigator` gains `appVersion`, `appName`, `appCodeName`, `product`, `productSub`, `vendor` and `vendorSub`; `navigator.platform` is `Linux x86_64` on Linux. Before, requests said `Lumen/0.3.0`: WhatsApp Web answered "Browser not supported" (and `400` to a Chromium identity without Fetch Metadata), and Google served its legacy page in ISO-8859-1, so accented letters were broken.
 - `lumen-cli render` prints each warning instead of only their count.
@@ -97,6 +100,8 @@
 - `LUMEN_TRACE` also shows how long layout and painting take.
 
 ## Fixes
+
+- Maven Central bundles now use the directory matching the Java SDK's declared group ID.
 
 - Reject `:not(...)` selectors containing unsupported pseudo-classes (such as `:has(...)`) instead of inverting them into matches.
 - Fill compound SVG/Canvas paths across all subpaths together using the even-odd rule so cutouts and holes render instead of solid blocks.

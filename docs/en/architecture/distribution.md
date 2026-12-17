@@ -72,6 +72,14 @@ python tools/distribution/test_update.py
 
 The output is under `target/distribution/0.16.1`. Verify `SHA256SUMS` before installing. The offline updater accepts `--apply PATH_TO_UPDATE_LUP` and `--rollback`. Close running views first. An update must be signed for this platform and have a newer compatible version. Local builds without a pinned key reject updates. No automatic downloads occur.
 
-A manually pushed `v0.16.1` tag starts the release workflow. Before publishing, verify ownership of the package names, then set repository variables `LUMEN_REGISTRY_NAMES_VERIFIED=true` and `LUMEN_UPDATE_PUBLIC_KEY` (32-byte Ed25519 public key in hex). Configure the protected `release` environment with `LUMEN_UPDATE_KEY_B64` (base64 PKCS#8 PEM), `GPG_PRIVATE_KEY` (noninteractive armored signing key), `CENTRAL_TOKEN` (encoded Central credentials), `CARGO_REGISTRY_TOKEN`, `NUGET_API_KEY`, `NPM_TOKEN` and `PYPI_TOKEN`. Keep secrets outside the repository.
+### Publishing from a tag
+
+Set the repository variable `LUMEN_UPDATE_PUBLIC_KEY` to the 32-byte Ed25519 public key in hex. For the first release, set `LUMEN_FIRST_RELEASE_TAG=v0.16.1` and manually push that tag when ready. The workflow checks the four unpublished package names and the npm placeholder owned by `tonhostudios` before signing. A lookup failure or a conflict stops publication. On retry, only a matching completion marker in the draft permits an existing package. An empty search result does not reserve a name.
+
+After the first release, verify ownership of all five packages and set `LUMEN_REGISTRY_NAMES_VERIFIED=true` for future versions. Remove `LUMEN_FIRST_RELEASE_TAG` after completion. Neither setting triggers publication.
+
+Restrict the `release` environment to version tags. Store only `LUMEN_UPDATE_KEY_B64` (base64 PKCS#8 PEM), `GPG_PRIVATE_KEY` (noninteractive armored signing key), `CENTRAL_TOKEN` (base64 of the Central token username and password separated by a colon) and `CARGO_REGISTRY_TOKEN` there. Publish the public GPG key before the Maven upload. A Rust token limited to `publish-new` covers only the first crate upload.
+
+Configure trusted publishing for PyPI and npm (`lumen-webview`) and NuGet (`Lumen.WebView`, owner `Tonho`). Each policy must match `TonhoStudios/lumen`, workflow `release.yml` and environment `release`. Enable direct publishing on npm with the `preview` tag. Only the publishing job requests OIDC tokens. Twine and npm authenticate automatically. NuGet/login supplies a temporary key to the .NET upload step. Run `python tools/distribution/test_release.py` to check the release logic offline.
 
 The workflow builds both platforms, verifies signatures in tests, signs updates and checksums, creates a draft and records completed registry uploads. Retry the failed job using the same artifacts. Inspect any registry that accepted an upload before the completion marker was saved. The vcpkg Git registry uses branch `lumen-vcpkg` and the Go module uses tag `sdk/go/v0.16.1`. The GitHub release is marked experimental. Some registries treat the numeric version as stable.
