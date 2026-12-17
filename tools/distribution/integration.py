@@ -7,7 +7,7 @@ import threading
 import time
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from package import ROOT, BIN, WIN, EXE
+from package import ROOT, BIN, WIN, EXE, RUNTIME, stage
 
 sys.path.insert(0, str(ROOT/"sdk/python"))
 from lumen_webview import WebView
@@ -91,11 +91,21 @@ def test(tmp,exe,url):
     print("Runtime integration passed")
 
 
+def integration_runtime(tmp):
+    if WIN:
+        return BIN / ("LumenRuntime" + EXE)
+    # Linux SDKs load the packaged library name next to the executable.
+    folder = tmp / "runtime"
+    folder.mkdir()
+    stage(folder)
+    return folder / RUNTIME
+
+
 if __name__=="__main__":
     with ThreadingHTTPServer(("127.0.0.1",0),Handler) as server, tempfile.TemporaryDirectory() as temp:
         threading.Thread(target=server.serve_forever,daemon=True).start()
         try:
-            test(Path(temp),Path(sys.argv[1]).resolve() if len(sys.argv)>1 else BIN/("LumenRuntime"+EXE),
+            test(Path(temp),Path(sys.argv[1]).resolve() if len(sys.argv)>1 else integration_runtime(Path(temp)),
                  f"http://127.0.0.1:{server.server_port}")
         finally:
             server.shutdown()

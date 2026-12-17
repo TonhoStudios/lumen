@@ -9,10 +9,24 @@ from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 import first_publish
+import integration
+import package
 import release
 
 
 class ReleaseTests(unittest.TestCase):
+    @patch("package.notices")
+    def test_linux_integration_uses_packaged_names(self, notices):
+        for name in ("LumenRuntime", "LumenContent", "LumenUpdater", "libLumenWebView.so"):
+            (self.out / name).write_bytes(name.encode())
+        with patch.multiple(package, BIN=self.out, WIN=False, EXE="", RUNTIME="lumen-webview"), \
+             patch.multiple(integration, WIN=False, RUNTIME="lumen-webview"):
+            exe = integration.integration_runtime(self.out)
+        self.assertEqual(exe.name, "lumen-webview")
+        self.assertEqual(exe.read_bytes(), b"LumenRuntime")
+        self.assertEqual(exe.with_name("liblumen_webview.so").read_bytes(), b"libLumenWebView.so")
+        self.assertEqual(exe.with_name("lumen-content").read_bytes(), b"LumenContent")
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

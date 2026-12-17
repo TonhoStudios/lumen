@@ -101,6 +101,8 @@
 
 ## Fixes
 
+- The Linux integration test now loads the shared library from the same runtime layout that ships in the archive.
+
 - Maven Central bundles now use the directory matching the Java SDK's declared group ID.
 
 - Reject `:not(...)` selectors containing unsupported pseudo-classes (such as `:has(...)`) instead of inverting them into matches.

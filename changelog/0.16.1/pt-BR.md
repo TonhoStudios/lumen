@@ -101,6 +101,8 @@
 
 ## Correções
 
+- O teste de integração do Linux agora carrega a biblioteca compartilhada com a mesma estrutura de arquivos do runtime distribuído.
+
 - Os pacotes do Maven Central agora usam o diretório correspondente ao identificador de grupo declarado pelo SDK Java.
 
 - Seletores `:not(...)` com pseudo-classes não suportadas (como `:has(...)`) são rejeitados em vez de serem invertidos em correspondências.
