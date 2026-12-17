@@ -195,3 +195,11 @@ jobs:
           python tools/distribution/release.py publish go
           python tools/distribution/vcpkg_registry.py
           gh release edit "$GITHUB_REF_NAME" --draft=false --prerelease
+
+  changelog:
+    needs: finalize
+    permissions:
+      contents: write
+    uses: ./.github/workflows/changelog.yml
+    with:
+      published: ${{ github.ref_name }}

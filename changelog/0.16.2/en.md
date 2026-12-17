@@ -1,5 +1,9 @@
 # 0.16.2
 
+## New features
+
+- The changelog index highlights the latest release and versions in development, with links to both languages in descending version order.
+
 ## Improvements
 
 - Script diagnostics distinguish missing names inside a synchronous `try` with a `catch` handler from unprotected lookups. This identifies feature checks such as GitHub's probe for `process`.

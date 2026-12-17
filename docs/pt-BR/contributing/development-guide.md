@@ -70,7 +70,9 @@ As execuções manuais de CI (`workflow_dispatch`) rodam em `ubuntu-latest` e `w
   - Inglês (`en.md`): `New features`, `Improvements`, `Fixes`
   - Português (`pt-BR.md`): `Novas funcionalidades`, `Melhorias`, `Correções`
 - Omita qualquer categoria que não possua entradas.
-- Mantenha o changelog da versão em desenvolvimento ou atual (`changelog/0.12.0/en.md` e `changelog/0.12.0/pt-BR.md`, bem como versões futuras) atualizado nos dois idiomas na mesma alteração sempre que houver mudança visível ao usuário ou correção de bug. Changelogs de versões já lançadas (`changelog/0.2.0/` a `changelog/0.11.0/`, isto é, `0.2.0` a `0.11.0`) nunca são reescritos.
+- Atualize os dois idiomas juntos a cada alteração visível ao usuário. Nunca reescreva notas já publicadas.
+- Ao adicionar uma pasta de versão, execute `python tools/distribution/changelog_index.py` e inclua o [índice](../../../changelog/README.md) na alteração. Use `--check` para conferir sem gravar.
+- O índice segue a ordem numérica das versões. O fluxo atualiza o índice quando as notas chegam à branch padrão e após a publicação bem-sucedida. Apenas o fluxo de lançamento passa `--published vX.Y.Z`. Versões acima da última publicada permanecem em desenvolvimento.
 
 ---
 

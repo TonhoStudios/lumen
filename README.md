@@ -11,7 +11,7 @@ HTML · CSS · JavaScript · images · fonts · networking · process isolation 
 [![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux-lightgrey.svg)](#quick-start)
 [![Unsafe](https://img.shields.io/badge/unsafe-isolated-success.svg)](UNSAFE_AUDIT.md)
 
-[Quick start](#quick-start) · [What it does](#what-it-does) · [Architecture](#architecture) · [Documentation](#documentation) · [Changelog](changelog/)
+[Quick start](#quick-start) · [What it does](#what-it-does) · [Architecture](#architecture) · [Documentation](#documentation) · [Changelog](changelog/README.md)
 
 </div>
 
@@ -40,7 +40,7 @@ Browser engines parse hostile input all day: HTML, CSS, scripts, fonts, images a
 | **Host** | Native Windows and Linux (X11) windows, scrolling, focus, form input, link navigation, history, accessibility tree |
 | **Quality** | Unit, regression, fuzz and Web Platform Test (WPT) reftest suites; four-tier sanitized error logging |
 
-Lumen is under active development: it is regularly tested against real, popular websites, and each release lists what it fixed. See the [changelogs](changelog/).
+Lumen is under active development: it is regularly tested against real, popular websites, and each release lists what it fixed. See the [changelogs](changelog/README.md).
 
 ## Quick start
 
@@ -169,7 +169,7 @@ Also: [`DEPENDENCIES.md`](DEPENDENCIES.md) (third-party attribution and licenses
 
 ## Changelog
 
-Each release has a changelog in English and Portuguese under [`changelog/`](changelog/) (for example [`changelog/0.16.0/en.md`](changelog/0.16.0/en.md) · [`pt-BR.md`](changelog/0.16.0/pt-BR.md)). The release in progress is [0.16.1](changelog/0.16.1/en.md).
+The [changelog index](changelog/README.md) highlights the latest release and lists versions in development, with links to the English and Brazilian Portuguese notes for each version.
 
 ## Contributing
 

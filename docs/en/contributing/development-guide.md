@@ -70,7 +70,9 @@ Manual CI runs (`workflow_dispatch`) execute on both `ubuntu-latest` and `window
   - English (`en.md`): `New features`, `Improvements`, `Fixes`
   - Portuguese (`pt-BR.md`): `Novas funcionalidades`, `Melhorias`, `Correções`
 - Omit any category that has no entries.
-- Keep the in-progress or current release changelog (`changelog/0.12.0/en.md` and `changelog/0.12.0/pt-BR.md`, plus future releases) updated in both languages within the same change whenever introducing user-visible behavior or fixes. Never rewrite changelogs of already-released versions (`changelog/0.2.0/` through `changelog/0.11.0/`, i.e. `0.2.0` through `0.11.0`).
+- Update both languages together for every user-visible change. Never rewrite published notes.
+- When adding a version folder, run `python tools/distribution/changelog_index.py` and include the [index](../../../changelog/README.md) in the change. Use `--check` to verify it without writing.
+- The index uses numeric version order. The workflow refreshes it when notes reach the default branch and after publication succeeds. Only the release workflow passes `--published vX.Y.Z`. A folder above the latest published version stays in development.
 
 ---
 

@@ -1,5 +1,9 @@
 # 0.16.2
 
+## Novas funcionalidades
+
+- O índice de mudanças destaca a última versão publicada e as versões em desenvolvimento, com links para os dois idiomas em ordem decrescente de versão.
+
 ## Melhorias
 
 - Os diagnósticos distinguem nomes ausentes dentro de um `try` síncrono com `catch` de consultas sem esse tratamento. Isso identifica verificações como a de `process` no GitHub.

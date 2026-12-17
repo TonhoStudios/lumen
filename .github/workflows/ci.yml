@@ -26,6 +26,10 @@ jobs:
           python-version: '3.12'
       - name: Test release safeguards offline
         run: python tools/distribution/test_release.py
+      - name: Verify changelog index
+        run: |
+          python tools/distribution/test_changelog_index.py
+          python tools/distribution/changelog_index.py --check
 
       - name: Install Rust stable toolchain (rustfmt, clippy)
         shell: bash
