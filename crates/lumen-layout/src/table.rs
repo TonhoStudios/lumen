@@ -614,6 +614,7 @@ pub(crate) fn layout_table_container(
                 tree,
                 queues,
                 budget,
+                None,
             ) {
                 if row_box_opt.is_some() {
                     row_children.push(cell_box_idx);

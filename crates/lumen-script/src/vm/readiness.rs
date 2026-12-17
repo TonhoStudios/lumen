@@ -1,4 +1,5 @@
 //! Document readiness for the initial script batch.
+
 use super::{
     abort_to_lumen_error, make_document_object, make_window_object, BudgetCounter, Document,
     LimitKind, LumenError, ScriptContext, ScriptValue,
@@ -86,6 +87,17 @@ impl ScriptContext {
 
     /// Delivers readiness notifications once, before running scheduled tasks.
     pub fn finish_document(&mut self, doc: &mut Document) -> Vec<LumenError> {
+        // A document that has never run a script has no script callbacks to dispatch.
+        // Defer parsing the built-in library until a real script task runs on its stack.
+        if !self.prelude_loaded
+            && self.readiness.listeners.is_empty()
+            && self.readiness.change_handler.is_none()
+            && !matches!(self.global_var("onload"), Some(ScriptValue::Function(_)))
+        {
+            self.readiness.started = true;
+            self.readiness.complete = true;
+            return self.take_inserted_script_errors();
+        }
         self.enter_script_task(doc);
         let errors = self.finish_document_task(doc);
         self.leave_script_task();
@@ -175,5 +187,35 @@ impl ScriptContext {
         }
         errors.extend(self.take_inserted_script_errors());
         errors
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lumen_limits::ResourceLimits;
+
+    #[test]
+    fn scriptless_document_defers_prelude_and_finishes_once() {
+        let _logs = lumen_error::ScopedThreadLogDir::new_temp("scriptless_ready");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut ctx = ScriptContext::new(limits);
+        let mut doc = Document::new(limits);
+        assert!(ctx.finish_document(&mut doc).is_empty());
+        assert!(!ctx.prelude_loaded);
+        assert_eq!(
+            ctx.eval_script(
+                &mut doc,
+                "var calls=0; window.onload=function(){calls++}; document.readyState"
+            )
+            .unwrap(),
+            ScriptValue::String("complete".into())
+        );
+        assert!(ctx.prelude_loaded);
+        assert!(ctx.finish_document(&mut doc).is_empty());
+        assert_eq!(
+            ctx.eval_script(&mut doc, "calls").unwrap(),
+            ScriptValue::Number(0.0)
+        );
     }
 }

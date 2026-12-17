@@ -124,6 +124,14 @@ Lumen treats all document inputs, stylesheets, scripts, fonts, images, network r
 
 ## 3. Four-Tier Error Logging (`lumen-error`)
 
+A missing JavaScript name inside a synchronous `try` with an active `catch` produces a low-severity `SCRIPT_REFERENCE_IN_TRY`. This indicates an available handler, without predicting whether it will rethrow. Outside that scope the lookup produces a medium-severity `SCRIPT_REFERENCE_ERROR`. Both paths raise the same JavaScript `ReferenceError`.
+
+Documents with no scripts reach `complete` without parsing the built-in library on the caller's stack. The first script task initializes the library. Primitive wrappers keep shared properties in the script heap, where the normal allocation limits and garbage collector apply.
+
+`URL.canParse()` checks the same syntax and scheme restrictions as the constructor. An invalid address returns false without logging an exception. Exceeding the byte budget still records `URL_BYTES`.
+
+When `new URL()` fails to parse its input or base, `INVALID_URL` records which argument failed and where the script called the constructor. It omits both argument values. The image loader routes SVG directly to the SVG renderer, so a successful render produces no bitmap format error. A missing SVG element yields `SVG_MISSING_ROOT`, while oversized images retain the specific limit code.
+
 Every runtime error, limit breach, subsystem degradation, and unhandled panic is routed through `lumen-error` (`LumenError`, `record`, `report_error`, `install_panic_hook`) and written as JSON Lines (`ErrorLogEntry`) into four severity-separated files.
 
 When a document script returns an error, the render warning and an additional log entry identify the script by its 1-based position among executable scripts in the document. External scripts also have a reference ID computed from `src` without its query or fragment. The diagnostic does not include the script URL or source text. In method-lookup failures on objects, it includes the receiver category and the value types found by the engine's host/prototype and stored-property lookups.

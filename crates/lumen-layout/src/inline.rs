@@ -178,6 +178,7 @@ struct PositionedLine {
     items: Vec<PositionedItem>,
     line_width: f32,
     line_height: f32,
+    band: LineBand,
 }
 
 #[derive(Debug, Clone)]
@@ -282,6 +283,26 @@ pub(crate) fn measure_inline_nodes_intrinsic_widths(
     }
 }
 
+/// Usable span of a line, in coordinates of the formatting context.
+#[derive(Debug, Clone, Copy)]
+struct LineBand {
+    x: f32,
+    y: f32,
+    width: f32,
+}
+
+impl LineBand {
+    fn beside_floats(
+        self,
+        floats: Option<&crate::block::FloatBandTracker>,
+        budget: &mut BudgetTracker,
+    ) -> Self {
+        let Some(floats) = floats else { return self };
+        let (x, y, width) = floats.line_band(self.x, self.y, self.width, budget);
+        Self { x, y, width }
+    }
+}
+
 /// Measures the total height required by an inline run inside `avail_width`.
 pub(crate) fn measure_inline_run_height(
     ctx: &LayoutReadCtx<'_>,
@@ -291,7 +312,15 @@ pub(crate) fn measure_inline_run_height(
     budget: &mut BudgetTracker,
 ) -> f32 {
     let wrapped: Vec<InlineNode> = nodes.iter().copied().map(InlineNode::Dom).collect();
-    measure_inline_nodes_height(ctx, &wrapped, container_style, avail_width, budget)
+    measure_inline_nodes_height(
+        ctx,
+        &wrapped,
+        container_style,
+        avail_width,
+        0.0,
+        None,
+        budget,
+    )
 }
 
 /// Measures the total height required by an inline node run inside `avail_width`.
@@ -300,12 +329,26 @@ pub(crate) fn measure_inline_nodes_height(
     nodes: &[InlineNode],
     container_style: &ComputedStyle,
     avail_width: f32,
+    origin_y: f32,
+    floats: Option<&crate::block::FloatBandTracker>,
     budget: &mut BudgetTracker,
 ) -> f32 {
     let mut collector = InlineCollector::new(ctx, avail_width, true, budget);
     collector.collect_nodes(nodes);
-    let lines = break_lines(&collector.atoms, avail_width, container_style, budget);
-    lines.iter().map(|l| l.line_height).sum()
+    let lines = break_lines(
+        &collector.atoms,
+        container_style,
+        budget,
+        LineBand {
+            x: 0.0,
+            y: origin_y,
+            width: avail_width,
+        },
+        floats,
+    );
+    lines
+        .last()
+        .map_or(0.0, |line| line.band.y - origin_y + line.line_height)
 }
 
 /// Lays out an inline run, committing inline `<span>` and `inline-block` boxes
@@ -330,6 +373,7 @@ pub(crate) fn layout_inline_run_commit(
         origin_x,
         origin_y,
         avail_width,
+        None,
         tree,
         queues,
         budget,
@@ -346,6 +390,7 @@ pub(crate) fn layout_inline_nodes_commit(
     origin_x: f32,
     origin_y: f32,
     avail_width: f32,
+    floats: Option<&crate::block::FloatBandTracker>,
     tree: &mut InternalTree,
     queues: &mut LayoutQueues,
     budget: &mut BudgetTracker,
@@ -354,7 +399,17 @@ pub(crate) fn layout_inline_nodes_commit(
     collector.collect_nodes(nodes);
 
     let mut spans = collector.spans;
-    let lines = break_lines(&collector.atoms, avail_width, container_style, budget);
+    let lines = break_lines(
+        &collector.atoms,
+        container_style,
+        budget,
+        LineBand {
+            x: origin_x,
+            y: origin_y,
+            width: avail_width,
+        },
+        floats,
+    );
 
     // Pre-allocate span LayoutBoxes before inline-block children so ancestor spans
     // precede descendant inline-blocks in paint/hit-test box order.
@@ -394,12 +449,14 @@ pub(crate) fn layout_inline_nodes_commit(
         if !budget.try_step() {
             break;
         }
+        let avail_width = line.band.width;
+        cur_y = line.band.y;
         let align_dx = match container_style.text_align {
             TextAlign::Left => 0.0,
             TextAlign::Center => ((avail_width - line.line_width) * 0.5).max(0.0),
             TextAlign::Right => (avail_width - line.line_width).max(0.0),
         };
-        let line_x = origin_x + align_dx;
+        let line_x = line.band.x + align_dx;
         let baseline_y = compute_line_baseline(ctx, cur_y, line.line_height, line, container_style);
 
         let commands = emit_line_commands(
@@ -1045,10 +1102,12 @@ fn build_wrap_chunks(atoms: &[InlineAtom]) -> Vec<WrapChunk> {
 
 fn break_lines(
     atoms: &[InlineAtom],
-    avail_width: f32,
     container_style: &ComputedStyle,
     budget: &mut BudgetTracker,
+    container: LineBand,
+    floats: Option<&crate::block::FloatBandTracker>,
 ) -> Vec<PositionedLine> {
+    let mut band = container.beside_floats(floats, budget);
     let chunks = build_wrap_chunks(atoms);
     let mut lines = Vec::new();
     let mut cur_items: Vec<PositionedItem> = Vec::new();
@@ -1062,13 +1121,23 @@ fn break_lines(
         }
         match chunk {
             WrapChunk::HardBreak(br) => {
-                let mut line =
-                    finalize_line(std::mem::take(&mut cur_items), cur_x, true, container_style);
+                let mut line = finalize_line(
+                    std::mem::take(&mut cur_items),
+                    cur_x,
+                    true,
+                    container_style,
+                    band,
+                );
                 if line.items.is_empty() {
                     line.line_height = br.line_height().max(sanitize_line_height(container_style));
                 } else {
                     line.line_height = line.line_height.max(br.line_height());
                 }
+                band = LineBand {
+                    y: band.y + line.line_height,
+                    ..container
+                }
+                .beside_floats(floats, budget);
                 lines.push(line);
                 cur_x = 0.0;
                 pending_space = None;
@@ -1088,13 +1157,20 @@ fn break_lines(
             WrapChunk::InlineBlock(ib) => {
                 let ib_w = ib.width();
                 let space_w = pending_space.as_ref().map_or(0.0, InlineAtom::width);
-                if !cur_items.is_empty() && cur_x + space_w + ib_w > avail_width + 1e-3 {
-                    lines.push(finalize_line(
+                if !cur_items.is_empty() && cur_x + space_w + ib_w > band.width + 1e-3 {
+                    let line = finalize_line(
                         std::mem::take(&mut cur_items),
                         cur_x,
                         has_text_or_br,
                         container_style,
-                    ));
+                        band,
+                    );
+                    band = LineBand {
+                        y: band.y + line.line_height,
+                        ..container
+                    }
+                    .beside_floats(floats, budget);
+                    lines.push(line);
                     cur_x = 0.0;
                     pending_space = None;
                     has_text_or_br = false;
@@ -1115,13 +1191,20 @@ fn break_lines(
             WrapChunk::Cluster(cluster) => {
                 let cluster_w: f32 = cluster.iter().map(InlineAtom::width).sum();
                 let space_w = pending_space.as_ref().map_or(0.0, InlineAtom::width);
-                if !cur_items.is_empty() && cur_x + space_w + cluster_w > avail_width + 1e-3 {
-                    lines.push(finalize_line(
+                if !cur_items.is_empty() && cur_x + space_w + cluster_w > band.width + 1e-3 {
+                    let line = finalize_line(
                         std::mem::take(&mut cur_items),
                         cur_x,
                         has_text_or_br,
                         container_style,
-                    ));
+                        band,
+                    );
+                    band = LineBand {
+                        y: band.y + line.line_height,
+                        ..container
+                    }
+                    .beside_floats(floats, budget);
+                    lines.push(line);
                     cur_x = 0.0;
                     pending_space = None;
                 } else if let Some(sp) = pending_space.take() {
@@ -1147,6 +1230,7 @@ fn break_lines(
             cur_x,
             has_text_or_br,
             container_style,
+            band,
         ));
     }
 
@@ -1158,6 +1242,7 @@ fn finalize_line(
     line_width: f32,
     has_text_or_br: bool,
     container_style: &ComputedStyle,
+    band: LineBand,
 ) -> PositionedLine {
     let mut line_height = if has_text_or_br {
         sanitize_line_height(container_style)
@@ -1168,6 +1253,7 @@ fn finalize_line(
         line_height = line_height.max(item.atom.line_height());
     }
     PositionedLine {
+        band,
         items,
         line_width,
         line_height,
@@ -1478,6 +1564,7 @@ fn emit_line_commands(
                     tree,
                     queues,
                     budget,
+                    None,
                 ) {
                     if let Some(&parent_span_idx) = item.atom.span_stack.last() {
                         spans[parent_span_idx].children_boxes.push(ib_box_idx);

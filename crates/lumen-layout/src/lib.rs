@@ -469,5 +469,14 @@ pub fn rasterize_svg_document(
     svg_id: NodeId,
     limits: &ResourceLimits,
 ) -> Option<LayoutImage> {
+    try_rasterize_svg_document(doc, svg_id, limits).ok()
+}
+
+/// Like [`rasterize_svg_document`], retaining the dimension error for diagnostics.
+pub fn try_rasterize_svg_document(
+    doc: &Document,
+    svg_id: NodeId,
+    limits: &ResourceLimits,
+) -> Result<LayoutImage, LumenError> {
     paint::rasterize_svg_document(doc, svg_id, limits)
 }

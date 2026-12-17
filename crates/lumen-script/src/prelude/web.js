@@ -162,9 +162,6 @@
   });
   var blobs = new Map();
   missing(URL, {
-    canParse(url, base) {
-      try { base === undefined ? new URL(url) : new URL(url, base); return true; } catch (_) { return false; }
-    },
     parse(url, base) {
       try { return base === undefined ? new URL(url) : new URL(url, base); } catch (_) { return null; }
     },

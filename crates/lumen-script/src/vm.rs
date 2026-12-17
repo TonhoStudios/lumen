@@ -423,6 +423,7 @@ impl From<LumenError> for EvalAbort {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HostBuiltin {
     Url,
+    UrlCanParse,
     UrlSearchParams,
     MutationObserver,
     Proxy,
@@ -863,6 +864,8 @@ pub struct ScriptContext {
     node_interfaces: HashSet<usize>,
     /// Body offsets of the script functions running now, innermost last.
     active_origins: Vec<CodeOrigin>,
+    /// A synchronous try block with a catch handler is executing.
+    inside_try_catch: bool,
     /// Names of the scripts run so far ("inline script #3", ...), indexed by `CodeOrigin::script`.
     script_names: Vec<String>,
     /// Name given by the host for the next script `eval_script` runs.

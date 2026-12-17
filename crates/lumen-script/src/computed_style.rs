@@ -44,7 +44,9 @@ impl ComputedStyles {
             self.texts.clear();
             self.cached = None;
         }
-        let sources = doc.collect_stylesheet_sources();
+        let media = MediaContext::new(viewport.0, viewport.1);
+        let sources =
+            doc.stylesheet_sources_matching(|q| lumen_css::media_query_matches(q, &media));
         let texts: Vec<&str> = sources
             .iter()
             .filter_map(|source| match source {
@@ -56,7 +58,6 @@ impl ComputedStyles {
             return Ok(());
         }
         self.cached = None;
-        let media = MediaContext::new(viewport.0, viewport.1);
         let mut known: HashMap<String, Stylesheet> = std::mem::take(&mut self.texts)
             .into_iter()
             .zip(std::mem::take(&mut self.sheets))

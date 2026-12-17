@@ -213,6 +213,7 @@ impl ScriptContext {
             .into_iter()
             .map(|name| (name, reg_host(HostBuiltin::SymbolStaticMethod(name))))
             .collect();
+        let can_parse = reg_host(HostBuiltin::UrlCanParse);
         let array_static_methods = ["isArray", "from", "of"]
             .into_iter()
             .map(|name| (name, reg_host(HostBuiltin::ArrayStaticMethod(name))))
@@ -920,6 +921,7 @@ impl ScriptContext {
             error_constructors,
             node_interfaces: interfaces.node_interfaces,
             active_origins: Vec::new(),
+            inside_try_catch: false,
             script_names: Vec::new(),
             next_script_name: None,
             current_script: 0,
@@ -939,6 +941,10 @@ impl ScriptContext {
             inserted_script_limit_logged: false,
             inserted_script_errors: Vec::new(),
             function_properties: HashMap::from([
+                (
+                    host_fns.url,
+                    vec![("canParse".to_string(), ScriptValue::Function(can_parse))],
+                ),
                 (host_fns.node, node_type_constants()),
                 (
                     number_format,

@@ -1093,6 +1093,29 @@ mod tests {
     }
 
     #[test]
+    fn url_probes_do_not_report_expected_rejections() {
+        let logs = ScopedThreadLogDir::new_temp("url_probe");
+        let mut limits = ResourceLimits::strict_for_tests();
+        limits.max_url_bytes = 64;
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let result = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+            !URL.canParse('/relative') && URL.canParse('/relative', 'https://example.org/') &&
+            !URL.canParse('javascript:void 0') && !URL.canParse('x', 'bad-base') &&
+            !URL.canParse('https://example.org/' + 'a'.repeat(65))
+        "#,
+            )
+            .unwrap();
+        assert_eq!(result, ScriptValue::Bool(true));
+        let log = std::fs::read_to_string(logs.path().join("medium.jsonl")).unwrap();
+        assert!(log.contains("URL_BYTES"));
+        assert!(!log.contains("INVALID_URL"));
+    }
+
+    #[test]
     fn supports_new_operator_url_and_url_search_params() {
         let log_guard = ScopedThreadLogDir::new_temp("m10_script_url_search_params");
         let limits = ResourceLimits::strict_for_tests();
@@ -1251,6 +1274,11 @@ mod tests {
             assert_eq!(err.code, "INVALID_URL", "unexpected code for {bad}");
         }
 
+        ctx.eval_script(
+            &mut doc,
+            r#"function probe() { try { new URL("private-relative-path"); } catch (e) {} } probe();"#,
+        ).unwrap();
+
         // Enforce max_url_bytes cleanly.
         let mut tight = limits;
         tight.max_url_bytes = 32;
@@ -1281,6 +1309,9 @@ mod tests {
         let medium_log = std::fs::read_to_string(log_guard.path().join("medium.jsonl"))
             .expect("URL errors must be recorded in medium.jsonl");
         assert!(medium_log.contains("INVALID_URL"));
+        assert!(medium_log.contains("URL constructor input: relative URL without a base (in the function whose body starts at byte"));
+        assert!(medium_log.contains("URL constructor base: disallowed"));
+        assert!(!medium_log.contains("private-relative-path"));
         assert!(medium_log.contains("URL_BYTES"));
     }
 

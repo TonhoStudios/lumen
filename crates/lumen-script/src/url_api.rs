@@ -101,25 +101,25 @@ pub(crate) fn check_url_bytes_limit(len: usize, max_url_bytes: usize) -> Result<
 
 /// `Url::parse` with what Lumen refuses on top of the standard: schemes whose URLs are code,
 /// and control characters inside the URL.
-fn parse_checked(raw: &str, base: Option<&Url>) -> Result<Url, LumenError> {
+fn parse_checked(raw: &str, base: Option<&Url>) -> Result<Url, &'static str> {
     let is_dropped = |c: char| matches!(c, '\t' | '\n' | '\r');
     if raw
         .trim_matches(|c: char| c <= ' ')
         .chars()
         .any(|c| c.is_control() && !is_dropped(c))
     {
-        return Err(invalid_url_error("URL contains control characters"));
+        return Err("URL contains control characters");
     }
-    let url = Url::parse(raw, base).map_err(|error| invalid_url_error(error.0))?;
+    let url = Url::parse(raw, base).map_err(|error| error.0)?;
     if matches!(url.scheme(), "javascript" | "vbscript") {
-        return Err(invalid_url_error("disallowed or unsupported URL scheme"));
+        return Err("disallowed or unsupported URL scheme");
     }
     Ok(url)
 }
 
 pub(crate) fn parse_absolute_url(raw: &str, max_url_bytes: usize) -> Result<ParsedUrl, LumenError> {
     check_url_bytes_limit(raw.len(), max_url_bytes)?;
-    let url = parse_checked(raw, None)?;
+    let url = parse_checked(raw, None).map_err(invalid_url_error)?;
     ParsedUrl::new(url, max_url_bytes)
 }
 
@@ -137,8 +137,54 @@ pub(crate) fn resolve_url(
             .ok()
             .and_then(|url| ParsedUrl::new(url, max_url_bytes).ok()),
     };
-    let url = parse_checked(raw, base.as_ref().map(|base| &base.url))?;
+    let url = parse_checked(raw, base.as_ref().map(|base| &base.url)).map_err(invalid_url_error)?;
     ParsedUrl::new(url, max_url_bytes)
+}
+
+enum ArgumentError {
+    Invalid(&'static str, &'static str),
+    Limit(LumenError),
+}
+
+impl From<LumenError> for ArgumentError {
+    fn from(error: LumenError) -> Self {
+        Self::Limit(error)
+    }
+}
+
+// Neither URL.canParse nor new URL has an implicit document base.
+fn parse_arguments(raw: &str, base: Option<&str>, max: usize) -> Result<ParsedUrl, ArgumentError> {
+    check_url_bytes_limit(raw.len(), max)?;
+    let base = if let Some(value) = base {
+        check_url_bytes_limit(value.len(), max)?;
+        let url =
+            parse_checked(value, None).map_err(|reason| ArgumentError::Invalid("base", reason))?;
+        Some(ParsedUrl::new(url, max)?)
+    } else {
+        None
+    };
+    let url = parse_checked(raw, base.as_ref().map(|b| &b.url))
+        .map_err(|reason| ArgumentError::Invalid("input", reason))?;
+    Ok(ParsedUrl::new(url, max)?)
+}
+
+/// A negative probe is an ordinary result. Budget violations still go through the logger.
+pub(crate) fn can_parse(raw: &str, base: Option<&str>, max: usize) -> bool {
+    parse_arguments(raw, base, max).is_ok()
+}
+
+pub(crate) fn constructor_url(
+    raw: &str,
+    base: Option<&str>,
+    max: usize,
+    origin: impl FnOnce() -> String,
+) -> Result<ParsedUrl, LumenError> {
+    parse_arguments(raw, base, max).map_err(|error| match error {
+        ArgumentError::Limit(error) => error,
+        ArgumentError::Invalid(part, reason) => {
+            invalid_url_error(&format!("URL constructor {part}: {reason} ({})", origin()))
+        }
+    })
 }
 
 /// The address of the page, or the one of documents without an address.

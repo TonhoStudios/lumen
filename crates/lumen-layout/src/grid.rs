@@ -229,6 +229,7 @@ pub(crate) fn layout_grid_container(
                 tree,
                 queues,
                 budget,
+                None,
             ),
             GridItemSource::AnonText(text_id) => layout_anon_text_commit_at_position(
                 ctx,

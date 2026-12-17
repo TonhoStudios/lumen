@@ -242,6 +242,8 @@ impl ScriptContext {
             } => {
                 let scope_depth = self.scopes.len();
                 self.scopes.push(Scope::default());
+                let outer_handler = self.inside_try_catch;
+                self.inside_try_catch |= catch_block.is_some();
                 let result = self.exec_stmt_list(
                     doc,
                     try_block,
@@ -250,6 +252,7 @@ impl ScriptContext {
                     event_state.as_deref_mut(),
                     in_function,
                 );
+                self.inside_try_catch = outer_handler;
                 // An error can leave scopes of the blocks it left behind on the stack.
                 self.scopes.truncate(scope_depth);
                 let mut done = self.catchable(result);

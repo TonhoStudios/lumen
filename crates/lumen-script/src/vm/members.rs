@@ -214,13 +214,8 @@ impl ScriptContext {
             }
             ScriptValue::Object(pairs) if boxed::unboxed(pairs).is_some() => {
                 let primitive = boxed::unboxed(pairs).unwrap_or(&ScriptValue::Undefined);
-                if let Some((_, value)) = pairs.iter().find(|(k, _)| k == prop) {
-                    return Ok(value.clone());
-                }
-                if property_ops::array_index(prop).is_some() {
-                    return Ok(self
-                        .own_value(primitive, prop)
-                        .unwrap_or(ScriptValue::Undefined));
+                if let Some(value) = self.own_value(obj, prop) {
+                    return Ok(value);
                 }
                 let held = self.get_member_value(doc, primitive, prop)?;
                 if matches!(held, ScriptValue::Undefined) {

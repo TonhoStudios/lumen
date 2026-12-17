@@ -476,6 +476,7 @@ impl ScriptContext {
             fn_prototype_aliases: _,
             node_interfaces,
             active_origins: _,
+            inside_try_catch: _,
             script_names: _,
             next_script_name: _,
             current_script: _,

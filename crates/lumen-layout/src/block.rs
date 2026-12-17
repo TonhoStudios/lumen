@@ -40,7 +40,7 @@ enum BlockRun {
 }
 
 #[derive(Debug, Default)]
-struct FloatBandTracker {
+pub(crate) struct FloatBandTracker {
     /// Active left floats: `(right_edge_x, bottom_y)`.
     left: Vec<(f32, f32)>,
     /// Active right floats: `(left_edge_x, bottom_y)`.
@@ -77,6 +77,45 @@ impl FloatBandTracker {
             }
         }
         (left_edge, (right_edge - left_edge).max(0.0))
+    }
+
+    /// The first nonempty horizontal interval at or below a line's top.
+    /// Charge each inspected float to the layout budget, including retries.
+    pub(crate) fn line_band(
+        &self,
+        x: f32,
+        mut y: f32,
+        width: f32,
+        budget: &mut BudgetTracker,
+    ) -> (f32, f32, f32) {
+        loop {
+            let mut left = x;
+            let mut right = x + width;
+            let mut next = f32::INFINITY;
+            for (&(edge, bottom), is_left) in self
+                .left
+                .iter()
+                .map(|f| (f, true))
+                .chain(self.right.iter().map(|f| (f, false)))
+            {
+                if !budget.try_step() {
+                    return (x, y, 0.0);
+                }
+                if bottom <= y + 1e-4 {
+                    continue;
+                }
+                next = next.min(bottom);
+                if is_left {
+                    left = left.max(edge);
+                } else {
+                    right = right.min(edge);
+                }
+            }
+            if right > left || !next.is_finite() || width <= 0.0 {
+                return (left, y, (right - left).max(0.0));
+            }
+            y = next;
+        }
     }
 
     fn next_step_y_after(&self, y: f32) -> Option<f32> {
@@ -308,6 +347,7 @@ pub(crate) fn build_root_layout(
                 tree,
                 &mut queues,
                 budget,
+                None,
             ) {
                 tree.root = Some(root_idx);
                 drain_root_queues(ctx, root_idx, icb_rect, tree, &mut queues, budget);
@@ -345,6 +385,7 @@ pub(crate) fn build_root_layout(
         tree,
         &mut queues,
         budget,
+        None,
     );
     tree.boxes[root_idx].geometry = build_box_geometry(
         0.0,
@@ -594,6 +635,7 @@ pub(crate) fn commit_positioned_box_only(
         tree,
         queues,
         budget,
+        None,
     )
 }
 
@@ -983,8 +1025,16 @@ fn border_height(
                 floats.record_float(c_style.float, outer_x, outer_w, bottom_y);
             }
             BlockRun::InlineRun(nodes) => {
-                let (_, avail_w) = floats.available_band_at(0.0, content_w, cursor_y);
-                let h = measure_inline_nodes_height(ctx, &nodes, style, avail_w, budget);
+                let run_y = cursor_y + pending_margin.unwrap_or(0.0);
+                let h = measure_inline_nodes_height(
+                    ctx,
+                    &nodes,
+                    style,
+                    content_w,
+                    run_y,
+                    Some(&floats),
+                    budget,
+                );
                 if h > 0.0 {
                     if let Some(prev_mb) = pending_margin.take() {
                         cursor_y += prev_mb;
@@ -1095,6 +1145,7 @@ pub(crate) fn layout_box_commit_at_position(
     tree: &mut InternalTree,
     queues: &mut LayoutQueues,
     budget: &mut BudgetTracker,
+    inherited_floats: Option<&mut FloatBandTracker>,
 ) -> Option<usize> {
     if is_ignored_node(ctx, node_id) {
         return None;
@@ -1195,6 +1246,7 @@ pub(crate) fn layout_box_commit_at_position(
             tree,
             queues,
             budget,
+            inherited_floats,
         );
 
         let final_content_h = definite_content_h.unwrap_or_else(|| {
@@ -1487,32 +1539,6 @@ pub(crate) fn layout_anon_text_commit_at_position(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn commit_inline_run_in_block(
-    ctx: &LayoutReadCtx<'_>,
-    nodes: &[InlineNode],
-    container_style: &ComputedStyle,
-    content_x: f32,
-    run_y: f32,
-    content_w: f32,
-    tree: &mut InternalTree,
-    queues: &mut LayoutQueues,
-    budget: &mut BudgetTracker,
-) -> (Vec<crate::tree::InlineLine>, Vec<usize>, f32) {
-    layout_inline_nodes_commit(
-        ctx,
-        nodes,
-        container_style,
-        content_x,
-        run_y,
-        content_w,
-        tree,
-        queues,
-        budget,
-    )
-}
-
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn commit_pseudo_block_in_block(
     ctx: &LayoutReadCtx<'_>,
     owner: NodeId,
@@ -1639,13 +1665,16 @@ fn layout_block_children_commit(
     tree: &mut InternalTree,
     queues: &mut LayoutQueues,
     budget: &mut BudgetTracker,
+    inherited_floats: Option<&mut FloatBandTracker>,
 ) -> (Vec<usize>, Vec<BoxContent>, f32) {
     let runs = partition_block_children(ctx, parent_owner, raw_children, budget);
     let mut children_indices = Vec::new();
     let mut contents = Vec::new();
     let mut cursor_y = content_y;
     let mut pending_margin: Option<f32> = None;
-    let mut floats = FloatBandTracker::default();
+    // Ordinary nested blocks share the float exclusions of their formatting context.
+    let mut local = FloatBandTracker::default();
+    let floats = inherited_floats.unwrap_or(&mut local);
 
     for run in runs {
         if budget.is_exhausted() {
@@ -1690,6 +1719,7 @@ fn layout_block_children_commit(
                     tree,
                     queues,
                     budget,
+                    None,
                 ) {
                     let child_border_h = tree.boxes[child_idx].geometry.border_rect.height;
                     let bottom_y = border_y + child_border_h + margins.2;
@@ -1700,14 +1730,14 @@ fn layout_block_children_commit(
             }
             BlockRun::InlineRun(nodes) => {
                 let run_y = cursor_y + pending_margin.unwrap_or(0.0);
-                let (avail_x, avail_w) = floats.available_band_at(content_x, content_w, run_y);
-                let (lines, inline_children, run_h) = commit_inline_run_in_block(
+                let (lines, inline_children, run_h) = layout_inline_nodes_commit(
                     ctx,
                     &nodes,
                     container_style,
-                    avail_x,
+                    content_x,
                     run_y,
-                    avail_w,
+                    content_w,
+                    Some(floats),
                     tree,
                     queues,
                     budget,
@@ -1753,6 +1783,7 @@ fn layout_block_children_commit(
                     tree,
                     queues,
                     budget,
+                    (!establishes_bfc_for_floats(ctx.style_of(child_id))).then_some(&mut *floats),
                 ) {
                     let child_border_h = tree.boxes[child_idx].geometry.border_rect.height;
                     cursor_y = prep.border_y + child_border_h;
@@ -1937,6 +1968,8 @@ fn measure_pseudo_border_height(
             &[InlineNode::PseudoText(owner, pseudo)],
             pstyle,
             content_w,
+            0.0,
+            None,
             budget,
         )
     } else {
@@ -2051,6 +2084,7 @@ pub(crate) fn layout_pseudo_box_commit_at_position(
             content_x,
             content_y,
             content_w,
+            None,
             tree,
             queues,
             budget,

@@ -194,6 +194,12 @@ impl ScriptContext {
             ScriptValue::ObjectRef(id) => {
                 !self.is_non_enumerable(*id, key) && !(key == "lastIndex" && self.is_regexp(object))
             }
+            ScriptValue::Object(pairs) if boxed::fields(pairs).is_some() => {
+                if self.wrapper_intrinsic(pairs, key).is_some() {
+                    return key != "length";
+                }
+                boxed::fields(pairs).is_some_and(|fields| self.is_enumerable_own(fields, key))
+            }
             // Methods written in a `class` body are not enumerable, nor is `constructor`.
             ScriptValue::Object(pairs) if host_object_tag(pairs) == Some("fn_prototype") => {
                 key != "constructor"
@@ -459,6 +465,14 @@ impl ScriptContext {
         key: &str,
         descriptor: &ScriptValue,
     ) -> Result<(), EvalAbort> {
+        if let ScriptValue::Object(pairs) = target {
+            if let Some(fields) = boxed::fields(pairs) {
+                if self.wrapper_intrinsic(pairs, key).is_some() {
+                    return Ok(());
+                }
+                return self.apply_property_descriptor(doc, &mut fields.clone(), key, descriptor);
+            }
+        }
         if let ScriptValue::ObjectRef(id) = *target {
             // `enumerable` defaults to false for a new property and is kept for an old one.
             let flag = self
@@ -733,9 +747,15 @@ impl ScriptContext {
                 .into_iter()
                 .filter(|key| self.is_enumerable_global(key))
                 .collect(),
-            ScriptValue::Object(pairs) if boxed::holds_text(pairs) => boxed::unboxed(pairs)
-                .map(|text| self.own_enumerable_keys(text))
-                .unwrap_or_default(),
+            ScriptValue::Object(pairs) if boxed::holds_text(pairs) => {
+                let mut keys = boxed::unboxed(pairs)
+                    .map(|text| self.own_enumerable_keys(text))
+                    .unwrap_or_default();
+                if let Some(fields) = boxed::fields(pairs) {
+                    keys.extend(self.own_enumerable_keys(fields));
+                }
+                keys
+            }
             ScriptValue::String(s) => (0..s.chars().count()).map(|i| i.to_string()).collect(),
             ScriptValue::Object(_)
             | ScriptValue::ObjectRef(_)
@@ -766,6 +786,11 @@ impl ScriptContext {
                 .chars()
                 .enumerate()
                 .map(|(i, c)| (i.to_string(), ScriptValue::String(c.to_string())))
+                .collect(),
+            ScriptValue::Object(pairs) if boxed::fields(pairs).is_some() => self
+                .own_enumerable_keys(val)
+                .into_iter()
+                .filter_map(|key| self.own_value(val, &key).map(|v| (key, v)))
                 .collect(),
             ScriptValue::Object(pairs) => {
                 if host_object_tag(pairs) == Some("instance") {

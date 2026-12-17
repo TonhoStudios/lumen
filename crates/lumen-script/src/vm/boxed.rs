@@ -7,15 +7,31 @@ const TAG: &str = "boxed";
 const VALUE: &str = "__lumen_primitive";
 
 /// An object that holds `value`.
-pub(super) fn boxed(value: ScriptValue) -> ScriptValue {
-    ScriptValue::Object(vec![
+pub(super) fn boxed(
+    ctx: &mut ScriptContext,
+    value: ScriptValue,
+) -> Result<ScriptValue, LumenError> {
+    Ok(ScriptValue::Object(vec![
+        (
+            "__lumen_fields".to_owned(),
+            ctx.alloc_plain_object(Vec::new())?,
+        ),
         (
             "__lumen_kind".to_owned(),
             ScriptValue::String(TAG.to_owned()),
         ),
         (VALUE.to_owned(), value),
         crate::dom_api::new_identity(),
-    ])
+    ]))
+}
+
+/// Copies of a wrapper share one property store. Keeping the reference in the wrapper
+/// lets the ordinary heap tracer follow its properties and collect unreachable cycles.
+pub(super) fn fields(pairs: &[(String, ScriptValue)]) -> Option<&ScriptValue> {
+    unboxed(pairs)?;
+    pairs.iter().find_map(|(name, value)| {
+        (name == "__lumen_fields" && matches!(value, ScriptValue::ObjectRef(_))).then_some(value)
+    })
 }
 
 /// The primitive inside an object made by [`boxed`].
@@ -43,6 +59,19 @@ pub(super) fn primitive_of(value: &ScriptValue) -> Option<&ScriptValue> {
 }
 
 impl ScriptContext {
+    /// String characters and length are own, read-only properties of the wrapper.
+    pub(super) fn wrapper_intrinsic(
+        &self,
+        pairs: &[(String, ScriptValue)],
+        key: &str,
+    ) -> Option<ScriptValue> {
+        let value = unboxed(pairs)?;
+        if !matches!(value, ScriptValue::String(s) if !crate::symbols::is_symbol(s)) {
+            return None;
+        }
+        self.own_value(value, key)
+    }
+
     /// `Object(value)`: objects as they are, primitives in an object of their own.
     pub(super) fn object_from(
         &mut self,
@@ -53,7 +82,7 @@ impl ScriptContext {
                 self.alloc_plain_object(Vec::new())
             }
             Some(value) if value.is_object() => Ok(value),
-            Some(value) => Ok(boxed(value)),
+            Some(value) => boxed(self, value),
         }
     }
 

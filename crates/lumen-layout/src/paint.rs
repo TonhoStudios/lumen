@@ -1392,14 +1392,23 @@ fn emit_raw_image_item(
 }
 
 /// Rasterizes an `<svg>` element from `doc` into a bounded [`LayoutImage`] at its intrinsic
-/// dimensions. Returns `None` if dimensions exceed `limits`.
+/// dimensions. Preserves the specific resource limit for the image loader.
 pub(crate) fn rasterize_svg_document(
     doc: &Document,
     svg_id: NodeId,
     limits: &ResourceLimits,
-) -> Option<LayoutImage> {
+) -> Result<LayoutImage, LumenError> {
     let (width, height) = svg_intrinsic_dimensions(doc, svg_id);
-    validate_raster_buffer(limits, width, height)?;
+    limits
+        .validate_image_dimensions(width, height)
+        .map_err(|v| {
+            lumen_error::record(
+                ErrorTier::Medium,
+                Subsystem::Layout,
+                v.kind.as_str(),
+                v.to_string(),
+            )
+        })?;
     // The file's own `<style>`; a sheet over the limits is recorded and left out.
     let sheets: Vec<lumen_css::Stylesheet> = doc
         .collect_style_texts()
@@ -1412,7 +1421,7 @@ pub(crate) fn rasterize_svg_document(
     if let Some(violation) = exceeded {
         crate::svg::record_exceeded(&violation);
     }
-    Some(LayoutImage {
+    Ok(LayoutImage {
         width,
         height,
         rgba_pixels,
@@ -1640,23 +1649,33 @@ fn emit_box_shadow(
         return Ok(());
     }
 
-    let w_f = (sw + 2.0 * blur).ceil().max(1.0);
-    let h_f = (sh + 2.0 * blur).ceil().max(1.0);
-    let w = if w_f.is_finite() && w_f <= u32::MAX as f32 {
-        w_f as u32
-    } else {
-        u32::MAX
-    };
-    let h = if h_f.is_finite() && h_f <= u32::MAX as f32 {
-        h_f as u32
-    } else {
-        u32::MAX
-    };
-    let dest_page_rect = Rect::new(sx - blur, sy - blur, w as f32, h as f32);
-    let dest_vp_rect = translate_rect(dest_page_rect, scroll_x, scroll_y);
-    if !rect_intersects_viewport(dest_vp_rect, ctx.vp_w, ctx.vp_h) {
+    let full = translate_rect(
+        Rect::new(
+            sx - blur,
+            sy - blur,
+            (sw + 2.0 * blur).ceil(),
+            (sh + 2.0 * blur).ceil(),
+        ),
+        scroll_x,
+        scroll_y,
+    );
+    if !rect_intersects_viewport(full, ctx.vp_w, ctx.vp_h) {
         return Ok(());
     }
+
+    // Keep the original pixel grid and rounded edges when a page-sized shadow
+    // extends beyond the viewport. Only the visible samples need storage.
+    let visible_axis = |start: f32, length: f32, viewport: f32| {
+        if length <= viewport {
+            return (0.0, length as u32);
+        }
+        let first = (-start).floor().max(0.0);
+        let end = (viewport - start).ceil().min(length);
+        (first, (end - first).max(0.0) as u32)
+    };
+    let (left, w) = visible_axis(full.x, full.width, ctx.vp_w);
+    let (top, h) = visible_axis(full.y, full.height, ctx.vp_h);
+    let dest = Rect::new(full.x + left, full.y + top, w as f32, h as f32);
 
     let Some(byte_len) = validate_raster_buffer(ctx.limits, w, h) else {
         return Ok(());
@@ -1665,9 +1684,9 @@ fn emit_box_shadow(
     let clamped_radii = clamp_rounded_rect_radii(s_radii, sw, sh);
     let mut pixels = vec![0u8; byte_len];
     for py in 0..h {
-        let y = py as f32 + 0.5;
+        let y = top + py as f32 + 0.5;
         for px in 0..w {
-            let x = px as f32 + 0.5;
+            let x = left + px as f32 + 0.5;
             let d = distance_outside_rounded_rect(
                 x,
                 y,
@@ -1689,7 +1708,15 @@ fn emit_box_shadow(
         }
     }
 
-    emit_raw_image_item(ctx, dest_page_rect, scroll_x, scroll_y, w, h, &pixels, list)
+    list.push_item(
+        DisplayItem::DrawImage {
+            rect: dest,
+            width: w,
+            height: h,
+            rgba_pixels: pixels,
+        },
+        ctx.limits,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

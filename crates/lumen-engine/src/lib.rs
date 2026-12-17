@@ -6,7 +6,9 @@ mod css_urls;
 mod data_url;
 mod net_loader;
 mod view_loader;
+mod web_fonts;
 pub use view_loader::ViewLoader;
+use web_fonts::build_font_registry;
 mod parallel;
 pub mod sandbox;
 mod script_thread;
@@ -21,13 +23,13 @@ use std::time::Instant;
 
 use lumen_css::{
     apply_keyframes_at_progress, compute_pseudo_styles_with_state, compute_styles_with_state,
-    evaluate_animation_progress, parse_stylesheet_with_media, ComputedStyle, FontFaceRule,
+    evaluate_animation_progress, parse_stylesheet_with_media, ComputedStyle,
     InteractionState as CssInteractionState, KeyframesRule, MediaContext, Stylesheet,
 };
 use lumen_display::{DisplayList, Framebuffer, PaintBackend};
 use lumen_dom::{Document, NodeId, NodeKind, ScriptSource, StylesheetSource};
-use lumen_error::{record, report_error, ErrorTier, LumenError, Subsystem};
-use lumen_font::{FaceDescriptors, Font, FontRegistry};
+use lumen_error::{record, ErrorTier, LumenError, Subsystem};
+use lumen_font::{Font, FontRegistry};
 use lumen_html::parse_html;
 use lumen_ipc::{os_ipc_pair, ContentToHost, HostToContent, IpcChannel, OsIpcChannel, OsIpcPair};
 use lumen_layout::{
@@ -297,31 +299,39 @@ pub(crate) fn populate_document_layout_rects(doc: &mut Document, layout_tree: &L
     }
 }
 
-/// Parses the stylesheets inside the shadow trees of connected hosts, each scoped to its
-/// shadow root. They go before the document's sheets, so on a host the page's own rules win
-/// over `:host` rules of equal specificity, as the outer tree does in browsers.
-pub(crate) fn parse_shadow_stylesheets(
+/// Apply media attributes before parsing. Scoped sheets come first so the outer
+/// document wins ties against :host rules.
+pub(crate) fn parse_document_stylesheets(
     doc: &Document,
     external_stylesheets: &HashMap<String, String>,
     media: &MediaContext,
     limits: &ResourceLimits,
     warnings: &mut Vec<LumenError>,
 ) -> Vec<Stylesheet> {
+    let active = |query: &str| lumen_css::media_query_matches(query, media);
+    let shadow = doc
+        .shadow_stylesheet_sources_matching(active)
+        .into_iter()
+        .map(|(root, source)| (Some(root.0 as usize), source));
+    let document = doc
+        .stylesheet_sources_matching(active)
+        .into_iter()
+        .map(|source| (None, source));
     let mut sheets = Vec::new();
-    for (root, source) in doc.collect_shadow_stylesheet_sources() {
-        let css_opt = match &source {
-            StylesheetSource::Inline(css_src) => Some(css_src.as_str()),
+    for (scope, source) in shadow.chain(document) {
+        let css = match &source {
+            StylesheetSource::Inline(css) => css,
             StylesheetSource::ExternalHref(href) => {
-                external_stylesheets.get(href).map(String::as_str)
+                let Some(css) = external_stylesheets.get(href) else {
+                    continue;
+                };
+                css
             }
         };
-        let Some(css_src) = css_opt else {
-            continue;
-        };
-        match parse_stylesheet_with_media(css_src, media, limits) {
+        match parse_stylesheet_with_media(css, media, limits) {
             Ok(mut sheet) => {
                 warnings.append(&mut sheet.dropped_rules);
-                sheet.scope = Some(root.0 as usize);
+                sheet.scope = scope;
                 sheets.push(sheet);
             }
             Err(err) => warnings.push(err),
@@ -330,10 +340,8 @@ pub(crate) fn parse_shadow_stylesheets(
     sheets
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_document_styles(
     doc: &Document,
-    precollected_sources: Option<&[StylesheetSource]>,
     external_stylesheets: &HashMap<String, String>,
     css_state: &CssInteractionState,
     vp_width: u32,
@@ -342,34 +350,8 @@ pub(crate) fn compute_document_styles(
     warnings: &mut Vec<LumenError>,
 ) -> Result<(Vec<ComputedStyle>, Vec<Stylesheet>), LumenError> {
     let media = MediaContext::new(vp_width, vp_height);
-    let owned_sources;
-    let stylesheet_sources = match precollected_sources {
-        Some(sources) => sources,
-        None => {
-            owned_sources = doc.collect_stylesheet_sources();
-            &owned_sources
-        }
-    };
-    let mut stylesheets =
-        parse_shadow_stylesheets(doc, external_stylesheets, &media, limits, warnings);
-    for source in stylesheet_sources {
-        let css_opt = match source {
-            StylesheetSource::Inline(css_src) => Some(css_src.as_str()),
-            StylesheetSource::ExternalHref(href) => {
-                external_stylesheets.get(href).map(String::as_str)
-            }
-        };
-        if let Some(css_src) = css_opt {
-            match parse_stylesheet_with_media(css_src, &media, limits) {
-                Ok(mut sheet) => {
-                    warnings.append(&mut sheet.dropped_rules);
-                    stylesheets.push(sheet);
-                }
-                Err(err) => warnings.push(err),
-            }
-        }
-    }
-
+    let stylesheets =
+        parse_document_stylesheets(doc, external_stylesheets, &media, limits, warnings);
     let styles = compute_styles_with_state(doc, &stylesheets, css_state, limits)?;
     Ok((styles, stylesheets))
 }
@@ -394,7 +376,6 @@ pub(crate) fn precompute_layout_rects_if_needed(
     let mut ignored_warnings = Vec::new();
     let (mut styles, stylesheets) = compute_document_styles(
         doc,
-        None,
         external_stylesheets,
         css_state,
         vp_width,
@@ -444,199 +425,6 @@ pub(crate) fn origin_for_url(base_url: Option<&ParsedUrl>) -> String {
         }
         _ => "local://document".to_string(),
     }
-}
-
-fn decode_base64_data_bytes(raw: &str, max_bytes: usize) -> Result<Vec<u8>, LumenError> {
-    let payload = raw.trim();
-    if let Some(comma_idx) = payload.find(',') {
-        let meta = &payload[..comma_idx];
-        let body = &payload[comma_idx + 1..];
-        let is_base64 = meta
-            .split(';')
-            .any(|part| part.trim().eq_ignore_ascii_case("base64"));
-        if !is_base64 {
-            return Err(record(
-                ErrorTier::Medium,
-                Subsystem::Font,
-                "FONT_DATA_URL_UNSUPPORTED",
-                "@font-face data: URL must use base64 encoding",
-            ));
-        }
-        let mut out = Vec::with_capacity((body.len() / 4) * 3);
-        let mut quartet = [0u8; 4];
-        let mut qlen = 0usize;
-        let mut pad_count = 0usize;
-        for byte in body.bytes() {
-            if byte.is_ascii_whitespace() {
-                continue;
-            }
-            if pad_count > 0 && byte != b'=' {
-                return Err(record(
-                    ErrorTier::Medium,
-                    Subsystem::Font,
-                    "FONT_DATA_URL_INVALID",
-                    "unexpected data after base64 padding in @font-face",
-                ));
-            }
-            let val = match byte {
-                b'A'..=b'Z' => byte - b'A',
-                b'a'..=b'z' => byte - b'a' + 26,
-                b'0'..=b'9' => byte - b'0' + 52,
-                b'+' => 62,
-                b'/' => 63,
-                b'=' => {
-                    pad_count += 1;
-                    0
-                }
-                _ => {
-                    return Err(record(
-                        ErrorTier::Medium,
-                        Subsystem::Font,
-                        "FONT_DATA_URL_INVALID",
-                        "invalid base64 character in @font-face data URL",
-                    ));
-                }
-            };
-            quartet[qlen] = val;
-            qlen += 1;
-            if qlen == 4 {
-                if pad_count > 2 {
-                    return Err(record(
-                        ErrorTier::Medium,
-                        Subsystem::Font,
-                        "FONT_DATA_URL_INVALID",
-                        "invalid base64 padding count in @font-face data URL",
-                    ));
-                }
-                out.push((quartet[0] << 2) | (quartet[1] >> 4));
-                if pad_count < 2 {
-                    out.push((quartet[1] << 4) | (quartet[2] >> 2));
-                }
-                if pad_count == 0 {
-                    out.push((quartet[2] << 6) | quartet[3]);
-                }
-                if let Err(violation) = check_limit(LimitKind::FontBytes, out.len(), max_bytes) {
-                    return Err(record(
-                        ErrorTier::Medium,
-                        Subsystem::Font,
-                        violation.kind.as_str(),
-                        violation.to_string(),
-                    ));
-                }
-                qlen = 0;
-            }
-        }
-        if qlen != 0 {
-            return Err(record(
-                ErrorTier::Medium,
-                Subsystem::Font,
-                "FONT_DATA_URL_INVALID",
-                "truncated base64 payload in @font-face data URL",
-            ));
-        }
-        return Ok(out);
-    }
-    Err(record(
-        ErrorTier::Medium,
-        Subsystem::Font,
-        "FONT_DATA_URL_INVALID",
-        "malformed @font-face data URL",
-    ))
-}
-
-pub(crate) fn build_font_registry(
-    stylesheets: &[Stylesheet],
-    loaded_web_fonts: &HashMap<String, Vec<u8>>,
-    limits: &ResourceLimits,
-    warnings: &mut Vec<LumenError>,
-) -> FontRegistry {
-    let mut registry = FontRegistry::new(cached_builtin_font().clone());
-    let mut registered_count = 0usize;
-
-    for sheet in stylesheets {
-        for face in &sheet.font_faces {
-            let src = face.src_url.trim();
-            if src.is_empty() {
-                continue;
-            }
-            if let Err(violation) = check_limit(
-                LimitKind::WebFonts,
-                registered_count.saturating_add(1),
-                limits.max_web_fonts,
-            ) {
-                warnings.push(record(
-                    ErrorTier::Medium,
-                    Subsystem::Font,
-                    violation.kind.as_str(),
-                    violation.to_string(),
-                ));
-                return registry;
-            }
-
-            let lower = src.to_ascii_lowercase();
-            if lower.starts_with("data:") {
-                match decode_base64_data_bytes(src, limits.max_font_bytes) {
-                    Ok(bytes) => {
-                        match registry.register_face(
-                            &face.font_family,
-                            &bytes,
-                            &face_descriptors(face),
-                            limits,
-                        ) {
-                            Ok(()) => registered_count += 1,
-                            Err(err) => warnings.push(font_context(&err, face, "data: URL")),
-                        }
-                    }
-                    Err(err) => warnings.push(font_context(&err, face, "data: URL")),
-                }
-            } else if let Some(bytes) = loaded_web_fonts.get(src) {
-                if let Err(violation) =
-                    check_limit(LimitKind::FontBytes, bytes.len(), limits.max_font_bytes)
-                {
-                    warnings.push(record(
-                        ErrorTier::Medium,
-                        Subsystem::Font,
-                        violation.kind.as_str(),
-                        violation.to_string(),
-                    ));
-                    continue;
-                }
-                match registry.register_face(
-                    &face.font_family,
-                    bytes,
-                    &face_descriptors(face),
-                    limits,
-                ) {
-                    Ok(()) => registered_count += 1,
-                    Err(err) => {
-                        let shown = src.split(['?', '#']).next().unwrap_or(src);
-                        warnings.push(font_context(&err, face, shown));
-                    }
-                }
-            }
-        }
-    }
-
-    registry
-}
-
-fn face_descriptors(face: &FontFaceRule) -> FaceDescriptors {
-    FaceDescriptors {
-        weights: face.weights.0..=face.weights.1,
-        italic: face.italic,
-        unicode_ranges: face
-            .unicode_ranges
-            .iter()
-            .map(|&(first, last)| first..=last)
-            .collect(),
-    }
-}
-
-/// Adds the `@font-face` family and source to a font loading error.
-fn font_context(err: &LumenError, face: &FontFaceRule, source: &str) -> LumenError {
-    let err = err.with_context(format!("@font-face '{}' from {source}", face.font_family));
-    report_error(&err);
-    err
 }
 
 pub(crate) fn collect_keyframes_by_name(
@@ -813,13 +601,12 @@ pub(crate) fn execute_document_scripts_with_context_and_net(
             ctx.set_cookie_bridge(reader, writer);
         }
     }
+    ctx.set_viewport_size(vp_width, vp_height);
+    ctx.set_location_href(location_href);
     if !may_have_scripts {
         let warnings = ctx.finish_document(doc);
         return (ctx, warnings);
     }
-    ctx.set_viewport_size(vp_width, vp_height);
-    ctx.set_location_href(location_href);
-
     let sources = doc.collect_script_elements();
     if sources.is_empty() {
         let warnings = ctx.finish_document(doc);
@@ -1245,14 +1032,12 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
             );
             warnings.extend(script_warnings);
 
-            let precollected_sources =
-                (!script_ctx.dom_mutated()).then_some(html_out.stylesheet_sources);
+            drop(html_out.stylesheet_sources);
             script_ctx.clear_dom_mutated();
 
             let styles_t0 = Instant::now();
             let (styles, stylesheets) = compute_document_styles(
                 &html_out.document,
-                precollected_sources.as_deref(),
                 external_stylesheets,
                 css_state,
                 vp_width,
@@ -1388,7 +1173,6 @@ pub(crate) fn render_existing_document_with_backend<B: PaintBackend>(
     let mut warnings = base_warnings.to_vec();
     let (styles, stylesheets) = compute_document_styles(
         doc,
-        None,
         external_stylesheets,
         css_state,
         options.width,
@@ -1449,6 +1233,42 @@ mod tests {
     use lumen_net::CancellationToken;
     use lumen_raster_cpu::decode_png_basic;
     use lumen_window::{HeadlessWindow, MouseButton, WindowBackend, WindowConfig, WindowEvent};
+
+    #[test]
+    fn stylesheet_media_controls_inline_and_linked_rules_in_order() {
+        let _logs = ScopedThreadLogDir::new_temp("media_attributes");
+        let html = r#"<style media="print, screen">div { width: 60px; height: 60px; background-color: #112233 }</style>
+            <link rel="stylesheet" href="wide.css" media="(min-width: 150px)">
+            <style media="print">div { background-color: red }</style>
+            <link rel="stylesheet" href="paper.css" media="print">
+            <style media="(broken">div { display: none }</style>
+            <div></div>"#;
+        let sheets = HashMap::from([
+            (
+                "wide.css".to_string(),
+                "div { background-color: #445566 }".to_string(),
+            ),
+            ("paper.css".to_string(), "div { display: none }".to_string()),
+        ]);
+        for (width, expected) in [(120, [17, 34, 51, 255]), (150, [68, 85, 102, 255])] {
+            let options = RenderOptions {
+                width,
+                height: 80,
+                ..Default::default()
+            };
+            let (render, _) = render_document_pipeline(
+                html,
+                &sheets,
+                &HashMap::new(),
+                &[],
+                ViewportScroll::default(),
+                &options,
+                false,
+            )
+            .unwrap();
+            assert_eq!(render.framebuffer.pixel(20, 20), Some(expected));
+        }
+    }
 
     #[test]
     fn large_bundle_shares_globals_and_dom_with_later_scripts() {

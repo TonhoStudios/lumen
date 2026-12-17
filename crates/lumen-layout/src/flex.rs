@@ -321,6 +321,7 @@ pub(crate) fn layout_flex_commit(
                 tree,
                 queues,
                 budget,
+                None,
             ),
             FlexItemSource::AnonText(text_id) => layout_anon_text_commit_at_position(
                 ctx,

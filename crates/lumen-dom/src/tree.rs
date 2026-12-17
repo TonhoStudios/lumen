@@ -940,7 +940,16 @@ impl Document {
     /// references in document order.
     #[must_use]
     pub fn collect_stylesheet_sources(&self) -> Vec<StylesheetSource> {
-        self.stylesheet_sources_below(self.root)
+        self.stylesheet_sources_matching(|_| true)
+    }
+
+    /// Collects sheets whose nonempty media attribute matches the supplied environment.
+    #[must_use]
+    pub fn stylesheet_sources_matching(
+        &self,
+        matches: impl Fn(&str) -> bool,
+    ) -> Vec<StylesheetSource> {
+        self.stylesheet_sources_below(self.root, &matches)
     }
 
     /// Traverses descendants of `root` in document order, skipping inert subtrees
@@ -969,7 +978,11 @@ impl Document {
     }
 
     /// Inline `<style>` blocks and stylesheet links below `root` (not entering shadow trees).
-    fn stylesheet_sources_below(&self, root: NodeId) -> Vec<StylesheetSource> {
+    fn stylesheet_sources_below(
+        &self,
+        root: NodeId,
+        matches: &impl Fn(&str) -> bool,
+    ) -> Vec<StylesheetSource> {
         let mut sources = Vec::new();
         for id in self.active_descendants(root) {
             let Some(Node {
@@ -980,6 +993,13 @@ impl Document {
                 continue;
             };
             let tag = self.interner.resolve(data.tag_name);
+            if (tag.eq_ignore_ascii_case("style") || tag.eq_ignore_ascii_case("link"))
+                && data
+                    .attr_value(&self.interner, "media")
+                    .is_some_and(|query| !query.trim().is_empty() && !matches(query))
+            {
+                continue;
+            }
             if tag.eq_ignore_ascii_case("style") {
                 let css = self.style_element_css(id);
                 if !css.is_empty() {

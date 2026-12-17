@@ -21,11 +21,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use lumen_css::{
-    compute_pseudo_styles_with_state, compute_styles_with_state, parse_stylesheet_with_media,
-    InteractionState, MediaContext,
+    compute_pseudo_styles_with_state, compute_styles_with_state, InteractionState, MediaContext,
 };
 use lumen_display::PaintBackend;
-use lumen_dom::StylesheetSource;
 use lumen_error::{record, set_sandbox_log_sink_enabled, ErrorTier, LumenError, Subsystem};
 use lumen_html::parse_html;
 use lumen_ipc::{
@@ -458,26 +456,13 @@ fn render_worker_display_list(
     warnings.extend(script_warnings);
 
     let media = MediaContext::new(vp_width, vp_height);
-    let stylesheet_sources = html_out.document.collect_stylesheet_sources();
-    let mut stylesheets = crate::parse_shadow_stylesheets(
+    let stylesheets = crate::parse_document_stylesheets(
         &html_out.document,
         &std::collections::HashMap::new(),
         &media,
         limits,
         &mut warnings,
     );
-    for source in &stylesheet_sources {
-        if let StylesheetSource::Inline(css_src) = source {
-            match parse_stylesheet_with_media(css_src, &media, limits) {
-                Ok(mut sheet) => {
-                    warnings.append(&mut sheet.dropped_rules);
-                    stylesheets.push(sheet);
-                }
-                Err(err) => warnings.push(err),
-            }
-        }
-    }
-
     let mut styles =
         compute_styles_with_state(&html_out.document, &stylesheets, &css_state, limits)?;
     layout_state.pseudo_styles = compute_pseudo_styles_with_state(

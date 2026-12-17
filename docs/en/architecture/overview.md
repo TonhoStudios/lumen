@@ -90,6 +90,16 @@ Lumen is structured as a layered, memory-safe web rendering engine written in Ru
 
 ---
 
+### Stylesheets, font alternatives and floats
+
+The engine evaluates the `media` attribute of each `style` and stylesheet `link` against the current viewport before applying the sheet. Inactive sheets stay available for a later resize. The same media query evaluator serves `getComputedStyle()` and CSS rules. More than 32 nested parentheses cause the query to fail with `CSS_MEDIA_DEPTH`.
+
+`web_fonts.rs` checks unsupported EOT and SVG sources after registering available fonts. An alternative must load successfully and match the family, weight range, style and Unicode ranges. Otherwise the engine reports `FONT_UNSUPPORTED_FORMAT` without the source URL.
+
+Ordinary nested blocks share float positions within a block formatting context. Each line uses the horizontal space between active floats at its height. If they occupy the whole width, the line moves down to the next float edge. Each inspection counts against the layout step budget.
+
+When a blurred box shadow exceeds the viewport along either axis, the painter clips that axis to visible samples before validating the raster buffer. Sampling uses the original shadow coordinates so scrolling preserves the falloff around the edges. The image dimension and byte limits apply to the resulting buffer.
+
 ## 2. Arena-Backed Data Model (`u32` Indices)
 
 Instead of pointer-heavy reference-counted trees (`Rc`/`Arc` node graphs) that fragment memory and risk deep recursive drops:

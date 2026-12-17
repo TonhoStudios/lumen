@@ -17,6 +17,24 @@ pub fn media_query_matches(query: &str, media: &MediaContext) -> bool {
     if trimmed.is_empty() {
         return true;
     }
+    // Bound recursion before evaluating nested conditions from HTML or CSS.
+    let mut depth = 0usize;
+    for byte in trimmed.bytes() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ => continue,
+        }
+        if depth > 32 {
+            let _ = lumen_error::record(
+                lumen_error::ErrorTier::Medium,
+                lumen_error::Subsystem::Css,
+                "CSS_MEDIA_DEPTH",
+                "media query exceeds 32 nested parentheses",
+            );
+            return false;
+        }
+    }
     split_top_level(trimmed, ',')
         .into_iter()
         .any(|branch| eval_query(branch.trim(), media))
@@ -421,6 +439,17 @@ mod tests {
 
     fn m(query: &str) -> bool {
         media_query_matches(query, &MediaContext::new(800, 600))
+    }
+
+    #[test]
+    fn deeply_nested_queries_fail_closed() {
+        let logs = lumen_error::ScopedThreadLogDir::new_temp("media_depth");
+        let nested = |n| format!("{}color{}", "(".repeat(n), ")".repeat(n));
+        assert!(m(&nested(32)));
+        assert!(!m(&nested(4096)));
+        assert!(std::fs::read_to_string(logs.path().join("medium.jsonl"))
+            .unwrap()
+            .contains("CSS_MEDIA_DEPTH"));
     }
 
     #[test]

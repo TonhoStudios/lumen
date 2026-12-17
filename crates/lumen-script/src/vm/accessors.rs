@@ -158,6 +158,9 @@ impl ScriptContext {
         };
         match value {
             ScriptValue::ObjectRef(id) => self.plain_objects.get(*id).map(|p| visible(p)),
+            ScriptValue::Object(pairs) if super::boxed::fields(pairs).is_some() => {
+                self.own_property_entries(super::boxed::fields(pairs)?)
+            }
             ScriptValue::Object(pairs) => match host_object_tag(pairs) {
                 Some("fn_prototype") => {
                     let id = host_usize_field(pairs, "__lumen_fn_id")?;

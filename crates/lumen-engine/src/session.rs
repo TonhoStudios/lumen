@@ -15,12 +15,11 @@ use std::time::Instant;
 
 use lumen_css::{
     apply_keyframes_at_progress, compute_pseudo_styles_with_state, compute_styles_with_state,
-    evaluate_animation_progress, parse_stylesheet_with_media, recompute_styles_for_state_change,
-    ColorRgba, ComputedStyle, CssAnimationSpec, CssTransform2D, Dimension,
-    InteractionState as CssInteractionState, KeyframesRule, MediaContext, PseudoElement,
-    Stylesheet,
+    evaluate_animation_progress, recompute_styles_for_state_change, ColorRgba, ComputedStyle,
+    CssAnimationSpec, CssTransform2D, Dimension, InteractionState as CssInteractionState,
+    KeyframesRule, MediaContext, PseudoElement, Stylesheet,
 };
-use lumen_dom::{Document, NodeId, NodeKind, StylesheetSource};
+use lumen_dom::{Document, NodeId, NodeKind};
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_font::FontRegistry;
 use lumen_ipc::{HostToContent, IpcChannel};
@@ -1623,32 +1622,14 @@ impl NavigatorSession {
                 .as_ref()
                 .expect("checked current_doc is Some");
             let media = MediaContext::new(self.options.width, self.options.height);
-            let sources = doc.collect_stylesheet_sources();
             let mut css_warnings = Vec::new();
-            let mut sheets = crate::parse_shadow_stylesheets(
+            let sheets = crate::parse_document_stylesheets(
                 doc,
                 &self.external_stylesheets,
                 &media,
                 &self.options.limits,
                 &mut css_warnings,
             );
-            for source in &sources {
-                let css_opt = match source {
-                    StylesheetSource::Inline(css_src) => Some(css_src.as_str()),
-                    StylesheetSource::ExternalHref(href) => {
-                        self.external_stylesheets.get(href).map(String::as_str)
-                    }
-                };
-                if let Some(css_src) = css_opt {
-                    match parse_stylesheet_with_media(css_src, &media, &self.options.limits) {
-                        Ok(mut sheet) => {
-                            css_warnings.append(&mut sheet.dropped_rules);
-                            sheets.push(sheet);
-                        }
-                        Err(err) => css_warnings.push(err),
-                    }
-                }
-            }
             let sheets_have_transitions = stylesheets_have_transitions(&sheets, doc);
             self.keyframes_by_name = collect_keyframes_by_name(&sheets);
             let mut font_warnings = Vec::new();

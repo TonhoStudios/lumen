@@ -801,6 +801,48 @@ fn dom_token_list_and_create_range_work_for_site_scripts() {
 }
 
 #[test]
+fn reference_diagnostics_distinguish_protected_lookups() {
+    let logs = lumen_error::ScopedThreadLogDir::new_temp("protected_lookup");
+    let limits = ResourceLimits::strict_for_tests();
+    let mut ctx = ScriptContext::new(limits);
+    let mut doc = Document::new(limits);
+    let caught = ctx.eval_script(&mut doc, "var kind; try { try { missingProbe?.value } finally {} } catch (e) { kind=e.name } kind").unwrap();
+    assert_eq!(caught, text("ReferenceError"));
+    let low = std::fs::read_to_string(logs.path().join("low.jsonl")).unwrap();
+    assert!(low.contains("SCRIPT_REFERENCE_IN_TRY"));
+    let err = ctx.eval_script(&mut doc, "missingOutside").unwrap_err();
+    assert_eq!(err.code, "SCRIPT_REFERENCE_ERROR");
+    let medium = std::fs::read_to_string(logs.path().join("medium.jsonl")).unwrap();
+    assert!(medium.contains("missingOutside"));
+    assert!(!medium.contains("missingProbe"));
+}
+
+#[test]
+fn boxed_properties_survive_aliases_and_array_storage() {
+    let result = run(r#"
+        var tokens = [], token, filters = {TAG: function(value) {return value}};
+        tokens.push(token = new String("div"));
+        token.type = "TAG";
+        token.matches = ["found"];
+        token[0] = "x";
+        token.length = 1;
+        var copy = tokens[0];
+        var result = filters[copy.type].apply(null, copy.matches);
+        Object.defineProperty(copy, "hidden", {value: "ok"});
+        var snapshot = {...copy};
+        var keys = Object.keys(copy).join("/");
+        delete copy.matches;
+        var number = Object(42), alias = number;
+        alias.extra = "shared";
+        [result, token.hidden, snapshot.type, snapshot.hidden, keys, token.matches, copy.length, copy[0], number.extra, new String("div").type].join();
+    "#);
+    assert_eq!(
+        result,
+        text("found,ok,TAG,,0/1/2/type/matches,,3,d,shared,")
+    );
+}
+
+#[test]
 fn live_object_prototype_assignment_and_wrapper_constructors_work() {
     let value = run(
         "var p = function(x) { return new p.fn.init(x); }; \

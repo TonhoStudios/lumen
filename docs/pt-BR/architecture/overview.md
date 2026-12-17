@@ -90,6 +90,16 @@ O Lumen é estruturado como um motor de renderização web modular e seguro por 
 
 ---
 
+### Folhas de estilo, fontes alternativas e elementos flutuantes
+
+Antes de aplicar uma folha de estilo, o motor avalia o atributo `media` de cada `style` e `link` de estilos conforme a área de visualização atual. Folhas inativas permanecem disponíveis para um redimensionamento posterior. O mesmo avaliador de consultas de mídia atende a `getComputedStyle()` e às regras CSS. Mais de 32 níveis de parênteses fazem a consulta falhar com `CSS_MEDIA_DEPTH`.
+
+O módulo `web_fonts.rs` verifica as fontes EOT e SVG incompatíveis após registrar as fontes disponíveis. Uma alternativa precisa carregar com sucesso e ter a mesma família, faixa de pesos, estilo e intervalos Unicode. Caso contrário, o motor registra `FONT_UNSUPPORTED_FORMAT` sem a URL de origem.
+
+Blocos comuns aninhados compartilham as posições dos elementos flutuantes dentro de um contexto de formatação de bloco. Cada linha usa o espaço horizontal entre os elementos flutuantes ativos na sua altura. Se eles ocuparem toda a largura, a linha desce até a próxima borda inferior. Cada verificação conta para o limite de passos de layout.
+
+Quando uma sombra desfocada excede a área de visualização em algum eixo, a pintura recorta esse eixo às amostras visíveis antes de validar o buffer de rasterização. A amostragem usa as coordenadas originais da sombra para preservar a variação de opacidade nas bordas durante a rolagem. Os limites de dimensões e de bytes da imagem se aplicam ao buffer resultante.
+
 ## 2. Modelo de Dados em Arena (Índices `u32`)
 
 Em vez de árvores baseadas em ponteiros com contagem de referências (`Rc`/`Arc`) que fragmentam memória e arriscam destruição recursiva profunda:

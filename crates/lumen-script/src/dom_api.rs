@@ -4390,15 +4390,33 @@ pub(crate) fn value_to_url_string(ctx: &ScriptContext, val: &ScriptValue) -> Str
     cur.to_js_string()
 }
 
+pub(crate) fn can_parse_url(ctx: &ScriptContext, args: &[ScriptValue]) -> bool {
+    let Some(first) = args.first() else {
+        return false;
+    };
+    let raw = value_to_url_string(ctx, first);
+    let base = args
+        .get(1)
+        .filter(|v| !matches!(v, ScriptValue::Undefined))
+        .map(|v| value_to_url_string(ctx, v));
+    crate::url_api::can_parse(&raw, base.as_deref(), ctx.limits().max_url_bytes)
+}
+
 pub(crate) fn construct_url(
     ctx: &mut ScriptContext,
     args: &[ScriptValue],
 ) -> Result<ScriptValue, LumenError> {
     let Some(first) = args.first() else {
-        return Err(invalid_url_error("URL constructor requires an input URL"));
+        return Err(invalid_url_error(format!(
+            "URL constructor requires an input URL ({})",
+            ctx.describe_origin()
+        )));
     };
     if matches!(first, ScriptValue::Undefined) {
-        return Err(invalid_url_error("URL input must not be undefined"));
+        return Err(invalid_url_error(format!(
+            "URL input must not be undefined ({})",
+            ctx.describe_origin()
+        )));
     }
     let raw_input = value_to_url_string(ctx, first);
     let base_str = args
@@ -4406,11 +4424,11 @@ pub(crate) fn construct_url(
         .filter(|v| !matches!(v, ScriptValue::Undefined))
         .map(|v| value_to_url_string(ctx, v));
     // Without a base the input has to be absolute: relative URLs fail here, as in browsers.
-    let parsed = resolve_url(
+    let parsed = crate::url_api::constructor_url(
         &raw_input,
         base_str.as_deref(),
-        "",
         ctx.limits().max_url_bytes,
+        || ctx.describe_origin(),
     )?;
     let entries = parse_query_entries(
         &parsed.search(),

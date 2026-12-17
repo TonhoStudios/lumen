@@ -4077,6 +4077,71 @@ fn box_shadow_sharp_offset_spread_radii_and_paint_order() {
 }
 
 #[test]
+fn tall_shadow_keeps_original_edges_when_scrolled_and_limits_visible_buffer() {
+    let logs = ScopedThreadLogDir::new_temp("shadow_viewport");
+    let limits = ResourceLimits {
+        max_image_height: 100,
+        ..ResourceLimits::strict_for_tests()
+    };
+    let font = Font::builtin_test_font();
+    let mut b = TestBuilder::new(limits);
+    b.elem(
+        b.root(),
+        "div",
+        ComputedStyle {
+            width: Dimension::Px(50.0),
+            height: Dimension::Px(5000.0),
+            box_shadow: Some(BoxShadowSpec {
+                offset_x: 0.0,
+                offset_y: 0.0,
+                blur_radius: 10.0,
+                spread_radius: 0.0,
+                color: ColorRgba::rgba(10, 20, 30, 200),
+                inset: false,
+            }),
+            ..block_style()
+        },
+    );
+    for (scroll_y, expected_h) in [(2000.0, 80), (4960.0, 50)] {
+        let (_, list) = layout_with_images_and_scroll(
+            &b.doc,
+            &b.styles,
+            &font,
+            &HashMap::new(),
+            100,
+            80,
+            ViewportScroll {
+                scroll_x: 0.0,
+                scroll_y,
+            },
+            &limits,
+        )
+        .unwrap();
+        let (w, h, pixels) = list
+            .items
+            .iter()
+            .find_map(|item| match item {
+                DisplayItem::DrawImage {
+                    width,
+                    height,
+                    rgba_pixels,
+                    ..
+                } => Some((*width, *height, rgba_pixels)),
+                _ => None,
+            })
+            .expect("visible shadow");
+        assert_eq!(h, expected_h);
+        assert_eq!(pixels.len(), (w * h * 4) as usize);
+        assert_eq!(rgba_pixel_at(pixels, w, 25, 0)[3], 200);
+        assert_eq!(
+            rgba_pixel_at(pixels, w, 25, h - 1)[3],
+            if scroll_y == 2000.0 { 200 } else { 1 }
+        );
+    }
+    assert!(!logs.path().join("medium.jsonl").exists());
+}
+
+#[test]
 fn box_shadow_blurred_soft_rgba_and_scroll_consistency() {
     let limits = ResourceLimits::strict_for_tests();
     let font = Font::builtin_test_font();
@@ -5249,6 +5314,110 @@ fn percentage_translate_shifts_box_by_own_dimensions() {
         "expected y=-30, got {}",
         rect.y
     );
+}
+
+#[test]
+fn nested_lines_follow_float_edges_and_recover_full_width() {
+    let _logs = ScopedThreadLogDir::new_temp("nested_float_lines");
+    let limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+    for (side, width, align, first_x, last_x, first_y) in [
+        (
+            lumen_css::Float::Left,
+            80.0,
+            TextAlign::Left,
+            80.0,
+            0.0,
+            0.0,
+        ),
+        (
+            lumen_css::Float::Right,
+            80.0,
+            TextAlign::Right,
+            60.0,
+            140.0,
+            0.0,
+        ),
+        (
+            lumen_css::Float::Left,
+            200.0,
+            TextAlign::Left,
+            0.0,
+            0.0,
+            20.0,
+        ),
+    ] {
+        let mut b = TestBuilder::new(limits);
+        let root = b.elem(
+            b.root(),
+            "body",
+            ComputedStyle {
+                width: Dimension::Px(200.0),
+                ..block_style()
+            },
+        );
+        b.elem(
+            root,
+            "aside",
+            ComputedStyle {
+                float: side,
+                width: Dimension::Px(width),
+                height: Dimension::Px(20.0),
+                ..block_style()
+            },
+        );
+        let section = b.elem(root, "section", block_style());
+        let para = b.elem(
+            section,
+            "p",
+            ComputedStyle {
+                text_align: align,
+                line_height: 20.0,
+                ..block_style()
+            },
+        );
+        let item = ComputedStyle {
+            display: Display::InlineBlock,
+            width: Dimension::Px(60.0),
+            height: Dimension::Px(20.0),
+            ..block_style()
+        };
+        let first = b.elem(para, "span", item.clone());
+        b.elem(
+            para,
+            "br",
+            ComputedStyle {
+                line_height: 20.0,
+                ..Default::default()
+            },
+        );
+        let last = b.elem(para, "span", item);
+        let (tree, _) = layout_with_state(
+            &b.doc,
+            &b.styles,
+            &font,
+            &HashMap::new(),
+            200,
+            200,
+            ViewportScroll::default(),
+            &LayoutInteractionState::default(),
+            &limits,
+        )
+        .unwrap();
+        let rect = |id| {
+            tree.boxes
+                .iter()
+                .find(|bx| bx.node_id == Some(id))
+                .unwrap()
+                .geometry
+                .border_rect
+        };
+        assert!(approx_eq(rect(first).x, first_x), "{:?}", rect(first));
+        assert!(approx_eq(rect(first).y, first_y), "{:?}", rect(first));
+        assert!(approx_eq(rect(last).x, last_x), "{:?}", rect(last));
+        assert!(rect(last).y >= 20.0);
+        assert!(approx_eq(rect(para).width, 200.0));
+    }
 }
 
 #[test]

@@ -124,6 +124,14 @@ O Lumen trata todas as entradas de documentos, folhas de estilos, scripts, fonte
 
 ## 3. Log de Erros em Quatro Níveis (`lumen-error`)
 
+Um nome JavaScript ausente dentro de um `try` síncrono com `catch` ativo gera `SCRIPT_REFERENCE_IN_TRY` de gravidade baixa. Isso indica que há um tratador disponível, sem prever se ele relançará a exceção. Fora desse escopo, a consulta gera `SCRIPT_REFERENCE_ERROR` de gravidade média. Ambos os caminhos lançam o mesmo `ReferenceError` em JavaScript.
+
+Documentos sem scripts chegam ao estado `complete` sem analisar a biblioteca interna na pilha de quem iniciou a carga. A primeira tarefa de script inicializa a biblioteca. Os objetos que envolvem valores primitivos mantêm as propriedades compartilhadas na memória gerenciada do interpretador, sujeita aos limites de alocação e à coleta de lixo.
+
+`URL.canParse()` aplica as mesmas regras de sintaxe e de esquema do construtor. Um endereço inválido retorna falso sem registrar uma exceção. Exceder o limite de bytes ainda gera `URL_BYTES`.
+
+Quando `new URL()` falha ao interpretar a entrada ou a base, `INVALID_URL` registra qual argumento falhou e onde o script chamou o construtor. Os valores dos dois argumentos ficam de fora. O carregador de imagens encaminha SVG diretamente ao renderizador de SVG, evitando erros de formato de bitmap quando a renderização funciona. A ausência do elemento SVG gera `SVG_MISSING_ROOT` e imagens grandes demais preservam o código do limite atingido.
+
 Todo erro em tempo de execução, violação de limite, degradação de subsistema e panic não tratado passa por `lumen-error` (`LumenError`, `record`, `report_error`, `install_panic_hook`) e é persistido em formato JSON Lines (`ErrorLogEntry`) em quatro arquivos separados por severidade.
 
 Quando um script do documento retorna um erro, o aviso de renderização e um registro adicional no log identificam o script pela posição entre os scripts executáveis do documento, a partir de 1. Scripts externos também recebem um identificador calculado a partir de `src` sem a consulta ou o fragmento. O diagnóstico não inclui a URL nem o código-fonte do script. Em falhas de busca de métodos em objetos, ele inclui a categoria do receptor e os tipos dos valores encontrados nas buscas em propriedades do motor, do protótipo e do objeto.

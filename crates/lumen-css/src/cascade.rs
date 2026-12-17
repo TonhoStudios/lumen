@@ -4901,6 +4901,28 @@ mod tests {
     }
 
     #[test]
+    fn center_positions_table_without_centering_cell_text() {
+        let _logs = ScopedThreadLogDir::new_temp("css_center_table");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut dom = MockDom::new();
+        let center = dom.add_element(0, "center", None, &[], None);
+        let table = dom.add_element(center, "table", None, &[], None);
+        let row = dom.add_element(table, "tr", None, &[], None);
+        let cell = dom.add_element(row, "td", None, &[], None);
+        let header = dom.add_element(row, "th", None, &[], None);
+        let styles = compute_styles_view(&dom, &[], &limits).unwrap();
+        assert_eq!(styles[center].text_align, TextAlign::Center);
+        assert_eq!(styles[table].margin.left, Dimension::Auto);
+        assert_eq!(styles[table].margin.right, Dimension::Auto);
+        assert_eq!(styles[cell].text_align, TextAlign::Left);
+        assert_eq!(styles[header].text_align, TextAlign::Center);
+        let sheet = parse_stylesheet("table { text-align: right; margin: 0 }", &limits).unwrap();
+        let styles = compute_styles_view(&dom, &[sheet], &limits).unwrap();
+        assert_eq!(styles[cell].text_align, TextAlign::Right);
+        assert_eq!(styles[table].margin.left, Dimension::Px(0.0));
+    }
+
+    #[test]
     fn applies_ua_defaults_and_author_override() {
         let _log_scope = ScopedThreadLogDir::new_temp("css_ua");
         let limits = ResourceLimits::strict_for_tests();

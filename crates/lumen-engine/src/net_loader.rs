@@ -882,7 +882,7 @@ fn collect_font_face_srcs(
     let media = MediaContext::new(options.width, options.height);
     let mut srcs = Vec::new();
     let mut seen = HashSet::new();
-    for source in doc.collect_stylesheet_sources() {
+    for source in doc.stylesheet_sources_matching(|q| lumen_css::media_query_matches(q, &media)) {
         let css_opt = match source {
             StylesheetSource::Inline(css) => Some(css),
             StylesheetSource::ExternalHref(href) => external_stylesheets.get(&href).cloned(),
@@ -895,7 +895,8 @@ fn collect_font_face_srcs(
                 for face in sheet.font_faces {
                     let s = face.src_url.trim().to_owned();
                     if !s.is_empty()
-                        && !s.to_ascii_lowercase().starts_with("data:")
+                        && !crate::data_url::is_data_url(&s)
+                        && crate::web_fonts::unsupported_webfont_ext(&s).is_none()
                         && seen.insert(s.clone())
                     {
                         srcs.push(s);
@@ -1138,49 +1139,70 @@ fn looks_like_svg_bytes(bytes: &[u8]) -> bool {
 }
 
 fn decode_image_or_svg(bytes: &[u8], limits: &ResourceLimits) -> Result<LayoutImage, LumenError> {
-    match decode_image(bytes, limits) {
-        Ok(decoded) => Ok(LayoutImage {
-            width: decoded.width,
-            height: decoded.height,
-            rgba_pixels: decoded.rgba_pixels,
-        }),
-        Err(err) => {
-            if looks_like_svg_bytes(bytes) {
-                let svg_text = String::from_utf8_lossy(bytes);
-                if let Ok(parsed) = parse_html(&svg_text, limits) {
-                    if let Some(svg_id) = parsed
-                        .document
-                        .descendants(parsed.document.root())
-                        .into_iter()
-                        .find(|&id| {
-                            parsed
-                                .document
-                                .tag_name(id)
-                                .is_some_and(|tag| tag.eq_ignore_ascii_case("svg"))
-                        })
-                    {
-                        if let Some(img) =
-                            lumen_layout::rasterize_svg_document(&parsed.document, svg_id, limits)
-                        {
-                            return Ok(img);
-                        }
-                    }
-                }
-            }
-            Err(err)
-        }
+    // The bitmap decoder records failures immediately, even when SVG would succeed.
+    if bytes
+        .first()
+        .is_some_and(|b| matches!(b, b'<' | 0xef) || b.is_ascii_whitespace())
+        && looks_like_svg_bytes(bytes)
+    {
+        let parsed = parse_html(&String::from_utf8_lossy(bytes), limits)?;
+        let doc = &parsed.document;
+        let svg_id = doc
+            .descendants(doc.root())
+            .into_iter()
+            .find(|&id| {
+                doc.tag_name(id)
+                    .is_some_and(|tag| tag.eq_ignore_ascii_case("svg"))
+            })
+            .ok_or_else(|| {
+                record(
+                    ErrorTier::Medium,
+                    Subsystem::Image,
+                    "SVG_MISSING_ROOT",
+                    "SVG image has no svg element",
+                )
+            })?;
+        return lumen_layout::try_rasterize_svg_document(doc, svg_id, limits);
     }
+    let decoded = decode_image(bytes, limits)?;
+    Ok(LayoutImage {
+        width: decoded.width,
+        height: decoded.height,
+        rgba_pixels: decoded.rgba_pixels,
+    })
 }
 
-fn unsupported_webfont_ext(src: &str) -> Option<&'static str> {
-    let path = src.split(['?', '#']).next().unwrap_or(src);
-    let lower = path.to_ascii_lowercase();
-    if lower.ends_with(".eot") {
-        Some("EOT")
-    } else if lower.ends_with(".svg") {
-        Some("SVG")
-    } else {
-        None
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    use lumen_error::ScopedThreadLogDir;
+
+    #[test]
+    fn svg_success_does_not_log_bitmap_failure() {
+        let logs = ScopedThreadLogDir::new_temp("svg_success");
+        let image = decode_image_or_svg(br#" <?xml version="1.0"?><svg width="8" height="6"><rect width="8" height="6" fill="red"/></svg>"#, &ResourceLimits::strict_for_tests()).unwrap();
+        assert_eq!((image.width, image.height), (8, 6));
+        assert_eq!(&image.rgba_pixels[..4], &[255, 0, 0, 255]);
+        assert!(!logs.path().join("medium.jsonl").exists());
+    }
+
+    #[test]
+    fn svg_errors_keep_their_cause() {
+        let logs = ScopedThreadLogDir::new_temp("svg_failure");
+        let mut limits = ResourceLimits::strict_for_tests();
+        limits.max_image_width = 12;
+        let error =
+            decode_image_or_svg(br#"<svg width="13" height="6"></svg>"#, &limits).unwrap_err();
+        assert_eq!(error.code, "IMAGE_WIDTH");
+        let error = decode_image_or_svg(b"<!-- <svg> -->", &limits).unwrap_err();
+        assert_eq!(error.code, "SVG_MISSING_ROOT");
+        let log = fs::read_to_string(logs.path().join("medium.jsonl")).unwrap();
+        assert!(log.contains("IMAGE_WIDTH") && log.contains("SVG_MISSING_ROOT"));
+        assert!(!log.contains("IMAGE_UNSUPPORTED_FORMAT"));
+        assert_eq!(
+            decode_image_or_svg(b"unknown", &limits).unwrap_err().code,
+            "IMAGE_UNSUPPORTED_FORMAT"
+        );
     }
 }
 
@@ -1419,27 +1441,12 @@ fn load_page_resources(
         return Ok(());
     }
 
-    let mut fonts = collect_font_face_srcs(
+    let fonts = collect_font_face_srcs(
         &parsed.document,
         &loaded.external_stylesheets,
         options,
         &mut loader.warnings,
     );
-    fonts.retain(|src| {
-        let Some(ext) = unsupported_webfont_ext(src) else {
-            return true;
-        };
-        loader.warnings.push(record(
-            ErrorTier::Medium,
-            Subsystem::Font,
-            "FONT_UNSUPPORTED_FORMAT",
-            format!(
-                "{ext} web fonts are not supported; TrueType/OpenType, WOFF or WOFF2 \
-                 required ({src})"
-            ),
-        ));
-        false
-    });
     let kind = SubresourceKind {
         subsystem: Subsystem::Font,
         bytes: (LimitKind::FontBytes, limits.max_font_bytes),
@@ -1604,18 +1611,6 @@ fn load_local_subresources(
     );
     let mut font_count = 0usize;
     for src in font_srcs {
-        if let Some(ext) = unsupported_webfont_ext(&src) {
-            loaded.warnings.push(record(
-                ErrorTier::Medium,
-                Subsystem::Font,
-                "FONT_UNSUPPORTED_FORMAT",
-                format!(
-                    "{ext} web fonts are not supported; TrueType/OpenType, WOFF or WOFF2 \
-                     required ({src})"
-                ),
-            ));
-            continue;
-        }
         if let Err(violation) = check_limit(
             LimitKind::WebFonts,
             font_count.saturating_add(1),

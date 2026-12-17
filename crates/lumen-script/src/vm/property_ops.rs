@@ -144,6 +144,12 @@ impl ScriptContext {
                 }
             }
             ScriptValue::Object(pairs) => {
+                if let Some(fields) = boxed::fields(pairs) {
+                    if self.wrapper_intrinsic(pairs, key).is_some() {
+                        return Ok(Written::Refused);
+                    }
+                    return self.write_property(doc, fields, key, value, fuel, depth, event);
+                }
                 if !set_host_object_property(self, doc, pairs, key, value.clone())? {
                     let mut pairs = pairs.clone();
                     if let Some((_, slot)) = pairs.iter_mut().find(|(name, _)| name == key) {
@@ -239,6 +245,14 @@ impl ScriptContext {
             return Ok((gone, None));
         }
         match object {
+            ScriptValue::Object(pairs) if boxed::fields(pairs).is_some() => {
+                if self.wrapper_intrinsic(pairs, key).is_some() {
+                    return Ok((false, None));
+                }
+                if let Some(fields) = boxed::fields(pairs) {
+                    return self.delete_property(doc, fields, key, fuel, depth, event);
+                }
+            }
             ScriptValue::ObjectRef(id) => {
                 let fixed = self.restrictions.get(id).is_some_and(|limits| {
                     limits.frozen || limits.sealed || limits.permanent.contains(key)
@@ -426,9 +440,15 @@ impl ScriptContext {
                 names
             }
             ScriptValue::Binary(value) => Self::binary_keys(value),
-            ScriptValue::Object(pairs) if boxed::holds_text(pairs) => boxed::unboxed(pairs)
-                .map(|text| self.own_names(text))
-                .unwrap_or_default(),
+            ScriptValue::Object(pairs) if boxed::holds_text(pairs) => {
+                let mut names = boxed::unboxed(pairs)
+                    .map(|text| self.own_names(text))
+                    .unwrap_or_default();
+                if let Some(fields) = boxed::fields(pairs) {
+                    names.extend(self.own_names(fields));
+                }
+                names
+            }
             ScriptValue::String(text) => (0..text.chars().count())
                 .map(|index| index.to_string())
                 .chain(std::iter::once("length".to_string()))
@@ -470,9 +490,9 @@ impl ScriptContext {
             ScriptValue::String(text) => array_index(key)
                 .and_then(|index| text.chars().nth(index))
                 .map(|c| ScriptValue::String(c.to_string())),
-            ScriptValue::Object(pairs) if boxed::holds_text(pairs) => {
-                boxed::unboxed(pairs).and_then(|text| self.own_value(text, key))
-            }
+            ScriptValue::Object(pairs) if boxed::fields(pairs).is_some() => self
+                .wrapper_intrinsic(pairs, key)
+                .or_else(|| boxed::fields(pairs).and_then(|fields| self.own_value(fields, key))),
             ScriptValue::ObjectRef(id) => self
                 .plain_objects
                 .get(*id)

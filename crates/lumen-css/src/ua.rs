@@ -47,6 +47,12 @@ center {
     text-align: center;
 }
 
+center > table {
+    margin-left: auto;
+    margin-right: auto;
+    text-align: initial;
+}
+
 dl, menu {
     margin-top: 1em;
     margin-bottom: 1em;

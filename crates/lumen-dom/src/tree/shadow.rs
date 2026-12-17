@@ -95,6 +95,15 @@ impl Document {
     /// connected hosts, each with its shadow root, in document order of the hosts.
     #[must_use]
     pub fn collect_shadow_stylesheet_sources(&self) -> Vec<(NodeId, StylesheetSource)> {
+        self.shadow_stylesheet_sources_matching(|_| true)
+    }
+
+    /// Collects scoped sheets for the same media environment as the host document.
+    #[must_use]
+    pub fn shadow_stylesheet_sources_matching(
+        &self,
+        matches: impl Fn(&str) -> bool,
+    ) -> Vec<(NodeId, StylesheetSource)> {
         if self.shadow_roots.is_empty() {
             return Vec::new();
         }
@@ -103,7 +112,7 @@ impl Document {
             let Some(root) = self.shadow_root(id) else {
                 continue;
             };
-            for source in self.stylesheet_sources_below(root) {
+            for source in self.stylesheet_sources_below(root, &matches) {
                 sources.push((root, source));
             }
         }

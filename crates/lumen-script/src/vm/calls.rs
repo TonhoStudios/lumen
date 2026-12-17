@@ -90,7 +90,7 @@ impl ScriptContext {
                     HostBuiltin::Collected => {
                         Err(EvalAbort::Lumen(self.collected_function_error(fn_id)))
                     }
-                    HostBuiltin::Url => {
+                    HostBuiltin::Url | HostBuiltin::UrlCanParse => {
                         let mut resolved_args = args;
                         for arg in &mut resolved_args {
                             if matches!(arg, ScriptValue::Object(_) | ScriptValue::ObjectRef(_)) {
@@ -138,8 +138,15 @@ impl ScriptContext {
                                 }
                             }
                         }
+                        if matches!(builtin, HostBuiltin::UrlCanParse) {
+                            return Ok(ScriptValue::Bool(crate::dom_api::can_parse_url(
+                                self,
+                                &resolved_args,
+                            )));
+                        }
                         match construct_url(self, &resolved_args) {
                             Ok(v) => Ok(v),
+                            Err(err) if err.code == "INVALID_URL" => Err(EvalAbort::Lumen(err)),
                             Err(mut err) => {
                                 err.message =
                                     format!("{} ({})", err.message, self.describe_origin());

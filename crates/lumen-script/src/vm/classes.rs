@@ -324,7 +324,7 @@ impl ScriptContext {
                 HostBuiltin::Number | HostBuiltin::GlobalFn("String" | "Boolean" | "Number") => {
                     let value =
                         self.call_user_fn(doc, fn_id, arg_vals, fuel, call_depth, event_state)?;
-                    Ok(boxed::boxed(value))
+                    Ok(boxed::boxed(self, value)?)
                 }
                 other => Err(EvalAbort::Lumen(record(
                     ErrorTier::Medium,
