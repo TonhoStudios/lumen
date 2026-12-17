@@ -1,0 +1,1 @@
+{"name": "lumen-webview", "version": "0.16.1", "description": "Lumen WebView experimental SDK", "license": "Apache-2.0", "supports": "x64 & (windows | linux)"}
