@@ -244,6 +244,31 @@ pub enum Dimension {
     },
 }
 
+/// Sizing of a background or mask tile.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TileSize<T = Dimension> {
+    Explicit(T, T),
+    Cover,
+    Contain,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TilePlacement {
+    pub size: TileSize,
+    pub position: (Dimension, Dimension),
+    pub repeat: (bool, bool),
+}
+
+impl Default for TilePlacement {
+    fn default() -> Self {
+        Self {
+            size: TileSize::Explicit(Dimension::Auto, Dimension::Auto),
+            position: (Dimension::Percent(0.0), Dimension::Percent(0.0)),
+            repeat: (true, true),
+        }
+    }
+}
+
 /// Four-sided pixel distances used for padding and border widths.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Edges {
@@ -495,6 +520,11 @@ pub struct ComputedStyle {
     pub border_radius: CornerRadii,
     pub background_color: ColorRgba,
     pub background_gradient: Option<LinearGradient>,
+    /// Single URL alpha mask for the solid background.
+    pub mask_image: Option<std::sync::Arc<str>>,
+    pub background_url: Option<std::sync::Arc<str>>,
+    pub background_tile: TilePlacement,
+    pub mask_tile: TilePlacement,
     pub background_radial_gradient: Option<RadialGradient>,
     pub color: ColorRgba,
     pub opacity: f32,
@@ -583,6 +613,10 @@ impl Default for ComputedStyle {
             border_radius: CornerRadii::default(),
             background_color: ColorRgba::TRANSPARENT,
             background_gradient: None,
+            mask_image: None,
+            background_url: None,
+            background_tile: TilePlacement::default(),
+            mask_tile: TilePlacement::default(),
             background_radial_gradient: None,
             color: ColorRgba::BLACK,
             opacity: 1.0,

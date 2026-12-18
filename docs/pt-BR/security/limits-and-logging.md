@@ -142,6 +142,14 @@ O `XMLHttpRequest` do Lumen não envia pedidos. Cada pedido que uma página abre
 
 Quando um script lê um membro padrão do DOM que o Lumen não oferece (em um elemento ou em `Element.prototype`/`HTMLElement.prototype`), um registro `SCRIPT_UNSUPPORTED_DOM_MEMBER` é gravado uma vez por membro e contexto de script. A página recebe `undefined`, e bibliotecas costumam passar a usar um polyfill quando isso acontece, então esse registro aponta a causa de falhas posteriores. Membros que a própria página gravou no elemento e fragmentos de documento nunca são informados.
 
+A cascata CSS registra `CSS_VAR_CYCLE` com severidade baixa uma vez por cálculo de estilos. Ela descarta as propriedades cíclicas antes da substituição para que as declarações dependentes possam usar valores alternativos. Exceder a profundidade de substituição ainda gera `CSS_VAR_DEPTH` com severidade média.
+
+Ao carregar HTML pela rede, o motor verifica a marca de ordem dos bytes, a codificação do cabeçalho HTTP e, em seguida, os primeiros 1.024 bytes em busca de uma declaração meta compatível. O padrão é UTF-8. Sequências inválidas geram caracteres de substituição e um registro `HTML_INVALID_ENCODING` de severidade média com o nome da codificação, sem o texto do documento.
+
+O carregador coleta a primeira imagem de fundo indicada por URL e uma máscara de transparência dos estilos calculados de elementos e pseudoelementos. Ambas compartilham os limites de imagens e sub-recursos do documento. Imagens `data:` são decodificadas em memória. O motor aceita tamanhos explícitos, `contain`, `cover`, posições com um ou dois valores e repetição por eixo. A máscara afeta apenas o preenchimento sólido. Ainda não há suporte a várias camadas com URL, `space`, `round` ou máscaras sobre descendentes.
+
+Imagens ausentes geram `BACKGROUND_IMAGE_MISSING` ou `MASK_IMAGE_MISSING` com severidade baixa. Buffers de pixels inválidos geram `BACKGROUND_IMAGE_INVALID` ou `MASK_IMAGE_INVALID` com severidade média. Se a imagem de fundo falhar, o preenchimento permanece visível. Se a máscara falhar, o preenchimento fica transparente. O motor rasteriza apenas a parte visível de cada camada. Quando a soma dos buffers de pixels excederia `max_ipc_frame_bytes`, o motor ignora a camada excedente e registra `CSS_TILE_BYTES` uma vez por lista de exibição com severidade média.
+
 ### Níveis de Severidade e Arquivos
 
 | `ErrorTier` | Arquivo de Log | Falhas Esperadas |

@@ -6,6 +6,7 @@
 //! clipping & scrolling, form controls, and focus outlines.
 
 mod text_area;
+mod tiles;
 
 use std::collections::{HashMap, HashSet};
 
@@ -40,6 +41,8 @@ struct PaintCtx<'a> {
     pub svg_elements_logged: bool,
     pub svg_segments_logged: bool,
     pub shadow_blur_logged: bool,
+    tile_bytes: usize,
+    tile_limit_logged: bool,
 }
 
 /// Computes back-to-front box paint order across the entire [`InternalTree`]
@@ -294,6 +297,8 @@ pub(crate) fn emit_display_list(
         svg_elements_logged: false,
         svg_segments_logged: false,
         shadow_blur_logged: false,
+        tile_bytes: 0,
+        tile_limit_logged: false,
     };
     let scroll_x = sanitize_finite(scroll.scroll_x);
     let scroll_y = sanitize_finite(scroll.scroll_y);
@@ -403,19 +408,26 @@ fn paint_box_chrome_and_clip(
 
         if box_in_viewport
             && paint.background_color.a > 0
-            && !is_redundant_canvas_fill(paint, ctx.canvas_bg)
+            && (paint.mask_image.is_some() || !is_redundant_canvas_fill(paint, ctx.canvas_bg))
         {
-            list.push_item(
-                DisplayItem::FillRect {
-                    rect: border_rect,
-                    color: paint.background_color,
-                    radii: paint.border_radii,
-                },
-                ctx.limits,
-            )?;
+            if let Some(src) = &paint.mask_image {
+                tiles::emit(ctx, src, paint, border_rect, true, list)?;
+            } else {
+                list.push_item(
+                    DisplayItem::FillRect {
+                        rect: border_rect,
+                        color: paint.background_color,
+                        radii: paint.border_radii,
+                    },
+                    ctx.limits,
+                )?;
+            }
         }
 
         if box_in_viewport {
+            if let Some(src) = &paint.background_url {
+                tiles::emit(ctx, src, paint, border_rect, false, list)?;
+            }
             if let Some(ref grad) = paint.background_gradient {
                 emit_linear_gradient_item(grad, border_rect, paint.border_radii, ctx.limits, list)?;
             }
@@ -1111,6 +1123,29 @@ fn emit_linear_gradient_item(
         }
     }
 
+    emit_background_pixels(
+        border_rect,
+        border_rect,
+        radii,
+        img_w,
+        img_h,
+        pixels,
+        limits,
+        list,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_background_pixels(
+    draw_rect: Rect,
+    border_rect: Rect,
+    radii: BorderRadii,
+    img_w: u32,
+    img_h: u32,
+    pixels: Vec<u8>,
+    limits: &ResourceLimits,
+    list: &mut DisplayList,
+) -> Result<(), LumenError> {
     let rounded = has_radii(&radii);
     if rounded {
         list.push_item(
@@ -1123,7 +1158,7 @@ fn emit_linear_gradient_item(
     }
     list.push_item(
         DisplayItem::DrawImage {
-            rect: border_rect,
+            rect: draw_rect,
             width: img_w,
             height: img_h,
             rgba_pixels: pixels,

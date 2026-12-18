@@ -147,8 +147,17 @@ pub struct RenderOutput {
 /// Renders an HTML5 document into a deterministic RGBA8 framebuffer and PNG byte stream
 /// using Lumen's bounded in-process host/content IPC pipeline.
 pub fn render_html_to_png(html: &str, options: &RenderOptions) -> Result<RenderOutput, LumenError> {
-    let empty_images = HashMap::new();
-    render_html_with_assets(html, &empty_images, ViewportScroll::default(), options)
+    let (images, warnings) = net_loader::embedded_images(html, options)?;
+    let (output, _) = render_document_pipeline(
+        html,
+        &HashMap::new(),
+        &images,
+        &warnings,
+        ViewportScroll::default(),
+        options,
+        true,
+    )?;
+    Ok(output)
 }
 
 /// Renders an HTML5 document with pre-decoded `images` and `scroll` offset into a

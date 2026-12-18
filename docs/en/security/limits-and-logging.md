@@ -142,6 +142,14 @@ Lumen's `XMLHttpRequest` does not send requests. Each request a page opens write
 
 When a script reads a standard DOM member that Lumen does not provide (on an element or on `Element.prototype`/`HTMLElement.prototype`), a `SCRIPT_UNSUPPORTED_DOM_MEMBER` entry is written once per member and script context. The page gets `undefined`, and libraries often switch to a polyfill when that happens, so this entry points at the cause of later failures. Members the page set on the element itself and document fragments are never reported.
 
+The CSS cascade reports `CSS_VAR_CYCLE` at low severity once per style pass. It discards the cyclic properties before substitution so dependent declarations can use fallbacks. Exceeding the substitution depth still produces `CSS_VAR_DEPTH` at medium severity.
+
+The network HTML loader checks the byte order mark, HTTP charset and then the first 1,024 bytes for a supported meta declaration. It defaults to UTF-8. Invalid byte sequences produce replacement characters and a medium-severity `HTML_INVALID_ENCODING` entry containing the encoding name without document text.
+
+The loader collects the first URL background and a single alpha mask from computed element and pseudo-element styles. Both share the document's image and subresource budgets. Embedded `data:` images are decoded in memory. The renderer supports explicit sizes, `contain`, `cover`, one- and two-value positions and repetition on either axis. The mask affects only the solid fill. Multiple URL layers, `space`, `round` and masking descendants are unsupported.
+
+Missing images produce `BACKGROUND_IMAGE_MISSING` or `MASK_IMAGE_MISSING` at low severity. Invalid pixel buffers produce `BACKGROUND_IMAGE_INVALID` or `MASK_IMAGE_INVALID` at medium severity. A failed background leaves the underlying fill visible. A failed mask leaves the fill transparent. Only the visible part of each layer is rasterized. When the combined pixel buffers would exceed `max_ipc_frame_bytes`, the renderer skips the excess layer and records `CSS_TILE_BYTES` once per display list at medium severity.
+
 ### Severity Tiers & Files
 
 | `ErrorTier` | Log File | Intended Failures |

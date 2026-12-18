@@ -787,6 +787,17 @@ pub fn is_known_property(name: &str) -> bool {
                 | "background"
                 | "background-color"
                 | "background-image"
+                | "background-size"
+                | "background-position"
+                | "background-repeat"
+                | "mask-size"
+                | "mask-position"
+                | "mask-repeat"
+                | "-webkit-mask-size"
+                | "-webkit-mask-position"
+                | "-webkit-mask-repeat"
+                | "mask-image"
+                | "-webkit-mask-image"
                 | "color"
                 | "opacity"
                 | "overflow"
@@ -2216,7 +2227,7 @@ fn select_font_face_src(value: &str) -> Option<String> {
     first
 }
 
-fn extract_first_css_url(input: &str) -> Option<String> {
+pub(crate) fn extract_first_css_url(input: &str) -> Option<String> {
     let lower = input.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let mut i = 0usize;

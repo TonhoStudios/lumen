@@ -39,7 +39,7 @@ pub use types::{
     GridLineNames, GridNamedLines, GridPlacement, GridTrack, GridTrackSize, JustifyContent,
     KeyframeStop, KeyframesRule, LinearGradient, MediaContext, ObjectFit, Overflow, Position,
     RadialGradient, Rule, Specificity, Stylesheet, TextAlign, TextShadowSpec, TextTransform,
-    Visibility, WhiteSpace,
+    TilePlacement, TileSize, Visibility, WhiteSpace,
 };
 pub use ua::{default_ua_stylesheet, DEFAULT_UA_CSS};
 

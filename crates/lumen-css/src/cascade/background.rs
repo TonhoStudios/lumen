@@ -13,6 +13,7 @@ pub(super) fn apply_background(val: &str, priority: Priority, winners: &mut Casc
     let Some((color, gradient)) = parse_background(val) else {
         return;
     };
+    apply_url(val, priority, winners, true);
     set_winner(
         &mut winners.props,
         PropertyId::BackgroundColor,
@@ -28,12 +29,68 @@ pub(super) fn apply_background_image(val: &str, priority: Priority, winners: &mu
         .map(|layer| parse_image(layer.trim()))
         .collect();
     if let Some(images) = images {
+        apply_url(val, priority, winners, false);
         set_background_gradient_winner(
             &mut winners.background_gradient,
             priority,
             first_gradient(images),
         );
     }
+}
+
+fn apply_url(val: &str, priority: Priority, winners: &mut CascadeWinners, shorthand: bool) {
+    let tile = &mut winners.background_tile;
+    if shorthand {
+        tile.reset("background", priority, false);
+    }
+    let mut image = super::ImageSource::None;
+    for layer in split_top_level_commas(val) {
+        let mut position = Vec::new();
+        let mut size = Vec::new();
+        let mut repeat = Vec::new();
+        let mut after_slash = false;
+        for token in split_top_level_whitespace(layer) {
+            if token
+                .get(..4)
+                .is_some_and(|s| s.eq_ignore_ascii_case("url("))
+            {
+                if let Some(url) = crate::parser::extract_first_css_url(token) {
+                    image = super::ImageSource::Url(url.into());
+                }
+                continue;
+            }
+            if !shorthand {
+                continue;
+            }
+            let lower = token.to_ascii_lowercase();
+            let parts = if lower.contains('(') { 1 } else { 2 };
+            for (i, part) in lower.splitn(parts, '/').enumerate() {
+                after_slash |= i == 1;
+                if matches!(part, "repeat" | "no-repeat" | "repeat-x" | "repeat-y") {
+                    repeat.push(part.to_string());
+                } else if matches!(
+                    part,
+                    "top" | "bottom" | "left" | "right" | "center" | "cover" | "contain"
+                ) || parse_length(part, true).is_some()
+                {
+                    if after_slash {
+                        size.push(part.to_string());
+                    } else {
+                        position.push(part.to_string());
+                    }
+                }
+            }
+        }
+        if shorthand {
+            tile.apply("background-position", &position.join(" "), priority);
+            tile.apply("background-size", &size.join(" "), priority);
+            tile.apply("background-repeat", &repeat.join(" "), priority);
+        }
+        if matches!(image, super::ImageSource::Url(_)) {
+            break;
+        }
+    }
+    super::set_slot_winner(&mut winners.background_url, priority, image);
 }
 
 /// The color and the gradient of a `background` value, `None` when it is not valid. What the value

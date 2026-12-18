@@ -1359,6 +1359,142 @@ fn solid_image(width: u32, height: u32, rgba: [u8; 4]) -> LayoutImage {
 }
 
 #[test]
+fn mask_uses_only_source_alpha_and_never_falls_back_to_an_opaque_box() {
+    let logs = ScopedThreadLogDir::new_temp("mask_fill");
+    let limits = ResourceLimits::strict_for_tests();
+    let mut b = TestBuilder::new(limits);
+    let root = b.root();
+    let parent = b.elem(root, "div", block_style());
+    let mut images = HashMap::new();
+    images.insert(
+        "mask".to_string(),
+        LayoutImage {
+            width: 2,
+            height: 1,
+            rgba_pixels: vec![1, 2, 3, 0, 255, 255, 255, 128],
+        },
+    );
+    images.insert(
+        "bad".to_string(),
+        LayoutImage {
+            width: 2,
+            height: 1,
+            rgba_pixels: vec![1],
+        },
+    );
+    for src in ["mask", "bad", "data:image/png,private-image-payload"] {
+        b.elem(
+            parent,
+            "div",
+            ComputedStyle {
+                mask_image: Some(src.into()),
+                width: Dimension::Px(20.0),
+                height: Dimension::Px(10.0),
+                background_color: ColorRgba::rgba(12, 34, 56, 128),
+                ..block_style()
+            },
+        );
+    }
+    let (_, dl) = layout_with_images_and_scroll(
+        &b.doc,
+        &b.styles,
+        &Font::builtin_test_font(),
+        &images,
+        800,
+        600,
+        ViewportScroll::default(),
+        &limits,
+    )
+    .unwrap();
+    let mut drawn = 0;
+    for item in &dl.items {
+        match item {
+            DisplayItem::DrawImage { rgba_pixels, .. } => {
+                drawn += 1;
+                assert_eq!(rgba_pixels.len(), 20 * 10 * 4);
+                assert!(rgba_pixels
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .all(|pair| *pair == [12, 34, 56, 0, 12, 34, 56, 64]));
+            }
+            DisplayItem::FillRect { color, .. } => assert_ne!(color.r, 12),
+            _ => {}
+        }
+    }
+    assert_eq!(drawn, 1);
+    assert!(std::fs::read_to_string(logs.path().join("medium.jsonl"))
+        .unwrap()
+        .contains("MASK_IMAGE_INVALID"));
+    let low = std::fs::read_to_string(logs.path().join("low.jsonl")).unwrap();
+    assert!(low.contains("MASK_IMAGE_MISSING"));
+    assert!(low.contains("embedded data, box 20x10"));
+    assert!(!low.contains("private-image-payload"));
+}
+
+#[test]
+fn repeated_background_keeps_scroll_phase_and_bounds_total_storage() {
+    let logs = ScopedThreadLogDir::new_temp("background_budget");
+    let limits = ResourceLimits {
+        max_ipc_frame_bytes: 32,
+        ..ResourceLimits::strict_for_tests()
+    };
+    let mut b = TestBuilder::new(limits);
+    let parent = b.elem(b.root(), "div", block_style());
+    for _ in 0..3 {
+        b.elem(
+            parent,
+            "div",
+            ComputedStyle {
+                background_url: Some("tile".into()),
+                width: Dimension::Px(2.0),
+                height: Dimension::Px(4.0),
+                ..block_style()
+            },
+        );
+    }
+    let images = HashMap::from([(
+        "tile".to_owned(),
+        LayoutImage {
+            width: 1,
+            height: 2,
+            rgba_pixels: vec![1, 2, 3, 255, 4, 5, 6, 255],
+        },
+    )]);
+    let (_, dl) = layout_with_images_and_scroll(
+        &b.doc,
+        &b.styles,
+        &Font::builtin_test_font(),
+        &images,
+        8,
+        8,
+        ViewportScroll {
+            scroll_x: 0.0,
+            scroll_y: 1.0,
+        },
+        &limits,
+    )
+    .unwrap();
+    let layers: Vec<_> = dl
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::DrawImage { rgba_pixels, .. } => Some(rgba_pixels),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(layers.iter().map(|pixels| pixels.len()).sum::<usize>(), 32);
+    assert_eq!(&layers[0][..4], &[4, 5, 6, 255]);
+    assert_eq!(
+        std::fs::read_to_string(logs.path().join("medium.jsonl"))
+            .unwrap()
+            .matches("CSS_TILE_BYTES")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn img_sizing_priority_aspect_ratio_missing_and_invalid_buffers() {
     let log_scope = ScopedThreadLogDir::new_temp("layout_img_sizing");
     let limits = ResourceLimits::strict_for_tests();

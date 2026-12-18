@@ -3,10 +3,13 @@
 //! CSS cascade, specificity, `!important`, unit resolution, shorthands, and inheritance.
 
 mod background;
+mod content;
+mod cycles;
 mod grid_lines;
 mod grid_shorthand;
 mod grid_tracks;
 mod placement;
+mod tiles;
 
 use grid_tracks::GridTracksValue;
 use placement::Named;
@@ -298,6 +301,12 @@ enum ContentValue {
     Text(String),
 }
 
+enum ImageSource {
+    Inherit,
+    None,
+    Url(Arc<str>),
+}
+
 type Winners = [Option<(Priority, CascadedValue)>; PROP_COUNT];
 
 struct CascadeWinners {
@@ -305,6 +314,10 @@ struct CascadeWinners {
     grid_template_columns: Option<(Priority, GridTracksValue)>,
     grid_template_rows: Option<(Priority, GridTracksValue)>,
     background_gradient: Option<(Priority, BackgroundGradientValue)>,
+    mask_image: Option<(Priority, ImageSource)>,
+    background_url: Option<(Priority, ImageSource)>,
+    background_tile: tiles::Winners,
+    mask_tile: tiles::Winners,
     transform: Option<(Priority, TransformValue)>,
     transition_property: Option<(Priority, TransitionPropertyValue)>,
     transition_duration: Option<(Priority, TransitionDurationValue)>,
@@ -325,12 +338,16 @@ struct CascadeWinners {
 }
 
 impl CascadeWinners {
-    const fn new() -> Self {
+    fn new() -> Self {
         Self {
             props: [None; PROP_COUNT],
             grid_template_columns: None,
             grid_template_rows: None,
             background_gradient: None,
+            mask_image: None,
+            background_url: None,
+            background_tile: Default::default(),
+            mask_tile: Default::default(),
             transform: None,
             transition_property: None,
             transition_duration: None,
@@ -440,6 +457,7 @@ pub(crate) struct ElementCascade {
     root_font_size: f32,
     grid_limit_logged: bool,
     custom_prop_limit_logged: bool,
+    var_cycle_logged: bool,
     var_depth_logged: bool,
     math_depth_logged: bool,
     shadow_blur_limit_logged: bool,
@@ -459,6 +477,7 @@ impl ElementCascade {
             root_font_size: 16.0,
             grid_limit_logged: false,
             custom_prop_limit_logged: false,
+            var_cycle_logged: false,
             var_depth_logged: false,
             math_depth_logged: false,
             shadow_blur_limit_logged: false,
@@ -519,6 +538,7 @@ impl ElementCascade {
                 &matched_decls,
                 limits,
                 &mut self.custom_prop_limit_logged,
+                &mut self.var_cycle_logged,
                 &mut self.var_depth_logged,
             )
         } else {
@@ -675,6 +695,7 @@ pub fn compute_pseudo_styles_with_state(
         .collect();
     let default_style = ComputedStyle::default();
     let mut custom_prop_limit_logged = false;
+    let mut var_cycle_logged = false;
     let mut grid_limit_logged = false;
     let mut var_depth_logged = false;
     let mut math_depth_logged = false;
@@ -752,6 +773,7 @@ pub fn compute_pseudo_styles_with_state(
                 &matched_decls,
                 limits,
                 &mut custom_prop_limit_logged,
+                &mut var_cycle_logged,
                 &mut var_depth_logged,
             );
             let winners = resolve_cascade_winners(
@@ -1791,6 +1813,7 @@ fn resolve_node_custom_properties(
     matched_decls: &[(Priority, &Declaration)],
     limits: &ResourceLimits,
     custom_prop_limit_logged: &mut bool,
+    var_cycle_logged: &mut bool,
     var_depth_logged: &mut bool,
 ) -> Arc<HashMap<String, String>> {
     if !matched_decls
@@ -1840,6 +1863,7 @@ fn resolve_node_custom_properties(
         }
     }
 
+    cycles::discard_cycles(&declared, &mut current, var_cycle_logged);
     let resolved: Vec<(&str, Option<String>)> = declared
         .into_iter()
         .filter_map(|key| {
@@ -2323,6 +2347,23 @@ fn resolve_element_style(
         _ => default.background_color,
     };
 
+    style.background_tile =
+        cascade_winners
+            .background_tile
+            .resolve(parent.background_tile, self_fs, root_font_size);
+    style.mask_tile = cascade_winners
+        .mask_tile
+        .resolve(parent.mask_tile, self_fs, root_font_size);
+    style.background_url = match &cascade_winners.background_url {
+        Some((_, ImageSource::Inherit)) => parent.background_url.clone(),
+        Some((_, ImageSource::Url(url))) => Some(url.clone()),
+        _ => None,
+    };
+    style.mask_image = match &cascade_winners.mask_image {
+        Some((_, ImageSource::Inherit)) => parent.mask_image.clone(),
+        Some((_, ImageSource::Url(url))) => Some(url.clone()),
+        _ => None,
+    };
     match &cascade_winners.background_gradient {
         Some((_, BackgroundGradientValue::Inherit)) => {
             style.background_gradient = parent.background_gradient.clone();
@@ -3320,6 +3361,38 @@ fn apply_declaration(
         "background-image" => {
             background::apply_background_image(val, priority, cascade_winners);
         }
+        "background-size" | "background-position" | "background-repeat" => {
+            cascade_winners.background_tile.apply(prop, val, priority);
+        }
+        "mask-size"
+        | "mask-position"
+        | "mask-repeat"
+        | "-webkit-mask-size"
+        | "-webkit-mask-position"
+        | "-webkit-mask-repeat" => {
+            cascade_winners.mask_tile.apply(prop, val, priority);
+        }
+        "mask-image" | "-webkit-mask-image" => {
+            let mask = if val.eq_ignore_ascii_case("none") {
+                ImageSource::None
+            } else if val.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("url("))
+                && find_matching_paren(val, 3) == Some(val.len() - 1)
+            {
+                let Some(url) = crate::parser::extract_first_css_url(val) else {
+                    return;
+                };
+                ImageSource::Url(url.into())
+            } else {
+                let _ = lumen_error::record(
+                    ErrorTier::Low,
+                    Subsystem::Css,
+                    "CSS_MASK_UNSUPPORTED",
+                    "mask-image requires a single URL or none",
+                );
+                return;
+            };
+            set_slot_winner(&mut cascade_winners.mask_image, priority, mask);
+        }
         "background" => background::apply_background(val, priority, cascade_winners),
         "color" => {
             if let Some(c) = parse_color(val) {
@@ -3822,10 +3895,8 @@ fn parse_css_content_value(val: &str) -> Option<ContentValue> {
     if t.eq_ignore_ascii_case("none") || t.eq_ignore_ascii_case("normal") {
         return Some(ContentValue::None);
     }
-    if t.len() >= 2
-        && ((t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')))
-    {
-        return Some(ContentValue::Text(t[1..t.len() - 1].to_string()));
+    if t.starts_with(['"', '\'']) {
+        return content::decode(t).map(ContentValue::Text);
     }
     None
 }
@@ -3852,6 +3923,38 @@ fn apply_keyword_to_property(
     priority: Priority,
     cascade_winners: &mut CascadeWinners,
 ) {
+    let inherit = matches!(kw, CascadedValue::Inherit);
+    if matches!(prop, "background" | "background-image") {
+        set_slot_winner(
+            &mut cascade_winners.background_url,
+            priority,
+            if inherit {
+                ImageSource::Inherit
+            } else {
+                ImageSource::None
+            },
+        );
+    }
+    if prop == "background"
+        || matches!(
+            prop,
+            "background-size" | "background-position" | "background-repeat"
+        )
+    {
+        cascade_winners
+            .background_tile
+            .reset(prop, priority, inherit);
+        if prop != "background" {
+            return;
+        }
+    }
+    if matches!(
+        prop.strip_prefix("-webkit-").unwrap_or(prop),
+        "mask-size" | "mask-position" | "mask-repeat"
+    ) {
+        cascade_winners.mask_tile.reset(prop, priority, inherit);
+        return;
+    }
     let winners = &mut cascade_winners.props;
     match prop {
         "display" => set_winner(winners, PropertyId::Display, priority, kw),
@@ -3997,6 +4100,14 @@ fn apply_keyword_to_property(
         }
         "background-color" => {
             set_winner(winners, PropertyId::BackgroundColor, priority, kw);
+        }
+        "mask-image" | "-webkit-mask-image" => {
+            let mask = if matches!(kw, CascadedValue::Inherit) {
+                ImageSource::Inherit
+            } else {
+                ImageSource::None
+            };
+            set_slot_winner(&mut cascade_winners.mask_image, priority, mask);
         }
         "background-image" => {
             let bg_grad = match kw {
@@ -5605,7 +5716,9 @@ mod tests {
 
         let medium_log =
             std::fs::read_to_string(scope.path().join("medium.jsonl")).expect("medium.jsonl");
-        assert!(medium_log.contains("CSS_VAR_DEPTH"));
+        assert!(!medium_log.contains("CSS_VAR_DEPTH"));
+        let low_log = std::fs::read_to_string(scope.path().join("low.jsonl")).unwrap();
+        assert!(low_log.contains("CSS_VAR_CYCLE"));
         assert!(medium_log.contains("CSS_CUSTOM_PROPERTIES"));
     }
 

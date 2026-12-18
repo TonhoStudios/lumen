@@ -2,6 +2,7 @@
 
 //! Safe HTML5 tokenizer and tree builder for Lumen.
 
+pub mod encoding;
 mod entities;
 mod tokenizer;
 mod tree_builder;

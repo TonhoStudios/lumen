@@ -45,6 +45,20 @@ pub(crate) fn presentational_hints<D: DomView>(
         "font" => push("color", dom.attr_value(id, "color").and_then(legacy_color)),
         _ => {}
     }
+    // Layout handles pixel attributes directly. Percentages need a containing
+    // block and must participate in the cascade before layout.
+    if tag == "img" {
+        for axis in ["width", "height"] {
+            let percent = dom
+                .attr_value(id, axis)
+                .and_then(|v| v.trim().strip_suffix('%'))
+                .filter(|v| v.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+                .and_then(|v| v.parse::<f32>().ok())
+                .filter(|n| n.is_finite())
+                .map(|n| format!("{n}%"));
+            push(axis, percent);
+        }
+    }
     if matches!(tag.as_str(), "table" | "td" | "th" | "col" | "hr") {
         // A zero width on a cell is ignored by browsers, as if the attribute were absent.
         let allow_zero = !matches!(tag.as_str(), "td" | "th");
@@ -135,6 +149,35 @@ mod tests {
             .into_iter()
             .map(|d| (d.property, d.value))
             .collect()
+    }
+
+    #[test]
+    fn image_percentages_are_validated_before_cascading() {
+        let mut dom = MockDom::new();
+        let img = dom.add_element_with_attrs(
+            0,
+            "img",
+            None,
+            &[],
+            &[("width", " 100% "), ("height", "37.5%")],
+            None,
+        );
+        assert_eq!(
+            hint_pairs(&dom, img),
+            vec![
+                ("width".into(), "100%".into()),
+                ("height".into(), "37.5%".into())
+            ]
+        );
+        let bad = dom.add_element_with_attrs(
+            0,
+            "img",
+            None,
+            &[],
+            &[("width", "50%;height:20%"), ("height", "-1%")],
+            None,
+        );
+        assert!(hint_pairs(&dom, bad).is_empty());
     }
 
     #[test]

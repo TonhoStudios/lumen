@@ -158,15 +158,16 @@ impl ScriptContext {
         if self.document_fragments.contains(&node) {
             return;
         }
+        // Text and comment nodes do not implement the Element interface.
+        let Some(tag) = doc.tag_name(node) else {
+            return;
+        };
         let name = STANDARD_ELEMENT_METHODS
             .iter()
             .chain(STANDARD_ELEMENT_PROPERTIES)
             .find(|name| **name == member);
         if let Some(name) = name {
-            let owner = doc.tag_name(node).map_or_else(
-                || "a node".to_string(),
-                |tag| format!("<{}>", tag.to_ascii_lowercase()),
-            );
+            let owner = format!("<{}>", tag.to_ascii_lowercase());
             self.note_unsupported_dom_member(&owner, name);
         }
     }
@@ -252,6 +253,28 @@ mod tests {
         let reports = unsupported_reports(&logs);
         assert_eq!(reports.len(), 1, "{reports:?}");
         assert!(reports[0].contains("'ariaNotify' on <body>"), "{reports:?}");
+    }
+
+    #[test]
+    fn probing_text_and_comment_nodes_does_not_hide_real_element_warnings() {
+        let logs = ScopedThreadLogDir::new_temp("dom_element_probes");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = page(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let value = ctx.eval_script(&mut doc,
+            "var t = document.createTextNode('a'), c = document.createComment('b'); \
+             [typeof t.getElementsByTagName, typeof c.querySelectorAll, typeof t.ariaNotify].join();"
+        ).unwrap();
+        assert_eq!(
+            value,
+            ScriptValue::String("undefined,undefined,undefined".into())
+        );
+        assert!(unsupported_reports(&logs).is_empty());
+        ctx.eval_script(&mut doc, "typeof document.body.ariaNotify;")
+            .unwrap();
+        let reports = unsupported_reports(&logs);
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].contains("'ariaNotify' on <body>"));
     }
 
     #[test]

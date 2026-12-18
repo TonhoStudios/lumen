@@ -2,15 +2,21 @@
 
 ## Novas funcionalidades
 
+- Fundos CSS podem exibir uma imagem indicada por URL. O portal da Wikipédia agora mostra a marca e os ícones dos projetos, e a IANA exibe seu logotipo.
+- Fundos de cor sólida aceitam uma máscara de transparência CSS com imagem externa ou embutida. Os ícones de menu, pesquisa e opções da Wikipédia agora aparecem com o formato correto.
 - O índice de mudanças destaca a última versão publicada e as versões em desenvolvimento, com links para os dois idiomas em ordem decrescente de versão.
 
 ## Melhorias
 
+- Imagens de fundo e máscaras de transparência respeitam tamanho, posição e repetição por eixo. A repetição mantém o alinhamento durante a rolagem, e o motor aloca apenas os pixels visíveis.
+- O diagnóstico de imagens CSS ausentes agora informa o tipo de origem, as dimensões e a posição da caixa sem expor a URL ou os dados da imagem.
+- O carregador de imagens decodifica imagens `data:` em memória e identifica dados inválidos ou grandes demais sem registrar seu conteúdo.
 - Os diagnósticos distinguem nomes ausentes dentro de um `try` síncrono com `catch` de consultas sem esse tratamento. Isso identifica verificações como a de `process` no GitHub.
 - Para argumentos inválidos de `new URL()`, o registro de erros identifica a entrada ou a base e o script que fez a chamada, mesmo quando ele captura a exceção.
 
 ## Correções
 
+- Scripts que verificam métodos de elementos em nós de texto ou comentário deixam de gerar avisos falsos sobre recursos do DOM sem suporte.
 - Sombras desfocadas em páginas altas continuam visíveis quando a sombra inteira ultrapassa o limite de tamanho de imagem. O Lumen aloca pixels para a região visível e mantém o desfoque alinhado durante a rolagem.
 - A renderização em tela respeita o atributo `media` das folhas de estilo externas e internas. No site do GNU, as regras de impressão deixaram de esconder a navegação e inserir texto ao lado dos links.
 - Os parágrafos contornam barras laterais com `float` e voltam a usar a largura toda abaixo delas. Isso evita que o texto se sobreponha aos links na página inicial do SQLite.
@@ -21,3 +27,7 @@
 - Uma tabela diretamente dentro de `<center>` fica centralizada sem centralizar o texto das células comuns. Isso corrige o alinhamento dos títulos no Hacker News.
 - Imagens SVG válidas deixam de gerar avisos de formato incompatível. O diagnóstico de rejeição indica a ausência do elemento SVG ou o limite de tamanho atingido.
 - A restauração do manifesto do SDK Rust agora remove o arquivo reservado que impedia a publicação da crate pelo Cargo.
+- O conteúdo gerado por CSS interpreta escapes Unicode e combina textos adjacentes. O ícone de download do PostgreSQL aparece no lugar da sequência de escape.
+- Declarações que dependem de variáveis CSS cíclicas agora podem usar valores alternativos. Um diagnóstico próprio distingue ciclos de aninhamento excessivo em páginas como a Wikipédia.
+- As dimensões percentuais de imagens HTML agora seguem o bloco que as contém. O logotipo do Lua deixa de cobrir os links de navegação.
+- Documentos HTML recebidos pela rede agora respeitam a marca de ordem dos bytes e a codificação indicada no cabeçalho HTTP ou no início do HTML. Páginas em Latin-1 exibem os acentos corretamente, e textos UTF-16 truncados terminam com um caractere de substituição.

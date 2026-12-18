@@ -248,7 +248,13 @@ pub(crate) fn load_assets_for_parsed_url_with_cookies(
                 }
             }
 
-            let html = decode_utf8_html(&resp.body);
+            let content_type = resp
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                .map(|(_, value)| value.as_str());
+            let html =
+                lumen_html::encoding::decode_document(&resp.body, content_type, &options.limits);
             let final_url = resp.final_url;
             let sub_t0 = std::time::Instant::now();
             crate::trace!(
@@ -873,13 +879,14 @@ pub(crate) fn build_fetch_resolver(
     })
 }
 
-fn collect_font_face_srcs(
+fn collect_style_resources(
     doc: &Document,
     external_stylesheets: &HashMap<String, String>,
     options: &RenderOptions,
     warnings: &mut Vec<LumenError>,
-) -> Vec<String> {
+) -> (Vec<String>, Vec<String>) {
     let media = MediaContext::new(options.width, options.height);
+    let mut sheets = Vec::new();
     let mut srcs = Vec::new();
     let mut seen = HashSet::new();
     for source in doc.stylesheet_sources_matching(|q| lumen_css::media_query_matches(q, &media)) {
@@ -892,7 +899,7 @@ fn collect_font_face_srcs(
         };
         match parse_stylesheet_with_media(&css, &media, &options.limits) {
             Ok(sheet) => {
-                for face in sheet.font_faces {
+                for face in &sheet.font_faces {
                     let s = face.src_url.trim().to_owned();
                     if !s.is_empty()
                         && !crate::data_url::is_data_url(&s)
@@ -902,11 +909,74 @@ fn collect_font_face_srcs(
                         srcs.push(s);
                     }
                 }
+                sheets.push(sheet);
             }
             Err(err) => warnings.push(err),
         }
     }
-    srcs
+    let style_images = matched_style_images(doc, &sheets, &options.limits).unwrap_or_else(|err| {
+        warnings.push(err);
+        Vec::new()
+    });
+    (srcs, style_images)
+}
+
+fn matched_style_images(
+    doc: &Document,
+    sheets: &[lumen_css::Stylesheet],
+    limits: &ResourceLimits,
+) -> Result<Vec<String>, LumenError> {
+    // Include custom properties containing URLs, but avoid an extra cascade on
+    // pages that only use variables for colors and dimensions.
+    let has_url = |value: &str| {
+        value
+            .as_bytes()
+            .windows(4)
+            .any(|w| w.eq_ignore_ascii_case(b"url("))
+    };
+    let has_images = sheets
+        .iter()
+        .flat_map(|sheet| &sheet.rules)
+        .flat_map(|rule| &rule.declarations)
+        .any(|decl| {
+            (decl.property.starts_with("--")
+                || decl.property.ends_with("mask-image")
+                || matches!(decl.property.as_str(), "background" | "background-image"))
+                && has_url(&decl.value)
+        })
+        || (0..doc.node_count()).any(|i| {
+            doc.get_attribute(lumen_dom::NodeId(i as u32), "style")
+                .is_some_and(has_url)
+        });
+    if !has_images {
+        return Ok(Vec::new());
+    }
+    let styles = lumen_css::compute_styles(doc, sheets, limits)?;
+    let pseudo = lumen_css::compute_pseudo_styles_with_state(
+        doc,
+        sheets,
+        &styles,
+        &Default::default(),
+        limits,
+    )?;
+    let mut style_images = Vec::new();
+    let mut seen = HashSet::new();
+    for style in styles.iter().chain(pseudo.values()) {
+        if style.display == lumen_css::Display::None {
+            continue;
+        }
+        for src in style.background_url.iter().chain(
+            style
+                .mask_image
+                .iter()
+                .filter(|_| style.background_color.a != 0),
+        ) {
+            if !src.starts_with('#') && seen.insert(src.as_ref()) {
+                style_images.push(src.to_string());
+            }
+        }
+    }
+    Ok(style_images)
 }
 
 /// Fetch Metadata destination of a subresource loaded for `subsystem`.
@@ -942,6 +1012,9 @@ fn fetch_limited_network_bytes(
     cookie_jar: Option<&Arc<Mutex<CookieJar>>>,
     warnings: &mut Vec<LumenError>,
 ) -> Result<Option<Vec<u8>>, LumenError> {
+    if subsystem == Subsystem::Image && crate::data_url::is_data_url(raw_ref) {
+        return Ok(embedded_image_bytes(raw_ref, max_bytes, warnings));
+    }
     let target = match base_url.resolve(raw_ref, &options.limits) {
         Ok(url) => url,
         Err(err) => {
@@ -1052,6 +1125,9 @@ fn read_limited_local_bytes(
     options: &RenderOptions,
     warnings: &mut Vec<LumenError>,
 ) -> Result<Option<Vec<u8>>, LumenError> {
+    if subsystem == Subsystem::Image && crate::data_url::is_data_url(raw_ref) {
+        return Ok(embedded_image_bytes(raw_ref, max_bytes, warnings));
+    }
     let lower = raw_ref.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
         let Ok(target) = ParsedUrl::parse(raw_ref, &options.limits) else {
@@ -1138,6 +1214,16 @@ fn looks_like_svg_bytes(bytes: &[u8]) -> bool {
     trimmed.starts_with("<svg") || (trimmed.starts_with('<') && trimmed.contains("<svg"))
 }
 
+fn embedded_image_bytes(
+    src: &str,
+    max_bytes: usize,
+    warnings: &mut Vec<LumenError>,
+) -> Option<Vec<u8>> {
+    crate::data_url::decode_data_url(src, Subsystem::Image, LimitKind::ImageBytes, max_bytes)
+        .map_err(|err| warnings.push(err))
+        .ok()
+}
+
 fn decode_image_or_svg(bytes: &[u8], limits: &ResourceLimits) -> Result<LayoutImage, LumenError> {
     // The bitmap decoder records failures immediately, even when SVG would succeed.
     if bytes
@@ -1176,6 +1262,82 @@ fn decode_image_or_svg(bytes: &[u8], limits: &ResourceLimits) -> Result<LayoutIm
 mod image_tests {
     use super::*;
     use lumen_error::ScopedThreadLogDir;
+
+    #[test]
+    fn css_sprite_offsets_scaled_masks_and_shorthand_reset_reach_pixels() {
+        let _logs = ScopedThreadLogDir::new_temp("sprite_pixels");
+        let options = RenderOptions {
+            width: 80,
+            height: 60,
+            ..RenderOptions::default()
+        };
+        let html = r#"<style>
+        body{margin:0;background:white}
+        div{width:80px;height:20px;--image:url("data:image/svg+xml,%3Csvg%20width='2'%20height='1'%3E%3Crect%20fill='red'%20x='1'%20width='1'%20height='1'/%3E%3C/svg%3E")}
+        #sprite{background-image:linear-gradient(transparent,transparent),var(--image);background-size:80px 20px;background-position:-40px 0;background-repeat:no-repeat}
+        #mask{background:blue;mask-image:var(--image);-webkit-mask-position:center;mask-size:40px auto;mask-size:-1px;mask-repeat:no-repeat}
+        #reset{background-size:100%;background:var(--image) right center/40px 20px no-repeat}
+        </style><div id="sprite"></div><div id="mask"></div><div id="reset"></div>"#;
+        let out = crate::render_html_to_png(html, &options).unwrap();
+        let pixel = |x: usize, y: usize| {
+            let start = (y * 80 + x) * 4;
+            &out.framebuffer.pixels[start..start + 4]
+        };
+        assert_eq!(pixel(10, 10), &[255, 0, 0, 255]);
+        assert_eq!(pixel(70, 10), &[255; 4]);
+        assert_eq!(pixel(50, 30), &[0, 0, 255, 255]);
+        assert_eq!(pixel(70, 30), &[255; 4]);
+        assert_eq!(pixel(50, 50), &[255; 4]);
+        assert_eq!(pixel(70, 50), &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn raw_html_renders_embedded_masks_without_loading_other_sources() {
+        let _logs = ScopedThreadLogDir::new_temp("raw_mask");
+        let options = RenderOptions {
+            width: 100,
+            height: 40,
+            ..RenderOptions::default()
+        };
+        let html = r#"<style>body{margin:0;background:white}
+            div{width:80px;height:40px;background:#096ac0;mask-size:100% 100%;mask-image:url("data:image/svg+xml,%3Csvg%20width='2'%20height='1'%3E%3Crect%20width='1'%20height='1'/%3E%3C/svg%3E")}
+            </style><div></div><img src="missing.png">"#;
+        let out = crate::render_html_to_png(html, &options).unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        let row = &out.framebuffer.pixels[20 * 100 * 4..];
+        assert_eq!(&row[20..24], &[9, 106, 192, 255]);
+        assert_eq!(&row[300..304], &[255; 4]);
+    }
+
+    #[test]
+    fn mask_loading_respects_cascade_and_decodes_embedded_svg() {
+        let _logs = ScopedThreadLogDir::new_temp("mask_resources");
+        let options = RenderOptions::default();
+        let src = "data:image/svg+xml,%3Csvg%20width='2'%20height='1'%3E%3Crect%20width='1'%20height='1'/%3E%3C/svg%3E";
+        let html = format!(
+            r#"<style>
+        .unused {{mask-image:url(unused.svg)}}
+        div {{background:red;mask-image:url(overridden.svg);-webkit-mask-image:url("{src}")}}
+        #off {{mask-image:none!important}}
+        </style><div></div><div></div><div id="off" style="mask-image:url(off.svg)"></div>"#
+        );
+        let loaded = load_local_subresources(
+            &html,
+            Some(Path::new(".")),
+            None,
+            &CancellationToken::default(),
+            &mut 0,
+            &options,
+        )
+        .unwrap();
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        assert_eq!(loaded.images.len(), 1);
+        let image = &loaded.images[src];
+        assert_eq!((image.width, image.height), (2, 1));
+        let mut warnings = Vec::new();
+        assert!(embedded_image_bytes(src, 4, &mut warnings).is_none());
+        assert_eq!(warnings[0].code, "IMAGE_BYTES");
+    }
 
     #[test]
     fn svg_success_does_not_log_bitmap_failure() {
@@ -1441,7 +1603,7 @@ fn load_page_resources(
         return Ok(());
     }
 
-    let fonts = collect_font_face_srcs(
+    let (fonts, style_images) = collect_style_resources(
         &parsed.document,
         &loaded.external_stylesheets,
         options,
@@ -1463,13 +1625,23 @@ fn load_page_resources(
         bytes: (LimitKind::ImageBytes, limits.max_image_bytes),
         count: Some((LimitKind::ImagesPerDocument, limits.max_images_per_document)),
     };
-    let images = unique(parsed.document.collect_image_srcs());
+    let images = unique(
+        parsed
+            .document
+            .collect_image_srcs()
+            .into_iter()
+            .chain(style_images),
+    );
     let (images, _) = loader.load(images, kind, 0, |src, bytes| {
         decode_image_or_svg(&bytes, limits).map_err(|err| {
-            let resource = base_url.resolve(src, limits).map_or_else(
-                |_| "image".to_string(),
-                |url| resource_label(Subsystem::Image, &url),
-            );
+            let resource = if crate::data_url::is_data_url(src) {
+                "embedded image".to_string()
+            } else {
+                base_url.resolve(src, limits).map_or_else(
+                    |_| "image".to_string(),
+                    |url| resource_label(Subsystem::Image, &url),
+                )
+            };
             let err = err.with_context(resource);
             report_error(&err);
             err
@@ -1603,7 +1775,7 @@ fn load_local_subresources(
         }
     }
 
-    let font_srcs = collect_font_face_srcs(
+    let (font_srcs, style_images) = collect_style_resources(
         &parsed.document,
         &loaded.external_stylesheets,
         options,
@@ -1648,8 +1820,88 @@ fn load_local_subresources(
         }
     }
 
+    let sources = parsed
+        .document
+        .collect_image_srcs()
+        .into_iter()
+        .chain(style_images);
+    load_images(
+        sources,
+        &mut loaded,
+        subresource_count,
+        cancel,
+        options,
+        |src, warnings| {
+            read_limited_local_bytes(
+                base,
+                root_dir,
+                src,
+                Subsystem::Image,
+                LimitKind::ImageBytes,
+                options.limits.max_image_bytes,
+                cancel,
+                next_request_id,
+                options,
+                warnings,
+            )
+        },
+    )?;
+    Ok(loaded)
+}
+
+/// Raw HTML has no base URL or filesystem authority. Only inline bytes are available.
+pub(super) fn embedded_images(
+    html: &str,
+    options: &RenderOptions,
+) -> Result<(HashMap<String, LayoutImage>, Vec<LumenError>), LumenError> {
+    let mut loaded = LoadedSubresources::new();
+    if html.len() <= options.limits.max_html_bytes
+        && html
+            .as_bytes()
+            .windows(5)
+            .any(|s| s.eq_ignore_ascii_case(b"data:"))
+    {
+        let parsed = parse_html(html, &options.limits)?;
+        let (_, style_images) = collect_style_resources(
+            &parsed.document,
+            &loaded.external_stylesheets,
+            options,
+            &mut loaded.warnings,
+        );
+        let sources = parsed
+            .document
+            .collect_image_srcs()
+            .into_iter()
+            .chain(style_images)
+            .filter(|src| crate::data_url::is_data_url(src));
+        load_images(
+            sources,
+            &mut loaded,
+            0,
+            &CancellationToken::default(),
+            options,
+            |src, warnings| {
+                Ok(embedded_image_bytes(
+                    src,
+                    options.limits.max_image_bytes,
+                    warnings,
+                ))
+            },
+        )?;
+    }
+    Ok((loaded.images, loaded.warnings))
+}
+
+fn load_images(
+    sources: impl Iterator<Item = String>,
+    loaded: &mut LoadedSubresources,
+    mut subresource_count: usize,
+    cancel: &CancellationToken,
+    options: &RenderOptions,
+    mut read: impl FnMut(&str, &mut Vec<LumenError>) -> Result<Option<Vec<u8>>, LumenError>,
+) -> Result<(), LumenError> {
     let mut image_count = 0usize;
-    for src_trimmed in parsed.document.collect_image_srcs() {
+    for src_trimmed in sources {
         if cancel.is_cancelled() {
             return Err(record(
                 ErrorTier::Medium,
@@ -1681,25 +1933,18 @@ fn load_local_subresources(
         ) {
             break;
         }
-        if let Some(bytes) = read_limited_local_bytes(
-            base,
-            root_dir,
-            &src_trimmed,
-            Subsystem::Image,
-            LimitKind::ImageBytes,
-            options.limits.max_image_bytes,
-            cancel,
-            next_request_id,
-            options,
-            &mut loaded.warnings,
-        )? {
+        if let Some(bytes) = read(&src_trimmed, &mut loaded.warnings)? {
             match decode_image_or_svg(&bytes, &options.limits) {
                 Ok(img) => {
                     loaded.images.insert(src_trimmed, img);
                     image_count += 1;
                 }
                 Err(err) => {
-                    let err = err.with_context(format!("image {src_trimmed}"));
+                    let err = err.with_context(if crate::data_url::is_data_url(&src_trimmed) {
+                        "embedded image".to_string()
+                    } else {
+                        format!("image {src_trimmed}")
+                    });
                     report_error(&err);
                     loaded.warnings.push(err);
                 }
@@ -1707,7 +1952,7 @@ fn load_local_subresources(
         }
     }
 
-    Ok(loaded)
+    Ok(())
 }
 
 fn consume_subresource_slot(
