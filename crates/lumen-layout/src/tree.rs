@@ -1663,17 +1663,27 @@ pub(crate) fn parse_svg_viewbox(doc: &Document, node_id: NodeId) -> Option<(f32,
 pub(crate) fn svg_intrinsic_dimensions(doc: &Document, node_id: NodeId) -> (u32, u32) {
     let attr_w = doc
         .get_attribute(node_id, "width")
-        .and_then(parse_html_img_dimension);
+        .and_then(crate::svg::intrinsic_length);
     let attr_h = doc
         .get_attribute(node_id, "height")
-        .and_then(parse_html_img_dimension);
+        .and_then(crate::svg::intrinsic_length);
     let vb = parse_svg_viewbox(doc, node_id);
     let w = attr_w
+        .or_else(|| {
+            attr_h
+                .zip(vb)
+                .map(|(height, (_, _, vw, vh))| height * (vw / vh))
+        })
         .or_else(|| vb.map(|(_, _, vw, _)| vw))
         .unwrap_or(300.0)
         .round()
         .max(1.0) as u32;
     let h = attr_h
+        .or_else(|| {
+            attr_w
+                .zip(vb)
+                .map(|(width, (_, _, vw, vh))| width * (vh / vw))
+        })
         .or_else(|| vb.map(|(_, _, _, vh)| vh))
         .unwrap_or(150.0)
         .round()

@@ -546,11 +546,10 @@ impl ScriptContext {
             None,
         )?;
         let ScriptValue::Function(id) = member else {
-            return Err(type_error(format!(
-                "{} has no method '{}' {}",
+            return Err(self.method_type_error(format!(
+                "{} has no method '{}'",
                 value.kind().class_name(),
-                truncate_chars(method, 64),
-                self.describe_origin()
+                truncate_chars(method, 64)
             )));
         };
         if let Some(CallableFn::Host(HostBuiltin::BinaryMethod(name))) = self.functions.get(id) {
@@ -694,6 +693,17 @@ impl ScriptContext {
         event: Option<&mut EventRuntimeState>,
     ) -> Result<ScriptValue, EvalAbort> {
         match name {
+            "reduce" | "reduceRight" => {
+                return self.reduce_indexed(
+                    doc,
+                    name,
+                    ScriptValue::Binary(target.clone()),
+                    &args,
+                    fuel,
+                    depth,
+                    event,
+                );
+            }
             "set" => {
                 self.set_from(doc, target, kind, &args, fuel, depth, event)?;
                 return Ok(ScriptValue::Undefined);

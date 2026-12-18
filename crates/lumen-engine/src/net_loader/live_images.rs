@@ -1,0 +1,172 @@
+//! Images introduced by scripts, style changes and media queries.
+use super::*;
+use lumen_css::ComputedStyle;
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ImageState {
+    // Only the network loader grants this capability. A WebView may have an
+    // HTTP document address while its content process has no network access.
+    pub(super) network: Option<ParsedUrl>,
+    pub(super) started: usize,
+    attempted: HashSet<u64>,
+    exhausted: bool,
+}
+
+fn fingerprint(src: &str) -> u64 {
+    let mut hash = DefaultHasher::new();
+    src.hash(&mut hash);
+    hash.finish()
+}
+
+impl ImageState {
+    pub(super) fn remember(&mut self, sources: &[String], limits: &ResourceLimits) {
+        for src in sources {
+            if self.attempted.len() >= limits.max_subresources_per_document {
+                break;
+            }
+            self.attempted.insert(fingerprint(src));
+        }
+    }
+}
+
+pub(crate) enum FrameImages<'a> {
+    Fixed(&'a HashMap<String, LayoutImage>),
+    Live {
+        images: &'a mut HashMap<String, LayoutImage>,
+        state: &'a mut ImageState,
+        cancel: &'a CancellationToken,
+        next_id: &'a mut u64,
+    },
+}
+
+impl FrameImages<'_> {
+    pub(crate) fn get(&self) -> &HashMap<String, LayoutImage> {
+        match self {
+            Self::Fixed(images) => images,
+            Self::Live { images, .. } => images,
+        }
+    }
+
+    pub(crate) fn refresh(
+        &mut self,
+        doc: &Document,
+        styles: &[ComputedStyle],
+        layout: &LayoutInteractionState,
+        options: &RenderOptions,
+        cookies: Option<&Arc<Mutex<CookieJar>>>,
+        warnings: &mut Vec<LumenError>,
+    ) -> Result<(), LumenError> {
+        let Self::Live {
+            images,
+            state,
+            cancel,
+            next_id,
+        } = self
+        else {
+            return Ok(());
+        };
+        if state.exhausted {
+            return Ok(());
+        }
+        let limits = &options.limits;
+        let mut pending = Vec::new();
+        let sources = styles
+            .iter()
+            .enumerate()
+            .flat_map(|(i, style)| {
+                let id = lumen_dom::NodeId(i as u32);
+                let img = (doc.tag_name(id) == Some("img"))
+                    .then(|| doc.get_attribute(id, "src"))
+                    .flatten();
+                img.into_iter().chain(style_urls(style))
+            })
+            .chain(layout.pseudo_styles.values().flat_map(style_urls));
+        for src in sources.map(str::trim) {
+            if src.is_empty()
+                || src.starts_with('#')
+                || images.contains_key(src)
+                || (state.network.is_none() && !crate::data_url::is_data_url(src))
+            {
+                continue;
+            }
+            let key = fingerprint(src);
+            if state.attempted.contains(&key) {
+                continue;
+            }
+            if state.started.saturating_add(pending.len()) >= limits.max_subresources_per_document {
+                let mut count = state.started.saturating_add(pending.len());
+                consume_subresource_slot(&mut count, limits, warnings);
+                state.exhausted = true;
+                break;
+            }
+            if images.len() >= limits.max_images_per_document {
+                warnings.push(record(
+                    ErrorTier::Medium,
+                    Subsystem::Engine,
+                    LimitKind::ImagesPerDocument.as_str(),
+                    "document image limit reached while loading newly referenced images",
+                ));
+                state.exhausted = true;
+                break;
+            }
+            state.attempted.insert(key);
+            pending.push(src.to_owned());
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        if let Some(base_url) = &state.network {
+            let mut loader = SubresourceLoader {
+                base_url,
+                cancel,
+                next_request_id: next_id,
+                options,
+                cookie_jar: cookies,
+                started: state.started,
+                warnings: Vec::new(),
+            };
+            let result = load_network_images(&mut loader, pending, images.len());
+            state.started = loader.started;
+            warnings.append(&mut loader.warnings);
+            images.extend(result?);
+        } else {
+            for src in pending {
+                if images.len() >= limits.max_images_per_document {
+                    warnings.push(record(
+                        ErrorTier::Medium,
+                        Subsystem::Engine,
+                        LimitKind::ImagesPerDocument.as_str(),
+                        "document image limit reached while loading embedded images",
+                    ));
+                    state.exhausted = true;
+                    break;
+                }
+                state.started += 1;
+                if let Some(bytes) = embedded_image_bytes(&src, limits.max_image_bytes, warnings) {
+                    match decode_image_or_svg(&bytes, limits) {
+                        Ok(image) => {
+                            images.insert(src, image);
+                        }
+                        Err(err) => warnings.push(err),
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn style_urls(style: &ComputedStyle) -> impl Iterator<Item = &str> {
+    let visible = style.display != lumen_css::Display::None;
+    [
+        style.background_url.as_deref(),
+        style
+            .mask_image
+            .as_deref()
+            .filter(|_| style.background_color.a != 0),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(move |_| visible)
+}

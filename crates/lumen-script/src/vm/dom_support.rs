@@ -130,9 +130,10 @@ pub(crate) const STANDARD_ELEMENT_PROPERTIES: &[&str] = &[
     "title",
 ];
 
-/// The standard members already reported by one script context.
+/// DOM diagnostics already reported by one script context. Keys are static,
+/// so the set cannot grow with page-supplied names or attribute values.
 #[derive(Debug, Default)]
-pub(crate) struct ReportedDomMembers(Mutex<HashSet<&'static str>>);
+pub(crate) struct ReportedDomMembers(Mutex<HashSet<(&'static str, &'static str)>>);
 
 impl Clone for ReportedDomMembers {
     fn clone(&self) -> Self {
@@ -146,6 +147,36 @@ impl Clone for ReportedDomMembers {
 }
 
 impl ScriptContext {
+    pub(crate) fn reflected_url(
+        &self,
+        attribute: &'static str,
+        raw: &str,
+    ) -> Result<Option<crate::url_api::ParsedUrl>, LumenError> {
+        crate::url_api::reflected_url(
+            raw,
+            self.location_href(),
+            self.limits().max_url_bytes,
+            |reason| {
+                let first = self
+                    .reported_dom_members
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert((attribute, reason));
+                if first {
+                    report_error(&LumenError::new(
+                        ErrorTier::Low,
+                        Subsystem::Script,
+                        "DOM_URL_FALLBACK",
+                        format!(
+                            "reading {attribute} used the attribute fallback ({reason}) {}",
+                            self.describe_origin()
+                        ),
+                    ));
+                }
+            },
+        )
+    }
     /// Logs, once per member, that a script read a standard element member Lumen lacks.
     pub(super) fn note_unsupported_element_member(
         &self,
@@ -190,7 +221,7 @@ impl ScriptContext {
                 .0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            reported.insert(name)
+            reported.insert((name, "unsupported member"))
         };
         if first_time {
             report_error(&LumenError::new(
@@ -231,6 +262,44 @@ mod tests {
             .filter(|line| line.contains("SCRIPT_UNSUPPORTED_DOM_MEMBER"))
             .map(str::to_string)
             .collect()
+    }
+
+    #[test]
+    fn url_attribute_fallbacks_are_private_and_distinct_from_constructor_errors() {
+        let logs = ScopedThreadLogDir::new_temp("reflected_urls");
+        let mut limits = ResourceLimits::strict_for_tests();
+        limits.max_url_bytes = 64;
+        let mut doc = page(limits);
+        let mut ctx = ScriptContext::new(limits);
+        let value = ctx
+            .eval_script(
+                &mut doc,
+                r#"
+            var a=document.createElement('a'), img=document.createElement('img');
+            a.setAttribute('href','javascript:privateMarker()');
+            img.setAttribute('src','https://');
+            a.href === a.getAttribute('href') && a.protocol === '' &&
+            a.host === '' && img.src === 'https://' && !URL.canParse(a.href)
+        "#,
+            )
+            .unwrap();
+        assert_eq!(value, ScriptValue::Bool(true));
+        let low = std::fs::read_to_string(logs.path().join("low.jsonl")).unwrap();
+        assert_eq!(low.matches("DOM_URL_FALLBACK").count(), 2);
+        assert!(!low.contains("privateMarker"));
+        assert!(!logs.path().join("medium.jsonl").exists());
+        assert_eq!(
+            ctx.eval_script(&mut doc, "new URL(a.href)")
+                .unwrap_err()
+                .code,
+            "INVALID_URL"
+        );
+        assert_eq!(
+            ctx.eval_script(&mut doc, "img.setAttribute('src','x'.repeat(65));img.src")
+                .unwrap_err()
+                .code,
+            "URL_BYTES"
+        );
     }
 
     #[test]

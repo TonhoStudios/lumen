@@ -150,6 +150,20 @@ O carregador coleta a primeira imagem de fundo indicada por URL e uma máscara d
 
 Imagens ausentes geram `BACKGROUND_IMAGE_MISSING` ou `MASK_IMAGE_MISSING` com severidade baixa. Buffers de pixels inválidos geram `BACKGROUND_IMAGE_INVALID` ou `MASK_IMAGE_INVALID` com severidade média. Se a imagem de fundo falhar, o preenchimento permanece visível. Se a máscara falhar, o preenchimento fica transparente. O motor rasteriza apenas a parte visível de cada camada. Quando a soma dos buffers de pixels excederia `max_ipc_frame_bytes`, o motor ignora a camada excedente e registra `CSS_TILE_BYTES` uma vez por lista de exibição com severidade média.
 
+Antes do layout, a página verifica de novo as fontes de imagens e as URLs calculadas de fundos e máscaras. Novas solicitações compartilham os limites de imagens e sub-recursos do documento original. A entrada do histórico mantém as imagens decodificadas e um registro das fontes já tentadas para evitar que uma falha se repita a cada quadro. Uma resposta HTTP 204 consome uma solicitação e não envia imagem ao decodificador.
+
+Apenas páginas carregadas pela rede podem buscar novas imagens pela rede. HTML em memória e WebViews incorporadas podem usar imagens fornecidas e decodificar dados embutidos sem abrir acesso à rede ou ao sistema de arquivos. Um endereço HTTP fornecido como metadado da WebView não concede permissão para baixar imagens.
+
+O motor converte as dimensões do SVG em pixels CSS antes de verificar os limites de imagem. Quando apenas uma dimensão é especificada, um `viewBox` válido fornece a proporção.
+
+Quando um script lê uma URL do DOM que não pode ser resolvida, `DOM_URL_FALLBACK` registra o atributo e o motivo uma vez por combinação em cada contexto de script, com baixa severidade. O atributo original continua disponível ao script e seu conteúdo fica fora do log. As verificações do construtor de URL e da rede permanecem inalteradas.
+
+Para chamadas em `null` ou `undefined`, métodos ausentes de arrays tipados e reduções inválidas, um `try` síncrono com `catch` envolvendo a chamada gera um registro `SCRIPT_TYPE_IN_TRY` de baixa severidade. O script ainda recebe um `TypeError`. Um bloco `finally` sozinho mantém o registro original `SCRIPT_TYPE_ERROR` com severidade média.
+
+As decorações de texto com traços contínuos usam até três retângulos por trecho visível de texto, cada um contabilizado em `max_display_items`. O elemento que inicia a linha determina sua espessura e posição. As porcentagens usam o tamanho da fonte desse elemento. A espessura é arredondada para pelo menos um pixel, e `from-font` usa o cálculo automático por enquanto. A propriedade herdada `text-underline-offset` aceita distâncias negativas e move apenas o sublinhado.
+
+Espessuras e deslocamentos inválidos, combinações inválidas na propriedade abreviada e estilos de linha sem suporte preservam as declarações anteriores. O aviso de baixa severidade `CSS_TEXT_DECORATION_UNSUPPORTED` identifica a propriedade e omite o valor fornecido.
+
 ### Níveis de Severidade e Arquivos
 
 | `ErrorTier` | Arquivo de Log | Falhas Esperadas |

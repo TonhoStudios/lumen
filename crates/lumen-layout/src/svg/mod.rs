@@ -21,6 +21,11 @@ use lumen_limits::{BudgetCounter, LimitKind, LimitViolation, ResourceLimits};
 use crate::tree::parse_svg_viewbox;
 use geometry::{length, parse_transform, Affine, Numbers, Point};
 use path::{ellipse, rectangle, Outline};
+
+/// Intrinsic sizes have no containing block for resolving percentages.
+pub(crate) fn intrinsic_length(value: &str) -> Option<f32> {
+    length(value, 0.0).filter(|px| *px > 0.0)
+}
 use raster::{add_to_mask, Canvas, FillRule, Gradient, GradientShape, Mask, Rgba, Shader, Spread};
 use style::{local_url, parse_opacity, rgba, Paint, ShapeStyle, Styles};
 

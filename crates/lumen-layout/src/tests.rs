@@ -108,6 +108,174 @@ fn grid_tracks<const N: usize>(sizes: [GridTrackSize; N]) -> Vec<lumen_css::Grid
 }
 
 #[test]
+fn text_decoration_cascade_keeps_ancestor_colors_and_rejects_invalid_shorthand() {
+    let logs = ScopedThreadLogDir::new_temp("decoration_cascade");
+    let limits = ResourceLimits::strict_for_tests();
+    let mut b = TestBuilder::new(limits);
+    let root = b.root();
+    let link = b.elem_attrs(root, "a", &[("href", "/")], block_style());
+    let u = b.elem(root, "u", block_style());
+    let span = b.elem(u, "span", block_style());
+    let atomic = b.elem(u, "i", block_style());
+    let del = b.elem(root, "del", block_style());
+    let ua = lumen_css::compute_styles(&b.doc, &[], &limits).unwrap();
+    assert_eq!(ua[link.0 as usize].decoration_lines, [true, false, false]);
+    assert_eq!(ua[del.0 as usize].decoration_lines, [false, false, true]);
+    let css = lumen_css::parse_stylesheet(
+        "
+        a {text-decoration:none}
+        u {text-decoration: solid underline overline red; text-decoration: none underline blue}
+        span {text-decoration: none; color: blue}
+        i {display:inline-block; text-decoration-line:line-through; text-decoration-color:blue}
+    ",
+        &limits,
+    )
+    .unwrap();
+    let styles = lumen_css::compute_styles(&b.doc, &[css], &limits).unwrap();
+    assert_eq!(styles[link.0 as usize].decorations, [None; 3]);
+    let red = Some(lumen_css::ColorRgba {
+        r: 255,
+        g: 0,
+        b: 0,
+        a: 255,
+    });
+    assert_eq!(
+        styles[span.0 as usize]
+            .decorations
+            .map(|d| d.map(|line| line.color)),
+        [red, red, None]
+    );
+    let blue = Some(lumen_css::ColorRgba {
+        r: 0,
+        g: 0,
+        b: 255,
+        a: 255,
+    });
+    assert_eq!(
+        styles[atomic.0 as usize]
+            .decorations
+            .map(|d| d.map(|line| line.color)),
+        [None, None, blue]
+    );
+    assert!(fs::read_to_string(logs.path().join("low.jsonl"))
+        .unwrap()
+        .contains("CSS_TEXT_DECORATION_UNSUPPORTED"));
+}
+
+#[test]
+fn decoration_metrics_follow_the_origin_and_offset_inherits_separately() {
+    let logs = ScopedThreadLogDir::new_temp("decoration_metrics");
+    let limits = ResourceLimits::strict_for_tests();
+    let mut b = TestBuilder::new(limits);
+    let root = b.root();
+    let div = b.elem(root, "div", block_style());
+    let span = b.elem(div, "span", block_style());
+    let other = b.elem(div, "i", block_style());
+    let reset = b.elem(div, "b", block_style());
+    let css = lumen_css::parse_stylesheet(
+        "
+        div {font-size:20px; text-underline-offset: 20%;
+             text-decoration: red 0.15em underline;
+             text-decoration: 2px overline 1px; text-decoration-thickness:-2px}
+        span {font-size:40px; text-decoration:line-through 10%}
+        i {display:inline-block; font-size:30px; text-decoration:underline;
+           text-decoration-thickness:calc(1px + 10%); text-underline-offset:unset}
+        b {display:inline-block; font-size:16px; text-decoration-thickness:5px;
+           text-decoration: underline; text-underline-offset: -2px}
+    ",
+        &limits,
+    )
+    .unwrap();
+    let styles = lumen_css::compute_styles(&b.doc, &[css], &limits).unwrap();
+    let lines = |id: NodeId| styles[id.0 as usize].decorations;
+    let origin = lines(div)[0].unwrap();
+    assert_eq!((origin.thickness, origin.offset), (3.0, 4.0));
+    assert_eq!(lines(span)[0], Some(origin));
+    assert!(lines(span)[1].is_none());
+    assert_eq!(lines(span)[2].unwrap().thickness, 4.0);
+    let inherited = lines(other)[0].unwrap();
+    assert_eq!((inherited.thickness, inherited.offset), (4.0, 6.0));
+    let default_size = lines(reset)[0].unwrap();
+    assert_eq!((default_size.thickness, default_size.offset), (1.0, -2.0));
+    let low = fs::read_to_string(logs.path().join("low.jsonl")).unwrap();
+    assert!(low.contains("invalid or unsupported value for text-decoration-thickness"));
+    assert!(!low.contains("-2px"));
+}
+
+#[test]
+fn underline_offset_moves_only_the_underline_in_the_display_list() {
+    let _logs = ScopedThreadLogDir::new_temp("decoration_offset");
+    let limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+    let mut b = TestBuilder::new(limits);
+    let root = b.root();
+    let div = b.elem(root, "div", block_style());
+    b.text(div, "Test");
+    let render = |offset: &str| {
+        let css = lumen_css::parse_stylesheet(&format!("div {{font-size:20px; text-decoration:underline line-through overline red; text-decoration-thickness:3px; text-underline-offset:{offset}}}"),&limits).unwrap();
+        let styles = lumen_css::compute_styles(&b.doc, &[css], &limits).unwrap();
+        let (_, dl) =
+            layout_and_build_display_list(&b.doc, &styles, &font, 200, 100, &limits).unwrap();
+        dl.items
+            .into_iter()
+            .filter_map(|it| match it {
+                DisplayItem::FillRect { rect, color, .. }
+                    if color == Color::rgba(255, 0, 0, 255) =>
+                {
+                    Some(rect)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let above = render("-2px");
+    let below = render("0.2em");
+    assert_eq!(above.len(), 3);
+    assert_eq!(above[1..], below[1..]);
+    assert!(below.iter().all(|rect| rect.height == 3.0));
+    assert_eq!(below[0].y - above[0].y, 6.0);
+}
+
+#[test]
+fn text_decoration_wraps_with_glyphs_and_respects_display_budget() {
+    let _logs = ScopedThreadLogDir::new_temp("decoration_wrap");
+    let mut limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+    let mut b = TestBuilder::new(limits);
+    let root = b.root();
+    let div = b.elem(root, "div", block_style());
+    b.text(div, "word word");
+    let css = lumen_css::parse_stylesheet(
+        "div {font-size:16px; text-decoration:underline overline line-through red}",
+        &limits,
+    )
+    .unwrap();
+    let styles = lumen_css::compute_styles(&b.doc, &[css], &limits).unwrap();
+    let width = font.measure_text("word", 16.0);
+    let render = |limits: &ResourceLimits| {
+        layout_and_build_display_list(&b.doc, &styles, &font, width.ceil() as u32 + 1, 200, limits)
+    };
+    let (_, dl) = render(&limits).unwrap();
+    let lines: Vec<_> = dl
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            DisplayItem::FillRect { rect, color, .. } if *color == Color::rgba(255, 0, 0, 255) => {
+                Some(rect)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lines.len(), 6);
+    assert!(lines
+        .iter()
+        .all(|r| approx_eq(r.width, width) && r.height == 1.0));
+    assert!(lines[1].y < lines[2].y && lines[2].y < lines[0].y && lines[0].y < lines[3].y);
+    limits.max_display_items = dl.items.len() - 1;
+    assert_eq!(render(&limits).unwrap_err().tier, ErrorTier::Medium);
+}
+
+#[test]
 fn ignores_non_visual_elements_comments_and_display_none() {
     let limits = ResourceLimits::strict_for_tests();
     let font = Font::builtin_test_font();

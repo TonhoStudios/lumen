@@ -2,12 +2,17 @@
 
 ## Novas funcionalidades
 
+- As páginas podem definir a espessura das linhas com `text-decoration-thickness` ou `text-decoration` e reposicionar o sublinhado com `text-underline-offset`. O sublinhado mantém o alinhamento quando o tamanho da fonte muda dentro de um link.
+- O CSS agora permite sublinhar, riscar e traçar linhas acima do texto com traços contínuos e cores personalizadas. Links, `<u>`, `<ins>`, `<s>`, `<strike>` e `<del>` têm decorações padrão que os estilos da página podem alterar.
 - Fundos CSS podem exibir uma imagem indicada por URL. O portal da Wikipédia agora mostra a marca e os ícones dos projetos, e a IANA exibe seu logotipo.
 - Fundos de cor sólida aceitam uma máscara de transparência CSS com imagem externa ou embutida. Os ícones de menu, pesquisa e opções da Wikipédia agora aparecem com o formato correto.
 - O índice de mudanças destaca a última versão publicada e as versões em desenvolvimento, com links para os dois idiomas em ordem decrescente de versão.
 
 ## Melhorias
 
+- Quando a leitura de `href` ou `src` exige um valor alternativo, o log registra um único aviso de baixa severidade por atributo e motivo em cada contexto de script.
+- Os logs de script identificam chamadas em `null` ou `undefined` e métodos ausentes de arrays tipados dentro de um `try` síncrono com `catch`.
+- As páginas carregam imagens, fundos CSS e máscaras adicionados por scripts ou ativados ao redimensionar a janela. A marca da busca agora aparece na página inicial da IANA.
 - Imagens de fundo e máscaras de transparência respeitam tamanho, posição e repetição por eixo. A repetição mantém o alinhamento durante a rolagem, e o motor aloca apenas os pixels visíveis.
 - O diagnóstico de imagens CSS ausentes agora informa o tipo de origem, as dimensões e a posição da caixa sem expor a URL ou os dados da imagem.
 - O carregador de imagens decodifica imagens `data:` em memória e identifica dados inválidos ou grandes demais sem registrar seu conteúdo.
@@ -16,6 +21,9 @@
 
 ## Correções
 
+- Os métodos JavaScript `reduce` e `reduceRight` agora observam alterações nos próximos elementos e funcionam quando emprestados a arrays tipados e objetos semelhantes a arrays. Callbacks inválidos e reduções vazias sem valor inicial lançam `TypeError`.
+- As dimensões de SVG aceitam valores fracionários e unidades como pontos. A ilustração do rodapé do FreeBSD agora cabe nos limites de imagem mesmo com coordenadas de desenho de milhares de unidades.
+- Respostas HTTP 204 a solicitações de imagens deixam de gerar erro de formato.
 - Scripts que verificam métodos de elementos em nós de texto ou comentário deixam de gerar avisos falsos sobre recursos do DOM sem suporte.
 - Sombras desfocadas em páginas altas continuam visíveis quando a sombra inteira ultrapassa o limite de tamanho de imagem. O Lumen aloca pixels para a região visível e mantém o desfoque alinhado durante a rolagem.
 - A renderização em tela respeita o atributo `media` das folhas de estilo externas e internas. No site do GNU, as regras de impressão deixaram de esconder a navegação e inserir texto ao lado dos links.

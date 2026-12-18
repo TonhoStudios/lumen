@@ -987,6 +987,7 @@ mod primitive_methods;
 mod promises;
 mod property_ops;
 mod prototypes;
+mod reduce;
 mod regexp;
 mod scripts;
 mod setup;

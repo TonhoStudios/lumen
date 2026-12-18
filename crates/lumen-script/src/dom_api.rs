@@ -917,11 +917,10 @@ pub(crate) fn get_element_property(
             let Some(raw) = doc.get_attribute(node_id, "src") else {
                 return Ok(ScriptValue::String(String::new()));
             };
-            match resolve_url(raw, None, ctx.location_href(), ctx.limits().max_url_bytes) {
-                Ok(url) => Ok(ScriptValue::String(url.href)),
-                Err(err) if err.code == "INVALID_URL" => Ok(ScriptValue::String(raw.to_owned())),
-                Err(err) => Err(err),
-            }
+            let url = ctx.reflected_url("src", raw)?;
+            Ok(ScriptValue::String(
+                url.map_or_else(|| raw.to_owned(), |url| url.href),
+            ))
         }
         "href" | "hostname" | "origin" | "protocol" | "host" | "port" | "pathname" | "search"
         | "hash"
@@ -930,17 +929,12 @@ pub(crate) fn get_element_property(
             let Some(raw) = doc.get_attribute(node_id, "href") else {
                 return Ok(ScriptValue::String(String::new()));
             };
-            let url = match resolve_url(raw, None, ctx.location_href(), ctx.limits().max_url_bytes)
-            {
-                Ok(url) => url,
-                Err(e) if e.code == "INVALID_URL" => {
-                    return Ok(ScriptValue::String(if prop == "href" {
-                        raw.to_owned()
-                    } else {
-                        String::new()
-                    }))
-                }
-                Err(e) => return Err(e),
+            let Some(url) = ctx.reflected_url("href", raw)? else {
+                return Ok(ScriptValue::String(if prop == "href" {
+                    raw.to_owned()
+                } else {
+                    String::new()
+                }));
             };
             Ok(ScriptValue::String(url.component(prop).unwrap_or(url.href)))
         }

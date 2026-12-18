@@ -101,6 +101,14 @@ a {
     display: inline;
 }
 
+u, ins, a:link {
+    text-decoration-line: underline;
+}
+
+s, strike, del {
+    text-decoration-line: line-through;
+}
+
 a:link {
     color: #0066cc;
 }

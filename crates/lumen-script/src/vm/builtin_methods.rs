@@ -100,16 +100,10 @@ impl ScriptContext {
             ScriptValue::Number(n) => self.number_method(n, method, args),
             ScriptValue::Bool(b) => self.bool_method(b, method),
             ScriptValue::BigInt(value) => self.bigint_method(value, method, &args),
-            other => Err(EvalAbort::Lumen(record(
-                ErrorTier::Medium,
-                Subsystem::Script,
-                "SCRIPT_TYPE_ERROR",
-                format!(
-                    "cannot call method '{}' on non-object value ({}) {}",
-                    truncate_chars(method, 64),
-                    other.type_of(),
-                    self.describe_origin()
-                ),
+            other => Err(self.method_type_error(format!(
+                "cannot call method '{}' on non-object value ({})",
+                truncate_chars(method, 64),
+                other.type_of()
             ))),
         }
     }

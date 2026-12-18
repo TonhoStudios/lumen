@@ -67,6 +67,28 @@ impl NavigatorSession {
 
 use lumen_ipc::protocol::{ViewAsset, ViewDocument, ViewInfo};
 
+#[cfg(test)]
+#[test]
+fn embedded_document_address_does_not_enable_image_downloads() {
+    let _logs = lumen_error::ScopedThreadLogDir::new_temp("embedded_image_access");
+    let session = NavigatorSession::embedded_document(
+        ViewDocument {
+            html: "<img src='/not-provided.png'>".into(),
+            url: "https://example.invalid/".into(),
+            width: 80,
+            height: 40,
+            assets: Vec::new(),
+        },
+        ResourceLimits {
+            max_subresources_per_document: 0,
+            ..ResourceLimits::strict_for_tests()
+        },
+    )
+    .unwrap();
+    assert!(session.last_output().unwrap().warnings.is_empty());
+    assert!(session.images.is_empty());
+}
+
 impl NavigatorSession {
     pub(crate) fn embedded_document(
         doc: ViewDocument,
@@ -95,6 +117,7 @@ impl NavigatorSession {
             Some(url)
         };
         let mut page = LoadedPageAssets {
+            image_state: Default::default(),
             html: doc.html,
             label: doc.url,
             base_url,

@@ -34,7 +34,8 @@ use lumen_window::{CursorIcon, KeyCode, MouseButton, WindowBackend, WindowEvent}
 
 use crate::net_loader::{
     has_http_scheme, has_non_http_blocked_scheme, load_assets_for_parsed_url_with_cookies,
-    load_assets_from_local_path, resolve_safe_local_path, LoadedPageAssets,
+    load_assets_from_local_path, resolve_safe_local_path, FrameImages, ImageState,
+    LoadedPageAssets,
 };
 use crate::{
     collect_keyframes_by_name, location_href_for_url, origin_for_url,
@@ -73,6 +74,7 @@ struct HistoryEntry {
     external_scripts: HashMap<String, String>,
     images: HashMap<String, LayoutImage>,
     web_fonts: HashMap<String, Vec<u8>>,
+    image_state: ImageState,
     subresource_warnings: Vec<LumenError>,
     scroll: ViewportScroll,
     focused_node: Option<NodeId>,
@@ -115,6 +117,7 @@ pub struct NavigatorSession {
     images: HashMap<String, LayoutImage>,
     web_fonts: HashMap<String, Vec<u8>>,
     web_font_registry: Option<FontRegistry>,
+    image_state: ImageState,
     subresource_warnings: Vec<LumenError>,
     scroll: ViewportScroll,
     focused_node: Option<NodeId>,
@@ -173,6 +176,7 @@ impl NavigatorSession {
             images: HashMap::new(),
             web_fonts: HashMap::new(),
             web_font_registry: None,
+            image_state: Default::default(),
             subresource_warnings: Vec::new(),
             scroll: ViewportScroll::default(),
             focused_node: None,
@@ -246,6 +250,7 @@ impl NavigatorSession {
                 external_scripts: HashMap::new(),
                 images,
                 web_fonts: HashMap::new(),
+                image_state: Default::default(),
                 subresource_warnings: Vec::new(),
                 scroll: ViewportScroll::default(),
                 focused_node: None,
@@ -1269,6 +1274,7 @@ impl NavigatorSession {
                 external_scripts: HashMap::new(),
                 images,
                 web_fonts: HashMap::new(),
+                image_state: Default::default(),
                 subresource_warnings: Vec::new(),
                 scroll: ViewportScroll::default(),
                 focused_node: None,
@@ -1409,6 +1415,7 @@ impl NavigatorSession {
             external_scripts: self.external_scripts.clone(),
             images: self.images.clone(),
             web_fonts: self.web_fonts.clone(),
+            image_state: self.image_state.clone(),
             subresource_warnings: self.subresource_warnings.clone(),
             scroll: self.scroll,
             focused_node: self.focused_node,
@@ -1454,7 +1461,7 @@ impl NavigatorSession {
 
     fn render_entry(
         &mut self,
-        entry: HistoryEntry,
+        mut entry: HistoryEntry,
         include_png: bool,
     ) -> Result<&RenderOutput, LumenError> {
         let origin = self.document_origin(entry.base_url.as_ref());
@@ -1482,7 +1489,12 @@ impl NavigatorSession {
             &entry.html,
             &entry.external_stylesheets,
             &entry.external_scripts,
-            &entry.images,
+            FrameImages::Live {
+                images: &mut entry.images,
+                state: &mut entry.image_state,
+                cancel: &self.active_cancel,
+                next_id: &mut self.next_request_id,
+            },
             &entry.web_fonts,
             &entry.subresource_warnings,
             entry.scroll,
@@ -1572,6 +1584,7 @@ impl NavigatorSession {
         self.external_stylesheets = entry.external_stylesheets;
         self.external_scripts = entry.external_scripts;
         self.images = entry.images;
+        self.image_state = entry.image_state;
         self.web_fonts = entry.web_fonts;
         self.web_font_registry = Some(font_registry);
         self.subresource_warnings = entry.subresource_warnings;
@@ -1711,15 +1724,6 @@ impl NavigatorSession {
                     &self.last_computed_styles
                 };
 
-            let mut combined_warnings;
-            let warnings_slice: &[LumenError] = if css_warnings.is_empty() {
-                &self.document_warnings
-            } else {
-                combined_warnings = self.document_warnings.clone();
-                combined_warnings.extend(css_warnings.iter().cloned());
-                &combined_warnings
-            };
-
             let animated_styles = apply_active_animations(
                 doc,
                 base_styles,
@@ -1745,6 +1749,29 @@ impl NavigatorSession {
                 &css_state,
                 &self.options.limits,
             )?;
+            FrameImages::Live {
+                images: &mut self.images,
+                state: &mut self.image_state,
+                cancel: &self.active_cancel,
+                next_id: &mut self.next_request_id,
+            }
+            .refresh(
+                doc,
+                styles_slice,
+                &layout_state,
+                &self.options,
+                Some(&self.cookie_jar),
+                &mut self.document_warnings,
+            )?;
+            let mut combined_warnings;
+            let warnings_slice: &[LumenError] = if css_warnings.is_empty() {
+                &self.document_warnings
+            } else {
+                combined_warnings = self.document_warnings.clone();
+                combined_warnings.extend(css_warnings.iter().cloned());
+                &combined_warnings
+            };
+
             let fallback_registry;
             let font_registry = match self.web_font_registry.as_ref() {
                 Some(reg) => reg,
@@ -2568,6 +2595,7 @@ fn entry_from_assets(assets: LoadedPageAssets) -> HistoryEntry {
         external_scripts: assets.external_scripts,
         images: assets.images,
         web_fonts: assets.web_fonts,
+        image_state: assets.image_state,
         subresource_warnings: assets.subresource_warnings,
         scroll: ViewportScroll::default(),
         focused_node: None,

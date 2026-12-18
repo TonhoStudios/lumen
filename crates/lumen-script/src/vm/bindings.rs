@@ -46,28 +46,7 @@ impl ScriptContext {
     /// The `ReferenceError` of using a name that does not exist.
     pub(super) fn not_defined_error(&self, name: &str) -> EvalAbort {
         let message = format!("{name} is not defined {}", self.describe_origin());
-        // Keep the JavaScript exception unchanged. Only the diagnostic distinguishes a
-        // protected lookup from a failure outside a handler. Rethrows are logged separately.
-        if self.inside_try_catch {
-            let _ = record(
-                ErrorTier::Low,
-                Subsystem::Script,
-                "SCRIPT_REFERENCE_IN_TRY",
-                format!("{message} (inside try with catch)"),
-            );
-            return EvalAbort::Lumen(LumenError::new(
-                ErrorTier::Medium,
-                Subsystem::Script,
-                "SCRIPT_REFERENCE_ERROR",
-                message,
-            ));
-        }
-        EvalAbort::Lumen(record(
-            ErrorTier::Medium,
-            Subsystem::Script,
-            "SCRIPT_REFERENCE_ERROR",
-            message,
-        ))
+        self.guarded_error("SCRIPT_REFERENCE_ERROR", "SCRIPT_REFERENCE_IN_TRY", message)
     }
 
     /// Assigns to the nearest binding called `name`, or creates a global one. The new value is

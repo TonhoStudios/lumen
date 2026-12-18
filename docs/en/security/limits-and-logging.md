@@ -150,6 +150,20 @@ The loader collects the first URL background and a single alpha mask from comput
 
 Missing images produce `BACKGROUND_IMAGE_MISSING` or `MASK_IMAGE_MISSING` at low severity. Invalid pixel buffers produce `BACKGROUND_IMAGE_INVALID` or `MASK_IMAGE_INVALID` at medium severity. A failed background leaves the underlying fill visible. A failed mask leaves the fill transparent. Only the visible part of each layer is rasterized. When the combined pixel buffers would exceed `max_ipc_frame_bytes`, the renderer skips the excess layer and records `CSS_TILE_BYTES` once per display list at medium severity.
 
+Before layout, a live page checks image sources and computed background and mask URLs again. New requests share the original document's image and subresource limits. The history entry retains decoded images and a record of attempted sources so a failed request does not repeat on every frame. HTTP 204 consumes a request slot and supplies no image to the decoder.
+
+Only pages loaded through the network loader can fetch new network images. In-memory HTML and embedded WebViews can use supplied images and decode embedded data without opening network or filesystem access. An HTTP address supplied as WebView metadata grants no download permission.
+
+SVG dimensions are converted to CSS pixels before the image limits are checked. If only one dimension is specified, a valid `viewBox` supplies the aspect ratio.
+
+When a script reads a DOM URL that cannot be resolved, `DOM_URL_FALLBACK` records the attribute and reason once per pair in each script context at low severity. The original attribute stays available to the script and its contents stay out of the log. This fallback leaves URL constructor and network checks unchanged.
+
+For calls on nullish values, missing typed array methods and invalid reductions, a synchronous enclosing `try` with a `catch` handler produces a low-severity `SCRIPT_TYPE_IN_TRY` entry. The script still receives a `TypeError`. A `finally` block alone leaves the original `SCRIPT_TYPE_ERROR` at medium severity.
+
+Solid text decorations use up to three rectangles per visible text run, each counted against `max_display_items`. The element that starts a line determines its thickness and position. Percentages use its font size. Thickness rounds to at least one pixel, and `from-font` currently uses automatic sizing. The inherited `text-underline-offset` accepts negative distances and only moves the underline.
+
+Invalid thicknesses, offsets, shorthand combinations and unsupported line styles leave previous declarations in effect. The low-severity `CSS_TEXT_DECORATION_UNSUPPORTED` diagnostic identifies the property and omits the supplied value.
+
 ### Severity Tiers & Files
 
 | `ErrorTier` | Log File | Intended Failures |

@@ -801,6 +801,42 @@ fn dom_token_list_and_create_range_work_for_site_scripts() {
 }
 
 #[test]
+fn method_errors_keep_their_exception_and_report_the_active_handler() {
+    let logs = lumen_error::ScopedThreadLogDir::new_temp("method_probes");
+    let limits = ResourceLimits::strict_for_tests();
+    let mut ctx = ScriptContext::new(limits);
+    let mut doc = Document::new(limits);
+    let caught = ctx
+        .eval_script(
+            &mut doc,
+            r#"
+        var kinds = [];
+        function probe() { (new Uint8Array(2)).missingProbe(); }
+        try { probe(); } catch (e) { kinds.push(e.name); }
+        try { Array.prototype.reduce.call(null, function(){}); } catch (e) { kinds.push(e.name); }
+        try { var absent; absent.createPolicy(); } catch (e) { kinds.push(e.name); }
+        kinds.join();
+    "#,
+        )
+        .unwrap();
+    assert_eq!(caught, text("TypeError,TypeError,TypeError"));
+    let low = std::fs::read_to_string(logs.path().join("low.jsonl")).unwrap();
+    assert_eq!(low.matches("SCRIPT_TYPE_IN_TRY").count(), 3);
+    assert!(low.contains("reduce called on null"));
+    let err = ctx
+        .eval_script(&mut doc, "try { absent.outside(); } finally {}")
+        .unwrap_err();
+    assert_eq!(err.code, "SCRIPT_UNCAUGHT_THROW");
+    let err = ctx.eval_script(&mut doc, "absent.direct();").unwrap_err();
+    assert_eq!(err.code, "SCRIPT_TYPE_ERROR");
+    let medium = std::fs::read_to_string(logs.path().join("medium.jsonl")).unwrap();
+    assert!(medium.contains("outside"));
+    assert!(medium.contains("direct"));
+    assert!(!medium.contains("missingProbe"));
+    assert!(!medium.contains("createPolicy"));
+}
+
+#[test]
 fn reference_diagnostics_distinguish_protected_lookups() {
     let logs = lumen_error::ScopedThreadLogDir::new_temp("protected_lookup");
     let limits = ResourceLimits::strict_for_tests();

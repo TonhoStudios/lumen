@@ -111,6 +111,10 @@ enum PropertyId {
     FontWeight,
     FontStyle,
     TextAlign,
+    DecorationLines,
+    DecorationColor,
+    DecorationThickness,
+    UnderlineOffset,
     TextTransform,
     WhiteSpace,
     FlexDirection,
@@ -179,6 +183,7 @@ enum CascadedValue {
     /// Whether `appearance` is `none`.
     Appearance(bool),
     TextAlign(TextAlign),
+    DecorationLines([bool; 3]),
     TextTransform(TextTransform),
     WhiteSpace(WhiteSpace),
     FlexDirection(FlexDirection),
@@ -2583,6 +2588,7 @@ fn resolve_element_style(
         Some((_, ContentValue::Text(txt))) => Some(txt.clone()),
     };
 
+    decoration::resolve(&mut style, parent, cascade_winners, root_font_size);
     (style, lh_spec)
 }
 
@@ -2964,6 +2970,8 @@ const fn resolve_relative_weight(parent: u16, delta: i16) -> u16 {
         100
     }
 }
+
+mod decoration;
 
 fn apply_declaration(
     decl: &Declaration,
@@ -3466,6 +3474,13 @@ fn apply_declaration(
                 set_slot_winner(&mut cascade_winners.font_family, priority, family);
             }
         }
+        "text-decoration"
+        | "text-decoration-line"
+        | "text-decoration-color"
+        | "text-decoration-thickness"
+        | "text-underline-offset" => {
+            decoration::apply(prop, &lower, priority, cascade_winners);
+        }
         "text-align" => {
             let parsed = match lower.as_str() {
                 "left" | "start" => Some(TextAlign::Left),
@@ -3913,6 +3928,7 @@ fn is_inherited_property(prop: &str) -> bool {
             | "font-family"
             | "text-align"
             | "text-shadow"
+            | "text-underline-offset"
             | "visibility"
     ) || (svg_property(prop).is_some() && !prop.starts_with("stop-"))
 }
@@ -4151,6 +4167,17 @@ fn apply_keyword_to_property(
             };
             set_slot_winner(&mut cascade_winners.font_family, priority, family);
         }
+        "text-decoration" => {
+            set_winner(winners, PropertyId::DecorationLines, priority, kw);
+            set_winner(winners, PropertyId::DecorationColor, priority, kw);
+            set_winner(winners, PropertyId::DecorationThickness, priority, kw);
+        }
+        "text-decoration-thickness" => {
+            set_winner(winners, PropertyId::DecorationThickness, priority, kw)
+        }
+        "text-underline-offset" => set_winner(winners, PropertyId::UnderlineOffset, priority, kw),
+        "text-decoration-line" => set_winner(winners, PropertyId::DecorationLines, priority, kw),
+        "text-decoration-color" => set_winner(winners, PropertyId::DecorationColor, priority, kw),
         "text-align" => set_winner(winners, PropertyId::TextAlign, priority, kw),
         "text-transform" => set_winner(winners, PropertyId::TextTransform, priority, kw),
         "white-space" | "white-space-collapse" | "text-wrap-mode" => {

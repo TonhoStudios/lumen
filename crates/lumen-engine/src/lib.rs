@@ -147,17 +147,7 @@ pub struct RenderOutput {
 /// Renders an HTML5 document into a deterministic RGBA8 framebuffer and PNG byte stream
 /// using Lumen's bounded in-process host/content IPC pipeline.
 pub fn render_html_to_png(html: &str, options: &RenderOptions) -> Result<RenderOutput, LumenError> {
-    let (images, warnings) = net_loader::embedded_images(html, options)?;
-    let (output, _) = render_document_pipeline(
-        html,
-        &HashMap::new(),
-        &images,
-        &warnings,
-        ViewportScroll::default(),
-        options,
-        true,
-    )?;
-    Ok(output)
+    net_loader::render_inline(html, options)
 }
 
 /// Renders an HTML5 document with pre-decoded `images` and `scroll` offset into a
@@ -921,7 +911,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage<B: PaintBackend>
         html,
         external_stylesheets,
         external_scripts,
-        images,
+        net_loader::FrameImages::Fixed(images),
         web_fonts,
         extra_warnings,
         scroll,
@@ -943,7 +933,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
     html: &str,
     external_stylesheets: &HashMap<String, String>,
     external_scripts: &HashMap<String, String>,
-    images: &HashMap<String, LayoutImage>,
+    mut images: net_loader::FrameImages<'_>,
     web_fonts: &HashMap<String, Vec<u8>>,
     extra_warnings: &[LumenError],
     scroll: ViewportScroll,
@@ -1004,7 +994,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
                 precompute_layout_rects_if_needed(
                     &mut html_out.document,
                     external_stylesheets,
-                    images,
+                    images.get(),
                     scroll,
                     css_state,
                     layout_state,
@@ -1030,7 +1020,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
                 effective_href,
                 origin,
                 local_storage,
-                cookie_jar,
+                cookie_jar.clone(),
                 http_cache,
                 &options.limits,
             );
@@ -1090,11 +1080,19 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
             let mut eff_layout_state = layout_state.clone();
             eff_layout_state.pseudo_styles = pseudo_styles;
 
+            images.refresh(
+                &html_out.document,
+                layout_styles,
+                &eff_layout_state,
+                options,
+                cookie_jar.as_ref(),
+                &mut warnings,
+            )?;
             let frame = layout_and_transfer_display_list_with_styles(
                 &html_out.document,
                 layout_styles,
                 &font_registry,
-                images,
+                images.get(),
                 warnings,
                 scroll,
                 &eff_layout_state,

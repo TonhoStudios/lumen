@@ -244,6 +244,15 @@ pub enum Dimension {
     },
 }
 
+/// A solid decoration with pixel metrics fixed by its originating element.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextDecoration {
+    pub color: ColorRgba,
+    pub thickness: f32,
+    /// Signed distance from the baseline to the top of this line.
+    pub offset: f32,
+}
+
 /// Sizing of a background or mask tile.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TileSize<T = Dimension> {
@@ -538,6 +547,14 @@ pub struct ComputedStyle {
     /// Inherited `font-style`: `true` for `italic` and `oblique`.
     pub font_italic: bool,
     pub text_align: TextAlign,
+    /// Local underline, overline and line-through flags, before propagation.
+    pub decoration_lines: [bool; 3],
+    /// None represents currentColor.
+    pub decoration_color: Option<ColorRgba>,
+    pub decoration_thickness: Dimension,
+    pub underline_offset: Dimension,
+    /// Lines propagated from decorating boxes, in decoration_lines order.
+    pub decorations: [Option<TextDecoration>; 3],
     /// Inherited `text-transform`.
     pub text_transform: TextTransform,
     /// Inherited `white-space`.
@@ -628,6 +645,11 @@ impl Default for ComputedStyle {
             font_weight: 400,
             font_italic: false,
             text_align: TextAlign::Left,
+            decoration_lines: [false; 3],
+            decoration_color: None,
+            decoration_thickness: Dimension::Auto,
+            underline_offset: Dimension::Auto,
+            decorations: [None; 3],
             text_transform: TextTransform::None,
             white_space: WhiteSpace::Normal,
             flex_direction: FlexDirection::Row,

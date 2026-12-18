@@ -50,6 +50,7 @@ struct SpanInfo {
     margin_left: f32,
     margin_right: f32,
     radii: BorderRadii,
+    decorations: [Option<lumen_css::TextDecoration>; 3],
     bg_color: Color,
     border_color: Color,
     opacity: f32,
@@ -461,6 +462,7 @@ pub(crate) fn layout_inline_nodes_commit(
 
         let commands = emit_line_commands(
             ctx,
+            container_style,
             line,
             line_x,
             cur_y,
@@ -824,6 +826,7 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
             margin_left: ml,
             margin_right: mr,
             radii: resolve_border_radii(style),
+            decorations: style.decorations,
             bg_color,
             border_color,
             opacity,
@@ -1303,6 +1306,8 @@ fn compute_line_baseline(
 }
 
 struct PendingTextRun {
+    decorations: [Option<lumen_css::TextDecoration>; 3],
+    width: f32,
     x: f32,
     baseline_y: f32,
     text: String,
@@ -1315,6 +1320,7 @@ struct PendingTextRun {
 #[allow(clippy::too_many_arguments)]
 fn emit_line_commands(
     ctx: &LayoutReadCtx<'_>,
+    container_style: &ComputedStyle,
     line: &PositionedLine,
     line_x: f32,
     line_top_y: f32,
@@ -1429,9 +1435,15 @@ fn emit_line_commands(
 
     // 2. Emit merged text runs and inline-blocks in left-to-right order.
     let mut pending_run: Option<PendingTextRun> = None;
+    let base_lines = container_style.decorations;
 
     for item in &line.items {
         let item_x = line_x + item.x_rel;
+        let decorations = item
+            .atom
+            .span_stack
+            .last()
+            .map_or(base_lines, |&i| spans[i].decorations);
         let item_opacity = effective_span_opacity(&item.atom.span_stack, spans);
         let (rel_dx, rel_dy) = effective_span_rel_offset(&item.atom.span_stack, spans);
 
@@ -1456,17 +1468,22 @@ fn emit_line_commands(
                 let can_merge = pending_run.as_ref().is_some_and(|run| {
                     (run.baseline_y - target_baseline).abs() < 1e-5
                         && (run.font_size - *font_size).abs() < 1e-5
+                        && run.decorations == decorations
+                        && (run.x + run.width - (item_x + rel_dx)).abs() < 0.01
                         && run.color == *color
                         && (run.opacity - item_opacity).abs() < 1e-5
                         && run.font == *font
                 });
                 if can_merge {
                     if let Some(run) = &mut pending_run {
+                        run.width += item.atom.width();
                         run.text.push_str(text);
                     }
                 } else {
                     flush_text_run(&mut pending_run, &mut commands);
                     pending_run = Some(PendingTextRun {
+                        decorations,
+                        width: item.atom.width(),
                         x: item_x + rel_dx,
                         baseline_y: target_baseline,
                         text: text.clone(),
@@ -1496,17 +1513,22 @@ fn emit_line_commands(
                 let can_merge = pending_run.as_ref().is_some_and(|run| {
                     (run.baseline_y - target_baseline).abs() < 1e-5
                         && (run.font_size - *font_size).abs() < 1e-5
+                        && run.decorations == decorations
+                        && (run.x + run.width - (item_x + rel_dx)).abs() < 0.01
                         && run.color == *color
                         && (run.opacity - item_opacity).abs() < 1e-5
                         && run.font == *font
                 });
                 if can_merge {
                     if let Some(run) = &mut pending_run {
+                        run.width += item.atom.width();
                         run.text.push(' ');
                     }
                 } else {
                     flush_text_run(&mut pending_run, &mut commands);
                     pending_run = Some(PendingTextRun {
+                        decorations,
+                        width: item.atom.width(),
                         x: item_x + rel_dx,
                         baseline_y: target_baseline,
                         text: " ".to_owned(),
@@ -1632,13 +1654,31 @@ fn flush_text_run(pending: &mut Option<PendingTextRun>, commands: &mut Vec<LineC
     let Some(run) = pending.take() else {
         return;
     };
-    if run.text.trim().is_empty() {
+    if run.text.trim().is_empty() && run.decorations == [None; 3] {
         return;
     }
     let needs_opacity = run.opacity < 1.0 - 1e-6;
     if needs_opacity {
         commands.push(LineCommand::PushOpacity(run.opacity));
     }
+    let line = |index: usize, commands: &mut Vec<LineCommand>| {
+        if let Some(decoration) = run.decorations[index]
+            .filter(|d| d.color.a > 0 && run.width > 0.0 && run.font_size > 0.0)
+        {
+            commands.push(LineCommand::FillRect {
+                rect: Rect::new(
+                    run.x,
+                    (run.baseline_y + decoration.offset).round(),
+                    run.width,
+                    decoration.thickness,
+                ),
+                color: to_display_color(decoration.color),
+                radii: BorderRadii::ZERO,
+            });
+        }
+    };
+    line(0, commands);
+    line(1, commands);
     commands.push(LineCommand::TextRun {
         x: run.x,
         baseline_y: run.baseline_y,
@@ -1647,6 +1687,7 @@ fn flush_text_run(pending: &mut Option<PendingTextRun>, commands: &mut Vec<LineC
         color: run.color,
         font: run.font,
     });
+    line(2, commands);
     if needs_opacity {
         commands.push(LineCommand::PopOpacity);
     }

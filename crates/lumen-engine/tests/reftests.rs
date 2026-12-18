@@ -587,7 +587,17 @@ fn reftest_14_scroll_links_and_hundred_navigations() {
     let scrolled = session
         .scroll_by(0.0, 500.0)
         .expect("scroll to bottom link");
-    assert_eq!(scrolled.framebuffer.pixel(40, 260), Some([0, 170, 68, 255]));
+    // The link underline scrolls with the text. Sample the green background
+    // beyond the label on the same row and immediately below the underline.
+    assert_eq!(
+        scrolled.framebuffer.pixel(40, 260),
+        Some([0, 102, 204, 255])
+    );
+    assert_eq!(
+        scrolled.framebuffer.pixel(200, 260),
+        Some([0, 170, 68, 255])
+    );
+    assert_eq!(scrolled.framebuffer.pixel(40, 264), Some([0, 170, 68, 255]));
 
     // Hit-test after scroll resolves bottom.html cleanly.
     let hit_bottom = session

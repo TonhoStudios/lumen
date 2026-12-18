@@ -388,43 +388,17 @@ impl ScriptContext {
                     _ => Ok((ScriptValue::Undefined, None)),
                 }
             }
-            "reduce" => {
-                let Some(&ScriptValue::Function(fn_id)) = args.first() else {
-                    return Ok((ScriptValue::Undefined, None));
-                };
-                let items = array.snapshot();
-                let (mut acc, start_idx) = if args.len() >= 2 {
-                    (args[1].clone(), 0usize)
-                } else if let Some((index, first)) = items
-                    .iter()
-                    .enumerate()
-                    .find(|(_, value)| !value.is_array_hole())
-                {
-                    (first.clone(), index + 1)
-                } else {
-                    return Ok((ScriptValue::Undefined, None));
-                };
-                for (idx, item) in items.into_iter().enumerate().skip(start_idx) {
-                    self.step_fuel(fuel)?;
-                    if item.is_array_hole() {
-                        continue;
-                    }
-                    acc = self.call_user_fn(
-                        doc,
-                        fn_id,
-                        vec![
-                            acc,
-                            item,
-                            ScriptValue::Number(idx as f64),
-                            ScriptValue::Array(array.clone()),
-                        ],
-                        fuel,
-                        call_depth,
-                        event_state.as_deref_mut(),
-                    )?;
-                }
-                Ok((acc, None))
-            }
+            "reduce" | "reduceRight" => self
+                .reduce_indexed(
+                    doc,
+                    method,
+                    ScriptValue::Array(array),
+                    &args,
+                    fuel,
+                    call_depth,
+                    event_state,
+                )
+                .map(|result| (result, None)),
             // `item` and `getNamedItem` of the collections Lumen hands out as arrays
             // (`childNodes`, `querySelectorAll`, `attributes`).
             "item" => Ok((
@@ -500,49 +474,6 @@ impl ScriptContext {
                     },
                     None,
                 ))
-            }
-            "reduceRight" => {
-                let Some(&ScriptValue::Function(fn_id)) = args.first() else {
-                    return Err(EvalAbort::Lumen(record(
-                        ErrorTier::Medium,
-                        Subsystem::Script,
-                        "SCRIPT_TYPE_ERROR",
-                        "Array.prototype.reduceRight expects a function",
-                    )));
-                };
-                let items = array.snapshot();
-                let mut indices = (0..items.len())
-                    .rev()
-                    .filter(|&i| !items[i].is_array_hole());
-                let mut acc = if args.len() >= 2 {
-                    args[1].clone()
-                } else if let Some(first) = indices.next() {
-                    items[first].clone()
-                } else {
-                    return Err(EvalAbort::Lumen(record(
-                        ErrorTier::Medium,
-                        Subsystem::Script,
-                        "SCRIPT_TYPE_ERROR",
-                        "reduceRight of empty array with no initial value",
-                    )));
-                };
-                for idx in indices {
-                    self.step_fuel(fuel)?;
-                    acc = self.call_user_fn(
-                        doc,
-                        fn_id,
-                        vec![
-                            acc,
-                            items[idx].clone(),
-                            ScriptValue::Number(idx as f64),
-                            ScriptValue::Array(array.clone()),
-                        ],
-                        fuel,
-                        call_depth,
-                        event_state.as_deref_mut(),
-                    )?;
-                }
-                Ok((acc, None))
             }
             "with" => {
                 let mut items: Vec<ScriptValue> = array

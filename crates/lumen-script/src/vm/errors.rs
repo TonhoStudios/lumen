@@ -192,6 +192,39 @@ pub(super) fn format_js_exception(ctx: &ScriptContext, val: &ScriptValue) -> Str
 }
 
 impl ScriptContext {
+    /// The presence of a synchronous catch handler only changes the diagnostic.
+    /// The original exception still reaches the script, and rethrows are reported separately.
+    pub(super) fn guarded_error(
+        &self,
+        code: &'static str,
+        protected_code: &'static str,
+        message: String,
+    ) -> EvalAbort {
+        if self.inside_try_catch {
+            let _ = record(
+                ErrorTier::Low,
+                Subsystem::Script,
+                protected_code,
+                format!("{message} (inside try with catch)"),
+            );
+            return EvalAbort::Lumen(LumenError::new(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                code,
+                message,
+            ));
+        }
+        EvalAbort::Lumen(record(ErrorTier::Medium, Subsystem::Script, code, message))
+    }
+
+    pub(super) fn method_type_error(&self, message: String) -> EvalAbort {
+        self.guarded_error(
+            "SCRIPT_TYPE_ERROR",
+            "SCRIPT_TYPE_IN_TRY",
+            format!("{message} {}", self.describe_origin()),
+        )
+    }
+
     /// Makes the error object scripts catch. `name` is an error constructor or the name of a
     /// `DOMException`.
     pub(super) fn error_value(

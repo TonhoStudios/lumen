@@ -426,6 +426,14 @@ impl ScriptContext {
         event_state: Option<&mut EventRuntimeState>,
     ) -> Result<(ScriptValue, Option<ScriptValue>), EvalAbort> {
         let receiver = match receiver {
+            Some(value)
+                if matches!(name, "reduce" | "reduceRight")
+                    && !matches!(value, ScriptValue::String(_)) =>
+            {
+                return self
+                    .reduce_indexed(doc, name, value, &args, fuel, call_depth, event_state)
+                    .map(|value| (value, None));
+            }
             Some(arr @ ScriptValue::Array(_)) => arr,
             Some(ScriptValue::String(s)) => {
                 let items: Vec<ScriptValue> = s
@@ -450,7 +458,10 @@ impl ScriptContext {
                     ErrorTier::Medium,
                     Subsystem::Script,
                     "SCRIPT_TYPE_ERROR",
-                    format!("Array method '{name}' requires an array receiver"),
+                    format!(
+                        "Array method '{name}' cannot use this receiver {}",
+                        self.describe_origin()
+                    ),
                 )));
             }
         };

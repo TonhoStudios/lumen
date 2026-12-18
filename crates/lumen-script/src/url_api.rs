@@ -141,6 +141,28 @@ pub(crate) fn resolve_url(
     ParsedUrl::new(url, max_url_bytes)
 }
 
+/// Reading a URL attribute is a non-throwing probe for invalid syntax.
+/// The caller retains the original value. Resource limits still fail closed.
+pub(crate) fn reflected_url(
+    raw: &str,
+    document: &str,
+    max: usize,
+    on_invalid: impl FnOnce(&'static str),
+) -> Result<Option<ParsedUrl>, LumenError> {
+    check_url_bytes_limit(raw.len(), max)?;
+    let base = Url::parse(document, None)
+        .ok()
+        .map(|url| ParsedUrl::new(url, max))
+        .transpose()?;
+    match parse_checked(raw, base.as_ref().map(|base| &base.url)) {
+        Ok(url) => ParsedUrl::new(url, max).map(Some),
+        Err(reason) => {
+            on_invalid(reason);
+            Ok(None)
+        }
+    }
+}
+
 enum ArgumentError {
     Invalid(&'static str, &'static str),
     Limit(LumenError),
