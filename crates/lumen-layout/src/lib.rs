@@ -114,6 +114,8 @@ pub struct LayoutTree {
     #[doc(hidden)]
     pub fixed_boxes: Vec<bool>,
     #[doc(hidden)]
+    pub skip_pointer_hit: Vec<bool>,
+    #[doc(hidden)]
     pub box_scroll_offsets: Vec<(f32, f32)>,
     #[doc(hidden)]
     pub parent_boxes: Vec<Option<usize>>,
@@ -140,6 +142,22 @@ impl LayoutTree {
         self.boxes.iter().find(|b| b.node_id == Some(node_id))
     }
 
+    fn pointer_candidates(&self) -> impl Iterator<Item = (usize, &LayoutBox, NodeId)> {
+        let order = &self.paint_order;
+        (0..self.boxes.len()).rev().filter_map(move |pos| {
+            let index = if order.len() == self.boxes.len() {
+                order[pos]
+            } else {
+                pos
+            };
+            if self.skip_pointer_hit.get(index).copied().unwrap_or(false) {
+                return None;
+            }
+            let layout_box = self.boxes.get(index)?;
+            Some((index, layout_box, layout_box.node_id?))
+        })
+    }
+
     /// Hit-tests `(page_x, page_y)` in page coordinates against laid-out boxes
     /// in reverse paint order, resolving any enclosing `<a href="...">` link.
     #[must_use]
@@ -147,20 +165,7 @@ impl LayoutTree {
         if !page_x.is_finite() || !page_y.is_finite() {
             return None;
         }
-        let use_paint_order = self.paint_order.len() == self.boxes.len();
-        let total = self.boxes.len();
-        for pos in (0..total).rev() {
-            let box_index = if use_paint_order {
-                self.paint_order[pos]
-            } else {
-                pos
-            };
-            let Some(lbox) = self.boxes.get(box_index) else {
-                continue;
-            };
-            let Some(node_id) = lbox.node_id else {
-                continue;
-            };
+        for (box_index, lbox, node_id) in self.pointer_candidates() {
             let r = lbox.geometry.border_rect;
             if r.width > 0.0
                 && r.height > 0.0
@@ -198,20 +203,7 @@ impl LayoutTree {
         }
         let sx = sanitize_finite(scroll.scroll_x);
         let sy = sanitize_finite(scroll.scroll_y);
-        let use_paint_order = self.paint_order.len() == self.boxes.len();
-        let total = self.boxes.len();
-        for pos in (0..total).rev() {
-            let box_index = if use_paint_order {
-                self.paint_order[pos]
-            } else {
-                pos
-            };
-            let Some(lbox) = self.boxes.get(box_index) else {
-                continue;
-            };
-            let Some(node_id) = lbox.node_id else {
-                continue;
-            };
+        for (box_index, lbox, node_id) in self.pointer_candidates() {
             let is_fixed = self.fixed_boxes.get(box_index).copied().unwrap_or(false);
             let (ox, oy) = self
                 .box_scroll_offsets
@@ -446,6 +438,18 @@ pub fn layout_with_state_and_fonts(
         limits,
     )?;
 
+    // Only skip the box itself. A descendant may opt back in, and its
+    // ancestors still participate in clipping and DOM event propagation.
+    let skip_pointer_hit = internal_tree
+        .boxes
+        .iter()
+        .map(|b| {
+            b.node_id.is_some_and(|id| {
+                let style = ctx.style_of(id);
+                !style.pointer_events || style.visibility != lumen_css::Visibility::Visible
+            })
+        })
+        .collect();
     let layout_tree = LayoutTree {
         boxes: internal_tree.boxes,
         root: internal_tree.root,
@@ -453,6 +457,7 @@ pub fn layout_with_state_and_fonts(
         content_height,
         paint_order,
         fixed_boxes,
+        skip_pointer_hit,
         box_scroll_offsets,
         parent_boxes,
         clip_boxes,

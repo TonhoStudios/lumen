@@ -2217,6 +2217,48 @@ fn viewport_scroll_translates_display_items_and_updates_culling_while_preserving
 }
 
 #[test]
+fn pointer_events_keep_ancestor_clipping_when_a_child_opts_in() {
+    let _logs = ScopedThreadLogDir::new_temp("pointer_clip");
+    let limits = ResourceLimits::strict_for_tests();
+    let mut b = TestBuilder::new(limits);
+    let root = b.root();
+    let under = b.elem(root, "div", block_style());
+    let cover = b.elem(root, "section", block_style());
+    let child = b.elem(cover, "a", block_style());
+    let css = lumen_css::parse_stylesheet(
+        "
+        div, section {position:absolute; left:0; top:0; width:100px; height:40px}
+        section {pointer-events:none; width:40px; overflow:hidden; z-index:2}
+        a {display:block; width:80px; height:20px; pointer-events:auto}
+    ",
+        &limits,
+    )
+    .unwrap();
+    let styles = lumen_css::compute_styles(&b.doc, &[css], &limits).unwrap();
+    let (tree, _) = layout_and_build_display_list(
+        &b.doc,
+        &styles,
+        &Font::builtin_test_font(),
+        120,
+        60,
+        &limits,
+    )
+    .unwrap();
+    for (x, y, target) in [
+        (10.0, 10.0, child),
+        (60.0, 10.0, under),
+        (10.0, 30.0, under),
+    ] {
+        let hit = tree.hit_test(&b.doc, x, y).unwrap();
+        assert_eq!(hit.node_id, target);
+        assert_eq!(
+            tree.hit_test_viewport(&b.doc, ViewportScroll::default(), x, y),
+            Some(hit)
+        );
+    }
+}
+
+#[test]
 fn hit_test_resolves_z_order_nested_link_elements_empty_href_and_multiline_links() {
     let limits = ResourceLimits::strict_for_tests();
     let font = Font::builtin_test_font();

@@ -2,6 +2,7 @@
 
 ## New features
 
+- CSS `pointer-events: none` lets clicks reach links and controls behind visible overlays. Descendants can opt back in with `auto`. Scripts can read the setting through `getComputedStyle()`.
 - Pages can set line thickness with `text-decoration-thickness` or the `text-decoration` shorthand and move underlines with `text-underline-offset`. A font size change inside a link keeps the original underline aligned.
 - CSS can underline, overline and strike through text with solid lines and custom colors. Links, `<u>`, `<ins>`, `<s>`, `<strike>` and `<del>` now have default decorations that page styles can override.
 - CSS backgrounds can display an image from a URL. The Wikipedia portal now shows its wordmark and project icons, and IANA displays its logo.
@@ -21,6 +22,7 @@
 
 ## Fixes
 
+- Hidden boxes no longer intercept pointer input or appear in `elementFromPoint()` and `elementsFromPoint()` results.
 - JavaScript `reduce` and `reduceRight` now observe changes to upcoming elements and work when borrowed by typed arrays and array-like objects. Invalid callbacks and empty reductions without an initial value throw `TypeError`.
 - SVG dimensions support fractional values and units such as points. The FreeBSD footer illustration now fits the image limits even though its drawing coordinates span thousands of units.
 - HTTP 204 responses to image requests no longer trigger a format error.

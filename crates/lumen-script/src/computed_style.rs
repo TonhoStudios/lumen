@@ -224,6 +224,10 @@ impl ComputedStyles {
                     .unwrap_or_else(|| "sans-serif".to_owned()),
             ),
             (
+                "pointer-events",
+                if style.pointer_events { "auto" } else { "none" }.to_owned(),
+            ),
+            (
                 "visibility",
                 match style.visibility {
                     Visibility::Visible => "visible",

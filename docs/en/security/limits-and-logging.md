@@ -164,6 +164,8 @@ Solid text decorations use up to three rectangles per visible text run, each cou
 
 Invalid thicknesses, offsets, shorthand combinations and unsupported line styles leave previous declarations in effect. The low-severity `CSS_TEXT_DECORATION_UNSUPPORTED` diagnostic identifies the property and omits the supplied value.
 
+Pointer hit testing tracks one flag per layout box, bounded by `max_layout_boxes`. The inherited CSS property `pointer-events` accepts `auto` and `none`. Unsupported values leave earlier declarations in effect and produce a low-severity `CSS_POINTER_EVENTS_UNSUPPORTED` entry without the supplied value. Skipping a box preserves ancestor clipping and event propagation for descendants that accept input.
+
 ### Severity Tiers & Files
 
 | `ErrorTier` | Log File | Intended Failures |

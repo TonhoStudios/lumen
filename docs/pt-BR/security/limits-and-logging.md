@@ -164,6 +164,8 @@ As decorações de texto com traços contínuos usam até três retângulos por 
 
 Espessuras e deslocamentos inválidos, combinações inválidas na propriedade abreviada e estilos de linha sem suporte preservam as declarações anteriores. O aviso de baixa severidade `CSS_TEXT_DECORATION_UNSUPPORTED` identifica a propriedade e omite o valor fornecido.
 
+Para identificar o alvo do ponteiro, o motor mantém um indicador por caixa de layout, respeitando `max_layout_boxes`. A propriedade CSS herdada `pointer-events` aceita `auto` e `none`. Valores sem suporte preservam as declarações anteriores e geram um registro de baixa severidade `CSS_POINTER_EVENTS_UNSUPPORTED` sem o valor fornecido. Ignorar uma caixa preserva o recorte dos ancestrais e a propagação de eventos dos descendentes que recebem cliques.
+
 ### Níveis de Severidade e Arquivos
 
 | `ErrorTier` | Arquivo de Log | Falhas Esperadas |

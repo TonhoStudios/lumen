@@ -755,7 +755,10 @@
       if (x < 0 || y < 0 || x > global.innerWidth || y > global.innerHeight) return [];
       var out = [], walk = function (node) {
         var rect = node.getBoundingClientRect();
-        if (x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom) out.unshift(node);
+        if (x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom) {
+          var style = getComputedStyle(node);
+          if (style.pointerEvents !== "none" && style.visibility === "visible") out.unshift(node);
+        }
         Array.from(node.children).forEach(walk);
       };
       walk(this.documentElement);

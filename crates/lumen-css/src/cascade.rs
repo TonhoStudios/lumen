@@ -146,6 +146,7 @@ enum PropertyId {
     ObjectFit,
     Appearance,
     Visibility,
+    PointerEvents,
     Float,
     Clear,
 }
@@ -164,6 +165,7 @@ enum CascadedValue {
     /// `inline-flex`, `inline-grid`, `inline-table`.
     InlineDisplay(Display),
     Visibility(Visibility),
+    PointerEvents(bool),
     Float(Float),
     Clear(Clear),
     BoxSizing(BoxSizing),
@@ -631,6 +633,8 @@ pub(crate) fn compute_styles_view_with_state<D: DomView>(
                     styles[idx].white_space = white_space;
                     styles[idx].text_shadow = text_shadow;
                     styles[idx].font_family = font_family;
+                    styles[idx].pointer_events = styles[p_idx].pointer_events;
+                    styles[idx].visibility = styles[p_idx].visibility;
                     lh_specs[idx] = lh_specs[p_idx];
                 }
             }
@@ -1001,6 +1005,8 @@ pub fn recompute_styles_for_state_change(
                     styles[idx].white_space = styles[p_idx].white_space;
                     styles[idx].text_shadow = styles[p_idx].text_shadow;
                     styles[idx].font_family = styles[p_idx].font_family.clone();
+                    styles[idx].pointer_events = styles[p_idx].pointer_events;
+                    styles[idx].visibility = styles[p_idx].visibility;
                     lh_specs[idx] = lh_specs[p_idx];
                 }
             }
@@ -2144,6 +2150,11 @@ fn resolve_element_style(
         _ => parent.white_space,
     };
 
+    style.pointer_events = match winners[PropertyId::PointerEvents as usize] {
+        Some((_, CascadedValue::Initial)) => default.pointer_events,
+        Some((_, CascadedValue::PointerEvents(v))) => v,
+        _ => parent.pointer_events,
+    };
     style.visibility = match winners[PropertyId::Visibility as usize] {
         Some((_, CascadedValue::Inherit)) => parent.visibility,
         Some((_, CascadedValue::Initial)) => default.visibility,
@@ -3066,6 +3077,27 @@ fn apply_declaration(
                 );
             }
         }
+        "pointer-events" => {
+            let enabled = match lower.as_str() {
+                "auto" => true,
+                "none" => false,
+                _ => {
+                    let _ = lumen_error::record(
+                        ErrorTier::Low,
+                        Subsystem::Css,
+                        "CSS_POINTER_EVENTS_UNSUPPORTED",
+                        "pointer-events supports auto and none",
+                    );
+                    return;
+                }
+            };
+            set_winner(
+                winners,
+                PropertyId::PointerEvents,
+                priority,
+                CascadedValue::PointerEvents(enabled),
+            );
+        }
         "visibility" => {
             let parsed = match lower.as_str() {
                 "visible" => Some(Visibility::Visible),
@@ -3930,6 +3962,7 @@ fn is_inherited_property(prop: &str) -> bool {
             | "text-shadow"
             | "text-underline-offset"
             | "visibility"
+            | "pointer-events"
     ) || (svg_property(prop).is_some() && !prop.starts_with("stop-"))
 }
 
@@ -3974,6 +4007,7 @@ fn apply_keyword_to_property(
     let winners = &mut cascade_winners.props;
     match prop {
         "display" => set_winner(winners, PropertyId::Display, priority, kw),
+        "pointer-events" => set_winner(winners, PropertyId::PointerEvents, priority, kw),
         "visibility" => set_winner(winners, PropertyId::Visibility, priority, kw),
         "float" => set_winner(winners, PropertyId::Float, priority, kw),
         "clear" => set_winner(winners, PropertyId::Clear, priority, kw),

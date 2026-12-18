@@ -513,6 +513,8 @@ pub struct ComputedStyle {
     /// Whether a `Flex`, `Grid` or `Table` box stands in a line of text (`inline-flex`).
     pub display_inline: bool,
     pub visibility: Visibility,
+    /// Inherited pointer targeting, true for auto and false for none.
+    pub pointer_events: bool,
     pub float: Float,
     pub clear: Clear,
     pub box_sizing: BoxSizing,
@@ -614,6 +616,7 @@ impl Default for ComputedStyle {
             display: Display::Inline,
             display_inline: false,
             visibility: Visibility::Visible,
+            pointer_events: true,
             float: Float::None,
             clear: Clear::None,
             box_sizing: BoxSizing::ContentBox,

@@ -2,6 +2,7 @@
 
 ## Novas funcionalidades
 
+- Com `pointer-events: none`, os cliques chegam aos links e controles atrás de camadas visíveis. Descendentes podem voltar a receber cliques com `auto`. Os scripts podem consultar o valor com `getComputedStyle()`.
 - As páginas podem definir a espessura das linhas com `text-decoration-thickness` ou `text-decoration` e reposicionar o sublinhado com `text-underline-offset`. O sublinhado mantém o alinhamento quando o tamanho da fonte muda dentro de um link.
 - O CSS agora permite sublinhar, riscar e traçar linhas acima do texto com traços contínuos e cores personalizadas. Links, `<u>`, `<ins>`, `<s>`, `<strike>` e `<del>` têm decorações padrão que os estilos da página podem alterar.
 - Fundos CSS podem exibir uma imagem indicada por URL. O portal da Wikipédia agora mostra a marca e os ícones dos projetos, e a IANA exibe seu logotipo.
@@ -21,6 +22,7 @@
 
 ## Correções
 
+- Caixas ocultas por `visibility` deixaram de interceptar o ponteiro e de aparecer nos resultados de `elementFromPoint()` e `elementsFromPoint()`.
 - Os métodos JavaScript `reduce` e `reduceRight` agora observam alterações nos próximos elementos e funcionam quando emprestados a arrays tipados e objetos semelhantes a arrays. Callbacks inválidos e reduções vazias sem valor inicial lançam `TypeError`.
 - As dimensões de SVG aceitam valores fracionários e unidades como pontos. A ilustração do rodapé do FreeBSD agora cabe nos limites de imagem mesmo com coordenadas de desenho de milhares de unidades.
 - Respostas HTTP 204 a solicitações de imagens deixam de gerar erro de formato.

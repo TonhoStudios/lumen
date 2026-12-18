@@ -740,6 +740,7 @@ pub fn is_known_property(name: &str) -> bool {
             name,
             "display"
                 | "visibility"
+                | "pointer-events"
                 | "float"
                 | "clear"
                 | "box-sizing"
