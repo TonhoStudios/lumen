@@ -22,7 +22,7 @@ impl ScriptContext {
         &mut self,
         doc: &mut Document,
     ) -> Result<usize, LumenError> {
-        let mut fuel = BudgetCounter::new(LimitKind::ScriptSteps, self.limits.max_script_steps);
+        let mut fuel = self.begin_step_budget();
         let mut micro_budget =
             BudgetCounter::new(LimitKind::Microtasks, self.limits.max_microtasks);
         self.drain_microtasks_and_observers(doc, &mut fuel, &mut micro_budget, None)

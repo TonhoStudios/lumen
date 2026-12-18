@@ -31,7 +31,7 @@ impl ScriptContext {
     ) -> Result<usize, LumenError> {
         self.poll_fetches()?;
         self.virtual_time_ms = self.virtual_time_ms.saturating_add(delta_ms);
-        let mut fuel = BudgetCounter::new(LimitKind::ScriptSteps, self.limits.max_script_steps);
+        let mut fuel = self.begin_step_budget();
         let mut micro_budget =
             BudgetCounter::new(LimitKind::Microtasks, self.limits.max_microtasks);
         let mut fired = 0usize;

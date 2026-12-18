@@ -242,6 +242,8 @@ impl ScriptContext {
             target, bound_args, ..
         }) = self.functions.get(target_id)
         {
+            let next_target = *target;
+            let bound = bound_args.clone();
             self.step_fuel(fuel)?;
             depth = depth.saturating_add(1);
             if let Err(violation) = check_limit(
@@ -256,8 +258,8 @@ impl ScriptContext {
                     format!("{violation} {}", self.describe_origin()),
                 )));
             }
-            prefixes.push(bound_args);
-            target_id = *target;
+            prefixes.push(bound);
+            target_id = next_target;
         }
         let fn_id = target_id;
         let call_depth = depth;
@@ -268,7 +270,6 @@ impl ScriptContext {
                 .into_iter()
                 .rev()
                 .flatten()
-                .cloned()
                 .chain(arg_vals)
                 .collect()
         };

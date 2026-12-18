@@ -863,6 +863,7 @@ impl ScriptContext {
             total_script_bytes: 0,
             heap_bytes_used: 0,
             heap_released: HeapReleaseSink::default(),
+            step_budget: step_budget::AdaptiveStepTracker::default(),
             dom_mutated: false,
             next_event_id: 1,
             next_timer_id: 1,

@@ -101,16 +101,23 @@ impl ScriptContext {
 
     fn run_prelude_program(&mut self, doc: &mut Document, program: &Program) -> Result<(), String> {
         let mut fuel = BudgetCounter::new(LimitKind::ScriptSteps, self.limits.max_script_steps);
+        self.step_budget.set_bypass(true);
+        let mut outcome = Ok(());
         for stmt in &program.statements {
             match self.exec_stmt(doc, stmt, &mut fuel, 0, None, false) {
                 Ok((ControlFlow::Throw(value), _)) => {
-                    return Err(uncaught_throw_error(self, &value).message);
+                    outcome = Err(uncaught_throw_error(self, &value).message);
+                    break;
                 }
-                Err(err) => return Err(err.message),
+                Err(err) => {
+                    outcome = Err(err.message);
+                    break;
+                }
                 Ok(_) => {}
             }
         }
-        Ok(())
+        self.step_budget.set_bypass(false);
+        outcome
     }
 }
 

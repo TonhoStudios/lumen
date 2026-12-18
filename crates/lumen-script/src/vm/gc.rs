@@ -507,6 +507,7 @@ impl ScriptContext {
             prelude_bytes: _,
             gc: _,
             string_cache: _,
+            step_budget: _,
         } = self;
 
         marker.node(doc.root());

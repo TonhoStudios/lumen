@@ -10,7 +10,7 @@
 
 use lumen_dom::{Document, NodeId};
 use lumen_error::{record, report_error, ErrorTier, LumenError, Subsystem};
-use lumen_limits::{check_limit, BudgetCounter, LimitKind};
+use lumen_limits::{check_limit, LimitKind};
 
 use super::{
     construct_event, decode_fetch_data_url, ScriptContext, ScriptFetchKind, ScriptFetchRequest,
@@ -239,7 +239,7 @@ impl ScriptContext {
 
     /// Runs the element's `on<kind>` handler, then its `kind` listeners.
     fn fire_script_event(&mut self, doc: &mut Document, node: NodeId, kind: &str) {
-        let mut fuel = BudgetCounter::new(LimitKind::ScriptSteps, self.limits.max_script_steps);
+        let mut fuel = self.begin_step_budget();
         let event = match construct_event(self, &[ScriptValue::String(kind.to_string())], false) {
             Ok(event) => event,
             Err(err) => {

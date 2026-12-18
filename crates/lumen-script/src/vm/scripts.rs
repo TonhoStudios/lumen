@@ -176,7 +176,7 @@ impl ScriptContext {
         let tokens = tokenize(source, &self.limits)?;
         let program = parse_program(&tokens, &self.limits)?;
 
-        let mut fuel = BudgetCounter::new(LimitKind::ScriptSteps, self.limits.max_script_steps);
+        let mut fuel = self.begin_step_budget();
         let mut micro_budget =
             BudgetCounter::new(LimitKind::Microtasks, self.limits.max_microtasks);
         crate::ast::visit_var_names(&program.statements, |name| {

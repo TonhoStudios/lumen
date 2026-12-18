@@ -797,6 +797,7 @@ pub struct ScriptContext {
     heap_bytes_used: usize,
     /// Bytes handed back by lexical environments that nothing references any more.
     heap_released: HeapReleaseSink,
+    step_budget: step_budget::AdaptiveStepTracker,
     dom_mutated: bool,
     next_event_id: usize,
     next_timer_id: usize,
@@ -997,6 +998,11 @@ mod string_index;
 mod timers;
 mod urls;
 pub use gc::GcStats;
+mod step_budget;
+pub use step_budget::{
+    AdaptiveStepPolicy, AdaptiveStepStats, ResourceSample, SimulatedResourceReadings,
+    StepBudgetExtension, StepBudgetGrantReason, StepBudgetStopReason,
+};
 mod coroutines;
 mod import_map;
 mod inserted_scripts;

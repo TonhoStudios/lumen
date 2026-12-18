@@ -74,8 +74,16 @@ impl ScriptContext {
         target: NodeId,
         kind: MutationKind,
     ) -> Result<(), LumenError> {
-        if let MutationKind::ChildList { added_nodes, .. } = &kind {
-            self.note_inserted_scripts(doc, added_nodes);
+        match &kind {
+            MutationKind::ChildList { added_nodes, .. } => {
+                for &node in added_nodes {
+                    self.step_budget.record_distinct_node(node);
+                }
+                self.note_inserted_scripts(doc, added_nodes);
+            }
+            MutationKind::Attributes { .. } | MutationKind::CharacterData => {
+                self.step_budget.record_distinct_node(target);
+            }
         }
         if !self.custom_elements.is_empty() {
             match &kind {

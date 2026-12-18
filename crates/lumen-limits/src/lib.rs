@@ -739,6 +739,16 @@ impl BudgetCounter {
         self.limit
     }
 
+    /// Raises the ceiling to `new_limit` when it is greater than the current limit.
+    ///
+    /// Callers enforcing adaptive budgets remain responsible for clamping `new_limit`
+    /// to an absolute ceiling before calling this method.
+    pub fn extend_limit(&mut self, new_limit: usize) {
+        if new_limit > self.limit {
+            self.limit = new_limit;
+        }
+    }
+
     /// Returns the remaining units before the limit is reached.
     #[must_use]
     pub const fn remaining(&self) -> usize {

@@ -110,7 +110,7 @@ impl ScriptContext {
         }
         self.readiness.started = true;
         let mut errors = Vec::new();
-        let mut fuel = BudgetCounter::new(LimitKind::ScriptSteps, self.limits.max_script_steps);
+        let mut fuel = self.begin_step_budget();
         let mut micro = BudgetCounter::new(LimitKind::Microtasks, self.limits.max_microtasks);
         for (name, window, complete) in [
             ("readystatechange", false, false),

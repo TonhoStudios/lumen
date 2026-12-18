@@ -19,6 +19,7 @@
 - The image loader decodes embedded `data:` images in memory and reports malformed or oversized payloads without logging their contents.
 - Script diagnostics distinguish missing names inside a synchronous `try` with a `catch` handler from unprotected lookups. This identifies feature checks such as GitHub's probe for `process`.
 - Invalid `new URL()` arguments now identify the input or base and the calling script in the error log, even for caught exceptions.
+- `ScriptContext` now supports opt-in adaptive `SCRIPT_STEPS` execution budgets (disabled by default) with verifiable progress checks, shared per-document and per-execution caps, resource pressure gates, low-severity extension diagnostics (`SCRIPT_STEP_BUDGET_EXTENDED`), and stop reason codes on `SCRIPT_STEPS` errors.
 
 ## Fixes
 

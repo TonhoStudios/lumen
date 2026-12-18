@@ -19,6 +19,7 @@
 - O carregador de imagens decodifica imagens `data:` em memória e identifica dados inválidos ou grandes demais sem registrar seu conteúdo.
 - Os diagnósticos distinguem nomes ausentes dentro de um `try` síncrono com `catch` de consultas sem esse tratamento. Isso identifica verificações como a de `process` no GitHub.
 - Para argumentos inválidos de `new URL()`, o registro de erros identifica a entrada ou a base e o script que fez a chamada, mesmo quando ele captura a exceção.
+- `ScriptContext` agora oferece orçamento adaptativo opcional de passos de execução `SCRIPT_STEPS` (desativado por padrão), com verificação de progresso real, tetos absolutos por execução e compartilhados por documento, bloqueio por pressão de recursos, diagnóstico de baixa severidade (`SCRIPT_STEP_BUDGET_EXTENDED`) e código de motivo nos erros `SCRIPT_STEPS`.
 
 ## Correções
 
