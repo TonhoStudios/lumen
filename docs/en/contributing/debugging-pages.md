@@ -27,7 +27,8 @@ the final frame is taken.
 
 ## Finding slow scripts
 
-Scripts have a step budget (`max_script_steps`). When a page hits it, the warning names the
+Scripts have a step budget (`max_script_steps`) and, in the browsing profile, a time budget per
+task (`max_script_task_ms`, error `SCRIPT_TIME`). When a page hits either, the warning names the
 function that was running, for example *in the function whose body starts at byte 8867 of
 external script #34*. To see where the steps go overall, profile the page:
 

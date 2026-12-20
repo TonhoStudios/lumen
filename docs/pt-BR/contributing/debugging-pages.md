@@ -27,7 +27,9 @@ antes de capturar o quadro final.
 
 ## Encontrando scripts lentos
 
-Scripts têm um orçamento de passos (`max_script_steps`). Quando uma página o atinge, o aviso
+Scripts têm um orçamento de passos (`max_script_steps`) e, no perfil de navegação, um orçamento
+de tempo por tarefa (`max_script_task_ms`, erro `SCRIPT_TIME`). Quando uma página atinge qualquer
+um deles, o aviso
 indica a função que estava rodando, por exemplo *in the function whose body starts at byte 8867
 of external script #34*. Para ver para onde vão os passos no geral, faça o profiling da página:
 

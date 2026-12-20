@@ -620,6 +620,27 @@ mod tests {
         assert_eq!(err_loop.subsystem, Subsystem::Script);
         assert_eq!(err_loop.code, LimitKind::ScriptSteps.as_str());
 
+        // 1b. With a time limit, a loop that would outlast the step ceiling stops on time,
+        // and neither `catch` nor `finally` runs.
+        let mut timed = limits;
+        timed.max_script_steps = usize::MAX;
+        timed.max_script_task_ms = 50;
+        let mut ctx_timed = ScriptContext::new(timed);
+        let started = std::time::Instant::now();
+        let err_time = ctx_timed
+            .eval_script(
+                &mut doc,
+                "var ran = ''; try { while (true) {} } catch (e) { ran = 'catch'; } finally { ran += 'finally'; }",
+            )
+            .expect_err("an endless loop must stop on SCRIPT_TIME");
+        assert_eq!(err_time.code, LimitKind::ScriptTime.as_str());
+        assert_eq!(err_time.tier, ErrorTier::Medium);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        assert_eq!(
+            ctx_timed.eval_script(&mut doc, "ran").expect("read ran"),
+            ScriptValue::String("".into())
+        );
+
         // 2. Infinite recursion hits SCRIPT_CALL_DEPTH without stack overflow.
         let mut ctx_rec = ScriptContext::new(limits);
         let err_rec = ctx_rec

@@ -219,13 +219,14 @@ impl ScriptContext {
     }
 
     /// Initializes the per-execution step budget, respecting the shared document ceiling
-    /// when adaptive budgeting is enabled.
+    /// when adaptive budgeting is enabled, and the task's time limit when the profile has one.
     pub(super) fn begin_step_budget(&mut self) -> BudgetCounter {
         self.step_budget.begin_execution();
         let initial = self
             .step_budget
             .initial_execution_budget(self.limits.max_script_steps);
         BudgetCounter::new(LimitKind::ScriptSteps, initial)
+            .with_deadline(LimitKind::ScriptTime, self.limits.max_script_task_ms)
     }
 
     pub(super) fn step_fuel(&mut self, fuel: &mut BudgetCounter) -> Result<(), LumenError> {

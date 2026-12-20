@@ -4,6 +4,7 @@
 
 use std::error::Error;
 use std::fmt;
+use std::time::{Duration, Instant};
 
 /// Configurable hard resource limits enforced across parsing, layout,
 /// rasterization, and IPC boundaries.
@@ -101,6 +102,10 @@ pub struct ResourceLimits {
     pub max_script_bytes: usize,
     /// Maximum execution steps ("fuel") allowed per script evaluation or event dispatch.
     pub max_script_steps: usize,
+    /// Maximum wall-clock milliseconds one script task (an evaluation, a callback, an event
+    /// dispatch) may run, checked alongside `max_script_steps`. `0` disables the time limit,
+    /// which keeps a profile's results independent of the machine's speed.
+    pub max_script_task_ms: u64,
     /// Maximum AST/call stack recursion depth inside the scripting runtime.
     pub max_script_call_depth: usize,
     /// Maximum dynamic heap bytes (strings, arrays, objects) inside a scripting context.
@@ -210,6 +215,7 @@ impl Default for ResourceLimits {
             max_sandbox_memory_bytes: 48 * 1024 * 1024,
             max_script_bytes: 512 * 1024,
             max_script_steps: 50_000,
+            max_script_task_ms: 0,
             max_script_call_depth: 64,
             max_script_heap_bytes: 8 * 1024 * 1024,
             max_css_custom_properties: 256,
@@ -278,7 +284,13 @@ impl ResourceLimits {
             max_string_bytes: 16 * 1024 * 1024,
             // Component frameworks queue thousands of promise callbacks while a page starts.
             max_microtasks: 65_536,
-            max_script_steps: 20_000_000,
+            // Pages are bounded by time, as browsers bound them: a framework hydrating a large
+            // page runs hundreds of millions of steps in one task (BBC's React hydration is
+            // about 180 million), so a step count fit for a slow loop would stop real pages.
+            // Thirty seconds is about when browsers report a page as unresponsive. The step
+            // ceiling stays as a machine-independent backstop.
+            max_script_steps: 2_000_000_000,
+            max_script_task_ms: 30_000,
             // Component renderers recurse once per level of their tree, several calls a
             // level. Browsers allow about ten thousand frames; the engine runs scripts on a
             // large stack and stops earlier if a debug build's larger frames would outgrow it.
@@ -381,6 +393,7 @@ impl ResourceLimits {
             max_sandbox_memory_bytes: 16 * 1024 * 1024,
             max_script_bytes: 16 * 1024,
             max_script_steps: 4_096,
+            max_script_task_ms: 0,
             max_script_call_depth: 16,
             max_script_heap_bytes: 256 * 1024,
             max_css_custom_properties: 32,
@@ -541,6 +554,7 @@ pub enum LimitKind {
     SandboxMemoryBytes,
     ScriptBytes,
     ScriptSteps,
+    ScriptTime,
     ScriptCallDepth,
     ScriptHeapBytes,
     CssCustomProperties,
@@ -619,6 +633,7 @@ impl LimitKind {
             Self::SandboxMemoryBytes => "SANDBOX_MEMORY_BYTES",
             Self::ScriptBytes => "SCRIPT_BYTES",
             Self::ScriptSteps => "SCRIPT_STEPS",
+            Self::ScriptTime => "SCRIPT_TIME",
             Self::ScriptCallDepth => "SCRIPT_CALL_DEPTH",
             Self::ScriptHeapBytes => "SCRIPT_HEAP_BYTES",
             Self::CssCustomProperties => "CSS_CUSTOM_PROPERTIES",
@@ -695,12 +710,27 @@ pub const fn check_limit(
     }
 }
 
-/// Tracks incremental resource usage against a single configured ceiling.
+/// How many units a counter with a deadline consumes between two clock readings.
+const CLOCK_CHECK_INTERVAL: usize = 4_096;
+
+/// A wall-clock limit attached to a [`BudgetCounter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Deadline {
+    kind: LimitKind,
+    started: Instant,
+    limit_ms: u64,
+    /// The usage at which the clock is read next.
+    next_check: usize,
+}
+
+/// Tracks incremental resource usage against a single configured ceiling, and optionally
+/// against a wall-clock deadline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BudgetCounter {
     kind: LimitKind,
     limit: usize,
     used: usize,
+    deadline: Option<Deadline>,
 }
 
 impl BudgetCounter {
@@ -711,7 +741,24 @@ impl BudgetCounter {
             kind,
             limit,
             used: 0,
+            deadline: None,
         }
+    }
+
+    /// Also fails with `kind` once `limit_ms` milliseconds have passed since this call. The
+    /// clock is read every few thousand units, so the limit costs nothing per unit and is
+    /// noticed within a few thousand units of passing. `0` adds no deadline.
+    #[must_use]
+    pub fn with_deadline(mut self, kind: LimitKind, limit_ms: u64) -> Self {
+        if limit_ms > 0 {
+            self.deadline = Some(Deadline {
+                kind,
+                started: Instant::now(),
+                limit_ms,
+                next_check: self.used.saturating_add(CLOCK_CHECK_INTERVAL),
+            });
+        }
+        self
     }
 
     /// Attempts to consume `amount` units from the budget.
@@ -719,6 +766,20 @@ impl BudgetCounter {
         let next = self.used.saturating_add(amount);
         check_limit(self.kind, next, self.limit)?;
         self.used = next;
+        if let Some(deadline) = &mut self.deadline {
+            if next >= deadline.next_check {
+                deadline.next_check = next.saturating_add(CLOCK_CHECK_INTERVAL);
+                let elapsed = deadline.started.elapsed();
+                if elapsed > Duration::from_millis(deadline.limit_ms) {
+                    let to_usize = |ms: u128| usize::try_from(ms).unwrap_or(usize::MAX);
+                    return Err(LimitViolation {
+                        kind: deadline.kind,
+                        limit: to_usize(u128::from(deadline.limit_ms)),
+                        attempted: to_usize(elapsed.as_millis()),
+                    });
+                }
+            }
+        }
         Ok(())
     }
 
@@ -765,6 +826,54 @@ impl BudgetCounter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deadlines_stop_counters_by_time_without_reading_the_clock_every_unit() {
+        // A deadline that has already passed is noticed at the first clock reading.
+        let mut expired = BudgetCounter::new(LimitKind::ScriptSteps, usize::MAX)
+            .with_deadline(LimitKind::ScriptTime, 1);
+        std::thread::sleep(Duration::from_millis(5));
+        let mut failure = None;
+        for _ in 0..CLOCK_CHECK_INTERVAL * 2 {
+            if let Err(violation) = expired.step() {
+                failure = Some(violation);
+                break;
+            }
+        }
+        let violation = failure.expect("an expired deadline stops the counter");
+        assert_eq!(violation.kind, LimitKind::ScriptTime);
+        assert_eq!(violation.limit, 1);
+        assert!(violation.attempted >= 1);
+        assert_eq!(expired.used(), CLOCK_CHECK_INTERVAL);
+
+        // A generous deadline leaves the step ceiling in charge.
+        let mut generous = BudgetCounter::new(LimitKind::ScriptSteps, 10_000)
+            .with_deadline(LimitKind::ScriptTime, 60_000);
+        assert!(generous.consume(10_000).is_ok());
+        assert_eq!(
+            generous.step().map_err(|v| v.kind),
+            Err(LimitKind::ScriptSteps)
+        );
+
+        // `0` adds no deadline at all.
+        let mut untimed = BudgetCounter::new(LimitKind::ScriptSteps, usize::MAX)
+            .with_deadline(LimitKind::ScriptTime, 0);
+        assert_eq!(
+            untimed,
+            BudgetCounter::new(LimitKind::ScriptSteps, usize::MAX)
+        );
+        assert!(untimed.consume(CLOCK_CHECK_INTERVAL * 4).is_ok());
+    }
+
+    #[test]
+    fn only_the_browsing_profile_limits_scripts_by_time() {
+        assert_eq!(ResourceLimits::default().max_script_task_ms, 0);
+        assert_eq!(ResourceLimits::strict_for_tests().max_script_task_ms, 0);
+        let browsing = ResourceLimits::browsing();
+        assert_eq!(browsing.max_script_task_ms, 30_000);
+        assert!(browsing.max_script_steps >= 1_000_000_000);
+        assert_eq!(LimitKind::ScriptTime.as_str(), "SCRIPT_TIME");
+    }
 
     #[test]
     fn browsing_limits_cover_real_world_pages_and_stay_above_default() {
@@ -965,6 +1074,7 @@ mod tests {
             LimitKind::SandboxMemoryBytes,
             LimitKind::ScriptBytes,
             LimitKind::ScriptSteps,
+            LimitKind::ScriptTime,
             LimitKind::ScriptCallDepth,
             LimitKind::ScriptHeapBytes,
             LimitKind::CssCustomProperties,
