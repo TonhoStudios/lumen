@@ -1266,16 +1266,16 @@ impl ScriptContext {
     pub(crate) fn set_instance_field(
         &mut self,
         inst_id: usize,
-        prop: String,
+        prop: &str,
         val: ScriptValue,
     ) -> Result<(), LumenError> {
         self.alloc_heap(prop.len().saturating_add(estimate_value_bytes(&val)))?;
         let mut replaced = None;
         if let Some(inst) = self.instances.get_mut(inst_id) {
-            if let Some((_, slot)) = inst.fields.iter_mut().find(|(k, _)| k == &prop) {
+            if let Some((_, slot)) = inst.fields.iter_mut().find(|(k, _)| k == prop) {
                 replaced = Some(std::mem::replace(slot, val));
             } else {
-                inst.fields.push((prop.clone(), val));
+                inst.fields.push((prop.to_string(), val));
             }
         }
         if let Some(old) = replaced {

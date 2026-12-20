@@ -510,6 +510,8 @@ impl ScriptContext {
             step_budget: _,
             profiler: _,
             spare_scope_stacks: _,
+            spare_arg_lists: _,
+            spare_frames: _,
         } = self;
 
         marker.node(doc.root());

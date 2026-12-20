@@ -1,8 +1,9 @@
 //! The variables of one environment, by name, in the order they were declared.
 //!
 //! Most environments are a function frame or a block with a handful of names, looked up far
-//! more often than they are built. A short vector scanned in place beats a hash table there:
-//! building it is one allocation and no hashing, and the parser shares one string per distinct
+//! more often than they are built. A short list scanned in place beats a hash table there:
+//! its first [`INLINE`] bindings live inside the environment itself, so building a frame
+//! allocates nothing beyond the environment, and the parser shares one string per distinct
 //! name so most comparisons are a pointer check. Environments that grow past
 //! [`INDEX_THRESHOLD`] names (the global scope, large module scopes) add a hash index.
 
@@ -14,10 +15,82 @@ use crate::{JsStr, ScriptValue};
 /// How many bindings an environment holds before it indexes them by hash.
 const INDEX_THRESHOLD: usize = 16;
 
+/// How many bindings are stored inline, before any separate allocation.
+const INLINE: usize = 4;
+
+type Entry = (JsStr, ScriptValue);
+
+/// Bindings in declaration order: the first [`INLINE`] in place, the rest in `spill`.
+#[derive(Debug, Default)]
+struct Entries {
+    inline: [Option<Entry>; INLINE],
+    inline_len: usize,
+    spill: Vec<Entry>,
+}
+
+impl Entries {
+    fn len(&self) -> usize {
+        self.inline_len + self.spill.len()
+    }
+
+    fn get(&self, at: usize) -> Option<&Entry> {
+        if at < INLINE {
+            self.inline.get(at)?.as_ref()
+        } else {
+            self.spill.get(at - INLINE)
+        }
+    }
+
+    fn get_mut(&mut self, at: usize) -> Option<&mut Entry> {
+        if at < INLINE {
+            self.inline.get_mut(at)?.as_mut()
+        } else {
+            self.spill.get_mut(at - INLINE)
+        }
+    }
+
+    fn push(&mut self, entry: Entry) {
+        if self.inline_len < INLINE {
+            self.inline[self.inline_len] = Some(entry);
+            self.inline_len += 1;
+        } else {
+            self.spill.push(entry);
+        }
+    }
+
+    fn pop(&mut self) -> Option<Entry> {
+        if let Some(entry) = self.spill.pop() {
+            return Some(entry);
+        }
+        if self.inline_len == 0 {
+            return None;
+        }
+        self.inline_len -= 1;
+        self.inline[self.inline_len].take()
+    }
+
+    /// Removes the entry at `at`, moving the last entry into its place.
+    fn swap_remove(&mut self, at: usize) -> Option<Entry> {
+        let last = self.pop()?;
+        if at == self.len() {
+            return Some(last);
+        }
+        let slot = self.get_mut(at)?;
+        Some(std::mem::replace(slot, last))
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Entry> {
+        self.inline[..self.inline_len]
+            .iter()
+            .flatten()
+            .chain(self.spill.iter())
+    }
+}
+
 /// Bindings of one environment: name, value pairs in declaration order.
 #[derive(Debug, Default)]
 pub(crate) struct BindingMap {
-    entries: Vec<(JsStr, ScriptValue)>,
+    entries: Entries,
     /// Position of every entry by name, once there are more than [`INDEX_THRESHOLD`].
     index: Option<HashMap<JsStr, usize, FastHashState>>,
 }
@@ -26,7 +99,10 @@ impl BindingMap {
     /// An empty map with room for `capacity` bindings.
     pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self {
-            entries: Vec::with_capacity(capacity),
+            entries: Entries {
+                spill: Vec::with_capacity(capacity.saturating_sub(INLINE)),
+                ..Entries::default()
+            },
             index: None,
         }
     }
@@ -42,12 +118,14 @@ impl BindingMap {
     }
 
     pub(crate) fn get(&self, name: &str) -> Option<&ScriptValue> {
-        self.position(name).map(|at| &self.entries[at].1)
+        let at = self.position(name)?;
+        self.entries.get(at).map(|(_, value)| value)
     }
 
     /// The binding called `name` and its position.
     pub(crate) fn get_slotted(&self, name: &str) -> Option<(usize, &ScriptValue)> {
-        self.position(name).map(|at| (at, &self.entries[at].1))
+        let at = self.position(name)?;
+        self.entries.get(at).map(|(_, value)| (at, value))
     }
 
     /// The value at position `at` if the binding there is `name` itself: the same text
@@ -64,7 +142,8 @@ impl BindingMap {
     }
 
     pub(crate) fn get_mut(&mut self, name: &str) -> Option<&mut ScriptValue> {
-        self.position(name).map(|at| &mut self.entries[at].1)
+        let at = self.position(name)?;
+        self.entries.get_mut(at).map(|(_, value)| value)
     }
 
     pub(crate) fn contains_key(&self, name: &str) -> bool {
@@ -74,8 +153,8 @@ impl BindingMap {
     /// Stores `value` under `name`, keeping its place if it was already bound, and returns
     /// the value it replaced.
     pub(crate) fn insert(&mut self, name: JsStr, value: ScriptValue) -> Option<ScriptValue> {
-        if let Some(at) = self.position(&name) {
-            return Some(std::mem::replace(&mut self.entries[at].1, value));
+        if let Some((_, held)) = self.position(&name).and_then(|at| self.entries.get_mut(at)) {
+            return Some(std::mem::replace(held, value));
         }
         let at = self.entries.len();
         if let Some(index) = &mut self.index {
@@ -92,7 +171,7 @@ impl BindingMap {
     /// place.
     pub(crate) fn remove(&mut self, name: &str) -> Option<ScriptValue> {
         let at = self.position(name)?;
-        let (_, value) = self.entries.swap_remove(at);
+        let (_, value) = self.entries.swap_remove(at)?;
         if let Some(index) = &mut self.index {
             index.remove(name);
             if let Some((moved, _)) = self.entries.get(at) {
@@ -166,6 +245,31 @@ mod tests {
         map.insert("name0".into(), number(-1.0));
         assert_eq!(map.get("name0"), Some(&number(-1.0)));
         assert_eq!(map.len(), 67);
+    }
+
+    #[test]
+    fn maps_past_the_inline_part_move_entries_across_it() {
+        let mut map = BindingMap::with_capacity(12);
+        for i in 0..12 {
+            map.insert(format!("v{i}").into(), number(f64::from(i)));
+        }
+        assert!(map.index.is_none());
+        // Removing an inline entry moves the last spilled one into its place.
+        assert_eq!(map.remove("v2"), Some(number(2.0)));
+        assert_eq!(map.get_slotted("v11").map(|(at, _)| at), Some(2));
+        assert_eq!(map.remove("v11"), Some(number(11.0)));
+        assert_eq!(map.remove("v10"), Some(number(10.0)));
+        for i in [0, 1, 3, 4, 5, 6, 7, 8, 9] {
+            assert_eq!(map.get(&format!("v{i}")), Some(&number(f64::from(i))));
+        }
+        assert_eq!(map.len(), 9);
+        let names: Vec<JsStr> = map.iter().map(|(name, _)| name.clone()).collect();
+        for name in names {
+            assert!(map.remove(&name).is_some());
+        }
+        assert_eq!(map.len(), 0);
+        map.insert("again".into(), number(1.0));
+        assert_eq!(map.get("again"), Some(&number(1.0)));
     }
 
     #[test]

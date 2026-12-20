@@ -412,7 +412,9 @@ impl ScriptContext {
                     call_depth,
                     event_state.as_deref_mut(),
                 )?;
-                self.reject_nullish_read(&obj, object, &idx_val.to_js_string())?;
+                if nullish_kind(&obj).is_some() {
+                    self.reject_nullish_read(&obj, object, &idx_val.to_js_string())?;
+                }
                 self.read_script_property(
                     doc,
                     &obj,
@@ -680,7 +682,7 @@ impl ScriptContext {
                     UnaryOp::Neg => ScriptValue::Number(-v.to_number()),
                     UnaryOp::Pos => ScriptValue::Number(v.to_number()),
                     UnaryOp::BitNot => ScriptValue::Number(f64::from(!js_to_i32(&v))),
-                    UnaryOp::Typeof => ScriptValue::String(v.type_of().to_string().into()),
+                    UnaryOp::Typeof => ScriptValue::String(crate::JsStr::constant(v.type_of())),
                     UnaryOp::Void => ScriptValue::Undefined,
                     UnaryOp::Delete => ScriptValue::Bool(true),
                 })
@@ -837,6 +839,19 @@ impl ScriptContext {
         }
     }
 
+    /// Keeps an argument list a call has emptied for the next call's arguments.
+    pub(super) fn recycle_args(&mut self, mut args: Vec<ScriptValue>) {
+        const MAX_SPARE_LISTS: usize = 64;
+        const MAX_SPARE_CAPACITY: usize = 64;
+        args.clear();
+        if args.capacity() > 0
+            && args.capacity() <= MAX_SPARE_CAPACITY
+            && self.spare_arg_lists.len() < MAX_SPARE_LISTS
+        {
+            self.spare_arg_lists.push(args);
+        }
+    }
+
     pub(super) fn eval_call_args(
         &mut self,
         doc: &mut Document,
@@ -845,7 +860,13 @@ impl ScriptContext {
         call_depth: usize,
         mut event_state: Option<&mut EventRuntimeState>,
     ) -> Result<Vec<ScriptValue>, EvalAbort> {
-        let mut out = Vec::with_capacity(args.len());
+        let mut out = if args.is_empty() {
+            Vec::new()
+        } else {
+            let mut out = self.spare_arg_lists.pop().unwrap_or_default();
+            out.reserve(args.len());
+            out
+        };
         for arg in args {
             match arg {
                 CallArg::Expr(e) => {

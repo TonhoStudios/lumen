@@ -48,7 +48,7 @@ impl ScriptContext {
         let key = match target {
             AssignTarget::Index { index, .. } => ReceiverKey::Indexed(
                 match self.eval_property_key(doc, index, fuel, depth, event)? {
-                    number @ ScriptValue::Number(_) => number,
+                    key @ (ScriptValue::Number(_) | ScriptValue::String(_)) => key,
                     other => ScriptValue::String(other.to_js_string().into()),
                 },
             ),
@@ -140,7 +140,7 @@ impl ScriptContext {
         }
         let name = match &key {
             ReceiverKey::Named(name) => std::borrow::Cow::Borrowed(*name),
-            ReceiverKey::Indexed(index) => std::borrow::Cow::Owned(index.to_js_string()),
+            ReceiverKey::Indexed(index) => index.key_text(),
         };
         let written = self.write_property(doc, &object, &name, value, fuel, depth, event)?;
         if let property_ops::Written::Replaced(updated) = written {

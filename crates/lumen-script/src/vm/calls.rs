@@ -407,8 +407,16 @@ impl ScriptContext {
                             event_state.as_deref_mut(),
                         )?;
                         // The native method itself, not a replacement on `String.prototype`.
-                        self.string_method(doc, text, name, args, fuel, next_depth, event_state)
-                            .map(|(value, _)| value)
+                        self.string_method(
+                            doc,
+                            text.into(),
+                            name,
+                            args,
+                            fuel,
+                            next_depth,
+                            event_state,
+                        )
+                        .map(|(value, _)| value)
                     }
                     HostBuiltin::DateGetter(name) => {
                         if !matches!(&this_val, Some(ScriptValue::Object(pairs)) if host_object_tag(pairs) == Some("date"))
@@ -1204,18 +1212,24 @@ impl ScriptContext {
                 );
             }
         }
-        let mut args = args.into_iter();
+        let mut args = args;
+        let mut given = args.drain(..);
         for param in &node.params {
             if let Some(rest) = param.strip_prefix("...") {
-                let remaining: Vec<ScriptValue> = args.collect();
+                let remaining: Vec<ScriptValue> = given.by_ref().collect();
                 frame.insert(
                     rest.to_string().into(),
                     ScriptValue::Array(JsArray::from(remaining)),
                 );
                 break;
             }
-            frame.insert(param.clone(), args.next().unwrap_or(ScriptValue::Undefined));
+            frame.insert(
+                param.clone(),
+                given.next().unwrap_or(ScriptValue::Undefined),
+            );
         }
+        drop(given);
+        self.recycle_args(args);
         for name in &node.vars {
             if !frame.contains_key(name) {
                 frame.insert(name.clone(), ScriptValue::Undefined);
@@ -1246,11 +1260,19 @@ impl ScriptContext {
         callee_scopes.reserve(captured.len() + 2);
         callee_scopes.push(self.scopes[0].clone());
         callee_scopes.extend(captured.iter().cloned());
+        let frame_at = callee_scopes.len();
         drop(captured);
-        callee_scopes.push(Scope::new(frame));
+        callee_scopes.push(Scope::reuse_or_new(self.spare_frames.pop(), frame));
         let caller_scopes = std::mem::replace(&mut self.scopes, callee_scopes);
         let result = self.exec_stmt_list(doc, &node.body, fuel, next_depth, event_state, true);
         let mut used = std::mem::replace(&mut self.scopes, caller_scopes);
+        // A frame no closure captured can hold the next call's bindings.
+        used.truncate(frame_at + 1);
+        if let Some(frame) = used.pop().and_then(Scope::into_reusable) {
+            if self.spare_frames.len() < 64 {
+                self.spare_frames.push(frame);
+            }
+        }
         used.clear();
         if self.spare_scope_stacks.len() < 64 {
             self.spare_scope_stacks.push(used);

@@ -57,7 +57,7 @@ impl ScriptContext {
     pub(super) fn string_method(
         &mut self,
         doc: &mut Document,
-        s: String,
+        s: crate::JsStr,
         method: &str,
         args: Vec<ScriptValue>,
         fuel: &mut BudgetCounter,
@@ -72,7 +72,7 @@ impl ScriptContext {
                         None,
                     ));
                 }
-                "valueOf" => return Ok((ScriptValue::String(s.into()), None)),
+                "valueOf" => return Ok((ScriptValue::String(s), None)),
                 _ => {}
             }
         }
@@ -89,7 +89,7 @@ impl ScriptContext {
             "hasOwnProperty" | "propertyIsEnumerable" => Ok((
                 self.own_property_test(
                     doc,
-                    &ScriptValue::String(s.into()),
+                    &ScriptValue::String(s),
                     method,
                     &args,
                     fuel,
@@ -175,11 +175,9 @@ impl ScriptContext {
                 }
                 let limit = super::regexp::split_limit(args.get(1));
                 let parts: Vec<ScriptValue> = match args.first() {
-                    None | Some(ScriptValue::Undefined) => {
-                        std::iter::once(ScriptValue::String(s.into()))
-                            .take(limit)
-                            .collect()
-                    }
+                    None | Some(ScriptValue::Undefined) => std::iter::once(ScriptValue::String(s))
+                        .take(limit)
+                        .collect(),
                     Some(_) => {
                         let separator =
                             self.text_argument(doc, &args, 0, fuel, call_depth, event_state)?;
@@ -259,7 +257,7 @@ impl ScriptContext {
                     doc,
                     regexp,
                     symbol,
-                    vec![ScriptValue::String(s.into())],
+                    vec![ScriptValue::String(s)],
                     fuel,
                     call_depth,
                     event_state,
@@ -379,14 +377,14 @@ impl ScriptContext {
                     .min(65_536);
                 let cur_len = self.str_char_len_cached(&s);
                 if target_len <= cur_len {
-                    Ok((ScriptValue::String(s.into()), None))
+                    Ok((ScriptValue::String(s), None))
                 } else {
                     let pad_str = args
                         .get(1)
                         .filter(|v| !matches!(v, ScriptValue::Undefined))
                         .map_or_else(|| " ".to_string(), ScriptValue::to_js_string);
                     if pad_str.is_empty() {
-                        Ok((ScriptValue::String(s.into()), None))
+                        Ok((ScriptValue::String(s), None))
                     } else {
                         let needed = target_len - cur_len;
                         let pad: String = pad_str.chars().cycle().take(needed).collect();
@@ -401,7 +399,7 @@ impl ScriptContext {
                 }
             }
             "concat" => {
-                let mut res = s;
+                let mut res = s.to_string();
                 for a in &args {
                     res.push_str(&a.to_js_string());
                 }
@@ -412,7 +410,7 @@ impl ScriptContext {
                 let other = args
                     .first()
                     .map_or_else(String::new, ScriptValue::to_js_string);
-                let cmp = match s.cmp(&other) {
+                let cmp = match s.as_str().cmp(other.as_str()) {
                     std::cmp::Ordering::Less => -1.0,
                     std::cmp::Ordering::Equal => 0.0,
                     std::cmp::Ordering::Greater => 1.0,
@@ -421,7 +419,7 @@ impl ScriptContext {
             }
             "isWellFormed" => Ok((ScriptValue::Bool(true), None)),
             "normalize" | "toString" | "valueOf" | "toWellFormed" => {
-                Ok((ScriptValue::String(s.into()), None))
+                Ok((ScriptValue::String(s), None))
             }
             "at" => {
                 let len = self.str_char_len_cached(&s) as isize;

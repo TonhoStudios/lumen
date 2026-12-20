@@ -80,8 +80,15 @@ pub(crate) struct MutationObserverState {
     pub(crate) records: Vec<QueuedMutationRecord>,
 }
 
+/// The `window` object. Every `window` is the same object, so this hands out clones of one
+/// value per thread (its properties are copied only if a caller changes its copy).
 pub(crate) fn make_window_object() -> ScriptValue {
-    ScriptValue::Object(vec![(TAG_KEY.to_string(), ScriptValue::String("window".into()))].into())
+    thread_local! {
+        static WINDOW: ScriptValue = ScriptValue::Object(
+            vec![(TAG_KEY.to_string(), ScriptValue::String("window".into()))].into(),
+        );
+    }
+    WINDOW.with(ScriptValue::clone)
 }
 
 pub(crate) fn make_location_object() -> ScriptValue {
@@ -2545,7 +2552,7 @@ pub(crate) fn set_host_object_property(
                 if ctx.write_native_base(doc, inst_id, prop, &val)? {
                     return Ok(true);
                 }
-                ctx.set_instance_field(inst_id, prop.to_string(), val)?;
+                ctx.set_instance_field(inst_id, prop, val)?;
             }
             Ok(true)
         }

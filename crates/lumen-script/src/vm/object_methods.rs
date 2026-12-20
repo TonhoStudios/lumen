@@ -196,7 +196,7 @@ impl ScriptContext {
     pub(super) fn host_object_method(
         &mut self,
         doc: &mut Document,
-        pairs: ObjectProperties,
+        pairs: crate::ObjectPairs,
         method: &str,
         args: Vec<ScriptValue>,
         fuel: &mut BudgetCounter,
@@ -216,7 +216,7 @@ impl ScriptContext {
                     doc,
                     fn_id,
                     args,
-                    Some(ScriptValue::Object(pairs.into())),
+                    Some(ScriptValue::Object(pairs)),
                     fuel,
                     call_depth,
                     event_state,
@@ -227,7 +227,7 @@ impl ScriptContext {
                 host_object_tag(&pairs),
                 Some("generator" | "async_generator")
             ) {
-                let generator = ScriptValue::Object(pairs.clone().into());
+                let generator = ScriptValue::Object(pairs.clone());
                 if let Some(result) = self.generator_method(
                     doc,
                     &generator,
@@ -241,7 +241,7 @@ impl ScriptContext {
                 }
             }
             if host_object_tag(&pairs) == Some("proxy") {
-                let proxy_val = ScriptValue::Object(pairs.into());
+                let proxy_val = ScriptValue::Object(pairs);
                 let prop_val = self.proxy_get(
                     doc,
                     &proxy_val,
@@ -273,7 +273,7 @@ impl ScriptContext {
                 )));
             }
             if host_object_tag(&pairs) == Some("arena_promise") {
-                if let Some(pid) = arena_promise_id(&ScriptValue::Object(pairs.clone().into())) {
+                if let Some(pid) = arena_promise_id(&ScriptValue::Object(pairs.clone())) {
                     let fn_arg = |idx: usize| -> Option<usize> {
                         match args.get(idx) {
                             Some(ScriptValue::Function(id)) => Some(*id),
@@ -343,7 +343,7 @@ impl ScriptContext {
                                     None,
                                 ));
                             }
-                            return Ok((ScriptValue::Object(pairs.into()), None));
+                            return Ok((ScriptValue::Object(pairs), None));
                         }
                         "then" => {
                             if let Some(ScriptValue::Function(fn_id)) = args.get(1) {
@@ -359,7 +359,7 @@ impl ScriptContext {
                                     None,
                                 ));
                             }
-                            return Ok((ScriptValue::Object(pairs.into()), None));
+                            return Ok((ScriptValue::Object(pairs), None));
                         }
                         "finally" => {
                             if let Some(ScriptValue::Function(fn_id)) = args.first() {
@@ -371,16 +371,16 @@ impl ScriptContext {
                                     call_depth,
                                     event_state,
                                 ) {
-                                    Ok(_) => return Ok((ScriptValue::Object(pairs.into()), None)),
+                                    Ok(_) => return Ok((ScriptValue::Object(pairs), None)),
                                     Err(EvalAbort::JsThrow(tv)) => {
                                         return Ok((make_rejected_promise(tv.to_js_string()), None))
                                     }
                                     Err(EvalAbort::Lumen(e)) => return Err(EvalAbort::Lumen(e)),
                                 }
                             }
-                            return Ok((ScriptValue::Object(pairs.into()), None));
+                            return Ok((ScriptValue::Object(pairs), None));
                         }
-                        _ => return Ok((ScriptValue::Object(pairs.into()), None)),
+                        _ => return Ok((ScriptValue::Object(pairs), None)),
                     }
                 }
                 if let Some(resolved) = pairs
@@ -403,9 +403,9 @@ impl ScriptContext {
                                     None,
                                 ));
                             }
-                            return Ok((ScriptValue::Object(pairs.into()), None));
+                            return Ok((ScriptValue::Object(pairs), None));
                         }
-                        "catch" => return Ok((ScriptValue::Object(pairs.into()), None)),
+                        "catch" => return Ok((ScriptValue::Object(pairs), None)),
                         "finally" => {
                             if let Some(ScriptValue::Function(fn_id)) = args.first() {
                                 match self.call_user_fn(
@@ -416,14 +416,14 @@ impl ScriptContext {
                                     call_depth,
                                     event_state,
                                 ) {
-                                    Ok(_) => return Ok((ScriptValue::Object(pairs.into()), None)),
+                                    Ok(_) => return Ok((ScriptValue::Object(pairs), None)),
                                     Err(EvalAbort::JsThrow(tv)) => {
                                         return Ok((make_rejected_promise(tv.to_js_string()), None))
                                     }
                                     Err(EvalAbort::Lumen(e)) => return Err(EvalAbort::Lumen(e)),
                                 }
                             }
-                            return Ok((ScriptValue::Object(pairs.into()), None));
+                            return Ok((ScriptValue::Object(pairs), None));
                         }
                         _ => {
                             return self.call_method(
@@ -457,7 +457,7 @@ impl ScriptContext {
                     (host_usize_field(&pairs, "__lumen_map_id"), args.first())
                 {
                     let entries = self.maps.get(map_id).cloned().unwrap_or_default();
-                    let receiver_obj = ScriptValue::Object(pairs.into());
+                    let receiver_obj = ScriptValue::Object(pairs);
                     for (k, v) in entries {
                         self.step_fuel(fuel)?;
                         let _ = self.call_user_fn(
@@ -477,7 +477,7 @@ impl ScriptContext {
                     (host_usize_field(&pairs, "__lumen_set_id"), args.first())
                 {
                     let values = self.sets.get(set_id).cloned().unwrap_or_default();
-                    let receiver_obj = ScriptValue::Object(pairs.into());
+                    let receiver_obj = ScriptValue::Object(pairs);
                     for v in values {
                         self.step_fuel(fuel)?;
                         let _ = self.call_user_fn(
@@ -493,7 +493,7 @@ impl ScriptContext {
                 return Ok((ScriptValue::Undefined, None));
             }
             if host_object_tag(&pairs) == Some("date") {
-                let ms = ScriptValue::Object(pairs.clone().into()).to_number();
+                let ms = ScriptValue::Object(pairs.clone()).to_number();
                 return match method {
                     name if crate::date::GETTERS.contains(&name) => {
                         Ok((ScriptValue::Number(crate::date::read(ms, name)), None))
@@ -663,7 +663,7 @@ impl ScriptContext {
             if method == "hasOwnProperty" || method == "propertyIsEnumerable" {
                 let found = self.own_property_test(
                     doc,
-                    &ScriptValue::Object(pairs.into()),
+                    &ScriptValue::Object(pairs),
                     method,
                     &args,
                     fuel,
@@ -692,7 +692,7 @@ impl ScriptContext {
                     return Ok((result, None));
                 }
             }
-            let receiver = ScriptValue::Object(pairs.into());
+            let receiver = ScriptValue::Object(pairs);
             let args = self.dom_method_text(
                 doc,
                 &receiver,

@@ -510,15 +510,11 @@ impl ScriptContext {
                     .map(|instance| self.function_name(instance.class_fn_id))
                     .unwrap_or_default();
                 let stack = self.error_stack(&name, message.as_deref().unwrap_or_default());
-                self.set_instance_field(
-                    inst_id,
-                    "stack".to_string(),
-                    ScriptValue::String(stack.into()),
-                )?;
+                self.set_instance_field(inst_id, "stack", ScriptValue::String(stack.into()))?;
                 if let Some(message) = message {
                     self.set_instance_field(
                         inst_id,
-                        "message".to_string(),
+                        "message",
                         ScriptValue::String(message.into()),
                     )?;
                 }
@@ -528,7 +524,7 @@ impl ScriptContext {
                     .and_then(|pairs| pairs.iter().find(|(key, _)| key == "cause"))
                     .map(|(_, cause)| cause.clone());
                 if let Some(cause) = cause {
-                    self.set_instance_field(inst_id, "cause".to_string(), cause)?;
+                    self.set_instance_field(inst_id, "cause", cause)?;
                 }
                 Ok(this_val)
             }

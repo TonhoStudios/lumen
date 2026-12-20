@@ -125,7 +125,7 @@ impl ScriptContext {
                     ScriptValue::ObjectRef(id) => self.set_plain_property(*id, LISTENERS, held)?,
                     ScriptValue::Object(pairs) => {
                         if let Some(id) = host_usize_field(pairs, "__lumen_instance_id") {
-                            self.set_instance_field(id, LISTENERS.to_string(), held)?;
+                            self.set_instance_field(id, LISTENERS, held)?;
                         }
                     }
                     _ => {}

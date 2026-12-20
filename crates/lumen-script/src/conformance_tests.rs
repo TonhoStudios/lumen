@@ -528,3 +528,21 @@ fn blocks_scope_only_what_they_declare() {
         ("(function(){ try { let hidden = 1; } catch (_) {} return typeof hidden; })()", "undefined"),
     ]);
 }
+
+#[test]
+#[rustfmt::skip]
+fn calls_reuse_frames_without_leaking_bindings() {
+    check(&[
+        // A frame a closure captured keeps its own bindings across later calls.
+        ("(function(){ function make(n) { return () => n; } var a = make(1), b = make(2); make(3); return a() + ',' + b(); })()", "1,2"),
+        // A reused frame starts empty: nothing from the previous call is visible.
+        ("(function(){ function f(first) { if (first) { var kept = 'x'; } return typeof kept + ':' + kept; } f(true); return f(false); })()", "undefined:undefined"),
+        // Recursion gets a fresh frame at every depth.
+        ("(function(){ function fact(n) { var here = n; var below = n > 1 ? fact(n - 1) : 1; return here * below; } return fact(10); })()", "3628800"),
+        // Arguments and rest parameters see only their own call's values.
+        ("(function(){ function g(a, ...rest) { return a + '|' + rest.join('-') + '|' + arguments.length; } g(9, 9, 9, 9); return g(1, 2, 3); })()", "1|2-3|3"),
+        ("(function(){ function h(a, b) { return String(b); } h(1, 2); return h(1); })()", "undefined"),
+        // Many calls in a loop keep working while frames are recycled.
+        ("(function(){ function add(x, y) { var s = x + y; return s; } var t = 0; for (var i = 0; i < 500; i++) t = add(t, i); return t; })()", "124750"),
+    ]);
+}

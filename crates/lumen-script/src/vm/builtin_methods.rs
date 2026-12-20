@@ -85,30 +85,18 @@ impl ScriptContext {
                 call_depth,
                 event_state,
             ),
-            ScriptValue::Object(pairs) => self.host_object_method(
-                doc,
-                pairs.into_vec(),
-                method,
-                args,
-                fuel,
-                call_depth,
-                event_state,
-            ),
+            ScriptValue::Object(pairs) => {
+                self.host_object_method(doc, pairs, method, args, fuel, call_depth, event_state)
+            }
             ScriptValue::Array(array) => {
                 self.array_receiver_method(doc, array, method, args, fuel, call_depth, event_state)
             }
             ScriptValue::Binary(value) => {
                 self.binary_receiver_method(doc, value, method, args, fuel, call_depth, event_state)
             }
-            ScriptValue::String(s) => self.string_method(
-                doc,
-                s.to_string(),
-                method,
-                args,
-                fuel,
-                call_depth,
-                event_state,
-            ),
+            ScriptValue::String(s) => {
+                self.string_method(doc, s, method, args, fuel, call_depth, event_state)
+            }
             ScriptValue::Number(n) => self.number_method(n, method, args),
             ScriptValue::Bool(b) => self.bool_method(b, method),
             ScriptValue::BigInt(value) => self.bigint_method(value, method, &args),

@@ -389,7 +389,7 @@ impl ScriptContext {
                 if matches!(idx_val, ScriptValue::String(key)
                     if key.parse::<u32>().map_or(true, |index| index.to_string() != *key)) =>
             {
-                self.get_member_value(doc, obj, &idx_val.to_js_string())
+                self.get_member_value(doc, obj, &idx_val.key_text())
             }
             ScriptValue::Array(items) => {
                 let n = idx_val.to_number();
@@ -408,14 +408,14 @@ impl ScriptContext {
                 ScriptValue::Number(n) if *n >= 0.0 && n.fract() == 0.0 => {
                     Ok(value.get(*n as usize).unwrap_or(ScriptValue::Undefined))
                 }
-                _ => self.get_member_value(doc, obj, &idx_val.to_js_string()),
+                _ => self.get_member_value(doc, obj, &idx_val.key_text()),
             },
             // `"text"["length"]`, `""[method]`: a key that is not an index names a property.
             ScriptValue::String(_) | ScriptValue::Number(_) | ScriptValue::Bool(_)
                 if !matches!(idx_val, ScriptValue::Number(_))
-                    && idx_val.to_js_string().parse::<u32>().is_err() =>
+                    && idx_val.key_text().parse::<u32>().is_err() =>
             {
-                self.get_member_value(doc, obj, &idx_val.to_js_string())
+                self.get_member_value(doc, obj, &idx_val.key_text())
             }
             ScriptValue::String(s) => {
                 let n = idx_val.to_number();
@@ -432,7 +432,7 @@ impl ScriptContext {
             ScriptValue::Object(_)
             | ScriptValue::ObjectRef(_)
             | ScriptValue::Element(_)
-            | ScriptValue::Function(_) => self.get_member_value(doc, obj, &idx_val.to_js_string()),
+            | ScriptValue::Function(_) => self.get_member_value(doc, obj, &idx_val.key_text()),
             _ => Ok(ScriptValue::Undefined),
         }
     }

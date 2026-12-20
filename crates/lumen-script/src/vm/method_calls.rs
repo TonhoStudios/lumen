@@ -513,7 +513,9 @@ impl ScriptContext {
         match &key {
             ReceiverKey::Named(name) => self.reject_nullish_read(&owner, object, name)?,
             ReceiverKey::Indexed(index) => {
-                self.reject_nullish_read(&owner, object, &index.to_js_string())?;
+                if nullish_kind(&owner).is_some() {
+                    self.reject_nullish_read(&owner, object, &index.to_js_string())?;
+                }
             }
         }
         let value = self.read_script_property(doc, &owner, &key, fuel, call_depth, None)?;

@@ -878,6 +878,8 @@ impl ScriptContext {
             step_budget: step_budget::AdaptiveStepTracker::default(),
             profiler: profiler::Profiler::from_env(),
             spare_scope_stacks: Vec::new(),
+            spare_arg_lists: Vec::new(),
+            spare_frames: Vec::new(),
             dom_mutated: false,
             next_event_id: 1,
             next_timer_id: 1,

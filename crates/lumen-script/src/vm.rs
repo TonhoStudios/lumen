@@ -182,6 +182,16 @@ impl ScriptValue {
         }
     }
 
+    /// [`to_js_string`](Self::to_js_string) that borrows a string value's text instead of
+    /// copying it: for property keys, which are looked up and then dropped.
+    #[must_use]
+    pub(crate) fn key_text(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::String(s) => std::borrow::Cow::Borrowed(s.as_str()),
+            other => std::borrow::Cow::Owned(other.to_js_string()),
+        }
+    }
+
     /// JavaScript `ToString` coercion for rendering, logs, and concatenation.
     #[must_use]
     pub fn to_js_string(&self) -> String {
@@ -807,6 +817,10 @@ pub struct ScriptContext {
     profiler: Option<Box<profiler::Profiler>>,
     /// Emptied scope stacks kept for the next function call, so calls do not allocate one.
     spare_scope_stacks: Vec<Vec<Scope>>,
+    /// Emptied argument lists kept for the next call's arguments.
+    spare_arg_lists: Vec<Vec<ScriptValue>>,
+    /// Emptied frame environments no closure kept, for the next calls' frames.
+    spare_frames: Vec<Scope>,
     dom_mutated: bool,
     next_event_id: usize,
     next_timer_id: usize,

@@ -76,6 +76,41 @@ impl Scope {
         }
     }
 
+    /// Gives this environment's allocation back for another frame if nothing else (no
+    /// closure, no other frame) holds it: its bindings and links are dropped and its heap
+    /// charge is released exactly as dropping it would.
+    pub(crate) fn into_reusable(mut self) -> Option<Self> {
+        if self.is_block {
+            return None;
+        }
+        let env = Arc::get_mut(&mut self.env)?;
+        let charged = std::mem::take(env.charged.get_mut());
+        if charged > 0 {
+            if let Some(sink) = env.sink.get() {
+                sink.fetch_add(charged, Ordering::Relaxed);
+            }
+        }
+        *env.bindings.get_mut().unwrap_or_else(|e| e.into_inner()) = Bindings::default();
+        env.live_links
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        *env.has_live_links.get_mut() = false;
+        Some(self)
+    }
+
+    /// A frame environment holding `bindings`, in the allocation of `spare` when it is an
+    /// emptied one from [`into_reusable`](Self::into_reusable).
+    pub(crate) fn reuse_or_new(spare: Option<Self>, bindings: Bindings) -> Self {
+        if let Some(mut scope) = spare {
+            if let Some(env) = Arc::get_mut(&mut scope.env) {
+                *env.bindings.get_mut().unwrap_or_else(|e| e.into_inner()) = bindings;
+                return scope;
+            }
+        }
+        Self::new(bindings)
+    }
+
     /// Records `bytes` already charged to the context heap as owned by this environment, so
     /// they are released through `sink` once no frame or closure holds the environment.
     pub(crate) fn charge(&self, bytes: usize, sink: &HeapReleaseSink) {
