@@ -2,6 +2,9 @@
 
 //! Command-line interface for Lumen headless rendering and benchmarks.
 
+// Allocation goes through mimalloc, as in every Lumen executable.
+use lumen_alloc as _;
+
 use std::env;
 use std::fmt::Write as _;
 use std::fs;

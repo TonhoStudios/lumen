@@ -22,7 +22,7 @@ HTML · CSS · JavaScript · images · fonts · networking · process isolation 
 Browser engines parse hostile input all day: HTML, CSS, scripts, fonts, images and network traffic from anyone on the internet. Lumen is built on the idea that this should not require giving up memory safety or predictability.
 
 - **Memory safe by construction.** The content pipeline forbids `unsafe` code. The Win32 backend and native SDK boundary are documented in [`UNSAFE_AUDIT.md`](UNSAFE_AUDIT.md).
-- **Tiny dependency surface.** Parsers, layout, scripting, image/font decoding and compression are written from scratch on top of `std`. The only external dependencies are the audited TLS stack (`rustls` + `webpki-roots`) inside `lumen-net`; see [`DEPENDENCIES.md`](DEPENDENCIES.md).
+- **Tiny dependency surface.** Parsers, layout, scripting, image/font decoding and compression are written from scratch on top of `std`. The only external dependencies are the audited TLS stack (`rustls` + `webpki-roots`) inside `lumen-net` and the mimalloc allocator that the executables link through `lumen-alloc`; see [`DEPENDENCIES.md`](DEPENDENCIES.md).
 - **Bounded by design.** Every parser, decoder, script and network stage checks explicit ceilings (`ResourceLimits`) *before* it allocates or recurses, so hostile input fails closed instead of exhausting memory or CPU.
 - **Process-isolated.** Content, network and host run behind typed, length-bounded IPC frames, with sandboxed worker processes and crash recovery.
 - **Deterministic.** Layout produces a flat, serializable display list; a CPU rasterizer turns it into pixels, so the same input renders the same output.

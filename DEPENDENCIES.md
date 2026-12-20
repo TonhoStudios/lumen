@@ -1,5 +1,22 @@
 # Dependencies & Third-Party Attribution
 
+## Runtime 0.16.2: process allocator
+
+The executables `LumenRuntime`, `LumenContent` and `lumen-cli` allocate memory through [mimalloc](https://github.com/microsoft/mimalloc). The script interpreter allocates and frees many small, short-lived blocks, which mimalloc serves faster than the platform heaps. The new boundary crate `crates/lumen-alloc` is the only crate that depends on it, and only those three executables depend on `lumen-alloc`. Every library crate, including everything an embedder links, keeps its previous dependency set and the embedder's own allocator. CI enforces both rules.
+
+| Crate | Version | Authors / Maintainers | SPDX License | Repository | Role |
+| :--- | :---: | :--- | :--- | :--- | :--- |
+| `mimalloc` | `0.1.52` | Octavian Oncescu, Vincent Rouillé, Thom Chiovoloni | `MIT` | `https://github.com/purpleprotocol/mimalloc_rust` | Rust `GlobalAlloc` wrapper used by `lumen-alloc` (`default-features = false`) |
+| `libmimalloc-sys` | `0.1.49` | Octavian Oncescu | `MIT` | `https://github.com/purpleprotocol/mimalloc_rust/tree/master/libmimalloc-sys` | Raw bindings; compiles the vendored mimalloc C library with `cc` at build time |
+| mimalloc (C library, vendored in `libmimalloc-sys`) | `2.3.2` | Microsoft Corporation, Daan Leijen | `MIT` | `https://github.com/microsoft/mimalloc` | The allocator linked into the executables |
+
+`libmimalloc-sys` builds the C library with `cc`, already locked as a build-time helper of `ring` (see below), so no other crate enters `Cargo.lock`.
+
+Notices:
+
+- **mimalloc C library (`2.3.2`) — `MIT`:** `Copyright (c) 2018-2025 Microsoft Corporation, Daan Leijen`. The full license text ships as [`packaging/common/licenses/mimalloc-LICENSE`](packaging/common/licenses/mimalloc-LICENSE).
+- **`mimalloc` (`0.1.52`) and `libmimalloc-sys` (`0.1.49`) — `MIT`:** `Copyright 2019 Octavian Oncescu` (`LICENSE.txt` of each crate; the package builder copies both into `THIRD_PARTY_LICENSES`).
+
 ## Distribution preview 0.16.1
 
 The release workflow uses the NuGet team's [NuGet/login action](https://github.com/NuGet/login/tree/8d196754b4036150537f80ac539e15c2f1028841) to obtain a short-lived publishing key. Its [Apache License 2.0](packaging/common/licenses/nuget-login-LICENSE) applies to this CI tool.

@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+// Allocation goes through mimalloc, as in every Lumen executable.
+use lumen_alloc as _;
 mod host;
 mod protocol;
 use host::Host;

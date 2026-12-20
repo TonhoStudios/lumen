@@ -80,6 +80,11 @@ jobs:
 
           NET_CRATE = "lumen-net"
           ALLOWED_NET_DIRECT_EXTERNAL = {"rustls", "webpki-roots"}
+          # The process allocator: only executables link it, and only it links mimalloc.
+          ALLOC_CRATE = "lumen-alloc"
+          ALLOWED_ALLOC_DIRECT_EXTERNAL = {"mimalloc"}
+          ALLOC_USERS = {"lumen-cli", "lumen-content", "lumen-runtime"}
+          BOUNDARIES = {NET_CRATE, ALLOC_CRATE}
           STRICT_ISOLATED_CRATES = {
               "lumen-limits",
               "lumen-error",
@@ -104,7 +109,7 @@ jobs:
                   if cur in visited:
                       continue
                   visited.add(cur)
-                  if stop_at_net and cur != root_id and packages[cur]["name"] == NET_CRATE:
+                  if stop_at_net and cur != root_id and packages[cur]["name"] in BOUNDARIES:
                       continue
                   for dep_id in resolve_nodes.get(cur, []):
                       stack.append(dep_id)
@@ -112,6 +117,7 @@ jobs:
 
           found_names = set()
           net_id = None
+          alloc_id = None
 
           for wid in sorted(workspace_ids):
               pkg = packages[wid]
@@ -123,12 +129,29 @@ jobs:
                   if packages[d]["source"] is not None
               )
 
+              direct_ws = {
+                  packages[d]["name"]
+                  for d in resolve_nodes[wid]
+                  if packages[d]["source"] is None
+              }
+              if ALLOC_CRATE in direct_ws and name not in ALLOC_USERS:
+                  sys.exit(
+                      f"ERROR: Only executables {sorted(ALLOC_USERS)} may depend on {ALLOC_CRATE}, found: {name}"
+                  )
+
               if name == NET_CRATE:
                   net_id = wid
                   unexpected = sorted(set(direct_ext) - ALLOWED_NET_DIRECT_EXTERNAL)
                   if unexpected:
                       sys.exit(
                           f"ERROR: {NET_CRATE} has unapproved direct external deps: {unexpected}"
+                      )
+              elif name == ALLOC_CRATE:
+                  alloc_id = wid
+                  unexpected = sorted(set(direct_ext) - ALLOWED_ALLOC_DIRECT_EXTERNAL)
+                  if unexpected:
+                      sys.exit(
+                          f"ERROR: {ALLOC_CRATE} has unapproved direct external deps: {unexpected}"
                       )
               else:
                   if direct_ext:
@@ -143,7 +166,7 @@ jobs:
                   )
                   if leaked_ext:
                       sys.exit(
-                          f"ERROR: Workspace crate {name} reaches external deps outside {NET_CRATE}: {leaked_ext}"
+                          f"ERROR: Workspace crate {name} reaches external deps outside {sorted(BOUNDARIES)}: {leaked_ext}"
                       )
                   if name in STRICT_ISOLATED_CRATES:
                       full_closure = walk_deps(wid, stop_at_net=False)
@@ -167,8 +190,10 @@ jobs:
 
           if net_id is None:
               sys.exit(f"ERROR: Expected workspace crate {NET_CRATE} not found.")
+          if alloc_id is None:
+              sys.exit(f"ERROR: Expected workspace crate {ALLOC_CRATE} not found.")
 
-          net_reachable = walk_deps(net_id, stop_at_net=False)
+          net_reachable = walk_deps(net_id, stop_at_net=False) | walk_deps(alloc_id, stop_at_net=False)
           all_external = {
               pid for pid, pkg in packages.items() if pkg["source"] is not None
           }
@@ -178,12 +203,12 @@ jobs:
           )
           if orphaned_ext:
               sys.exit(
-                  f"ERROR: External crates in Cargo.lock not introduced via {NET_CRATE}: {orphaned_ext}"
+                  f"ERROR: External crates in Cargo.lock not introduced via {sorted(BOUNDARIES)}: {orphaned_ext}"
               )
 
           print(
-              f"Verified M3 dependency isolation across {len(workspace_ids)} workspace crates "
-              f"({len(all_external)} locked external crates enter exclusively via {NET_CRATE})."
+              f"Verified dependency isolation across {len(workspace_ids)} workspace crates "
+              f"({len(all_external)} locked external crates enter exclusively via {NET_CRATE} and {ALLOC_CRATE})."
           )
           PY
 

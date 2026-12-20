@@ -9,6 +9,7 @@ name = "LumenContent"
 path = "src/main.rs"
 
 [dependencies]
+lumen-alloc = { path = "../../crates/lumen-alloc" }
 lumen-engine = { path = "../../crates/lumen-engine" }
 
 [lints]

@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+lumen-alloc = { path = "../lumen-alloc" }
 lumen-limits = { path = "../lumen-limits" }
 lumen-error = { path = "../lumen-error" }
 lumen-engine = { path = "../lumen-engine" }

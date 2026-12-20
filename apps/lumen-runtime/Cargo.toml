@@ -9,6 +9,7 @@ name = "LumenRuntime"
 path = "src/main.rs"
 
 [dependencies]
+lumen-alloc = { path = "../../crates/lumen-alloc" }
 lumen-engine = { path = "../../crates/lumen-engine" }
 lumen-webview = { path = "../../crates/lumen-webview" }
 lumen-window = { path = "../../crates/lumen-window" }

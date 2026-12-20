@@ -1,5 +1,9 @@
 # `unsafe` Code Audit
 
+## Runtime 0.16.2: process allocator boundary
+
+`crates/lumen-alloc` registers mimalloc as the global allocator of the executables `LumenRuntime`, `LumenContent` and `lumen-cli`. The crate itself contains no `unsafe` code: it keeps the workspace `unsafe_code = "forbid"` lint and only declares `#[global_allocator] static GLOBAL: mimalloc::MiMalloc`. The `unsafe` `GlobalAlloc` implementation and the FFI calls live in the external crates `mimalloc` (`0.1.52`) and `libmimalloc-sys` (`0.1.49`), which compile and link the vendored mimalloc C library (`2.3.2`, Microsoft). Library crates never depend on `lumen-alloc`, so embedders keep their own allocator; CI checks that only the three executables link it. See [`DEPENDENCIES.md`](DEPENDENCIES.md) for versions, authors and licenses.
+
 ## Runtime preview 0.16.1
 
 The native SDK adds a second audited boundary in `crates/lumen-ffi`. The content pipeline still forbids unsafe code. The Win32 backend passes an optional caller-provided parent HWND to the operating system as an opaque handle without dereferencing it.

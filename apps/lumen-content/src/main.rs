@@ -1,4 +1,8 @@
 //! Dedicated child process. Never start a second host in this executable.
+
+// Allocation goes through mimalloc, as in every Lumen executable.
+use lumen_alloc as _;
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--version") {
         println!("LumenContent {}", env!("CARGO_PKG_VERSION"));

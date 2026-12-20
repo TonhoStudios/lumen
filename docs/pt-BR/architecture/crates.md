@@ -35,5 +35,6 @@ O Lumen é um workspace Cargo de crates pequenas, cada uma com uma única respon
 | [`lumen-webview`](webview.md) | API Rust experimental para HTML autocontido, entrada e renderização em janela ou fora da tela. |
 | `lumen-cli` | Front end de linha de comando: `render`, `open`, `bench`, `wpt` e o `worker` em sandbox. |
 | `lumen-runtime`, `lumen-content` | Runtime e executável de conteúdo dedicado. |
+| `lumen-alloc` | Alocador de processo dos executáveis (`lumen-cli`, `lumen-runtime`, `lumen-content`): direciona as alocações para o mimalloc. Bibliotecas nunca dependem dele. |
 | `lumen-runtime-client`, `lumen-ffi` | Cliente do processo e ABI C vinculada à thread. |
 | `lumen-updater` | Verificação, instalação e reversão de atualizações assinadas offline. |
