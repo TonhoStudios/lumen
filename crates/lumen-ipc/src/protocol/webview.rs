@@ -13,7 +13,9 @@ pub enum ViewAsset {
     Style(String),
     Script(String),
     Font(Vec<u8>),
-    Image(u32, u32, Vec<u8>),
+    /// Encoded image bytes (PNG, JPEG, GIF, WebP or SVG). The content process decodes them, so
+    /// the host never parses untrusted image formats.
+    Image(Vec<u8>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -28,6 +30,9 @@ pub struct ViewDocument {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ViewRequest {
     Document(ViewDocument),
+    /// One subresource of the next [`ViewRequest::Document`], sent in its own frame so that no
+    /// frame has to hold a whole page. The content process does not answer it.
+    Asset(String, ViewAsset),
     Evaluate(String),
     Load {
         html: String,
@@ -74,6 +79,41 @@ fn finite(n: f32) -> Result<f32, LumenError> {
     }
 }
 
+fn encode_asset(w: &mut PayloadWriter, key: &str, item: &ViewAsset) -> Result<(), LumenError> {
+    w.write_str(key)?;
+    match item {
+        ViewAsset::Style(s) => {
+            w.write_u8(0)?;
+            w.write_str(s)
+        }
+        ViewAsset::Script(s) => {
+            w.write_u8(1)?;
+            w.write_str(s)
+        }
+        ViewAsset::Font(b) => {
+            w.write_u8(2)?;
+            w.write_bytes_with_len(b)
+        }
+        ViewAsset::Image(b) => {
+            w.write_u8(4)?;
+            w.write_bytes_with_len(b)
+        }
+    }
+}
+
+fn decode_asset(r: &mut PayloadReader<'_>) -> Result<(String, ViewAsset), LumenError> {
+    let key = r.read_string()?;
+    let asset = match r.read_u8()? {
+        0 => ViewAsset::Style(r.read_string()?),
+        1 => ViewAsset::Script(r.read_string()?),
+        2 => ViewAsset::Font(r.read_bytes_with_len()?.to_vec()),
+        // Tag 3 carried decoded pixels and is no longer accepted.
+        4 => ViewAsset::Image(r.read_bytes_with_len()?.to_vec()),
+        _ => return Err(corrupt_frame("asset kind")),
+    };
+    Ok((key, asset))
+}
+
 impl ViewRequest {
     pub(super) fn encode(&self, w: &mut PayloadWriter) -> Result<(), LumenError> {
         use WindowEvent::*;
@@ -92,29 +132,13 @@ impl ViewRequest {
                     u32::try_from(doc.assets.len()).map_err(|_| corrupt_frame("asset count"))?,
                 )?;
                 for (key, item) in &doc.assets {
-                    w.write_str(key)?;
-                    match item {
-                        ViewAsset::Style(s) => {
-                            w.write_u8(0)?;
-                            w.write_str(s)?
-                        }
-                        ViewAsset::Script(s) => {
-                            w.write_u8(1)?;
-                            w.write_str(s)?
-                        }
-                        ViewAsset::Font(b) => {
-                            w.write_u8(2)?;
-                            w.write_bytes_with_len(b)?
-                        }
-                        ViewAsset::Image(x, y, b) => {
-                            w.write_u8(3)?;
-                            w.write_u32(*x)?;
-                            w.write_u32(*y)?;
-                            w.write_bytes_with_len(b)?
-                        }
-                    }
+                    encode_asset(w, key, item)?;
                 }
                 Ok(())
+            }
+            Self::Asset(key, item) => {
+                w.write_u8(16)?;
+                encode_asset(w, key, item)
             }
             Self::Load {
                 html,
@@ -198,6 +222,10 @@ impl ViewRequest {
                 })
             }
             14 => return Ok(Self::Evaluate(r.read_string()?)),
+            16 => {
+                let (key, asset) = decode_asset(r)?;
+                return Ok(Self::Asset(key, asset));
+            }
             15 => {
                 let width = r.read_u32()?;
                 let height = r.read_u32()?;
@@ -209,19 +237,7 @@ impl ViewRequest {
                 }
                 let mut assets = Vec::new();
                 for _ in 0..count {
-                    let key = r.read_string()?;
-                    let asset = match r.read_u8()? {
-                        0 => ViewAsset::Style(r.read_string()?),
-                        1 => ViewAsset::Script(r.read_string()?),
-                        2 => ViewAsset::Font(r.read_bytes_with_len()?.to_vec()),
-                        3 => ViewAsset::Image(
-                            r.read_u32()?,
-                            r.read_u32()?,
-                            r.read_bytes_with_len()?.to_vec(),
-                        ),
-                        _ => return Err(corrupt_frame("asset kind")),
-                    };
-                    assets.push((key, asset));
+                    assets.push(decode_asset(r)?);
                 }
                 return Ok(Self::Document(ViewDocument {
                     width,
@@ -317,5 +333,63 @@ mod tests {
             let bytes = encode_frame(payload, &limits).unwrap();
             assert!(decode_host_to_content(&bytes, &limits).is_err());
         }
+    }
+
+    #[test]
+    fn subresources_travel_one_per_frame_and_images_stay_encoded() {
+        let _logs = ScopedThreadLogDir::new_temp("view_assets");
+        let limits = ResourceLimits::default();
+        for asset in [
+            ViewAsset::Image(b"\x89PNG not decoded by the codec".to_vec()),
+            ViewAsset::Script("run()".into()),
+            ViewAsset::Font(vec![0, 1, 2]),
+        ] {
+            let msg = HostToContent::View(ViewRequest::Asset("a.bin".into(), asset));
+            let bytes = encode_host_to_content(&msg, &limits).unwrap();
+            assert_eq!(decode_host_to_content(&bytes, &limits).unwrap(), msg);
+        }
+        // Tag 3 carried decoded pixels; a content process no longer accepts it.
+        let mut payload = vec![HTC_VIEW, 16, 1, 0, 0, 0, b'k', 3];
+        payload.extend([1, 0, 0, 0, 1, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0]);
+        let bytes = encode_frame(&payload, &limits).unwrap();
+        assert!(decode_host_to_content(&bytes, &limits).is_err());
+    }
+
+    #[test]
+    fn image_data_view_frames_and_busy_signals_roundtrip() {
+        let _logs = ScopedThreadLogDir::new_temp("view_images");
+        let limits = ResourceLimits::default();
+        for msg in [
+            ContentToHost::ImageData {
+                id: u64::MAX,
+                width: 2,
+                height: 1,
+                pixels: vec![1; 8],
+            },
+            ContentToHost::ViewFrame(vec![7; 32]),
+            ContentToHost::Busy,
+        ] {
+            let bytes = encode_content_to_host(&msg, &limits).unwrap();
+            assert_eq!(decode_content_to_host(&bytes, &limits).unwrap(), msg);
+        }
+        // Pixels must match the dimensions, on both sides of the channel.
+        let wrong = ContentToHost::ImageData {
+            id: 1,
+            width: 2,
+            height: 2,
+            pixels: vec![1; 8],
+        };
+        assert!(encode_content_to_host(&wrong, &limits).is_err());
+        let frame = |height: u32| {
+            let mut payload = vec![CTH_IMAGE_DATA];
+            payload.extend(1u64.to_le_bytes());
+            payload.extend(2u32.to_le_bytes());
+            payload.extend(height.to_le_bytes());
+            payload.extend(8u32.to_le_bytes());
+            payload.extend([1; 8]);
+            encode_frame(&payload, &limits).unwrap()
+        };
+        assert!(decode_content_to_host(&frame(1), &limits).is_ok());
+        assert!(decode_content_to_host(&frame(2), &limits).is_err());
     }
 }

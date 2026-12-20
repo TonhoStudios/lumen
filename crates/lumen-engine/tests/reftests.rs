@@ -472,7 +472,7 @@ fn reftest_13_image_rendering() {
         LayoutImage {
             width: decoded_png.width,
             height: decoded_png.height,
-            rgba_pixels: decoded_png.rgba_pixels,
+            rgba_pixels: decoded_png.rgba_pixels.into(),
         },
     );
     images.insert(
@@ -480,7 +480,7 @@ fn reftest_13_image_rendering() {
         LayoutImage {
             width: decoded_jpg.width,
             height: decoded_jpg.height,
-            rgba_pixels: decoded_jpg.rgba_pixels,
+            rgba_pixels: decoded_jpg.rgba_pixels.into(),
         },
     );
 

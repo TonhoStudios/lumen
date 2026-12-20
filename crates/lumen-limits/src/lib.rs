@@ -4,6 +4,7 @@
 
 use std::error::Error;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Configurable hard resource limits enforced across parsing, layout,
@@ -271,6 +272,9 @@ impl ResourceLimits {
             max_http_body_bytes: 32 * 1024 * 1024,
             // Discord's largest chunk is 18 MiB.
             max_script_bytes: 64 * 1024 * 1024,
+            // A content process receives each subresource in one frame and sends each decoded
+            // image once: a frame must hold the largest script (64 MiB) or a 4096x4096 image.
+            max_ipc_frame_bytes: 80 * 1024 * 1024,
             // Icon and CJK fonts are split into dozens of `unicode-range` faces per family.
             max_web_fonts: 512,
             max_keyframes_rules: 512,
@@ -713,6 +717,21 @@ pub const fn check_limit(
 /// How many units a counter with a deadline consumes between two clock readings.
 const CLOCK_CHECK_INTERVAL: usize = 4_096;
 
+static PROGRESS: AtomicU64 = AtomicU64::new(0);
+
+/// Records that long-running work in this process advanced. Timed budgets call it each time
+/// they read the clock; other long phases call it between steps.
+pub fn note_progress() {
+    PROGRESS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A number that changes whenever [`note_progress`] runs, so a watchdog thread can tell slow
+/// work from work that stopped.
+#[must_use]
+pub fn progress_marker() -> u64 {
+    PROGRESS.load(Ordering::Relaxed)
+}
+
 /// A wall-clock limit attached to a [`BudgetCounter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Deadline {
@@ -769,6 +788,7 @@ impl BudgetCounter {
         if let Some(deadline) = &mut self.deadline {
             if next >= deadline.next_check {
                 deadline.next_check = next.saturating_add(CLOCK_CHECK_INTERVAL);
+                note_progress();
                 let elapsed = deadline.started.elapsed();
                 if elapsed > Duration::from_millis(deadline.limit_ms) {
                     let to_usize = |ms: u128| usize::try_from(ms).unwrap_or(usize::MAX);
@@ -828,6 +848,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn timed_counters_mark_progress_each_time_they_read_the_clock() {
+        let mut counter = BudgetCounter::new(LimitKind::ScriptSteps, usize::MAX)
+            .with_deadline(LimitKind::ScriptTime, 60_000);
+        let before = progress_marker();
+        for _ in 0..CLOCK_CHECK_INTERVAL - 1 {
+            counter.step().unwrap();
+        }
+        // Other tests in this process may also mark progress, so only growth is checked.
+        let start = progress_marker();
+        assert!(start >= before);
+        counter.consume(CLOCK_CHECK_INTERVAL * 3).unwrap();
+        assert!(progress_marker() > start);
+        let marked = progress_marker();
+        note_progress();
+        assert!(progress_marker() > marked);
+    }
+
+    #[test]
     fn deadlines_stop_counters_by_time_without_reading_the_clock_every_unit() {
         // A deadline that has already passed is noticed at the first clock reading.
         let mut expired = BudgetCounter::new(LimitKind::ScriptSteps, usize::MAX)
@@ -872,6 +910,8 @@ mod tests {
         let browsing = ResourceLimits::browsing();
         assert_eq!(browsing.max_script_task_ms, 30_000);
         assert!(browsing.max_script_steps >= 1_000_000_000);
+        assert!(browsing.max_ipc_frame_bytes > browsing.max_script_bytes);
+        assert!(browsing.max_ipc_frame_bytes > browsing.max_image_bytes);
         assert_eq!(LimitKind::ScriptTime.as_str(), "SCRIPT_TIME");
     }
 

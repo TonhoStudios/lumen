@@ -71,7 +71,7 @@ fn rejects_invalid_sizes_and_excess_html_without_losing_frame() {
     assert!(v.resize(0, 1).is_err());
     assert!(v.resize(u32::MAX, u32::MAX).is_err());
     assert_eq!(
-        v.load_html(&"a".repeat(ResourceLimits::default().max_html_bytes + 1))
+        v.load_html(&"a".repeat(super::limits().max_html_bytes + 1))
             .unwrap_err()
             .code,
         "HTML_BYTES"

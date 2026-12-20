@@ -36,7 +36,10 @@ impl ViewLoader {
         }
         let assets = load_assets_for_parsed_url_with_cookies(
             &target,
-            NavigationRequest::default(),
+            NavigationRequest {
+                images: ImageMode::KeepEncoded,
+                ..NavigationRequest::default()
+            },
             None,
             cancel,
             &mut self.request_id,
@@ -52,8 +55,14 @@ impl ViewLoader {
         options: RenderOptions,
         cancel: &CancellationToken,
     ) -> Result<ViewDocument, LumenError> {
-        let assets =
-            load_assets_from_local_path(path, None, cancel, &mut self.request_id, &options)?;
+        let assets = load_assets_from_local_path(
+            path,
+            None,
+            cancel,
+            &mut self.request_id,
+            &options,
+            ImageMode::KeepEncoded,
+        )?;
         Ok(Self::document(assets, options))
     }
 
@@ -71,11 +80,9 @@ impl ViewLoader {
         for (key, bytes) in page.web_fonts {
             assets.push((key, ViewAsset::Font(bytes)))
         }
-        for (key, image) in page.images {
-            assets.push((
-                key,
-                ViewAsset::Image(image.width, image.height, image.rgba_pixels),
-            ))
+        // The loader keeps images encoded; the content process decodes them.
+        for (key, bytes) in page.encoded_images {
+            assets.push((key, ViewAsset::Image(bytes)))
         }
         let url = page
             .base_url

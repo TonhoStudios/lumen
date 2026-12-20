@@ -31,6 +31,9 @@ const CTH_REQUEST_RESOURCE: u8 = 1;
 const CTH_NAVIGATE: u8 = 2;
 const CTH_ERROR_EVENT: u8 = 3;
 const CTH_SANDBOX_STATUS: u8 = 4;
+const CTH_IMAGE_DATA: u8 = 6;
+const CTH_VIEW_FRAME: u8 = 7;
+const CTH_BUSY: u8 = 8;
 
 const HTN_FETCH: u8 = 0;
 const HTN_CANCEL_FETCH: u8 = 1;
@@ -89,6 +92,20 @@ pub enum ContentToHost {
         pointer: bool,
     },
     FrameReady(DisplayList),
+    /// Pixels of one image, sent once before the first [`ContentToHost::ViewFrame`] that draws
+    /// it. `id` is the content digest frames refer to it by. The host keeps the pixels while
+    /// frames still draw them.
+    ImageData {
+        id: u64,
+        width: u32,
+        height: u32,
+        pixels: Vec<u8>,
+    },
+    /// A display list encoded with [`DisplayList::encode_binary_with_image_refs`]: its images
+    /// refer to pixels sent earlier as [`ContentToHost::ImageData`].
+    ViewFrame(Vec<u8>),
+    /// The content process is still making progress on the current request.
+    Busy,
     RequestResource {
         url: String,
     },
@@ -332,6 +349,20 @@ pub fn decode_host_to_content(
     Ok(msg)
 }
 
+/// Image pixels must be exactly `width * height` RGBA values within the image limits.
+fn validate_image_payload(
+    width: u32,
+    height: u32,
+    len: usize,
+    limits: &ResourceLimits,
+) -> Result<(), LumenError> {
+    if limits.validate_image_dimensions(width, height).ok() == Some(len) {
+        Ok(())
+    } else {
+        Err(corrupt_frame("image pixels do not match their dimensions"))
+    }
+}
+
 /// Serializes a [`ContentToHost`] message into a `LIPC` frame.
 pub fn encode_content_to_host(
     msg: &ContentToHost,
@@ -362,6 +393,24 @@ pub fn encode_content_to_host(
             writer.write_u8(CTH_FRAME_READY)?;
             writer.write_bytes_with_len(&encoded_list)?;
         }
+        ContentToHost::ImageData {
+            id,
+            width,
+            height,
+            pixels,
+        } => {
+            validate_image_payload(*width, *height, pixels.len(), limits)?;
+            writer.write_u8(CTH_IMAGE_DATA)?;
+            writer.write_u64(*id)?;
+            writer.write_u32(*width)?;
+            writer.write_u32(*height)?;
+            writer.write_bytes_with_len(pixels)?;
+        }
+        ContentToHost::ViewFrame(list) => {
+            writer.write_u8(CTH_VIEW_FRAME)?;
+            writer.write_bytes_with_len(list)?;
+        }
+        ContentToHost::Busy => writer.write_u8(CTH_BUSY)?,
         ContentToHost::RequestResource { url } => {
             writer.write_u8(CTH_REQUEST_RESOURCE)?;
             writer.write_str(url)?;
@@ -427,6 +476,21 @@ pub fn decode_content_to_host(
             })?;
             ContentToHost::FrameReady(list)
         }
+        CTH_IMAGE_DATA => {
+            let id = reader.read_u64()?;
+            let width = reader.read_u32()?;
+            let height = reader.read_u32()?;
+            let pixels = reader.read_bytes_with_len()?;
+            validate_image_payload(width, height, pixels.len(), limits)?;
+            ContentToHost::ImageData {
+                id,
+                width,
+                height,
+                pixels: pixels.to_vec(),
+            }
+        }
+        CTH_VIEW_FRAME => ContentToHost::ViewFrame(reader.read_bytes_with_len()?.to_vec()),
+        CTH_BUSY => ContentToHost::Busy,
         CTH_REQUEST_RESOURCE => ContentToHost::RequestResource {
             url: reader.read_string()?,
         },

@@ -366,7 +366,7 @@ fn compute_tile_hashes(
                     item_hash = hash_rect(item_hash, *rect);
                     item_hash = hash_u32(item_hash, *width);
                     item_hash = hash_u32(item_hash, *height);
-                    item_hash = hash_bytes(item_hash, rgba_pixels);
+                    item_hash = hash_bytes(item_hash, &rgba_pixels.digest().to_le_bytes());
                     stamp_tiles(&mut hashes, cols, rows, bounds, item_hash);
                 }
             }

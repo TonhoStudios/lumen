@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 
 use lumen_css::ComputedStyle;
 use lumen_display::{
-    BorderRadii, BorderWidths, Color, DisplayItem, DisplayList, PositionedGlyph, Rect,
+    BorderRadii, BorderWidths, Color, DisplayItem, DisplayList, PositionedGlyph, Rect, SharedPixels,
 };
 use lumen_dom::{Document, NodeId};
 use lumen_error::{ErrorTier, LumenError, Subsystem};
@@ -621,7 +621,7 @@ fn paint_box_replaced_and_forms(
                 paint.object_fit,
                 surface.width,
                 surface.height,
-                &surface.rgba_pixels,
+                surface.rgba_pixels.clone().into(),
                 list,
             )?;
         }
@@ -646,7 +646,7 @@ fn paint_box_replaced_and_forms(
                 paint.object_fit,
                 img.width,
                 img.height,
-                &img.rgba_pixels,
+                img.rgba_pixels.clone(),
                 list,
             )?;
         }
@@ -1306,7 +1306,7 @@ fn emit_background_pixels(
             rect: draw_rect,
             width: img_w,
             height: img_h,
-            rgba_pixels: pixels,
+            rgba_pixels: pixels.into(),
         },
         limits,
     )?;
@@ -1373,7 +1373,7 @@ fn emit_radial_gradient_item(
         scroll_y,
         img_w,
         img_h,
-        &pixels,
+        pixels.into(),
         list,
     )?;
     if rounded {
@@ -1473,10 +1473,10 @@ fn emit_fitted_image_item(
     object_fit: lumen_css::ObjectFit,
     width: u32,
     height: u32,
-    rgba_pixels: &[u8],
+    rgba_pixels: SharedPixels,
     list: &mut DisplayList,
 ) -> Result<(), LumenError> {
-    if !validate_raw_image_pixels(width, height, rgba_pixels) {
+    if !validate_raw_image_pixels(width, height, &rgba_pixels) {
         return Ok(());
     }
     let (draw_rect, needs_clip) = compute_object_fit_rect(content_rect, width, height, object_fit);
@@ -1504,10 +1504,10 @@ fn emit_object_fit_image(
     scroll_y: f32,
     width: u32,
     height: u32,
-    rgba_pixels: &[u8],
+    rgba_pixels: SharedPixels,
     list: &mut DisplayList,
 ) -> Result<(), LumenError> {
-    if !validate_raw_image_pixels(width, height, rgba_pixels) {
+    if !validate_raw_image_pixels(width, height, &rgba_pixels) {
         return Ok(());
     }
     let clipped_content_rect = translate_rect(content_rect, scroll_x, scroll_y);
@@ -1532,7 +1532,7 @@ fn emit_object_fit_image(
             rect: draw_vp_rect,
             width,
             height,
-            rgba_pixels: rgba_pixels.to_vec(),
+            rgba_pixels,
         },
         ctx.limits,
     )?;
@@ -1550,10 +1550,10 @@ fn emit_raw_image_item(
     scroll_y: f32,
     width: u32,
     height: u32,
-    rgba_pixels: &[u8],
+    rgba_pixels: SharedPixels,
     list: &mut DisplayList,
 ) -> Result<(), LumenError> {
-    if !validate_raw_image_pixels(width, height, rgba_pixels) {
+    if !validate_raw_image_pixels(width, height, &rgba_pixels) {
         return Ok(());
     }
     let translated = translate_rect(content_rect, scroll_x, scroll_y);
@@ -1563,7 +1563,7 @@ fn emit_raw_image_item(
                 rect: translated,
                 width,
                 height,
-                rgba_pixels: rgba_pixels.to_vec(),
+                rgba_pixels,
             },
             ctx.limits,
         )?;
@@ -1604,7 +1604,7 @@ pub(crate) fn rasterize_svg_document(
     Ok(LayoutImage {
         width,
         height,
-        rgba_pixels,
+        rgba_pixels: rgba_pixels.into(),
     })
 }
 
@@ -1666,7 +1666,7 @@ fn emit_inline_svg_item(
         scroll_y,
         w,
         h,
-        &pixels,
+        pixels.into(),
         list,
     )
 }

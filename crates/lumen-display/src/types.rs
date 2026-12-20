@@ -2,8 +2,113 @@
 
 //! Core display-list geometry, primitives, framebuffer, and backend traits.
 
+use std::fmt;
+use std::ops::Deref;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
+
+static NEXT_PIXELS_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Immutable RGBA8 pixel buffer shared by images, display lists and frames.
+///
+/// Cloning copies a pointer, not the pixels. Every buffer gets an identifier unique within the
+/// process, so a frame can refer to pixels another process already received.
+#[derive(Clone)]
+pub struct SharedPixels {
+    id: u64,
+    inner: Arc<PixelBuffer>,
+}
+
+struct PixelBuffer {
+    bytes: Box<[u8]>,
+    digest: OnceLock<u64>,
+}
+
+impl SharedPixels {
+    /// Takes ownership of `bytes` and gives them a new identifier.
+    #[must_use]
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            id: NEXT_PIXELS_ID.fetch_add(1, Ordering::Relaxed),
+            inner: Arc::new(PixelBuffer {
+                bytes: bytes.into_boxed_slice(),
+                digest: OnceLock::new(),
+            }),
+        }
+    }
+
+    /// Identifier of this buffer, unique within the process and shared by its clones.
+    #[must_use]
+    pub const fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The pixel bytes.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.inner.bytes
+    }
+
+    /// 64-bit FNV-1a digest of the pixels, computed once per buffer. Equal pixels give equal
+    /// digests, so caches can compare frames without reading the pixels again.
+    #[must_use]
+    pub fn digest(&self) -> u64 {
+        *self.inner.digest.get_or_init(|| {
+            self.inner
+                .bytes
+                .iter()
+                .fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+                    (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+                })
+        })
+    }
+}
+
+impl Default for SharedPixels {
+    fn default() -> Self {
+        Self::new(Vec::new())
+    }
+}
+
+impl From<Vec<u8>> for SharedPixels {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::new(bytes)
+    }
+}
+
+impl Deref for SharedPixels {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.inner.bytes
+    }
+}
+
+impl PartialEq for SharedPixels {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id || self.inner.bytes == other.inner.bytes
+    }
+}
+
+impl Eq for SharedPixels {}
+
+impl PartialEq<Vec<u8>> for SharedPixels {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        *self.inner.bytes == **other
+    }
+}
+
+impl fmt::Debug for SharedPixels {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedPixels")
+            .field("id", &self.id)
+            .field("len", &self.inner.bytes.len())
+            .finish()
+    }
+}
 
 /// 8-bit straight RGBA color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -148,7 +253,7 @@ pub enum DisplayItem {
         rect: Rect,
         width: u32,
         height: u32,
-        rgba_pixels: Vec<u8>,
+        rgba_pixels: SharedPixels,
     },
 }
 

@@ -31,6 +31,12 @@ pub fn initialize() {
     INITIALIZED.store(true, Ordering::Release);
 }
 
+/// The limits a view loads pages under: the browsing profile, sized for real web pages and
+/// bounding scripts by time. The content process uses the same profile.
+fn limits() -> ResourceLimits {
+    ResourceLimits::browsing()
+}
+
 fn error(code: &'static str, message: &'static str) -> LumenError {
     record(ErrorTier::Medium, Subsystem::Engine, code, message)
 }
@@ -108,7 +114,7 @@ impl LumenWebView {
     /// Replace the document and all its private state. No external resources are loaded.
     pub fn load_html(&mut self, html: &str) -> Result<(), LumenError> {
         self.ensure_open()?;
-        if html.len() > ResourceLimits::default().max_html_bytes {
+        if html.len() > limits().max_html_bytes {
             return Err(record(
                 ErrorTier::High,
                 Subsystem::Limits,

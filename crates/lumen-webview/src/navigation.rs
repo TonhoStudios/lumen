@@ -40,7 +40,7 @@ impl LumenWebView {
         let options = RenderOptions {
             width: self.size.0,
             height: self.size.1,
-            limits: ResourceLimits::default(),
+            limits: limits(),
         };
         let mut url = String::new();
         let request = match &page {
@@ -193,7 +193,7 @@ impl LumenWebView {
     /// Evaluate trusted host-supplied code. Primitive values are returned as UTF-8.
     pub fn evaluate(&mut self, source: &str) -> Result<String, LumenError> {
         self.buffer()?;
-        if source.len() > ResourceLimits::default().max_script_bytes {
+        if source.len() > limits().max_script_bytes {
             return Err(error("WEBVIEW_SCRIPT_LIMIT", "script too large"));
         }
         self.update(ViewRequest::Evaluate(source.to_owned()))?;
@@ -208,7 +208,7 @@ impl LumenWebView {
     /// Enable the text bridge for the exact current HTTP(S) origin until navigation.
     pub fn allow_messages(&mut self, origin: &str) -> Result<(), LumenError> {
         if self.url().is_empty()
-            || ParsedUrl::parse(self.url(), &ResourceLimits::default())?.origin_string() != origin
+            || ParsedUrl::parse(self.url(), &limits())?.origin_string() != origin
         {
             return Err(record(
                 ErrorTier::High,

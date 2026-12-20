@@ -1522,7 +1522,7 @@ fn solid_image(width: u32, height: u32, rgba: [u8; 4]) -> LayoutImage {
     LayoutImage {
         width,
         height,
-        rgba_pixels: pixels,
+        rgba_pixels: pixels.into(),
     }
 }
 
@@ -1539,7 +1539,7 @@ fn mask_uses_only_source_alpha_and_never_falls_back_to_an_opaque_box() {
         LayoutImage {
             width: 2,
             height: 1,
-            rgba_pixels: vec![1, 2, 3, 0, 255, 255, 255, 128],
+            rgba_pixels: vec![1, 2, 3, 0, 255, 255, 255, 128].into(),
         },
     );
     images.insert(
@@ -1547,7 +1547,7 @@ fn mask_uses_only_source_alpha_and_never_falls_back_to_an_opaque_box() {
         LayoutImage {
             width: 2,
             height: 1,
-            rgba_pixels: vec![1],
+            rgba_pixels: vec![1].into(),
         },
     );
     for src in ["mask", "bad", "data:image/png,private-image-payload"] {
@@ -1626,7 +1626,7 @@ fn repeated_background_keeps_scroll_phase_and_bounds_total_storage() {
         LayoutImage {
             width: 1,
             height: 2,
-            rgba_pixels: vec![1, 2, 3, 255, 4, 5, 6, 255],
+            rgba_pixels: vec![1, 2, 3, 255, 4, 5, 6, 255].into(),
         },
     )]);
     let (_, dl) = layout_with_images_and_scroll(
@@ -1678,7 +1678,7 @@ fn img_sizing_priority_aspect_ratio_missing_and_invalid_buffers() {
         LayoutImage {
             width: 10,
             height: 10,
-            rgba_pixels: vec![1, 2, 3],
+            rgba_pixels: vec![1, 2, 3].into(),
         },
     );
 

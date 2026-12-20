@@ -297,6 +297,7 @@ impl NavigatorSession {
             url = url.resolve(&format!("?{data}"), limits)?;
         }
         let request = NavigationRequest {
+            images: Default::default(),
             post_body: post.then_some(data.as_str()),
             initiator: Some(
                 self.base_url

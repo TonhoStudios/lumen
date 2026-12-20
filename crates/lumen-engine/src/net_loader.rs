@@ -35,7 +35,20 @@ use crate::{location_href_for_url, origin_for_url, RenderOptions, RenderOutput};
 mod live_images;
 pub(crate) use live_images::{FrameImages, ImageState};
 
+/// What the loader does with the images it downloads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ImageMode {
+    /// Decode them in this process, for a page rendered here.
+    #[default]
+    Decode,
+    /// Keep the encoded bytes for a sandboxed content process to decode, so this process never
+    /// parses untrusted image formats.
+    KeepEncoded,
+}
+
 struct LoadedSubresources {
+    image_mode: ImageMode,
+    encoded_images: Vec<(String, Vec<u8>)>,
     image_state: ImageState,
     external_stylesheets: HashMap<String, String>,
     external_scripts: HashMap<String, String>,
@@ -45,8 +58,10 @@ struct LoadedSubresources {
 }
 
 impl LoadedSubresources {
-    fn new() -> Self {
+    fn new(image_mode: ImageMode) -> Self {
         Self {
+            image_mode,
+            encoded_images: Vec::new(),
             image_state: ImageState::default(),
             external_stylesheets: HashMap::new(),
             external_scripts: HashMap::new(),
@@ -67,6 +82,8 @@ pub(crate) struct LoadedPageAssets {
     pub(crate) external_stylesheets: HashMap<String, String>,
     pub(crate) external_scripts: HashMap<String, String>,
     pub(crate) images: HashMap<String, LayoutImage>,
+    /// Images kept encoded under [`ImageMode::KeepEncoded`], in the order they were found.
+    pub(crate) encoded_images: Vec<(String, Vec<u8>)>,
     pub(crate) web_fonts: HashMap<String, Vec<u8>>,
     pub(crate) subresource_warnings: Vec<LumenError>,
 }
@@ -128,6 +145,7 @@ pub fn render_url_to_png(url: &str, options: &RenderOptions) -> Result<RenderOut
 pub(crate) struct NavigationRequest<'a> {
     pub post_body: Option<&'a str>,
     pub initiator: Option<String>,
+    pub images: ImageMode,
 }
 
 pub(crate) fn load_assets_for_parsed_url_with_cookies(
@@ -139,6 +157,7 @@ pub(crate) fn load_assets_for_parsed_url_with_cookies(
     options: &RenderOptions,
     cookie_jar: Option<&Arc<Mutex<CookieJar>>>,
 ) -> Result<LoadedPageAssets, LumenError> {
+    let image_mode = request.images;
     if cancel.is_cancelled() {
         return Err(record(
             ErrorTier::Medium,
@@ -159,7 +178,14 @@ pub(crate) fn load_assets_for_parsed_url_with_cookies(
                     "cannot convert file:// URL to local path",
                 ));
             };
-            load_assets_from_local_path(&file_path, root_dir, cancel, next_request_id, options)
+            load_assets_from_local_path(
+                &file_path,
+                root_dir,
+                cancel,
+                next_request_id,
+                options,
+                image_mode,
+            )
         }
         UrlScheme::Http | UrlScheme::Https => {
             let req_id = allocate_request_id(next_request_id);
@@ -283,6 +309,7 @@ pub(crate) fn load_assets_for_parsed_url_with_cookies(
                 next_request_id,
                 options,
                 cookie_jar,
+                image_mode,
             )?;
             crate::trace!(
                 "loaded subresources in {:.1} ms: {} css, {} scripts, {} images, {} fonts, {} warnings",
@@ -305,6 +332,7 @@ pub(crate) fn load_assets_for_parsed_url_with_cookies(
                 external_stylesheets: loaded.external_stylesheets,
                 external_scripts: loaded.external_scripts,
                 images: loaded.images,
+                encoded_images: loaded.encoded_images,
                 image_state: loaded.image_state,
                 web_fonts: loaded.web_fonts,
                 subresource_warnings: loaded.warnings,
@@ -319,6 +347,7 @@ pub(crate) fn load_assets_from_local_path(
     cancel: &CancellationToken,
     next_request_id: &mut u64,
     options: &RenderOptions,
+    image_mode: ImageMode,
 ) -> Result<LoadedPageAssets, LumenError> {
     crate::sandbox::enforce_sandbox_filesystem_access("local file read")?;
     let canonical = resolve_readable_file(path)?;
@@ -373,6 +402,7 @@ pub(crate) fn load_assets_from_local_path(
         cancel,
         next_request_id,
         options,
+        image_mode,
     )?;
     let label = canonical
         .file_name()
@@ -389,6 +419,7 @@ pub(crate) fn load_assets_from_local_path(
         external_stylesheets: loaded.external_stylesheets,
         external_scripts: loaded.external_scripts,
         images: loaded.images,
+        encoded_images: loaded.encoded_images,
         image_state: loaded.image_state,
         web_fonts: loaded.web_fonts,
         subresource_warnings: loaded.warnings,
@@ -1240,7 +1271,10 @@ fn embedded_image_bytes(
         .ok()
 }
 
-fn decode_image_or_svg(bytes: &[u8], limits: &ResourceLimits) -> Result<LayoutImage, LumenError> {
+pub(crate) fn decode_image_or_svg(
+    bytes: &[u8],
+    limits: &ResourceLimits,
+) -> Result<LayoutImage, LumenError> {
     // The bitmap decoder records failures immediately, even when SVG would succeed.
     if bytes
         .first()
@@ -1270,7 +1304,7 @@ fn decode_image_or_svg(bytes: &[u8], limits: &ResourceLimits) -> Result<LayoutIm
     Ok(LayoutImage {
         width: decoded.width,
         height: decoded.height,
-        rgba_pixels: decoded.rgba_pixels,
+        rgba_pixels: decoded.rgba_pixels.into(),
     })
 }
 
@@ -1344,6 +1378,7 @@ mod image_tests {
             &CancellationToken::default(),
             &mut 0,
             &RenderOptions::default(),
+            ImageMode::Decode,
         )
         .unwrap();
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
@@ -1371,6 +1406,7 @@ mod image_tests {
             &CancellationToken::default(),
             &mut 0,
             &options,
+            ImageMode::Decode,
         )
         .unwrap();
         assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
@@ -1555,8 +1591,9 @@ fn load_network_subresources(
     next_request_id: &mut u64,
     options: &RenderOptions,
     cookie_jar: Option<&Arc<Mutex<CookieJar>>>,
+    image_mode: ImageMode,
 ) -> Result<LoadedSubresources, LumenError> {
-    let mut loaded = LoadedSubresources::new();
+    let mut loaded = LoadedSubresources::new(image_mode);
     let Ok(parsed) = parse_html(html, &options.limits) else {
         return Ok(loaded);
     };
@@ -1690,10 +1727,24 @@ fn load_page_resources(
             .chain(style_images),
     );
     loaded.image_state.remember(&images, limits);
-    loaded
-        .images
-        .extend(load_network_images(loader, images, 0)?);
+    if loaded.image_mode == ImageMode::KeepEncoded {
+        let (images, _) = loader.load(images, image_kind(limits), 0, |_, bytes| Ok(bytes))?;
+        loaded.encoded_images.extend(images);
+    } else {
+        loaded
+            .images
+            .extend(load_network_images(loader, images, 0)?);
+    }
     Ok(())
+}
+
+/// Download limits for images.
+fn image_kind(limits: &ResourceLimits) -> SubresourceKind {
+    SubresourceKind {
+        subsystem: Subsystem::Image,
+        bytes: (LimitKind::ImageBytes, limits.max_image_bytes),
+        count: Some((LimitKind::ImagesPerDocument, limits.max_images_per_document)),
+    }
 }
 
 fn load_network_images(
@@ -1702,11 +1753,7 @@ fn load_network_images(
     already_loaded: usize,
 ) -> Result<Vec<(String, LayoutImage)>, LumenError> {
     let (base_url, limits) = (loader.base_url, &loader.options.limits);
-    let kind = SubresourceKind {
-        subsystem: Subsystem::Image,
-        bytes: (LimitKind::ImageBytes, limits.max_image_bytes),
-        count: Some((LimitKind::ImagesPerDocument, limits.max_images_per_document)),
-    };
+    let kind = image_kind(limits);
     let (images, _) = loader.load(images, kind, already_loaded, |src, bytes| {
         decode_image_or_svg(&bytes, limits).map_err(|err| {
             let resource = if crate::data_url::is_data_url(src) {
@@ -1732,8 +1779,9 @@ fn load_local_subresources(
     cancel: &CancellationToken,
     next_request_id: &mut u64,
     options: &RenderOptions,
+    image_mode: ImageMode,
 ) -> Result<LoadedSubresources, LumenError> {
-    let mut loaded = LoadedSubresources::new();
+    let mut loaded = LoadedSubresources::new(image_mode);
     let Some(base) = base_dir else {
         return Ok(loaded);
     };
@@ -1928,7 +1976,7 @@ pub(super) fn render_inline(
     html: &str,
     options: &RenderOptions,
 ) -> Result<RenderOutput, LumenError> {
-    let mut loaded = LoadedSubresources::new();
+    let mut loaded = LoadedSubresources::new(ImageMode::Decode);
     if html.len() <= options.limits.max_html_bytes
         && html
             .as_bytes()
@@ -2009,7 +2057,12 @@ fn load_images(
                 "local image loading cancelled",
             ));
         }
-        if loaded.images.contains_key(&src_trimmed) {
+        if loaded.images.contains_key(&src_trimmed)
+            || loaded
+                .encoded_images
+                .iter()
+                .any(|(src, _)| *src == src_trimmed)
+        {
             continue;
         }
         if let Err(violation) = check_limit(
@@ -2037,6 +2090,11 @@ fn load_images(
             .image_state
             .remember(std::slice::from_ref(&src_trimmed), &options.limits);
         if let Some(bytes) = read(&src_trimmed, &mut loaded.warnings)? {
+            if loaded.image_mode == ImageMode::KeepEncoded {
+                loaded.encoded_images.push((src_trimmed, bytes));
+                image_count += 1;
+                continue;
+            }
             match decode_image_or_svg(&bytes, &options.limits) {
                 Ok(img) => {
                     loaded.images.insert(src_trimmed, img);

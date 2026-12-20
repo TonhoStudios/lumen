@@ -129,7 +129,7 @@ fn marker_images() -> HashMap<String, LayoutImage> {
         LayoutImage {
             width: 8,
             height: 10,
-            rgba_pixels: vec![255; 320],
+            rgba_pixels: vec![255; 320].into(),
         },
     )])
 }
@@ -164,7 +164,10 @@ fn unavailable_invalid_and_oversized_images_keep_decimal_fallback() {
     let expected = render(&[], "", limits).unwrap();
     assert_eq!(render(&[], css, limits).unwrap(), expected);
     let mut images = marker_images();
-    images.get_mut("Mark A.png").unwrap().rgba_pixels.pop();
+    let image = images.get_mut("Mark A.png").unwrap();
+    let mut short = image.rgba_pixels.to_vec();
+    short.pop();
+    image.rgba_pixels = short.into();
     assert_eq!(
         render_with_images(&[], css, limits, &images).unwrap(),
         expected

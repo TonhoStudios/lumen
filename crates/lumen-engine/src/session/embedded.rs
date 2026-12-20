@@ -124,6 +124,7 @@ impl NavigatorSession {
             file_path: None,
             base_dir: None,
             images: HashMap::new(),
+            encoded_images: Vec::new(),
             web_fonts: HashMap::new(),
             external_stylesheets: HashMap::new(),
             external_scripts: HashMap::new(),
@@ -140,25 +141,16 @@ impl NavigatorSession {
                 ViewAsset::Font(bytes) => {
                     page.web_fonts.insert(key, bytes);
                 }
-                ViewAsset::Image(width, height, rgba_pixels) => {
-                    if limits.validate_image_dimensions(width, height).ok()
-                        != Some(rgba_pixels.len())
-                    {
-                        return Err(record(
-                            ErrorTier::High,
-                            Subsystem::Ipc,
-                            "WEBVIEW_IMAGE",
-                            "invalid image dimensions",
-                        ));
+                ViewAsset::Image(bytes) => {
+                    // Images are decoded here, inside the content process, never by the host.
+                    // One broken image is reported and left out; the page still loads.
+                    lumen_limits::note_progress();
+                    match crate::net_loader::decode_image_or_svg(&bytes, &limits) {
+                        Ok(image) => {
+                            page.images.insert(key, image);
+                        }
+                        Err(err) => page.subresource_warnings.push(err),
                     }
-                    page.images.insert(
-                        key,
-                        LayoutImage {
-                            width,
-                            height,
-                            rgba_pixels,
-                        },
-                    );
                 }
             }
         }

@@ -14,7 +14,7 @@ pub(super) fn validate(width: u32, height: u32) -> Result<(), LumenError> {
             "view dimensions must be positive",
         ));
     }
-    ResourceLimits::default()
+    limits()
         .validate_framebuffer_dimensions(width, height)
         .map_err(|v| {
             record(
@@ -65,7 +65,7 @@ impl WebViewBuilder {
         let options = RenderOptions {
             width,
             height,
-            limits: ResourceLimits::default(),
+            limits: limits(),
         };
         let worker = if let Some(path) = self.executable {
             SandboxSupervisor::spawn_executable(options, &path)?

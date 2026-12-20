@@ -7,7 +7,7 @@ use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 
 use crate::types::{
     validate_glyph_coverage, validate_rgba_buffer, BorderRadii, BorderWidths, Color, DisplayItem,
-    DisplayList, PositionedGlyph, Rect,
+    DisplayList, PositionedGlyph, Rect, SharedPixels,
 };
 
 const MAGIC: [u8; 4] = *b"LDIS";
@@ -23,10 +23,52 @@ const TAG_FILL_RECT: u8 = 4;
 const TAG_STROKE_BORDER: u8 = 5;
 const TAG_DRAW_GLYPH_RUN: u8 = 6;
 const TAG_DRAW_IMAGE: u8 = 7;
+const TAG_DRAW_IMAGE_REF: u8 = 8;
+
+/// Header flag: images are written as references to pixels the receiver already holds.
+const FLAG_IMAGE_REFS: u16 = 1;
+
+/// Looks up the pixels of an image reference while decoding.
+type ResolveImage<'a> = &'a mut dyn FnMut(u64) -> Option<SharedPixels>;
 
 impl DisplayList {
     /// Serializes this display list to a bounded binary buffer (`LDIS` format v1).
     pub fn encode_binary(&self, limits: &ResourceLimits) -> Result<Vec<u8>, LumenError> {
+        self.encode(limits, false)
+    }
+
+    /// Serializes this display list with each image written as the content digest of its
+    /// [`SharedPixels`] ([`SharedPixels::digest`]) instead of its pixels. The receiver must
+    /// already hold those pixels; it decodes the list with
+    /// [`DisplayList::decode_binary_with_image_refs`]. Images with equal pixels share one
+    /// reference, so pixels a page paints again need not travel again.
+    pub fn encode_binary_with_image_refs(
+        &self,
+        limits: &ResourceLimits,
+    ) -> Result<Vec<u8>, LumenError> {
+        self.encode(limits, true)
+    }
+
+    /// Each distinct image drawn by this list (by content digest), with its dimensions, in
+    /// drawing order.
+    #[must_use]
+    pub fn images(&self) -> Vec<(u32, u32, &SharedPixels)> {
+        let mut seen = std::collections::HashSet::new();
+        self.items
+            .iter()
+            .filter_map(|item| match item {
+                DisplayItem::DrawImage {
+                    width,
+                    height,
+                    rgba_pixels,
+                    ..
+                } if seen.insert(rgba_pixels.digest()) => Some((*width, *height, rgba_pixels)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn encode(&self, limits: &ResourceLimits, image_refs: bool) -> Result<Vec<u8>, LumenError> {
         if let Err(violation) = check_limit(
             LimitKind::DisplayItems,
             self.items.len(),
@@ -74,7 +116,7 @@ impl DisplayList {
         writer.reserve_check(HEADER_BYTES)?;
         writer.write_bytes(&MAGIC)?;
         writer.write_u16(FORMAT_VERSION)?;
-        writer.write_u16(0)?;
+        writer.write_u16(if image_refs { FLAG_IMAGE_REFS } else { 0 })?;
         writer.write_u32(self.width)?;
         writer.write_u32(self.height)?;
         writer.write_color(self.background)?;
@@ -82,7 +124,7 @@ impl DisplayList {
         writer.write_u32(glyph_count)?;
 
         for item in &self.items {
-            encode_item(&mut writer, item)?;
+            encode_item(&mut writer, item, image_refs)?;
         }
 
         for glyph in &self.glyphs {
@@ -95,6 +137,25 @@ impl DisplayList {
     /// Deserializes a display list from binary `bytes`, validating headers, tags,
     /// pixel/coverage lengths, and all configured [`ResourceLimits`].
     pub fn decode_binary(bytes: &[u8], limits: &ResourceLimits) -> Result<Self, LumenError> {
+        Self::decode(bytes, limits, None)
+    }
+
+    /// Deserializes a list written by [`DisplayList::encode_binary_with_image_refs`], asking
+    /// `resolve` for the pixels of each image digest. A digest `resolve` does not know, or
+    /// pixels that do not match the image dimensions, fail the whole list.
+    pub fn decode_binary_with_image_refs(
+        bytes: &[u8],
+        limits: &ResourceLimits,
+        resolve: &mut dyn FnMut(u64) -> Option<SharedPixels>,
+    ) -> Result<Self, LumenError> {
+        Self::decode(bytes, limits, Some(resolve))
+    }
+
+    fn decode(
+        bytes: &[u8],
+        limits: &ResourceLimits,
+        mut resolve: Option<ResolveImage<'_>>,
+    ) -> Result<Self, LumenError> {
         if let Err(violation) = check_limit(
             LimitKind::IpcFrameBytes,
             bytes.len(),
@@ -126,7 +187,12 @@ impl DisplayList {
         }
 
         let flags = reader.read_u16()?;
-        if flags != 0 {
+        let expected_flags = if resolve.is_some() {
+            FLAG_IMAGE_REFS
+        } else {
+            0
+        };
+        if flags != expected_flags {
             return Err(corrupt_display(format!(
                 "unsupported display list flags {flags}"
             )));
@@ -178,7 +244,7 @@ impl DisplayList {
 
         let mut items = Vec::with_capacity(item_count.min(4096));
         for _ in 0..item_count {
-            items.push(decode_item(&mut reader)?);
+            items.push(decode_item(&mut reader, &mut resolve)?);
         }
 
         let mut glyphs = Vec::with_capacity(glyph_count.min(4096));
@@ -203,7 +269,11 @@ impl DisplayList {
     }
 }
 
-fn encode_item(writer: &mut ByteWriter, item: &DisplayItem) -> Result<(), LumenError> {
+fn encode_item(
+    writer: &mut ByteWriter,
+    item: &DisplayItem,
+    image_refs: bool,
+) -> Result<(), LumenError> {
     match item {
         DisplayItem::PushClip { rect, radii } => {
             writer.write_u8(TAG_PUSH_CLIP)?;
@@ -255,6 +325,14 @@ fn encode_item(writer: &mut ByteWriter, item: &DisplayItem) -> Result<(), LumenE
             rgba_pixels,
         } => {
             validate_rgba_buffer(*width, *height, rgba_pixels.len())?;
+            if image_refs {
+                writer.write_u8(TAG_DRAW_IMAGE_REF)?;
+                writer.write_rect(*rect)?;
+                writer.write_u32(*width)?;
+                writer.write_u32(*height)?;
+                writer.write_u64(rgba_pixels.digest())?;
+                return Ok(());
+            }
             let pixel_len = u32::try_from(rgba_pixels.len()).map_err(|_| {
                 record(
                     ErrorTier::Medium,
@@ -274,9 +352,30 @@ fn encode_item(writer: &mut ByteWriter, item: &DisplayItem) -> Result<(), LumenE
     Ok(())
 }
 
-fn decode_item(reader: &mut ByteReader<'_>) -> Result<DisplayItem, LumenError> {
+fn decode_item(
+    reader: &mut ByteReader<'_>,
+    resolve: &mut Option<ResolveImage<'_>>,
+) -> Result<DisplayItem, LumenError> {
     let tag = reader.read_u8()?;
     match tag {
+        TAG_DRAW_IMAGE_REF => {
+            let Some(resolve) = resolve.as_mut() else {
+                return Err(corrupt_display("image reference in a self-contained list"));
+            };
+            let rect = reader.read_rect()?;
+            let width = reader.read_u32()?;
+            let height = reader.read_u32()?;
+            let id = reader.read_u64()?;
+            let rgba_pixels =
+                resolve(id).ok_or_else(|| corrupt_display("unknown image reference"))?;
+            validate_rgba_buffer(width, height, rgba_pixels.len())?;
+            Ok(DisplayItem::DrawImage {
+                rect,
+                width,
+                height,
+                rgba_pixels,
+            })
+        }
         TAG_PUSH_CLIP => Ok(DisplayItem::PushClip {
             rect: reader.read_rect()?,
             radii: reader.read_radii()?,
@@ -318,7 +417,7 @@ fn decode_item(reader: &mut ByteReader<'_>) -> Result<DisplayItem, LumenError> {
                 rect,
                 width,
                 height,
-                rgba_pixels,
+                rgba_pixels: rgba_pixels.into(),
             })
         }
         other => Err(corrupt_display(format!("unknown display item tag {other}"))),
@@ -444,6 +543,10 @@ impl ByteWriter {
         self.write_bytes(&v.to_le_bytes())
     }
 
+    fn write_u64(&mut self, v: u64) -> Result<(), LumenError> {
+        self.write_bytes(&v.to_le_bytes())
+    }
+
     fn write_i32(&mut self, v: i32) -> Result<(), LumenError> {
         self.write_bytes(&v.to_le_bytes())
     }
@@ -524,6 +627,10 @@ impl<'a> ByteReader<'a> {
 
     fn read_u32(&mut self) -> Result<u32, LumenError> {
         Ok(u32::from_le_bytes(self.read_array::<4>()?))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, LumenError> {
+        Ok(u64::from_le_bytes(self.read_array::<8>()?))
     }
 
     fn read_i32(&mut self) -> Result<i32, LumenError> {

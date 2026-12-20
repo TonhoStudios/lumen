@@ -430,7 +430,7 @@ fn build_rich_display_list_bytes(limits: &ResourceLimits) -> Vec<u8> {
             rect: Rect::new(20.0, 20.0, 2.0, 2.0),
             width: 2,
             height: 2,
-            rgba_pixels: vec![255; 16],
+            rgba_pixels: vec![255; 16].into(),
         },
         limits,
     );

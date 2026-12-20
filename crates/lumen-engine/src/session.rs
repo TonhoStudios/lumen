@@ -283,6 +283,7 @@ impl NavigatorSession {
             &cancel,
             &mut self.next_request_id,
             &self.options,
+            crate::net_loader::ImageMode::Decode,
         )?;
         if self.root_dir.is_none() {
             self.root_dir = assets.base_dir.clone();
@@ -1420,6 +1421,7 @@ impl NavigatorSession {
             &cancel,
             &mut self.next_request_id,
             &self.options,
+            crate::net_loader::ImageMode::Decode,
         )?;
         let entry = entry_from_assets(assets);
         let _ = self.load_entry_internal(entry, true, include_png)?;

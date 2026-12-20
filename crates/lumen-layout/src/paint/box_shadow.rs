@@ -197,7 +197,7 @@ fn rasterize(
             rect: dest,
             width: w,
             height: h,
-            rgba_pixels: pixels,
+            rgba_pixels: pixels.into(),
         },
         ctx.limits,
     )

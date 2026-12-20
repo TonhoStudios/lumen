@@ -8,6 +8,7 @@
 //! [`OsIpcChannel`] streams, records `ErrorTier::Critical` / `ErrorTier::High` diagnostics on
 //! worker failure, and recovers automatically up to `ResourceLimits::max_worker_restarts`.
 
+mod heartbeat;
 mod webview;
 use std::cell::RefCell;
 use std::env;
@@ -38,7 +39,9 @@ use crate::{RenderMetrics, RenderOptions, RenderOutput};
 
 const ENV_SANDBOX_WORKER: &str = "LUMEN_SANDBOX_WORKER";
 const ENV_SANDBOX_IPC_ADDR: &str = "LUMEN_SANDBOX_IPC_ADDR";
-const ENV_SANDBOX_STRICT: &str = "LUMEN_SANDBOX_STRICT";
+/// Which [`ResourceLimits`] profile the content process uses: `strict`, `browsing`, or the
+/// default profile when unset.
+const ENV_SANDBOX_PROFILE: &str = "LUMEN_SANDBOX_PROFILE";
 
 static JAIL_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -203,16 +206,19 @@ pub fn maybe_run_sandbox_worker_from_env() -> bool {
         return false;
     }
 
-    let limits = if env::var_os(ENV_SANDBOX_STRICT).as_deref() == Some(OsStr::new("1")) {
-        ResourceLimits::strict_for_tests()
-    } else {
-        ResourceLimits::default()
+    let limits = match env::var_os(ENV_SANDBOX_PROFILE)
+        .as_deref()
+        .and_then(OsStr::to_str)
+    {
+        Some("strict") => ResourceLimits::strict_for_tests(),
+        Some("browsing") => ResourceLimits::browsing(),
+        _ => ResourceLimits::default(),
     };
     let ipc_addr = env::var(ENV_SANDBOX_IPC_ADDR).ok();
 
     env::remove_var(ENV_SANDBOX_WORKER);
     env::remove_var(ENV_SANDBOX_IPC_ADDR);
-    env::remove_var(ENV_SANDBOX_STRICT);
+    env::remove_var(ENV_SANDBOX_PROFILE);
 
     if let Some(addr) = ipc_addr {
         if let Ok(stream) = TcpStream::connect(&addr) {
@@ -222,7 +228,11 @@ pub fn maybe_run_sandbox_worker_from_env() -> bool {
                 // interpreter runs on this same thread, including event callbacks.
                 let result =
                     crate::script_thread::run_on_script_stack("content worker", move || {
-                        run_content_worker_over_streams(reader, stream, limits)
+                        let writer = heartbeat::SharedWriter::new(stream);
+                        let busy = heartbeat::BusyFlag::default();
+                        let _beat =
+                            heartbeat::Heartbeat::start(writer.clone(), busy.clone(), limits);
+                        content_worker_loop(reader, writer, limits, &busy)
                     });
                 std::process::exit(if matches!(result, Ok(Ok(()))) { 0 } else { 103 });
             }
@@ -239,9 +249,20 @@ pub fn maybe_run_sandbox_worker_from_env() -> bool {
 /// Enters strict content sandboxing and processes bounded [`HostToContent`] commands over
 /// `(reader, writer)` until [`HostToContent::Shutdown`], crash, or stream closure.
 pub fn run_content_worker_over_streams<R: Read, W: Write>(
+    reader: R,
+    writer: W,
+    limits: ResourceLimits,
+) -> Result<(), LumenError> {
+    content_worker_loop(reader, writer, limits, &heartbeat::BusyFlag::default())
+}
+
+/// The request loop of a content process. `busy` is set while a request is being handled, so
+/// a watchdog can tell the host the process is still working.
+fn content_worker_loop<R: Read, W: Write>(
     mut reader: R,
     mut writer: W,
     limits: ResourceLimits,
+    busy: &heartbeat::BusyFlag,
 ) -> Result<(), LumenError> {
     enter_content_sandbox(SandboxPolicy::strict_content(&limits))?;
 
@@ -259,11 +280,53 @@ pub fn run_content_worker_over_streams<R: Read, W: Write>(
             Err(err) => return Err(err),
         };
         let msg = HostToContent::decode_ipc(&frame, &limits)?;
+        busy.set(true);
+        let handled = handle_worker_message(
+            msg,
+            &mut writer,
+            &limits,
+            &mut WorkerState {
+                view: &mut view,
+                last_html: &mut last_html,
+                vp_w: &mut vp_w,
+                vp_h: &mut vp_h,
+                scroll: &mut scroll,
+                last_mem_bytes: &mut last_mem_bytes,
+            },
+        );
+        busy.set(false);
+        match handled? {
+            WorkerFlow::Continue => {}
+            WorkerFlow::Stop => return Ok(()),
+        }
+    }
+}
 
+enum WorkerFlow {
+    Continue,
+    Stop,
+}
+
+struct WorkerState<'a> {
+    view: &'a mut webview::WorkerView,
+    last_html: &'a mut Option<String>,
+    vp_w: &'a mut u32,
+    vp_h: &'a mut u32,
+    scroll: &'a mut ViewportScroll,
+    last_mem_bytes: &'a mut u64,
+}
+
+fn handle_worker_message<W: Write>(
+    msg: HostToContent,
+    writer: &mut W,
+    limits: &ResourceLimits,
+    state: &mut WorkerState<'_>,
+) -> Result<WorkerFlow, LumenError> {
+    {
         match msg {
             HostToContent::View(request) => {
-                if let Err(err) = view.update(request, &mut writer, &limits) {
-                    send_error_event(&mut writer, &err, &limits)?;
+                if let Err(err) = state.view.update(request, writer, limits) {
+                    send_error_event(writer, &err, limits)?;
                 }
             }
             HostToContent::LoadDocument {
@@ -277,65 +340,69 @@ pub fn run_content_worker_over_streams<R: Read, W: Write>(
                     limits.max_sandbox_memory_bytes,
                 ) {
                     let err = LumenError::from_limit(ErrorTier::High, Subsystem::Limits, violation);
-                    let _ = send_error_event(&mut writer, &err, &limits);
+                    let _ = send_error_event(writer, &err, limits);
                     return Err(err);
                 }
 
-                vp_w = viewport_width;
-                vp_h = viewport_height;
-                scroll = ViewportScroll::default();
-                last_html = Some(html.clone());
+                *state.vp_w = viewport_width;
+                *state.vp_h = viewport_height;
+                *state.scroll = ViewportScroll::default();
+                *state.last_html = Some(html.clone());
 
-                match render_worker_display_list(&html, vp_w, vp_h, scroll, &limits) {
+                match render_worker_display_list(
+                    &html,
+                    *state.vp_w,
+                    *state.vp_h,
+                    *state.scroll,
+                    limits,
+                ) {
                     Ok((display_list, warnings, estimated_bytes)) => {
-                        last_mem_bytes = estimated_bytes;
+                        *state.last_mem_bytes = estimated_bytes;
                         for warning in &warnings {
-                            send_error_event(&mut writer, warning, &limits)?;
+                            send_error_event(writer, warning, limits)?;
                         }
-                        write_lipc_frame(
-                            &mut writer,
-                            &ContentToHost::FrameReady(display_list),
-                            &limits,
-                        )?;
+                        write_lipc_frame(writer, &ContentToHost::FrameReady(display_list), limits)?;
                     }
                     Err(err) => {
-                        let _ = send_error_event(&mut writer, &err, &limits);
+                        let _ = send_error_event(writer, &err, limits);
                         return Err(err);
                     }
                 }
             }
             HostToContent::Resize { width, height } => {
-                vp_w = width;
-                vp_h = height;
-                if let Some(html) = last_html.as_deref() {
-                    let (display_list, warnings, estimated_bytes) =
-                        render_worker_display_list(html, vp_w, vp_h, scroll, &limits)?;
-                    last_mem_bytes = estimated_bytes;
-                    for warning in &warnings {
-                        send_error_event(&mut writer, warning, &limits)?;
-                    }
-                    write_lipc_frame(
-                        &mut writer,
-                        &ContentToHost::FrameReady(display_list),
-                        &limits,
+                *state.vp_w = width;
+                *state.vp_h = height;
+                if let Some(html) = state.last_html.as_deref() {
+                    let (display_list, warnings, estimated_bytes) = render_worker_display_list(
+                        html,
+                        *state.vp_w,
+                        *state.vp_h,
+                        *state.scroll,
+                        limits,
                     )?;
+                    *state.last_mem_bytes = estimated_bytes;
+                    for warning in &warnings {
+                        send_error_event(writer, warning, limits)?;
+                    }
+                    write_lipc_frame(writer, &ContentToHost::FrameReady(display_list), limits)?;
                 }
             }
             HostToContent::Scroll { delta_x, delta_y } => {
-                scroll.scroll_x = (scroll.scroll_x + delta_x).max(0.0);
-                scroll.scroll_y = (scroll.scroll_y + delta_y).max(0.0);
-                if let Some(html) = last_html.as_deref() {
-                    let (display_list, warnings, estimated_bytes) =
-                        render_worker_display_list(html, vp_w, vp_h, scroll, &limits)?;
-                    last_mem_bytes = estimated_bytes;
-                    for warning in &warnings {
-                        send_error_event(&mut writer, warning, &limits)?;
-                    }
-                    write_lipc_frame(
-                        &mut writer,
-                        &ContentToHost::FrameReady(display_list),
-                        &limits,
+                state.scroll.scroll_x = (state.scroll.scroll_x + delta_x).max(0.0);
+                state.scroll.scroll_y = (state.scroll.scroll_y + delta_y).max(0.0);
+                if let Some(html) = state.last_html.as_deref() {
+                    let (display_list, warnings, estimated_bytes) = render_worker_display_list(
+                        html,
+                        *state.vp_w,
+                        *state.vp_h,
+                        *state.scroll,
+                        limits,
                     )?;
+                    *state.last_mem_bytes = estimated_bytes;
+                    for warning in &warnings {
+                        send_error_event(writer, warning, limits)?;
+                    }
+                    write_lipc_frame(writer, &ContentToHost::FrameReady(display_list), limits)?;
                 }
             }
             HostToContent::PingSandbox => {
@@ -344,10 +411,10 @@ pub fn run_content_worker_over_streams<R: Read, W: Write>(
                 let gpu_blocked = enforce_sandbox_gpu_window_access("probe").is_err();
                 let env_clean = ambient_environment_is_stripped();
                 let estimated_mem_bytes =
-                    estimate_worker_memory_bytes(last_mem_bytes).max(last_mem_bytes);
+                    estimate_worker_memory_bytes(*state.last_mem_bytes).max(*state.last_mem_bytes);
 
                 write_lipc_frame(
-                    &mut writer,
+                    writer,
                     &ContentToHost::SandboxStatus {
                         pid: std::process::id(),
                         sandboxed: is_content_sandbox_active() && env_clean,
@@ -356,14 +423,14 @@ pub fn run_content_worker_over_streams<R: Read, W: Write>(
                         gpu_blocked,
                         estimated_mem_bytes,
                     },
-                    &limits,
+                    limits,
                 )?;
             }
             HostToContent::SimulateCrash => {
                 std::process::exit(101);
             }
             HostToContent::Shutdown => {
-                return Ok(());
+                return Ok(WorkerFlow::Stop);
             }
             HostToContent::PointerEvent { .. }
             | HostToContent::NavigateBack
@@ -373,6 +440,7 @@ pub fn run_content_worker_over_streams<R: Read, W: Write>(
             | HostToContent::FocusNode { .. } => {}
         }
     }
+    Ok(WorkerFlow::Continue)
 }
 
 fn send_error_event<W: Write>(
@@ -584,6 +652,8 @@ pub struct SandboxSupervisor {
     test_filter: Option<String>,
     executable: Option<PathBuf>,
     pub(super) view_info: lumen_ipc::protocol::ViewInfo,
+    /// Images the content process sent for embedded-document frames.
+    view_images: webview::ViewImages,
 }
 
 impl SandboxSupervisor {
@@ -630,6 +700,7 @@ impl SandboxSupervisor {
             test_filter,
             executable,
             view_info: Default::default(),
+            view_images: Default::default(),
         })
     }
 
@@ -781,6 +852,8 @@ impl SandboxSupervisor {
         if let Some(old) = self.active.take() {
             old.retire();
         }
+        // A new content process holds no images, and frames from it never refer to old ones.
+        self.view_images.clear();
         let _ = record(
             ErrorTier::Critical,
             Subsystem::Engine,
@@ -888,8 +961,12 @@ fn spawn_worker_process(
     }
     cmd.env(ENV_SANDBOX_WORKER, "content")
         .env(ENV_SANDBOX_IPC_ADDR, local_addr.to_string());
+    // Custom limits cannot travel through the environment; the content process then uses the
+    // default profile, as before.
     if options.limits == ResourceLimits::strict_for_tests() {
-        cmd.env(ENV_SANDBOX_STRICT, "1");
+        cmd.env(ENV_SANDBOX_PROFILE, "strict");
+    } else if options.limits == ResourceLimits::browsing() {
+        cmd.env(ENV_SANDBOX_PROFILE, "browsing");
     }
 
     if let Some(test_name) = test_filter {
@@ -1014,9 +1091,13 @@ fn recv_with_timeout(
     worker_pid: u32,
     timeout_ms: u64,
 ) -> Result<ContentToHost, LumenError> {
-    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut deadline = Instant::now() + Duration::from_millis(timeout_ms);
     loop {
         match channel.try_recv() {
+            // The content process is still working: wait for it again.
+            Ok(Some(ContentToHost::Busy)) => {
+                deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            }
             Ok(Some(msg)) => return Ok(msg),
             Ok(None) => {
                 if Instant::now() >= deadline {

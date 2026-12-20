@@ -26,7 +26,7 @@ No internal DOM pointer, stylesheet object, TLS key, or raw file descriptor ever
 
 Every message sent through `lumen-ipc` follows strict invariants:
 
-1. **Bounded Frame Size:** Every serialized frame is checked against `ResourceLimits::max_ipc_frame_bytes` (default: `16 MiB`; `1 MiB` in `ResourceLimits::strict_for_tests()`) before allocation or decoding.
+1. **Bounded Frame Size:** Every serialized frame is checked against `ResourceLimits::max_ipc_frame_bytes` (default: `16 MiB`; `80 MiB` in `ResourceLimits::browsing()`, enough for the largest script or decoded image; `1 MiB` in `ResourceLimits::strict_for_tests()`) before allocation or decoding.
 2. **Typed Message Variants:** Communication uses explicitly tagged enum variants rather than arbitrary unstructured blobs:
    - **`HostToContent`:**
      - Core & navigation (M1–M3): `LoadDocument`, `Resize`, `Scroll`, `PointerEvent`, `Shutdown`, `NavigateBack`, and `NavigateForward`.
@@ -35,7 +35,7 @@ Every message sent through `lumen-ipc` follows strict invariants:
        - **`TextInput { text }`** — delivers UTF-8 character/string input (originating from `WindowEvent::TextInput { ch }`) to the focused form control, bounded by `max_form_text_bytes` and `max_ipc_frame_bytes`.
        - **`FocusNode { node_id }`** (`Option<u32>`) — explicitly focuses a target arena DOM node (`Some(id)`) or clears active focus (`None`), synchronizing with host focus transitions (`WindowEvent::FocusChanged`).
        - **`PingSandbox` / `SimulateCrash`** (Milestone 5) — queries worker privilege isolation (`SandboxStatus`) or triggers controlled worker termination in crash-recovery tests.
-   - **`ContentToHost`:** `FrameReady(DisplayList)`, `RequestResource { url }`, `Navigate { url }`, `ErrorEvent { tier, code, message }`, and **`SandboxStatus { pid, sandboxed, fs_blocked, net_blocked, gpu_blocked, estimated_mem_bytes }`** (Milestone 5).
+   - **`ContentToHost`:** `FrameReady(DisplayList)`, `ImageData { id, width, height, pixels }` and `ViewFrame(bytes)` (embedded-document frames whose images refer to pixels sent once, by content digest), `Busy` (liveness signal that restarts the host's `worker_timeout_ms` wait), `RequestResource { url }`, `Navigate { url }`, `ErrorEvent { tier, code, message }`, and **`SandboxStatus { pid, sandboxed, fs_blocked, net_blocked, gpu_blocked, estimated_mem_bytes }`** (Milestone 5).
    - **`HostToNet` (Milestone 3 Network Separation):**
      - `Fetch { request_id, url }` — requests a bounded HTTP/HTTPS fetch from the network domain.
      - **`CancelFetch { request_id }`** — cancels an in-flight or queued fetch cleanly when navigating away, closing a session, or exceeding subresource limits.

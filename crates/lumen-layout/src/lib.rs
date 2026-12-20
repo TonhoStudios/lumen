@@ -35,6 +35,7 @@ use std::collections::HashMap;
 
 use lumen_css::{ComputedStyle, PseudoElement};
 use lumen_display::DisplayList;
+pub use lumen_display::SharedPixels;
 use lumen_dom::{Document, NodeId, NodeKind};
 use lumen_error::LumenError;
 use lumen_font::{Font, FontRegistry};
@@ -57,7 +58,7 @@ use crate::tree::{
 pub struct LayoutImage {
     pub width: u32,
     pub height: u32,
-    pub rgba_pixels: Vec<u8>,
+    pub rgba_pixels: SharedPixels,
 }
 
 /// Viewport scroll offset in CSS/device-independent pixels.

@@ -7,7 +7,7 @@ pub mod types;
 
 pub use types::{
     BorderRadii, BorderWidths, Color, DisplayItem, DisplayList, Framebuffer, PaintBackend,
-    PositionedGlyph, Rect,
+    PositionedGlyph, Rect, SharedPixels,
 };
 
 #[cfg(test)]
@@ -95,7 +95,8 @@ mod tests {
                 height: 2,
                 rgba_pixels: vec![
                     255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 128,
-                ],
+                ]
+                .into(),
             },
             &limits,
         )
@@ -201,6 +202,80 @@ mod tests {
     }
 
     #[test]
+    fn shared_pixels_clone_without_copying_and_compare_by_content() {
+        let a = SharedPixels::new(vec![1, 2, 3, 4]);
+        let b = a.clone();
+        assert_eq!(a.id(), b.id());
+        assert!(std::ptr::eq(a.as_slice(), b.as_slice()));
+        let c = SharedPixels::new(vec![1, 2, 3, 4]);
+        assert_ne!(a.id(), c.id());
+        assert_eq!(a, c);
+        assert_eq!(a.digest(), c.digest());
+        assert_ne!(a.digest(), SharedPixels::new(vec![1, 2, 3, 5]).digest());
+    }
+
+    #[test]
+    fn image_references_carry_ids_and_resolve_through_the_receiver() {
+        let _scope = ScopedThreadLogDir::new_temp("display_image_refs");
+        let limits = ResourceLimits::strict_for_tests();
+        let pixels = SharedPixels::new(vec![9; 16]);
+        let mut list = DisplayList::new(16, 16, Color::WHITE);
+        for x in [0.0, 4.0] {
+            list.push_item(
+                DisplayItem::DrawImage {
+                    rect: Rect::new(x, 0.0, 2.0, 2.0),
+                    width: 2,
+                    height: 2,
+                    rgba_pixels: pixels.clone(),
+                },
+                &limits,
+            )
+            .unwrap();
+        }
+        assert_eq!(list.images().len(), 1);
+        // Equal pixels in another buffer are the same image.
+        list.push_item(
+            DisplayItem::DrawImage {
+                rect: Rect::new(8.0, 0.0, 2.0, 2.0),
+                width: 2,
+                height: 2,
+                rgba_pixels: SharedPixels::new(vec![9; 16]),
+            },
+            &limits,
+        )
+        .unwrap();
+        assert_eq!(list.images().len(), 1);
+
+        let full = list.encode_binary(&limits).unwrap();
+        let refs = list.encode_binary_with_image_refs(&limits).unwrap();
+        assert!(refs.len() + 16 < full.len());
+        // A self-contained decoder refuses references, and the reference decoder refuses
+        // self-contained lists.
+        assert!(DisplayList::decode_binary(&refs, &limits).is_err());
+        assert!(DisplayList::decode_binary_with_image_refs(&full, &limits, &mut |_| None).is_err());
+
+        let held = SharedPixels::new(pixels.to_vec());
+        let mut asked = Vec::new();
+        let decoded = DisplayList::decode_binary_with_image_refs(&refs, &limits, &mut |id| {
+            asked.push(id);
+            (id == pixels.digest()).then(|| held.clone())
+        })
+        .unwrap();
+        assert_eq!(asked, [pixels.digest(); 3]);
+        assert_eq!(decoded, list);
+
+        // Unknown ids and pixels of the wrong size fail the list.
+        assert!(DisplayList::decode_binary_with_image_refs(&refs, &limits, &mut |_| None).is_err());
+        let short = SharedPixels::new(vec![0; 12]);
+        assert!(
+            DisplayList::decode_binary_with_image_refs(&refs, &limits, &mut |_| Some(
+                short.clone()
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
     fn rejects_mismatched_image_and_glyph_buffers() {
         let _scope = ScopedThreadLogDir::new_temp("display_buffers");
         let limits = ResourceLimits::strict_for_tests();
@@ -212,7 +287,7 @@ mod tests {
                     rect: Rect::new(0.0, 0.0, 2.0, 2.0),
                     width: 2,
                     height: 2,
-                    rgba_pixels: vec![0; 12],
+                    rgba_pixels: vec![0; 12].into(),
                 },
                 &limits,
             )
@@ -241,7 +316,7 @@ mod tests {
             rect: Rect::new(0.0, 0.0, 2.0, 2.0),
             width: 2,
             height: 2,
-            rgba_pixels: vec![0; 15],
+            rgba_pixels: vec![0; 15].into(),
         });
         assert!(list.encode_binary(&limits).is_err());
     }

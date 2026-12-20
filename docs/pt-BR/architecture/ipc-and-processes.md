@@ -26,7 +26,7 @@ Nenhum ponteiro interno de DOM, objeto de folha de estilos, chave TLS ou descrit
 
 Toda mensagem enviada por `lumen-ipc` segue invariantes estritos:
 
-1. **Tamanho de Quadro Limitado:** Todo quadro serializado é verificado contra `ResourceLimits::max_ipc_frame_bytes` (padrão: `16 MiB`; `1 MiB` em `ResourceLimits::strict_for_tests()`) antes da alocação ou decodificação.
+1. **Tamanho de Quadro Limitado:** Todo quadro serializado é verificado contra `ResourceLimits::max_ipc_frame_bytes` (padrão: `16 MiB`; `80 MiB` em `ResourceLimits::browsing()`, o suficiente para o maior script ou imagem decodificada; `1 MiB` em `ResourceLimits::strict_for_tests()`) antes da alocação ou decodificação.
 2. **Variantes Tipadas de Mensagem:** A comunicação utiliza variantes de enum explicitamente marcadas em vez de blobs arbitrários sem estrutura:
    - **`HostToContent`:**
      - Núcleo e navegação (M1–M3): `LoadDocument`, `Resize`, `Scroll`, `PointerEvent`, `Shutdown`, `NavigateBack` e `NavigateForward`.
@@ -35,7 +35,7 @@ Toda mensagem enviada por `lumen-ipc` segue invariantes estritos:
        - **`TextInput { text }`** — entrega entrada textual UTF-8 (originada de `WindowEvent::TextInput { ch }`) ao controle de formulário em foco, limitada por `max_form_text_bytes` e `max_ipc_frame_bytes`.
        - **`FocusNode { node_id }`** (`Option<u32>`) — foca explicitamente um nó alvo na arena do DOM (`Some(id)`) ou limpa o foco ativo (`None`), sincronizando com transições de foco no host (`WindowEvent::FocusChanged`).
        - **`PingSandbox` / `SimulateCrash`** (Marco 5) — consulta o isolamento de privilégios do worker (`SandboxStatus`) ou provoca encerramento controlado do worker em testes de recuperação.
-   - **`ContentToHost`:** `FrameReady(DisplayList)`, `RequestResource { url }`, `Navigate { url }`, `ErrorEvent { tier, code, message }` e **`SandboxStatus { pid, sandboxed, fs_blocked, net_blocked, gpu_blocked, estimated_mem_bytes }`** (Marco 5).
+   - **`ContentToHost`:** `FrameReady(DisplayList)`, `ImageData { id, width, height, pixels }` e `ViewFrame(bytes)` (quadros de documentos embutidos cujas imagens se referem a pixels enviados uma vez, por resumo do conteúdo), `Busy` (sinal de vida que reinicia a espera de `worker_timeout_ms` do host), `RequestResource { url }`, `Navigate { url }`, `ErrorEvent { tier, code, message }` e **`SandboxStatus { pid, sandboxed, fs_blocked, net_blocked, gpu_blocked, estimated_mem_bytes }`** (Marco 5).
    - **`HostToNet` (Separação de Rede do Marco 3):**
      - `Fetch { request_id, url }` — solicita uma busca HTTP/HTTPS limitada ao domínio de rede.
      - **`CancelFetch { request_id }`** — cancela com segurança uma busca em andamento ou na fila ao navegar para outra página, encerrar uma sessão ou atingir limites de subrecursos.
