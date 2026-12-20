@@ -23,7 +23,7 @@ impl ScriptContext {
                 self.ensure_heap_room(s.len())?;
                 Ok(ScriptValue::String(s.clone()))
             }
-            Expr::Ident(name) => match self.lookup_var(name) {
+            Expr::Ident(name) => match self.lookup_ident(name) {
                 Some(value) if accessors::accessor_parts(&value).is_some() => self
                     .resolve_accessor_read(
                         doc,

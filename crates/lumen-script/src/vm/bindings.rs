@@ -16,6 +16,55 @@ impl ScriptContext {
         self.scopes.iter().rev().find_map(|scope| scope.get(name))
     }
 
+    /// [`lookup_var`](Self::lookup_var) for an identifier of the syntax tree: tries the
+    /// position the innermost environment held it at last time, then looks it up and
+    /// remembers where the innermost environment holds it.
+    pub(super) fn lookup_ident(&self, ident: &crate::ident::Ident) -> Option<ScriptValue> {
+        let name: &str = ident.name();
+        let top = self.scopes.len().checked_sub(1)?;
+        if let Some(slot) = ident.slot_hint() {
+            if let Some(value) = self.scopes[top].get_at(slot, name) {
+                return Some(value);
+            }
+        }
+        for (index, scope) in self.scopes.iter().enumerate().rev() {
+            if let Some((slot, value)) = scope.get_slotted(name) {
+                if let (true, Some(slot)) = (index == top, slot) {
+                    ident.remember_slot(slot);
+                }
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    /// [`assign_existing_or_global`](Self::assign_existing_or_global) for an identifier of
+    /// the syntax tree, trying its remembered position in the innermost environment first.
+    pub(super) fn assign_ident(
+        &mut self,
+        ident: &crate::ident::Ident,
+        value: ScriptValue,
+    ) -> Result<(), LumenError> {
+        let name: &str = ident.name();
+        let (Some(slot), Some(top)) = (ident.slot_hint(), self.scopes.last().cloned()) else {
+            return self.assign_existing_or_global(name, value);
+        };
+        let charged = estimate_value_bytes(&value);
+        self.alloc_heap(charged)?;
+        match top.assign_at(slot, name, value) {
+            Ok(old) => {
+                top.charge(charged, &self.heap_released);
+                let released = top.uncharge(estimate_value_bytes(&old));
+                self.release_heap(released);
+                Ok(())
+            }
+            Err(value) => {
+                self.release_heap(charged);
+                self.assign_existing_or_global(name, value)
+            }
+        }
+    }
+
     /// The value of `name` when no scope declares it: a property of `window`, a method every
     /// object inherits (`hasOwnProperty`), or the element with that `id`. `None` when there is
     /// nothing with that name.

@@ -8,7 +8,7 @@ use super::*;
 
 /// Where an assignment stores its value.
 enum Place<'a> {
-    Binding(&'a str),
+    Binding(&'a crate::ident::Ident),
     Property {
         object: ScriptValue,
         key: ReceiverKey<'a>,
@@ -72,7 +72,7 @@ impl ScriptContext {
     ) -> Result<ScriptValue, EvalAbort> {
         match place {
             Place::Binding(name) => {
-                let held = self.lookup_var(name).unwrap_or(ScriptValue::Undefined);
+                let held = self.lookup_ident(name).unwrap_or(ScriptValue::Undefined);
                 if accessors::accessor_parts(&held).is_none() {
                     return Ok(held);
                 }
@@ -97,10 +97,10 @@ impl ScriptContext {
             Place::Binding(name) => {
                 let held = self
                     .accessors_defined
-                    .then(|| self.lookup_var(name))
+                    .then(|| self.lookup_ident(name))
                     .flatten();
                 let Some((_, setter)) = held.as_ref().and_then(accessors::accessor_parts) else {
-                    return Ok(self.assign_existing_or_global(name, value)?);
+                    return Ok(self.assign_ident(name, value)?);
                 };
                 if let Some(setter) = setter {
                     let window = Some(make_window_object());

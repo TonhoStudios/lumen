@@ -531,7 +531,7 @@ impl Lowering {
             value,
             into: Some(into.clone()),
         });
-        Expr::Ident(into)
+        Expr::Ident(into.into())
     }
 
     /// Computes `value` now, so that a later suspension cannot change it.
@@ -541,7 +541,7 @@ impl Lowering {
         }
         let name = self.temp();
         out.push(assign(&name, value));
-        Expr::Ident(name)
+        Expr::Ident(name.into())
     }
 
     /// Lowers operands evaluated in order: those before the last one that suspends are saved.
@@ -705,7 +705,7 @@ impl Lowering {
                         index: Box::new(this.expr(index, out)),
                     }
                 });
-                Expr::Ident(result)
+                Expr::Ident(result.into())
             }
             Expr::Call { callee, args } => {
                 let callee = Box::new(self.callee(callee, args_suspend(args), out));
@@ -728,7 +728,7 @@ impl Lowering {
                         args: this.args(args, out),
                     }
                 });
-                Expr::Ident(result)
+                Expr::Ident(result.into())
             }
             Expr::New { callee, args } => {
                 let mut target = self.expr(callee, out);
@@ -766,9 +766,9 @@ impl Lowering {
                 let result = self.temp();
                 let left = self.expr(left, out);
                 out.push(assign(&result, left));
-                let cond = continues(*op, Expr::Ident(result.clone()));
+                let cond = continues(*op, Expr::Ident(result.clone().into()));
                 self.when(cond, &result, out, |this, out| this.expr(right, out));
-                Expr::Ident(result)
+                Expr::Ident(result.into())
             }
             Expr::Ternary {
                 cond,
@@ -790,7 +790,7 @@ impl Lowering {
                     then_branch,
                     else_branch,
                 });
-                Expr::Ident(result)
+                Expr::Ident(result.into())
             }
             Expr::Assign { target, op, value } => self.assignment(target, *op, value, out),
             other => other.clone(),
@@ -862,13 +862,13 @@ impl Lowering {
         if let Some(logical) = logical {
             let result = self.temp();
             out.push(assign(&result, target_expr(&target)));
-            let cond = continues(logical, Expr::Ident(result.clone()));
+            let cond = continues(logical, Expr::Ident(result.clone().into()));
             self.when(cond, &result, out, |this, out| Expr::Assign {
                 target,
                 op: AssignOp::Assign,
                 value: Box::new(this.expr(value, out)),
             });
-            return Expr::Ident(result);
+            return Expr::Ident(result.into());
         }
         let Some(operator) = compound_operator(op) else {
             return Expr::Assign {

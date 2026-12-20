@@ -6,15 +6,14 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use lumen_error::{record, ErrorTier, Subsystem};
 
-use crate::fast_hash::FastHashState;
 use crate::ScriptValue;
 
 /// The variables of one environment, by name.
-pub(crate) type Bindings = HashMap<crate::JsStr, ScriptValue, FastHashState>;
+pub(crate) type Bindings = crate::binding_map::BindingMap;
 
 /// An empty set of bindings with room for `capacity` names.
 pub(crate) fn bindings_with_capacity(capacity: usize) -> Bindings {
-    Bindings::with_capacity_and_hasher(capacity, FastHashState)
+    Bindings::with_capacity(capacity)
 }
 
 /// Heap bytes returned by environments that no frame or closure can reach any more. The
@@ -149,6 +148,41 @@ impl Scope {
             return target_scope.get_direct(&target_name);
         }
         None
+    }
+
+    /// The value at `slot` if the binding there is `name` itself (the same text allocation):
+    /// the check a remembered position needs.
+    pub(crate) fn get_at(&self, slot: usize, name: &str) -> Option<ScriptValue> {
+        self.bindings().value_at(slot, name).cloned()
+    }
+
+    /// Like [`get`](Self::get), also giving the binding's position (`None` for a name found
+    /// through a live link).
+    pub(crate) fn get_slotted(&self, name: &str) -> Option<(Option<usize>, ScriptValue)> {
+        if let Some((slot, value)) = self.bindings().get_slotted(name) {
+            return Some((Some(slot), value.clone()));
+        }
+        if !self.env.has_live_links.load(Ordering::Acquire) {
+            return None;
+        }
+        let link = self.live_links().get(name).cloned();
+        let (target_scope, target_name) = link?;
+        target_scope
+            .get_direct(&target_name)
+            .map(|value| (None, value))
+    }
+
+    /// [`assign`](Self::assign) to the binding at `slot`, if it is `name` itself.
+    pub(crate) fn assign_at(
+        &self,
+        slot: usize,
+        name: &str,
+        value: ScriptValue,
+    ) -> Result<ScriptValue, ScriptValue> {
+        match self.bindings().value_at_mut(slot, name) {
+            Some(binding) => Ok(std::mem::replace(binding, value)),
+            None => Err(value),
+        }
     }
 
     /// Removes a binding (`delete window.name`).

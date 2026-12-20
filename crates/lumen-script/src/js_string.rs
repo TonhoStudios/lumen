@@ -47,10 +47,73 @@ impl JsStr {
         })
     }
 
+    /// A variable or property name read from source. While a [`NameTable`] is open (during a
+    /// parse) every occurrence of the same name shares one allocation, so environments can
+    /// compare names by pointer; otherwise this is a plain new string.
+    pub(crate) fn name(text: &str) -> Self {
+        NAMES.with(|names| match names.borrow_mut().as_mut() {
+            Some(table) => {
+                if let Some(known) = table.names.get(text) {
+                    return known.clone();
+                }
+                let name = Self::from(text);
+                table.names.insert(name.clone());
+                name
+            }
+            None => Self::from(text),
+        })
+    }
+
     /// Whether `self` and `other` share the same text allocation.
     #[must_use]
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+thread_local! {
+    static NAMES: std::cell::RefCell<Option<NameTable>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The names shared by [`JsStr::name`] during one parse. [`NameTable::open`] returns a guard;
+/// the table is dropped with the outermost guard, so names never outlive their parse here.
+pub(crate) struct NameTable {
+    names: std::collections::HashSet<JsStr, crate::fast_hash::FastHashState>,
+    depth: usize,
+}
+
+/// Keeps the parse's [`NameTable`] open until dropped.
+pub(crate) struct NameTableGuard(());
+
+impl NameTable {
+    pub(crate) fn open() -> NameTableGuard {
+        NAMES.with(|names| {
+            let mut names = names.borrow_mut();
+            match names.as_mut() {
+                Some(table) => table.depth += 1,
+                None => {
+                    *names = Some(Self {
+                        names: std::collections::HashSet::default(),
+                        depth: 1,
+                    });
+                }
+            }
+        });
+        NameTableGuard(())
+    }
+}
+
+impl Drop for NameTableGuard {
+    fn drop(&mut self) {
+        NAMES.with(|names| {
+            let mut names = names.borrow_mut();
+            if let Some(table) = names.as_mut() {
+                table.depth -= 1;
+                if table.depth == 0 {
+                    *names = None;
+                }
+            }
+        });
     }
 }
 
@@ -202,7 +265,24 @@ impl PartialEq<JsStr> for String {
 
 #[cfg(test)]
 mod tests {
-    use super::JsStr;
+    use super::{JsStr, NameTable};
+
+    #[test]
+    fn names_are_shared_only_while_a_table_is_open() {
+        assert!(!JsStr::name("x").ptr_eq(&JsStr::name("x")));
+        let outer = NameTable::open();
+        let first = JsStr::name("count");
+        {
+            let _inner = NameTable::open();
+            assert!(first.ptr_eq(&JsStr::name("count")));
+        }
+        // Closing a nested guard keeps the outer table.
+        assert!(first.ptr_eq(&JsStr::name("count")));
+        assert!(!first.ptr_eq(&JsStr::name("other")));
+        drop(outer);
+        assert!(!first.ptr_eq(&JsStr::name("count")));
+        assert_eq!(JsStr::name("count"), first);
+    }
 
     #[test]
     fn clones_share_text_and_compare_like_strings() {

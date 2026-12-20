@@ -13,6 +13,7 @@ mod bigint;
 mod binary;
 #[cfg(test)]
 mod binary_tests;
+mod binding_map;
 mod computed_style;
 #[cfg(test)]
 mod conformance_tests;
@@ -23,6 +24,7 @@ mod dom_api;
 mod fast_hash;
 #[cfg(test)]
 mod gc_tests;
+mod ident;
 mod ident_chars;
 pub mod identity;
 mod js_string;

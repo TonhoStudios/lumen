@@ -495,7 +495,7 @@ pub(crate) enum AssignOp {
 /// Valid left-hand-side assignment targets.
 #[derive(Debug, Clone)]
 pub(crate) enum AssignTarget {
-    Ident(String),
+    Ident(crate::ident::Ident),
     Member {
         object: Box<Expr>,
         property: String,
@@ -565,7 +565,7 @@ pub(crate) enum Expr {
         pattern: String,
         flags: String,
     },
-    Ident(String),
+    Ident(crate::ident::Ident),
     This,
     /// `` `a${b}c` ``: one more string than expressions.
     Template {

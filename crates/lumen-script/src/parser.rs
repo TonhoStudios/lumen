@@ -51,6 +51,7 @@ pub(crate) fn parse_module(
 }
 
 fn parse(tokens: &[Token], limits: &ResourceLimits, strict: bool) -> Result<Program, LumenError> {
+    let _names = crate::js_string::NameTable::open();
     let matching_paren = compute_matching_parens(tokens);
     let mut parser = Parser {
         tokens,
@@ -373,7 +374,7 @@ impl<'a> Parser<'a> {
             // `undefined` is a global property, not a keyword: `(function (w, undefined) {})`
             // names a parameter after it. References still read the `undefined` value, which
             // is what such a parameter holds when no argument is passed.
-            TokenKind::Undefined => Ok(BindingPattern::Ident(("undefined".to_string()).into())),
+            TokenKind::Undefined => Ok(BindingPattern::Ident(crate::JsStr::name("undefined"))),
             TokenKind::LBracket => {
                 let mut elems = Vec::new();
                 while !self.at_eof() && !matches!(self.peek(), TokenKind::RBracket) {
@@ -428,7 +429,7 @@ impl<'a> Parser<'a> {
                             props.push(ObjectPatternProp::Prop {
                                 key: k.clone(),
                                 computed: None,
-                                pattern: BindingPattern::Ident(k.into()),
+                                pattern: BindingPattern::Ident(crate::JsStr::name(&k)),
                                 default,
                             });
                             if matches!(self.peek(), TokenKind::Comma) {
@@ -475,7 +476,7 @@ impl<'a> Parser<'a> {
                 Ok(BindingPattern::Object(props))
             }
             tok => match token_as_ident(&tok) {
-                Some(name) => Ok(BindingPattern::Ident(name.into())),
+                Some(name) => Ok(BindingPattern::Ident(crate::JsStr::name(&name))),
                 None => {
                     self.pos = self.pos.saturating_sub(1);
                     Err(self.syntax_err("expected variable name or destructuring pattern"))
@@ -771,7 +772,7 @@ impl<'a> Parser<'a> {
                         let hidden = "__lumen_caught".to_string();
                         destructure = Some(Stmt::VarDecl {
                             pattern,
-                            init: Some(Expr::Ident(hidden.clone())),
+                            init: Some(Expr::Ident(crate::JsStr::name(&hidden).into())),
                             is_var: false,
                         });
                         catch_param = Some(hidden.into());
@@ -848,13 +849,17 @@ impl<'a> Parser<'a> {
             full.append(&mut body);
             body = full;
         }
-        node.params = params.names.into_iter().map(crate::JsStr::from).collect();
+        node.params = params
+            .names
+            .iter()
+            .map(|name| crate::JsStr::name(name))
+            .collect();
         node.length = params.length;
         node.is_async = kind.is_async;
         node.is_generator = kind.is_generator;
         crate::ast::visit_var_names(&body, |name| {
             if !node.vars.iter().any(|known| known == name) {
-                node.vars.push(name.to_string().into());
+                node.vars.push(crate::JsStr::name(name));
             }
         });
         if kind.is_generator || kind.is_async {
@@ -883,9 +888,9 @@ impl<'a> Parser<'a> {
                 TokenKind::Undefined | TokenKind::LBracket | TokenKind::LBrace => {
                     self.parse_binding_pattern()?
                 }
-                _ => BindingPattern::Ident(
-                    (self.expect_ident_name("expected parameter identifier")?).into(),
-                ),
+                _ => BindingPattern::Ident(crate::JsStr::name(
+                    &self.expect_ident_name("expected parameter identifier")?,
+                )),
             };
             let default = if !is_rest && matches!(self.peek(), TokenKind::Assign) {
                 self.advance();
@@ -906,7 +911,7 @@ impl<'a> Parser<'a> {
                 }
                 pattern => {
                     let hidden = format!("__lumen_arg{}", params.len());
-                    let source = Expr::Ident(hidden.clone());
+                    let source = Expr::Ident(crate::JsStr::name(&hidden).into());
                     let init = match default {
                         Some(default) => Expr::Ternary {
                             cond: Box::new(is_undefined(source.clone())),
@@ -1017,23 +1022,23 @@ impl<'a> Parser<'a> {
                         let hidden = "__lumen_for_value".to_string();
                         let assign = Stmt::VarDecl {
                             pattern,
-                            init: Some(Expr::Ident(hidden.clone())),
+                            init: Some(Expr::Ident(crate::JsStr::name(&hidden).into())),
                             is_var: true,
                         };
                         (
-                            BindingPattern::Ident(hidden.into()),
+                            BindingPattern::Ident(crate::JsStr::name(&hidden)),
                             Box::new(Stmt::Block(vec![assign, *body])),
                         )
                     }
                     BindingPattern::Ident(name) if !has_decl => {
                         let hidden = "__lumen_for_value".to_string();
                         let assign = Stmt::Expr(Expr::Assign {
-                            target: AssignTarget::Ident(name.to_string()),
+                            target: AssignTarget::Ident(crate::JsStr::name(&name).into()),
                             op: AssignOp::Assign,
-                            value: Box::new(Expr::Ident(hidden.clone())),
+                            value: Box::new(Expr::Ident(crate::JsStr::name(&hidden).into())),
                         });
                         (
-                            BindingPattern::Ident(hidden.into()),
+                            BindingPattern::Ident(crate::JsStr::name(&hidden)),
                             Box::new(Stmt::Block(vec![assign, *body])),
                         )
                     }
@@ -1903,10 +1908,10 @@ impl<'a> Parser<'a> {
             TokenKind::Regex(pattern, flags) => Ok(Expr::Regex { pattern, flags }),
             TokenKind::Ident(name) => {
                 self.uses_arguments |= name == "arguments";
-                Ok(Expr::Ident(name))
+                Ok(Expr::Ident(crate::JsStr::name(&name).into()))
             }
-            TokenKind::Of => Ok(Expr::Ident("of".to_string())),
-            TokenKind::Let => Ok(Expr::Ident("let".to_string())),
+            TokenKind::Of => Ok(Expr::Ident(crate::JsStr::name("of").into())),
+            TokenKind::Let => Ok(Expr::Ident(crate::JsStr::name("let").into())),
             TokenKind::This => Ok(Expr::This),
             TokenKind::Super => {
                 if matches!(self.peek(), TokenKind::LParen) {
@@ -2074,7 +2079,10 @@ impl<'a> Parser<'a> {
                                 pairs.push(ObjectProp::KeyValue(key, val));
                             } else if token_as_ident(&key_tok).is_some() {
                                 self.uses_arguments |= key == "arguments";
-                                pairs.push(ObjectProp::KeyValue(key.clone(), Expr::Ident(key)));
+                                pairs.push(ObjectProp::KeyValue(
+                                    key.clone(),
+                                    Expr::Ident(crate::JsStr::name(&key).into()),
+                                ));
                             } else {
                                 return Err(self.syntax_err("expected ':' in object literal"));
                             }
@@ -2091,7 +2099,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Async => {
                 if !matches!(self.peek(), TokenKind::Function) || self.at_new_line() {
-                    return Ok(Expr::Ident("async".to_string()));
+                    return Ok(Expr::Ident(crate::JsStr::name("async").into()));
                 }
                 self.advance(); // 'function'
                 self.parse_fn_expr(true)
@@ -2342,9 +2350,9 @@ fn token_as_ident(tok: &TokenKind) -> Option<String> {
 /// `if (name === undefined) name = default;`, the lowering of a parameter default.
 fn default_param_stmt(name: &str, default: Expr) -> Stmt {
     Stmt::If {
-        cond: is_undefined(Expr::Ident(name.to_string())),
+        cond: is_undefined(Expr::Ident(crate::JsStr::name(name).into())),
         then_branch: Box::new(Stmt::Expr(Expr::Assign {
-            target: AssignTarget::Ident(name.to_string()),
+            target: AssignTarget::Ident(crate::JsStr::name(name).into()),
             op: AssignOp::Assign,
             value: Box::new(default),
         })),
