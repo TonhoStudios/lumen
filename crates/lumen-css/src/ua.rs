@@ -126,6 +126,11 @@ p {
     margin-bottom: 1em;
 }
 
+li { display: list-item; }
+ol { list-style-type: decimal; }
+ul, menu { list-style-type: disc; }
+ul ul, ol ul { list-style-type: circle; }
+ul ul ul, ol ul ul { list-style-type: square; }
 ul, ol {
     margin-top: 1em;
     margin-bottom: 1em;
@@ -413,7 +418,7 @@ mod tests {
             }
         );
         assert_eq!(btn_s.border_width, Edges::all(1.0));
-        assert_eq!(btn_s.border_color, ColorRgba::rgb(0x64, 0x74, 0x8b));
+        assert_eq!(btn_s.border_colors[0], ColorRgba::rgb(0x64, 0x74, 0x8b));
         assert_eq!(btn_s.background_color, ColorRgba::rgb(0xe2, 0xe8, 0xf0));
         assert_eq!(btn_s.color, ColorRgba::rgb(0x0f, 0x17, 0x2a));
 
@@ -429,7 +434,7 @@ mod tests {
             }
         );
         assert_eq!(input_s.border_width, Edges::all(1.0));
-        assert_eq!(input_s.border_color, ColorRgba::rgb(0x94, 0xa3, 0xb8));
+        assert_eq!(input_s.border_colors[0], ColorRgba::rgb(0x94, 0xa3, 0xb8));
         assert_eq!(input_s.background_color, ColorRgba::WHITE);
         assert_eq!(input_s.color, ColorRgba::rgb(0x0f, 0x17, 0x2a));
 
@@ -445,7 +450,7 @@ mod tests {
             }
         );
         assert_eq!(ta_s.border_width, Edges::all(1.0));
-        assert_eq!(ta_s.border_color, ColorRgba::rgb(0x94, 0xa3, 0xb8));
+        assert_eq!(ta_s.border_colors[0], ColorRgba::rgb(0x94, 0xa3, 0xb8));
         assert_eq!(ta_s.background_color, ColorRgba::WHITE);
         assert_eq!(ta_s.color, ColorRgba::rgb(0x0f, 0x17, 0x2a));
     }

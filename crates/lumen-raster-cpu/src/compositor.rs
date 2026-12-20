@@ -13,6 +13,8 @@ pub const TILE_SIZE: u32 = 64;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
+/// Maximum number of explicit damage rectangles tracked before collapsing to full damage.
+const MAX_PENDING_DAMAGE_RECTS: usize = 64;
 
 /// Per-frame compositor statistics tracking cached vs re-rasterized tiles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -28,6 +30,8 @@ pub struct TileCompositor {
     cached_fb: Option<Framebuffer>,
     tile_hashes: Vec<u64>,
     last_stats: CompositorStats,
+    pending_damage: Vec<Rect>,
+    full_damage: bool,
 }
 
 impl TileCompositor {
@@ -43,11 +47,58 @@ impl TileCompositor {
         self.last_stats
     }
 
+    /// Records an explicit dirty region in framebuffer coordinates.
+    ///
+    /// Empty or non-finite rectangles are ignored. If more than
+    /// `MAX_PENDING_DAMAGE_RECTS` rectangles accumulate before the next paint,
+    /// tracking collapses to a full-frame damage marker.
+    pub fn mark_dirty_rect(&mut self, rect: Rect) {
+        if self.full_damage {
+            return;
+        }
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.width.is_finite()
+            || !rect.height.is_finite()
+            || rect.width <= 0.0
+            || rect.height <= 0.0
+        {
+            return;
+        }
+        if self.pending_damage.len() >= MAX_PENDING_DAMAGE_RECTS {
+            self.pending_damage.clear();
+            self.full_damage = true;
+            return;
+        }
+        self.pending_damage.push(rect);
+    }
+
+    /// Marks the entire framebuffer dirty for the next paint without discarding
+    /// the retained allocation.
+    pub fn mark_all_dirty(&mut self) {
+        self.pending_damage.clear();
+        self.full_damage = true;
+    }
+
+    /// Returns explicit damage rectangles queued for the next paint.
+    #[must_use]
+    pub fn pending_damage(&self) -> &[Rect] {
+        &self.pending_damage
+    }
+
+    /// Returns `true` when explicit damage is queued for the next paint.
+    #[must_use]
+    pub fn has_pending_damage(&self) -> bool {
+        self.full_damage || !self.pending_damage.is_empty()
+    }
+
     /// Clears cached tile hashes and retained pixels so the next frame paints cleanly from scratch.
     pub fn invalidate_all(&mut self) {
         self.cached_fb = None;
         self.tile_hashes.clear();
         self.last_stats = CompositorStats::default();
+        self.pending_damage.clear();
+        self.full_damage = false;
     }
 }
 
@@ -84,12 +135,15 @@ impl PaintBackend for TileCompositor {
         }
 
         let new_hashes = compute_tile_hashes(list, cols, rows, limits)?;
+        let pending_damage = std::mem::take(&mut self.pending_damage);
+        let full_damage = std::mem::take(&mut self.full_damage);
 
-        let can_reuse = self.cached_fb.as_ref().is_some_and(|fb| {
-            fb.width == list.width
-                && fb.height == list.height
-                && self.tile_hashes.len() == total_tiles
-        });
+        let can_reuse = !full_damage
+            && self.cached_fb.as_ref().is_some_and(|fb| {
+                fb.width == list.width
+                    && fb.height == list.height
+                    && self.tile_hashes.len() == total_tiles
+            });
 
         if !can_reuse {
             let mut fb = Framebuffer::new_rgba8(list.width, list.height, list.background, limits)?;
@@ -104,6 +158,13 @@ impl PaintBackend for TileCompositor {
             return Ok(fb);
         }
 
+        let mut damage_tiles = vec![false; total_tiles];
+        let full = (0, 0, list.width, list.height);
+        for rect in &pending_damage {
+            let bounds = rect_bounds_clipped(*rect, full);
+            mark_tiles(&mut damage_tiles, cols, rows, bounds);
+        }
+
         let mut fb = self
             .cached_fb
             .take()
@@ -115,12 +176,17 @@ impl PaintBackend for TileCompositor {
             let y1 = y0.saturating_add(TILE_SIZE).min(list.height);
             let mut tx = 0usize;
             while tx < cols {
-                if self.tile_hashes[ty * cols + tx] == new_hashes[ty * cols + tx] {
+                let idx = ty * cols + tx;
+                if !damage_tiles[idx] && self.tile_hashes[idx] == new_hashes[idx] {
                     tx += 1;
                     continue;
                 }
                 let run_start = tx;
-                while tx < cols && self.tile_hashes[ty * cols + tx] != new_hashes[ty * cols + tx] {
+                while tx < cols {
+                    let run_idx = ty * cols + tx;
+                    if !damage_tiles[run_idx] && self.tile_hashes[run_idx] == new_hashes[run_idx] {
+                        break;
+                    }
                     dirty_tiles += 1;
                     tx += 1;
                 }
@@ -188,7 +254,7 @@ fn compute_tile_hashes(
     let mut opacity_stack: Vec<f32> = Vec::new();
     let full = (0, 0, list.width, list.height);
 
-    for (seq, item) in list.items.iter().enumerate() {
+    for item in &list.items {
         let clip_bounds = clip_stack.last().map_or(full, |(_, b)| *b);
         let cur_opacity = opacity_stack.last().copied().unwrap_or(1.0);
 
@@ -224,7 +290,7 @@ fn compute_tile_hashes(
                 let bounds = rect_bounds_clipped(*rect, clip_bounds);
                 if bounds.0 < bounds.2 && bounds.1 < bounds.3 {
                     let mut item_hash =
-                        hash_clip_opacity_tag(FNV_OFFSET, seq, 1, &clip_stack, cur_opacity);
+                        hash_clip_opacity_tag(FNV_OFFSET, 1, &clip_stack, cur_opacity);
                     item_hash = hash_rect(item_hash, *rect);
                     item_hash = hash_color(item_hash, *color);
                     item_hash = hash_radii(item_hash, *radii);
@@ -240,7 +306,7 @@ fn compute_tile_hashes(
                 let bounds = rect_bounds_clipped(*rect, clip_bounds);
                 if bounds.0 < bounds.2 && bounds.1 < bounds.3 {
                     let mut item_hash =
-                        hash_clip_opacity_tag(FNV_OFFSET, seq, 2, &clip_stack, cur_opacity);
+                        hash_clip_opacity_tag(FNV_OFFSET, 2, &clip_stack, cur_opacity);
                     item_hash = hash_rect(item_hash, *rect);
                     item_hash = hash_f32(item_hash, widths.top);
                     item_hash = hash_f32(item_hash, widths.right);
@@ -263,7 +329,7 @@ fn compute_tile_hashes(
                     .and_then(|end| list.glyphs.get(start..end))
                 {
                     let base_hash = hash_color(
-                        hash_clip_opacity_tag(FNV_OFFSET, seq, 3, &clip_stack, cur_opacity),
+                        hash_clip_opacity_tag(FNV_OFFSET, 3, &clip_stack, cur_opacity),
                         *color,
                     );
                     for g in glyphs {
@@ -296,7 +362,7 @@ fn compute_tile_hashes(
                 let bounds = rect_bounds_clipped(*rect, clip_bounds);
                 if bounds.0 < bounds.2 && bounds.1 < bounds.3 {
                     let mut item_hash =
-                        hash_clip_opacity_tag(FNV_OFFSET, seq, 4, &clip_stack, cur_opacity);
+                        hash_clip_opacity_tag(FNV_OFFSET, 4, &clip_stack, cur_opacity);
                     item_hash = hash_rect(item_hash, *rect);
                     item_hash = hash_u32(item_hash, *width);
                     item_hash = hash_u32(item_hash, *height);
@@ -354,16 +420,25 @@ fn stamp_tiles(
     }
 }
 
+fn mark_tiles(dirty: &mut [bool], cols: usize, rows: usize, bounds: (u32, u32, u32, u32)) {
+    let (x0, y0, x1, y1) = bounds;
+    if x0 >= x1 || y0 >= y1 || cols == 0 || rows == 0 {
+        return;
+    }
+    let tx0 = (x0 / TILE_SIZE) as usize;
+    let ty0 = (y0 / TILE_SIZE) as usize;
+    let tx1 = ((x1 - 1) / TILE_SIZE) as usize;
+    let ty1 = ((y1 - 1) / TILE_SIZE) as usize;
+    for ty in ty0..=ty1.min(rows - 1) {
+        for tx in tx0..=tx1.min(cols - 1) {
+            dirty[ty * cols + tx] = true;
+        }
+    }
+}
+
 type ClipRegionEntry = (Rect, (u32, u32, u32, u32));
 
-fn hash_clip_opacity_tag(
-    mut h: u64,
-    seq: usize,
-    tag: u8,
-    clips: &[ClipRegionEntry],
-    opacity: f32,
-) -> u64 {
-    h = hash_u32(h, seq as u32);
+fn hash_clip_opacity_tag(mut h: u64, tag: u8, clips: &[ClipRegionEntry], opacity: f32) -> u64 {
     h = hash_byte(h, tag);
     h = hash_f32(h, opacity);
     h = hash_u32(h, clips.len() as u32);
@@ -517,5 +592,82 @@ mod tests {
         assert_eq!(err.tier, ErrorTier::Medium);
         assert_eq!(err.subsystem, Subsystem::RasterCpu);
         assert_eq!(err.code, "COMPOSITOR_TILES");
+    }
+
+    #[test]
+    fn inserting_item_in_one_tile_keeps_later_tiles_cached() {
+        let limits = ResourceLimits::strict_for_tests();
+        let mut compositor = TileCompositor::new();
+        let mut full_cpu = CpuRasterizer;
+
+        let mut list1 = DisplayList::new(256, 192, Color::WHITE);
+        list1
+            .push_item(
+                DisplayItem::FillRect {
+                    rect: Rect::new(140.0, 140.0, 50.0, 40.0),
+                    color: Color::rgba(0x25, 0x63, 0xeb, 255),
+                    radii: BorderRadii::ZERO,
+                },
+                &limits,
+            )
+            .unwrap();
+        let fb1 = compositor.paint(&list1, &limits).unwrap();
+        assert_eq!(fb1, full_cpu.paint(&list1, &limits).unwrap());
+
+        // Insert a hover/focus box BEFORE the existing item inside tile (0, 0).
+        // Without global `seq` in the hash, tiles holding only the later item stay cached.
+        let mut list2 = DisplayList::new(256, 192, Color::WHITE);
+        list2
+            .push_item(
+                DisplayItem::FillRect {
+                    rect: Rect::new(4.0, 4.0, 40.0, 40.0),
+                    color: Color::rgba(0xef, 0x44, 0x44, 255),
+                    radii: BorderRadii::ZERO,
+                },
+                &limits,
+            )
+            .unwrap();
+        list2
+            .push_item(
+                DisplayItem::FillRect {
+                    rect: Rect::new(140.0, 140.0, 50.0, 40.0),
+                    color: Color::rgba(0x25, 0x63, 0xeb, 255),
+                    radii: BorderRadii::ZERO,
+                },
+                &limits,
+            )
+            .unwrap();
+        let fb2 = compositor.paint(&list2, &limits).unwrap();
+        assert_eq!(fb2, full_cpu.paint(&list2, &limits).unwrap());
+        assert_eq!(compositor.last_stats().total_tiles, 12);
+        assert_eq!(compositor.last_stats().dirty_tiles, 1);
+        assert_eq!(compositor.last_stats().cached_tiles, 11);
+    }
+
+    #[test]
+    fn explicit_dirty_rect_invalidates_only_intersecting_tiles_and_caps_queue() {
+        let limits = ResourceLimits::strict_for_tests();
+        let mut compositor = TileCompositor::new();
+        let list = DisplayList::new(256, 192, Color::WHITE);
+        let _ = compositor.paint(&list, &limits).unwrap();
+
+        compositor.mark_dirty_rect(Rect::new(0.0, 0.0, 32.0, 32.0));
+        compositor.mark_dirty_rect(Rect::new(0.0, 0.0, f32::NAN, 10.0)); // ignored
+        compositor.mark_dirty_rect(Rect::new(10.0, 10.0, 0.0, 10.0)); // ignored
+        assert_eq!(compositor.pending_damage().len(), 1);
+        assert!(compositor.has_pending_damage());
+
+        let _ = compositor.paint(&list, &limits).unwrap();
+        assert_eq!(compositor.last_stats().dirty_tiles, 1);
+        assert_eq!(compositor.last_stats().cached_tiles, 11);
+        assert!(!compositor.has_pending_damage());
+
+        for _ in 0..=MAX_PENDING_DAMAGE_RECTS {
+            compositor.mark_dirty_rect(Rect::new(0.0, 0.0, 8.0, 8.0));
+        }
+        assert!(compositor.has_pending_damage());
+        let _ = compositor.paint(&list, &limits).unwrap();
+        assert_eq!(compositor.last_stats().dirty_tiles, 12);
+        assert_eq!(compositor.last_stats().cached_tiles, 0);
     }
 }

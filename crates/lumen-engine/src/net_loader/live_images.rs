@@ -162,6 +162,10 @@ pub(super) fn style_urls(style: &ComputedStyle) -> impl Iterator<Item = &str> {
     [
         style.background_url.as_deref(),
         style
+            .list_style_image
+            .as_deref()
+            .filter(|_| style.list_item),
+        style
             .mask_image
             .as_deref()
             .filter(|_| style.background_color.a != 0),

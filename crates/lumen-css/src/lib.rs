@@ -3,6 +3,7 @@
 //! Safe CSS3 tokenizer, selector matcher, cascade, and computed style engine for Lumen.
 
 pub mod cascade;
+mod color;
 mod element_styles;
 mod grid;
 mod hints;
@@ -33,13 +34,14 @@ pub use selectors::{
 pub use svg_properties::SvgProperties;
 pub use types::{
     AlignItems, AnimationDirection, AnimationIterationCount, AutoEdges, BoxShadowSpec, BoxSizing,
-    Clear, ColorRgba, ComputedStyle, CornerRadii, CssAnimationSpec, CssTransform2D,
+    Clear, ColorRgba, ColorScheme, ComputedStyle, CornerRadii, CssAnimationSpec, CssTransform2D,
     CssTransitionSpec, Declaration, Dimension, Display, Edges, FlexDirection, FlexWrap, Float,
     FontFaceRule, GradientStop, GridArea, GridAreas, GridAutoFlow, GridAutoRepeat, GridLine,
     GridLineNames, GridNamedLines, GridPlacement, GridTrack, GridTrackSize, JustifyContent,
-    KeyframeStop, KeyframesRule, LinearGradient, MediaContext, ObjectFit, Overflow, Position,
-    RadialGradient, Rule, Specificity, Stylesheet, TextAlign, TextDecoration, TextShadowSpec,
-    TextTransform, TilePlacement, TileSize, Visibility, WhiteSpace,
+    KeyframeStop, KeyframesRule, LinearGradient, ListStyleType, MediaContext, ObjectFit, Outline,
+    OutlineStyle, Overflow, OverflowWrap, Position, RadialGradient, Rule, Specificity, Stylesheet,
+    TextAlign, TextDecoration, TextIndent, TextShadowSpec, TextTransform, TilePlacement, TileSize,
+    VerticalAlign, Visibility, WhiteSpace, WordBreak, FOCUS_RING_COLOR,
 };
 pub use ua::{default_ua_stylesheet, DEFAULT_UA_CSS};
 

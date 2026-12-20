@@ -2,7 +2,21 @@
 
 ## Novas funcionalidades
 
+- `color-scheme` escolhe o esquema claro ou escuro de um elemento e seus descendentes. `light-dark()` e as cores do sistema, como `Canvas` e `LinkText`, seguem essa escolha, e `@supports` agora verifica se um valor de cor é válido.
+- As cores CSS aceitam `hsl()`, `hwb()`, `lab()`, `lch()`, `oklab()`, `oklch()`, `color()` com espaços predefinidos como `display-p3` e `color-mix()`. Cores fora do sRGB são ajustadas sem mudar o matiz, e declarações com essas cores deixaram de ser descartadas. As bordas, painéis e fundos de código do MDN agora aparecem.
+- Recortes retangulares CSS agora afetam a pintura e os cliques. O Lumen aceita `clip: rect(...)` em elementos absolutos e fixos, além de `clip-path: inset(...)` e da variante com prefixo.
+- Listas aceitam imagens por `list-style-image` ou `list-style: url(...)`. Marcadores internos e externos usam as dimensões da imagem decodificada e recorrem ao tipo de marcador escolhido quando a imagem está indisponível.
+- Listas agora exibem marcadores, números decimais, letras e algarismos romanos. O motor aceita `display: list-item`, marcadores internos e externos, `list-style: none` e os atributos HTML `type`, `start`, `reversed` e `value`.
+- Os contornos CSS agora aceitam `solid`, `auto` e `none`, cores e espessuras personalizadas e valores positivos ou negativos de `outline-offset`. Links e controles recuperam o indicador de foco nativo com `outline: revert`.
+- A propriedade CSS `vertical-align` agora posiciona textos em linha, imagens, controles e blocos em linha com palavras-chave, comprimentos, porcentagens e `calc()`. Scripts podem consultar o resultado por `getComputedStyle().verticalAlign`.
+- Adicionado suporte à propriedade CSS herdada `word-break` com `normal`, `break-all`, `keep-all` e `break-word`, incluindo o dimensionamento em flex e a consulta por `getComputedStyle().wordBreak`.
+
+- O CSS `text-overflow: ellipsis` pode mostrar reticências no fim do texto que ultrapassa blocos com `overflow: hidden` ou `clip`. O texto completo permanece no DOM. Se a fonte não tiver o glifo de reticências, o motor usa três pontos.
+- A propriedade CSS `text-indent` aceita comprimentos positivos e negativos, porcentagens e `calc()`. Use `hanging` para recuar as linhas seguintes, `each-line` para reiniciar o recuo após quebras explícitas ou combine ambos para recuar apenas as continuações automáticas. Scripts podem consultar o valor calculado com `getComputedStyle()`.
+- O texto em linha aceita `letter-spacing` e `word-spacing` com comprimentos CSS e `normal`. Quebras de linha, sublinhados e sombras acompanham as novas posições dos caracteres.
+- As propriedades CSS `overflow-wrap` e `word-wrap` permitem quebrar links e palavras longas em colunas estreitas. Os valores `anywhere` e `break-word` priorizam as quebras entre palavras. Apenas `anywhere` reduz a largura mínima do conteúdo.
 - Com `pointer-events: none`, os cliques chegam aos links e controles atrás de camadas visíveis. Descendentes podem voltar a receber cliques com `auto`. Os scripts podem consultar o valor com `getComputedStyle()`.
+- A propriedade CSS `isolation: isolate` agora cria um novo contexto de empilhamento, e elementos `position: sticky` também criam contextos de empilhamento mesmo sem um `z-index` explícito.
 - As páginas podem definir a espessura das linhas com `text-decoration-thickness` ou `text-decoration` e reposicionar o sublinhado com `text-underline-offset`. O sublinhado mantém o alinhamento quando o tamanho da fonte muda dentro de um link.
 - O CSS agora permite sublinhar, riscar e traçar linhas acima do texto com traços contínuos e cores personalizadas. Links, `<u>`, `<ins>`, `<s>`, `<strike>` e `<del>` têm decorações padrão que os estilos da página podem alterar.
 - Fundos CSS podem exibir uma imagem indicada por URL. O portal da Wikipédia agora mostra a marca e os ícones dos projetos, e a IANA exibe seu logotipo.
@@ -11,6 +25,8 @@
 
 ## Melhorias
 
+- A fonte interna agora desenha 20 símbolos de navegação e listas, incluindo triângulos direcionais, setas, marcadores vazados e um sinal de verificação. Seletores básicos de variação deixaram de gerar quadrados ou espaços extras. Caracteres sem glifo nas fontes disponíveis geram um resumo por quadro afetado.
+- Controles de formulário agora respeitam o espaçamento entre letras e palavras definido no CSS. Botões de envio e listas suspensas ajustam a largura ao texto, e áreas de texto usam o mesmo espaçamento nas quebras de linha, na seleção e no posicionamento do cursor.
 - Quando a leitura de `href` ou `src` exige um valor alternativo, o log registra um único aviso de baixa severidade por atributo e motivo em cada contexto de script.
 - Os logs de script identificam chamadas em `null` ou `undefined` e métodos ausentes de arrays tipados dentro de um `try` síncrono com `catch`.
 - As páginas carregam imagens, fundos CSS e máscaras adicionados por scripts ou ativados ao redimensionar a janela. A marca da busca agora aparece na página inicial da IANA.
@@ -20,10 +36,19 @@
 - Os diagnósticos distinguem nomes ausentes dentro de um `try` síncrono com `catch` de consultas sem esse tratamento. Isso identifica verificações como a de `process` no GitHub.
 - Para argumentos inválidos de `new URL()`, o registro de erros identifica a entrada ou a base e o script que fez a chamada, mesmo quando ele captura a exceção.
 - `ScriptContext` agora oferece orçamento adaptativo opcional de passos de execução `SCRIPT_STEPS` (desativado por padrão), com verificação de progresso real, tetos absolutos por execução e compartilhados por documento, bloqueio por pressão de recursos, diagnóstico de baixa severidade (`SCRIPT_STEP_BUDGET_EXTENDED`) e código de motivo nos erros `SCRIPT_STEPS`.
+- O `TileCompositor` agora oferece rastreamento explícito e limitado de regiões sujas (`mark_dirty_rect` / `mark_all_dirty`) alimentado por hover, foco, edições de formulário, transições e animações no `NavigatorSession`, e deixou de incluir o índice global do item no hash dos tiles para que inserir um item em um tile mantenha os demais em cache.
 
 ## Correções
 
+- Sombras externas de caixa não são mais pintadas sob o próprio elemento, então um elemento transparente mostra só a parte fora da borda. O sumário do MDN mostra a linha lateral em vez de blocos cinza.
+- Cada lado da borda mantém a própria cor. `border-bottom: none` não deixa mais os outros lados pretos, `border-left-color` afeta só o lado esquerdo e `border-color` aceita até quatro cores. Isso remove as molduras pretas das abas do MDN e do menu do UOL.
+- Corrigido o desaparecimento de textos em links em linha com posicionamento CSS. O motor agora pinta fundos e bordas atrás do texto de cada linha e aplica a opacidade uma única vez ao conjunto.
+- Um elemento flutuante no fim do bloco pode dividir a linha com o conteúdo anterior quando ambos cabem. Contêineres com largura ajustada ao conteúdo reservam espaço para os dois, evitando sobreposições entre links e barras de busca no cabeçalho.
+- O texto pré-formatado agora trata um retorno de carro isolado como quebra de linha e mantém o par CRLF como uma única quebra.
+- Áreas de texto mantêm acentos combinantes comuns e sequências de emojis unidos ao quebrar palavras longas em campos estreitos.
+- Com `white-space: pre-wrap`, espaços consecutivos entre palavras agora ocupam toda a largura medida ao desenhar o texto.
 - Caixas ocultas por `visibility` deixaram de interceptar o ponteiro e de aparecer nos resultados de `elementFromPoint()` e `elementsFromPoint()`.
+- Caixas posicionadas e contextos de empilhamento com `z-index` efetivo `0` agora são pintados e testados para cliques acima de irmãos posteriores no fluxo normal, mantendo descendentes com `z-index` maior livres para escapar de pais posicionados que não criam contexto de empilhamento.
 - Os métodos JavaScript `reduce` e `reduceRight` agora observam alterações nos próximos elementos e funcionam quando emprestados a arrays tipados e objetos semelhantes a arrays. Callbacks inválidos e reduções vazias sem valor inicial lançam `TypeError`.
 - As dimensões de SVG aceitam valores fracionários e unidades como pontos. A ilustração do rodapé do FreeBSD agora cabe nos limites de imagem mesmo com coordenadas de desenho de milhares de unidades.
 - Respostas HTTP 204 a solicitações de imagens deixam de gerar erro de formato.

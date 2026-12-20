@@ -14,9 +14,8 @@ pub(super) fn emit(
     let asc = resolved_font.ascender(fc.font_size);
     let desc = resolved_font.descender(fc.font_size);
     let text = &fc.display_text;
-    let lines = textarea_lines(text, clip_rect.width, |ch| {
-        resolved_font.glyph_advance(ch, fc.font_size)
-    });
+    let measure = |s: &str| fc.spacing.measure(resolved_font, s, fc.font_size);
+    let lines = textarea_lines(text, clip_rect.width, measure);
     let selection = fc.selection.map(|(a, c)| {
         let len = if fc.is_placeholder { 0 } else { text.len() };
         (
@@ -34,8 +33,14 @@ pub(super) fn emit(
         if y >= clip_rect.y + clip_rect.height {
             break;
         }
-        let x_at = |offset| {
-            clip_rect.x + resolved_font.measure_text(&text[range.start..offset], fc.font_size)
+        let x_at = |offset: usize| {
+            clip_rect.x
+                + fc.spacing.measure_prefix(
+                    resolved_font,
+                    &text[range.clone()],
+                    fc.font_size,
+                    offset - range.start,
+                )
         };
         if let Some((anchor, caret)) = selection {
             let start = anchor.min(caret).clamp(range.start, range.end);
@@ -45,12 +50,7 @@ pub(super) fn emit(
                 && anchor.max(caret) > range.end;
             if start < end || newline_selected {
                 let x = x_at(start);
-                let width = x_at(end) - x
-                    + if newline_selected {
-                        resolved_font.glyph_advance(' ', fc.font_size)
-                    } else {
-                        0.0
-                    };
+                let width = x_at(end) - x + if newline_selected { measure(" ") } else { 0.0 };
                 list.push_item(
                     DisplayItem::FillRect {
                         rect: Rect::new(x, y, width, height),
@@ -68,6 +68,7 @@ pub(super) fn emit(
             y + (height - (asc - desc)) * 0.5 + asc,
             &text[range.clone()],
             fc.font_size,
+            fc.spacing,
             text_color,
             text_shadow,
             glyph_cache,
@@ -94,50 +95,59 @@ pub(super) fn emit(
 fn textarea_lines(
     text: &str,
     width: f32,
-    advance: impl Fn(char) -> f32,
+    advance: impl Fn(&str) -> f32,
 ) -> Vec<std::ops::Range<usize>> {
     let mut lines = Vec::new();
     let mut start = 0;
-    let mut used = 0.0;
-    let mut word_start = 0;
-    let mut word_width = 0.0;
-    for (idx, ch) in text.char_indices() {
-        if ch == '\n' {
-            lines.push(start..idx);
-            start = idx + 1;
-            word_start = start;
-            used = 0.0;
-            word_width = 0.0;
-            continue;
-        }
-        let w = advance(ch);
-        if idx > start && used + w > width {
-            if word_start > start && !ch.is_whitespace() {
-                lines.push(start..word_start);
-                start = word_start;
-                used = word_width;
-            } else {
-                lines.push(start..idx);
-                start = idx;
+    for paragraph in text.split('\n') {
+        let mut idx = start;
+        let mut used = 0.0;
+        let mut word_start = start;
+        let mut word_width = 0.0;
+        for unit in crate::inline::units(paragraph) {
+            let w = advance(unit);
+            let space = unit.starts_with(char::is_whitespace);
+            if idx > start && used + w > width {
+                if word_start > start && !space {
+                    lines.push(start..word_start);
+                    start = word_start;
+                    used = word_width;
+                }
+                // The word itself may still exceed the full line width.
+                if idx > start && used + w > width {
+                    lines.push(start..idx);
+                    start = idx;
+                    word_start = idx;
+                    used = 0.0;
+                    word_width = 0.0;
+                }
+            }
+            used += w;
+            word_width += w;
+            idx += unit.len();
+            if space {
                 word_start = idx;
-                used = 0.0;
                 word_width = 0.0;
             }
         }
-        used += w;
-        word_width += w;
-        if ch.is_whitespace() {
-            word_start = idx + ch.len_utf8();
-            word_width = 0.0;
-        }
+        lines.push(start..idx);
+        start = idx + 1;
     }
-    lines.push(start..text.len());
     lines
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_lines_keep_marks_and_joined_emoji_with_their_base() {
+        let text = "x e\u{301}👩🏽‍💻yz";
+        let lines = textarea_lines(text, 2.0, |_| 1.0);
+        let slices: Vec<_> = lines.into_iter().map(|r| &text[r]).collect();
+        assert_eq!(slices, ["x ", "e\u{301}👩🏽‍💻", "yz"]);
+    }
+
     #[test]
     fn wrapping_preserves_newlines_trailing_spaces_and_utf8_boundaries() {
         let text = "ação  é\n\nfim\n";

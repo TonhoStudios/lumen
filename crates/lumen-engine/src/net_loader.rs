@@ -954,7 +954,10 @@ fn matched_style_images(
         .any(|decl| {
             (decl.property.starts_with("--")
                 || decl.property.ends_with("mask-image")
-                || matches!(decl.property.as_str(), "background" | "background-image"))
+                || matches!(
+                    decl.property.as_str(),
+                    "background" | "background-image" | "list-style" | "list-style-image"
+                ))
                 && has_url(&decl.value)
         })
         || (0..doc.node_count()).any(|i| {
@@ -1317,6 +1320,33 @@ mod image_tests {
         let row = &out.framebuffer.pixels[20 * 100 * 4..];
         assert_eq!(&row[20..24], &[9, 106, 192, 255]);
         assert_eq!(&row[300..304], &[255; 4]);
+    }
+
+    #[test]
+    fn list_markers_load_only_matching_images_once() {
+        let _logs = ScopedThreadLogDir::new_temp("list_resources");
+        let src = "data:image/svg+xml,%3Csvg%20width='3'%20height='4'%3E%3Crect%20width='3'%20height='4'/%3E%3C/svg%3E";
+        let html = format!(
+            r#"<style>
+        ul {{list-style: square url("{src}")}}
+        .unused {{list-style-image:url(unused.svg)}}
+        .reset {{list-style-image:url(overridden.svg);list-style:none}}
+        div {{list-style-image:url(nonitem.svg)}}
+        </style><ul><li>A</li><li>B</li><li class="reset">C</li></ul><div>D</div>"#
+        );
+        let loaded = load_local_subresources(
+            &html,
+            Some(Path::new(".")),
+            None,
+            &CancellationToken::default(),
+            &mut 0,
+            &RenderOptions::default(),
+        )
+        .unwrap();
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        assert_eq!(loaded.images.len(), 1);
+        let img = &loaded.images[src];
+        assert_eq!((img.width, img.height), (3, 4));
     }
 
     #[test]

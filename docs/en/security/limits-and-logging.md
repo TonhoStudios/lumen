@@ -167,6 +167,34 @@ Invalid thicknesses, offsets, shorthand combinations and unsupported line styles
 
 Pointer hit testing tracks one flag per layout box, bounded by `max_layout_boxes`. The inherited CSS property `pointer-events` accepts `auto` and `none`. Unsupported values leave earlier declarations in effect and produce a low-severity `CSS_POINTER_EVENTS_UNSUPPORTED` entry without the supplied value. Skipping a box preserves ancestor clipping and event propagation for descendants that accept input.
 
+Each additional line created to split an oversized word consumes a layout step. The renderer scans the word without storing a table of character boundaries. It groups common combining accents, flag pairs and joined emoji, with partial Unicode coverage. The inherited `overflow-wrap` property and its alias `word-wrap` respect `white-space: nowrap` and `pre`. Unsupported values keep the previous declaration and produce a low-severity `CSS_OVERFLOW_WRAP_UNSUPPORTED` entry without the supplied text.
+
+Inline text measurement and painting use the same advances for `letter-spacing` and `word-spacing`. Negative spacing can reduce an advance to zero. The renderer applies letter spacing after each supported character group and word spacing to regular and nonbreaking spaces. Unsupported values leave earlier declarations in effect and produce a low-severity `CSS_TEXT_SPACING_UNSUPPORTED` entry naming only the property.
+
+Form controls apply `max_form_text_bytes` before measuring spaced labels or wrapping text. Text areas clamp selection offsets to UTF-8 boundaries in the displayed text. Wrapping preserves the original byte offsets of supported character groups so the caret and selection follow the rendered lines.
+
+The inherited `text-indent` property accepts one length, percentage or calculation, plus optional `hanging` and `each-line` modifiers in either order. Percentages use the block's content width. The renderer offsets selected lines without inserting spaces or allocating a buffer proportional to the indent. Invalid values and repeated modifiers preserve earlier declarations and produce a low-severity `CSS_TEXT_INDENT_UNSUPPORTED` entry without the CSS value.
+
+For clipped text lines, `text-overflow: ellipsis` reserves space for one marker across styled text runs. The marker uses the existing glyph and display item budgets. The renderer keeps normal clipping when an inline box such as an icon overlaps the marker area, or when the first character group and marker cannot fit together. Other values besides `clip` and `ellipsis` preserve the previous declaration and produce a low-severity `CSS_TEXT_OVERFLOW_UNSUPPORTED` entry without the supplied value.
+
+The inherited `word-break` property uses the same character groups and layout step budget. With `break-all`, a word can start in the remaining line space. With `break-word`, the renderer first tries the whole word on a fresh line. Under `normal`, uninterrupted Han, kana and Hangul runs can wrap between characters. `keep-all` suppresses these ordinary breaks. Coverage is partial for mixed scripts and punctuation. Both `nowrap` and `pre` prevent automatic breaks. Unsupported values preserve the previous declaration and produce a low-severity `CSS_WORD_BREAK_UNSUPPORTED` entry without the supplied value.
+
+Inline layout resolves `vertical-align` percentages against the element's own line height. Positive offsets raise the element. The renderer places items within existing lines without a second layout pass. Large offsets may overlap adjacent lines. Inline blocks retain the bottom-edge baseline fallback. Table cell alignment is outside this implementation. Unsupported values preserve the previous declaration and produce a low-severity `CSS_VERTICAL_ALIGN_UNSUPPORTED` entry without the supplied value.
+
+For a single inline run followed by one float with `clear: none`, the renderer measures the available width under the existing layout step budget. A forced line break or insufficient width keeps the float below the preceding content.
+
+Positioned inline elements and inline stacking contexts keep their text and nested content in the same paint group as their backgrounds. Each recorded line fragment consumes one layout step. The renderer uses the fragment rectangles for painting and their union for box geometry. Backgrounds, borders and glyph runs share the existing display item limit.
+
+CSS outlines use one border stroke from the display item budget and do not change layout or hit testing. The renderer draws `auto` as a solid stroke. Negative offsets stop at the center of each axis. A wrapped inline element uses one outline around the union of its fragments. The `outline` shorthand leaves `outline-offset` unchanged. Unsupported declarations preserve earlier values and produce a low-severity `CSS_OUTLINE_UNSUPPORTED` entry that identifies the property without storing its value.
+
+List numbering scans each numbered sibling group once per layout. Each sibling visited consumes a layout step. Counters saturate at signed 32-bit limits. Roman numerals outside 1–3999 and alphabetic indices below 1 fall back to decimal. Outside markers use the display item budget. Inside text markers depend on available glyphs. Unsupported marker declarations preserve earlier values and produce a low-severity `CSS_LIST_STYLE_UNSUPPORTED` entry without the input.
+
+List items load the winning `list-style-image` URL through the CSS image loader. Missing images, invalid RGBA buffers and oversized images fall back to `list-style-type`. Each visible copy shares the frame byte budget with CSS backgrounds and masks. If another copy would exceed that budget, the renderer skips it and records `CSS_TILE_BYTES` once per frame.
+
+The renderer intersects `clip: rect(...)` and `clip-path: inset(...)` against the border box coordinate system. Both painting and hit testing use the resulting region. An empty region skips painting the subtree and excludes its pointer targets while keeping DOM content and layout geometry intact. Visible regions use one clip pair from the display item budget. Unsupported declarations preserve previous values and log `CSS_CLIP_UNSUPPORTED` or `CSS_CLIP_PATH_UNSUPPORTED` at low severity without the input. Non-finite region bounds produce a medium-severity `CSS_CLIP_BOUNDS` entry and an empty region.
+
+When the font chain has no glyph for a character, the renderer keeps the missing-glyph placeholder. It records at most one low-severity `FONT_GLYPH_MISSING` entry per affected display list. Three flags identify private-use characters, symbols and other missing glyphs. The diagnostic omits text, code points and font names. The built-in font treats variation selectors U+FE00 through U+FE0F as invisible, zero-width characters.
+
 ### Severity Tiers & Files
 
 | `ErrorTier` | Log File | Intended Failures |

@@ -41,6 +41,20 @@ pub(crate) fn presentational_hints<D: DomView>(
         );
     }
     match tag.as_str() {
+        "ol" | "ul" | "li" => {
+            let kind = match dom.attr_value(id, "type") {
+                Some("1") if tag != "ul" => Some("decimal"),
+                Some("A") if tag != "ul" => Some("upper-alpha"),
+                Some("a") if tag != "ul" => Some("lower-alpha"),
+                Some("I") if tag != "ul" => Some("upper-roman"),
+                Some("i") if tag != "ul" => Some("lower-roman"),
+                Some(value) if tag != "ol" => ["disc", "square", "circle"]
+                    .into_iter()
+                    .find(|k| value.eq_ignore_ascii_case(k)),
+                _ => None,
+            };
+            push("list-style-type", kind.map(str::to_owned));
+        }
         "body" => push("color", dom.attr_value(id, "text").and_then(legacy_color)),
         "font" => push("color", dom.attr_value(id, "color").and_then(legacy_color)),
         _ => {}

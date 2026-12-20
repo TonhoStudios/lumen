@@ -5,12 +5,15 @@
 
 mod a11y;
 mod block;
+mod border_sides;
+mod clipping;
 mod distribution;
 mod flex;
 mod grid;
 mod grid_placement;
 mod grid_tracks;
 mod inline;
+mod markers;
 mod measured;
 mod paint;
 mod svg;
@@ -121,6 +124,8 @@ pub struct LayoutTree {
     pub parent_boxes: Vec<Option<usize>>,
     #[doc(hidden)]
     pub clip_boxes: Vec<bool>,
+    #[doc(hidden)]
+    pub css_clips: HashMap<usize, lumen_display::Rect>,
 }
 
 impl LayoutTree {
@@ -242,7 +247,7 @@ impl LayoutTree {
         coord_y: f32,
         is_viewport_coords: bool,
     ) -> bool {
-        let mut cur = self.parent_boxes.get(box_index).copied().flatten();
+        let mut cur = Some(box_index);
         let mut steps = 0usize;
         let max_steps = self.boxes.len();
         while let Some(anc_idx) = cur {
@@ -250,7 +255,10 @@ impl LayoutTree {
                 break;
             }
             steps += 1;
-            if self.clip_boxes.get(anc_idx).copied().unwrap_or(false) {
+            let css_clip = self.css_clips.get(&anc_idx);
+            let overflow =
+                anc_idx != box_index && self.clip_boxes.get(anc_idx).copied().unwrap_or(false);
+            if overflow || css_clip.is_some() {
                 if let Some(anc_box) = self.boxes.get(anc_idx) {
                     let is_fixed = self.fixed_boxes.get(anc_idx).copied().unwrap_or(false);
                     let (ox, oy) = self
@@ -267,13 +275,11 @@ impl LayoutTree {
                     } else {
                         (coord_x, coord_y)
                     };
-                    let clip_r = anc_box.geometry.padding_rect;
-                    if clip_r.width <= 0.0
-                        || clip_r.height <= 0.0
-                        || tx < clip_r.x
-                        || tx >= clip_r.x + clip_r.width
-                        || ty < clip_r.y
-                        || ty >= clip_r.y + clip_r.height
+                    let outside = |r: &lumen_display::Rect| {
+                        tx < r.x || tx >= r.x + r.width || ty < r.y || ty >= r.y + r.height
+                    };
+                    if css_clip.is_some_and(outside)
+                        || (overflow && outside(&anc_box.geometry.padding_rect))
                     {
                         return false;
                     }
@@ -403,7 +409,12 @@ pub fn layout_with_state_and_fonts(
     state: &LayoutInteractionState,
     limits: &ResourceLimits,
 ) -> Result<(LayoutTree, DisplayList), LumenError> {
+    let mut budget = BudgetTracker::new(limits);
+    let ordinals = markers::ordinals(doc, styles, &mut budget);
+    let marker_images = markers::images(styles, images, limits, &mut budget);
     let ctx = LayoutReadCtx {
+        marker_images: &marker_images,
+        ordinals: &ordinals,
         doc,
         styles,
         fonts,
@@ -414,11 +425,11 @@ pub fn layout_with_state_and_fonts(
     };
 
     let canvas_bg = determine_canvas_background(&ctx);
-    let mut budget = BudgetTracker::new(limits);
     let mut internal_tree = InternalTree::default();
 
     build_root_layout(&ctx, &mut internal_tree, &mut budget);
     apply_css_transforms(&mut internal_tree);
+    clipping::resolve(&mut internal_tree);
 
     let (content_width, content_height) = compute_tree_content_extents(&internal_tree);
     let paint_order = compute_paint_order(&internal_tree);
@@ -461,6 +472,7 @@ pub fn layout_with_state_and_fonts(
         box_scroll_offsets,
         parent_boxes,
         clip_boxes,
+        css_clips: internal_tree.css_clips,
     };
 
     Ok((layout_tree, display_list))

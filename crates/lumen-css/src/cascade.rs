@@ -3,11 +3,14 @@
 //! CSS cascade, specificity, `!important`, unit resolution, shorthands, and inheritance.
 
 mod background;
+mod clipping;
 mod content;
 mod cycles;
 mod grid_lines;
 mod grid_shorthand;
 mod grid_tracks;
+mod lists;
+mod outline;
 mod placement;
 mod tiles;
 
@@ -30,8 +33,8 @@ use crate::parser::{
     parse_inline_declarations, parse_length, parse_linear_gradient, parse_object_fit,
     parse_radial_gradient_with_color, parse_text_shadow, parse_transform,
     parse_transition_duration_list, parse_transition_property_list, parse_transition_shorthand,
-    record_unknown_property, split_top_level_whitespace, ColorValue, CssLength, ParsedBoxShadow,
-    ParsedTextShadow, TransformOp,
+    record_unknown_property, split_top_level_whitespace, ColorContext, ColorValue, CssLength,
+    ParsedBoxShadow, ParsedTextShadow, TransformOp,
 };
 use crate::rule_index::RuleIndex;
 use crate::selectors::{
@@ -41,11 +44,11 @@ use crate::selectors::{
 use crate::svg_properties::{svg_property, SvgProperties};
 use crate::types::{
     AlignItems, AnimationDirection, AnimationIterationCount, AutoEdges, BoxShadowSpec, BoxSizing,
-    Clear, ColorRgba, ComputedStyle, CornerRadii, CssAnimationSpec, CssTransform2D,
+    Clear, ColorRgba, ColorScheme, ComputedStyle, CornerRadii, CssAnimationSpec, CssTransform2D,
     CssTransitionSpec, Declaration, Dimension, Display, Edges, FlexDirection, FlexWrap, Float,
     GridAreas, GridAutoFlow, GridLine, JustifyContent, KeyframeStop, KeyframesRule, ObjectFit,
-    Overflow, Position, Specificity, Stylesheet, TextAlign, TextShadowSpec, TextTransform,
-    Visibility, WhiteSpace,
+    Overflow, OverflowWrap, Position, Specificity, Stylesheet, TextAlign, TextIndent,
+    TextShadowSpec, TextTransform, VerticalAlign, Visibility, WhiteSpace, WordBreak,
 };
 use crate::ua::default_ua_stylesheet;
 
@@ -97,7 +100,14 @@ enum PropertyId {
     BorderRightStyle,
     BorderBottomStyle,
     BorderLeftStyle,
-    BorderColor,
+    BorderTopColor,
+    BorderRightColor,
+    BorderBottomColor,
+    BorderLeftColor,
+    OutlineColor,
+    OutlineWidth,
+    OutlineStyle,
+    OutlineOffset,
     BorderTopLeftRadius,
     BorderTopRightRadius,
     BorderBottomRightRadius,
@@ -106,17 +116,27 @@ enum PropertyId {
     Color,
     Opacity,
     Overflow,
+    VerticalAlign,
+    TextOverflow,
     FontSize,
     LineHeight,
     FontWeight,
     FontStyle,
     TextAlign,
+    TextIndent,
     DecorationLines,
     DecorationColor,
     DecorationThickness,
     UnderlineOffset,
     TextTransform,
     WhiteSpace,
+    OverflowWrap,
+    ListStyleType,
+    ListStylePosition,
+    WordBreak,
+    ColorScheme,
+    LetterSpacing,
+    WordSpacing,
     FlexDirection,
     FlexWrap,
     JustifyContent,
@@ -139,6 +159,7 @@ enum PropertyId {
     Bottom,
     Left,
     ZIndex,
+    Isolation,
     GridColumnStart,
     GridColumnEnd,
     GridRowStart,
@@ -166,12 +187,14 @@ enum CascadedValue {
     InlineDisplay(Display),
     Visibility(Visibility),
     PointerEvents(bool),
+    Isolation(bool),
     Float(Float),
     Clear(Clear),
     BoxSizing(BoxSizing),
     Length(CssLength),
     Color(ColorValue),
     BorderStyle(BorderStyleKind),
+    OutlineStyle(crate::OutlineStyle),
     Number(f32),
     Percent(f32),
     NormalKeyword,
@@ -181,13 +204,23 @@ enum CascadedValue {
     FontItalic(bool),
     FontWeightRelative(i16),
     Overflow(Overflow),
+    VerticalAlign(VerticalAlign),
+    VerticalShift(CssLength),
+    TextOverflow(bool),
     ObjectFit(ObjectFit),
     /// Whether `appearance` is `none`.
     Appearance(bool),
     TextAlign(TextAlign),
+    TextIndent(TextIndent<CssLength>),
     DecorationLines([bool; 3]),
     TextTransform(TextTransform),
     WhiteSpace(WhiteSpace),
+    OverflowWrap(OverflowWrap),
+    ListItem,
+    ListStyleType(crate::ListStyleType),
+    ListStyleInside(bool),
+    WordBreak(WordBreak),
+    ColorScheme(ColorScheme),
     FlexDirection(FlexDirection),
     FlexWrap(FlexWrap),
     JustifyContent(JustifyContent),
@@ -318,10 +351,13 @@ type Winners = [Option<(Priority, CascadedValue)>; PROP_COUNT];
 
 struct CascadeWinners {
     props: Winners,
+    clip: clipping::Slot,
+    clip_path: clipping::Slot,
     grid_template_columns: Option<(Priority, GridTracksValue)>,
     grid_template_rows: Option<(Priority, GridTracksValue)>,
     background_gradient: Option<(Priority, BackgroundGradientValue)>,
     mask_image: Option<(Priority, ImageSource)>,
+    list_image: Option<(Priority, ImageSource)>,
     background_url: Option<(Priority, ImageSource)>,
     background_tile: tiles::Winners,
     mask_tile: tiles::Winners,
@@ -351,7 +387,10 @@ impl CascadeWinners {
             grid_template_columns: None,
             grid_template_rows: None,
             background_gradient: None,
+            clip: None,
+            clip_path: None,
             mask_image: None,
+            list_image: None,
             background_url: None,
             background_tile: Default::default(),
             mask_tile: Default::default(),
@@ -633,6 +672,14 @@ pub(crate) fn compute_styles_view_with_state<D: DomView>(
                     styles[idx].white_space = white_space;
                     styles[idx].text_shadow = text_shadow;
                     styles[idx].font_family = font_family;
+                    styles[idx].text_indent = styles[p_idx].text_indent;
+                    styles[idx].letter_spacing = styles[p_idx].letter_spacing;
+                    styles[idx].word_spacing = styles[p_idx].word_spacing;
+                    styles[idx].word_break = styles[p_idx].word_break;
+                    styles[idx].list_style_type = styles[p_idx].list_style_type;
+                    styles[idx].list_style_inside = styles[p_idx].list_style_inside;
+                    styles[idx].list_style_image = styles[p_idx].list_style_image.clone();
+                    styles[idx].overflow_wrap = styles[p_idx].overflow_wrap;
                     styles[idx].pointer_events = styles[p_idx].pointer_events;
                     styles[idx].visibility = styles[p_idx].visibility;
                     lh_specs[idx] = lh_specs[p_idx];
@@ -1005,6 +1052,14 @@ pub fn recompute_styles_for_state_change(
                     styles[idx].white_space = styles[p_idx].white_space;
                     styles[idx].text_shadow = styles[p_idx].text_shadow;
                     styles[idx].font_family = styles[p_idx].font_family.clone();
+                    styles[idx].text_indent = styles[p_idx].text_indent;
+                    styles[idx].letter_spacing = styles[p_idx].letter_spacing;
+                    styles[idx].word_spacing = styles[p_idx].word_spacing;
+                    styles[idx].word_break = styles[p_idx].word_break;
+                    styles[idx].list_style_type = styles[p_idx].list_style_type;
+                    styles[idx].list_style_inside = styles[p_idx].list_style_inside;
+                    styles[idx].list_style_image = styles[p_idx].list_style_image.clone();
+                    styles[idx].overflow_wrap = styles[p_idx].overflow_wrap;
                     styles[idx].pointer_events = styles[p_idx].pointer_events;
                     styles[idx].visibility = styles[p_idx].visibility;
                     lh_specs[idx] = lh_specs[p_idx];
@@ -1358,10 +1413,10 @@ pub fn apply_keyframes_at_progress(
                         } else if lower_val == "initial" {
                             stop_color = Some(ColorRgba::BLACK);
                         } else if let Some(cv) = parse_color(val) {
-                            stop_color = Some(match cv {
-                                ColorValue::Rgba(c) => c,
-                                ColorValue::CurrentColor => base_style.color,
-                            });
+                            stop_color = Some(cv.resolve(
+                                base_style.color,
+                                base_style.color_scheme == ColorScheme::Dark,
+                            ));
                         }
                     }
                     "background-color" => {
@@ -1441,10 +1496,10 @@ pub fn apply_keyframes_at_progress(
             color_kf.push((offset, c));
         }
         if let Some(cv) = stop_bg {
-            let bg = match cv {
-                ColorValue::Rgba(c) => c,
-                ColorValue::CurrentColor => resolved_stop_color,
-            };
+            let bg = cv.resolve(
+                resolved_stop_color,
+                base_style.color_scheme == ColorScheme::Dark,
+            );
             bg_kf.push((offset, bg));
         }
         if let Some(tx) = stop_transform {
@@ -1456,7 +1511,10 @@ pub fn apply_keyframes_at_progress(
                     p,
                     self_fs,
                     root_font_size,
-                    resolved_stop_color,
+                    ColorContext {
+                        current: resolved_stop_color,
+                        dark: base_style.color_scheme == ColorScheme::Dark,
+                    },
                     limits,
                     None,
                 )
@@ -1469,7 +1527,10 @@ pub fn apply_keyframes_at_progress(
                     p,
                     self_fs,
                     root_font_size,
-                    resolved_stop_color,
+                    ColorContext {
+                        current: resolved_stop_color,
+                        dark: base_style.color_scheme == ColorScheme::Dark,
+                    },
                     limits,
                     None,
                 )
@@ -2091,14 +2152,25 @@ fn resolve_element_style(
 
     let self_fs = style.font_size;
 
-    // 2. Resolve `color` next (needed for `currentcolor` on `border-color` / `background-color`).
+    // 2. Resolve the color scheme, then `color` (needed for `light-dark()` and
+    // `currentcolor` on `border-color` / `background-color`).
+    style.color_scheme = match winners[PropertyId::ColorScheme as usize] {
+        Some((_, CascadedValue::Initial)) => default.color_scheme,
+        Some((_, CascadedValue::ColorScheme(scheme))) => scheme,
+        _ => parent.color_scheme,
+    };
+    let dark = style.color_scheme == ColorScheme::Dark;
     style.color = match winners[PropertyId::Color as usize] {
         Some((_, CascadedValue::Initial)) => default.color,
-        Some((_, CascadedValue::Color(ColorValue::Rgba(c)))) => c,
+        Some((_, CascadedValue::Color(c))) => c.resolve(parent.color, dark),
         _ => parent.color,
     };
 
     let self_color = style.color;
+    let colors = ColorContext {
+        current: self_color,
+        dark,
+    };
 
     // 3. Resolve inherited text & line-height properties.
     let lh_spec = match winners[PropertyId::LineHeight as usize] {
@@ -2133,6 +2205,18 @@ fn resolve_element_style(
         _ => parent.font_italic,
     };
 
+    style.text_indent = match winners[PropertyId::TextIndent as usize] {
+        Some((_, CascadedValue::Initial)) => default.text_indent,
+        Some((_, CascadedValue::TextIndent(indent))) => TextIndent {
+            amount: indent
+                .amount
+                .resolve_dimension(self_fs, root_font_size)
+                .unwrap_or(default.text_indent.amount),
+            hanging: indent.hanging,
+            each_line: indent.each_line,
+        },
+        _ => parent.text_indent,
+    };
     style.text_align = match winners[PropertyId::TextAlign as usize] {
         Some((_, CascadedValue::Inherit)) => parent.text_align,
         Some((_, CascadedValue::Initial)) => default.text_align,
@@ -2143,6 +2227,23 @@ fn resolve_element_style(
         Some((_, CascadedValue::Initial)) => default.text_transform,
         Some((_, CascadedValue::TextTransform(v))) => v,
         _ => parent.text_transform,
+    };
+    let spacing = |id: PropertyId, inherited| match winners[id as usize] {
+        Some((_, CascadedValue::Initial)) => None,
+        Some((_, CascadedValue::Length(length))) => length.resolve_px(self_fs, root_font_size),
+        _ => inherited,
+    };
+    style.letter_spacing = spacing(PropertyId::LetterSpacing, parent.letter_spacing);
+    style.word_spacing = spacing(PropertyId::WordSpacing, parent.word_spacing);
+    style.word_break = match winners[PropertyId::WordBreak as usize] {
+        Some((_, CascadedValue::Initial)) => default.word_break,
+        Some((_, CascadedValue::WordBreak(v))) => v,
+        _ => parent.word_break,
+    };
+    style.overflow_wrap = match winners[PropertyId::OverflowWrap as usize] {
+        Some((_, CascadedValue::Initial)) => default.overflow_wrap,
+        Some((_, CascadedValue::OverflowWrap(v))) => v,
+        _ => parent.overflow_wrap,
     };
     style.white_space = match winners[PropertyId::WhiteSpace as usize] {
         Some((_, CascadedValue::Initial)) => default.white_space,
@@ -2166,8 +2267,15 @@ fn resolve_element_style(
     style.display = match winners[PropertyId::Display as usize] {
         Some((_, CascadedValue::Inherit)) => parent.display,
         Some((_, CascadedValue::Initial)) => default.display,
+        Some((_, CascadedValue::ListItem)) => Display::Block,
         Some((_, CascadedValue::Display(v) | CascadedValue::InlineDisplay(v))) => v,
         _ => default.display,
+    };
+    lists::resolve(winners, &mut style, parent);
+    style.list_style_image = match &cascade_winners.list_image {
+        Some((_, ImageSource::None)) => None,
+        Some((_, ImageSource::Url(src))) => Some(src.clone()),
+        _ => parent.list_style_image.clone(),
     };
     style.display_inline = match winners[PropertyId::Display as usize] {
         Some((_, CascadedValue::InlineDisplay(_))) => true,
@@ -2318,11 +2426,14 @@ fn resolve_element_style(
         ),
     };
 
-    style.border_color = match winners[PropertyId::BorderColor as usize] {
-        Some((_, CascadedValue::Inherit)) => parent.border_color,
-        Some((_, CascadedValue::Color(ColorValue::Rgba(c)))) => c,
-        _ => self_color,
-    };
+    style.outline = outline::resolve(winners, parent, colors, self_fs, root_font_size);
+    for (side, id) in BORDER_COLOR_PROPS.into_iter().enumerate() {
+        style.border_colors[side] = match winners[id as usize] {
+            Some((_, CascadedValue::Inherit)) => parent.border_colors[side],
+            Some((_, CascadedValue::Color(c))) => c.resolve(self_color, dark),
+            _ => self_color,
+        };
+    }
 
     style.border_radius = CornerRadii {
         top_left: resolve_px_slot(
@@ -2358,8 +2469,7 @@ fn resolve_element_style(
     style.background_color = match winners[PropertyId::BackgroundColor as usize] {
         Some((_, CascadedValue::Inherit)) => parent.background_color,
         Some((_, CascadedValue::Initial)) => default.background_color,
-        Some((_, CascadedValue::Color(ColorValue::Rgba(c)))) => c,
-        Some((_, CascadedValue::Color(ColorValue::CurrentColor))) => self_color,
+        Some((_, CascadedValue::Color(c))) => c.resolve(self_color, dark),
         _ => default.background_color,
     };
 
@@ -2390,12 +2500,12 @@ fn resolve_element_style(
             style.background_radial_gradient = None;
         }
         Some((_, BackgroundGradientValue::Linear(raw))) => {
-            style.background_gradient = parse_linear_gradient(raw, self_color);
+            style.background_gradient = parse_linear_gradient(raw, colors);
             style.background_radial_gradient = None;
         }
         Some((_, BackgroundGradientValue::Radial(raw))) => {
             style.background_gradient = None;
-            style.background_radial_gradient = parse_radial_gradient_with_color(raw, self_color);
+            style.background_radial_gradient = parse_radial_gradient_with_color(raw, colors);
         }
     };
 
@@ -2407,6 +2517,19 @@ fn resolve_element_style(
         _ => default.opacity,
     };
 
+    style.vertical_align = match winners[PropertyId::VerticalAlign as usize] {
+        Some((_, CascadedValue::Inherit)) => parent.vertical_align,
+        Some((_, CascadedValue::VerticalAlign(value))) => value,
+        Some((_, CascadedValue::VerticalShift(length))) => length
+            .resolve_dimension(self_fs, root_font_size)
+            .map_or(default.vertical_align, VerticalAlign::Offset),
+        _ => default.vertical_align,
+    };
+    style.text_overflow_ellipsis = match winners[PropertyId::TextOverflow as usize] {
+        Some((_, CascadedValue::Inherit)) => parent.text_overflow_ellipsis,
+        Some((_, CascadedValue::TextOverflow(ellipsis))) => ellipsis,
+        _ => false,
+    };
     style.overflow = match winners[PropertyId::Overflow as usize] {
         Some((_, CascadedValue::Inherit)) => parent.overflow,
         Some((_, CascadedValue::Initial)) => default.overflow,
@@ -2498,6 +2621,13 @@ fn resolve_element_style(
         root_font_size,
     );
 
+    style.clip = clipping::resolve(&cascade_winners.clip, &parent.clip, self_fs, root_font_size);
+    style.clip_path_inset = clipping::resolve(
+        &cascade_winners.clip_path,
+        &parent.clip_path_inset,
+        self_fs,
+        root_font_size,
+    );
     style.position = match winners[PropertyId::Position as usize] {
         Some((_, CascadedValue::Inherit)) => parent.position,
         Some((_, CascadedValue::Initial)) => default.position,
@@ -2540,6 +2670,12 @@ fn resolve_element_style(
         Some((_, CascadedValue::ZIndex(z))) => z,
         _ => default.z_index,
     };
+    style.isolation = match winners[PropertyId::Isolation as usize] {
+        Some((_, CascadedValue::Inherit)) => parent.isolation,
+        Some((_, CascadedValue::Initial)) => default.isolation,
+        Some((_, CascadedValue::Isolation(v))) => v,
+        _ => default.isolation,
+    };
 
     grid_tracks::resolve(&mut style, parent, cascade_winners, self_fs, root_font_size);
     placement::resolve(&mut style, parent, cascade_winners, max_span);
@@ -2560,7 +2696,7 @@ fn resolve_element_style(
         parent.box_shadow,
         self_fs,
         root_font_size,
-        self_color,
+        colors,
         limits,
         shadow_blur_limit_logged,
     );
@@ -2569,7 +2705,7 @@ fn resolve_element_style(
         parent.text_shadow,
         self_fs,
         root_font_size,
-        self_color,
+        colors,
         limits,
         shadow_blur_limit_logged,
     );
@@ -2651,10 +2787,9 @@ fn resolve_transform_slot(
 
 const DEFAULT_SHADOW_COLOR: ColorRgba = ColorRgba::rgba(0, 0, 0, 128);
 
-fn resolve_shadow_color(color: Option<ColorValue>, self_color: ColorRgba) -> ColorRgba {
+fn resolve_shadow_color(color: Option<ColorValue>, colors: ColorContext) -> ColorRgba {
     match color {
-        Some(ColorValue::Rgba(c)) => c,
-        Some(ColorValue::CurrentColor) => self_color,
+        Some(value) => colors.resolve(value),
         None => DEFAULT_SHADOW_COLOR,
     }
 }
@@ -2685,7 +2820,7 @@ fn resolve_parsed_box_shadow(
     parsed: ParsedBoxShadow,
     self_fs: f32,
     root_fs: f32,
-    self_color: ColorRgba,
+    colors: ColorContext,
     limits: &ResourceLimits,
     logged: Option<&mut bool>,
 ) -> Option<BoxShadowSpec> {
@@ -2711,7 +2846,7 @@ fn resolve_parsed_box_shadow(
         offset_y,
         blur_radius,
         spread_radius,
-        color: resolve_shadow_color(parsed.color, self_color),
+        color: resolve_shadow_color(parsed.color, colors),
         inset: parsed.inset,
     })
 }
@@ -2720,7 +2855,7 @@ fn resolve_parsed_text_shadow(
     parsed: ParsedTextShadow,
     self_fs: f32,
     root_fs: f32,
-    self_color: ColorRgba,
+    colors: ColorContext,
     limits: &ResourceLimits,
     logged: Option<&mut bool>,
 ) -> Option<TextShadowSpec> {
@@ -2741,7 +2876,7 @@ fn resolve_parsed_text_shadow(
         offset_x,
         offset_y,
         blur_radius,
-        color: resolve_shadow_color(parsed.color, self_color),
+        color: resolve_shadow_color(parsed.color, colors),
     })
 }
 
@@ -2750,7 +2885,7 @@ fn resolve_box_shadow_slot(
     parent_shadow: Option<BoxShadowSpec>,
     self_fs: f32,
     root_fs: f32,
-    self_color: ColorRgba,
+    colors: ColorContext,
     limits: &ResourceLimits,
     logged: &mut bool,
 ) -> Option<BoxShadowSpec> {
@@ -2758,7 +2893,7 @@ fn resolve_box_shadow_slot(
         Some((_, BoxShadowValue::Inherit)) => parent_shadow,
         Some((_, BoxShadowValue::Initial | BoxShadowValue::None)) | None => None,
         Some((_, BoxShadowValue::Shadow(parsed))) => {
-            resolve_parsed_box_shadow(*parsed, self_fs, root_fs, self_color, limits, Some(logged))
+            resolve_parsed_box_shadow(*parsed, self_fs, root_fs, colors, limits, Some(logged))
         }
     }
 }
@@ -2768,7 +2903,7 @@ fn resolve_text_shadow_slot(
     parent_shadow: Option<TextShadowSpec>,
     self_fs: f32,
     root_fs: f32,
-    self_color: ColorRgba,
+    colors: ColorContext,
     limits: &ResourceLimits,
     logged: &mut bool,
 ) -> Option<TextShadowSpec> {
@@ -2776,7 +2911,7 @@ fn resolve_text_shadow_slot(
         Some((_, TextShadowValue::Inherit)) | None => parent_shadow,
         Some((_, TextShadowValue::Initial | TextShadowValue::None)) => None,
         Some((_, TextShadowValue::Shadow(parsed))) => {
-            resolve_parsed_text_shadow(*parsed, self_fs, root_fs, self_color, limits, Some(logged))
+            resolve_parsed_text_shadow(*parsed, self_fs, root_fs, colors, limits, Some(logged))
         }
     }
 }
@@ -3050,8 +3185,16 @@ fn apply_declaration(
                 "table-cell" => Some(Display::TableCell),
                 "none" => Some(Display::None),
                 "contents" => Some(Display::Contents),
-                // Lumen draws no list markers; the other values differ from `block` only there.
-                "flow-root" | "list-item" | "-webkit-box" => Some(Display::Block),
+                "list-item" => {
+                    set_winner(
+                        winners,
+                        PropertyId::Display,
+                        priority,
+                        CascadedValue::ListItem,
+                    );
+                    return;
+                }
+                "flow-root" | "-webkit-box" => Some(Display::Block),
                 "-webkit-flex" => Some(Display::Flex),
                 _ => None,
             };
@@ -3277,6 +3420,24 @@ fn apply_declaration(
                 set_winner(winners, target, priority, CascadedValue::Length(len));
             }
         }
+        "outline" | "outline-style" | "outline-color" | "outline-width" | "outline-offset" => {
+            if outline::apply(prop, &lower, priority, winners).is_none() {
+                let _ = lumen_error::record(
+                    ErrorTier::Low,
+                    Subsystem::Css,
+                    "CSS_OUTLINE_UNSUPPORTED",
+                    match prop {
+                        "outline-width" => {
+                            "outline-width requires a nonnegative length or width keyword"
+                        }
+                        "outline-color" => "Unsupported outline-color",
+                        "outline-offset" => "outline-offset requires a length without percentages",
+                        "outline-style" => "outline-style expects solid, auto or none",
+                        _ => "outline expects at most one supported width, style and color",
+                    },
+                );
+            }
+        }
         "border-width" => {
             if let Some(sides) = parse_four_sides(val, parse_border_width_token) {
                 let props = [
@@ -3320,23 +3481,20 @@ fn apply_declaration(
             }
         }
         "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color" => {
-            if let Some(c) = parse_color(val) {
+            if let (Some(c), Some(side)) = (parse_color(val), border_side_index(prop)) {
                 set_winner(
                     winners,
-                    PropertyId::BorderColor,
+                    BORDER_COLOR_PROPS[side],
                     priority,
                     CascadedValue::Color(c),
                 );
             }
         }
         "border-color" => {
-            if let Some([top_c, _, _, _]) = parse_four_sides(val, parse_color) {
-                set_winner(
-                    winners,
-                    PropertyId::BorderColor,
-                    priority,
-                    CascadedValue::Color(top_c),
-                );
+            if let Some(colors) = parse_four_sides(val, parse_color) {
+                for (id, c) in BORDER_COLOR_PROPS.into_iter().zip(colors) {
+                    set_winner(winners, id, priority, CascadedValue::Color(c));
+                }
             }
         }
         "border" => apply_border_shorthand(val, priority, winners, None),
@@ -3463,6 +3621,63 @@ fn apply_declaration(
                 );
             }
         }
+        "vertical-align" => {
+            let align = match lower.as_str() {
+                "baseline" => VerticalAlign::Baseline,
+                "top" => VerticalAlign::Top,
+                "middle" => VerticalAlign::Middle,
+                "bottom" => VerticalAlign::Bottom,
+                "text-top" => VerticalAlign::TextTop,
+                "text-bottom" => VerticalAlign::TextBottom,
+                "sub" => VerticalAlign::Sub,
+                "super" => VerticalAlign::Super,
+                _ => {
+                    if let Some(length) = parse_length(&lower, false) {
+                        set_winner(
+                            winners,
+                            PropertyId::VerticalAlign,
+                            priority,
+                            CascadedValue::VerticalShift(length),
+                        );
+                        return;
+                    }
+                    let _ = lumen_error::record(
+                        ErrorTier::Low,
+                        Subsystem::Css,
+                        "CSS_VERTICAL_ALIGN_UNSUPPORTED",
+                        "vertical-align expects an alignment keyword, length or percentage",
+                    );
+                    return;
+                }
+            };
+            set_winner(
+                winners,
+                PropertyId::VerticalAlign,
+                priority,
+                CascadedValue::VerticalAlign(align),
+            );
+        }
+        "text-overflow" => {
+            let ellipsis = match lower.as_str() {
+                "clip" => false,
+                "ellipsis" => true,
+                _ => {
+                    let _ = lumen_error::record(
+                        ErrorTier::Low,
+                        Subsystem::Css,
+                        "CSS_TEXT_OVERFLOW_UNSUPPORTED",
+                        "text-overflow expects clip or ellipsis",
+                    );
+                    return;
+                }
+            };
+            set_winner(
+                winners,
+                PropertyId::TextOverflow,
+                priority,
+                CascadedValue::TextOverflow(ellipsis),
+            );
+        }
         "overflow" | "overflow-x" | "overflow-y" => {
             if let Some(ov) = parse_overflow_value(&lower) {
                 set_winner(
@@ -3513,6 +3728,23 @@ fn apply_declaration(
         | "text-underline-offset" => {
             decoration::apply(prop, &lower, priority, cascade_winners);
         }
+        "text-indent" => {
+            if let Some(indent) = parse_text_indent(&lower) {
+                set_winner(
+                    winners,
+                    PropertyId::TextIndent,
+                    priority,
+                    CascadedValue::TextIndent(indent),
+                );
+            } else {
+                let _ = lumen_error::record(
+                    ErrorTier::Low,
+                    Subsystem::Css,
+                    "CSS_TEXT_INDENT_UNSUPPORTED",
+                    "text-indent expects one length or percentage and optional hanging and each-line modifiers",
+                );
+            }
+        }
         "text-align" => {
             let parsed = match lower.as_str() {
                 "left" | "start" => Some(TextAlign::Left),
@@ -3545,6 +3777,94 @@ fn apply_declaration(
                     CascadedValue::TextTransform(tt),
                 );
             }
+        }
+        "letter-spacing" | "word-spacing" => {
+            let id = if prop == "letter-spacing" {
+                PropertyId::LetterSpacing
+            } else {
+                PropertyId::WordSpacing
+            };
+            let value = if lower == "normal" {
+                CascadedValue::Initial
+            } else if let Some(length) =
+                parse_length(val, false).filter(|v| v.resolve_px(1.0, 1.0).is_some())
+            {
+                CascadedValue::Length(length)
+            } else {
+                let _ = lumen_error::record(
+                    ErrorTier::Low,
+                    Subsystem::Css,
+                    "CSS_TEXT_SPACING_UNSUPPORTED",
+                    format!("{prop} expects normal or a length"),
+                );
+                return;
+            };
+            set_winner(winners, id, priority, value);
+        }
+        "list-style" | "list-style-type" | "list-style-position" | "list-style-image" => {
+            if lists::apply(prop, val, priority, cascade_winners).is_none() {
+                let _ = lumen_error::record(
+                    ErrorTier::Low,
+                    Subsystem::Css,
+                    "CSS_LIST_STYLE_UNSUPPORTED",
+                    "Unsupported list marker type, position or image",
+                );
+            }
+        }
+        "color-scheme" => {
+            if let Some(scheme) = parse_color_scheme(&lower) {
+                set_winner(
+                    winners,
+                    PropertyId::ColorScheme,
+                    priority,
+                    CascadedValue::ColorScheme(scheme),
+                );
+            }
+        }
+        "word-break" => {
+            let policy = match lower.as_str() {
+                "normal" => WordBreak::Normal,
+                "break-all" => WordBreak::BreakAll,
+                "keep-all" => WordBreak::KeepAll,
+                "break-word" => WordBreak::BreakWord,
+                _ => {
+                    let _ = lumen_error::record(
+                        ErrorTier::Low,
+                        Subsystem::Css,
+                        "CSS_WORD_BREAK_UNSUPPORTED",
+                        "word-break supports normal, break-all, keep-all and break-word",
+                    );
+                    return;
+                }
+            };
+            set_winner(
+                winners,
+                PropertyId::WordBreak,
+                priority,
+                CascadedValue::WordBreak(policy),
+            );
+        }
+        "overflow-wrap" | "word-wrap" => {
+            let wrap = match lower.as_str() {
+                "normal" => OverflowWrap::Normal,
+                "anywhere" => OverflowWrap::Anywhere,
+                "break-word" => OverflowWrap::BreakWord,
+                _ => {
+                    let _ = lumen_error::record(
+                        ErrorTier::Low,
+                        Subsystem::Css,
+                        "CSS_OVERFLOW_WRAP_UNSUPPORTED",
+                        "overflow-wrap supports normal, anywhere and break-word",
+                    );
+                    return;
+                }
+            };
+            set_winner(
+                winners,
+                PropertyId::OverflowWrap,
+                priority,
+                CascadedValue::OverflowWrap(wrap),
+            );
         }
         "white-space" | "white-space-collapse" | "text-wrap-mode" => {
             let parsed = match (prop, lower.as_str()) {
@@ -3690,6 +4010,9 @@ fn apply_declaration(
             }
         }
         "flex" => apply_flex_shorthand(val, &lower, priority, winners),
+        "clip" | "clip-path" | "-webkit-clip-path" => {
+            clipping::apply(cascade_winners, prop, &lower, priority)
+        }
         "position" => {
             let parsed = match lower.as_str() {
                 "static" => Some(Position::Static),
@@ -3751,6 +4074,27 @@ fn apply_declaration(
                     CascadedValue::ZIndex(z),
                 );
             }
+        }
+        "isolation" => {
+            let isolated = match lower.as_str() {
+                "auto" => false,
+                "isolate" => true,
+                _ => {
+                    let _ = lumen_error::record(
+                        ErrorTier::Low,
+                        Subsystem::Css,
+                        "CSS_ISOLATION_UNSUPPORTED",
+                        "isolation supports auto and isolate",
+                    );
+                    return;
+                }
+            };
+            set_winner(
+                winners,
+                PropertyId::Isolation,
+                priority,
+                CascadedValue::Isolation(isolated),
+            );
         }
         "border-collapse" => {}
         "transform" => {
@@ -3959,8 +4303,19 @@ fn is_inherited_property(prop: &str) -> bool {
             | "font"
             | "font-family"
             | "text-align"
+            | "text-indent"
             | "text-shadow"
             | "text-underline-offset"
+            | "letter-spacing"
+            | "word-spacing"
+            | "overflow-wrap"
+            | "word-wrap"
+            | "list-style"
+            | "list-style-image"
+            | "list-style-type"
+            | "list-style-position"
+            | "word-break"
+            | "color-scheme"
             | "visibility"
             | "pointer-events"
     ) || (svg_property(prop).is_some() && !prop.starts_with("stop-"))
@@ -4074,11 +4429,29 @@ fn apply_keyword_to_property(
                 set_winner(winners, p, priority, kw);
             }
         }
-        "border-color"
-        | "border-top-color"
-        | "border-right-color"
-        | "border-bottom-color"
-        | "border-left-color" => set_winner(winners, PropertyId::BorderColor, priority, kw),
+        "outline" => {
+            for id in [
+                PropertyId::OutlineColor,
+                PropertyId::OutlineStyle,
+                PropertyId::OutlineWidth,
+            ] {
+                set_winner(winners, id, priority, kw);
+            }
+        }
+        "outline-width" => set_winner(winners, PropertyId::OutlineWidth, priority, kw),
+        "outline-offset" => set_winner(winners, PropertyId::OutlineOffset, priority, kw),
+        "outline-color" => set_winner(winners, PropertyId::OutlineColor, priority, kw),
+        "outline-style" => set_winner(winners, PropertyId::OutlineStyle, priority, kw),
+        "border-color" => {
+            for id in BORDER_COLOR_PROPS {
+                set_winner(winners, id, priority, kw);
+            }
+        }
+        "border-top-color" | "border-right-color" | "border-bottom-color" | "border-left-color" => {
+            if let Some(side) = border_side_index(prop) {
+                set_winner(winners, BORDER_COLOR_PROPS[side], priority, kw);
+            }
+        }
         "border" => {
             for p in [
                 PropertyId::BorderTopWidth,
@@ -4089,7 +4462,10 @@ fn apply_keyword_to_property(
                 PropertyId::BorderRightStyle,
                 PropertyId::BorderBottomStyle,
                 PropertyId::BorderLeftStyle,
-                PropertyId::BorderColor,
+                PropertyId::BorderTopColor,
+                PropertyId::BorderRightColor,
+                PropertyId::BorderBottomColor,
+                PropertyId::BorderLeftColor,
             ] {
                 set_winner(winners, p, priority, kw);
             }
@@ -4097,22 +4473,22 @@ fn apply_keyword_to_property(
         "border-top" => {
             set_winner(winners, PropertyId::BorderTopWidth, priority, kw);
             set_winner(winners, PropertyId::BorderTopStyle, priority, kw);
-            set_winner(winners, PropertyId::BorderColor, priority, kw);
+            set_winner(winners, PropertyId::BorderTopColor, priority, kw);
         }
         "border-right" => {
             set_winner(winners, PropertyId::BorderRightWidth, priority, kw);
             set_winner(winners, PropertyId::BorderRightStyle, priority, kw);
-            set_winner(winners, PropertyId::BorderColor, priority, kw);
+            set_winner(winners, PropertyId::BorderRightColor, priority, kw);
         }
         "border-bottom" => {
             set_winner(winners, PropertyId::BorderBottomWidth, priority, kw);
             set_winner(winners, PropertyId::BorderBottomStyle, priority, kw);
-            set_winner(winners, PropertyId::BorderColor, priority, kw);
+            set_winner(winners, PropertyId::BorderBottomColor, priority, kw);
         }
         "border-left" => {
             set_winner(winners, PropertyId::BorderLeftWidth, priority, kw);
             set_winner(winners, PropertyId::BorderLeftStyle, priority, kw);
-            set_winner(winners, PropertyId::BorderColor, priority, kw);
+            set_winner(winners, PropertyId::BorderLeftColor, priority, kw);
         }
         "border-top-left-radius" => {
             set_winner(winners, PropertyId::BorderTopLeftRadius, priority, kw);
@@ -4172,6 +4548,8 @@ fn apply_keyword_to_property(
         }
         "color" => set_winner(winners, PropertyId::Color, priority, kw),
         "opacity" => set_winner(winners, PropertyId::Opacity, priority, kw),
+        "vertical-align" => set_winner(winners, PropertyId::VerticalAlign, priority, kw),
+        "text-overflow" => set_winner(winners, PropertyId::TextOverflow, priority, kw),
         "overflow" | "overflow-x" | "overflow-y" => {
             set_winner(winners, PropertyId::Overflow, priority, kw);
         }
@@ -4212,6 +4590,30 @@ fn apply_keyword_to_property(
         "text-underline-offset" => set_winner(winners, PropertyId::UnderlineOffset, priority, kw),
         "text-decoration-line" => set_winner(winners, PropertyId::DecorationLines, priority, kw),
         "text-decoration-color" => set_winner(winners, PropertyId::DecorationColor, priority, kw),
+        "list-style" | "list-style-type" | "list-style-position" | "list-style-image" => {
+            if matches!(prop, "list-style" | "list-style-image") {
+                let image = if inherit {
+                    ImageSource::Inherit
+                } else {
+                    ImageSource::None
+                };
+                set_slot_winner(&mut cascade_winners.list_image, priority, image);
+            }
+            if matches!(prop, "list-style" | "list-style-type") {
+                set_winner(winners, PropertyId::ListStyleType, priority, kw);
+            }
+            if matches!(prop, "list-style" | "list-style-position") {
+                set_winner(winners, PropertyId::ListStylePosition, priority, kw);
+            }
+        }
+        "word-break" => set_winner(winners, PropertyId::WordBreak, priority, kw),
+        "color-scheme" => set_winner(winners, PropertyId::ColorScheme, priority, kw),
+        "overflow-wrap" | "word-wrap" => {
+            set_winner(winners, PropertyId::OverflowWrap, priority, kw)
+        }
+        "letter-spacing" => set_winner(winners, PropertyId::LetterSpacing, priority, kw),
+        "word-spacing" => set_winner(winners, PropertyId::WordSpacing, priority, kw),
+        "text-indent" => set_winner(winners, PropertyId::TextIndent, priority, kw),
         "text-align" => set_winner(winners, PropertyId::TextAlign, priority, kw),
         "text-transform" => set_winner(winners, PropertyId::TextTransform, priority, kw),
         "white-space" | "white-space-collapse" | "text-wrap-mode" => {
@@ -4261,6 +4663,9 @@ fn apply_keyword_to_property(
             set_winner(winners, PropertyId::FlexShrink, priority, kw);
             set_winner(winners, PropertyId::FlexBasis, priority, kw);
         }
+        "clip" | "clip-path" | "-webkit-clip-path" => {
+            clipping::reset(cascade_winners, prop, inherit, priority)
+        }
         "position" => set_winner(winners, PropertyId::Position, priority, kw),
         "top" => set_winner(winners, PropertyId::Top, priority, kw),
         "right" => set_winner(winners, PropertyId::Right, priority, kw),
@@ -4277,6 +4682,7 @@ fn apply_keyword_to_property(
             }
         }
         "z-index" => set_winner(winners, PropertyId::ZIndex, priority, kw),
+        "isolation" => set_winner(winners, PropertyId::Isolation, priority, kw),
         "border-collapse" => {}
         "transform" => {
             let val = if matches!(kw, CascadedValue::Inherit) {
@@ -4470,6 +4876,25 @@ fn parse_non_negative_number(input: &str) -> Option<f32> {
     }
 }
 
+fn parse_text_indent(value: &str) -> Option<TextIndent<CssLength>> {
+    let mut amount = None;
+    let mut hanging = false;
+    let mut each_line = false;
+    for token in split_top_level_whitespace(value) {
+        match token {
+            "hanging" if !hanging => hanging = true,
+            "each-line" if !each_line => each_line = true,
+            _ if amount.is_none() => amount = Some(parse_length(token, false)?),
+            _ => return None,
+        }
+    }
+    Some(TextIndent {
+        amount: amount?,
+        hanging,
+        each_line,
+    })
+}
+
 fn parse_non_negative_length(input: &str, allow_auto: bool) -> Option<CssLength> {
     let len = parse_length(input, allow_auto)?;
     let valid = match len {
@@ -4619,6 +5044,12 @@ fn apply_border_shorthand(
                 priority,
                 CascadedValue::BorderStyle(resolved_style),
             );
+            set_winner(
+                winners,
+                BORDER_COLOR_PROPS[idx],
+                priority,
+                CascadedValue::Color(resolved_color),
+            );
         }
         None => {
             for idx in 0..4 {
@@ -4634,16 +5065,62 @@ fn apply_border_shorthand(
                     priority,
                     CascadedValue::BorderStyle(resolved_style),
                 );
+                set_winner(
+                    winners,
+                    BORDER_COLOR_PROPS[idx],
+                    priority,
+                    CascadedValue::Color(resolved_color),
+                );
             }
         }
     }
+}
 
-    set_winner(
-        winners,
-        PropertyId::BorderColor,
-        priority,
-        CascadedValue::Color(resolved_color),
-    );
+/// Border color slots in CSS side order: top, right, bottom, left.
+const BORDER_COLOR_PROPS: [PropertyId; 4] = [
+    PropertyId::BorderTopColor,
+    PropertyId::BorderRightColor,
+    PropertyId::BorderBottomColor,
+    PropertyId::BorderLeftColor,
+];
+
+/// Side index (top, right, bottom, left) named by a `border-<side>-color` property.
+fn border_side_index(name: &str) -> Option<usize> {
+    match name {
+        "border-top-color" => Some(0),
+        "border-right-color" => Some(1),
+        "border-bottom-color" => Some(2),
+        "border-left-color" => Some(3),
+        _ => None,
+    }
+}
+
+/// Reads `color-scheme`: `normal` or a list of schemes, optionally with `only`.
+/// The element uses the dark scheme when the list offers dark but not light.
+fn parse_color_scheme(lower: &str) -> Option<ColorScheme> {
+    if lower == "normal" {
+        return Some(ColorScheme::Light);
+    }
+    let (mut light, mut dark, mut only, mut any) = (false, false, false, false);
+    for word in lower.split_ascii_whitespace() {
+        match word {
+            "light" => light = true,
+            "dark" => dark = true,
+            "only" if !only => only = true,
+            "normal" | "only" | "inherit" | "initial" | "unset" | "revert" | "default" => {
+                return None
+            }
+            _ => {}
+        }
+        if word != "only" {
+            any = true;
+        }
+    }
+    any.then_some(if dark && !light {
+        ColorScheme::Dark
+    } else {
+        ColorScheme::Light
+    })
 }
 
 fn apply_font_size(val: &str, lower: &str, priority: Priority, winners: &mut Winners) {
@@ -5320,7 +5797,7 @@ mod tests {
             }
         );
         assert_eq!(a.border_width, Edges::all(2.0));
-        assert_eq!(a.border_color, ColorRgba::rgb(0x33, 0x33, 0x33));
+        assert_eq!(a.border_colors[0], ColorRgba::rgb(0x33, 0x33, 0x33));
         assert_eq!(
             a.border_radius,
             CornerRadii {
@@ -5349,7 +5826,7 @@ mod tests {
         assert_approx(b.border_width.right, 3.0);
         assert_approx(b.border_width.bottom, 0.0);
         assert_approx(b.border_width.left, 3.0);
-        assert_eq!(b.border_color, ColorRgba::rgb(255, 0, 0));
+        assert_eq!(b.border_colors[0], ColorRgba::rgb(255, 0, 0));
         assert_approx(b.flex_grow, 0.0);
         assert_approx(b.flex_shrink, 0.0);
         assert_eq!(b.flex_basis, Dimension::Auto);
@@ -5418,8 +5895,8 @@ mod tests {
         let styles = compute_styles_view(&dom, &[], &limits).unwrap();
         assert_eq!(styles[child].padding, Edges::all(12.0));
         assert_eq!(styles[child].color, ColorRgba::BLACK);
-        assert_eq!(styles[child].border_color, ColorRgba::BLACK);
-        assert_eq!(styles[parent].border_color, ColorRgba::rgb(0, 128, 128));
+        assert_eq!(styles[child].border_colors[0], ColorRgba::BLACK);
+        assert_eq!(styles[parent].border_colors[0], ColorRgba::rgb(0, 128, 128));
 
         let tight_limits = ResourceLimits {
             max_declarations_per_rule: 1,
@@ -5692,7 +6169,7 @@ mod tests {
             ColorRgba::rgb(0x22, 0x44, 0x66)
         );
         assert_eq!(
-            styled[cb.0 as usize].border_color,
+            styled[cb.0 as usize].border_colors[0],
             ColorRgba::rgb(0xff, 0x66, 0x00)
         );
         assert_eq!(
@@ -6543,5 +7020,32 @@ mod tests {
             ColorRgba::WHITE
         );
         assert_approx(next_styles[hint.0 as usize].opacity, 1.0);
+    }
+
+    #[test]
+    fn isolation_property_parses_without_inheriting_and_logs_invalid() {
+        let _logs = lumen_error::ScopedThreadLogDir::new_temp("css_isolation");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = Document::new(limits);
+        let root = doc.root();
+        let parent = doc.create_element("div", &[("class", "iso")]).unwrap();
+        let child = doc.create_element("span", &[]).unwrap();
+        let reset = doc.create_element("div", &[("class", "auto")]).unwrap();
+        let invalid = doc.create_element("div", &[("class", "bad")]).unwrap();
+        doc.append_child(root, parent).unwrap();
+        doc.append_child(parent, child).unwrap();
+        doc.append_child(root, reset).unwrap();
+        doc.append_child(root, invalid).unwrap();
+
+        let sheet = parse_stylesheet(
+            ".iso { isolation: isolate; } .auto { isolation: isolate; isolation: auto; } .bad { isolation: bogus; }",
+            &limits,
+        )
+        .unwrap();
+        let styles = compute_styles(&doc, &[sheet], &limits).unwrap();
+        assert!(styles[parent.0 as usize].isolation);
+        assert!(!styles[child.0 as usize].isolation);
+        assert!(!styles[reset.0 as usize].isolation);
+        assert!(!styles[invalid.0 as usize].isolation);
     }
 }

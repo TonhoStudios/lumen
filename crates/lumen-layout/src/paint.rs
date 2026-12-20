@@ -5,6 +5,10 @@
 //! supporting CSS `z-index` stacking contexts, `Position::Fixed`, `Overflow`
 //! clipping & scrolling, form controls, and focus outlines.
 
+mod box_shadow;
+use box_shadow::emit_box_shadow;
+mod outline;
+pub(crate) use outline::outline_stroke;
 mod text_area;
 mod tiles;
 
@@ -25,7 +29,38 @@ use crate::tree::{
 };
 use crate::{BoxGeometry, LayoutImage, ViewportScroll};
 
-type FrameGlyphCache = HashMap<(usize, char, u32), (u16, RasterizedGlyph)>;
+struct FrameGlyphCache {
+    entries: HashMap<(usize, char, u32), (u16, RasterizedGlyph)>,
+    missing: u8,
+}
+
+impl FrameGlyphCache {
+    fn note_missing(&mut self, ch: char) {
+        // Only report broad categories, never the character, text or font name.
+        self.missing |= match ch as u32 {
+            0xe000..=0xf8ff | 0xf0000..=0xffffd | 0x100000..=0x10fffd => 1,
+            0x2190..=0x2bff | 0x1f000..=0x1faff => 2,
+            _ if ch.is_control() || ch.is_whitespace() => 0,
+            _ => 4,
+        };
+    }
+
+    fn report_missing(&self) {
+        if self.missing != 0 {
+            let _ = lumen_error::record(
+                ErrorTier::Low,
+                Subsystem::Font,
+                "FONT_GLYPH_MISSING",
+                format!(
+                    "Missing glyphs after font fallback (private-use={}, symbols={}, other={})",
+                    self.missing & 1 != 0,
+                    self.missing & 2 != 0,
+                    self.missing & 4 != 0
+                ),
+            );
+        }
+    }
+}
 
 struct PaintCtx<'a> {
     doc: &'a Document,
@@ -140,20 +175,29 @@ pub(crate) fn compute_clip_metadata(tree: &InternalTree) -> (Vec<Option<usize>>,
     (parents, clips)
 }
 
-fn creates_stacking_context(paint: &PaintStyle) -> bool {
+pub(crate) fn creates_stacking_context(paint: &PaintStyle) -> bool {
     let eff_z = if paint.can_stack_z { paint.z_index } else { 0 };
     eff_z != 0
         || paint.fixed_to_viewport
+        || paint.is_sticky
+        || paint.isolate
+        || paint.clip.is_some()
+        || paint.inset.is_some()
         || paint.overflow_clips
         || paint.opacity < 1.0 - 1e-6
         || !paint.transform.is_identity()
 }
 
-fn collect_stacking_children(
-    tree: &InternalTree,
-    sc_root: usize,
-) -> (Vec<usize>, Vec<usize>, HashSet<usize>) {
+struct StackingChildren {
+    neg: Vec<usize>,
+    zero_layer: Vec<usize>,
+    pos: Vec<usize>,
+    hoisted: HashSet<usize>,
+}
+
+fn collect_stacking_children(tree: &InternalTree, sc_root: usize) -> StackingChildren {
     let mut neg: Vec<(i32, usize)> = Vec::new();
+    let mut zero_layer: Vec<usize> = Vec::new();
     let mut pos: Vec<(i32, usize)> = Vec::new();
     let mut hoisted: HashSet<usize> = HashSet::new();
 
@@ -190,6 +234,21 @@ fn collect_stacking_children(
             continue;
         }
         if creates_stacking_context(&internal.paint) {
+            zero_layer.push(idx);
+            hoisted.insert(idx);
+            continue;
+        }
+        if internal.paint.is_positioned {
+            zero_layer.push(idx);
+            hoisted.insert(idx);
+            // A positioned box with `z-index: auto` does not trap `z-index != 0`
+            // descendants, so continue scanning its subtree; its own normal-flow
+            // descendants stay painted with it because `idx` is in `zero_layer`.
+            if let Some(lbox) = tree.boxes.get(idx) {
+                for &c in lbox.children.iter().rev() {
+                    stack.push(c);
+                }
+            }
             continue;
         }
         if let Some(lbox) = tree.boxes.get(idx) {
@@ -202,11 +261,12 @@ fn collect_stacking_children(
     neg.sort_by_key(|&(z, _)| z);
     pos.sort_by_key(|&(z, _)| z);
 
-    (
-        neg.into_iter().map(|(_, idx)| idx).collect(),
-        pos.into_iter().map(|(_, idx)| idx).collect(),
+    StackingChildren {
+        neg: neg.into_iter().map(|(_, idx)| idx).collect(),
+        zero_layer,
+        pos: pos.into_iter().map(|(_, idx)| idx).collect(),
         hoisted,
-    )
+    }
 }
 
 fn record_box_order(
@@ -229,21 +289,28 @@ fn record_box_order(
     order.push(box_idx);
 
     if is_sc_root {
-        let (neg, pos, child_hoisted) = collect_stacking_children(tree, box_idx);
-        for neg_idx in neg {
+        let sc = collect_stacking_children(tree, box_idx);
+        for neg_idx in sc.neg {
             record_box_order(tree, neg_idx, true, &HashSet::new(), order);
         }
         for &child_idx in &lbox.children {
-            if child_hoisted.contains(&child_idx) {
+            if sc.hoisted.contains(&child_idx) {
                 continue;
             }
             let child_is_sc = tree
                 .internal
                 .get(child_idx)
                 .is_some_and(|d| creates_stacking_context(&d.paint));
-            record_box_order(tree, child_idx, child_is_sc, &child_hoisted, order);
+            record_box_order(tree, child_idx, child_is_sc, &sc.hoisted, order);
         }
-        for pos_idx in pos {
+        for zero_idx in sc.zero_layer {
+            let child_is_sc = tree
+                .internal
+                .get(zero_idx)
+                .is_some_and(|d| creates_stacking_context(&d.paint));
+            record_box_order(tree, zero_idx, child_is_sc, &sc.hoisted, order);
+        }
+        for pos_idx in sc.pos {
             record_box_order(tree, pos_idx, true, &HashSet::new(), order);
         }
     } else {
@@ -282,7 +349,10 @@ pub(crate) fn emit_display_list(
         return Ok(list);
     };
 
-    let mut glyph_cache = FrameGlyphCache::with_capacity(128);
+    let mut glyph_cache = FrameGlyphCache {
+        entries: HashMap::with_capacity(128),
+        missing: 0,
+    };
     let mut ctx = PaintCtx {
         doc,
         styles,
@@ -314,6 +384,7 @@ pub(crate) fn emit_display_list(
         &mut glyph_cache,
         &mut list,
     )?;
+    glyph_cache.report_missing();
     Ok(list)
 }
 
@@ -374,10 +445,27 @@ fn paint_box_chrome_and_clip(
 
     let border_rect = translate_rect(geom.border_rect, eff_scroll_x, eff_scroll_y);
 
-    if paint.overflow_clips && !rect_intersects_viewport(border_rect, ctx.vp_w, ctx.vp_h) {
+    if paint.overflow_clips
+        && !rect_intersects_viewport(border_rect, ctx.vp_w, ctx.vp_h)
+        && !outline_stroke(paint, border_rect)
+            .is_some_and(|(rect, _, _)| rect_intersects_viewport(rect, ctx.vp_w, ctx.vp_h))
+    {
         return Ok(None);
     }
 
+    if let Some(clip) = tree.css_clips.get(&box_idx) {
+        let rect = translate_rect(*clip, eff_scroll_x, eff_scroll_y);
+        if !rect_intersects_viewport(rect, ctx.vp_w, ctx.vp_h) {
+            return Ok(None);
+        }
+        list.push_item(
+            DisplayItem::PushClip {
+                rect,
+                radii: BorderRadii::ZERO,
+            },
+            ctx.limits,
+        )?;
+    }
     let box_in_viewport = rect_intersects_viewport(border_rect, ctx.vp_w, ctx.vp_h);
 
     let is_visible = paint.visibility == lumen_css::Visibility::Visible;
@@ -393,11 +481,20 @@ fn paint_box_chrome_and_clip(
         false
     };
 
-    if is_visible {
+    let fragments = if !is_visible {
+        &[][..]
+    } else if internal.inline_fragments.is_empty() {
+        std::slice::from_ref(&geom.border_rect)
+    } else {
+        internal.inline_fragments.as_slice()
+    };
+    for &fragment in fragments {
+        let border_rect = translate_rect(fragment, eff_scroll_x, eff_scroll_y);
+        let box_in_viewport = rect_intersects_viewport(border_rect, ctx.vp_w, ctx.vp_h);
         if let Some(bs) = paint.box_shadow {
             emit_box_shadow(
                 ctx,
-                geom.border_rect,
+                fragment,
                 paint.border_radii,
                 &bs,
                 eff_scroll_x,
@@ -435,7 +532,7 @@ fn paint_box_chrome_and_clip(
                 emit_radial_gradient_item(
                     ctx,
                     rg,
-                    geom.border_rect,
+                    fragment,
                     paint.border_radii,
                     eff_scroll_x,
                     eff_scroll_y,
@@ -444,16 +541,20 @@ fn paint_box_chrome_and_clip(
             }
         }
 
-        if box_in_viewport && paint.border_color.a > 0 && has_border(&paint.border_widths) {
-            list.push_item(
-                DisplayItem::StrokeBorder {
-                    rect: border_rect,
-                    widths: paint.border_widths,
-                    color: paint.border_color,
-                    radii: paint.border_radii,
-                },
-                ctx.limits,
-            )?;
+        if box_in_viewport && has_border(&paint.border_widths) {
+            for (widths, color) in
+                crate::border_sides::split_border(paint.border_widths, paint.border_colors)
+            {
+                list.push_item(
+                    DisplayItem::StrokeBorder {
+                        rect: border_rect,
+                        widths,
+                        color,
+                        radii: paint.border_radii,
+                    },
+                    ctx.limits,
+                )?;
+            }
         }
 
         if box_in_viewport {
@@ -589,6 +690,30 @@ fn paint_inline_line_cmd(
     list: &mut DisplayList,
 ) -> Result<(), LumenError> {
     match cmd {
+        LineCommand::MarkerImage { rect, node } => {
+            let rect = translate_rect(*rect, child_scroll_x, child_scroll_y);
+            if rect_intersects_viewport(rect, ctx.vp_w, ctx.vp_h) {
+                let Some(image) = ctx
+                    .styles
+                    .get(node.0 as usize)
+                    .and_then(|s| s.list_style_image.as_deref())
+                    .and_then(|src| ctx.images.get(src))
+                else {
+                    return Ok(());
+                };
+                if tiles::reserve(ctx, image.rgba_pixels.len()) {
+                    list.push_item(
+                        DisplayItem::DrawImage {
+                            rect,
+                            width: image.width,
+                            height: image.height,
+                            rgba_pixels: image.rgba_pixels.clone(),
+                        },
+                        ctx.limits,
+                    )?;
+                }
+            }
+        }
         LineCommand::PushOpacity(opacity) => {
             list.push_item(
                 DisplayItem::PushOpacity {
@@ -633,6 +758,7 @@ fn paint_inline_line_cmd(
             }
         }
         LineCommand::TextRun {
+            spacing,
             x,
             baseline_y,
             text,
@@ -647,6 +773,7 @@ fn paint_inline_line_cmd(
                 *baseline_y - child_scroll_y,
                 text,
                 *font_size,
+                *spacing,
                 *color,
                 text_shadow,
                 glyph_cache,
@@ -673,36 +800,27 @@ fn paint_box_leave(
         (ctx.tree.boxes.get(box_idx), ctx.tree.internal.get(box_idx))
     {
         let paint = &internal.paint;
-        if paint.focused {
-            let border_rect = translate_rect(
-                lbox.geometry.border_rect,
-                state.eff_scroll_x,
-                state.eff_scroll_y,
-            );
-            if border_rect.width > 0.0 && border_rect.height > 0.0 {
-                let focus_rect = Rect::new(
-                    border_rect.x - 2.0,
-                    border_rect.y - 2.0,
-                    border_rect.width + 4.0,
-                    border_rect.height + 4.0,
-                );
-                if rect_intersects_viewport(focus_rect, ctx.vp_w, ctx.vp_h) {
-                    list.push_item(
-                        DisplayItem::StrokeBorder {
-                            rect: focus_rect,
-                            widths: BorderWidths::uniform(2.0),
-                            color: Color::rgba(37, 99, 235, 255),
-                            radii: paint.border_radii,
-                        },
-                        ctx.limits,
-                    )?;
-                }
+        if let Some((rect, widths, color)) = outline_stroke(paint, lbox.geometry.border_rect) {
+            let rect = translate_rect(rect, state.eff_scroll_x, state.eff_scroll_y);
+            if rect_intersects_viewport(rect, ctx.vp_w, ctx.vp_h) {
+                list.push_item(
+                    DisplayItem::StrokeBorder {
+                        rect,
+                        widths,
+                        color,
+                        radii: paint.border_radii,
+                    },
+                    ctx.limits,
+                )?;
             }
         }
     }
 
     if state.pushed_opacity {
         list.push_item(DisplayItem::PopOpacity, ctx.limits)?;
+    }
+    if ctx.tree.css_clips.contains_key(&box_idx) {
+        list.push_item(DisplayItem::PopClip, ctx.limits)?;
     }
     Ok(())
 }
@@ -733,10 +851,12 @@ fn paint_box(
     } else {
         None
     };
-    let active_skip = sc_children.as_deref().map_or(hoisted_skip, |sc| &sc.2);
+    let active_skip = sc_children
+        .as_deref()
+        .map_or(hoisted_skip, |sc| &sc.hoisted);
 
     if let Some(sc) = sc_children.as_deref() {
-        for &neg_idx in &sc.0 {
+        for &neg_idx in &sc.neg {
             paint_box(
                 ctx,
                 neg_idx,
@@ -815,7 +935,24 @@ fn paint_box(
     }
 
     if let Some(sc) = sc_children.as_deref() {
-        for &pos_idx in &sc.1 {
+        for &zero_idx in &sc.zero_layer {
+            let child_is_sc = tree
+                .internal
+                .get(zero_idx)
+                .is_some_and(|d| creates_stacking_context(&d.paint));
+            paint_box(
+                ctx,
+                zero_idx,
+                state.child_scroll_x,
+                state.child_scroll_y,
+                child_is_sc,
+                active_skip,
+                empty_skip,
+                glyph_cache,
+                list,
+            )?;
+        }
+        for &pos_idx in &sc.pos {
             paint_box(
                 ctx,
                 pos_idx,
@@ -1018,7 +1155,9 @@ fn emit_form_control_text(
 
     match fc.kind {
         FormControlKind::Button => {
-            let text_w = resolved_font.measure_text(&fc.display_text, fc.font_size);
+            let text_w = fc
+                .spacing
+                .measure(resolved_font, &fc.display_text, fc.font_size);
             let start_x = border_rect.x + (border_rect.width - text_w) * 0.5;
             let baseline_y = border_rect.y + (border_rect.height - (asc - desc)) * 0.5 + asc;
             emit_glyph_run_with_shadow(
@@ -1028,6 +1167,7 @@ fn emit_form_control_text(
                 baseline_y,
                 &fc.display_text,
                 fc.font_size,
+                fc.spacing,
                 text_color,
                 text_shadow,
                 glyph_cache,
@@ -1043,6 +1183,7 @@ fn emit_form_control_text(
                 baseline_y,
                 &fc.display_text,
                 fc.font_size,
+                fc.spacing,
                 text_color,
                 text_shadow,
                 glyph_cache,
@@ -1066,7 +1207,11 @@ fn emit_form_control_text(
     Ok(())
 }
 
-fn validate_raster_buffer(limits: &ResourceLimits, width: u32, height: u32) -> Option<usize> {
+pub(crate) fn validate_raster_buffer(
+    limits: &ResourceLimits,
+    width: u32,
+    height: u32,
+) -> Option<usize> {
     match limits.validate_image_dimensions(width, height) {
         Ok(len) => Some(len),
         Err(violation) => {
@@ -1298,7 +1443,7 @@ fn compute_object_fit_rect(
     }
 }
 
-fn validate_raw_image_pixels(width: u32, height: u32, rgba_pixels: &[u8]) -> bool {
+pub(crate) fn validate_raw_image_pixels(width: u32, height: u32, rgba_pixels: &[u8]) -> bool {
     let expected_len = (width as usize)
         .checked_mul(height as usize)
         .and_then(|px| px.checked_mul(4));
@@ -1643,117 +1788,6 @@ fn distance_outside_rounded_rect(
     }
 }
 
-fn emit_box_shadow(
-    ctx: &mut PaintCtx<'_>,
-    page_border_rect: Rect,
-    border_radii: BorderRadii,
-    bs: &lumen_css::BoxShadowSpec,
-    scroll_x: f32,
-    scroll_y: f32,
-    list: &mut DisplayList,
-) -> Result<(), LumenError> {
-    if bs.inset || bs.color.a == 0 {
-        return Ok(());
-    }
-    let blur = clamp_shadow_blur(ctx, bs.blur_radius);
-    let offset_x = sanitize_finite(bs.offset_x);
-    let offset_y = sanitize_finite(bs.offset_y);
-    let spread = sanitize_finite(bs.spread_radius);
-
-    let sx = page_border_rect.x + offset_x - spread;
-    let sy = page_border_rect.y + offset_y - spread;
-    let sw = (page_border_rect.width + 2.0 * spread).max(0.0);
-    let sh = (page_border_rect.height + 2.0 * spread).max(0.0);
-    if sw <= 0.0 || sh <= 0.0 {
-        return Ok(());
-    }
-
-    let s_radii = shadow_radii(border_radii, spread);
-    if blur <= 0.5 {
-        let vp_rect = translate_rect(Rect::new(sx, sy, sw, sh), scroll_x, scroll_y);
-        if rect_intersects_viewport(vp_rect, ctx.vp_w, ctx.vp_h) {
-            list.push_item(
-                DisplayItem::FillRect {
-                    rect: vp_rect,
-                    color: Color::rgba(bs.color.r, bs.color.g, bs.color.b, bs.color.a),
-                    radii: s_radii,
-                },
-                ctx.limits,
-            )?;
-        }
-        return Ok(());
-    }
-
-    let full = translate_rect(
-        Rect::new(
-            sx - blur,
-            sy - blur,
-            (sw + 2.0 * blur).ceil(),
-            (sh + 2.0 * blur).ceil(),
-        ),
-        scroll_x,
-        scroll_y,
-    );
-    if !rect_intersects_viewport(full, ctx.vp_w, ctx.vp_h) {
-        return Ok(());
-    }
-
-    // Keep the original pixel grid and rounded edges when a page-sized shadow
-    // extends beyond the viewport. Only the visible samples need storage.
-    let visible_axis = |start: f32, length: f32, viewport: f32| {
-        if length <= viewport {
-            return (0.0, length as u32);
-        }
-        let first = (-start).floor().max(0.0);
-        let end = (viewport - start).ceil().min(length);
-        (first, (end - first).max(0.0) as u32)
-    };
-    let (left, w) = visible_axis(full.x, full.width, ctx.vp_w);
-    let (top, h) = visible_axis(full.y, full.height, ctx.vp_h);
-    let dest = Rect::new(full.x + left, full.y + top, w as f32, h as f32);
-
-    let Some(byte_len) = validate_raster_buffer(ctx.limits, w, h) else {
-        return Ok(());
-    };
-
-    let clamped_radii = clamp_rounded_rect_radii(s_radii, sw, sh);
-    let mut pixels = vec![0u8; byte_len];
-    for py in 0..h {
-        let y = top + py as f32 + 0.5;
-        for px in 0..w {
-            let x = left + px as f32 + 0.5;
-            let d = distance_outside_rounded_rect(
-                x,
-                y,
-                blur,
-                blur,
-                blur + sw,
-                blur + sh,
-                clamped_radii,
-            );
-            let falloff = (1.0 - d / blur).clamp(0.0, 1.0);
-            let alpha = (f32::from(bs.color.a) * falloff * falloff)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            let idx = ((py as usize) * (w as usize) + (px as usize)) * 4;
-            pixels[idx] = bs.color.r;
-            pixels[idx + 1] = bs.color.g;
-            pixels[idx + 2] = bs.color.b;
-            pixels[idx + 3] = alpha;
-        }
-    }
-
-    list.push_item(
-        DisplayItem::DrawImage {
-            rect: dest,
-            width: w,
-            height: h,
-            rgba_pixels: pixels,
-        },
-        ctx.limits,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn emit_glyph_run_with_shadow(
     ctx: &mut PaintCtx<'_>,
@@ -1762,6 +1796,7 @@ fn emit_glyph_run_with_shadow(
     baseline_y: f32,
     text: &str,
     font_size_px: f32,
+    spacing: crate::inline::Spacing,
     color: Color,
     text_shadow: Option<lumen_css::TextShadowSpec>,
     glyph_cache: &mut FrameGlyphCache,
@@ -1780,6 +1815,7 @@ fn emit_glyph_run_with_shadow(
                     oy,
                     text,
                     font_size_px,
+                    spacing,
                     shadow_color,
                     ctx.vp_w,
                     ctx.vp_h,
@@ -1805,6 +1841,7 @@ fn emit_glyph_run_with_shadow(
                         ty,
                         text,
                         font_size_px,
+                        spacing,
                         tap_color,
                         ctx.vp_w,
                         ctx.vp_h,
@@ -1823,6 +1860,7 @@ fn emit_glyph_run_with_shadow(
         baseline_y,
         text,
         font_size_px,
+        spacing,
         color,
         ctx.vp_w,
         ctx.vp_h,
@@ -1839,6 +1877,7 @@ fn emit_glyph_run(
     baseline_y: f32,
     text: &str,
     font_size_px: f32,
+    spacing: crate::inline::Spacing,
     color: Color,
     vp_w: f32,
     vp_h: f32,
@@ -1863,24 +1902,27 @@ fn emit_glyph_run(
     let size_bits = font_size_px.to_bits();
     let font_key = font.identity();
 
-    for ch in text.chars() {
+    for (ch, extra) in spacing.characters(text) {
         if pen_x >= vp_w {
             break;
         }
         if ch == ' ' {
-            pen_x += font.glyph_advance(' ', font_size_px);
+            pen_x += crate::inline::Spacing::advance(font.glyph_advance(' ', font_size_px), extra);
             continue;
         }
         let key = (font_key, ch, size_bits);
-        let (glyph_id, rasterized) = if let Some(cached) = glyph_cache.get(&key) {
+        let (glyph_id, rasterized) = if let Some(cached) = glyph_cache.entries.get(&key) {
             cached
         } else {
             let rast = font.rasterize_char(ch, font_size_px)?;
             let gid = font.glyph_id_for_char(ch);
-            glyph_cache.entry(key).or_insert((gid, rast))
+            if gid == 0 {
+                glyph_cache.note_missing(ch);
+            }
+            glyph_cache.entries.entry(key).or_insert((gid, rast))
         };
-        let advance = rasterized.advance_x;
-        if pen_x + advance <= 0.0 {
+        let advance = crate::inline::Spacing::advance(rasterized.advance_x, extra);
+        if pen_x + rasterized.advance_x <= 0.0 {
             pen_x += advance;
             continue;
         }

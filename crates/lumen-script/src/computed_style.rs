@@ -4,8 +4,8 @@ use std::collections::HashMap;
 
 use lumen_css::{
     parse_stylesheet_with_media, BoxSizing, ColorRgba, ComputedStyle, Dimension, Display,
-    ElementStyles, Float, MediaContext, Overflow, Position, Stylesheet, TextAlign, TextTransform,
-    Visibility, WhiteSpace,
+    ElementStyles, Float, MediaContext, OutlineStyle, Overflow, OverflowWrap, Position, Stylesheet,
+    TextAlign, TextTransform, VerticalAlign, Visibility, WhiteSpace, WordBreak,
 };
 use lumen_dom::{Document, NodeId, StylesheetSource};
 use lumen_error::LumenError;
@@ -100,6 +100,7 @@ impl ComputedStyles {
             }
         };
         let display = match style.display {
+            Display::Block if style.list_item => "list-item",
             Display::Block => "block",
             Display::Inline => "inline",
             Display::InlineBlock => "inline-block",
@@ -120,6 +121,11 @@ impl ComputedStyles {
             Position::Absolute => "absolute",
             Position::Fixed => "fixed",
             Position::Sticky => "sticky",
+        };
+        let wrap = match style.overflow_wrap {
+            OverflowWrap::Normal => "normal",
+            OverflowWrap::BreakWord => "break-word",
+            OverflowWrap::Anywhere => "anywhere",
         };
         let mut properties = vec![
             (
@@ -181,7 +187,50 @@ impl ComputedStyles {
             ("display", display.to_owned()),
             ("position", position.to_owned()),
             ("opacity", style.opacity.to_string()),
+            (
+                "list-style-image",
+                style.list_style_image.as_deref().map_or_else(
+                    || "none".to_owned(),
+                    |src| {
+                        format!(
+                            "url(\"{}\")",
+                            src.replace('\\', "\\\\").replace('"', "\\\"")
+                        )
+                    },
+                ),
+            ),
+            (
+                "list-style-type",
+                style.list_style_type.keyword().to_owned(),
+            ),
+            (
+                "list-style-position",
+                if style.list_style_inside {
+                    "inside"
+                } else {
+                    "outside"
+                }
+                .to_owned(),
+            ),
             ("color", color(style.color)),
+            ("outline-color", color(style.outline.color)),
+            ("outline-offset", px(style.outline.offset)),
+            (
+                "outline-width",
+                px(match style.outline.style {
+                    OutlineStyle::NativeFocus | OutlineStyle::None => 0.0,
+                    _ => style.outline.width,
+                }),
+            ),
+            (
+                "outline-style",
+                match style.outline.style {
+                    OutlineStyle::NativeFocus | OutlineStyle::None => "none",
+                    OutlineStyle::Auto => "auto",
+                    OutlineStyle::Solid => "solid",
+                }
+                .to_owned(),
+            ),
             ("background-color", color(style.background_color)),
             ("width", width),
             ("height", height),
@@ -193,7 +242,60 @@ impl ComputedStyles {
             ("line-height", format!("{}px", style.line_height)),
             ("font-weight", style.font_weight.to_string()),
             ("z-index", z_index),
+            (
+                "vertical-align",
+                match style.vertical_align {
+                    VerticalAlign::Offset(value) => dimension(value),
+                    VerticalAlign::Baseline => "baseline".to_owned(),
+                    VerticalAlign::Top => "top".to_owned(),
+                    VerticalAlign::Middle => "middle".to_owned(),
+                    VerticalAlign::Bottom => "bottom".to_owned(),
+                    VerticalAlign::TextTop => "text-top".to_owned(),
+                    VerticalAlign::TextBottom => "text-bottom".to_owned(),
+                    VerticalAlign::Sub => "sub".to_owned(),
+                    VerticalAlign::Super => "super".to_owned(),
+                },
+            ),
+            (
+                "clip",
+                style.clip.as_ref().map_or_else(
+                    || "auto".to_owned(),
+                    |e| {
+                        format!(
+                            "rect({}, {}, {}, {})",
+                            dimension(e.top),
+                            dimension(e.right),
+                            dimension(e.bottom),
+                            dimension(e.left)
+                        )
+                    },
+                ),
+            ),
+            (
+                "clip-path",
+                style.clip_path_inset.as_ref().map_or_else(
+                    || "none".to_owned(),
+                    |e| {
+                        format!(
+                            "inset({} {} {} {})",
+                            dimension(e.top),
+                            dimension(e.right),
+                            dimension(e.bottom),
+                            dimension(e.left)
+                        )
+                    },
+                ),
+            ),
             ("overflow", overflow.to_owned()),
+            (
+                "text-overflow",
+                if style.text_overflow_ellipsis {
+                    "ellipsis"
+                } else {
+                    "clip"
+                }
+                .to_owned(),
+            ),
             ("overflow-x", overflow.to_owned()),
             ("overflow-y", overflow.to_owned()),
             ("min-width", dimension(style.min_width)),
@@ -253,6 +355,16 @@ impl ComputedStyles {
                 }
                 .to_owned(),
             ),
+            ("text-indent", {
+                let mut value = dimension(style.text_indent.amount);
+                if style.text_indent.hanging {
+                    value.push_str(" hanging");
+                }
+                if style.text_indent.each_line {
+                    value.push_str(" each-line");
+                }
+                value
+            }),
             (
                 "text-align",
                 match style.text_align {
@@ -269,6 +381,26 @@ impl ComputedStyles {
                     TextTransform::Uppercase => "uppercase",
                     TextTransform::Lowercase => "lowercase",
                     TextTransform::Capitalize => "capitalize",
+                }
+                .to_owned(),
+            ),
+            (
+                "letter-spacing",
+                style.letter_spacing.map_or_else(|| "normal".to_owned(), px),
+            ),
+            (
+                "word-spacing",
+                style.word_spacing.map_or_else(|| "normal".to_owned(), px),
+            ),
+            ("overflow-wrap", wrap.to_owned()),
+            ("word-wrap", wrap.to_owned()),
+            (
+                "word-break",
+                match style.word_break {
+                    WordBreak::Normal => "normal",
+                    WordBreak::BreakAll => "break-all",
+                    WordBreak::KeepAll => "keep-all",
+                    WordBreak::BreakWord => "break-word",
                 }
                 .to_owned(),
             ),

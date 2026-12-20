@@ -14,7 +14,7 @@ use crate::flex::{layout_flex_commit, measure_flex_content_height, measure_flex_
 use crate::grid::{layout_grid_commit, measure_grid_content_height, measure_grid_intrinsic_widths};
 use crate::inline::{
     layout_inline_nodes_commit, layout_inline_run_commit, measure_inline_nodes_height,
-    measure_inline_nodes_intrinsic_widths, InlineNode, IntrinsicWidths,
+    measure_inline_nodes_intrinsic_widths, InlineNode, IntrinsicWidths, RunIndent,
 };
 use crate::table::{
     layout_table_commit, measure_table_content_height, measure_table_intrinsic_widths,
@@ -36,7 +36,7 @@ enum BlockRun {
     Float(NodeId),
     PseudoBlock(NodeId, PseudoElement),
     OutOfFlow(NodeId),
-    InlineRun(Vec<InlineNode>),
+    InlineRun(Vec<InlineNode>, RunIndent),
 }
 
 #[derive(Debug, Default)]
@@ -650,6 +650,7 @@ pub(crate) fn measure_children_intrinsic_widths(
     let runs = partition_block_children(ctx, Some(node_id), &children, budget);
     let mut min_content = 0.0_f32;
     let mut max_content = 0.0_f32;
+    let trailing_float = trailing_float_pair(ctx, &runs);
 
     for run in runs {
         if !budget.try_step() {
@@ -657,8 +658,8 @@ pub(crate) fn measure_children_intrinsic_widths(
         }
         match run {
             BlockRun::OutOfFlow(_) => {}
-            BlockRun::InlineRun(nodes) => {
-                let intr = measure_inline_nodes_intrinsic_widths(ctx, &nodes, budget);
+            BlockRun::InlineRun(nodes, indent) => {
+                let intr = measure_inline_nodes_intrinsic_widths(ctx, &nodes, indent, budget);
                 min_content = min_content.max(intr.min_content);
                 max_content = max_content.max(intr.max_content);
             }
@@ -668,7 +669,12 @@ pub(crate) fn measure_children_intrinsic_widths(
                 let mr = resolve_dimension(c_style.margin.right, None).unwrap_or(0.0);
                 let intr = measure_node_intrinsic_widths(ctx, child_id, budget);
                 min_content = min_content.max((intr.min_content + ml + mr).max(0.0));
-                max_content = max_content.max((intr.max_content + ml + mr).max(0.0));
+                let outer = (intr.max_content + ml + mr).max(0.0);
+                if trailing_float {
+                    max_content += outer;
+                } else {
+                    max_content = max_content.max(outer);
+                }
             }
             BlockRun::PseudoBlock(owner, pseudo) => {
                 if let Some(p_style) = ctx.pseudo_style(owner, pseudo) {
@@ -999,7 +1005,8 @@ fn border_height(
     }
 
     let children = ctx.children(node_id);
-    let runs = partition_block_children(ctx, Some(node_id), &children, budget);
+    let mut runs = partition_block_children(ctx, Some(node_id), &children, budget);
+    place_trailing_float(ctx, &mut runs, content_w, budget);
     let mut cursor_y = 0.0_f32;
     let mut pending_margin: Option<f32> = None;
     let mut floats = FloatBandTracker::default();
@@ -1024,12 +1031,13 @@ fn border_height(
                 let bottom_y = outer_y + margins.0 + c_border_h + margins.2;
                 floats.record_float(c_style.float, outer_x, outer_w, bottom_y);
             }
-            BlockRun::InlineRun(nodes) => {
+            BlockRun::InlineRun(nodes, indent) => {
                 let run_y = cursor_y + pending_margin.unwrap_or(0.0);
                 let h = measure_inline_nodes_height(
                     ctx,
                     &nodes,
                     style,
+                    indent,
                     content_w,
                     run_y,
                     Some(&floats),
@@ -1112,6 +1120,9 @@ fn border_height(
 
     if let Some(last_mb) = pending_margin {
         cursor_y += last_mb;
+    }
+    if crate::markers::enabled(ctx, node_id) && !style.list_style_inside {
+        cursor_y = cursor_y.max(crate::markers::height(ctx, node_id));
     }
     if establishes_bfc_for_floats(style) {
         cursor_y = cursor_y.max(floats.max_bottom());
@@ -1667,7 +1678,8 @@ fn layout_block_children_commit(
     budget: &mut BudgetTracker,
     inherited_floats: Option<&mut FloatBandTracker>,
 ) -> (Vec<usize>, Vec<BoxContent>, f32) {
-    let runs = partition_block_children(ctx, parent_owner, raw_children, budget);
+    let mut runs = partition_block_children(ctx, parent_owner, raw_children, budget);
+    place_trailing_float(ctx, &mut runs, content_w, budget);
     let mut children_indices = Vec::new();
     let mut contents = Vec::new();
     let mut cursor_y = content_y;
@@ -1728,12 +1740,13 @@ fn layout_block_children_commit(
                     contents.push(BoxContent::ChildBox(child_idx));
                 }
             }
-            BlockRun::InlineRun(nodes) => {
+            BlockRun::InlineRun(nodes, indent) => {
                 let run_y = cursor_y + pending_margin.unwrap_or(0.0);
                 let (lines, inline_children, run_h) = layout_inline_nodes_commit(
                     ctx,
                     &nodes,
                     container_style,
+                    indent,
                     content_x,
                     run_y,
                     content_w,
@@ -1825,6 +1838,15 @@ fn layout_block_children_commit(
         cursor_y = cursor_y.max(floats.max_bottom());
     }
 
+    if let Some(id) = parent_owner {
+        if crate::markers::enabled(ctx, id)
+            && !container_style.list_style_inside
+            && budget.try_step()
+        {
+            contents.insert(0, crate::markers::outside(ctx, id, content_x, content_y));
+            cursor_y = cursor_y.max(content_y + crate::markers::height(ctx, id));
+        }
+    }
     let natural_h = (cursor_y - content_y).max(0.0);
     (children_indices, contents, natural_h)
 }
@@ -1857,7 +1879,12 @@ fn measure_pseudo_intrinsic_widths(
     }
 
     let intr = if pstyle.content.as_deref().is_some_and(|s| !s.is_empty()) {
-        measure_inline_nodes_intrinsic_widths(ctx, &[InlineNode::PseudoText(owner, pseudo)], budget)
+        measure_inline_nodes_intrinsic_widths(
+            ctx,
+            &[InlineNode::PseudoText(owner, pseudo)],
+            pstyle.text_indent.into(),
+            budget,
+        )
     } else {
         IntrinsicWidths::default()
     };
@@ -1967,6 +1994,7 @@ fn measure_pseudo_border_height(
             ctx,
             &[InlineNode::PseudoText(owner, pseudo)],
             pstyle,
+            pstyle.text_indent.into(),
             content_w,
             0.0,
             None,
@@ -2081,6 +2109,7 @@ pub(crate) fn layout_pseudo_box_commit_at_position(
             ctx,
             &[InlineNode::PseudoText(owner, pseudo)],
             pstyle,
+            pstyle.text_indent.into(),
             content_x,
             content_y,
             content_w,
@@ -2126,6 +2155,32 @@ pub(crate) fn layout_pseudo_box_commit_at_position(
     Some(idx)
 }
 
+fn trailing_float_pair(ctx: &LayoutReadCtx<'_>, runs: &[BlockRun]) -> bool {
+    matches!(runs, [BlockRun::InlineRun(..), BlockRun::Float(id)] if ctx.style_of(*id).clear == Clear::None)
+}
+
+// Reserve the float band before laying out its inline sibling, but only
+// when the entire preceding run fits. Otherwise keep the normal source order.
+fn place_trailing_float(
+    ctx: &LayoutReadCtx<'_>,
+    runs: &mut [BlockRun],
+    width: f32,
+    budget: &mut BudgetTracker,
+) {
+    if !trailing_float_pair(ctx, runs) {
+        return;
+    }
+    if let [BlockRun::InlineRun(nodes, indent), BlockRun::Float(id)] = runs {
+        let (border, margins) = resolve_float_box_size(ctx, *id, width, None, budget);
+        let available = width - border - margins.1 - margins.3;
+        if available > 0.0
+            && crate::inline::fits_beside_float(ctx, nodes, *indent, width, available, budget)
+        {
+            runs.swap(0, 1);
+        }
+    }
+}
+
 fn partition_block_children(
     ctx: &LayoutReadCtx<'_>,
     parent_owner: Option<NodeId>,
@@ -2137,6 +2192,10 @@ fn partition_block_children(
     let mut has_any_block = false;
 
     if let Some(owner) = parent_owner {
+        let style = ctx.style_of(owner);
+        if style.list_style_inside && crate::markers::enabled(ctx, owner) {
+            inline_buf.push(InlineNode::Marker(owner));
+        }
         if let Some(before) = active_pseudo_style(ctx, owner, PseudoElement::Before) {
             if is_pseudo_block_level(before) {
                 has_any_block = true;
@@ -2193,6 +2252,27 @@ fn partition_block_children(
 
     flush_inline_run_buf(ctx, &mut inline_buf, has_any_block, &mut runs);
 
+    // Only the first in-flow child can start the block's first formatted line.
+    // A float or an absolutely positioned sibling does not consume the indent.
+    if let Some(owner) = parent_owner {
+        let style = ctx.style_of(owner).text_indent;
+        if style != Default::default() {
+            let mut continuation = false;
+            for run in &mut runs {
+                match run {
+                    BlockRun::OutOfFlow(_) | BlockRun::Float(_) => continue,
+                    BlockRun::InlineRun(_, indent) => {
+                        *indent = RunIndent {
+                            style,
+                            continuation,
+                        }
+                    }
+                    BlockRun::BlockChild(_) | BlockRun::PseudoBlock(..) => {}
+                }
+                continuation = true;
+            }
+        }
+    }
     runs
 }
 
@@ -2232,7 +2312,7 @@ fn flush_inline_run_buf(
         slice = slice[start..end].to_vec();
     }
     if !slice.is_empty() {
-        runs.push(BlockRun::InlineRun(slice));
+        runs.push(BlockRun::InlineRun(slice, RunIndent::default()));
     }
 }
 
@@ -2242,7 +2322,7 @@ fn is_whitespace_inline_node(ctx: &LayoutReadCtx<'_>, node: InlineNode) -> bool 
             ctx.doc.node(node_id).map(|n| &n.kind),
             Some(NodeKind::Text(t)) if is_whitespace_only(t)
         ),
-        InlineNode::Pseudo(..) | InlineNode::PseudoText(..) => false,
+        InlineNode::Marker(..) | InlineNode::Pseudo(..) | InlineNode::PseudoText(..) => false,
     }
 }
 

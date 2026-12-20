@@ -20,6 +20,8 @@ use crate::{BoxGeometry, LayoutBox, LayoutImage, LayoutInteractionState};
 /// Shared read-only context passed across layout passes.
 #[derive(Clone, Copy)]
 pub(crate) struct LayoutReadCtx<'a> {
+    pub marker_images: &'a HashMap<NodeId, &'a LayoutImage>,
+    pub ordinals: &'a HashMap<NodeId, i32>,
     pub doc: &'a Document,
     pub styles: &'a [ComputedStyle],
     pub fonts: &'a FontRegistry,
@@ -223,6 +225,7 @@ pub(crate) enum FormControlKind {
 /// Resolved paint payload for a form control box (`<input>`, `<textarea>`, `<button>`, `<select>`).
 #[derive(Debug, Clone)]
 pub(crate) struct FormControlPaint {
+    pub spacing: crate::inline::Spacing,
     pub selection: Option<(usize, usize)>,
     pub kind: FormControlKind,
     pub display_text: String,
@@ -245,12 +248,15 @@ pub(crate) struct PaintStyle {
     pub mask_tile: lumen_css::TilePlacement,
     pub background_radial_gradient: Option<lumen_css::RadialGradient>,
     pub object_fit: lumen_css::ObjectFit,
-    pub border_color: Color,
+    /// Border colors in CSS side order: top, right, bottom, left.
+    pub border_colors: [Color; 4],
     pub border_widths: BorderWidths,
     pub border_radii: BorderRadii,
     pub opacity: f32,
     pub visibility: lumen_css::Visibility,
     pub overflow_clips: bool,
+    pub clip: Option<std::sync::Arc<lumen_css::AutoEdges>>,
+    pub inset: Option<std::sync::Arc<lumen_css::AutoEdges>>,
     pub scroll_offset: (f32, f32),
     pub has_nonzero_margin: bool,
     pub image_src: Option<String>,
@@ -261,7 +267,10 @@ pub(crate) struct PaintStyle {
     pub is_positioned: bool,
     pub can_stack_z: bool,
     pub fixed_to_viewport: bool,
+    pub is_sticky: bool,
+    pub isolate: bool,
     pub focused: bool,
+    pub outline: lumen_css::Outline,
     pub form_control: Option<FormControlPaint>,
     pub box_shadow: Option<lumen_css::BoxShadowSpec>,
     pub text_shadow: Option<lumen_css::TextShadowSpec>,
@@ -283,12 +292,14 @@ impl Default for PaintStyle {
             mask_tile: Default::default(),
             background_radial_gradient: None,
             object_fit: lumen_css::ObjectFit::Fill,
-            border_color: Color::BLACK,
+            border_colors: [Color::BLACK; 4],
             border_widths: BorderWidths::ZERO,
             border_radii: BorderRadii::ZERO,
             opacity: 1.0,
             visibility: lumen_css::Visibility::Visible,
             overflow_clips: false,
+            clip: None,
+            inset: None,
             scroll_offset: (0.0, 0.0),
             has_nonzero_margin: false,
             image_src: None,
@@ -299,7 +310,10 @@ impl Default for PaintStyle {
             is_positioned: false,
             can_stack_z: false,
             fixed_to_viewport: false,
+            is_sticky: false,
+            isolate: false,
             focused: false,
+            outline: lumen_css::Outline::default(),
             form_control: None,
             box_shadow: None,
             text_shadow: None,
@@ -429,7 +443,7 @@ impl PaintStyle {
             mask_tile: style.mask_tile,
             background_radial_gradient: style.background_radial_gradient.clone(),
             object_fit: style.object_fit,
-            border_color: to_display_color(style.border_color),
+            border_colors: style.border_colors.map(to_display_color),
             border_widths: BorderWidths {
                 top: bw.top,
                 right: bw.right,
@@ -440,6 +454,12 @@ impl PaintStyle {
             opacity,
             visibility: style.visibility,
             overflow_clips,
+            clip: if matches!(style.position, Position::Absolute | Position::Fixed) {
+                style.clip.clone()
+            } else {
+                None
+            },
+            inset: style.clip_path_inset.clone(),
             scroll_offset,
             has_nonzero_margin,
             image_src,
@@ -450,7 +470,10 @@ impl PaintStyle {
             is_positioned,
             can_stack_z: is_positioned || is_flex_or_grid_item || !style.transform.is_identity(),
             fixed_to_viewport: style.position == Position::Fixed,
+            is_sticky: style.position == Position::Sticky,
+            isolate: style.isolation,
             focused,
+            outline: style.outline,
             form_control,
             box_shadow: style.box_shadow,
             text_shadow: style.text_shadow,
@@ -480,6 +503,10 @@ pub(crate) struct LayoutQueues {
 /// A single atomic painting instruction inside a laid-out inline line.
 #[derive(Debug, Clone)]
 pub(crate) enum LineCommand {
+    MarkerImage {
+        rect: Rect,
+        node: NodeId,
+    },
     PushOpacity(f32),
     PopOpacity,
     FillRect {
@@ -494,6 +521,7 @@ pub(crate) enum LineCommand {
         radii: BorderRadii,
     },
     TextRun {
+        spacing: crate::inline::Spacing,
         x: f32,
         baseline_y: f32,
         text: String,
@@ -522,6 +550,7 @@ pub(crate) enum BoxContent {
 pub(crate) struct InternalBoxData {
     pub paint: PaintStyle,
     pub contents: Vec<BoxContent>,
+    pub inline_fragments: Vec<Rect>,
 }
 
 /// Internal layout tree built during the commit pass before finalizing `LayoutTree`.
@@ -529,6 +558,7 @@ pub(crate) struct InternalBoxData {
 pub(crate) struct InternalTree {
     pub boxes: Vec<LayoutBox>,
     pub internal: Vec<InternalBoxData>,
+    pub css_clips: HashMap<usize, Rect>,
     pub root: Option<usize>,
 }
 
@@ -552,6 +582,7 @@ impl InternalTree {
         self.internal.push(InternalBoxData {
             paint,
             contents: Vec::new(),
+            inline_fragments: Vec::new(),
         });
         Some(idx)
     }
@@ -664,12 +695,16 @@ pub(crate) fn shift_box_subtree_recursive(
         if !is_root_shift && internal.paint.fixed_to_viewport {
             continue;
         }
+        for rect in &mut internal.inline_fragments {
+            shift_rect(rect, dx, dy);
+        }
         for content in &mut internal.contents {
             if let BoxContent::InlineLines(lines) = content {
                 for line in lines {
                     for cmd in &mut line.commands {
                         match cmd {
-                            LineCommand::FillRect { rect, .. }
+                            LineCommand::MarkerImage { rect, .. }
+                            | LineCommand::FillRect { rect, .. }
                             | LineCommand::StrokeBorder { rect, .. } => {
                                 shift_rect(rect, dx, dy);
                             }
@@ -729,6 +764,9 @@ pub(crate) fn apply_css_transforms(tree: &mut InternalTree) {
             if let Some(lbox) = tree.boxes.get_mut(idx) {
                 let ox = lbox.geometry.border_rect.x;
                 let oy = lbox.geometry.border_rect.y;
+                for rect in &mut tree.internal[idx].inline_fragments {
+                    scale_rect_around(rect, ox, oy, sx, sy);
+                }
                 scale_rect_around(&mut lbox.geometry.content_rect, ox, oy, sx, sy);
                 scale_rect_around(&mut lbox.geometry.padding_rect, ox, oy, sx, sy);
                 scale_rect_around(&mut lbox.geometry.border_rect, ox, oy, sx, sy);
@@ -1406,6 +1444,7 @@ fn build_form_control_paint(
     if is_checkbox_input(ctx.doc, node_id) {
         let checked = checkbox_is_checked(ctx.doc, node_id, ctx.state);
         return FormControlPaint {
+            spacing: style.into(),
             selection: None,
             kind: FormControlKind::Checkbox { checked },
             display_text: String::new(),
@@ -1419,6 +1458,7 @@ fn build_form_control_paint(
     if is_radio_input(ctx.doc, node_id) {
         let checked = checkbox_is_checked(ctx.doc, node_id, ctx.state);
         return FormControlPaint {
+            spacing: style.into(),
             selection: None,
             kind: FormControlKind::Radio { checked },
             display_text: String::new(),
@@ -1433,6 +1473,7 @@ fn build_form_control_paint(
         let raw = resolve_select_display_text(ctx.doc, node_id, ctx.state);
         let display_text = budget.clamp_form_text(&raw).to_owned();
         return FormControlPaint {
+            spacing: style.into(),
             selection: None,
             kind: FormControlKind::Select,
             display_text,
@@ -1467,6 +1508,7 @@ fn build_form_control_paint(
         ctx.state.text_selection.unwrap_or((end, end))
     });
     FormControlPaint {
+        spacing: style.into(),
         selection,
         kind,
         display_text,
@@ -1500,7 +1542,11 @@ pub(crate) fn resolve_form_control_intrinsic_border_size(
         let raw = resolve_select_display_text(ctx.doc, node_id, ctx.state);
         let label = budget.clamp_form_text(&raw);
         let (font_size, line_h) = form_control_font_metrics(style);
-        let label_w = ctx.font_for_style(style).measure_text(label, font_size);
+        let label_w = crate::inline::Spacing::from(style).measure(
+            &ctx.font_for_style(style),
+            label,
+            font_size,
+        );
         let default_h_pad = if padding.left + padding.right == 0.0 {
             12.0
         } else {
@@ -1528,7 +1574,11 @@ pub(crate) fn resolve_form_control_intrinsic_border_size(
     if is_button_like_control(ctx.doc, node_id) {
         let (label, _) = resolve_form_control_text(ctx, node_id, budget);
         let (font_size, line_h) = form_control_font_metrics(style);
-        let label_w = ctx.font_for_style(style).measure_text(&label, font_size);
+        let label_w = crate::inline::Spacing::from(style).measure(
+            &ctx.font_for_style(style),
+            &label,
+            font_size,
+        );
         let default_h_pad = if padding.left + padding.right == 0.0 {
             16.0
         } else {

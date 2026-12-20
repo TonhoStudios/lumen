@@ -330,8 +330,18 @@ impl NavigatorSession {
         viewport_y: f32,
     ) -> Option<HitTestResult> {
         self.pointer_pos = (viewport_x, viewport_y);
+        let prev_hovered = self.hovered_node;
         let hit = self.hit_test_viewport(viewport_x, viewport_y);
-        self.hovered_node = hit.as_ref().map(|h| h.node_id);
+        let next_hovered = hit.as_ref().map(|h| h.node_id);
+        self.hovered_node = next_hovered;
+        if prev_hovered != next_hovered {
+            if let Some(old_id) = prev_hovered {
+                self.mark_node_dirty(old_id);
+            }
+            if let Some(new_id) = next_hovered {
+                self.mark_node_dirty(new_id);
+            }
+        }
         self.cursor = if hit.as_ref().and_then(|h| h.link_href.as_ref()).is_some() {
             CursorIcon::Pointer
         } else {
@@ -444,6 +454,42 @@ impl NavigatorSession {
     #[must_use]
     pub const fn compositor_stats(&self) -> CompositorStats {
         self.compositor.last_stats()
+    }
+
+    /// Returns explicit damage rectangles currently queued for the next compositor paint.
+    #[must_use]
+    pub fn compositor_pending_damage(&self) -> &[lumen_display::Rect] {
+        self.compositor.pending_damage()
+    }
+
+    /// Records the laid-out viewport bounds of `node_id` as a compositor dirty rectangle.
+    ///
+    /// Adds a small safety margin for borders, shadows, and focus rings.
+    pub(crate) fn mark_node_dirty(&mut self, node_id: NodeId) {
+        let Some(output) = self.last_output.as_ref() else {
+            return;
+        };
+        let Some(lbox) = output.layout_tree.find_by_node(node_id) else {
+            return;
+        };
+        let r = lbox.geometry.border_rect;
+        if !r.x.is_finite()
+            || !r.y.is_finite()
+            || !r.width.is_finite()
+            || !r.height.is_finite()
+            || r.width <= 0.0
+            || r.height <= 0.0
+        {
+            return;
+        }
+        let pad = 4.0_f32;
+        let rect = lumen_display::Rect::new(
+            r.x - self.scroll.scroll_x - pad,
+            r.y - self.scroll.scroll_y - pad,
+            r.width + pad * 2.0,
+            r.height + pad * 2.0,
+        );
+        self.compositor.mark_dirty_rect(rect);
     }
 
     /// Returns the number of queued `setTimeout` / `requestAnimationFrame` callbacks in the active
@@ -652,7 +698,14 @@ impl NavigatorSession {
         self.dispatch_ipc_control(&HostToContent::FocusNode {
             node_id: valid_target.map(|id| id.0),
         })?;
+        let prev_focused = self.focused_node;
         self.focused_node = valid_target;
+        if let Some(old_id) = prev_focused {
+            self.mark_node_dirty(old_id);
+        }
+        if let Some(new_id) = valid_target {
+            self.mark_node_dirty(new_id);
+        }
         if let Some(target) = valid_target {
             let _ = self.dispatch_ui_event(&ScriptEvent {
                 kind: ScriptEventKind::Focus,
@@ -1046,6 +1099,9 @@ impl NavigatorSession {
                         KeyCode::Backspace => {
                             if self.is_focused_editable_text() {
                                 if self.backspace_focused_text() {
+                                    if let Some(fid) = self.focused_node {
+                                        self.mark_node_dirty(fid);
+                                    }
                                     needs_rerender = true;
                                     sync_transitions = true;
                                 }
@@ -1071,6 +1127,9 @@ impl NavigatorSession {
                             self.append_text_char(ch)
                         };
                         if changed {
+                            if let Some(fid) = self.focused_node {
+                                self.mark_node_dirty(fid);
+                            }
                             needs_rerender = true;
                             sync_transitions = true;
                         }
@@ -1113,6 +1172,18 @@ impl NavigatorSession {
             }
         }
 
+        if transition_progressed {
+            let nodes: Vec<NodeId> = self.active_transitions.iter().map(|t| t.node_id).collect();
+            for node_id in nodes {
+                self.mark_node_dirty(node_id);
+            }
+        }
+        if animation_progressed {
+            let nodes: Vec<NodeId> = self.active_animations.iter().map(|a| a.node_id).collect();
+            for node_id in nodes {
+                self.mark_node_dirty(node_id);
+            }
+        }
         if needs_rerender || transition_progressed || animation_progressed {
             let _ = self.render_current_internal(false, sync_transitions)?;
             dirty_present = true;

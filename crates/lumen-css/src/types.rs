@@ -159,6 +159,114 @@ pub enum TextTransform {
     Capitalize,
 }
 
+/// System focus color used for native rings and CSS focus color requests.
+pub const FOCUS_RING_COLOR: ColorRgba = ColorRgba::rgb(37, 99, 235);
+
+/// The native focus indicator applies only without an author outline style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OutlineStyle {
+    #[default]
+    NativeFocus,
+    None,
+    Solid,
+    Auto,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Outline {
+    pub style: OutlineStyle,
+    pub color: ColorRgba,
+    pub width: f32,
+    pub offset: f32,
+}
+
+impl Default for Outline {
+    fn default() -> Self {
+        Self {
+            style: OutlineStyle::NativeFocus,
+            color: ColorRgba::BLACK,
+            width: 3.0,
+            offset: 0.0,
+        }
+    }
+}
+
+/// Vertical placement within an inline formatting context.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum VerticalAlign {
+    Offset(Dimension),
+    #[default]
+    Baseline,
+    Top,
+    Middle,
+    Bottom,
+    TextTop,
+    TextBottom,
+    Sub,
+    Super,
+}
+
+/// Inherited marker style for list items.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ListStyleType {
+    #[default]
+    Disc,
+    Circle,
+    Square,
+    Decimal,
+    DecimalLeadingZero,
+    LowerAlpha,
+    UpperAlpha,
+    LowerRoman,
+    UpperRoman,
+    None,
+}
+
+impl ListStyleType {
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::Disc => "disc",
+            Self::Circle => "circle",
+            Self::Square => "square",
+            Self::Decimal => "decimal",
+            Self::DecimalLeadingZero => "decimal-leading-zero",
+            Self::LowerAlpha => "lower-alpha",
+            Self::UpperAlpha => "upper-alpha",
+            Self::LowerRoman => "lower-roman",
+            Self::UpperRoman => "upper-roman",
+            Self::None => "none",
+        }
+    }
+}
+
+/// The color scheme an element is rendered with (`color-scheme`), which picks
+/// the branch of `light-dark()` and the values of system colors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColorScheme {
+    #[default]
+    Light,
+    Dark,
+}
+
+/// Inherited CSS word breaking policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WordBreak {
+    #[default]
+    Normal,
+    BreakAll,
+    KeepAll,
+    BreakWord,
+}
+
+/// Emergency line breaking for words wider than the available line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverflowWrap {
+    #[default]
+    Normal,
+    BreakWord,
+    Anywhere,
+}
+
 /// CSS `white-space` values (inherited).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WhiteSpace {
@@ -242,6 +350,24 @@ pub enum Dimension {
         px: f32,
         percent: f32,
     },
+}
+
+/// The offset and line selection are inherited together.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextIndent<T = Dimension> {
+    pub amount: T,
+    pub hanging: bool,
+    pub each_line: bool,
+}
+
+impl Default for TextIndent {
+    fn default() -> Self {
+        Self {
+            amount: Dimension::Px(0.0),
+            hanging: false,
+            each_line: false,
+        }
+    }
 }
 
 /// A solid decoration with pixel metrics fixed by its originating element.
@@ -512,6 +638,10 @@ pub struct ComputedStyle {
     pub display: Display,
     /// Whether a `Flex`, `Grid` or `Table` box stands in a line of text (`inline-flex`).
     pub display_inline: bool,
+    pub list_item: bool,
+    pub list_style_type: ListStyleType,
+    pub list_style_inside: bool,
+    pub list_style_image: Option<std::sync::Arc<str>>,
     pub visibility: Visibility,
     /// Inherited pointer targeting, true for auto and false for none.
     pub pointer_events: bool,
@@ -527,7 +657,9 @@ pub struct ComputedStyle {
     pub margin: AutoEdges,
     pub padding: Edges,
     pub border_width: Edges,
-    pub border_color: ColorRgba,
+    /// Border colors in CSS side order: top, right, bottom, left.
+    pub border_colors: [ColorRgba; 4],
+    pub outline: Outline,
     pub border_radius: CornerRadii,
     pub background_color: ColorRgba,
     pub background_gradient: Option<LinearGradient>,
@@ -540,6 +672,9 @@ pub struct ComputedStyle {
     pub color: ColorRgba,
     pub opacity: f32,
     pub overflow: Overflow,
+    pub vertical_align: VerticalAlign,
+    /// Use an ellipsis at the end of overflowing, clipped text lines.
+    pub text_overflow_ellipsis: bool,
     pub object_fit: ObjectFit,
     /// Whether `appearance: none` takes the look of a check box or radio button away.
     pub appearance_none: bool,
@@ -549,6 +684,8 @@ pub struct ComputedStyle {
     /// Inherited `font-style`: `true` for `italic` and `oblique`.
     pub font_italic: bool,
     pub text_align: TextAlign,
+    /// Inherited first-line indent, relative to the containing block width.
+    pub text_indent: TextIndent,
     /// Local underline, overline and line-through flags, before propagation.
     pub decoration_lines: [bool; 3],
     /// None represents currentColor.
@@ -561,6 +698,13 @@ pub struct ComputedStyle {
     pub text_transform: TextTransform,
     /// Inherited `white-space`.
     pub white_space: WhiteSpace,
+    pub overflow_wrap: OverflowWrap,
+    pub word_break: WordBreak,
+    /// Used color scheme (inherited).
+    pub color_scheme: ColorScheme,
+    /// Inherited spacing in CSS pixels. None represents normal.
+    pub letter_spacing: Option<f32>,
+    pub word_spacing: Option<f32>,
     pub flex_direction: FlexDirection,
     pub flex_wrap: FlexWrap,
     pub justify_content: JustifyContent,
@@ -577,12 +721,16 @@ pub struct ComputedStyle {
     pub flex_grow: f32,
     pub flex_shrink: f32,
     pub flex_basis: Dimension,
+    pub clip: Option<std::sync::Arc<AutoEdges>>,
+    pub clip_path_inset: Option<std::sync::Arc<AutoEdges>>,
     pub position: Position,
     pub top: Dimension,
     pub right: Dimension,
     pub bottom: Dimension,
     pub left: Dimension,
     pub z_index: i32,
+    /// Whether `isolation: isolate` creates a new stacking context.
+    pub isolation: bool,
     pub grid_template_columns: Vec<GridTrack>,
     pub grid_template_rows: Vec<GridTrack>,
     pub grid_column_names: GridLineNames,
@@ -615,6 +763,10 @@ impl Default for ComputedStyle {
             custom_properties: std::sync::Arc::default(),
             display: Display::Inline,
             display_inline: false,
+            list_item: false,
+            list_style_type: ListStyleType::Disc,
+            list_style_inside: false,
+            list_style_image: None,
             visibility: Visibility::Visible,
             pointer_events: true,
             float: Float::None,
@@ -629,7 +781,8 @@ impl Default for ComputedStyle {
             margin: AutoEdges::default(),
             padding: Edges::default(),
             border_width: Edges::default(),
-            border_color: ColorRgba::BLACK,
+            border_colors: [ColorRgba::BLACK; 4],
+            outline: Outline::default(),
             border_radius: CornerRadii::default(),
             background_color: ColorRgba::TRANSPARENT,
             background_gradient: None,
@@ -641,6 +794,8 @@ impl Default for ComputedStyle {
             color: ColorRgba::BLACK,
             opacity: 1.0,
             overflow: Overflow::Visible,
+            vertical_align: VerticalAlign::Baseline,
+            text_overflow_ellipsis: false,
             object_fit: ObjectFit::Fill,
             appearance_none: false,
             font_size: 16.0,
@@ -648,6 +803,7 @@ impl Default for ComputedStyle {
             font_weight: 400,
             font_italic: false,
             text_align: TextAlign::Left,
+            text_indent: TextIndent::default(),
             decoration_lines: [false; 3],
             decoration_color: None,
             decoration_thickness: Dimension::Auto,
@@ -655,6 +811,11 @@ impl Default for ComputedStyle {
             decorations: [None; 3],
             text_transform: TextTransform::None,
             white_space: WhiteSpace::Normal,
+            overflow_wrap: OverflowWrap::Normal,
+            word_break: WordBreak::Normal,
+            color_scheme: ColorScheme::Light,
+            letter_spacing: None,
+            word_spacing: None,
             flex_direction: FlexDirection::Row,
             flex_wrap: FlexWrap::NoWrap,
             justify_content: JustifyContent::Normal,
@@ -670,12 +831,15 @@ impl Default for ComputedStyle {
             flex_grow: 0.0,
             flex_shrink: 1.0,
             flex_basis: Dimension::Auto,
+            clip: None,
+            clip_path_inset: None,
             position: Position::Static,
             top: Dimension::Auto,
             right: Dimension::Auto,
             bottom: Dimension::Auto,
             left: Dimension::Auto,
             z_index: 0,
+            isolation: false,
             grid_template_columns: Vec::new(),
             grid_template_rows: Vec::new(),
             grid_column_names: None,

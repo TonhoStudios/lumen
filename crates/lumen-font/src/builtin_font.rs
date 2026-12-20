@@ -8,6 +8,8 @@
 //! accented letters (`áéíóúãõçÁÉÍÓÚÃÕÇ`, etc., via TrueType composite glyphs), plus
 //! common typographic punctuation (curly quotes, dashes, ellipsis, bullets, no-break space).
 
+mod symbols;
+
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::sync::OnceLock;
@@ -1926,7 +1928,10 @@ fn make_glyphs() -> (Vec<GlyphSpec>, BTreeMap<u32, u16>) {
         advance: 0,
         body: GlyphBody::Empty,
     });
-    for code in [0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF] {
+    for code in [0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF]
+        .into_iter()
+        .chain(0xFE00..=0xFE0F)
+    {
         cmap.insert(code, zero_width_gid);
     }
     let add_composite = |glyphs: &mut Vec<GlyphSpec>,
@@ -2180,6 +2185,7 @@ fn make_glyphs() -> (Vec<GlyphSpec>, BTreeMap<u32, u16>) {
     );
     cmap.insert(0x00A0, space_gid);
 
+    symbols::append(&mut glyphs, &mut cmap);
     (glyphs, cmap)
 }
 

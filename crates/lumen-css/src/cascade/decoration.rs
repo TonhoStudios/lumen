@@ -135,7 +135,10 @@ pub(super) fn resolve(
         _ => [false; 3],
     };
     style.decoration_color = match cascade.props[PropertyId::DecorationColor as usize] {
-        Some((_, CascadedValue::Color(ColorValue::Rgba(color)))) => Some(color),
+        Some((_, CascadedValue::Color(ColorValue::CurrentColor))) => None,
+        Some((_, CascadedValue::Color(color))) => {
+            Some(color.resolve(style.color, style.color_scheme == ColorScheme::Dark))
+        }
         Some((_, CascadedValue::Inherit)) => parent.decoration_color,
         _ => None,
     };

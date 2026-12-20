@@ -529,7 +529,7 @@ fn canvas_background_priority_and_redundant_fullscreen_fill_omission() {
                     left: Dimension::Px(12.0),
                 },
                 border_width: Edges::all(2.0),
-                border_color: ColorRgba::rgb(255, 0, 0),
+                border_colors: [ColorRgba::rgb(255, 0, 0); 4],
                 border_radius: CornerRadii::all(6.0),
                 background_color: ColorRgba::rgb(240, 240, 240),
                 height: Dimension::Px(100.0),
@@ -1297,7 +1297,7 @@ fn display_list_paint_order_opacity_fill_border_clip_children() {
             height: Dimension::Px(80.0),
             padding: Edges::all(10.0),
             border_width: Edges::all(2.0),
-            border_color: ColorRgba::rgb(10, 20, 30),
+            border_colors: [ColorRgba::rgb(10, 20, 30); 4],
             border_radius: CornerRadii::all(8.0),
             background_color: ColorRgba::rgb(200, 210, 220),
             opacity: 0.5,
@@ -2069,7 +2069,7 @@ fn viewport_scroll_translates_display_items_and_updates_culling_while_preserving
             height: Dimension::Px(100.0),
             background_color: ColorRgba::rgb(0, 0, 255),
             border_width: Edges::all(2.0),
-            border_color: ColorRgba::rgb(0, 0, 0),
+            border_colors: [ColorRgba::rgb(0, 0, 0); 4],
             overflow: Overflow::Hidden,
             ..block_style()
         },
@@ -4370,16 +4370,13 @@ fn box_shadow_sharp_offset_spread_radii_and_paint_order() {
     assert!(approx_eq(card_r.x, 30.0));
     assert!(approx_eq(card_r.y, 35.0));
 
+    // The rounded shadow sticks out of the box on only some sides, so it is
+    // rasterized with the border box knocked out.
     let shadow_pos = dl
         .items
         .iter()
-        .position(|it| {
-            matches!(
-                it,
-                DisplayItem::FillRect { color, .. } if *color == Color::rgba(10, 20, 30, 200)
-            )
-        })
-        .expect("sharp box-shadow FillRect emitted");
+        .position(|it| matches!(it, DisplayItem::DrawImage { .. }))
+        .expect("sharp rounded box-shadow image emitted");
     let bg_pos = dl
         .items
         .iter()
@@ -4396,16 +4393,29 @@ fn box_shadow_sharp_offset_spread_radii_and_paint_order() {
     );
 
     match &dl.items[shadow_pos] {
-        DisplayItem::FillRect { rect, radii, .. } => {
-            // (30 - 5) + 6 - 5 = 26.0, (35 - 2) - 4 - 5 = 24.0
-            assert!(approx_eq(rect.x, 26.0));
-            assert!(approx_eq(rect.y, 24.0));
-            assert!(approx_eq(rect.width, 110.0));
-            assert!(approx_eq(rect.height, 60.0));
-            assert!(approx_eq(radii.top_left, 9.0));
-            assert!(approx_eq(radii.top_right, 0.0));
-            assert!(approx_eq(radii.bottom_right, 13.0));
-            assert!(approx_eq(radii.bottom_left, 0.0));
+        DisplayItem::DrawImage {
+            rect,
+            width,
+            rgba_pixels,
+            ..
+        } => {
+            // Shadow rect: (30 - 5) + 6 - 5 = 26.0, (35 - 2) - 4 - 5 = 24.0, 110 x 60,
+            // plus one pixel of antialiasing on each side.
+            assert!(approx_eq(rect.x, 25.0));
+            assert!(approx_eq(rect.y, 23.0));
+            assert!(approx_eq(rect.width, 112.0));
+            assert!(approx_eq(rect.height, 62.0));
+            let alpha = |page_x: u32, page_y: u32| {
+                rgba_pixel_at(rgba_pixels, *width, page_x - 25, page_y - 23)[3]
+            };
+            // Above the box, inside the shadow.
+            assert_eq!(alpha(75, 28), 200);
+            // Under the box: knocked out.
+            assert_eq!(alpha(80, 60), 0);
+            // Outside the 9px rounded top-left corner of the shadow.
+            assert_eq!(alpha(26, 24), 0);
+            // The square top-right corner is filled.
+            assert_eq!(alpha(135, 24), 200);
         }
         other => panic!("unexpected display item: {other:?}"),
     }
@@ -4478,11 +4488,15 @@ fn tall_shadow_keeps_original_edges_when_scrolled_and_limits_visible_buffer() {
             .expect("visible shadow");
         assert_eq!(h, expected_h);
         assert_eq!(pixels.len(), (w * h * 4) as usize);
-        assert_eq!(rgba_pixel_at(pixels, w, 25, 0)[3], 200);
-        assert_eq!(
-            rgba_pixel_at(pixels, w, 25, h - 1)[3],
-            if scroll_y == 2000.0 { 200 } else { 1 }
-        );
+        // The buffer starts 10px left of the box; x = 62 is 2.5px right of it.
+        assert_eq!(rgba_pixel_at(pixels, w, 62, 0)[3], 113);
+        // No shadow under the box itself.
+        assert_eq!(rgba_pixel_at(pixels, w, 25, 0)[3], 0);
+        if scroll_y == 2000.0 {
+            assert_eq!(rgba_pixel_at(pixels, w, 62, h - 1)[3], 113);
+        } else {
+            assert_eq!(rgba_pixel_at(pixels, w, 25, h - 1)[3], 1);
+        }
     }
     assert!(!logs.path().join("medium.jsonl").exists());
 }
@@ -4571,14 +4585,16 @@ fn box_shadow_blurred_soft_rgba_and_scroll_consistency() {
     assert!(approx_eq(rect.width, 64.0));
     assert!(approx_eq(rect.height, 54.0));
 
-    // Inside spread rect -> full shadow alpha
-    assert_eq!(rgba_pixel_at(pixels, width, 32, 27), [20, 40, 80, 200]);
+    // Inside the spread rect but outside the border box -> full shadow alpha
+    assert_eq!(rgba_pixel_at(pixels, width, 50, 40), [20, 40, 80, 200]);
+    // Under the border box -> knocked out
+    assert_eq!(rgba_pixel_at(pixels, width, 32, 27)[3], 0);
     // Outside straight left edge at x=5.5 (distance = 10.0 - 5.5 = 4.5, falloff = 0.55)
     let edge_px = rgba_pixel_at(pixels, width, 5, 27);
     assert_eq!(&edge_px[0..3], &[20, 40, 80]);
     assert_eq!(edge_px[3], 61);
     // Far outer corner -> transparent
-    assert_eq!(rgba_pixel_at(pixels, width, 0, 0), [20, 40, 80, 0]);
+    assert_eq!(rgba_pixel_at(pixels, width, 0, 0)[3], 0);
 }
 
 #[test]
@@ -5855,4 +5871,238 @@ fn float_left_right_and_clear_both_position_siblings_correctly() {
     assert_eq!(r_rect.x, 320.0);
     assert_eq!(r_rect.y, 0.0);
     assert_eq!(c_rect.y, 60.0);
+}
+
+#[test]
+fn isolation_sticky_opacity_and_transform_trap_high_z_children() {
+    let _logs = ScopedThreadLogDir::new_temp("layout_stacking_context_triggers");
+    let limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+    let cases = [
+        (
+            "isolation",
+            ComputedStyle {
+                position: Position::Relative,
+                isolation: true,
+                width: Dimension::Px(100.0),
+                height: Dimension::Px(100.0),
+                ..block_style()
+            },
+        ),
+        (
+            "sticky",
+            ComputedStyle {
+                position: Position::Sticky,
+                top: Dimension::Px(0.0),
+                width: Dimension::Px(100.0),
+                height: Dimension::Px(100.0),
+                ..block_style()
+            },
+        ),
+        (
+            "opacity",
+            ComputedStyle {
+                position: Position::Relative,
+                opacity: 0.9,
+                width: Dimension::Px(100.0),
+                height: Dimension::Px(100.0),
+                ..block_style()
+            },
+        ),
+        (
+            "transform",
+            ComputedStyle {
+                position: Position::Relative,
+                transform: lumen_css::CssTransform2D {
+                    translate_x: 1.0,
+                    ..lumen_css::CssTransform2D::IDENTITY
+                },
+                width: Dimension::Px(100.0),
+                height: Dimension::Px(100.0),
+                ..block_style()
+            },
+        ),
+    ];
+
+    for (label, trap_style) in cases {
+        let mut b = TestBuilder::new(limits);
+        let root = b.root();
+        let stage = b.elem(
+            root,
+            "div",
+            ComputedStyle {
+                position: Position::Relative,
+                width: Dimension::Px(200.0),
+                height: Dimension::Px(200.0),
+                ..block_style()
+            },
+        );
+        let trap = b.elem(stage, "div", trap_style);
+        let _trapped_child = b.elem(
+            trap,
+            "div",
+            ComputedStyle {
+                position: Position::Absolute,
+                left: Dimension::Px(0.0),
+                top: Dimension::Px(0.0),
+                width: Dimension::Px(100.0),
+                height: Dimension::Px(100.0),
+                z_index: 999,
+                background_color: ColorRgba::rgb(255, 0, 0),
+                ..block_style()
+            },
+        );
+        let sibling_top = b.elem(
+            stage,
+            "div",
+            ComputedStyle {
+                position: Position::Absolute,
+                left: Dimension::Px(0.0),
+                top: Dimension::Px(0.0),
+                width: Dimension::Px(100.0),
+                height: Dimension::Px(100.0),
+                z_index: 2,
+                background_color: ColorRgba::rgb(0, 0, 255),
+                ..block_style()
+            },
+        );
+
+        let (tree, list) = layout_with_state(
+            &b.doc,
+            &b.styles,
+            &font,
+            &HashMap::new(),
+            400,
+            300,
+            ViewportScroll::default(),
+            &LayoutInteractionState::default(),
+            &limits,
+        )
+        .expect("layout succeeds");
+        let hit = tree
+            .hit_test(&b.doc, 25.0, 25.0)
+            .expect("must hit overlapping sibling");
+        assert_eq!(
+            hit.node_id, sibling_top,
+            "{label}: sibling z-index: 2 must beat child z-index: 999 inside stacking context"
+        );
+
+        let fill_colors: Vec<Color> = list
+            .items
+            .iter()
+            .filter_map(|it| match it {
+                DisplayItem::FillRect { color, .. } => Some(*color),
+                _ => None,
+            })
+            .collect();
+        let red_pos = fill_colors
+            .iter()
+            .position(|c| *c == Color::rgba(255, 0, 0, 255))
+            .expect("red trapped child painted");
+        let blue_pos = fill_colors
+            .iter()
+            .position(|c| *c == Color::rgba(0, 0, 255, 255))
+            .expect("blue sibling painted");
+        assert!(
+            red_pos < blue_pos,
+            "{label}: red (trapped z=999) must paint before blue (z=2)"
+        );
+    }
+}
+
+#[test]
+fn positioned_auto_z_paints_above_later_normal_flow_and_lets_high_z_escape() {
+    let _logs = ScopedThreadLogDir::new_temp("layout_layer6_paint_order");
+    let limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+    let mut b = TestBuilder::new(limits);
+    let root = b.root();
+    let stage = b.elem(
+        root,
+        "div",
+        ComputedStyle {
+            position: Position::Relative,
+            width: Dimension::Px(200.0),
+            height: Dimension::Px(200.0),
+            ..block_style()
+        },
+    );
+    let pos_box = b.elem(
+        stage,
+        "div",
+        ComputedStyle {
+            position: Position::Relative,
+            width: Dimension::Px(100.0),
+            height: Dimension::Px(100.0),
+            background_color: ColorRgba::rgb(0, 200, 0),
+            ..block_style()
+        },
+    );
+    let escaped_child = b.elem(
+        pos_box,
+        "div",
+        ComputedStyle {
+            position: Position::Absolute,
+            left: Dimension::Px(60.0),
+            top: Dimension::Px(0.0),
+            width: Dimension::Px(40.0),
+            height: Dimension::Px(40.0),
+            z_index: 999,
+            background_color: ColorRgba::rgb(255, 0, 0),
+            ..block_style()
+        },
+    );
+    let _normal_flow = b.elem(
+        stage,
+        "div",
+        ComputedStyle {
+            margin: AutoEdges {
+                top: Dimension::Px(-80.0),
+                ..AutoEdges::default()
+            },
+            width: Dimension::Px(100.0),
+            height: Dimension::Px(80.0),
+            background_color: ColorRgba::rgb(100, 100, 100),
+            ..block_style()
+        },
+    );
+    let _sibling_z2 = b.elem(
+        stage,
+        "div",
+        ComputedStyle {
+            position: Position::Absolute,
+            left: Dimension::Px(60.0),
+            top: Dimension::Px(0.0),
+            width: Dimension::Px(40.0),
+            height: Dimension::Px(40.0),
+            z_index: 2,
+            background_color: ColorRgba::rgb(0, 0, 255),
+            ..block_style()
+        },
+    );
+
+    let (tree, _list) = layout_with_state(
+        &b.doc,
+        &b.styles,
+        &font,
+        &HashMap::new(),
+        400,
+        300,
+        ViewportScroll::default(),
+        &LayoutInteractionState::default(),
+        &limits,
+    )
+    .expect("layout succeeds");
+
+    // Positioned box (layer 6) wins over later overlapping normal-flow block (layer 3).
+    let hit_layer6 = tree
+        .hit_test(&b.doc, 20.0, 50.0)
+        .expect("hits positioned box over normal flow");
+    assert_eq!(hit_layer6.node_id, pos_box);
+
+    // High z-index child inside non-stacking positioned box still escapes above sibling z=2.
+    let hit_escape = tree
+        .hit_test(&b.doc, 75.0, 20.0)
+        .expect("hits escaped high z child");
+    assert_eq!(hit_escape.node_id, escaped_child);
 }

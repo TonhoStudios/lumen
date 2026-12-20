@@ -5,7 +5,8 @@ use super::{
     set_winner, BackgroundGradientValue, CascadeWinners, CascadedValue, Priority, PropertyId,
 };
 use crate::parser::{
-    parse_color, parse_length, split_top_level_commas, split_top_level_whitespace, ColorValue,
+    parse_color, parse_length, split_top_level_commas, split_top_level_whitespace, ColorContext,
+    ColorValue,
 };
 use crate::types::ColorRgba;
 
@@ -140,10 +141,10 @@ fn first_gradient(images: Vec<BackgroundGradientValue>) -> BackgroundGradientVal
 
 /// An `<image>` or `none`. Images that are not drawn yet count as `none`.
 fn parse_image(token: &str) -> Option<BackgroundGradientValue> {
-    if parse_linear_gradient(token, ColorRgba::BLACK).is_some() {
+    if parse_linear_gradient(token, ColorContext::light(ColorRgba::BLACK)).is_some() {
         return Some(BackgroundGradientValue::Linear(token.to_owned()));
     }
-    if parse_radial_gradient_with_color(token, ColorRgba::BLACK).is_some() {
+    if parse_radial_gradient_with_color(token, ColorContext::light(ColorRgba::BLACK)).is_some() {
         return Some(BackgroundGradientValue::Radial(token.to_owned()));
     }
     let lower = token.to_ascii_lowercase();

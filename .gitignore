@@ -31,7 +31,7 @@ Desktop.ini
 .idea/
 *.swp
 *.swo
-
+itens/
 
 # Local SDK build outputs
 /sdk/csharp/bin/

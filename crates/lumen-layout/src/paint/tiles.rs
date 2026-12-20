@@ -153,24 +153,9 @@ pub(super) fn emit(
     let Some(bytes) = validate_raster_buffer(ctx.limits, w, h) else {
         return Ok(());
     };
-    // The display list holds every layer until the frame is serialized.
-    let total = ctx.tile_bytes.saturating_add(bytes);
-    if total > ctx.limits.max_ipc_frame_bytes {
-        if !ctx.tile_limit_logged {
-            ctx.tile_limit_logged = true;
-            let _ = lumen_error::record(
-                ErrorTier::Medium,
-                Subsystem::Layout,
-                "CSS_TILE_BYTES",
-                format!(
-                    "CSS image layers require {total} bytes, frame limit {}",
-                    ctx.limits.max_ipc_frame_bytes
-                ),
-            );
-        }
+    if !reserve(ctx, bytes) {
         return Ok(());
     }
-    ctx.tile_bytes = total;
     let mut pixels = vec![0; bytes];
     let color = paint.background_color;
     for y in 0..h {
@@ -210,6 +195,28 @@ pub(super) fn emit(
         ctx.limits,
         list,
     )
+}
+
+pub(super) fn reserve(ctx: &mut PaintCtx<'_>, bytes: usize) -> bool {
+    // The display list holds every layer until the frame is serialized.
+    let total = ctx.tile_bytes.saturating_add(bytes);
+    if total > ctx.limits.max_ipc_frame_bytes {
+        if !ctx.tile_limit_logged {
+            ctx.tile_limit_logged = true;
+            let _ = lumen_error::record(
+                ErrorTier::Medium,
+                Subsystem::Layout,
+                "CSS_TILE_BYTES",
+                format!(
+                    "CSS image layers require {total} bytes, frame limit {}",
+                    ctx.limits.max_ipc_frame_bytes
+                ),
+            );
+        }
+        return false;
+    }
+    ctx.tile_bytes = total;
+    true
 }
 
 #[cfg(test)]
