@@ -48,6 +48,7 @@ mod scope;
 mod step_budget_tests;
 mod suspend;
 mod symbols;
+mod text_eq;
 mod url_api;
 mod vm;
 #[cfg(test)]

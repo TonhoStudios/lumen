@@ -111,10 +111,9 @@ impl BindingMap {
         if let Some(index) = &self.index {
             return index.get(name).copied();
         }
-        let ptr = name.as_ptr();
-        self.entries.iter().position(|(key, _)| {
-            key.len() == name.len() && (key.as_ptr() == ptr || key.as_bytes() == name.as_bytes())
-        })
+        self.entries
+            .iter()
+            .position(|(key, _)| crate::text_eq::same_key(key, name))
     }
 
     pub(crate) fn get(&self, name: &str) -> Option<&ScriptValue> {

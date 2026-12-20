@@ -178,11 +178,11 @@ impl ScriptContext {
                 {
                     return Ok(src_scope.get(src_name).unwrap_or(ScriptValue::Undefined));
                 }
-                if let Some((_, value)) = self
-                    .plain_objects
-                    .get(*id)
-                    .and_then(|pairs| pairs.iter().find(|(name, _)| name == prop))
-                {
+                if let Some((_, value)) = self.plain_objects.get(*id).and_then(|pairs| {
+                    pairs
+                        .iter()
+                        .find(|(name, _)| crate::text_eq::same_key(name, prop))
+                }) {
                     return Ok(value.clone());
                 }
                 if let Some(value) = self

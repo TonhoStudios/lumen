@@ -11,7 +11,11 @@ impl ScriptContext {
         let Some(inst) = self.instances.get(inst_id) else {
             return ScriptValue::Undefined;
         };
-        if let Some((_, val)) = inst.fields.iter().find(|(k, _)| k == prop) {
+        if let Some((_, val)) = inst
+            .fields
+            .iter()
+            .find(|(k, _)| crate::text_eq::same_key(k, prop))
+        {
             return val.clone();
         }
         if let Some(val) = self.fn_prototype_raw_property(inst.class_fn_id, prop) {
@@ -1272,7 +1276,11 @@ impl ScriptContext {
         self.alloc_heap(prop.len().saturating_add(estimate_value_bytes(&val)))?;
         let mut replaced = None;
         if let Some(inst) = self.instances.get_mut(inst_id) {
-            if let Some((_, slot)) = inst.fields.iter_mut().find(|(k, _)| k == prop) {
+            if let Some((_, slot)) = inst
+                .fields
+                .iter_mut()
+                .find(|(k, _)| crate::text_eq::same_key(k, prop))
+            {
                 replaced = Some(std::mem::replace(slot, val));
             } else {
                 inst.fields.push((prop.to_string(), val));

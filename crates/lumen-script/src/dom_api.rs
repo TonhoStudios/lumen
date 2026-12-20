@@ -704,7 +704,7 @@ fn host_storage_is_local(pairs: &[(String, ScriptValue)]) -> Option<bool> {
 pub(crate) fn host_usize_field(pairs: &[(String, ScriptValue)], field: &str) -> Option<usize> {
     pairs
         .iter()
-        .find(|(k, _)| k == field)
+        .find(|(k, _)| crate::text_eq::same_key(k, field))
         .and_then(|(_, v)| match v {
             ScriptValue::Number(n) if *n >= 0.0 && n.is_finite() => Some(*n as usize),
             _ => None,
