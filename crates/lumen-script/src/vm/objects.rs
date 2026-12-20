@@ -387,7 +387,7 @@ impl ScriptContext {
             event_state.as_deref_mut(),
         )?;
         if let ScriptValue::Function(fn_id) = trap {
-            let prop_val = ScriptValue::String(prop.to_string());
+            let prop_val = ScriptValue::String(prop.to_string().into());
             return self.call_fn_with_this(
                 doc,
                 fn_id,
@@ -431,7 +431,7 @@ impl ScriptContext {
             event_state.as_deref_mut(),
         )?;
         if let ScriptValue::Function(fn_id) = trap {
-            let prop_val = ScriptValue::String(prop.to_string());
+            let prop_val = ScriptValue::String(prop.to_string().into());
             let trap_args = vec![target, prop_val, value, proxy_val.clone()];
             return self
                 .call_fn_with_this(
@@ -785,7 +785,7 @@ impl ScriptContext {
             ScriptValue::String(text) => text
                 .chars()
                 .enumerate()
-                .map(|(i, c)| (i.to_string(), ScriptValue::String(c.to_string())))
+                .map(|(i, c)| (i.to_string(), ScriptValue::String(c.to_string().into())))
                 .collect(),
             ScriptValue::Object(pairs) if boxed::fields(pairs).is_some() => self
                 .own_enumerable_keys(val)

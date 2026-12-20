@@ -74,7 +74,7 @@ impl ScriptContext {
         // No binding anywhere: sloppy-mode assignment creates a global.
         self.alloc_heap(name.len())?;
         if let Some(global_scope) = self.scopes.first() {
-            global_scope.insert(name.to_owned(), value);
+            global_scope.insert(name.to_owned().into(), value);
         }
         Ok(())
     }
@@ -102,7 +102,7 @@ impl ScriptContext {
         )
     }
 
-    pub(super) fn declare_undefined_for_kind(&self, name: &str, is_var: bool) {
+    pub(super) fn declare_undefined_for_kind(&self, name: &crate::JsStr, is_var: bool) {
         let target = if is_var {
             self.scopes
                 .iter()
@@ -122,7 +122,7 @@ impl ScriptContext {
     /// can reach the scope. A replaced binding gives its own charge back immediately.
     pub(super) fn insert_binding_for_kind(
         &mut self,
-        name: String,
+        name: crate::JsStr,
         val: ScriptValue,
         is_var: bool,
         charged: usize,
@@ -322,7 +322,7 @@ impl ScriptContext {
                                 event_state.as_deref_mut(),
                             )?;
                             let rest = self.alloc_plain_object(rest_pairs)?;
-                            self.insert_binding_for_kind(rest_name.clone(), rest, is_var, 0);
+                            self.insert_binding_for_kind(rest_name.clone().into(), rest, is_var, 0);
                         }
                         ObjectPatternProp::RestTarget(target) => {
                             let rest_pairs = self.copied_properties(
@@ -369,7 +369,7 @@ impl ScriptContext {
             ScriptValue::Binary(value) if value.element_kind().is_some() => value.values(),
             ScriptValue::String(text) => text
                 .chars()
-                .map(|c| ScriptValue::String(c.to_string()))
+                .map(|c| ScriptValue::String(c.to_string().into()))
                 .collect(),
             ScriptValue::Object(pairs) => match host_object_tag(pairs) {
                 Some("map") => host_usize_field(pairs, "__lumen_map_id")

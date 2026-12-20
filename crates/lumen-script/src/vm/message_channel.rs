@@ -147,14 +147,14 @@ impl ScriptContext {
         let port = args.first().cloned().unwrap_or(ScriptValue::Undefined);
         let data = args.get(1).cloned().unwrap_or(ScriptValue::Undefined);
         let event = self.alloc_plain_object(vec![
-            (
-                "type".to_string(),
-                ScriptValue::String("message".to_string()),
-            ),
+            ("type".to_string(), ScriptValue::String("message".into())),
             ("data".to_string(), data),
             ("target".to_string(), port.clone()),
             ("currentTarget".to_string(), port.clone()),
-            ("origin".to_string(), ScriptValue::String(String::new())),
+            (
+                "origin".to_string(),
+                ScriptValue::String(String::new().into()),
+            ),
             ("ports".to_string(), ScriptValue::Array(Vec::new().into())),
         ])?;
         let mut handlers = Vec::new();

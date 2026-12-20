@@ -20,16 +20,19 @@ const NODE_FIELD: &str = "__lumen_sheet_node";
 /// The `CSSStyleSheet` of a `<style>` or stylesheet `<link>` element.
 #[must_use]
 pub(crate) fn make_sheet_object(node: NodeId) -> ScriptValue {
-    ScriptValue::Object(vec![
-        (
-            "__lumen_kind".to_string(),
-            ScriptValue::String(SHEET_TAG.to_string()),
-        ),
-        (
-            NODE_FIELD.to_string(),
-            ScriptValue::Number(f64::from(node.0)),
-        ),
-    ])
+    ScriptValue::Object(
+        vec![
+            (
+                "__lumen_kind".to_string(),
+                ScriptValue::String(SHEET_TAG.to_string().into()),
+            ),
+            (
+                NODE_FIELD.to_string(),
+                ScriptValue::Number(f64::from(node.0)),
+            ),
+        ]
+        .into(),
+    )
 }
 
 /// `element.sheet`: the sheet of a connected `<style>` or stylesheet `<link>`, `null` for one
@@ -111,17 +114,20 @@ fn rule_type(text: &str) -> f64 {
 fn rule_object(text: &str) -> ScriptValue {
     let kind = rule_type(text);
     let mut pairs = vec![
-        ("cssText".to_string(), ScriptValue::String(text.to_string())),
+        (
+            "cssText".to_string(),
+            ScriptValue::String(text.to_string().into()),
+        ),
         ("type".to_string(), ScriptValue::Number(kind)),
     ];
     if kind == 1.0 {
         let selector = text.split('{').next().unwrap_or_default().trim();
         pairs.push((
             "selectorText".to_string(),
-            ScriptValue::String(selector.to_string()),
+            ScriptValue::String(selector.to_string().into()),
         ));
     }
-    ScriptValue::Object(pairs)
+    ScriptValue::Object(pairs.into())
 }
 
 fn is_link(doc: &Document, node: NodeId) -> bool {
@@ -151,23 +157,29 @@ pub(crate) fn sheet_property(
             ScriptValue::Array(JsArray::from(rules))
         }
         "ownerNode" => ScriptValue::Element(node),
-        "type" => ScriptValue::String("text/css".to_string()),
+        "type" => ScriptValue::String("text/css".into()),
         "disabled" => ScriptValue::Bool(false),
         "href" if is_link(doc, node) => doc
             .get_attribute(node, "href")
-            .map_or(ScriptValue::Null, |h| ScriptValue::String(h.to_string())),
+            .map_or(ScriptValue::Null, |h| {
+                ScriptValue::String(h.to_string().into())
+            }),
         "href" | "title" | "parentStyleSheet" | "ownerRule" => ScriptValue::Null,
-        "media" => ScriptValue::Object(vec![
-            (
-                "mediaText".to_string(),
-                ScriptValue::String(
-                    doc.get_attribute(node, "media")
-                        .unwrap_or_default()
-                        .to_string(),
+        "media" => ScriptValue::Object(
+            vec![
+                (
+                    "mediaText".to_string(),
+                    ScriptValue::String(
+                        (doc.get_attribute(node, "media")
+                            .unwrap_or_default()
+                            .to_string())
+                        .into(),
+                    ),
                 ),
-            ),
-            ("length".to_string(), ScriptValue::Number(0.0)),
-        ]),
+                ("length".to_string(), ScriptValue::Number(0.0)),
+            ]
+            .into(),
+        ),
         _ => return None,
     };
     Some(value)

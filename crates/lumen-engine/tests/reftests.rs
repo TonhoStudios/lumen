@@ -1638,11 +1638,11 @@ fn reftest_21_svg_transforms_transitions_web_storage_and_dom_geometry() {
     assert_eq!(
         dom_summary,
         lumen_engine::ScriptValue::Array(lumen_engine::JsArray::from(vec![
-            lumen_engine::ScriptValue::String("summary".to_string()),
-            lumen_engine::ScriptValue::String("2".to_string()),
+            lumen_engine::ScriptValue::String("summary".into()),
+            lumen_engine::ScriptValue::String("2".into()),
             lumen_engine::ScriptValue::Number(2.0),
-            lumen_engine::ScriptValue::String("summary".to_string()),
-            lumen_engine::ScriptValue::String("2".to_string()),
+            lumen_engine::ScriptValue::String("summary".into()),
+            lumen_engine::ScriptValue::String("2".into()),
             lumen_engine::ScriptValue::Number(40.0),
             lumen_engine::ScriptValue::Number(140.0),
             lumen_engine::ScriptValue::Number(80.0),
@@ -1768,7 +1768,7 @@ fn reftest_21_svg_transforms_transitions_web_storage_and_dom_geometry() {
         net_session
             .eval_script("document.getElementById('out').textContent")
             .expect("read same-origin storage"),
-        lumen_engine::ScriptValue::String("alpha-1|null".to_string())
+        lumen_engine::ScriptValue::String("alpha-1|null".into())
     );
     net_session
         .load_url(&format!("{origin_b}/other.html"))
@@ -1777,7 +1777,7 @@ fn reftest_21_svg_transforms_transitions_web_storage_and_dom_geometry() {
         net_session
             .eval_script("document.getElementById('out').textContent")
             .expect("read cross-origin isolation"),
-        lumen_engine::ScriptValue::String("null".to_string())
+        lumen_engine::ScriptValue::String("null".into())
     );
     net_session
         .load_url(&format!("{origin_a}/page1.html"))
@@ -1786,7 +1786,7 @@ fn reftest_21_svg_transforms_transitions_web_storage_and_dom_geometry() {
         net_session
             .eval_script("localStorage.getItem('token')")
             .expect("origin A value intact"),
-        lumen_engine::ScriptValue::String("alpha-1".to_string())
+        lumen_engine::ScriptValue::String("alpha-1".into())
     );
     let _ = render_url_to_png(&format!("{origin_a}/__stop"), &strict_opts);
     let _ = render_url_to_png(&format!("{origin_b}/__stop"), &strict_opts);
@@ -2150,7 +2150,7 @@ fn reftest_22_keyframes_shadows_url_history_and_mutation_observer() {
         http_session
             .eval_script("document.getElementById('loc').textContent")
             .expect("initial HTTP location.href"),
-        lumen_engine::ScriptValue::String(start_url.clone())
+        lumen_engine::ScriptValue::String(start_url.clone().into())
     );
     let hist_vals = http_session
         .eval_script(
@@ -2165,8 +2165,8 @@ fn reftest_22_keyframes_shadows_url_history_and_mutation_observer() {
     assert_eq!(
         hist_vals,
         lumen_engine::ScriptValue::Array(lumen_engine::JsArray::from(vec![
-            lumen_engine::ScriptValue::String("/app/step2b".to_string()),
-            lumen_engine::ScriptValue::String("#h2b".to_string()),
+            lumen_engine::ScriptValue::String("/app/step2b".into()),
+            lumen_engine::ScriptValue::String("#h2b".into()),
             lumen_engine::ScriptValue::Number(20.0),
         ]))
     );
@@ -2186,7 +2186,7 @@ fn reftest_22_keyframes_shadows_url_history_and_mutation_observer() {
         http_session
             .eval_script("window.location.pathname + window.location.hash")
             .expect("location persisted across tick & drive_window"),
-        lumen_engine::ScriptValue::String("/app/step2b#h2b".to_string())
+        lumen_engine::ScriptValue::String("/app/step2b#h2b".into())
     );
 
     let back_fwd = http_session
@@ -2203,8 +2203,8 @@ fn reftest_22_keyframes_shadows_url_history_and_mutation_observer() {
     assert_eq!(
         back_fwd,
         lumen_engine::ScriptValue::Array(lumen_engine::JsArray::from(vec![
-            lumen_engine::ScriptValue::String("/app/step1?x=1#h1:1".to_string()),
-            lumen_engine::ScriptValue::String("/app/step2b#h2b:20".to_string()),
+            lumen_engine::ScriptValue::String("/app/step1?x=1#h1:1".into()),
+            lumen_engine::ScriptValue::String("/app/step2b#h2b:20".into()),
         ]))
     );
 

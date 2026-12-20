@@ -28,7 +28,7 @@ impl ScriptContext {
         let Some(pattern) = args.first().filter(|value| value.is_object()) else {
             return Ok(None);
         };
-        let mut call_args = vec![ScriptValue::String(text.to_string())];
+        let mut call_args = vec![ScriptValue::String(text.to_string().into())];
         call_args.extend(args.iter().skip(1).cloned());
         if self.is_regexp(pattern) {
             let (value, _) =
@@ -127,7 +127,7 @@ impl ScriptContext {
             call_depth,
             event_state,
         )
-        .map(ScriptValue::String)
+        .map(|s| ScriptValue::String(s.into()))
     }
 
     /// `RegExp.prototype[Symbol.replace]`.
@@ -187,19 +187,19 @@ impl ScriptContext {
                 None => self.groups_object(&found.names, |slot| {
                     slot.checked_sub(1)
                         .and_then(|at| found.groups.get(at).cloned().flatten())
-                        .map_or(ScriptValue::Undefined, ScriptValue::String)
+                        .map_or(ScriptValue::Undefined, |s| ScriptValue::String(s.into()))
                 })?,
             };
             let text = if let Some(id) = function {
                 let mut call_args = Vec::with_capacity(found.groups.len() + 4);
-                call_args.push(ScriptValue::String(found.text.clone()));
+                call_args.push(ScriptValue::String(found.text.clone().into()));
                 call_args.extend(found.groups.iter().map(|group| {
                     group
                         .clone()
-                        .map_or(ScriptValue::Undefined, ScriptValue::String)
+                        .map_or(ScriptValue::Undefined, |s| ScriptValue::String(s.into()))
                 }));
                 call_args.push(ScriptValue::Number(start as f64));
-                call_args.push(ScriptValue::String(subject.to_string()));
+                call_args.push(ScriptValue::String(subject.to_string().into()));
                 if !matches!(named, ScriptValue::Undefined) {
                     call_args.push(named);
                 }

@@ -43,7 +43,7 @@ fn split_export(stmt: Stmt) -> Vec<Stmt> {
         }
         Stmt::ExportDefault(value) => vec![
             Stmt::VarDecl {
-                pattern: BindingPattern::Ident(DEFAULT.to_string()),
+                pattern: BindingPattern::Ident(DEFAULT.to_string().into()),
                 init: Some(*value),
                 is_var: false,
             },
@@ -142,7 +142,8 @@ impl ScriptContext {
         let prev_url = self.current_script_url.replace(module_url.to_string());
         let prev_origins = std::mem::take(&mut self.active_origins);
         self.module_exports_stack.push(ns_id);
-        self.scopes.push(Scope::new(HashMap::new()));
+        self.scopes
+            .push(Scope::new(crate::scope::Bindings::default()));
 
         let result = (|| -> Result<ScriptValue, LumenError> {
             // A script that imports this module reports the error: name the module it is in.
@@ -157,7 +158,7 @@ impl ScriptContext {
             let mut micro_budget =
                 BudgetCounter::new(LimitKind::Microtasks, self.limits.max_microtasks);
             crate::ast::visit_var_names(&program.statements, |name| {
-                self.declare_undefined_for_kind(name, true)
+                self.declare_undefined_for_kind(&crate::JsStr::from(name), true)
             });
             self.hoist_fn_decls(&program.statements)?;
             self.link_own_exports(&program.statements);

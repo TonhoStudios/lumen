@@ -229,7 +229,10 @@ pub(crate) fn render_document_pipeline_with_all_assets(
     options: &RenderOptions,
     include_png: bool,
 ) -> Result<(RenderOutput, Document), LumenError> {
-    let css_state = CssInteractionState::default();
+    let css_state = CssInteractionState {
+        viewport: MediaContext::new(options.width, options.height),
+        ..CssInteractionState::default()
+    };
     let layout_state = LayoutInteractionState::default();
     let mut rasterizer = CpuRasterizer::new();
     let res = render_document_pipeline_with_backend_and_storage(

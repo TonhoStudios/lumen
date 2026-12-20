@@ -45,8 +45,9 @@ impl RuleIndex {
         let Some(last) = selector.parts.last().map(|part| &part.compound) else {
             return &mut self.others;
         };
-        // The compound of `::slotted()` describes the slot, not the element it styles.
-        if last.slotted.is_some() {
+        // The compound of `::slotted()` describes the slot, and that of `::part()` the shadow
+        // host, not the element they style.
+        if last.slotted.is_some() || last.part.is_some() {
             return &mut self.others;
         }
         if let Some(id) = last.ids.first() {

@@ -83,19 +83,25 @@ impl ScriptContext {
         let mut props = vec![
             ("readyState".to_string(), ScriptValue::Number(0.0)),
             ("status".to_string(), ScriptValue::Number(0.0)),
-            ("statusText".to_string(), ScriptValue::String(String::new())),
+            (
+                "statusText".to_string(),
+                ScriptValue::String(String::new().into()),
+            ),
             (
                 "responseText".to_string(),
-                ScriptValue::String(String::new()),
+                ScriptValue::String(String::new().into()),
             ),
-            ("response".to_string(), ScriptValue::String(String::new())),
+            (
+                "response".to_string(),
+                ScriptValue::String(String::new().into()),
+            ),
             (
                 "responseType".to_string(),
-                ScriptValue::String(String::new()),
+                ScriptValue::String(String::new().into()),
             ),
             (
                 "responseURL".to_string(),
-                ScriptValue::String(String::new()),
+                ScriptValue::String(String::new().into()),
             ),
             ("responseXML".to_string(), ScriptValue::Null),
             ("timeout".to_string(), ScriptValue::Number(0.0)),
@@ -202,8 +208,12 @@ impl ScriptContext {
         match method {
             XhrMethod::Open => {
                 let verb = arg(0).to_js_string().to_ascii_uppercase();
-                self.set_xhr_field(&xhr, METHOD_KEY, ScriptValue::String(verb))?;
-                self.set_xhr_field(&xhr, URL_KEY, ScriptValue::String(arg(1).to_js_string()))?;
+                self.set_xhr_field(&xhr, METHOD_KEY, ScriptValue::String(verb.into()))?;
+                self.set_xhr_field(
+                    &xhr,
+                    URL_KEY,
+                    ScriptValue::String(arg(1).to_js_string().into()),
+                )?;
                 let is_async = !matches!(args.get(2), Some(ScriptValue::Bool(false)));
                 self.set_xhr_field(&xhr, ASYNC_KEY, ScriptValue::Bool(is_async))?;
                 self.set_xhr_field(
@@ -218,8 +228,8 @@ impl ScriptContext {
             XhrMethod::SetRequestHeader => {
                 if let Some(ScriptValue::Array(list)) = self.xhr_field(&xhr, REQUEST_HEADERS_KEY) {
                     let pair = vec![
-                        ScriptValue::String(arg(0).to_js_string()),
-                        ScriptValue::String(arg(1).to_js_string()),
+                        ScriptValue::String(arg(0).to_js_string().into()),
+                        ScriptValue::String(arg(1).to_js_string().into()),
                     ];
                     list.items().push(ScriptValue::Array(pair.into()));
                 }
@@ -232,7 +242,7 @@ impl ScriptContext {
                     .filter(|(key, _)| key.eq_ignore_ascii_case(&name))
                     .map(|(_, value)| value)
                     .reduce(|joined, value| format!("{joined}, {value}"))
-                    .map_or(ScriptValue::Null, ScriptValue::String));
+                    .map_or(ScriptValue::Null, |s| ScriptValue::String(s.into())));
             }
             XhrMethod::GetAllResponseHeaders => {
                 let text: String = self
@@ -240,7 +250,7 @@ impl ScriptContext {
                     .into_iter()
                     .map(|(key, value)| format!("{}: {value}\r\n", key.to_ascii_lowercase()))
                     .collect();
-                return Ok(ScriptValue::String(text));
+                return Ok(ScriptValue::String(text.into()));
             }
             XhrMethod::Abort => {
                 let was_active = matches!(
@@ -293,7 +303,11 @@ impl ScriptContext {
                 items.remove(index);
             }
             (false, None) => items.push(ScriptValue::Array(
-                vec![ScriptValue::String(kind), ScriptValue::Function(*listener)].into(),
+                vec![
+                    ScriptValue::String(kind.into()),
+                    ScriptValue::Function(*listener),
+                ]
+                .into(),
             )),
             _ => {}
         }
@@ -372,7 +386,11 @@ impl ScriptContext {
             .into_iter()
             .map(|(key, value)| {
                 ScriptValue::Array(
-                    vec![ScriptValue::String(key), ScriptValue::String(value)].into(),
+                    vec![
+                        ScriptValue::String(key.into()),
+                        ScriptValue::String(value.into()),
+                    ]
+                    .into(),
                 )
             })
             .collect();
@@ -389,9 +407,13 @@ impl ScriptContext {
         self.set_xhr_field(
             xhr,
             PENDING_BODY_KEY,
-            body.map_or(ScriptValue::Null, ScriptValue::String),
+            body.map_or(ScriptValue::Null, |s| ScriptValue::String(s.into())),
         )?;
-        self.set_xhr_field(xhr, PENDING_URL_KEY, ScriptValue::String(response_url))?;
+        self.set_xhr_field(
+            xhr,
+            PENDING_URL_KEY,
+            ScriptValue::String(response_url.into()),
+        )?;
         self.set_xhr_field(xhr, ACTIVE_KEY, ScriptValue::Bool(true))?;
 
         let is_async = !matches!(
@@ -568,22 +590,22 @@ impl ScriptContext {
                     ScriptValue::Null
                 }
             },
-            (Some(text), _) => ScriptValue::String(text.clone()),
+            (Some(text), _) => ScriptValue::String(text.clone().into()),
         };
         let url = self
             .xhr_field(&xhr, PENDING_URL_KEY)
-            .unwrap_or(ScriptValue::String(String::new()));
+            .unwrap_or(ScriptValue::String(String::new().into()));
         self.set_xhr_field(&xhr, PENDING_BODY_KEY, ScriptValue::Null)?;
         self.set_xhr_field(&xhr, "status", ScriptValue::Number(status))?;
         self.set_xhr_field(
             &xhr,
             "statusText",
-            ScriptValue::String(status_text(status).to_string()),
+            ScriptValue::String(status_text(status).to_string().into()),
         )?;
         self.set_xhr_field(
             &xhr,
             "responseText",
-            ScriptValue::String(text.unwrap_or_default()),
+            ScriptValue::String(text.unwrap_or_default().into()),
         )?;
         self.set_xhr_field(&xhr, "response", response)?;
         self.set_xhr_field(&xhr, "responseURL", url)?;
@@ -634,7 +656,10 @@ impl ScriptContext {
             _ => 0.0,
         };
         let event = self.alloc_plain_object(vec![
-            ("type".to_string(), ScriptValue::String(kind.to_string())),
+            (
+                "type".to_string(),
+                ScriptValue::String(kind.to_string().into()),
+            ),
             ("target".to_string(), xhr.clone()),
             ("currentTarget".to_string(), xhr.clone()),
             (

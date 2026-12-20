@@ -151,16 +151,19 @@ impl ScriptContext {
                 } else {
                     make_document_object()
                 };
-                let event = ScriptValue::Object(vec![
-                    ("type".into(), ScriptValue::String(name.into())),
-                    ("target".into(), make_document_object()),
-                    ("currentTarget".into(), receiver.clone()),
-                    (
-                        "bubbles".into(),
-                        ScriptValue::Bool(name == "DOMContentLoaded"),
-                    ),
-                    ("cancelable".into(), ScriptValue::Bool(false)),
-                ]);
+                let event = ScriptValue::Object(
+                    vec![
+                        ("type".into(), ScriptValue::String(name.into())),
+                        ("target".into(), make_document_object()),
+                        ("currentTarget".into(), receiver.clone()),
+                        (
+                            "bubbles".into(),
+                            ScriptValue::Bool(name == "DOMContentLoaded"),
+                        ),
+                        ("cancelable".into(), ScriptValue::Bool(false)),
+                    ]
+                    .into(),
+                );
                 let result = self
                     .call_user_fn_with_this(
                         doc,

@@ -414,7 +414,7 @@ impl ScriptContext {
             ("maxByteLength", BinaryKind::Buffer) => return number(value.byte_len()),
             ("resizable" | "detached", BinaryKind::Buffer) => return Ok(ScriptValue::Bool(false)),
             ("@@toStringTag", kind) => {
-                return Ok(ScriptValue::String(kind.class_name().to_owned()));
+                return Ok(ScriptValue::String(kind.class_name().to_owned().into()));
             }
             _ => {}
         }

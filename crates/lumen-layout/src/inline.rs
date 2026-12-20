@@ -61,6 +61,7 @@ struct SpanInfo {
     margin_left: f32,
     margin_right: f32,
     radii: BorderRadii,
+    radii_percent: BorderRadii,
     decorations: [Option<lumen_css::TextDecoration>; 3],
     bg_color: Color,
     border_colors: [Color; 4],
@@ -137,6 +138,8 @@ enum InlineAtomKind {
         line_height: f32,
     },
     OutOfFlow {
+        /// Set when the positioned box is this pseudo-element of `node_id`.
+        pseudo: Option<PseudoElement>,
         node_id: NodeId,
     },
 }
@@ -740,7 +743,10 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
                 }
                 if is_out_of_flow(style) {
                     self.atoms.push(InlineAtom {
-                        kind: InlineAtomKind::OutOfFlow { node_id },
+                        kind: InlineAtomKind::OutOfFlow {
+                            node_id,
+                            pseudo: None,
+                        },
                         span_stack: self.span_stack.clone(),
                         nowrap: false,
                     });
@@ -804,7 +810,18 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
         pseudo: PseudoElement,
         pstyle: &ComputedStyle,
     ) {
-        if !self.budget.try_step() || is_out_of_flow(pstyle) {
+        if !self.budget.try_step() {
+            return;
+        }
+        if is_out_of_flow(pstyle) {
+            self.atoms.push(InlineAtom {
+                kind: InlineAtomKind::OutOfFlow {
+                    node_id: owner,
+                    pseudo: Some(pseudo),
+                },
+                span_stack: self.span_stack.clone(),
+                nowrap: false,
+            });
             return;
         }
         if matches!(
@@ -856,13 +873,15 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
         children: &[NodeId],
         pseudo_text: Option<&str>,
     ) {
-        let padding = resolve_padding(style);
         let border = resolve_border_widths(style);
+        // Percentages are of the block that holds the line, like margins; intrinsic
+        // measurement counts them as zero.
         let ref_w = if self.measure_inline_blocks {
             Some(self.avail_width)
         } else {
             None
         };
+        let padding = resolve_padding(style, ref_w);
         let ml = resolve_dimension(style.margin.left, ref_w).unwrap_or(0.0);
         let mr = resolve_dimension(style.margin.right, ref_w).unwrap_or(0.0);
         let bg_color = to_display_color(style.background_color);
@@ -887,7 +906,8 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
         let span_idx = self.spans.len();
         let parent_span = self.span_stack.last().copied();
         let is_positioned = style.position != Position::Static;
-        let (rel_dx, rel_dy) = if matches!(style.position, Position::Relative | Position::Sticky) {
+        // Inline sticky boxes stay where the line puts them.
+        let (rel_dx, rel_dy) = if style.position == Position::Relative {
             resolve_relative_offset(
                 style,
                 if self.measure_inline_blocks {
@@ -910,6 +930,7 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
             margin_left: ml,
             margin_right: mr,
             radii: resolve_border_radii(style),
+            radii_percent: crate::tree::percent_radii(style),
             decorations: style.decorations,
             bg_color,
             border_colors,
@@ -1585,6 +1606,12 @@ fn emit_line_commands(
             }
         } else {
             let start = commands.len();
+            let radii = crate::tree::with_percent_radii(
+                span.radii,
+                span.radii_percent,
+                geom.border_rect.width,
+                geom.border_rect.height,
+            );
             let needs_opacity = span.opacity < 1.0 - 1e-6;
             if needs_opacity {
                 commands.push(LineCommand::PushOpacity(span.opacity));
@@ -1594,7 +1621,7 @@ fn emit_line_commands(
                 commands.push(LineCommand::FillRect {
                     rect: geom.border_rect,
                     color: span.bg_color,
-                    radii: span.radii,
+                    radii,
                 });
             }
             if geom.border_rect.width > 0.0 && geom.border_rect.height > 0.0 {
@@ -1610,7 +1637,7 @@ fn emit_line_commands(
                         rect: geom.border_rect,
                         widths,
                         color,
-                        radii: span.radii,
+                        radii,
                     });
                 }
             }
@@ -1758,13 +1785,18 @@ fn emit_line_commands(
                     });
                 }
             }
-            InlineAtomKind::OutOfFlow { node_id } => {
+            InlineAtomKind::OutOfFlow { node_id, pseudo } => {
                 let entry = DeferredPositioned {
                     node_id: *node_id,
+                    pseudo: *pseudo,
                     static_x: item_x + rel_dx,
                     static_y: line_top_y + rel_dy,
                 };
-                if ctx.style_of(*node_id).position == Position::Fixed {
+                let position = match pseudo {
+                    Some(p) => ctx.pseudo_style(*node_id, *p).map(|s| s.position),
+                    None => Some(ctx.style_of(*node_id).position),
+                };
+                if position == Some(Position::Fixed) {
                     queues.fixed_queue.push(entry);
                 } else if let Some(&pos_span_idx) = item
                     .atom

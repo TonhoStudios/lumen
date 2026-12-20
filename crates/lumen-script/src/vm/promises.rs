@@ -424,14 +424,20 @@ impl ScriptContext {
             CombinatorMode::RejectResult => return self.settle_promise(result, false, value),
             CombinatorMode::ResolveResult => return self.resolve_promise_with(result, value),
             CombinatorMode::AllFulfilled | CombinatorMode::AnyRejected => value,
-            CombinatorMode::SettledFulfilled => ScriptValue::Object(vec![
-                ("status".into(), ScriptValue::String("fulfilled".into())),
-                ("value".into(), value),
-            ]),
-            CombinatorMode::SettledRejected => ScriptValue::Object(vec![
-                ("status".into(), ScriptValue::String("rejected".into())),
-                ("reason".into(), value),
-            ]),
+            CombinatorMode::SettledFulfilled => ScriptValue::Object(
+                vec![
+                    ("status".into(), ScriptValue::String("fulfilled".into())),
+                    ("value".into(), value),
+                ]
+                .into(),
+            ),
+            CombinatorMode::SettledRejected => ScriptValue::Object(
+                vec![
+                    ("status".into(), ScriptValue::String("rejected".into())),
+                    ("reason".into(), value),
+                ]
+                .into(),
+            ),
         };
         let Some(entry) = self.combinators.get_mut(state) else {
             return Ok(());

@@ -79,15 +79,15 @@ impl ScriptContext {
         }
         if !self.converts_through_methods(&value) {
             return Ok(match &value {
-                ScriptValue::Array(array) => {
-                    ScriptValue::String(self.array_text(doc, array, ",", fuel, depth, event)?)
-                }
-                ScriptValue::Function(id) => ScriptValue::String(self.function_text(*id)),
+                ScriptValue::Array(array) => ScriptValue::String(
+                    (self.array_text(doc, array, ",", fuel, depth, event)?).into(),
+                ),
+                ScriptValue::Function(id) => ScriptValue::String(self.function_text(*id).into()),
                 // A date converts to its text unless a number is asked for.
                 ScriptValue::Object(pairs)
                     if hint != Hint::Number && host_object_tag(pairs) == Some("date") =>
                 {
-                    ScriptValue::String(value.to_js_string())
+                    ScriptValue::String(value.to_js_string().into())
                 }
                 ScriptValue::Element(node) => {
                     let link = doc.tag_name(*node).is_some_and(|tag| {
@@ -97,7 +97,7 @@ impl ScriptContext {
                         self.get_member_value(doc, &value, "href")?
                     } else {
                         let name = self.builtin_class_name(doc, &value);
-                        ScriptValue::String(format!("[object {name}]"))
+                        ScriptValue::String(format!("[object {name}]").into())
                     }
                 }
                 _ => value,
@@ -120,7 +120,7 @@ impl ScriptContext {
             let result = self.call_user_fn_with_this(
                 doc,
                 id,
-                vec![ScriptValue::String(name.to_string())],
+                vec![ScriptValue::String(name.to_string().into())],
                 Some(value),
                 fuel,
                 depth,
@@ -252,10 +252,10 @@ impl ScriptContext {
     ) -> Result<String, EvalAbort> {
         // A symbol keeps its key here: the text may name a property.
         if let ScriptValue::String(text) = value {
-            return Ok(text);
+            return Ok(text.to_string());
         }
         match self.to_primitive(doc, value, Hint::String, fuel, depth, event)? {
-            ScriptValue::String(text) => Ok(text),
+            ScriptValue::String(text) => Ok(text.to_string()),
             primitive => Ok(self.coerce_string(&primitive)),
         }
     }
@@ -276,7 +276,7 @@ impl ScriptContext {
             return Ok(value);
         }
         self.to_text(doc, value, fuel, depth, event)
-            .map(ScriptValue::String)
+            .map(|s| ScriptValue::String(s.into()))
     }
 
     /// Evaluates `key`, the expression of a computed property name.

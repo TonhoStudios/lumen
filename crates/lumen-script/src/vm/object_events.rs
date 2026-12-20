@@ -135,7 +135,7 @@ impl ScriptContext {
         };
         self.alloc_heap(kind.len().saturating_add(64))?;
         list.items().push(ScriptValue::Array(JsArray::from(vec![
-            ScriptValue::String(kind),
+            ScriptValue::String(kind.into()),
             listener,
             ScriptValue::Bool(once),
         ])));
@@ -231,7 +231,7 @@ fn listener_parts(entry: &ScriptValue) -> Option<(String, ScriptValue, bool)> {
     };
     match parts.snapshot().as_slice() {
         [ScriptValue::String(kind), listener, once] => {
-            Some((kind.clone(), listener.clone(), once.is_truthy()))
+            Some((kind.clone().to_string(), listener.clone(), once.is_truthy()))
         }
         _ => None,
     }

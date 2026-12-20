@@ -4,13 +4,18 @@
 //! `flex-basis`, `flex-grow`, `flex-shrink`, `gap`, `justify-content`, `align-items`,
 //! and nested flex containers.
 
-use lumen_css::{AlignItems, ComputedStyle, Dimension, FlexDirection, FlexWrap, JustifyContent};
+use lumen_css::{
+    AlignItems, ComputedStyle, Dimension, Edges, FlexDirection, FlexWrap, JustifyContent,
+    PseudoElement,
+};
 use lumen_dom::{NodeId, NodeKind};
+
+mod pseudo;
 
 use crate::block::{
     layout_anon_text_commit_at_position, layout_box_commit_at_position,
-    measure_children_intrinsic_widths, measure_node_border_height_at_border_width,
-    measure_node_intrinsic_widths,
+    layout_pseudo_box_commit_at_position, measure_children_intrinsic_widths,
+    measure_node_border_height_at_border_width, measure_node_intrinsic_widths,
 };
 use crate::distribution::distribute;
 use crate::inline::{
@@ -29,6 +34,17 @@ use crate::tree::{
 enum FlexItemSource {
     Element(NodeId),
     AnonText(NodeId),
+    /// A `::before` / `::after` of the container.
+    Pseudo(NodeId, PseudoElement),
+}
+
+impl FlexItemSource {
+    fn style<'a>(self, ctx: &'a LayoutReadCtx<'_>) -> &'a ComputedStyle {
+        match self {
+            Self::Element(id) | Self::AnonText(id) => ctx.style_of(id),
+            Self::Pseudo(owner, which) => pseudo::style(ctx, owner, which),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -124,7 +140,7 @@ struct FlexPlacement {
 struct FlexSolution {
     resolved_content_h: f32,
     placements: Vec<FlexPlacement>,
-    out_of_flow: Vec<NodeId>,
+    out_of_flow: Vec<(NodeId, Option<PseudoElement>)>,
 }
 
 /// Measures the `(min_content, max_content)` border-box widths of a flex container.
@@ -134,7 +150,7 @@ pub(crate) fn measure_flex_intrinsic_widths(
     style: &ComputedStyle,
     budget: &mut BudgetTracker,
 ) -> IntrinsicWidths {
-    let padding = resolve_padding(style);
+    let padding = resolve_padding(style, None);
     let border = resolve_border_widths(style);
     let h_pad_border = padding.left + padding.right + border.left + border.right;
 
@@ -168,11 +184,18 @@ pub(crate) fn measure_flex_intrinsic_widths(
         }
         let item_intr = match src {
             FlexItemSource::AnonText(id) => measure_inline_run_intrinsic_widths(ctx, &[id], budget),
-            FlexItemSource::Element(id) => {
-                let st = ctx.style_of(id);
+            FlexItemSource::Element(_) | FlexItemSource::Pseudo(..) => {
+                let st = src.style(ctx);
                 let ml = resolve_dimension(st.margin.left, None).unwrap_or(0.0);
                 let mr = resolve_dimension(st.margin.right, None).unwrap_or(0.0);
-                let mut w = measure_node_intrinsic_widths(ctx, id, budget);
+                let mut w = match src {
+                    FlexItemSource::Pseudo(owner, which) => {
+                        pseudo::intrinsic(ctx, owner, which, budget)
+                    }
+                    FlexItemSource::Element(id) | FlexItemSource::AnonText(id) => {
+                        measure_node_intrinsic_widths(ctx, id, budget)
+                    }
+                };
                 w.min_content = (w.min_content + ml + mr).max(0.0);
                 w.max_content = (w.max_content + ml + mr).max(0.0);
                 w
@@ -223,10 +246,12 @@ pub(crate) fn measure_flex_intrinsic_widths(
 }
 
 /// Measures the content-box height of a flex container at a given `content_w`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn measure_flex_content_height(
     ctx: &LayoutReadCtx<'_>,
     node_id: NodeId,
     style: &ComputedStyle,
+    padding: Edges,
     content_w: f32,
     definite_content_h: Option<f32>,
     containing_h: Option<f32>,
@@ -236,6 +261,7 @@ pub(crate) fn measure_flex_content_height(
         ctx,
         node_id,
         style,
+        padding,
         0.0,
         0.0,
         content_w,
@@ -253,6 +279,7 @@ pub(crate) fn layout_flex_commit(
     ctx: &LayoutReadCtx<'_>,
     node_id: NodeId,
     style: &ComputedStyle,
+    padding: Edges,
     is_html: bool,
     is_body: bool,
     border_x: f32,
@@ -265,7 +292,6 @@ pub(crate) fn layout_flex_commit(
     queues: &mut LayoutQueues,
     budget: &mut BudgetTracker,
 ) -> Option<usize> {
-    let padding = resolve_padding(style);
     let border = resolve_border_widths(style);
     let content_x = border_x + border.left + padding.left;
     let content_y = border_y + border.top + padding.top;
@@ -275,6 +301,7 @@ pub(crate) fn layout_flex_commit(
         ctx,
         node_id,
         style,
+        padding,
         content_x,
         content_y,
         content_w,
@@ -323,6 +350,20 @@ pub(crate) fn layout_flex_commit(
                 budget,
                 None,
             ),
+            FlexItemSource::Pseudo(owner, which) => layout_pseudo_box_commit_at_position(
+                ctx,
+                owner,
+                which,
+                placement.border_x,
+                placement.border_y,
+                content_w,
+                Some(placement.border_w),
+                Some(placement.border_h),
+                placement.margins,
+                tree,
+                queues,
+                budget,
+            ),
             FlexItemSource::AnonText(text_id) => layout_anon_text_commit_at_position(
                 ctx,
                 text_id,
@@ -342,13 +383,18 @@ pub(crate) fn layout_flex_commit(
         }
     }
 
-    for oof_id in solution.out_of_flow {
+    for (oof_id, oof_pseudo) in solution.out_of_flow {
         let entry = DeferredPositioned {
             node_id: oof_id,
+            pseudo: oof_pseudo,
             static_x: content_x,
             static_y: content_y,
         };
-        if ctx.style_of(oof_id).position == lumen_css::Position::Fixed {
+        let oof_style = match oof_pseudo {
+            Some(which) => pseudo::style(ctx, oof_id, which),
+            None => ctx.style_of(oof_id),
+        };
+        if oof_style.position == lumen_css::Position::Fixed {
             queues.fixed_queue.push(entry);
         } else {
             queues.abs_queue.push(entry);
@@ -364,9 +410,19 @@ fn collect_flex_sources(
     ctx: &LayoutReadCtx<'_>,
     node_id: NodeId,
     budget: &mut BudgetTracker,
-) -> (Vec<FlexItemSource>, Vec<NodeId>) {
+) -> (Vec<FlexItemSource>, Vec<(NodeId, Option<PseudoElement>)>) {
     let mut sources = Vec::new();
     let mut out_of_flow = Vec::new();
+    let mut add_pseudo =
+        |sources: &mut Vec<FlexItemSource>, which: PseudoElement| match pseudo::placement(
+            ctx, node_id, which,
+        ) {
+            Some(pseudo::Placement::Item) => sources.push(FlexItemSource::Pseudo(node_id, which)),
+            Some(pseudo::Placement::OutOfFlow) => out_of_flow.push((node_id, Some(which))),
+            None => {}
+        };
+    add_pseudo(&mut sources, PseudoElement::Before);
+    let mut children_oof = Vec::new();
     for child_id in ctx.children(node_id) {
         if !budget.try_step() {
             break;
@@ -385,7 +441,7 @@ fn collect_flex_sources(
             }
             NodeKind::Element(_) => {
                 if is_out_of_flow(ctx.style_of(child_id)) {
-                    out_of_flow.push(child_id);
+                    children_oof.push((child_id, None));
                 } else {
                     sources.push(FlexItemSource::Element(child_id));
                 }
@@ -393,9 +449,21 @@ fn collect_flex_sources(
             NodeKind::Document | NodeKind::Comment(_) => {}
         }
     }
+    add_pseudo(&mut sources, PseudoElement::After);
+    // Positioned boxes keep document order: ::before, children, ::after.
+    let after_oof = out_of_flow.split_off(
+        out_of_flow.len().min(
+            out_of_flow
+                .iter()
+                .position(|(_, p)| *p == Some(PseudoElement::After))
+                .unwrap_or(out_of_flow.len()),
+        ),
+    );
+    out_of_flow.extend(children_oof);
+    out_of_flow.extend(after_oof);
     // Items of the same order stay in the order of the document.
     sources.sort_by_key(|source| match source {
-        FlexItemSource::Element(id) => ctx.style_of(*id).order,
+        FlexItemSource::Element(_) | FlexItemSource::Pseudo(..) => source.style(ctx).order,
         FlexItemSource::AnonText(_) => 0,
     });
     (sources, out_of_flow)
@@ -406,6 +474,7 @@ fn solve_flex_layout(
     ctx: &LayoutReadCtx<'_>,
     node_id: NodeId,
     style: &ComputedStyle,
+    padding: Edges,
     content_x: f32,
     content_y: f32,
     content_w: f32,
@@ -419,9 +488,8 @@ fn solve_flex_layout(
     let cross_gap = if is_row { row_gap } else { col_gap };
 
     let v_pad_border = {
-        let p = resolve_padding(style);
         let b = resolve_border_widths(style);
-        p.top + p.bottom + b.top + b.bottom
+        padding.top + padding.bottom + b.top + b.bottom
     };
 
     let (sources, out_of_flow) = collect_flex_sources(ctx, node_id, budget);
@@ -654,7 +722,9 @@ fn solve_flex_layout(
             }
             let item = &mut items[idx];
             let alignment = match item.source {
-                FlexItemSource::Element(id) => ctx.style_of(id).align_self,
+                FlexItemSource::Element(_) | FlexItemSource::Pseudo(..) => {
+                    item.source.style(ctx).align_self
+                }
                 FlexItemSource::AnonText(_) => None,
             }
             .unwrap_or(style.align_items);
@@ -770,10 +840,7 @@ fn build_flex_item(
     container_cross_size: Option<f32>,
     budget: &mut BudgetTracker,
 ) -> FlexItem {
-    let item_style = match source {
-        FlexItemSource::Element(id) => ctx.style_of(id),
-        FlexItemSource::AnonText(id) => ctx.style_of(id),
-    };
+    let item_style = source.style(ctx);
     let is_anon_text = matches!(source, FlexItemSource::AnonText(_));
 
     let (mt_auto, mr_auto, mb_auto, ml_auto) = if is_anon_text {
@@ -802,7 +869,7 @@ fn build_flex_item(
         (lumen_css::Edges::ZERO, lumen_css::Edges::ZERO)
     } else {
         (
-            resolve_padding(item_style),
+            resolve_padding(item_style, Some(content_w)),
             resolve_border_widths(item_style),
         )
     };
@@ -864,6 +931,24 @@ fn build_flex_item(
                         measure_inline_run_height(ctx, &[id], item_style, avail, budget)
                     }
                 }
+                FlexItemSource::Pseudo(owner, which) => {
+                    if is_row {
+                        pseudo::intrinsic(ctx, owner, which, budget).max_content
+                    } else {
+                        let border_w = pseudo::column_width(
+                            ctx,
+                            owner,
+                            which,
+                            container_style,
+                            content_w,
+                            ml + mr,
+                            h_pad_border,
+                            ml_auto || mr_auto,
+                            budget,
+                        );
+                        pseudo::height_at(ctx, owner, which, border_w, content_w, budget)
+                    }
+                }
                 FlexItemSource::Element(id) => {
                     if is_row {
                         measure_node_intrinsic_widths(ctx, id, budget).max_content
@@ -883,6 +968,7 @@ fn build_flex_item(
                             ctx,
                             id,
                             avail_border_w,
+                            Some(content_w),
                             definite_content_h,
                             budget,
                         )
@@ -920,7 +1006,28 @@ fn build_flex_item(
                     measure_node_intrinsic_widths(ctx, id, budget).min_content
                 }
             }
+            FlexItemSource::Pseudo(owner, which) if is_row => {
+                if resolve_dimension(item_style.width, None).is_some() {
+                    0.0
+                } else {
+                    pseudo::intrinsic(ctx, owner, which, budget).min_content
+                }
+            }
             _ if basis_dim == Dimension::Auto || is_anon_text => flex_base_size,
+            FlexItemSource::Pseudo(owner, which) => {
+                let border_w = pseudo::column_width(
+                    ctx,
+                    owner,
+                    which,
+                    container_style,
+                    content_w,
+                    ml + mr,
+                    h_pad_border,
+                    ml_auto || mr_auto,
+                    budget,
+                );
+                pseudo::height_at(ctx, owner, which, border_w, content_w, budget)
+            }
             FlexItemSource::Element(id) | FlexItemSource::AnonText(id) => {
                 let border_w = compute_column_item_border_width(
                     ctx,
@@ -937,6 +1044,7 @@ fn build_flex_item(
                     ctx,
                     id,
                     border_w,
+                    Some(content_w),
                     definite_content_h,
                     budget,
                 )
@@ -990,7 +1098,9 @@ fn build_flex_item(
         {
             false
         }
-        FlexItemSource::Element(_) => resolve_dimension(cross_dim, container_cross_size).is_none(),
+        FlexItemSource::Element(_) | FlexItemSource::Pseudo(..) => {
+            resolve_dimension(cross_dim, container_cross_size).is_none()
+        }
     };
 
     FlexItem {
@@ -1292,9 +1402,7 @@ fn resolve_item_hypothetical_cross(
     container_cross_size: Option<f32>,
     budget: &mut BudgetTracker,
 ) {
-    let item_style = match item.source {
-        FlexItemSource::Element(id) | FlexItemSource::AnonText(id) => ctx.style_of(id),
-    };
+    let item_style = item.source.style(ctx);
     let is_anon_text = matches!(item.source, FlexItemSource::AnonText(_));
     let cross_dim = if is_anon_text {
         Dimension::Auto
@@ -1318,9 +1426,13 @@ fn resolve_item_hypothetical_cross(
                 ctx,
                 id,
                 item.resolved_main,
+                Some(content_w),
                 definite_content_h,
                 budget,
             ),
+            FlexItemSource::Pseudo(owner, which) => {
+                pseudo::height_at(ctx, owner, which, item.resolved_main, content_w, budget)
+            }
         }
     } else {
         match item.source {
@@ -1334,6 +1446,17 @@ fn resolve_item_hypothetical_cross(
                 ctx,
                 id,
                 item_style,
+                container_style,
+                content_w,
+                item.ml + item.mr,
+                item.h_pad_border,
+                item.ml_auto || item.mr_auto,
+                budget,
+            ),
+            FlexItemSource::Pseudo(owner, which) => pseudo::column_width(
+                ctx,
+                owner,
+                which,
                 container_style,
                 content_w,
                 item.ml + item.mr,

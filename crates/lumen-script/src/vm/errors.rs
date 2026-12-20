@@ -93,7 +93,7 @@ pub(super) fn nullish_kind(obj: &ScriptValue) -> Option<&'static str> {
 }
 
 /// Where a function's body starts: the script it came from and the byte offset in it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct CodeOrigin {
     pub(super) script: u32,
     pub(super) offset: usize,
@@ -235,17 +235,20 @@ impl ScriptContext {
         let mut fields = vec![
             (
                 "stack".to_string(),
-                ScriptValue::String(self.error_stack(name, message)),
+                ScriptValue::String(self.error_stack(name, message).into()),
             ),
             (
                 "message".to_string(),
-                ScriptValue::String(message.to_string()),
+                ScriptValue::String(message.to_string().into()),
             ),
         ];
         let class = match self.error_constructors.get(name) {
             Some(&class) => class,
             None => {
-                fields.push(("name".to_string(), ScriptValue::String(name.to_string())));
+                fields.push((
+                    "name".to_string(),
+                    ScriptValue::String(name.to_string().into()),
+                ));
                 fields.push((
                     "code".to_string(),
                     ScriptValue::Number(f64::from(dom_exception_code(name))),
@@ -321,7 +324,7 @@ impl ScriptContext {
             let error = self.error_value("DOMException", message)?;
             if let ScriptValue::ObjectRef(id) = error {
                 let code = f64::from(dom_exception_code(given));
-                self.set_plain_property(id, "name", ScriptValue::String(given.to_string()))?;
+                self.set_plain_property(id, "name", ScriptValue::String(given.to_string().into()))?;
                 self.set_plain_property(id, "code", ScriptValue::Number(code))?;
             }
             return Ok(error);
@@ -379,7 +382,7 @@ impl ScriptContext {
                 .map(|(_, value)| value)
                 .or_else(|| self.fn_prototype_raw_property(self.object_class(value)?, key))?;
             match found {
-                ScriptValue::String(text) => Some(text),
+                ScriptValue::String(text) => Some(text.to_string()),
                 ScriptValue::Number(_) | ScriptValue::Bool(_) => Some(found.to_js_string()),
                 _ => None,
             }

@@ -45,15 +45,16 @@ pub(super) fn shadow_property(
                 .shadow_host(node_id)
                 .map_or(ScriptValue::Null, ScriptValue::Element),
             "mode" => ScriptValue::String(
-                if ctx.is_closed_shadow_root(node_id) {
+                (if ctx.is_closed_shadow_root(node_id) {
                     "closed"
                 } else {
                     "open"
                 }
-                .to_string(),
+                .to_string())
+                .into(),
             ),
             "delegatesFocus" | "clonable" | "serializable" => ScriptValue::Bool(false),
-            "slotAssignment" => ScriptValue::String("named".to_string()),
+            "slotAssignment" => ScriptValue::String("named".into()),
             "activeElement" => ScriptValue::Null,
             _ => return None,
         };
@@ -258,8 +259,9 @@ mod tests {
         assert_eq!(
             value,
             ScriptValue::String(
-                "true,true,open,true,true,false,11,true,true,true,true,1,true,1,error,true"
-                    .to_string()
+                ("true,true,open,true,true,false,11,true,true,true,true,1,true,1,error,true"
+                    .to_string())
+                .into()
             )
         );
     }
@@ -272,6 +274,6 @@ mod tests {
              try { input.attachShadow({ mode: 'open' }); refused = false; } \
              catch (e) { refused = String(e.message).indexOf('NotSupportedError') >= 0; } \
              [host.shadowRoot, root.mode, root.host === host, refused].join();");
-        assert_eq!(value, ScriptValue::String(",closed,true,true".to_string()));
+        assert_eq!(value, ScriptValue::String(",closed,true,true".into()));
     }
 }

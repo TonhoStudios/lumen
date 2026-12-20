@@ -67,9 +67,12 @@ impl ScriptContext {
         if crate::symbols::is_symbol(&s) {
             match method {
                 "toString" => {
-                    return Ok((ScriptValue::String(crate::symbols::display(&s)), None));
+                    return Ok((
+                        ScriptValue::String(crate::symbols::display(&s).into()),
+                        None,
+                    ));
                 }
-                "valueOf" => return Ok((ScriptValue::String(s), None)),
+                "valueOf" => return Ok((ScriptValue::String(s.into()), None)),
                 _ => {}
             }
         }
@@ -78,7 +81,7 @@ impl ScriptContext {
             "@@iterator" => {
                 let characters: Vec<ScriptValue> = s
                     .chars()
-                    .map(|c| ScriptValue::String(c.to_string()))
+                    .map(|c| ScriptValue::String(c.to_string().into()))
                     .collect();
                 self.charge_array_bytes(&characters)?;
                 Ok((self.iterator_over(characters, "string_iterator"), None))
@@ -86,7 +89,7 @@ impl ScriptContext {
             "hasOwnProperty" | "propertyIsEnumerable" => Ok((
                 self.own_property_test(
                     doc,
-                    &ScriptValue::String(s),
+                    &ScriptValue::String(s.into()),
                     method,
                     &args,
                     fuel,
@@ -98,17 +101,17 @@ impl ScriptContext {
             "trim" => {
                 let res = s.trim_matches(is_script_space).to_string();
                 self.ensure_heap_room(res.len())?;
-                Ok((ScriptValue::String(res), None))
+                Ok((ScriptValue::String(res.into()), None))
             }
             "toUpperCase" | "toLocaleUpperCase" => {
                 let res = s.to_uppercase();
                 self.ensure_heap_room(res.len())?;
-                Ok((ScriptValue::String(res), None))
+                Ok((ScriptValue::String(res.into()), None))
             }
             "toLowerCase" | "toLocaleLowerCase" => {
                 let res = s.to_lowercase();
                 self.ensure_heap_room(res.len())?;
-                Ok((ScriptValue::String(res), None))
+                Ok((ScriptValue::String(res.into()), None))
             }
             "includes" | "startsWith" | "endsWith" => {
                 // A pattern that says it is not one (`re[Symbol.match] = false`) is text.
@@ -172,21 +175,23 @@ impl ScriptContext {
                 }
                 let limit = super::regexp::split_limit(args.get(1));
                 let parts: Vec<ScriptValue> = match args.first() {
-                    None | Some(ScriptValue::Undefined) => std::iter::once(ScriptValue::String(s))
-                        .take(limit)
-                        .collect(),
+                    None | Some(ScriptValue::Undefined) => {
+                        std::iter::once(ScriptValue::String(s.into()))
+                            .take(limit)
+                            .collect()
+                    }
                     Some(_) => {
                         let separator =
                             self.text_argument(doc, &args, 0, fuel, call_depth, event_state)?;
                         if separator.is_empty() {
                             s.chars()
                                 .take(limit)
-                                .map(|c| ScriptValue::String(c.to_string()))
+                                .map(|c| ScriptValue::String(c.to_string().into()))
                                 .collect()
                         } else {
                             s.split(&separator)
                                 .take(limit)
-                                .map(|part| ScriptValue::String(part.to_string()))
+                                .map(|part| ScriptValue::String(part.to_string().into()))
                                 .collect()
                         }
                     }
@@ -254,7 +259,7 @@ impl ScriptContext {
                     doc,
                     regexp,
                     symbol,
-                    vec![ScriptValue::String(s)],
+                    vec![ScriptValue::String(s.into())],
                     fuel,
                     call_depth,
                     event_state,
@@ -286,7 +291,7 @@ impl ScriptContext {
                 let ch = self
                     .str_char_at_cached(&s, idx)
                     .map_or_else(String::new, |c| c.to_string());
-                Ok((ScriptValue::String(ch), None))
+                Ok((ScriptValue::String(ch.into()), None))
             }
             "charCodeAt" => {
                 let idx = args
@@ -310,7 +315,7 @@ impl ScriptContext {
                 let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
                 let res = self.str_slice_chars_cached(&s, lo, hi);
                 self.ensure_heap_room(res.len())?;
-                Ok((ScriptValue::String(res), None))
+                Ok((ScriptValue::String(res.into()), None))
             }
             "substr" => {
                 let char_len = self.str_char_len_cached(&s);
@@ -323,7 +328,7 @@ impl ScriptContext {
                 let end = start.saturating_add(count).min(char_len);
                 let res = self.str_slice_chars_cached(&s, start, end);
                 self.ensure_heap_room(res.len())?;
-                Ok((ScriptValue::String(res), None))
+                Ok((ScriptValue::String(res.into()), None))
             }
             "repeat" => {
                 let n = args
@@ -332,7 +337,7 @@ impl ScriptContext {
                     .min(10_000);
                 let res = s.repeat(n);
                 self.ensure_heap_room(res.len())?;
-                Ok((ScriptValue::String(res), None))
+                Ok((ScriptValue::String(res.into()), None))
             }
             "slice" => {
                 let len = self.str_char_len_cached(&s) as isize;
@@ -342,7 +347,7 @@ impl ScriptContext {
                 let end = resolve_slice_index(raw_end, len);
                 let res = self.str_slice_chars_cached(&s, start, end);
                 self.ensure_heap_room(res.len())?;
-                Ok((ScriptValue::String(res), None))
+                Ok((ScriptValue::String(res.into()), None))
             }
             "codePointAt" => {
                 let idx = args.first().map_or(0.0, ScriptValue::to_number);
@@ -360,12 +365,12 @@ impl ScriptContext {
             "trimStart" | "trimLeft" => {
                 let res = s.trim_start_matches(is_script_space).to_string();
                 self.ensure_heap_room(res.len())?;
-                Ok((ScriptValue::String(res), None))
+                Ok((ScriptValue::String(res.into()), None))
             }
             "trimEnd" | "trimRight" => {
                 let res = s.trim_end_matches(is_script_space).to_string();
                 self.ensure_heap_room(res.len())?;
-                Ok((ScriptValue::String(res), None))
+                Ok((ScriptValue::String(res.into()), None))
             }
             "padStart" | "padEnd" => {
                 let target_len = args
@@ -374,14 +379,14 @@ impl ScriptContext {
                     .min(65_536);
                 let cur_len = self.str_char_len_cached(&s);
                 if target_len <= cur_len {
-                    Ok((ScriptValue::String(s), None))
+                    Ok((ScriptValue::String(s.into()), None))
                 } else {
                     let pad_str = args
                         .get(1)
                         .filter(|v| !matches!(v, ScriptValue::Undefined))
                         .map_or_else(|| " ".to_string(), ScriptValue::to_js_string);
                     if pad_str.is_empty() {
-                        Ok((ScriptValue::String(s), None))
+                        Ok((ScriptValue::String(s.into()), None))
                     } else {
                         let needed = target_len - cur_len;
                         let pad: String = pad_str.chars().cycle().take(needed).collect();
@@ -391,7 +396,7 @@ impl ScriptContext {
                             format!("{s}{pad}")
                         };
                         self.ensure_heap_room(res.len())?;
-                        Ok((ScriptValue::String(res), None))
+                        Ok((ScriptValue::String(res.into()), None))
                     }
                 }
             }
@@ -401,7 +406,7 @@ impl ScriptContext {
                     res.push_str(&a.to_js_string());
                 }
                 self.ensure_heap_room(res.len())?;
-                Ok((ScriptValue::String(res), None))
+                Ok((ScriptValue::String(res.into()), None))
             }
             "localeCompare" => {
                 let other = args
@@ -416,7 +421,7 @@ impl ScriptContext {
             }
             "isWellFormed" => Ok((ScriptValue::Bool(true), None)),
             "normalize" | "toString" | "valueOf" | "toWellFormed" => {
-                Ok((ScriptValue::String(s), None))
+                Ok((ScriptValue::String(s.into()), None))
             }
             "at" => {
                 let len = self.str_char_len_cached(&s) as isize;
@@ -426,7 +431,7 @@ impl ScriptContext {
                     Ok((
                         self.str_char_at_cached(&s, resolved as usize)
                             .map_or(ScriptValue::Undefined, |c| {
-                                ScriptValue::String(c.to_string())
+                                ScriptValue::String(c.to_string().into())
                             }),
                         None,
                     ))
@@ -455,18 +460,19 @@ impl ScriptContext {
     ) -> Result<(ScriptValue, Option<ScriptValue>), EvalAbort> {
         match method {
             "toString" => {
-                let radix = args
-                    .first()
-                    .map_or(10u32, |v| (v.to_number() as u32).clamp(2, 36));
+                let radix = match args.first() {
+                    None | Some(ScriptValue::Undefined) => 10,
+                    Some(value) => (value.to_number() as u32).clamp(2, 36),
+                };
                 let s = if radix == 10 {
                     ScriptValue::Number(n).to_js_string()
                 } else if n.is_finite() {
-                    format_int_radix(n.trunc() as i64, radix)
+                    crate::numconv::number_to_radix_string(n, radix)
                 } else {
                     ScriptValue::Number(n).to_js_string()
                 };
                 self.ensure_heap_room(s.len())?;
-                Ok((ScriptValue::String(s), None))
+                Ok((ScriptValue::String(s.into()), None))
             }
             "toFixed" => {
                 let digits = args
@@ -474,7 +480,7 @@ impl ScriptContext {
                     .map_or(0usize, |v| (v.to_number().max(0.0) as usize).min(100));
                 let s = crate::numconv::to_fixed(n, digits);
                 self.ensure_heap_room(s.len())?;
-                Ok((ScriptValue::String(s), None))
+                Ok((ScriptValue::String(s.into()), None))
             }
             "valueOf" => Ok((ScriptValue::Number(n), None)),
             "toPrecision" | "toExponential" => {
@@ -488,7 +494,7 @@ impl ScriptContext {
                     crate::numconv::to_exponential(n, arg)
                 };
                 match out {
-                    Some(text) => Ok((ScriptValue::String(text), None)),
+                    Some(text) => Ok((ScriptValue::String(text.into()), None)),
                     None => Err(EvalAbort::Lumen(record(
                         ErrorTier::Medium,
                         Subsystem::Script,
@@ -502,7 +508,7 @@ impl ScriptContext {
             }
             "toLocaleString" => {
                 let s = ScriptValue::Number(n).to_js_string();
-                Ok((ScriptValue::String(s), None))
+                Ok((ScriptValue::String(s.into()), None))
             }
             _ => Ok((ScriptValue::Undefined, None)),
         }
@@ -515,7 +521,7 @@ impl ScriptContext {
     ) -> Result<(ScriptValue, Option<ScriptValue>), EvalAbort> {
         match method {
             "toString" => Ok((
-                ScriptValue::String(if b { "true" } else { "false" }.to_string()),
+                ScriptValue::String((if b { "true" } else { "false" }.to_string()).into()),
                 None,
             )),
             "valueOf" => Ok((ScriptValue::Bool(b), None)),

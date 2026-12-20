@@ -34,7 +34,7 @@ impl ScriptContext {
             }
             "duration" => ScriptValue::Number(f64::NAN),
             "volume" | "playbackRate" | "defaultPlaybackRate" => ScriptValue::Number(1.0),
-            "currentSrc" => ScriptValue::String(String::new()),
+            "currentSrc" => ScriptValue::String(String::new().into()),
             "src" => ScriptValue::String(doc.get_attribute(id, "src").unwrap_or_default().into()),
             "error" | "srcObject" => ScriptValue::Null,
             _ if METHODS.contains(&name) => ScriptValue::Function(*self.dom_methods.get(name)?),
@@ -52,7 +52,7 @@ impl ScriptContext {
             return Ok(None);
         }
         Ok(Some(match name {
-            "canPlayType" => ScriptValue::String(String::new()),
+            "canPlayType" => ScriptValue::String(String::new().into()),
             "pause" => ScriptValue::Undefined,
             "load" => {
                 if let Some(properties) = self.node_properties.get_mut(&id) {

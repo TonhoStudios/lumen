@@ -30,7 +30,7 @@ impl ScriptContext {
             _ => text,
         };
         self.ensure_heap_room(text.len())?;
-        Ok(ScriptValue::String(text))
+        Ok(ScriptValue::String(text.into()))
     }
 
     /// `encoder.encodeInto(text, view)`: writes whole characters while they fit.

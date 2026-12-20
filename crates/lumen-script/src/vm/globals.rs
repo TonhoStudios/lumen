@@ -33,7 +33,7 @@ pub(super) fn call_global_builtin(
                 .first()
                 .map_or_else(String::new, |value| ctx.coerce_string(value));
             ctx.ensure_heap_room(s.len())?;
-            Ok(Some(ScriptValue::String(s)))
+            Ok(Some(ScriptValue::String(s.into())))
         }
         "Number" => {
             let n = args.first().map_or(0.0, ScriptValue::to_number);
@@ -50,7 +50,7 @@ pub(super) fn call_global_builtin(
                 .unwrap_or_default();
             let encoded = percent_encode_uri(&s, name == "encodeURI");
             ctx.ensure_heap_room(encoded.len())?;
-            Ok(Some(ScriptValue::String(encoded)))
+            Ok(Some(ScriptValue::String(encoded.into())))
         }
         "decodeURI" | "decodeURIComponent" => {
             let s = args
@@ -59,7 +59,7 @@ pub(super) fn call_global_builtin(
                 .unwrap_or_default();
             let decoded = percent_decode_uri(&s, name == "decodeURI");
             ctx.ensure_heap_room(decoded.len())?;
-            Ok(Some(ScriptValue::String(decoded)))
+            Ok(Some(ScriptValue::String(decoded.into())))
         }
         "atob" => {
             let s = args
@@ -70,7 +70,7 @@ pub(super) fn call_global_builtin(
                 decode_base64_bounded(&s, ctx.limits.max_script_heap_bytes).unwrap_or_default();
             let out: String = bytes.into_iter().map(char::from).collect();
             ctx.ensure_heap_room(out.len())?;
-            Ok(Some(ScriptValue::String(out)))
+            Ok(Some(ScriptValue::String(out.into())))
         }
         "btoa" => {
             let s = args
@@ -80,7 +80,7 @@ pub(super) fn call_global_builtin(
             let bytes: Vec<u8> = s.chars().map(|c| (c as u32 & 0xff) as u8).collect();
             let out = encode_base64(&bytes);
             ctx.ensure_heap_room(out.len())?;
-            Ok(Some(ScriptValue::String(out)))
+            Ok(Some(ScriptValue::String(out.into())))
         }
         "scrollTo" | "scroll" | "scrollBy" | "focus" | "blur" | "postMessage" => {
             Ok(Some(ScriptValue::Undefined))
@@ -147,17 +147,20 @@ pub(super) fn current_epoch_ms() -> f64 {
 }
 
 pub(super) fn make_date_object(ms: f64) -> ScriptValue {
-    ScriptValue::Object(vec![
-        (
-            "__lumen_kind".to_string(),
-            ScriptValue::String("date".to_string()),
-        ),
-        // Shared by every reference to the date, so setters are seen by all of them.
-        (
-            "__lumen_epoch_ms".to_string(),
-            ScriptValue::Array(JsArray::from(vec![ScriptValue::Number(ms)])),
-        ),
-    ])
+    ScriptValue::Object(
+        (vec![
+            (
+                "__lumen_kind".to_string(),
+                ScriptValue::String("date".into()),
+            ),
+            // Shared by every reference to the date, so setters are seen by all of them.
+            (
+                "__lumen_epoch_ms".to_string(),
+                ScriptValue::Array(JsArray::from(vec![ScriptValue::Number(ms)])),
+            ),
+        ])
+        .into(),
+    )
 }
 
 /// Whether `dispatchEvent` on this host object reaches the listeners `window` and the live
@@ -171,16 +174,19 @@ pub(super) fn dispatches_at_document_root(pairs: &[(String, ScriptValue)]) -> bo
 }
 
 pub(super) fn make_fn_prototype_object(fn_id: usize) -> ScriptValue {
-    ScriptValue::Object(vec![
-        (
-            "__lumen_kind".to_string(),
-            ScriptValue::String("fn_prototype".to_string()),
-        ),
-        (
-            "__lumen_fn_id".to_string(),
-            ScriptValue::Number(fn_id as f64),
-        ),
-    ])
+    ScriptValue::Object(
+        vec![
+            (
+                "__lumen_kind".to_string(),
+                ScriptValue::String("fn_prototype".into()),
+            ),
+            (
+                "__lumen_fn_id".to_string(),
+                ScriptValue::Number(fn_id as f64),
+            ),
+        ]
+        .into(),
+    )
 }
 
 pub(super) fn make_custom_elements_object(
@@ -188,7 +194,7 @@ pub(super) fn make_custom_elements_object(
 ) -> ScriptValue {
     let mut props = vec![(
         "__lumen_kind".to_string(),
-        ScriptValue::String("custom_elements".to_string()),
+        ScriptValue::String("custom_elements".into()),
     )];
     for name in ["define", "get", "upgrade", "whenDefined"] {
         props.push((
@@ -196,104 +202,111 @@ pub(super) fn make_custom_elements_object(
             ScriptValue::Function(register(HostBuiltin::RegistryMethod(name))),
         ));
     }
-    ScriptValue::Object(props)
+    ScriptValue::Object(props.into())
 }
 
 pub(super) fn make_performance_object() -> ScriptValue {
     let now = current_epoch_ms();
-    ScriptValue::Object(vec![
-        (
-            "__lumen_kind".to_string(),
-            ScriptValue::String("performance".to_string()),
-        ),
-        ("timeOrigin".to_string(), ScriptValue::Number(now)),
-        (
-            "timing".to_string(),
-            ScriptValue::Object(vec![
-                ("navigationStart".to_string(), ScriptValue::Number(now)),
-                (
-                    "domContentLoadedEventEnd".to_string(),
-                    ScriptValue::Number(now),
+    ScriptValue::Object(
+        (vec![
+            (
+                "__lumen_kind".to_string(),
+                ScriptValue::String("performance".into()),
+            ),
+            ("timeOrigin".to_string(), ScriptValue::Number(now)),
+            (
+                "timing".to_string(),
+                ScriptValue::Object(
+                    vec![
+                        ("navigationStart".to_string(), ScriptValue::Number(now)),
+                        (
+                            "domContentLoadedEventEnd".to_string(),
+                            ScriptValue::Number(now),
+                        ),
+                    ]
+                    .into(),
                 ),
-            ]),
-        ),
-    ])
+            ),
+        ])
+        .into(),
+    )
 }
 
 pub(super) fn make_navigator_object() -> ScriptValue {
-    ScriptValue::Object(vec![
-        (
-            "userAgent".to_string(),
-            ScriptValue::String(crate::identity::NAVIGATOR_USER_AGENT.to_string()),
-        ),
-        (
-            "appVersion".to_string(),
-            ScriptValue::String(crate::identity::navigator_app_version().to_string()),
-        ),
-        (
-            "appName".to_string(),
-            ScriptValue::String("Netscape".to_string()),
-        ),
-        (
-            "appCodeName".to_string(),
-            ScriptValue::String("Mozilla".to_string()),
-        ),
-        (
-            "product".to_string(),
-            ScriptValue::String("Gecko".to_string()),
-        ),
-        (
-            "productSub".to_string(),
-            ScriptValue::String("20030107".to_string()),
-        ),
-        (
-            "vendor".to_string(),
-            ScriptValue::String("Google Inc.".to_string()),
-        ),
-        ("vendorSub".to_string(), ScriptValue::String(String::new())),
-        (
-            "language".to_string(),
-            ScriptValue::String("en-US".to_string()),
-        ),
-        (
-            "languages".to_string(),
-            ScriptValue::Array(JsArray::from(vec![ScriptValue::String(
-                "en-US".to_string(),
-            )])),
-        ),
-        (
-            "platform".to_string(),
-            ScriptValue::String(crate::identity::NAVIGATOR_PLATFORM.to_string()),
-        ),
-        ("onLine".to_string(), ScriptValue::Bool(true)),
-        ("cookieEnabled".to_string(), ScriptValue::Bool(true)),
-        ("hardwareConcurrency".to_string(), ScriptValue::Number(4.0)),
-        ("maxTouchPoints".to_string(), ScriptValue::Number(0.0)),
-        ("deviceMemory".to_string(), ScriptValue::Number(8.0)),
-        ("doNotTrack".to_string(), ScriptValue::Null),
-        ("webdriver".to_string(), ScriptValue::Bool(false)),
-        ("pdfViewerEnabled".to_string(), ScriptValue::Bool(false)),
-        (
-            "plugins".to_string(),
-            ScriptValue::Array(JsArray::from(Vec::new())),
-        ),
-        (
-            "mimeTypes".to_string(),
-            ScriptValue::Array(JsArray::from(Vec::new())),
-        ),
-        (
-            "connection".to_string(),
-            ScriptValue::Object(vec![
-                (
-                    "effectiveType".to_string(),
-                    ScriptValue::String("4g".to_string()),
+    ScriptValue::Object(
+        (vec![
+            (
+                "userAgent".to_string(),
+                ScriptValue::String(crate::identity::NAVIGATOR_USER_AGENT.to_string().into()),
+            ),
+            (
+                "appVersion".to_string(),
+                ScriptValue::String(crate::identity::navigator_app_version().to_string().into()),
+            ),
+            (
+                "appName".to_string(),
+                ScriptValue::String("Netscape".into()),
+            ),
+            (
+                "appCodeName".to_string(),
+                ScriptValue::String("Mozilla".into()),
+            ),
+            ("product".to_string(), ScriptValue::String("Gecko".into())),
+            (
+                "productSub".to_string(),
+                ScriptValue::String("20030107".into()),
+            ),
+            (
+                "vendor".to_string(),
+                ScriptValue::String("Google Inc.".into()),
+            ),
+            (
+                "vendorSub".to_string(),
+                ScriptValue::String(String::new().into()),
+            ),
+            ("language".to_string(), ScriptValue::String("en-US".into())),
+            (
+                "languages".to_string(),
+                ScriptValue::Array(JsArray::from(vec![ScriptValue::String("en-US".into())])),
+            ),
+            (
+                "platform".to_string(),
+                ScriptValue::String(crate::identity::NAVIGATOR_PLATFORM.to_string().into()),
+            ),
+            ("onLine".to_string(), ScriptValue::Bool(true)),
+            ("cookieEnabled".to_string(), ScriptValue::Bool(true)),
+            ("hardwareConcurrency".to_string(), ScriptValue::Number(4.0)),
+            ("maxTouchPoints".to_string(), ScriptValue::Number(0.0)),
+            ("deviceMemory".to_string(), ScriptValue::Number(8.0)),
+            ("doNotTrack".to_string(), ScriptValue::Null),
+            ("webdriver".to_string(), ScriptValue::Bool(false)),
+            ("pdfViewerEnabled".to_string(), ScriptValue::Bool(false)),
+            (
+                "plugins".to_string(),
+                ScriptValue::Array(JsArray::from(Vec::new())),
+            ),
+            (
+                "mimeTypes".to_string(),
+                ScriptValue::Array(JsArray::from(Vec::new())),
+            ),
+            (
+                "connection".to_string(),
+                ScriptValue::Object(
+                    vec![
+                        (
+                            "effectiveType".to_string(),
+                            ScriptValue::String("4g".into()),
+                        ),
+                        ("downlink".to_string(), ScriptValue::Number(10.0)),
+                        ("rtt".to_string(), ScriptValue::Number(50.0)),
+                        ("saveData".to_string(), ScriptValue::Bool(false)),
+                    ]
+                    .into(),
                 ),
-                ("downlink".to_string(), ScriptValue::Number(10.0)),
-                ("rtt".to_string(), ScriptValue::Number(50.0)),
-                ("saveData".to_string(), ScriptValue::Bool(false)),
-            ]),
-        ),
-    ])
+            ),
+        ])
+        .into(),
+    )
 }
 
 /// The script exception a Lumen error becomes inside `try`, or `None` when it must stop the

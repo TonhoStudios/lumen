@@ -32,6 +32,80 @@ fn shortest_digits(n: f64) -> (String, i32) {
     (digits.to_string(), exp + 1)
 }
 
+/// `Number::toString(radix)` for a radix other than 10: the integer part, then fraction
+/// digits until they no longer tell the value apart from its neighbouring doubles, rounded as
+/// engines do (`(0.5).toString(36)` is `"0.i"`, `Math.random().toString(36)` a random tail).
+pub(crate) fn number_to_radix_string(value: f64, radix: u32) -> String {
+    const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    if !value.is_finite() || value == 0.0 || !(2..=36).contains(&radix) {
+        return number_to_string(value);
+    }
+    let negative = value < 0.0;
+    let value = value.abs();
+    let base = f64::from(radix);
+    // Half the distance to the next double: digits finer than this carry no information.
+    let next = f64::from_bits(value.to_bits() + 1);
+    let mut delta = (0.5 * (next - value)).max(f64::from_bits(1));
+    let mut integer = value.floor();
+    let mut fraction = value - integer;
+    let mut fraction_digits: Vec<u8> = Vec::new();
+    if fraction >= delta {
+        loop {
+            fraction *= base;
+            delta *= base;
+            let digit = fraction as u32;
+            fraction_digits.push(DIGITS[digit as usize]);
+            fraction -= f64::from(digit);
+            if (fraction > 0.5 || (fraction == 0.5 && digit & 1 == 1)) && fraction + delta > 1.0 {
+                // Round up, carrying into the integer part when every digit overflows.
+                loop {
+                    let Some(last) = fraction_digits.pop() else {
+                        integer += 1.0;
+                        break;
+                    };
+                    let digit = if last > b'9' {
+                        u32::from(last - b'a') + 10
+                    } else {
+                        u32::from(last - b'0')
+                    };
+                    if digit + 1 < radix {
+                        fraction_digits.push(DIGITS[(digit + 1) as usize]);
+                        break;
+                    }
+                }
+                break;
+            }
+            if fraction < delta {
+                break;
+            }
+        }
+    }
+    let mut integer_digits: Vec<u8> = Vec::new();
+    // Beyond 2^53 the low digits are not represented: write them as zeros.
+    while integer / base >= 9_007_199_254_740_992.0 {
+        integer /= base;
+        integer_digits.push(b'0');
+    }
+    loop {
+        let remainder = integer % base;
+        integer_digits.push(DIGITS[remainder as usize]);
+        integer = (integer - remainder) / base;
+        if integer <= 0.0 {
+            break;
+        }
+    }
+    let mut out = String::with_capacity(integer_digits.len() + fraction_digits.len() + 2);
+    if negative {
+        out.push('-');
+    }
+    out.extend(integer_digits.iter().rev().map(|&b| char::from(b)));
+    if !fraction_digits.is_empty() {
+        out.push('.');
+        out.extend(fraction_digits.iter().map(|&b| char::from(b)));
+    }
+    out
+}
+
 /// `Number::toString(n)` in radix 10.
 pub(crate) fn number_to_string(n: f64) -> String {
     if n.is_nan() {
@@ -43,25 +117,55 @@ pub(crate) fn number_to_string(n: f64) -> String {
     if n.is_infinite() {
         return if n > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
     }
-    let sign = if n < 0.0 { "-" } else { "" };
-    let (digits, e) = shortest_digits(n);
+    // Integers a double holds exactly print as themselves: the common case (array indexes,
+    // counters, ids) needs neither the shortest-digits search nor a second buffer.
+    const EXACT: f64 = 9_007_199_254_740_992.0;
+    if n.fract() == 0.0 && n.abs() < EXACT {
+        return (n as i64).to_string();
+    }
+    let formatted = format!("{:e}", n.abs());
+    let (mantissa, exp) = formatted.split_once('e').unwrap_or((&formatted, "0"));
+    let e = exp.parse::<i32>().unwrap_or(0) + 1;
+    let mut digit_buf = [0u8; 32];
+    let mut len = 0;
+    for &b in mantissa.as_bytes() {
+        if b.is_ascii_digit() && len < digit_buf.len() {
+            digit_buf[len] = b;
+            len += 1;
+        }
+    }
+    while len > 1 && digit_buf[len - 1] == b'0' {
+        len -= 1;
+    }
+    let digits = std::str::from_utf8(&digit_buf[..len.max(1)]).unwrap_or("0");
     let k = digits.len() as i32;
-    let body = if k <= e && e <= 21 {
-        format!("{digits}{}", "0".repeat((e - k) as usize))
+    let mut out = String::with_capacity(k as usize + 26);
+    if n < 0.0 {
+        out.push('-');
+    }
+    if k <= e && e <= 21 {
+        out.push_str(digits);
+        out.extend(std::iter::repeat_n('0', (e - k) as usize));
     } else if 0 < e && e <= 21 {
-        format!("{}.{}", &digits[..e as usize], &digits[e as usize..])
+        out.push_str(&digits[..e as usize]);
+        out.push('.');
+        out.push_str(&digits[e as usize..]);
     } else if -6 < e && e <= 0 {
-        format!("0.{}{digits}", "0".repeat((-e) as usize))
+        out.push_str("0.");
+        out.extend(std::iter::repeat_n('0', (-e) as usize));
+        out.push_str(digits);
     } else {
         let exp = e - 1;
-        let exp_sign = if exp < 0 { '-' } else { '+' };
-        if k == 1 {
-            format!("{digits}e{exp_sign}{}", exp.abs())
-        } else {
-            format!("{}.{}e{exp_sign}{}", &digits[..1], &digits[1..], exp.abs())
+        out.push_str(&digits[..1]);
+        if k > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
         }
-    };
-    format!("{sign}{body}")
+        out.push('e');
+        out.push(if exp < 0 { '-' } else { '+' });
+        out.push_str(&exp.abs().to_string());
+    }
+    out
 }
 
 /// `ToNumber` applied to a string (`Number("0x10")`, `+" 12 "`).
@@ -383,6 +487,39 @@ pub(crate) fn to_exponential(n: f64, fraction: Option<f64>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn radix_strings_keep_fraction_digits() {
+        // The strings engines give for these values.
+        let cases: &[(f64, u32, &str)] = &[
+            (0.5, 36, "0.i"),
+            (255.0, 16, "ff"),
+            (-255.5, 16, "-ff.8"),
+            (
+                0.1,
+                2,
+                "0.0001100110011001100110011001100110011001100110011001101",
+            ),
+            (1e21, 36, "5v1j4f4ds7c000"),
+            (123.456, 36, "3f.gez4w97ry"),
+            (0.000001, 7, "0.00000005523220033662416625"),
+            (
+                1_152_921_504_606_846_976.0,
+                2,
+                "1000000000000000000000000000000000000000000000000000000000000",
+            ),
+            (-0.0, 16, "0"),
+            (0.9999999999999999, 36, "0.zzzzzzzzzza"),
+            (std::f64::consts::PI, 3, "10.010211012222010211002111110222"),
+        ];
+        for &(value, radix, expected) in cases {
+            assert_eq!(
+                super::number_to_radix_string(value, radix),
+                expected,
+                "{value} in radix {radix}"
+            );
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -396,6 +533,13 @@ mod tests {
             (1e21, "1e+21"),
             (1e20, "100000000000000000000"),
             (123_456_789_012.0, "123456789012"),
+            (-42.0, "-42"),
+            (9_007_199_254_740_991.0, "9007199254740991"),
+            (9_007_199_254_740_992.0, "9007199254740992"),
+            (-9_007_199_254_740_994.0, "-9007199254740994"),
+            (123_456_789_012_345_680_000.0, "123456789012345680000"),
+            (1.2e21, "1.2e+21"),
+            (-1.5e-9, "-1.5e-9"),
             (1e-7, "1e-7"),
             (1.5e-7, "1.5e-7"),
             (0.000_001, "0.000001"),

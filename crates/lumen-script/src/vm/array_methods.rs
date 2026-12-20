@@ -245,7 +245,7 @@ impl ScriptContext {
                 };
                 let joined = self.array_text(doc, &array, &sep, fuel, call_depth, event_state)?;
                 self.ensure_heap_room(joined.len())?;
-                Ok((ScriptValue::String(joined), None))
+                Ok((ScriptValue::String(joined.into()), None))
             }
             "at" => {
                 let items = array.items();

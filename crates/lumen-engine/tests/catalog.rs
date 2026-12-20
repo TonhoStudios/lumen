@@ -27,7 +27,7 @@ fn status(session: &mut NavigatorSession) -> String {
         .eval_script("document.getElementById('status').textContent")
         .unwrap()
     {
-        ScriptValue::String(value) => value,
+        ScriptValue::String(value) => value.to_string(),
         other => panic!("unexpected status {other:?}"),
     }
 }

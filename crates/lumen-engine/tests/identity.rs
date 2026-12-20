@@ -13,7 +13,7 @@ use lumen_script::ScriptValue;
 
 fn text(session: &mut NavigatorSession, expression: &str) -> String {
     match session.eval_script(expression).unwrap() {
-        ScriptValue::String(value) => value,
+        ScriptValue::String(value) => value.to_string(),
         other => panic!("{expression} gave {other:?}"),
     }
 }

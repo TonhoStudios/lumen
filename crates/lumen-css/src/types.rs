@@ -656,11 +656,16 @@ pub struct ComputedStyle {
     pub max_height: Dimension,
     pub margin: AutoEdges,
     pub padding: Edges,
+    /// Padding given as percentages of the containing block's width, added to `padding`
+    /// (`calc(1rem + 5%)` has both parts).
+    pub padding_percent: Edges,
     pub border_width: Edges,
     /// Border colors in CSS side order: top, right, bottom, left.
     pub border_colors: [ColorRgba; 4],
     pub outline: Outline,
     pub border_radius: CornerRadii,
+    /// Corner radii given as percentages of the border box, added to `border_radius`.
+    pub border_radius_percent: CornerRadii,
     pub background_color: ColorRgba,
     pub background_gradient: Option<LinearGradient>,
     /// Single URL alpha mask for the solid background.
@@ -780,10 +785,12 @@ impl Default for ComputedStyle {
             max_height: Dimension::Auto,
             margin: AutoEdges::default(),
             padding: Edges::default(),
+            padding_percent: Edges::default(),
             border_width: Edges::default(),
             border_colors: [ColorRgba::BLACK; 4],
             outline: Outline::default(),
             border_radius: CornerRadii::default(),
+            border_radius_percent: CornerRadii::default(),
             background_color: ColorRgba::TRANSPARENT,
             background_gradient: None,
             mask_image: None,

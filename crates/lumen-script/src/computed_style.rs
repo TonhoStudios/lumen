@@ -89,7 +89,13 @@ impl ComputedStyles {
         let detached;
         let style = match self
             .cached
-            .get_or_insert_with(|| ElementStyles::new(&self.sheets, doc.limits()))
+            .get_or_insert_with(|| {
+                ElementStyles::new(
+                    &self.sheets,
+                    MediaContext::new(viewport.0, viewport.1),
+                    doc.limits(),
+                )
+            })
             .style(doc, &self.sheets, node, doc.limits())?
         {
             Some(style) => style,
@@ -130,7 +136,7 @@ impl ComputedStyles {
         let mut properties = vec![
             (
                 "__lumen_kind".to_owned(),
-                ScriptValue::String("computed_style".to_owned()),
+                ScriptValue::String("computed_style".into()),
             ),
             crate::dom_api::new_identity(),
         ];
@@ -425,13 +431,13 @@ impl ComputedStyles {
                 .to_string(),
             ),
         ] {
-            properties.push((name.to_owned(), ScriptValue::String(value)));
+            properties.push((name.to_owned(), ScriptValue::String(value.into())));
         }
         properties.extend(
             style
                 .custom_properties
                 .iter()
-                .map(|(name, value)| (name.clone(), ScriptValue::String(value.clone()))),
+                .map(|(name, value)| (name.clone(), ScriptValue::String(value.clone().into()))),
         );
         Ok(properties)
     }

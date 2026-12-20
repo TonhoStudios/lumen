@@ -83,10 +83,16 @@ impl ScriptContext {
         vec![
             (
                 "__lumen_kind".to_string(),
-                ScriptValue::String("regexp".to_string()),
+                ScriptValue::String("regexp".into()),
             ),
-            (SOURCE.to_string(), ScriptValue::String(source.to_string())),
-            (FLAGS.to_string(), ScriptValue::String(flags.to_string())),
+            (
+                SOURCE.to_string(),
+                ScriptValue::String(source.to_string().into()),
+            ),
+            (
+                FLAGS.to_string(),
+                ScriptValue::String(flags.to_string().into()),
+            ),
             (LAST_INDEX.to_string(), ScriptValue::Number(0.0)),
             (
                 "__lumen_proto_fn_id".to_string(),
@@ -131,7 +137,7 @@ impl ScriptContext {
         flags: &str,
     ) -> Result<ScriptValue, LumenError> {
         self.check_regexp(source, flags)?;
-        Ok(ScriptValue::Object(self.regexp_pairs(source, flags)))
+        Ok(ScriptValue::Object(self.regexp_pairs(source, flags).into()))
     }
 
     /// The pattern and flags of a regular expression; `None` for any other value.
@@ -141,9 +147,9 @@ impl ScriptContext {
             .filter(|pairs| host_object_tag(pairs) == Some("regexp"))?;
         let text = |name| match field(pairs, name) {
             Some(ScriptValue::String(text)) => text.clone(),
-            _ => String::new(),
+            _ => String::new().into(),
         };
-        Some((text(SOURCE), text(FLAGS)))
+        Some((text(SOURCE).to_string(), text(FLAGS).to_string()))
     }
 
     pub(super) fn is_regexp(&self, value: &ScriptValue) -> bool {
@@ -185,8 +191,8 @@ impl ScriptContext {
         let (source, flags) = self.regexp_parts(value)?;
         Some(match flag {
             Some(letter) => ScriptValue::Bool(flags.contains(letter)),
-            None if prop == "source" => ScriptValue::String(escape_source(&source)),
-            None => ScriptValue::String(sorted(&flags)),
+            None if prop == "source" => ScriptValue::String(escape_source(&source).into()),
+            None => ScriptValue::String(sorted(&flags).into()),
         })
     }
 
@@ -205,7 +211,7 @@ impl ScriptContext {
     fn set_regexp_last_index(&mut self, regexp: &mut ScriptValue, index: usize) {
         let pairs = match regexp {
             ScriptValue::ObjectRef(id) => self.plain_objects.get_mut(*id),
-            ScriptValue::Object(pairs) => Some(pairs),
+            ScriptValue::Object(pairs) => Some(&mut **pairs),
             _ => None,
         };
         let Some(pairs) = pairs else { return };
@@ -283,7 +289,7 @@ impl ScriptContext {
         // The result is temporary: it is charged to the heap when a script stores it.
         let array: JsArray = groups.iter().map(text).collect();
         array.set_named_property("index", ScriptValue::Number(start as f64));
-        array.set_named_property("input", ScriptValue::String(input.to_string()));
+        array.set_named_property("input", ScriptValue::String(input.to_string().into()));
         array.set_named_property("groups", named);
         Ok(ScriptValue::Array(array))
     }
@@ -356,7 +362,7 @@ impl ScriptContext {
         let result = self.call_fn_with_this(
             doc,
             id,
-            vec![ScriptValue::String(input.to_string())],
+            vec![ScriptValue::String(input.to_string().into())],
             Some(regexp.clone()),
             fuel,
             depth,
@@ -431,7 +437,7 @@ impl ScriptContext {
         if !self.is_regexp(&regexp) {
             // `RegExp.prototype` itself, or any object with its own `exec`.
             if method == "toString" {
-                return Ok((ScriptValue::String("/(?:)/".to_string()), None));
+                return Ok((ScriptValue::String("/(?:)/".into()), None));
             }
             let generic = (method == "@@split" && regexp.is_object())
                 .then(|| self.function_property(self.host_fns.regexp, "__lib_split"))
@@ -462,7 +468,7 @@ impl ScriptContext {
         }
         if method == "toString" {
             let text = self.regexp_text(&regexp).unwrap_or_default();
-            return Ok((ScriptValue::String(text), None));
+            return Ok((ScriptValue::String(text.into()), None));
         }
         if method == "compile" {
             let (source, flags) = self.regexp_arguments(&args);
@@ -506,15 +512,18 @@ impl ScriptContext {
             }
             "@@replace" => {
                 let replacement = args.get(1).cloned().unwrap_or(ScriptValue::Undefined);
-                ScriptValue::String(self.regexp_replace(
-                    doc,
-                    &mut regexp,
-                    &input,
-                    replacement,
-                    fuel,
-                    depth,
-                    event,
-                )?)
+                ScriptValue::String(
+                    (self.regexp_replace(
+                        doc,
+                        &mut regexp,
+                        &input,
+                        replacement,
+                        fuel,
+                        depth,
+                        event,
+                    )?)
+                    .into(),
+                )
             }
             _ => self.regexp_split(&regexp, &input, args.get(1))?,
         };
@@ -553,7 +562,7 @@ impl ScriptContext {
         let texts: Vec<ScriptValue> = self
             .regexp_results(doc, regexp, input, fuel, depth, event)?
             .into_iter()
-            .map(|found| ScriptValue::String(found.text))
+            .map(|found| ScriptValue::String(found.text.into()))
             .collect();
         if texts.is_empty() {
             return Ok(ScriptValue::Null);
@@ -624,7 +633,7 @@ impl ScriptContext {
         let mut parts: Vec<ScriptValue> = regex_split(&source, &flags, input, DEFAULT_REGEX_STEPS)
             .map_err(|error| self.regex_error(&source, &flags, input, error))?
             .into_iter()
-            .map(|part| part.map_or(ScriptValue::Undefined, ScriptValue::String))
+            .map(|part| part.map_or(ScriptValue::Undefined, |s| ScriptValue::String(s.into())))
             .collect();
         parts.truncate(split_limit(limit));
         self.charge_array_bytes(&parts)?;

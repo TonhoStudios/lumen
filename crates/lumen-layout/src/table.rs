@@ -5,7 +5,7 @@
 //! `colspan` distribution, uniform column sizing, row height synchronization, and
 //! shrink-to-fit / explicit width resolution.
 
-use lumen_css::{ComputedStyle, Dimension, Display};
+use lumen_css::{ComputedStyle, Dimension, Display, Edges};
 use lumen_dom::{NodeId, NodeKind};
 
 use crate::block::{
@@ -286,7 +286,7 @@ fn compute_column_intrinsic_bounds(
             let intr = measure_node_intrinsic_widths(ctx, cell.node_id, budget);
             let explicit_w = match st.width {
                 Dimension::Px(px) => {
-                    let padding = resolve_padding(st);
+                    let padding = resolve_padding(st, None);
                     let border = resolve_border_widths(st);
                     let h_pb = padding.left + padding.right + border.left + border.right;
                     let cw = dimension_to_content(px, h_pb, st.box_sizing);
@@ -301,7 +301,7 @@ fn compute_column_intrinsic_bounds(
                 }
                 width @ (Dimension::Percent(_) | Dimension::Calc { .. }) => {
                     table_content_w_for_percent.map(|tw| {
-                        let padding = resolve_padding(st);
+                        let padding = resolve_padding(st, None);
                         let border = resolve_border_widths(st);
                         let h_pb = padding.left + padding.right + border.left + border.right;
                         let raw = resolve_dimension(width, Some(tw)).unwrap_or(0.0);
@@ -382,7 +382,7 @@ pub(crate) fn measure_table_intrinsic_widths(
     style: &ComputedStyle,
     budget: &mut BudgetTracker,
 ) -> IntrinsicWidths {
-    let padding = resolve_padding(style);
+    let padding = resolve_padding(style, None);
     let border = resolve_border_widths(style);
     let h_pb = padding.left + padding.right + border.left + border.right;
 
@@ -470,10 +470,12 @@ pub(crate) fn resolve_table_width_and_h_margins(
 }
 
 /// Measures content-box height of a `Display::Table` at `content_w`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn measure_table_content_height(
     ctx: &LayoutReadCtx<'_>,
     node_id: NodeId,
     style: &ComputedStyle,
+    padding: Edges,
     content_w: f32,
     definite_content_h: Option<f32>,
     containing_h: Option<f32>,
@@ -483,6 +485,7 @@ pub(crate) fn measure_table_content_height(
         ctx,
         node_id,
         style,
+        padding,
         content_w,
         definite_content_h,
         containing_h,
@@ -498,6 +501,7 @@ pub(crate) fn layout_table_container(
     ctx: &LayoutReadCtx<'_>,
     node_id: NodeId,
     style: &ComputedStyle,
+    padding: Edges,
     is_html: bool,
     is_body: bool,
     border_x: f32,
@@ -510,7 +514,6 @@ pub(crate) fn layout_table_container(
     queues: &mut LayoutQueues,
     budget: &mut BudgetTracker,
 ) -> Option<(usize, f32, f32)> {
-    let padding = resolve_padding(style);
     let border = resolve_border_widths(style);
     let content_x = border_x + border.left + padding.left;
     let content_y = border_y + border.top + padding.top;
@@ -519,6 +522,7 @@ pub(crate) fn layout_table_container(
         ctx,
         node_id,
         style,
+        padding,
         content_w,
         definite_content_h,
         containing_h,
@@ -556,7 +560,7 @@ pub(crate) fn layout_table_container(
 
         let row_box_opt = if let Some(row_node_id) = row.node_id {
             let row_style = ctx.style_of(row_node_id);
-            let row_pad = resolve_padding(row_style);
+            let row_pad = resolve_padding(row_style, Some(content_w));
             let row_brd = resolve_border_widths(row_style);
             let row_cw =
                 (content_w - row_pad.left - row_pad.right - row_brd.left - row_brd.right).max(0.0);
@@ -640,6 +644,7 @@ pub(crate) fn layout_table_container(
         let oof_style = ctx.style_of(oof_id);
         let entry = DeferredPositioned {
             node_id: oof_id,
+            pseudo: None,
             static_x: content_x,
             static_y: content_y,
         };
@@ -660,6 +665,7 @@ pub(crate) fn layout_table_commit(
     ctx: &LayoutReadCtx<'_>,
     node_id: NodeId,
     style: &ComputedStyle,
+    padding: Edges,
     is_html: bool,
     is_body: bool,
     border_x: f32,
@@ -676,6 +682,7 @@ pub(crate) fn layout_table_commit(
         ctx,
         node_id,
         style,
+        padding,
         is_html,
         is_body,
         border_x,
@@ -691,16 +698,17 @@ pub(crate) fn layout_table_commit(
     .map(|(box_idx, _, _)| box_idx)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn solve_table_layout(
     ctx: &LayoutReadCtx<'_>,
     node_id: NodeId,
     style: &ComputedStyle,
+    padding: Edges,
     content_w: f32,
     definite_content_h: Option<f32>,
     containing_h: Option<f32>,
     budget: &mut BudgetTracker,
 ) -> TableSolution {
-    let padding = resolve_padding(style);
     let border = resolve_border_widths(style);
     let v_pb = padding.top + padding.bottom + border.top + border.bottom;
 
@@ -747,8 +755,14 @@ fn solve_table_layout(
                 continue;
             }
             let cell_w: f32 = col_widths[cell.col_start..c_end].iter().sum();
-            let cell_h =
-                measure_node_border_height_at_border_width(ctx, cell.node_id, cell_w, None, budget);
+            let cell_h = measure_node_border_height_at_border_width(
+                ctx,
+                cell.node_id,
+                cell_w,
+                None,
+                None,
+                budget,
+            );
             row_h = row_h.max(cell_h);
         }
         row_heights.push(row_h);

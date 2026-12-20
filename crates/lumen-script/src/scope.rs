@@ -1,14 +1,21 @@
 //! Live lexical environments shared by function declarations and their closures.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use lumen_error::{record, ErrorTier, Subsystem};
 
+use crate::fast_hash::FastHashState;
 use crate::ScriptValue;
 
-type Bindings = HashMap<String, ScriptValue>;
+/// The variables of one environment, by name.
+pub(crate) type Bindings = HashMap<crate::JsStr, ScriptValue, FastHashState>;
+
+/// An empty set of bindings with room for `capacity` names.
+pub(crate) fn bindings_with_capacity(capacity: usize) -> Bindings {
+    Bindings::with_capacity_and_hasher(capacity, FastHashState)
+}
 
 /// Heap bytes returned by environments that no frame or closure can reach any more. The
 /// owning `ScriptContext` drains it so its heap budget follows the bindings that are still
@@ -19,6 +26,9 @@ pub(crate) type HeapReleaseSink = Arc<AtomicUsize>;
 struct Environment {
     bindings: Mutex<Bindings>,
     live_links: Mutex<HashMap<String, (Scope, String)>>,
+    /// Whether `live_links` holds anything; most environments never link, and reading this
+    /// spares looking up a missing name twice.
+    has_live_links: AtomicBool,
     /// Heap bytes charged for the bindings stored here.
     charged: AtomicUsize,
     /// Where `charged` goes back when the environment is dropped; set on the first charge.
@@ -59,6 +69,7 @@ impl Scope {
             env: Arc::new(Environment {
                 bindings: Mutex::new(bindings),
                 live_links: Mutex::new(HashMap::new()),
+                has_live_links: AtomicBool::new(false),
                 charged: AtomicUsize::new(0),
                 sink: OnceLock::new(),
             }),
@@ -108,6 +119,9 @@ impl Scope {
 
     /// Calls `visit` with every live-linked module scope referenced by this environment.
     pub(crate) fn for_each_live_link(&self, mut visit: impl FnMut(&Scope)) {
+        if !self.env.has_live_links.load(Ordering::Acquire) {
+            return;
+        }
         for (target_scope, _) in self.live_links().values() {
             visit(target_scope);
         }
@@ -127,6 +141,9 @@ impl Scope {
         if let Some(val) = self.bindings().get(name).cloned() {
             return Some(val);
         }
+        if !self.env.has_live_links.load(Ordering::Acquire) {
+            return None;
+        }
         let link = self.live_links().get(name).cloned();
         if let Some((target_scope, target_name)) = link {
             return target_scope.get_direct(&target_name);
@@ -145,17 +162,19 @@ impl Scope {
 
     pub(crate) fn insert_live_link(&self, local: String, target_scope: Scope, target_name: String) {
         self.live_links().insert(local, (target_scope, target_name));
+        self.env.has_live_links.store(true, Ordering::Release);
     }
 
     /// Stores `value` under `name` and returns the value it replaced, if any.
-    pub(crate) fn insert(&self, name: String, value: ScriptValue) -> Option<ScriptValue> {
+    pub(crate) fn insert(&self, name: crate::JsStr, value: ScriptValue) -> Option<ScriptValue> {
         self.bindings().insert(name, value)
     }
 
-    pub(crate) fn declare_undefined(&self, name: &str) {
-        self.bindings()
-            .entry(name.to_owned())
-            .or_insert(ScriptValue::Undefined);
+    pub(crate) fn declare_undefined(&self, name: &crate::JsStr) {
+        let mut bindings = self.bindings();
+        if !bindings.contains_key(name.as_str()) {
+            bindings.insert(name.clone(), ScriptValue::Undefined);
+        }
     }
 
     /// Replaces an existing binding and returns its previous value; gives `value` back when

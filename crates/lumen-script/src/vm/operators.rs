@@ -87,7 +87,7 @@ impl ScriptContext {
                     let r = self.coerce_string(&right);
                     self.ensure_heap_room(combined.len().saturating_add(r.len()))?;
                     combined.push_str(&r);
-                    Ok(ScriptValue::String(combined))
+                    Ok(ScriptValue::String(combined.into()))
                 } else {
                     Ok(ScriptValue::Number(left.to_number() + right.to_number()))
                 }
@@ -382,25 +382,6 @@ pub(super) fn js_to_u32(val: &ScriptValue) -> u32 {
 
 pub(super) fn js_to_i32(val: &ScriptValue) -> i32 {
     js_to_u32(val) as i32
-}
-
-pub(super) fn format_int_radix(n: i64, radix: u32) -> String {
-    const DIGITS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
-    if n == 0 {
-        return "0".to_string();
-    }
-    let neg = n < 0;
-    let mut mag = n.unsigned_abs();
-    let base = u64::from(radix);
-    let mut buf = Vec::new();
-    while mag > 0 {
-        buf.push(DIGITS[(mag % base) as usize] as char);
-        mag /= base;
-    }
-    if neg {
-        buf.push('-');
-    }
-    buf.into_iter().rev().collect()
 }
 
 pub(super) fn array_has_key(items: &[ScriptValue], key: &str) -> bool {

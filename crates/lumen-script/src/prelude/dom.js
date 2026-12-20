@@ -125,9 +125,20 @@
   });
   each("naturalWidth:width naturalHeight:height", function (entry) {
     var at = entry.split(":");
-    accessor(HTMLImageElement, at[0], function () { return this.complete && this.currentSrc ? this[at[1]] : 0; });
+    accessor(HTMLImageElement, at[0], function () {
+      var outcome = imageOutcome(this);
+      if (outcome) return outcome.ok ? outcome[at[1]] : 0;
+      return this.complete && this.currentSrc ? this[at[1]] : 0;
+    });
   });
-  accessor(HTMLImageElement, "complete", function () { return !this.getAttribute("src") || document.readyState !== "loading"; });
+  // What the host found when it fetched the image's current source, if it has looked yet.
+  function imageOutcome(image) {
+    var outcome = image.__lumen_image;
+    return outcome && outcome.src === (image.getAttribute("src") || "").trim() ? outcome : null;
+  }
+  accessor(HTMLImageElement, "complete", function () {
+    return !this.getAttribute("src") || imageOutcome(this) !== null || document.readyState !== "loading";
+  });
   accessor(HTMLImageElement, "currentSrc", function () { return this.getAttribute("src") ? this.src : ""; });
   accessor(HTMLImageElement, "x", function () { return this.getBoundingClientRect().left; });
   accessor(HTMLImageElement, "y", function () { return this.getBoundingClientRect().top; });

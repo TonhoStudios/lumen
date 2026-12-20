@@ -41,7 +41,7 @@ fn text(session: &mut NavigatorSession, id: &str) -> String {
         .eval_script(&format!("document.getElementById('{id}').textContent"))
         .unwrap()
     {
-        ScriptValue::String(s) => s,
+        ScriptValue::String(s) => s.to_string(),
         value => panic!("expected text, got {value:?}"),
     }
 }

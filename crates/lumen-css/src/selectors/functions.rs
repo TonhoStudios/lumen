@@ -113,6 +113,21 @@ impl Functions<'_> {
                 };
                 compound.slotted = Some(list);
             }
+            ("part", Some(inner)) => {
+                let names: Vec<String> =
+                    inner.split_ascii_whitespace().map(str::to_owned).collect();
+                let valid = |name: &String| {
+                    name.chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_') || !c.is_ascii())
+                };
+                if names.is_empty() || !names.iter().all(valid) {
+                    return Ok(false);
+                }
+                if compound.part.is_some() || compound.pseudo_element.is_some() {
+                    compound.unmatchable = true;
+                }
+                compound.part = Some(names);
+            }
             _ if name.starts_with("-webkit-") || UNDRAWN.contains(&name) => {
                 compound.unmatchable = true;
             }

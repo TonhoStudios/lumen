@@ -357,7 +357,7 @@ impl ScriptContext {
             sig.aborted = true;
             sig.reason = match reason {
                 Some(r) if !matches!(r, ScriptValue::Undefined) => r,
-                _ => ScriptValue::String("AbortError: The operation was aborted".to_string()),
+                _ => ScriptValue::String("AbortError: The operation was aborted".into()),
             };
             sig.listeners.clone()
         };
@@ -365,11 +365,14 @@ impl ScriptContext {
         let signal_obj = make_abort_signal_object(sig_id);
         for fn_id in listeners {
             self.step_fuel(fuel)?;
-            let ev_obj = ScriptValue::Object(vec![
-                ("type".to_string(), ScriptValue::String("abort".to_string())),
-                ("target".to_string(), signal_obj.clone()),
-                ("currentTarget".to_string(), signal_obj.clone()),
-            ]);
+            let ev_obj = ScriptValue::Object(
+                vec![
+                    ("type".to_string(), ScriptValue::String("abort".into())),
+                    ("target".to_string(), signal_obj.clone()),
+                    ("currentTarget".to_string(), signal_obj.clone()),
+                ]
+                .into(),
+            );
             let _ = self.call_user_fn(
                 doc,
                 fn_id,

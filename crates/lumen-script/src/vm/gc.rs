@@ -508,6 +508,8 @@ impl ScriptContext {
             gc: _,
             string_cache: _,
             step_budget: _,
+            profiler: _,
+            spare_scope_stacks: _,
         } = self;
 
         marker.node(doc.root());
@@ -873,10 +875,10 @@ impl ScriptContext {
                 ..
             }) => {
                 marker.add(
-                    64 + node.params.iter().map(String::len).sum::<usize>()
+                    64 + node.params.iter().map(|p| p.len()).sum::<usize>()
                         + captured.len() * std::mem::size_of::<Scope>(),
                 );
-                for scope in captured {
+                for scope in captured.iter() {
                     marker.env(scope);
                 }
                 if let Some(parent) = super_class {

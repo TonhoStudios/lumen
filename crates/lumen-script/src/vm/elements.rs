@@ -167,12 +167,14 @@ impl ScriptContext {
             let Some(id) = self.find_class_method(class, "attributeChangedCallback") else {
                 continue;
             };
-            let text = |value: Option<String>| value.map_or(ScriptValue::Null, ScriptValue::String);
+            let text = |value: Option<String>| {
+                value.map_or(ScriptValue::Null, |s| ScriptValue::String(s.into()))
+            };
             let result = self.call_user_fn_with_this(
                 doc,
                 id,
                 vec![
-                    ScriptValue::String(change.name),
+                    ScriptValue::String(change.name.into()),
                     text(change.old),
                     text(change.new),
                     ScriptValue::Null,

@@ -14,7 +14,7 @@ fn run(source: &str) -> ScriptValue {
 }
 
 fn text(value: &str) -> ScriptValue {
-    ScriptValue::String(value.to_string())
+    ScriptValue::String(value.to_string().into())
 }
 
 #[test]

@@ -333,16 +333,19 @@ impl ScriptContext {
             self.run_coroutine(doc, id, resume, fuel, depth, event)?;
             return Ok(make_arena_promise_object(promise));
         }
-        Ok(ScriptValue::Object(vec![
-            (
-                "__lumen_kind".to_string(),
-                ScriptValue::String(kind.to_string()),
-            ),
-            (
-                "__lumen_coroutine_id".to_string(),
-                ScriptValue::Number(id as f64),
-            ),
-        ]))
+        Ok(ScriptValue::Object(
+            vec![
+                (
+                    "__lumen_kind".to_string(),
+                    ScriptValue::String(kind.to_string().into()),
+                ),
+                (
+                    "__lumen_coroutine_id".to_string(),
+                    ScriptValue::Number(id as f64),
+                ),
+            ]
+            .into(),
+        ))
     }
 
     /// Goes on with the coroutine `id` once the promise it awaits is settled.
@@ -732,7 +735,7 @@ impl ScriptContext {
         match resume {
             Resume::Next(value) => {
                 if let Some(name) = into {
-                    self.insert_binding_for_kind(name, value, true, 0);
+                    self.insert_binding_for_kind(name.into(), value, true, 0);
                 }
                 ControlFlow::None
             }
@@ -987,7 +990,7 @@ impl ScriptContext {
                     let keys: Vec<ScriptValue> = self
                         .enumerable_keys(&value)
                         .into_iter()
-                        .map(ScriptValue::String)
+                        .map(|s| ScriptValue::String(s.into()))
                         .collect();
                     ScriptIterator::Values(keys.into_iter())
                 } else {
@@ -1183,7 +1186,7 @@ impl ScriptContext {
             return Ok(Step::Flow(ControlFlow::Return(value)));
         }
         if let Some(name) = into {
-            self.insert_binding_for_kind(name, value, true, 0);
+            self.insert_binding_for_kind(name.into(), value, true, 0);
         }
         Ok(Step::Flow(ControlFlow::None))
     }

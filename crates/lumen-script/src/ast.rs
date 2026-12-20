@@ -11,7 +11,7 @@ pub(crate) struct Program {
 /// Binding pattern for variable declarations and `for..of` targets.
 #[derive(Debug, Clone)]
 pub(crate) enum BindingPattern {
-    Ident(String),
+    Ident(crate::JsStr),
     Array(Vec<ArrayPatternElem>),
     Object(Vec<ObjectPatternProp>),
     /// A leaf of a destructuring assignment (`[a, obj.b] = pair`): assigns to an existing
@@ -60,12 +60,12 @@ pub(crate) struct FnNode {
     /// Whether `name` is also a variable inside the body (`(function f() {})`).
     pub(crate) binds_name: bool,
     /// Parameter names; a rest parameter is written `...name`.
-    pub(crate) params: Vec<String>,
+    pub(crate) params: Vec<crate::JsStr>,
     /// Parameters before the first default or rest one: `Function.prototype.length`.
     pub(crate) length: usize,
     pub(crate) body: std::sync::Arc<[Stmt]>,
     /// Names the body declares with `var`, at any block depth.
-    pub(crate) vars: Vec<String>,
+    pub(crate) vars: Vec<crate::JsStr>,
     /// The body in the form that can suspend: set for generators, and for async functions
     /// that contain an `await`.
     pub(crate) suspendable: Option<std::sync::Arc<CoList>>,
@@ -160,7 +160,7 @@ pub(crate) struct CoSwitch {
 #[derive(Debug, Clone)]
 pub(crate) struct CoTry {
     pub(crate) block: std::sync::Arc<CoList>,
-    pub(crate) catch_param: Option<String>,
+    pub(crate) catch_param: Option<crate::JsStr>,
     pub(crate) catch_block: Option<std::sync::Arc<CoList>>,
     pub(crate) finally_block: Option<std::sync::Arc<CoList>>,
 }
@@ -293,7 +293,7 @@ pub(crate) enum Stmt {
     Throw(Expr),
     Try {
         try_block: Vec<Stmt>,
-        catch_param: Option<String>,
+        catch_param: Option<crate::JsStr>,
         catch_block: Option<Vec<Stmt>>,
         finally_block: Option<Vec<Stmt>>,
     },
@@ -538,7 +538,7 @@ impl TemplateStrings {
                 texts
                     .iter()
                     .cloned()
-                    .map(crate::ScriptValue::String)
+                    .map(|s| crate::ScriptValue::String(s.into()))
                     .collect::<Vec<_>>(),
             )
         };
@@ -560,7 +560,7 @@ pub(crate) enum Expr {
     Bool(bool),
     Number(f64),
     BigInt(std::sync::Arc<crate::bigint::BigInt>),
-    Str(String),
+    Str(crate::JsStr),
     Regex {
         pattern: String,
         flags: String,

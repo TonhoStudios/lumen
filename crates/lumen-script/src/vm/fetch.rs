@@ -119,7 +119,7 @@ impl ScriptContext {
                 Err(err) => self.settle_promise(
                     pending.promise,
                     false,
-                    ScriptValue::String(err.code.to_string()),
+                    ScriptValue::String(err.code.to_string().into()),
                 )?,
             }
         }
@@ -408,9 +408,11 @@ impl ScriptContext {
                     self.limits.max_subresources_per_document,
                 ) {
                     Ok(job) => self.pending_fetches.push(job),
-                    Err(err) => {
-                        self.settle_promise(pid, false, ScriptValue::String(err.code.to_string()))?
-                    }
+                    Err(err) => self.settle_promise(
+                        pid,
+                        false,
+                        ScriptValue::String(err.code.to_string().into()),
+                    )?,
                 }
                 return Ok(make_arena_promise_object(pid));
             }

@@ -11,18 +11,21 @@ pub(super) fn boxed(
     ctx: &mut ScriptContext,
     value: ScriptValue,
 ) -> Result<ScriptValue, LumenError> {
-    Ok(ScriptValue::Object(vec![
-        (
-            "__lumen_fields".to_owned(),
-            ctx.alloc_plain_object(Vec::new())?,
-        ),
-        (
-            "__lumen_kind".to_owned(),
-            ScriptValue::String(TAG.to_owned()),
-        ),
-        (VALUE.to_owned(), value),
-        crate::dom_api::new_identity(),
-    ]))
+    Ok(ScriptValue::Object(
+        vec![
+            (
+                "__lumen_fields".to_owned(),
+                ctx.alloc_plain_object(Vec::new())?,
+            ),
+            (
+                "__lumen_kind".to_owned(),
+                ScriptValue::String(TAG.to_owned().into()),
+            ),
+            (VALUE.to_owned(), value),
+            crate::dom_api::new_identity(),
+        ]
+        .into(),
+    ))
 }
 
 /// Copies of a wrapper share one property store. Keeping the reference in the wrapper

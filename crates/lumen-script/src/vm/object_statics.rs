@@ -48,7 +48,10 @@ impl ScriptContext {
             } else {
                 self.own_enumerable_keys(value)
             };
-            return Ok(keys.into_iter().map(ScriptValue::String).collect());
+            return Ok(keys
+                .into_iter()
+                .map(|s| ScriptValue::String(s.into()))
+                .collect());
         }
         let pairs: Vec<(String, ScriptValue)> = match value {
             ScriptValue::Array(_) | ScriptValue::String(_) => self
@@ -66,7 +69,7 @@ impl ScriptContext {
             .into_iter()
             .map(|(key, held)| match what {
                 Listing::Values => held,
-                _ => ScriptValue::Array(JsArray::from(vec![ScriptValue::String(key), held])),
+                _ => ScriptValue::Array(JsArray::from(vec![ScriptValue::String(key.into()), held])),
             })
             .collect())
     }
@@ -119,7 +122,7 @@ impl ScriptContext {
                     .all_own_names(doc, &first, fuel, call_depth, event_state)?
                     .into_iter()
                     .filter(|name| name.starts_with("@@") == symbols)
-                    .map(ScriptValue::String)
+                    .map(|s| ScriptValue::String(s.into()))
                     .collect();
                 self.charge_array_bytes(&names)?;
                 ScriptValue::Array(JsArray::from(names))
@@ -339,8 +342,10 @@ impl ScriptContext {
     ) -> Result<ScriptValue, EvalAbort> {
         let key = match args.first() {
             Some(ScriptValue::String(key)) => key.clone(),
-            Some(value) => self.to_text(doc, value.clone(), fuel, depth, event.as_deref_mut())?,
-            None => "undefined".to_owned(),
+            Some(value) => {
+                (self.to_text(doc, value.clone(), fuel, depth, event.as_deref_mut())?).into()
+            }
+            None => "undefined".into(),
         };
         if !self.owns_property(doc, object, &key, fuel, depth, event.as_deref_mut())? {
             return Ok(ScriptValue::Bool(false));
@@ -452,7 +457,7 @@ impl ScriptContext {
             self.check_call_depth(depth)?;
             let trap_args = vec![
                 inner.clone(),
-                ScriptValue::String(key.to_owned()),
+                ScriptValue::String(key.to_owned().into()),
                 descriptor.clone(),
             ];
             let trapped = self.proxy_trap(

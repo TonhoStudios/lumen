@@ -438,7 +438,7 @@ impl ScriptContext {
             Some(ScriptValue::String(s)) => {
                 let items: Vec<ScriptValue> = s
                     .chars()
-                    .map(|c| ScriptValue::String(c.to_string()))
+                    .map(|c| ScriptValue::String(c.to_string().into()))
                     .collect();
                 self.charge_array_bytes(&items)?;
                 ScriptValue::Array(JsArray::from(items))

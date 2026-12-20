@@ -1,0 +1,42 @@
+# Debugging How a Page Renders
+
+These environment variables help find out why a real page renders differently from a
+browser. All of them are off by default. They only write to standard error or to paths you
+choose, and never send anything over the network.
+
+## Rendering a page
+
+```sh
+cargo run --release -p lumen-cli -- render https://example.org/ out.png --width 1280 --height 900 --settle 1500
+```
+
+`--settle` runs timers, transitions and animations for that many virtual milliseconds before
+the final frame is taken.
+
+## Variables
+
+| Variable | Effect |
+| --- | --- |
+| `LUMEN_LOG_DIR` | Directory for the four error log files (see [limits and logging](../security/limits-and-logging.md)). |
+| `LUMEN_TRACE` | Prints each script as it runs (`exec external script #N`), how long it took, and how long each timer frame took. |
+| `LUMEN_EVAL` | A JavaScript expression evaluated after the page settles; its value is printed as `EVAL: ...`. Use it to inspect the DOM, computed styles or layout boxes. |
+| `LUMEN_DUMP_BODY` | Prints the console messages and the final `document.body.innerHTML`. |
+| `LUMEN_DUMP_SCRIPTS` | Directory where every script that runs is saved as `NNNN-name.js`, so the byte offsets in error messages can be looked up in the code that really ran. |
+| `LUMEN_SCRIPT_OVERRIDES` | Directory of replacement scripts: a script whose URL ends in a file name found there runs that file instead, for adding logging to a page's own code. |
+| `LUMEN_JS_PROFILE` | File the script profiler writes to when the page's script context ends (see below). |
+
+## Finding slow scripts
+
+Scripts have a step budget (`max_script_steps`). When a page hits it, the warning names the
+function that was running, for example *in the function whose body starts at byte 8867 of
+external script #34*. To see where the steps go overall, profile the page:
+
+```sh
+LUMEN_JS_PROFILE=profile.txt LUMEN_DUMP_SCRIPTS=scripts cargo run --release -p lumen-cli -- render https://example.org/ out.png
+```
+
+Every thousandth step is charged to the function that is running and to its caller. The report
+first ranks functions by their share of the samples, then ranks function and caller pairs.
+Each function is written as `<number> <script name> @<byte offset>`. The number is the one in
+the file name `LUMEN_DUMP_SCRIPTS` saved the script under (`0032` is `0032-...js`), and the
+offset is where the function's body starts in that file.

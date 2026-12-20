@@ -15,7 +15,7 @@ fn eval(expression: &str) -> String {
          String({expression})"
     );
     match ctx.eval_script(&mut doc, &source) {
-        Ok(ScriptValue::String(text)) => text,
+        Ok(ScriptValue::String(text)) => text.to_string(),
         Ok(other) => format!("{other:?}"),
         Err(err) => format!("error: {}", err.message),
     }
@@ -393,6 +393,30 @@ fn regexps_know_unicode_properties() {
 }
 
 #[test]
+fn regexps_know_every_unicode_script() {
+    check(&[
+        // GitHub's right-to-left detection.
+        (
+            "/[\\p{Script=Arabic}\\p{Script=Syriac}\\p{Script=Thaana}\\p{Script=Mandaic}]/u.test('\\u0840')",
+            "true",
+        ),
+        // U+0640 ARABIC TATWEEL is Common, used by Arabic, Syriac and Mandaic.
+        (
+            "[/\\p{Script=Arabic}/u.test('\\u0640'), /\\p{scx=Arab}/u.test('\\u0640'), \
+              /\\p{Script_Extensions=Mandaic}/u.test('\\u0640'), /\\p{sc=Zyyy}/u.test('\\u0640')]",
+            "false,true,true,true",
+        ),
+        (
+            "[/\\p{sc=Zzzz}/u.test('\\u0378'), /\\p{Script=Inherited}/u.test('\\u0301'), \
+              /^\\P{sc=Latn}+$/u.test('\\u0436\\u03b1'), /\\p{sc=Hira}/u.test('\\u{1B132}')]",
+            "true,true,true,true",
+        ),
+        ("throws(() => new RegExp('\\\\p{Script=Klingon}', 'u'))", "SyntaxError"),
+        ("throws(() => new RegExp('\\\\p{Script=arabic}', 'u'))", "SyntaxError"),
+    ]);
+}
+
+#[test]
 fn every_object_is_equal_to_itself_alone() {
     let makers = "{ proxy: () => new Proxy({}, {}), number: () => new Number(1), symbol: () => Object(Symbol.iterator), \
          iterator: () => [].keys(), generator: () => (function* () {})(), regexp: () => /a/, date: () => new Date(0), \
@@ -463,5 +487,44 @@ fn instances_inherit_from_the_prototype_of_object() {
               return [new C().toString(), typeof new N().toString]; })()",
             "[object Object],undefined",
         ),
+    ]);
+}
+
+#[test]
+fn numbers_print_fractions_in_any_radix() {
+    check(&[
+        ("(0.5).toString(36)", "0.i"),
+        ("(-255.5).toString(16)", "-ff.8"),
+        ("(255).toString(undefined)", "255"),
+        ("(255).toString()", "255"),
+        // Libraries make ids from the random fraction (`Math.random().toString(36).slice(2)`).
+        ("Math.random().toString(36).slice(2).length > 4", "true"),
+        (
+            "Math.random().toString(36).slice(2) !== Math.random().toString(36).slice(2)",
+            "true",
+        ),
+    ]);
+}
+
+#[test]
+fn blocks_scope_only_what_they_declare() {
+    check(&[
+        // `let` in a block shadows and then leaves the outer binding alone.
+        ("(function(){ let x = 1; { let x = 2; } return x; })()", "1"),
+        // `var` in a block belongs to the function.
+        ("(function(){ { var y = 3; } return y; })()", "3"),
+        // A block without declarations writes to the variables around it.
+        ("(function(){ var z = 1; { z = z + 1; } if (true) { z += 1; } return z; })()", "3"),
+        // Function declarations stay inside their block.
+        ("(function(){ { function inner() { return 4; } } return typeof inner; })()", "undefined"),
+        ("(function(){ { function inner() { return 4; } return inner(); } })()", "4"),
+        // Closures made in loop bodies without declarations see the loop's bindings.
+        ("(function(){ var fs = []; for (let i = 0; i < 3; i++) { fs.push(() => i); } return fs.map(f => f()).join(); })()", "0,1,2"),
+        ("(function(){ var fs = []; for (var i = 0; i < 3; i++) { fs.push(() => i); } return fs.map(f => f()).join(); })()", "3,3,3"),
+        ("(function(){ var out = []; for (const v of [1, 2]) { out.push(() => v); } return out.map(f => f()).join(); })()", "1,2"),
+        // The catch parameter exists only in its clause; other names reach the function.
+        ("(function(){ var e = 'outer'; try { throw 'inner'; } catch (e) { var seen = e; } return seen + ',' + e; })()", "inner,outer"),
+        ("(function(){ try { var t = 1; } finally { var f = 2; } return t + f; })()", "3"),
+        ("(function(){ try { let hidden = 1; } catch (_) {} return typeof hidden; })()", "undefined"),
     ]);
 }

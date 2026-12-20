@@ -183,7 +183,7 @@ const fn is_constant(expr: &Expr) -> bool {
 
 fn assign(name: &str, value: Expr) -> CoStmt {
     CoStmt::Plain(Stmt::VarDecl {
-        pattern: BindingPattern::Ident(name.to_string()),
+        pattern: BindingPattern::Ident(name.to_string().into()),
         init: Some(value),
         is_var: true,
     })

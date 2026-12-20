@@ -252,6 +252,8 @@ pub(crate) struct PaintStyle {
     pub border_colors: [Color; 4],
     pub border_widths: BorderWidths,
     pub border_radii: BorderRadii,
+    /// Radii given as percentages of the border box, resolved once its size is known.
+    pub border_radii_percent: BorderRadii,
     pub opacity: f32,
     pub visibility: lumen_css::Visibility,
     pub overflow_clips: bool,
@@ -295,6 +297,7 @@ impl Default for PaintStyle {
             border_colors: [Color::BLACK; 4],
             border_widths: BorderWidths::ZERO,
             border_radii: BorderRadii::ZERO,
+            border_radii_percent: BorderRadii::ZERO,
             opacity: 1.0,
             visibility: lumen_css::Visibility::Visible,
             overflow_clips: false,
@@ -451,6 +454,7 @@ impl PaintStyle {
                 left: bw.left,
             },
             border_radii: radii,
+            border_radii_percent: percent_radii(style),
             opacity,
             visibility: style.visibility,
             overflow_clips,
@@ -489,6 +493,8 @@ impl PaintStyle {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DeferredPositioned {
     pub node_id: NodeId,
+    /// Set when the positioned box is this pseudo-element of `node_id`.
+    pub pseudo: Option<PseudoElement>,
     pub static_x: f32,
     pub static_y: f32,
 }
@@ -560,6 +566,8 @@ pub(crate) struct InternalTree {
     pub internal: Vec<InternalBoxData>,
     pub css_clips: HashMap<usize, Rect>,
     pub root: Option<usize>,
+    /// Sticky boxes, moved for the scroll once the whole tree is laid out.
+    pub sticky: Vec<crate::sticky::StickyBox>,
 }
 
 impl InternalTree {
@@ -848,13 +856,23 @@ pub(crate) fn clamp_border_size(
     clamped + pad_border
 }
 
+/// The padding of a box whose containing block is `containing_w` wide: percentages on every
+/// side are of that width. `None` measures an intrinsic size, where they count as zero.
 #[must_use]
-pub(crate) fn resolve_padding(style: &ComputedStyle) -> Edges {
+pub(crate) fn resolve_padding(style: &ComputedStyle, containing_w: Option<f32>) -> Edges {
+    let side = |px: f32, percent: f32| {
+        let from_percent = match containing_w {
+            Some(width) if percent != 0.0 && width.is_finite() => percent / 100.0 * width.max(0.0),
+            _ => 0.0,
+        };
+        sanitize_non_neg(px + from_percent)
+    };
+    let percent = &style.padding_percent;
     Edges {
-        top: sanitize_non_neg(style.padding.top),
-        right: sanitize_non_neg(style.padding.right),
-        bottom: sanitize_non_neg(style.padding.bottom),
-        left: sanitize_non_neg(style.padding.left),
+        top: side(style.padding.top, percent.top),
+        right: side(style.padding.right, percent.right),
+        bottom: side(style.padding.bottom, percent.bottom),
+        left: side(style.padding.left, percent.left),
     }
 }
 
@@ -869,6 +887,49 @@ pub(crate) fn resolve_border_widths(style: &ComputedStyle) -> Edges {
 }
 
 #[must_use]
+/// The percentage corner radii of a style, as given (0..=100+ per corner).
+pub(crate) fn percent_radii(style: &ComputedStyle) -> BorderRadii {
+    let p = style.border_radius_percent;
+    BorderRadii {
+        top_left: sanitize_non_neg(p.top_left),
+        top_right: sanitize_non_neg(p.top_right),
+        bottom_right: sanitize_non_neg(p.bottom_right),
+        bottom_left: sanitize_non_neg(p.bottom_left),
+    }
+}
+
+/// Adds percentage radii to `radii` for a box of the given border size.
+///
+/// Corners are circular, so a percentage resolves against the shorter side:
+/// exact for squares (`50%` makes a circle) and a pill shape otherwise.
+pub(crate) fn with_percent_radii(
+    radii: BorderRadii,
+    percent: BorderRadii,
+    width: f32,
+    height: f32,
+) -> BorderRadii {
+    let base = width.min(height).max(0.0) / 100.0;
+    BorderRadii {
+        top_left: radii.top_left + percent.top_left * base,
+        top_right: radii.top_right + percent.top_right * base,
+        bottom_right: radii.bottom_right + percent.bottom_right * base,
+        bottom_left: radii.bottom_left + percent.bottom_left * base,
+    }
+}
+
+/// Resolves percentage radii of every box now that border boxes are final.
+pub(crate) fn resolve_percent_radii(tree: &mut InternalTree) {
+    for (layout_box, data) in tree.boxes.iter().zip(tree.internal.iter_mut()) {
+        let percent = data.paint.border_radii_percent;
+        if percent == BorderRadii::ZERO {
+            continue;
+        }
+        let rect = layout_box.geometry.border_rect;
+        data.paint.border_radii =
+            with_percent_radii(data.paint.border_radii, percent, rect.width, rect.height);
+    }
+}
+
 pub(crate) fn resolve_border_radii(style: &ComputedStyle) -> BorderRadii {
     BorderRadii {
         top_left: sanitize_non_neg(style.border_radius.top_left),
@@ -1527,7 +1588,7 @@ pub(crate) fn resolve_form_control_intrinsic_border_size(
     style: &ComputedStyle,
     budget: &mut BudgetTracker,
 ) -> (f32, f32) {
-    let padding = resolve_padding(style);
+    let padding = resolve_padding(style, None);
     let border = resolve_border_widths(style);
     let h_pb = padding.left + padding.right + border.left + border.right;
     let v_pb = padding.top + padding.bottom + border.top + border.bottom;

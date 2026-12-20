@@ -149,7 +149,7 @@ impl ScriptContext {
             ScriptValue::Binary(value) => self.binary_member(doc, value, prop),
             ScriptValue::String(s) if crate::symbols::is_symbol(s) => Ok(match prop {
                 "description" => crate::symbols::description(s)
-                    .map_or(ScriptValue::Undefined, ScriptValue::String),
+                    .map_or(ScriptValue::Undefined, |s| ScriptValue::String(s.into())),
                 "constructor" => ScriptValue::Function(self.host_fns.symbol),
                 "toString" | "valueOf" => self
                     .this_methods
@@ -271,7 +271,7 @@ impl ScriptContext {
             ScriptValue::Function(fn_id) if *fn_id == self.host_fns.string => match prop {
                 "prototype" => Ok(self.fn_prototype_value(*fn_id)),
                 "length" => Ok(ScriptValue::Number(1.0)),
-                "name" => Ok(ScriptValue::String("String".to_string())),
+                "name" => Ok(ScriptValue::String("String".into())),
                 "fromCharCode" => Ok(ScriptValue::Function(self.host_fns.string_from_char_code)),
                 "fromCodePoint" => Ok(ScriptValue::Function(self.host_fns.string_from_code_point)),
                 _ => Ok(ScriptValue::Undefined),
@@ -308,7 +308,7 @@ impl ScriptContext {
             ScriptValue::Function(fn_id) if *fn_id == self.host_fns.object => match prop {
                 "prototype" => Ok(make_fn_prototype_object(*fn_id)),
                 "length" => Ok(ScriptValue::Number(1.0)),
-                "name" => Ok(ScriptValue::String("Object".to_string())),
+                "name" => Ok(ScriptValue::String("Object".into())),
                 _ => Ok(self
                     .object_methods
                     .get(prop)
@@ -318,7 +318,7 @@ impl ScriptContext {
             ScriptValue::Function(fn_id) if *fn_id == self.host_fns.array => match prop {
                 "prototype" => Ok(make_fn_prototype_object(*fn_id)),
                 "length" => Ok(ScriptValue::Number(1.0)),
-                "name" => Ok(ScriptValue::String("Array".to_string())),
+                "name" => Ok(ScriptValue::String("Array".into())),
                 _ => Ok(self
                     .array_static_methods
                     .get(prop)
@@ -336,7 +336,7 @@ impl ScriptContext {
                 "NaN" => Ok(ScriptValue::Number(f64::NAN)),
                 "prototype" => Ok(make_fn_prototype_object(*fn_id)),
                 "length" => Ok(ScriptValue::Number(1.0)),
-                "name" => Ok(ScriptValue::String("Number".to_string())),
+                "name" => Ok(ScriptValue::String("Number".into())),
                 _ => Ok(self
                     .number_methods
                     .get(prop)
@@ -355,7 +355,7 @@ impl ScriptContext {
             }
             ScriptValue::Function(fn_id) if *fn_id == self.host_fns.symbol => match prop {
                 _ if crate::symbols::WELL_KNOWN.contains(&prop) => {
-                    Ok(ScriptValue::String(format!("@@{prop}")))
+                    Ok(ScriptValue::String(format!("@@{prop}").into()))
                 }
                 "prototype" => Ok(make_fn_prototype_object(*fn_id)),
                 _ => Ok(ScriptValue::Undefined),
@@ -363,7 +363,7 @@ impl ScriptContext {
             ScriptValue::Function(fn_id) => match prop {
                 "prototype" => Ok(self.fn_prototype_value(*fn_id)),
                 "length" => Ok(ScriptValue::Number(self.function_length(*fn_id) as f64)),
-                "name" => Ok(ScriptValue::String(self.function_name(*fn_id))),
+                "name" => Ok(ScriptValue::String(self.function_name(*fn_id).into())),
                 _ => Ok(self
                     .binary_class_static(*fn_id, prop)
                     .or_else(|| {
@@ -423,7 +423,7 @@ impl ScriptContext {
                     Ok(self
                         .str_char_at_cached(s, n as usize)
                         .map_or(ScriptValue::Undefined, |c| {
-                            ScriptValue::String(c.to_string())
+                            ScriptValue::String(c.to_string().into())
                         }))
                 } else {
                     Ok(ScriptValue::Undefined)

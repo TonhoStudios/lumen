@@ -3568,7 +3568,7 @@ fn sticky_negative_offsets_stacking_context_isolation_and_overflow_auto() {
         },
     );
 
-    // 1. Sticky element with right/bottom negative shift + nested Fixed child (must stay viewport-pinned!)
+    // 1. Sticky element with right/bottom insets + nested Fixed child (must stay viewport-pinned!)
     let sticky = b.elem(
         page,
         "div",
@@ -3702,9 +3702,10 @@ fn sticky_negative_offsets_stacking_context_isolation_and_overflow_auto() {
         .unwrap()
         .geometry
         .border_rect;
-    assert!(approx_eq(sticky_r.x, -12.0));
-    assert!(approx_eq(sticky_r.y, -8.0));
-    // Fixed inside sticky was NOT shifted by (-12, -8)
+    // The sticky box is already 12px from the right and 8px from the bottom of the viewport,
+    // so it keeps its place in the flow, unlike a relative box.
+    assert!(approx_eq(sticky_r.x, 0.0));
+    assert!(approx_eq(sticky_r.y, 0.0));
     assert!(approx_eq(fixed_r.x, 5.0) && approx_eq(fixed_r.y, 5.0));
 
     let sc_r = tree.find_by_node(sc_wrap).unwrap().geometry.border_rect;

@@ -234,7 +234,7 @@ impl ScriptContext {
                     text.push_str(strings.get(index + 1).map_or("", String::as_str));
                 }
                 self.ensure_heap_room(text.len())?;
-                Ok(ScriptValue::String(text))
+                Ok(ScriptValue::String(text.into()))
             }
             Expr::TemplateObject(template) => Ok(template.object()),
             Expr::Function(node) => Ok(ScriptValue::Function(self.make_closure(node)?)),
@@ -301,7 +301,7 @@ impl ScriptContext {
                     }
                 } else if arena_promise_id(&val).is_some() {
                     Err(EvalAbort::JsThrow(ScriptValue::String(
-                        "PROMISE_PENDING".to_string(),
+                        "PROMISE_PENDING".into(),
                     )))
                 } else {
                     Ok(val)
@@ -431,7 +431,10 @@ impl ScriptContext {
                 .unwrap_or(ScriptValue::Undefined)),
             Expr::ImportMeta => {
                 let url = self.active_module_base_url().to_string();
-                Ok(self.alloc_plain_object(vec![("url".to_string(), ScriptValue::String(url))])?)
+                Ok(self.alloc_plain_object(vec![(
+                    "url".to_string(),
+                    ScriptValue::String(url.into()),
+                )])?)
             }
             Expr::ImportCall(spec_expr) => {
                 let spec_val = self.eval_expr(doc, spec_expr, fuel, call_depth, event_state)?;
@@ -642,9 +645,10 @@ impl ScriptContext {
                     if self.lookup_var(name).is_none() {
                         let value = self.undeclared_name(doc, name)?;
                         return Ok(ScriptValue::String(
-                            value
+                            (value
                                 .map_or("undefined", |value| value.type_of())
-                                .to_string(),
+                                .to_string())
+                            .into(),
                         ));
                     }
                 }
@@ -676,7 +680,7 @@ impl ScriptContext {
                     UnaryOp::Neg => ScriptValue::Number(-v.to_number()),
                     UnaryOp::Pos => ScriptValue::Number(v.to_number()),
                     UnaryOp::BitNot => ScriptValue::Number(f64::from(!js_to_i32(&v))),
-                    UnaryOp::Typeof => ScriptValue::String(v.type_of().to_string()),
+                    UnaryOp::Typeof => ScriptValue::String(v.type_of().to_string().into()),
                     UnaryOp::Void => ScriptValue::Undefined,
                     UnaryOp::Delete => ScriptValue::Bool(true),
                 })

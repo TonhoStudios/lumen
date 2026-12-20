@@ -8,7 +8,7 @@ use lumen_limits::ResourceLimits;
 
 use crate::cascade::{ElementCascade, LineHeightSpec};
 use crate::selectors::{DomView, InteractionState};
-use crate::types::{ComputedStyle, Stylesheet};
+use crate::types::{ComputedStyle, MediaContext, Stylesheet};
 
 /// The styles of some elements of a document. The style of an element depends on the rules that
 /// match it and on its ancestors alone, so a script that changes the page and reads one style
@@ -24,12 +24,20 @@ pub struct ElementStyles {
 }
 
 impl ElementStyles {
-    /// Starts without any style computed. The same `stylesheets` go to [`Self::style`].
+    /// Starts without any style computed. The same `stylesheets` go to [`Self::style`];
+    /// `viewport` sizes their `vw`, `vh`, `vmin` and `vmax` lengths.
     #[must_use]
-    pub fn new(stylesheets: &[Stylesheet], limits: &ResourceLimits) -> Self {
+    pub fn new(
+        stylesheets: &[Stylesheet],
+        viewport: MediaContext,
+        limits: &ResourceLimits,
+    ) -> Self {
         Self {
             cascade: ElementCascade::new(stylesheets, limits),
-            state: InteractionState::default(),
+            state: InteractionState {
+                viewport,
+                ..InteractionState::default()
+            },
             computed: HashMap::new(),
         }
     }
@@ -111,7 +119,7 @@ mod tests {
         .map(|css| parse_stylesheet(css, &limits).unwrap());
 
         let whole = compute_styles(&doc, &sheets, &limits).unwrap();
-        let mut single = ElementStyles::new(&sheets, &limits);
+        let mut single = ElementStyles::new(&sheets, MediaContext::default(), &limits);
         for node in [link, html, item, body, list] {
             let style = single.style(&doc, &sheets, node, &limits).unwrap();
             assert_eq!(

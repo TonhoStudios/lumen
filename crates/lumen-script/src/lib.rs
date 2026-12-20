@@ -20,15 +20,18 @@ mod date;
 #[cfg(test)]
 mod document_tests;
 mod dom_api;
+mod fast_hash;
 #[cfg(test)]
 mod gc_tests;
 mod ident_chars;
 pub mod identity;
+mod js_string;
 mod lexer;
 #[cfg(test)]
 mod modern_syntax_tests;
 mod numconv;
 mod object;
+mod object_pairs;
 #[cfg(test)]
 mod parse_probe;
 mod parser;
@@ -55,9 +58,11 @@ use lumen_limits::ResourceLimits;
 pub use array::JsArray;
 pub use bigint::BigInt;
 pub use binary::{Binary, BinaryKind, ElementKind};
+pub use js_string::JsStr;
+pub use object_pairs::ObjectPairs;
 pub use vm::{
     AdaptiveStepPolicy, AdaptiveStepStats, CookieReadFn, CookieWriteFn, FetchResolver, GcStats,
-    ResourceSample, ScriptContext, ScriptEvent, ScriptEventKind, ScriptFetchKind,
+    ImageOutcome, ResourceSample, ScriptContext, ScriptEvent, ScriptEventKind, ScriptFetchKind,
     ScriptFetchRequest, ScriptFetchResponse, ScriptValue, SimulatedResourceReadings,
     StepBudgetExtension, StepBudgetGrantReason, StepBudgetStopReason,
 };
@@ -239,7 +244,7 @@ mod tests {
                 "#,
             )
             .expect("eval script basics");
-        assert_eq!(val, ScriptValue::String("Total=18".to_string()));
+        assert_eq!(val, ScriptValue::String("Total=18".into()));
         assert_eq!(ctx.console_logs(), &["ok Total=18".to_string()]);
     }
 
@@ -693,7 +698,7 @@ mod tests {
         let joined = ctx
             .eval_script(&mut doc, "order.join(',')")
             .expect("read order");
-        assert_eq!(joined, ScriptValue::String("t0,raf:16,t30:ok".to_string()));
+        assert_eq!(joined, ScriptValue::String("t0,raf:16,t30:ok".into()));
 
         // Exceeding max_pending_timers fails closed with PENDING_TIMERS.
         let mut capped_ctx = ScriptContext::new(limits);
@@ -890,16 +895,16 @@ mod tests {
             a_res,
             ScriptValue::Array(JsArray::from(vec![
                 ScriptValue::Number(1.0),
-                ScriptValue::String("light".to_string()),
+                ScriptValue::String("light".into()),
                 ScriptValue::Null,
-                ScriptValue::String("theme".to_string()),
-                ScriptValue::String("count".to_string()),
+                ScriptValue::String("theme".into()),
+                ScriptValue::String("count".into()),
                 ScriptValue::Null,
                 ScriptValue::Null,
                 ScriptValue::Null,
                 ScriptValue::Null,
                 ScriptValue::Number(1.0),
-                ScriptValue::String("sess-a".to_string()),
+                ScriptValue::String("sess-a".into()),
             ]))
         );
 
@@ -925,7 +930,7 @@ mod tests {
                 ScriptValue::Number(0.0),
                 ScriptValue::Null,
                 ScriptValue::Number(0.0),
-                ScriptValue::String("b-dark".to_string()),
+                ScriptValue::String("b-dark".into()),
                 ScriptValue::Number(0.0),
             ]))
         );
@@ -944,7 +949,7 @@ mod tests {
         assert_eq!(
             restored_a,
             ScriptValue::Array(JsArray::from(vec![
-                ScriptValue::String("light".to_string()),
+                ScriptValue::String("light".into()),
                 ScriptValue::Null,
             ]))
         );
@@ -953,7 +958,7 @@ mod tests {
             restored
                 .eval_script(&mut doc, "localStorage.getItem('theme')")
                 .expect("restored origin B"),
-            ScriptValue::String("b-dark".to_string())
+            ScriptValue::String("b-dark".into())
         );
 
         // Fail-closed StorageEntries limit.
@@ -1050,9 +1055,9 @@ mod tests {
         assert_eq!(
             dom_res,
             ScriptValue::Array(JsArray::from(vec![
-                ScriptValue::String("u-7".to_string()),
+                ScriptValue::String("u-7".into()),
                 ScriptValue::Undefined,
-                ScriptValue::String("hello".to_string()),
+                ScriptValue::String("hello".into()),
                 ScriptValue::Number(2.0),
                 ScriptValue::Bool(true),
                 ScriptValue::Bool(true),
@@ -1215,46 +1220,46 @@ mod tests {
             ScriptValue::Array(JsArray::from(vec![
                 ScriptValue::Number(16.0),
                 ScriptValue::String(
-                    "https://example.com/a/c.html?k=1&msg=hello+world%21#top".to_string()
+                    "https://example.com/a/c.html?k=1&msg=hello+world%21#top".into()
                 ),
-                ScriptValue::String("https://example.com".to_string()),
-                ScriptValue::String("https:".to_string()),
-                ScriptValue::String("example.com".to_string()),
-                ScriptValue::String("example.com".to_string()),
-                ScriptValue::String(String::new()),
-                ScriptValue::String("/a/c.html".to_string()),
-                ScriptValue::String("?k=1&msg=hello+world%21".to_string()),
-                ScriptValue::String("#top".to_string()),
+                ScriptValue::String("https://example.com".into()),
+                ScriptValue::String("https:".into()),
+                ScriptValue::String("example.com".into()),
+                ScriptValue::String("example.com".into()),
+                ScriptValue::String(String::new().into()),
+                ScriptValue::String("/a/c.html".into()),
+                ScriptValue::String("?k=1&msg=hello+world%21".into()),
+                ScriptValue::String("#top".into()),
                 ScriptValue::String(
-                    "https://example.com/a/c.html?k=1&msg=hello+world%21#top".to_string()
+                    "https://example.com/a/c.html?k=1&msg=hello+world%21#top".into()
                 ),
-                ScriptValue::String("1".to_string()),
-                ScriptValue::String("hello world!".to_string()),
+                ScriptValue::String("1".into()),
+                ScriptValue::String("hello world!".into()),
                 ScriptValue::Null,
-                ScriptValue::String("8443".to_string()),
-                ScriptValue::String("api.example:8443".to_string()),
-                ScriptValue::String("data:".to_string()),
-                ScriptValue::String("null".to_string()),
-                ScriptValue::String("text/plain,hello%20world".to_string()),
-                ScriptValue::String("#frag".to_string()),
-                ScriptValue::String("https://site.example/a?b=1#c".to_string()),
-                ScriptValue::String("local://document/rel.html".to_string()),
-                ScriptValue::String("https://site.example/dir/page.html?x=1".to_string()),
-                ScriptValue::String("https://site.example/dir/page.html?keep=1#h".to_string()),
-                ScriptValue::String("42".to_string()),
+                ScriptValue::String("8443".into()),
+                ScriptValue::String("api.example:8443".into()),
+                ScriptValue::String("data:".into()),
+                ScriptValue::String("null".into()),
+                ScriptValue::String("text/plain,hello%20world".into()),
+                ScriptValue::String("#frag".into()),
+                ScriptValue::String("https://site.example/a?b=1#c".into()),
+                ScriptValue::String("local://document/rel.html".into()),
+                ScriptValue::String("https://site.example/dir/page.html?x=1".into()),
+                ScriptValue::String("https://site.example/dir/page.html?keep=1#h".into()),
+                ScriptValue::String("42".into()),
                 ScriptValue::Number(0.0),
-                ScriptValue::String("https://sync.example/start?b=two+words&c=3#end".to_string()),
-                ScriptValue::String("?b=two+words&c=3".to_string()),
-                ScriptValue::String("https://sync.example/final?z=9&z=10#bottom".to_string()),
-                ScriptValue::String("9,10".to_string()),
+                ScriptValue::String("https://sync.example/start?b=two+words&c=3#end".into()),
+                ScriptValue::String("?b=two+words&c=3".into()),
+                ScriptValue::String("https://sync.example/final?z=9&z=10#bottom".into()),
+                ScriptValue::String("9,10".into()),
                 ScriptValue::Number(2.0),
-                ScriptValue::String(String::new()),
-                ScriptValue::String("rust lang".to_string()),
-                ScriptValue::String("web|dom!".to_string()),
+                ScriptValue::String(String::new().into()),
+                ScriptValue::String("rust lang".into()),
+                ScriptValue::String("web|dom!".into()),
                 ScriptValue::Bool(true),
                 ScriptValue::Bool(false),
-                ScriptValue::String("v1,v3".to_string()),
-                ScriptValue::String("alpha=one&beta=2".to_string()),
+                ScriptValue::String("v1,v3".into()),
+                ScriptValue::String("alpha=one&beta=2".into()),
             ]))
         );
 
@@ -1452,7 +1457,7 @@ mod tests {
         assert_eq!(ctx.location_href(), "https://app.example:8443/p4-replaced");
         assert_eq!(
             ctx.history_state(),
-            &ScriptValue::Object(vec![("page".to_string(), ScriptValue::Number(40.0))])
+            &ScriptValue::Object(vec![("page".to_string(), ScriptValue::Number(40.0))].into())
         );
 
         assert_eq!(
@@ -1468,36 +1473,36 @@ mod tests {
                     ScriptValue::Bool(true),
                     ScriptValue::Bool(true),
                     ScriptValue::Bool(true),
-                    ScriptValue::String("https://app.example:8443/home?mode=view#top".to_string()),
-                    ScriptValue::String("https://app.example:8443".to_string()),
-                    ScriptValue::String("https:".to_string()),
-                    ScriptValue::String("app.example:8443".to_string()),
-                    ScriptValue::String("app.example".to_string()),
-                    ScriptValue::String("8443".to_string()),
-                    ScriptValue::String("/home".to_string()),
-                    ScriptValue::String("?mode=view".to_string()),
-                    ScriptValue::String("#top".to_string()),
-                    ScriptValue::String("https://app.example:8443/home?mode=view#top".to_string()),
+                    ScriptValue::String("https://app.example:8443/home?mode=view#top".into()),
+                    ScriptValue::String("https://app.example:8443".into()),
+                    ScriptValue::String("https:".into()),
+                    ScriptValue::String("app.example:8443".into()),
+                    ScriptValue::String("app.example".into()),
+                    ScriptValue::String("8443".into()),
+                    ScriptValue::String("/home".into()),
+                    ScriptValue::String("?mode=view".into()),
+                    ScriptValue::String("#top".into()),
+                    ScriptValue::String("https://app.example:8443/home?mode=view#top".into()),
                     ScriptValue::Number(1.0),
                     ScriptValue::Null,
                 ])),
                 ScriptValue::Array(JsArray::from(vec![
-                    ScriptValue::String("https://app.example:8443/home?tab=2#sec2".to_string()),
-                    ScriptValue::String("https://app.example:8443/dashboard?ok=1".to_string()),
+                    ScriptValue::String("https://app.example:8443/home?tab=2#sec2".into()),
+                    ScriptValue::String("https://app.example:8443/dashboard?ok=1".into()),
                     ScriptValue::Number(3.0),
                     ScriptValue::Number(3.0),
-                    ScriptValue::String("https://app.example:8443/p2?x=1".to_string()),
+                    ScriptValue::String("https://app.example:8443/p2?x=1".into()),
                     ScriptValue::Number(2.0),
                     ScriptValue::Number(3.0),
                     ScriptValue::Number(4.0),
-                    ScriptValue::String("https://app.example:8443/home?mode=view#top".to_string()),
+                    ScriptValue::String("https://app.example:8443/home?mode=view#top".into()),
                     ScriptValue::Null,
-                    ScriptValue::String("https://app.example:8443/p4".to_string()),
+                    ScriptValue::String("https://app.example:8443/p4".into()),
                     ScriptValue::Number(4.0),
-                    ScriptValue::String("https://app.example:8443/p4".to_string()),
+                    ScriptValue::String("https://app.example:8443/p4".into()),
                     ScriptValue::Number(3.0),
                     ScriptValue::Number(40.0),
-                    ScriptValue::String("https://app.example:8443/p4-replaced".to_string()),
+                    ScriptValue::String("https://app.example:8443/p4-replaced".into()),
                 ])),
             ]))
         );
@@ -1652,7 +1657,7 @@ mod tests {
             eval_res,
             ScriptValue::Array(JsArray::from(vec![
                 ScriptValue::Number(1.0),
-                ScriptValue::String("aria-label".to_string()),
+                ScriptValue::String("aria-label".into()),
                 ScriptValue::Number(0.0),
             ]))
         );
@@ -1668,14 +1673,14 @@ mod tests {
             ScriptValue::Array(JsArray::from(vec![
                 ScriptValue::Bool(true),
                 ScriptValue::String(
-                    "childList:box:null:1:0|attributes:box:data-role:0:0|attributes:box:data-role:0:0|attributes:box:class:0:0|attributes:box:class:0:0|attributes:box:style:0:0|attributes:box:data-item-count:0:0|childList:box:null:0:1"
-                        .to_string()
+                    ("childList:box:null:1:0|attributes:box:data-role:0:0|attributes:box:data-role:0:0|attributes:box:class:0:0|attributes:box:class:0:0|attributes:box:style:0:0|attributes:box:data-item-count:0:0|childList:box:null:0:1"
+                        .to_string()).into()
                 ),
                 ScriptValue::String(
-                    "childList:hero:null|attributes:sub-em:data-sub|childList:hero:null|childList:hero:null"
-                        .to_string()
+                    ("childList:hero:null|attributes:sub-em:data-sub|childList:hero:null|childList:hero:null"
+                        .to_string()).into()
                 ),
-                ScriptValue::String("characterData:null|childList:null".to_string()),
+                ScriptValue::String("characterData:null|childList:null".into()),
                 ScriptValue::Number(0.0),
                 ScriptValue::Number(0.0),
             ]))
@@ -1695,14 +1700,14 @@ mod tests {
         .expect("dispatch click");
         assert_eq!(
             ctx.eval_script(&mut doc, "log[log.length - 1]").unwrap(),
-            ScriptValue::String("attributes:box:data-clicked:0:0".to_string())
+            ScriptValue::String("attributes:box:data-clicked:0:0".into())
         );
 
         // Verify tick_timers flushes MutationObserver microtasks.
         assert_eq!(ctx.tick_timers(&mut doc, 0).expect("tick timer"), 1);
         assert_eq!(
             ctx.eval_script(&mut doc, "log[log.length - 1]").unwrap(),
-            ScriptValue::String("attributes:box:data-timed:0:0".to_string())
+            ScriptValue::String("attributes:box:data-timed:0:0".into())
         );
 
         // Enforce non-function callback rejection.
@@ -1790,9 +1795,9 @@ mod tests {
         assert_eq!(
             try_res,
             ScriptValue::Array(JsArray::from(vec![
-                ScriptValue::String("ok".to_string()),
-                ScriptValue::String("recovered".to_string()),
-                ScriptValue::String("try|finally|try|catch:boom|finally".to_string()),
+                ScriptValue::String("ok".into()),
+                ScriptValue::String("recovered".into()),
+                ScriptValue::String("try|finally|try|catch:boom|finally".into()),
             ]))
         );
 
@@ -1881,7 +1886,7 @@ mod tests {
             .expect("read microtask log");
         assert_eq!(
             log_val,
-            ScriptValue::String("rej:bad,np:manual,p:20,fin,after:fixed".to_string())
+            ScriptValue::String("rej:bad,np:manual,p:20,fin,after:fixed".into())
         );
 
         // 4. Microtask bomb fails closed with MICROTASKS.
@@ -2041,25 +2046,23 @@ mod tests {
         assert_eq!(
             res,
             ScriptValue::Array(JsArray::from(vec![
-                ScriptValue::String("function".to_string()),
-                ScriptValue::String("Rex:sound:woof(Lab)".to_string()),
-                ScriptValue::String("good,boy".to_string()),
-                ScriptValue::String(
-                    "num1|after|str1|2or3:2|after|2or3:3|after|def|after".to_string()
-                ),
+                ScriptValue::String("function".into()),
+                ScriptValue::String("Rex:sound:woof(Lab)".into()),
+                ScriptValue::String("good,boy".into()),
+                ScriptValue::String("num1|after|str1|2or3:2|after|2or3:3|after|def|after".into()),
                 ScriptValue::Number(472.0), // 10 + 20 + 42 + 0 + 100 + 300
-                ScriptValue::String("1,2,3,4".to_string()),
+                ScriptValue::String("1,2,3,4".into()),
                 ScriptValue::Number(10.0),
-                ScriptValue::String("a:override:c".to_string()),
+                ScriptValue::String("a:override:c".into()),
                 ScriptValue::Bool(true),
                 ScriptValue::Bool(true),
                 ScriptValue::Bool(true),
                 ScriptValue::Number(22.0),
-                ScriptValue::String("init=1,two=22".to_string()),
+                ScriptValue::String("init=1,two=22".into()),
                 ScriptValue::Bool(true),
                 ScriptValue::Number(1.0),
                 ScriptValue::Number(0.0),
-                ScriptValue::String("10,20,30".to_string()),
+                ScriptValue::String("10,20,30".into()),
                 ScriptValue::Bool(true),
                 ScriptValue::Bool(false),
                 ScriptValue::Number(2.0),
@@ -2171,20 +2174,21 @@ mod tests {
             ScriptValue::Array(JsArray::from(vec![
                 ScriptValue::Bool(false),
                 ScriptValue::String(
-                    "<div id=\"card\" data-x=\"1\"><b>Hi</b><br></div><p>End &amp; Done</p>"
-                        .to_string()
+                    ("<div id=\"card\" data-x=\"1\"><b>Hi</b><br></div><p>End &amp; Done</p>"
+                        .to_string())
+                    .into()
                 ),
                 ScriptValue::Bool(true),
                 ScriptValue::Bool(true),
                 ScriptValue::Bool(false),
                 ScriptValue::Bool(true),
-                ScriptValue::String("card:7".to_string()),
-                ScriptValue::String("box:card:7".to_string()),
+                ScriptValue::String("card:7".into()),
+                ScriptValue::String("box:card:7".into()),
                 ScriptValue::Number(0.0),
                 ScriptValue::Bool(true),
                 ScriptValue::Bool(false),
                 ScriptValue::Bool(false),
-                ScriptValue::String("childList:1:2".to_string()),
+                ScriptValue::String("childList:1:2".into()),
             ]))
         );
 
@@ -2338,14 +2342,14 @@ mod tests {
                 ScriptValue::Bool(true),
                 ScriptValue::Bool(false),
                 ScriptValue::Bool(true),
-                ScriptValue::String("user-cancelled".to_string()),
+                ScriptValue::String("user-cancelled".into()),
                 ScriptValue::Number(1.0),
             ]))
         );
         // `fetch` rejects with the reason given to `abort`.
         assert_eq!(
             ctx.eval_script(&mut doc, "abortedErr").unwrap(),
-            ScriptValue::String("user-cancelled".to_string())
+            ScriptValue::String("user-cancelled".into())
         );
         // Resolver must only be invoked once (for ac2, NOT for aborted ac1).
         assert_eq!(resolver_calls.load(Ordering::SeqCst), 1);
@@ -2375,7 +2379,7 @@ mod tests {
             async_fetch_out,
             ScriptValue::Array(JsArray::from(vec![
                 ScriptValue::Number(201.0),
-                ScriptValue::String("ok".to_string()),
+                ScriptValue::String("ok".into()),
                 ScriptValue::Bool(true),
             ]))
         );
@@ -2395,15 +2399,12 @@ mod tests {
                 "#,
             )
             .expect("cookie fallback writes");
-        assert_eq!(
-            cookie_a,
-            ScriptValue::String("theme=light; sid=abc".to_string())
-        );
+        assert_eq!(cookie_a, ScriptValue::String("theme=light; sid=abc".into()));
 
         ctx.set_origin("https://b.example");
         assert_eq!(
             ctx.eval_script(&mut doc, "document.cookie").unwrap(),
-            ScriptValue::String(String::new())
+            ScriptValue::String(String::new().into())
         );
 
         // Enforce COOKIES_PER_ORIGIN and COOKIE_BYTES limits fail-closed.
@@ -2466,7 +2467,7 @@ mod tests {
                 "document.cookie = 'host=yes'; window.document.cookie;",
             )
             .expect("cookie bridge must round-trip");
-        assert_eq!(bridged_val, ScriptValue::String("host=yes".to_string()));
+        assert_eq!(bridged_val, ScriptValue::String("host=yes".into()));
         assert_eq!(
             bridge_store.lock().unwrap().as_slice(),
             &[("https://bridge.example".to_string(), "host=yes".to_string())]
@@ -2523,7 +2524,7 @@ mod tests {
         // (-1) >>> 24 = 255; ~0 = -1; div = 5; rem = 2
         assert_eq!(
             val,
-            ScriptValue::String("abc|abc|60|13|255|-1|true|^https?:\\/\\/[^/]+|i|5|2".to_string())
+            ScriptValue::String("abc|abc|60|13|255|-1|true|^https?:\\/\\/[^/]+|i|5|2".into())
         );
     }
 
@@ -2575,8 +2576,8 @@ mod tests {
         assert_eq!(
             val,
             ScriptValue::String(
-                "true|false|12,34,56|foo-X-bar-X|one|two|three|6|true|true|a,b|9|true|h-i|TypeError|42|AB|100|0|3|true|true"
-                    .to_string()
+                ("true|false|12,34,56|foo-X-bar-X|one|two|three|6|true|true|a,b|9|true|h-i|TypeError|42|AB|100|0|3|true|true"
+                    .to_string()).into()
             )
         );
     }
@@ -2629,7 +2630,8 @@ mod tests {
         assert_eq!(
             val,
             ScriptValue::String(
-                "12|3|false|7|fallback|set|undefined|0.5|true|true|true|15|29|43".to_string()
+                ("12|3|false|7|fallback|set|undefined|0.5|true|true|true|15|29|43".to_string())
+                    .into()
             )
         );
     }
@@ -2677,7 +2679,7 @@ mod tests {
         // mapped (>15): [21, 31], sum = 52
         assert_eq!(
             val,
-            ScriptValue::String("42|7|10|64|1|2,3|52|20|1|true|true|20,30,99|1-2-3|2".to_string())
+            ScriptValue::String("42|7|10|64|1|2,3|52|20|1|true|true|20,30,99|1-2-3|2".into())
         );
     }
 
@@ -2713,7 +2715,7 @@ mod tests {
             )
             .expect("eval stage 5 labels & unicode");
         // i=0: 5 hits, i=1: j=0,1,2 -> 3 hits => total 8
-        assert_eq!(val, ScriptValue::String("8|10|6|7".to_string()));
+        assert_eq!(val, ScriptValue::String("8|10|6|7".into()));
     }
 
     #[test]
@@ -2736,7 +2738,7 @@ mod tests {
                 "#,
             )
             .expect("eval stage 6 hoisting, generator, createElementNS");
-        assert_eq!(val, ScriptValue::String("42|function|svg|true".to_string()));
+        assert_eq!(val, ScriptValue::String("42|function|svg|true".into()));
 
         let err = ctx
             .eval_script(&mut doc, r#"throw new TypeError("boom");"#)
@@ -3122,7 +3124,7 @@ mod tests {
                 "#,
             )
             .expect("eval stage 7 closures & nested writeback");
-        assert_eq!(val, ScriptValue::String("42|7|99|10|nested".to_string()));
+        assert_eq!(val, ScriptValue::String("42|7|99|10|nested".into()));
     }
 
     #[test]
@@ -3719,7 +3721,7 @@ mod tests {
             .expect("eval stage 8 promise/symbol/customElements");
         assert_eq!(
             val,
-            ScriptValue::String("true|yt-navigate|true|true|@@iterator|true".to_string())
+            ScriptValue::String("true|yt-navigate|true|true|@@iterator|true".into())
         );
     }
 
@@ -3750,7 +3752,7 @@ mod tests {
             .expect("eval stage 9 object identity & primitives");
         assert_eq!(
             val,
-            ScriptValue::String("true|{\"a\":1}|ff|3.14|true".to_string())
+            ScriptValue::String("true|{\"a\":1}|ff|3.14|true".into())
         );
     }
 
@@ -3781,7 +3783,7 @@ mod tests {
             .expect("eval stage 10 prototypes");
         assert_eq!(
             val,
-            ScriptValue::String("ok:yt|true|false|true|[object Array]|[object RegExp]".to_string())
+            ScriptValue::String("ok:yt|true|false|true|[object Array]|[object RegExp]".into())
         );
     }
 
@@ -3809,7 +3811,7 @@ mod tests {
                 "#,
             )
             .expect("eval stage 11 es5 inheritance");
-        assert_eq!(val, ScriptValue::String("hi!|true|true".to_string()));
+        assert_eq!(val, ScriptValue::String("hi!|true|true".into()));
     }
 
     fn heap_test_limits() -> ResourceLimits {

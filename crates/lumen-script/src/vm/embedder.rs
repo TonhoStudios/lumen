@@ -47,7 +47,7 @@ impl ScriptContext {
                 .saturating_add(estimate_value_bytes(value))
         });
         self.alloc_heap(bytes)?;
-        Ok(ScriptValue::Object(properties))
+        Ok(ScriptValue::Object(properties.into()))
     }
 
     /// Returns the layout viewport dimensions `(width, height)` in CSS pixels.
@@ -121,7 +121,7 @@ impl ScriptContext {
         let replaced = self
             .scopes
             .first()
-            .and_then(|global_scope| global_scope.insert(name.to_owned(), val));
+            .and_then(|global_scope| global_scope.insert(name.to_owned().into(), val));
         if let Some(old) = replaced {
             self.release_heap(name.len().saturating_add(estimate_value_bytes(&old)));
         }

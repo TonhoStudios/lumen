@@ -20,6 +20,11 @@ fn fingerprint(src: &str) -> u64 {
 }
 
 impl ImageState {
+    /// Whether loading `src` (an image source as written, trimmed) has been tried.
+    pub(crate) fn was_attempted(&self, src: &str) -> bool {
+        self.attempted.contains(&fingerprint(src))
+    }
+
     pub(super) fn remember(&mut self, sources: &[String], limits: &ResourceLimits) {
         for src in sources {
             if self.attempted.len() >= limits.max_subresources_per_document {

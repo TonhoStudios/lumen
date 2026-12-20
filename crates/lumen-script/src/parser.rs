@@ -373,7 +373,7 @@ impl<'a> Parser<'a> {
             // `undefined` is a global property, not a keyword: `(function (w, undefined) {})`
             // names a parameter after it. References still read the `undefined` value, which
             // is what such a parameter holds when no argument is passed.
-            TokenKind::Undefined => Ok(BindingPattern::Ident("undefined".to_string())),
+            TokenKind::Undefined => Ok(BindingPattern::Ident(("undefined".to_string()).into())),
             TokenKind::LBracket => {
                 let mut elems = Vec::new();
                 while !self.at_eof() && !matches!(self.peek(), TokenKind::RBracket) {
@@ -428,7 +428,7 @@ impl<'a> Parser<'a> {
                             props.push(ObjectPatternProp::Prop {
                                 key: k.clone(),
                                 computed: None,
-                                pattern: BindingPattern::Ident(k),
+                                pattern: BindingPattern::Ident(k.into()),
                                 default,
                             });
                             if matches!(self.peek(), TokenKind::Comma) {
@@ -475,7 +475,7 @@ impl<'a> Parser<'a> {
                 Ok(BindingPattern::Object(props))
             }
             tok => match token_as_ident(&tok) {
-                Some(name) => Ok(BindingPattern::Ident(name)),
+                Some(name) => Ok(BindingPattern::Ident(name.into())),
                 None => {
                     self.pos = self.pos.saturating_sub(1);
                     Err(self.syntax_err("expected variable name or destructuring pattern"))
@@ -774,7 +774,7 @@ impl<'a> Parser<'a> {
                             init: Some(Expr::Ident(hidden.clone())),
                             is_var: false,
                         });
-                        catch_param = Some(hidden);
+                        catch_param = Some(hidden.into());
                     }
                 }
                 self.expect(&TokenKind::RParen, "expected ')' after catch parameter")?;
@@ -848,13 +848,13 @@ impl<'a> Parser<'a> {
             full.append(&mut body);
             body = full;
         }
-        node.params = params.names;
+        node.params = params.names.into_iter().map(crate::JsStr::from).collect();
         node.length = params.length;
         node.is_async = kind.is_async;
         node.is_generator = kind.is_generator;
         crate::ast::visit_var_names(&body, |name| {
             if !node.vars.iter().any(|known| known == name) {
-                node.vars.push(name.to_string());
+                node.vars.push(name.to_string().into());
             }
         });
         if kind.is_generator || kind.is_async {
@@ -883,9 +883,9 @@ impl<'a> Parser<'a> {
                 TokenKind::Undefined | TokenKind::LBracket | TokenKind::LBrace => {
                     self.parse_binding_pattern()?
                 }
-                _ => {
-                    BindingPattern::Ident(self.expect_ident_name("expected parameter identifier")?)
-                }
+                _ => BindingPattern::Ident(
+                    (self.expect_ident_name("expected parameter identifier")?).into(),
+                ),
             };
             let default = if !is_rest && matches!(self.peek(), TokenKind::Assign) {
                 self.advance();
@@ -920,10 +920,14 @@ impl<'a> Parser<'a> {
                         init: Some(init),
                         is_var: false,
                     });
-                    hidden
+                    hidden.into()
                 }
             };
-            params.push(if is_rest { format!("...{name}") } else { name });
+            params.push(if is_rest {
+                format!("...{name}")
+            } else {
+                name.to_string()
+            });
             if matches!(self.peek(), TokenKind::Comma) {
                 self.advance();
             } else {
@@ -1017,19 +1021,19 @@ impl<'a> Parser<'a> {
                             is_var: true,
                         };
                         (
-                            BindingPattern::Ident(hidden),
+                            BindingPattern::Ident(hidden.into()),
                             Box::new(Stmt::Block(vec![assign, *body])),
                         )
                     }
                     BindingPattern::Ident(name) if !has_decl => {
                         let hidden = "__lumen_for_value".to_string();
                         let assign = Stmt::Expr(Expr::Assign {
-                            target: AssignTarget::Ident(name),
+                            target: AssignTarget::Ident(name.to_string()),
                             op: AssignOp::Assign,
                             value: Box::new(Expr::Ident(hidden.clone())),
                         });
                         (
-                            BindingPattern::Ident(hidden),
+                            BindingPattern::Ident(hidden.into()),
                             Box::new(Stmt::Block(vec![assign, *body])),
                         )
                     }
@@ -1886,8 +1890,8 @@ impl<'a> Parser<'a> {
             TokenKind::False => Ok(Expr::Bool(false)),
             TokenKind::Number(n) => Ok(Expr::Number(n)),
             TokenKind::BigInt(value) => Ok(Expr::BigInt(std::sync::Arc::new(value))),
-            TokenKind::Str(s) => Ok(Expr::Str(s)),
-            TokenKind::TemplateSimple(s, _) => Ok(Expr::Str(s)),
+            TokenKind::Str(s) => Ok(Expr::Str(s.into())),
+            TokenKind::TemplateSimple(s, _) => Ok(Expr::Str(s.into())),
             TokenKind::TemplateStart(..) => {
                 self.pos -= 1;
                 let (strings, exprs) = self.parse_template_parts()?;
@@ -1926,7 +1930,7 @@ impl<'a> Parser<'a> {
                 }
             }
             // `#field in object` tests for a private member, stored under its `#` name.
-            TokenKind::PrivateName(name) => Ok(Expr::Str(name)),
+            TokenKind::PrivateName(name) => Ok(Expr::Str(name.into())),
             TokenKind::Class => {
                 let name = token_as_ident(self.peek());
                 if name.is_some() {

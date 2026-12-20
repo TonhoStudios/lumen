@@ -45,6 +45,18 @@ impl<'a, D: DomView> Matcher<'a, D> {
             return false;
         };
         let budget = self.dom.node_count().saturating_add(1);
+        if let Some(names) = &selector.parts[last].compound.part {
+            // `host::part(a b)`: the element's `part` attribute holds both names, and the rest
+            // of the selector describes the host of its shadow tree.
+            let parts = self.dom.attr_value(id, "part").unwrap_or("");
+            return names
+                .iter()
+                .all(|name| parts.split_ascii_whitespace().any(|p| p == name))
+                && self
+                    .dom
+                    .shadow_host_of(id)
+                    .is_some_and(|host| self.matches_at(host, &selector.parts, last, budget));
+        }
         match &selector.parts[last].compound.slotted {
             // `slot::slotted(x)`: `x` is the element, the rest describes its slot.
             Some(list) => {

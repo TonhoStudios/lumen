@@ -347,34 +347,34 @@ impl ScriptContext {
             .into_iter()
             .map(|name| (name, reg_host(HostBuiltin::FunctionMethod(name))))
             .collect();
-        let mut globals = HashMap::new();
-        globals.insert("this".to_string(), make_window_object());
-        globals.insert("window".to_string(), make_window_object());
-        globals.insert("self".to_string(), make_window_object());
-        globals.insert("globalThis".to_string(), make_window_object());
-        globals.insert("NaN".to_string(), ScriptValue::Number(f64::NAN));
-        globals.insert("Infinity".to_string(), ScriptValue::Number(f64::INFINITY));
-        globals.insert("undefined".to_string(), ScriptValue::Undefined);
-        globals.insert("top".to_string(), make_window_object());
-        globals.insert("parent".to_string(), make_window_object());
-        globals.insert("document".to_string(), make_document_object());
-        globals.insert("location".to_string(), make_location_object());
-        globals.insert("history".to_string(), make_history_object());
-        globals.insert("console".to_string(), make_console_object());
-        globals.insert("Math".to_string(), make_math_object());
+        let mut globals = crate::scope::Bindings::default();
+        globals.insert("this".into(), make_window_object());
+        globals.insert("window".into(), make_window_object());
+        globals.insert("self".into(), make_window_object());
+        globals.insert("globalThis".into(), make_window_object());
+        globals.insert("NaN".into(), ScriptValue::Number(f64::NAN));
+        globals.insert("Infinity".into(), ScriptValue::Number(f64::INFINITY));
+        globals.insert("undefined".into(), ScriptValue::Undefined);
+        globals.insert("top".into(), make_window_object());
+        globals.insert("parent".into(), make_window_object());
+        globals.insert("document".into(), make_document_object());
+        globals.insert("location".into(), make_location_object());
+        globals.insert("history".into(), make_history_object());
+        globals.insert("console".into(), make_console_object());
+        globals.insert("Math".into(), make_math_object());
         let proxy_fn = reg_host(HostBuiltin::Proxy);
-        globals.insert("Proxy".to_string(), ScriptValue::Function(proxy_fn));
+        globals.insert("Proxy".into(), ScriptValue::Function(proxy_fn));
         globals.insert(
-            "queueMicrotask".to_string(),
+            "queueMicrotask".into(),
             ScriptValue::Function(reg_host(HostBuiltin::QueueMicrotask)),
         );
-        globals.insert("Reflect".to_string(), crate::dom_api::make_reflect_object());
+        globals.insert("Reflect".into(), crate::dom_api::make_reflect_object());
         globals.insert(
-            "isNaN".to_owned(),
+            "isNaN".into(),
             ScriptValue::Function(reg_host(HostBuiltin::IsNaN)),
         );
         globals.insert(
-            "isFinite".to_owned(),
+            "isFinite".into(),
             ScriptValue::Function(reg_host(HostBuiltin::IsFinite)),
         );
         for name in [
@@ -411,20 +411,17 @@ impl ScriptContext {
             "resizeTo",
         ] {
             globals.insert(
-                name.to_owned(),
+                name.to_owned().into(),
                 ScriptValue::Function(reg_host(HostBuiltin::GlobalFn(name))),
             );
         }
-        globals.insert("String".to_owned(), ScriptValue::Function(host_fns.string));
+        globals.insert("String".into(), ScriptValue::Function(host_fns.string));
+        globals.insert("Function".into(), ScriptValue::Function(host_fns.function));
         globals.insert(
-            "Function".to_owned(),
-            ScriptValue::Function(host_fns.function),
-        );
-        globals.insert(
-            "getComputedStyle".to_owned(),
+            "getComputedStyle".into(),
             ScriptValue::Function(host_fns.get_computed_style),
         );
-        globals.insert("JSON".to_string(), make_json_object());
+        globals.insert("JSON".into(), make_json_object());
         let number_format = reg_host(HostBuiltin::Intl(intl::IntlKind::NumberFormat));
         let date_time_format = reg_host(HostBuiltin::Intl(intl::IntlKind::DateTimeFormat));
         let supported_locales = reg_host(HostBuiltin::IntlSupportedLocales);
@@ -434,32 +431,35 @@ impl ScriptContext {
         let relative_time_format = reg_host(HostBuiltin::Intl(intl::IntlKind::RelativeTimeFormat));
         let list_format = reg_host(HostBuiltin::Intl(intl::IntlKind::ListFormat));
         globals.insert(
-            "Intl".to_string(),
-            ScriptValue::Object(vec![
-                (
-                    "NumberFormat".to_string(),
-                    ScriptValue::Function(number_format),
-                ),
-                (
-                    "DateTimeFormat".to_string(),
-                    ScriptValue::Function(date_time_format),
-                ),
-                ("Locale".to_string(), ScriptValue::Function(locale)),
-                (
-                    "PluralRules".to_string(),
-                    ScriptValue::Function(plural_rules),
-                ),
-                ("Segmenter".to_string(), ScriptValue::Function(segmenter)),
-                (
-                    "RelativeTimeFormat".to_string(),
-                    ScriptValue::Function(relative_time_format),
-                ),
-                ("ListFormat".to_string(), ScriptValue::Function(list_format)),
-            ]),
+            "Intl".into(),
+            ScriptValue::Object(
+                vec![
+                    (
+                        "NumberFormat".to_string(),
+                        ScriptValue::Function(number_format),
+                    ),
+                    (
+                        "DateTimeFormat".to_string(),
+                        ScriptValue::Function(date_time_format),
+                    ),
+                    ("Locale".to_string(), ScriptValue::Function(locale)),
+                    (
+                        "PluralRules".to_string(),
+                        ScriptValue::Function(plural_rules),
+                    ),
+                    ("Segmenter".to_string(), ScriptValue::Function(segmenter)),
+                    (
+                        "RelativeTimeFormat".to_string(),
+                        ScriptValue::Function(relative_time_format),
+                    ),
+                    ("ListFormat".to_string(), ScriptValue::Function(list_format)),
+                ]
+                .into(),
+            ),
         );
-        globals.insert("localStorage".to_string(), make_storage_object("local"));
-        globals.insert("sessionStorage".to_string(), make_storage_object("session"));
-        globals.insert("performance".to_string(), make_performance_object());
+        globals.insert("localStorage".into(), make_storage_object("local"));
+        globals.insert("sessionStorage".into(), make_storage_object("session"));
+        globals.insert("performance".into(), make_performance_object());
         let mut navigator = make_navigator_object();
         if let ScriptValue::Object(pairs) = &mut navigator {
             for name in ["sendBeacon", "javaEnabled", "vibrate", "getGamepads"] {
@@ -500,30 +500,30 @@ impl ScriptContext {
                     ScriptValue::Function(reg_host(HostBuiltin::GlobalFn(builtin))),
                 ));
             }
-            pairs.push(("serviceWorker".to_string(), ScriptValue::Object(container)));
+            pairs.push((
+                "serviceWorker".to_string(),
+                ScriptValue::Object(container.into()),
+            ));
         }
-        globals.insert("navigator".to_string(), navigator);
-        globals.insert("URL".to_string(), ScriptValue::Function(host_fns.url));
+        globals.insert("navigator".into(), navigator);
+        globals.insert("URL".into(), ScriptValue::Function(host_fns.url));
         globals.insert(
-            "URLSearchParams".to_string(),
+            "URLSearchParams".into(),
             ScriptValue::Function(host_fns.url_search_params),
         );
         globals.insert(
-            "MutationObserver".to_string(),
+            "MutationObserver".into(),
             ScriptValue::Function(host_fns.mutation_observer),
         );
+        globals.insert("Promise".into(), ScriptValue::Function(host_fns.promise));
+        globals.insert("Date".into(), ScriptValue::Function(host_fns.date));
+        globals.insert("RegExp".into(), ScriptValue::Function(host_fns.regexp));
+        globals.insert("Number".into(), ScriptValue::Function(host_fns.number));
+        globals.insert("Object".into(), ScriptValue::Function(host_fns.object));
+        globals.insert("Array".into(), ScriptValue::Function(host_fns.array));
+        globals.insert("Symbol".into(), ScriptValue::Function(host_fns.symbol));
         globals.insert(
-            "Promise".to_string(),
-            ScriptValue::Function(host_fns.promise),
-        );
-        globals.insert("Date".to_string(), ScriptValue::Function(host_fns.date));
-        globals.insert("RegExp".to_string(), ScriptValue::Function(host_fns.regexp));
-        globals.insert("Number".to_string(), ScriptValue::Function(host_fns.number));
-        globals.insert("Object".to_string(), ScriptValue::Function(host_fns.object));
-        globals.insert("Array".to_string(), ScriptValue::Function(host_fns.array));
-        globals.insert("Symbol".to_string(), ScriptValue::Function(host_fns.symbol));
-        globals.insert(
-            "customElements".to_string(),
+            "customElements".into(),
             make_custom_elements_object(&mut reg_host),
         );
         for (name, id) in [
@@ -535,7 +535,7 @@ impl ScriptContext {
             ("HTMLElement", host_fns.html_element),
             ("EventTarget", host_fns.event_target),
         ] {
-            globals.insert(name.to_string(), ScriptValue::Function(id));
+            globals.insert(name.to_string().into(), ScriptValue::Function(id));
         }
         let mut host_fn_names: HashMap<usize, &'static str> = HashMap::new();
         for (name, id) in [
@@ -570,20 +570,20 @@ impl ScriptContext {
             .find(|(name, _)| *name == "ShadowRoot")
             .map_or(host_fns.document_fragment, |&(_, id)| id);
         for &(name, id) in &interfaces.globals {
-            globals.insert(name.to_string(), ScriptValue::Function(id));
+            globals.insert(name.to_string().into(), ScriptValue::Function(id));
         }
-        globals.insert("NodeFilter".to_string(), make_node_filter_object());
-        globals.insert("Map".to_string(), ScriptValue::Function(host_fns.map));
-        globals.insert("Set".to_string(), ScriptValue::Function(host_fns.set));
+        globals.insert("NodeFilter".into(), make_node_filter_object());
+        globals.insert("Map".into(), ScriptValue::Function(host_fns.map));
+        globals.insert("Set".into(), ScriptValue::Function(host_fns.set));
         globals.insert(
-            "WeakMap".to_string(),
+            "WeakMap".into(),
             ScriptValue::Function(reg_host(HostBuiltin::WeakMap)),
         );
         globals.insert(
-            "WeakSet".to_string(),
+            "WeakSet".into(),
             ScriptValue::Function(reg_host(HostBuiltin::WeakSet)),
         );
-        globals.insert("Event".to_string(), ScriptValue::Function(host_fns.event));
+        globals.insert("Event".into(), ScriptValue::Function(host_fns.event));
         for ev_ctor in [
             "UIEvent",
             "MouseEvent",
@@ -600,41 +600,44 @@ impl ScriptContext {
             "TransitionEvent",
             "AnimationEvent",
         ] {
-            globals.insert(ev_ctor.to_string(), ScriptValue::Function(host_fns.event));
+            globals.insert(
+                ev_ctor.to_string().into(),
+                ScriptValue::Function(host_fns.event),
+            );
         }
         globals.insert(
-            "CustomEvent".to_string(),
+            "CustomEvent".into(),
             ScriptValue::Function(host_fns.custom_event),
         );
         globals.insert(
-            "AbortController".to_string(),
+            "AbortController".into(),
             ScriptValue::Function(host_fns.abort_controller),
         );
         globals.insert(
-            "setInterval".to_string(),
+            "setInterval".into(),
             ScriptValue::Function(host_fns.set_interval),
         );
         globals.insert(
-            "clearInterval".to_string(),
+            "clearInterval".into(),
             ScriptValue::Function(host_fns.clear_timeout),
         );
         globals.insert(
-            "setTimeout".to_string(),
+            "setTimeout".into(),
             ScriptValue::Function(host_fns.set_timeout),
         );
         globals.insert(
-            "clearTimeout".to_string(),
+            "clearTimeout".into(),
             ScriptValue::Function(host_fns.clear_timeout),
         );
         globals.insert(
-            "requestAnimationFrame".to_string(),
+            "requestAnimationFrame".into(),
             ScriptValue::Function(host_fns.request_animation_frame),
         );
         globals.insert(
-            "cancelAnimationFrame".to_string(),
+            "cancelAnimationFrame".into(),
             ScriptValue::Function(host_fns.cancel_animation_frame),
         );
-        globals.insert("fetch".to_string(), ScriptValue::Function(host_fns.fetch));
+        globals.insert("fetch".into(), ScriptValue::Function(host_fns.fetch));
         let error = reg_host(HostBuiltin::Error);
         let mut error_constructors = HashMap::from([("Error", error)]);
         for name in errors::ERROR_NAMES {
@@ -643,7 +646,7 @@ impl ScriptContext {
         let error_to_string = ScriptValue::Function(reg_host(HostBuiltin::ErrorToString));
         let mut error_prototypes = Vec::new();
         for (&name, &id) in &error_constructors {
-            globals.insert(name.to_string(), ScriptValue::Function(id));
+            globals.insert(name.to_string().into(), ScriptValue::Function(id));
             host_fn_names.insert(id, name);
             let shown = if name == "DOMException" {
                 "Error"
@@ -651,8 +654,14 @@ impl ScriptContext {
                 name
             };
             let mut properties = vec![
-                ("name".to_string(), ScriptValue::String(shown.to_string())),
-                ("message".to_string(), ScriptValue::String(String::new())),
+                (
+                    "name".to_string(),
+                    ScriptValue::String(shown.to_string().into()),
+                ),
+                (
+                    "message".to_string(),
+                    ScriptValue::String(String::new().into()),
+                ),
             ];
             if id == error {
                 properties.push(("toString".to_string(), error_to_string.clone()));
@@ -660,29 +669,29 @@ impl ScriptContext {
             error_prototypes.push((id, properties));
         }
         globals.insert(
-            "Image".to_string(),
+            "Image".into(),
             ScriptValue::Function(reg_host(HostBuiltin::Image)),
         );
         globals.insert(
-            "XMLHttpRequest".to_string(),
+            "XMLHttpRequest".into(),
             ScriptValue::Function(reg_host(HostBuiltin::XmlHttpRequest)),
         );
         globals.insert(
-            "Headers".to_string(),
+            "Headers".into(),
             ScriptValue::Function(reg_host(HostBuiltin::Headers)),
         );
         globals.insert(
-            "Request".to_string(),
+            "Request".into(),
             ScriptValue::Function(reg_host(HostBuiltin::Request)),
         );
         globals.insert(
-            "FormData".to_string(),
+            "FormData".into(),
             ScriptValue::Function(reg_host(HostBuiltin::FormData)),
         );
         // Lumen records no performance entries: `PerformanceObserver.supportedEntryTypes` is [].
         let performance_observer = reg_host(HostBuiltin::NoopObserver);
         globals.insert(
-            "PerformanceObserver".to_string(),
+            "PerformanceObserver".into(),
             ScriptValue::Function(performance_observer),
         );
         for obs_name in [
@@ -701,57 +710,60 @@ impl ScriptContext {
             "XMLSerializer",
         ] {
             globals.insert(
-                obs_name.to_string(),
+                obs_name.to_string().into(),
                 ScriptValue::Function(reg_host(HostBuiltin::NoopObserver)),
             );
         }
         globals.insert(
-            "MessageChannel".to_string(),
+            "MessageChannel".into(),
             ScriptValue::Function(reg_host(HostBuiltin::MessageChannel)),
         );
         globals.insert(
-            "TextEncoder".to_string(),
+            "TextEncoder".into(),
             ScriptValue::Function(reg_host(HostBuiltin::TextEncoder)),
         );
         globals.insert(
-            "TextDecoder".to_string(),
+            "TextDecoder".into(),
             ScriptValue::Function(reg_host(HostBuiltin::TextDecoder)),
         );
         let binary_classes = binaries::BinaryClasses::register(&mut reg_host);
         for (name, id) in binary_classes.globals() {
-            globals.insert(name.to_string(), ScriptValue::Function(id));
+            globals.insert(name.to_string().into(), ScriptValue::Function(id));
         }
         host_fn_names.extend(binary_classes.names());
-        let crypto = ScriptValue::Object(vec![
-            (
-                "getRandomValues".to_string(),
-                ScriptValue::Function(reg_host(HostBuiltin::CryptoGetRandomValues)),
-            ),
-            (
-                "randomUUID".to_string(),
-                ScriptValue::Function(reg_host(HostBuiltin::CryptoRandomUuid)),
-            ),
-        ]);
-        globals.insert("crypto".to_string(), crypto);
+        let crypto = ScriptValue::Object(
+            vec![
+                (
+                    "getRandomValues".to_string(),
+                    ScriptValue::Function(reg_host(HostBuiltin::CryptoGetRandomValues)),
+                ),
+                (
+                    "randomUUID".to_string(),
+                    ScriptValue::Function(reg_host(HostBuiltin::CryptoRandomUuid)),
+                ),
+            ]
+            .into(),
+        );
+        globals.insert("crypto".into(), crypto);
         for (name, remove) in [("addEventListener", false), ("removeEventListener", true)] {
             globals.insert(
-                name.to_string(),
+                name.to_string().into(),
                 ScriptValue::Function(reg_host(HostBuiltin::WindowListener(remove))),
             );
         }
         globals.insert(
-            "CSS".to_string(),
-            ScriptValue::Object(vec![(
-                "supports".to_string(),
-                ScriptValue::Function(reg_host(HostBuiltin::CssSupports)),
-            )]),
+            "CSS".into(),
+            ScriptValue::Object(
+                vec![(
+                    "supports".to_string(),
+                    ScriptValue::Function(reg_host(HostBuiltin::CssSupports)),
+                )]
+                .into(),
+            ),
         );
+        globals.insert("Iterator".into(), ScriptValue::Function(host_fns.iterator));
         globals.insert(
-            "Iterator".to_string(),
-            ScriptValue::Function(host_fns.iterator),
-        );
-        globals.insert(
-            "BigInt".to_string(),
+            "BigInt".into(),
             ScriptValue::Function(reg_host(HostBuiltin::BigInt)),
         );
 
@@ -813,7 +825,7 @@ impl ScriptContext {
             array_methods,
             string_methods,
             collection_methods,
-            host_class_methods,
+            host_class_methods: host_class_methods.into_iter().collect(),
             calling_native: false,
             this_methods,
             promise_statics,
@@ -864,6 +876,8 @@ impl ScriptContext {
             heap_bytes_used: 0,
             heap_released: HeapReleaseSink::default(),
             step_budget: step_budget::AdaptiveStepTracker::default(),
+            profiler: profiler::Profiler::from_env(),
+            spare_scope_stacks: Vec::new(),
             dom_mutated: false,
             next_event_id: 1,
             next_timer_id: 1,
@@ -883,24 +897,24 @@ impl ScriptContext {
             template_contents: HashMap::new(),
             template_content_roots: HashSet::new(),
             custom_elements: HashMap::new(),
-            custom_element_names: HashMap::new(),
+            custom_element_names: Default::default(),
             upgraded: HashMap::new(),
             pending_elements: Vec::new(),
             attribute_reactions: elements::AttributeReactions::default(),
             pending_definitions: HashMap::new(),
-            host_fn_names,
+            host_fn_names: host_fn_names.into_iter().collect(),
             tag_classes,
             function_parents: binary_classes.parents().collect(),
             binary_classes,
             fn_prototypes: std::iter::once((host_fns.node, node_type_constants()))
                 .chain(error_prototypes)
                 .collect(),
-            fn_prototype_objects: HashMap::new(),
-            native_prototype_owners: HashMap::new(),
-            linked_prototypes: HashMap::new(),
-            constructed: std::collections::HashSet::new(),
-            object_prototypes: HashMap::new(),
-            fn_prototype_aliases: HashMap::new(),
+            fn_prototype_objects: Default::default(),
+            native_prototype_owners: Default::default(),
+            linked_prototypes: Default::default(),
+            constructed: Default::default(),
+            object_prototypes: Default::default(),
+            fn_prototype_aliases: Default::default(),
             fn_prototype_parents: [
                 (host_fns.node, host_fns.event_target),
                 (host_fns.html_element, host_fns.element),
@@ -920,7 +934,7 @@ impl ScriptContext {
             )
             .collect(),
             error_constructors,
-            node_interfaces: interfaces.node_interfaces,
+            node_interfaces: interfaces.node_interfaces.into_iter().collect(),
             active_origins: Vec::new(),
             inside_try_catch: false,
             script_names: Vec::new(),
@@ -929,11 +943,11 @@ impl ScriptContext {
             current_script_url: None,
             modules: HashMap::new(),
             import_map: import_map::ImportMap::default(),
-            non_enumerable: HashMap::new(),
-            restrictions: HashMap::new(),
+            non_enumerable: Default::default(),
+            restrictions: Default::default(),
             idle_time_remaining: None,
             module_exports_stack: Vec::new(),
-            module_live_exports: HashMap::new(),
+            module_live_exports: Default::default(),
             current_script_element: None,
             started_scripts: HashSet::new(),
             pending_scripts: Vec::new(),
@@ -941,7 +955,7 @@ impl ScriptContext {
             inserted_script_count: 0,
             inserted_script_limit_logged: false,
             inserted_script_errors: Vec::new(),
-            function_properties: HashMap::from([
+            function_properties: IdMap::from_iter([
                 (
                     host_fns.url,
                     vec![("canParse".to_string(), ScriptValue::Function(can_parse))],
@@ -976,8 +990,8 @@ impl ScriptContext {
                     )],
                 ),
             ]),
-            function_getters: HashMap::new(),
-            function_setters: HashMap::new(),
+            function_getters: Default::default(),
+            function_setters: Default::default(),
             accessors_defined: false,
             reported_dom_members: dom_support::ReportedDomMembers::default(),
             virtual_time_ms: 0,

@@ -421,7 +421,10 @@ fn render_worker_display_list(
     let empty_ext = std::collections::HashMap::new();
     let empty_ext_fonts = std::collections::HashMap::new();
     let empty_images = std::collections::HashMap::new();
-    let css_state = InteractionState::default();
+    let css_state = InteractionState {
+        viewport: MediaContext::new(vp_width, vp_height),
+        ..InteractionState::default()
+    };
     let mut layout_state = LayoutInteractionState::default();
     let may_have_scripts = html
         .as_bytes()

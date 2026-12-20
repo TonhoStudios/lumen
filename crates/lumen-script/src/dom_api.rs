@@ -81,132 +81,147 @@ pub(crate) struct MutationObserverState {
 }
 
 pub(crate) fn make_window_object() -> ScriptValue {
-    ScriptValue::Object(vec![(
-        TAG_KEY.to_string(),
-        ScriptValue::String("window".to_string()),
-    )])
+    ScriptValue::Object(vec![(TAG_KEY.to_string(), ScriptValue::String("window".into()))].into())
 }
 
 pub(crate) fn make_location_object() -> ScriptValue {
-    ScriptValue::Object(vec![(
-        TAG_KEY.to_string(),
-        ScriptValue::String("location".to_string()),
-    )])
+    ScriptValue::Object(vec![(TAG_KEY.to_string(), ScriptValue::String("location".into()))].into())
 }
 
 pub(crate) fn make_history_object() -> ScriptValue {
-    ScriptValue::Object(vec![(
-        TAG_KEY.to_string(),
-        ScriptValue::String("history".to_string()),
-    )])
+    ScriptValue::Object(vec![(TAG_KEY.to_string(), ScriptValue::String("history".into()))].into())
 }
 
 pub(crate) fn make_url_object(url_id: usize) -> ScriptValue {
-    ScriptValue::Object(vec![
-        (TAG_KEY.to_string(), ScriptValue::String("url".to_string())),
-        (
-            "__lumen_url_id".to_string(),
-            ScriptValue::Number(url_id as f64),
-        ),
-    ])
+    ScriptValue::Object(
+        vec![
+            (TAG_KEY.to_string(), ScriptValue::String("url".into())),
+            (
+                "__lumen_url_id".to_string(),
+                ScriptValue::Number(url_id as f64),
+            ),
+        ]
+        .into(),
+    )
 }
 
 pub(crate) fn make_url_search_params_object(sp_id: usize) -> ScriptValue {
-    ScriptValue::Object(vec![
-        (
-            TAG_KEY.to_string(),
-            ScriptValue::String("url_search_params".to_string()),
-        ),
-        (
-            "__lumen_sp_id".to_string(),
-            ScriptValue::Number(sp_id as f64),
-        ),
-    ])
+    ScriptValue::Object(
+        vec![
+            (
+                TAG_KEY.to_string(),
+                ScriptValue::String("url_search_params".into()),
+            ),
+            (
+                "__lumen_sp_id".to_string(),
+                ScriptValue::Number(sp_id as f64),
+            ),
+        ]
+        .into(),
+    )
 }
 
 pub(crate) fn make_mutation_observer_object(obs_id: usize) -> ScriptValue {
-    ScriptValue::Object(vec![
-        (
-            TAG_KEY.to_string(),
-            ScriptValue::String("mutation_observer".to_string()),
-        ),
-        (
-            "__lumen_observer_id".to_string(),
-            ScriptValue::Number(obs_id as f64),
-        ),
-    ])
+    ScriptValue::Object(
+        vec![
+            (
+                TAG_KEY.to_string(),
+                ScriptValue::String("mutation_observer".into()),
+            ),
+            (
+                "__lumen_observer_id".to_string(),
+                ScriptValue::Number(obs_id as f64),
+            ),
+        ]
+        .into(),
+    )
 }
 
 pub(crate) fn make_instance_object(instance_id: usize) -> ScriptValue {
-    ScriptValue::Object(vec![
-        (
-            TAG_KEY.to_string(),
-            ScriptValue::String("instance".to_string()),
-        ),
-        (
-            "__lumen_instance_id".to_string(),
-            ScriptValue::Number(instance_id as f64),
-        ),
-    ])
+    ScriptValue::Object(
+        vec![
+            (TAG_KEY.to_string(), ScriptValue::String("instance".into())),
+            (
+                "__lumen_instance_id".to_string(),
+                ScriptValue::Number(instance_id as f64),
+            ),
+        ]
+        .into(),
+    )
 }
 
 pub(crate) fn make_map_object(map_id: usize) -> ScriptValue {
-    ScriptValue::Object(vec![
-        (TAG_KEY.to_string(), ScriptValue::String("map".to_string())),
-        (
-            "__lumen_map_id".to_string(),
-            ScriptValue::Number(map_id as f64),
-        ),
-    ])
+    ScriptValue::Object(
+        vec![
+            (TAG_KEY.to_string(), ScriptValue::String("map".into())),
+            (
+                "__lumen_map_id".to_string(),
+                ScriptValue::Number(map_id as f64),
+            ),
+        ]
+        .into(),
+    )
 }
 
 pub(crate) fn make_set_object(set_id: usize) -> ScriptValue {
-    ScriptValue::Object(vec![
-        (TAG_KEY.to_string(), ScriptValue::String("set".to_string())),
-        (
-            "__lumen_set_id".to_string(),
-            ScriptValue::Number(set_id as f64),
-        ),
-    ])
+    ScriptValue::Object(
+        vec![
+            (TAG_KEY.to_string(), ScriptValue::String("set".into())),
+            (
+                "__lumen_set_id".to_string(),
+                ScriptValue::Number(set_id as f64),
+            ),
+        ]
+        .into(),
+    )
 }
 
 pub(crate) fn make_abort_controller_object(signal_id: usize) -> ScriptValue {
-    ScriptValue::Object(vec![
-        (
-            TAG_KEY.to_string(),
-            ScriptValue::String("abort_controller".to_string()),
-        ),
-        (
-            "__lumen_signal_id".to_string(),
-            ScriptValue::Number(signal_id as f64),
-        ),
-    ])
+    ScriptValue::Object(
+        vec![
+            (
+                TAG_KEY.to_string(),
+                ScriptValue::String("abort_controller".into()),
+            ),
+            (
+                "__lumen_signal_id".to_string(),
+                ScriptValue::Number(signal_id as f64),
+            ),
+        ]
+        .into(),
+    )
 }
 
 pub(crate) fn make_abort_signal_object(signal_id: usize) -> ScriptValue {
-    ScriptValue::Object(vec![
-        (
-            TAG_KEY.to_string(),
-            ScriptValue::String("abort_signal".to_string()),
-        ),
-        (
-            "__lumen_signal_id".to_string(),
-            ScriptValue::Number(signal_id as f64),
-        ),
-    ])
+    ScriptValue::Object(
+        vec![
+            (
+                TAG_KEY.to_string(),
+                ScriptValue::String("abort_signal".into()),
+            ),
+            (
+                "__lumen_signal_id".to_string(),
+                ScriptValue::Number(signal_id as f64),
+            ),
+        ]
+        .into(),
+    )
 }
 
 pub(crate) fn make_script_event_object(event_id: usize) -> ScriptValue {
-    ScriptValue::Object(vec![
-        (
-            TAG_KEY.to_string(),
-            ScriptValue::String("script_event".to_string()),
-        ),
-        (
-            "__lumen_event_id".to_string(),
-            ScriptValue::Number(event_id as f64),
-        ),
-    ])
+    ScriptValue::Object(
+        vec![
+            (
+                TAG_KEY.to_string(),
+                ScriptValue::String("script_event".into()),
+            ),
+            (
+                "__lumen_event_id".to_string(),
+                ScriptValue::Number(event_id as f64),
+            ),
+        ]
+        .into(),
+    )
 }
 
 /// Marks the document object of template contents (see [`make_inert_document_object`]).
@@ -217,13 +232,13 @@ const INERT_KEY: &str = "__lumen_inert";
 /// that build nodes inside template contents (Polymer turning `<template is="dom-if">` into
 /// `<dom-if>`) do not run element code there. It is a different object from `document`.
 pub(crate) fn make_inert_document_object() -> ScriptValue {
-    ScriptValue::Object(vec![
-        (
-            TAG_KEY.to_string(),
-            ScriptValue::String("document".to_string()),
-        ),
-        (INERT_KEY.to_string(), ScriptValue::Bool(true)),
-    ])
+    ScriptValue::Object(
+        vec![
+            (TAG_KEY.to_string(), ScriptValue::String("document".into())),
+            (INERT_KEY.to_string(), ScriptValue::Bool(true)),
+        ]
+        .into(),
+    )
 }
 
 pub(crate) fn is_inert_document(pairs: &[(String, ScriptValue)]) -> bool {
@@ -233,10 +248,7 @@ pub(crate) fn is_inert_document(pairs: &[(String, ScriptValue)]) -> bool {
 }
 
 pub(crate) fn make_document_object() -> ScriptValue {
-    ScriptValue::Object(vec![(
-        TAG_KEY.to_string(),
-        ScriptValue::String("document".to_string()),
-    )])
+    ScriptValue::Object(vec![(TAG_KEY.to_string(), ScriptValue::String("document".into()))].into())
 }
 
 /// The value scripts see for `node`: the `document` object for the root of the tree.
@@ -249,66 +261,60 @@ fn node_or_document(doc: &Document, node: NodeId) -> ScriptValue {
 }
 
 pub(crate) fn make_console_object() -> ScriptValue {
-    ScriptValue::Object(vec![(
-        TAG_KEY.to_string(),
-        ScriptValue::String("console".to_string()),
-    )])
+    ScriptValue::Object(vec![(TAG_KEY.to_string(), ScriptValue::String("console".into()))].into())
 }
 
 pub(crate) fn make_math_object() -> ScriptValue {
-    ScriptValue::Object(vec![
-        (TAG_KEY.to_string(), ScriptValue::String("math".to_string())),
-        ("PI".to_string(), ScriptValue::Number(std::f64::consts::PI)),
-        ("E".to_string(), ScriptValue::Number(std::f64::consts::E)),
-        (
-            "LN10".to_string(),
-            ScriptValue::Number(std::f64::consts::LN_10),
-        ),
-        (
-            "LN2".to_string(),
-            ScriptValue::Number(std::f64::consts::LN_2),
-        ),
-        (
-            "LOG10E".to_string(),
-            ScriptValue::Number(std::f64::consts::LOG10_E),
-        ),
-        (
-            "LOG2E".to_string(),
-            ScriptValue::Number(std::f64::consts::LOG2_E),
-        ),
-        (
-            "SQRT1_2".to_string(),
-            ScriptValue::Number(std::f64::consts::FRAC_1_SQRT_2),
-        ),
-        (
-            "SQRT2".to_string(),
-            ScriptValue::Number(std::f64::consts::SQRT_2),
-        ),
-    ])
+    ScriptValue::Object(
+        vec![
+            (TAG_KEY.to_string(), ScriptValue::String("math".into())),
+            ("PI".to_string(), ScriptValue::Number(std::f64::consts::PI)),
+            ("E".to_string(), ScriptValue::Number(std::f64::consts::E)),
+            (
+                "LN10".to_string(),
+                ScriptValue::Number(std::f64::consts::LN_10),
+            ),
+            (
+                "LN2".to_string(),
+                ScriptValue::Number(std::f64::consts::LN_2),
+            ),
+            (
+                "LOG10E".to_string(),
+                ScriptValue::Number(std::f64::consts::LOG10_E),
+            ),
+            (
+                "LOG2E".to_string(),
+                ScriptValue::Number(std::f64::consts::LOG2_E),
+            ),
+            (
+                "SQRT1_2".to_string(),
+                ScriptValue::Number(std::f64::consts::FRAC_1_SQRT_2),
+            ),
+            (
+                "SQRT2".to_string(),
+                ScriptValue::Number(std::f64::consts::SQRT_2),
+            ),
+        ]
+        .into(),
+    )
 }
 
 pub(crate) fn make_reflect_object() -> ScriptValue {
-    ScriptValue::Object(vec![(
-        TAG_KEY.to_string(),
-        ScriptValue::String("reflect".to_string()),
-    )])
+    ScriptValue::Object(vec![(TAG_KEY.to_string(), ScriptValue::String("reflect".into()))].into())
 }
 
 pub(crate) fn make_json_object() -> ScriptValue {
-    ScriptValue::Object(vec![(
-        TAG_KEY.to_string(),
-        ScriptValue::String("json".to_string()),
-    )])
+    ScriptValue::Object(vec![(TAG_KEY.to_string(), ScriptValue::String("json".into()))].into())
 }
 
 pub(crate) fn make_classlist_object(node_id: NodeId) -> ScriptValue {
-    ScriptValue::Object(vec![
-        (
-            TAG_KEY.to_string(),
-            ScriptValue::String("classList".to_string()),
-        ),
-        ("__lumen_node".to_string(), ScriptValue::Element(node_id)),
-    ])
+    ScriptValue::Object(
+        vec![
+            (TAG_KEY.to_string(), ScriptValue::String("classList".into())),
+            ("__lumen_node".to_string(), ScriptValue::Element(node_id)),
+        ]
+        .into(),
+    )
 }
 
 /// How `console.log` shows a value: an error object as `Name: message` (with its stack when it
@@ -352,13 +358,13 @@ fn truncate_console(text: &str, max: usize) -> &str {
 
 /// `relList` of `<link>`, `<a>`, `<area>` and `<form>`: a DOMTokenList over `rel`.
 fn make_rel_list_object(node_id: NodeId) -> ScriptValue {
-    ScriptValue::Object(vec![
-        (
-            TAG_KEY.to_string(),
-            ScriptValue::String("relList".to_string()),
-        ),
-        ("__lumen_node".to_string(), ScriptValue::Element(node_id)),
-    ])
+    ScriptValue::Object(
+        vec![
+            (TAG_KEY.to_string(), ScriptValue::String("relList".into())),
+            ("__lumen_node".to_string(), ScriptValue::Element(node_id)),
+        ]
+        .into(),
+    )
 }
 
 /// The `rel` keywords `relList.supports()` answers `true` for.
@@ -405,11 +411,11 @@ fn rel_list_property(doc: &Document, node_id: NodeId, prop: &str) -> Option<Scri
     let tokens = rel_tokens(doc, node_id);
     match prop {
         "length" => Some(ScriptValue::Number(tokens.len() as f64)),
-        "value" => Some(ScriptValue::String(tokens.join(" "))),
+        "value" => Some(ScriptValue::String(tokens.join(" ").into())),
         _ => match prop.parse::<usize>() {
             Ok(index) if index.to_string() == prop => {
                 Some(tokens.get(index).map_or(ScriptValue::Undefined, |token| {
-                    ScriptValue::String(token.clone())
+                    ScriptValue::String(token.clone().into())
                 }))
             }
             _ => None,
@@ -437,7 +443,7 @@ fn call_rel_list_method(
             )));
         }
         "contains" => return Ok(Some(ScriptValue::Bool(tokens.contains(&first)))),
-        "toString" => return Ok(Some(ScriptValue::String(tokens.join(" ")))),
+        "toString" => return Ok(Some(ScriptValue::String(tokens.join(" ").into()))),
         "item" => {
             let index = args.first().map_or(0.0, ScriptValue::to_number);
             return Ok(Some(
@@ -445,7 +451,7 @@ fn call_rel_list_method(
                     .get(index as usize)
                     .filter(|_| index >= 0.0)
                     .map_or(ScriptValue::Null, |token| {
-                        ScriptValue::String(token.clone())
+                        ScriptValue::String(token.clone().into())
                     }),
             ));
         }
@@ -482,46 +488,46 @@ fn call_rel_list_method(
 }
 
 pub(crate) fn make_style_object(node_id: NodeId) -> ScriptValue {
-    ScriptValue::Object(vec![
-        (
-            TAG_KEY.to_string(),
-            ScriptValue::String("style".to_string()),
-        ),
-        ("__lumen_node".to_string(), ScriptValue::Element(node_id)),
-    ])
+    ScriptValue::Object(
+        vec![
+            (TAG_KEY.to_string(), ScriptValue::String("style".into())),
+            ("__lumen_node".to_string(), ScriptValue::Element(node_id)),
+        ]
+        .into(),
+    )
 }
 
 pub(crate) fn make_dataset_object(node_id: NodeId) -> ScriptValue {
-    ScriptValue::Object(vec![
-        (
-            TAG_KEY.to_string(),
-            ScriptValue::String("dataset".to_string()),
-        ),
-        ("__lumen_node".to_string(), ScriptValue::Element(node_id)),
-    ])
+    ScriptValue::Object(
+        vec![
+            (TAG_KEY.to_string(), ScriptValue::String("dataset".into())),
+            ("__lumen_node".to_string(), ScriptValue::Element(node_id)),
+        ]
+        .into(),
+    )
 }
 
 pub(crate) fn make_storage_object(kind: &str) -> ScriptValue {
-    ScriptValue::Object(vec![
-        (
-            TAG_KEY.to_string(),
-            ScriptValue::String("storage".to_string()),
-        ),
-        (
-            "__lumen_storage".to_string(),
-            ScriptValue::String(kind.to_string()),
-        ),
-    ])
+    ScriptValue::Object(
+        vec![
+            (TAG_KEY.to_string(), ScriptValue::String("storage".into())),
+            (
+                "__lumen_storage".to_string(),
+                ScriptValue::String(kind.to_string().into()),
+            ),
+        ]
+        .into(),
+    )
 }
 
 pub(crate) fn make_canvas2d_object(node_id: NodeId) -> ScriptValue {
-    ScriptValue::Object(vec![
-        (
-            TAG_KEY.to_string(),
-            ScriptValue::String("canvas2d".to_string()),
-        ),
-        ("__lumen_node".to_string(), ScriptValue::Element(node_id)),
-    ])
+    ScriptValue::Object(
+        vec![
+            (TAG_KEY.to_string(), ScriptValue::String("canvas2d".into())),
+            ("__lumen_node".to_string(), ScriptValue::Element(node_id)),
+        ]
+        .into(),
+    )
 }
 
 pub(crate) fn make_headers_object(headers: &[(String, String)]) -> ScriptValue {
@@ -529,21 +535,21 @@ pub(crate) fn make_headers_object(headers: &[(String, String)]) -> ScriptValue {
         .iter()
         .map(|(k, v)| {
             ScriptValue::Array(JsArray::from(vec![
-                ScriptValue::String(k.to_ascii_lowercase()),
-                ScriptValue::String(v.clone()),
+                ScriptValue::String(k.to_ascii_lowercase().into()),
+                ScriptValue::String(v.clone().into()),
             ]))
         })
         .collect();
-    ScriptValue::Object(vec![
-        (
-            TAG_KEY.to_string(),
-            ScriptValue::String("headers".to_string()),
-        ),
-        (
-            "__lumen_headers".to_string(),
-            ScriptValue::Array(JsArray::from(entries)),
-        ),
-    ])
+    ScriptValue::Object(
+        vec![
+            (TAG_KEY.to_string(), ScriptValue::String("headers".into())),
+            (
+                "__lumen_headers".to_string(),
+                ScriptValue::Array(JsArray::from(entries)),
+            ),
+        ]
+        .into(),
+    )
 }
 
 pub(crate) fn make_fetch_response_object(
@@ -552,49 +558,58 @@ pub(crate) fn make_fetch_response_object(
     body: String,
 ) -> ScriptValue {
     let ok = (200..300).contains(&status);
-    ScriptValue::Object(vec![
-        (
-            TAG_KEY.to_string(),
-            ScriptValue::String("fetch_response".to_string()),
-        ),
-        ("status".to_string(), ScriptValue::Number(f64::from(status))),
-        ("ok".to_string(), ScriptValue::Bool(ok)),
-        ("headers".to_string(), make_headers_object(headers)),
-        ("__lumen_body".to_string(), ScriptValue::String(body)),
-    ])
+    ScriptValue::Object(
+        vec![
+            (
+                TAG_KEY.to_string(),
+                ScriptValue::String("fetch_response".into()),
+            ),
+            ("status".to_string(), ScriptValue::Number(f64::from(status))),
+            ("ok".to_string(), ScriptValue::Bool(ok)),
+            ("headers".to_string(), make_headers_object(headers)),
+            ("__lumen_body".to_string(), ScriptValue::String(body.into())),
+        ]
+        .into(),
+    )
 }
 
 pub(crate) fn make_arena_promise_object(promise_id: usize) -> ScriptValue {
-    ScriptValue::Object(vec![
-        (
-            TAG_KEY.to_string(),
-            ScriptValue::String("arena_promise".to_string()),
-        ),
-        (
-            "__lumen_promise_id".to_string(),
-            ScriptValue::Number(promise_id as f64),
-        ),
-    ])
+    ScriptValue::Object(
+        vec![
+            (
+                TAG_KEY.to_string(),
+                ScriptValue::String("arena_promise".into()),
+            ),
+            (
+                "__lumen_promise_id".to_string(),
+                ScriptValue::Number(promise_id as f64),
+            ),
+        ]
+        .into(),
+    )
 }
 
 pub(crate) fn make_settled_promise(value: ScriptValue) -> ScriptValue {
-    ScriptValue::Object(vec![
-        (
-            TAG_KEY.to_string(),
-            ScriptValue::String("promise".to_string()),
-        ),
-        ("__lumen_value".to_string(), value),
-    ])
+    ScriptValue::Object(
+        vec![
+            (TAG_KEY.to_string(), ScriptValue::String("promise".into())),
+            ("__lumen_value".to_string(), value),
+        ]
+        .into(),
+    )
 }
 
 pub(crate) fn make_rejected_promise(err_msg: String) -> ScriptValue {
-    ScriptValue::Object(vec![
-        (
-            TAG_KEY.to_string(),
-            ScriptValue::String("promise".to_string()),
-        ),
-        ("__lumen_error".to_string(), ScriptValue::String(err_msg)),
-    ])
+    ScriptValue::Object(
+        vec![
+            (TAG_KEY.to_string(), ScriptValue::String("promise".into())),
+            (
+                "__lumen_error".to_string(),
+                ScriptValue::String(err_msg.into()),
+            ),
+        ]
+        .into(),
+    )
 }
 
 pub(crate) fn make_event_object(
@@ -605,37 +620,37 @@ pub(crate) fn make_event_object(
     key: Option<&str>,
     value: Option<&str>,
 ) -> ScriptValue {
-    ScriptValue::Object(vec![
-        (
-            TAG_KEY.to_string(),
-            ScriptValue::String("event".to_string()),
-        ),
-        (
-            "__lumen_event_id".to_string(),
-            ScriptValue::Number(event_id as f64),
-        ),
-        (
-            "type".to_string(),
-            ScriptValue::String(event_type.to_string()),
-        ),
-        ("target".to_string(), ScriptValue::Element(target)),
-        (
-            "currentTarget".to_string(),
-            ScriptValue::Element(current_target),
-        ),
-        (
-            "key".to_string(),
-            key.map_or(ScriptValue::Undefined, |k| {
-                ScriptValue::String(k.to_string())
-            }),
-        ),
-        (
-            "value".to_string(),
-            value.map_or(ScriptValue::Undefined, |v| {
-                ScriptValue::String(v.to_string())
-            }),
-        ),
-    ])
+    ScriptValue::Object(
+        vec![
+            (TAG_KEY.to_string(), ScriptValue::String("event".into())),
+            (
+                "__lumen_event_id".to_string(),
+                ScriptValue::Number(event_id as f64),
+            ),
+            (
+                "type".to_string(),
+                ScriptValue::String(event_type.to_string().into()),
+            ),
+            ("target".to_string(), ScriptValue::Element(target)),
+            (
+                "currentTarget".to_string(),
+                ScriptValue::Element(current_target),
+            ),
+            (
+                "key".to_string(),
+                key.map_or(ScriptValue::Undefined, |k| {
+                    ScriptValue::String(k.to_string().into())
+                }),
+            ),
+            (
+                "value".to_string(),
+                value.map_or(ScriptValue::Undefined, |v| {
+                    ScriptValue::String(v.to_string().into())
+                }),
+            ),
+        ]
+        .into(),
+    )
 }
 
 pub(crate) fn host_object_tag(pairs: &[(String, ScriptValue)]) -> Option<&str> {
@@ -704,7 +719,7 @@ pub(crate) fn new_identity() -> (String, ScriptValue) {
 fn attribute_identity(node: NodeId, name: &str) -> (String, ScriptValue) {
     (
         IDENTITY_KEY.to_owned(),
-        ScriptValue::String(format!("{} {name}", node.0)),
+        ScriptValue::String(format!("{} {name}", node.0).into()),
     )
 }
 
@@ -877,22 +892,34 @@ pub(crate) fn get_element_property(
                 element_attributes(doc, node_id)
                     .into_iter()
                     .map(|(name, value)| {
-                        ScriptValue::Object(vec![
-                            attribute_identity(node_id, &name),
-                            ("name".to_string(), ScriptValue::String(name.clone())),
-                            ("localName".to_string(), ScriptValue::String(name.clone())),
-                            ("nodeName".to_string(), ScriptValue::String(name)),
-                            ("value".to_string(), ScriptValue::String(value.clone())),
-                            ("nodeValue".to_string(), ScriptValue::String(value)),
-                            ("specified".to_string(), ScriptValue::Bool(true)),
-                        ])
+                        ScriptValue::Object(
+                            vec![
+                                attribute_identity(node_id, &name),
+                                ("name".to_string(), ScriptValue::String(name.clone().into())),
+                                (
+                                    "localName".to_string(),
+                                    ScriptValue::String(name.clone().into()),
+                                ),
+                                ("nodeName".to_string(), ScriptValue::String(name.into())),
+                                (
+                                    "value".to_string(),
+                                    ScriptValue::String(value.clone().into()),
+                                ),
+                                ("nodeValue".to_string(), ScriptValue::String(value.into())),
+                                ("specified".to_string(), ScriptValue::Bool(true)),
+                            ]
+                            .into(),
+                        )
                     })
                     .collect(),
                 ArrayKind::NamedNodeMap,
             )))
         }
         "id" => Ok(ScriptValue::String(
-            doc.get_attribute(node_id, "id").unwrap_or("").to_string(),
+            doc.get_attribute(node_id, "id")
+                .unwrap_or("")
+                .to_string()
+                .into(),
         )),
         // Reflected string attributes that read as "" when absent.
         "lang" | "dir" | "title"
@@ -902,11 +929,17 @@ pub(crate) fn get_element_property(
             ) =>
         {
             Ok(ScriptValue::String(
-                doc.get_attribute(node_id, prop).unwrap_or("").to_string(),
+                doc.get_attribute(node_id, prop)
+                    .unwrap_or("")
+                    .to_string()
+                    .into(),
             ))
         }
         "rel" if element_has_rel_list(doc, node_id) => Ok(ScriptValue::String(
-            doc.get_attribute(node_id, "rel").unwrap_or("").to_string(),
+            doc.get_attribute(node_id, "rel")
+                .unwrap_or("")
+                .to_string()
+                .into(),
         )),
         "src"
             if matches!(
@@ -915,11 +948,11 @@ pub(crate) fn get_element_property(
             ) =>
         {
             let Some(raw) = doc.get_attribute(node_id, "src") else {
-                return Ok(ScriptValue::String(String::new()));
+                return Ok(ScriptValue::String(String::new().into()));
             };
             let url = ctx.reflected_url("src", raw)?;
             Ok(ScriptValue::String(
-                url.map_or_else(|| raw.to_owned(), |url| url.href),
+                (url.map_or_else(|| raw.to_owned(), |url| url.href)).into(),
             ))
         }
         "href" | "hostname" | "origin" | "protocol" | "host" | "port" | "pathname" | "search"
@@ -927,23 +960,25 @@ pub(crate) fn get_element_property(
             if matches!(doc.tag_name(node_id), Some("a" | "area" | "link")) =>
         {
             let Some(raw) = doc.get_attribute(node_id, "href") else {
-                return Ok(ScriptValue::String(String::new()));
+                return Ok(ScriptValue::String(String::new().into()));
             };
             let Some(url) = ctx.reflected_url("href", raw)? else {
                 return Ok(ScriptValue::String(if prop == "href" {
-                    raw.to_owned()
+                    raw.to_owned().into()
                 } else {
-                    String::new()
+                    String::new().into()
                 }));
             };
-            Ok(ScriptValue::String(url.component(prop).unwrap_or(url.href)))
+            Ok(ScriptValue::String(
+                url.component(prop).unwrap_or(url.href).into(),
+            ))
         }
         "tagName" if ctx.is_fragment(node_id) => Ok(ScriptValue::Undefined),
         "tagName" => Ok(doc
             .tag_name(node_id)
-            .map(|tag| ScriptValue::String(shown_tag_name(tag)))
+            .map(|tag| ScriptValue::String(shown_tag_name(tag).into()))
             .unwrap_or(ScriptValue::Undefined)),
-        "textContent" | "innerText" => Ok(ScriptValue::String(doc.text_content(node_id))),
+        "textContent" | "innerText" => Ok(ScriptValue::String(doc.text_content(node_id).into())),
         // CharacterData: the text of a text or comment node; `nodeValue` is null elsewhere.
         "data" | "nodeValue" | "length" | "wholeText"
             if matches!(
@@ -955,7 +990,7 @@ pub(crate) fn get_element_property(
             Ok(if prop == "length" {
                 ScriptValue::Number(text.encode_utf16().count() as f64)
             } else {
-                ScriptValue::String(text)
+                ScriptValue::String(text.into())
             })
         }
         "nodeValue" => Ok(ScriptValue::Null),
@@ -969,13 +1004,16 @@ pub(crate) fn get_element_property(
                 &ctx.template_contents,
                 ctx.limits().inner_html_limit(),
             )?;
-            Ok(ScriptValue::String(html))
+            Ok(ScriptValue::String(html.into()))
         }
         "value" if !is_custom_element(doc, node_id) => Ok(ScriptValue::String(
             if doc.tag_name(node_id) == Some("textarea") {
-                doc.textarea_value(node_id)
+                doc.textarea_value(node_id).into()
             } else {
-                doc.get_attribute(node_id, "value").unwrap_or("").to_owned()
+                doc.get_attribute(node_id, "value")
+                    .unwrap_or("")
+                    .to_owned()
+                    .into()
             },
         )),
         "checked" => Ok(ScriptValue::Bool(
@@ -1009,9 +1047,10 @@ pub(crate) fn get_element_property(
             .last()
             .map_or(ScriptValue::Null, ScriptValue::Element)),
         "className" => Ok(ScriptValue::String(
-            doc.get_attribute(node_id, "class")
+            (doc.get_attribute(node_id, "class")
                 .unwrap_or("")
-                .to_string(),
+                .to_string())
+            .into(),
         )),
         "width" => {
             if doc
@@ -1025,7 +1064,7 @@ pub(crate) fn get_element_property(
                 Ok(doc
                     .get_attribute(node_id, "width")
                     .map_or(ScriptValue::Undefined, |s| {
-                        ScriptValue::String(s.to_string())
+                        ScriptValue::String(s.to_string().into())
                     }))
             }
         }
@@ -1041,7 +1080,7 @@ pub(crate) fn get_element_property(
                 Ok(doc
                     .get_attribute(node_id, "height")
                     .map_or(ScriptValue::Undefined, |s| {
-                        ScriptValue::String(s.to_string())
+                        ScriptValue::String(s.to_string().into())
                     }))
             }
         }
@@ -1134,10 +1173,10 @@ pub(crate) fn get_element_property(
                 Some(NodeKind::Document) => "#document".to_string(),
                 None => String::new(),
             };
-            Ok(ScriptValue::String(name))
+            Ok(ScriptValue::String(name.into()))
         }
         "localName" => Ok(doc.tag_name(node_id).map_or(ScriptValue::Null, |t| {
-            ScriptValue::String(t.to_ascii_lowercase())
+            ScriptValue::String(t.to_ascii_lowercase().into())
         })),
         _ => Ok(ScriptValue::Undefined),
     }
@@ -1267,7 +1306,7 @@ pub(crate) fn set_element_property(
                 doc,
                 node_id,
                 "textContent",
-                ScriptValue::String(text),
+                ScriptValue::String(text.into()),
             );
         }
         "innerHTML" => {
@@ -1481,7 +1520,7 @@ pub(crate) fn call_element_method(
                     "invalid namespaced attribute name",
                 ));
             }
-            let mut forwarded = vec![ScriptValue::String(format!("{prefix}{local}"))];
+            let mut forwarded = vec![ScriptValue::String(format!("{prefix}{local}").into())];
             forwarded.extend(args.into_iter().skip(2));
             call_element_method(ctx, doc, node_id, method.trim_end_matches("NS"), forwarded)
         }
@@ -1491,7 +1530,7 @@ pub(crate) fn call_element_method(
             };
             Ok(doc
                 .get_attribute(node_id, &attr_name)
-                .map(|s| ScriptValue::String(s.to_string()))
+                .map(|s| ScriptValue::String(s.to_string().into()))
                 .unwrap_or(ScriptValue::Null))
         }
         "setAttribute" => {
@@ -1519,7 +1558,7 @@ pub(crate) fn call_element_method(
         "getAttributeNames" => Ok(ScriptValue::Array(
             element_attributes(doc, node_id)
                 .into_iter()
-                .map(|(name, _)| ScriptValue::String(name))
+                .map(|(name, _)| ScriptValue::String(name.into()))
                 .collect(),
         )),
         "hasAttribute" => {
@@ -1861,12 +1900,12 @@ pub(crate) fn call_element_method(
                     (
                         "setAttribute",
                         vec![
-                            ScriptValue::String(name),
-                            ScriptValue::String(String::new()),
+                            ScriptValue::String(name.into()),
+                            ScriptValue::String(String::new().into()),
                         ],
                     )
                 } else {
-                    ("removeAttribute", vec![ScriptValue::String(name)])
+                    ("removeAttribute", vec![ScriptValue::String(name.into())])
                 };
                 call_element_method(ctx, doc, node_id, method, call_args)?;
             }
@@ -1903,17 +1942,20 @@ pub(crate) fn call_element_method(
             let width = f64::from(w);
             let height = f64::from(h);
             ctx.alloc_heap(24 + 8 * 24)?;
-            Ok(ScriptValue::Object(vec![
-                new_identity(),
-                ("x".to_string(), ScriptValue::Number(x)),
-                ("y".to_string(), ScriptValue::Number(y)),
-                ("width".to_string(), ScriptValue::Number(width)),
-                ("height".to_string(), ScriptValue::Number(height)),
-                ("top".to_string(), ScriptValue::Number(y)),
-                ("left".to_string(), ScriptValue::Number(x)),
-                ("right".to_string(), ScriptValue::Number(x + width)),
-                ("bottom".to_string(), ScriptValue::Number(y + height)),
-            ]))
+            Ok(ScriptValue::Object(
+                vec![
+                    new_identity(),
+                    ("x".to_string(), ScriptValue::Number(x)),
+                    ("y".to_string(), ScriptValue::Number(y)),
+                    ("width".to_string(), ScriptValue::Number(width)),
+                    ("height".to_string(), ScriptValue::Number(height)),
+                    ("top".to_string(), ScriptValue::Number(y)),
+                    ("left".to_string(), ScriptValue::Number(x)),
+                    ("right".to_string(), ScriptValue::Number(x + width)),
+                    ("bottom".to_string(), ScriptValue::Number(y + height)),
+                ]
+                .into(),
+            ))
         }
         // Own properties of a node are the ones scripts stored on it; DOM properties live on
         // the prototype chain, as in browsers.
@@ -1995,7 +2037,7 @@ pub(crate) fn get_host_object_property(
                     || ctx.location_href().starts_with("http://localhost"),
             ))),
             "origin" => Ok(Some(ScriptValue::String(
-                parse_location_or_fallback(ctx.location_href()).origin,
+                (parse_location_or_fallback(ctx.location_href()).origin).into(),
             ))),
             "outerWidth" => Ok(Some(ScriptValue::Number(f64::from(ctx.viewport_size().0)))),
             "outerHeight" => Ok(Some(ScriptValue::Number(f64::from(ctx.viewport_size().1)))),
@@ -2052,9 +2094,13 @@ pub(crate) fn get_host_object_property(
         "location" => {
             let parsed = parse_location_or_fallback(ctx.location_href());
             if prop == "href" {
-                return Ok(Some(ScriptValue::String(ctx.location_href().to_string())));
+                return Ok(Some(ScriptValue::String(
+                    ctx.location_href().to_string().into(),
+                )));
             }
-            Ok(parsed.component(prop).map(ScriptValue::String))
+            Ok(parsed
+                .component(prop)
+                .map(|s| ScriptValue::String(s.into())))
         }
         "history" => match prop {
             "length" => Ok(Some(ScriptValue::Number(ctx.history_length() as f64))),
@@ -2071,7 +2117,10 @@ pub(crate) fn get_host_object_property(
             if prop == "searchParams" {
                 return Ok(Some(make_url_search_params_object(state.search_params_id)));
             }
-            Ok(state.parsed.component(prop).map(ScriptValue::String))
+            Ok(state
+                .parsed
+                .component(prop)
+                .map(|s| ScriptValue::String(s.into())))
         }
         "url_search_params" => {
             let Some(sp_id) = host_usize_field(pairs, "__lumen_sp_id") else {
@@ -2111,22 +2160,26 @@ pub(crate) fn get_host_object_property(
                     .next()
                     .map(|tid| doc.text_content(tid))
                     .unwrap_or_default();
-                Ok(Some(ScriptValue::String(title)))
+                Ok(Some(ScriptValue::String(title.into())))
             }
-            "cookie" => Ok(Some(ScriptValue::String(ctx.read_cookie()))),
+            "cookie" => Ok(Some(ScriptValue::String(ctx.read_cookie().into()))),
             "onreadystatechange" => Ok(Some(ctx.change_handler())),
-            "readyState" => Ok(Some(ScriptValue::String(ctx.ready_state().to_string()))),
-            "visibilityState" => Ok(Some(ScriptValue::String("visible".to_string()))),
+            "readyState" => Ok(Some(ScriptValue::String(
+                ctx.ready_state().to_string().into(),
+            ))),
+            "visibilityState" => Ok(Some(ScriptValue::String("visible".into()))),
             "styleSheets" => Ok(Some(cssom::document_style_sheets(doc))),
             "hidden" => Ok(Some(ScriptValue::Bool(false))),
-            "compatMode" => Ok(Some(ScriptValue::String("CSS1Compat".to_string()))),
-            "characterSet" | "charset" => Ok(Some(ScriptValue::String("UTF-8".to_string()))),
-            "URL" | "documentURI" => Ok(Some(ScriptValue::String(ctx.location_href().to_string()))),
-            "referrer" | "domain" => Ok(Some(ScriptValue::String(String::new()))),
+            "compatMode" => Ok(Some(ScriptValue::String("CSS1Compat".into()))),
+            "characterSet" | "charset" => Ok(Some(ScriptValue::String("UTF-8".into()))),
+            "URL" | "documentURI" => Ok(Some(ScriptValue::String(
+                ctx.location_href().to_string().into(),
+            ))),
+            "referrer" | "domain" => Ok(Some(ScriptValue::String(String::new().into()))),
             "location" => Ok(Some(make_location_object())),
             "defaultView" => Ok(Some(make_window_object())),
             "nodeType" => Ok(Some(ScriptValue::Number(9.0))),
-            "nodeName" => Ok(Some(ScriptValue::String("#document".to_string()))),
+            "nodeName" => Ok(Some(ScriptValue::String("#document".into()))),
             "activeElement" => Ok(Some(
                 doc.elements_by_tag_name("body")
                     .into_iter()
@@ -2138,10 +2191,13 @@ pub(crate) fn get_host_object_property(
                     .filter(|_| !is_inert_document(pairs))
                     .map_or(ScriptValue::Null, ScriptValue::Element),
             )),
-            "implementation" => Ok(Some(ScriptValue::Object(vec![(
-                TAG_KEY.to_string(),
-                ScriptValue::String("dom_implementation".to_string()),
-            )]))),
+            "implementation" => Ok(Some(ScriptValue::Object(
+                vec![(
+                    TAG_KEY.to_string(),
+                    ScriptValue::String("dom_implementation".into()),
+                )]
+                .into(),
+            ))),
             _ => Ok((!is_inert_document(pairs))
                 .then(|| ctx.document_own_property(doc, prop))
                 .flatten()
@@ -2205,7 +2261,7 @@ pub(crate) fn get_host_object_property(
                 } else {
                     "AsyncGenerator"
                 };
-                Ok(Some(ScriptValue::String(name.to_string())))
+                Ok(Some(ScriptValue::String(name.to_string().into())))
             } else if let Some(method) = ctx
                 .iterator_method(prop)
                 .filter(|_| tag != "iterator" || prop != "throw")
@@ -2247,7 +2303,7 @@ pub(crate) fn get_host_object_property(
                 return Ok(Some(ScriptValue::Undefined));
             };
             let val = match prop {
-                "type" => ScriptValue::String(ev.event_type.clone()),
+                "type" => ScriptValue::String(ev.event_type.clone().into()),
                 "bubbles" => ScriptValue::Bool(ev.bubbles),
                 "cancelable" => ScriptValue::Bool(ev.cancelable),
                 "defaultPrevented" => ScriptValue::Bool(ev.default_prevented),
@@ -2286,14 +2342,15 @@ pub(crate) fn get_host_object_property(
             let val = match prop {
                 "length" => ScriptValue::Number(tokens.len() as f64),
                 "value" => ScriptValue::String(
-                    doc.get_attribute(node_id, "class")
+                    (doc.get_attribute(node_id, "class")
                         .unwrap_or_default()
-                        .to_string(),
+                        .to_string())
+                    .into(),
                 ),
                 _ => match prop.parse::<usize>() {
                     Ok(index) if index.to_string() == prop => {
                         tokens.get(index).map_or(ScriptValue::Undefined, |token| {
-                            ScriptValue::String(token.clone())
+                            ScriptValue::String(token.clone().into())
                         })
                     }
                     _ => return Ok(None),
@@ -2308,7 +2365,7 @@ pub(crate) fn get_host_object_property(
             let val = doc
                 .get_inline_style_property(node_id, prop)
                 .unwrap_or_default();
-            Ok(Some(ScriptValue::String(val)))
+            Ok(Some(ScriptValue::String(val.into())))
         }
         "dataset" => {
             if prop.starts_with("__lumen_") {
@@ -2325,7 +2382,7 @@ pub(crate) fn get_host_object_property(
             Ok(Some(
                 doc.get_attribute(node_id, &attr_name)
                     .map_or(ScriptValue::Undefined, |s| {
-                        ScriptValue::String(s.to_string())
+                        ScriptValue::String(s.to_string().into())
                     }),
             ))
         }
@@ -2346,12 +2403,14 @@ pub(crate) fn get_host_object_property(
             let val = match prop {
                 "canvas" => ScriptValue::Element(node_id),
                 "fillStyle" => ScriptValue::String(
-                    doc.canvas_surface(node_id)
-                        .map_or_else(|| "#000000".to_string(), |s| s.fill_style.clone()),
+                    (doc.canvas_surface(node_id)
+                        .map_or_else(|| "#000000".to_string(), |s| s.fill_style.clone()))
+                    .into(),
                 ),
                 "strokeStyle" => ScriptValue::String(
-                    doc.canvas_surface(node_id)
-                        .map_or_else(|| "#000000".to_string(), |s| s.stroke_style.clone()),
+                    (doc.canvas_surface(node_id)
+                        .map_or_else(|| "#000000".to_string(), |s| s.stroke_style.clone()))
+                    .into(),
                 ),
                 "lineWidth" => ScriptValue::Number(
                     doc.canvas_surface(node_id)
@@ -2613,7 +2672,9 @@ pub(crate) fn call_host_object_method(
     match tag {
         "css_sheet" => cssom::call_sheet_method(doc, pairs, method, &args),
         "location" => match method {
-            "toString" => Ok(Some(ScriptValue::String(ctx.location_href().to_string()))),
+            "toString" => Ok(Some(ScriptValue::String(
+                ctx.location_href().to_string().into(),
+            ))),
             "reload" => Ok(Some(ScriptValue::Undefined)),
             "assign" | "replace" => {
                 if let Some(url) = args.first().map(ScriptValue::to_js_string) {
@@ -2633,9 +2694,10 @@ pub(crate) fn call_host_object_method(
             };
             match method {
                 "toString" => Ok(Some(ScriptValue::String(
-                    ctx.url_state(url_id)
+                    (ctx.url_state(url_id)
                         .map(|u| u.parsed.href.clone())
-                        .unwrap_or_default(),
+                        .unwrap_or_default())
+                    .into(),
                 ))),
                 _ => Ok(None),
             }
@@ -2662,7 +2724,7 @@ pub(crate) fn call_host_object_method(
                 Ok(Some(ScriptValue::Undefined))
             }
             "containsNode" => Ok(Some(ScriptValue::Bool(false))),
-            "toString" => Ok(Some(ScriptValue::String(String::new()))),
+            "toString" => Ok(Some(ScriptValue::String(String::new().into()))),
             _ => Ok(None),
         },
         "mutation_observer" => {
@@ -2767,7 +2829,7 @@ pub(crate) fn call_host_object_method(
             match method {
                 "text" => {
                     ctx.alloc_heap(body.len())?;
-                    Ok(Some(make_settled_promise(ScriptValue::String(body))))
+                    Ok(Some(make_settled_promise(ScriptValue::String(body.into()))))
                 }
                 "json" => match parse_json_value(ctx, &body) {
                     Ok(val) => Ok(Some(make_settled_promise(val))),
@@ -2776,7 +2838,7 @@ pub(crate) fn call_host_object_method(
                 // The body is kept whole, so a copy can be read independently.
                 "clone" => {
                     ctx.alloc_heap(body.len().saturating_add(64))?;
-                    Ok(Some(ScriptValue::Object(pairs.to_vec())))
+                    Ok(Some(ScriptValue::Object(pairs.to_vec().into())))
                 }
                 _ => Ok(None),
             }
@@ -2806,7 +2868,11 @@ pub(crate) fn call_host_object_method(
                 None
             });
             match method {
-                "get" => Ok(Some(found.map_or(ScriptValue::Null, ScriptValue::String))),
+                "get" => {
+                    Ok(Some(found.map_or(ScriptValue::Null, |s| {
+                        ScriptValue::String(s.into())
+                    })))
+                }
                 "has" => Ok(Some(ScriptValue::Bool(found.is_some()))),
                 _ => Ok(None),
             }
@@ -2833,7 +2899,7 @@ pub(crate) fn call_host_object_method(
                 .unwrap_or_default();
             Ok(Some(
                 crate::computed_style::read_property(pairs, &key)
-                    .unwrap_or_else(|| ScriptValue::String(String::new())),
+                    .unwrap_or_else(|| ScriptValue::String(String::new().into())),
             ))
         }
         "math" if !MATH_METHODS.contains(&method) => Ok(None),
@@ -2917,7 +2983,7 @@ pub(crate) fn call_host_object_method(
             }
             "getBoundingClientRect" => Ok(Some(make_zero_dom_rect())),
             "getClientRects" => Ok(Some(ScriptValue::Array(JsArray::default()))),
-            "toString" => Ok(Some(ScriptValue::String(String::new()))),
+            "toString" => Ok(Some(ScriptValue::String(String::new().into()))),
             _ => Ok(None),
         },
         "tree_walker" => {
@@ -3314,22 +3380,25 @@ pub(crate) fn call_document_method(
                 );
             }
             let walker_id = ctx.walker_new(root, show);
-            Ok(ScriptValue::Object(vec![
-                (
-                    TAG_KEY.to_string(),
-                    ScriptValue::String("tree_walker".to_string()),
-                ),
-                (
-                    "__lumen_walker_id".to_string(),
-                    ScriptValue::Number(walker_id as f64),
-                ),
-                (
-                    "whatToShow".to_string(),
-                    ScriptValue::Number(f64::from(show)),
-                ),
-                ("root".to_string(), node_or_document(doc, root)),
-                ("currentNode".to_string(), node_or_document(doc, root)),
-            ]))
+            Ok(ScriptValue::Object(
+                vec![
+                    (
+                        TAG_KEY.to_string(),
+                        ScriptValue::String("tree_walker".into()),
+                    ),
+                    (
+                        "__lumen_walker_id".to_string(),
+                        ScriptValue::Number(walker_id as f64),
+                    ),
+                    (
+                        "whatToShow".to_string(),
+                        ScriptValue::Number(f64::from(show)),
+                    ),
+                    ("root".to_string(), node_or_document(doc, root)),
+                    ("currentNode".to_string(), node_or_document(doc, root)),
+                ]
+                .into(),
+            ))
         }
         _ => Err(record(
             ErrorTier::Medium,
@@ -3500,7 +3569,7 @@ fn call_classlist_method(
                 tokens
                     .get(index as usize)
                     .map_or(ScriptValue::Null, |token| {
-                        ScriptValue::String(token.clone())
+                        ScriptValue::String(token.clone().into())
                     })
             } else {
                 ScriptValue::Null
@@ -3530,9 +3599,10 @@ fn call_classlist_method(
             Ok(ScriptValue::Bool(true))
         }
         "toString" => Ok(ScriptValue::String(
-            doc.get_attribute(node_id, "class")
+            (doc.get_attribute(node_id, "class")
                 .unwrap_or_default()
-                .to_string(),
+                .to_string())
+            .into(),
         )),
         _ => Ok(ScriptValue::Undefined),
     }
@@ -3588,8 +3658,9 @@ fn call_style_method(
                 .map(ScriptValue::to_js_string)
                 .unwrap_or_default();
             Ok(ScriptValue::String(
-                doc.get_inline_style_property(node_id, &prop)
-                    .unwrap_or_default(),
+                (doc.get_inline_style_property(node_id, &prop)
+                    .unwrap_or_default())
+                .into(),
             ))
         }
         "removeProperty" => {
@@ -3603,7 +3674,7 @@ fn call_style_method(
             doc.set_inline_style_property(node_id, &prop, "")?;
             ctx.mark_dom_mutated();
             record_attr_mutation(ctx, doc, node_id, "style")?;
-            Ok(ScriptValue::String(prev))
+            Ok(ScriptValue::String(prev.into()))
         }
         _ => Ok(ScriptValue::Undefined),
     }
@@ -3623,7 +3694,7 @@ fn call_storage_method(
             match ctx.storage_get(is_local, &key) {
                 Some(val) => {
                     ctx.alloc_heap(val.len())?;
-                    Ok(ScriptValue::String(val))
+                    Ok(ScriptValue::String(val.into()))
                 }
                 None => Ok(ScriptValue::Null),
             }
@@ -3661,7 +3732,7 @@ fn call_storage_method(
             match ctx.storage_key(is_local, idx) {
                 Some(k) => {
                     ctx.alloc_heap(k.len())?;
-                    Ok(ScriptValue::String(k))
+                    Ok(ScriptValue::String(k.into()))
                 }
                 None => Ok(ScriptValue::Null),
             }
@@ -3908,16 +3979,19 @@ pub(crate) fn make_media_query_list(ctx: &ScriptContext, query: String) -> Scrip
     let (width, height) = ctx.viewport_size();
     let matches =
         lumen_css::media_query_matches(&query, &lumen_css::MediaContext::new(width, height));
-    ScriptValue::Object(vec![
-        (
-            TAG_KEY.to_string(),
-            ScriptValue::String("media_query_list".to_string()),
-        ),
-        new_identity(),
-        ("matches".to_string(), ScriptValue::Bool(matches)),
-        ("media".to_string(), ScriptValue::String(query)),
-        ("onchange".to_string(), ScriptValue::Null),
-    ])
+    ScriptValue::Object(
+        vec![
+            (
+                TAG_KEY.to_string(),
+                ScriptValue::String("media_query_list".into()),
+            ),
+            new_identity(),
+            ("matches".to_string(), ScriptValue::Bool(matches)),
+            ("media".to_string(), ScriptValue::String(query.into())),
+            ("onchange".to_string(), ScriptValue::Null),
+        ]
+        .into(),
+    )
 }
 
 pub(crate) fn parse_json_value(
@@ -3992,7 +4066,7 @@ impl<'a> JsonParser<'a> {
             b'[' => self.parse_array(ctx, depth),
             b'"' => {
                 let s = self.parse_string(ctx)?;
-                Ok(ScriptValue::String(s))
+                Ok(ScriptValue::String(s.into()))
             }
             b't' if self.src[self.pos..].starts_with("true") => {
                 self.pos += 4;
@@ -4363,7 +4437,7 @@ pub(crate) fn value_to_url_string(ctx: &ScriptContext, val: &ScriptValue) -> Str
                         if let Some((_, ScriptValue::String(href))) =
                             fields.iter().find(|(k, _)| k == "href")
                         {
-                            return href.clone();
+                            return href.clone().to_string();
                         }
                     }
                 }
@@ -4375,7 +4449,7 @@ pub(crate) fn value_to_url_string(ctx: &ScriptContext, val: &ScriptValue) -> Str
                 if let Some((_, ScriptValue::String(href))) =
                     props.iter().find(|(k, _)| k == "href")
                 {
-                    return href.clone();
+                    return href.clone().to_string();
                 }
             }
         }
@@ -4617,7 +4691,7 @@ fn call_url_search_params_method(
             match val {
                 Some(s) => {
                     ctx.alloc_heap(s.len())?;
-                    Ok(ScriptValue::String(s))
+                    Ok(ScriptValue::String(s.into()))
                 }
                 None => Ok(ScriptValue::Null),
             }
@@ -4632,7 +4706,7 @@ fn call_url_search_params_method(
                     entries
                         .iter()
                         .filter(|(k, _)| k == &key)
-                        .map(|(_, v)| ScriptValue::String(v.clone()))
+                        .map(|(_, v)| ScriptValue::String(v.clone().into()))
                         .collect()
                 })
                 .unwrap_or_default();
@@ -4723,7 +4797,7 @@ fn call_url_search_params_method(
                 .unwrap_or_default();
             check_string_bytes_limit(serialized.len(), ctx.limits().max_string_bytes)?;
             ctx.alloc_heap(serialized.len())?;
-            Ok(ScriptValue::String(serialized))
+            Ok(ScriptValue::String(serialized.into()))
         }
         "keys" => {
             let items: Vec<ScriptValue> = ctx
@@ -4731,7 +4805,7 @@ fn call_url_search_params_method(
                 .map(|entries| {
                     entries
                         .iter()
-                        .map(|(k, _)| ScriptValue::String(k.clone()))
+                        .map(|(k, _)| ScriptValue::String(k.clone().into()))
                         .collect()
                 })
                 .unwrap_or_default();
@@ -4743,7 +4817,7 @@ fn call_url_search_params_method(
                 .map(|entries| {
                     entries
                         .iter()
-                        .map(|(_, v)| ScriptValue::String(v.clone()))
+                        .map(|(_, v)| ScriptValue::String(v.clone().into()))
                         .collect()
                 })
                 .unwrap_or_default();
@@ -4757,8 +4831,8 @@ fn call_url_search_params_method(
                         .iter()
                         .map(|(k, v)| {
                             ScriptValue::Array(crate::array::JsArray::from(vec![
-                                ScriptValue::String(k.clone()),
-                                ScriptValue::String(v.clone()),
+                                ScriptValue::String(k.clone().into()),
+                                ScriptValue::String(v.clone().into()),
                             ]))
                         })
                         .collect()
@@ -4965,28 +5039,31 @@ pub(crate) fn build_mutation_record_object(rec: QueuedMutationRecord) -> ScriptV
         ),
         MutationKind::Attributes { attribute_name } => (
             "attributes",
-            ScriptValue::String(attribute_name),
+            ScriptValue::String(attribute_name.into()),
             Vec::new(),
             Vec::new(),
         ),
         MutationKind::CharacterData => ("characterData", ScriptValue::Null, Vec::new(), Vec::new()),
     };
-    ScriptValue::Object(vec![
-        (
-            "type".to_string(),
-            ScriptValue::String(kind_str.to_string()),
-        ),
-        ("target".to_string(), ScriptValue::Element(rec.target)),
-        ("attributeName".to_string(), attr_name),
-        (
-            "addedNodes".to_string(),
-            ScriptValue::Array(JsArray::from(added)),
-        ),
-        (
-            "removedNodes".to_string(),
-            ScriptValue::Array(JsArray::from(removed)),
-        ),
-    ])
+    ScriptValue::Object(
+        vec![
+            (
+                "type".to_string(),
+                ScriptValue::String(kind_str.to_string().into()),
+            ),
+            ("target".to_string(), ScriptValue::Element(rec.target)),
+            ("attributeName".to_string(), attr_name),
+            (
+                "addedNodes".to_string(),
+                ScriptValue::Array(JsArray::from(added)),
+            ),
+            (
+                "removedNodes".to_string(),
+                ScriptValue::Array(JsArray::from(removed)),
+            ),
+        ]
+        .into(),
+    )
 }
 
 pub(crate) fn construct_event(
@@ -5345,50 +5422,53 @@ fn set_element_inner_html(
 }
 
 fn make_zero_dom_rect() -> ScriptValue {
-    ScriptValue::Object(vec![
-        new_identity(),
-        ("x".to_string(), ScriptValue::Number(0.0)),
-        ("y".to_string(), ScriptValue::Number(0.0)),
-        ("width".to_string(), ScriptValue::Number(0.0)),
-        ("height".to_string(), ScriptValue::Number(0.0)),
-        ("top".to_string(), ScriptValue::Number(0.0)),
-        ("left".to_string(), ScriptValue::Number(0.0)),
-        ("right".to_string(), ScriptValue::Number(0.0)),
-        ("bottom".to_string(), ScriptValue::Number(0.0)),
-    ])
+    ScriptValue::Object(
+        vec![
+            new_identity(),
+            ("x".to_string(), ScriptValue::Number(0.0)),
+            ("y".to_string(), ScriptValue::Number(0.0)),
+            ("width".to_string(), ScriptValue::Number(0.0)),
+            ("height".to_string(), ScriptValue::Number(0.0)),
+            ("top".to_string(), ScriptValue::Number(0.0)),
+            ("left".to_string(), ScriptValue::Number(0.0)),
+            ("right".to_string(), ScriptValue::Number(0.0)),
+            ("bottom".to_string(), ScriptValue::Number(0.0)),
+        ]
+        .into(),
+    )
 }
 
 pub(crate) fn make_selection_object() -> ScriptValue {
-    ScriptValue::Object(vec![
-        (
-            TAG_KEY.to_string(),
-            ScriptValue::String("selection".to_string()),
-        ),
-        ("anchorNode".to_string(), ScriptValue::Null),
-        ("focusNode".to_string(), ScriptValue::Null),
-        ("anchorOffset".to_string(), ScriptValue::Number(0.0)),
-        ("focusOffset".to_string(), ScriptValue::Number(0.0)),
-        ("isCollapsed".to_string(), ScriptValue::Bool(true)),
-        ("rangeCount".to_string(), ScriptValue::Number(0.0)),
-        ("type".to_string(), ScriptValue::String("None".to_string())),
-    ])
+    ScriptValue::Object(
+        vec![
+            (TAG_KEY.to_string(), ScriptValue::String("selection".into())),
+            ("anchorNode".to_string(), ScriptValue::Null),
+            ("focusNode".to_string(), ScriptValue::Null),
+            ("anchorOffset".to_string(), ScriptValue::Number(0.0)),
+            ("focusOffset".to_string(), ScriptValue::Number(0.0)),
+            ("isCollapsed".to_string(), ScriptValue::Bool(true)),
+            ("rangeCount".to_string(), ScriptValue::Number(0.0)),
+            ("type".to_string(), ScriptValue::String("None".into())),
+        ]
+        .into(),
+    )
 }
 
 fn make_range_object(root: NodeId) -> ScriptValue {
-    ScriptValue::Object(vec![
-        (
-            TAG_KEY.to_string(),
-            ScriptValue::String("range".to_string()),
-        ),
-        new_identity(),
-        ("collapsed".to_string(), ScriptValue::Bool(true)),
-        ("startContainer".to_string(), ScriptValue::Element(root)),
-        ("startOffset".to_string(), ScriptValue::Number(0.0)),
-        ("endContainer".to_string(), ScriptValue::Element(root)),
-        ("endOffset".to_string(), ScriptValue::Number(0.0)),
-        (
-            "commonAncestorContainer".to_string(),
-            ScriptValue::Element(root),
-        ),
-    ])
+    ScriptValue::Object(
+        vec![
+            (TAG_KEY.to_string(), ScriptValue::String("range".into())),
+            new_identity(),
+            ("collapsed".to_string(), ScriptValue::Bool(true)),
+            ("startContainer".to_string(), ScriptValue::Element(root)),
+            ("startOffset".to_string(), ScriptValue::Number(0.0)),
+            ("endContainer".to_string(), ScriptValue::Element(root)),
+            ("endOffset".to_string(), ScriptValue::Number(0.0)),
+            (
+                "commonAncestorContainer".to_string(),
+                ScriptValue::Element(root),
+            ),
+        ]
+        .into(),
+    )
 }

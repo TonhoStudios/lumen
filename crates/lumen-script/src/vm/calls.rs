@@ -189,16 +189,19 @@ impl ScriptContext {
                                 .push(CallableFn::Host(HostBuiltin::ProxyCall(id)));
                             return Ok(ScriptValue::Function(fid));
                         }
-                        Ok(ScriptValue::Object(vec![
-                            (
-                                "__lumen_kind".to_string(),
-                                ScriptValue::String("proxy".to_string()),
-                            ),
-                            (
-                                "__lumen_proxy_id".to_string(),
-                                ScriptValue::Number(id as f64),
-                            ),
-                        ]))
+                        Ok(ScriptValue::Object(
+                            vec![
+                                (
+                                    "__lumen_kind".to_string(),
+                                    ScriptValue::String("proxy".into()),
+                                ),
+                                (
+                                    "__lumen_proxy_id".to_string(),
+                                    ScriptValue::Number(id as f64),
+                                ),
+                            ]
+                            .into(),
+                        ))
                     }
                     HostBuiltin::Promise => {
                         self.builtin_promise(doc, &args, fuel, next_depth, event_state)
@@ -262,8 +265,10 @@ impl ScriptContext {
                     HostBuiltin::ErrorToString => {
                         let this = this_val.unwrap_or(ScriptValue::Undefined);
                         Ok(ScriptValue::String(
-                            self.error_text(&this)
-                                .unwrap_or_else(|| "Error".to_string()),
+                            (self
+                                .error_text(&this)
+                                .unwrap_or_else(|| "Error".to_string()))
+                            .into(),
                         ))
                     }
                     HostBuiltin::MathMethod(name) => Ok(call_math_method(name, &args)),
@@ -273,7 +278,7 @@ impl ScriptContext {
                     test @ (HostBuiltin::IsNaN | HostBuiltin::IsFinite) => {
                         let number = args.first().map_or(f64::NAN, |value| match value {
                             ScriptValue::Array(_) => {
-                                ScriptValue::String(value.to_js_string()).to_number()
+                                ScriptValue::String(value.to_js_string().into()).to_number()
                             }
                             _ => value.to_number(),
                         });
@@ -776,9 +781,11 @@ impl ScriptContext {
                         Ok(ScriptValue::Number(n))
                     }
                     // `Date()` without `new` returns the current time as text.
-                    HostBuiltin::Date if self.pending_new_target.take().is_none() => Ok(
-                        ScriptValue::String(crate::date::format(current_epoch_ms(), "toString")),
-                    ),
+                    HostBuiltin::Date if self.pending_new_target.take().is_none() => {
+                        Ok(ScriptValue::String(
+                            (crate::date::format(current_epoch_ms(), "toString")).into(),
+                        ))
+                    }
                     HostBuiltin::Date => {
                         let ms = match args.as_slice() {
                             [] => current_epoch_ms(),
@@ -880,10 +887,9 @@ impl ScriptContext {
                             .map(ScriptValue::to_js_string);
                         let id = self.next_symbol_id;
                         self.next_symbol_id = self.next_symbol_id.saturating_add(1);
-                        Ok(ScriptValue::String(crate::symbols::unique(
-                            id,
-                            description.as_deref(),
-                        )))
+                        Ok(ScriptValue::String(
+                            (crate::symbols::unique(id, description.as_deref())).into(),
+                        ))
                     }
                     HostBuiltin::Map | HostBuiltin::WeakMap => {
                         let items = match args.first() {
@@ -906,22 +912,22 @@ impl ScriptContext {
                     HostBuiltin::Event => Ok(construct_event(self, &args, false)?),
                     HostBuiltin::CustomEvent => Ok(construct_event(self, &args, true)?),
                     HostBuiltin::AbortController => Ok(construct_abort_controller(self)?),
-                    HostBuiltin::Image => Ok(ScriptValue::Object(vec![
-                        (
-                            "tagName".to_string(),
-                            ScriptValue::String("IMG".to_string()),
-                        ),
-                        ("src".to_string(), ScriptValue::String(String::new())),
-                        (
-                            "width".to_string(),
-                            args.first().cloned().unwrap_or(ScriptValue::Number(0.0)),
-                        ),
-                        (
-                            "height".to_string(),
-                            args.get(1).cloned().unwrap_or(ScriptValue::Number(0.0)),
-                        ),
-                        ("complete".to_string(), ScriptValue::Bool(false)),
-                    ])),
+                    HostBuiltin::Image => Ok(ScriptValue::Object(
+                        vec![
+                            ("tagName".to_string(), ScriptValue::String("IMG".into())),
+                            ("src".to_string(), ScriptValue::String(String::new().into())),
+                            (
+                                "width".to_string(),
+                                args.first().cloned().unwrap_or(ScriptValue::Number(0.0)),
+                            ),
+                            (
+                                "height".to_string(),
+                                args.get(1).cloned().unwrap_or(ScriptValue::Number(0.0)),
+                            ),
+                            ("complete".to_string(), ScriptValue::Bool(false)),
+                        ]
+                        .into(),
+                    )),
                     HostBuiltin::XmlHttpRequest => Ok(self.construct_xhr()?),
                     HostBuiltin::Request => Ok(self.construct_request(&args)?),
                     HostBuiltin::Intl(kind) => {
@@ -935,25 +941,28 @@ impl ScriptContext {
                     HostBuiltin::Headers | HostBuiltin::FormData => {
                         Ok(self.construct_map(Vec::new())?)
                     }
-                    HostBuiltin::NoopObserver => Ok(ScriptValue::Object(vec![
-                        (
-                            "__lumen_kind".to_string(),
-                            ScriptValue::String("noop_observer".to_string()),
-                        ),
-                        crate::dom_api::new_identity(),
-                    ])),
+                    HostBuiltin::NoopObserver => Ok(ScriptValue::Object(
+                        vec![
+                            (
+                                "__lumen_kind".to_string(),
+                                ScriptValue::String("noop_observer".into()),
+                            ),
+                            crate::dom_api::new_identity(),
+                        ]
+                        .into(),
+                    )),
                     HostBuiltin::MessageChannel => Ok(self.construct_message_channel()?),
-                    HostBuiltin::TextEncoder => Ok(ScriptValue::Object(vec![
-                        (
-                            "__lumen_kind".to_string(),
-                            ScriptValue::String("text_encoder".to_string()),
-                        ),
-                        crate::dom_api::new_identity(),
-                        (
-                            "encoding".to_string(),
-                            ScriptValue::String("utf-8".to_string()),
-                        ),
-                    ])),
+                    HostBuiltin::TextEncoder => Ok(ScriptValue::Object(
+                        vec![
+                            (
+                                "__lumen_kind".to_string(),
+                                ScriptValue::String("text_encoder".into()),
+                            ),
+                            crate::dom_api::new_identity(),
+                            ("encoding".to_string(), ScriptValue::String("utf-8".into())),
+                        ]
+                        .into(),
+                    )),
                     HostBuiltin::TextDecoder => {
                         let label = match args.first() {
                             None | Some(ScriptValue::Undefined) => "utf-8".to_string(),
@@ -973,12 +982,12 @@ impl ScriptContext {
                         let mut fields = vec![
                             (
                                 "__lumen_kind".to_string(),
-                                ScriptValue::String("text_decoder".to_string()),
+                                ScriptValue::String("text_decoder".into()),
                             ),
                             crate::dom_api::new_identity(),
                             (
                                 "encoding".to_string(),
-                                ScriptValue::String(encoding.to_string()),
+                                ScriptValue::String(encoding.to_string().into()),
                             ),
                         ];
                         for name in ["fatal", "ignoreBOM"] {
@@ -990,7 +999,7 @@ impl ScriptContext {
                             };
                             fields.push((name.to_string(), ScriptValue::Bool(given)));
                         }
-                        Ok(ScriptValue::Object(fields))
+                        Ok(ScriptValue::Object(fields.into()))
                     }
                     HostBuiltin::Binary(kind) if self.pending_new_target.take().is_none() => {
                         Err(EvalAbort::Lumen(record(
@@ -1102,7 +1111,7 @@ impl ScriptContext {
                             ScriptValue::String(tag) => tag.as_str(),
                             _ => self.builtin_class_name(doc, &this),
                         };
-                        Ok(ScriptValue::String(format!("[object {name}]")))
+                        Ok(ScriptValue::String(format!("[object {name}]").into()))
                     }
                     HostBuiltin::CryptoGetRandomValues => {
                         crate::vm::random::get_random_values(args.first())
@@ -1128,7 +1137,7 @@ impl ScriptContext {
                         self.call_xhr_method(doc, method, this_val, &args, fuel, call_depth)
                     }
                     HostBuiltin::CryptoRandomUuid => {
-                        Ok(ScriptValue::String(crate::vm::random::random_uuid()))
+                        Ok(ScriptValue::String(crate::vm::random::random_uuid().into()))
                     }
                     HostBuiltin::BigInt => self.make_bigint(args.first()),
                 };
@@ -1172,7 +1181,8 @@ impl ScriptContext {
             }
         };
 
-        let mut frame = HashMap::with_capacity(node.params.len() + node.vars.len() + 2);
+        let mut frame =
+            crate::scope::bindings_with_capacity(node.params.len() + node.vars.len() + 2);
         // Arrow functions see `this`, `new.target` and `arguments` of the code around them.
         let new_target = self.pending_new_target.take();
         if !node.is_arrow {
@@ -1182,14 +1192,14 @@ impl ScriptContext {
                 }
                 given => given.unwrap_or(ScriptValue::Undefined),
             };
-            frame.insert("this".to_string(), this);
+            frame.insert(crate::JsStr::constant("this"), this);
             frame.insert(
-                NEW_TARGET_BINDING.to_string(),
+                crate::JsStr::constant(NEW_TARGET_BINDING),
                 new_target.map_or(ScriptValue::Undefined, ScriptValue::Function),
             );
             if node.uses_arguments {
                 frame.insert(
-                    "arguments".to_string(),
+                    crate::JsStr::constant("arguments"),
                     ScriptValue::Array(JsArray::of_kind(args.clone(), ArrayKind::Arguments)),
                 );
             }
@@ -1199,7 +1209,7 @@ impl ScriptContext {
             if let Some(rest) = param.strip_prefix("...") {
                 let remaining: Vec<ScriptValue> = args.collect();
                 frame.insert(
-                    rest.to_string(),
+                    rest.to_string().into(),
                     ScriptValue::Array(JsArray::from(remaining)),
                 );
                 break;
@@ -1213,7 +1223,8 @@ impl ScriptContext {
         }
 
         if node.suspendable.is_some() {
-            let mut scopes = captured;
+            let mut scopes = Vec::with_capacity(captured.len() + 1);
+            scopes.extend(captured.iter().cloned());
             scopes.push(Scope::new(frame));
             return self.start_coroutine(
                 doc,
@@ -1229,12 +1240,21 @@ impl ScriptContext {
         }
 
         let prev_super = std::mem::replace(&mut self.active_super_class, fn_super_class);
-        let caller_scopes = self.scopes.split_off(1);
-        self.scopes.extend(captured);
-        self.scopes.push(Scope::new(frame));
+        // The callee sees the globals, what it captured and its own frame, never its caller's
+        // scopes: run it on a stack of its own and give the caller's back afterwards.
+        let mut callee_scopes = self.spare_scope_stacks.pop().unwrap_or_default();
+        callee_scopes.reserve(captured.len() + 2);
+        callee_scopes.push(self.scopes[0].clone());
+        callee_scopes.extend(captured.iter().cloned());
+        drop(captured);
+        callee_scopes.push(Scope::new(frame));
+        let caller_scopes = std::mem::replace(&mut self.scopes, callee_scopes);
         let result = self.exec_stmt_list(doc, &node.body, fuel, next_depth, event_state, true);
-        self.scopes.truncate(1);
-        self.scopes.extend(caller_scopes);
+        let mut used = std::mem::replace(&mut self.scopes, caller_scopes);
+        used.clear();
+        if self.spare_scope_stacks.len() < 64 {
+            self.spare_scope_stacks.push(used);
+        }
         self.active_super_class = prev_super;
 
         let result = result

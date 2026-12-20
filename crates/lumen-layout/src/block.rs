@@ -36,6 +36,8 @@ enum BlockRun {
     Float(NodeId),
     PseudoBlock(NodeId, PseudoElement),
     OutOfFlow(NodeId),
+    /// An absolutely or fixed positioned `::before` / `::after`.
+    PseudoOutOfFlow(NodeId, PseudoElement),
     InlineRun(Vec<InlineNode>, RunIndent),
 }
 
@@ -164,12 +166,14 @@ impl FloatBandTracker {
         }
     }
 
-    fn max_bottom(&self) -> f32 {
-        let mut max_b = 0.0_f32;
-        for &(_, b) in self.left.iter().chain(self.right.iter()) {
-            max_b = max_b.max(b);
-        }
-        max_b
+    /// The lowest bottom edge of the floats, if there are any. Coordinates may be negative, as
+    /// for a box placed above the page with `top: -1000px`.
+    fn max_bottom(&self) -> Option<f32> {
+        self.left
+            .iter()
+            .chain(self.right.iter())
+            .map(|&(_, bottom)| bottom)
+            .reduce(f32::max)
     }
 }
 
@@ -195,7 +199,7 @@ fn resolve_float_box_size(
     budget: &mut BudgetTracker,
 ) -> (f32, (f32, f32, f32, f32)) {
     let c_style = ctx.style_of(child_id);
-    let c_pad = resolve_padding(c_style);
+    let c_pad = resolve_padding(c_style, Some(containing_w));
     let c_brd = resolve_border_widths(c_style);
     let c_h_pb = c_pad.left + c_pad.right + c_brd.left + c_brd.right;
     let margins = resolve_margins_zero_auto(c_style, containing_w);
@@ -299,7 +303,7 @@ pub(crate) fn build_root_layout(
             Some(NodeKind::Element(_))
         ) {
             let style = ctx.style_of(only_id);
-            let padding = resolve_padding(style);
+            let padding = resolve_padding(style, Some(icb_w));
             let border = resolve_border_widths(style);
             let h_pad_border = padding.left + padding.right + border.left + border.right;
             let v_pad_border = padding.top + padding.bottom + border.top + border.bottom;
@@ -307,6 +311,7 @@ pub(crate) fn build_root_layout(
             if is_out_of_flow(style) {
                 let entry = DeferredPositioned {
                     node_id: only_id,
+                    pseudo: None,
                     static_x: 0.0,
                     static_y: 0.0,
                 };
@@ -460,8 +465,21 @@ pub(crate) fn commit_positioned_box_only(
     if is_ignored_node(ctx, entry.node_id) {
         return None;
     }
+    if let Some(pseudo) = entry.pseudo {
+        return crate::pseudo_positioned::commit(
+            ctx,
+            entry.node_id,
+            pseudo,
+            entry.static_x,
+            entry.static_y,
+            cb_rect,
+            tree,
+            queues,
+            budget,
+        );
+    }
     let style = ctx.style_of(entry.node_id);
-    let padding = resolve_padding(style);
+    let padding = resolve_padding(style, Some(cb_rect.width));
     let border = resolve_border_widths(style);
     let h_pb = padding.left + padding.right + border.left + border.right;
     let v_pb = padding.top + padding.bottom + border.top + border.bottom;
@@ -605,6 +623,7 @@ pub(crate) fn commit_positioned_box_only(
             ctx,
             entry.node_id,
             border_w,
+            Some(cb_rect.width),
             Some(cb_rect.height),
             budget,
         ))
@@ -657,7 +676,7 @@ pub(crate) fn measure_children_intrinsic_widths(
             break;
         }
         match run {
-            BlockRun::OutOfFlow(_) => {}
+            BlockRun::OutOfFlow(_) | BlockRun::PseudoOutOfFlow(..) => {}
             BlockRun::InlineRun(nodes, indent) => {
                 let intr = measure_inline_nodes_intrinsic_widths(ctx, &nodes, indent, budget);
                 min_content = min_content.max(intr.min_content);
@@ -723,7 +742,7 @@ fn intrinsic_widths(
         _ => {}
     }
 
-    let padding = resolve_padding(style);
+    let padding = resolve_padding(style, None);
     let border = resolve_border_widths(style);
     let h_pad_border = padding.left + padding.right + border.left + border.right;
 
@@ -810,7 +829,7 @@ pub(crate) fn measure_box_for_inline_block(
     budget: &mut BudgetTracker,
 ) -> MeasuredSize {
     let style = ctx.style_of(node_id);
-    let padding = resolve_padding(style);
+    let padding = resolve_padding(style, Some(avail_width));
     let border = resolve_border_widths(style);
     let h_pad_border = padding.left + padding.right + border.left + border.right;
 
@@ -888,32 +907,43 @@ pub(crate) fn measure_box_for_inline_block(
         )
     };
 
-    let border_h = measure_node_border_height_at_border_width(ctx, node_id, border_w, None, budget);
+    let border_h = measure_node_border_height_at_border_width(
+        ctx,
+        node_id,
+        border_w,
+        Some(avail_width),
+        None,
+        budget,
+    );
     MeasuredSize {
         border_width: border_w,
         border_height: border_h,
     }
 }
 
-/// Measures the border-box height of `node_id` given a fixed border-box width.
+/// Measures the border-box height of `node_id` given a fixed border-box width, in a containing
+/// block `containing_w` wide (`None` when only intrinsic sizes are known) and `containing_h`
+/// tall.
 pub(crate) fn measure_node_border_height_at_border_width(
     ctx: &LayoutReadCtx<'_>,
     node_id: NodeId,
     border_w: f32,
+    containing_w: Option<f32>,
     containing_h: Option<f32>,
     budget: &mut BudgetTracker,
 ) -> f32 {
     if !budget.try_step() || is_ignored_node(ctx, node_id) {
         return 0.0;
     }
-    if let Some(height) = budget.measured.height(node_id, border_w, containing_h) {
+    let containing = (containing_w, containing_h);
+    if let Some(height) = budget.measured.height(node_id, border_w, containing) {
         return height;
     }
-    let height = border_height(ctx, node_id, border_w, containing_h, budget);
+    let height = border_height(ctx, node_id, border_w, containing_w, containing_h, budget);
     if !budget.is_exhausted() {
         budget
             .measured
-            .keep_height(node_id, border_w, containing_h, height);
+            .keep_height(node_id, border_w, containing, height);
     }
     height
 }
@@ -922,11 +952,12 @@ fn border_height(
     ctx: &LayoutReadCtx<'_>,
     node_id: NodeId,
     border_w: f32,
+    containing_w: Option<f32>,
     containing_h: Option<f32>,
     budget: &mut BudgetTracker,
 ) -> f32 {
     let style = ctx.style_of(node_id);
-    let padding = resolve_padding(style);
+    let padding = resolve_padding(style, containing_w);
     let border = resolve_border_widths(style);
     let h_pad_border = padding.left + padding.right + border.left + border.right;
     let v_pad_border = padding.top + padding.bottom + border.top + border.bottom;
@@ -966,6 +997,7 @@ fn border_height(
                 ctx,
                 node_id,
                 style,
+                padding,
                 content_w,
                 definite_content_h,
                 eff_containing_h,
@@ -978,6 +1010,7 @@ fn border_height(
                 ctx,
                 node_id,
                 style,
+                padding,
                 content_w,
                 definite_content_h,
                 eff_containing_h,
@@ -990,6 +1023,7 @@ fn border_height(
                 ctx,
                 node_id,
                 style,
+                padding,
                 content_w,
                 definite_content_h,
                 eff_containing_h,
@@ -1016,7 +1050,7 @@ fn border_height(
             break;
         }
         match run {
-            BlockRun::OutOfFlow(_) => {}
+            BlockRun::OutOfFlow(_) | BlockRun::PseudoOutOfFlow(..) => {}
             BlockRun::Float(child_id) => {
                 let c_style = ctx.style_of(child_id);
                 let (border_w, margins) =
@@ -1026,7 +1060,12 @@ fn border_height(
                 let (outer_x, outer_y) =
                     floats.place_float(c_style.float, 0.0, content_w, min_y, outer_w);
                 let c_border_h = measure_node_border_height_at_border_width(
-                    ctx, child_id, border_w, None, budget,
+                    ctx,
+                    child_id,
+                    border_w,
+                    Some(content_w),
+                    None,
+                    budget,
                 );
                 let bottom_y = outer_y + margins.0 + c_border_h + margins.2;
                 floats.record_float(c_style.float, outer_x, outer_w, bottom_y);
@@ -1057,7 +1096,7 @@ fn border_height(
                     cursor_y = cleared_y;
                     pending_margin = None;
                 }
-                let c_pad = resolve_padding(c_style);
+                let c_pad = resolve_padding(c_style, Some(content_w));
                 let c_brd = resolve_border_widths(c_style);
                 let c_h_pb = c_pad.left + c_pad.right + c_brd.left + c_brd.right;
                 let c_v_pb = c_pad.top + c_pad.bottom + c_brd.top + c_brd.bottom;
@@ -1075,6 +1114,7 @@ fn border_height(
                     ctx,
                     child_id,
                     c_content_w + c_h_pb,
+                    Some(content_w),
                     None,
                     budget,
                 );
@@ -1083,7 +1123,7 @@ fn border_height(
             }
             BlockRun::PseudoBlock(owner, pseudo) => {
                 if let Some(p_style) = ctx.pseudo_style(owner, pseudo) {
-                    let p_pad = resolve_padding(p_style);
+                    let p_pad = resolve_padding(p_style, Some(content_w));
                     let p_brd = resolve_border_widths(p_style);
                     let p_h_pb = p_pad.left + p_pad.right + p_brd.left + p_brd.right;
                     let (p_content_w, _, _) = resolve_pseudo_width_and_h_margins(
@@ -1103,6 +1143,7 @@ fn border_height(
                         pseudo,
                         p_style,
                         p_content_w + p_h_pb,
+                        Some(content_w),
                         budget,
                     );
                     let cleared_y = floats.clear_y(p_style.clear, cursor_y);
@@ -1125,7 +1166,9 @@ fn border_height(
         cursor_y = cursor_y.max(crate::markers::height(ctx, node_id));
     }
     if establishes_bfc_for_floats(style) {
-        cursor_y = cursor_y.max(floats.max_bottom());
+        if let Some(bottom) = floats.max_bottom() {
+            cursor_y = cursor_y.max(bottom);
+        }
     }
 
     let content_h = clamp_content_size(
@@ -1162,7 +1205,7 @@ pub(crate) fn layout_box_commit_at_position(
         return None;
     }
     let style = ctx.style_of(node_id);
-    let padding = resolve_padding(style);
+    let padding = resolve_padding(style, Some(containing_w));
     let border = resolve_border_widths(style);
     let h_pad_border = padding.left + padding.right + border.left + border.right;
     let v_pad_border = padding.top + padding.bottom + border.top + border.bottom;
@@ -1288,9 +1331,16 @@ pub(crate) fn layout_box_commit_at_position(
         idx
     };
 
-    if matches!(style.position, Position::Relative | Position::Sticky) {
-        let (dx, dy) = resolve_relative_offset(style, containing_w, eff_containing_h);
-        shift_box_subtree_recursive(tree, box_idx, dx, dy);
+    match style.position {
+        Position::Relative => {
+            let (dx, dy) = resolve_relative_offset(style, containing_w, eff_containing_h);
+            shift_box_subtree_recursive(tree, box_idx, dx, dy);
+        }
+        Position::Sticky => tree.sticky.push(crate::sticky::StickyBox {
+            box_idx,
+            insets: [style.top, style.right, style.bottom, style.left],
+        }),
+        _ => {}
     }
 
     if style.position != Position::Static {
@@ -1446,6 +1496,7 @@ fn commit_specialized_box(
                 ctx,
                 node_id,
                 style,
+                padding,
                 is_html,
                 is_body,
                 border_x,
@@ -1467,6 +1518,7 @@ fn commit_specialized_box(
                 ctx,
                 node_id,
                 style,
+                padding,
                 is_html,
                 is_body,
                 border_x,
@@ -1488,6 +1540,7 @@ fn commit_specialized_box(
                 ctx,
                 node_id,
                 style,
+                padding,
                 is_html,
                 is_body,
                 border_x,
@@ -1567,7 +1620,7 @@ fn commit_pseudo_block_in_block(
     let Some(p_style) = ctx.pseudo_style(owner, pseudo) else {
         return cursor_y;
     };
-    let p_pad = resolve_padding(p_style);
+    let p_pad = resolve_padding(p_style, Some(content_w));
     let p_brd = resolve_border_widths(p_style);
     let p_h_pb = p_pad.left + p_pad.right + p_brd.left + p_brd.right;
     let (p_content_w, p_ml, p_mr) =
@@ -1626,7 +1679,7 @@ fn prepare_block_child(
     budget: &mut BudgetTracker,
 ) -> PreparedBlockChild {
     let c_style = ctx.style_of(child_id);
-    let c_pad = resolve_padding(c_style);
+    let c_pad = resolve_padding(c_style, Some(content_w));
     let c_brd = resolve_border_widths(c_style);
     let c_h_pb = c_pad.left + c_pad.right + c_brd.left + c_brd.right;
     let c_v_pb = c_pad.top + c_pad.bottom + c_brd.top + c_brd.bottom;
@@ -1698,10 +1751,27 @@ fn layout_block_children_commit(
                 let static_y = cursor_y + pending_margin.unwrap_or(0.0);
                 let entry = DeferredPositioned {
                     node_id: child_id,
+                    pseudo: None,
                     static_x,
                     static_y,
                 };
                 if ctx.style_of(child_id).position == Position::Fixed {
+                    queues.fixed_queue.push(entry);
+                } else {
+                    queues.abs_queue.push(entry);
+                }
+            }
+            BlockRun::PseudoOutOfFlow(owner, pseudo) => {
+                let entry = DeferredPositioned {
+                    node_id: owner,
+                    pseudo: Some(pseudo),
+                    static_x: content_x,
+                    static_y: cursor_y + pending_margin.unwrap_or(0.0),
+                };
+                let fixed = ctx
+                    .pseudo_style(owner, pseudo)
+                    .is_some_and(|s| s.position == Position::Fixed);
+                if fixed {
                     queues.fixed_queue.push(entry);
                 } else {
                     queues.abs_queue.push(entry);
@@ -1835,7 +1905,9 @@ fn layout_block_children_commit(
         cursor_y += last_mb;
     }
     if establishes_bfc_for_floats(container_style) {
-        cursor_y = cursor_y.max(floats.max_bottom());
+        if let Some(bottom) = floats.max_bottom() {
+            cursor_y = cursor_y.max(bottom);
+        }
     }
 
     if let Some(id) = parent_owner {
@@ -1851,14 +1923,14 @@ fn layout_block_children_commit(
     (children_indices, contents, natural_h)
 }
 
-fn measure_pseudo_intrinsic_widths(
+pub(crate) fn measure_pseudo_intrinsic_widths(
     ctx: &LayoutReadCtx<'_>,
     owner: NodeId,
     pseudo: PseudoElement,
     pstyle: &ComputedStyle,
     budget: &mut BudgetTracker,
 ) -> IntrinsicWidths {
-    let padding = resolve_padding(pstyle);
+    let padding = resolve_padding(pstyle, None);
     let border = resolve_border_widths(pstyle);
     let h_pb = padding.left + padding.right + border.left + border.right;
 
@@ -1971,15 +2043,16 @@ fn resolve_pseudo_width_and_h_margins(
     (cw, raw_ml, raw_mr)
 }
 
-fn measure_pseudo_border_height(
+pub(crate) fn measure_pseudo_border_height(
     ctx: &LayoutReadCtx<'_>,
     owner: NodeId,
     pseudo: PseudoElement,
     pstyle: &ComputedStyle,
     border_w: f32,
+    containing_w: Option<f32>,
     budget: &mut BudgetTracker,
 ) -> f32 {
-    let padding = resolve_padding(pstyle);
+    let padding = resolve_padding(pstyle, containing_w);
     let border = resolve_border_widths(pstyle);
     let h_pb = padding.left + padding.right + border.left + border.right;
     let v_pb = padding.top + padding.bottom + border.top + border.bottom;
@@ -2023,7 +2096,7 @@ pub(crate) fn measure_pseudo_inline_block(
     let Some(pstyle) = ctx.pseudo_style(owner, pseudo) else {
         return MeasuredSize::default();
     };
-    let padding = resolve_padding(pstyle);
+    let padding = resolve_padding(pstyle, Some(avail_width));
     let border = resolve_border_widths(pstyle);
     let h_pb = padding.left + padding.right + border.left + border.right;
     let margins = resolve_margins_zero_auto(pstyle, avail_width);
@@ -2052,7 +2125,15 @@ pub(crate) fn measure_pseudo_inline_block(
         )
     };
 
-    let border_h = measure_pseudo_border_height(ctx, owner, pseudo, pstyle, border_w, budget);
+    let border_h = measure_pseudo_border_height(
+        ctx,
+        owner,
+        pseudo,
+        pstyle,
+        border_w,
+        Some(avail_width),
+        budget,
+    );
     MeasuredSize {
         border_width: border_w,
         border_height: border_h,
@@ -2075,7 +2156,7 @@ pub(crate) fn layout_pseudo_box_commit_at_position(
     budget: &mut BudgetTracker,
 ) -> Option<usize> {
     let pstyle = ctx.pseudo_style(owner, pseudo)?;
-    let padding = resolve_padding(pstyle);
+    let padding = resolve_padding(pstyle, Some(containing_w));
     let border = resolve_border_widths(pstyle);
     let h_pb = padding.left + padding.right + border.left + border.right;
     let v_pb = padding.top + padding.bottom + border.top + border.bottom;
@@ -2147,9 +2228,16 @@ pub(crate) fn layout_pseudo_box_commit_at_position(
         margins,
     );
 
-    if matches!(pstyle.position, Position::Relative | Position::Sticky) {
-        let (dx, dy) = resolve_relative_offset(pstyle, containing_w, None);
-        shift_box_subtree_recursive(tree, idx, dx, dy);
+    match pstyle.position {
+        Position::Relative => {
+            let (dx, dy) = resolve_relative_offset(pstyle, containing_w, None);
+            shift_box_subtree_recursive(tree, idx, dx, dy);
+        }
+        Position::Sticky => tree.sticky.push(crate::sticky::StickyBox {
+            box_idx: idx,
+            insets: [pstyle.top, pstyle.right, pstyle.bottom, pstyle.left],
+        }),
+        _ => {}
     }
 
     Some(idx)
@@ -2197,7 +2285,9 @@ fn partition_block_children(
             inline_buf.push(InlineNode::Marker(owner));
         }
         if let Some(before) = active_pseudo_style(ctx, owner, PseudoElement::Before) {
-            if is_pseudo_block_level(before) {
+            if is_out_of_flow(before) {
+                runs.push(BlockRun::PseudoOutOfFlow(owner, PseudoElement::Before));
+            } else if is_pseudo_block_level(before) {
                 has_any_block = true;
                 runs.push(BlockRun::PseudoBlock(owner, PseudoElement::Before));
             } else {
@@ -2240,7 +2330,10 @@ fn partition_block_children(
 
     if let Some(owner) = parent_owner {
         if let Some(after) = active_pseudo_style(ctx, owner, PseudoElement::After) {
-            if is_pseudo_block_level(after) {
+            if is_out_of_flow(after) {
+                flush_inline_run_buf(ctx, &mut inline_buf, true, &mut runs);
+                runs.push(BlockRun::PseudoOutOfFlow(owner, PseudoElement::After));
+            } else if is_pseudo_block_level(after) {
                 has_any_block = true;
                 flush_inline_run_buf(ctx, &mut inline_buf, true, &mut runs);
                 runs.push(BlockRun::PseudoBlock(owner, PseudoElement::After));
@@ -2260,7 +2353,9 @@ fn partition_block_children(
             let mut continuation = false;
             for run in &mut runs {
                 match run {
-                    BlockRun::OutOfFlow(_) | BlockRun::Float(_) => continue,
+                    BlockRun::OutOfFlow(_) | BlockRun::PseudoOutOfFlow(..) | BlockRun::Float(_) => {
+                        continue
+                    }
                     BlockRun::InlineRun(_, indent) => {
                         *indent = RunIndent {
                             style,

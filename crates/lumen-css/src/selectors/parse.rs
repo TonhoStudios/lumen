@@ -134,10 +134,11 @@ pub(super) fn parse_complex(
         return Ok(None);
     }
 
-    if parts[..parts.len().saturating_sub(1)]
-        .iter()
-        .any(|p| p.compound.pseudo_element.is_some() || p.compound.slotted.is_some())
-    {
+    if parts[..parts.len().saturating_sub(1)].iter().any(|p| {
+        p.compound.pseudo_element.is_some()
+            || p.compound.slotted.is_some()
+            || p.compound.part.is_some()
+    }) {
         return Ok(None);
     }
 
@@ -492,6 +493,11 @@ impl<'a> SelectorCursor<'a> {
                     let known = if two_colons || ONE_COLON_ELEMENTS.contains(&name.as_str()) {
                         functions.pseudo_element(&mut compound, &name, argument)?
                     } else {
+                        // The state of a part (`::part(x):hover`) is not matched yet: drop the
+                        // rule rather than apply it to the host.
+                        if compound.part.is_some() {
+                            compound.unmatchable = true;
+                        }
                         functions.pseudo_class(&mut compound, &name, argument)?
                     };
                     if !known {

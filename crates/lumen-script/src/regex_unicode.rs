@@ -1,7 +1,10 @@
 //! Unicode properties for `\p{...}` in regular expressions.
 //!
 //! General categories are read from the standard library's character tables where it has them;
-//! scripts and emoji use the code point blocks that hold their characters.
+//! emoji use the code point blocks that hold their characters. Scripts come from the complete
+//! tables of the Unicode Character Database in [`scripts`].
+
+mod scripts;
 
 /// A property `\p{...}` can name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,50 +27,14 @@ pub(crate) enum UnicodeProperty {
     Emoji,
     /// Emoji without the digits, `#` and `*` that only keycap sequences use.
     Pictographic,
-    /// A script or block, as inclusive ranges.
+    /// A block, as inclusive ranges.
     Ranges(&'static [(u32, u32)]),
+    /// A script, as sorted flat `[lo, hi, ...]` ranges.
+    Script(scripts::Flat),
 }
 
 type Ranges = &'static [(u32, u32)];
 
-const LATIN: Ranges = &[
-    (0x41, 0x5A),
-    (0x61, 0x7A),
-    (0xAA, 0xAA),
-    (0xBA, 0xBA),
-    (0xC0, 0xD6),
-    (0xD8, 0xF6),
-    (0xF8, 0x2B8),
-    (0x1D00, 0x1DBF),
-    (0x1E00, 0x1EFF),
-    (0x2C60, 0x2C7F),
-    (0xA722, 0xA7FF),
-    (0xAB30, 0xAB6F),
-    (0xFB00, 0xFB06),
-    (0xFF21, 0xFF3A),
-    (0xFF41, 0xFF5A),
-];
-const GREEK: Ranges = &[(0x370, 0x3FF), (0x1F00, 0x1FFF)];
-const CYRILLIC: Ranges = &[
-    (0x400, 0x52F),
-    (0x1C80, 0x1C8F),
-    (0x2DE0, 0x2DFF),
-    (0xA640, 0xA69F),
-];
-const HEBREW: Ranges = &[(0x591, 0x5F4), (0xFB1D, 0xFB4F)];
-const ARABIC: Ranges = &[
-    (0x600, 0x6FF),
-    (0x750, 0x77F),
-    (0x8A0, 0x8FF),
-    (0xFB50, 0xFDFF),
-    (0xFE70, 0xFEFC),
-];
-const DEVANAGARI: Ranges = &[(0x900, 0x97F), (0xA8E0, 0xA8FF)];
-const BENGALI: Ranges = &[(0x980, 0x9FE)];
-const THAI: Ranges = &[(0xE01, 0xE5B)];
-const HANGUL: Ranges = &[(0x1100, 0x11FF), (0x3130, 0x318F), (0xAC00, 0xD7A3)];
-const HIRAGANA: Ranges = &[(0x3041, 0x309F)];
-const KATAKANA: Ranges = &[(0x30A1, 0x30FF), (0x31F0, 0x31FF), (0xFF66, 0xFF9D)];
 const HAN: Ranges = &[
     (0x2E80, 0x2FD5),
     (0x3005, 0x3007),
@@ -77,8 +44,6 @@ const HAN: Ranges = &[
     (0xF900, 0xFAD9),
     (0x2_0000, 0x3_23AF),
 ];
-const ARMENIAN: Ranges = &[(0x531, 0x58F), (0xFB13, 0xFB17)];
-const GEORGIAN: Ranges = &[(0x10A0, 0x10FF), (0x1C90, 0x1CBF), (0x2D00, 0x2D2D)];
 
 const DECIMAL_DIGITS: Ranges = &[
     (0x30, 0x39),
@@ -473,35 +438,35 @@ const HEX_DIGIT: Ranges = &[
     (0xFF21, 0xFF26),
     (0xFF41, 0xFF46),
 ];
-const TAMIL: Ranges = &[(0xB82, 0xBFA)];
-const TELUGU: Ranges = &[(0xC00, 0xC7F)];
-const KANNADA: Ranges = &[(0xC80, 0xCF3)];
-const MALAYALAM: Ranges = &[(0xD00, 0xD7F)];
-const GUJARATI: Ranges = &[(0xA81, 0xAFF)];
-const GURMUKHI: Ranges = &[(0xA01, 0xA76)];
-const ORIYA: Ranges = &[(0xB01, 0xB77)];
-const SINHALA: Ranges = &[(0xD81, 0xDF4)];
-const LAO: Ranges = &[(0xE81, 0xEDF)];
-const TIBETAN: Ranges = &[(0xF00, 0xFDA)];
-const MYANMAR: Ranges = &[(0x1000, 0x109F), (0xA9E0, 0xA9FE), (0xAA60, 0xAA7F)];
-const KHMER: Ranges = &[(0x1780, 0x17F9), (0x19E0, 0x19FF)];
-const MONGOLIAN: Ranges = &[(0x1800, 0x18AA)];
-const ETHIOPIC: Ranges = &[(0x1200, 0x139F), (0x2D80, 0x2DDE), (0xAB01, 0xAB2E)];
-const BOPOMOFO: Ranges = &[(0x2EA, 0x2EB), (0x3105, 0x312F), (0x31A0, 0x31BF)];
-const THAANA: Ranges = &[(0x780, 0x7B1)];
-const SYRIAC: Ranges = &[(0x700, 0x74F), (0x860, 0x86A)];
-const CHEROKEE: Ranges = &[(0x13A0, 0x13FD), (0xAB70, 0xABBF)];
 
 fn in_ranges(ranges: &[(u32, u32)], code: u32) -> bool {
     ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&code))
+}
+
+/// Binary search over sorted flat `[lo, hi, lo, hi, ...]` ranges.
+fn in_flat(flat: &[u32], code: u32) -> bool {
+    let pairs = flat.len() / 2;
+    // First range whose upper bound is at least `code`.
+    let (mut lo, mut hi) = (0, pairs);
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if flat[mid * 2 + 1] < code {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo < pairs && flat[lo * 2] <= code
 }
 
 impl UnicodeProperty {
     /// Reads `L`, `Letter`, `General_Category=Lu`, `Script=Latin`, `Emoji`, ...
     pub(crate) fn parse(text: &str) -> Option<Self> {
         let (key, value) = text.split_once('=').unwrap_or(("", text));
-        if matches!(key, "Script" | "sc" | "Script_Extensions" | "scx") {
-            return Self::script(value);
+        match key {
+            "Script" | "sc" => return Self::script(value, false),
+            "Script_Extensions" | "scx" => return Self::script(value, true),
+            _ => {}
         }
         if !matches!(key, "" | "General_Category" | "gc") {
             return None;
@@ -563,41 +528,15 @@ impl UnicodeProperty {
         })
     }
 
-    fn script(name: &str) -> Option<Self> {
-        Some(Self::Ranges(match name {
-            "Latin" | "Latn" => LATIN,
-            "Greek" | "Grek" => GREEK,
-            "Cyrillic" | "Cyrl" => CYRILLIC,
-            "Hebrew" | "Hebr" => HEBREW,
-            "Arabic" | "Arab" => ARABIC,
-            "Devanagari" | "Deva" => DEVANAGARI,
-            "Bengali" | "Beng" => BENGALI,
-            "Thai" => THAI,
-            "Hangul" | "Hang" => HANGUL,
-            "Hiragana" | "Hira" => HIRAGANA,
-            "Katakana" | "Kana" => KATAKANA,
-            "Han" | "Hani" => HAN,
-            "Armenian" | "Armn" => ARMENIAN,
-            "Georgian" | "Geor" => GEORGIAN,
-            "Tamil" | "Taml" => TAMIL,
-            "Telugu" | "Telu" => TELUGU,
-            "Kannada" | "Knda" => KANNADA,
-            "Malayalam" | "Mlym" => MALAYALAM,
-            "Gujarati" | "Gujr" => GUJARATI,
-            "Gurmukhi" | "Guru" => GURMUKHI,
-            "Oriya" | "Orya" => ORIYA,
-            "Sinhala" | "Sinh" => SINHALA,
-            "Lao" | "Laoo" => LAO,
-            "Tibetan" | "Tibt" => TIBETAN,
-            "Myanmar" | "Mymr" => MYANMAR,
-            "Khmer" | "Khmr" => KHMER,
-            "Mongolian" | "Mong" => MONGOLIAN,
-            "Ethiopic" | "Ethi" => ETHIOPIC,
-            "Bopomofo" | "Bopo" => BOPOMOFO,
-            "Thaana" | "Thaa" => THAANA,
-            "Syriac" | "Syrc" => SYRIAC,
-            "Cherokee" | "Cher" => CHEROKEE,
-            _ => return None,
+    /// `Script=` (`extensions == false`) or `Script_Extensions=` by long or short name.
+    fn script(name: &str, extensions: bool) -> Option<Self> {
+        let table = scripts::SCRIPTS
+            .iter()
+            .find(|table| table.names.contains(&name))?;
+        Some(Self::Script(if extensions {
+            table.extensions
+        } else {
+            table.script
         }))
     }
 
@@ -626,6 +565,7 @@ impl UnicodeProperty {
                 in_ranges(EMOJI_PRESENTATION, code) || in_ranges(EMOJI_TEXT, code)
             }
             Self::Ranges(ranges) => in_ranges(ranges, code),
+            Self::Script(flat) => in_flat(flat, code),
         }
     }
 }

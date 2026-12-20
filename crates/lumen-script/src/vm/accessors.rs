@@ -21,14 +21,17 @@ pub(crate) type AccessorPair = (Option<usize>, Option<usize>);
 
 pub(crate) fn make_accessor(getter: Option<usize>, setter: Option<usize>) -> ScriptValue {
     let slot = |id: Option<usize>| id.map_or(ScriptValue::Undefined, ScriptValue::Function);
-    ScriptValue::Object(vec![
-        (
-            crate::dom_api::TAG_KEY.to_string(),
-            ScriptValue::String(ACCESSOR_TAG.to_string()),
-        ),
-        ("get".to_string(), slot(getter)),
-        ("set".to_string(), slot(setter)),
-    ])
+    ScriptValue::Object(
+        vec![
+            (
+                crate::dom_api::TAG_KEY.to_string(),
+                ScriptValue::String(ACCESSOR_TAG.to_string().into()),
+            ),
+            ("get".to_string(), slot(getter)),
+            ("set".to_string(), slot(setter)),
+        ]
+        .into(),
+    )
 }
 
 pub(crate) fn accessor_parts(value: &ScriptValue) -> Option<AccessorPair> {

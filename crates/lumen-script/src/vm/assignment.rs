@@ -49,7 +49,7 @@ impl ScriptContext {
             AssignTarget::Index { index, .. } => ReceiverKey::Indexed(
                 match self.eval_property_key(doc, index, fuel, depth, event)? {
                     number @ ScriptValue::Number(_) => number,
-                    other => ScriptValue::String(other.to_js_string()),
+                    other => ScriptValue::String(other.to_js_string().into()),
                 },
             ),
             AssignTarget::Member { property, .. } => ReceiverKey::Named(property),
@@ -73,6 +73,9 @@ impl ScriptContext {
         match place {
             Place::Binding(name) => {
                 let held = self.lookup_var(name).unwrap_or(ScriptValue::Undefined);
+                if accessors::accessor_parts(&held).is_none() {
+                    return Ok(held);
+                }
                 self.resolve_accessor_read(doc, &make_window_object(), held, fuel, depth, event)
             }
             Place::Property { object, key, .. } => {

@@ -3,6 +3,11 @@
 //! Fuel- and memory-bounded AST interpreter (`ScriptContext`) for `lumen-script`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+
+/// A map keyed by a heap id (function, object or node number), hashed without SipHash.
+pub(crate) type IdMap<V> = HashMap<usize, V, crate::fast_hash::FastHashState>;
+/// A set of heap ids, hashed without SipHash.
+pub(crate) type IdSet = HashSet<usize, crate::fast_hash::FastHashState>;
 use std::fmt;
 use std::sync::Arc;
 
@@ -80,7 +85,7 @@ pub enum ScriptValue {
     Bool(bool),
     Number(f64),
     BigInt(Arc<BigInt>),
-    String(String),
+    String(crate::JsStr),
     Element(NodeId),
     /// A JavaScript array, shared by every value that refers to it.
     Array(JsArray),
@@ -88,7 +93,7 @@ pub enum ScriptValue {
     Binary(Binary),
     /// Internal marker for an absent index in an array.
     ArrayHole,
-    Object(Vec<(String, ScriptValue)>),
+    Object(crate::ObjectPairs),
     /// A plain JavaScript object owned by its originating ScriptContext.
     ObjectRef(usize),
     Function(usize),
@@ -187,7 +192,7 @@ impl ScriptValue {
             Self::Bool(false) => "false".to_string(),
             Self::Number(n) => crate::numconv::number_to_string(*n),
             Self::BigInt(value) => value.to_text(10),
-            Self::String(s) => s.clone(),
+            Self::String(s) => s.clone().to_string(),
             Self::Element(id) => format!("[Element#{}]", id.0),
             // An array that contains itself contributes an empty string, as in JavaScript.
             Self::Array(array) => array
@@ -562,7 +567,7 @@ struct ClassDef {
 enum CallableFn {
     User {
         node: Arc<FnNode>,
-        captured: Vec<Scope>,
+        captured: Arc<[Scope]>,
         super_class: Option<usize>,
         /// Where the body starts (script and byte offset), for error messages.
         origin: CodeOrigin,
@@ -728,7 +733,7 @@ pub struct ScriptContext {
     collection_methods: HashMap<&'static str, usize>,
     /// Native methods of the other host classes, by constructor and name (`URL`, `Storage`,
     /// `DOMTokenList`...).
-    host_class_methods: HashMap<usize, HashMap<&'static str, usize>>,
+    host_class_methods: IdMap<HashMap<&'static str, usize>>,
     /// The next host method call runs the native method even when a page replaced it: it is
     /// the page calling the original it kept.
     calling_native: bool,
@@ -798,6 +803,10 @@ pub struct ScriptContext {
     /// Bytes handed back by lexical environments that nothing references any more.
     heap_released: HeapReleaseSink,
     step_budget: step_budget::AdaptiveStepTracker,
+    /// The sampling profiler `LUMEN_JS_PROFILE` turns on.
+    profiler: Option<Box<profiler::Profiler>>,
+    /// Emptied scope stacks kept for the next function call, so calls do not allocate one.
+    spare_scope_stacks: Vec<Vec<Scope>>,
     dom_mutated: bool,
     next_event_id: usize,
     next_timer_id: usize,
@@ -829,40 +838,40 @@ pub struct ScriptContext {
     pub(crate) template_content_roots: HashSet<NodeId>,
     custom_elements: HashMap<String, ScriptValue>,
     /// The name each custom element constructor was defined under, for `new Class()`.
-    custom_element_names: HashMap<usize, String>,
+    custom_element_names: IdMap<String>,
     upgraded: HashMap<NodeId, elements::Upgrade>,
     pending_elements: Vec<(NodeId, bool)>,
     /// Attribute reactions of custom elements: see `vm::elements`.
     attribute_reactions: elements::AttributeReactions,
     pending_definitions: HashMap<String, usize>,
     /// Global names of the host constructors (`HTMLElement.name`).
-    host_fn_names: HashMap<usize, &'static str>,
+    host_fn_names: IdMap<&'static str>,
     /// The constructor of each kind of host object, by the tag the objects carry.
     tag_classes: HashMap<&'static str, usize>,
     binary_classes: binaries::BinaryClasses,
-    fn_prototypes: HashMap<usize, ObjectProperties>,
+    fn_prototypes: IdMap<ObjectProperties>,
     /// Live `ObjectRef` prototypes assigned via `F.prototype = obj`.
-    fn_prototype_objects: HashMap<usize, usize>,
+    fn_prototype_objects: IdMap<usize>,
     /// The built-in constructor each of those objects stands for, for the built-in ones.
-    native_prototype_owners: HashMap<usize, usize>,
+    native_prototype_owners: IdMap<usize>,
     /// Functions whose `prototype` is read through as a value: an instance
     /// (`Sub.prototype = new Base()`), or an object set after the function already made
     /// instances, which keep the prototype they were made with.
-    linked_prototypes: HashMap<usize, ScriptValue>,
+    linked_prototypes: IdMap<ScriptValue>,
     /// Script functions that made an instance with the prototype in the tables above.
-    constructed: std::collections::HashSet<usize>,
+    constructed: IdSet,
     /// `[[Prototype]]` links of plain objects whose prototype is itself a data object (an
     /// object or array that is not a function's prototype): `Object.create(obj)`,
     /// `Object.setPrototypeOf(o, obj)`. Read through when a property is not found.
-    pub(crate) object_prototypes: HashMap<usize, ScriptValue>,
+    pub(crate) object_prototypes: IdMap<ScriptValue>,
     /// Live `[[Prototype]]` parent links between function prototypes (from `Object.create(Base.prototype)`).
-    fn_prototype_parents: HashMap<usize, usize>,
+    fn_prototype_parents: IdMap<usize>,
     /// Functions whose `prototype` was set to a host constructor's prototype object
     /// (`w.prototype = HTMLElement.prototype`): both then share that one object.
     /// Prototypes taken from script functions are still copied.
-    fn_prototype_aliases: HashMap<usize, usize>,
+    fn_prototype_aliases: IdMap<usize>,
     /// Interface objects from `vm::interfaces` that descend from `Node`.
-    node_interfaces: HashSet<usize>,
+    node_interfaces: IdSet,
     /// Body offsets of the script functions running now, innermost last.
     active_origins: Vec<CodeOrigin>,
     /// A synchronous try block with a catch handler is executing.
@@ -881,15 +890,15 @@ pub struct ScriptContext {
     import_map: import_map::ImportMap,
     /// Keys of plain objects defined non-enumerable (`Object.defineProperty` without
     /// `enumerable: true`), keyed by object id.
-    non_enumerable: HashMap<usize, std::collections::HashSet<String>>,
+    non_enumerable: IdMap<std::collections::HashSet<String>>,
     /// What `Object.freeze`, `Object.defineProperty` and the like forbid, by object id.
-    restrictions: HashMap<usize, property_ops::Restrictions>,
+    restrictions: IdMap<property_ops::Restrictions>,
     /// The shared `timeRemaining` function of idle deadlines, made on first use.
     idle_time_remaining: Option<usize>,
     /// Stack of active module namespace `plain_objects` IDs for `export` statements.
     module_exports_stack: Vec<usize>,
     /// Live ESM export bindings keyed by `ns_id` -> `exported_name` -> `(source_scope, local_name)`.
-    module_live_exports: HashMap<usize, HashMap<String, (Scope, String)>>,
+    module_live_exports: IdMap<HashMap<String, (Scope, String)>>,
     /// The `<script>` element running now, for `document.currentScript`.
     current_script_element: Option<NodeId>,
     /// Script elements that ran or are queued, so each runs once (see `vm::inserted_scripts`).
@@ -901,13 +910,13 @@ pub struct ScriptContext {
     inserted_script_limit_logged: bool,
     /// Errors of inserted scripts, handed to the host with `finish_document`.
     inserted_script_errors: Vec<LumenError>,
-    function_properties: HashMap<usize, ObjectProperties>,
-    function_getters: HashMap<usize, HashMap<String, (usize, bool, bool)>>,
+    function_properties: IdMap<ObjectProperties>,
+    function_getters: IdMap<HashMap<String, (usize, bool, bool)>>,
     /// Static setters of functions (`static set x(v)`, `Object.defineProperty(F, k, { set })`).
-    function_setters: HashMap<usize, HashMap<String, usize>>,
+    function_setters: IdMap<HashMap<String, usize>>,
     /// `[[Prototype]]` of functions set with `Object.setPrototypeOf(F, G)` (how transpiled
     /// classes inherit static members); classes fall back to their `extends` parent.
-    function_parents: HashMap<usize, usize>,
+    function_parents: IdMap<usize>,
     /// Set once a script defines an accessor property: see `vm::accessors`.
     accessors_defined: bool,
     /// Standard DOM members already logged as missing: see `vm::dom_support`.
@@ -985,6 +994,7 @@ mod object_statics;
 mod objects;
 mod operators;
 mod primitive_methods;
+mod profiler;
 mod promises;
 mod property_ops;
 mod prototypes;
@@ -998,12 +1008,14 @@ mod string_index;
 mod timers;
 mod urls;
 pub use gc::GcStats;
+pub use image_events::ImageOutcome;
 mod step_budget;
 pub use step_budget::{
     AdaptiveStepPolicy, AdaptiveStepStats, ResourceSample, SimulatedResourceReadings,
     StepBudgetExtension, StepBudgetGrantReason, StepBudgetStopReason,
 };
 mod coroutines;
+mod image_events;
 mod import_map;
 mod inserted_scripts;
 pub(crate) mod interfaces;
@@ -1044,8 +1056,7 @@ use self::globals::{
 use self::heap::{array_heap_bytes, estimate_value_bytes};
 use self::natives::{COLLECTION_METHODS, THIS_METHODS};
 use self::operators::{
-    array_has_key, assign_op_to_binary, format_int_radix, js_to_i32, js_to_u32, same_value_zero,
-    strict_eq,
+    array_has_key, assign_op_to_binary, js_to_i32, js_to_u32, same_value_zero, strict_eq,
 };
 use self::promises::{arena_promise_id, PROMISE_STATICS};
 use self::string_index::{resolve_slice_index, str_index_of, str_last_index_of, StringIndexCache};

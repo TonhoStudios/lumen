@@ -9,8 +9,9 @@ use lumen_dom::NodeId;
 
 use crate::inline::IntrinsicWidths;
 
-/// The width and the height of the container a height was measured for.
-type Sizes = (u32, Option<u32>);
+/// The border width a height was measured at, then the width and the height of the
+/// containing block.
+type Sizes = (u32, Option<u32>, Option<u32>);
 
 #[derive(Debug, Default)]
 pub(crate) struct Measured {
@@ -19,8 +20,12 @@ pub(crate) struct Measured {
 }
 
 impl Measured {
-    fn sizes(width: f32, containing_height: Option<f32>) -> Sizes {
-        (width.to_bits(), containing_height.map(f32::to_bits))
+    fn sizes(width: f32, containing: (Option<f32>, Option<f32>)) -> Sizes {
+        (
+            width.to_bits(),
+            containing.0.map(f32::to_bits),
+            containing.1.map(f32::to_bits),
+        )
     }
 
     pub fn widths(&self, node: NodeId) -> Option<IntrinsicWidths> {
@@ -31,8 +36,13 @@ impl Measured {
         self.widths.insert(node, widths);
     }
 
-    pub fn height(&self, node: NodeId, width: f32, containing_height: Option<f32>) -> Option<f32> {
-        let key = (node, Self::sizes(width, containing_height));
+    pub fn height(
+        &self,
+        node: NodeId,
+        width: f32,
+        containing: (Option<f32>, Option<f32>),
+    ) -> Option<f32> {
+        let key = (node, Self::sizes(width, containing));
         self.heights.get(&key).copied()
     }
 
@@ -40,10 +50,10 @@ impl Measured {
         &mut self,
         node: NodeId,
         width: f32,
-        containing_height: Option<f32>,
+        containing: (Option<f32>, Option<f32>),
         height: f32,
     ) {
-        let key = (node, Self::sizes(width, containing_height));
+        let key = (node, Self::sizes(width, containing));
         self.heights.insert(key, height);
     }
 }

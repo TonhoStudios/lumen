@@ -2,6 +2,11 @@
 
 ## Novas funcionalidades
 
+- Elementos `<img>` disparam `load` quando a imagem é decodificada e `error` quando a origem não pode ser baixada ou decodificada, inclusive quando um script muda o `src`. `complete`, `naturalWidth` e `naturalHeight` informam a imagem real. Páginas que escondem um placeholder no `onLoad` agora podem mostrar a foto.
+- Desenvolvedores podem definir `LUMEN_JS_PROFILE` com o caminho de um arquivo para registrar quais funções de script usam mais passos de execução. O relatório lista as funções com quem as chamou, usando os mesmos números de script e deslocamentos em bytes das mensagens de erro e de `LUMEN_DUMP_SCRIPTS`.
+- Comprimentos CSS aceitam as unidades de viewport `vw`, `vh`, `vi`, `vb`, `vmin` e `vmax`, com suas variantes `s`, `l` e `d`, também dentro de `calc()`, `min()`, `max()` e `clamp()`. `getComputedStyle()` informa o valor em pixels. O cabeçalho, a barra lateral e o artigo da MDN agora mantêm as margens laterais.
+- O padding aceita porcentagens e `calc()` que mistura comprimentos e porcentagens, resolvidos pela largura do bloco de contenção nos quatro lados. O padrão de proporção `padding-top: 56.25%` agora reserva espaço para vídeos e imagens, como na manchete do UOL.
+- O seletor `::part()` estiliza elementos que uma árvore shadow expõe com o atributo `part`. O botão de login da MDN mostra só o ícone, como esperado.
 - `color-scheme` escolhe o esquema claro ou escuro de um elemento e seus descendentes. `light-dark()` e as cores do sistema, como `Canvas` e `LinkText`, seguem essa escolha, e `@supports` agora verifica se um valor de cor é válido.
 - As cores CSS aceitam `hsl()`, `hwb()`, `lab()`, `lch()`, `oklab()`, `oklch()`, `color()` com espaços predefinidos como `display-p3` e `color-mix()`. Cores fora do sRGB são ajustadas sem mudar o matiz, e declarações com essas cores deixaram de ser descartadas. As bordas, painéis e fundos de código do MDN agora aparecem.
 - Recortes retangulares CSS agora afetam a pintura e os cliques. O Lumen aceita `clip: rect(...)` em elementos absolutos e fixos, além de `clip-path: inset(...)` e da variante com prefixo.
@@ -25,6 +30,7 @@
 
 ## Melhorias
 
+- Scripts rodam mais rápido. Copiar um valor de string ou de objeto interno não copia mais o conteúdo: strings compartilham o texto, e objetos internos só copiam as propriedades quando são alterados. Os vínculos de escopo usam um hash mais rápido e nomes compartilhados, literais de string e nomes de parâmetros não são copiados a cada uso, e ler uma variável comum não constrói mais o objeto `window`. Blocos, laços e `try` que não declaram nada não abrem mais um escopo, chamadas de função compartilham os escopos capturados em vez de copiá-los, inteiros viram texto sem cópias extras, e as tabelas internas de ids do motor usam o hash mais rápido. A hidratação da página da BBC leva cerca de 26% menos tempo.
 - A fonte interna agora desenha 20 símbolos de navegação e listas, incluindo triângulos direcionais, setas, marcadores vazados e um sinal de verificação. Seletores básicos de variação deixaram de gerar quadrados ou espaços extras. Caracteres sem glifo nas fontes disponíveis geram um resumo por quadro afetado.
 - Controles de formulário agora respeitam o espaçamento entre letras e palavras definido no CSS. Botões de envio e listas suspensas ajustam a largura ao texto, e áreas de texto usam o mesmo espaçamento nas quebras de linha, na seleção e no posicionamento do cursor.
 - Quando a leitura de `href` ou `src` exige um valor alternativo, o log registra um único aviso de baixa severidade por atributo e motivo em cada contexto de script.
@@ -40,6 +46,13 @@
 
 ## Correções
 
+- `Number.prototype.toString(radix)` mantém os dígitos da fração, então `(0.5).toString(36)` retorna `"0.i"` como nos outros motores. Ids gerados com `Math.random().toString(36)` não ficam mais vazios, e os nomes de propriedade gerados pelo React recebem seu sufixo aleatório. `toString(undefined)` usa base 10.
+- `position: sticky` só move a caixa quando a rolagem a levaria além do recuo `top`, `right`, `bottom` ou `left`, e a mantém dentro do bloco de contenção. Antes funcionava como `position: relative`, o que empurrava a barra de navegação da BBC sobre as primeiras manchetes.
+- Caixas com posicionamento absoluto ou com `overflow: hidden` colocadas acima do topo da página mantêm a altura do conteúdo. Links de acessibilidade como os da Globo deixam de invadir a página como barras azuis.
+- Porcentagens em itens de grid agora se resolvem pela área do grid, e não pelo grid inteiro.
+- Expressões regulares reconhecem todos os scripts Unicode em `\p{Script=...}` e `\p{Script_Extensions=...}`, com dados exatos do Unicode 18.0 no lugar de blocos aproximados. As páginas de repositório do GitHub carregam em vez de mostrar "Unable to load page".
+- Caixas `::before` e `::after` com posicionamento absoluto deixam de ocupar espaço na linha ou no bloco que as contém e são posicionadas em relação ao seu bloco de contenção. Contêineres flex agora fazem o layout dos seus `::before` e `::after`. O botão de favoritos da Wikipedia mantém a altura e as abas selecionadas mostram o sublinhado.
+- Valores de `border-radius` em porcentagem agora arredondam os cantos conforme o tamanho da caixa. `border-radius: 50%` desenha círculos, como os botões de opção da Wikipedia.
 - Sombras externas de caixa não são mais pintadas sob o próprio elemento, então um elemento transparente mostra só a parte fora da borda. O sumário do MDN mostra a linha lateral em vez de blocos cinza.
 - Cada lado da borda mantém a própria cor. `border-bottom: none` não deixa mais os outros lados pretos, `border-left-color` afeta só o lado esquerdo e `border-color` aceita até quatro cores. Isso remove as molduras pretas das abas do MDN e do menu do UOL.
 - Corrigido o desaparecimento de textos em links em linha com posicionamento CSS. O motor agora pinta fundos e bordas atrás do texto de cada linha e aplica a opacidade uma única vez ao conjunto.

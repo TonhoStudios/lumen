@@ -304,6 +304,7 @@ fn matches_interactive_pseudo_classes_with_interaction_state() {
         active_node: Some(label_text),
         active_checked: vec![cb_plain],
         active_unchecked: vec![cb_attr],
+        ..Default::default()
     };
 
     let focus_sel = parse_selector("input:FOCUS").unwrap();

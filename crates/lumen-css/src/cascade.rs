@@ -13,6 +13,7 @@ mod lists;
 mod outline;
 mod placement;
 mod tiles;
+mod viewport_units;
 
 use grid_tracks::GridTracksValue;
 use placement::Named;
@@ -594,6 +595,7 @@ impl ElementCascade {
         let winners = resolve_cascade_winners(
             &matched_decls,
             &custom_properties,
+            &state.viewport,
             limits,
             &mut self.var_depth_logged,
             &mut self.grid_limit_logged,
@@ -768,9 +770,7 @@ pub fn compute_pseudo_styles_with_state(
             .unwrap_or(&default_style);
         let parent_lh = LineHeightSpec::FixedPx(parent_style.line_height);
 
-        let node_scope = DomView::style_scope(doc, node_id);
-        let hosted = DomView::hosted_scope(doc, node_id);
-        let slotting = DomView::slotting_scope(doc, node_id);
+        let trees = NodeTrees::of(doc, node_id);
         let candidates: Vec<Vec<usize>> = indexes
             .iter()
             .map(|index| index.candidates(doc, node_id))
@@ -782,7 +782,7 @@ pub fn compute_pseudo_styles_with_state(
             let mut decl_seq = 0_u64;
             let mut matched_decls: Vec<(Priority, &Declaration)> = Vec::new();
             for (index, sheet) in stylesheets.iter().enumerate() {
-                let Some(target) = sheet_reach(sheet, node_scope, hosted, slotting) else {
+                let Some(target) = sheet_reach(sheet, trees) else {
                     continue;
                 };
                 for rule in candidates[index].iter().map(|&at| &sheet.rules[at]) {
@@ -835,6 +835,7 @@ pub fn compute_pseudo_styles_with_state(
             let winners = resolve_cascade_winners(
                 &matched_decls,
                 &custom_properties,
+                &state.viewport,
                 limits,
                 &mut var_depth_logged,
                 &mut grid_limit_logged,
@@ -1160,11 +1161,9 @@ fn collect_all_matched_decls<'a, D: DomView>(
             decl,
         );
     }
-    let node_scope = dom.style_scope(node_id);
-    let hosted = dom.hosted_scope(node_id);
-    let slotting = dom.slotting_scope(node_id);
+    let trees = NodeTrees::of(dom, node_id);
     for (index, (sheet, rules)) in stylesheets.iter().zip(indexes).enumerate() {
-        let Some(target) = sheet_reach(sheet, node_scope, hosted, slotting) else {
+        let Some(target) = sheet_reach(sheet, trees) else {
             continue;
         };
         collect_stylesheet_declarations(
@@ -1196,6 +1195,7 @@ fn collect_all_matched_decls<'a, D: DomView>(
 fn resolve_cascade_winners(
     matched_decls: &[(Priority, &Declaration)],
     current_custom: &HashMap<String, String>,
+    viewport: &crate::types::MediaContext,
     limits: &ResourceLimits,
     var_depth_logged: &mut bool,
     grid_limit_logged: &mut bool,
@@ -1206,36 +1206,36 @@ fn resolve_cascade_winners(
         if decl.property.starts_with("--") {
             continue;
         }
-        if (!current_custom.is_empty() || decl.value.contains("var("))
-            && contains_var_call(&decl.value)
-        {
-            if let Some(resolved_val) =
-                resolve_css_var_str(&decl.value, current_custom, limits, 0, var_depth_logged)
-            {
-                let resolved_decl = Declaration {
+        let mut value = std::borrow::Cow::Borrowed(decl.value.as_str());
+        if (!current_custom.is_empty() || value.contains("var(")) && contains_var_call(&value) {
+            match resolve_css_var_str(&value, current_custom, limits, 0, var_depth_logged) {
+                Some(resolved) => value = std::borrow::Cow::Owned(resolved),
+                None => continue,
+            }
+        }
+        if let Some(pixels) = viewport_units::substitute(&value, viewport) {
+            value = std::borrow::Cow::Owned(pixels);
+        }
+        let resolved_decl;
+        let decl = match value {
+            std::borrow::Cow::Borrowed(_) => decl,
+            std::borrow::Cow::Owned(value) => {
+                resolved_decl = Declaration {
                     property: decl.property.clone(),
-                    value: resolved_val,
+                    value,
                     important: decl.important,
                 };
-                apply_declaration(
-                    &resolved_decl,
-                    priority,
-                    &mut winners,
-                    limits,
-                    grid_limit_logged,
-                    math_depth_logged,
-                );
+                &resolved_decl
             }
-        } else {
-            apply_declaration(
-                decl,
-                priority,
-                &mut winners,
-                limits,
-                grid_limit_logged,
-                math_depth_logged,
-            );
-        }
+        };
+        apply_declaration(
+            decl,
+            priority,
+            &mut winners,
+            limits,
+            grid_limit_logged,
+            math_depth_logged,
+        );
     }
     winners
 }
@@ -1800,21 +1800,42 @@ fn build_top_down_order<D: DomView>(dom: &D, node_count: usize) -> Vec<D::Id> {
     order
 }
 
-/// Whether the rules of `sheet` reach an element in tree `node_scope` (hosting `hosted`):
-/// sheets apply inside their own tree, except that their `:host` rules reach the element that
-/// hosts the tree and their `::slotted()` rules its light children (`slotting`).
-fn sheet_reach(
-    sheet: &Stylesheet,
-    node_scope: Option<usize>,
+/// The trees an element belongs to, as far as the reach of a sheet goes.
+#[derive(Clone, Copy)]
+struct NodeTrees {
+    /// The tree that holds the element.
+    scope: Option<usize>,
+    /// The shadow tree the element hosts.
     hosted: Option<usize>,
+    /// The shadow tree of the host whose light child the element is.
     slotting: Option<usize>,
-) -> Option<SelectorTarget> {
-    if sheet.scope == node_scope {
+    /// The tree that holds the host of the element's shadow tree.
+    host_scope: Option<Option<usize>>,
+}
+
+impl NodeTrees {
+    fn of<D: DomView>(dom: &D, id: D::Id) -> Self {
+        Self {
+            scope: dom.style_scope(id),
+            hosted: dom.hosted_scope(id),
+            slotting: dom.slotting_scope(id),
+            host_scope: dom.shadow_host_of(id).map(|host| dom.style_scope(host)),
+        }
+    }
+}
+
+/// Whether the rules of `sheet` reach an element: sheets apply inside their own tree, except
+/// that their `:host` rules reach the element that hosts the tree, their `::slotted()` rules
+/// its light children and their `::part()` rules the shadow trees of their hosts.
+fn sheet_reach(sheet: &Stylesheet, trees: NodeTrees) -> Option<SelectorTarget> {
+    if sheet.scope == trees.scope {
         Some(SelectorTarget::Tree)
-    } else if sheet.scope.is_some() && sheet.scope == hosted {
+    } else if sheet.scope.is_some() && sheet.scope == trees.hosted {
         Some(SelectorTarget::Host)
-    } else if sheet.scope.is_some() && sheet.scope == slotting {
+    } else if sheet.scope.is_some() && sheet.scope == trees.slotting {
         Some(SelectorTarget::Slotted)
+    } else if trees.host_scope == Some(sheet.scope) {
+        Some(SelectorTarget::Part)
     } else {
         None
     }
@@ -2364,35 +2385,47 @@ fn resolve_element_style(
         ),
     };
 
-    style.padding = Edges {
-        top: resolve_px_slot(
-            winners[PropertyId::PaddingTop as usize],
+    let padding_side = |id: PropertyId, parent_px: f32, parent_percent: f32| {
+        resolve_padding_slot(
+            winners[id as usize],
+            (parent_px, parent_percent),
+            self_fs,
+            root_font_size,
+        )
+    };
+    let sides = [
+        padding_side(
+            PropertyId::PaddingTop,
             parent.padding.top,
-            default.padding.top,
-            self_fs,
-            root_font_size,
+            parent.padding_percent.top,
         ),
-        right: resolve_px_slot(
-            winners[PropertyId::PaddingRight as usize],
+        padding_side(
+            PropertyId::PaddingRight,
             parent.padding.right,
-            default.padding.right,
-            self_fs,
-            root_font_size,
+            parent.padding_percent.right,
         ),
-        bottom: resolve_px_slot(
-            winners[PropertyId::PaddingBottom as usize],
+        padding_side(
+            PropertyId::PaddingBottom,
             parent.padding.bottom,
-            default.padding.bottom,
-            self_fs,
-            root_font_size,
+            parent.padding_percent.bottom,
         ),
-        left: resolve_px_slot(
-            winners[PropertyId::PaddingLeft as usize],
+        padding_side(
+            PropertyId::PaddingLeft,
             parent.padding.left,
-            default.padding.left,
-            self_fs,
-            root_font_size,
+            parent.padding_percent.left,
         ),
+    ];
+    style.padding = Edges {
+        top: sides[0].0,
+        right: sides[1].0,
+        bottom: sides[2].0,
+        left: sides[3].0,
+    };
+    style.padding_percent = Edges {
+        top: sides[0].1,
+        right: sides[1].1,
+        bottom: sides[2].1,
+        left: sides[3].1,
     };
 
     style.border_width = Edges {
@@ -2435,6 +2468,29 @@ fn resolve_element_style(
         };
     }
 
+    let radius_percent = |id: PropertyId, parent: f32| match winners[id as usize] {
+        Some((_, CascadedValue::Percent(p))) => p,
+        Some((_, CascadedValue::Inherit)) => parent,
+        _ => 0.0,
+    };
+    style.border_radius_percent = CornerRadii {
+        top_left: radius_percent(
+            PropertyId::BorderTopLeftRadius,
+            parent.border_radius_percent.top_left,
+        ),
+        top_right: radius_percent(
+            PropertyId::BorderTopRightRadius,
+            parent.border_radius_percent.top_right,
+        ),
+        bottom_right: radius_percent(
+            PropertyId::BorderBottomRightRadius,
+            parent.border_radius_percent.bottom_right,
+        ),
+        bottom_left: radius_percent(
+            PropertyId::BorderBottomLeftRadius,
+            parent.border_radius_percent.bottom_left,
+        ),
+    };
     style.border_radius = CornerRadii {
         top_left: resolve_px_slot(
             winners[PropertyId::BorderTopLeftRadius as usize],
@@ -3076,6 +3132,40 @@ fn resolve_px_slot(
     }
 }
 
+/// A padding side as `(px, percent of the containing block's width)`. Layout clamps the sum
+/// at zero, as `calc(100% - 2rem)` may have a negative part.
+fn resolve_padding_slot(
+    slot: Option<(Priority, CascadedValue)>,
+    parent: (f32, f32),
+    self_font_size: f32,
+    root_font_size: f32,
+) -> (f32, f32) {
+    let value = match slot {
+        Some((_, CascadedValue::Inherit)) => return parent,
+        Some((_, CascadedValue::Length(len))) => match len {
+            CssLength::Percent(percent) => (0.0, percent),
+            CssLength::Calc {
+                px,
+                em,
+                rem,
+                percent,
+            } => (px + em * self_font_size + rem * root_font_size, percent),
+            other => (
+                other
+                    .resolve_px(self_font_size, root_font_size)
+                    .unwrap_or(0.0),
+                0.0,
+            ),
+        },
+        _ => (0.0, 0.0),
+    };
+    if value.0.is_finite() && value.1.is_finite() {
+        value
+    } else {
+        (0.0, 0.0)
+    }
+}
+
 fn resolve_border_side(
     width_slot: Option<(Priority, CascadedValue)>,
     style_slot: Option<(Priority, CascadedValue)>,
@@ -3371,7 +3461,7 @@ fn apply_declaration(
             }
         }
         "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => {
-            if let Some(len) = parse_non_negative_px_length(val) {
+            if let Some(len) = parse_padding_length(val) {
                 let target = match prop {
                     "padding-top" => PropertyId::PaddingTop,
                     "padding-right" => PropertyId::PaddingRight,
@@ -3382,7 +3472,7 @@ fn apply_declaration(
             }
         }
         "padding" => {
-            if let Some([t, r, b, l]) = parse_four_sides(val, parse_non_negative_px_length) {
+            if let Some([t, r, b, l]) = parse_four_sides(val, parse_padding_length) {
                 set_winner(
                     winners,
                     PropertyId::PaddingTop,
@@ -3506,44 +3596,23 @@ fn apply_declaration(
         | "border-top-right-radius"
         | "border-bottom-right-radius"
         | "border-bottom-left-radius" => {
-            let first = val.split('/').next().unwrap_or(val).trim();
-            if let Some(len) = parse_non_negative_px_length(first) {
+            let first = split_top_level_whitespace(val.split('/').next().unwrap_or(val));
+            if let Some(value) = first.first().and_then(|v| parse_radius_value(v)) {
                 let target = match prop {
                     "border-top-left-radius" => PropertyId::BorderTopLeftRadius,
                     "border-top-right-radius" => PropertyId::BorderTopRightRadius,
                     "border-bottom-right-radius" => PropertyId::BorderBottomRightRadius,
                     _ => PropertyId::BorderBottomLeftRadius,
                 };
-                set_winner(winners, target, priority, CascadedValue::Length(len));
+                set_winner(winners, target, priority, value);
             }
         }
         "border-radius" => {
             let horiz = val.split('/').next().unwrap_or(val).trim();
-            if let Some([tl, tr, br, bl]) = parse_four_sides(horiz, parse_non_negative_px_length) {
-                set_winner(
-                    winners,
-                    PropertyId::BorderTopLeftRadius,
-                    priority,
-                    CascadedValue::Length(tl),
-                );
-                set_winner(
-                    winners,
-                    PropertyId::BorderTopRightRadius,
-                    priority,
-                    CascadedValue::Length(tr),
-                );
-                set_winner(
-                    winners,
-                    PropertyId::BorderBottomRightRadius,
-                    priority,
-                    CascadedValue::Length(br),
-                );
-                set_winner(
-                    winners,
-                    PropertyId::BorderBottomLeftRadius,
-                    priority,
-                    CascadedValue::Length(bl),
-                );
+            if let Some(corners) = parse_four_sides(horiz, parse_radius_value) {
+                for (id, value) in RADIUS_PROPS.into_iter().zip(corners) {
+                    set_winner(winners, id, priority, value);
+                }
             }
         }
         "background-color" => {
@@ -4911,12 +4980,40 @@ fn parse_non_negative_length(input: &str, allow_auto: bool) -> Option<CssLength>
     }
 }
 
+/// Corner radius slots in CSS order: top-left, top-right, bottom-right, bottom-left.
+const RADIUS_PROPS: [PropertyId; 4] = [
+    PropertyId::BorderTopLeftRadius,
+    PropertyId::BorderTopRightRadius,
+    PropertyId::BorderBottomRightRadius,
+    PropertyId::BorderBottomLeftRadius,
+];
+
+/// A corner radius: a non-negative length or percentage of the box size.
+fn parse_radius_value(input: &str) -> Option<CascadedValue> {
+    if let Some(number) = input.trim().strip_suffix('%') {
+        return parse_f32_finite(number)
+            .filter(|p| *p >= 0.0)
+            .map(CascadedValue::Percent);
+    }
+    parse_non_negative_px_length(input).map(CascadedValue::Length)
+}
+
 fn parse_non_negative_px_length(input: &str) -> Option<CssLength> {
     let len = parse_length(input, false)?;
     match len {
         CssLength::Px(v) | CssLength::Em(v) | CssLength::Rem(v) if v >= 0.0 => Some(len),
         CssLength::Calc { .. } if len.resolve_px(16.0, 16.0).is_some_and(|v| v >= 0.0) => Some(len),
         _ => None,
+    }
+}
+
+/// A padding: a non-negative length or percentage, or a `calc()` that may mix them (layout
+/// clamps its result at zero).
+fn parse_padding_length(input: &str) -> Option<CssLength> {
+    match parse_length(input, false)? {
+        CssLength::Percent(p) if p >= 0.0 => Some(CssLength::Percent(p)),
+        len @ CssLength::Calc { percent, .. } if percent != 0.0 => Some(len),
+        _ => parse_non_negative_px_length(input),
     }
 }
 
@@ -6157,6 +6254,7 @@ mod tests {
             active_node: None,
             active_checked: vec![cb],
             active_unchecked: Vec::new(),
+            ..Default::default()
         };
 
         let styled = compute_styles_with_state(&doc, &[sheet], &state, &limits).unwrap();

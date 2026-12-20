@@ -35,7 +35,7 @@ pub(crate) fn snapshot_history_value(
                     snapshot_history_value(ctx, field, next_depth, budget)?,
                 ));
             }
-            Ok(ScriptValue::Object(copy))
+            Ok(ScriptValue::Object(copy.into()))
         }
         ScriptValue::Array(items) => {
             check_limit(

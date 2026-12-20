@@ -49,14 +49,14 @@ impl ScriptContext {
 
         let class_scope = if binds_name {
             let s = Scope::default();
-            s.declare_undefined(name);
+            s.declare_undefined(&crate::JsStr::from(name));
             self.scopes.push(s.clone());
             Some(s)
         } else {
             None
         };
-        let captured = match self.capture_scopes() {
-            Ok(c) => c,
+        let captured: Arc<[Scope]> = match self.capture_scopes() {
+            Ok(c) => c.into(),
             Err(e) => {
                 if class_scope.is_some() {
                     self.scopes.pop();
@@ -110,7 +110,7 @@ impl ScriptContext {
         }
 
         if let Some(ref scope) = class_scope {
-            scope.insert(name.to_string(), ScriptValue::Function(class_fn_id));
+            scope.insert(name.to_string().into(), ScriptValue::Function(class_fn_id));
         }
 
         for (m, m_id) in members {
@@ -510,12 +510,16 @@ impl ScriptContext {
                     .map(|instance| self.function_name(instance.class_fn_id))
                     .unwrap_or_default();
                 let stack = self.error_stack(&name, message.as_deref().unwrap_or_default());
-                self.set_instance_field(inst_id, "stack".to_string(), ScriptValue::String(stack))?;
+                self.set_instance_field(
+                    inst_id,
+                    "stack".to_string(),
+                    ScriptValue::String(stack.into()),
+                )?;
                 if let Some(message) = message {
                     self.set_instance_field(
                         inst_id,
                         "message".to_string(),
-                        ScriptValue::String(message),
+                        ScriptValue::String(message.into()),
                     )?;
                 }
                 let cause = args
@@ -616,7 +620,7 @@ impl ScriptContext {
                 .rev()
                 .find(|scope| scope.get("this").is_some());
             if let Some(scope) = frame {
-                scope.insert("this".to_owned(), returned.clone());
+                scope.insert("this".into(), returned.clone());
             }
             if let Some(slot) = self.constructed_this.last_mut() {
                 *slot = Some(returned.clone());

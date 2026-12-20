@@ -177,7 +177,7 @@ impl ScriptContext {
             self.call_reflect_method(
                 doc,
                 "set",
-                vec![made.clone(), ScriptValue::String(key), value],
+                vec![made.clone(), ScriptValue::String(key.into()), value],
                 fuel,
                 depth,
                 event_state.as_deref_mut(),
@@ -199,7 +199,7 @@ impl ScriptContext {
                     .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
                     .collect();
                 self.ensure_heap_room(s.len())?;
-                Ok((ScriptValue::String(s), None))
+                Ok((ScriptValue::String(s.into()), None))
             }
             "fromCodePoint" => {
                 let s: String = args
@@ -210,7 +210,7 @@ impl ScriptContext {
                     })
                     .collect();
                 self.ensure_heap_room(s.len())?;
-                Ok((ScriptValue::String(s), None))
+                Ok((ScriptValue::String(s.into()), None))
             }
             _ => Ok((ScriptValue::Undefined, None)),
         }
@@ -265,20 +265,23 @@ impl ScriptContext {
                     .first()
                     .map(ScriptValue::to_js_string)
                     .unwrap_or_default();
-                Ok((ScriptValue::String(crate::symbols::registered(&key)), None))
+                Ok((
+                    ScriptValue::String(crate::symbols::registered(&key).into()),
+                    None,
+                ))
             }
             "keyFor" => Ok((
                 match args.first() {
                     Some(ScriptValue::String(symbol)) => crate::symbols::registered_key(symbol)
                         .map_or(ScriptValue::Undefined, |key| {
-                            ScriptValue::String(key.to_string())
+                            ScriptValue::String(key.to_string().into())
                         }),
                     _ => ScriptValue::Undefined,
                 },
                 None,
             )),
             "toString" => Ok((
-                ScriptValue::String("function Symbol() { [native code] }".to_string()),
+                ScriptValue::String("function Symbol() { [native code] }".into()),
                 None,
             )),
             _ => Ok((ScriptValue::Undefined, None)),
@@ -354,7 +357,7 @@ impl ScriptContext {
                 Ok((make_arena_promise_object(pid), None))
             }
             "toString" => Ok((
-                ScriptValue::String("function Promise() { [native code] }".to_string()),
+                ScriptValue::String("function Promise() { [native code] }".into()),
                 None,
             )),
             _ => Err(EvalAbort::Lumen(record(
@@ -436,7 +439,7 @@ impl ScriptContext {
             "toString" => {
                 let text = self.function_text(fn_id);
                 self.ensure_heap_room(text.len())?;
-                Ok((ScriptValue::String(text), None))
+                Ok((ScriptValue::String(text.into()), None))
             }
             // Methods scripts installed on `Function.prototype` or `Object.prototype`.
             _ => match self.inherited_function_member(method) {

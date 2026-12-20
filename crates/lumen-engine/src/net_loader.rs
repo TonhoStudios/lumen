@@ -91,7 +91,10 @@ pub fn render_url_to_png(url: &str, options: &RenderOptions) -> Result<RenderOut
     )?;
     let origin = origin_for_url(assets.base_url.as_ref());
     let location_href = location_href_for_url(assets.base_url.as_ref());
-    let css_state = lumen_css::InteractionState::default();
+    let css_state = lumen_css::InteractionState {
+        viewport: MediaContext::new(options.width, options.height),
+        ..lumen_css::InteractionState::default()
+    };
     let layout_state = LayoutInteractionState::default();
     let mut rasterizer = lumen_raster_cpu::CpuRasterizer::new();
     let res = crate::render_document_pipeline_with_backend_and_storage_and_net(

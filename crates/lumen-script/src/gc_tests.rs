@@ -69,8 +69,8 @@ fn reachable_values_survive_collections() {
     assert_eq!(
         value,
         ScriptValue::String(
-            "2|2|map value|set value|10|pt|5|hi there|3|static|b:onetwo|expando|listener|timer|promise!"
-                .to_string()
+            ("2|2|map value|set value|10|pt|5|hi there|3|static|b:onetwo|expando|listener|timer|promise!"
+                .to_string()).into()
         )
     );
 }
@@ -92,7 +92,7 @@ fn long_running_pages_stay_inside_the_script_heap() {
         ctx.eval_script(&mut doc, "churn();").unwrap();
     }
     let value = ctx.eval_script(&mut doc, "String(kept.total)").unwrap();
-    assert_eq!(value, ScriptValue::String("200000".to_string()));
+    assert_eq!(value, ScriptValue::String("200000".into()));
     assert!(
         ctx.heap_bytes_used() < limits.max_script_heap_bytes / 4,
         "heap {} of {}",
@@ -112,7 +112,7 @@ fn collections_wait_until_no_script_is_running() {
         collect(&mut ctx, &mut doc);
     }
     let value = ctx.eval_script(&mut doc, "a.b.c").unwrap();
-    assert_eq!(value, ScriptValue::String("still here".to_string()));
+    assert_eq!(value, ScriptValue::String("still here".into()));
 }
 
 #[test]
@@ -163,7 +163,7 @@ fn unreachable_nodes_are_freed_and_reachable_ones_survive() {
         .unwrap();
     assert_eq!(
         value,
-        ScriptValue::String("kept text|expando|heard|in template|shadow|removed|4".to_string())
+        ScriptValue::String("kept text|expando|heard|in template|shadow|removed|4".into())
     );
 }
 
@@ -193,6 +193,6 @@ fn pages_that_replace_their_nodes_stay_inside_the_node_limit() {
             "list.childNodes.length + ' ' + list.lastChild.textContent",
         )
         .unwrap();
-    assert_eq!(value, ScriptValue::String("200 49:199".to_string()));
+    assert_eq!(value, ScriptValue::String("200 49:199".into()));
     assert!(doc.live_node_count() < 2_000);
 }

@@ -68,28 +68,28 @@ impl ScriptContext {
         self.alloc_plain_object(vec![
             (
                 crate::dom_api::TAG_KEY.to_string(),
-                ScriptValue::String(REQUEST_TAG.to_string()),
+                ScriptValue::String(REQUEST_TAG.to_string().into()),
             ),
-            (URL_SLOT.to_string(), ScriptValue::String(url.clone())),
-            (METHOD_SLOT.to_string(), ScriptValue::String(method.clone())),
+            (
+                URL_SLOT.to_string(),
+                ScriptValue::String(url.clone().into()),
+            ),
+            (
+                METHOD_SLOT.to_string(),
+                ScriptValue::String(method.clone().into()),
+            ),
             (HEADERS_SLOT.to_string(), headers.clone()),
             (BODY_SLOT.to_string(), body),
-            ("url".to_string(), ScriptValue::String(url)),
-            ("method".to_string(), ScriptValue::String(method)),
+            ("url".to_string(), ScriptValue::String(url.into())),
+            ("method".to_string(), ScriptValue::String(method.into())),
             ("headers".to_string(), headers),
             (
                 "credentials".to_string(),
-                ScriptValue::String("same-origin".to_string()),
+                ScriptValue::String("same-origin".into()),
             ),
-            ("mode".to_string(), ScriptValue::String("cors".to_string())),
-            (
-                "cache".to_string(),
-                ScriptValue::String("default".to_string()),
-            ),
-            (
-                "redirect".to_string(),
-                ScriptValue::String("follow".to_string()),
-            ),
+            ("mode".to_string(), ScriptValue::String("cors".into())),
+            ("cache".to_string(), ScriptValue::String("default".into())),
+            ("redirect".to_string(), ScriptValue::String("follow".into())),
             ("bodyUsed".to_string(), ScriptValue::Bool(false)),
         ])
     }
@@ -104,7 +104,10 @@ impl ScriptContext {
                 init.push((name.to_string(), value));
             }
         };
-        put("method", slots.method.map(ScriptValue::String));
+        put(
+            "method",
+            slots.method.map(|s| ScriptValue::String(s.into())),
+        );
         put("headers", slots.headers);
         put("body", slots.body);
         if let Some(extra) = args.get(1).and_then(|value| self.object_properties(value)) {
@@ -114,8 +117,8 @@ impl ScriptContext {
             }
         }
         let mut out = vec![
-            ScriptValue::String(slots.url.unwrap_or_default()),
-            ScriptValue::Object(init),
+            ScriptValue::String(slots.url.unwrap_or_default().into()),
+            ScriptValue::Object(init.into()),
         ];
         out.extend(args.iter().skip(2).cloned());
         Some(out)

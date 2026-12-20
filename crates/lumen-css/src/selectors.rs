@@ -62,6 +62,10 @@ pub(crate) trait DomView {
     fn assigned_slot(&self, _id: Self::Id) -> Option<Self::Id> {
         None
     }
+    /// The host of the shadow tree that holds `id`; `None` in the document tree.
+    fn shadow_host_of(&self, _id: Self::Id) -> Option<Self::Id> {
+        None
+    }
 }
 
 impl DomView for Document {
@@ -171,6 +175,10 @@ impl DomView for Document {
 
     fn assigned_slot(&self, id: NodeId) -> Option<NodeId> {
         Document::assigned_slot(self, id)
+    }
+
+    fn shadow_host_of(&self, id: NodeId) -> Option<NodeId> {
+        self.shadow_host(Document::style_scope(self, id)?)
     }
 
     fn first_child_node(&self, id: NodeId) -> Option<NodeId> {
@@ -377,6 +385,8 @@ pub enum SelectorTarget {
     Host,
     /// Light children of the host shown in a slot (`::slotted()`).
     Slotted,
+    /// Elements in the shadow trees of hosts of the tree (`::part()`).
+    Part,
 }
 
 /// Supported CSS pseudo-elements.
@@ -394,6 +404,8 @@ pub struct InteractionState {
     pub active_node: Option<NodeId>,
     pub active_checked: Vec<NodeId>,
     pub active_unchecked: Vec<NodeId>,
+    /// The viewport that `vw`, `vh`, `vmin` and `vmax` lengths measure.
+    pub viewport: crate::types::MediaContext,
 }
 
 impl InteractionState {
@@ -466,6 +478,9 @@ pub struct CompoundSelector {
     pub pseudo_element: Option<PseudoElement>,
     /// `::slotted(<selectors>)`: the compound then describes the slot.
     pub slotted: Option<Vec<Selector>>,
+    /// `::part(<names>)`: the compound then describes the shadow host, and the element is the
+    /// one of its shadow tree whose `part` attribute holds every name.
+    pub part: Option<Vec<String>>,
     pub is_root: bool,
     pub unmatchable: bool,
 }
@@ -480,8 +495,9 @@ impl CompoundSelector {
             .unwrap_or(u16::MAX)
             .saturating_add(u16::from(self.is_root))
             .saturating_add(attr_count);
-        let tag_count =
-            u16::from(self.tag.is_some()).saturating_add(u16::from(self.pseudo_element.is_some()));
+        let tag_count = u16::from(self.tag.is_some())
+            .saturating_add(u16::from(self.pseudo_element.is_some()))
+            .saturating_add(u16::from(self.part.is_some()));
         let mut total = Specificity::new(id_count, class_count, tag_count);
         if let Some(list) = &self.slotted {
             total = total
@@ -564,6 +580,8 @@ impl Selector {
         };
         if last.compound.slotted.is_some() {
             SelectorTarget::Slotted
+        } else if last.compound.part.is_some() {
+            SelectorTarget::Part
         } else if last.compound.pseudo_classes.iter().any(is_host) {
             SelectorTarget::Host
         } else {

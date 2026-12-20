@@ -37,7 +37,7 @@ pub(super) enum IntlKind {
 /// `supportedLocalesOf(locales)`: Lumen formats in English, so the English locales asked for.
 pub(super) fn supported_locales_of(locales: Option<&ScriptValue>) -> ScriptValue {
     let requested = match locales {
-        Some(ScriptValue::String(locale)) => vec![locale.clone()],
+        Some(ScriptValue::String(locale)) => vec![locale.to_string()],
         Some(ScriptValue::Array(list)) => list
             .snapshot()
             .iter()
@@ -54,7 +54,7 @@ pub(super) fn supported_locales_of(locales: Option<&ScriptValue>) -> ScriptValue
                     .is_some_and(|lang| lang.eq_ignore_ascii_case("en"))
                     && matches!(locale.as_bytes().get(2), None | Some(b'-' | b'_'))
             })
-            .map(ScriptValue::String)
+            .map(|s| ScriptValue::String(s.into()))
             .collect::<Vec<_>>()
             .into(),
     )
@@ -82,30 +82,36 @@ pub(super) fn construct(
             let min_frac = digits("minimumFractionDigits", 0.0, 100.0);
             let max_frac = digits("maximumFractionDigits", min_frac.max(3.0), 100.0).max(min_frac);
             let grouping = option("useGrouping").is_none_or(|v| v.is_truthy());
-            ScriptValue::Object(vec![
-                (
-                    crate::dom_api::TAG_KEY.to_string(),
-                    ScriptValue::String(NUMBER_FORMAT_TAG.to_string()),
-                ),
-                (
-                    "__lumen_min_int".to_string(),
-                    ScriptValue::Number(digits("minimumIntegerDigits", 1.0, 21.0).max(1.0)),
-                ),
-                (
-                    "__lumen_min_frac".to_string(),
-                    ScriptValue::Number(min_frac),
-                ),
-                (
-                    "__lumen_max_frac".to_string(),
-                    ScriptValue::Number(max_frac),
-                ),
-                ("__lumen_grouping".to_string(), ScriptValue::Bool(grouping)),
-            ])
+            ScriptValue::Object(
+                vec![
+                    (
+                        crate::dom_api::TAG_KEY.to_string(),
+                        ScriptValue::String(NUMBER_FORMAT_TAG.to_string().into()),
+                    ),
+                    (
+                        "__lumen_min_int".to_string(),
+                        ScriptValue::Number(digits("minimumIntegerDigits", 1.0, 21.0).max(1.0)),
+                    ),
+                    (
+                        "__lumen_min_frac".to_string(),
+                        ScriptValue::Number(min_frac),
+                    ),
+                    (
+                        "__lumen_max_frac".to_string(),
+                        ScriptValue::Number(max_frac),
+                    ),
+                    ("__lumen_grouping".to_string(), ScriptValue::Bool(grouping)),
+                ]
+                .into(),
+            )
         }
-        IntlKind::DateTimeFormat => ScriptValue::Object(vec![(
-            crate::dom_api::TAG_KEY.to_string(),
-            ScriptValue::String(DATE_TIME_FORMAT_TAG.to_string()),
-        )]),
+        IntlKind::DateTimeFormat => ScriptValue::Object(
+            vec![(
+                crate::dom_api::TAG_KEY.to_string(),
+                ScriptValue::String(DATE_TIME_FORMAT_TAG.to_string().into()),
+            )]
+            .into(),
+        ),
         IntlKind::Locale => locale(first, &option),
         IntlKind::Segmenter => tagged(
             SEGMENTER_TAG,
@@ -131,30 +137,39 @@ pub(super) fn construct(
             "__lumen_list_type",
             ListKind::parse(&option("type").map(|v| v.to_js_string()).unwrap_or_default()).name(),
         ),
-        IntlKind::PluralRules => ScriptValue::Object(vec![
-            (
-                crate::dom_api::TAG_KEY.to_string(),
-                ScriptValue::String(PLURAL_RULES_TAG.to_string()),
-            ),
-            (
-                "__lumen_ordinal".to_string(),
-                ScriptValue::Bool(
-                    option("type").is_some_and(|kind| kind.to_js_string() == "ordinal"),
+        IntlKind::PluralRules => ScriptValue::Object(
+            vec![
+                (
+                    crate::dom_api::TAG_KEY.to_string(),
+                    ScriptValue::String(PLURAL_RULES_TAG.to_string().into()),
                 ),
-            ),
-        ]),
+                (
+                    "__lumen_ordinal".to_string(),
+                    ScriptValue::Bool(
+                        option("type").is_some_and(|kind| kind.to_js_string() == "ordinal"),
+                    ),
+                ),
+            ]
+            .into(),
+        ),
     }
 }
 
 /// A formatter object with one option.
 fn tagged(tag: &str, field: &str, value: &str) -> ScriptValue {
-    ScriptValue::Object(vec![
-        (
-            crate::dom_api::TAG_KEY.to_string(),
-            ScriptValue::String(tag.to_string()),
-        ),
-        (field.to_string(), ScriptValue::String(value.to_string())),
-    ])
+    ScriptValue::Object(
+        vec![
+            (
+                crate::dom_api::TAG_KEY.to_string(),
+                ScriptValue::String(tag.to_string().into()),
+            ),
+            (
+                field.to_string(),
+                ScriptValue::String(value.to_string().into()),
+            ),
+        ]
+        .into(),
+    )
 }
 
 /// `segmenter.segment(text)`: the segments as `{ segment, index, input[, isWordLike] }`
@@ -164,14 +179,20 @@ fn segment(text: &str, granularity: Granularity) -> ScriptValue {
         .into_iter()
         .map(|piece| {
             let mut pairs = vec![
-                ("segment".to_string(), ScriptValue::String(piece.text)),
+                (
+                    "segment".to_string(),
+                    ScriptValue::String(piece.text.into()),
+                ),
                 ("index".to_string(), ScriptValue::Number(piece.index as f64)),
-                ("input".to_string(), ScriptValue::String(text.to_string())),
+                (
+                    "input".to_string(),
+                    ScriptValue::String(text.to_string().into()),
+                ),
             ];
             if let Some(word_like) = piece.word_like {
                 pairs.push(("isWordLike".to_string(), ScriptValue::Bool(word_like)));
             }
-            ScriptValue::Object(pairs)
+            ScriptValue::Object(pairs.into())
         })
         .collect();
     ScriptValue::Array(items.into())
@@ -221,24 +242,31 @@ fn locale(
         .flatten()
         .collect::<Vec<_>>()
         .join("-");
-    let optional =
-        |value: Option<String>| value.map_or(ScriptValue::Undefined, ScriptValue::String);
-    ScriptValue::Object(vec![
-        (
-            crate::dom_api::TAG_KEY.to_string(),
-            ScriptValue::String(LOCALE_TAG.to_string()),
-        ),
-        ("baseName".to_string(), ScriptValue::String(base_name)),
-        ("language".to_string(), ScriptValue::String(language)),
-        ("script".to_string(), optional(script)),
-        ("region".to_string(), optional(region)),
-        ("calendar".to_string(), optional(text("calendar"))),
-        ("hourCycle".to_string(), optional(text("hourCycle"))),
-        (
-            "numberingSystem".to_string(),
-            optional(text("numberingSystem")),
-        ),
-    ])
+    let optional = |value: Option<String>| {
+        value.map_or(ScriptValue::Undefined, |s| ScriptValue::String(s.into()))
+    };
+    ScriptValue::Object(
+        vec![
+            (
+                crate::dom_api::TAG_KEY.to_string(),
+                ScriptValue::String(LOCALE_TAG.to_string().into()),
+            ),
+            (
+                "baseName".to_string(),
+                ScriptValue::String(base_name.into()),
+            ),
+            ("language".to_string(), ScriptValue::String(language.into())),
+            ("script".to_string(), optional(script)),
+            ("region".to_string(), optional(region)),
+            ("calendar".to_string(), optional(text("calendar"))),
+            ("hourCycle".to_string(), optional(text("hourCycle"))),
+            (
+                "numberingSystem".to_string(),
+                optional(text("numberingSystem")),
+            ),
+        ]
+        .into(),
+    )
 }
 
 /// A method of a formatter, or `None` when `pairs` is not one (or the method is unknown).
@@ -255,19 +283,23 @@ pub(super) fn call_method(
     };
     let number = |name: &str| field(name).map_or(0.0, |v| v.to_number());
     match (host_object_tag(pairs)?, method) {
-        (NUMBER_FORMAT_TAG, "format") => Some(ScriptValue::String(format_number(
-            args.first().map_or(f64::NAN, ScriptValue::to_number),
-            number("__lumen_min_int") as usize,
-            number("__lumen_min_frac") as usize,
-            number("__lumen_max_frac") as usize,
-            field("__lumen_grouping").is_none_or(|v| v.is_truthy()),
-        ))),
-        (DATE_TIME_FORMAT_TAG, "format") => Some(ScriptValue::String(format_date(
-            args.first().map_or(f64::NAN, |value| match value {
+        (NUMBER_FORMAT_TAG, "format") => Some(ScriptValue::String(
+            (format_number(
+                args.first().map_or(f64::NAN, ScriptValue::to_number),
+                number("__lumen_min_int") as usize,
+                number("__lumen_min_frac") as usize,
+                number("__lumen_max_frac") as usize,
+                field("__lumen_grouping").is_none_or(|v| v.is_truthy()),
+            ))
+            .into(),
+        )),
+        (DATE_TIME_FORMAT_TAG, "format") => Some(ScriptValue::String(
+            (format_date(args.first().map_or(f64::NAN, |value| match value {
                 ScriptValue::Undefined => f64::NAN,
                 other => other.to_number(),
-            }),
-        ))),
+            })))
+            .into(),
+        )),
         (LOCALE_TAG, "toString" | "valueOf") => field("baseName"),
         (SEGMENTER_TAG, "segment") => Some(segment(
             &args
@@ -284,7 +316,7 @@ pub(super) fn call_method(
                 .unwrap_or_default(),
             field("__lumen_numeric").is_some_and(|v| v.to_js_string() == "auto"),
         )
-        .map(ScriptValue::String),
+        .map(|s| ScriptValue::String(s.into())),
         (LIST_FORMAT_TAG, "format") => {
             let items: Vec<String> = match args.first() {
                 Some(ScriptValue::Array(list)) => list
@@ -295,13 +327,12 @@ pub(super) fn call_method(
                 _ => Vec::new(),
             };
             let kind = ListKind::parse(&field("__lumen_list_type")?.to_js_string());
-            Some(ScriptValue::String(intl_text::list_format(&items, kind)))
+            Some(ScriptValue::String(
+                intl_text::list_format(&items, kind).into(),
+            ))
         }
         (SEGMENTER_TAG | RELATIVE_TIME_TAG | LIST_FORMAT_TAG, "resolvedOptions") => {
-            let mut options = vec![(
-                "locale".to_string(),
-                ScriptValue::String("en-US".to_string()),
-            )];
+            let mut options = vec![("locale".to_string(), ScriptValue::String("en-US".into()))];
             for (name, key) in [
                 ("granularity", "__lumen_granularity"),
                 ("numeric", "__lumen_numeric"),
@@ -312,16 +343,17 @@ pub(super) fn call_method(
                 }
             }
             if host_object_tag(pairs) == Some(RELATIVE_TIME_TAG) {
-                options.push(("style".to_string(), ScriptValue::String("long".to_string())));
+                options.push(("style".to_string(), ScriptValue::String("long".into())));
             }
-            Some(ScriptValue::Object(options))
+            Some(ScriptValue::Object(options.into()))
         }
         (PLURAL_RULES_TAG, "select") => Some(ScriptValue::String(
-            plural_category(
+            (plural_category(
                 args.first().map_or(f64::NAN, ScriptValue::to_number),
                 field("__lumen_ordinal").is_some_and(|v| v.is_truthy()),
             )
-            .to_string(),
+            .to_string())
+            .into(),
         )),
         (PLURAL_RULES_TAG, "resolvedOptions") => {
             let ordinal = field("__lumen_ordinal").is_some_and(|v| v.is_truthy());
@@ -330,48 +362,44 @@ pub(super) fn call_method(
             } else {
                 &["one", "other"]
             };
-            Some(ScriptValue::Object(vec![
-                (
-                    "locale".to_string(),
-                    ScriptValue::String("en-US".to_string()),
-                ),
-                (
-                    "type".to_string(),
-                    ScriptValue::String(if ordinal { "ordinal" } else { "cardinal" }.to_string()),
-                ),
-                (
-                    "pluralCategories".to_string(),
-                    ScriptValue::Array(
-                        categories
-                            .iter()
-                            .map(|name| ScriptValue::String((*name).to_string()))
-                            .collect::<Vec<_>>()
-                            .into(),
+            Some(ScriptValue::Object(
+                vec![
+                    ("locale".to_string(), ScriptValue::String("en-US".into())),
+                    (
+                        "type".to_string(),
+                        ScriptValue::String(
+                            (if ordinal { "ordinal" } else { "cardinal" }.to_string()).into(),
+                        ),
                     ),
-                ),
-            ]))
+                    (
+                        "pluralCategories".to_string(),
+                        ScriptValue::Array(
+                            categories
+                                .iter()
+                                .map(|name| ScriptValue::String((*name).to_string().into()))
+                                .collect::<Vec<_>>()
+                                .into(),
+                        ),
+                    ),
+                ]
+                .into(),
+            ))
         }
-        (LOCALE_TAG, "maximize" | "minimize") => Some(ScriptValue::Object(pairs.to_vec())),
+        (LOCALE_TAG, "maximize" | "minimize") => Some(ScriptValue::Object(pairs.to_vec().into())),
         (NUMBER_FORMAT_TAG | DATE_TIME_FORMAT_TAG, "resolvedOptions") => {
             let mut options = vec![
-                (
-                    "locale".to_string(),
-                    ScriptValue::String("en-US".to_string()),
-                ),
+                ("locale".to_string(), ScriptValue::String("en-US".into())),
                 (
                     "numberingSystem".to_string(),
-                    ScriptValue::String("latn".to_string()),
+                    ScriptValue::String("latn".into()),
                 ),
             ];
             if host_object_tag(pairs) == Some(DATE_TIME_FORMAT_TAG) {
                 options.push((
                     "calendar".to_string(),
-                    ScriptValue::String("gregory".to_string()),
+                    ScriptValue::String("gregory".into()),
                 ));
-                options.push((
-                    "timeZone".to_string(),
-                    ScriptValue::String("UTC".to_string()),
-                ));
+                options.push(("timeZone".to_string(), ScriptValue::String("UTC".into())));
             } else {
                 for (name, key) in [
                     ("minimumIntegerDigits", "__lumen_min_int"),
@@ -381,7 +409,7 @@ pub(super) fn call_method(
                     options.push((name.to_string(), ScriptValue::Number(number(key))));
                 }
             }
-            Some(ScriptValue::Object(options))
+            Some(ScriptValue::Object(options.into()))
         }
         _ => None,
     }

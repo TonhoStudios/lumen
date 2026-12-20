@@ -92,8 +92,8 @@ impl ScriptContext {
                 continue;
             };
             if host_object_tag(&pairs).is_none() {
-                let shared = self.alloc_plain_object(pairs)?;
-                global.insert(name.to_owned(), shared);
+                let shared = self.alloc_plain_object(pairs.into_vec())?;
+                global.insert(name.to_owned().into(), shared);
             }
         }
         Ok(())

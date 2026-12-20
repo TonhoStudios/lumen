@@ -4,6 +4,7 @@
 
 mod embedded;
 mod forms;
+mod image_events;
 mod text_area;
 use crate::script_thread::with_script_stack;
 use crate::text_edit::Selection;
@@ -118,6 +119,10 @@ pub struct NavigatorSession {
     web_fonts: HashMap<String, Vec<u8>>,
     web_font_registry: Option<FontRegistry>,
     image_state: ImageState,
+    /// The source each `<img>` last fired `load` or `error` for.
+    told_images: HashMap<NodeId, String>,
+    /// Whether the page or its images may have changed since `<img>` elements were last told.
+    images_unsettled: bool,
     subresource_warnings: Vec<LumenError>,
     scroll: ViewportScroll,
     focused_node: Option<NodeId>,
@@ -177,6 +182,8 @@ impl NavigatorSession {
             web_fonts: HashMap::new(),
             web_font_registry: None,
             image_state: Default::default(),
+            told_images: HashMap::new(),
+            images_unsettled: false,
             subresource_warnings: Vec::new(),
             scroll: ViewportScroll::default(),
             focused_node: None,
@@ -393,6 +400,7 @@ impl NavigatorSession {
         if dom_mutated {
             self.document_mutated();
             let _ = self.render_current_internal(!self.embedded, true)?;
+            self.fire_image_events(!self.embedded)?;
         }
         value
     }
@@ -648,6 +656,7 @@ impl NavigatorSession {
             let _ = self.render_current_internal(true, any_dom_mutated)?;
             self.prune_finished_transitions();
         }
+        self.fire_image_events(true)?;
         Ok(warnings)
     }
 
@@ -1188,6 +1197,9 @@ impl NavigatorSession {
             let _ = self.render_current_internal(false, sync_transitions)?;
             dirty_present = true;
         }
+        if self.fire_image_events(false)? {
+            dirty_present = true;
+        }
         self.prune_finished_transitions();
 
         if dirty_present {
@@ -1542,8 +1554,13 @@ impl NavigatorSession {
             location_href_for_url(entry.base_url.as_ref())
         }
         .to_string();
-        let css_state =
-            build_css_interaction_state(entry.focused_node, None, None, &entry.checked_overrides);
+        let css_state = build_css_interaction_state(
+            entry.focused_node,
+            None,
+            None,
+            &entry.checked_overrides,
+            MediaContext::new(self.options.width, self.options.height),
+        );
         let layout_state = LayoutInteractionState {
             focused_node: entry.focused_node,
             text_selection: entry
@@ -1656,6 +1673,8 @@ impl NavigatorSession {
         self.external_scripts = entry.external_scripts;
         self.images = entry.images;
         self.image_state = entry.image_state;
+        self.told_images.clear();
+        self.images_unsettled = true;
         self.web_fonts = entry.web_fonts;
         self.web_font_registry = Some(font_registry);
         self.subresource_warnings = entry.subresource_warnings;
@@ -1672,6 +1691,7 @@ impl NavigatorSession {
         self.script_ctx = Some(script_ctx);
         self.last_output = Some(output);
         self.clamp_scroll();
+        self.fire_image_events(include_png)?;
         Ok(self
             .last_output
             .as_ref()
@@ -1687,6 +1707,7 @@ impl NavigatorSession {
         include_png: bool,
         sync_transitions: bool,
     ) -> Result<&RenderOutput, LumenError> {
+        self.images_unsettled = true;
         if self.current_doc.is_none() {
             return Err(record(
                 ErrorTier::Medium,
@@ -1885,6 +1906,7 @@ impl NavigatorSession {
             self.hovered_node,
             self.active_node,
             &self.checked_overrides,
+            MediaContext::new(self.options.width, self.options.height),
         )
     }
 
@@ -2456,6 +2478,7 @@ fn build_css_interaction_state(
     hovered_node: Option<NodeId>,
     active_node: Option<NodeId>,
     checked_overrides: &HashMap<NodeId, bool>,
+    viewport: MediaContext,
 ) -> CssInteractionState {
     let mut active_checked = Vec::new();
     let mut active_unchecked = Vec::new();
@@ -2472,6 +2495,7 @@ fn build_css_interaction_state(
         active_node,
         active_checked,
         active_unchecked,
+        viewport,
     }
 }
 

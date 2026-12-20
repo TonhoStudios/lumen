@@ -2,6 +2,11 @@
 
 ## New features
 
+- `<img>` elements fire `load` once their image is decoded and `error` when its source cannot be fetched or decoded, including images whose `src` a script changes. `complete`, `naturalWidth` and `naturalHeight` report the real image. Pages that hide a placeholder in their `onLoad` handler can now show the picture.
+- Developers can set `LUMEN_JS_PROFILE` to a file path to record which script functions use the most execution steps. The report lists functions with their callers, using the same script numbers and byte offsets as error messages and `LUMEN_DUMP_SCRIPTS`.
+- CSS lengths can use the viewport units `vw`, `vh`, `vi`, `vb`, `vmin` and `vmax`, with their `s`, `l` and `d` variants, also inside `calc()`, `min()`, `max()` and `clamp()`. `getComputedStyle()` reports them in pixels. MDN's header, sidebar and article now keep their side margins.
+- Padding accepts percentages and `calc()` that mixes lengths and percentages, resolved against the width of the containing block on all four sides. The aspect-ratio pattern `padding-top: 56.25%` now reserves space for videos and images, as in UOL's main story.
+- The `::part()` selector styles elements that a shadow tree exposes with the `part` attribute. MDN's login button shows only its icon, as intended.
 - `color-scheme` selects the light or dark scheme for an element and its descendants. `light-dark()` and system colors such as `Canvas` and `LinkText` follow it, and `@supports` now checks whether a color value is valid.
 - CSS colors can use `hsl()`, `hwb()`, `lab()`, `lch()`, `oklab()`, `oklch()`, `color()` with predefined spaces such as `display-p3`, and `color-mix()`. Wide-gamut colors are mapped into sRGB without shifting their hue, and declarations with these colors are no longer dropped. MDN's borders, panels and code backgrounds now appear.
 - Rectangular CSS clipping now affects both painting and pointer input. Lumen supports `clip: rect(...)` on absolute and fixed elements, plus `clip-path: inset(...)` and its prefixed alias.
@@ -25,6 +30,7 @@
 
 ## Improvements
 
+- Scripts run faster. Copying a string or host object value no longer copies its contents: strings share their text, and host objects copy their properties only when changed. Scope bindings use a faster hash and shared names, string literals and parameter names are not copied on every use, and reading a plain variable no longer builds the `window` object. Blocks, loops and `try` statements that declare nothing no longer open a scope, function calls share the scopes they captured instead of copying them, integers convert to strings without extra copies, and the engine's internal id tables use the faster hash. BBC's page hydration takes about 26% less time.
 - The built-in font now draws 20 navigation and list symbols, including directional triangles, arrows, hollow bullets and a check mark. Basic variation selectors no longer add a missing-character box or extra space. Missing glyphs after font fallback produce one summary per affected frame.
 - Form controls now respect CSS letter and word spacing. Submit buttons and dropdowns size their labels accordingly, and text areas use the same spacing for wrapping, selection and caret placement.
 - Repeated URL fallbacks when scripts read `href` or `src` now produce one low-severity diagnostic per attribute and reason in each script context.
@@ -40,6 +46,13 @@
 
 ## Fixes
 
+- `Number.prototype.toString(radix)` keeps fraction digits, so `(0.5).toString(36)` returns `"0.i"` like other engines. Ids built with `Math.random().toString(36)` are no longer empty, which gives React-generated property names their random suffix. `toString(undefined)` uses base 10.
+- `position: sticky` moves a box only when scrolling would carry it past its `top`, `right`, `bottom` or `left` inset, and keeps it inside its containing block. It used to behave like `position: relative`, which pushed BBC's navigation bar over the first headlines.
+- Absolutely positioned boxes and boxes with `overflow: hidden` placed above the top of the page keep the height of their content. Skip links such as Globo's no longer stretch into the page as blue bars.
+- Percentages on grid items now resolve against their grid area instead of the whole grid.
+- Regular expressions recognize every Unicode script in `\p{Script=...}` and `\p{Script_Extensions=...}`, with exact Unicode 18.0 data in place of approximate blocks. GitHub repository pages load instead of showing "Unable to load page".
+- Absolutely positioned `::before` and `::after` boxes no longer take space in the line or block that holds them, and they are placed against their containing block. Flex containers now lay out their `::before` and `::after`. Wikipedia's bookmark button keeps its height, and its selected tabs show their underline.
+- Percentage `border-radius` values now round corners based on the box size. `border-radius: 50%` draws circles, such as Wikipedia's radio buttons.
 - Outer box shadows are no longer painted under the element itself, so a transparent element shows only the part outside its border. MDN's table of contents shows its side line instead of gray blocks.
 - Each border side keeps its own color. `border-bottom: none` no longer turns the other sides black, `border-left-color` affects only the left side and `border-color` accepts up to four colors. This removes the black frames around MDN's tabs and UOL's menu.
 - Fixed disappearing labels on positioned inline links. Backgrounds and borders now paint behind the text on each line, and opacity applies once to the whole group.

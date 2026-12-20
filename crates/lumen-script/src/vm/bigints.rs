@@ -153,7 +153,7 @@ impl ScriptContext {
                 }
                 let text = value.to_text(radix as u32);
                 self.ensure_heap_room(text.len())?;
-                Ok((ScriptValue::String(text), None))
+                Ok((ScriptValue::String(text.into()), None))
             }
             "valueOf" => Ok((ScriptValue::BigInt(value), None)),
             _ => Err(EvalAbort::Lumen(record(

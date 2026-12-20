@@ -96,11 +96,23 @@ impl ScriptContext {
                     event_state,
                 )?;
                 if let Some(scope) = self.scopes.last() {
-                    scope.insert(name.clone(), ScriptValue::Function(class));
+                    scope.insert(name.clone().into(), ScriptValue::Function(class));
                 }
                 Ok(DONE)
             }
             Stmt::Block(stmts) => {
+                // A block that declares nothing of its own needs no environment: names in it
+                // resolve exactly as in the code around it, one level sooner.
+                if !declares_in_block(stmts) {
+                    return Ok(self.exec_stmt_list(
+                        doc,
+                        stmts,
+                        fuel,
+                        call_depth,
+                        event_state,
+                        in_function,
+                    )?);
+                }
                 self.scopes.push(Scope::default());
                 let result =
                     self.exec_stmt_list(doc, stmts, fuel, call_depth, event_state, in_function);
@@ -167,8 +179,14 @@ impl ScriptContext {
                 body,
                 fresh_scope,
             } => {
-                self.scopes.push(Scope::default());
                 let depth = self.scopes.len();
+                if *fresh_scope
+                    || init
+                        .as_deref()
+                        .is_some_and(|init| declares_in_block(std::slice::from_ref(init)))
+                {
+                    self.scopes.push(Scope::default());
+                }
                 let result = self.run_loop(
                     doc,
                     (init.as_deref(), cond.as_ref(), update.as_ref(), body),
@@ -178,7 +196,7 @@ impl ScriptContext {
                     event_state,
                     in_function,
                 );
-                self.scopes.truncate(depth - 1);
+                self.scopes.truncate(depth);
                 result
             }
             Stmt::ForIn {
@@ -191,7 +209,7 @@ impl ScriptContext {
                 let keys: Vec<ScriptValue> = self
                     .enumerable_keys(&object)
                     .into_iter()
-                    .map(ScriptValue::String)
+                    .map(|s| ScriptValue::String(s.into()))
                     .collect();
                 self.run_each(
                     doc,
@@ -241,7 +259,9 @@ impl ScriptContext {
                 finally_block,
             } => {
                 let scope_depth = self.scopes.len();
-                self.scopes.push(Scope::default());
+                if declares_in_block(try_block) {
+                    self.scopes.push(Scope::default());
+                }
                 let outer_handler = self.inside_try_catch;
                 self.inside_try_catch |= catch_block.is_some();
                 let result = self.exec_stmt_list(
@@ -258,14 +278,14 @@ impl ScriptContext {
                 let mut done = self.catchable(result);
 
                 if let (Ok((ControlFlow::Throw(_), _)), Some(block)) = (&done, catch_block) {
-                    let scope = Scope::default();
-                    if let Ok((ControlFlow::Throw(value), _)) = done {
-                        if let Some(name) = catch_param {
-                            scope.insert(name.clone(), value);
-                        }
+                    if let (Ok((ControlFlow::Throw(value), _)), Some(name)) = (done, catch_param) {
+                        let scope = Scope::default();
+                        scope.insert(name.clone(), value);
+                        self.scopes.push(scope);
                     }
-                    self.scopes.push(scope);
-                    self.scopes.push(Scope::default());
+                    if declares_in_block(block) {
+                        self.scopes.push(Scope::default());
+                    }
                     let result = self.exec_stmt_list(
                         doc,
                         block,
@@ -281,7 +301,9 @@ impl ScriptContext {
                 if let Some(block) = finally_block {
                     // The budgets that stop a script also keep it from running `finally`.
                     let done = done?;
-                    self.scopes.push(Scope::default());
+                    if declares_in_block(block) {
+                        self.scopes.push(Scope::default());
+                    }
                     let result =
                         self.exec_stmt_list(doc, block, fuel, call_depth, event_state, in_function);
                     self.scopes.truncate(scope_depth);
@@ -326,7 +348,7 @@ impl ScriptContext {
                     match spec {
                         ImportSpecifier::Namespace(local) => {
                             if let Some(scope) = self.scopes.last() {
-                                scope.insert(local.clone(), ns_val.clone());
+                                scope.insert(local.clone().into(), ns_val.clone());
                             }
                         }
                         ImportSpecifier::Default(local) => {
@@ -339,7 +361,7 @@ impl ScriptContext {
                             } else {
                                 let val = self.read_module_export(&ns_val, "default");
                                 if let Some(scope) = self.scopes.last() {
-                                    scope.insert(local.clone(), val);
+                                    scope.insert(local.clone().into(), val);
                                 }
                             }
                         }
@@ -353,7 +375,7 @@ impl ScriptContext {
                             } else {
                                 let val = self.read_module_export(&ns_val, imported);
                                 if let Some(scope) = self.scopes.last() {
-                                    scope.insert(local.clone(), val);
+                                    scope.insert(local.clone().into(), val);
                                 }
                             }
                         }
@@ -598,7 +620,7 @@ impl ScriptContext {
         if let Some(scope) = self.scopes.last_mut() {
             let copy = Scope::default();
             scope.for_each_binding(|name, value| {
-                copy.insert(name.to_string(), value.clone());
+                copy.insert(name.to_string().into(), value.clone());
             });
             *scope = copy;
         }
@@ -704,12 +726,12 @@ impl ScriptContext {
         if node.binds_name {
             self.alloc_heap(node.name.len().saturating_add(64))?;
             let scope = Scope::default();
-            scope.insert(node.name.clone(), ScriptValue::Function(fn_id));
+            scope.insert(node.name.clone().into(), ScriptValue::Function(fn_id));
             captured.push(scope);
         }
         self.functions.push(CallableFn::User {
             node: Arc::clone(node),
-            captured,
+            captured: captured.into(),
             super_class: self.active_super_class,
             origin: self.code_origin(node.offset),
         });
@@ -719,7 +741,7 @@ impl ScriptContext {
     fn declare_function(&mut self, node: &Arc<FnNode>) -> Result<(), LumenError> {
         let fn_id = self.make_closure(node)?;
         if let Some(scope) = self.scopes.last() {
-            scope.insert(node.name.clone(), ScriptValue::Function(fn_id));
+            scope.insert(node.name.clone().into(), ScriptValue::Function(fn_id));
         }
         Ok(())
     }
@@ -785,4 +807,21 @@ impl ScriptContext {
         }
         Ok((ControlFlow::None, last))
     }
+}
+
+/// Whether running `stmts` as a block binds a name in the block's own environment: a `let`,
+/// `const`, `class` or function declaration directly in it (`var` belongs to the function).
+pub(super) fn declares_in_block(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|stmt| match stmt {
+        Stmt::VarDecl { is_var, .. } => !is_var,
+        Stmt::VarDeclList(decls) => declares_in_block(decls),
+        Stmt::FnDecl(_)
+        | Stmt::ClassDecl { .. }
+        | Stmt::ImportDecl { .. }
+        | Stmt::ExportDecl { .. }
+        | Stmt::ExportDefault(_)
+        | Stmt::ExportNamed { .. } => true,
+        Stmt::Labeled { body, .. } => declares_in_block(std::slice::from_ref(body)),
+        _ => false,
+    })
 }

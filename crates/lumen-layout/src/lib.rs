@@ -16,6 +16,8 @@ mod inline;
 mod markers;
 mod measured;
 mod paint;
+mod pseudo_positioned;
+mod sticky;
 mod svg;
 mod table;
 mod tree;
@@ -428,6 +430,12 @@ pub fn layout_with_state_and_fonts(
     let mut internal_tree = InternalTree::default();
 
     build_root_layout(&ctx, &mut internal_tree, &mut budget);
+    sticky::resolve(
+        &mut internal_tree,
+        scroll,
+        (ctx.viewport_width, ctx.viewport_height),
+    );
+    tree::resolve_percent_radii(&mut internal_tree);
     apply_css_transforms(&mut internal_tree);
     clipping::resolve(&mut internal_tree);
 

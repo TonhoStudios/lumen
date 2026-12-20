@@ -233,7 +233,7 @@ impl ScriptContext {
                 doc,
                 &handler,
                 "deleteProperty",
-                vec![target.clone(), ScriptValue::String(key.to_owned())],
+                vec![target.clone(), ScriptValue::String(key.to_owned().into())],
                 fuel,
                 depth,
                 event.as_deref_mut(),
@@ -356,7 +356,7 @@ impl ScriptContext {
                 doc,
                 &handler,
                 "has",
-                vec![target.clone(), ScriptValue::String(key.to_owned())],
+                vec![target.clone(), ScriptValue::String(key.to_owned().into())],
                 fuel,
                 depth,
                 event.as_deref_mut(),
@@ -489,7 +489,7 @@ impl ScriptContext {
             }
             ScriptValue::String(text) => array_index(key)
                 .and_then(|index| text.chars().nth(index))
-                .map(|c| ScriptValue::String(c.to_string())),
+                .map(|c| ScriptValue::String(c.to_string().into())),
             ScriptValue::Object(pairs) if boxed::fields(pairs).is_some() => self
                 .wrapper_intrinsic(pairs, key)
                 .or_else(|| boxed::fields(pairs).and_then(|fields| self.own_value(fields, key))),
@@ -587,7 +587,7 @@ impl ScriptContext {
                 doc,
                 &handler,
                 "getOwnPropertyDescriptor",
-                vec![target.clone(), ScriptValue::String(key.to_owned())],
+                vec![target.clone(), ScriptValue::String(key.to_owned().into())],
                 fuel,
                 depth,
                 event.as_deref_mut(),

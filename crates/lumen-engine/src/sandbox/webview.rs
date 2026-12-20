@@ -46,7 +46,7 @@ impl WorkerView {
                         "evaluation failed",
                     )
                 })? {
-                    ScriptValue::String(s) => s,
+                    ScriptValue::String(s) => s.to_string(),
                     ScriptValue::Bool(b) => b.to_string(),
                     ScriptValue::Number(n) => n.to_string(),
                     ScriptValue::Null => "null".to_owned(),

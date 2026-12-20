@@ -676,7 +676,7 @@ impl ScriptContext {
                 let params: Vec<&str> = node
                     .params
                     .iter()
-                    .map(String::as_str)
+                    .map(crate::JsStr::as_str)
                     .filter(|param| !param.contains("__lumen_"))
                     .collect();
                 let params = params.join(", ");

@@ -207,7 +207,10 @@ impl ScriptContext {
             }
             "ownKeys" => {
                 let names = self.all_own_names(doc, &target, fuel, depth, event_state)?;
-                let names: Vec<ScriptValue> = names.into_iter().map(ScriptValue::String).collect();
+                let names: Vec<ScriptValue> = names
+                    .into_iter()
+                    .map(|s| ScriptValue::String(s.into()))
+                    .collect();
                 self.charge_array_bytes(&names)?;
                 Ok(ScriptValue::Array(JsArray::from(names)))
             }

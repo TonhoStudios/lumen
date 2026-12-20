@@ -4,7 +4,7 @@
 //! resource limit enforcement.
 
 use lumen_css::{
-    AlignItems, ComputedStyle, Dimension, GridTrack, GridTrackSize, JustifyContent, Overflow,
+    AlignItems, ComputedStyle, Dimension, Edges, GridTrack, GridTrackSize, JustifyContent, Overflow,
 };
 use lumen_dom::{NodeId, NodeKind};
 
@@ -65,6 +65,8 @@ struct GridPlacement {
     border_w: f32,
     border_h: f32,
     margins: (f32, f32, f32, f32),
+    /// The width of the grid area, the item's containing block.
+    area_w: f32,
 }
 
 #[derive(Debug)]
@@ -81,7 +83,7 @@ pub(crate) fn measure_grid_intrinsic_widths(
     style: &ComputedStyle,
     budget: &mut BudgetTracker,
 ) -> IntrinsicWidths {
-    let padding = resolve_padding(style);
+    let padding = resolve_padding(style, None);
     let border = resolve_border_widths(style);
     let h_pb = padding.left + padding.right + border.left + border.right;
 
@@ -133,10 +135,12 @@ pub(crate) fn measure_grid_intrinsic_widths(
 }
 
 /// Measures the content-box height of a `Display::Grid` container at `content_w`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn measure_grid_content_height(
     ctx: &LayoutReadCtx<'_>,
     node_id: NodeId,
     style: &ComputedStyle,
+    padding: Edges,
     content_w: f32,
     definite_content_h: Option<f32>,
     containing_h: Option<f32>,
@@ -146,6 +150,7 @@ pub(crate) fn measure_grid_content_height(
         ctx,
         node_id,
         style,
+        padding,
         0.0,
         0.0,
         content_w,
@@ -163,6 +168,7 @@ pub(crate) fn layout_grid_container(
     ctx: &LayoutReadCtx<'_>,
     node_id: NodeId,
     style: &ComputedStyle,
+    padding: Edges,
     is_html: bool,
     is_body: bool,
     border_x: f32,
@@ -175,7 +181,6 @@ pub(crate) fn layout_grid_container(
     queues: &mut LayoutQueues,
     budget: &mut BudgetTracker,
 ) -> Option<(usize, f32, f32)> {
-    let padding = resolve_padding(style);
     let border = resolve_border_widths(style);
     let content_x = border_x + border.left + padding.left;
     let content_y = border_y + border.top + padding.top;
@@ -184,6 +189,7 @@ pub(crate) fn layout_grid_container(
         ctx,
         node_id,
         style,
+        padding,
         content_x,
         content_y,
         content_w,
@@ -220,7 +226,7 @@ pub(crate) fn layout_grid_container(
                 child_id,
                 placement.border_x,
                 placement.border_y,
-                content_w,
+                placement.area_w,
                 child_containing_h,
                 Some(placement.border_w),
                 Some(placement.border_h),
@@ -254,6 +260,7 @@ pub(crate) fn layout_grid_container(
         let oof_style = ctx.style_of(oof_id);
         let entry = DeferredPositioned {
             node_id: oof_id,
+            pseudo: None,
             static_x: content_x,
             static_y: content_y,
         };
@@ -274,6 +281,7 @@ pub(crate) fn layout_grid_commit(
     ctx: &LayoutReadCtx<'_>,
     node_id: NodeId,
     style: &ComputedStyle,
+    padding: Edges,
     is_html: bool,
     is_body: bool,
     border_x: f32,
@@ -290,6 +298,7 @@ pub(crate) fn layout_grid_commit(
         ctx,
         node_id,
         style,
+        padding,
         is_html,
         is_body,
         border_x,
@@ -489,7 +498,7 @@ fn automatic_width(ctx: &LayoutReadCtx<'_>, source: GridItemSource) -> Option<f3
         None if style.overflow != Overflow::Visible => 0.0,
         None => return None,
     };
-    let padding = resolve_padding(style);
+    let padding = resolve_padding(style, None);
     let border = resolve_border_widths(style);
     let h_pb = padding.left + padding.right + border.left + border.right;
     let margin = |side| resolve_dimension(side, None).unwrap_or(0.0);
@@ -521,6 +530,7 @@ fn solve_grid_layout(
     ctx: &LayoutReadCtx<'_>,
     node_id: NodeId,
     style: &ComputedStyle,
+    padding: Edges,
     content_x: f32,
     content_y: f32,
     content_w: f32,
@@ -528,7 +538,6 @@ fn solve_grid_layout(
     containing_h: Option<f32>,
     budget: &mut BudgetTracker,
 ) -> GridSolution {
-    let padding = resolve_padding(style);
     let border = resolve_border_widths(style);
     let v_pb = padding.top + padding.bottom + border.top + border.bottom;
 
@@ -755,6 +764,7 @@ fn solve_grid_layout(
             border_w: item.border_w,
             border_h: final_border_h,
             margins: (item.mt, item.mr, item.mb, item.ml),
+            area_w: cell_w,
         });
     }
 
@@ -804,7 +814,7 @@ fn measure_placed_grid_item(
         }
         GridItemSource::Element(id) => {
             let st = ctx.style_of(id);
-            let padding = resolve_padding(st);
+            let padding = resolve_padding(st, Some(cell_w));
             let border = resolve_border_widths(st);
             let h_pb = padding.left + padding.right + border.left + border.right;
             let v_pb = padding.top + padding.bottom + border.top + border.bottom;
@@ -879,8 +889,14 @@ fn measure_placed_grid_item(
                         st.box_sizing,
                     )
                 };
-                let bh =
-                    measure_node_border_height_at_border_width(ctx, id, bw, containing_h, budget);
+                let bh = measure_node_border_height_at_border_width(
+                    ctx,
+                    id,
+                    bw,
+                    Some(cell_w),
+                    containing_h,
+                    budget,
+                );
                 let h_auto = resolve_dimension(st.height, containing_h).is_none();
                 (bw, bh, h_auto)
             };

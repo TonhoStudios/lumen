@@ -164,6 +164,7 @@ All documentation is modular and kept in sync in **English** (primary) and **Bra
 | Lumen WebView | [WebView](docs/en/roadmap/webview.md) | [WebView](docs/pt-BR/roadmap/webview.md) |
 | Security limits and logging | [limits-and-logging](docs/en/security/limits-and-logging.md) | [limits-and-logging](docs/pt-BR/security/limits-and-logging.md) |
 | Contributor guide | [development-guide](docs/en/contributing/development-guide.md) | [development-guide](docs/pt-BR/contributing/development-guide.md) |
+| Debugging page rendering | [debugging-pages](docs/en/contributing/debugging-pages.md) | [depuração de páginas](docs/pt-BR/contributing/debugging-pages.md) |
 
 Also: [`DEPENDENCIES.md`](DEPENDENCIES.md) (third-party attribution and licenses) and [`UNSAFE_AUDIT.md`](UNSAFE_AUDIT.md) (unsafe boundary registry).
 

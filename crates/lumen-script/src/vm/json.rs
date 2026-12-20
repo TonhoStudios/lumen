@@ -85,7 +85,7 @@ impl ScriptContext {
         };
         self.json_write(doc, &mut job, value, fuel, depth)?;
         self.alloc_heap(job.out.len().saturating_add(16))?;
-        Ok(ScriptValue::String(job.out))
+        Ok(ScriptValue::String(job.out.into()))
     }
 
     /// Applies `toJSON` and the replacer. `None` when the result has no JSON form.
@@ -104,7 +104,7 @@ impl ScriptContext {
             match host_object_tag(pairs) {
                 Some("date") => {
                     value = crate::date::iso_string(value.to_number())
-                        .map_or(ScriptValue::Null, ScriptValue::String);
+                        .map_or(ScriptValue::Null, |s| ScriptValue::String(s.into()));
                 }
                 Some("boxed") => {
                     let held = boxed::unboxed(pairs).filter(|held| {
@@ -136,13 +136,13 @@ impl ScriptContext {
                 None,
             )?;
             if let ScriptValue::Function(id) = method {
-                let args = vec![ScriptValue::String(key.to_owned())];
+                let args = vec![ScriptValue::String(key.to_owned().into())];
                 value =
                     self.call_user_fn_with_this(doc, id, args, Some(value), fuel, depth, None)?;
             }
         }
         if let Some(id) = job.replacer {
-            let args = vec![ScriptValue::String(key.to_owned()), value];
+            let args = vec![ScriptValue::String(key.to_owned().into()), value];
             value = self.call_user_fn_with_this(
                 doc,
                 id,
@@ -488,7 +488,7 @@ impl ScriptContext {
                 }
             }
         }
-        let args = vec![ScriptValue::String(key.to_owned()), value];
+        let args = vec![ScriptValue::String(key.to_owned().into()), value];
         self.call_user_fn_with_this(doc, reviver, args, Some(holder.clone()), fuel, depth, None)
     }
 }

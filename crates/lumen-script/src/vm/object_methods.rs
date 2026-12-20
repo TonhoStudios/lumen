@@ -216,7 +216,7 @@ impl ScriptContext {
                     doc,
                     fn_id,
                     args,
-                    Some(ScriptValue::Object(pairs)),
+                    Some(ScriptValue::Object(pairs.into())),
                     fuel,
                     call_depth,
                     event_state,
@@ -227,7 +227,7 @@ impl ScriptContext {
                 host_object_tag(&pairs),
                 Some("generator" | "async_generator")
             ) {
-                let generator = ScriptValue::Object(pairs.clone());
+                let generator = ScriptValue::Object(pairs.clone().into());
                 if let Some(result) = self.generator_method(
                     doc,
                     &generator,
@@ -241,7 +241,7 @@ impl ScriptContext {
                 }
             }
             if host_object_tag(&pairs) == Some("proxy") {
-                let proxy_val = ScriptValue::Object(pairs);
+                let proxy_val = ScriptValue::Object(pairs.into());
                 let prop_val = self.proxy_get(
                     doc,
                     &proxy_val,
@@ -273,7 +273,7 @@ impl ScriptContext {
                 )));
             }
             if host_object_tag(&pairs) == Some("arena_promise") {
-                if let Some(pid) = arena_promise_id(&ScriptValue::Object(pairs.clone())) {
+                if let Some(pid) = arena_promise_id(&ScriptValue::Object(pairs.clone().into())) {
                     let fn_arg = |idx: usize| -> Option<usize> {
                         match args.get(idx) {
                             Some(ScriptValue::Function(id)) => Some(*id),
@@ -343,7 +343,7 @@ impl ScriptContext {
                                     None,
                                 ));
                             }
-                            return Ok((ScriptValue::Object(pairs), None));
+                            return Ok((ScriptValue::Object(pairs.into()), None));
                         }
                         "then" => {
                             if let Some(ScriptValue::Function(fn_id)) = args.get(1) {
@@ -359,7 +359,7 @@ impl ScriptContext {
                                     None,
                                 ));
                             }
-                            return Ok((ScriptValue::Object(pairs), None));
+                            return Ok((ScriptValue::Object(pairs.into()), None));
                         }
                         "finally" => {
                             if let Some(ScriptValue::Function(fn_id)) = args.first() {
@@ -371,16 +371,16 @@ impl ScriptContext {
                                     call_depth,
                                     event_state,
                                 ) {
-                                    Ok(_) => return Ok((ScriptValue::Object(pairs), None)),
+                                    Ok(_) => return Ok((ScriptValue::Object(pairs.into()), None)),
                                     Err(EvalAbort::JsThrow(tv)) => {
                                         return Ok((make_rejected_promise(tv.to_js_string()), None))
                                     }
                                     Err(EvalAbort::Lumen(e)) => return Err(EvalAbort::Lumen(e)),
                                 }
                             }
-                            return Ok((ScriptValue::Object(pairs), None));
+                            return Ok((ScriptValue::Object(pairs.into()), None));
                         }
-                        _ => return Ok((ScriptValue::Object(pairs), None)),
+                        _ => return Ok((ScriptValue::Object(pairs.into()), None)),
                     }
                 }
                 if let Some(resolved) = pairs
@@ -403,9 +403,9 @@ impl ScriptContext {
                                     None,
                                 ));
                             }
-                            return Ok((ScriptValue::Object(pairs), None));
+                            return Ok((ScriptValue::Object(pairs.into()), None));
                         }
-                        "catch" => return Ok((ScriptValue::Object(pairs), None)),
+                        "catch" => return Ok((ScriptValue::Object(pairs.into()), None)),
                         "finally" => {
                             if let Some(ScriptValue::Function(fn_id)) = args.first() {
                                 match self.call_user_fn(
@@ -416,14 +416,14 @@ impl ScriptContext {
                                     call_depth,
                                     event_state,
                                 ) {
-                                    Ok(_) => return Ok((ScriptValue::Object(pairs), None)),
+                                    Ok(_) => return Ok((ScriptValue::Object(pairs.into()), None)),
                                     Err(EvalAbort::JsThrow(tv)) => {
                                         return Ok((make_rejected_promise(tv.to_js_string()), None))
                                     }
                                     Err(EvalAbort::Lumen(e)) => return Err(EvalAbort::Lumen(e)),
                                 }
                             }
-                            return Ok((ScriptValue::Object(pairs), None));
+                            return Ok((ScriptValue::Object(pairs.into()), None));
                         }
                         _ => {
                             return self.call_method(
@@ -457,7 +457,7 @@ impl ScriptContext {
                     (host_usize_field(&pairs, "__lumen_map_id"), args.first())
                 {
                     let entries = self.maps.get(map_id).cloned().unwrap_or_default();
-                    let receiver_obj = ScriptValue::Object(pairs);
+                    let receiver_obj = ScriptValue::Object(pairs.into());
                     for (k, v) in entries {
                         self.step_fuel(fuel)?;
                         let _ = self.call_user_fn(
@@ -477,7 +477,7 @@ impl ScriptContext {
                     (host_usize_field(&pairs, "__lumen_set_id"), args.first())
                 {
                     let values = self.sets.get(set_id).cloned().unwrap_or_default();
-                    let receiver_obj = ScriptValue::Object(pairs);
+                    let receiver_obj = ScriptValue::Object(pairs.into());
                     for v in values {
                         self.step_fuel(fuel)?;
                         let _ = self.call_user_fn(
@@ -493,13 +493,13 @@ impl ScriptContext {
                 return Ok((ScriptValue::Undefined, None));
             }
             if host_object_tag(&pairs) == Some("date") {
-                let ms = ScriptValue::Object(pairs.clone()).to_number();
+                let ms = ScriptValue::Object(pairs.clone().into()).to_number();
                 return match method {
                     name if crate::date::GETTERS.contains(&name) => {
                         Ok((ScriptValue::Number(crate::date::read(ms, name)), None))
                     }
                     "toISOString" => match crate::date::iso_string(ms) {
-                        Some(text) => Ok((ScriptValue::String(text), None)),
+                        Some(text) => Ok((ScriptValue::String(text.into()), None)),
                         None => Err(EvalAbort::Lumen(record(
                             ErrorTier::Low,
                             Subsystem::Script,
@@ -508,14 +508,16 @@ impl ScriptContext {
                         ))),
                     },
                     "toJSON" => Ok((
-                        crate::date::iso_string(ms).map_or(ScriptValue::Null, ScriptValue::String),
+                        crate::date::iso_string(ms)
+                            .map_or(ScriptValue::Null, |s| ScriptValue::String(s.into())),
                         None,
                     )),
                     "toString" | "toUTCString" | "toGMTString" | "toDateString"
                     | "toTimeString" | "toLocaleString" | "toLocaleDateString"
-                    | "toLocaleTimeString" => {
-                        Ok((ScriptValue::String(crate::date::format(ms, method)), None))
-                    }
+                    | "toLocaleTimeString" => Ok((
+                        ScriptValue::String(crate::date::format(ms, method).into()),
+                        None,
+                    )),
                     "getYear" => Ok((
                         ScriptValue::Number(crate::date::read(ms, "getFullYear") - 1900.0),
                         None,
@@ -547,7 +549,7 @@ impl ScriptContext {
                             None,
                         ))
                     }
-                    "toJSON" => Ok((ScriptValue::Object(Vec::new()), None)),
+                    "toJSON" => Ok((ScriptValue::Object(Vec::new().into()), None)),
                     "getEntriesByName" | "getEntriesByType" | "getEntries" => {
                         Ok((ScriptValue::Array(JsArray::from(Vec::new())), None))
                     }
@@ -661,7 +663,7 @@ impl ScriptContext {
             if method == "hasOwnProperty" || method == "propertyIsEnumerable" {
                 let found = self.own_property_test(
                     doc,
-                    &ScriptValue::Object(pairs),
+                    &ScriptValue::Object(pairs.into()),
                     method,
                     &args,
                     fuel,
@@ -690,7 +692,7 @@ impl ScriptContext {
                     return Ok((result, None));
                 }
             }
-            let receiver = ScriptValue::Object(pairs);
+            let receiver = ScriptValue::Object(pairs.into());
             let args = self.dom_method_text(
                 doc,
                 &receiver,

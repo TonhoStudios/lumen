@@ -238,15 +238,16 @@ impl ScriptContext {
     }
 
     /// Runs the element's `on<kind>` handler, then its `kind` listeners.
-    fn fire_script_event(&mut self, doc: &mut Document, node: NodeId, kind: &str) {
+    pub(super) fn fire_script_event(&mut self, doc: &mut Document, node: NodeId, kind: &str) {
         let mut fuel = self.begin_step_budget();
-        let event = match construct_event(self, &[ScriptValue::String(kind.to_string())], false) {
-            Ok(event) => event,
-            Err(err) => {
-                report_error(&err);
-                return;
-            }
-        };
+        let event =
+            match construct_event(self, &[ScriptValue::String(kind.to_string().into())], false) {
+                Ok(event) => event,
+                Err(err) => {
+                    report_error(&err);
+                    return;
+                }
+            };
         if let Some(ScriptValue::Function(handler)) =
             self.node_script_property(doc, node, &format!("on{kind}"))
         {

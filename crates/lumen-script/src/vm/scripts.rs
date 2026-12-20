@@ -77,7 +77,7 @@ impl ScriptContext {
         let saved_origins = std::mem::take(&mut self.active_origins);
         let result = (|| -> Result<ScriptValue, EvalAbort> {
             crate::ast::visit_var_names(&program.statements, |name| {
-                self.declare_undefined_for_kind(name, true)
+                self.declare_undefined_for_kind(&crate::JsStr::from(name), true)
             });
             self.hoist_fn_decls(&program.statements)?;
             let mut last = ScriptValue::Undefined;
@@ -180,7 +180,7 @@ impl ScriptContext {
         let mut micro_budget =
             BudgetCounter::new(LimitKind::Microtasks, self.limits.max_microtasks);
         crate::ast::visit_var_names(&program.statements, |name| {
-            self.declare_undefined_for_kind(name, true)
+            self.declare_undefined_for_kind(&crate::JsStr::from(name), true)
         });
         self.hoist_fn_decls(&program.statements)?;
         let mut last = ScriptValue::Undefined;

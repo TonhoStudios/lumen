@@ -18,7 +18,7 @@ fn run(source: &str) -> String {
     let mut ctx = ScriptContext::new(limits);
     ctx.set_location_href("https://example.com/app/page.html");
     match ctx.eval_script(&mut doc, source) {
-        Ok(ScriptValue::String(text)) => text,
+        Ok(ScriptValue::String(text)) => text.to_string(),
         Ok(other) => format!("{other:?}"),
         Err(err) => format!("error: {}", err.message),
     }

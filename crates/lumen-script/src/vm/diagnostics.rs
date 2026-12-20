@@ -43,6 +43,9 @@ impl ScriptContext {
             }
         }
         self.script_names.push(name);
+        if let Some(profiler) = self.profiler.as_mut() {
+            profiler.set_script_names(&self.script_names);
+        }
         u32::try_from(number).unwrap_or(u32::MAX)
     }
 
@@ -226,6 +229,9 @@ impl ScriptContext {
     }
 
     pub(super) fn step_fuel(&mut self, fuel: &mut BudgetCounter) -> Result<(), LumenError> {
+        if let Some(profiler) = self.profiler.as_mut() {
+            profiler.step(&self.active_origins);
+        }
         self.step_budget.on_step(
             fuel,
             self.heap_bytes_used,

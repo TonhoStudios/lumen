@@ -21,7 +21,7 @@ fn page() -> (ScriptContext, Document) {
 
 fn show(result: Result<ScriptValue, lumen_error::LumenError>) -> String {
     match result {
-        Ok(ScriptValue::String(text)) => text,
+        Ok(ScriptValue::String(text)) => text.to_string(),
         Ok(other) => format!("{other:?}"),
         Err(err) => format!("error: {}", err.message),
     }
