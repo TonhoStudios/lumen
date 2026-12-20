@@ -200,6 +200,7 @@ jobs:
     needs: finalize
     permissions:
       contents: write
+      pull-requests: write
     uses: ./.github/workflows/changelog.yml
     with:
       published: ${{ github.ref_name }}

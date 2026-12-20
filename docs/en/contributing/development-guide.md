@@ -71,7 +71,7 @@ Manual CI runs (`workflow_dispatch`) execute on both `ubuntu-latest` and `window
   - Portuguese (`pt-BR.md`): `Novas funcionalidades`, `Melhorias`, `Correções`
 - Omit any category that has no entries.
 - Update both languages together for every user-visible change. Never rewrite published notes.
-- When adding a version folder, run `python tools/distribution/changelog_index.py` and include the [index](../../../changelog/README.md) in the change. Use `--check` to verify it without writing.
+- When adding a version folder, run `python tools/distribution/changelog_index.py` and include the [index](../../../changelog/README.md) in the change. Use `--check` to verify it without writing. After a release, and when version notes change on the default branch, the `Refresh changelog index` workflow regenerates the index on the `automation/changelog-index` branch and opens a pull request, or updates the open one, because the default branch accepts changes only through pull requests. Merge it to publish the index. Repository settings must allow GitHub Actions to create pull requests.
 - The index uses numeric version order. The workflow refreshes it when notes reach the default branch and after publication succeeds. Only the release workflow passes `--published vX.Y.Z`. A folder above the latest published version stays in development.
 
 ---

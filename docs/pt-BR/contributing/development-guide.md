@@ -71,7 +71,7 @@ As execuções manuais de CI (`workflow_dispatch`) rodam em `ubuntu-latest` e `w
   - Português (`pt-BR.md`): `Novas funcionalidades`, `Melhorias`, `Correções`
 - Omita qualquer categoria que não possua entradas.
 - Atualize os dois idiomas juntos a cada alteração visível ao usuário. Nunca reescreva notas já publicadas.
-- Ao adicionar uma pasta de versão, execute `python tools/distribution/changelog_index.py` e inclua o [índice](../../../changelog/README.md) na alteração. Use `--check` para conferir sem gravar.
+- Ao adicionar uma pasta de versão, execute `python tools/distribution/changelog_index.py` e inclua o [índice](../../../changelog/README.md) na alteração. Use `--check` para conferir sem gravar. Depois de um lançamento, e quando as notas de uma versão mudam na branch padrão, o fluxo `Refresh changelog index` gera o índice na branch `automation/changelog-index` e abre um pull request, ou atualiza o que estiver aberto, porque a branch padrão só aceita mudanças por pull request. Faça o merge para publicar o índice. As configurações do repositório precisam permitir que o GitHub Actions crie pull requests.
 - O índice segue a ordem numérica das versões. O fluxo atualiza o índice quando as notas chegam à branch padrão e após a publicação bem-sucedida. Apenas o fluxo de lançamento passa `--published vX.Y.Z`. Versões acima da última publicada permanecem em desenvolvimento.
 
 ---
