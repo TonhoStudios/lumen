@@ -4,6 +4,7 @@ use lumen_display::{DisplayItem, DisplayList, Framebuffer, SharedPixels};
 use lumen_ipc::protocol::{ViewAsset, ViewRequest};
 use lumen_window::{CursorIcon, WindowEvent};
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 
 const MAX_DIAGNOSTICS: usize = 256;
 /// Room an image frame needs besides its pixels: frame header, tag, id and dimensions.
@@ -339,6 +340,13 @@ impl SandboxSupervisor {
         &self.view_info
     }
 
+    /// Lets the content process fetch resources for documents with a web address, using
+    /// `cookies`, or forbids all fetches with `None`. The host makes every request; the content
+    /// process never touches the network itself.
+    pub fn set_network(&mut self, cookies: Option<Arc<Mutex<lumen_net::CookieJar>>>) {
+        self.network.cookies = cookies;
+    }
+
     /// Processes one synchronous embedded document command. A missing frame
     /// means the host can reuse its current pixels.
     pub fn update_view(
@@ -353,6 +361,21 @@ impl SandboxSupervisor {
             | ViewRequest::Event(WindowEvent::Resize { width, height }) => (*width, *height),
             _ => (self.options.width, self.options.height),
         };
+        match &request {
+            ViewRequest::Document(doc) => {
+                self.network.document =
+                    lumen_net::ParsedUrl::parse(&doc.url, &limits)
+                        .ok()
+                        .filter(|url| {
+                            matches!(
+                                url.scheme(),
+                                lumen_net::UrlScheme::Http | lumen_net::UrlScheme::Https
+                            )
+                        });
+            }
+            ViewRequest::Load { .. } => self.network.document = None,
+            _ => {}
+        }
         // Each subresource travels in its own frame, so no frame has to hold a whole page.
         let request = match request {
             ViewRequest::Document(mut doc) => {
@@ -369,6 +392,7 @@ impl SandboxSupervisor {
         worker.channel.send(&HostToContent::View(request))?;
         let mut cursor = None;
         let mut diagnostics = 0usize;
+        let mut fetches = 0usize;
         loop {
             match recv_with_timeout(&worker.channel, worker.worker_pid, limits.worker_timeout_ms)? {
                 ContentToHost::ViewAck {
@@ -403,6 +427,36 @@ impl SandboxSupervisor {
                     self.options.width = width;
                     self.options.height = height;
                     return Ok((Some(frame), icon));
+                }
+                ContentToHost::Fetch {
+                    request_id,
+                    url,
+                    method,
+                    headers,
+                    body,
+                } => {
+                    fetches += 1;
+                    check_limit(
+                        LimitKind::SubresourcesPerDocument,
+                        fetches,
+                        limits.max_subresources_per_document,
+                    )
+                    .map_err(|v| LumenError::from_limit(ErrorTier::Medium, Subsystem::Net, v))?;
+                    let reply = match self.network.serve(&url, &method, headers, body, &limits) {
+                        Ok(response) => HostToContent::FetchResponse {
+                            request_id,
+                            status: response.status,
+                            final_url: response.final_url.as_str().to_owned(),
+                            headers: response.headers,
+                            body: response.body,
+                        },
+                        Err(err) => HostToContent::FetchFailed {
+                            request_id,
+                            tier: err.tier,
+                            code: err.code.to_string(),
+                        },
+                    };
+                    worker.channel.send(&reply)?;
                 }
                 ContentToHost::ErrorEvent { tier, code, .. } if code == "WEBVIEW_WARNING" => {
                     diagnostics += 1;

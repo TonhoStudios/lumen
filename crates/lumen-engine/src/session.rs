@@ -830,7 +830,7 @@ impl NavigatorSession {
     pub fn drive_window<W: WindowBackend>(&mut self, window: &mut W) -> Result<usize, LumenError> {
         if let Some(ctx) = self.script_ctx.as_mut() {
             ctx.enable_interactive_fetch(|| {
-                crate::sandbox::enforce_sandbox_network_access("interactive script fetch")
+                crate::sandbox::enforce_network_reachable("interactive script fetch")
             });
         }
         let events = window.poll_events()?;
@@ -1162,9 +1162,19 @@ impl NavigatorSession {
                 ctx.set_origin(&origin);
                 ctx.set_viewport_size(self.options.width, self.options.height);
                 ctx.clear_dom_mutated();
-                match with_script_stack(ctx, "timers", |ctx| ctx.tick_timers(doc, delta_ms))
-                    .and_then(|result| result)
-                {
+                let started = Instant::now();
+                let ticked = with_script_stack(ctx, "timers", |ctx| ctx.tick_timers(doc, delta_ms))
+                    .and_then(|result| result);
+                trace!(
+                    "tick of {delta_ms} ms: {:?} callbacks in {:.1} ms (error={:?})",
+                    ticked.as_ref().ok(),
+                    started.elapsed().as_secs_f64() * 1000.0,
+                    ticked
+                        .as_ref()
+                        .err()
+                        .map(|e| format!("{}: {}", e.code, e.message))
+                );
+                match ticked {
                     Ok(_) => {}
                     Err(err) => {
                         if self.document_warnings.len() < 256 {

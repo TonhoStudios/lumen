@@ -356,6 +356,62 @@ mod tests {
     }
 
     #[test]
+    fn content_process_requests_and_host_answers_roundtrip_within_limits() {
+        let _logs = ScopedThreadLogDir::new_temp("view_fetch");
+        let limits = ResourceLimits::default();
+        let request = ContentToHost::Fetch {
+            request_id: 9,
+            url: "https://a.test/data".into(),
+            method: "POST".into(),
+            headers: vec![("Content-Type".into(), "text/plain".into())],
+            body: Some(b"payload".to_vec()),
+        };
+        let bytes = encode_content_to_host(&request, &limits).unwrap();
+        assert_eq!(decode_content_to_host(&bytes, &limits).unwrap(), request);
+        for answer in [
+            HostToContent::FetchResponse {
+                request_id: 9,
+                status: 404,
+                final_url: "https://a.test/moved".into(),
+                headers: vec![("x".into(), "y".into())],
+                body: Vec::new(),
+            },
+            HostToContent::FetchFailed {
+                request_id: 9,
+                tier: ErrorTier::Medium,
+                code: "FETCH_NETWORK_DENIED".into(),
+            },
+        ] {
+            let bytes = encode_host_to_content(&answer, &limits).unwrap();
+            assert_eq!(decode_host_to_content(&bytes, &limits).unwrap(), answer);
+        }
+        // Requests and answers stay within the HTTP limits.
+        let small = ResourceLimits {
+            max_http_headers: 1,
+            max_http_body_bytes: 4,
+            ..limits
+        };
+        let too_many = ContentToHost::Fetch {
+            request_id: 1,
+            url: "https://a.test/".into(),
+            method: "GET".into(),
+            headers: vec![("a".into(), "1".into()), ("b".into(), "2".into())],
+            body: None,
+        };
+        assert!(encode_content_to_host(&too_many, &small).is_err());
+        let too_long = HostToContent::FetchResponse {
+            request_id: 1,
+            status: 200,
+            final_url: "https://a.test/".into(),
+            headers: Vec::new(),
+            body: vec![0; 5],
+        };
+        assert!(encode_host_to_content(&too_long, &small).is_err());
+        let bytes = encode_host_to_content(&too_long, &limits).unwrap();
+        assert!(decode_host_to_content(&bytes, &small).is_err());
+    }
+
+    #[test]
     fn image_data_view_frames_and_busy_signals_roundtrip() {
         let _logs = ScopedThreadLogDir::new_temp("view_images");
         let limits = ResourceLimits::default();

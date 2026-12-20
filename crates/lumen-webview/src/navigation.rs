@@ -27,6 +27,11 @@ impl Navigation {
     pub(super) fn web_document(&self) -> bool {
         !self.url.is_empty()
     }
+
+    /// The cookie jar a page's later requests use, or `None` when the network is disabled.
+    pub(super) fn network(&self) -> Option<std::sync::Arc<std::sync::Mutex<lumen_net::CookieJar>>> {
+        (!self.offline).then(|| self.loader.cookie_jar())
+    }
 }
 
 impl LumenWebView {

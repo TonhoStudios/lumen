@@ -12,6 +12,8 @@ const FRAME_HEADER_BYTES: usize = 8;
 mod webview;
 pub use webview::{ViewAsset, ViewDocument, ViewInfo, ViewRequest};
 const HTC_VIEW: u8 = 12;
+const HTC_FETCH_RESPONSE: u8 = 13;
+const HTC_FETCH_FAILED: u8 = 14;
 const CTH_VIEW_ACK: u8 = 5;
 const HTC_LOAD_DOCUMENT: u8 = 0;
 const HTC_RESIZE: u8 = 1;
@@ -34,6 +36,7 @@ const CTH_SANDBOX_STATUS: u8 = 4;
 const CTH_IMAGE_DATA: u8 = 6;
 const CTH_VIEW_FRAME: u8 = 7;
 const CTH_BUSY: u8 = 8;
+const CTH_FETCH: u8 = 9;
 
 const HTN_FETCH: u8 = 0;
 const HTN_CANCEL_FETCH: u8 = 1;
@@ -81,6 +84,20 @@ pub enum HostToContent {
     },
     PingSandbox,
     SimulateCrash,
+    /// The answer to [`ContentToHost::Fetch`].
+    FetchResponse {
+        request_id: u64,
+        status: u16,
+        final_url: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    },
+    /// [`ContentToHost::Fetch`] failed; `code` is the sanitized error code.
+    FetchFailed {
+        request_id: u64,
+        tier: ErrorTier,
+        code: String,
+    },
 }
 
 /// Messages sent from a content process back to the browser host process.
@@ -106,6 +123,16 @@ pub enum ContentToHost {
     ViewFrame(Vec<u8>),
     /// The content process is still making progress on the current request.
     Busy,
+    /// A network request the sandboxed content process asks the host to make for its page.
+    /// The host answers with [`HostToContent::FetchResponse`] or
+    /// [`HostToContent::FetchFailed`] carrying the same `request_id`.
+    Fetch {
+        request_id: u64,
+        url: String,
+        method: String,
+        headers: Vec<(String, String)>,
+        body: Option<Vec<u8>>,
+    },
     RequestResource {
         url: String,
     },
@@ -288,6 +315,31 @@ pub fn encode_host_to_content(
         HostToContent::SimulateCrash => {
             writer.write_u8(HTC_SIMULATE_CRASH)?;
         }
+        HostToContent::FetchResponse {
+            request_id,
+            status,
+            final_url,
+            headers,
+            body,
+        } => {
+            check_ipc_limit(LimitKind::UrlBytes, final_url.len(), limits.max_url_bytes)?;
+            writer.write_u8(HTC_FETCH_RESPONSE)?;
+            writer.write_u64(*request_id)?;
+            writer.write_u16(*status)?;
+            writer.write_str(final_url)?;
+            write_headers(&mut writer, headers, limits)?;
+            write_body(&mut writer, body, limits)?;
+        }
+        HostToContent::FetchFailed {
+            request_id,
+            tier,
+            code,
+        } => {
+            writer.write_u8(HTC_FETCH_FAILED)?;
+            writer.write_u64(*request_id)?;
+            writer.write_u8(encode_tier(*tier))?;
+            writer.write_str(code)?;
+        }
     }
     encode_frame(&writer.into_vec(), limits)
 }
@@ -341,6 +393,24 @@ pub fn decode_host_to_content(
         }
         HTC_PING_SANDBOX => HostToContent::PingSandbox,
         HTC_SIMULATE_CRASH => HostToContent::SimulateCrash,
+        HTC_FETCH_RESPONSE => {
+            let request_id = reader.read_u64()?;
+            let status = reader.read_u16()?;
+            let final_url = reader.read_string()?;
+            check_ipc_limit(LimitKind::UrlBytes, final_url.len(), limits.max_url_bytes)?;
+            HostToContent::FetchResponse {
+                request_id,
+                status,
+                final_url,
+                headers: read_headers(&mut reader, limits)?,
+                body: read_body(&mut reader, limits)?,
+            }
+        }
+        HTC_FETCH_FAILED => HostToContent::FetchFailed {
+            request_id: reader.read_u64()?,
+            tier: decode_tier(reader.read_u8()?)?,
+            code: reader.read_string()?,
+        },
         other => {
             return Err(corrupt_frame(format!("unknown HostToContent tag {other}")));
         }
@@ -411,6 +481,21 @@ pub fn encode_content_to_host(
             writer.write_bytes_with_len(list)?;
         }
         ContentToHost::Busy => writer.write_u8(CTH_BUSY)?,
+        ContentToHost::Fetch {
+            request_id,
+            url,
+            method,
+            headers,
+            body,
+        } => {
+            check_ipc_limit(LimitKind::UrlBytes, url.len(), limits.max_url_bytes)?;
+            writer.write_u8(CTH_FETCH)?;
+            writer.write_u64(*request_id)?;
+            writer.write_str(url)?;
+            writer.write_str(method)?;
+            write_headers(&mut writer, headers, limits)?;
+            write_optional_body(&mut writer, body.as_deref(), limits)?;
+        }
         ContentToHost::RequestResource { url } => {
             writer.write_u8(CTH_REQUEST_RESOURCE)?;
             writer.write_str(url)?;
@@ -491,6 +576,18 @@ pub fn decode_content_to_host(
         }
         CTH_VIEW_FRAME => ContentToHost::ViewFrame(reader.read_bytes_with_len()?.to_vec()),
         CTH_BUSY => ContentToHost::Busy,
+        CTH_FETCH => {
+            let request_id = reader.read_u64()?;
+            let url = reader.read_string()?;
+            check_ipc_limit(LimitKind::UrlBytes, url.len(), limits.max_url_bytes)?;
+            ContentToHost::Fetch {
+                request_id,
+                url,
+                method: reader.read_string()?,
+                headers: read_headers(&mut reader, limits)?,
+                body: read_optional_body(&mut reader, limits)?,
+            }
+        }
         CTH_REQUEST_RESOURCE => ContentToHost::RequestResource {
             url: reader.read_string()?,
         },
@@ -539,50 +636,12 @@ pub fn encode_host_to_net(msg: &HostToNet, limits: &ResourceLimits) -> Result<Ve
             body,
         } => {
             check_ipc_limit(LimitKind::UrlBytes, url.len(), limits.max_url_bytes)?;
-            check_ipc_limit(
-                LimitKind::HttpHeaders,
-                headers.len(),
-                limits.max_http_headers,
-            )?;
-            let mut total_header_bytes = 0usize;
-            for (name, value) in headers {
-                total_header_bytes = total_header_bytes
-                    .saturating_add(name.len())
-                    .saturating_add(value.len());
-            }
-            check_ipc_limit(
-                LimitKind::HttpHeaderBytes,
-                total_header_bytes,
-                limits.max_http_header_bytes,
-            )?;
-            if let Some(body_bytes) = body {
-                check_ipc_limit(
-                    LimitKind::HttpBodyBytes,
-                    body_bytes.len(),
-                    limits.max_http_body_bytes,
-                )?;
-            }
-
             writer.write_u8(HTN_FETCH_REQUEST)?;
             writer.write_u64(*request_id)?;
             writer.write_str(url)?;
             writer.write_str(method)?;
-            let header_count =
-                u32::try_from(headers.len()).map_err(|_| frame_too_large(usize::MAX, limits))?;
-            writer.write_u32(header_count)?;
-            for (name, value) in headers {
-                writer.write_str(name)?;
-                writer.write_str(value)?;
-            }
-            match body {
-                Some(body_bytes) => {
-                    writer.write_bool(true)?;
-                    writer.write_bytes_with_len(body_bytes)?;
-                }
-                None => {
-                    writer.write_bool(false)?;
-                }
-            }
+            write_headers(&mut writer, headers, limits)?;
+            write_optional_body(&mut writer, body.as_deref(), limits)?;
         }
     }
     encode_frame(&writer.into_vec(), limits)
@@ -605,39 +664,8 @@ pub fn decode_host_to_net(frame: &[u8], limits: &ResourceLimits) -> Result<HostT
             let url = reader.read_string()?;
             check_ipc_limit(LimitKind::UrlBytes, url.len(), limits.max_url_bytes)?;
             let method = reader.read_string()?;
-            let header_count = reader.read_u32()? as usize;
-            check_ipc_limit(
-                LimitKind::HttpHeaders,
-                header_count,
-                limits.max_http_headers,
-            )?;
-            let mut headers = Vec::with_capacity(header_count.min(256));
-            let mut total_header_bytes = 0usize;
-            for _ in 0..header_count {
-                let name = reader.read_string()?;
-                let value = reader.read_string()?;
-                total_header_bytes = total_header_bytes
-                    .saturating_add(name.len())
-                    .saturating_add(value.len());
-                check_ipc_limit(
-                    LimitKind::HttpHeaderBytes,
-                    total_header_bytes,
-                    limits.max_http_header_bytes,
-                )?;
-                headers.push((name, value));
-            }
-            let has_body = reader.read_bool()?;
-            let body = if has_body {
-                let body_bytes = reader.read_bytes_with_len()?;
-                check_ipc_limit(
-                    LimitKind::HttpBodyBytes,
-                    body_bytes.len(),
-                    limits.max_http_body_bytes,
-                )?;
-                Some(body_bytes.to_vec())
-            } else {
-                None
-            };
+            let headers = read_headers(&mut reader, limits)?;
+            let body = read_optional_body(&mut reader, limits)?;
             HostToNet::FetchRequest {
                 request_id,
                 url,
@@ -652,6 +680,99 @@ pub fn decode_host_to_net(frame: &[u8], limits: &ResourceLimits) -> Result<HostT
     };
     reader.ensure_eof()?;
     Ok(msg)
+}
+
+fn write_headers(
+    writer: &mut PayloadWriter,
+    headers: &[(String, String)],
+    limits: &ResourceLimits,
+) -> Result<(), LumenError> {
+    check_ipc_limit(
+        LimitKind::HttpHeaders,
+        headers.len(),
+        limits.max_http_headers,
+    )?;
+    let total: usize = headers.iter().map(|(n, v)| n.len() + v.len()).sum();
+    check_ipc_limit(
+        LimitKind::HttpHeaderBytes,
+        total,
+        limits.max_http_header_bytes,
+    )?;
+    let count = u32::try_from(headers.len()).map_err(|_| frame_too_large(usize::MAX, limits))?;
+    writer.write_u32(count)?;
+    for (name, value) in headers {
+        writer.write_str(name)?;
+        writer.write_str(value)?;
+    }
+    Ok(())
+}
+
+fn read_headers(
+    reader: &mut PayloadReader<'_>,
+    limits: &ResourceLimits,
+) -> Result<Vec<(String, String)>, LumenError> {
+    let count = reader.read_u32()? as usize;
+    check_ipc_limit(LimitKind::HttpHeaders, count, limits.max_http_headers)?;
+    let mut headers = Vec::with_capacity(count.min(256));
+    let mut total = 0usize;
+    for _ in 0..count {
+        let name = reader.read_string()?;
+        let value = reader.read_string()?;
+        total = total.saturating_add(name.len()).saturating_add(value.len());
+        check_ipc_limit(
+            LimitKind::HttpHeaderBytes,
+            total,
+            limits.max_http_header_bytes,
+        )?;
+        headers.push((name, value));
+    }
+    Ok(headers)
+}
+
+fn write_body(
+    writer: &mut PayloadWriter,
+    body: &[u8],
+    limits: &ResourceLimits,
+) -> Result<(), LumenError> {
+    check_ipc_limit(
+        LimitKind::HttpBodyBytes,
+        body.len(),
+        limits.max_http_body_bytes,
+    )?;
+    writer.write_bytes_with_len(body)
+}
+
+fn read_body(
+    reader: &mut PayloadReader<'_>,
+    limits: &ResourceLimits,
+) -> Result<Vec<u8>, LumenError> {
+    let body = reader.read_bytes_with_len()?;
+    check_ipc_limit(
+        LimitKind::HttpBodyBytes,
+        body.len(),
+        limits.max_http_body_bytes,
+    )?;
+    Ok(body.to_vec())
+}
+
+fn write_optional_body(
+    writer: &mut PayloadWriter,
+    body: Option<&[u8]>,
+    limits: &ResourceLimits,
+) -> Result<(), LumenError> {
+    writer.write_bool(body.is_some())?;
+    body.map_or(Ok(()), |body| write_body(writer, body, limits))
+}
+
+fn read_optional_body(
+    reader: &mut PayloadReader<'_>,
+    limits: &ResourceLimits,
+) -> Result<Option<Vec<u8>>, LumenError> {
+    if reader.read_bool()? {
+        read_body(reader, limits).map(Some)
+    } else {
+        Ok(None)
+    }
 }
 
 fn check_ipc_limit(kind: LimitKind, actual: usize, limit: usize) -> Result<(), LumenError> {

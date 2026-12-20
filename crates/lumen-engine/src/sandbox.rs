@@ -8,7 +8,9 @@
 //! [`OsIpcChannel`] streams, records `ErrorTier::Critical` / `ErrorTier::High` diagnostics on
 //! worker failure, and recovers automatically up to `ResourceLimits::max_worker_restarts`.
 
+pub(crate) mod broker;
 mod heartbeat;
+mod host_fetch;
 mod webview;
 use std::cell::RefCell;
 use std::env;
@@ -172,6 +174,21 @@ pub fn enforce_sandbox_filesystem_access(op: &str) -> Result<(), LumenError> {
     Ok(())
 }
 
+/// Whether this process can reach the network, directly or through its host.
+pub(crate) fn network_reachable() -> bool {
+    broker::available() || active_sandbox_policy().is_none_or(|p| p.allow_network)
+}
+
+/// Fails closed when this process has no way to the network: the sandbox denies direct access
+/// and no host serves its requests.
+pub(crate) fn enforce_network_reachable(op: &str) -> Result<(), LumenError> {
+    if broker::available() {
+        Ok(())
+    } else {
+        enforce_sandbox_network_access(op)
+    }
+}
+
 /// Fails closed when sandbox policy denies direct network/socket access.
 pub fn enforce_sandbox_network_access(op: &str) -> Result<(), LumenError> {
     if active_sandbox_policy().is_some_and(|p| !p.allow_network) {
@@ -232,7 +249,14 @@ pub fn maybe_run_sandbox_worker_from_env() -> bool {
                         let busy = heartbeat::BusyFlag::default();
                         let _beat =
                             heartbeat::Heartbeat::start(writer.clone(), busy.clone(), limits);
-                        content_worker_loop(reader, writer, limits, &busy)
+                        let messages = broker::start(reader, Box::new(writer.clone()), limits);
+                        let next = move || match messages.recv() {
+                            Ok(Ok(msg)) => Ok(Some(msg)),
+                            Ok(Err(err)) if err.code == "IPC_CHANNEL_CLOSED" => Ok(None),
+                            Ok(Err(err)) => Err(err),
+                            Err(_) => Ok(None),
+                        };
+                        content_worker_loop(next, writer, limits, &busy)
                     });
                 std::process::exit(if matches!(result, Ok(Ok(()))) { 0 } else { 103 });
             }
@@ -249,17 +273,23 @@ pub fn maybe_run_sandbox_worker_from_env() -> bool {
 /// Enters strict content sandboxing and processes bounded [`HostToContent`] commands over
 /// `(reader, writer)` until [`HostToContent::Shutdown`], crash, or stream closure.
 pub fn run_content_worker_over_streams<R: Read, W: Write>(
-    reader: R,
+    mut reader: R,
     writer: W,
     limits: ResourceLimits,
 ) -> Result<(), LumenError> {
-    content_worker_loop(reader, writer, limits, &heartbeat::BusyFlag::default())
+    let next = move || match read_lipc_frame(&mut reader, &limits) {
+        Ok(frame) => HostToContent::decode_ipc(&frame, &limits).map(Some),
+        Err(err) if err.code == "IPC_CHANNEL_CLOSED" => Ok(None),
+        Err(err) => Err(err),
+    };
+    content_worker_loop(next, writer, limits, &heartbeat::BusyFlag::default())
 }
 
-/// The request loop of a content process. `busy` is set while a request is being handled, so
+/// The request loop of a content process. `next` returns the next message from the host, or
+/// `None` once the host closed the channel. `busy` is set while a request is being handled, so
 /// a watchdog can tell the host the process is still working.
-fn content_worker_loop<R: Read, W: Write>(
-    mut reader: R,
+fn content_worker_loop<W: Write>(
+    mut next: impl FnMut() -> Result<Option<HostToContent>, LumenError>,
     mut writer: W,
     limits: ResourceLimits,
     busy: &heartbeat::BusyFlag,
@@ -274,12 +304,9 @@ fn content_worker_loop<R: Read, W: Write>(
     let mut last_mem_bytes: u64 = 0;
 
     loop {
-        let frame = match read_lipc_frame(&mut reader, &limits) {
-            Ok(bytes) => bytes,
-            Err(err) if err.code == "IPC_CHANNEL_CLOSED" => return Ok(()),
-            Err(err) => return Err(err),
+        let Some(msg) = next()? else {
+            return Ok(());
         };
-        let msg = HostToContent::decode_ipc(&frame, &limits)?;
         busy.set(true);
         let handled = handle_worker_message(
             msg,
@@ -438,6 +465,8 @@ fn handle_worker_message<W: Write>(
             | HostToContent::KeyInput { .. }
             | HostToContent::TextInput { .. }
             | HostToContent::FocusNode { .. } => {}
+            // Answers to requests this process made; without a broker there are none.
+            HostToContent::FetchResponse { .. } | HostToContent::FetchFailed { .. } => {}
         }
     }
     Ok(WorkerFlow::Continue)
@@ -654,6 +683,8 @@ pub struct SandboxSupervisor {
     pub(super) view_info: lumen_ipc::protocol::ViewInfo,
     /// Images the content process sent for embedded-document frames.
     view_images: webview::ViewImages,
+    /// What the content process may fetch through this host.
+    network: host_fetch::NetworkAccess,
 }
 
 impl SandboxSupervisor {
@@ -701,6 +732,7 @@ impl SandboxSupervisor {
             executable,
             view_info: Default::default(),
             view_images: Default::default(),
+            network: Default::default(),
         })
     }
 

@@ -587,7 +587,7 @@ pub(crate) fn execute_document_scripts_with_context_and_net(
     if let Some(snap) = local_storage {
         ctx.set_local_storage_snapshot(snap.clone());
     }
-    if !crate::sandbox::is_content_sandbox_active() {
+    if crate::sandbox::network_reachable() {
         let jar = cookie_jar.unwrap_or_else(|| Arc::new(Mutex::new(CookieJar::new())));
         let cache = http_cache.unwrap_or_else(|| Arc::new(Mutex::new(HttpCache::new())));
         ctx.set_fetch_resolver(Some(net_loader::build_fetch_resolver(
@@ -625,7 +625,13 @@ pub(crate) fn execute_document_scripts_with_context_and_net(
         });
         return result.unwrap_or_else(|err| (ScriptContext::new(*limits), vec![err]));
     }
-    run_script_batch(ctx, doc, sources, external_scripts, limits)
+    // A content process already runs on the script stack.
+    if let Some(budget) = crate::script_thread::remaining_script_stack() {
+        ctx.set_stack_budget(budget);
+    }
+    let (mut ctx, warnings) = run_script_batch(ctx, doc, sources, external_scripts, limits);
+    ctx.reset_stack_budget();
+    (ctx, warnings)
 }
 
 fn run_script_batch(

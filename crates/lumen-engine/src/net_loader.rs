@@ -452,7 +452,7 @@ fn with_net_os_ipc_pair<T>(
     result
 }
 
-fn now_epoch_ms() -> u64 {
+pub(crate) fn now_epoch_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -469,6 +469,10 @@ pub(crate) fn fetch_request_via_ipc(
     cancel: Option<&CancellationToken>,
     limits: &ResourceLimits,
 ) -> Result<HttpResponse, LumenError> {
+    // A sandboxed content process reaches the network through its host.
+    if let Some(reply) = crate::sandbox::broker::fetch(url, method, headers, body, cancel) {
+        return reply;
+    }
     crate::sandbox::enforce_sandbox_network_access("HTTP/HTTPS network fetch")?;
     with_net_os_ipc_pair(*limits, |host, net| {
         fetch_request_over_channel(
@@ -739,7 +743,7 @@ pub(crate) fn build_fetch_resolver(
 ) -> FetchResolver {
     let req_seq = Arc::new(AtomicU64::new(10_000));
     Arc::new(move |doc_origin: &str, req: &ScriptFetchRequest| {
-        crate::sandbox::enforce_sandbox_network_access("script fetch() network request")?;
+        crate::sandbox::enforce_network_reachable("script fetch() network request")?;
         // A script element's request is no-cors: no preflight, no CORS check of the response.
         let is_script = req.kind == ScriptFetchKind::Script;
         let trimmed = req.url.trim();

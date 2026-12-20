@@ -10,4 +10,4 @@
 
 ## Remaining work
 
-Serve requests a page makes after it loads (`fetch()`, scripts and images added by scripts) through the host, so applications that load code on demand start inside a view. Track API stability, persistent profiles, platform coverage and browser integration before a stable release. The tag workflow publishes preview artifacts after signing and registry configuration.
+Track API stability, persistent profiles, platform coverage and browser integration before a stable release. The tag workflow publishes preview artifacts after signing and registry configuration.

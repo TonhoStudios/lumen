@@ -5,12 +5,26 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ImageState {
-    // Only the network loader grants this capability. A WebView may have an
-    // HTTP document address while its content process has no network access.
+    // Only the network loader, or a host serving a content process's requests, grants this
+    // capability. A document address alone never does.
     pub(super) network: Option<ParsedUrl>,
     pub(super) started: usize,
     attempted: HashSet<u64>,
     exhausted: bool,
+}
+
+impl ImageState {
+    /// Images of a page in a content process whose host serves its requests: they load through
+    /// the host. `None` when no host does, so the page loads no images by address.
+    pub(crate) fn through_host(base_url: Option<&ParsedUrl>, started: usize) -> Self {
+        Self {
+            network: base_url
+                .filter(|_| crate::sandbox::broker::available())
+                .cloned(),
+            started,
+            ..Self::default()
+        }
+    }
 }
 
 fn fingerprint(src: &str) -> u64 {

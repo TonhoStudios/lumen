@@ -33,6 +33,7 @@
 - Embedded views (`LumenWebView`, `LumenRuntime`) load real web pages. They use the browsing resource profile in the host and in the content process, each subresource travels in its own frame, and images travel encoded and are decoded inside the sandboxed content process instead of the host. BBC's home page opens in a view, where it used to fail with `IPC_FRAME_TOO_LARGE` because its 70 images were sent as 122 MB of raw pixels in a single message.
 - A view sends the pixels of each image to the host once. Later frames refer to images the host already holds, so scrolling and repainting no longer copy every visible image across processes.
 - A content process that keeps making progress tells the host it is still working, so a page that takes longer than `worker_timeout_ms` to start no longer fails with `WORKER_IPC_TIMEOUT`. A content process that stops advancing still times out.
+- Pages in a view can fetch data, load scripts and show images after they load. The sandboxed content process asks the host for each request, and the host fetches it with the view's cookies, so applications that load code on demand finish starting: BBC's home page hydrates inside a view, with its photos and the Register and Sign In buttons. Views without network access refuse these requests.
 - Display lists share image pixels instead of copying them in every frame.
 - In the browsing profile, a script task now stops after 30 seconds of running time (new `SCRIPT_TIME` error), as browsers flag unresponsive pages, instead of after a fixed 20 million steps. Its step ceiling rises to 2 billion as a last bound. Large framework pages such as BBC now finish hydrating: their photos and the Register and Sign In buttons appear. `try`/`catch` cannot catch `SCRIPT_TIME`. The default and strict profiles have no time limit.
 - The Lumen executables (`LumenRuntime`, `LumenContent`, `lumen-cli`) allocate memory through mimalloc, which serves the interpreter's many small allocations faster than the system heap: BBC's page hydration takes about 5% less time on top of the other script improvements. Libraries and embedders keep their own allocator.
@@ -51,6 +52,8 @@
 - `TileCompositor` now supports explicit bounded damage rectangles (`mark_dirty_rect` / `mark_all_dirty`) driven by hover, focus, form edits, transitions, and animations in `NavigatorSession`, and no longer hashes global item indices so inserting an item in one tile keeps unaffected tiles cached.
 
 ## Fixes
+
+- Scripts in a view's content process get the process's large script stack. Deeply nested framework code used to stop with `SCRIPT_CALL_DEPTH` there while it ran in the command-line browser.
 
 - `Number.prototype.toString(radix)` keeps fraction digits, so `(0.5).toString(36)` returns `"0.i"` like other engines. Ids built with `Math.random().toString(36)` are no longer empty, which gives React-generated property names their random suffix. `toString(undefined)` uses base 10.
 - `position: sticky` moves a box only when scrolling would carry it past its `top`, `right`, `bottom` or `left` inset, and keeps it inside its containing block. It used to behave like `position: relative`, which pushed BBC's navigation bar over the first headlines.

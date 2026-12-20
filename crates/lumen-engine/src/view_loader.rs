@@ -15,6 +15,11 @@ pub struct ViewLoader {
 }
 
 impl ViewLoader {
+    /// The cookie jar of this loader, shared with the requests its pages make later.
+    pub fn cookie_jar(&self) -> Arc<Mutex<CookieJar>> {
+        Arc::clone(&self.cookies)
+    }
+
     pub fn clear_cookies(&mut self) {
         self.cookies = Arc::new(Mutex::new(CookieJar::new()));
     }

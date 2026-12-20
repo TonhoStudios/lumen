@@ -239,3 +239,110 @@ fn cancelled_navigation_preserves_page() {
         .is_err());
     assert_eq!(v.title(), "Before");
 }
+
+/// Paths and `Cookie` headers of the requests a test server received.
+type SeenRequests = std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>;
+
+/// Serves a page that fetches `/data` and adds an image once it loaded, recording each
+/// request's path and `Cookie` header.
+fn serve_late_requests() -> (String, SeenRequests) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = std::sync::Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut lines = BufReader::new(&stream).lines();
+            let Some(Ok(line)) = lines.next() else {
+                continue;
+            };
+            let path = line
+                .split_ascii_whitespace()
+                .nth(1)
+                .unwrap_or("")
+                .to_owned();
+            let mut cookie = String::new();
+            for header in lines.map_while(Result::ok) {
+                if header.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = header.split_once(':') {
+                    if name.eq_ignore_ascii_case("cookie") {
+                        cookie = value.trim().to_owned();
+                    }
+                }
+            }
+            log.lock().unwrap().push((path.clone(), cookie.clone()));
+            let (mime, extra, body) = match path.as_str() {
+                "/" => (
+                    "text/html",
+                    "Set-Cookie: session=abc\r\n",
+                    r#"<title>start</title><body style="margin:0"><script>
+                    fetch('/data').then(r => r.text()).then(t => {
+                        document.title = t;
+                        var i = document.createElement('img');
+                        i.src = '/red.svg'; i.width = 24; i.height = 24;
+                        document.body.appendChild(i);
+                    });
+                    </script>"#
+                        .to_owned(),
+                ),
+                "/data" => ("text/plain", "", format!("cookie:{cookie}")),
+                "/red.svg" => (
+                    "image/svg+xml",
+                    "",
+                    r#"<svg width="2" height="2"><rect width="2" height="2" fill="red"/></svg>"#
+                        .to_owned(),
+                ),
+                _ => ("text/plain", "", String::new()),
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (url, seen)
+}
+
+#[test]
+fn late_requests_go_through_the_host_with_its_cookies() {
+    let _logs = ScopedThreadLogDir::new_temp("view_late_requests");
+    let (url, seen) = serve_late_requests();
+    let mut v = view();
+    v.load_url(&url).unwrap();
+    for _ in 0..20 {
+        if v.title() != "start" {
+            break;
+        }
+        v.tick(16).unwrap();
+    }
+    // The content process has no network: the host fetched `/data` with its own cookie jar,
+    // then the image the script added.
+    assert_eq!(v.title(), "cookie:session=abc");
+    v.tick(16).unwrap();
+    let frame = v.frame().unwrap();
+    let at = (10 * frame.width as usize + 10) * 4;
+    assert_eq!(&frame.pixels[at..at + 4], &[255, 0, 0, 255]);
+    let paths: Vec<_> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(p, _)| p.clone())
+        .collect();
+    assert_eq!(paths, ["/", "/data", "/red.svg"]);
+
+    // With the network turned off, the page's requests are refused and nothing is sent.
+    v.set_permissions("local").unwrap();
+    v.evaluate(
+        "fetch('/data').then(() => { document.title = 'fetched' }, () => { document.title = 'refused' }); 0",
+    )
+    .unwrap();
+    v.tick(16).unwrap();
+    assert_eq!(v.title(), "refused");
+    assert_eq!(seen.lock().unwrap().len(), 3);
+}

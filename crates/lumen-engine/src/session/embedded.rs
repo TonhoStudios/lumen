@@ -116,8 +116,10 @@ impl NavigatorSession {
             }
             Some(url)
         };
+        // Images a page references later load through the host, if the page has a web address.
+        let image_state = ImageState::through_host(base_url.as_ref(), doc.assets.len());
         let mut page = LoadedPageAssets {
-            image_state: Default::default(),
+            image_state,
             html: doc.html,
             label: doc.url,
             base_url,

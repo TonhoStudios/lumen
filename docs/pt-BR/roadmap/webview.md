@@ -10,4 +10,4 @@
 
 ## Trabalho restante
 
-Atender pelo host os pedidos que uma página faz depois de carregar (`fetch()`, scripts e imagens adicionados por scripts), para que aplicações que carregam código sob demanda iniciem dentro de um WebView. Acompanhar estabilidade da API, perfis persistentes, cobertura de plataformas e integração com o navegador antes de uma versão estável. O fluxo de tags publica artefatos experimentais após a configuração das assinaturas e dos registros.
+Acompanhar estabilidade da API, perfis persistentes, cobertura de plataformas e integração com o navegador antes de uma versão estável. O fluxo de tags publica artefatos experimentais após a configuração das assinaturas e dos registros.

@@ -65,10 +65,12 @@ impl LumenWebView {
     }
 
     fn update(&mut self, request: ViewRequest) -> Result<(), LumenError> {
+        let network = self.navigation.network();
         let worker = self
             .worker
             .as_mut()
             .ok_or_else(|| error("WEBVIEW_CLOSED", "view is closed"))?;
+        worker.set_network(network);
         match worker.update_view(request) {
             Ok((frame, cursor)) => {
                 self.redraw |= self.cursor != cursor;
