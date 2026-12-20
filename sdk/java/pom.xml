@@ -2,7 +2,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>io.github.tonhostudios</groupId>
   <artifactId>lumen-webview</artifactId>
-  <version>0.16.1</version>
+  <version>0.16.2</version>
   <name>Lumen WebView</name>
   <description>Experimental Lumen WebView SDK</description>
   <url>https://github.com/TonhoStudios/lumen</url>

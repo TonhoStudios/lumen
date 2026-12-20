@@ -1,6 +1,6 @@
 [package]
 name = "lumen-runtime-client"
-version = "0.16.1"
+version = "0.16.2"
 edition = "2021"
 license = "Apache-2.0"
 description = "Rust client for the Lumen WebView runtime"

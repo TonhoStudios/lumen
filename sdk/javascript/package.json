@@ -1,6 +1,6 @@
 {
   "name": "lumen-webview",
-  "version": "0.16.1",
+  "version": "0.16.2",
   "description": "Experimental Lumen WebView SDK for Node.js",
   "type": "module",
   "exports": "./index.js",
