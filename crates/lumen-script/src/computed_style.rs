@@ -86,6 +86,29 @@ impl ComputedStyles {
             }
             self.stale = false;
         }
+        // Percentages of padding refer to the width of the containing block: the content box
+        // of the parent, once laid out.
+        let containing_width = match doc.parent_element(node) {
+            Some(parent) => match doc.layout_rect(parent) {
+                Some((_, _, width, _)) => {
+                    let parent_style = self
+                        .cached
+                        .as_mut()
+                        .map(|styles| styles.style(doc, &self.sheets, parent, doc.limits()))
+                        .transpose()?
+                        .flatten();
+                    let inset = parent_style.map_or(0.0, |p| {
+                        p.padding.left
+                            + p.padding.right
+                            + p.border_width.left
+                            + p.border_width.right
+                    });
+                    Some((width - inset).max(0.0))
+                }
+                None => None,
+            },
+            None => None,
+        };
         let detached;
         let style = match self
             .cached
@@ -152,7 +175,18 @@ impl ComputedStyles {
             };
             format!("{inner}px")
         };
-        let (padding, border) = (style.padding, style.border_width);
+        let border = style.border_width;
+        let padding_side = |index: usize, px: f32, percent: f32| match style.padding_bounded[index]
+        {
+            Some(length) => length.resolve(containing_width.unwrap_or(0.0)).max(0.0),
+            None => (px + containing_width.map_or(0.0, |w| w * percent / 100.0)).max(0.0),
+        };
+        let padding = lumen_css::Edges {
+            top: padding_side(0, style.padding.top, style.padding_percent.top),
+            right: padding_side(1, style.padding.right, style.padding_percent.right),
+            bottom: padding_side(2, style.padding.bottom, style.padding_percent.bottom),
+            left: padding_side(3, style.padding.left, style.padding_percent.left),
+        };
         let width = layout
             .filter(|_| style.display != Display::Inline)
             .map_or_else(
@@ -488,6 +522,7 @@ fn dimension(value: Dimension) -> String {
             let sign = if px < 0.0 { '-' } else { '+' };
             format!("calc({percent}% {sign} {}px)", px.abs())
         }
+        Dimension::Bounded(bounded) => bounded.to_css(),
     }
 }
 

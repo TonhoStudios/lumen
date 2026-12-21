@@ -125,3 +125,51 @@ fn display_contents_lifts_children_into_the_parent_box() {
         "50,0"
     );
 }
+
+#[test]
+fn min_max_and_clamp_resolve_percentages_against_their_container() {
+    let _logs = ScopedThreadLogDir::new_temp("bounded_lengths");
+    let mut page = session(
+        r#"<html><head><style>
+          body { margin: 0 }
+          #outer { width: 200px; font-size: 10px }
+          #min { width: min(50%, 300px); height: 4px }
+          #max { width: max(10%, 3em); height: 4px }
+          #clamp { width: clamp(20px, 30%, 50px); height: 4px }
+          #em { width: min(2em, 300px); height: 4px }
+          #pad { padding-left: max(5%, 15px); height: 4px }
+          #three { width: min(90%, 150px, 120px); height: 4px }
+          #margin { margin-left: max(10%, 40px); max-width: min(100%, 60px); height: 4px }
+        </style></head><body><div id="outer">
+          <div id="min"></div><div id="max"></div><div id="clamp"></div>
+          <div id="em"></div><div id="pad"></div><div id="three"></div><div id="margin"></div>
+        </div></body></html>"#,
+    );
+    let width = |page: &mut NavigatorSession, id: &str| {
+        eval(
+            page,
+            &format!("String(document.getElementById('{id}').getBoundingClientRect().width)"),
+        )
+    };
+    assert_eq!(width(&mut page, "min"), "100");
+    assert_eq!(width(&mut page, "max"), "30");
+    assert_eq!(width(&mut page, "clamp"), "50");
+    // Lengths in ems use the element's font size, not a guess.
+    assert_eq!(width(&mut page, "em"), "20");
+    assert_eq!(
+        eval(
+            &mut page,
+            "getComputedStyle(document.getElementById('pad')).paddingLeft"
+        ),
+        "15px"
+    );
+    assert_eq!(width(&mut page, "three"), "120");
+    assert_eq!(width(&mut page, "margin"), "60");
+    assert_eq!(
+        eval(
+            &mut page,
+            "String(document.getElementById('margin').getBoundingClientRect().left)"
+        ),
+        "40"
+    );
+}

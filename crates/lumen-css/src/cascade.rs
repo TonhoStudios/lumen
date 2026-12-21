@@ -2428,9 +2428,15 @@ fn resolve_element_style(
     };
 
     let padding_side = |id: PropertyId, parent_px: f32, parent_percent: f32| {
+        let side = match id {
+            PropertyId::PaddingTop => 0,
+            PropertyId::PaddingRight => 1,
+            PropertyId::PaddingBottom => 2,
+            _ => 3,
+        };
         resolve_padding_slot(
             winners[id as usize],
-            (parent_px, parent_percent),
+            (parent_px, parent_percent, parent.padding_bounded[side]),
             self_fs,
             root_font_size,
         )
@@ -2469,6 +2475,7 @@ fn resolve_element_style(
         bottom: sides[2].1,
         left: sides[3].1,
     };
+    style.padding_bounded = [sides[0].2, sides[1].2, sides[2].2, sides[3].2];
 
     style.border_width = Edges {
         top: resolve_border_side(
@@ -3178,12 +3185,19 @@ fn resolve_px_slot(
 /// at zero, as `calc(100% - 2rem)` may have a negative part.
 fn resolve_padding_slot(
     slot: Option<(Priority, CascadedValue)>,
-    parent: (f32, f32),
+    parent: (f32, f32, Option<crate::bounded::BoundedLength>),
     self_font_size: f32,
     root_font_size: f32,
-) -> (f32, f32) {
+) -> (f32, f32, Option<crate::bounded::BoundedLength>) {
     let value = match slot {
         Some((_, CascadedValue::Inherit)) => return parent,
+        Some((_, CascadedValue::Length(len @ CssLength::Bounded(_)))) => {
+            return match len.resolve_dimension(self_font_size, root_font_size) {
+                Some(Dimension::Bounded(bounded)) => (0.0, 0.0, Some(bounded)),
+                Some(Dimension::Px(px)) if px.is_finite() => (px, 0.0, None),
+                _ => (0.0, 0.0, None),
+            };
+        }
         Some((_, CascadedValue::Length(len))) => match len {
             CssLength::Percent(percent) => (0.0, percent),
             CssLength::Calc {
@@ -3202,9 +3216,9 @@ fn resolve_padding_slot(
         _ => (0.0, 0.0),
     };
     if value.0.is_finite() && value.1.is_finite() {
-        value
+        (value.0, value.1, None)
     } else {
-        (0.0, 0.0)
+        (0.0, 0.0, None)
     }
 }
 
@@ -4991,6 +5005,8 @@ fn parse_non_negative_length(input: &str, allow_auto: bool) -> Option<CssLength>
         // Its sign is only known with the container: a negative one counts as zero.
         CssLength::Calc { percent, .. } if percent != 0.0 => true,
         CssLength::Calc { .. } => len.resolve_px(16.0, 16.0).is_some_and(|v| v >= 0.0),
+        // A negative result counts as zero, like a negative `calc()`.
+        CssLength::Bounded(_) => true,
     };
     if valid {
         Some(len)
@@ -5032,6 +5048,8 @@ fn parse_padding_length(input: &str) -> Option<CssLength> {
     match parse_length(input, false)? {
         CssLength::Percent(p) if p >= 0.0 => Some(CssLength::Percent(p)),
         len @ CssLength::Calc { percent, .. } if percent != 0.0 => Some(len),
+        // A negative result counts as zero when the padding is used.
+        len @ CssLength::Bounded(_) => Some(len),
         _ => parse_non_negative_px_length(input),
     }
 }

@@ -804,6 +804,9 @@ pub(crate) fn resolve_dimension(dim: Dimension, reference: Option<f32>) -> Optio
                 sanitize_finite(px) + sanitize_finite(r) * sanitize_finite(percent) / 100.0,
             )
         }),
+        Dimension::Bounded(bounded) => {
+            reference.map(|r| sanitize_finite(bounded.resolve(sanitize_finite(r))))
+        }
     }
 }
 
@@ -868,11 +871,15 @@ pub(crate) fn resolve_padding(style: &ComputedStyle, containing_w: Option<f32>) 
         sanitize_non_neg(px + from_percent)
     };
     let percent = &style.padding_percent;
+    let bounded = |index: usize, px: f32, percent: f32| match style.padding_bounded[index] {
+        Some(length) => sanitize_non_neg(length.resolve(containing_w.map_or(0.0, |w| w.max(0.0)))),
+        None => side(px, percent),
+    };
     Edges {
-        top: side(style.padding.top, percent.top),
-        right: side(style.padding.right, percent.right),
-        bottom: side(style.padding.bottom, percent.bottom),
-        left: side(style.padding.left, percent.left),
+        top: bounded(0, style.padding.top, percent.top),
+        right: bounded(1, style.padding.right, percent.right),
+        bottom: bounded(2, style.padding.bottom, percent.bottom),
+        left: bounded(3, style.padding.left, percent.left),
     }
 }
 

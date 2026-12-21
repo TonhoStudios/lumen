@@ -350,6 +350,8 @@ pub enum Dimension {
         px: f32,
         percent: f32,
     },
+    /// `min()`, `max()` or `clamp()` that depends on the size its percentages refer to.
+    Bounded(crate::bounded::BoundedLength),
 }
 
 /// The offset and line selection are inherited together.
@@ -659,6 +661,9 @@ pub struct ComputedStyle {
     /// Padding given as percentages of the containing block's width, added to `padding`
     /// (`calc(1rem + 5%)` has both parts).
     pub padding_percent: Edges,
+    /// Padding sides given by `min()`, `max()` or `clamp()` of a percentage and a length
+    /// (top, right, bottom, left); such a side ignores `padding` and `padding_percent`.
+    pub padding_bounded: [Option<crate::bounded::BoundedLength>; 4],
     pub border_width: Edges,
     /// Border colors in CSS side order: top, right, bottom, left.
     pub border_colors: [ColorRgba; 4],
@@ -786,6 +791,7 @@ impl Default for ComputedStyle {
             margin: AutoEdges::default(),
             padding: Edges::default(),
             padding_percent: Edges::default(),
+            padding_bounded: [None; 4],
             border_width: Edges::default(),
             border_colors: [ColorRgba::BLACK; 4],
             outline: Outline::default(),

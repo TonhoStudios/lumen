@@ -752,9 +752,12 @@ fn intrinsic_widths(
             resolve_img_content_size(ctx, node_id, style, None, None, h_pad_border, v_pad_border);
         let border_w = cw + h_pad_border;
         // An image sized by its container does not make the container wider.
-        let shrinks = [style.width, style.max_width]
-            .iter()
-            .any(|width| matches!(width, Dimension::Percent(_) | Dimension::Calc { .. }));
+        let shrinks = [style.width, style.max_width].iter().any(|width| {
+            matches!(
+                width,
+                Dimension::Percent(_) | Dimension::Calc { .. } | Dimension::Bounded(_)
+            )
+        });
         return IntrinsicWidths {
             min_content: if shrinks { h_pad_border } else { border_w },
             max_content: border_w,

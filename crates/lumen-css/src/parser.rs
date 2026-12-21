@@ -39,9 +39,29 @@ pub(crate) enum CssLength {
         rem: f32,
         percent: f32,
     },
+    /// `min()`, `max()` or `clamp()` of terms that cannot be compared yet.
+    Bounded(crate::bounded::BoundedTerms),
 }
 
 impl CssLength {
+    /// The expression of a `Bounded` length with ems and rems resolved, and whether it
+    /// depends on a percentage.
+    fn bounded(
+        self,
+        em_base: f32,
+        rem_base: f32,
+    ) -> Option<(crate::bounded::Bounds<crate::bounded::Linear>, bool)> {
+        let Self::Bounded(terms) = self else {
+            return None;
+        };
+        let bounds = terms.resolve(em_base, rem_base)?;
+        let relative = [Some(bounds.value), bounds.low, bounds.high]
+            .into_iter()
+            .flatten()
+            .any(|part| part.percent != 0.0);
+        Some((bounds, relative))
+    }
+
     #[must_use]
     pub(crate) fn resolve_px(self, em_base: f32, rem_base: f32) -> Option<f32> {
         let val = match self {
@@ -56,6 +76,10 @@ impl CssLength {
                 percent: 0.0,
             } => px + em * em_base + rem * rem_base,
             Self::Calc { .. } => return None,
+            Self::Bounded(_) => match self.bounded(em_base, rem_base)? {
+                (bounds, false) => bounds.resolve(0.0),
+                (_, true) => return None,
+            },
         };
         if val.is_finite() {
             Some(val)
@@ -83,6 +107,7 @@ impl CssLength {
                 };
                 length.resolve_px(em_base, rem_base).map(|px| (px, percent))
             }
+            // Only a fixed bound has parts; one that depends on a percentage has none.
             _ => self.resolve_px(em_base, rem_base).map(|px| (px, 0.0)),
         }
     }
@@ -92,6 +117,12 @@ impl CssLength {
         match self {
             Self::Auto => Some(Dimension::Auto),
             Self::Percent(percent) => Some(Dimension::Percent(percent)),
+            Self::Bounded(_) => match self.bounded(em_base, rem_base)? {
+                (bounds, false) => Some(Dimension::Px(bounds.resolve(0.0))),
+                (bounds, true) => {
+                    crate::bounded::BoundedLength::intern(bounds).map(Dimension::Bounded)
+                }
+            },
             _ => self.resolve_parts(em_base, rem_base).map(|(px, percent)| {
                 if percent == 0.0 {
                     Dimension::Px(px)
@@ -1233,25 +1264,46 @@ impl MathUnitKind {
         }
     }
 
+    /// How `self` compares with `other` for every size a percentage, an em or a rem may
+    /// refer to, when that is known now: their difference must be zero or have one sign.
     fn cmp_key(self, other: Self) -> Option<std::cmp::Ordering> {
-        let score = |v: Self| -> Option<(u8, f32)> {
-            match v {
-                Self::Number(n) => Some((0, n)),
-                Self::Percent(p) => Some((1, p)),
-                Self::Length {
-                    px,
-                    em,
-                    rem,
-                    percent,
-                } => (percent == 0.0).then_some((2, px + em * 16.0 + rem * 16.0)),
-            }
+        let diff = self.add(other, -1.0)?;
+        let terms = match diff {
+            Self::Number(n) => [n, 0.0, 0.0, 0.0],
+            Self::Percent(p) => [p, 0.0, 0.0, 0.0],
+            Self::Length {
+                px,
+                em,
+                rem,
+                percent,
+            } => [px, em, rem, percent],
         };
-        let (k1, s1) = score(self)?;
-        let (k2, s2) = score(other)?;
-        if k1 != k2 {
-            return None;
+        if terms.iter().all(|t| *t >= 0.0) {
+            Some(if terms.iter().all(|t| *t == 0.0) {
+                std::cmp::Ordering::Equal
+            } else {
+                std::cmp::Ordering::Greater
+            })
+        } else if terms.iter().all(|t| *t <= 0.0) {
+            Some(std::cmp::Ordering::Less)
+        } else {
+            None
         }
-        s1.partial_cmp(&s2)
+    }
+
+    /// The pixels, ems, rems and percent of a length (or of zero).
+    fn terms(self) -> Option<crate::bounded::Terms> {
+        match self {
+            Self::Number(0.0) => Some([0.0; 4]),
+            Self::Number(_) => None,
+            Self::Percent(p) => Some([0.0, 0.0, 0.0, p]),
+            Self::Length {
+                px,
+                em,
+                rem,
+                percent,
+            } => Some([px, em, rem, percent]),
+        }
     }
 
     fn into_css_length(self) -> Option<CssLength> {
@@ -1522,12 +1574,101 @@ impl<'a> MathParser<'a> {
 
 fn parse_css_math_length(lower: &str) -> Option<CssLength> {
     let mut parser = MathParser::new(lower);
-    let evaluated = parser.parse_func_call(0)?;
+    if let Some(evaluated) = parser.parse_func_call(0) {
+        parser.skip_ws();
+        return if parser.pos == lower.len() {
+            evaluated.into_css_length()
+        } else {
+            None
+        };
+    }
+    parse_bounded_length(lower)
+}
+
+/// A top-level `min()`, `max()` or `clamp()` whose arguments are lengths that cannot all be
+/// compared yet, kept to be resolved against the size its percentages refer to.
+fn parse_bounded_length(lower: &str) -> Option<CssLength> {
+    use crate::bounded::{BoundedTerms, Bounds};
+    let mut parser = MathParser::new(lower);
+    parser.skip_ws();
+    let name_start = parser.pos;
+    while parser.peek().is_some_and(|b| b.is_ascii_alphabetic()) {
+        parser.pos += 1;
+    }
+    let name = &lower[name_start..parser.pos];
+    if !matches!(name, "min" | "max" | "clamp") || !parser.consume_char(b'(') {
+        return None;
+    }
+    let args = parser.parse_comma_args(1)?;
     parser.skip_ws();
     if parser.pos != lower.len() {
         return None;
     }
-    evaluated.into_css_length()
+    // Arguments that can be compared now are folded together; at most two groups remain.
+    let fold =
+        |args: &[MathUnitKind], keep_less: bool| -> Option<(MathUnitKind, Option<MathUnitKind>)> {
+            let wanted = if keep_less {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Greater
+            };
+            let (&first, rest) = args.split_first()?;
+            let (mut value, mut other): (MathUnitKind, Option<MathUnitKind>) = (first, None);
+            for &arg in rest {
+                match value.cmp_key(arg) {
+                    Some(order) => {
+                        if order != wanted && order != std::cmp::Ordering::Equal {
+                            value = arg;
+                        }
+                    }
+                    None => match other {
+                        None => other = Some(arg),
+                        Some(current) => match current.cmp_key(arg)? {
+                            order if order != wanted && order != std::cmp::Ordering::Equal => {
+                                other = Some(arg);
+                            }
+                            _ => {}
+                        },
+                    },
+                }
+            }
+            Some((value, other))
+        };
+    let bounds = match name {
+        "min" => {
+            let (value, high) = fold(&args, true)?;
+            Bounds {
+                low: None,
+                value: value.terms()?,
+                high: match high {
+                    Some(h) => Some(h.terms()?),
+                    None => None,
+                },
+            }
+        }
+        "max" => {
+            let (value, low) = fold(&args, false)?;
+            Bounds {
+                low: match low {
+                    Some(l) => Some(l.terms()?),
+                    None => None,
+                },
+                value: value.terms()?,
+                high: None,
+            }
+        }
+        _ => {
+            let [low, value, high] = args.as_slice() else {
+                return None;
+            };
+            Bounds {
+                low: Some(low.terms()?),
+                value: value.terms()?,
+                high: Some(high.terms()?),
+            }
+        }
+    };
+    BoundedTerms::intern(bounds).map(CssLength::Bounded)
 }
 
 /// Evaluates a math function (`calc()`, `min()`, `max()`, `clamp()`) whose result is a
@@ -1657,7 +1798,7 @@ fn is_gradient_length_or_pct(tok: &str, non_negative: bool) -> bool {
         CssLength::Px(v) | CssLength::Em(v) | CssLength::Rem(v) | CssLength::Percent(v) => {
             !non_negative || v >= 0.0
         }
-        CssLength::Calc { .. } => true,
+        CssLength::Calc { .. } | CssLength::Bounded(_) => true,
     }
 }
 
@@ -2484,7 +2625,9 @@ fn is_non_negative_shadow_length(len: CssLength) -> bool {
     match len {
         CssLength::Auto | CssLength::Percent(_) => false,
         CssLength::Px(v) | CssLength::Em(v) | CssLength::Rem(v) => v >= 0.0,
-        CssLength::Calc { .. } => len.resolve_px(16.0, 16.0).is_some_and(|v| v >= 0.0),
+        CssLength::Calc { .. } | CssLength::Bounded(_) => {
+            len.resolve_px(16.0, 16.0).is_some_and(|v| v >= 0.0)
+        }
     }
 }
 

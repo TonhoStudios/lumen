@@ -93,6 +93,7 @@ fn pixels(dim: Dimension, font: f32, auto: f32) -> f32 {
         Dimension::Px(px) => px,
         Dimension::Percent(percent) => font * (percent / 100.0),
         Dimension::Calc { px, percent } => px + font * (percent / 100.0),
+        Dimension::Bounded(bounded) => bounded.resolve(font),
     };
     if px.is_finite() {
         px

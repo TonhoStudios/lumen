@@ -299,7 +299,8 @@ fn compute_column_intrinsic_bounds(
                         st.box_sizing,
                     ))
                 }
-                width @ (Dimension::Percent(_) | Dimension::Calc { .. }) => {
+                width
+                @ (Dimension::Percent(_) | Dimension::Calc { .. } | Dimension::Bounded(_)) => {
                     table_content_w_for_percent.map(|tw| {
                         let padding = resolve_padding(st, None);
                         let border = resolve_border_widths(st);

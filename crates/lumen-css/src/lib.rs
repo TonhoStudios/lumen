@@ -2,6 +2,7 @@
 
 //! Safe CSS3 tokenizer, selector matcher, cascade, and computed style engine for Lumen.
 
+mod bounded;
 pub mod cascade;
 mod color;
 mod custom_properties;
@@ -17,6 +18,7 @@ mod svg_properties;
 pub mod types;
 pub mod ua;
 
+pub use bounded::{BoundedLength, Bounds, Linear};
 pub use cascade::{
     apply_keyframes_at_progress, compute_pseudo_styles_with_state, compute_styles,
     compute_styles_with_state, evaluate_animation_progress, recompute_styles_for_state_change,
