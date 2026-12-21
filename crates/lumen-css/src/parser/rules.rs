@@ -22,6 +22,8 @@ pub(super) struct SheetParser<'a> {
 #[derive(Clone, Copy)]
 struct Place<'a> {
     layer: Option<usize>,
+    /// The `@container` the rule is in.
+    container: Option<u32>,
     depth: usize,
     /// The selector list of the style rule around this one, which `&` stands for.
     parent: Option<&'a str>,
@@ -47,6 +49,7 @@ impl<'a> SheetParser<'a> {
     pub(super) fn parse(mut self, src: &str) -> Result<Stylesheet, LumenError> {
         let place = Place {
             layer: None,
+            container: None,
             depth: 0,
             parent: None,
         };
@@ -187,6 +190,7 @@ impl<'a> SheetParser<'a> {
                 selectors,
                 declarations,
                 layer: place.layer,
+                container: place.container,
             });
         }
         Ok(())
@@ -211,7 +215,8 @@ impl<'a> SheetParser<'a> {
             ..place
         };
         match name.as_str() {
-            "media" | "supports" | "layer" if place.depth >= MAX_MEDIA_NESTING_DEPTH => {}
+            "media" | "supports" | "layer" | "container"
+                if place.depth >= MAX_MEDIA_NESTING_DEPTH => {}
             "media" if is_active_media_query(prelude, self.media) => self.rules(block, inner)?,
             "supports" if is_active_supports_query(prelude, self.limits, 0) => {
                 self.rules(block, inner)?;
@@ -219,6 +224,12 @@ impl<'a> SheetParser<'a> {
             "layer" => {
                 inner.layer = self.layer(prelude, place);
                 self.rules(block, inner)?;
+            }
+            "container" => {
+                if let Some(query) = self.container_query(prelude, place) {
+                    inner.container = Some(query);
+                    self.rules(block, inner)?;
+                }
             }
             "keyframes" | "-webkit-keyframes" => {
                 let parsed = parse_keyframes_rule(
@@ -241,6 +252,63 @@ impl<'a> SheetParser<'a> {
             _ => {}
         }
         Ok(after_block)
+    }
+
+    /// Stores the `@container` prelude `[<name>] <condition>` and gives its index. `None`
+    /// when it is malformed or too long, or the sheet already has as many queries as rules
+    /// are allowed: the rules inside are then left out.
+    fn container_query(&mut self, prelude: &str, place: Place<'_>) -> Option<u32> {
+        let prelude = prelude.trim();
+        if prelude.len() > self.limits.max_string_bytes
+            || self.sheet.container_queries.len() >= self.limits.max_css_rules
+        {
+            let _ = lumen_error::record(
+                ErrorTier::Medium,
+                Subsystem::Css,
+                "CSS_CONTAINER_QUERY_LIMIT",
+                format!(
+                    "@container rule left out: its condition is {} bytes (limit {}) or the sheet                      has {} container queries (limit {})",
+                    prelude.len(),
+                    self.limits.max_string_bytes,
+                    self.sheet.container_queries.len(),
+                    self.limits.max_css_rules
+                ),
+            );
+            return None;
+        }
+        let first_end = prelude
+            .find(|c: char| c.is_ascii_whitespace() || c == '(')
+            .unwrap_or(prelude.len());
+        let first = &prelude[..first_end];
+        let is_name = !first.is_empty()
+            && !first.eq_ignore_ascii_case("not")
+            && !prelude[first_end..].starts_with('(')
+            && first
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            && !first.starts_with(|c: char| c.is_ascii_digit());
+        let (name, condition) = if is_name {
+            // Names are case-sensitive, as in `container-name`.
+            if ["none", "and", "or"]
+                .iter()
+                .any(|reserved| first.eq_ignore_ascii_case(reserved))
+            {
+                return None;
+            }
+            (Some(Box::from(first)), prelude[first_end..].trim())
+        } else {
+            (None, prelude)
+        };
+        if condition.is_empty() {
+            return None;
+        }
+        let index = u32::try_from(self.sheet.container_queries.len()).ok()?;
+        self.sheet.container_queries.push(ContainerQuery {
+            name,
+            condition: condition.to_ascii_lowercase().into_boxed_str(),
+            parent: place.container,
+        });
+        Some(index)
     }
 
     /// The index of the layer `name` inside the layer of `place`, in the order layers are first

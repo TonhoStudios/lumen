@@ -736,6 +736,9 @@ fn intrinsic_widths(
     budget: &mut BudgetTracker,
 ) -> IntrinsicWidths {
     let style = ctx.style_of(node_id);
+    if let Some(widths) = contained_intrinsic_widths(style) {
+        return widths;
+    }
     match style.display {
         Display::Flex => return measure_flex_intrinsic_widths(ctx, node_id, style, budget),
         Display::Grid => return measure_grid_intrinsic_widths(ctx, node_id, style, budget),
@@ -2485,6 +2488,31 @@ fn fixed_intrinsic_content_width(
         .or_else(|| ratio_content_width(style, None, h_pad_border, v_pad_border))
 }
 
+/// A query container's content does not size it along the axes its
+/// `container-type` contains: an `inline-size` or `size` container with
+/// `width: auto` is as wide as if it were empty.
+#[inline(never)]
+fn contained_intrinsic_widths(style: &ComputedStyle) -> Option<IntrinsicWidths> {
+    if !style.container.is_container() || style.width != Dimension::Auto {
+        return None;
+    }
+    let padding = resolve_padding(style, None);
+    let border = resolve_border_widths(style);
+    let h_pad_border = padding.left + padding.right + border.left + border.right;
+    let border_w = clamp_border_size(
+        h_pad_border,
+        style.min_width,
+        style.max_width,
+        None,
+        h_pad_border,
+        style.box_sizing,
+    );
+    Some(IntrinsicWidths {
+        min_content: border_w,
+        max_content: border_w,
+    })
+}
+
 /// The height an `aspect-ratio` gives a box that may still grow to fit its
 /// content.
 #[inline(never)]
@@ -2526,6 +2554,8 @@ fn resolve_definite_content_height(
 ) -> Option<f32> {
     let content_h = match resolve_dimension(style.height, eff_containing_h) {
         Some(h_val) => dimension_to_content(h_val, v_pad_border, style.box_sizing),
+        // A `size` container is as tall as if it were empty.
+        None if style.container.kind() == lumen_css::ContainerType::Size => 0.0,
         None => ratio_content_height(style, content_w, h_pad_border, v_pad_border)?,
     };
     Some(clamp_content_size(

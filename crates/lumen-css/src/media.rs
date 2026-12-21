@@ -13,13 +13,23 @@ use crate::types::MediaContext;
 /// matches.
 #[must_use]
 pub fn media_query_matches(query: &str, media: &MediaContext) -> bool {
+    if !nesting_is_bounded(query) {
+        return false;
+    }
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return true;
     }
-    // Bound recursion before evaluating nested conditions from HTML or CSS.
+    split_top_level(trimmed, ',')
+        .into_iter()
+        .any(|branch| eval_query(branch.trim(), media as &dyn Features))
+}
+
+/// Whether `query` nests at most 32 parentheses deep, which bounds the
+/// recursion of its evaluation; a deeper one is recorded and never matches.
+fn nesting_is_bounded(query: &str) -> bool {
     let mut depth = 0usize;
-    for byte in trimmed.bytes() {
+    for byte in query.bytes() {
         match byte {
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
@@ -30,18 +40,61 @@ pub fn media_query_matches(query: &str, media: &MediaContext) -> bool {
                 lumen_error::ErrorTier::Medium,
                 lumen_error::Subsystem::Css,
                 "CSS_MEDIA_DEPTH",
-                "media query exceeds 32 nested parentheses",
+                "media or container query exceeds 32 nested parentheses",
             );
             return false;
         }
     }
-    split_top_level(trimmed, ',')
-        .into_iter()
-        .any(|branch| eval_query(branch.trim(), media))
+    true
+}
+
+/// Where the features of a condition get their values: the viewport for
+/// `@media`, a container's box for `@container`.
+pub(crate) trait Features {
+    /// The value of the feature `name`, or `None` when it has none here.
+    fn feature(&self, name: &str) -> Option<FeatureValue>;
+}
+
+/// The size of a query container. An `inline-size` container has no height
+/// to query.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ContainerBox {
+    pub width: f64,
+    pub height: Option<f64>,
+}
+
+impl Features for ContainerBox {
+    fn feature(&self, name: &str) -> Option<FeatureValue> {
+        let w = self.width;
+        Some(match name {
+            "width" | "inline-size" => FeatureValue::Number(w),
+            "height" | "block-size" => FeatureValue::Number(self.height?),
+            "aspect-ratio" => {
+                let h = self.height?;
+                FeatureValue::Number(if h > 0.0 { w / h } else { 0.0 })
+            }
+            "orientation" => FeatureValue::Keyword(if w > self.height? {
+                "landscape"
+            } else {
+                "portrait"
+            }),
+            _ => return None,
+        })
+    }
+}
+
+/// Whether the `@container` condition `condition` holds for a container of
+/// size `size`. A feature the container cannot answer makes it false.
+pub(crate) fn container_condition_matches(condition: &str, size: &ContainerBox) -> bool {
+    if !nesting_is_bounded(condition) {
+        return false;
+    }
+    let lower = condition.trim().to_ascii_lowercase();
+    !lower.is_empty() && eval_condition(&lower, size).unwrap_or(false)
 }
 
 /// One query of a list: `[not|only] type [and condition]` or a condition alone.
-fn eval_query(query: &str, media: &MediaContext) -> bool {
+fn eval_query(query: &str, media: &dyn Features) -> bool {
     if query.is_empty() {
         return false;
     }
@@ -80,7 +133,7 @@ fn eval_query(query: &str, media: &MediaContext) -> bool {
 
 /// A condition: `not <in-parens>`, or in-parens joined by `and` or by `or`. `None` when it
 /// cannot be parsed (an invalid query never matches).
-fn eval_condition(condition: &str, media: &MediaContext) -> Option<bool> {
+fn eval_condition(condition: &str, media: &dyn Features) -> Option<bool> {
     let condition = condition.trim();
     if let Some(after) = strip_keyword(condition, "not") {
         return eval_in_parens(after.trim(), media).map(|v| !v);
@@ -105,7 +158,7 @@ fn eval_condition(condition: &str, media: &MediaContext) -> Option<bool> {
 }
 
 /// `( condition )` or `( feature )`.
-fn eval_in_parens(text: &str, media: &MediaContext) -> Option<bool> {
+fn eval_in_parens(text: &str, media: &dyn Features) -> Option<bool> {
     let text = text.trim();
     if !(text.starts_with('(') && text.ends_with(')'))
         || matching_close(text) != Some(text.len() - 1)
@@ -137,7 +190,7 @@ fn matching_close(text: &str) -> Option<usize> {
     None
 }
 
-fn eval_feature(feature: &str, media: &MediaContext) -> bool {
+fn eval_feature(feature: &str, media: &dyn Features) -> bool {
     if let Some((name, value)) = feature.split_once(':') {
         return eval_plain_feature(name.trim(), value.trim(), media);
     }
@@ -148,49 +201,54 @@ fn eval_feature(feature: &str, media: &MediaContext) -> bool {
 }
 
 /// The value a feature has in this environment, for comparisons.
-enum FeatureValue {
+pub(crate) enum FeatureValue {
     Number(f64),
     Keyword(&'static str),
 }
 
-fn feature_value(name: &str, media: &MediaContext) -> Option<FeatureValue> {
-    let w = f64::from(media.viewport_width);
-    let h = f64::from(media.viewport_height);
-    Some(match name {
-        "width" | "device-width" => FeatureValue::Number(w),
-        "height" | "device-height" => FeatureValue::Number(h),
-        "aspect-ratio" | "device-aspect-ratio" => {
-            FeatureValue::Number(if h > 0.0 { w / h } else { 0.0 })
-        }
-        "resolution" | "-webkit-device-pixel-ratio" | "device-pixel-ratio" => {
-            FeatureValue::Number(1.0)
-        }
-        "color" => FeatureValue::Number(8.0),
-        "color-index" | "monochrome" | "grid" => FeatureValue::Number(0.0),
-        "orientation" => FeatureValue::Keyword(if media.viewport_width >= media.viewport_height {
-            "landscape"
-        } else {
-            "portrait"
-        }),
-        "prefers-color-scheme" => {
-            FeatureValue::Keyword(if media.dark_mode { "dark" } else { "light" })
-        }
-        "hover" | "any-hover" => FeatureValue::Keyword("hover"),
-        "pointer" | "any-pointer" => FeatureValue::Keyword("fine"),
-        "prefers-reduced-motion"
-        | "prefers-reduced-transparency"
-        | "prefers-reduced-data"
-        | "prefers-contrast" => FeatureValue::Keyword("no-preference"),
-        "forced-colors" | "inverted-colors" => FeatureValue::Keyword("none"),
-        "display-mode" => FeatureValue::Keyword("browser"),
-        "scripting" => FeatureValue::Keyword("enabled"),
-        "update" => FeatureValue::Keyword("fast"),
-        "overflow-block" => FeatureValue::Keyword("scroll"),
-        "overflow-inline" => FeatureValue::Keyword("scroll"),
-        "color-gamut" => FeatureValue::Keyword("srgb"),
-        "dynamic-range" | "video-dynamic-range" => FeatureValue::Keyword("standard"),
-        _ => return None,
-    })
+impl Features for MediaContext {
+    fn feature(&self, name: &str) -> Option<FeatureValue> {
+        let media = self;
+        let w = f64::from(media.viewport_width);
+        let h = f64::from(media.viewport_height);
+        Some(match name {
+            "width" | "device-width" => FeatureValue::Number(w),
+            "height" | "device-height" => FeatureValue::Number(h),
+            "aspect-ratio" | "device-aspect-ratio" => {
+                FeatureValue::Number(if h > 0.0 { w / h } else { 0.0 })
+            }
+            "resolution" | "-webkit-device-pixel-ratio" | "device-pixel-ratio" => {
+                FeatureValue::Number(1.0)
+            }
+            "color" => FeatureValue::Number(8.0),
+            "color-index" | "monochrome" | "grid" => FeatureValue::Number(0.0),
+            "orientation" => {
+                FeatureValue::Keyword(if media.viewport_width >= media.viewport_height {
+                    "landscape"
+                } else {
+                    "portrait"
+                })
+            }
+            "prefers-color-scheme" => {
+                FeatureValue::Keyword(if media.dark_mode { "dark" } else { "light" })
+            }
+            "hover" | "any-hover" => FeatureValue::Keyword("hover"),
+            "pointer" | "any-pointer" => FeatureValue::Keyword("fine"),
+            "prefers-reduced-motion"
+            | "prefers-reduced-transparency"
+            | "prefers-reduced-data"
+            | "prefers-contrast" => FeatureValue::Keyword("no-preference"),
+            "forced-colors" | "inverted-colors" => FeatureValue::Keyword("none"),
+            "display-mode" => FeatureValue::Keyword("browser"),
+            "scripting" => FeatureValue::Keyword("enabled"),
+            "update" => FeatureValue::Keyword("fast"),
+            "overflow-block" => FeatureValue::Keyword("scroll"),
+            "overflow-inline" => FeatureValue::Keyword("scroll"),
+            "color-gamut" => FeatureValue::Keyword("srgb"),
+            "dynamic-range" | "video-dynamic-range" => FeatureValue::Keyword("standard"),
+            _ => return None,
+        })
+    }
 }
 
 /// Parses a comparison value for `name`: a length for sizes, a ratio for aspect ratios, a
@@ -198,14 +256,16 @@ fn feature_value(name: &str, media: &MediaContext) -> Option<FeatureValue> {
 fn parse_feature_number(name: &str, value: &str) -> Option<f64> {
     let value = value.trim();
     match name {
-        "width" | "height" | "device-width" | "device-height" => parse_length_px(value),
+        "width" | "height" | "device-width" | "device-height" | "inline-size" | "block-size" => {
+            parse_length_px(value)
+        }
         "aspect-ratio" | "device-aspect-ratio" => parse_ratio(value),
         "resolution" => parse_resolution(value),
         _ => value.parse::<f64>().ok(),
     }
 }
 
-fn eval_plain_feature(name: &str, value: &str, media: &MediaContext) -> bool {
+fn eval_plain_feature(name: &str, value: &str, media: &dyn Features) -> bool {
     // Prefixed legacy forms (`-webkit-min-device-pixel-ratio`, `min--moz-device-pixel-ratio`).
     let normalized = name
         .replace("min--moz-device-pixel-ratio", "min-resolution")
@@ -220,7 +280,7 @@ fn eval_plain_feature(name: &str, value: &str, media: &MediaContext) -> bool {
     } else {
         (None, normalized.as_str())
     };
-    let Some(actual) = feature_value(base, media) else {
+    let Some(actual) = media.feature(base) else {
         return false;
     };
     match actual {
@@ -257,8 +317,8 @@ fn keyword_matches(name: &str, actual: &str, wanted: &str) -> bool {
 
 /// A feature in a boolean context (`(hover)`, `(color)`): true unless its value is zero or
 /// `none`.
-fn eval_boolean_feature(name: &str, media: &MediaContext) -> bool {
-    match feature_value(name, media) {
+fn eval_boolean_feature(name: &str, media: &dyn Features) -> bool {
+    match media.feature(name) {
         Some(FeatureValue::Number(n)) => n != 0.0,
         Some(FeatureValue::Keyword(k)) => !matches!(k, "none" | "no-preference"),
         None => false,
@@ -266,7 +326,7 @@ fn eval_boolean_feature(name: &str, media: &MediaContext) -> bool {
 }
 
 /// `(width >= 600px)`, `(600px <= width)`, `(400px < width <= 700px)`.
-fn eval_range_feature(feature: &str, media: &MediaContext) -> Option<bool> {
+fn eval_range_feature(feature: &str, media: &dyn Features) -> Option<bool> {
     let tokens = split_range(feature)?;
     let is_name = |s: &str| s.chars().all(|c| c.is_ascii_alphabetic() || c == '-');
     match tokens.as_slice() {
@@ -293,8 +353,8 @@ fn eval_range_feature(feature: &str, media: &MediaContext) -> Option<bool> {
     }
 }
 
-fn numeric_feature(name: &str, media: &MediaContext) -> Option<f64> {
-    match feature_value(name, media)? {
+fn numeric_feature(name: &str, media: &dyn Features) -> Option<f64> {
+    match media.feature(name)? {
         FeatureValue::Number(n) => Some(n),
         FeatureValue::Keyword(_) => None,
     }

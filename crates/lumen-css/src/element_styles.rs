@@ -42,6 +42,15 @@ impl ElementStyles {
         }
     }
 
+    /// Uses `containers`, the query containers as the page's layout sized them, for
+    /// `@container` rules; styles computed with other sizes are forgotten.
+    pub fn set_containers(&mut self, containers: &crate::container::ContainerSizes) {
+        if self.state.containers != *containers {
+            self.state.containers = containers.clone();
+            self.clear();
+        }
+    }
+
     /// Forgets every style, for a document that changed.
     pub fn clear(&mut self) {
         self.computed.clear();

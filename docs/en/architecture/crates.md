@@ -17,7 +17,7 @@ Lumen is a Cargo workspace of small crates with one responsibility each. For how
 | :--- | :--- |
 | `lumen-dom` | Arena-backed DOM tree, string interner, traversal and mutation helpers, inline styles, bounded `<canvas>` bitmaps and script/stylesheet source descriptors. |
 | `lumen-html` | HTML5 tokenizer and tree builder: `<style>`, `<link>`, `<script>`, `<canvas>`, inline `<svg>`, `<template>` and form controls. |
-| `lumen-css` | CSS tokenizer, selector matcher, cascade with custom properties and `var()`, math functions, `@media`, `@font-face`, `@keyframes`, transitions, 2D transforms, gradients, shadows and the computed style engine. |
+| `lumen-css` | CSS tokenizer, selector matcher, cascade with custom properties and `var()`, math functions, `@media`, `@container`, `@font-face`, `@keyframes`, transitions, 2D transforms, gradients, shadows and the computed style engine. |
 | `lumen-script` | Bounded JavaScript interpreter (`#![forbid(unsafe_code)]`, no external dependencies): classes, generators, ES modules, `Promise`/`async`/`await`, `Proxy`, regular expressions, `Intl`, DOM and CSSOM bindings, events, `MutationObserver`, Web Storage, `fetch`, timers, fuel stepping, depth caps and heap accounting. |
 | `lumen-font` | TrueType/OpenType reader (including color emoji tables), web-font registry and analytical glyph rasterizer. |
 | `lumen-image` | PNG, baseline and progressive JPEG decoders. |

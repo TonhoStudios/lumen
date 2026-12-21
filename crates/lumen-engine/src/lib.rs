@@ -2,6 +2,7 @@
 
 //! High-level embedding API orchestrating Lumen content and host pipelines.
 
+mod container_queries;
 mod css_urls;
 mod data_url;
 mod net_loader;
@@ -376,7 +377,7 @@ pub(crate) fn precompute_layout_rects_if_needed(
     }
 
     let mut ignored_warnings = Vec::new();
-    let (mut styles, stylesheets) = compute_document_styles(
+    let (styles, stylesheets) = compute_document_styles(
         doc,
         external_stylesheets,
         css_state,
@@ -384,6 +385,22 @@ pub(crate) fn precompute_layout_rects_if_needed(
         vp_height,
         limits,
         &mut ignored_warnings,
+    )?;
+    let font = cached_builtin_font();
+    let fonts = FontRegistry::new(font.clone());
+    let (mut styles, _) = container_queries::settle_document_styles(
+        doc,
+        &stylesheets,
+        css_state,
+        styles,
+        &container_queries::LayoutInputs {
+            fonts: &fonts,
+            images,
+            layout_state,
+            viewport: (vp_width, vp_height),
+            scroll,
+        },
+        limits,
     )?;
     if !stylesheets.iter().all(|s| s.keyframes.is_empty())
         && styles.iter().any(|s| !s.animations.is_empty())
@@ -397,7 +414,6 @@ pub(crate) fn precompute_layout_rects_if_needed(
             &mut ignored_warnings,
         );
     }
-    let font = cached_builtin_font();
     let (pre_layout, _dl) = layout_with_state(
         doc,
         &styles,
@@ -891,6 +907,8 @@ fn finalize_render_output_with_backend<B: PaintBackend>(
 
 pub(crate) struct PipelineRenderResult {
     pub output: RenderOutput,
+    /// The container sizes the styles were computed with.
+    pub containers: lumen_css::ContainerSizes,
     pub document: Document,
     pub script_ctx: ScriptContext,
     pub styles: Vec<ComputedStyle>,
@@ -960,7 +978,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
     let start = Instant::now();
     validate_render_options(options)?;
 
-    let (parsed_doc, script_ctx, frame, styles, stylesheets, font_registry) =
+    let (parsed_doc, script_ctx, frame, styles, stylesheets, font_registry, containers) =
         with_content_os_ipc_pair(options.limits, |host, content| {
             host.send(&HostToContent::LoadDocument {
                 html: html.to_string(),
@@ -1061,6 +1079,21 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
 
             let font_registry =
                 build_font_registry(&stylesheets, web_fonts, &options.limits, &mut warnings);
+            let (styles, settled_state) = container_queries::settle_document_styles(
+                &html_out.document,
+                &stylesheets,
+                css_state,
+                styles,
+                &container_queries::LayoutInputs {
+                    fonts: &font_registry,
+                    images: images.get(),
+                    layout_state,
+                    viewport: (vp_width, vp_height),
+                    scroll,
+                },
+                &options.limits,
+            )?;
+            let css_state = settled_state.as_ref().unwrap_or(css_state);
 
             let initial_animated_styles = if stylesheets.iter().all(|s| s.keyframes.is_empty())
                 || !styles.iter().any(|s| !s.animations.is_empty())
@@ -1113,6 +1146,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
             )?;
             if may_have_scripts || local_storage.is_some() {
                 populate_document_layout_rects(&mut html_out.document, &frame.layout_tree);
+                script_ctx.set_container_sizes(css_state.containers.clone());
             }
 
             Ok((
@@ -1122,6 +1156,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
                 styles,
                 stylesheets,
                 font_registry,
+                css_state.containers.clone(),
             ))
         })?;
 
@@ -1129,6 +1164,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
 
     Ok(PipelineRenderResult {
         output,
+        containers,
         document: parsed_doc,
         script_ctx,
         styles,

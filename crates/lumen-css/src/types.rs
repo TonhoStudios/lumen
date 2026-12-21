@@ -780,6 +780,8 @@ pub struct ComputedStyle {
     pub object_fit: ObjectFit,
     /// `aspect-ratio`.
     pub aspect_ratio: AspectRatio,
+    /// `container-type` and `container-name`.
+    pub container: crate::container::ContainerSpec,
     /// Whether `appearance: none` takes the look of a check box or radio button away.
     pub appearance_none: bool,
     pub font_size: f32,
@@ -905,6 +907,7 @@ impl Default for ComputedStyle {
             text_overflow_ellipsis: false,
             object_fit: ObjectFit::Fill,
             aspect_ratio: AspectRatio::AUTO,
+            container: crate::container::ContainerSpec::default(),
             appearance_none: false,
             font_size: 16.0,
             line_height: 20.0,
@@ -1026,6 +1029,20 @@ pub struct Rule {
     pub declarations: Vec<Declaration>,
     /// Index into [`Stylesheet::layers`] of the cascade layer the rule is in.
     pub layer: Option<usize>,
+    /// Index into [`Stylesheet::container_queries`] of the `@container` the rule is in,
+    /// which must hold for the rule to apply.
+    pub container: Option<u32>,
+}
+
+/// The condition of an `@container` rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerQuery {
+    /// The name of the container the query asks, if it names one.
+    pub name: Option<Box<str>>,
+    /// The size condition, lowercase.
+    pub condition: Box<str>,
+    /// The query of the `@container` around this one, which must hold too.
+    pub parent: Option<u32>,
 }
 
 /// A parsed CSS stylesheet containing ordered rules, `@keyframes`, and `@font-face` definitions.
@@ -1036,6 +1053,8 @@ pub struct Stylesheet {
     pub font_faces: Vec<FontFaceRule>,
     /// Full names (`outer.inner`) of the `@layer`s of this sheet, in the order they are named.
     pub layers: Vec<String>,
+    /// The `@container` conditions its rules depend on.
+    pub container_queries: Vec<ContainerQuery>,
     /// Arena index of the shadow root whose `<style>` this sheet came from: its rules apply
     /// only inside that shadow tree, plus `:host` rules to the host. `None` is a document sheet.
     pub scope: Option<usize>,

@@ -10,9 +10,9 @@ use lumen_limits::{check_limit, BudgetCounter, LimitKind, LimitViolation, Resour
 use crate::layers::ANONYMOUS_LAYER;
 use crate::selectors::{parse_selector_list, split_top_level_commas as split_selector_list};
 use crate::types::{
-    AnimationDirection, AnimationIterationCount, ColorRgba, CssAnimationSpec, CssTransitionSpec,
-    Declaration, Dimension, FontFaceRule, GradientStop, KeyframeStop, KeyframesRule,
-    LinearGradient, MediaContext, ObjectFit, RadialGradient, Rule, Stylesheet,
+    AnimationDirection, AnimationIterationCount, ColorRgba, ContainerQuery, CssAnimationSpec,
+    CssTransitionSpec, Declaration, Dimension, FontFaceRule, GradientStop, KeyframeStop,
+    KeyframesRule, LinearGradient, MediaContext, ObjectFit, RadialGradient, Rule, Stylesheet,
 };
 
 mod aliases;
@@ -885,6 +885,9 @@ pub fn is_known_property(name: &str) -> bool {
                 | "appearance"
                 | "object-fit"
                 | "aspect-ratio"
+                | "container"
+                | "container-type"
+                | "container-name"
                 | "font-size"
                 | "line-height"
                 | "font-weight"

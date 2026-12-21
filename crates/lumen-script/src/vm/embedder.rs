@@ -13,6 +13,12 @@ impl ScriptContext {
         self.viewport_height = height;
     }
 
+    /// Supplies the query containers of the page as its last layout sized them, which
+    /// `getComputedStyle` uses for `@container` rules.
+    pub fn set_container_sizes(&mut self, sizes: lumen_css::ContainerSizes) {
+        self.computed_styles.set_containers(sizes);
+    }
+
     /// Supplies local external stylesheets fetched for this document.
     pub fn set_external_stylesheets(&mut self, stylesheets: &HashMap<String, String>) {
         self.computed_styles.set_external(stylesheets);

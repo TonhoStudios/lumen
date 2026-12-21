@@ -5,6 +5,7 @@
 mod bounded;
 pub mod cascade;
 mod color;
+mod container;
 mod custom_properties;
 mod element_styles;
 mod grid;
@@ -23,6 +24,9 @@ pub use cascade::{
     apply_keyframes_at_progress, compute_pseudo_styles_with_state, compute_styles,
     compute_styles_with_state, evaluate_animation_progress, recompute_styles_for_state_change,
 };
+pub use container::{
+    sheets_have_container_queries, ContainerSizes, ContainerSpec, ContainerType, SizedContainer,
+};
 pub use custom_properties::CustomProperties;
 pub use element_styles::ElementStyles;
 pub use media::media_query_matches;
@@ -38,14 +42,15 @@ pub use selectors::{
 pub use svg_properties::SvgProperties;
 pub use types::{
     AlignItems, AnimationDirection, AnimationIterationCount, AspectRatio, AutoEdges, BoxShadowSpec,
-    BoxSizing, Clear, ColorRgba, ColorScheme, ComputedStyle, CornerRadii, CssAnimationSpec,
-    CssTransform2D, CssTransitionSpec, Declaration, Dimension, Display, Edges, FlexDirection,
-    FlexWrap, Float, FontFaceRule, GradientStop, GridArea, GridAreas, GridAutoFlow, GridAutoRepeat,
-    GridLine, GridLineNames, GridNamedLines, GridPlacement, GridTrack, GridTrackSize,
-    JustifyContent, KeyframeStop, KeyframesRule, LinearGradient, ListStyleType, MediaContext,
-    ObjectFit, Outline, OutlineStyle, Overflow, OverflowWrap, Position, RadialGradient, Rule,
-    Specificity, Stylesheet, TextAlign, TextDecoration, TextIndent, TextShadowSpec, TextTransform,
-    TilePlacement, TileSize, VerticalAlign, Visibility, WhiteSpace, WordBreak, FOCUS_RING_COLOR,
+    BoxSizing, Clear, ColorRgba, ColorScheme, ComputedStyle, ContainerQuery, CornerRadii,
+    CssAnimationSpec, CssTransform2D, CssTransitionSpec, Declaration, Dimension, Display, Edges,
+    FlexDirection, FlexWrap, Float, FontFaceRule, GradientStop, GridArea, GridAreas, GridAutoFlow,
+    GridAutoRepeat, GridLine, GridLineNames, GridNamedLines, GridPlacement, GridTrack,
+    GridTrackSize, JustifyContent, KeyframeStop, KeyframesRule, LinearGradient, ListStyleType,
+    MediaContext, ObjectFit, Outline, OutlineStyle, Overflow, OverflowWrap, Position,
+    RadialGradient, Rule, Specificity, Stylesheet, TextAlign, TextDecoration, TextIndent,
+    TextShadowSpec, TextTransform, TilePlacement, TileSize, VerticalAlign, Visibility, WhiteSpace,
+    WordBreak, FOCUS_RING_COLOR,
 };
 pub use ua::{default_ua_stylesheet, DEFAULT_UA_CSS};
 

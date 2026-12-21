@@ -26,6 +26,7 @@ use lumen_dom::{Document, NodeId};
 use lumen_error::{ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, LimitKind, LimitViolation, ResourceLimits};
 
+use crate::container::{query_holds, ContainerNames, ContainerSpec, ContainerType};
 use crate::custom_properties::{CustomMemo, CustomProperties, Overlay, VarLookup};
 use crate::hints::presentational_hints;
 use crate::layers::LayerRanks;
@@ -55,7 +56,7 @@ use crate::types::{
 };
 use crate::ua::default_ua_stylesheet;
 
-const PROP_COUNT: usize = PropertyId::AspectRatio as usize + 1;
+const PROP_COUNT: usize = PropertyId::ContainerName as usize + 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum CascadeOrigin {
@@ -174,6 +175,8 @@ enum PropertyId {
     Float,
     Clear,
     AspectRatio,
+    ContainerType,
+    ContainerName,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -236,6 +239,8 @@ enum CascadedValue {
     ZIndex(i32),
     GridLine(GridLine),
     AspectRatio(AspectRatio),
+    ContainerType(ContainerType),
+    ContainerName(ContainerNames),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -795,6 +800,11 @@ pub fn compute_pseudo_styles_with_state(
                     continue;
                 };
                 for rule in candidates[index].iter().map(|&at| &sheet.rules[at]) {
+                    if let Some(query) = rule.container {
+                        if !query_holds(doc, node_id, true, sheet, query, &state.containers) {
+                            continue;
+                        }
+                    }
                     let mut best_spec: Option<Specificity> = None;
                     for sel in &rule.selectors {
                         if sel.pseudo_element == Some(pe)
@@ -945,8 +955,12 @@ pub fn recompute_styles_for_state_change(
                     || rule.selectors.iter().any(selector_requires_full_cascade)
             })
         });
-    // Shadow trees change which ancestors and sheets reach an element; recompute everything.
-    if requires_full_cascade || stylesheets.iter().any(|sheet| sheet.scope.is_some()) {
+    // Shadow trees change which ancestors and sheets reach an element, and new container
+    // sizes can change any `@container` rule; recompute everything.
+    if requires_full_cascade
+        || stylesheets.iter().any(|sheet| sheet.scope.is_some())
+        || prev_state.containers != new_state.containers
+    {
         return compute_styles_with_state(doc, stylesheets, new_state, limits);
     }
 
@@ -1884,6 +1898,11 @@ fn collect_stylesheet_declarations<'a, D: DomView>(
 
     for position in index.candidates(dom, node_id) {
         let rule = &stylesheet.rules[position];
+        if let Some(query) = rule.container {
+            if !query_holds(dom, node_id, false, stylesheet, query, &state.containers) {
+                continue;
+            }
+        }
         let mut best_spec: Option<Specificity> = None;
         for sel in &rule.selectors {
             if sel.target() == usage.target && sel.matches_view_with_state(dom, node_id, state) {
@@ -2668,6 +2687,17 @@ fn resolve_element_style(
         Some((_, CascadedValue::AspectRatio(v))) => v,
         _ => default.aspect_ratio,
     };
+    let container_type = match winners[PropertyId::ContainerType as usize] {
+        Some((_, CascadedValue::Inherit)) => parent.container.kind(),
+        Some((_, CascadedValue::ContainerType(v))) => v,
+        _ => ContainerType::Normal,
+    };
+    let container_names = match winners[PropertyId::ContainerName as usize] {
+        Some((_, CascadedValue::Inherit)) => parent.container.names(),
+        Some((_, CascadedValue::ContainerName(v))) => v,
+        _ => ContainerNames::NONE,
+    };
+    style.container = ContainerSpec::new(container_type, container_names);
     style.clear = match winners[PropertyId::Clear as usize] {
         Some((_, CascadedValue::Inherit)) => parent.clear,
         Some((_, CascadedValue::Initial)) => default.clear,
@@ -3818,6 +3848,47 @@ fn apply_declaration(
                 CascadedValue::Appearance(lower == "none"),
             );
         }
+        "container-type" => {
+            if let Some(kind) = ContainerType::parse(val) {
+                set_winner(
+                    winners,
+                    PropertyId::ContainerType,
+                    priority,
+                    CascadedValue::ContainerType(kind),
+                );
+            }
+        }
+        "container-name" => {
+            if let Some(names) = ContainerNames::parse(val) {
+                set_winner(
+                    winners,
+                    PropertyId::ContainerName,
+                    priority,
+                    CascadedValue::ContainerName(names),
+                );
+            }
+        }
+        "container" => {
+            // `<name> [/ <type>]`, or `none`.
+            let (names, kind) = match val.split_once('/') {
+                Some((names, kind)) => (names, ContainerType::parse(kind)),
+                None => (val, Some(ContainerType::Normal)),
+            };
+            if let (Some(names), Some(kind)) = (ContainerNames::parse(names), kind) {
+                set_winner(
+                    winners,
+                    PropertyId::ContainerName,
+                    priority,
+                    CascadedValue::ContainerName(names),
+                );
+                set_winner(
+                    winners,
+                    PropertyId::ContainerType,
+                    priority,
+                    CascadedValue::ContainerType(kind),
+                );
+            }
+        }
         "aspect-ratio" => {
             if let Some(ratio) = AspectRatio::parse(val) {
                 set_winner(
@@ -4486,6 +4557,12 @@ fn apply_keyword_to_property(
         "float" => set_winner(winners, PropertyId::Float, priority, kw),
         "clear" => set_winner(winners, PropertyId::Clear, priority, kw),
         "aspect-ratio" => set_winner(winners, PropertyId::AspectRatio, priority, kw),
+        "container-type" => set_winner(winners, PropertyId::ContainerType, priority, kw),
+        "container-name" => set_winner(winners, PropertyId::ContainerName, priority, kw),
+        "container" => {
+            set_winner(winners, PropertyId::ContainerType, priority, kw);
+            set_winner(winners, PropertyId::ContainerName, priority, kw);
+        }
         "box-sizing" => set_winner(winners, PropertyId::BoxSizing, priority, kw),
         "width" => set_winner(winners, PropertyId::Width, priority, kw),
         "height" => set_winner(winners, PropertyId::Height, priority, kw),

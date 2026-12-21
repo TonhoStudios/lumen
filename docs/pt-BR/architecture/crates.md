@@ -17,7 +17,7 @@ O Lumen é um workspace Cargo de crates pequenas, cada uma com uma única respon
 | :--- | :--- |
 | `lumen-dom` | Árvore DOM em arena, internador de strings, auxiliares de travessia e mutação, estilos inline, bitmaps limitados de `<canvas>` e descritores de fontes de script/folha de estilo. |
 | `lumen-html` | Tokenizador e construtor de árvore HTML5: `<style>`, `<link>`, `<script>`, `<canvas>`, `<svg>` inline, `<template>` e controles de formulário. |
-| `lumen-css` | Tokenizador CSS, casador de seletores, cascata com propriedades customizadas e `var()`, funções matemáticas, `@media`, `@font-face`, `@keyframes`, transições, transformações 2D, gradientes, sombras e o motor de estilo computado. |
+| `lumen-css` | Tokenizador CSS, casador de seletores, cascata com propriedades customizadas e `var()`, funções matemáticas, `@media`, `@container`, `@font-face`, `@keyframes`, transições, transformações 2D, gradientes, sombras e o motor de estilo computado. |
 | `lumen-script` | Interpretador JavaScript limitado (`#![forbid(unsafe_code)]`, sem dependências externas): classes, geradores, módulos ES, `Promise`/`async`/`await`, `Proxy`, expressões regulares, `Intl`, bindings de DOM e CSSOM, eventos, `MutationObserver`, Web Storage, `fetch`, timers, contagem de combustível, limites de profundidade e contabilidade de heap. |
 | `lumen-font` | Leitor TrueType/OpenType (inclusive tabelas de emoji colorido), registro de fontes web e rasterizador analítico de glifos. |
 | `lumen-image` | Decodificadores PNG e JPEG (baseline e progressivo). |

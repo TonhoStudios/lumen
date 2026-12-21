@@ -23,6 +23,8 @@ pub(crate) struct ComputedStyles {
     cached: Option<ElementStyles>,
     /// Whether the document changed since `cached` was filled.
     stale: bool,
+    /// The query containers as the page's layout sized them.
+    containers: lumen_css::ContainerSizes,
 }
 
 impl ComputedStyles {
@@ -33,6 +35,14 @@ impl ComputedStyles {
 
     pub(crate) fn invalidate(&mut self) {
         self.stale = true;
+    }
+
+    /// Answers `@container` rules with `containers`, the sizes the page's layout found.
+    pub(crate) fn set_containers(&mut self, containers: lumen_css::ContainerSizes) {
+        if let Some(styles) = self.cached.as_mut() {
+            styles.set_containers(&containers);
+        }
+        self.containers = containers;
     }
 
     /// Brings `sheets` up to date with the document, parsing only the texts not seen before.
@@ -113,11 +123,13 @@ impl ComputedStyles {
         let style = match self
             .cached
             .get_or_insert_with(|| {
-                ElementStyles::new(
+                let mut styles = ElementStyles::new(
                     &self.sheets,
                     MediaContext::new(viewport.0, viewport.1),
                     doc.limits(),
-                )
+                );
+                styles.set_containers(&self.containers);
+                styles
             })
             .style(doc, &self.sheets, node, doc.limits())?
         {

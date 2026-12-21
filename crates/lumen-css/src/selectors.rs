@@ -406,6 +406,9 @@ pub struct InteractionState {
     pub active_unchecked: Vec<NodeId>,
     /// The viewport that `vw`, `vh`, `vmin` and `vmax` lengths measure.
     pub viewport: crate::types::MediaContext,
+    /// The query containers of the document as the last layout sized them, which
+    /// `@container` rules test.
+    pub containers: crate::container::ContainerSizes,
 }
 
 impl InteractionState {

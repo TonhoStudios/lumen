@@ -601,8 +601,24 @@ fn render_worker_display_list(
         limits,
         &mut warnings,
     );
-    let mut styles =
-        compute_styles_with_state(&html_out.document, &stylesheets, &css_state, limits)?;
+    let styles = compute_styles_with_state(&html_out.document, &stylesheets, &css_state, limits)?;
+    let font_registry =
+        crate::build_font_registry(&stylesheets, &empty_ext_fonts, limits, &mut warnings);
+    let (mut styles, settled_state) = crate::container_queries::settle_document_styles(
+        &html_out.document,
+        &stylesheets,
+        &css_state,
+        styles,
+        &crate::container_queries::LayoutInputs {
+            fonts: &font_registry,
+            images: &empty_images,
+            layout_state: &layout_state,
+            viewport: (vp_width, vp_height),
+            scroll,
+        },
+        limits,
+    )?;
+    let css_state = settled_state.unwrap_or(css_state);
     layout_state.pseudo_styles = compute_pseudo_styles_with_state(
         &html_out.document,
         &stylesheets,
@@ -610,8 +626,6 @@ fn render_worker_display_list(
         &css_state,
         limits,
     )?;
-    let font_registry =
-        crate::build_font_registry(&stylesheets, &empty_ext_fonts, limits, &mut warnings);
     if !stylesheets.iter().all(|s| s.keyframes.is_empty())
         && styles.iter().any(|s| !s.animations.is_empty())
     {

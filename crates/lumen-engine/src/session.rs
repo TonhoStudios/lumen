@@ -108,6 +108,9 @@ pub struct NavigatorSession {
     http_cache: Arc<Mutex<HttpCache>>,
     last_computed_styles: Vec<ComputedStyle>,
     last_css_state: Option<CssInteractionState>,
+    /// The container sizes of the last frame, where the next one starts settling
+    /// `@container` rules.
+    container_sizes: lumen_css::ContainerSizes,
     active_transitions: Vec<ActiveTransition>,
     keyframes_by_name: HashMap<String, KeyframesRule>,
     active_animations: Vec<ActiveAnimation>,
@@ -171,6 +174,7 @@ impl NavigatorSession {
             http_cache: Arc::new(Mutex::new(HttpCache::new())),
             last_computed_styles: Vec::new(),
             last_css_state: None,
+            container_sizes: lumen_css::ContainerSizes::default(),
             active_transitions: Vec::new(),
             keyframes_by_name: HashMap::new(),
             active_animations: Vec::new(),
@@ -1566,7 +1570,7 @@ impl NavigatorSession {
             location_href_for_url(entry.base_url.as_ref())
         }
         .to_string();
-        let css_state = build_css_interaction_state(
+        let mut css_state = build_css_interaction_state(
             entry.focused_node,
             None,
             None,
@@ -1609,6 +1613,8 @@ impl NavigatorSession {
             include_png,
             &mut embedded::SessionPaint((!self.embedded).then_some(&mut self.compositor)),
         )?;
+        css_state.containers = res.containers.clone();
+        self.container_sizes = res.containers;
         let output = res.output;
         let mut doc = res.document;
         for (id, value) in &entry.form_values {
@@ -1767,7 +1773,7 @@ impl NavigatorSession {
             self.has_transition_rules = sheets_have_transitions;
         }
 
-        let css_state = self.css_interaction_state();
+        let mut css_state = self.css_interaction_state();
         let mut layout_state = self.layout_interaction_state(HashMap::new());
 
         let output = {
@@ -1795,6 +1801,39 @@ impl NavigatorSession {
                 }
             } else {
                 compute_styles_with_state(doc, sheets, &css_state, &self.options.limits)?
+            };
+            let new_styles = if lumen_css::sheets_have_container_queries(sheets) {
+                // Start from the sizes of the last frame: when they still hold, one layout
+                // confirms them.
+                let fallback;
+                let fonts = match self.web_font_registry.as_ref() {
+                    Some(reg) => reg,
+                    None => {
+                        fallback = FontRegistry::new(crate::cached_builtin_font().clone());
+                        &fallback
+                    }
+                };
+                let (styles, settled) = crate::container_queries::settle_document_styles(
+                    doc,
+                    sheets,
+                    &css_state,
+                    new_styles,
+                    &crate::container_queries::LayoutInputs {
+                        fonts,
+                        images: &self.images,
+                        layout_state: &layout_state,
+                        viewport: (self.options.width, self.options.height),
+                        scroll: self.scroll,
+                    },
+                    &self.options.limits,
+                )?;
+                if let Some(state) = settled {
+                    self.container_sizes = state.containers.clone();
+                    css_state = state;
+                }
+                styles
+            } else {
+                new_styles
             };
 
             if (sync_transitions || needs_parse)
@@ -1913,13 +1952,15 @@ impl NavigatorSession {
     }
 
     fn css_interaction_state(&self) -> CssInteractionState {
-        build_css_interaction_state(
+        let mut state = build_css_interaction_state(
             self.focused_node,
             self.hovered_node,
             self.active_node,
             &self.checked_overrides,
             MediaContext::new(self.options.width, self.options.height),
-        )
+        );
+        state.containers = self.container_sizes.clone();
+        state
     }
 
     fn layout_interaction_state(
@@ -1973,6 +2014,9 @@ impl NavigatorSession {
         }
         if let (Some(doc), Some(output)) = (self.current_doc.as_mut(), self.last_output.as_ref()) {
             populate_document_layout_rects(doc, &output.layout_tree);
+        }
+        if let Some(ctx) = self.script_ctx.as_mut() {
+            ctx.set_container_sizes(self.container_sizes.clone());
         }
         self.layout_rects_dirty = false;
     }
@@ -2508,6 +2552,7 @@ fn build_css_interaction_state(
         active_checked,
         active_unchecked,
         viewport,
+        containers: lumen_css::ContainerSizes::default(),
     }
 }
 
