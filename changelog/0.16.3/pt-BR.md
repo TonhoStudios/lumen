@@ -2,6 +2,7 @@
 
 ## Novas funcionalidades
 
+- O sistema operacional agora segura cada processo de conteúdo isolado no seu orçamento de memória (`max_sandbox_memory_bytes`). No Windows o processo roda num job object que limita sua memória e é encerrado se o host terminar; no Linux o host vigia a memória residente dele e o para quando passa do limite. Uma página que precisa de mais que o orçamento é informada com `SANDBOX_MEMORY_BYTES` e um processo de conteúdo novo assume, em vez de a página tirar memória do resto do sistema.
 - `lumen-cli render --report-memory` mostra o pico de memória da renderização. Testes automáticos agora renderizam páginas locais fixas e pesadas e falham quando o pico de memória passa de um orçamento, então uma mudança que faça o Lumen guardar memória de que não precisa é pega antes do lançamento.
 
 ## Melhorias

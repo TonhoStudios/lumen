@@ -334,6 +334,90 @@ extern "system" {
         counters: *mut PROCESS_MEMORY_COUNTERS,
         cb: DWORD,
     ) -> BOOL;
+    fn CreateJobObjectW(job_attributes: *mut c_void, name: *const u16) -> HANDLE;
+    fn SetInformationJobObject(
+        job: HANDLE,
+        info_class: i32,
+        info: *mut c_void,
+        info_length: DWORD,
+    ) -> BOOL;
+    fn QueryInformationJobObject(
+        job: HANDLE,
+        info_class: i32,
+        info: *mut c_void,
+        info_length: DWORD,
+        return_length: *mut DWORD,
+    ) -> BOOL;
+    fn AssignProcessToJobObject(job: HANDLE, process: HANDLE) -> BOOL;
+    fn CreateIoCompletionPort(
+        file: HANDLE,
+        existing_port: HANDLE,
+        completion_key: usize,
+        concurrent_threads: DWORD,
+    ) -> HANDLE;
+    fn GetQueuedCompletionStatus(
+        port: HANDLE,
+        bytes_transferred: *mut DWORD,
+        completion_key: *mut usize,
+        overlapped: *mut *mut c_void,
+        milliseconds: DWORD,
+    ) -> BOOL;
+    fn CloseHandle(handle: HANDLE) -> BOOL;
+}
+
+const JOB_OBJECT_ASSOCIATE_COMPLETION_PORT_INFORMATION: i32 = 7;
+const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+const JOB_OBJECT_LIMIT_PROCESS_MEMORY: DWORD = 0x0000_0100;
+const JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION: DWORD = 0x0000_0400;
+const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: DWORD = 0x0000_2000;
+const JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT: DWORD = 9;
+/// `INVALID_HANDLE_VALUE`, which asks `CreateIoCompletionPort` for a port with no file.
+const INVALID_HANDLE_VALUE: HANDLE = std::ptr::without_provenance_mut(usize::MAX);
+
+/// `JOBOBJECT_BASIC_LIMIT_INFORMATION` of the Win32 API.
+#[repr(C)]
+#[derive(Default)]
+struct JOBOBJECT_BASIC_LIMIT_INFORMATION {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: DWORD,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: DWORD,
+    affinity: usize,
+    priority_class: DWORD,
+    scheduling_class: DWORD,
+}
+
+/// `IO_COUNTERS` of the Win32 API.
+#[repr(C)]
+#[derive(Default)]
+struct IO_COUNTERS {
+    read_operation_count: u64,
+    write_operation_count: u64,
+    other_operation_count: u64,
+    read_transfer_count: u64,
+    write_transfer_count: u64,
+    other_transfer_count: u64,
+}
+
+/// `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` of the Win32 API.
+#[repr(C)]
+#[derive(Default)]
+struct JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+    basic_limit_information: JOBOBJECT_BASIC_LIMIT_INFORMATION,
+    io_info: IO_COUNTERS,
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+}
+
+/// `JOBOBJECT_ASSOCIATE_COMPLETION_PORT` of the Win32 API.
+#[repr(C)]
+struct JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+    completion_key: *mut c_void,
+    completion_port: HANDLE,
 }
 
 /// `PROCESS_MEMORY_COUNTERS` of the Win32 API.
@@ -367,6 +451,163 @@ pub(crate) fn peak_working_set() -> Option<u64> {
     (ok != 0)
         .then(|| u64::try_from(counters.peak_working_set_size).ok())
         .flatten()
+}
+
+/// A job object that caps the committed memory of the process put in it, and kills that
+/// process when the job is closed. Only the host holds the handles; the process in the job
+/// never sees them, so it cannot lift its own limit.
+pub(crate) struct MemoryJob {
+    job: HANDLE,
+    /// Receives the job's messages, among them the one sent when the process hits its limit.
+    port: HANDLE,
+}
+
+// SAFETY: a job object handle and a completion port handle are kernel handles that any
+// thread may use; `MemoryJob` owns both and closes them only in `drop`, which needs `&mut`.
+unsafe impl Send for MemoryJob {}
+// SAFETY: every method taking `&self` only passes the handles to thread-safe kernel calls
+// (`QueryInformationJobObject`, `GetQueuedCompletionStatus`) and never mutates the struct.
+unsafe impl Sync for MemoryJob {}
+
+impl MemoryJob {
+    /// Puts the process behind `process` in a new job that lets it commit at most
+    /// `limit_bytes`. `process` must stay a live process handle for the length of the call.
+    pub(crate) fn limit(process: HANDLE, limit_bytes: usize) -> Result<Self, LumenError> {
+        // SAFETY: null attributes and a null name ask for an unnamed job with default
+        // security; the call keeps neither pointer.
+        let job = unsafe { CreateJobObjectW(null_mut(), null()) };
+        if job.is_null() {
+            return Err(job_error("CreateJobObjectW"));
+        }
+        // SAFETY: `INVALID_HANDLE_VALUE` with a null existing port asks for a new port that
+        // is tied to no file; the call keeps no pointer from us.
+        let port = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1) };
+        if port.is_null() {
+            let err = job_error("CreateIoCompletionPort");
+            close_handle(job);
+            return Err(err);
+        }
+        // From here on, `drop` closes both handles on every early return.
+        let created = Self { job, port };
+        let mut association = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
+            completion_key: null_mut(),
+            completion_port: port,
+        };
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_PROCESS_MEMORY
+            | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION
+            | JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        limits.process_memory_limit = limit_bytes;
+        let association_size = DWORD::try_from(size_of::<JOBOBJECT_ASSOCIATE_COMPLETION_PORT>())
+            .map_err(|_| job_error("JOBOBJECT_ASSOCIATE_COMPLETION_PORT size"))?;
+        let limits_size = DWORD::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
+            .map_err(|_| job_error("JOBOBJECT_EXTENDED_LIMIT_INFORMATION size"))?;
+        // SAFETY: `job` is the live job handle created above; `association` is a live,
+        // initialised `JOBOBJECT_ASSOCIATE_COMPLETION_PORT` of `association_size` bytes that
+        // the call only reads and does not keep.
+        let associated = unsafe {
+            SetInformationJobObject(
+                job,
+                JOB_OBJECT_ASSOCIATE_COMPLETION_PORT_INFORMATION,
+                (&raw mut association).cast(),
+                association_size,
+            )
+        };
+        if associated == 0 {
+            return Err(job_error("SetInformationJobObject(completion port)"));
+        }
+        // SAFETY: as above, with a live `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` of
+        // `limits_size` bytes that the call only reads and does not keep.
+        let limited = unsafe {
+            SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                (&raw mut limits).cast(),
+                limits_size,
+            )
+        };
+        if limited == 0 {
+            return Err(job_error("SetInformationJobObject(memory limit)"));
+        }
+        // SAFETY: `job` is live, and the caller guarantees that `process` is a live process
+        // handle for the length of this call; the job keeps its own reference to the process.
+        if unsafe { AssignProcessToJobObject(job, process) } == 0 {
+            return Err(job_error("AssignProcessToJobObject"));
+        }
+        Ok(created)
+    }
+
+    /// Whether the process has tried to commit more than its limit since the last call:
+    /// reads, without waiting, the messages the job has posted.
+    pub(crate) fn limit_hit(&self) -> bool {
+        let mut hit = false;
+        loop {
+            let mut message: DWORD = 0;
+            let mut key: usize = 0;
+            let mut overlapped: *mut c_void = null_mut();
+            // SAFETY: `self.port` is the live completion port this struct owns; the three out
+            // pointers name live, writable locals, and a zero timeout returns at once.
+            let got = unsafe {
+                GetQueuedCompletionStatus(
+                    self.port,
+                    &raw mut message,
+                    &raw mut key,
+                    &raw mut overlapped,
+                    0,
+                )
+            };
+            if got == 0 {
+                return hit;
+            }
+            hit |= message == JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT;
+        }
+    }
+
+    /// The most memory the process in the job has committed, in bytes.
+    pub(crate) fn peak_bytes(&self) -> Option<u64> {
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        let size = DWORD::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()).ok()?;
+        // SAFETY: `self.job` is the live job handle this struct owns; `info` is a live,
+        // writable `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` of `size` bytes that the call fills
+        // and does not keep; a null return length is allowed.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                (&raw mut info).cast(),
+                size,
+                null_mut(),
+            )
+        };
+        (ok != 0)
+            .then(|| u64::try_from(info.peak_process_memory_used).ok())
+            .flatten()
+    }
+}
+
+impl Drop for MemoryJob {
+    fn drop(&mut self) {
+        // Closing the job kills a process still in it (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`).
+        close_handle(self.port);
+        close_handle(self.job);
+    }
+}
+
+fn close_handle(handle: HANDLE) {
+    // SAFETY: `handle` is a live handle created by this module and closed exactly once,
+    // by its owner.
+    let _closed = unsafe { CloseHandle(handle) };
+}
+
+fn job_error(step: &str) -> LumenError {
+    // SAFETY: `GetLastError` only reads the calling thread's last-error value.
+    let code = unsafe { GetLastError() };
+    record(
+        ErrorTier::Critical,
+        Subsystem::Window,
+        "PROCESS_MEMORY_LIMIT_FAILED",
+        format!("could not limit the memory of the content process: {step} failed (error {code})"),
+    )
 }
 
 /// Physical memory of the machine, in bytes, as `GlobalMemoryStatusEx` reports it.

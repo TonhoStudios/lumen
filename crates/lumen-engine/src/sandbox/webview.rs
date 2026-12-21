@@ -394,7 +394,7 @@ impl SandboxSupervisor {
         let mut diagnostics = 0usize;
         let mut fetches = 0usize;
         loop {
-            match recv_with_timeout(&worker.channel, worker.worker_pid, limits.worker_timeout_ms)? {
+            match worker.recv(limits.worker_timeout_ms)? {
                 ContentToHost::ViewAck {
                     redraw,
                     pointer,

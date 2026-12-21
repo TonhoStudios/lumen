@@ -2,6 +2,7 @@
 
 ## New features
 
+- The operating system now holds every sandboxed content process to its memory budget (`max_sandbox_memory_bytes`). On Windows the process runs in a job object that caps its memory and is killed if the host ends; on Linux the host watches its resident memory and stops it when it goes over. A page that needs more than the budget is reported with `SANDBOX_MEMORY_BYTES` and a fresh content process takes over, instead of the page taking memory from the rest of the system.
 - `lumen-cli render --report-memory` prints the peak memory of the render. Automated tests now render fixed, heavy local pages and fail when their peak memory goes over a budget, so a change that makes Lumen keep memory it does not need is caught before release.
 
 ## Improvements

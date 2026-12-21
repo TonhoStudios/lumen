@@ -7,6 +7,7 @@
 //! `headless`, `system_memory`, `x11_proto`, and `x11` enforce `#![forbid(unsafe_code)]`.
 
 pub mod headless;
+mod process_memory;
 mod system_memory;
 mod x11_proto;
 
@@ -21,6 +22,7 @@ use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_limits::ResourceLimits;
 
 pub use headless::HeadlessWindow;
+pub use process_memory::ChildMemoryLimit;
 pub use system_memory::{peak_memory_bytes, physical_memory_bytes};
 
 /// Configuration used when opening a [`HeadlessWindow`] or [`NativeWindow`].

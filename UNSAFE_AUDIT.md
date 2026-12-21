@@ -1,5 +1,9 @@
 # `unsafe` Code Audit
 
+## Runtime 0.16.3: content process memory limit
+
+The operating system now holds every sandboxed content process to `max_sandbox_memory_bytes` through `lumen_window::ChildMemoryLimit` (`crates/lumen-window/src/process_memory.rs`, which keeps `#![forbid(unsafe_code)]`). On Linux the host reads the child's `VmRSS` from `/proc/<pid>/status` with safe Rust and kills a child over its limit. On Windows the new `MemoryJob` in `win32.rs` puts the child in a job object with `JOB_OBJECT_LIMIT_PROCESS_MEMORY`, `JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION` and `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and associates a completion port so the host learns exactly when the child hits the limit (`JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT`). This adds seven FFI declarations from `kernel32` (`CreateJobObjectW`, `SetInformationJobObject`, `QueryInformationJobObject`, `AssignProcessToJobObject`, `CreateIoCompletionPort`, `GetQueuedCompletionStatus`, `CloseHandle`), four `#[repr(C)]` structs (`JOBOBJECT_BASIC_LIMIT_INFORMATION`, `IO_COUNTERS`, `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`, `JOBOBJECT_ASSOCIATE_COMPLETION_PORT`), `unsafe impl Send` and `unsafe impl Sync` for `MemoryJob`, and the `unsafe` blocks listed in section 4. Only the host holds the job and port handles; the child never receives them, so it cannot lift its own limit. Each handle is created by `MemoryJob::limit`, owned by one `MemoryJob` and closed exactly once in its `Drop` (or, for the job handle, right away when creating the port fails). The process handle passed to `AssignProcessToJobObject` comes from `std::process::Child::as_raw_handle` and is borrowed from a live `Child` for the length of the call.
+
 ## Runtime 0.16.3: peak memory query
 
 `lumen-cli render --report-memory` and the memory budget tests read the peak memory of the process through `lumen_window::peak_memory_bytes`. On Linux `system_memory.rs` reads `VmHWM` from `/proc/self/status` with safe Rust. On Windows it calls the new function `peak_working_set` in `win32.rs`, which adds two FFI declarations from `kernel32` (`GetCurrentProcess` and `K32GetProcessMemoryInfo`), one `#[repr(C)]` struct (`PROCESS_MEMORY_COUNTERS`) and one `unsafe` block. `GetCurrentProcess` returns a pseudo handle that is valid for the whole process and needs no closing. The block passes a pointer to a live, writable stack `PROCESS_MEMORY_COUNTERS` whose `cb` field and size argument both hold its size; the call writes only inside it and keeps no pointer to it. A failed call returns `None`.
@@ -59,20 +63,21 @@ Lumen isolates memory-unsafe system boundaries from all parsing, scripting, time
 | `crates/lumen-window/src/headless.rs` | `#![forbid(unsafe_code)]` | `0` | In-memory headless window backend for tests |
 | `crates/lumen-window/src/x11_proto.rs` | `#![forbid(unsafe_code)]` | `0` | Pure-Rust X11 wire-protocol parser, encoder, and event decoder (including `FocusIn`/`FocusOut` and keyboard/printable character translation) |
 | `crates/lumen-window/src/system_memory.rs` | `#![forbid(unsafe_code)]` | `0` | Device memory size for the browsing profile: `/proc/meminfo` and cgroup limits on Linux, the audited `win32.rs` query on Windows |
+| `crates/lumen-window/src/process_memory.rs` | `#![forbid(unsafe_code)]` | `0` | `ChildMemoryLimit`: the memory limit the system holds a child process to; `/proc/<pid>/status` on Linux, the audited `win32.rs` job object on Windows |
 | `crates/lumen-window/src/x11.rs` | `#![forbid(unsafe_code)]` | `0` | Linux X11 client directly over `std::os::unix::net::UnixStream` |
-| `crates/lumen-window/src/win32.rs` | `#![allow(unsafe_code)]` (`#[cfg(target_os = "windows")]`) | Audited below | Windows Win32 `HWND` windowing and GDI `StretchDIBits` blitting; M4 `WM_SETFOCUS`/`WM_KILLFOCUS`/`WM_CHAR` and `VK_TAB`/`VK_RETURN`/`VK_SPACE` handlers are 100% safe Rust (`0` new `unsafe` blocks or FFI imports) |
+| `crates/lumen-window/src/win32.rs` | `#![allow(unsafe_code)]` (`#[cfg(target_os = "windows")]`) | Audited below | Windows Win32 `HWND` windowing and GDI `StretchDIBits` blitting, memory queries and the content process job object (`MemoryJob`); M4 `WM_SETFOCUS`/`WM_KILLFOCUS`/`WM_CHAR` and `VK_TAB`/`VK_RETURN`/`VK_SPACE` handlers are 100% safe Rust (`0` new `unsafe` blocks or FFI imports) |
 
 ---
 
 ## 2. Win32 FFI Declarations (`crates/lumen-window/src/win32.rs`)
 
-All foreign symbols are linked directly from standard Windows system libraries (`user32`, `gdi32`, `kernel32`) using the `"system"` ABI and `#[repr(C)]` structs matching the Win32 ABI (`POINT`, `RECT`, `MSG`, `PAINTSTRUCT`, `CREATESTRUCTW`, `WNDCLASSEXW`, `BITMAPINFOHEADER`, `RGBQUAD`, `BITMAPINFO`, `MEMORYSTATUSEX`, `PROCESS_MEMORY_COUNTERS`).
+All foreign symbols are linked directly from standard Windows system libraries (`user32`, `gdi32`, `kernel32`) using the `"system"` ABI and `#[repr(C)]` structs matching the Win32 ABI (`POINT`, `RECT`, `MSG`, `PAINTSTRUCT`, `CREATESTRUCTW`, `WNDCLASSEXW`, `BITMAPINFOHEADER`, `RGBQUAD`, `BITMAPINFO`, `MEMORYSTATUSEX`, `PROCESS_MEMORY_COUNTERS`, `JOBOBJECT_BASIC_LIMIT_INFORMATION`, `IO_COUNTERS`, `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`, `JOBOBJECT_ASSOCIATE_COMPLETION_PORT`).
 
 | System Library | Declared Foreign Functions |
 | :--- | :--- |
 | `user32` | `RegisterClassExW`, `CreateWindowExW`, `DestroyWindow`, `DefWindowProcW`, `PeekMessageW`, `TranslateMessage`, `DispatchMessageW`, `ShowWindow`, `SetWindowTextW`, `LoadCursorW`, `SetCursor`, `GetDC`, `ReleaseDC`, `BeginPaint`, `EndPaint`, `AdjustWindowRectEx`, `GetKeyState`, `GetCursorPos`, `ScreenToClient`, `GetClientRect`, `SetWindowLongPtrW`/`GetWindowLongPtrW` (`64-bit`), `SetWindowLongW`/`GetWindowLongW` (`32-bit`) |
 | `gdi32` | `StretchDIBits` |
-| `kernel32` | `GetModuleHandleW`, `GetLastError`, `GlobalMemoryStatusEx`, `GetCurrentProcess`, `K32GetProcessMemoryInfo` |
+| `kernel32` | `GetModuleHandleW`, `GetLastError`, `GlobalMemoryStatusEx`, `GetCurrentProcess`, `K32GetProcessMemoryInfo`, `CreateJobObjectW`, `SetInformationJobObject`, `QueryInformationJobObject`, `AssignProcessToJobObject`, `CreateIoCompletionPort`, `GetQueuedCompletionStatus`, `CloseHandle` |
 
 ---
 
@@ -125,6 +130,15 @@ To avoid use-after-free, double-free, and `&mut` aliasing across Win32 message c
 | `cursor_in_client_area` | `GetCursorPos`, `ScreenToClient`, `GetClientRect` | Valid stack-allocated `POINT` and `RECT` out-parameters and active `hwnd`. |
 | `total_physical_memory` | `GlobalMemoryStatusEx(&mut status)` | `status` is a live, writable stack `MEMORYSTATUSEX` whose `dw_length` is set to `size_of::<MEMORYSTATUSEX>()`; the call writes only inside it and keeps no pointer; a zero return or zero total yields `None`. |
 | `peak_working_set` | `K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size)` | `GetCurrentProcess` returns a pseudo handle valid for the whole process that needs no closing; `counters` is a live, writable stack `PROCESS_MEMORY_COUNTERS` whose `cb` and the `size` argument equal `size_of::<PROCESS_MEMORY_COUNTERS>()`; the call writes only inside it and keeps no pointer; a zero return yields `None`. |
+| `MemoryJob` | `unsafe impl Send` / `unsafe impl Sync` | Job object and completion port handles are kernel handles usable from any thread; `&self` methods only pass them to thread-safe kernel queries, and only `Drop` (which needs `&mut`) closes them. |
+| `MemoryJob::limit` | `CreateJobObjectW(null_mut(), null())` | Null attributes and name create an unnamed job with default security; the call keeps no pointer; a null return is an error. |
+| `MemoryJob::limit` | `CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1)` | Creates a port tied to no file; a null return closes the job and is an error. |
+| `MemoryJob::limit` | `SetInformationJobObject(job, 7 / 9, &raw mut info, size)` | `job` is the live job just created; `info` is a live, initialised `JOBOBJECT_ASSOCIATE_COMPLETION_PORT` or `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` whose exact size is passed; the call only reads it. A zero return drops the `MemoryJob`, closing both handles. |
+| `MemoryJob::limit` | `AssignProcessToJobObject(job, process)` | `job` is live; `process` is the raw handle of a `Child` the caller borrows for the whole call; the job takes its own reference to the process. |
+| `MemoryJob::limit_hit` | `GetQueuedCompletionStatus(port, ..., 0)` | `port` is the live port this `MemoryJob` owns; the three out-pointers name live, writable locals; a zero timeout returns at once and a zero return ends the loop. |
+| `MemoryJob::peak_bytes` | `QueryInformationJobObject(job, 9, &raw mut info, size, null_mut())` | `job` is live; `info` is a live, writable `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` of exactly `size` bytes; a null return length is allowed; a zero return yields `None`. |
+| `close_handle` | `CloseHandle(handle)` | Called only by the handle's owner (`MemoryJob::drop`, or `MemoryJob::limit` before a `MemoryJob` exists), exactly once per handle. |
+| `job_error` | `GetLastError()` | Reads the calling thread's last-error value; no pointer arguments. |
 | `blit_bgra_to_hdc` | `StretchDIBits(...)` | `fb` dimensions are checked against `ResourceLimits` and `i32::try_from`; `bgra.len() == src_w * src_h * 4` is verified immediately before passing `bgra.as_ptr()` with negative `bi_height` top-down `BITMAPINFO`. |
 
 ---

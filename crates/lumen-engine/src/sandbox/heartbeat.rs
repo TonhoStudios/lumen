@@ -227,10 +227,10 @@ mod host_wait_tests {
             drop(content);
         });
         let started = Instant::now();
-        let answer = recv_with_timeout(&host, 7, 120).unwrap();
+        let answer = recv_with_timeout(&host, 7, 120, None).unwrap();
         assert_eq!(answer, ContentToHost::Navigate { url: "done".into() });
         assert!(started.elapsed() >= Duration::from_millis(600));
-        let err = recv_with_timeout(&host, 7, 120).unwrap_err();
+        let err = recv_with_timeout(&host, 7, 120, None).unwrap_err();
         assert_eq!(err.code, "WORKER_IPC_TIMEOUT");
         worker.join().unwrap();
     }

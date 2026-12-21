@@ -36,6 +36,7 @@ use lumen_ipc::{
 use lumen_layout::{layout_with_state_and_fonts, LayoutInteractionState, ViewportScroll};
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 use lumen_raster_cpu::{encode_png, CpuRasterizer};
+use lumen_window::ChildMemoryLimit;
 
 use crate::{RenderMetrics, RenderOptions, RenderOutput};
 
@@ -47,6 +48,9 @@ const ENV_SANDBOX_PROFILE: &str = "LUMEN_SANDBOX_PROFILE";
 /// Script heap, in MiB, of the browsing profile the content process rebuilds: the host sizes
 /// it to the device's memory.
 const ENV_SANDBOX_SCRIPT_HEAP_MIB: &str = "LUMEN_SANDBOX_SCRIPT_HEAP_MIB";
+
+/// How often the host checks the memory of the content process while it waits for it.
+const MEMORY_CHECK_INTERVAL: Duration = Duration::from_millis(10);
 
 static JAIL_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -685,14 +689,32 @@ struct ActiveWorker {
     jail_dir: PathBuf,
     worker_pid: u32,
     startup_micros: u128,
+    /// The memory limit the operating system holds the content process to.
+    memory: ChildMemoryLimit,
 }
 
 impl ActiveWorker {
     fn retire(mut self) {
-        let _ = self.channel.send(&HostToContent::Shutdown);
+        // A process over its memory limit gets no time to take more.
+        if self.memory.limit_reached() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        } else {
+            let _ = self.channel.send(&HostToContent::Shutdown);
+        }
         drop(self.channel);
         await_child_exit_or_kill(&mut self.child, Duration::from_millis(150));
         cleanup_jail_dir(&self.jail_dir);
+    }
+
+    /// Waits for the next message of the content process, watching its memory meanwhile.
+    fn recv(&self, timeout_ms: u64) -> Result<ContentToHost, LumenError> {
+        recv_with_timeout(
+            &self.channel,
+            self.worker_pid,
+            timeout_ms,
+            Some(&self.memory),
+        )
     }
 }
 
@@ -800,11 +822,7 @@ impl SandboxSupervisor {
             ));
         };
         worker.channel.send(&HostToContent::PingSandbox)?;
-        recv_with_timeout(
-            &worker.channel,
-            worker.worker_pid,
-            self.options.limits.worker_timeout_ms,
-        )
+        worker.recv(self.options.limits.worker_timeout_ms)
     }
 
     /// Sends HTML to the sandboxed child worker for parsing, styling, and layout over
@@ -816,6 +834,12 @@ impl SandboxSupervisor {
             Err(err) if err.code == "IPC_CHANNEL_CLOSED" => {
                 self.handle_unexpected_worker_loss()?;
                 self.render_html_once(html)
+            }
+            // The same document would only reach the limit again: replace the process and
+            // report the limit.
+            Err(err) if err.code == LimitKind::SandboxMemoryBytes.as_str() => {
+                self.replace_worker_over_memory_limit()?;
+                Err(err)
             }
             Err(err) => Err(err),
         }
@@ -839,11 +863,7 @@ impl SandboxSupervisor {
 
         let mut warnings = Vec::new();
         let display_list = loop {
-            match recv_with_timeout(
-                &worker.channel,
-                worker.worker_pid,
-                self.options.limits.worker_timeout_ms,
-            )? {
+            match worker.recv(self.options.limits.worker_timeout_ms)? {
                 ContentToHost::ErrorEvent {
                     tier,
                     code,
@@ -912,8 +932,6 @@ impl SandboxSupervisor {
         if let Some(old) = self.active.take() {
             old.retire();
         }
-        // A new content process holds no images, and frames from it never refer to old ones.
-        self.view_images.clear();
         let _ = record(
             ErrorTier::Critical,
             Subsystem::Engine,
@@ -923,7 +941,22 @@ impl SandboxSupervisor {
                 self.crash_count
             ),
         );
+        self.restart_worker()
+    }
 
+    /// Ends a content process that went over its memory limit (the host already logged it)
+    /// and starts a fresh one in its place.
+    pub(crate) fn replace_worker_over_memory_limit(&mut self) -> Result<u32, LumenError> {
+        if let Some(old) = self.active.take() {
+            old.retire();
+        }
+        self.restart_worker()
+    }
+
+    /// Starts a new content process once the old one is gone, within `max_worker_restarts`.
+    fn restart_worker(&mut self) -> Result<u32, LumenError> {
+        // A new content process holds no images, and frames from it never refer to old ones.
+        self.view_images.clear();
         let next_restarts = self.restart_count.saturating_add(1);
         if let Err(violation) = check_limit(
             LimitKind::WorkerRestarts,
@@ -1052,6 +1085,18 @@ fn spawn_worker_process(
         }
     };
 
+    // The limit is in place before the process connects, so before it sees any content.
+    let memory_limit = u64::try_from(options.limits.max_sandbox_memory_bytes).unwrap_or(u64::MAX);
+    let memory = match ChildMemoryLimit::apply(&child, memory_limit) {
+        Ok(memory) => memory,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            cleanup_jail_dir(&jail_dir);
+            return Err(err);
+        }
+    };
+
     let stream = match accept_with_timeout(&listener, options.limits.worker_timeout_ms) {
         Ok(s) => s,
         Err(err) => {
@@ -1073,23 +1118,25 @@ fn spawn_worker_process(
         };
     let fallback_pid = child.id();
 
-    let verified_pid = match verify_worker_handshake(&channel, fallback_pid, &options.limits) {
-        Ok(pid) => pid,
-        Err(err) => {
-            let mut active = ActiveWorker {
-                child,
-                channel,
-                jail_dir,
-                worker_pid: fallback_pid,
-                startup_micros: 0,
-            };
-            let _ = active.channel.send(&HostToContent::Shutdown);
-            drop(active.channel);
-            await_child_exit_or_kill(&mut active.child, Duration::from_millis(150));
-            cleanup_jail_dir(&active.jail_dir);
-            return Err(err);
-        }
-    };
+    let verified_pid =
+        match verify_worker_handshake(&channel, fallback_pid, &memory, &options.limits) {
+            Ok(pid) => pid,
+            Err(err) => {
+                let mut active = ActiveWorker {
+                    child,
+                    channel,
+                    jail_dir,
+                    worker_pid: fallback_pid,
+                    startup_micros: 0,
+                    memory,
+                };
+                let _ = active.channel.send(&HostToContent::Shutdown);
+                drop(active.channel);
+                await_child_exit_or_kill(&mut active.child, Duration::from_millis(150));
+                cleanup_jail_dir(&active.jail_dir);
+                return Err(err);
+            }
+        };
 
     Ok(ActiveWorker {
         child,
@@ -1097,16 +1144,23 @@ fn spawn_worker_process(
         jail_dir,
         worker_pid: verified_pid,
         startup_micros: start.elapsed().as_micros(),
+        memory,
     })
 }
 
 fn verify_worker_handshake(
     channel: &OsIpcChannel<HostToContent, ContentToHost>,
     fallback_pid: u32,
+    memory: &ChildMemoryLimit,
     limits: &ResourceLimits,
 ) -> Result<u32, LumenError> {
     channel.send(&HostToContent::PingSandbox)?;
-    match recv_with_timeout(channel, fallback_pid, limits.worker_timeout_ms)? {
+    match recv_with_timeout(
+        channel,
+        fallback_pid,
+        limits.worker_timeout_ms,
+        Some(memory),
+    )? {
         ContentToHost::SandboxStatus {
             pid,
             sandboxed,
@@ -1145,13 +1199,26 @@ fn verify_worker_handshake(
     }
 }
 
+/// Waits up to `timeout_ms` for the next message of the content process, waiting again
+/// each time it reports progress. With `memory`, a process that goes over its memory limit
+/// ends the wait with a `SANDBOX_MEMORY_BYTES` error, also when the limit is what ended it.
 fn recv_with_timeout(
     channel: &OsIpcChannel<HostToContent, ContentToHost>,
     worker_pid: u32,
     timeout_ms: u64,
+    memory: Option<&ChildMemoryLimit>,
 ) -> Result<ContentToHost, LumenError> {
     let mut deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut next_memory_check = Instant::now();
     loop {
+        if let Some(memory) = memory {
+            if Instant::now() >= next_memory_check {
+                if memory.limit_reached() {
+                    return Err(memory_limit_error(worker_pid, memory));
+                }
+                next_memory_check = Instant::now() + MEMORY_CHECK_INTERVAL;
+            }
+        }
         match channel.try_recv() {
             // The content process is still working: wait for it again.
             Ok(Some(ContentToHost::Busy)) => {
@@ -1171,9 +1238,33 @@ fn recv_with_timeout(
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
-            Err(err) => return Err(err),
+            // A process the system stopped at its limit closes the channel as it ends.
+            Err(err) => {
+                return Err(match memory {
+                    Some(memory) if memory.limit_reached() => {
+                        memory_limit_error(worker_pid, memory)
+                    }
+                    _ => err,
+                })
+            }
         }
     }
+}
+
+fn memory_limit_error(worker_pid: u32, memory: &ChildMemoryLimit) -> LumenError {
+    let peak = memory
+        .peak_bytes()
+        .map_or_else(|| "unknown".to_string(), |bytes| bytes.to_string());
+    record(
+        ErrorTier::High,
+        Subsystem::Limits,
+        LimitKind::SandboxMemoryBytes.as_str(),
+        format!(
+            "content process pid={worker_pid} went over its memory limit of {} bytes \
+             (peak {peak} bytes); the system stopped it",
+            memory.limit_bytes()
+        ),
+    )
 }
 
 fn await_child_exit_or_kill(child: &mut Child, timeout: Duration) {
