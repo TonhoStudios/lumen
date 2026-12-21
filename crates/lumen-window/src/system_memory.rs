@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
 //! How much memory the device gives this process, so the browsing profile can size the
-//! script heap to it (see `ResourceLimits::browsing_for_device`).
+//! script heap to it (see `ResourceLimits::browsing_for_device`), and how much this process
+//! has used at most, for memory budgets.
 //!
 //! Linux reads `/proc/meminfo` and the cgroup memory limit, whichever is smaller; Windows
 //! asks the system through the audited call in `win32.rs`. The answer is read once per
@@ -28,6 +29,45 @@ pub fn physical_memory_bytes() -> Option<u64> {
         }
         found
     })
+}
+
+/// The most physical memory this process has used so far (peak resident set / peak working
+/// set), in bytes, or `None` when the system does not report it.
+#[must_use]
+pub fn peak_memory_bytes() -> Option<u64> {
+    peak_query()
+}
+
+#[cfg(target_os = "windows")]
+fn peak_query() -> Option<u64> {
+    crate::win32::peak_working_set()
+}
+
+#[cfg(target_os = "linux")]
+fn peak_query() -> Option<u64> {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .as_deref()
+        .and_then(peak_resident_bytes)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+fn peak_query() -> Option<u64> {
+    None
+}
+
+/// `VmHWM` (peak resident set) of a `/proc/<pid>/status` listing, in bytes.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn peak_resident_bytes(status: &str) -> Option<u64> {
+    let line = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))?;
+    let mut parts = line.split_whitespace();
+    let amount: u64 = parts.next()?.parse().ok()?;
+    match parts.next() {
+        Some("kB") => amount.checked_mul(1024),
+        _ => None,
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -107,6 +147,28 @@ mod tests {
         assert_eq!(cgroup_limit_bytes("9223372036854771712\n"), None);
         assert_eq!(cgroup_limit_bytes("0"), None);
         assert_eq!(cgroup_limit_bytes(""), None);
+    }
+
+    #[test]
+    fn peak_resident_set_is_read_in_bytes() {
+        let status = "Name:\tlumen\nVmPeak:\t  900 kB\nVmHWM:\t   2048 kB\nVmRSS:\t 1024 kB\n";
+        assert_eq!(peak_resident_bytes(status), Some(2048 * 1024));
+        assert_eq!(peak_resident_bytes("VmRSS: 1 kB"), None);
+        assert_eq!(peak_resident_bytes("VmHWM: x kB"), None);
+        assert_eq!(peak_resident_bytes("VmHWM: 5 MB"), None);
+    }
+
+    #[test]
+    fn the_peak_memory_of_this_process_is_known_on_supported_systems() {
+        let before = peak_memory_bytes();
+        let block = vec![1u8; 32 * 1024 * 1024];
+        std::hint::black_box(&block);
+        let after = peak_memory_bytes();
+        if cfg!(any(target_os = "windows", target_os = "linux")) {
+            let (before, after) = (before.unwrap(), after.unwrap());
+            assert!(after >= before);
+            assert!(after >= 32 * 1024 * 1024, "{after}");
+        }
     }
 
     #[test]

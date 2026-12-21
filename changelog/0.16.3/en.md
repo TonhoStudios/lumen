@@ -1,5 +1,9 @@
 # 0.16.3
 
+## New features
+
+- `lumen-cli render --report-memory` prints the peak memory of the render. Automated tests now render fixed, heavy local pages and fail when their peak memory goes over a budget, so a change that makes Lumen keep memory it does not need is caught before release.
+
 ## Improvements
 
 - Pages use far less memory. Images are decoded only when they reach the viewport, at the size they are drawn at, and give their pixels back when they leave it; the compressed bytes are kept to decode them again. JavaScript syntax trees take about a third of the memory they did, and the bodies of async functions and generators are no longer stored twice. Fonts keep only the glyph outlines pages use. On The New York Times home page, decoded images went from about 155 MB to under 1 MB, syntax trees from about 270 MB to about 60 MB and fonts from about 21 MB to about 8 MB.

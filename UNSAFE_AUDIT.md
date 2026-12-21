@@ -1,5 +1,9 @@
 # `unsafe` Code Audit
 
+## Runtime 0.16.3: peak memory query
+
+`lumen-cli render --report-memory` and the memory budget tests read the peak memory of the process through `lumen_window::peak_memory_bytes`. On Linux `system_memory.rs` reads `VmHWM` from `/proc/self/status` with safe Rust. On Windows it calls the new function `peak_working_set` in `win32.rs`, which adds two FFI declarations from `kernel32` (`GetCurrentProcess` and `K32GetProcessMemoryInfo`), one `#[repr(C)]` struct (`PROCESS_MEMORY_COUNTERS`) and one `unsafe` block. `GetCurrentProcess` returns a pseudo handle that is valid for the whole process and needs no closing. The block passes a pointer to a live, writable stack `PROCESS_MEMORY_COUNTERS` whose `cb` field and size argument both hold its size; the call writes only inside it and keeps no pointer to it. A failed call returns `None`.
+
 ## Runtime 0.16.3: device memory query
 
 The browsing profile sizes the script heap to the device's memory (`ResourceLimits::browsing_for_device`). `lumen_window::physical_memory_bytes` reads it once per process. On Linux the new module `crates/lumen-window/src/system_memory.rs` reads `/proc/meminfo` and the cgroup memory limit with safe Rust and keeps `#![forbid(unsafe_code)]`. On Windows it calls the new function `total_physical_memory` in `win32.rs`, which adds one FFI declaration (`GlobalMemoryStatusEx` from `kernel32`), one `#[repr(C)]` struct (`MEMORYSTATUSEX`) and one `unsafe` block. The block passes a pointer to a live, writable stack `MEMORYSTATUSEX` whose `dw_length` holds its size, as the call requires; the call writes only inside it and keeps no pointer to it. A failed call returns `None`, and the profile falls back to its smallest heap.
@@ -62,13 +66,13 @@ Lumen isolates memory-unsafe system boundaries from all parsing, scripting, time
 
 ## 2. Win32 FFI Declarations (`crates/lumen-window/src/win32.rs`)
 
-All foreign symbols are linked directly from standard Windows system libraries (`user32`, `gdi32`, `kernel32`) using the `"system"` ABI and `#[repr(C)]` structs matching the Win32 ABI (`POINT`, `RECT`, `MSG`, `PAINTSTRUCT`, `CREATESTRUCTW`, `WNDCLASSEXW`, `BITMAPINFOHEADER`, `RGBQUAD`, `BITMAPINFO`, `MEMORYSTATUSEX`).
+All foreign symbols are linked directly from standard Windows system libraries (`user32`, `gdi32`, `kernel32`) using the `"system"` ABI and `#[repr(C)]` structs matching the Win32 ABI (`POINT`, `RECT`, `MSG`, `PAINTSTRUCT`, `CREATESTRUCTW`, `WNDCLASSEXW`, `BITMAPINFOHEADER`, `RGBQUAD`, `BITMAPINFO`, `MEMORYSTATUSEX`, `PROCESS_MEMORY_COUNTERS`).
 
 | System Library | Declared Foreign Functions |
 | :--- | :--- |
 | `user32` | `RegisterClassExW`, `CreateWindowExW`, `DestroyWindow`, `DefWindowProcW`, `PeekMessageW`, `TranslateMessage`, `DispatchMessageW`, `ShowWindow`, `SetWindowTextW`, `LoadCursorW`, `SetCursor`, `GetDC`, `ReleaseDC`, `BeginPaint`, `EndPaint`, `AdjustWindowRectEx`, `GetKeyState`, `GetCursorPos`, `ScreenToClient`, `GetClientRect`, `SetWindowLongPtrW`/`GetWindowLongPtrW` (`64-bit`), `SetWindowLongW`/`GetWindowLongW` (`32-bit`) |
 | `gdi32` | `StretchDIBits` |
-| `kernel32` | `GetModuleHandleW`, `GetLastError`, `GlobalMemoryStatusEx` |
+| `kernel32` | `GetModuleHandleW`, `GetLastError`, `GlobalMemoryStatusEx`, `GetCurrentProcess`, `K32GetProcessMemoryInfo` |
 
 ---
 
@@ -120,6 +124,7 @@ To avoid use-after-free, double-free, and `&mut` aliasing across Win32 message c
 | `set_window_user_data` / `get_window_user_data` | `SetWindowLongPtrW` / `GetWindowLongPtrW` (`64-bit`), `SetWindowLongW` / `GetWindowLongW` (`32-bit`) | Valid `hwnd` with `GWLP_USERDATA` slot storing pointer-sized `Win32State` address. |
 | `cursor_in_client_area` | `GetCursorPos`, `ScreenToClient`, `GetClientRect` | Valid stack-allocated `POINT` and `RECT` out-parameters and active `hwnd`. |
 | `total_physical_memory` | `GlobalMemoryStatusEx(&mut status)` | `status` is a live, writable stack `MEMORYSTATUSEX` whose `dw_length` is set to `size_of::<MEMORYSTATUSEX>()`; the call writes only inside it and keeps no pointer; a zero return or zero total yields `None`. |
+| `peak_working_set` | `K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size)` | `GetCurrentProcess` returns a pseudo handle valid for the whole process that needs no closing; `counters` is a live, writable stack `PROCESS_MEMORY_COUNTERS` whose `cb` and the `size` argument equal `size_of::<PROCESS_MEMORY_COUNTERS>()`; the call writes only inside it and keeps no pointer; a zero return yields `None`. |
 | `blit_bgra_to_hdc` | `StretchDIBits(...)` | `fb` dimensions are checked against `ResourceLimits` and `i32::try_from`; `bgra.len() == src_w * src_h * 4` is verified immediately before passing `bgra.as_ptr()` with negative `bi_height` top-down `BITMAPINFO`. |
 
 ---

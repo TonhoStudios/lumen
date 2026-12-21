@@ -37,6 +37,8 @@ enum CliCommand {
         height: u32,
         /// Virtual milliseconds of timers to run before capturing a URL (0: capture at load).
         settle_ms: u64,
+        /// Print the peak memory of the process after rendering.
+        report_memory: bool,
     },
     Open {
         input: String,
@@ -88,7 +90,12 @@ fn run(args: &[String]) -> Result<(), String> {
             width,
             height,
             settle_ms,
-        } => run_render(&input, &output, width, height, settle_ms),
+            report_memory,
+        } => run_render(&input, &output, width, height, settle_ms).map(|()| {
+            if report_memory {
+                report_peak_memory();
+            }
+        }),
         CliCommand::Open {
             input,
             width,
@@ -143,6 +150,7 @@ fn parse_render_args(args: &[String]) -> Result<CliCommand, String> {
     let mut width = 800u32;
     let mut height = 600u32;
     let mut settle_ms = 0u64;
+    let mut report_memory = false;
     let mut positional: Vec<String> = Vec::new();
     let mut idx = 0usize;
 
@@ -164,6 +172,9 @@ fn parse_render_args(args: &[String]) -> Result<CliCommand, String> {
             idx += 1;
         } else if let Some(val) = arg.strip_prefix("--height=") {
             height = parse_positive_u32(val, "--height")?;
+            idx += 1;
+        } else if arg == "--report-memory" {
+            report_memory = true;
             idx += 1;
         } else if arg == "--settle" {
             let val = args.get(idx + 1).ok_or("missing value for --settle")?;
@@ -187,7 +198,16 @@ fn parse_render_args(args: &[String]) -> Result<CliCommand, String> {
         width,
         height,
         settle_ms,
+        report_memory,
     })
+}
+
+/// Prints the peak memory of this process, for memory budgets (`--report-memory`).
+fn report_peak_memory() {
+    match lumen_window::peak_memory_bytes() {
+        Some(bytes) => println!("Peak memory: {bytes} bytes"),
+        None => println!("Peak memory: unknown"),
+    }
 }
 
 fn parse_open_args(args: &[String]) -> Result<CliCommand, String> {
@@ -985,7 +1005,7 @@ fn print_help() {
         "lumen-cli {VERSION} — Lumen rendering, window viewer & benchmark tool
 
 USAGE:
-  lumen-cli render <input.html|url> <output.png> [--width <W>] [--height <H>] [--settle <MS>]
+  lumen-cli render <input.html|url> <output.png> [--width <W>] [--height <H>] [--settle <MS>] [--report-memory]
   lumen-cli open <input.html|url> [--width <W>] [--height <H>]
   lumen-cli bench [--iterations <N>] [--width <W>] [--height <H>]
   lumen-cli wpt [--suite <dir>] [--output-json <path>] [--output-md <path>] [--strict]
@@ -1015,6 +1035,7 @@ mod tests {
                 width: 1024,
                 height: 600,
                 settle_ms: 0,
+                report_memory: false,
             }
         );
 

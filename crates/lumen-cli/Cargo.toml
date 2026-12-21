@@ -13,5 +13,8 @@ lumen-display = { path = "../lumen-display" }
 lumen-raster-cpu = { path = "../lumen-raster-cpu" }
 lumen-window = { path = "../lumen-window" }
 
+[dev-dependencies]
+lumen-compress = { path = "../lumen-compress" }
+
 [lints]
 workspace = true

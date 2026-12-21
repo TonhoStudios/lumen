@@ -62,6 +62,7 @@ name = "lumen-cli"
 version = "0.16.2"
 dependencies = [
  "lumen-alloc",
+ "lumen-compress",
  "lumen-display",
  "lumen-engine",
  "lumen-error",

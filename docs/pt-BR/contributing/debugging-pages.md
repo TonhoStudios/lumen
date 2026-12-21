@@ -11,7 +11,9 @@ cargo run --release -p lumen-cli -- render https://example.org/ out.png --width 
 ```
 
 `--settle` roda timers, transições e animações por essa quantidade de milissegundos virtuais
-antes de capturar o quadro final.
+antes de capturar o quadro final. `--report-memory` mostra o pico de memória da renderização
+como `Peak memory: N bytes` (o pico do working set no Windows, `VmHWM` no Linux), ou
+`Peak memory: unknown` onde o sistema não o informa.
 
 ## Variáveis
 

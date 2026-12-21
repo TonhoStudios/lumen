@@ -37,6 +37,7 @@ type UINT = u32;
 type DWORD = u32;
 type LONG = i32;
 type WORD = u16;
+type HANDLE = *mut c_void;
 type WNDPROC = Option<unsafe extern "system" fn(HWND, UINT, WPARAM, LPARAM) -> LRESULT>;
 
 const GWLP_USERDATA: i32 = -21;
@@ -327,6 +328,45 @@ extern "system" {
     fn GetModuleHandleW(lp_module_name: *const u16) -> HINSTANCE;
     fn GetLastError() -> DWORD;
     fn GlobalMemoryStatusEx(lp_buffer: *mut MEMORYSTATUSEX) -> BOOL;
+    fn GetCurrentProcess() -> HANDLE;
+    fn K32GetProcessMemoryInfo(
+        process: HANDLE,
+        counters: *mut PROCESS_MEMORY_COUNTERS,
+        cb: DWORD,
+    ) -> BOOL;
+}
+
+/// `PROCESS_MEMORY_COUNTERS` of the Win32 API.
+#[repr(C)]
+#[derive(Default)]
+struct PROCESS_MEMORY_COUNTERS {
+    cb: DWORD,
+    page_fault_count: DWORD,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+}
+
+/// Peak working set of this process, in bytes, as `K32GetProcessMemoryInfo` reports it.
+pub(crate) fn peak_working_set() -> Option<u64> {
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: DWORD::try_from(size_of::<PROCESS_MEMORY_COUNTERS>()).ok()?,
+        ..PROCESS_MEMORY_COUNTERS::default()
+    };
+    let size = counters.cb;
+    // SAFETY: `GetCurrentProcess` returns a pseudo handle that needs no closing and is valid
+    // for the whole process. `counters` is a live, writable `PROCESS_MEMORY_COUNTERS` whose
+    // `cb` and the `cb` argument hold its size; the call writes only inside it and keeps no
+    // pointer to it.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, size) };
+    (ok != 0)
+        .then(|| u64::try_from(counters.peak_working_set_size).ok())
+        .flatten()
 }
 
 /// Physical memory of the machine, in bytes, as `GlobalMemoryStatusEx` reports it.

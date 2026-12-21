@@ -1,5 +1,9 @@
 # 0.16.3
 
+## Novas funcionalidades
+
+- `lumen-cli render --report-memory` mostra o pico de memória da renderização. Testes automáticos agora renderizam páginas locais fixas e pesadas e falham quando o pico de memória passa de um orçamento, então uma mudança que faça o Lumen guardar memória de que não precisa é pega antes do lançamento.
+
 ## Melhorias
 
 - As páginas usam muito menos memória. As imagens só são decodificadas quando chegam à área visível, no tamanho em que são desenhadas, e devolvem os pixels quando saem dela; os bytes comprimidos ficam guardados para decodificar de novo. As árvores de sintaxe do JavaScript ocupam cerca de um terço da memória de antes, e os corpos de funções async e geradores não são mais guardados duas vezes. As fontes guardam só os contornos de glifos que as páginas usam. Na página inicial do The New York Times, as imagens decodificadas foram de cerca de 155 MB para menos de 1 MB, as árvores de sintaxe de cerca de 270 MB para cerca de 60 MB e as fontes de cerca de 21 MB para cerca de 8 MB.
