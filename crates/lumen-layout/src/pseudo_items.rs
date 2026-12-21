@@ -1,7 +1,7 @@
-//! `::before` and `::after` as flex items.
+//! `::before` and `::after` as flex and grid items.
 //!
-//! A flex container's generated content takes part in flex layout like its
-//! children: in-flow pseudo-elements become flex items placed before and after
+//! A flex or grid container's generated content takes part in its layout like
+//! its children: in-flow pseudo-elements become items placed before and after
 //! the children, and positioned ones leave the flow.
 
 use lumen_css::{AlignItems, ComputedStyle, PseudoElement};
@@ -16,14 +16,14 @@ use crate::tree::{
     LayoutReadCtx,
 };
 
-/// Where a pseudo-element of a flex container goes.
-pub(super) enum Placement {
+/// Where a pseudo-element of a flex or grid container goes.
+pub(crate) enum Placement {
     Item,
     OutOfFlow,
 }
 
 /// The pseudo-element `pseudo` of `owner`, when it generates a box.
-pub(super) fn placement(
+pub(crate) fn placement(
     ctx: &LayoutReadCtx<'_>,
     owner: NodeId,
     pseudo: PseudoElement,
@@ -38,7 +38,7 @@ pub(super) fn placement(
 
 /// The pseudo-element's style. Items are only created for pseudo-elements
 /// that have one, so the owner's style is an unreachable fallback.
-pub(super) fn style<'a>(
+pub(crate) fn style<'a>(
     ctx: &'a LayoutReadCtx<'_>,
     owner: NodeId,
     pseudo: PseudoElement,
@@ -48,7 +48,7 @@ pub(super) fn style<'a>(
 }
 
 /// Border-box intrinsic widths.
-pub(super) fn intrinsic(
+pub(crate) fn intrinsic(
     ctx: &LayoutReadCtx<'_>,
     owner: NodeId,
     pseudo: PseudoElement,
@@ -58,7 +58,7 @@ pub(super) fn intrinsic(
 }
 
 /// Border-box height when laid out at `border_w` in a container `content_w` wide.
-pub(super) fn height_at(
+pub(crate) fn height_at(
     ctx: &LayoutReadCtx<'_>,
     owner: NodeId,
     pseudo: PseudoElement,
@@ -79,7 +79,7 @@ pub(super) fn height_at(
 
 /// Border-box width in a column container: stretched unless aligned otherwise.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn column_width(
+pub(crate) fn column_width(
     ctx: &LayoutReadCtx<'_>,
     owner: NodeId,
     pseudo: PseudoElement,

@@ -10,7 +10,7 @@ use lumen_css::{
 };
 use lumen_dom::{NodeId, NodeKind};
 
-mod pseudo;
+use crate::pseudo_items as pseudo;
 
 use crate::block::{
     layout_anon_text_commit_at_position, layout_box_commit_at_position,

@@ -17,6 +17,7 @@ mod inline;
 mod markers;
 mod measured;
 mod paint;
+mod pseudo_items;
 mod pseudo_positioned;
 mod sticky;
 mod svg;

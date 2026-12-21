@@ -4,13 +4,15 @@
 //! resource limit enforcement.
 
 use lumen_css::{
-    AlignItems, ComputedStyle, Dimension, Edges, GridTrack, GridTrackSize, JustifyContent, Overflow,
+    AlignItems, ComputedStyle, Dimension, Edges, GridTrack, GridTrackSize, JustifyContent,
+    Overflow, PseudoElement,
 };
 use lumen_dom::{NodeId, NodeKind};
 
 use crate::block::{
     layout_anon_text_commit_at_position, layout_box_commit_at_position,
-    measure_node_border_height_at_border_width, measure_node_intrinsic_widths,
+    layout_pseudo_box_commit_at_position, measure_node_border_height_at_border_width,
+    measure_node_intrinsic_widths,
 };
 use crate::distribution::distribute;
 use crate::grid_placement;
@@ -18,6 +20,7 @@ use crate::grid_tracks::{self, length_of, Request};
 use crate::inline::{
     measure_inline_run_height, measure_inline_run_intrinsic_widths, IntrinsicWidths,
 };
+use crate::pseudo_items as pseudo;
 use crate::tree::{
     build_box_geometry, clamp_border_size, clamp_content_size, dimension_to_content,
     effective_gaps, img_has_definite_height, img_has_definite_width, is_checkbox_input,
@@ -34,7 +37,23 @@ type PlacedSource = (GridItemSource, usize, usize, usize, usize);
 enum GridItemSource {
     Element(NodeId),
     AnonText(NodeId),
+    /// A `::before` / `::after` of the container.
+    Pseudo(NodeId, PseudoElement),
 }
+
+impl GridItemSource {
+    /// The item's own style; anonymous text has none.
+    fn style<'a>(self, ctx: &'a LayoutReadCtx<'_>) -> Option<&'a ComputedStyle> {
+        match self {
+            Self::Element(id) => Some(ctx.style_of(id)),
+            Self::Pseudo(owner, which) => Some(pseudo::style(ctx, owner, which)),
+            Self::AnonText(_) => None,
+        }
+    }
+}
+
+/// A box that leaves the grid's flow: a child, or a pseudo-element of the container.
+type OutOfFlow = (NodeId, Option<PseudoElement>);
 
 #[derive(Debug, Clone)]
 struct PlacedGridItem {
@@ -57,6 +76,37 @@ struct PlacedGridItem {
     height_is_auto: bool,
 }
 
+impl PlacedGridItem {
+    /// An item with no box of its own, which takes no room.
+    fn empty(
+        source: GridItemSource,
+        row: usize,
+        col: usize,
+        row_span: usize,
+        col_span: usize,
+    ) -> Self {
+        Self {
+            source,
+            row,
+            col,
+            row_span,
+            col_span,
+            mt: 0.0,
+            mr: 0.0,
+            mb: 0.0,
+            ml: 0.0,
+            mt_auto: false,
+            mr_auto: false,
+            mb_auto: false,
+            ml_auto: false,
+            v_pb: 0.0,
+            border_w: 0.0,
+            border_h: 0.0,
+            height_is_auto: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct GridPlacement {
     source: GridItemSource,
@@ -73,7 +123,7 @@ struct GridPlacement {
 struct GridSolution {
     resolved_content_h: f32,
     placements: Vec<GridPlacement>,
-    out_of_flow: Vec<NodeId>,
+    out_of_flow: Vec<OutOfFlow>,
 }
 
 /// Measures `(min_content, max_content)` border-box widths of a `Display::Grid` container.
@@ -237,6 +287,20 @@ pub(crate) fn layout_grid_container(
                 budget,
                 None,
             ),
+            GridItemSource::Pseudo(owner, which) => layout_pseudo_box_commit_at_position(
+                ctx,
+                owner,
+                which,
+                placement.border_x,
+                placement.border_y,
+                placement.area_w,
+                Some(placement.border_w),
+                Some(placement.border_h),
+                placement.margins,
+                tree,
+                queues,
+                budget,
+            ),
             GridItemSource::AnonText(text_id) => layout_anon_text_commit_at_position(
                 ctx,
                 text_id,
@@ -256,11 +320,14 @@ pub(crate) fn layout_grid_container(
         }
     }
 
-    for oof_id in solution.out_of_flow {
-        let oof_style = ctx.style_of(oof_id);
+    for (oof_id, oof_pseudo) in solution.out_of_flow {
+        let oof_style = match oof_pseudo {
+            Some(which) => pseudo::style(ctx, oof_id, which),
+            None => ctx.style_of(oof_id),
+        };
         let entry = DeferredPositioned {
             node_id: oof_id,
-            pseudo: None,
+            pseudo: oof_pseudo,
             static_x: content_x,
             static_y: content_y,
         };
@@ -318,9 +385,19 @@ fn collect_grid_sources(
     ctx: &LayoutReadCtx<'_>,
     node_id: NodeId,
     budget: &mut BudgetTracker,
-) -> (Vec<GridItemSource>, Vec<NodeId>) {
+) -> (Vec<GridItemSource>, Vec<OutOfFlow>) {
     let mut sources = Vec::new();
     let mut out_of_flow = Vec::new();
+    let add_pseudo = |sources: &mut Vec<GridItemSource>,
+                      out_of_flow: &mut Vec<OutOfFlow>,
+                      which: PseudoElement| {
+        match pseudo::placement(ctx, node_id, which) {
+            Some(pseudo::Placement::Item) => sources.push(GridItemSource::Pseudo(node_id, which)),
+            Some(pseudo::Placement::OutOfFlow) => out_of_flow.push((node_id, Some(which))),
+            None => {}
+        }
+    };
+    add_pseudo(&mut sources, &mut out_of_flow, PseudoElement::Before);
     for child_id in ctx.children(node_id) {
         if !budget.try_step() {
             break;
@@ -339,7 +416,7 @@ fn collect_grid_sources(
             }
             NodeKind::Element(_) => {
                 if is_out_of_flow(ctx.style_of(child_id)) {
-                    out_of_flow.push(child_id);
+                    out_of_flow.push((child_id, None));
                 } else {
                     sources.push(GridItemSource::Element(child_id));
                 }
@@ -347,11 +424,9 @@ fn collect_grid_sources(
             NodeKind::Document | NodeKind::Comment(_) => {}
         }
     }
+    add_pseudo(&mut sources, &mut out_of_flow, PseudoElement::After);
     // Items of the same order stay in the order of the document.
-    sources.sort_by_key(|source| match source {
-        GridItemSource::Element(id) => ctx.style_of(*id).order,
-        GridItemSource::AnonText(_) => 0,
-    });
+    sources.sort_by_key(|source| source.style(ctx).map_or(0, |style| style.order));
     (sources, out_of_flow)
 }
 
@@ -362,13 +437,8 @@ fn place_items_on_grid(
     columns: usize,
     budget: &mut BudgetTracker,
 ) -> (Vec<PlacedSource>, usize) {
-    let items: Vec<Option<&ComputedStyle>> = sources
-        .iter()
-        .map(|source| match source {
-            GridItemSource::Element(id) => Some(ctx.style_of(*id)),
-            GridItemSource::AnonText(_) => None,
-        })
-        .collect();
+    let items: Vec<Option<&ComputedStyle>> =
+        sources.iter().map(|source| source.style(ctx)).collect();
     let placed = grid_placement::place(style, &items, columns, budget);
     let sources = sources
         .iter()
@@ -486,10 +556,7 @@ fn column_requests(
 /// The width, with margins, an item has at least in an `auto` column when that is not the width
 /// of its content: it scrolls or has a `min-width`.
 fn automatic_width(ctx: &LayoutReadCtx<'_>, source: GridItemSource) -> Option<f32> {
-    let GridItemSource::Element(id) = source else {
-        return None;
-    };
-    let style = ctx.style_of(id);
+    let style = source.style(ctx)?;
     if resolve_dimension(style.width, None).is_some() {
         return None;
     }
@@ -513,11 +580,19 @@ fn measure_grid_item_intrinsic(
 ) -> IntrinsicWidths {
     match src {
         GridItemSource::AnonText(id) => measure_inline_run_intrinsic_widths(ctx, &[id], budget),
-        GridItemSource::Element(id) => {
-            let st = ctx.style_of(id);
+        GridItemSource::Element(_) | GridItemSource::Pseudo(..) => {
+            let Some(st) = src.style(ctx) else {
+                return IntrinsicWidths::default();
+            };
             let ml = resolve_dimension(st.margin.left, None).unwrap_or(0.0);
             let mr = resolve_dimension(st.margin.right, None).unwrap_or(0.0);
-            let mut intr = measure_node_intrinsic_widths(ctx, id, budget);
+            let mut intr = match src {
+                GridItemSource::Pseudo(owner, which) => {
+                    pseudo::intrinsic(ctx, owner, which, budget)
+                }
+                GridItemSource::Element(id) => measure_node_intrinsic_widths(ctx, id, budget),
+                GridItemSource::AnonText(_) => IntrinsicWidths::default(),
+            };
             intr.min_content = (intr.min_content + ml + mr).max(0.0);
             intr.max_content = (intr.max_content + ml + mr).max(0.0);
             intr
@@ -697,13 +772,10 @@ fn solve_grid_layout(
             item.mr = h_free;
         }
 
-        let (align, justify) = match item.source {
-            GridItemSource::Element(id) => {
-                let own = ctx.style_of(id);
-                (own.align_self, own.justify_self)
-            }
-            GridItemSource::AnonText(_) => (None, None),
-        };
+        let (align, justify) = item
+            .source
+            .style(ctx)
+            .map_or((None, None), |own| (own.align_self, own.justify_self));
         let align = align.unwrap_or(style.align_items);
         let justify_dx = if item.ml_auto || item.mr_auto {
             0.0
@@ -719,19 +791,16 @@ fn solve_grid_layout(
         let final_border_h =
             if !has_v_auto_margin && align == AlignItems::Stretch && item.height_is_auto {
                 let stretched = (cell_h - item.mt - item.mb).max(item.v_pb);
-                match item.source {
-                    GridItemSource::AnonText(_) => stretched,
-                    GridItemSource::Element(id) => {
-                        let st = ctx.style_of(id);
-                        clamp_border_size(
-                            stretched,
-                            st.min_height,
-                            st.max_height,
-                            Some(cell_h),
-                            item.v_pb,
-                            st.box_sizing,
-                        )
-                    }
+                match item.source.style(ctx) {
+                    None => stretched,
+                    Some(st) => clamp_border_size(
+                        stretched,
+                        st.min_height,
+                        st.max_height,
+                        Some(cell_h),
+                        item.v_pb,
+                        st.box_sizing,
+                    ),
                 }
             } else {
                 item.border_h
@@ -812,8 +881,14 @@ fn measure_placed_grid_item(
                 height_is_auto: true,
             }
         }
-        GridItemSource::Element(id) => {
-            let st = ctx.style_of(id);
+        GridItemSource::Element(_) | GridItemSource::Pseudo(..) => {
+            let Some(st) = source.style(ctx) else {
+                return PlacedGridItem::empty(source, row, col, row_span, col_span);
+            };
+            let element = match source {
+                GridItemSource::Element(id) => Some(id),
+                _ => None,
+            };
             let padding = resolve_padding(st, Some(cell_w));
             let border = resolve_border_widths(st);
             let h_pb = padding.left + padding.right + border.left + border.right;
@@ -829,7 +904,9 @@ fn measure_placed_grid_item(
             let mb = resolve_dimension(st.margin.bottom, Some(cell_w)).unwrap_or(0.0);
             let ml = resolve_dimension(st.margin.left, Some(cell_w)).unwrap_or(0.0);
 
-            let (border_w, border_h, height_is_auto) = if is_img_tag(ctx.doc, id) {
+            let (border_w, border_h, height_is_auto) = if let Some(id) =
+                element.filter(|&id| is_img_tag(ctx.doc, id))
+            {
                 let (cw, ch) =
                     resolve_img_content_size(ctx, id, st, Some(cell_w), containing_h, h_pb, v_pb);
                 let bw = cw + h_pb;
@@ -837,7 +914,7 @@ fn measure_placed_grid_item(
                 let h_auto = !img_has_definite_height(ctx.doc, id, st, containing_h);
                 let _ = img_has_definite_width(ctx.doc, id, st, Some(cell_w));
                 (bw, bh, h_auto)
-            } else if is_form_control_tag(ctx.doc, id) {
+            } else if let Some(id) = element.filter(|&id| is_form_control_tag(ctx.doc, id)) {
                 let (cw, ch) = resolve_form_control_content_size(
                     ctx,
                     id,
@@ -867,7 +944,14 @@ fn measure_placed_grid_item(
                     || mr_auto
                     || st.justify_self.unwrap_or(container.justify_items) != AlignItems::Stretch
                 {
-                    let intr = measure_node_intrinsic_widths(ctx, id, budget);
+                    let intr = match source {
+                        GridItemSource::Pseudo(owner, which) => {
+                            pseudo::intrinsic(ctx, owner, which, budget)
+                        }
+                        _ => element.map_or_else(IntrinsicWidths::default, |id| {
+                            measure_node_intrinsic_widths(ctx, id, budget)
+                        }),
+                    };
                     let avail = (cell_w - ml - mr).max(h_pb);
                     let shrink = intr.max_content.min(avail).max(intr.min_content);
                     clamp_border_size(
@@ -889,14 +973,20 @@ fn measure_placed_grid_item(
                         st.box_sizing,
                     )
                 };
-                let bh = measure_node_border_height_at_border_width(
-                    ctx,
-                    id,
-                    bw,
-                    Some(cell_w),
-                    containing_h,
-                    budget,
-                );
+                let bh = match (source, element) {
+                    (GridItemSource::Pseudo(owner, which), _) => {
+                        pseudo::height_at(ctx, owner, which, bw, cell_w, budget)
+                    }
+                    (_, Some(id)) => measure_node_border_height_at_border_width(
+                        ctx,
+                        id,
+                        bw,
+                        Some(cell_w),
+                        containing_h,
+                        budget,
+                    ),
+                    _ => v_pb,
+                };
                 // `align-self: normal` places a box with an aspect ratio at the
                 // start instead of stretching it, so the ratio keeps its height.
                 let h_auto = resolve_dimension(st.height, containing_h).is_none()
