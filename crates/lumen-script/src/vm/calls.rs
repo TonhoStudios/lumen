@@ -1275,7 +1275,9 @@ impl ScriptContext {
         drop(captured);
         callee_scopes.push(Scope::reuse_or_new(self.spare_frames.pop(), frame));
         let caller_scopes = std::mem::replace(&mut self.scopes, callee_scopes);
+        self.parked_scopes.push(caller_scopes);
         let result = self.exec_stmt_list(doc, &node.body, fuel, next_depth, event_state, true);
+        let caller_scopes = self.parked_scopes.pop().unwrap_or_default();
         let mut used = std::mem::replace(&mut self.scopes, caller_scopes);
         // A frame no closure captured can hold the next call's bindings.
         used.truncate(frame_at + 1);

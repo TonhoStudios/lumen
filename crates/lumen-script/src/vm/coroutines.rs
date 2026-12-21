@@ -617,6 +617,7 @@ impl ScriptContext {
         event: Option<&mut EventRuntimeState>,
     ) -> Result<Outcome, LumenError> {
         let caller_scopes = self.scopes.split_off(1);
+        self.parked_scopes.push(caller_scopes);
         self.scopes.append(&mut coroutine.scopes);
         let caller_super = std::mem::replace(&mut self.active_super_class, coroutine.super_class);
         let active = self.active_origins.len();
@@ -634,6 +635,7 @@ impl ScriptContext {
         self.active_origins.truncate(active);
         self.active_super_class = caller_super;
         coroutine.scopes = self.scopes.split_off(1);
+        let caller_scopes = self.parked_scopes.pop().unwrap_or_default();
         self.scopes.extend(caller_scopes);
         result
     }

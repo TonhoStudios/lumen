@@ -101,6 +101,74 @@ fn long_running_pages_stay_inside_the_script_heap() {
     );
 }
 
+fn small_heap() -> ResourceLimits {
+    ResourceLimits {
+        max_script_heap_bytes: 4 * 1024 * 1024,
+        ..ResourceLimits::browsing()
+    }
+}
+
+#[test]
+fn one_task_that_drops_what_it_allocates_does_not_run_out_of_heap() {
+    let limits = small_heap();
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    // About 24 MB of garbage in a single task, six times the 4 MiB heap.
+    let value = ctx
+        .eval_script(
+            &mut doc,
+            "var big = 'x'.repeat(1000); var kept = 0; \
+             (function () { for (var i = 0; i < 12000; i++) { \
+                 var o = { text: big + i, list: [i, big + i] }; kept += o.list[0] > -1 ? 1 : 0; } })(); \
+             String(kept)",
+        )
+        .unwrap();
+    assert_eq!(value, ScriptValue::String("12000".into()));
+    assert!(ctx.heap_pressure_measurements() >= 1);
+    assert!(ctx.heap_bytes_used() <= limits.max_script_heap_bytes);
+}
+
+#[test]
+fn one_task_that_keeps_what_it_allocates_still_hits_the_heap_limit() {
+    let limits = small_heap();
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    let err = ctx
+        .eval_script(
+            &mut doc,
+            "var big = 'x'.repeat(1000); var keep = []; \
+             for (var i = 0; i < 20000; i++) { keep.push({ text: big + i }); }",
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "SCRIPT_HEAP_BYTES", "{err:?}");
+    // A full heap is measured again only after it grew, not on every statement.
+    assert!(
+        ctx.heap_pressure_measurements() < 16,
+        "{}",
+        ctx.heap_pressure_measurements()
+    );
+}
+
+#[test]
+fn measuring_during_a_call_still_counts_what_its_callers_hold() {
+    // Most of the heap grows inside `helper`, so the measurements run there, while the
+    // array that really fills the heap lives in the scope of `outer`, its caller.
+    let limits = small_heap();
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    let err = ctx
+        .eval_script(
+            &mut doc,
+            "var big = 'x'.repeat(1000); var huge = 'y'.repeat(20000); \
+             function helper(i) { var scratch = { s: huge + i }; return scratch.s.length; } \
+             function outer() { var mine = []; \
+                 for (var i = 0; i < 20000; i++) { mine.push({ text: big + i }); helper(i); } } \
+             outer();",
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "SCRIPT_HEAP_BYTES", "{err:?}");
+}
+
 #[test]
 fn collections_wait_until_no_script_is_running() {
     let limits = ResourceLimits::browsing();

@@ -44,6 +44,9 @@ const ENV_SANDBOX_IPC_ADDR: &str = "LUMEN_SANDBOX_IPC_ADDR";
 /// Which [`ResourceLimits`] profile the content process uses: `strict`, `browsing`, or the
 /// default profile when unset.
 const ENV_SANDBOX_PROFILE: &str = "LUMEN_SANDBOX_PROFILE";
+/// Script heap, in MiB, of the browsing profile the content process rebuilds: the host sizes
+/// it to the device's memory.
+const ENV_SANDBOX_SCRIPT_HEAP_MIB: &str = "LUMEN_SANDBOX_SCRIPT_HEAP_MIB";
 
 static JAIL_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -215,6 +218,30 @@ pub fn enforce_sandbox_gpu_window_access(op: &str) -> Result<(), LumenError> {
     Ok(())
 }
 
+/// The browsing profile the host asked for: its script heap comes from
+/// [`ENV_SANDBOX_SCRIPT_HEAP_MIB`], rounded into the profile's range, or is the smallest one.
+fn browsing_limits_from_env() -> ResourceLimits {
+    let heap_mib = env::var(ENV_SANDBOX_SCRIPT_HEAP_MIB)
+        .ok()
+        .and_then(|text| text.trim().parse::<usize>().ok());
+    heap_mib.map_or_else(ResourceLimits::browsing, |mib| {
+        ResourceLimits::browsing_with_script_heap(mib.saturating_mul(1024 * 1024))
+    })
+}
+
+/// The profile environment of a content process running under `limits`: the name of the
+/// profile and, for browsing, its script heap in MiB. Custom limits cannot travel through
+/// the environment; the content process then uses the default profile.
+fn sandbox_profile_env(limits: &ResourceLimits) -> Option<(&'static str, Option<usize>)> {
+    if *limits == ResourceLimits::strict_for_tests() {
+        Some(("strict", None))
+    } else {
+        limits
+            .browsing_script_heap()
+            .map(|heap| ("browsing", Some(heap / (1024 * 1024))))
+    }
+}
+
 /// Entrypoint check invoked at startup by binaries/test runners: when `LUMEN_SANDBOX_WORKER` equals
 /// `"content"`, enters the sandbox loop over the inherited or loopback OS IPC stream and exits the
 /// child process cleanly once finished. Returns `false` in normal host processes.
@@ -228,7 +255,7 @@ pub fn maybe_run_sandbox_worker_from_env() -> bool {
         .and_then(OsStr::to_str)
     {
         Some("strict") => ResourceLimits::strict_for_tests(),
-        Some("browsing") => ResourceLimits::browsing(),
+        Some("browsing") => browsing_limits_from_env(),
         _ => ResourceLimits::default(),
     };
     let ipc_addr = env::var(ENV_SANDBOX_IPC_ADDR).ok();
@@ -236,6 +263,7 @@ pub fn maybe_run_sandbox_worker_from_env() -> bool {
     env::remove_var(ENV_SANDBOX_WORKER);
     env::remove_var(ENV_SANDBOX_IPC_ADDR);
     env::remove_var(ENV_SANDBOX_PROFILE);
+    env::remove_var(ENV_SANDBOX_SCRIPT_HEAP_MIB);
 
     if let Some(addr) = ipc_addr {
         if let Ok(stream) = TcpStream::connect(&addr) {
@@ -993,12 +1021,11 @@ fn spawn_worker_process(
     }
     cmd.env(ENV_SANDBOX_WORKER, "content")
         .env(ENV_SANDBOX_IPC_ADDR, local_addr.to_string());
-    // Custom limits cannot travel through the environment; the content process then uses the
-    // default profile, as before.
-    if options.limits == ResourceLimits::strict_for_tests() {
-        cmd.env(ENV_SANDBOX_PROFILE, "strict");
-    } else if options.limits == ResourceLimits::browsing() {
-        cmd.env(ENV_SANDBOX_PROFILE, "browsing");
+    if let Some((profile, heap_mib)) = sandbox_profile_env(&options.limits) {
+        cmd.env(ENV_SANDBOX_PROFILE, profile);
+        if let Some(mib) = heap_mib {
+            cmd.env(ENV_SANDBOX_SCRIPT_HEAP_MIB, mib.to_string());
+        }
     }
 
     if let Some(test_name) = test_filter {
@@ -1258,4 +1285,36 @@ fn cleanup_jail_dir(dir: &Path) {
         }
     }
     let _ = fs::remove_dir_all(dir);
+}
+
+#[cfg(test)]
+mod profile_env_tests {
+    use super::*;
+
+    #[test]
+    fn device_sized_browsing_profiles_travel_with_their_heap() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let big = ResourceLimits::browsing_for_device(Some(16 * GIB));
+        let (profile, heap_mib) = sandbox_profile_env(&big).expect("a browsing profile");
+        assert_eq!(profile, "browsing");
+        let heap_mib = heap_mib.expect("the heap travels with the profile");
+        // What the content process rebuilds from the environment is what the host uses.
+        assert_eq!(
+            ResourceLimits::browsing_with_script_heap(heap_mib * 1024 * 1024),
+            big
+        );
+        assert_eq!(
+            sandbox_profile_env(&ResourceLimits::browsing()),
+            Some(("browsing", Some(128)))
+        );
+        assert_eq!(
+            sandbox_profile_env(&ResourceLimits::strict_for_tests()),
+            Some(("strict", None))
+        );
+        let custom = ResourceLimits {
+            max_dom_nodes: 3,
+            ..ResourceLimits::browsing()
+        };
+        assert_eq!(sandbox_profile_env(&custom), None);
+    }
 }

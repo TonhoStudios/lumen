@@ -32,9 +32,10 @@ pub fn initialize() {
 }
 
 /// The limits a view loads pages under: the browsing profile, sized for real web pages and
-/// bounding scripts by time. The content process uses the same profile.
+/// bounding scripts by time, with a script heap sized to the device's memory. The content
+/// process uses the same profile.
 fn limits() -> ResourceLimits {
-    ResourceLimits::browsing()
+    ResourceLimits::browsing_for_device(lumen_window::physical_memory_bytes())
 }
 
 fn error(code: &'static str, message: &'static str) -> LumenError {

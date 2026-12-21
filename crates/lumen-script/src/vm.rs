@@ -817,11 +817,14 @@ pub struct ScriptContext {
     heap_bytes_used: usize,
     /// Bytes handed back by lexical environments that nothing references any more.
     heap_released: HeapReleaseSink,
-    step_budget: step_budget::AdaptiveStepTracker,
     /// The sampling profiler `LUMEN_JS_PROFILE` turns on.
     profiler: Option<Box<profiler::Profiler>>,
     /// Emptied scope stacks kept for the next function call, so calls do not allocate one.
     spare_scope_stacks: Vec<Vec<Scope>>,
+    /// Scope stacks of callers waiting for the call they made to return. They stay on the
+    /// context, not on the native stack, so a heap measurement in the middle of a task
+    /// still reaches the callers' bindings.
+    parked_scopes: Vec<Vec<Scope>>,
     /// Emptied argument lists kept for the next call's arguments.
     spare_arg_lists: Vec<Vec<ScriptValue>>,
     /// Emptied frame environments no closure kept, for the next calls' frames.
@@ -1029,11 +1032,6 @@ mod timers;
 mod urls;
 pub use gc::GcStats;
 pub use image_events::ImageOutcome;
-mod step_budget;
-pub use step_budget::{
-    AdaptiveStepPolicy, AdaptiveStepStats, ResourceSample, SimulatedResourceReadings,
-    StepBudgetExtension, StepBudgetGrantReason, StepBudgetStopReason,
-};
 mod coroutines;
 mod image_events;
 mod import_map;

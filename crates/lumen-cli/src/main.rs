@@ -411,7 +411,7 @@ fn run_render(
     let options = RenderOptions {
         width,
         height,
-        limits: ResourceLimits::browsing(),
+        limits: device_browsing_limits(),
     };
     let rendered = if settle_ms > 0 && looks_like_url(input) {
         render_settled(input, options, settle_ms)?
@@ -480,8 +480,14 @@ fn run_render(
     Ok(())
 }
 
+/// The browsing profile sized to this machine's memory. Benchmarks keep the fixed profile so
+/// their numbers compare across machines.
+fn device_browsing_limits() -> ResourceLimits {
+    ResourceLimits::browsing_for_device(lumen_window::physical_memory_bytes())
+}
+
 fn run_open(input: &str, width: u32, height: u32) -> Result<(), String> {
-    let limits = ResourceLimits::browsing();
+    let limits = device_browsing_limits();
     let options = RenderOptions {
         width,
         height,
@@ -682,7 +688,7 @@ fn run_worker() -> Result<(), String> {
     lumen_engine::run_content_worker_over_streams(
         stdin.lock(),
         stdout.lock(),
-        ResourceLimits::browsing(),
+        device_browsing_limits(),
     )
     .map_err(|err| format!("sandbox worker failed: {err}"))
 }

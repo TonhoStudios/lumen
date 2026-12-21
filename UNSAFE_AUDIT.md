@@ -1,5 +1,9 @@
 # `unsafe` Code Audit
 
+## Runtime 0.16.3: device memory query
+
+The browsing profile sizes the script heap to the device's memory (`ResourceLimits::browsing_for_device`). `lumen_window::physical_memory_bytes` reads it once per process. On Linux the new module `crates/lumen-window/src/system_memory.rs` reads `/proc/meminfo` and the cgroup memory limit with safe Rust and keeps `#![forbid(unsafe_code)]`. On Windows it calls the new function `total_physical_memory` in `win32.rs`, which adds one FFI declaration (`GlobalMemoryStatusEx` from `kernel32`), one `#[repr(C)]` struct (`MEMORYSTATUSEX`) and one `unsafe` block. The block passes a pointer to a live, writable stack `MEMORYSTATUSEX` whose `dw_length` holds its size, as the call requires; the call writes only inside it and keeps no pointer to it. A failed call returns `None`, and the profile falls back to its smallest heap.
+
 ## Runtime 0.16.2: process allocator boundary
 
 `crates/lumen-alloc` registers mimalloc as the global allocator of the executables `LumenRuntime`, `LumenContent` and `lumen-cli`. The crate itself contains no `unsafe` code: it keeps the workspace `unsafe_code = "forbid"` lint and only declares `#[global_allocator] static GLOBAL: mimalloc::MiMalloc`. The `unsafe` `GlobalAlloc` implementation and the FFI calls live in the external crates `mimalloc` (`0.1.52`) and `libmimalloc-sys` (`0.1.49`), which compile and link the vendored mimalloc C library (`2.3.2`, Microsoft). Library crates never depend on `lumen-alloc`, so embedders keep their own allocator; CI checks that only the three executables link it. See [`DEPENDENCIES.md`](DEPENDENCIES.md) for versions, authors and licenses.
@@ -50,6 +54,7 @@ Lumen isolates memory-unsafe system boundaries from all parsing, scripting, time
 | `crates/lumen-window/src/lib.rs` | `#![deny(unsafe_code)]` | `0` | Public traits/types (`KeyCode`, `WindowEvent` including `TextInput` and `FocusChanged`), `NativeWindow` dispatch, framebuffer validation |
 | `crates/lumen-window/src/headless.rs` | `#![forbid(unsafe_code)]` | `0` | In-memory headless window backend for tests |
 | `crates/lumen-window/src/x11_proto.rs` | `#![forbid(unsafe_code)]` | `0` | Pure-Rust X11 wire-protocol parser, encoder, and event decoder (including `FocusIn`/`FocusOut` and keyboard/printable character translation) |
+| `crates/lumen-window/src/system_memory.rs` | `#![forbid(unsafe_code)]` | `0` | Device memory size for the browsing profile: `/proc/meminfo` and cgroup limits on Linux, the audited `win32.rs` query on Windows |
 | `crates/lumen-window/src/x11.rs` | `#![forbid(unsafe_code)]` | `0` | Linux X11 client directly over `std::os::unix::net::UnixStream` |
 | `crates/lumen-window/src/win32.rs` | `#![allow(unsafe_code)]` (`#[cfg(target_os = "windows")]`) | Audited below | Windows Win32 `HWND` windowing and GDI `StretchDIBits` blitting; M4 `WM_SETFOCUS`/`WM_KILLFOCUS`/`WM_CHAR` and `VK_TAB`/`VK_RETURN`/`VK_SPACE` handlers are 100% safe Rust (`0` new `unsafe` blocks or FFI imports) |
 
@@ -57,13 +62,13 @@ Lumen isolates memory-unsafe system boundaries from all parsing, scripting, time
 
 ## 2. Win32 FFI Declarations (`crates/lumen-window/src/win32.rs`)
 
-All foreign symbols are linked directly from standard Windows system libraries (`user32`, `gdi32`, `kernel32`) using the `"system"` ABI and `#[repr(C)]` structs matching the Win32 ABI (`POINT`, `RECT`, `MSG`, `PAINTSTRUCT`, `CREATESTRUCTW`, `WNDCLASSEXW`, `BITMAPINFOHEADER`, `RGBQUAD`, `BITMAPINFO`).
+All foreign symbols are linked directly from standard Windows system libraries (`user32`, `gdi32`, `kernel32`) using the `"system"` ABI and `#[repr(C)]` structs matching the Win32 ABI (`POINT`, `RECT`, `MSG`, `PAINTSTRUCT`, `CREATESTRUCTW`, `WNDCLASSEXW`, `BITMAPINFOHEADER`, `RGBQUAD`, `BITMAPINFO`, `MEMORYSTATUSEX`).
 
 | System Library | Declared Foreign Functions |
 | :--- | :--- |
 | `user32` | `RegisterClassExW`, `CreateWindowExW`, `DestroyWindow`, `DefWindowProcW`, `PeekMessageW`, `TranslateMessage`, `DispatchMessageW`, `ShowWindow`, `SetWindowTextW`, `LoadCursorW`, `SetCursor`, `GetDC`, `ReleaseDC`, `BeginPaint`, `EndPaint`, `AdjustWindowRectEx`, `GetKeyState`, `GetCursorPos`, `ScreenToClient`, `GetClientRect`, `SetWindowLongPtrW`/`GetWindowLongPtrW` (`64-bit`), `SetWindowLongW`/`GetWindowLongW` (`32-bit`) |
 | `gdi32` | `StretchDIBits` |
-| `kernel32` | `GetModuleHandleW`, `GetLastError` |
+| `kernel32` | `GetModuleHandleW`, `GetLastError`, `GlobalMemoryStatusEx` |
 
 ---
 
@@ -114,6 +119,7 @@ To avoid use-after-free, double-free, and `&mut` aliasing across Win32 message c
 | `with_hwnd_state` | `&*ptr` from `GetWindowLongPtrW`/`GetWindowLongW` | Zero check guards null/uninitialized user data; `GWLP_USERDATA` is written only in `WM_NCCREATE` and cleared in `WM_NCDESTROY` before `Drop` frees the box; reference never escapes closure `f`. |
 | `set_window_user_data` / `get_window_user_data` | `SetWindowLongPtrW` / `GetWindowLongPtrW` (`64-bit`), `SetWindowLongW` / `GetWindowLongW` (`32-bit`) | Valid `hwnd` with `GWLP_USERDATA` slot storing pointer-sized `Win32State` address. |
 | `cursor_in_client_area` | `GetCursorPos`, `ScreenToClient`, `GetClientRect` | Valid stack-allocated `POINT` and `RECT` out-parameters and active `hwnd`. |
+| `total_physical_memory` | `GlobalMemoryStatusEx(&mut status)` | `status` is a live, writable stack `MEMORYSTATUSEX` whose `dw_length` is set to `size_of::<MEMORYSTATUSEX>()`; the call writes only inside it and keeps no pointer; a zero return or zero total yields `None`. |
 | `blit_bgra_to_hdc` | `StretchDIBits(...)` | `fb` dimensions are checked against `ResourceLimits` and `i32::try_from`; `bgra.len() == src_w * src_h * 4` is verified immediately before passing `bgra.as_ptr()` with negative `bi_height` top-down `BITMAPINFO`. |
 
 ---

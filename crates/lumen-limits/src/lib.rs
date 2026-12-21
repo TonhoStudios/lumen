@@ -250,6 +250,33 @@ impl Default for ResourceLimits {
     }
 }
 
+/// Script heap of the browsing profile on a device whose memory is unknown or small.
+///
+/// Script-heavy pages keep close to 128 MiB alive after collections (a news site's
+/// advertising and consent scripts), so the profile never goes below it.
+pub const BROWSING_SCRIPT_HEAP_BYTES: usize = 128 * 1024 * 1024;
+
+/// Largest script heap the browsing profile grows to on devices with plenty of memory.
+#[cfg(target_pointer_width = "64")]
+pub const BROWSING_SCRIPT_HEAP_MAX_BYTES: usize = 2 * 1024 * 1024 * 1024;
+/// Largest script heap the browsing profile grows to: a 32-bit process has little address
+/// space to share.
+#[cfg(not(target_pointer_width = "64"))]
+pub const BROWSING_SCRIPT_HEAP_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+/// Script heap the browsing profile gives a device with `physical_memory_bytes` of memory.
+#[must_use]
+pub fn browsing_script_heap_for_memory(physical_memory_bytes: Option<u64>) -> usize {
+    let share = physical_memory_bytes.map_or(0, |bytes| bytes / 16);
+    browsing_heap_step(usize::try_from(share).unwrap_or(usize::MAX))
+}
+
+/// `bytes` rounded down to a power of two inside the browsing heap range.
+fn browsing_heap_step(bytes: usize) -> usize {
+    let clamped = bytes.clamp(BROWSING_SCRIPT_HEAP_BYTES, BROWSING_SCRIPT_HEAP_MAX_BYTES);
+    1usize << (usize::BITS - 1 - clamped.leading_zeros())
+}
+
 impl ResourceLimits {
     /// Limits serialized markup independently of each text or attribute payload.
     #[must_use]
@@ -262,9 +289,48 @@ impl ResourceLimits {
     /// Returns limits sized for real-world, script-heavy pages (for example YouTube).
     ///
     /// Only size and compute budgets are raised relative to [`Default`]; every limit stays
-    /// finite so hostile pages remain bounded.
+    /// finite so hostile pages remain bounded. The script heap is the smallest the profile
+    /// uses, [`BROWSING_SCRIPT_HEAP_BYTES`], the same on every machine; see
+    /// [`Self::browsing_for_device`] for the profile sized to the device's memory.
     #[must_use]
     pub fn browsing() -> Self {
+        Self::browsing_with_script_heap(BROWSING_SCRIPT_HEAP_BYTES)
+    }
+
+    /// Returns the browsing profile sized to a device with `physical_memory_bytes` of memory
+    /// (`None` when it is unknown).
+    ///
+    /// The script heap is a sixteenth of the memory, rounded down to a power of two and kept
+    /// between [`BROWSING_SCRIPT_HEAP_BYTES`] and [`BROWSING_SCRIPT_HEAP_MAX_BYTES`]; the
+    /// content process memory budget grows with it. A device whose memory is unknown or
+    /// small gets [`Self::browsing`].
+    #[must_use]
+    pub fn browsing_for_device(physical_memory_bytes: Option<u64>) -> Self {
+        Self::browsing_with_script_heap(browsing_script_heap_for_memory(physical_memory_bytes))
+    }
+
+    /// Returns the browsing profile with a script heap of `script_heap_bytes`, rounded down
+    /// to a power of two between [`BROWSING_SCRIPT_HEAP_BYTES`] and
+    /// [`BROWSING_SCRIPT_HEAP_MAX_BYTES`]. The content process may use four times the heap.
+    #[must_use]
+    pub fn browsing_with_script_heap(script_heap_bytes: usize) -> Self {
+        let heap = browsing_heap_step(script_heap_bytes);
+        Self {
+            max_script_heap_bytes: heap,
+            max_sandbox_memory_bytes: heap.saturating_mul(4),
+            ..Self::browsing_base()
+        }
+    }
+
+    /// The script heap of a browsing profile, when these limits are one: what
+    /// [`Self::browsing_with_script_heap`] rebuilds them from. Custom limits return `None`.
+    #[must_use]
+    pub fn browsing_script_heap(&self) -> Option<usize> {
+        let heap = self.max_script_heap_bytes;
+        (*self == Self::browsing_with_script_heap(heap)).then_some(heap)
+    }
+
+    fn browsing_base() -> Self {
         Self {
             max_html_bytes: 16 * 1024 * 1024,
             max_inner_html_bytes: Some(32 * 1024 * 1024),
@@ -307,8 +373,8 @@ impl ResourceLimits {
             // tree plus the contents of every component template. Only nodes still in use
             // count; the garbage collector frees the ones nothing reaches.
             max_dom_nodes: 100_000,
-            max_script_heap_bytes: 128 * 1024 * 1024,
-            max_sandbox_memory_bytes: 512 * 1024 * 1024,
+            max_script_heap_bytes: BROWSING_SCRIPT_HEAP_BYTES,
+            max_sandbox_memory_bytes: BROWSING_SCRIPT_HEAP_BYTES * 4,
             // Single-page applications ship their code in dozens to hundreds of chunks
             // (Discord loads more than 32 scripts before it draws anything), and pages load
             // hundreds of images, icons, fonts and stylesheets.
@@ -820,16 +886,6 @@ impl BudgetCounter {
         self.limit
     }
 
-    /// Raises the ceiling to `new_limit` when it is greater than the current limit.
-    ///
-    /// Callers enforcing adaptive budgets remain responsible for clamping `new_limit`
-    /// to an absolute ceiling before calling this method.
-    pub fn extend_limit(&mut self, new_limit: usize) {
-        if new_limit > self.limit {
-            self.limit = new_limit;
-        }
-    }
-
     /// Returns the remaining units before the limit is reached.
     #[must_use]
     pub const fn remaining(&self) -> usize {
@@ -901,6 +957,76 @@ mod tests {
             BudgetCounter::new(LimitKind::ScriptSteps, usize::MAX)
         );
         assert!(untimed.consume(CLOCK_CHECK_INTERVAL * 4).is_ok());
+    }
+
+    #[test]
+    fn the_browsing_heap_follows_the_device_memory_within_its_range() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        const MIB: usize = 1024 * 1024;
+        assert_eq!(browsing_script_heap_for_memory(None), 128 * MIB);
+        assert_eq!(browsing_script_heap_for_memory(Some(GIB)), 128 * MIB);
+        assert_eq!(browsing_script_heap_for_memory(Some(4 * GIB)), 256 * MIB);
+        assert_eq!(browsing_script_heap_for_memory(Some(8 * GIB)), 512 * MIB);
+        // Memory a little short of a power of two still gets the step below it.
+        assert_eq!(browsing_script_heap_for_memory(Some(15 * GIB)), 512 * MIB);
+        assert_eq!(browsing_script_heap_for_memory(Some(16 * GIB)), 1024 * MIB);
+        assert_eq!(
+            browsing_script_heap_for_memory(Some(u64::MAX)),
+            BROWSING_SCRIPT_HEAP_MAX_BYTES
+        );
+        assert!(BROWSING_SCRIPT_HEAP_MAX_BYTES.is_power_of_two());
+    }
+
+    #[test]
+    fn device_sized_browsing_profiles_grow_the_sandbox_with_the_heap() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(
+            ResourceLimits::browsing_for_device(None),
+            ResourceLimits::browsing()
+        );
+        let big = ResourceLimits::browsing_for_device(Some(16 * GIB));
+        assert!(big.max_script_heap_bytes > ResourceLimits::browsing().max_script_heap_bytes);
+        assert_eq!(big.max_sandbox_memory_bytes, big.max_script_heap_bytes * 4);
+        assert_eq!(
+            ResourceLimits::browsing().max_sandbox_memory_bytes,
+            512 * 1024 * 1024
+        );
+        // Only the heap and the sandbox budget change.
+        assert_eq!(
+            ResourceLimits {
+                max_script_heap_bytes: BROWSING_SCRIPT_HEAP_BYTES,
+                max_sandbox_memory_bytes: BROWSING_SCRIPT_HEAP_BYTES * 4,
+                ..big
+            },
+            ResourceLimits::browsing()
+        );
+        // Odd sizes are rounded to a step the content process can rebuild.
+        assert_eq!(
+            ResourceLimits::browsing_with_script_heap(300 * 1024 * 1024),
+            ResourceLimits::browsing_with_script_heap(256 * 1024 * 1024)
+        );
+    }
+
+    #[test]
+    fn only_browsing_profiles_report_their_script_heap() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let big = ResourceLimits::browsing_for_device(Some(32 * GIB));
+        assert_eq!(big.browsing_script_heap(), Some(big.max_script_heap_bytes));
+        assert_eq!(
+            ResourceLimits::browsing().browsing_script_heap(),
+            Some(BROWSING_SCRIPT_HEAP_BYTES)
+        );
+        assert_eq!(ResourceLimits::default().browsing_script_heap(), None);
+        let custom = ResourceLimits {
+            max_dom_nodes: 7,
+            ..ResourceLimits::browsing()
+        };
+        assert_eq!(custom.browsing_script_heap(), None);
+        let odd_heap = ResourceLimits {
+            max_script_heap_bytes: 200 * 1024 * 1024,
+            ..ResourceLimits::browsing()
+        };
+        assert_eq!(odd_heap.browsing_script_heap(), None);
     }
 
     #[test]

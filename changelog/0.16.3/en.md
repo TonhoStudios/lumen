@@ -2,6 +2,9 @@
 
 ## Improvements
 
+- The script heap now scales with the device's memory. Lumen gives pages a sixteenth of the physical memory (between 128 MiB and 2 GiB), so script-heavy pages that keep close to 128 MiB alive no longer stop with `SCRIPT_HEAP_BYTES` on machines with memory to spare. The content process memory budget grows with it. Linux also honours container (cgroup) memory limits.
+- A long script task that keeps dropping what it allocates no longer runs out of heap: when the heap nears its limit in the middle of a task, Lumen measures what scripts still reach instead of stopping the page. A task that really fills the heap still stops at the limit.
+- The unused, opt-in adaptive `SCRIPT_STEPS` budget was removed; scripts stay bounded by the 30-second task time limit. `SCRIPT_STEPS` errors no longer end with a `[reason ...]` code.
 - Pages with thousands of CSS custom properties use far less memory and compute their styles faster. Each element now keeps only the custom properties it changes and shares the rest with its parent, and elements that declare the same values over the same parent share one set. On The New York Times home page, peak memory fell from about 2.9 GB to under 0.9 GB and style computation from 5.5 s to about 1 s.
 - Pages with many CSS declarations Lumen cannot use load faster: each distinct warning is recorded once per style computation instead of once per element, and the error log no longer asks the file system for its folder on every record. The New York Times went from about 21,800 low-severity log lines to about 700.
 - A `new Proxy()` of a value that cannot have one, which validation libraries try inside `try`/`catch`, is recorded as a low-severity diagnostic instead of a medium-severity error. Error messages for proxies and for destructuring `undefined` or `null` now say where in the script they happened.

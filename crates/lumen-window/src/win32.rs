@@ -307,10 +307,38 @@ extern "system" {
     ) -> i32;
 }
 
+/// `MEMORYSTATUSEX` of the Win32 API.
+#[repr(C)]
+#[derive(Default)]
+struct MEMORYSTATUSEX {
+    dw_length: DWORD,
+    dw_memory_load: DWORD,
+    ull_total_phys: u64,
+    ull_avail_phys: u64,
+    ull_total_page_file: u64,
+    ull_avail_page_file: u64,
+    ull_total_virtual: u64,
+    ull_avail_virtual: u64,
+    ull_avail_extended_virtual: u64,
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleW(lp_module_name: *const u16) -> HINSTANCE;
     fn GetLastError() -> DWORD;
+    fn GlobalMemoryStatusEx(lp_buffer: *mut MEMORYSTATUSEX) -> BOOL;
+}
+
+/// Physical memory of the machine, in bytes, as `GlobalMemoryStatusEx` reports it.
+pub(crate) fn total_physical_memory() -> Option<u64> {
+    let mut status = MEMORYSTATUSEX {
+        dw_length: DWORD::try_from(size_of::<MEMORYSTATUSEX>()).ok()?,
+        ..MEMORYSTATUSEX::default()
+    };
+    // SAFETY: `status` is a live, writable `MEMORYSTATUSEX` whose `dw_length` holds its size,
+    // as the call requires; the call only writes inside it and keeps no pointer to it.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+    (ok != 0 && status.ull_total_phys > 0).then_some(status.ull_total_phys)
 }
 
 struct Win32State {

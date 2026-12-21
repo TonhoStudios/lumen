@@ -30,7 +30,7 @@ Lumen is a Cargo workspace of small crates with one responsibility each. For how
 | :--- | :--- |
 | `lumen-net` | Bounded HTTP/1.1 client with fail-closed TLS (`rustls` + `webpki-roots`), content decoding, redirects, same-origin and CORS validation with preflight, origin-isolated cookie jar and HTTP cache. |
 | `lumen-ipc` | Typed `LIPC` protocol between host, content and network, header-first stream framing and the `OsIpcChannel` / `InProcessChannel` transports. |
-| `lumen-window` | Native window backend: Win32 (audited FFI, see [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md)), X11 over `UnixStream` and a `HeadlessWindow`. Emits resize, scroll, pointer, key, text-input and focus events. |
+| `lumen-window` | Native window backend: Win32 (audited FFI, see [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md)), X11 over `UnixStream` and a `HeadlessWindow`. Emits resize, scroll, pointer, key, text-input and focus events. Also reports the device's memory (`physical_memory_bytes`), which sizes the browsing profile's script heap. |
 | `lumen-engine` | High-level embedding API: orchestrates the IPC pipelines, `SandboxSupervisor` process isolation and crash recovery, navigation sessions, script execution, live `fetch()`, web fonts, animations, subresource loading, accessibility snapshots and WPT evaluation. |
 | [`lumen-webview`](webview.md) | Experimental Rust API for self-contained HTML, input and windowed or offscreen rendering. |
 | `lumen-cli` | Command-line front end: `render`, `open`, `bench`, `wpt` and the sandboxed `worker`. |

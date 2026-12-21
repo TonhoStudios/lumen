@@ -183,49 +183,10 @@ impl ScriptContext {
         self.next_script_name = Some(name.into());
     }
 
-    /// Configures adaptive `SCRIPT_STEPS` budgeting for this script context.
-    ///
-    /// Adaptive budgeting is disabled by default so fixed limits and strict test
-    /// profiles remain unchanged.
-    pub fn set_adaptive_step_policy(&mut self, policy: AdaptiveStepPolicy) {
-        self.step_budget.set_policy(policy);
-    }
-
-    /// Returns the active adaptive `SCRIPT_STEPS` policy.
-    #[must_use]
-    pub const fn adaptive_step_policy(&self) -> AdaptiveStepPolicy {
-        self.step_budget.policy()
-    }
-
-    /// Injects deterministic resource readings for local adaptive-budget experiments.
-    pub fn set_simulated_resource_readings(&mut self, readings: Option<SimulatedResourceReadings>) {
-        self.step_budget.set_simulated_readings(readings);
-    }
-
-    /// Records explicit forward-progress units for adaptive step budgeting.
-    pub fn record_step_progress_units(&mut self, units: usize) {
-        self.step_budget.record_progress_units(units);
-    }
-
-    /// Sets the known pending work count used to verify forward progress.
-    pub fn set_pending_work_units(&mut self, remaining: Option<usize>) {
-        self.step_budget.set_remaining_work_units(remaining);
-    }
-
-    /// Returns read-only diagnostics for adaptive `SCRIPT_STEPS` budgeting.
-    #[must_use]
-    pub fn adaptive_step_stats(&self) -> AdaptiveStepStats {
-        self.step_budget.stats()
-    }
-
-    /// Initializes the per-execution step budget, respecting the shared document ceiling
-    /// when adaptive budgeting is enabled, and the task's time limit when the profile has one.
-    pub(super) fn begin_step_budget(&mut self) -> BudgetCounter {
-        self.step_budget.begin_execution();
-        let initial = self
-            .step_budget
-            .initial_execution_budget(self.limits.max_script_steps);
-        BudgetCounter::new(LimitKind::ScriptSteps, initial)
+    /// Initializes the per-execution step budget, with the task's time limit when the
+    /// profile has one.
+    pub(super) fn begin_step_budget(&self) -> BudgetCounter {
+        BudgetCounter::new(LimitKind::ScriptSteps, self.limits.max_script_steps)
             .with_deadline(LimitKind::ScriptTime, self.limits.max_script_task_ms)
     }
 
@@ -233,18 +194,12 @@ impl ScriptContext {
         if let Some(profiler) = self.profiler.as_mut() {
             profiler.step(&self.active_origins);
         }
-        self.step_budget.on_step(
-            fuel,
-            self.heap_bytes_used,
-            self.limits.max_script_heap_bytes,
-        );
         if let Err(violation) = fuel.step() {
-            let reason = self.step_budget.stop_reason().as_str();
             return Err(record(
                 ErrorTier::Medium,
                 Subsystem::Script,
                 violation.kind.as_str(),
-                format!("{violation} [reason {reason}] {}", self.describe_origin()),
+                format!("{violation} {}", self.describe_origin()),
             ));
         }
         Ok(())

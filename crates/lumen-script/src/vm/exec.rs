@@ -23,6 +23,7 @@ impl ScriptContext {
         in_function: bool,
     ) -> Result<Completion, LumenError> {
         self.step_fuel(fuel)?;
+        self.relieve_heap_pressure(doc);
         match self.run_stmt(doc, stmt, fuel, call_depth, event_state, in_function) {
             Ok(done) => Ok(done),
             Err(EvalAbort::JsThrow(value)) => {

@@ -44,8 +44,6 @@ mod regression_tests;
 #[cfg(test)]
 mod runtime_builtins_tests;
 mod scope;
-#[cfg(test)]
-mod step_budget_tests;
 mod suspend;
 mod symbols;
 mod text_eq;
@@ -64,10 +62,8 @@ pub use binary::{Binary, BinaryKind, ElementKind};
 pub use js_string::JsStr;
 pub use object_pairs::ObjectPairs;
 pub use vm::{
-    AdaptiveStepPolicy, AdaptiveStepStats, CookieReadFn, CookieWriteFn, FetchResolver, GcStats,
-    ImageOutcome, ResourceSample, ScriptContext, ScriptEvent, ScriptEventKind, ScriptFetchKind,
-    ScriptFetchRequest, ScriptFetchResponse, ScriptValue, SimulatedResourceReadings,
-    StepBudgetExtension, StepBudgetGrantReason, StepBudgetStopReason,
+    CookieReadFn, CookieWriteFn, FetchResolver, GcStats, ImageOutcome, ScriptContext, ScriptEvent,
+    ScriptEventKind, ScriptFetchKind, ScriptFetchRequest, ScriptFetchResponse, ScriptValue,
 };
 
 /// Collects and executes all inline `<script>` elements in `doc` in document order under `limits`.

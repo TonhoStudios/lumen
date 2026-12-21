@@ -101,7 +101,6 @@ impl ScriptContext {
 
     fn run_prelude_program(&mut self, doc: &mut Document, program: &Program) -> Result<(), String> {
         let mut fuel = BudgetCounter::new(LimitKind::ScriptSteps, self.limits.max_script_steps);
-        self.step_budget.set_bypass(true);
         let mut outcome = Ok(());
         for stmt in &program.statements {
             match self.exec_stmt(doc, stmt, &mut fuel, 0, None, false) {
@@ -116,7 +115,6 @@ impl ScriptContext {
                 Ok(_) => {}
             }
         }
-        self.step_budget.set_bypass(false);
         outcome
     }
 }

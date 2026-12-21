@@ -4,9 +4,10 @@
 //!
 //! All `unsafe` code in this crate is strictly isolated
 //! inside `#[cfg(target_os = "windows")] mod win32;`. The crate root denies `unsafe_code`, while
-//! `headless`, `x11_proto`, and `x11` enforce `#![forbid(unsafe_code)]`.
+//! `headless`, `system_memory`, `x11_proto`, and `x11` enforce `#![forbid(unsafe_code)]`.
 
 pub mod headless;
+mod system_memory;
 mod x11_proto;
 
 #[cfg(target_os = "linux")]
@@ -20,6 +21,7 @@ use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_limits::ResourceLimits;
 
 pub use headless::HeadlessWindow;
+pub use system_memory::physical_memory_bytes;
 
 /// Configuration used when opening a [`HeadlessWindow`] or [`NativeWindow`].
 #[derive(Debug, Clone, PartialEq, Eq)]

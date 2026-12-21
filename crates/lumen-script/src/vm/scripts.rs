@@ -73,6 +73,7 @@ impl ScriptContext {
         // Only the global scope is visible to the code, as for indirect eval.
         let global_only = self.scopes.first().cloned().into_iter().collect();
         let saved_scopes = std::mem::replace(&mut self.scopes, global_only);
+        self.parked_scopes.push(saved_scopes);
         let saved_script = std::mem::replace(&mut self.current_script, script);
         let saved_origins = std::mem::take(&mut self.active_origins);
         let result = (|| -> Result<ScriptValue, EvalAbort> {
@@ -95,7 +96,7 @@ impl ScriptContext {
             }
             Ok(last)
         })();
-        self.scopes = saved_scopes;
+        self.scopes = self.parked_scopes.pop().unwrap_or_default();
         self.current_script = saved_script;
         self.active_origins = saved_origins;
         result

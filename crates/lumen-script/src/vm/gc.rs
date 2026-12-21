@@ -62,6 +62,12 @@ pub(super) struct GcState {
     next_collection: usize,
     /// Live DOM nodes at which the next collection runs (zero: not set yet).
     next_node_collection: usize,
+    /// Heap charge below which no measurement runs in the middle of a task: what the last
+    /// one measured plus room for the heap to grow, so a full heap is not measured again
+    /// on every statement.
+    pressure_floor: usize,
+    /// Measurements run in the middle of a task since the context was created.
+    pressure_measurements: usize,
 }
 
 /// Work still to trace.
@@ -289,6 +295,52 @@ impl ScriptContext {
         self.heap_bytes_used >= due || doc.live_node_count() >= nodes_due
     }
 
+    /// Measures the script heap again in the middle of a task, when its charge nears the
+    /// limit, so a long task that keeps dropping what it allocates does not run out of a
+    /// heap that mostly holds garbage.
+    ///
+    /// Collections run only between tasks: values a task holds on the native stack are not
+    /// visible to the marker, so nothing can be freed now. Measuring is safe, though: what
+    /// the context reaches (including callers' scopes) replaces the charge, and storage stays
+    /// where it is until the next collection between tasks. The measurement runs again only
+    /// after the heap grew by an eighth of the limit, so a heap that really is full fails
+    /// at the limit instead of being measured on every statement.
+    pub(super) fn relieve_heap_pressure(&mut self, doc: &Document) {
+        let limit = self.limits.max_script_heap_bytes;
+        let threshold = limit.saturating_sub(limit / 8).max(self.gc.pressure_floor);
+        if self.heap_bytes_used < threshold {
+            return;
+        }
+        let mut marker = Marker::new(self, doc);
+        self.mark_roots(doc, &mut marker);
+        self.trace(doc, &mut marker);
+        let live = marker.live_bytes.saturating_sub(self.prelude_bytes);
+        // Environments that were dropped returned charges the measurement replaces.
+        self.heap_released.swap(0, Ordering::Relaxed);
+        let heap_before = self.heap_bytes_used;
+        self.heap_bytes_used = live.min(heap_before);
+        self.gc.pressure_floor = self.heap_bytes_used.saturating_add(limit / 8);
+        self.gc.pressure_measurements = self.gc.pressure_measurements.saturating_add(1);
+        if self.heap_bytes_used.saturating_mul(4) > limit.saturating_mul(3) {
+            let _logged = record(
+                ErrorTier::Low,
+                Subsystem::Script,
+                "SCRIPT_HEAP_PRESSURE",
+                format!(
+                    "measuring the heap during a task left {} of {limit} script heap bytes \
+                     in use (was {heap_before})",
+                    self.heap_bytes_used
+                ),
+            );
+        }
+    }
+
+    /// Mid-task heap measurements run so far (see [`Self::relieve_heap_pressure`]).
+    #[must_use]
+    pub fn heap_pressure_measurements(&self) -> usize {
+        self.gc.pressure_measurements
+    }
+
     /// Ends what [`Self::enter_script_task`] started.
     pub(super) fn leave_script_task(&mut self) {
         self.gc.entries = self.gc.entries.saturating_sub(1);
@@ -337,6 +389,7 @@ impl ScriptContext {
         // below replaces them.
         self.heap_released.swap(0, Ordering::Relaxed);
         self.heap_bytes_used = live;
+        self.gc.pressure_floor = 0;
         stats.heap_before = heap_before;
         stats.heap_after = live;
         let limit = self.limits.max_script_heap_bytes;
@@ -509,15 +562,15 @@ impl ScriptContext {
             prelude_bytes: _,
             gc: _,
             string_cache: _,
-            step_budget: _,
             profiler: _,
             spare_scope_stacks: _,
+            parked_scopes,
             spare_arg_lists: _,
             spare_frames: _,
         } = self;
 
         marker.node(doc.root());
-        for scope in scopes {
+        for scope in scopes.iter().chain(parked_scopes.iter().flatten()) {
             marker.env(scope);
         }
         // Host functions are never collected; their ids may sit in tables of their own.
