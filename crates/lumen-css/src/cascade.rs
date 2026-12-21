@@ -810,6 +810,8 @@ pub fn compute_pseudo_styles_with_state(
                         if sel.pseudo_element == Some(pe)
                             && sel.target() == target
                             && sel.matches_element_ignoring_pseudo_view(doc, node_id, state)
+                            && (target != SelectorTarget::Part
+                                || part_host_in_sheet(sel, doc, node_id, sheet, state))
                         {
                             let spec = sel.specificity();
                             best_spec = Some(match best_spec {
@@ -1833,9 +1835,14 @@ struct NodeTrees {
     hosted: Option<usize>,
     /// The shadow tree of the host whose light child the element is.
     slotting: Option<usize>,
-    /// The tree that holds the host of the element's shadow tree.
-    host_scope: Option<Option<usize>>,
+    /// The trees that hold the host of the element's shadow tree, the host of that host's
+    /// tree, and so on outwards: `::part()` rules reach the element from each of them, through
+    /// `exportparts` beyond the first.
+    host_scopes: [Option<Option<usize>>; MAX_PART_TREES],
 }
+
+/// How many shadow trees out `::part()` rules reach an element from.
+const MAX_PART_TREES: usize = 8;
 
 impl NodeTrees {
     fn of<D: DomView>(dom: &D, id: D::Id) -> Self {
@@ -1843,7 +1850,18 @@ impl NodeTrees {
             scope: dom.style_scope(id),
             hosted: dom.hosted_scope(id),
             slotting: dom.slotting_scope(id),
-            host_scope: dom.shadow_host_of(id).map(|host| dom.style_scope(host)),
+            host_scopes: {
+                let mut scopes = [None; MAX_PART_TREES];
+                let mut host = dom.shadow_host_of(id);
+                for slot in &mut scopes {
+                    let Some(current) = host else {
+                        break;
+                    };
+                    *slot = Some(dom.style_scope(current));
+                    host = dom.shadow_host_of(current);
+                }
+                scopes
+            },
         }
     }
 }
@@ -1858,7 +1876,7 @@ fn sheet_reach(sheet: &Stylesheet, trees: NodeTrees) -> Option<SelectorTarget> {
         Some(SelectorTarget::Host)
     } else if sheet.scope.is_some() && sheet.scope == trees.slotting {
         Some(SelectorTarget::Slotted)
-    } else if trees.host_scope == Some(sheet.scope) {
+    } else if trees.host_scopes.contains(&Some(sheet.scope)) {
         Some(SelectorTarget::Part)
     } else {
         None
@@ -1874,6 +1892,35 @@ struct SheetUse<'a> {
     layers: &'a LayerRanks,
     /// The selectors that apply: the others pick elements of another tree.
     target: SelectorTarget,
+}
+
+/// Whether `sel` of `sheet` matches the element. A `::part()` rule matches only through a
+/// host in the sheet's own tree.
+fn matches_in_sheet<D: DomView>(
+    sel: &Selector,
+    dom: &D,
+    node_id: D::Id,
+    sheet: &Stylesheet,
+    state: &InteractionState,
+) -> bool {
+    if sel.target() == SelectorTarget::Part {
+        sel.pseudo_element.is_none() && part_host_in_sheet(sel, dom, node_id, sheet, state)
+    } else {
+        sel.matches_view_with_state(dom, node_id, state)
+    }
+}
+
+fn part_host_in_sheet<D: DomView>(
+    sel: &Selector,
+    dom: &D,
+    node_id: D::Id,
+    sheet: &Stylesheet,
+    state: &InteractionState,
+) -> bool {
+    sel.part_host_view(dom, node_id, state, |host| {
+        dom.style_scope(host) == sheet.scope
+    })
+    .is_some()
 }
 
 fn ua_rule_index() -> &'static RuleIndex {
@@ -1905,7 +1952,9 @@ fn collect_stylesheet_declarations<'a, D: DomView>(
         }
         let mut best_spec: Option<Specificity> = None;
         for sel in &rule.selectors {
-            if sel.target() == usage.target && sel.matches_view_with_state(dom, node_id, state) {
+            if sel.target() == usage.target
+                && matches_in_sheet(sel, dom, node_id, stylesheet, state)
+            {
                 let spec = sel.specificity();
                 best_spec = Some(match best_spec {
                     Some(prev) if prev >= spec => prev,

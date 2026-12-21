@@ -484,6 +484,9 @@ pub struct CompoundSelector {
     /// `::part(<names>)`: the compound then describes the shadow host, and the element is the
     /// one of its shadow tree whose `part` attribute holds every name.
     pub part: Option<Vec<String>>,
+    /// The pseudo-classes written after `::part()` (`::part(tab):hover`), which the part
+    /// element itself must match.
+    pub part_states: Option<Box<CompoundSelector>>,
     pub is_root: bool,
     pub unmatchable: bool,
 }
@@ -502,6 +505,9 @@ impl CompoundSelector {
             .saturating_add(u16::from(self.pseudo_element.is_some()))
             .saturating_add(u16::from(self.part.is_some()));
         let mut total = Specificity::new(id_count, class_count, tag_count);
+        if let Some(states) = &self.part_states {
+            total = total.saturating_add(states.specificity());
+        }
         if let Some(list) = &self.slotted {
             total = total
                 .saturating_add(Specificity::new(0, 0, 1))
@@ -642,6 +648,19 @@ impl Selector {
         state: &InteractionState,
     ) -> bool {
         Matcher::new(dom, state, None).matches(node_id, self)
+    }
+
+    /// For a `::part()` selector that matches `node_id`, the shadow host the rest of the
+    /// selector matched, through the `exportparts` of the hosts in between; only hosts that
+    /// `accept` takes count.
+    pub(crate) fn part_host_view<D: DomView>(
+        &self,
+        dom: &D,
+        node_id: D::Id,
+        state: &InteractionState,
+        accept: impl Fn(D::Id) -> bool,
+    ) -> Option<D::Id> {
+        Matcher::new(dom, state, None).part_host(node_id, self, accept)
     }
 }
 

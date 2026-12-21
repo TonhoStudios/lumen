@@ -76,3 +76,66 @@ fn shadow_tree_renders_with_scoped_styles_and_slotted_light_children() {
         "unassigned light child is not rendered"
     );
 }
+
+#[test]
+fn parts_take_their_states_and_the_names_hosts_export() {
+    let _logs = ScopedThreadLogDir::new_temp("shadow_dom_parts");
+    let mut session = NavigatorSession::new(RenderOptions::default());
+    session
+        .load_html_with_images(
+            "<style>\
+               #outer::part(tab) { display: block; width: 40px; padding: 0; border: 0 }\
+               #outer::part(tab):focus { width: 140px }\
+               #outer::part(tab):first-child { width: 7px }\
+               #outer::part(title) { display: block; width: 70px }\
+               #outer::part(icon) { display: block; width: 30px }\
+               #outer::part(label), #outer::part(secret) { width: 99px }\
+             </style><div id='outer'></div>",
+            Default::default(),
+        )
+        .unwrap();
+    session
+        .eval_script(
+            "const outer = document.getElementById('outer').attachShadow({ mode: 'open' });\
+             outer.innerHTML = '<button part=\"tab\" id=\"tab\">Tab</button>' +\
+               '<div id=\"inner-host\" exportparts=\"label: title, icon\"></div>';\
+             const inner = outer.getElementById('inner-host').attachShadow({ mode: 'open' });\
+             inner.innerHTML = '<span part=\"label\" id=\"label\">L</span>' +\
+               '<i part=\"icon\" id=\"icon\">I</i><b part=\"secret\" id=\"secret\">S</b>';",
+        )
+        .unwrap();
+    let shadow = "document.getElementById('outer').shadowRoot";
+    let inner = format!("{shadow}.getElementById('inner-host').shadowRoot");
+    let tab = node(&mut session, &format!("{shadow}.getElementById('tab')"));
+    let label = node(&mut session, &format!("{inner}.getElementById('label')"));
+    let icon = node(&mut session, &format!("{inner}.getElementById('icon')"));
+    let secret = node(&mut session, &format!("{inner}.getElementById('secret')"));
+
+    assert_eq!(
+        width(&session, tab),
+        Some(40.0),
+        "structural states never match a part"
+    );
+    assert_eq!(
+        width(&session, label),
+        Some(70.0),
+        "exported as `title`, and not reachable as `label`"
+    );
+    assert_eq!(
+        width(&session, icon),
+        Some(30.0),
+        "exported under its own name"
+    );
+    assert_ne!(
+        width(&session, secret),
+        Some(99.0),
+        "a part that is not exported"
+    );
+
+    session.focus_node(Some(tab)).unwrap();
+    assert_eq!(
+        width(&session, tab),
+        Some(140.0),
+        "the state of the part itself"
+    );
+}

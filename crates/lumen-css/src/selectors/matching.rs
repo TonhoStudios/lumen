@@ -29,6 +29,31 @@ const FORM_CONTROLS: &[&str] = &[
 ];
 const VALUE_CONTROLS: &[&str] = &["input", "select", "textarea"];
 
+/// Most part names an element or an `exportparts` mapping contributes.
+const MAX_PART_NAMES: usize = 64;
+
+#[cfg(test)]
+pub(super) fn exported_names_for_tests(exportparts: &str, names: &[String]) -> Vec<String> {
+    exported_names(exportparts, names)
+}
+
+/// The names under which a host's `exportparts` (`inner, inner2: outer`) shows the parts
+/// named `names` of its shadow tree to the tree around it.
+fn exported_names(exportparts: &str, names: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for entry in exportparts.split(',').take(MAX_PART_NAMES) {
+        let (inner, outer) = match entry.split_once(':') {
+            Some((inner, outer)) => (inner.trim(), outer.trim()),
+            None => (entry.trim(), entry.trim()),
+        };
+        let valid = |name: &str| !name.is_empty() && !name.contains(char::is_whitespace);
+        if valid(inner) && valid(outer) && names.iter().any(|name| name == inner) {
+            out.push(outer.to_owned());
+        }
+    }
+    out
+}
+
 impl<'a, D: DomView> Matcher<'a, D> {
     pub(super) const fn new(dom: &'a D, state: &'a InteractionState, scope: Option<D::Id>) -> Self {
         Self {
@@ -45,17 +70,8 @@ impl<'a, D: DomView> Matcher<'a, D> {
             return false;
         };
         let budget = self.dom.node_count().saturating_add(1);
-        if let Some(names) = &selector.parts[last].compound.part {
-            // `host::part(a b)`: the element's `part` attribute holds both names, and the rest
-            // of the selector describes the host of its shadow tree.
-            let parts = self.dom.attr_value(id, "part").unwrap_or("");
-            return names
-                .iter()
-                .all(|name| parts.split_ascii_whitespace().any(|p| p == name))
-                && self
-                    .dom
-                    .shadow_host_of(id)
-                    .is_some_and(|host| self.matches_at(host, &selector.parts, last, budget));
+        if selector.parts[last].compound.part.is_some() {
+            return self.part_host(id, selector, |_| true).is_some();
         }
         match &selector.parts[last].compound.slotted {
             // `slot::slotted(x)`: `x` is the element, the rest describes its slot.
@@ -68,6 +84,53 @@ impl<'a, D: DomView> Matcher<'a, D> {
             }
             None => self.matches_at(id, &selector.parts, last, budget),
         }
+    }
+
+    /// `host::part(a b)`: the element's `part` attribute holds both names and the rest of the
+    /// selector describes the host of its shadow tree. A host's `exportparts` makes parts of
+    /// its own shadow tree parts of the tree around it too, under the names it gives them, so
+    /// the search goes on through the hosts of hosts. Gives the first host that matched and
+    /// that `accept` takes.
+    pub(super) fn part_host(
+        self,
+        id: D::Id,
+        selector: &Selector,
+        accept: impl Fn(D::Id) -> bool,
+    ) -> Option<D::Id> {
+        const MAX_EXPORT_LEVELS: usize = 32;
+        let last = selector.parts.len().checked_sub(1)?;
+        let compound = &selector.parts[last].compound;
+        let wanted = compound.part.as_ref()?;
+        if let Some(states) = &compound.part_states {
+            if !self.matches_compound(id, states) {
+                return None;
+            }
+        }
+        let budget = self.dom.node_count().saturating_add(1);
+        let mut names: Vec<String> = self
+            .dom
+            .attr_value(id, "part")
+            .unwrap_or("")
+            .split_ascii_whitespace()
+            .take(MAX_PART_NAMES)
+            .map(str::to_owned)
+            .collect();
+        let mut host = self.dom.shadow_host_of(id);
+        for _ in 0..MAX_EXPORT_LEVELS {
+            let current = host?;
+            if wanted.iter().all(|name| names.contains(name))
+                && accept(current)
+                && self.matches_at(current, &selector.parts, last, budget)
+            {
+                return Some(current);
+            }
+            names = exported_names(self.dom.attr_value(current, "exportparts")?, &names);
+            if names.is_empty() {
+                return None;
+            }
+            host = self.dom.shadow_host_of(current);
+        }
+        None
     }
 
     fn any(self, id: D::Id, list: &[Selector]) -> bool {

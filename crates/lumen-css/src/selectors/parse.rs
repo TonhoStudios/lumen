@@ -12,6 +12,22 @@ pub(super) fn limit_error(violation: LimitViolation) -> LumenError {
     )
 }
 
+/// Pseudo-classes about an element's place in the tree, which cannot follow `::part()`.
+const STRUCTURAL_PSEUDO_CLASSES: &[&str] = &[
+    "first-child",
+    "last-child",
+    "only-child",
+    "nth-child",
+    "nth-last-child",
+    "first-of-type",
+    "last-of-type",
+    "only-of-type",
+    "nth-of-type",
+    "nth-last-of-type",
+    "empty",
+    "root",
+    "has",
+];
 /// Parses a comma-separated CSS selector list while enforcing selector limits. The list is
 /// empty when any of its selectors is invalid, as CSS drops the whole rule then.
 pub fn parse_selector_list(
@@ -492,12 +508,20 @@ impl<'a> SelectorCursor<'a> {
                     };
                     let known = if two_colons || ONE_COLON_ELEMENTS.contains(&name.as_str()) {
                         functions.pseudo_element(&mut compound, &name, argument)?
-                    } else {
-                        // The state of a part (`::part(x):hover`) is not matched yet: drop the
-                        // rule rather than apply it to the host.
-                        if compound.part.is_some() {
+                    } else if compound.part.is_some() {
+                        // `::part(x):hover`: the state belongs to the part. Tree-structural
+                        // pseudo-classes cannot follow `::part()`.
+                        if STRUCTURAL_PSEUDO_CLASSES.contains(&name.as_str()) {
                             compound.unmatchable = true;
                         }
+                        let states = compound.part_states.get_or_insert_with(|| {
+                            Box::new(CompoundSelector {
+                                universal: true,
+                                ..CompoundSelector::default()
+                            })
+                        });
+                        functions.pseudo_class(states, &name, argument)?
+                    } else {
                         functions.pseudo_class(&mut compound, &name, argument)?
                     };
                     if !known {

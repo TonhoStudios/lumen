@@ -625,3 +625,32 @@ fn states_of_form_controls_and_focus_inside_an_element() {
     assert!(within.matches_view_with_state(&dom, html, &focused));
     assert!(!within.matches_view_with_state(&dom, set, &focused));
 }
+
+#[test]
+fn part_states_belong_to_the_part() {
+    let hover = parse_selector("x-tabs::part(tab):hover").expect("part state");
+    let compound = &hover.parts[0].compound;
+    assert!(!compound.unmatchable);
+    assert_eq!(compound.tag.as_deref(), Some("x-tabs"));
+    assert!(compound.pseudo_classes.is_empty(), "the host has no state");
+    assert_eq!(
+        compound
+            .part_states
+            .as_ref()
+            .map(|s| s.pseudo_classes.len()),
+        Some(1)
+    );
+    // Host tag, `::part()` and `:hover`.
+    assert_eq!(hover.specificity(), Specificity::new(0, 1, 2));
+    let structural = parse_selector("x-tabs::part(tab):first-child").expect("parsed");
+    assert!(structural.parts[0].compound.unmatchable);
+    assert_eq!(
+        exported(" a , b: c ,bad name: d, e:", &["a", "b", "e"]),
+        ["a", "c"]
+    );
+}
+
+fn exported(map: &str, names: &[&str]) -> Vec<String> {
+    let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+    super::matching::exported_names_for_tests(map, &names)
+}
