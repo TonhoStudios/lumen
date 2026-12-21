@@ -7,9 +7,13 @@ mod builtin_font;
 mod cff;
 #[cfg(test)]
 mod cff_tests;
+mod color;
 mod rasterizer;
 mod registry;
 mod system_fallback;
+#[cfg(any(test, feature = "test-fonts"))]
+#[doc(hidden)]
+pub mod test_fonts;
 mod ttf;
 mod woff;
 
@@ -31,6 +35,9 @@ pub use crate::system_fallback::{
 use crate::ttf::{font_error, parse_ttf, ParsedFontData};
 
 const MAX_RASTER_CACHE_ENTRIES: usize = 4096;
+/// Most color glyphs one font keeps drawn, and the most bytes their pixels may take.
+const MAX_COLOR_CACHE_ENTRIES: usize = 256;
+const MAX_COLOR_CACHE_BYTES: usize = 8 << 20;
 /// Horizontal shift per unit of height of text slanted for want of an italic face (14°).
 const OBLIQUE_SLANT: f32 = 0.25;
 /// Width, in ems, added to the strokes of text thickened for want of a bold face.
@@ -71,6 +78,54 @@ pub struct RasterizedGlyph {
     pub coverage: Vec<u8>,
 }
 
+/// A glyph drawn in its own colors (emoji), as a straight RGBA bitmap positioned like a
+/// [`RasterizedGlyph`]: its top-left pixel goes at `(pen_x + bearing_x, baseline_y -
+/// bearing_y)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColorGlyph {
+    pub width: u32,
+    pub height: u32,
+    pub bearing_x: i32,
+    pub bearing_y: i32,
+    pub advance_x: f32,
+    /// `width * height` straight RGBA pixels, top row first.
+    pub rgba: Arc<[u8]>,
+}
+
+/// Glyph, size bits, and the text color.
+type ColorKey = (u16, u32, [u8; 4]);
+
+/// Color glyphs already drawn, oldest first; `None` records a glyph that has no valid color
+/// form at that size.
+#[derive(Debug, Default)]
+struct ColorCache {
+    entries: HashMap<ColorKey, Option<ColorGlyph>>,
+    order: VecDeque<ColorKey>,
+    bytes: usize,
+}
+
+impl ColorCache {
+    fn insert(&mut self, key: ColorKey, value: Option<ColorGlyph>) {
+        let size = value.as_ref().map_or(0, |glyph| glyph.rgba.len());
+        if size > MAX_COLOR_CACHE_BYTES || self.entries.contains_key(&key) {
+            return;
+        }
+        while !self.order.is_empty()
+            && (self.entries.len() >= MAX_COLOR_CACHE_ENTRIES
+                || self.bytes + size > MAX_COLOR_CACHE_BYTES)
+        {
+            if let Some(evicted) = self.order.pop_front() {
+                if let Some(Some(glyph)) = self.entries.remove(&evicted) {
+                    self.bytes -= glyph.rgba.len();
+                }
+            }
+        }
+        self.entries.insert(key, value);
+        self.order.push_back(key);
+        self.bytes += size;
+    }
+}
+
 /// Glyph, size bits, and whether it is drawn bolder or slanted.
 type RasterKey = (u16, u32, bool, bool);
 
@@ -107,6 +162,18 @@ struct FontInner {
     data: ParsedFontData,
     limits: ResourceLimits,
     cache: Mutex<RasterCache>,
+    color_cache: Mutex<ColorCache>,
+}
+
+impl FontInner {
+    fn new(data: ParsedFontData, limits: ResourceLimits) -> Self {
+        Self {
+            data,
+            limits,
+            cache: Mutex::new(RasterCache::default()),
+            color_cache: Mutex::new(ColorCache::default()),
+        }
+    }
 }
 
 /// One font file in a [`Font`], with the characters it may draw and how its outlines are
@@ -170,11 +237,7 @@ impl Font {
     pub fn from_ttf_bytes(bytes: &[u8], limits: &ResourceLimits) -> Result<Self, LumenError> {
         let data = parse_ttf(bytes, limits)?;
         Ok(Self::from_chain(vec![FontLink {
-            inner: Arc::new(FontInner {
-                data,
-                limits: *limits,
-                cache: Mutex::new(RasterCache::default()),
-            }),
+            inner: Arc::new(FontInner::new(data, *limits)),
             ranges: Arc::from([]),
             bold: false,
             oblique: false,
@@ -337,6 +400,31 @@ impl Font {
         let (link, glyph_id) = self.pick(ch);
         link.rasterize(glyph_id, font_size_px)
     }
+
+    /// Whether the glyph that draws `ch` has a color form (an emoji, say).
+    #[must_use]
+    pub fn has_color_glyph(&self, ch: char) -> bool {
+        let (link, glyph_id) = self.pick(ch);
+        link.inner
+            .data
+            .color
+            .as_ref()
+            .is_some_and(|color| color.has(glyph_id))
+    }
+
+    /// Draws `ch` in its own colors at `font_size_px`, or `None` when the glyph that draws it
+    /// has no valid color form (then it is drawn as a plain glyph). `foreground` (RGBA) is the
+    /// text color: layers that ask for it use it, and its alpha fades the whole glyph.
+    #[must_use]
+    pub fn color_glyph_for_char(
+        &self,
+        ch: char,
+        font_size_px: f32,
+        foreground: [u8; 4],
+    ) -> Option<ColorGlyph> {
+        let (link, glyph_id) = self.pick(ch);
+        link.color_glyph(glyph_id, font_size_px, foreground)
+    }
 }
 
 impl FontLink {
@@ -403,6 +491,148 @@ impl FontLink {
     }
 }
 
+impl FontLink {
+    fn color_glyph(
+        &self,
+        glyph_id: u16,
+        font_size_px: f32,
+        foreground: [u8; 4],
+    ) -> Option<ColorGlyph> {
+        let tables = self.inner.data.color.as_deref()?;
+        if !font_size_px.is_finite() || font_size_px <= 0.0 || !tables.has(glyph_id) {
+            return None;
+        }
+        let key = (glyph_id, canonical_px_bits(font_size_px), foreground);
+        {
+            let guard = self
+                .inner
+                .color_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.entries.get(&key) {
+                return cached.clone();
+            }
+        }
+        let drawn = self
+            .layered_glyph(tables, glyph_id, font_size_px, foreground)
+            .or_else(|| self.bitmap_glyph(tables, glyph_id, font_size_px, foreground));
+        let mut guard = self
+            .inner
+            .color_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(key, drawn.clone());
+        drawn
+    }
+
+    /// A `COLR` glyph: its layers drawn bottom first, each in its palette color.
+    fn layered_glyph(
+        &self,
+        tables: &color::ColorTables,
+        glyph_id: u16,
+        font_size_px: f32,
+        foreground: [u8; 4],
+    ) -> Option<ColorGlyph> {
+        let opaque = [foreground[0], foreground[1], foreground[2], 255];
+        let layers = tables.layers_of(glyph_id, opaque)?;
+        let data = &self.inner.data;
+        let scale = font_size_px / f32::from(data.units_per_em);
+        let advance_x = self.advance(glyph_id, font_size_px);
+        let slant = if self.oblique { OBLIQUE_SLANT } else { 0.0 };
+        let mut masks = Vec::with_capacity(layers.len());
+        for (layer, paint) in layers {
+            let outline = data.glyphs.get(usize::from(layer))?;
+            let mut mask = rasterize_contours(
+                &outline.contours,
+                scale,
+                slant,
+                advance_x,
+                &self.inner.limits,
+            )
+            .ok()?;
+            if self.bold {
+                embolden(&mut mask, font_size_px * BOLD_STROKE);
+            }
+            if mask.width > 0 && mask.height > 0 {
+                masks.push((mask, paint));
+            }
+        }
+        let left = masks.iter().map(|(m, _)| m.bearing_x).min()?;
+        let top = masks.iter().map(|(m, _)| m.bearing_y).max()?;
+        let right = masks
+            .iter()
+            .map(|(m, _)| i64::from(m.bearing_x) + i64::from(m.width))
+            .max()?;
+        let bottom = masks
+            .iter()
+            .map(|(m, _)| i64::from(m.bearing_y) - i64::from(m.height))
+            .min()?;
+        let width = u32::try_from(right - i64::from(left)).ok()?;
+        let height = u32::try_from(i64::from(top) - bottom).ok()?;
+        if self
+            .inner
+            .limits
+            .validate_framebuffer_dimensions(width, height)
+            .is_err()
+        {
+            return None;
+        }
+        let canvas_w = width as usize;
+        let mut canvas = vec![0.0_f32; canvas_w * height as usize * 4];
+        for (mask, paint) in &masks {
+            let x = usize::try_from(mask.bearing_x - left).ok()?;
+            let y = usize::try_from(top - mask.bearing_y).ok()?;
+            color::paint_layer(&mut canvas, canvas_w, mask, x, y, *paint);
+        }
+        Some(ColorGlyph {
+            width,
+            height,
+            bearing_x: left,
+            bearing_y: top,
+            advance_x,
+            rgba: color::to_straight_rgba(&canvas, f32::from(foreground[3]) / 255.0).into(),
+        })
+    }
+
+    /// A `CBDT` glyph: its PNG scaled from the strike's size to `font_size_px`.
+    fn bitmap_glyph(
+        &self,
+        tables: &color::ColorTables,
+        glyph_id: u16,
+        font_size_px: f32,
+        foreground: [u8; 4],
+    ) -> Option<ColorGlyph> {
+        let bitmap = tables.bitmap_of(glyph_id, &self.inner.limits)?;
+        let scale = font_size_px / f32::from(bitmap.ppem);
+        let width = ((bitmap.width as f32 * scale).round() as u32).max(1);
+        let height = ((bitmap.height as f32 * scale).round() as u32).max(1);
+        if self
+            .inner
+            .limits
+            .validate_framebuffer_dimensions(width, height)
+            .is_err()
+        {
+            return None;
+        }
+        let rgba = color::resample(
+            &bitmap.rgba,
+            bitmap.width,
+            bitmap.height,
+            width,
+            height,
+            f32::from(foreground[3]) / 255.0,
+        );
+        Some(ColorGlyph {
+            width,
+            height,
+            bearing_x: (bitmap.bearing_x as f32 * scale).round() as i32,
+            bearing_y: (bitmap.bearing_y as f32 * scale).round() as i32,
+            advance_x: self.advance(glyph_id, font_size_px),
+            rgba: rgba.into(),
+        })
+    }
+}
+
 fn canonical_px_bits(px: f32) -> u32 {
     if px == 0.0 {
         0.0_f32.to_bits()
@@ -417,104 +647,10 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    pub(crate) fn write_u16(out: &mut Vec<u8>, v: u16) {
-        out.extend_from_slice(&v.to_be_bytes());
-    }
-
-    pub(crate) fn write_i16(out: &mut Vec<u8>, v: i16) {
-        out.extend_from_slice(&v.to_be_bytes());
-    }
-
-    pub(crate) fn write_u32(out: &mut Vec<u8>, v: u32) {
-        out.extend_from_slice(&v.to_be_bytes());
-    }
-
-    pub(crate) fn assemble_sfnt(mut tables: Vec<([u8; 4], Vec<u8>)>) -> Vec<u8> {
-        tables.sort_by_key(|(tag, _)| *tag);
-        let num_tables = tables.len() as u16;
-        let entry_selector = num_tables.ilog2() as u16;
-        let search_range = (1u16 << entry_selector) * 16;
-        let range_shift = num_tables * 16 - search_range;
-
-        let mut out = Vec::new();
-        write_u32(&mut out, 0x0001_0000);
-        write_u16(&mut out, num_tables);
-        write_u16(&mut out, search_range);
-        write_u16(&mut out, entry_selector);
-        write_u16(&mut out, range_shift);
-        let dir_end = 12 + tables.len() * 16;
-        out.resize(dir_end, 0);
-
-        let mut dir_pos = 12usize;
-        for (tag, mut data) in tables {
-            let unpadded = data.len() as u32;
-            while data.len() % 4 != 0 {
-                data.push(0);
-            }
-            let offset = out.len() as u32;
-            out.extend_from_slice(&data);
-            out[dir_pos..dir_pos + 4].copy_from_slice(&tag);
-            out[dir_pos + 4..dir_pos + 8].copy_from_slice(&0u32.to_be_bytes());
-            out[dir_pos + 8..dir_pos + 12].copy_from_slice(&offset.to_be_bytes());
-            out[dir_pos + 12..dir_pos + 16].copy_from_slice(&unpadded.to_be_bytes());
-            dir_pos += 16;
-        }
-        out
-    }
-
-    pub(crate) fn make_head(units_per_em: u16, index_to_loc_format: i16) -> Vec<u8> {
-        let mut head = vec![0u8; 54];
-        head[0..2].copy_from_slice(&1u16.to_be_bytes());
-        head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
-        head[18..20].copy_from_slice(&units_per_em.to_be_bytes());
-        head[50..52].copy_from_slice(&index_to_loc_format.to_be_bytes());
-        head
-    }
-
-    pub(crate) fn make_hhea(asc: i16, desc: i16, gap: i16, num_h_metrics: u16) -> Vec<u8> {
-        let mut hhea = vec![0u8; 36];
-        hhea[0..2].copy_from_slice(&1u16.to_be_bytes());
-        hhea[4..6].copy_from_slice(&asc.to_be_bytes());
-        hhea[6..8].copy_from_slice(&desc.to_be_bytes());
-        hhea[8..10].copy_from_slice(&gap.to_be_bytes());
-        hhea[34..36].copy_from_slice(&num_h_metrics.to_be_bytes());
-        hhea
-    }
-
-    pub(crate) fn make_maxp(num_glyphs: u16) -> Vec<u8> {
-        let mut maxp = Vec::with_capacity(6);
-        write_u32(&mut maxp, 0x0000_5000);
-        write_u16(&mut maxp, num_glyphs);
-        maxp
-    }
-
-    pub(crate) fn encode_simple_square_glyph(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<u8> {
-        let mut g = Vec::new();
-        write_i16(&mut g, 1); // 1 contour
-        write_i16(&mut g, x0);
-        write_i16(&mut g, y0);
-        write_i16(&mut g, x1);
-        write_i16(&mut g, y1);
-        write_u16(&mut g, 3); // endPtsOfContours[0]
-        write_u16(&mut g, 0); // instructionLength
-                              // flags: 1 byte repeat or 4x on-curve (0x01)
-        g.push(0x01 | 0x08); // on-curve + repeat
-        g.push(3); // repeat 3 more times => 4 points
-                   // x deltas (CW): (x0,y0) -> (x0,y1) -> (x1,y1) -> (x1,y0)
-        write_i16(&mut g, x0);
-        write_i16(&mut g, 0);
-        write_i16(&mut g, x1 - x0);
-        write_i16(&mut g, 0);
-        // y deltas
-        write_i16(&mut g, y0);
-        write_i16(&mut g, y1 - y0);
-        write_i16(&mut g, 0);
-        write_i16(&mut g, y0 - y1);
-        while g.len() % 4 != 0 {
-            g.push(0);
-        }
-        g
-    }
+    pub(crate) use crate::test_fonts::{
+        assemble_sfnt, encode_simple_square_glyph, make_head, make_hhea, make_maxp, write_i16,
+        write_u16, write_u32,
+    };
 
     fn read_medium_logs(dir: &Path) -> String {
         let path = dir.join("medium.jsonl");

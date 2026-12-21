@@ -14,6 +14,7 @@ lumen-display = { path = "../lumen-display" }
 
 [dev-dependencies]
 lumen-html = { path = "../lumen-html" }
+lumen-font = { path = "../lumen-font", features = ["test-fonts"] }
 
 [lints]
 workspace = true

@@ -154,6 +154,7 @@ version = "0.16.2"
 dependencies = [
  "lumen-compress",
  "lumen-error",
+ "lumen-image",
  "lumen-limits",
 ]
 

@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use lumen_error::{record, ErrorTier, Subsystem};
 use lumen_limits::ResourceLimits;
 
-use crate::{FontInner, FontLink, RasterCache};
+use crate::{FontInner, FontLink};
 
 /// The largest system font file read (CJK collections reach 20 MiB).
 const MAX_SYSTEM_FONT_BYTES: usize = 64 * 1024 * 1024;
@@ -94,6 +94,7 @@ fn candidates(script: Script) -> &'static [&'static str] {
     ];
     match script {
         Script::Emoji => &[
+            "NotoColorEmoji.ttf",
             "NotoEmoji-Regular.ttf",
             "NotoEmoji[wght].ttf",
             "Symbola.ttf",
@@ -197,11 +198,7 @@ impl SystemFallback {
         match crate::ttf::parse_ttf(&bytes, &self.limits) {
             Ok(data) => {
                 let link = FontLink {
-                    inner: Arc::new(FontInner {
-                        data,
-                        limits: self.limits,
-                        cache: Mutex::new(RasterCache::default()),
-                    }),
+                    inner: Arc::new(FontInner::new(data, self.limits)),
                     ranges: Arc::from([]),
                     bold: false,
                     oblique: false,

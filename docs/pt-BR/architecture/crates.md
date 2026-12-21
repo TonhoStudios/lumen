@@ -18,7 +18,7 @@ O Lumen é um workspace Cargo de crates pequenas, cada uma com uma única respon
 | `lumen-html` | Tokenizador e construtor de árvore HTML5: `<style>`, `<link>`, `<script>`, `<canvas>`, `<svg>` inline, `<template>` e controles de formulário. |
 | `lumen-css` | Tokenizador CSS, casador de seletores, cascata com propriedades customizadas e `var()`, funções matemáticas, `@media`, `@font-face`, `@keyframes`, transições, transformações 2D, gradientes, sombras e o motor de estilo computado. |
 | `lumen-script` | Interpretador JavaScript limitado (`#![forbid(unsafe_code)]`, sem dependências externas): classes, geradores, módulos ES, `Promise`/`async`/`await`, `Proxy`, expressões regulares, `Intl`, bindings de DOM e CSSOM, eventos, `MutationObserver`, Web Storage, `fetch`, timers, contagem de combustível, limites de profundidade e contabilidade de heap. |
-| `lumen-font` | Leitor TrueType/OpenType, registro de fontes web e rasterizador analítico de glifos. |
+| `lumen-font` | Leitor TrueType/OpenType (inclusive tabelas de emoji colorido), registro de fontes web e rasterizador analítico de glifos. |
 | `lumen-image` | Decodificadores PNG e JPEG (baseline e progressivo). |
 | `lumen-layout` | Layout de bloco, inline, flexbox, grid, tabelas, posicionado e com float, rolagem de overflow, pseudo-elementos, imagens, canvas, SVG inline, sombras, transformações, gradientes, controles de formulário, hit testing e árvore de acessibilidade. Emite uma `DisplayList`. |
 | `lumen-display` | A `DisplayList` plana e serializável e o contrato `PaintBackend` entre conteúdo e host. |

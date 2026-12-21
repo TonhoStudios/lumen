@@ -118,6 +118,8 @@ pub(crate) struct ParsedFontData {
     pub cmap: CmapSubtable,
     pub hmetrics: Vec<HMetric>,
     pub glyphs: GlyphTable,
+    /// Color forms of glyphs (emoji), when the face has any.
+    pub color: Option<Box<crate::color::ColorTables>>,
 }
 
 /// Records a medium-tier font error via `lumen-error`.
@@ -374,7 +376,22 @@ fn parse_face_at(
     let (ascender, descender, line_gap, number_of_h_metrics) = parse_hhea(hhea)?;
     let hmetrics = parse_hmtx(hmtx_bytes, number_of_h_metrics, num_glyphs)?;
     let cmap = parse_cmap(cmap_bytes)?;
-    let glyphs = if cff_outlines {
+    let color = crate::color::ColorTables::parse(
+        tables.get(b"COLR").copied(),
+        tables.get(b"CPAL").copied(),
+        tables.get(b"CBLC").copied(),
+        tables.get(b"CBDT").copied(),
+        num_glyphs,
+    );
+    // A bitmap-only emoji face has no outlines at all; its glyphs draw from the bitmaps.
+    let bitmap_only = !cff_outlines
+        && color.is_some()
+        && !tables.contains_key(b"glyf")
+        && !tables.contains_key(b"loca");
+    let glyphs = if bitmap_only {
+        let empty = vec![0; usize::from(num_glyphs) + 1];
+        parse_all_glyphs(&[], &empty, num_glyphs, limits)?
+    } else if cff_outlines {
         let cff = crate::cff::CffOutlines::parse(require_table(&tables, *b"CFF ")?, num_glyphs)?;
         parse_all_cff_glyphs(cff, num_glyphs, limits)?
     } else {
@@ -397,6 +414,7 @@ fn parse_face_at(
         cmap,
         hmetrics,
         glyphs,
+        color,
     })
 }
 

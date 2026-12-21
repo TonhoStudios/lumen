@@ -8,6 +8,11 @@ license.workspace = true
 lumen-limits = { path = "../lumen-limits" }
 lumen-error = { path = "../lumen-error" }
 lumen-compress = { path = "../lumen-compress" }
+lumen-image = { path = "../lumen-image" }
+
+[features]
+# In-memory test fonts for the tests of crates that draw text.
+test-fonts = []
 
 [lints]
 workspace = true

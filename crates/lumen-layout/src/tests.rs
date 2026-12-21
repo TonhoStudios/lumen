@@ -6084,3 +6084,86 @@ fn positioned_auto_z_paints_above_later_normal_flow_and_lets_high_z_escape() {
         .expect("hits escaped high z child");
     assert_eq!(hit_escape.node_id, escaped_child);
 }
+
+#[test]
+fn color_glyphs_are_painted_as_images_in_their_own_colors() {
+    let limits = ResourceLimits::default();
+    let default_font = Font::builtin_test_font();
+    let mut registry = FontRegistry::new(default_font);
+    let emoji = Font::from_ttf_bytes(&lumen_font::test_fonts::layered_emoji_font_bytes(), &limits)
+        .expect("color test font loads");
+    registry.register_font("Emoji", emoji);
+
+    let mut b = TestBuilder::new(limits);
+    let body = b.elem(b.doc.root(), "body", block_style());
+    let style = |color| ComputedStyle {
+        font_family: Some("Emoji".to_owned()),
+        font_size: 10.0,
+        color,
+        ..block_style()
+    };
+    // Text nodes take the font family of their paragraph.
+    for (text, color) in [
+        ("AA", ColorRgba::rgba(0, 0, 255, 255)),
+        ("A", ColorRgba::rgba(0, 0, 255, 0)),
+    ] {
+        let p = b.elem(body, "p", style(color));
+        let node = b.text(p, text);
+        b.styles[node.0 as usize].font_family = Some("Emoji".to_owned());
+    }
+
+    let (_tree, dl) = layout_with_state_and_fonts(
+        &b.doc,
+        &b.styles,
+        &registry,
+        &HashMap::new(),
+        400,
+        300,
+        ViewportScroll::default(),
+        &LayoutInteractionState::default(),
+        &limits,
+    )
+    .expect("layout with a color font succeeds");
+
+    assert!(
+        !dl.glyphs.iter().any(|g| g.codepoint == 'A'),
+        "color glyphs are not drawn as plain coverage"
+    );
+    let images: Vec<_> = dl
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::DrawImage {
+                rect,
+                width,
+                height,
+                rgba_pixels,
+            } => Some((*rect, *width, *height, rgba_pixels.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(images.len(), 2, "transparent text draws no color glyph");
+    let (first, width, height, pixels) = &images[0];
+    assert_eq!((*width, *height), (8, 8));
+    assert_eq!((first.width, first.height), (8.0, 8.0));
+    assert_eq!(
+        &pixels[..4],
+        &[255, 0, 0, 255],
+        "palette color at the corner"
+    );
+    let center = ((4 * 8 + 4) * 4) as usize;
+    assert_eq!(
+        &pixels[center..center + 4],
+        &[0, 0, 255, 255],
+        "text color inside"
+    );
+    assert!(
+        images[1].0.x > first.x,
+        "the second glyph follows the first"
+    );
+    assert_eq!(
+        images[0].3.id(),
+        images[1].3.id(),
+        "one frame shares the pixels of a repeated color glyph"
+    );
+}

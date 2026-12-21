@@ -30,8 +30,21 @@ use crate::tree::{
 use crate::{BoxGeometry, LayoutImage, ViewportScroll};
 
 struct FrameGlyphCache {
-    entries: HashMap<(usize, char, u32), (u16, RasterizedGlyph)>,
+    /// Plain glyphs by font, character and size, with whether the glyph has a color form.
+    entries: HashMap<(usize, char, u32), (u16, RasterizedGlyph, bool)>,
+    /// Color glyphs by font, character, size and text color, with their pixels shared by
+    /// every place the frame draws them.
+    colors: HashMap<(usize, char, u32, [u8; 4]), Option<FrameColorGlyph>>,
     missing: u8,
+}
+
+/// A color glyph (emoji) drawn as an image.
+struct FrameColorGlyph {
+    width: u32,
+    height: u32,
+    bearing_x: i32,
+    bearing_y: i32,
+    pixels: SharedPixels,
 }
 
 impl FrameGlyphCache {
@@ -351,6 +364,7 @@ pub(crate) fn emit_display_list(
 
     let mut glyph_cache = FrameGlyphCache {
         entries: HashMap::with_capacity(128),
+        colors: HashMap::new(),
         missing: 0,
     };
     let mut ctx = PaintCtx {
@@ -1955,7 +1969,7 @@ fn emit_glyph_run(
             continue;
         }
         let key = (font_key, ch, size_bits);
-        let (glyph_id, rasterized) = if let Some(cached) = glyph_cache.entries.get(&key) {
+        let (glyph_id, rasterized, colored) = if let Some(cached) = glyph_cache.entries.get(&key) {
             cached
         } else {
             let rast = font.rasterize_char(ch, font_size_px)?;
@@ -1963,12 +1977,52 @@ fn emit_glyph_run(
             if gid == 0 {
                 glyph_cache.note_missing(ch);
             }
-            glyph_cache.entries.entry(key).or_insert((gid, rast))
+            let colored = font.has_color_glyph(ch);
+            glyph_cache
+                .entries
+                .entry(key)
+                .or_insert((gid, rast, colored))
         };
         let advance = crate::inline::Spacing::advance(rasterized.advance_x, extra);
         if pen_x + rasterized.advance_x <= 0.0 {
             pen_x += advance;
             continue;
+        }
+        if *colored {
+            let rgba = [color.r, color.g, color.b, color.a];
+            let drawn = glyph_cache
+                .colors
+                .entry((font_key, ch, size_bits, rgba))
+                .or_insert_with(|| {
+                    font.color_glyph_for_char(ch, font_size_px, rgba)
+                        .map(|glyph| FrameColorGlyph {
+                            width: glyph.width,
+                            height: glyph.height,
+                            bearing_x: glyph.bearing_x,
+                            bearing_y: glyph.bearing_y,
+                            pixels: SharedPixels::new(glyph.rgba.to_vec()),
+                        })
+                });
+            if let Some(glyph) = drawn {
+                if glyph.width > 0 && glyph.height > 0 {
+                    list.push_item(
+                        DisplayItem::DrawImage {
+                            rect: Rect {
+                                x: pen_x.round() + glyph.bearing_x as f32,
+                                y: baseline_y.round() - glyph.bearing_y as f32,
+                                width: glyph.width as f32,
+                                height: glyph.height as f32,
+                            },
+                            width: glyph.width,
+                            height: glyph.height,
+                            rgba_pixels: glyph.pixels.clone(),
+                        },
+                        limits,
+                    )?;
+                }
+                pen_x += advance;
+                continue;
+            }
         }
 
         list.push_glyph(
