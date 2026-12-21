@@ -481,6 +481,25 @@ fn canvas_background_priority_and_redundant_fullscreen_fill_omission() {
         assert_eq!(dl.background, Color::WHITE);
     }
 
+    // 1b. A dark root paints the dark `Canvas` color instead.
+    {
+        let mut b = TestBuilder::new(limits);
+        let root = b.root();
+        let html = b.elem(
+            root,
+            "html",
+            ComputedStyle {
+                color_scheme: lumen_css::ColorScheme::Dark,
+                ..block_style()
+            },
+        );
+        b.elem(html, "body", block_style());
+        let (_tree, dl) =
+            layout_and_build_display_list(&b.doc, &b.styles, &font, 320, 240, &limits)
+                .expect("layout succeeds");
+        assert_eq!(dl.background, Color::rgba(0x12, 0x12, 0x12, 255));
+    }
+
     // 2. Body background wins over default, and no redundant FillRect when margin/border/radius == 0.
     {
         let mut b = TestBuilder::new(limits);

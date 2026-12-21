@@ -3154,6 +3154,7 @@ fn apply_transition_interpolation(
         }
         "color" => {
             target.color = lerp_color(start.color, end.color, t);
+            target.color_alt = target.color;
         }
         "transform" => {
             target.transform = CssTransform2D {
@@ -3179,6 +3180,7 @@ fn apply_transition_interpolation(
             target.height = lerp_dimension(start.height, end.height, t);
             target.background_color = lerp_color(start.background_color, end.background_color, t);
             target.color = lerp_color(start.color, end.color, t);
+            target.color_alt = target.color;
             target.transform = CssTransform2D {
                 translate_x: lerp_f32(start.transform.translate_x, end.transform.translate_x, t),
                 translate_y: lerp_f32(start.transform.translate_y, end.transform.translate_y, t),

@@ -446,11 +446,17 @@ impl ComputedStyles {
             ),
             (
                 "letter-spacing",
-                style.letter_spacing.map_or_else(|| "normal".to_owned(), px),
+                style
+                    .letter_spacing
+                    .get()
+                    .map_or_else(|| "normal".to_owned(), px),
             ),
             (
                 "word-spacing",
-                style.word_spacing.map_or_else(|| "normal".to_owned(), px),
+                style
+                    .word_spacing
+                    .get()
+                    .map_or_else(|| "normal".to_owned(), px),
             ),
             ("overflow-wrap", wrap.to_owned()),
             ("word-wrap", wrap.to_owned()),

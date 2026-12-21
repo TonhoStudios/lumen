@@ -52,6 +52,45 @@ fn light_dark_follows_the_inherited_color_scheme() {
 }
 
 #[test]
+fn the_default_text_and_controls_follow_the_color_scheme() {
+    let _log = ScopedThreadLogDir::new_temp("color_scheme_defaults");
+    let styles = styles_by_id(
+        r#"<div id="dark"><p id="text">a</p><button id="button">b</button>
+             <a id="link" href="/x">c</a></div>
+           <div id="fixed"><p id="fixed-dark">d</p></div>
+           <div id="pair"><p id="pair-dark">e</p></div>
+           <p id="light">f</p><button id="light-button">g</button>"#,
+        "#dark, #fixed-dark, #pair-dark { color-scheme: dark }
+         #fixed { color: #000000 }
+         #pair { color: light-dark(#102030, #a0b0c0) }",
+        &[
+            "dark",
+            "text",
+            "button",
+            "link",
+            "fixed-dark",
+            "pair-dark",
+            "light",
+            "light-button",
+        ],
+    );
+    // The initial color is `CanvasText`, inherited as the keyword: dark descendants of a
+    // light page resolve it again, like the system colors of the controls.
+    assert_eq!(styles[0].color, WHITE);
+    assert_eq!(styles[1].color, WHITE);
+    assert_eq!(styles[2].color, ColorRgba::rgb(0xf1, 0xf5, 0xf9));
+    assert_ne!(styles[2].background_color, ColorRgba::rgb(0xe2, 0xe8, 0xf0));
+    assert_eq!(styles[3].color, ColorRgba::rgb(0x9e, 0x9e, 0xff));
+    // A fixed color is inherited as it is; a `light-dark()` pair is chosen again.
+    assert_eq!(styles[4].color, BLACK);
+    assert_eq!(styles[5].color, ColorRgba::rgb(0xa0, 0xb0, 0xc0));
+    // The light page keeps its colors.
+    assert_eq!(styles[6].color, BLACK);
+    assert_eq!(styles[7].background_color, ColorRgba::rgb(0xe2, 0xe8, 0xf0));
+    assert_eq!(styles[7].color, ColorRgba::rgb(0x0f, 0x17, 0x2a));
+}
+
+#[test]
 fn color_scheme_values() {
     let _log = ScopedThreadLogDir::new_temp("color_scheme_values");
     let styles = styles_by_id(

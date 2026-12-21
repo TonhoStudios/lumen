@@ -51,8 +51,9 @@ use crate::types::{
     BoxSizing, Clear, ColorRgba, ColorScheme, ComputedStyle, CornerRadii, CssAnimationSpec,
     CssTransform2D, CssTransitionSpec, Declaration, Dimension, Display, Edges, FlexDirection,
     FlexWrap, Float, GridAreas, GridAutoFlow, GridLine, JustifyContent, KeyframeStop,
-    KeyframesRule, ObjectFit, Overflow, OverflowWrap, Position, Specificity, Stylesheet, TextAlign,
-    TextIndent, TextShadowSpec, TextTransform, VerticalAlign, Visibility, WhiteSpace, WordBreak,
+    KeyframesRule, ObjectFit, Overflow, OverflowWrap, Position, Spacing, Specificity, Stylesheet,
+    TextAlign, TextIndent, TextShadowSpec, TextTransform, VerticalAlign, Visibility, WhiteSpace,
+    WordBreak,
 };
 use crate::ua::default_ua_stylesheet;
 
@@ -678,6 +679,7 @@ pub(crate) fn compute_styles_view_with_state<D: DomView>(
                     let text_shadow = styles[p_idx].text_shadow;
                     let font_family = styles[p_idx].font_family.clone();
                     styles[idx].color = color;
+                    styles[idx].color_alt = styles[p_idx].color_alt;
                     styles[idx].font_size = font_size;
                     styles[idx].line_height = line_height;
                     styles[idx].font_weight = font_weight;
@@ -1070,6 +1072,7 @@ pub fn recompute_styles_for_state_change(
                 let p_idx = parent_id.0 as usize;
                 if p_idx < node_count {
                     styles[idx].color = styles[p_idx].color;
+                    styles[idx].color_alt = styles[p_idx].color_alt;
                     styles[idx].font_size = styles[p_idx].font_size;
                     styles[idx].line_height = styles[p_idx].line_height;
                     styles[idx].font_weight = styles[p_idx].font_weight;
@@ -1579,6 +1582,9 @@ pub fn apply_keyframes_at_progress(
     out.color = interpolate_track(&color_kf, &base_style.color, t, |&a, &b, f| {
         lerp_color(a, b, f)
     });
+    if out.color != base_style.color {
+        out.color_alt = out.color;
+    }
     out.background_color =
         interpolate_track(&bg_kf, &base_style.background_color, t, |&a, &b, f| {
             lerp_color(a, b, f)
@@ -2293,11 +2299,14 @@ fn resolve_element_style(
         _ => parent.color_scheme,
     };
     let dark = style.color_scheme == ColorScheme::Dark;
-    style.color = match winners[PropertyId::Color as usize] {
-        Some((_, CascadedValue::Initial)) => default.color,
-        Some((_, CascadedValue::Color(c))) => c.resolve(parent.color, dark),
-        _ => parent.color,
+    let color_pair = match winners[PropertyId::Color as usize] {
+        Some((_, CascadedValue::Initial)) => [ColorRgba::BLACK, ColorRgba::WHITE],
+        Some((_, CascadedValue::Color(ColorValue::LightDark { light, dark }))) => [light, dark],
+        Some((_, CascadedValue::Color(ColorValue::Rgba(c)))) => [c, c],
+        _ => parent.color_pair(),
     };
+    style.color = color_pair[usize::from(dark)];
+    style.color_alt = color_pair[usize::from(!dark)];
 
     let self_color = style.color;
     let colors = ColorContext {
@@ -2362,8 +2371,10 @@ fn resolve_element_style(
         _ => parent.text_transform,
     };
     let spacing = |id: PropertyId, inherited| match winners[id as usize] {
-        Some((_, CascadedValue::Initial)) => None,
-        Some((_, CascadedValue::Length(length))) => length.resolve_px(self_fs, root_font_size),
+        Some((_, CascadedValue::Initial)) => Spacing::NORMAL,
+        Some((_, CascadedValue::Length(length))) => length
+            .resolve_px(self_fs, root_font_size)
+            .map_or(Spacing::NORMAL, Spacing::px),
         _ => inherited,
     };
     style.letter_spacing = spacing(PropertyId::LetterSpacing, parent.letter_spacing);

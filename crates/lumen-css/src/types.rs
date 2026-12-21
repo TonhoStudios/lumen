@@ -340,6 +340,50 @@ pub enum ColorScheme {
     Dark,
 }
 
+/// `letter-spacing` or `word-spacing`: `normal` or a finite length in CSS pixels, packed in
+/// one `f32` (`normal` is infinity) to keep [`ComputedStyle`] small.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Spacing(f32);
+
+impl Spacing {
+    /// `normal`.
+    pub const NORMAL: Self = Self(f32::INFINITY);
+
+    /// A length in CSS pixels; a non-finite one is `normal`.
+    #[must_use]
+    pub fn px(px: f32) -> Self {
+        if px.is_finite() {
+            Self(px)
+        } else {
+            Self::NORMAL
+        }
+    }
+
+    /// The length, or `None` for `normal`.
+    #[must_use]
+    pub fn get(self) -> Option<f32> {
+        self.0.is_finite().then_some(self.0)
+    }
+}
+
+impl Default for Spacing {
+    fn default() -> Self {
+        Self::NORMAL
+    }
+}
+
+impl ColorScheme {
+    /// The `Canvas` system color of this scheme: the page background when no element paints
+    /// one.
+    #[must_use]
+    pub const fn canvas(self) -> ColorRgba {
+        match self {
+            Self::Light => ColorRgba::WHITE,
+            Self::Dark => ColorRgba::rgb(0x12, 0x12, 0x12),
+        }
+    }
+}
+
 /// Inherited CSS word breaking policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WordBreak {
@@ -808,9 +852,13 @@ pub struct ComputedStyle {
     pub word_break: WordBreak,
     /// Used color scheme (inherited).
     pub color_scheme: ColorScheme,
-    /// Inherited spacing in CSS pixels. None represents normal.
-    pub letter_spacing: Option<f32>,
-    pub word_spacing: Option<f32>,
+    /// `color` in the other scheme: equal to `color` unless the value is scheme-dependent (a
+    /// system color such as the initial `CanvasText`, or `light-dark()`). Descendants that
+    /// inherit it resolve it again in their own scheme, as the keyword is what they inherit.
+    pub color_alt: ColorRgba,
+    /// Inherited extra spacing between letters and words.
+    pub letter_spacing: Spacing,
+    pub word_spacing: Spacing,
     pub flex_direction: FlexDirection,
     pub flex_wrap: FlexWrap,
     pub justify_content: JustifyContent,
@@ -861,6 +909,17 @@ pub struct ComputedStyle {
     pub content: Option<String>,
     /// What style rules say about drawing SVG shapes. Not inherited.
     pub svg: Option<std::sync::Arc<SvgProperties>>,
+}
+
+impl ComputedStyle {
+    /// The light and dark values of `color`.
+    #[must_use]
+    pub const fn color_pair(&self) -> [ColorRgba; 2] {
+        match self.color_scheme {
+            ColorScheme::Light => [self.color, self.color_alt],
+            ColorScheme::Dark => [self.color_alt, self.color],
+        }
+    }
 }
 
 impl Default for ComputedStyle {
@@ -925,8 +984,9 @@ impl Default for ComputedStyle {
             overflow_wrap: OverflowWrap::Normal,
             word_break: WordBreak::Normal,
             color_scheme: ColorScheme::Light,
-            letter_spacing: None,
-            word_spacing: None,
+            color_alt: ColorRgba::WHITE,
+            letter_spacing: Spacing::NORMAL,
+            word_spacing: Spacing::NORMAL,
             flex_direction: FlexDirection::Row,
             flex_wrap: FlexWrap::NoWrap,
             justify_content: JustifyContent::Normal,

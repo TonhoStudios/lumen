@@ -2121,7 +2121,7 @@ pub(crate) fn resolve_img_height_at_content_width(
 }
 
 /// Determines the canvas background color from `<html>`, falling back to `<body>`,
-/// and finally `Color::WHITE`.
+/// and finally the `Canvas` color of the root's color scheme.
 #[must_use]
 pub(crate) fn determine_canvas_background(ctx: &LayoutReadCtx<'_>) -> Color {
     if let Some(html_id) = find_first_element_by_tag(ctx.doc, "html") {
@@ -2136,7 +2136,9 @@ pub(crate) fn determine_canvas_background(ctx: &LayoutReadCtx<'_>) -> Color {
             return to_display_color(style.background_color);
         }
     }
-    Color::WHITE
+    find_first_element_by_tag(ctx.doc, "html").map_or(Color::WHITE, |html_id| {
+        to_display_color(ctx.style_of(html_id).color_scheme.canvas())
+    })
 }
 
 fn find_first_element_by_tag(doc: &Document, tag: &str) -> Option<NodeId> {

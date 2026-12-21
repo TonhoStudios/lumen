@@ -22,10 +22,10 @@ dialog[open] {
     left: 0;
     right: 0;
     margin: auto;
-    border: 1px solid #000000;
+    border: 1px solid light-dark(#000000, #ffffff);
     padding: 1em;
-    background-color: #ffffff;
-    color: #000000;
+    background-color: Canvas;
+    color: CanvasText;
 }
 
 html, body, div, p, header, main, footer, section, article, nav, aside,
@@ -110,7 +110,7 @@ s, strike, del {
 }
 
 a:link {
-    color: #0066cc;
+    color: light-dark(#0066cc, #9e9eff);
 }
 
 img, canvas, svg {
@@ -214,26 +214,26 @@ th {
 button {
     display: inline-block;
     padding: 4px 10px;
-    border: 1px solid #64748b;
+    border: 1px solid light-dark(#64748b, #8b9bb0);
     border-radius: 4px;
-    background-color: #e2e8f0;
-    color: #0f172a;
+    background-color: light-dark(#e2e8f0, #3b4250);
+    color: light-dark(#0f172a, #f1f5f9);
     text-align: center;
 }
 
 input {
     display: inline-block;
     padding: 3px 6px;
-    border: 1px solid #94a3b8;
-    background-color: #ffffff;
-    color: #0f172a;
+    border: 1px solid light-dark(#94a3b8, #64748b);
+    background-color: light-dark(#ffffff, #1e1e1e);
+    color: light-dark(#0f172a, #f1f5f9);
 }
 
 input[type="submit"], input[type="button"], input[type="reset"] {
     padding: 4px 10px;
-    border: 1px solid #64748b;
+    border: 1px solid light-dark(#64748b, #8b9bb0);
     border-radius: 4px;
-    background-color: #e2e8f0;
+    background-color: light-dark(#e2e8f0, #3b4250);
 }
 
 input[type="checkbox"], input[type="radio"] {
@@ -246,19 +246,19 @@ input[type="checkbox"], input[type="radio"] {
 select {
     display: inline-block;
     padding: 2px 6px;
-    border: 1px solid #64748b;
+    border: 1px solid light-dark(#64748b, #8b9bb0);
     border-radius: 3px;
-    background-color: #ffffff;
-    color: #0f172a;
+    background-color: light-dark(#ffffff, #1e1e1e);
+    color: light-dark(#0f172a, #f1f5f9);
 }
 
 textarea {
     white-space: pre-wrap;
     display: inline-block;
     padding: 4px 6px;
-    border: 1px solid #94a3b8;
-    background-color: #ffffff;
-    color: #0f172a;
+    border: 1px solid light-dark(#94a3b8, #64748b);
+    background-color: light-dark(#ffffff, #1e1e1e);
+    color: light-dark(#0f172a, #f1f5f9);
 }
 "#;
 

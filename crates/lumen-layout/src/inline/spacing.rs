@@ -10,8 +10,8 @@ pub(crate) struct Spacing {
 impl From<&ComputedStyle> for Spacing {
     fn from(style: &ComputedStyle) -> Self {
         Self {
-            letter: style.letter_spacing.unwrap_or_default(),
-            word: style.word_spacing.unwrap_or_default(),
+            letter: style.letter_spacing.get().unwrap_or_default(),
+            word: style.word_spacing.get().unwrap_or_default(),
         }
     }
 }

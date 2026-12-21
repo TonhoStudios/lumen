@@ -48,7 +48,7 @@ pub use types::{
     GridAutoRepeat, GridLine, GridLineNames, GridNamedLines, GridPlacement, GridTrack,
     GridTrackSize, JustifyContent, KeyframeStop, KeyframesRule, LinearGradient, ListStyleType,
     MediaContext, ObjectFit, Outline, OutlineStyle, Overflow, OverflowWrap, Position,
-    RadialGradient, Rule, Specificity, Stylesheet, TextAlign, TextDecoration, TextIndent,
+    RadialGradient, Rule, Spacing, Specificity, Stylesheet, TextAlign, TextDecoration, TextIndent,
     TextShadowSpec, TextTransform, TilePlacement, TileSize, VerticalAlign, Visibility, WhiteSpace,
     WordBreak, FOCUS_RING_COLOR,
 };

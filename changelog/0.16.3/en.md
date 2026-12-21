@@ -26,6 +26,7 @@
 - Pages with many CSS declarations Lumen cannot use load faster: each distinct warning is recorded once per style computation instead of once per element, and the error log no longer asks the file system for its folder on every record. The New York Times went from about 21,800 low-severity log lines to about 700.
 - `TypeError`s that a page catches itself (reading a property of `undefined` or `null`, destructuring it, setting a property on it or calling something that is not a function) are recorded as low-severity diagnostics (`SCRIPT_TYPE_IN_TRY`) instead of medium-severity errors. React 19 throws such errors on purpose while it builds component stacks, which filled GitHub's and The New York Times' logs with false errors. Uncaught, they are still medium-severity errors.
 - A `new Proxy()` of a value that cannot have one, which validation libraries try inside `try`/`catch`, is recorded as a low-severity diagnostic instead of a medium-severity error. Error messages for proxies and for destructuring `undefined` or `null` now say where in the script they happened.
+- A page that asks for the dark color scheme (`color-scheme: dark`) gets dark defaults, as in browsers: white text, a dark page background where no element paints one, and dark buttons, fields and links. Text in the default color turns white inside a dark part of a light page. Before, `color-scheme` changed only `light-dark()` and system colors the page wrote itself.
 
 ## Fixes
 
