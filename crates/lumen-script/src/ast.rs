@@ -209,14 +209,14 @@ pub(crate) enum ArrayItem {
 #[derive(Debug, Clone)]
 pub(crate) enum ObjectProp {
     KeyValue(String, Expr),
-    Computed(Expr, Expr),
+    Computed(Box<Expr>, Expr),
     Spread(Expr),
     /// `get name() {}` (`is_setter` false) or `set name(v) {}`; the key is computed when
     /// written as `get [expr]() {}`.
     Accessor {
         key: AccessorKey,
         is_setter: bool,
-        function: Expr,
+        function: Box<Expr>,
     },
 }
 
@@ -224,7 +224,30 @@ pub(crate) enum ObjectProp {
 #[derive(Debug, Clone)]
 pub(crate) enum AccessorKey {
     Named(String),
-    Computed(Expr),
+    Computed(Box<Expr>),
+}
+
+/// A `class` declaration. Kept behind a pointer: statements are stored by value in every
+/// body, and classes are rare next to them.
+#[derive(Debug, Clone)]
+pub(crate) struct ClassDecl {
+    pub(crate) name: String,
+    pub(crate) super_class: Option<Expr>,
+    pub(crate) constructor: Option<ClassMethod>,
+    pub(crate) methods: Vec<ClassMethod>,
+    pub(crate) initializers: ClassInitializers,
+}
+
+/// A `class` expression, behind a pointer for the same reason as [`ClassDecl`].
+#[derive(Debug, Clone)]
+pub(crate) struct ClassExpr {
+    pub(crate) name: Option<String>,
+    /// The name its position gives an anonymous class; not a variable inside it.
+    pub(crate) inferred_name: String,
+    pub(crate) super_class: Option<Box<Expr>>,
+    pub(crate) constructor: Option<ClassMethod>,
+    pub(crate) methods: Vec<ClassMethod>,
+    pub(crate) initializers: ClassInitializers,
 }
 
 /// Argument inside a function/constructor call (`fn(a, ...rest)`).
@@ -239,18 +262,12 @@ pub(crate) enum CallArg {
 pub(crate) enum Stmt {
     VarDecl {
         pattern: BindingPattern,
-        init: Option<Expr>,
+        init: Option<Box<Expr>>,
         is_var: bool,
     },
     VarDeclList(Vec<Stmt>),
     FnDecl(std::sync::Arc<FnNode>),
-    ClassDecl {
-        name: String,
-        super_class: Option<Expr>,
-        constructor: Option<ClassMethod>,
-        methods: Vec<ClassMethod>,
-        initializers: Box<ClassInitializers>,
-    },
+    ClassDecl(Box<ClassDecl>),
     Block(Vec<Stmt>),
     If {
         cond: Expr,
@@ -259,7 +276,7 @@ pub(crate) enum Stmt {
     },
     Switch {
         discriminant: Expr,
-        cases: Vec<SwitchCase>,
+        cases: Box<[SwitchCase]>,
     },
     While {
         cond: Expr,
@@ -271,8 +288,8 @@ pub(crate) enum Stmt {
     },
     For {
         init: Option<Box<Stmt>>,
-        cond: Option<Expr>,
-        update: Option<Expr>,
+        cond: Option<Box<Expr>>,
+        update: Option<Box<Expr>>,
         body: Box<Stmt>,
         /// Whether the head declares `let` variables that functions in the loop may capture:
         /// each iteration then gets its own copy of them.
@@ -280,22 +297,22 @@ pub(crate) enum Stmt {
     },
     ForOf {
         pattern: BindingPattern,
-        iterable: Expr,
+        iterable: Box<Expr>,
         body: Box<Stmt>,
         is_await: bool,
     },
     ForIn {
         pattern: BindingPattern,
-        iterable: Expr,
+        iterable: Box<Expr>,
         body: Box<Stmt>,
     },
     Return(Option<Expr>),
     Throw(Expr),
     Try {
-        try_block: Vec<Stmt>,
+        try_block: Box<[Stmt]>,
         catch_param: Option<crate::JsStr>,
-        catch_block: Option<Vec<Stmt>>,
-        finally_block: Option<Vec<Stmt>>,
+        catch_block: Option<Box<[Stmt]>>,
+        finally_block: Option<Box<[Stmt]>>,
     },
     Labeled {
         label: String,
@@ -562,30 +579,22 @@ pub(crate) enum Expr {
     BigInt(std::sync::Arc<crate::bigint::BigInt>),
     Str(crate::JsStr),
     Regex {
-        pattern: String,
-        flags: String,
+        pattern: Box<str>,
+        flags: Box<str>,
     },
     Ident(crate::ident::Ident),
     This,
     /// `` `a${b}c` ``: one more string than expressions.
     Template {
-        strings: Vec<String>,
-        exprs: Vec<Expr>,
+        strings: Box<[String]>,
+        exprs: Box<[Expr]>,
     },
     /// The first argument of a tagged template call.
     TemplateObject(std::sync::Arc<TemplateStrings>),
     Array(Vec<ArrayItem>),
     Object(Vec<ObjectProp>),
     Function(std::sync::Arc<FnNode>),
-    Class {
-        name: Option<String>,
-        /// The name its position gives an anonymous class; not a variable inside it.
-        inferred_name: String,
-        super_class: Option<Box<Expr>>,
-        constructor: Option<ClassMethod>,
-        methods: Vec<ClassMethod>,
-        initializers: Box<ClassInitializers>,
-    },
+    Class(Box<ClassExpr>),
     Await(Box<Expr>),
     /// `yield value`, or `yield* iterable` when `delegate` is set.
     Yield {
@@ -660,4 +669,31 @@ pub(crate) enum Expr {
         op: AssignOp,
         value: Box<Expr>,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use std::mem::size_of;
+
+    /// The tree keeps every node of every script for as long as its code can run, and lists
+    /// of nodes hold them by value: a node that grows makes every script page take more memory.
+    /// Rare, large variants are kept behind a pointer instead.
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn syntax_tree_nodes_stay_small() {
+        assert!(
+            size_of::<super::Expr>() <= 48,
+            "Expr is {} bytes",
+            size_of::<super::Expr>()
+        );
+        assert!(
+            size_of::<super::Stmt>() <= 72,
+            "Stmt is {} bytes",
+            size_of::<super::Stmt>()
+        );
+        assert!(size_of::<super::CallArg>() <= 56);
+        assert!(size_of::<super::ObjectProp>() <= 72);
+        assert!(size_of::<super::ArrayItem>() <= 56);
+        assert!(size_of::<super::CoStmt>() <= 80);
+    }
 }

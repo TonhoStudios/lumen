@@ -126,11 +126,7 @@ fn outside_shapes_preserve_text_coordinates_and_consume_display_budget() {
 fn marker_images() -> HashMap<String, LayoutImage> {
     HashMap::from([(
         "Mark A.png".to_owned(),
-        LayoutImage {
-            width: 8,
-            height: 10,
-            rgba_pixels: vec![255; 320].into(),
-        },
+        LayoutImage::new(8, 10, vec![255; 320]),
     )])
 }
 
@@ -165,9 +161,9 @@ fn unavailable_invalid_and_oversized_images_keep_decimal_fallback() {
     assert_eq!(render(&[], css, limits).unwrap(), expected);
     let mut images = marker_images();
     let image = images.get_mut("Mark A.png").unwrap();
-    let mut short = image.rgba_pixels.to_vec();
+    let mut short = image.rgba_pixels().unwrap().to_vec();
     short.pop();
-    image.rgba_pixels = short.into();
+    *image = LayoutImage::new(image.width, image.height, short);
     assert_eq!(
         render_with_images(&[], css, limits, &images).unwrap(),
         expected

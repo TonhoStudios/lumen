@@ -5,7 +5,9 @@
 //! Validates all table directory bounds, integer arithmetic, and `ResourceLimits`
 //! ceilings before decoding outline contours and composite glyph hierarchies.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
 
 use lumen_error::{ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
@@ -115,7 +117,7 @@ pub(crate) struct ParsedFontData {
     pub line_gap: i16,
     pub cmap: CmapSubtable,
     pub hmetrics: Vec<HMetric>,
-    pub glyphs: Vec<ParsedGlyph>,
+    pub glyphs: GlyphTable,
 }
 
 /// Records a medium-tier font error via `lumen-error`.
@@ -854,6 +856,7 @@ fn parse_loca(
     Ok(offsets)
 }
 
+#[derive(Clone)]
 enum RawGlyph {
     Empty,
     Simple(ParsedGlyph),
@@ -864,79 +867,191 @@ enum RawGlyph {
     },
 }
 
+/// Glyph outlines of a font, parsed when first used.
+///
+/// Every glyph is checked when the font loads, so a corrupt font is still rejected as a whole;
+/// what the font keeps afterwards is its `glyf` table and the outlines of the glyphs pages
+/// have used, not every outline of every face (icon and CJK fonts hold thousands).
+#[derive(Debug, Clone)]
+pub(crate) struct GlyphTable {
+    glyf: Box<[u8]>,
+    loca: Box<[usize]>,
+    limits: ResourceLimits,
+    slots: Box<[OnceLock<Option<ParsedGlyph>>]>,
+}
+
+impl GlyphTable {
+    pub(crate) fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// The outline of glyph `idx`, parsed on first use.
+    pub(crate) fn get(&self, idx: usize) -> Option<&ParsedGlyph> {
+        self.slots
+            .get(idx)?
+            .get_or_init(|| {
+                let source = LazyRawGlyphs {
+                    glyf: &self.glyf,
+                    loca: &self.loca,
+                    limits: &self.limits,
+                    count: self.slots.len(),
+                };
+                let gid = u16::try_from(idx).ok()?;
+                resolve_glyph(
+                    gid,
+                    &self.glyf,
+                    &source,
+                    &mut HashMap::new(),
+                    &mut Vec::new(),
+                    0,
+                    &self.limits,
+                )
+                .ok()
+            })
+            .as_ref()
+    }
+
+    /// How many outlines have been parsed so far.
+    #[cfg(test)]
+    pub(crate) fn parsed_count(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|slot| slot.get().is_some())
+            .count()
+    }
+}
+
+/// Where glyph resolution reads the glyphs of a font from.
+trait RawGlyphSource {
+    fn count(&self) -> usize;
+    fn raw(&self, gid: u16) -> Result<Cow<'_, RawGlyph>, LumenError>;
+}
+
+impl RawGlyphSource for [RawGlyph] {
+    fn count(&self) -> usize {
+        self.len()
+    }
+
+    fn raw(&self, gid: u16) -> Result<Cow<'_, RawGlyph>, LumenError> {
+        self.get(gid as usize).map(Cow::Borrowed).ok_or_else(|| {
+            font_error(
+                "TTF_INVALID_COMPONENT_GLYPH",
+                format!("component glyph id {gid} out of range"),
+            )
+        })
+    }
+}
+
+/// Glyphs read from the `glyf` table as resolution needs them.
+struct LazyRawGlyphs<'a> {
+    glyf: &'a [u8],
+    loca: &'a [usize],
+    limits: &'a ResourceLimits,
+    count: usize,
+}
+
+impl RawGlyphSource for LazyRawGlyphs<'_> {
+    fn count(&self) -> usize {
+        self.count
+    }
+
+    fn raw(&self, gid: u16) -> Result<Cow<'_, RawGlyph>, LumenError> {
+        if gid as usize >= self.count {
+            return Err(font_error(
+                "TTF_INVALID_COMPONENT_GLYPH",
+                format!("component glyph id {gid} out of range"),
+            ));
+        }
+        parse_raw_glyph(self.glyf, self.loca, gid as usize, self.limits).map(Cow::Owned)
+    }
+}
+
 fn parse_all_glyphs(
     glyf: &[u8],
     loca_offsets: &[usize],
     num_glyphs: u16,
     limits: &ResourceLimits,
-) -> Result<Vec<ParsedGlyph>, LumenError> {
+) -> Result<GlyphTable, LumenError> {
     let count = num_glyphs as usize;
     let mut raw_glyphs = Vec::with_capacity(count);
-
     for gid in 0..count {
-        let start = *loca_offsets
-            .get(gid)
-            .ok_or_else(|| font_error("TTF_INVALID_LOCA", "missing start offset in 'loca'"))?;
-        let end = *loca_offsets
-            .get(gid + 1)
-            .ok_or_else(|| font_error("TTF_INVALID_LOCA", "missing end offset in 'loca'"))?;
-        if start == end {
-            raw_glyphs.push(RawGlyph::Empty);
-            continue;
-        }
-        let glyph_slice = glyf.get(start..end).ok_or_else(|| {
-            font_error(
-                "TTF_GLYF_OUT_OF_BOUNDS",
-                format!("glyph {gid} range {start}..{end} out of bounds"),
-            )
-        })?;
-        let mut r = Reader::new(glyph_slice);
-        let num_contours = r.read_i16()?;
-        let bounds = GlyphBounds {
-            xmin: r.read_i16()?,
-            ymin: r.read_i16()?,
-            xmax: r.read_i16()?,
-            ymax: r.read_i16()?,
-        };
-        if num_contours == 0 {
-            raw_glyphs.push(RawGlyph::Simple(ParsedGlyph {
-                bounds,
-                contours: Vec::new(),
-            }));
-        } else if num_contours > 0 {
-            let contours = parse_simple_contours(&mut r, num_contours as usize, limits)?;
-            raw_glyphs.push(RawGlyph::Simple(ParsedGlyph { bounds, contours }));
-        } else if num_contours == -1 {
-            raw_glyphs.push(RawGlyph::Composite {
-                bounds,
-                slice_start: start + 10,
-                slice_end: end,
-            });
-        } else {
-            return Err(font_error(
-                "TTF_INVALID_CONTOUR_COUNT",
-                format!("glyph {gid} has invalid numberOfContours {num_contours}"),
-            ));
-        }
+        raw_glyphs.push(parse_raw_glyph(glyf, loca_offsets, gid, limits)?);
     }
-
-    let mut resolved = Vec::with_capacity(count);
-    let mut cache: Vec<Option<ParsedGlyph>> = vec![None; count];
+    // Resolve every glyph once so a corrupt font fails now, as a whole; the outlines are
+    // parsed again when used.
+    let mut cache = HashMap::new();
     let mut visiting = Vec::new();
     for gid in 0..count {
-        let glyph = resolve_glyph(
+        resolve_glyph(
             gid as u16,
             glyf,
-            &raw_glyphs,
+            raw_glyphs.as_slice(),
             &mut cache,
             &mut visiting,
             0,
             limits,
         )?;
-        resolved.push(glyph);
     }
+    drop(cache);
+    drop(raw_glyphs);
+    Ok(GlyphTable {
+        glyf: glyf.into(),
+        loca: loca_offsets.get(..=count).unwrap_or(loca_offsets).into(),
+        limits: *limits,
+        slots: (0..count).map(|_| OnceLock::new()).collect(),
+    })
+}
 
-    Ok(resolved)
+/// Glyph `gid` as the `glyf` table stores it: simple outlines parsed, composites by reference.
+fn parse_raw_glyph(
+    glyf: &[u8],
+    loca_offsets: &[usize],
+    gid: usize,
+    limits: &ResourceLimits,
+) -> Result<RawGlyph, LumenError> {
+    let start = *loca_offsets
+        .get(gid)
+        .ok_or_else(|| font_error("TTF_INVALID_LOCA", "missing start offset in 'loca'"))?;
+    let end = *loca_offsets
+        .get(gid + 1)
+        .ok_or_else(|| font_error("TTF_INVALID_LOCA", "missing end offset in 'loca'"))?;
+    if start == end {
+        return Ok(RawGlyph::Empty);
+    }
+    let glyph_slice = glyf.get(start..end).ok_or_else(|| {
+        font_error(
+            "TTF_GLYF_OUT_OF_BOUNDS",
+            format!("glyph {gid} range {start}..{end} out of bounds"),
+        )
+    })?;
+    let mut r = Reader::new(glyph_slice);
+    let num_contours = r.read_i16()?;
+    let bounds = GlyphBounds {
+        xmin: r.read_i16()?,
+        ymin: r.read_i16()?,
+        xmax: r.read_i16()?,
+        ymax: r.read_i16()?,
+    };
+    if num_contours == 0 {
+        Ok(RawGlyph::Simple(ParsedGlyph {
+            bounds,
+            contours: Vec::new(),
+        }))
+    } else if num_contours > 0 {
+        let contours = parse_simple_contours(&mut r, num_contours as usize, limits)?;
+        Ok(RawGlyph::Simple(ParsedGlyph { bounds, contours }))
+    } else if num_contours == -1 {
+        Ok(RawGlyph::Composite {
+            bounds,
+            slice_start: start + 10,
+            slice_end: end,
+        })
+    } else {
+        Err(font_error(
+            "TTF_INVALID_CONTOUR_COUNT",
+            format!("glyph {gid} has invalid numberOfContours {num_contours}"),
+        ))
+    }
 }
 
 fn parse_simple_contours(
@@ -1056,16 +1171,16 @@ fn parse_simple_contours(
     Ok(contours)
 }
 
-fn resolve_glyph(
+fn resolve_glyph<S: RawGlyphSource + ?Sized>(
     gid: u16,
     glyf: &[u8],
-    raw_glyphs: &[RawGlyph],
-    cache: &mut [Option<ParsedGlyph>],
+    raw_glyphs: &S,
+    cache: &mut HashMap<u16, ParsedGlyph>,
     visiting: &mut Vec<u16>,
     depth: usize,
     limits: &ResourceLimits,
 ) -> Result<ParsedGlyph, LumenError> {
-    if let Some(Some(cached)) = cache.get(gid as usize) {
+    if let Some(cached) = cache.get(&gid) {
         return Ok(cached.clone());
     }
     if visiting.contains(&gid) {
@@ -1074,14 +1189,9 @@ fn resolve_glyph(
             format!("cycle detected while resolving composite glyph {gid}"),
         ));
     }
-    let raw = raw_glyphs.get(gid as usize).ok_or_else(|| {
-        font_error(
-            "TTF_INVALID_COMPONENT_GLYPH",
-            format!("component glyph id {gid} out of range"),
-        )
-    })?;
+    let raw = raw_glyphs.raw(gid)?;
 
-    let glyph = match raw {
+    let glyph = match raw.as_ref() {
         RawGlyph::Empty => ParsedGlyph {
             bounds: GlyphBounds::default(),
             contours: Vec::new(),
@@ -1110,19 +1220,17 @@ fn resolve_glyph(
         }
     };
 
-    if let Some(slot) = cache.get_mut(gid as usize) {
-        *slot = Some(glyph.clone());
-    }
+    cache.insert(gid, glyph.clone());
     Ok(glyph)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn resolve_composite_glyph(
+fn resolve_composite_glyph<S: RawGlyphSource + ?Sized>(
     bounds: GlyphBounds,
     comp_slice: &[u8],
     glyf: &[u8],
-    raw_glyphs: &[RawGlyph],
-    cache: &mut [Option<ParsedGlyph>],
+    raw_glyphs: &S,
+    cache: &mut HashMap<u16, ParsedGlyph>,
     visiting: &mut Vec<u16>,
     depth: usize,
     limits: &ResourceLimits,
@@ -1152,7 +1260,7 @@ fn resolve_composite_glyph(
     let last_flags = loop {
         let flags = r.read_u16()?;
         let component_gid = r.read_u16()?;
-        if (component_gid as usize) >= raw_glyphs.len() {
+        if (component_gid as usize) >= raw_glyphs.count() {
             return Err(font_error(
                 "TTF_INVALID_COMPONENT_GLYPH",
                 format!("composite references invalid glyph id {component_gid}"),

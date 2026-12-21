@@ -2,6 +2,7 @@
 
 ## Improvements
 
+- Pages use far less memory. Images are decoded only when they reach the viewport, at the size they are drawn at, and give their pixels back when they leave it; the compressed bytes are kept to decode them again. JavaScript syntax trees take about a third of the memory they did, and the bodies of async functions and generators are no longer stored twice. Fonts keep only the glyph outlines pages use. On The New York Times home page, decoded images went from about 155 MB to under 1 MB, syntax trees from about 270 MB to about 60 MB and fonts from about 21 MB to about 8 MB.
 - The script heap now scales with the device's memory. Lumen gives pages a sixteenth of the physical memory (between 128 MiB and 2 GiB), so script-heavy pages that keep close to 128 MiB alive no longer stop with `SCRIPT_HEAP_BYTES` on machines with memory to spare. The content process memory budget grows with it. Linux also honours container (cgroup) memory limits.
 - A long script task that keeps dropping what it allocates no longer runs out of heap: when the heap nears its limit in the middle of a task, Lumen measures what scripts still reach instead of stopping the page. A task that really fills the heap still stops at the limit.
 - The unused, opt-in adaptive `SCRIPT_STEPS` budget was removed; scripts stay bounded by the 30-second task time limit. `SCRIPT_STEPS` errors no longer end with a `[reason ...]` code.

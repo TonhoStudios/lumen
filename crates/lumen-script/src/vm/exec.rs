@@ -78,13 +78,14 @@ impl ScriptContext {
                 self.declare_function(node)?;
                 Ok(DONE)
             }
-            Stmt::ClassDecl {
-                name,
-                super_class,
-                constructor,
-                methods,
-                initializers,
-            } => {
+            Stmt::ClassDecl(class) => {
+                let crate::ast::ClassDecl {
+                    name,
+                    super_class,
+                    constructor,
+                    methods,
+                    initializers,
+                } = &**class;
                 let class = self.build_class_fn(
                     doc,
                     (name, true),
@@ -190,7 +191,7 @@ impl ScriptContext {
                 }
                 let result = self.run_loop(
                     doc,
-                    (init.as_deref(), cond.as_ref(), update.as_ref(), body),
+                    (init.as_deref(), cond.as_deref(), update.as_deref(), body),
                     (&labels, false, *fresh_scope),
                     fuel,
                     call_depth,

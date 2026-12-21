@@ -514,6 +514,28 @@ mod tests {
     }
 
     #[test]
+    fn fonts_keep_only_the_outlines_pages_use() {
+        let bytes = Font::builtin_test_font_bytes();
+        let font = Font::from_ttf_bytes(&bytes, &ResourceLimits::default()).unwrap();
+        let glyphs = &font.primary().inner.data.glyphs;
+        assert!(glyphs.len() > 100);
+        assert_eq!(
+            glyphs.parsed_count(),
+            0,
+            "loading checks glyphs but keeps none"
+        );
+        // 'Á' is a composite of 'A' and an accent: only the glyph drawn is kept.
+        let a = font.rasterize_char('A', 16.0).unwrap();
+        font.rasterize_char('Á', 16.0).unwrap();
+        assert_eq!(glyphs.parsed_count(), 2);
+        // Outlines parsed later are the ones parsed at load.
+        let fresh = Font::from_ttf_bytes(&bytes, &ResourceLimits::default()).unwrap();
+        assert_eq!(fresh.rasterize_char('A', 16.0).unwrap(), a);
+        let id = font.primary().glyph_id('A');
+        assert_eq!(font.glyph_metrics(id, 16.0), fresh.glyph_metrics(id, 16.0));
+    }
+
+    #[test]
     fn builtin_test_font_parses_under_default_and_strict_limits() {
         let bytes = Font::builtin_test_font_bytes();
         assert!(bytes.len() > 1000);

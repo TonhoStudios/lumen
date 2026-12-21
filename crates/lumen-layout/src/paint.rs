@@ -385,6 +385,10 @@ pub(crate) fn emit_display_list(
         &mut list,
     )?;
     glyph_cache.report_missing();
+    // Images this frame did not draw give their pixels back.
+    for image in images.values() {
+        image.end_frame();
+    }
     Ok(list)
 }
 
@@ -638,15 +642,13 @@ fn paint_box_replaced_and_forms(
     } else if let Some(ref src) = paint.image_src {
         let images = ctx.images;
         if let Some(img) = images.get(src) {
-            emit_fitted_image_item(
+            emit_layout_image_item(
                 ctx,
                 geom.content_rect,
                 state.eff_scroll_x,
                 state.eff_scroll_y,
                 paint.object_fit,
-                img.width,
-                img.height,
-                img.rgba_pixels.clone(),
+                img,
                 list,
             )?;
         }
@@ -701,13 +703,17 @@ fn paint_inline_line_cmd(
                 else {
                     return Ok(());
                 };
-                if tiles::reserve(ctx, image.rgba_pixels.len()) {
+                let need = (rect.width.ceil() as u32, rect.height.ceil() as u32);
+                let Some((width, height, rgba_pixels)) = image.pixels_for(need.0, need.1) else {
+                    return Ok(());
+                };
+                if tiles::reserve(ctx, rgba_pixels.len()) {
                     list.push_item(
                         DisplayItem::DrawImage {
                             rect,
-                            width: image.width,
-                            height: image.height,
-                            rgba_pixels: image.rgba_pixels.clone(),
+                            width,
+                            height,
+                            rgba_pixels,
                         },
                         ctx.limits,
                     )?;
@@ -1464,6 +1470,48 @@ pub(crate) fn validate_raw_image_pixels(width: u32, height: u32, rgba_pixels: &[
     width > 0 && height > 0
 }
 
+/// Draws a [`LayoutImage`] fitted into `content_rect`: sized by its natural size, drawn from
+/// pixels decoded for the size it covers, and decoded only when it reaches the viewport.
+#[allow(clippy::too_many_arguments)]
+fn emit_layout_image_item(
+    ctx: &PaintCtx<'_>,
+    content_rect: Rect,
+    scroll_x: f32,
+    scroll_y: f32,
+    object_fit: lumen_css::ObjectFit,
+    image: &LayoutImage,
+    list: &mut DisplayList,
+) -> Result<(), LumenError> {
+    if image.width == 0 || image.height == 0 {
+        return Ok(());
+    }
+    let (draw_rect, needs_clip) =
+        compute_object_fit_rect(content_rect, image.width, image.height, object_fit);
+    let on_screen = |rect: Rect| {
+        rect_intersects_viewport(translate_rect(rect, scroll_x, scroll_y), ctx.vp_w, ctx.vp_h)
+    };
+    if !on_screen(draw_rect) || (needs_clip && !on_screen(content_rect)) {
+        return Ok(());
+    }
+    let need_w = draw_rect.width.max(0.0).ceil().min(u32::MAX as f32) as u32;
+    let need_h = draw_rect.height.max(0.0).ceil().min(u32::MAX as f32) as u32;
+    let Some((width, height, rgba_pixels)) = image.pixels_for(need_w, need_h) else {
+        return Ok(());
+    };
+    emit_object_fit_image(
+        ctx,
+        content_rect,
+        draw_rect,
+        needs_clip,
+        scroll_x,
+        scroll_y,
+        width,
+        height,
+        rgba_pixels,
+        list,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_fitted_image_item(
     ctx: &PaintCtx<'_>,
@@ -1601,11 +1649,7 @@ pub(crate) fn rasterize_svg_document(
     if let Some(violation) = exceeded {
         crate::svg::record_exceeded(&violation);
     }
-    Ok(LayoutImage {
-        width,
-        height,
-        rgba_pixels: rgba_pixels.into(),
-    })
+    Ok(LayoutImage::new(width, height, rgba_pixels))
 }
 
 fn emit_inline_svg_item(

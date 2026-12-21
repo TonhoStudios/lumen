@@ -68,6 +68,9 @@ pub(super) struct GcState {
     pressure_floor: usize,
     /// Measurements run in the middle of a task since the context was created.
     pressure_measurements: usize,
+    /// Heap charge that measurements in the middle of tasks dropped since the last
+    /// collection: garbage that still takes memory until a collection frees it.
+    unfreed_bytes: usize,
 }
 
 /// Work still to trace.
@@ -292,7 +295,11 @@ impl ScriptContext {
             .gc
             .next_node_collection
             .max(self.limits.max_dom_nodes / 2);
-        self.heap_bytes_used >= due || doc.live_node_count() >= nodes_due
+        // Garbage a measurement in the middle of a task stopped counting still takes memory:
+        // free it at the first chance.
+        self.heap_bytes_used >= due
+            || self.gc.unfreed_bytes > 0
+            || doc.live_node_count() >= nodes_due
     }
 
     /// Measures the script heap again in the middle of a task, when its charge nears the
@@ -305,10 +312,14 @@ impl ScriptContext {
     /// where it is until the next collection between tasks. The measurement runs again only
     /// after the heap grew by an eighth of the limit, so a heap that really is full fails
     /// at the limit instead of being measured on every statement.
+    ///
+    /// The garbage a measurement stops counting still takes memory until the task ends, so
+    /// measurements drop at most one limit's worth of charge between two collections: the
+    /// script heap never holds more than twice its limit, live data and garbage together.
     pub(super) fn relieve_heap_pressure(&mut self, doc: &Document) {
         let limit = self.limits.max_script_heap_bytes;
         let threshold = limit.saturating_sub(limit / 8).max(self.gc.pressure_floor);
-        if self.heap_bytes_used < threshold {
+        if self.heap_bytes_used < threshold || self.gc.unfreed_bytes >= limit {
             return;
         }
         let mut marker = Marker::new(self, doc);
@@ -318,7 +329,14 @@ impl ScriptContext {
         // Environments that were dropped returned charges the measurement replaces.
         self.heap_released.swap(0, Ordering::Relaxed);
         let heap_before = self.heap_bytes_used;
-        self.heap_bytes_used = live.min(heap_before);
+        let allowance = limit.saturating_sub(self.gc.unfreed_bytes);
+        self.heap_bytes_used = live
+            .min(heap_before)
+            .max(heap_before.saturating_sub(allowance));
+        self.gc.unfreed_bytes = self
+            .gc
+            .unfreed_bytes
+            .saturating_add(heap_before - self.heap_bytes_used);
         self.gc.pressure_floor = self.heap_bytes_used.saturating_add(limit / 8);
         self.gc.pressure_measurements = self.gc.pressure_measurements.saturating_add(1);
         if self.heap_bytes_used.saturating_mul(4) > limit.saturating_mul(3) {
@@ -390,6 +408,7 @@ impl ScriptContext {
         self.heap_released.swap(0, Ordering::Relaxed);
         self.heap_bytes_used = live;
         self.gc.pressure_floor = 0;
+        self.gc.unfreed_bytes = 0;
         stats.heap_before = heap_before;
         stats.heap_after = live;
         let limit = self.limits.max_script_heap_bytes;

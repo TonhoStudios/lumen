@@ -44,7 +44,7 @@ fn split_export(stmt: Stmt) -> Vec<Stmt> {
         Stmt::ExportDefault(value) => vec![
             Stmt::VarDecl {
                 pattern: BindingPattern::Ident(DEFAULT.to_string().into()),
-                init: Some(*value),
+                init: Some(value),
                 is_var: false,
             },
             Stmt::ExportNamed {

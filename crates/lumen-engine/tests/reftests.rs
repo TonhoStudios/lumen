@@ -469,19 +469,19 @@ fn reftest_13_image_rendering() {
     let mut images = HashMap::new();
     images.insert(
         "badge.png".to_string(),
-        LayoutImage {
-            width: decoded_png.width,
-            height: decoded_png.height,
-            rgba_pixels: decoded_png.rgba_pixels.into(),
-        },
+        LayoutImage::new(
+            decoded_png.width,
+            decoded_png.height,
+            decoded_png.rgba_pixels,
+        ),
     );
     images.insert(
         "photo.jpg".to_string(),
-        LayoutImage {
-            width: decoded_jpg.width,
-            height: decoded_jpg.height,
-            rgba_pixels: decoded_jpg.rgba_pixels.into(),
-        },
+        LayoutImage::new(
+            decoded_jpg.width,
+            decoded_jpg.height,
+            decoded_jpg.rgba_pixels,
+        ),
     );
 
     let out_a = render_html_with_assets(HTML_13, &images, ViewportScroll::default(), &options)

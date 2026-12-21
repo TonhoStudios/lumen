@@ -33,7 +33,8 @@ pub(crate) fn images<'a>(
         let image = checked.entry(src).or_insert_with(|| {
             let image = images.get(src)?;
             crate::paint::validate_raster_buffer(limits, image.width, image.height)?;
-            crate::paint::validate_raw_image_pixels(image.width, image.height, &image.rgba_pixels)
+            let pixels = image.rgba_pixels()?;
+            crate::paint::validate_raw_image_pixels(image.width, image.height, &pixels)
                 .then_some(image)
         });
         if let Some(img) = *image {

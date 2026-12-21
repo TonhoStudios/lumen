@@ -1304,12 +1304,28 @@ pub(crate) fn decode_image_or_svg(
             })?;
         return lumen_layout::try_rasterize_svg_document(doc, svg_id, limits);
     }
+    // Decoding now checks the image and finds its size; layout decodes it again, at the size
+    // it is drawn at, when a frame draws it. Small images keep their pixels.
     let decoded = decode_image(bytes, limits)?;
-    Ok(LayoutImage {
-        width: decoded.width,
-        height: decoded.height,
-        rgba_pixels: decoded.rgba_pixels.into(),
-    })
+    let keep = (decoded.rgba_pixels.len() <= KEEP_DECODED_IMAGE_BYTES)
+        .then(|| lumen_layout::SharedPixels::new(decoded.rgba_pixels));
+    Ok(LayoutImage::encoded(
+        decoded.width,
+        decoded.height,
+        std::sync::Arc::from(bytes),
+        decode_bitmap,
+        limits,
+        keep,
+    ))
+}
+
+/// Decoded images up to this many bytes (a 256 x 256 icon) keep the pixels decoded when they
+/// arrived: decoding them again would cost more than it saves.
+const KEEP_DECODED_IMAGE_BYTES: usize = 256 * 1024;
+
+/// The decoder layout uses to decode a bitmap image again.
+fn decode_bitmap(bytes: &[u8], limits: &ResourceLimits) -> Result<(u32, u32, Vec<u8>), LumenError> {
+    decode_image(bytes, limits).map(|image| (image.width, image.height, image.rgba_pixels))
 }
 
 #[cfg(test)]
@@ -1444,7 +1460,7 @@ mod image_tests {
         let logs = ScopedThreadLogDir::new_temp("svg_success");
         let image = decode_image_or_svg(br#" <?xml version="1.0"?><svg width="8" height="6"><rect width="8" height="6" fill="red"/></svg>"#, &ResourceLimits::strict_for_tests()).unwrap();
         assert_eq!((image.width, image.height), (8, 6));
-        assert_eq!(&image.rgba_pixels[..4], &[255, 0, 0, 255]);
+        assert_eq!(&image.rgba_pixels().unwrap()[..4], &[255, 0, 0, 255]);
         assert!(!logs.path().join("medium.jsonl").exists());
     }
 

@@ -108,23 +108,40 @@ fn small_heap() -> ResourceLimits {
     }
 }
 
+const CHURN: &str = "var big = 'x'.repeat(1000); var kept = 0; \
+    function churn(n) { for (var i = 0; i < n; i++) { \
+        var o = { text: big + i, list: [i, big + i] }; kept += o.list[0] > -1 ? 1 : 0; } }";
+
 #[test]
 fn one_task_that_drops_what_it_allocates_does_not_run_out_of_heap() {
     let limits = small_heap();
     let mut doc = Document::new(limits);
     let mut ctx = ScriptContext::new(limits);
-    // About 24 MB of garbage in a single task, six times the 4 MiB heap.
+    ctx.eval_script(&mut doc, CHURN).unwrap();
+    // About 5 MB of garbage in a single task, more than the 4 MiB heap.
     let value = ctx
-        .eval_script(
-            &mut doc,
-            "var big = 'x'.repeat(1000); var kept = 0; \
-             (function () { for (var i = 0; i < 12000; i++) { \
-                 var o = { text: big + i, list: [i, big + i] }; kept += o.list[0] > -1 ? 1 : 0; } })(); \
-             String(kept)",
-        )
+        .eval_script(&mut doc, "churn(2500); String(kept)")
         .unwrap();
-    assert_eq!(value, ScriptValue::String("12000".into()));
+    assert_eq!(value, ScriptValue::String("2500".into()));
     assert!(ctx.heap_pressure_measurements() >= 1);
+    assert!(ctx.heap_bytes_used() <= limits.max_script_heap_bytes);
+}
+
+#[test]
+fn garbage_of_one_task_never_takes_more_than_one_more_heap() {
+    let limits = small_heap();
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    ctx.eval_script(&mut doc, CHURN).unwrap();
+    // About 24 MB of garbage in one task: it stays allocated until the task ends, so the
+    // task stops once garbage and live data together reach twice the heap limit.
+    let err = ctx.eval_script(&mut doc, "churn(12000);").unwrap_err();
+    assert_eq!(err.code, "SCRIPT_HEAP_BYTES", "{err:?}");
+    // The collection before the next task frees that garbage, and the same work split into
+    // smaller tasks passes.
+    for _ in 0..6 {
+        ctx.eval_script(&mut doc, "churn(2000);").unwrap();
+    }
     assert!(ctx.heap_bytes_used() <= limits.max_script_heap_bytes);
 }
 

@@ -238,14 +238,15 @@ impl ScriptContext {
             }
             Expr::TemplateObject(template) => Ok(template.object()),
             Expr::Function(node) => Ok(ScriptValue::Function(self.make_closure(node)?)),
-            Expr::Class {
-                name,
-                inferred_name,
-                super_class,
-                constructor,
-                methods,
-                initializers,
-            } => {
+            Expr::Class(class) => {
+                let crate::ast::ClassExpr {
+                    name,
+                    inferred_name,
+                    super_class,
+                    constructor,
+                    methods,
+                    initializers,
+                } = &**class;
                 let class_fn_id = self.build_class_fn(
                     doc,
                     (name.as_deref().unwrap_or(inferred_name), name.is_some()),

@@ -7,9 +7,9 @@ use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 
 use crate::ast::{
     AccessorKey, ArrayItem, ArrayPatternElem, AssignOp, AssignTarget, BinaryOp, BindingPattern,
-    CallArg, ClassInitializers, ClassMethod, ClassMethodKind, ExportSpecifier, Expr, FnNode,
-    ImportSpecifier, LogicalOp, ObjectPatternProp, ObjectProp, Program, Stmt, SwitchCase,
-    TemplateStrings, UnaryOp, UpdateOp,
+    CallArg, ClassDecl, ClassExpr, ClassInitializers, ClassMethod, ClassMethodKind,
+    ExportSpecifier, Expr, FnNode, ImportSpecifier, LogicalOp, ObjectPatternProp, ObjectProp,
+    Program, Stmt, SwitchCase, TemplateStrings, UnaryOp, UpdateOp,
 };
 use crate::lexer::{Token, TokenKind};
 
@@ -69,7 +69,16 @@ fn parse(tokens: &[Token], limits: &ResourceLimits, strict: bool) -> Result<Prog
     while !parser.at_eof() {
         statements.push(parser.parse_stmt()?);
     }
-    Ok(Program { statements })
+    Ok(Program {
+        statements: tight(statements),
+    })
+}
+
+/// `items` without spare capacity: the tree keeps every list for as long as the code lives,
+/// and lists grown by pushing reserve up to twice what they hold.
+fn tight<T>(mut items: Vec<T>) -> Vec<T> {
+    items.shrink_to_fit();
+    items
 }
 
 /// A parsed class body.
@@ -314,7 +323,7 @@ impl<'a> Parser<'a> {
             stmts.push(self.parse_stmt()?);
         }
         self.expect(&TokenKind::RBrace, "expected '}'")?;
-        Ok(stmts)
+        Ok(tight(stmts))
     }
 
     fn parse_var_decl_list(
@@ -342,7 +351,7 @@ impl<'a> Parser<'a> {
             };
             decls.push(Stmt::VarDecl {
                 pattern,
-                init,
+                init: init.map(Box::new),
                 is_var,
             });
             if matches!(self.peek(), TokenKind::Comma) {
@@ -357,7 +366,7 @@ impl<'a> Parser<'a> {
         if decls.len() == 1 {
             Ok(decls.pop().unwrap_or(Stmt::Empty))
         } else {
-            Ok(Stmt::VarDeclList(decls))
+            Ok(Stmt::VarDeclList(tight(decls)))
         }
     }
 
@@ -404,7 +413,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 self.expect(&TokenKind::RBracket, "expected ']' in array pattern")?;
-                Ok(BindingPattern::Array(elems))
+                Ok(BindingPattern::Array(tight(elems)))
             }
             TokenKind::LBrace => {
                 let mut props = Vec::new();
@@ -519,13 +528,13 @@ impl<'a> Parser<'a> {
             methods,
             initializers,
         } = body;
-        Ok(Stmt::ClassDecl {
+        Ok(Stmt::ClassDecl(Box::new(ClassDecl {
             name,
             super_class,
             constructor,
             methods,
-            initializers,
-        })
+            initializers: *initializers,
+        })))
     }
 
     /// Parses `extends Base { ... }`. All of it is strict code.
@@ -745,12 +754,15 @@ impl<'a> Parser<'a> {
             {
                 body.push(self.parse_stmt()?);
             }
-            cases.push(SwitchCase { test, body });
+            cases.push(SwitchCase {
+                test,
+                body: tight(body),
+            });
         }
         self.expect(&TokenKind::RBrace, "expected '}' after switch statement")?;
         Ok(Stmt::Switch {
             discriminant,
-            cases,
+            cases: cases.into_boxed_slice(),
         })
     }
 
@@ -772,7 +784,7 @@ impl<'a> Parser<'a> {
                         let hidden = "__lumen_caught".to_string();
                         destructure = Some(Stmt::VarDecl {
                             pattern,
-                            init: Some(Expr::Ident(crate::JsStr::name(&hidden).into())),
+                            init: Some(Box::new(Expr::Ident(crate::JsStr::name(&hidden).into()))),
                             is_var: false,
                         });
                         catch_param = Some(hidden.into());
@@ -796,10 +808,10 @@ impl<'a> Parser<'a> {
             return Err(self.syntax_err("try statement requires catch or finally block"));
         }
         Ok(Stmt::Try {
-            try_block,
+            try_block: try_block.into_boxed_slice(),
             catch_param,
-            catch_block,
-            finally_block,
+            catch_block: catch_block.map(Vec::into_boxed_slice),
+            finally_block: finally_block.map(Vec::into_boxed_slice),
         })
     }
 
@@ -865,7 +877,13 @@ impl<'a> Parser<'a> {
         if kind.is_generator || kind.is_async {
             node.suspendable = crate::suspend::lower_body(&body, kind.is_async, kind.is_generator);
         }
-        node.body = body.into();
+        // A body that can suspend runs only in its lowered form: keeping the plain one too
+        // would hold every generator and awaiting function in memory twice.
+        node.body = if node.suspendable.is_some() {
+            std::sync::Arc::from([])
+        } else {
+            body.into()
+        };
         node
     }
 
@@ -922,7 +940,7 @@ impl<'a> Parser<'a> {
                     };
                     prologue.push(Stmt::VarDecl {
                         pattern,
-                        init: Some(init),
+                        init: Some(Box::new(init)),
                         is_var: false,
                     });
                     hidden.into()
@@ -1022,7 +1040,7 @@ impl<'a> Parser<'a> {
                         let hidden = "__lumen_for_value".to_string();
                         let assign = Stmt::VarDecl {
                             pattern,
-                            init: Some(Expr::Ident(crate::JsStr::name(&hidden).into())),
+                            init: Some(Box::new(Expr::Ident(crate::JsStr::name(&hidden).into()))),
                             is_var: true,
                         };
                         (
@@ -1047,13 +1065,13 @@ impl<'a> Parser<'a> {
                 return Ok(if is_in {
                     Stmt::ForIn {
                         pattern,
-                        iterable,
+                        iterable: Box::new(iterable),
                         body,
                     }
                 } else {
                     Stmt::ForOf {
                         pattern,
-                        iterable,
+                        iterable: Box::new(iterable),
                         body,
                         is_await,
                     }
@@ -1098,8 +1116,8 @@ impl<'a> Parser<'a> {
         let body = Box::new(self.parse_stmt()?);
         Ok(Stmt::For {
             init,
-            cond,
-            update,
+            cond: cond.map(Box::new),
+            update: update.map(Box::new),
             body,
             fresh_scope: has_let && self.functions > functions_before,
         })
@@ -1879,7 +1897,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect(&TokenKind::RParen, "expected ')' after arguments")?;
-        Ok(args)
+        Ok(tight(args))
     }
 
     fn parse_primary(&mut self) -> Result<Expr, LumenError> {
@@ -1901,11 +1919,14 @@ impl<'a> Parser<'a> {
                 self.pos -= 1;
                 let (strings, exprs) = self.parse_template_parts()?;
                 Ok(Expr::Template {
-                    strings: strings.into_cooked(),
-                    exprs,
+                    strings: strings.into_cooked().into_boxed_slice(),
+                    exprs: exprs.into_boxed_slice(),
                 })
             }
-            TokenKind::Regex(pattern, flags) => Ok(Expr::Regex { pattern, flags }),
+            TokenKind::Regex(pattern, flags) => Ok(Expr::Regex {
+                pattern: pattern.into(),
+                flags: flags.into(),
+            }),
             TokenKind::Ident(name) => {
                 self.uses_arguments |= name == "arguments";
                 Ok(Expr::Ident(crate::JsStr::name(&name).into()))
@@ -1947,14 +1968,14 @@ impl<'a> Parser<'a> {
                     methods,
                     initializers,
                 } = body;
-                Ok(Expr::Class {
+                Ok(Expr::Class(Box::new(ClassExpr {
                     name,
                     inferred_name: String::new(),
                     super_class: super_class.map(Box::new),
                     constructor,
                     methods,
-                    initializers,
-                })
+                    initializers: *initializers,
+                })))
             }
             TokenKind::LParen => {
                 let expr = self.parse_expr()?;
@@ -1982,7 +2003,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 self.expect(&TokenKind::RBracket, "expected ']'")?;
-                Ok(Expr::Array(items))
+                Ok(Expr::Array(tight(items)))
             }
             TokenKind::LBrace => {
                 let mut pairs = Vec::new();
@@ -1997,13 +2018,13 @@ impl<'a> Parser<'a> {
                         if matches!(self.peek(), TokenKind::LParen) {
                             let method = self.parse_function(String::new(), FnKind::default())?;
                             pairs.push(ObjectProp::Computed(
-                                key_expr,
+                                Box::new(key_expr),
                                 Expr::Function(method.into()),
                             ));
                         } else {
                             self.expect(&TokenKind::Colon, "expected ':' in object literal")?;
                             let val = self.parse_assignment()?;
-                            pairs.push(ObjectProp::Computed(key_expr, val));
+                            pairs.push(ObjectProp::Computed(Box::new(key_expr), val));
                         }
                     } else {
                         let is_async = matches!(self.peek(), TokenKind::Async)
@@ -2047,12 +2068,12 @@ impl<'a> Parser<'a> {
                                 Expr::Function(self.parse_function(String::new(), fn_kind)?.into());
                             pairs.push(if is_accessor {
                                 ObjectProp::Accessor {
-                                    key: AccessorKey::Computed(key_expr),
+                                    key: AccessorKey::Computed(Box::new(key_expr)),
                                     is_setter: accessor_is_setter,
-                                    function,
+                                    function: Box::new(function),
                                 }
                             } else {
-                                ObjectProp::Computed(key_expr, function)
+                                ObjectProp::Computed(Box::new(key_expr), function)
                             });
                         } else {
                             let key_tok = self.advance();
@@ -2067,7 +2088,7 @@ impl<'a> Parser<'a> {
                                     ObjectProp::Accessor {
                                         key: AccessorKey::Named(key),
                                         is_setter: accessor_is_setter,
-                                        function,
+                                        function: Box::new(function),
                                     }
                                 } else {
                                     ObjectProp::KeyValue(key, function)
@@ -2095,7 +2116,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 self.expect(&TokenKind::RBrace, "expected '}'")?;
-                Ok(Expr::Object(pairs))
+                Ok(Expr::Object(tight(pairs)))
             }
             TokenKind::Async => {
                 if !matches!(self.peek(), TokenKind::Function) || self.at_new_line() {
@@ -2237,11 +2258,7 @@ fn name_value(value: &mut Expr, name: &str) {
                 node.name = name.to_string();
             }
         }
-        Expr::Class {
-            name: None,
-            inferred_name,
-            ..
-        } => *inferred_name = name.to_string(),
+        Expr::Class(class) if class.name.is_none() => class.inferred_name = name.to_string(),
         _ => {}
     }
 }
@@ -2295,7 +2312,7 @@ fn expr_to_assign_pattern(expr: Expr) -> Option<BindingPattern> {
                         let (pattern, default) = assign_leaf_with_default(value)?;
                         ObjectPatternProp::Prop {
                             key: String::new(),
-                            computed: Some(Box::new(key)),
+                            computed: Some(key),
                             pattern,
                             default,
                         }
@@ -2442,7 +2459,7 @@ fn collect_stmt_decl_names(stmt: &Stmt, out: &mut Vec<String>) {
             }
         }
         Stmt::FnDecl(node) => out.push(node.name.clone()),
-        Stmt::ClassDecl { name, .. } => out.push(name.clone()),
+        Stmt::ClassDecl(class) => out.push(class.name.clone()),
         _ => {}
     }
 }

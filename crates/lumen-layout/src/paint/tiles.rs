@@ -98,7 +98,9 @@ pub(super) fn emit(
     let Some(len) = validate_raster_buffer(ctx.limits, image.width, image.height) else {
         return Ok(());
     };
-    if len == 0 || image.rgba_pixels.len() != len {
+    // Tiles sample the image at its natural size.
+    let image_pixels = image.rgba_pixels();
+    let Some(image_pixels) = image_pixels.filter(|px| len != 0 && px.len() == len) else {
         let _ = lumen_error::record(
             ErrorTier::Medium,
             Subsystem::Layout,
@@ -110,7 +112,7 @@ pub(super) fn emit(
             "invalid CSS layer pixel buffer length",
         );
         return Ok(());
-    }
+    };
     let placement = if mask {
         paint.mask_tile
     } else {
@@ -170,7 +172,7 @@ pub(super) fn emit(
             };
             let i = (sy * image.width as usize + sx) * 4;
             let j = (y as usize * w as usize + x as usize) * 4;
-            let src = &image.rgba_pixels[i..i + 4];
+            let src = &image_pixels[i..i + 4];
             if mask {
                 let a = ((u16::from(src[3]) * u16::from(color.a) + 127) / 255) as u8;
                 pixels[j..j + 4].copy_from_slice(&[color.r, color.g, color.b, a]);

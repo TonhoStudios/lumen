@@ -41,7 +41,7 @@ struct Lowering {
 /// Whether running `stmt` can suspend the function it belongs to.
 fn stmt_suspends(stmt: &Stmt) -> bool {
     match stmt {
-        Stmt::VarDecl { init, .. } => init.as_ref().is_some_and(suspends),
+        Stmt::VarDecl { init, .. } => init.as_deref().is_some_and(suspends),
         Stmt::VarDeclList(list) | Stmt::Block(list) => list.iter().any(stmt_suspends),
         Stmt::If {
             cond,
@@ -72,8 +72,8 @@ fn stmt_suspends(stmt: &Stmt) -> bool {
             ..
         } => {
             init.as_deref().is_some_and(stmt_suspends)
-                || cond.as_ref().is_some_and(suspends)
-                || update.as_ref().is_some_and(suspends)
+                || cond.as_deref().is_some_and(suspends)
+                || update.as_deref().is_some_and(suspends)
                 || stmt_suspends(body)
         }
         Stmt::ForOf {
@@ -120,7 +120,8 @@ fn target_suspends(target: &AssignTarget) -> bool {
 fn suspends(expr: &Expr) -> bool {
     match expr {
         Expr::Await(_) | Expr::Yield { .. } => true,
-        Expr::Template { exprs, .. } | Expr::Sequence(exprs) => exprs.iter().any(suspends),
+        Expr::Template { exprs, .. } => exprs.iter().any(suspends),
+        Expr::Sequence(exprs) => exprs.iter().any(suspends),
         Expr::Array(items) => items.iter().any(|item| match item {
             ArrayItem::Hole => false,
             ArrayItem::Expr(expr) | ArrayItem::Spread(expr) => suspends(expr),
@@ -184,7 +185,7 @@ const fn is_constant(expr: &Expr) -> bool {
 fn assign(name: &str, value: Expr) -> CoStmt {
     CoStmt::Plain(Stmt::VarDecl {
         pattern: BindingPattern::Ident(name.to_string().into()),
-        init: Some(value),
+        init: Some(Box::new(value)),
         is_var: true,
     })
 }
@@ -327,7 +328,7 @@ impl Lowering {
                 let init = self.expr(init, out);
                 out.push(CoStmt::Plain(Stmt::VarDecl {
                     pattern: pattern.clone(),
-                    init: Some(init),
+                    init: Some(Box::new(init)),
                     is_var: *is_var,
                 }));
             }
@@ -393,7 +394,7 @@ impl Lowering {
                 if let Some(init) = init {
                     self.stmt(init, &mut statements);
                 }
-                let (before_test, test) = self.condition(cond.as_ref());
+                let (before_test, test) = self.condition(cond.as_deref());
                 let body = self.branch(body);
                 let mut steps = Vec::new();
                 if let Some(update) = update {
@@ -657,7 +658,9 @@ impl Lowering {
             }
             Expr::Template { strings, exprs } => Expr::Template {
                 strings: strings.clone(),
-                exprs: self.operands(&exprs.iter().collect::<Vec<_>>(), out),
+                exprs: self
+                    .operands(&exprs.iter().collect::<Vec<_>>(), out)
+                    .into_boxed_slice(),
             },
             Expr::Sequence(items) => {
                 let mut last = Expr::Undefined;
@@ -814,7 +817,7 @@ impl Lowering {
                 ObjectProp::KeyValue(key, _) => ObjectProp::KeyValue(key.clone(), next()),
                 ObjectProp::Computed(..) => {
                     let key = next();
-                    ObjectProp::Computed(key, next())
+                    ObjectProp::Computed(Box::new(key), next())
                 }
                 ObjectProp::Spread(_) => ObjectProp::Spread(next()),
                 ObjectProp::Accessor { .. } => prop.clone(),

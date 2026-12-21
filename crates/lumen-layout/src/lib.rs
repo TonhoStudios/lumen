@@ -12,6 +12,7 @@ mod flex;
 mod grid;
 mod grid_placement;
 mod grid_tracks;
+mod image;
 mod inline;
 mod markers;
 mod measured;
@@ -53,13 +54,7 @@ use crate::tree::{
     InternalTree, LayoutReadCtx,
 };
 
-/// Decoded RGBA8 image asset supplied to layout for `<img>` sizing and painting.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LayoutImage {
-    pub width: u32,
-    pub height: u32,
-    pub rgba_pixels: SharedPixels,
-}
+pub use image::{ImageDecoder, LayoutImage};
 
 /// Viewport scroll offset in CSS/device-independent pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]

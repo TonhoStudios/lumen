@@ -1519,11 +1519,7 @@ fn solid_image(width: u32, height: u32, rgba: [u8; 4]) -> LayoutImage {
     for _ in 0..count {
         pixels.extend_from_slice(&rgba);
     }
-    LayoutImage {
-        width,
-        height,
-        rgba_pixels: pixels.into(),
-    }
+    LayoutImage::new(width, height, pixels)
 }
 
 #[test]
@@ -1536,20 +1532,9 @@ fn mask_uses_only_source_alpha_and_never_falls_back_to_an_opaque_box() {
     let mut images = HashMap::new();
     images.insert(
         "mask".to_string(),
-        LayoutImage {
-            width: 2,
-            height: 1,
-            rgba_pixels: vec![1, 2, 3, 0, 255, 255, 255, 128].into(),
-        },
+        LayoutImage::new(2, 1, vec![1, 2, 3, 0, 255, 255, 255, 128]),
     );
-    images.insert(
-        "bad".to_string(),
-        LayoutImage {
-            width: 2,
-            height: 1,
-            rgba_pixels: vec![1].into(),
-        },
-    );
+    images.insert("bad".to_string(), LayoutImage::new(2, 1, vec![1]));
     for src in ["mask", "bad", "data:image/png,private-image-payload"] {
         b.elem(
             parent,
@@ -1623,11 +1608,7 @@ fn repeated_background_keeps_scroll_phase_and_bounds_total_storage() {
     }
     let images = HashMap::from([(
         "tile".to_owned(),
-        LayoutImage {
-            width: 1,
-            height: 2,
-            rgba_pixels: vec![1, 2, 3, 255, 4, 5, 6, 255].into(),
-        },
+        LayoutImage::new(1, 2, vec![1, 2, 3, 255, 4, 5, 6, 255]),
     )]);
     let (_, dl) = layout_with_images_and_scroll(
         &b.doc,
@@ -1675,11 +1656,7 @@ fn img_sizing_priority_aspect_ratio_missing_and_invalid_buffers() {
     );
     images.insert(
         "corrupt.png".to_string(),
-        LayoutImage {
-            width: 10,
-            height: 10,
-            rgba_pixels: vec![1, 2, 3].into(),
-        },
+        LayoutImage::new(10, 10, vec![1, 2, 3]),
     );
 
     let mut b = TestBuilder::new(limits);
