@@ -256,15 +256,45 @@ pub(crate) fn parse_ttf(
 ) -> Result<ParsedFontData, LumenError> {
     check_limit(LimitKind::FontBytes, bytes.len(), limits.max_font_bytes)
         .map_err(font_limit_error)?;
+    parse_face_at(bytes, 0, limits)
+}
 
+/// Parses the face whose table directory starts at `directory` (`0` for a plain font, or a
+/// face of a TrueType collection). Table offsets count from the start of `bytes`.
+fn parse_face_at(
+    bytes: &[u8],
+    directory: usize,
+    limits: &ResourceLimits,
+) -> Result<ParsedFontData, LumenError> {
     let mut r = Reader::new(bytes);
+    r.set_pos(directory)?;
     let sfnt_version = r.read_u32()?;
     // Accept TrueType 1.0 (0x00010000), the 'true' signature (0x74727565) and OpenType
     // with PostScript outlines ('OTTO'); reject other payloads cleanly.
     let cff_outlines = sfnt_version == 0x4F54_544F;
     match sfnt_version {
         0x0001_0000 | 0x7472_7565 | 0x4F54_544F => {}
-        0x774F_4646 | 0x774F_4632 => {
+        // A TrueType collection ('ttcf'): the first face, which the collection's own name
+        // stands for.
+        0x7474_6366 if directory == 0 => {
+            let _version = r.read_u32()?;
+            let faces = r.read_u32()?;
+            if faces == 0 {
+                return Err(font_error(
+                    "TTF_EMPTY_COLLECTION",
+                    "font collection has no faces",
+                ));
+            }
+            let first = r.read_u32()? as usize;
+            if first == 0 {
+                return Err(font_error(
+                    "TTF_INVALID_COLLECTION",
+                    "font collection face points at the collection header",
+                ));
+            }
+            return parse_face_at(bytes, first, limits);
+        }
+        0x774F_4646 | 0x774F_4632 if directory == 0 => {
             // WOFF/WOFF2 container: unpack into a plain sfnt and parse that.
             let sfnt = crate::woff::to_sfnt(bytes, limits)?;
             if crate::woff::is_woff(&sfnt) {
@@ -985,27 +1015,23 @@ fn parse_all_glyphs(
     limits: &ResourceLimits,
 ) -> Result<GlyphTable, LumenError> {
     let count = num_glyphs as usize;
-    let mut raw_glyphs = Vec::with_capacity(count);
-    for gid in 0..count {
-        raw_glyphs.push(parse_raw_glyph(glyf, loca_offsets, gid, limits)?);
-    }
-    // Resolve every glyph once so a corrupt font fails now, as a whole; the outlines are
-    // parsed again when used.
+    // Resolve every glyph once so a corrupt font fails now, as a whole. One glyph (with its
+    // components) is held at a time: the outlines are parsed again when used, and keeping
+    // them all would cost a CJK face over a hundred megabytes while it loads.
+    let source = LazyRawGlyphs {
+        glyf,
+        loca: loca_offsets,
+        limits,
+        count,
+    };
     let mut cache = HashMap::new();
     let mut visiting = Vec::new();
     for gid in 0..count {
-        resolve_glyph(
-            gid as u16,
-            glyf,
-            raw_glyphs.as_slice(),
-            &mut cache,
-            &mut visiting,
-            0,
-            limits,
-        )?;
+        let gid = u16::try_from(gid)
+            .map_err(|_| font_error("TTF_TOO_MANY_GLYPHS", "glyph id exceeds 65535"))?;
+        resolve_glyph(gid, glyf, &source, &mut cache, &mut visiting, 0, limits)?;
+        cache.clear();
     }
-    drop(cache);
-    drop(raw_glyphs);
     Ok(GlyphTable {
         outlines: Outlines::Glyf {
             glyf: glyf.into(),

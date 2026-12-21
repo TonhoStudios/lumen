@@ -66,6 +66,7 @@ dependencies = [
  "lumen-display",
  "lumen-engine",
  "lumen-error",
+ "lumen-font",
  "lumen-limits",
  "lumen-raster-cpu",
  "lumen-window",

@@ -2,12 +2,14 @@
 
 ## New features
 
+- Characters that no font of the page can draw, such as Chinese, Japanese and Korean text and emoji, are now drawn with the fonts installed on the system instead of empty boxes (`lumen-cli render` and `open`). Emoji are monochrome for now. TrueType collections (`.ttc`) now load.
 - Fonts with PostScript outlines (OpenType `.otf` fonts, sfnt version `OTTO`, including CID-keyed ones) now load and draw. Before, Lumen rejected them with `TTF_UNSUPPORTED_CFF` and drew their text in the fallback font; MDN's condensed web font, for example, now loads.
 - The operating system now holds every sandboxed content process to its memory budget (`max_sandbox_memory_bytes`). On Windows the process runs in a job object that caps its memory and is killed if the host ends; on Linux the host watches its resident memory and stops it when it goes over. A page that needs more than the budget is reported with `SANDBOX_MEMORY_BYTES` and a fresh content process takes over, instead of the page taking memory from the rest of the system.
 - `lumen-cli render --report-memory` prints the peak memory of the render. Automated tests now render fixed, heavy local pages and fail when their peak memory goes over a budget, so a change that makes Lumen keep memory it does not need is caught before release.
 
 ## Improvements
 
+- Loading a font checks its glyphs one at a time instead of holding every outline at once, so large fonts load with far less memory (a CJK system font: about 120 MB less at its peak).
 - Pages use far less memory. Images are decoded only when they reach the viewport, at the size they are drawn at, and give their pixels back when they leave it; the compressed bytes are kept to decode them again. JavaScript syntax trees take about a third of the memory they did, and the bodies of async functions and generators are no longer stored twice. Fonts keep only the glyph outlines pages use. On The New York Times home page, decoded images went from about 155 MB to under 1 MB, syntax trees from about 270 MB to about 60 MB and fonts from about 21 MB to about 8 MB.
 - The script heap now scales with the device's memory. Lumen gives pages a sixteenth of the physical memory (between 128 MiB and 2 GiB), so script-heavy pages that keep close to 128 MiB alive no longer stop with `SCRIPT_HEAP_BYTES` on machines with memory to spare. The content process memory budget grows with it. Linux also honours container (cgroup) memory limits.
 - A long script task that keeps dropping what it allocates no longer runs out of heap: when the heap nears its limit in the middle of a task, Lumen measures what scripts still reach instead of stopping the page. A task that really fills the heap still stops at the limit.

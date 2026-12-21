@@ -12,6 +12,7 @@ lumen-engine = { path = "../lumen-engine" }
 lumen-display = { path = "../lumen-display" }
 lumen-raster-cpu = { path = "../lumen-raster-cpu" }
 lumen-window = { path = "../lumen-window" }
+lumen-font = { path = "../lumen-font" }
 
 [dev-dependencies]
 lumen-compress = { path = "../lumen-compress" }

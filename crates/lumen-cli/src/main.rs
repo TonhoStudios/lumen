@@ -91,16 +91,23 @@ fn run(args: &[String]) -> Result<(), String> {
             height,
             settle_ms,
             report_memory,
-        } => run_render(&input, &output, width, height, settle_ms).map(|()| {
-            if report_memory {
-                report_peak_memory();
-            }
-        }),
+        } => {
+            // Rendering runs in this process, which may read the system's fonts.
+            lumen_font::enable_system_fallback_fonts();
+            run_render(&input, &output, width, height, settle_ms).map(|()| {
+                if report_memory {
+                    report_peak_memory();
+                }
+            })
+        }
         CliCommand::Open {
             input,
             width,
             height,
-        } => run_open(&input, width, height),
+        } => {
+            lumen_font::enable_system_fallback_fonts();
+            run_open(&input, width, height)
+        }
         CliCommand::Bench {
             iterations,
             width,

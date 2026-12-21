@@ -9,6 +9,7 @@ mod cff;
 mod cff_tests;
 mod rasterizer;
 mod registry;
+mod system_fallback;
 mod ttf;
 mod woff;
 
@@ -22,6 +23,7 @@ use lumen_limits::ResourceLimits;
 use crate::builtin_font::lumen_test_sans_bytes;
 use crate::rasterizer::{embolden, rasterize_contours};
 pub use crate::registry::{normalize_font_family_key, FaceDescriptors, FontRegistry, FontRequest};
+pub use crate::system_fallback::enable_system_fallback_fonts;
 
 use crate::ttf::{font_error, parse_ttf, ParsedFontData};
 
@@ -190,7 +192,8 @@ impl Font {
     }
 
     /// The file that draws `ch`, with its glyph there: the first one that may draw it and has
-    /// a glyph for it, or else `.notdef` of the last.
+    /// a glyph for it, then a system fallback font that has one (when they are on), or else
+    /// `.notdef` of the last.
     fn pick(&self, ch: char) -> (&FontLink, u16) {
         let drawable = self.chain.iter().filter(|link| link.allows(ch));
         let mut last = None;
@@ -200,6 +203,11 @@ impl Font {
                 return (link, glyph_id);
             }
             last = Some((link, 0));
+        }
+        if !ch.is_whitespace() && !ch.is_control() {
+            if let Some(found) = system_fallback::active_glyph_for(ch) {
+                return found;
+            }
         }
         last.unwrap_or((&self.chain[0], 0))
     }
@@ -477,7 +485,7 @@ mod tests {
         maxp
     }
 
-    fn encode_simple_square_glyph(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<u8> {
+    pub(crate) fn encode_simple_square_glyph(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<u8> {
         let mut g = Vec::new();
         write_i16(&mut g, 1); // 1 contour
         write_i16(&mut g, x0);
