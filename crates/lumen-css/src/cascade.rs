@@ -46,16 +46,16 @@ use crate::selectors::{
 };
 use crate::svg_properties::{svg_property, SvgProperties};
 use crate::types::{
-    AlignItems, AnimationDirection, AnimationIterationCount, AutoEdges, BoxShadowSpec, BoxSizing,
-    Clear, ColorRgba, ColorScheme, ComputedStyle, CornerRadii, CssAnimationSpec, CssTransform2D,
-    CssTransitionSpec, Declaration, Dimension, Display, Edges, FlexDirection, FlexWrap, Float,
-    GridAreas, GridAutoFlow, GridLine, JustifyContent, KeyframeStop, KeyframesRule, ObjectFit,
-    Overflow, OverflowWrap, Position, Specificity, Stylesheet, TextAlign, TextIndent,
-    TextShadowSpec, TextTransform, VerticalAlign, Visibility, WhiteSpace, WordBreak,
+    AlignItems, AnimationDirection, AnimationIterationCount, AspectRatio, AutoEdges, BoxShadowSpec,
+    BoxSizing, Clear, ColorRgba, ColorScheme, ComputedStyle, CornerRadii, CssAnimationSpec,
+    CssTransform2D, CssTransitionSpec, Declaration, Dimension, Display, Edges, FlexDirection,
+    FlexWrap, Float, GridAreas, GridAutoFlow, GridLine, JustifyContent, KeyframeStop,
+    KeyframesRule, ObjectFit, Overflow, OverflowWrap, Position, Specificity, Stylesheet, TextAlign,
+    TextIndent, TextShadowSpec, TextTransform, VerticalAlign, Visibility, WhiteSpace, WordBreak,
 };
 use crate::ua::default_ua_stylesheet;
 
-const PROP_COUNT: usize = PropertyId::Clear as usize + 1;
+const PROP_COUNT: usize = PropertyId::AspectRatio as usize + 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum CascadeOrigin {
@@ -173,6 +173,7 @@ enum PropertyId {
     PointerEvents,
     Float,
     Clear,
+    AspectRatio,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -234,6 +235,7 @@ enum CascadedValue {
     Position(Position),
     ZIndex(i32),
     GridLine(GridLine),
+    AspectRatio(AspectRatio),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2661,6 +2663,11 @@ fn resolve_element_style(
         _ => default.float,
     };
 
+    style.aspect_ratio = match winners[PropertyId::AspectRatio as usize] {
+        Some((_, CascadedValue::Inherit)) => parent.aspect_ratio,
+        Some((_, CascadedValue::AspectRatio(v))) => v,
+        _ => default.aspect_ratio,
+    };
     style.clear = match winners[PropertyId::Clear as usize] {
         Some((_, CascadedValue::Inherit)) => parent.clear,
         Some((_, CascadedValue::Initial)) => default.clear,
@@ -3811,6 +3818,16 @@ fn apply_declaration(
                 CascadedValue::Appearance(lower == "none"),
             );
         }
+        "aspect-ratio" => {
+            if let Some(ratio) = AspectRatio::parse(val) {
+                set_winner(
+                    winners,
+                    PropertyId::AspectRatio,
+                    priority,
+                    CascadedValue::AspectRatio(ratio),
+                );
+            }
+        }
         "object-fit" => {
             if let Some(fit) = parse_object_fit(&lower) {
                 set_winner(
@@ -4468,6 +4485,7 @@ fn apply_keyword_to_property(
         "visibility" => set_winner(winners, PropertyId::Visibility, priority, kw),
         "float" => set_winner(winners, PropertyId::Float, priority, kw),
         "clear" => set_winner(winners, PropertyId::Clear, priority, kw),
+        "aspect-ratio" => set_winner(winners, PropertyId::AspectRatio, priority, kw),
         "box-sizing" => set_winner(winners, PropertyId::BoxSizing, priority, kw),
         "width" => set_winner(winners, PropertyId::Width, priority, kw),
         "height" => set_winner(winners, PropertyId::Height, priority, kw),

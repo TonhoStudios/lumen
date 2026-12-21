@@ -810,6 +810,57 @@ pub(crate) fn resolve_dimension(dim: Dimension, reference: Option<f32>) -> Optio
     }
 }
 
+/// Content height of a box with `height: auto` and an `aspect-ratio`, from its
+/// content width; the ratio applies to the box named by `box-sizing`.
+#[must_use]
+pub(crate) fn ratio_content_height(
+    style: &ComputedStyle,
+    content_w: f32,
+    h_pad_border: f32,
+    v_pad_border: f32,
+) -> Option<f32> {
+    if style.height != Dimension::Auto {
+        return None;
+    }
+    let ratio = style.aspect_ratio.preferred()?;
+    let h = match style.box_sizing {
+        BoxSizing::ContentBox => content_w / ratio,
+        BoxSizing::BorderBox => (content_w + h_pad_border) / ratio - v_pad_border,
+    };
+    Some(sanitize_non_neg(h))
+}
+
+/// Content width of a box with `width: auto`, a definite height and an
+/// `aspect-ratio`.
+#[must_use]
+pub(crate) fn ratio_content_width(
+    style: &ComputedStyle,
+    containing_h: Option<f32>,
+    h_pad_border: f32,
+    v_pad_border: f32,
+) -> Option<f32> {
+    if style.width != Dimension::Auto {
+        return None;
+    }
+    let ratio = style.aspect_ratio.preferred()?;
+    let h = resolve_dimension(style.height, containing_h)?;
+    let content_h = dimension_to_content(h, v_pad_border, style.box_sizing);
+    let w = match style.box_sizing {
+        BoxSizing::ContentBox => content_h * ratio,
+        BoxSizing::BorderBox => (content_h + v_pad_border) * ratio - h_pad_border,
+    };
+    Some(sanitize_non_neg(w))
+}
+
+/// Whether a box's height comes from its `aspect-ratio` yet may still grow to
+/// fit its content (its automatic minimum height, when overflow is visible).
+#[must_use]
+pub(crate) fn ratio_height_grows(style: &ComputedStyle) -> bool {
+    style.height == Dimension::Auto
+        && style.overflow == Overflow::Visible
+        && style.aspect_ratio.preferred().is_some()
+}
+
 /// Converts a resolved outer or inner dimension to content-box size according to `box_sizing`.
 #[must_use]
 pub(crate) fn dimension_to_content(val: f32, pad_border: f32, box_sizing: BoxSizing) -> f32 {
@@ -969,14 +1020,17 @@ pub(crate) fn resolve_margins_zero_auto(
 pub(crate) fn resolve_block_width_and_h_margins(
     style: &ComputedStyle,
     avail_width: f32,
+    containing_h: Option<f32>,
     h_pad_border: f32,
+    v_pad_border: f32,
 ) -> (f32, f32, f32) {
     let ml_fixed = resolve_dimension(style.margin.left, Some(avail_width)).unwrap_or(0.0);
     let mr_fixed = resolve_dimension(style.margin.right, Some(avail_width)).unwrap_or(0.0);
 
     let tentative_content_w = match resolve_dimension(style.width, Some(avail_width)) {
         Some(w) => dimension_to_content(w, h_pad_border, style.box_sizing),
-        None => (avail_width - ml_fixed - mr_fixed - h_pad_border).max(0.0),
+        None => ratio_content_width(style, containing_h, h_pad_border, v_pad_border)
+            .unwrap_or_else(|| (avail_width - ml_fixed - mr_fixed - h_pad_border).max(0.0)),
     };
 
     let content_w = clamp_content_size(
@@ -993,7 +1047,8 @@ pub(crate) fn resolve_block_width_and_h_margins(
         avail_width,
         content_w,
         h_pad_border,
-        style.width != Dimension::Auto,
+        style.width != Dimension::Auto
+            || ratio_content_width(style, containing_h, h_pad_border, v_pad_border).is_some(),
     )
 }
 
@@ -1049,7 +1104,13 @@ pub(crate) fn resolve_block_level_width_and_h_margins(
             budget,
         )
     } else {
-        resolve_block_width_and_h_margins(style, avail_width, h_pad_border)
+        resolve_block_width_and_h_margins(
+            style,
+            avail_width,
+            containing_h,
+            h_pad_border,
+            v_pad_border,
+        )
     }
 }
 
@@ -1851,8 +1912,30 @@ pub(crate) fn img_has_definite_height(
         || img_src_and_attrs(doc, node_id).2.is_some()
 }
 
+/// The natural size of a replaced element, reshaped by its `aspect-ratio`: a
+/// ratio that overrides the natural one keeps the natural width, and a box
+/// with a ratio but no natural size takes the 300px default object width.
 #[must_use]
 fn intrinsic_replaced_size(
+    ctx: &LayoutReadCtx<'_>,
+    node_id: NodeId,
+    style: &ComputedStyle,
+    src_opt: Option<&str>,
+) -> Option<(f32, f32)> {
+    const DEFAULT_OBJECT_WIDTH: f32 = 300.0;
+    let natural = natural_replaced_size(ctx, node_id, src_opt);
+    let natural_ratio = natural.and_then(|(w, h)| (w > 0.0 && h > 0.0).then(|| w / h));
+    match (natural, style.aspect_ratio.for_box(natural_ratio)) {
+        (Some((w, _)), Some(ratio)) if natural_ratio != Some(ratio) && w > 0.0 => {
+            Some((w, w / ratio))
+        }
+        (None, Some(ratio)) => Some((DEFAULT_OBJECT_WIDTH, DEFAULT_OBJECT_WIDTH / ratio)),
+        _ => natural,
+    }
+}
+
+#[must_use]
+fn natural_replaced_size(
     ctx: &LayoutReadCtx<'_>,
     node_id: NodeId,
     src_opt: Option<&str>,
@@ -1913,7 +1996,7 @@ pub(crate) fn resolve_img_content_size(
     v_pad_border: f32,
 ) -> (f32, f32) {
     let (src_opt, html_w, html_h) = img_src_and_attrs(ctx.doc, node_id);
-    let intrinsic = intrinsic_replaced_size(ctx, node_id, src_opt);
+    let intrinsic = intrinsic_replaced_size(ctx, node_id, style, src_opt);
 
     let css_w = resolve_dimension(style.width, containing_w)
         .map(|v| dimension_to_content(v, h_pad_border, style.box_sizing));
@@ -2021,7 +2104,7 @@ pub(crate) fn resolve_img_height_at_content_width(
     v_pad_border: f32,
 ) -> f32 {
     let (src_opt, _, html_h) = img_src_and_attrs(ctx.doc, node_id);
-    let intrinsic = intrinsic_replaced_size(ctx, node_id, src_opt);
+    let intrinsic = intrinsic_replaced_size(ctx, node_id, style, src_opt);
     let css_h = resolve_dimension(style.height, containing_h)
         .map(|v| dimension_to_content(v, v_pad_border, style.box_sizing));
     let raw_h = css_h

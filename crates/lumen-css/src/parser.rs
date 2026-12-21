@@ -884,6 +884,7 @@ pub fn is_known_property(name: &str) -> bool {
                 | "overflow-y"
                 | "appearance"
                 | "object-fit"
+                | "aspect-ratio"
                 | "font-size"
                 | "line-height"
                 | "font-weight"

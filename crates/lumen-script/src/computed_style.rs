@@ -387,6 +387,14 @@ impl ComputedStyles {
                 .to_owned(),
             ),
             (
+                "aspect-ratio",
+                match style.aspect_ratio.parts() {
+                    (_, None) => "auto".to_owned(),
+                    (false, Some(r)) => format!("{r} / 1"),
+                    (true, Some(r)) => format!("auto {r} / 1"),
+                },
+            ),
+            (
                 "float",
                 match style.float {
                     Float::None => "none",

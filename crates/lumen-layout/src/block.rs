@@ -5,7 +5,7 @@
 //! and root tree orchestration.
 
 use lumen_css::{
-    Clear, ComputedStyle, Dimension, Display, Float, Overflow, Position, PseudoElement,
+    Clear, ComputedStyle, Dimension, Display, Edges, Float, Overflow, Position, PseudoElement,
 };
 use lumen_display::Rect;
 use lumen_dom::{NodeId, NodeKind};
@@ -22,12 +22,13 @@ use crate::table::{
 use crate::tree::{
     build_box_geometry, clamp_border_size, clamp_content_size, collapse_margins,
     dimension_to_content, is_body_tag, is_button_tag, is_form_control_tag, is_html_tag,
-    is_ignored_node, is_img_tag, is_out_of_flow, is_whitespace_only,
-    resolve_block_level_width_and_h_margins, resolve_border_widths, resolve_dimension,
-    resolve_form_control_content_size, resolve_img_content_size,
-    resolve_img_height_at_content_width, resolve_margins_zero_auto, resolve_padding,
-    resolve_relative_offset, shift_box_subtree_recursive, BoxContent, BudgetTracker,
-    DeferredPositioned, InternalTree, LayoutQueues, LayoutReadCtx, MeasuredSize, PaintStyle,
+    is_ignored_node, is_img_tag, is_out_of_flow, is_whitespace_only, ratio_content_height,
+    ratio_content_width, ratio_height_grows, resolve_block_level_width_and_h_margins,
+    resolve_border_widths, resolve_dimension, resolve_form_control_content_size,
+    resolve_img_content_size, resolve_img_height_at_content_width, resolve_margins_zero_auto,
+    resolve_padding, resolve_relative_offset, shift_box_subtree_recursive, BoxContent,
+    BudgetTracker, DeferredPositioned, InternalTree, LayoutQueues, LayoutReadCtx, MeasuredSize,
+    PaintStyle,
 };
 
 #[derive(Debug)]
@@ -783,8 +784,7 @@ fn intrinsic_widths(
         };
     }
 
-    if let Some(w_val) = resolve_dimension(style.width, None) {
-        let content_w = dimension_to_content(w_val, h_pad_border, style.box_sizing);
+    if let Some(content_w) = fixed_intrinsic_content_width(style, &padding, &border) {
         let border_w = clamp_border_size(
             content_w + h_pad_border,
             style.min_width,
@@ -992,7 +992,13 @@ fn border_height(
         return ch + v_pad_border;
     }
 
-    let definite_content_h = resolve_definite_content_height(style, eff_containing_h, v_pad_border);
+    let definite_content_h = resolve_definite_content_height(
+        style,
+        eff_containing_h,
+        content_w,
+        h_pad_border,
+        v_pad_border,
+    );
 
     match style.display {
         Display::Flex => {
@@ -1037,7 +1043,8 @@ fn border_height(
         _ => {}
     }
 
-    if let Some(ch) = definite_content_h {
+    let ratio_min_h = ratio_minimum_height(style, definite_content_h);
+    if let (Some(ch), None) = (definite_content_h, ratio_min_h) {
         return ch + v_pad_border;
     }
 
@@ -1182,7 +1189,7 @@ fn border_height(
         v_pad_border,
         style.box_sizing,
     );
-    content_h + v_pad_border
+    content_h.max(ratio_min_h.unwrap_or(0.0)) + v_pad_border
 }
 
 /// Commits a block, flex, grid, table, inline-block, or replaced box at the specified border-box origin.
@@ -1265,7 +1272,15 @@ pub(crate) fn layout_box_commit_at_position(
     } else {
         let definite_content_h = forced_border_h
             .map(|bh| (bh - v_pad_border).max(0.0))
-            .or_else(|| resolve_definite_content_height(style, eff_containing_h, v_pad_border));
+            .or_else(|| {
+                resolve_definite_content_height(
+                    style,
+                    eff_containing_h,
+                    content_w,
+                    h_pad_border,
+                    v_pad_border,
+                )
+            });
         let content_x = border_x + border.left + padding.left;
         let content_y = border_y + border.top + padding.top;
         let idx = alloc_dom_box(
@@ -1306,16 +1321,14 @@ pub(crate) fn layout_box_commit_at_position(
             inherited_floats,
         );
 
-        let final_content_h = definite_content_h.unwrap_or_else(|| {
-            clamp_content_size(
-                natural_h,
-                style.min_height,
-                style.max_height,
-                eff_containing_h,
-                v_pad_border,
-                style.box_sizing,
-            )
-        });
+        let final_content_h = final_block_content_height(
+            style,
+            definite_content_h,
+            forced_border_h.is_some(),
+            natural_h,
+            eff_containing_h,
+            v_pad_border,
+        );
 
         tree.boxes[idx].children = children_indices;
         tree.internal[idx].contents = contents;
@@ -1491,7 +1504,15 @@ fn commit_specialized_box(
 
     let definite_content_h = forced_border_h
         .map(|bh| (bh - v_pad_border).max(0.0))
-        .or_else(|| resolve_definite_content_height(style, eff_containing_h, v_pad_border));
+        .or_else(|| {
+            resolve_definite_content_height(
+                style,
+                eff_containing_h,
+                content_w,
+                h_pad_border,
+                v_pad_border,
+            )
+        });
 
     match style.display {
         Display::Flex => {
@@ -2061,7 +2082,7 @@ pub(crate) fn measure_pseudo_border_height(
     let v_pb = padding.top + padding.bottom + border.top + border.bottom;
     let content_w = (border_w - h_pb).max(0.0);
 
-    if let Some(ch) = resolve_definite_content_height(pstyle, None, v_pb) {
+    if let Some(ch) = resolve_definite_content_height(pstyle, None, content_w, h_pb, v_pb) {
         return ch + v_pb;
     }
 
@@ -2171,7 +2192,7 @@ pub(crate) fn layout_pseudo_box_commit_at_position(
     };
     let definite_content_h = forced_border_h
         .map(|bh| (bh - v_pb).max(0.0))
-        .or_else(|| resolve_definite_content_height(pstyle, None, v_pb));
+        .or_else(|| resolve_definite_content_height(pstyle, None, content_w, h_pb, v_pb));
 
     let content_x = border_x + border.left + padding.left;
     let content_y = border_y + border.top + padding.top;
@@ -2448,13 +2469,65 @@ fn effective_containing_height(
     }
 }
 
+/// The content width a box has whatever its content: its `width`, or one
+/// that its `aspect-ratio` gives from a fixed height. Kept out of line so the
+/// recursive measuring frames stay small.
+#[inline(never)]
+fn fixed_intrinsic_content_width(
+    style: &ComputedStyle,
+    padding: &Edges,
+    border: &Edges,
+) -> Option<f32> {
+    let h_pad_border = padding.left + padding.right + border.left + border.right;
+    let v_pad_border = padding.top + padding.bottom + border.top + border.bottom;
+    resolve_dimension(style.width, None)
+        .map(|w_val| dimension_to_content(w_val, h_pad_border, style.box_sizing))
+        .or_else(|| ratio_content_width(style, None, h_pad_border, v_pad_border))
+}
+
+/// The height an `aspect-ratio` gives a box that may still grow to fit its
+/// content.
+#[inline(never)]
+fn ratio_minimum_height(style: &ComputedStyle, definite_content_h: Option<f32>) -> Option<f32> {
+    definite_content_h.filter(|_| ratio_height_grows(style))
+}
+
+/// The content height of a block once its children are laid out.
+#[inline(never)]
+fn final_block_content_height(
+    style: &ComputedStyle,
+    definite_content_h: Option<f32>,
+    forced: bool,
+    natural_h: f32,
+    eff_containing_h: Option<f32>,
+    v_pad_border: f32,
+) -> f32 {
+    match definite_content_h {
+        Some(h) if !forced && ratio_height_grows(style) => h.max(natural_h),
+        Some(h) => h,
+        None => clamp_content_size(
+            natural_h,
+            style.min_height,
+            style.max_height,
+            eff_containing_h,
+            v_pad_border,
+            style.box_sizing,
+        ),
+    }
+}
+
+#[inline(never)]
 fn resolve_definite_content_height(
     style: &ComputedStyle,
     eff_containing_h: Option<f32>,
+    content_w: f32,
+    h_pad_border: f32,
     v_pad_border: f32,
 ) -> Option<f32> {
-    let h_val = resolve_dimension(style.height, eff_containing_h)?;
-    let content_h = dimension_to_content(h_val, v_pad_border, style.box_sizing);
+    let content_h = match resolve_dimension(style.height, eff_containing_h) {
+        Some(h_val) => dimension_to_content(h_val, v_pad_border, style.box_sizing),
+        None => ratio_content_height(style, content_w, h_pad_border, v_pad_border)?,
+    };
     Some(clamp_content_size(
         content_h,
         style.min_height,

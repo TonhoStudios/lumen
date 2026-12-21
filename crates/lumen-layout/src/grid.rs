@@ -897,7 +897,10 @@ fn measure_placed_grid_item(
                     containing_h,
                     budget,
                 );
-                let h_auto = resolve_dimension(st.height, containing_h).is_none();
+                // `align-self: normal` places a box with an aspect ratio at the
+                // start instead of stretching it, so the ratio keeps its height.
+                let h_auto = resolve_dimension(st.height, containing_h).is_none()
+                    && st.aspect_ratio.preferred().is_none();
                 (bw, bh, h_auto)
             };
 

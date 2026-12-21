@@ -132,6 +132,98 @@ pub enum Overflow {
     Auto,
 }
 
+/// `aspect-ratio`: the preferred width-to-height ratio of a box.
+///
+/// Packed in one `f32` to keep styles small: `0` is `auto`, a positive value
+/// is `<ratio>` and a negative one is `auto <ratio>`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct AspectRatio(f32);
+
+impl AspectRatio {
+    /// `auto`: only a replaced element's natural ratio applies.
+    pub const AUTO: Self = Self(0.0);
+
+    /// `<ratio>`, which applies even over a natural ratio; a degenerate
+    /// ratio (zero, negative or not finite) is `auto`.
+    #[must_use]
+    pub fn ratio(ratio: f32) -> Self {
+        if ratio.is_finite() && ratio > 0.0 {
+            Self(ratio)
+        } else {
+            Self::AUTO
+        }
+    }
+
+    /// `auto <ratio>`: the natural ratio when there is one, else this ratio.
+    #[must_use]
+    pub fn auto_or(ratio: f32) -> Self {
+        Self(-Self::ratio(ratio).0)
+    }
+
+    /// Whether `auto` is part of the value, and the `<ratio>` if any.
+    #[must_use]
+    pub fn parts(self) -> (bool, Option<f32>) {
+        (self.0 <= 0.0, (self.0 != 0.0).then_some(self.0.abs()))
+    }
+
+    /// Parses `auto`, `<ratio>`, `auto <ratio>` or `<ratio> auto`; a ratio is
+    /// `<number> [/ <number>]`. A degenerate ratio (zero or infinite) is `auto`.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("auto") {
+            return Some(Self::AUTO);
+        }
+        let lower = value.to_ascii_lowercase();
+        let (auto, ratio) = if let Some(rest) = lower.strip_prefix("auto") {
+            (true, rest)
+        } else if let Some(rest) = lower.strip_suffix("auto") {
+            (true, rest)
+        } else {
+            (false, lower.as_str())
+        };
+        if auto && !value.contains(char::is_whitespace) {
+            return None;
+        }
+        let parse = |s: &str| -> Option<f32> {
+            let n: f32 = crate::parser::parse_f32_finite(s.trim())?;
+            (n >= 0.0).then_some(n)
+        };
+        let ratio = match ratio.trim().split_once('/') {
+            Some((w, h)) => {
+                let (w, h) = (parse(w)?, parse(h)?);
+                if h == 0.0 {
+                    0.0
+                } else {
+                    w / h
+                }
+            }
+            None => parse(ratio)?,
+        };
+        Some(if auto {
+            Self::auto_or(ratio)
+        } else {
+            Self::ratio(ratio)
+        })
+    }
+
+    /// The width-to-height ratio a box uses, given its natural ratio (`None`
+    /// for boxes that are not replaced elements or have no natural ratio).
+    #[must_use]
+    pub fn for_box(self, natural: Option<f32>) -> Option<f32> {
+        match self.parts() {
+            (true, ratio) => natural.or(ratio),
+            (false, ratio) => ratio,
+        }
+    }
+
+    /// The ratio of a box that is not a replaced element, if any.
+    #[must_use]
+    pub fn preferred(self) -> Option<f32> {
+        self.for_box(None)
+    }
+}
+
 /// Supported CSS `object-fit` sizing modes for replaced elements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ObjectFit {
@@ -686,6 +778,8 @@ pub struct ComputedStyle {
     /// Use an ellipsis at the end of overflowing, clipped text lines.
     pub text_overflow_ellipsis: bool,
     pub object_fit: ObjectFit,
+    /// `aspect-ratio`.
+    pub aspect_ratio: AspectRatio,
     /// Whether `appearance: none` takes the look of a check box or radio button away.
     pub appearance_none: bool,
     pub font_size: f32,
@@ -810,6 +904,7 @@ impl Default for ComputedStyle {
             vertical_align: VerticalAlign::Baseline,
             text_overflow_ellipsis: false,
             object_fit: ObjectFit::Fill,
+            aspect_ratio: AspectRatio::AUTO,
             appearance_none: false,
             font_size: 16.0,
             line_height: 20.0,
@@ -973,5 +1068,43 @@ impl MediaContext {
 impl Default for MediaContext {
     fn default() -> Self {
         Self::new(800, 600)
+    }
+}
+
+#[cfg(test)]
+mod aspect_ratio_tests {
+    use super::AspectRatio;
+
+    #[test]
+    fn aspect_ratios_parse_and_choose_between_natural_and_preferred() {
+        let parse = AspectRatio::parse;
+        assert_eq!(parse("auto"), Some(AspectRatio::AUTO));
+        assert_eq!(parse("16 / 9"), Some(AspectRatio::ratio(16.0 / 9.0)));
+        assert_eq!(parse("2"), Some(AspectRatio::ratio(2.0)));
+        assert_eq!(parse("auto 1"), Some(AspectRatio::auto_or(1.0)));
+        assert_eq!(parse("3/1 AUTO"), Some(AspectRatio::auto_or(3.0)));
+        // Degenerate ratios behave as `auto`; malformed ones are rejected.
+        assert_eq!(parse("0 / 1"), Some(AspectRatio::AUTO));
+        assert_eq!(parse("1 / 0"), Some(AspectRatio::AUTO));
+        assert_eq!(parse("auto 0"), Some(AspectRatio::AUTO));
+        for bad in [
+            "",
+            "auto auto",
+            "-1",
+            "1 / -2",
+            "auto1",
+            "a / b",
+            "1 / 2 / 3",
+            "nan",
+        ] {
+            assert_eq!(parse(bad), None, "{bad:?}");
+        }
+        assert_eq!(AspectRatio::AUTO.for_box(Some(2.0)), Some(2.0));
+        assert_eq!(AspectRatio::ratio(1.0).for_box(Some(2.0)), Some(1.0));
+        assert_eq!(AspectRatio::auto_or(1.0).for_box(Some(2.0)), Some(2.0));
+        assert_eq!(AspectRatio::auto_or(1.0).for_box(None), Some(1.0));
+        assert_eq!(AspectRatio::AUTO.preferred(), None);
+        assert_eq!(AspectRatio::auto_or(4.0).parts(), (true, Some(4.0)));
+        assert_eq!(AspectRatio::ratio(f32::INFINITY), AspectRatio::AUTO);
     }
 }
