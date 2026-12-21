@@ -3,8 +3,9 @@
 //! A walker keeps a root, a `whatToShow` mask and a current node that scripts may move freely
 //! (`walker.currentNode = node`), also to nodes outside the root. Every move reads the tree as
 //! it is now, so polyfills such as ShadyDOM can read the real children of any node through a
-//! shared walker. Filter callbacks are not supported: only `whatToShow` decides which nodes are
-//! shown, and skipped nodes still have their children visited.
+//! shared walker. These native walkers have no filter: only `whatToShow` decides which nodes
+//! are shown, and skipped nodes still have their children visited. Walkers and iterators made
+//! with a filter are written in JavaScript (`prelude/traversal.js`).
 use lumen_dom::{Document, NodeId, NodeKind};
 
 use super::ScriptContext;

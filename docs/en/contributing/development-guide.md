@@ -28,7 +28,7 @@ Manual CI runs (`workflow_dispatch`) execute on both `ubuntu-latest` and `window
 1. Formatting (`cargo fmt --check`)
 2. Zero warnings under `cargo clippy --workspace --all-targets -- -D warnings`
 3. Passing unit and integration tests (`cargo test --workspace`)
-4. **Dependency Isolation Gate (M3–M12):** `cargo metadata --format-version 1 --locked` and `Cargo.lock` verify that all `15` non-network workspace crates declare `0` direct external dependencies, core/content/script/IPC/window crates have `0` transitive external dependencies, and external TLS crates (`rustls` and `webpki-roots` plus their locked transitive graph) enter strictly through `lumen-net`. Since `0.16.2` a second boundary, `lumen-alloc`, is the only crate allowed to depend on `mimalloc`, and only the executables `lumen-cli`, `lumen-runtime` and `lumen-content` may depend on `lumen-alloc`.
+4. **Dependency Isolation Gate (M3–M12):** `cargo metadata --format-version 1 --locked` and `Cargo.lock` verify that every workspace member except `lumen-net` and `lumen-alloc` declares `0` direct external dependencies, core/content/script/IPC/window crates have `0` transitive external dependencies, and external TLS crates (`rustls` and `webpki-roots` plus their locked transitive graph) enter strictly through `lumen-net`. Since `0.16.2` a second boundary, `lumen-alloc`, is the only crate allowed to depend on `mimalloc`, and only the executables `lumen-cli`, `lumen-runtime` and `lumen-content` may depend on `lumen-alloc`.
 5. **Release Binary Size Gate:** `lumen-cli` release executable strictly `< 8 MB` (`8,388,608` bytes) on both Linux and Windows.
 
 ---
@@ -47,7 +47,7 @@ Manual CI runs (`workflow_dispatch`) execute on both `ubuntu-latest` and `window
 ## 3. Code Organization, `unsafe` Audit & Cross-Platform Compatibility
 
 - Keep the repository root clean; place implementation modules inside dedicated crates under `crates/`.
-- Enforce `#![forbid(unsafe_code)]` across all `15` safe workspace crates (`lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-html`, `lumen-css`, `lumen-script`, `lumen-font`, `lumen-image`, `lumen-layout`, `lumen-display`, `lumen-raster-cpu`, `lumen-ipc`, `lumen-net`, `lumen-engine`, and `lumen-cli`).
+- Keep `unsafe` code forbidden in every workspace member (`unsafe_code = "forbid"` through `[lints] workspace = true`, plus `#![forbid(unsafe_code)]` in each crate root) except the audited boundaries `lumen-window` and `lumen-ffi` (see `AGENTS.md`, rule 13).
 - **Mandatory `UNSAFE_AUDIT.md` Registration:** Any Lumen-authored OS-boundary `unsafe` block (currently confined strictly to the **Win32 FFI backend of `lumen-window`**, which sets `#![deny(unsafe_code)]` at the crate root) must have a local safety justification comment and be registered and audited in [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md) in the same change. Linux X11 windowing must remain 100% safe Rust over `UnixStream`, and external cryptographic primitives (`ring`) must remain isolated behind `lumen-net` and audited in [`UNSAFE_AUDIT.md`](../../../UNSAFE_AUDIT.md) & [`DEPENDENCIES.md`](../../../DEPENDENCIES.md).
 - Keep **Windows** and **Linux** compatibility intact across path handling, socket timeouts, environment resolution, and conditional `#[cfg(...)]` blocks.
 

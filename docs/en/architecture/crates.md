@@ -8,6 +8,7 @@ Lumen is a Cargo workspace of small crates with one responsibility each. For how
 | :--- | :--- |
 | `lumen-limits` | Resource budgets (`ResourceLimits`, `LimitKind`, `BudgetCounter`) for every stage: parsing, CSS, scripting, images, fonts, layout, IPC, sandbox workers and networking. Includes the larger `ResourceLimits::browsing()` preset for real-world pages. |
 | `lumen-error` | Four-tier severity logging (`ErrorTier`), `Subsystem` tags, message sanitization (`sanitize_message`), the panic hook and the sandbox log-sink toggle. |
+| `lumen-url` | URLs as pages see them: the parser, serializer and setters of the WHATWG URL Standard, shared by `lumen-script` (`URL`, `location`, links) and `lumen-net`. It only understands URLs; which ones may be loaded is decided in `lumen-net`. |
 | `lumen-compress` | Bounded decompressors shared by images, fonts and networking: Zlib/DEFLATE (RFC 1950/1951) and Brotli (RFC 7932). They fail closed on malformed input. |
 
 ## Content pipeline

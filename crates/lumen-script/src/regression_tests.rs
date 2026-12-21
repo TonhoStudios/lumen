@@ -1540,3 +1540,37 @@ fn caught_type_errors_of_the_language_are_low_severity() {
     let medium = std::fs::read_to_string(logs.path().join("medium.jsonl")).unwrap();
     assert!(medium.contains("SCRIPT_TYPE_ERROR"));
 }
+
+#[test]
+fn tree_walkers_and_iterators_call_their_filter() {
+    let limits = ResourceLimits::browsing();
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    let value = ctx.eval_script(&mut doc, "var root = document.createElement('div'); \
+        root.innerHTML = '<p><b>1</b></p><skip><i>2</i></skip><reject><u>3</u></reject><span>4</span>'; \
+        var filter = function (node) { \
+          if (node.nodeName === 'SKIP') return NodeFilter.FILTER_SKIP; \
+          if (node.nodeName === 'REJECT') return NodeFilter.FILTER_REJECT; \
+          return NodeFilter.FILTER_ACCEPT; }; \
+        var names = function (step) { var out = [], n; while ((n = step())) out.push(n.nodeName); return out.join('>'); }; \
+        var w = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, filter); \
+        var forward = names(function () { return w.nextNode(); }); \
+        var backward = names(function () { return w.previousNode(); }); \
+        w.currentNode = root; var kids = []; \
+        for (var c = w.firstChild(); c; c = w.nextSibling()) kids.push(c.nodeName); \
+        var it = document.createNodeIterator(root, NodeFilter.SHOW_ELEMENT, { acceptNode: filter }); \
+        var iterated = names(function () { return it.nextNode(); }); \
+        var back = names(function () { return it.previousNode(); }); \
+        var texts = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, function (t) { \
+          return t.data === '2' ? NodeFilter.FILTER_SKIP : NodeFilter.FILTER_ACCEPT; }); \
+        var data = []; while (texts.nextNode()) data.push(texts.currentNode.data); \
+        var reentered; var again = document.createTreeWalker(root, NodeFilter.SHOW_ALL, function (n) { \
+          try { again.nextNode(); } catch (e) { reentered = e.name; } return NodeFilter.FILTER_ACCEPT; }); \
+        again.nextNode(); \
+        [forward, backward, kids.join('>'), iterated, back, data.join(''), reentered, \
+         w instanceof TreeWalker, it instanceof NodeIterator, w.whatToShow].join('|');").unwrap();
+    assert_eq!(
+        value,
+        text("P>B>I>SPAN|I>B>P>DIV|P>I>SPAN|DIV>P>B>I>U>SPAN|SPAN>U>I>B>P>DIV|134|InvalidStateError|true|true|1")
+    );
+}

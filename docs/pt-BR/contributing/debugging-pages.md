@@ -25,6 +25,7 @@ como `Peak memory: N bytes` (o pico do working set no Windows, `VmHWM` no Linux)
 | `LUMEN_DUMP_BODY` | Mostra as mensagens do console e o `document.body.innerHTML` final. |
 | `LUMEN_DUMP_SCRIPTS` | Diretório onde cada script executado é salvo como `NNNN-nome.js`, para achar os deslocamentos em bytes das mensagens de erro no código que realmente rodou. |
 | `LUMEN_SCRIPT_OVERRIDES` | Diretório de scripts substitutos: um script cuja URL termina num nome de arquivo presente ali roda esse arquivo no lugar, para adicionar logs ao código da própria página. |
+| `LUMEN_TRACE_ERRORS` | Imprime todo objeto de erro que os scripts criam, inclusive os que a página captura e guarda para si. Use quando uma página falha em silêncio. |
 | `LUMEN_JS_PROFILE` | Arquivo em que o profiler de scripts escreve quando o contexto de script da página termina (veja abaixo). |
 
 ## Encontrando scripts lentos

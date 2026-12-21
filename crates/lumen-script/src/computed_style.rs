@@ -500,7 +500,35 @@ fn color(value: ColorRgba) -> String {
             value.r,
             value.g,
             value.b,
-            f32::from(value.a) / 255.0
+            alpha(value.a)
         )
+    }
+}
+
+/// An 8-bit alpha as the shortest decimal that gives the same byte back: two places, or three
+/// when two are not enough (CSS Color 4, serializing alpha values).
+fn alpha(byte: u8) -> f64 {
+    let exact = f64::from(byte) / 255.0;
+    let two = (exact * 100.0).round() / 100.0;
+    if (two * 255.0).round() as u8 == byte {
+        two
+    } else {
+        (exact * 1000.0).round() / 1000.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::alpha;
+
+    #[test]
+    fn alpha_is_serialized_as_the_shortest_decimal_that_round_trips() {
+        assert_eq!(alpha(128).to_string(), "0.5");
+        assert_eq!(alpha(0).to_string(), "0");
+        assert_eq!(alpha(51).to_string(), "0.2");
+        assert_eq!(alpha(1).to_string(), "0.004");
+        for byte in 0..=255u8 {
+            assert_eq!((alpha(byte) * 255.0).round() as u8, byte);
+        }
     }
 }

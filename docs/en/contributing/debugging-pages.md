@@ -25,6 +25,7 @@ the final frame is taken. `--report-memory` prints the peak memory of the render
 | `LUMEN_DUMP_BODY` | Prints the console messages and the final `document.body.innerHTML`. |
 | `LUMEN_DUMP_SCRIPTS` | Directory where every script that runs is saved as `NNNN-name.js`, so the byte offsets in error messages can be looked up in the code that really ran. |
 | `LUMEN_SCRIPT_OVERRIDES` | Directory of replacement scripts: a script whose URL ends in a file name found there runs that file instead, for adding logging to a page's own code. |
+| `LUMEN_TRACE_ERRORS` | Prints every error object scripts create, including those a page catches and keeps to itself. Use it when a page fails silently. |
 | `LUMEN_JS_PROFILE` | File the script profiler writes to when the page's script context ends (see below). |
 
 ## Finding slow scripts
