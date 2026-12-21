@@ -106,11 +106,38 @@ Every runtime error, unhandled panic, and subsystem failure must be persisted un
 
 ---
 
-## 12. Memory Efficiency
+## 12. Resource Efficiency (Memory & CPU)
 
-The engine must keep only what it needs in memory:
+The engine must keep only what it needs in memory and spend only the work it needs:
 
 - **No Idle Data:** Do not retain data that is no longer used or not needed yet. Decode, parse and allocate on demand, and release what leaves use.
 - **Bounded & Compact:** Every cache and buffer must be bounded and justified. Prefer compact representations for data kept in large numbers (syntax trees, DOM, styles, glyphs, images).
 - **Measure & Protect:** Measure the memory impact of changes to hot data structures or pipelines, and protect important gains with regression tests (size assertions or memory budgets on fixed local pages).
+- **Measured Performance:** Measure hot paths (parsing, script execution, style, layout, paint, rasterization) before and after changes to them. Do not accept a slowdown without a stated, measured reason.
 - **Conscious Trade-offs:** When memory and speed trade off, state the trade-off briefly and choose by measured benefit, not by assumption.
+
+---
+
+## 13. `unsafe` Code Policy
+
+- **Audited Boundaries Only:** `unsafe` code is allowed only in audited boundary crates and modules: `crates/lumen-window/src/win32.rs` (operating-system FFI) and `crates/lumen-ffi` (the native SDK interface). Every other crate keeps `unsafe_code = "forbid"`; external crates that contain `unsafe` (for example the allocator behind `lumen-alloc`) are adopted only behind such a boundary.
+- **Justified Blocks:** Every `unsafe` block carries a `// SAFETY:` comment stating the invariants it relies on, and every `unsafe fn` documents the obligations of its callers.
+- **Audit in the Same Change:** Any new or changed `unsafe` block, FFI declaration or boundary crate must update `UNSAFE_AUDIT.md` in the same commit.
+- **No Exceptions in Content Crates:** Parsing, DOM, CSS, scripting, layout, painting, networking policy and IPC logic never use `unsafe`, not even temporarily.
+
+---
+
+## 14. Untrusted Input & Fail-Closed Handling
+
+- **Hostile by Default:** All page content (HTML, CSS, JavaScript, images, fonts, network responses, URLs) and every message from another process (IPC frames) is untrusted.
+- **Always Bounded:** Every parser, decoder, loop and allocation driven by such input is bounded through `ResourceLimits` (`check_limit`, `BudgetCounter`, checked arithmetic). New inputs get a limit before they ship.
+- **Fail Closed:** Malformed or oversized input is rejected or degraded gracefully and recorded through `lumen-error`; it never causes a panic, an unbounded allocation, an out-of-bounds read or silent acceptance. Do not use `unwrap`/`expect` on values derived from untrusted input.
+- **Tested Failure Paths:** Bounds and rejection paths are covered by tests with malformed, truncated and oversized input (see Rule 8).
+
+---
+
+## 15. Standards-Based Behavior (No Per-Site Hacks)
+
+- **Follow the Specifications:** Behavior follows the relevant specifications (WHATWG HTML/DOM/Fetch, CSS, ECMAScript and related standards) and, where they leave room, the behavior of mainstream browsers.
+- **Fix Root Causes:** Compatibility problems found on real websites are fixed in the engine at their root cause. Never add special cases keyed to a domain, URL, script name or other site-specific signature.
+- **Sites Are Tests, Not Targets:** Real websites are used to find and verify problems; each fix is covered by a minimal, local, deterministic test that reproduces the underlying behavior without network access.
