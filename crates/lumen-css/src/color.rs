@@ -2,7 +2,8 @@
 //!
 //! Supports hexadecimal and named colors, `transparent`, `currentcolor`, system
 //! colors, the absolute color functions (`rgb()`, `hsl()`, `hwb()`, `lab()`,
-//! `lch()`, `oklab()`, `oklch()`, `color()`), `color-mix()` and `light-dark()`.
+//! `lch()`, `oklab()`, `oklch()`, `color()`) and their relative forms
+//! (`rgb(from <color> …)`), `color-mix()` and `light-dark()`.
 //! Colors are computed in floating point in their own space and mapped into
 //! sRGB, the space Lumen paints in, only at the end.
 
@@ -11,6 +12,7 @@ mod functions;
 mod gamut;
 mod mix;
 mod named;
+mod relative;
 mod spaces;
 
 use crate::types::ColorRgba;
@@ -163,6 +165,9 @@ fn parse(lower: &str, depth: usize) -> Option<Parsed> {
         return match name {
             "light-dark" => light_dark(inner, depth),
             "color-mix" => color_mix(inner, depth),
+            _ if inner.trim_start().starts_with("from") => {
+                relative::parse_relative(name, inner, depth)
+            }
             _ => functions::parse_function(name, inner).map(Parsed::Fixed),
         };
     }

@@ -173,3 +173,22 @@ fn min_max_and_clamp_resolve_percentages_against_their_container() {
         "40"
     );
 }
+
+#[test]
+fn relative_colors_resolve_through_custom_properties() {
+    let _logs = ScopedThreadLogDir::new_temp("computed_style_relative_color");
+    let mut page = session(
+        r#"<html><head><style>
+          :root { --brand: rgb(200 100 50) }
+          #a { color: rgb(from var(--brand) r g b / 50%);
+               background-color: hsl(from var(--brand) h s calc(l + 100)) }
+        </style></head><body><p id="a">x</p></body></html>"#,
+    );
+    assert_eq!(
+        eval(
+            &mut page,
+            "var s = getComputedStyle(document.getElementById('a')); s.color + '|' + s.backgroundColor"
+        ),
+        "rgba(200, 100, 50, 0.5)|rgb(255, 255, 255)"
+    );
+}
