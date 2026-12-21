@@ -103,3 +103,14 @@ Every runtime error, unhandled panic, and subsystem failure must be persisted un
 - **Reference Only What Is Used:** Do not cite, list, or mention third-party libraries, tools, engines, or assets in project documentation, comments, or codebase files unless they are actually used by the project.
 - **Mandatory Attribution & Licensing:** Whenever any third-party dependency, code, font, dataset, or asset is adopted and used, always provide proper credit to its authors/project and include its exact license and required copyright notices (e.g., in `DEPENDENCIES.md`, `NOTICE`, or `THIRD_PARTY_LICENSES`).
 
+
+---
+
+## 12. Memory Efficiency
+
+The engine must keep only what it needs in memory:
+
+- **No Idle Data:** Do not retain data that is no longer used or not needed yet. Decode, parse and allocate on demand, and release what leaves use.
+- **Bounded & Compact:** Every cache and buffer must be bounded and justified. Prefer compact representations for data kept in large numbers (syntax trees, DOM, styles, glyphs, images).
+- **Measure & Protect:** Measure the memory impact of changes to hot data structures or pipelines, and protect important gains with regression tests (size assertions or memory budgets on fixed local pages).
+- **Conscious Trade-offs:** When memory and speed trade off, state the trade-off briefly and choose by measured benefit, not by assumption.
