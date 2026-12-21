@@ -78,7 +78,7 @@ pub(super) fn apply(w: &mut CascadeWinners, prop: &str, value: &str, priority: P
                 "clip-path expects none or a rectangular inset",
             )
         };
-        let _ = lumen_error::record(ErrorTier::Low, Subsystem::Css, code, msg);
+        super::warnings::unsupported(code, msg);
     }
 }
 

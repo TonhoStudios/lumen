@@ -140,6 +140,11 @@ impl ScriptContext {
                 return Some(own);
             }
         }
+        if let Some((_, slot)) = CollectionSlot::of(pairs) {
+            if let Some(own) = self.collection_property(slot, prop) {
+                return Some(own);
+            }
+        }
         if host_object_tag(pairs) == Some("window") {
             if let Some(global) = self.replaced_global(prop) {
                 return Some(global);
@@ -1166,8 +1171,8 @@ impl ScriptContext {
                 return ScriptValue::Function(id);
             }
         }
-        if fn_id == self.host_fns.map || fn_id == self.host_fns.set {
-            if let Some(native) = self.collection_method(prop, fn_id == self.host_fns.set) {
+        if let Some(kind) = self.collection_constructor(fn_id) {
+            if let Some(native) = self.collection_method(prop, kind) {
                 return native;
             }
         }

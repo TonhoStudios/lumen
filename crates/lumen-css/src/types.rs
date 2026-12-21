@@ -634,7 +634,7 @@ pub struct FontFaceRule {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComputedStyle {
     /// Values of the custom properties (`--name`) in effect, with `var()` resolved.
-    pub custom_properties: std::sync::Arc<std::collections::HashMap<String, String>>,
+    pub custom_properties: crate::custom_properties::CustomProperties,
     pub display: Display,
     /// Whether a `Flex`, `Grid` or `Table` box stands in a line of text (`inline-flex`).
     pub display_inline: bool,
@@ -765,7 +765,7 @@ pub struct ComputedStyle {
 impl Default for ComputedStyle {
     fn default() -> Self {
         Self {
-            custom_properties: std::sync::Arc::default(),
+            custom_properties: crate::custom_properties::CustomProperties::default(),
             display: Display::Inline,
             display_inline: false,
             list_item: false,

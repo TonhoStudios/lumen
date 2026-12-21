@@ -369,6 +369,31 @@ fn collection_methods_read_as_functions() {
 }
 
 #[test]
+fn weak_collections_are_their_own_kind() {
+    // A private-field helper as bundlers emit it: `WeakSet` brands get `add`, the rest `set`.
+    let value = run(
+        "var ws = new WeakSet(), wm = new WeakMap(), m = new Map(), k = {}; \
+         var add = function (o, t, v) { return t instanceof WeakSet ? t.add(o) : t.set(o, v); }; \
+         add(k, ws); add(k, wm, 7); \
+         var tag = function (v) { return Object.prototype.toString.call(v); }; \
+         var threw = function (f) { try { f(); return 'no'; } catch (e) { return e instanceof TypeError; } }; \
+         [ws instanceof WeakSet, ws instanceof Set, wm instanceof WeakMap, wm instanceof Map, \
+          m instanceof WeakMap, ws.has(k), wm.get(k), tag(ws), tag(wm), \
+          typeof WeakSet.prototype.add, typeof WeakMap.prototype.set, typeof ws.forEach, \
+          typeof wm.size, typeof wm.keys, threw(function () { wm.set(1, 2); }), \
+          threw(function () { ws.add('x'); }), threw(function () { new WeakSet([1]); }), \
+          new WeakMap([[k, 3]]).get(k), wm.set(k, 1) === wm, wm.delete(k), wm.has(k)].join();",
+    );
+    assert_eq!(
+        value,
+        text(
+            "true,false,true,false,false,true,7,[object WeakSet],[object WeakMap],\
+             function,function,undefined,undefined,undefined,true,true,true,3,true,true,false"
+        )
+    );
+}
+
+#[test]
 fn intl_locale_parses_language_tags() {
     let value = run(
         "var l = new Intl.Locale('pt-br'); var z = new Intl.Locale('zh_Hant_TW', { region: 'HK' }); \
@@ -405,4 +430,27 @@ fn intl_plural_rules_select_english_categories() {
           o.resolvedOptions().pluralCategories.length, 'PluralRules' in Intl].join();",
     );
     assert_eq!(value, text("one,other,one,two,other,few,4,true"));
+}
+
+#[test]
+fn maps_and_sets_keep_properties_scripts_store_on_them() {
+    // An event library keeps its helpers on a `Map` it puts on `window`, and wraps its `set`.
+    let value = run("var root = new Map(), calls = 0; window.lib = root; \
+         window.lib.triggerFor = function () { return 'hi'; }; \
+         if (window.lib._private === undefined) window.lib._private = {}; \
+         window.lib._private.store = 5; \
+         root.set = function (k, v) { calls++; return Map.prototype.set.apply(this, [k, v]); }; \
+         root.set('a', 1); var s = new Set(); s.tag = 'x'; var other = new Map(); \
+         [window.lib._private.store, root.triggerFor(), calls, root.get('a'), root.size, s.tag, \
+          other._private, typeof other.set].join();");
+    assert_eq!(value, text("5,hi,1,1,1,x,,function"));
+}
+
+#[test]
+fn arrays_call_what_they_inherit_as_methods() {
+    // lodash's deep clone makes the copy with `array.constructor(length)`.
+    let value = run("var a = [1, 2, 3]; var copy = a.constructor(a.length); \
+         [Array.isArray(copy), copy.length, a.hasOwnProperty(0), a.propertyIsEnumerable('length'), \
+          a.toString(), [].constructor === Array].join();");
+    assert_eq!(value, text("true,3,true,false,1,2,3,true"));
 }

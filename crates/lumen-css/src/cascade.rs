@@ -14,6 +14,7 @@ mod outline;
 mod placement;
 mod tiles;
 mod viewport_units;
+mod warnings;
 
 use grid_tracks::GridTracksValue;
 use placement::Named;
@@ -25,6 +26,7 @@ use lumen_dom::{Document, NodeId};
 use lumen_error::{ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, LimitKind, LimitViolation, ResourceLimits};
 
+use crate::custom_properties::{CustomMemo, CustomProperties, Overlay, VarLookup};
 use crate::hints::presentational_hints;
 use crate::layers::LayerRanks;
 use crate::parser::{
@@ -508,10 +510,12 @@ pub(crate) struct ElementCascade {
     var_depth_logged: bool,
     math_depth_logged: bool,
     shadow_blur_limit_logged: bool,
+    custom_memo: CustomMemo,
 }
 
 impl ElementCascade {
     pub(crate) fn new(stylesheets: &[Stylesheet], limits: &ResourceLimits) -> Self {
+        warnings::reset();
         Self {
             layers: LayerRanks::new(stylesheets),
             indexes: stylesheets.iter().map(RuleIndex::new).collect(),
@@ -528,6 +532,7 @@ impl ElementCascade {
             var_depth_logged: false,
             math_depth_logged: false,
             shadow_blur_limit_logged: false,
+            custom_memo: CustomMemo::default(),
         }
     }
 
@@ -575,13 +580,14 @@ impl ElementCascade {
 
         // Shared between a parent and every descendant that declares no custom property of its
         // own, so a page with thousands of them does not copy the whole set onto every element.
-        let inherited_custom = Arc::clone(&parent_style.custom_properties);
+        let inherited_custom = parent_style.custom_properties.clone();
         let custom_properties = if self.sheets_have_custom_props
             || !inherited_custom.is_empty()
             || inline_decls.iter().any(|d| d.property.starts_with("--"))
         {
             resolve_node_custom_properties(
                 inherited_custom,
+                &mut self.custom_memo,
                 &matched_decls,
                 limits,
                 &mut self.custom_prop_limit_logged,
@@ -753,6 +759,7 @@ pub fn compute_pseudo_styles_with_state(
         .collect();
     let default_style = ComputedStyle::default();
     let mut custom_prop_limit_logged = false;
+    let mut custom_memo = CustomMemo::default();
     let mut var_cycle_logged = false;
     let mut grid_limit_logged = false;
     let mut var_depth_logged = false;
@@ -825,7 +832,8 @@ pub fn compute_pseudo_styles_with_state(
                 continue;
             }
             let custom_properties = resolve_node_custom_properties(
-                Arc::clone(&parent_style.custom_properties),
+                parent_style.custom_properties.clone(),
+                &mut custom_memo,
                 &matched_decls,
                 limits,
                 &mut custom_prop_limit_logged,
@@ -1194,7 +1202,7 @@ fn collect_all_matched_decls<'a, D: DomView>(
 
 fn resolve_cascade_winners(
     matched_decls: &[(Priority, &Declaration)],
-    current_custom: &HashMap<String, String>,
+    current_custom: &CustomProperties,
     viewport: &crate::types::MediaContext,
     limits: &ResourceLimits,
     var_depth_logged: &mut bool,
@@ -1902,25 +1910,51 @@ fn collect_stylesheet_declarations<'a, D: DomView>(
 }
 
 fn resolve_node_custom_properties(
-    inherited: Arc<HashMap<String, String>>,
+    inherited: CustomProperties,
+    memo: &mut CustomMemo,
     matched_decls: &[(Priority, &Declaration)],
     limits: &ResourceLimits,
     custom_prop_limit_logged: &mut bool,
     var_cycle_logged: &mut bool,
     var_depth_logged: &mut bool,
-) -> Arc<HashMap<String, String>> {
-    if !matched_decls
+) -> CustomProperties {
+    let custom: Vec<(Priority, &Declaration)> = matched_decls
         .iter()
-        .any(|(_, decl)| decl.property.starts_with("--"))
-    {
+        .copied()
+        .filter(|(_, decl)| decl.property.starts_with("--"))
+        .collect();
+    if custom.is_empty() {
         return inherited;
     }
-    let mut current = Arc::unwrap_or_clone(inherited);
+    // Siblings with the same classes match the same declarations over the same inherited
+    // set: the first one's result serves them all.
+    let key = CustomMemo::key(
+        &inherited,
+        custom
+            .iter()
+            .map(|(priority, decl)| {
+                let specificity = priority.specificity;
+                (
+                    std::ptr::from_ref::<Declaration>(decl) as usize,
+                    priority.layer,
+                    (priority.origin as u64) << 48
+                        | u64::from(specificity.id) << 32
+                        | u64::from(specificity.class) << 16
+                        | u64::from(specificity.tag),
+                )
+            })
+            .collect(),
+    );
+    let contents = || {
+        custom
+            .iter()
+            .map(|(_, decl)| (decl.property.as_str(), decl.value.as_str()))
+    };
+    if let Some(known) = memo.get(&key, contents()) {
+        return known;
+    }
     let mut winners: HashMap<&str, (Priority, &str)> = HashMap::new();
-    for &(priority, decl) in matched_decls {
-        if !decl.property.starts_with("--") {
-            continue;
-        }
+    for &(priority, decl) in &custom {
         let replace = winners
             .get(decl.property.as_str())
             .is_none_or(|(prev_prio, _)| priority >= *prev_prio);
@@ -1929,21 +1963,26 @@ fn resolve_node_custom_properties(
         }
     }
 
-    // Values inherited from the parent are already resolved; only the ones declared here can
-    // still hold `var()`, and they resolve against this element's set.
+    // What this element changes, over the set it inherits: only these values can still hold
+    // `var()`, as inherited ones were resolved where they were declared.
+    let mut own: HashMap<String, Option<String>> = HashMap::new();
     let mut declared = Vec::with_capacity(winners.len());
+    let mut visible = inherited.len();
     for (name, (_prio, val)) in winners {
         let trimmed = val.trim();
-        if trimmed.eq_ignore_ascii_case("initial") || trimmed.eq_ignore_ascii_case("unset") {
-            current.remove(name);
-        } else if trimmed.eq_ignore_ascii_case("inherit") {
-            // Keep parent's inherited value already in `current`.
-        } else if current.contains_key(name) {
-            current.insert(name.to_owned(), trimmed.to_owned());
+        if trimmed.eq_ignore_ascii_case("initial") {
+            if inherited.contains(name) {
+                visible -= 1;
+                own.insert(name.to_owned(), None);
+            }
+        } else if trimmed.eq_ignore_ascii_case("inherit") || trimmed.eq_ignore_ascii_case("unset") {
+            // Custom properties inherit: the parent's value stays.
+        } else if inherited.contains(name) {
+            own.insert(name.to_owned(), Some(trimmed.to_owned()));
             declared.push(name);
         } else if let Err(violation) = check_limit(
             LimitKind::CssCustomProperties,
-            current.len().saturating_add(1),
+            visible.saturating_add(1),
             limits.max_css_custom_properties,
         ) {
             if !*custom_prop_limit_logged {
@@ -1951,36 +1990,39 @@ fn resolve_node_custom_properties(
                 *custom_prop_limit_logged = true;
             }
         } else {
-            current.insert(name.to_owned(), trimmed.to_owned());
+            visible += 1;
+            own.insert(name.to_owned(), Some(trimmed.to_owned()));
             declared.push(name);
         }
     }
 
-    cycles::discard_cycles(&declared, &mut current, var_cycle_logged);
+    cycles::discard_cycles(&declared, &mut own, var_cycle_logged);
     let resolved: Vec<(&str, Option<String>)> = declared
         .into_iter()
         .filter_map(|key| {
-            let raw = current.get(key)?;
+            let raw = own.get(key)?.as_deref()?;
             contains_var_call(raw).then(|| {
+                let view = Overlay {
+                    base: &inherited,
+                    own: &own,
+                };
                 (
                     key,
-                    resolve_css_var_str(raw, &current, limits, 0, var_depth_logged),
+                    resolve_css_var_str(raw, &view, limits, 0, var_depth_logged),
                 )
             })
         })
         .collect();
-    for (key, value) in resolved {
-        match value {
-            Some(value) => {
-                current.insert(key.to_owned(), value);
-            }
-            None => {
-                current.remove(key);
-            }
-        }
+    for (name, value) in resolved {
+        own.insert(name.to_owned(), value);
     }
 
-    Arc::new(current)
+    let result = inherited.with_changes(own);
+    let declared = contents()
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+    memo.insert(key, inherited, declared, result.clone());
+    result
 }
 
 fn contains_var_call(s: &str) -> bool {
@@ -2069,9 +2111,9 @@ fn split_first_top_level_comma(input: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn resolve_css_var_str(
+fn resolve_css_var_str<V: VarLookup + ?Sized>(
     input: &str,
-    vars: &HashMap<String, String>,
+    vars: &V,
     limits: &ResourceLimits,
     depth: usize,
     depth_logged: &mut bool,
@@ -2109,7 +2151,7 @@ fn resolve_css_var_str(
         }
 
         let resolved_var = vars
-            .get(name_raw)
+            .var(name_raw)
             .and_then(|val| resolve_css_var_str(val, vars, limits, depth + 1, depth_logged));
         let replacement = match resolved_var {
             Some(resolved) => resolved,
@@ -3315,9 +3357,7 @@ fn apply_declaration(
                 "auto" => true,
                 "none" => false,
                 _ => {
-                    let _ = lumen_error::record(
-                        ErrorTier::Low,
-                        Subsystem::Css,
+                    warnings::unsupported(
                         "CSS_POINTER_EVENTS_UNSUPPORTED",
                         "pointer-events supports auto and none",
                     );
@@ -3512,9 +3552,7 @@ fn apply_declaration(
         }
         "outline" | "outline-style" | "outline-color" | "outline-width" | "outline-offset" => {
             if outline::apply(prop, &lower, priority, winners).is_none() {
-                let _ = lumen_error::record(
-                    ErrorTier::Low,
-                    Subsystem::Css,
+                warnings::unsupported(
                     "CSS_OUTLINE_UNSUPPORTED",
                     match prop {
                         "outline-width" => {
@@ -3650,9 +3688,7 @@ fn apply_declaration(
                 };
                 ImageSource::Url(url.into())
             } else {
-                let _ = lumen_error::record(
-                    ErrorTier::Low,
-                    Subsystem::Css,
+                warnings::unsupported(
                     "CSS_MASK_UNSUPPORTED",
                     "mask-image requires a single URL or none",
                 );
@@ -3710,9 +3746,7 @@ fn apply_declaration(
                         );
                         return;
                     }
-                    let _ = lumen_error::record(
-                        ErrorTier::Low,
-                        Subsystem::Css,
+                    warnings::unsupported(
                         "CSS_VERTICAL_ALIGN_UNSUPPORTED",
                         "vertical-align expects an alignment keyword, length or percentage",
                     );
@@ -3731,9 +3765,7 @@ fn apply_declaration(
                 "clip" => false,
                 "ellipsis" => true,
                 _ => {
-                    let _ = lumen_error::record(
-                        ErrorTier::Low,
-                        Subsystem::Css,
+                    warnings::unsupported(
                         "CSS_TEXT_OVERFLOW_UNSUPPORTED",
                         "text-overflow expects clip or ellipsis",
                     );
@@ -3806,10 +3838,7 @@ fn apply_declaration(
                     CascadedValue::TextIndent(indent),
                 );
             } else {
-                let _ = lumen_error::record(
-                    ErrorTier::Low,
-                    Subsystem::Css,
-                    "CSS_TEXT_INDENT_UNSUPPORTED",
+                warnings::unsupported("CSS_TEXT_INDENT_UNSUPPORTED",
                     "text-indent expects one length or percentage and optional hanging and each-line modifiers",
                 );
             }
@@ -3860,9 +3889,7 @@ fn apply_declaration(
             {
                 CascadedValue::Length(length)
             } else {
-                let _ = lumen_error::record(
-                    ErrorTier::Low,
-                    Subsystem::Css,
+                warnings::unsupported(
                     "CSS_TEXT_SPACING_UNSUPPORTED",
                     format!("{prop} expects normal or a length"),
                 );
@@ -3872,9 +3899,7 @@ fn apply_declaration(
         }
         "list-style" | "list-style-type" | "list-style-position" | "list-style-image" => {
             if lists::apply(prop, val, priority, cascade_winners).is_none() {
-                let _ = lumen_error::record(
-                    ErrorTier::Low,
-                    Subsystem::Css,
+                warnings::unsupported(
                     "CSS_LIST_STYLE_UNSUPPORTED",
                     "Unsupported list marker type, position or image",
                 );
@@ -3897,9 +3922,7 @@ fn apply_declaration(
                 "keep-all" => WordBreak::KeepAll,
                 "break-word" => WordBreak::BreakWord,
                 _ => {
-                    let _ = lumen_error::record(
-                        ErrorTier::Low,
-                        Subsystem::Css,
+                    warnings::unsupported(
                         "CSS_WORD_BREAK_UNSUPPORTED",
                         "word-break supports normal, break-all, keep-all and break-word",
                     );
@@ -3919,9 +3942,7 @@ fn apply_declaration(
                 "anywhere" => OverflowWrap::Anywhere,
                 "break-word" => OverflowWrap::BreakWord,
                 _ => {
-                    let _ = lumen_error::record(
-                        ErrorTier::Low,
-                        Subsystem::Css,
+                    warnings::unsupported(
                         "CSS_OVERFLOW_WRAP_UNSUPPORTED",
                         "overflow-wrap supports normal, anywhere and break-word",
                     );
@@ -4149,9 +4170,7 @@ fn apply_declaration(
                 "auto" => false,
                 "isolate" => true,
                 _ => {
-                    let _ = lumen_error::record(
-                        ErrorTier::Low,
-                        Subsystem::Css,
+                    warnings::unsupported(
                         "CSS_ISOLATION_UNSUPPORTED",
                         "isolation supports auto and isolate",
                     );
@@ -6356,6 +6375,42 @@ mod tests {
         let low_log = std::fs::read_to_string(scope.path().join("low.jsonl")).unwrap();
         assert!(low_log.contains("CSS_VAR_CYCLE"));
         assert!(medium_log.contains("CSS_CUSTOM_PROPERTIES"));
+    }
+
+    #[test]
+    fn elements_declaring_the_same_custom_properties_resolve_them_against_their_own_parent() {
+        // Sibling rows share one set; rows under another parent must not reuse it.
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = Document::new(limits);
+        let root = doc.root();
+        let html = doc.create_element("html", &[]).unwrap();
+        doc.append_child(root, html).unwrap();
+        let mut rows = Vec::new();
+        for (list, width) in [("narrow", "10px"), ("wide", "40px")] {
+            let style = format!("--base: {width}");
+            let parent = doc
+                .create_element("div", &[("class", list), ("style", &style)])
+                .unwrap();
+            doc.append_child(html, parent).unwrap();
+            for _ in 0..3 {
+                let row = doc.create_element("p", &[("class", "row")]).unwrap();
+                doc.append_child(parent, row).unwrap();
+                rows.push(row);
+            }
+        }
+        let css = ".row { --w: calc(var(--base) * 2); --unused: initial; width: var(--w); }";
+        let sheet = parse_stylesheet(css, &limits).unwrap();
+        let styled = compute_styles(&doc, &[sheet], &limits).unwrap();
+        let widths: Vec<_> = rows
+            .iter()
+            .map(|row| styled[row.0 as usize].width)
+            .collect();
+        assert_eq!(widths[..3], [Dimension::Px(20.0); 3]);
+        assert_eq!(widths[3..], [Dimension::Px(80.0); 3]);
+        let first = &styled[rows[0].0 as usize].custom_properties;
+        assert_eq!(first, &styled[rows[2].0 as usize].custom_properties);
+        assert_eq!(first.get("--w"), Some("calc(10px * 2)"));
+        assert_eq!(first.len(), 2);
     }
 
     #[test]

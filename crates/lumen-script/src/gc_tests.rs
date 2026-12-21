@@ -9,7 +9,7 @@ const SETUP: &str = r"
 var keep = { name: 'kept', nested: { deep: [1, { x: 2 }] } };
 function makeCounter() { var state = { n: 0 }; return function () { state.n += 1; return state.n; }; }
 var counter = makeCounter(); counter();
-var map = new Map(); map.set('k', { v: 'map value' });
+var map = new Map(); map.set('k', { v: 'map value' }); map.extra = { v: 'map prop' };
 var set = new Set(); set.add({ v: 'set value' });
 class Point {
   constructor(x) { this.x = x; this.meta = { tag: 'pt' }; }
@@ -38,7 +38,7 @@ for (var i = 0; i < 5000; i++) { var tmp = { i: i, s: 'x' + i, list: [i, i] }; g
 const CHECK: &str = r"
 [keep.nested.deep[1].x, counter(), map.get('k').v, Array.from(set)[0].v, point.double(),
  point.meta.tag, Point.make().x, legacy.hello(), Legacy.config.size, Legacy.stat.s,
- bound('two'), el.expando.e, listenerHits.join(), timerResult.join(), promiseResult.join()].join('|')
+ bound('two'), el.expando.e, map.extra.v, listenerHits.join(), timerResult.join(), promiseResult.join()].join('|')
 ";
 
 fn collect(ctx: &mut ScriptContext, doc: &mut Document) -> crate::GcStats {
@@ -69,7 +69,7 @@ fn reachable_values_survive_collections() {
     assert_eq!(
         value,
         ScriptValue::String(
-            ("2|2|map value|set value|10|pt|5|hi there|3|static|b:onetwo|expando|listener|timer|promise!"
+            ("2|2|map value|set value|10|pt|5|hi there|3|static|b:onetwo|expando|map prop|listener|timer|promise!"
                 .to_string()).into()
         )
     );

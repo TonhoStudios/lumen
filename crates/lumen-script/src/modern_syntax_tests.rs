@@ -291,3 +291,11 @@ fn class_methods_are_readable_on_the_prototype() {
          [first, new VJ().m(1), Sub.prototype.m === VJ.prototype.m].join();");
     assert_eq!(value, text("function,w2,true"));
 }
+
+#[test]
+fn optional_calls_take_regex_arguments() {
+    let value = run("var u = 'http://a.nytimes.com/x', none; \
+         [u?.replace?.(/^http[s]*:\\/\\/.*nytimes\\.com/, 'https://www'), \
+          none?.replace?.(/a/, 'b'), [/q/][0]?.[ 'source' ], 4 / 2 / 1].join();");
+    assert_eq!(value, text("https://www/x,,q,2"));
+}

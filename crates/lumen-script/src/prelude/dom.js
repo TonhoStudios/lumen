@@ -167,8 +167,19 @@
   each("buffered seekable played", function (name) {
     accessor(HTMLMediaElement, name, function () { return { length: 0, start() { throw new DOMException("no range", "IndexSizeError"); }, end() { throw new DOMException("no range", "IndexSizeError"); } }; });
   });
+  // A media element's track lists: no tracks are decoded, so each is empty, but pages iterate
+  // them and listen for their changes.
+  function trackList() {
+    var list = Object.assign(new EventTarget(), {
+      length: 0,
+      item() { return null; },
+      getTrackById() { return null; }
+    });
+    list[Symbol.iterator] = function () { return [][Symbol.iterator](); };
+    return list;
+  }
   each("textTracks audioTracks videoTracks", function (name) {
-    accessor(HTMLMediaElement, name, function () { return this["__lib_" + name] || (this["__lib_" + name] = Object.assign(new EventTarget(), { length: 0 })); });
+    accessor(HTMLMediaElement, name, function () { return this["__lib_" + name] || (this["__lib_" + name] = trackList()); });
   });
   reflect(types("OList"), "type", text);
   reflect(types("OList"), "start", number(1));

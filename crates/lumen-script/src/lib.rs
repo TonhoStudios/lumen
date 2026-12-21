@@ -2583,8 +2583,8 @@ mod tests {
                 const arrFrom = Array.from("hi").join("-");
 
                 const te = new TypeError("bad");
-                const wm = new WeakMap();
-                wm.set("k", 42);
+                const wm = new WeakMap(), wk = {};
+                wm.set(wk, 42);
                 const enc = new TextEncoder().encode("AB");
                 const dec = new TextDecoder().decode(enc);
                 const img = new Image(100, 50);
@@ -2593,7 +2593,7 @@ mod tests {
                 io.observe(document);
                 const u8 = new Uint8Array(3);
 
-                `${reHit}|${reMiss}|${matches}|${replaced}|${parts}|${searchIdx}|${dMs === dPlus}|${nowOk}|${keys}|${fromE.x}|${isArr}|${arrFrom}|${te.name}|${wm.get("k")}|${dec}|${img.width}|${xhr.readyState}|${u8.length}|${navigator.onLine}|${globalThis === window}`;
+                `${reHit}|${reMiss}|${matches}|${replaced}|${parts}|${searchIdx}|${dMs === dPlus}|${nowOk}|${keys}|${fromE.x}|${isArr}|${arrFrom}|${te.name}|${wm.get(wk)}|${dec}|${img.width}|${xhr.readyState}|${u8.length}|${navigator.onLine}|${globalThis === window}`;
                 "#,
             )
             .expect("eval stage 2 builtins");

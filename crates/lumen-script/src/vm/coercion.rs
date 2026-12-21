@@ -403,6 +403,8 @@ impl ScriptContext {
                     Some("error") => "Error",
                     Some("map") => "Map",
                     Some("set") => "Set",
+                    Some("weak_map") => "WeakMap",
+                    Some("weak_set") => "WeakSet",
                     Some("promise" | "arena_promise") => "Promise",
                     Some("window") => "Window",
                     Some("document") => "HTMLDocument",

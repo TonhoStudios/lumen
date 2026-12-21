@@ -628,11 +628,11 @@ impl ScriptContext {
         if owner == fns.promise {
             return owned(&["catch", "finally", "then"]);
         }
-        if owner == fns.map || owner == fns.set {
+        if let Some(kind) = self.collection_constructor(owner) {
             return self
                 .collection_methods
                 .keys()
-                .filter(|name| self.collection_method(name, owner == fns.set).is_some())
+                .filter(|name| kind.has_method(name))
                 .map(|&name| name.to_owned())
                 .collect();
         }

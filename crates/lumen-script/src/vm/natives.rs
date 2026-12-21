@@ -23,15 +23,10 @@ impl ScriptContext {
     }
 
     /// A `Map` (`set: false`) or `Set` (`set: true`) method as a function value.
-    pub(crate) fn collection_method(&self, name: &str, set: bool) -> Option<ScriptValue> {
-        let member = if set {
-            !matches!(name, "get" | "set")
-        } else {
-            name != "add"
-        };
+    pub(crate) fn collection_method(&self, name: &str, kind: Collection) -> Option<ScriptValue> {
         self.collection_methods
             .get(name)
-            .filter(|_| member)
+            .filter(|_| kind.has_method(name))
             .copied()
             .map(ScriptValue::Function)
     }

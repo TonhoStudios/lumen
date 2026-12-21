@@ -80,9 +80,7 @@ pub(super) fn apply(prop: &str, value: &str, priority: Priority, cascade: &mut C
     if let Some((id, v)) = parsed {
         set_winner(&mut cascade.props, id, priority, v);
     } else {
-        let _ = lumen_error::record(
-            ErrorTier::Low,
-            Subsystem::Css,
+        super::warnings::unsupported(
             "CSS_TEXT_DECORATION_UNSUPPORTED",
             format!("invalid or unsupported value for {prop}"),
         );

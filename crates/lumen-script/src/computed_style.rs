@@ -436,8 +436,9 @@ impl ComputedStyles {
         properties.extend(
             style
                 .custom_properties
-                .iter()
-                .map(|(name, value)| (name.clone(), ScriptValue::String(value.clone().into()))),
+                .to_map()
+                .into_iter()
+                .map(|(name, value)| (name, ScriptValue::String(value.into()))),
         );
         Ok(properties)
     }

@@ -4,14 +4,17 @@ use super::{find_var_call_start, ErrorTier, HashMap, Subsystem};
 
 pub(super) fn discard_cycles(
     names: &[&str],
-    values: &mut HashMap<String, String>,
+    values: &mut HashMap<String, Option<String>>,
     logged: &mut bool,
 ) {
+    fn raw<'v>(values: &'v HashMap<String, Option<String>>, name: &str) -> &'v str {
+        values.get(name).and_then(Option::as_deref).unwrap_or("")
+    }
     let ids: HashMap<_, _> = names
         .iter()
         .copied()
         .enumerate()
-        .filter(|(_, name)| super::contains_var_call(&values[*name]))
+        .filter(|(_, name)| super::contains_var_call(raw(values, name)))
         .map(|(i, name)| (name, i))
         .collect();
     if ids.is_empty() {
@@ -20,7 +23,7 @@ pub(super) fn discard_cycles(
     let mut edges = vec![Vec::new(); names.len()];
     let mut reverse = vec![Vec::new(); names.len()];
     for (&name, &i) in &ids {
-        let raw = &values[name];
+        let raw = raw(values, name);
         let mut cursor = 0;
         while let Some(start) = find_var_call_start(raw, cursor) {
             cursor = start + 4;
@@ -79,7 +82,7 @@ pub(super) fn discard_cycles(
         }
         if component.len() > 1 || edges[root].contains(&root) {
             for &i in &component {
-                values.remove(names[i]);
+                values.insert(names[i].to_owned(), None);
                 discarded += 1;
             }
         }
@@ -99,12 +102,13 @@ pub(super) fn discard_cycles(
 mod tests {
     use super::super::{resolve_css_var_str, ResourceLimits};
     use super::*;
+    use crate::custom_properties::{CustomProperties, Overlay};
     use lumen_error::ScopedThreadLogDir;
 
     #[test]
     fn only_cycle_members_are_invalid_and_depth_is_still_bounded() {
         let scope = ScopedThreadLogDir::new_temp("css-var-cycle");
-        let mut values: HashMap<String, String> = [
+        let mut values: HashMap<String, Option<String>> = [
             ("--a", "var(--b, 1px)"),
             ("--b", "var(--a, 2px)"),
             ("--self", "var(--ok, var(--self))"),
@@ -114,7 +118,7 @@ mod tests {
             ("--chain", "var(--ok)"),
         ]
         .into_iter()
-        .map(|(k, v)| (k.into(), v.into()))
+        .map(|(k, v)| (k.into(), Some(v.into())))
         .collect();
         discard_cycles(
             &[
@@ -123,21 +127,33 @@ mod tests {
             &mut values,
             &mut false,
         );
-        assert_eq!(values.len(), 4);
-        assert!(values.contains_key("--quoted"));
-        assert!(!values.contains_key("--self"));
+        assert_eq!(values.values().flatten().count(), 4);
+        assert!(values["--quoted"].is_some());
+        assert!(values["--self"].is_none());
+        let inherited = CustomProperties::default();
+        let view = Overlay {
+            base: &inherited,
+            own: &values,
+        };
         let limits = ResourceLimits {
             max_css_var_depth: 1,
             ..ResourceLimits::default()
         };
         let mut logged = false;
         assert_eq!(
-            resolve_css_var_str(&values["--outer"], &values, &limits, 0, &mut logged).as_deref(),
+            resolve_css_var_str(
+                values["--outer"].as_deref().unwrap(),
+                &view,
+                &limits,
+                0,
+                &mut logged
+            )
+            .as_deref(),
             Some("3px")
         );
         assert!(!logged);
         assert_eq!(
-            resolve_css_var_str("var(--chain)", &values, &limits, 0, &mut logged),
+            resolve_css_var_str("var(--chain)", &view, &limits, 0, &mut logged),
             None
         );
         assert!(logged);

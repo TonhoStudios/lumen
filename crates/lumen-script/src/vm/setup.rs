@@ -6,6 +6,8 @@ use super::*;
 const HOST_CLASSES: &[(&str, &str)] = &[
     ("map", "Map"),
     ("set", "Set"),
+    ("weak_map", "WeakMap"),
+    ("weak_set", "WeakSet"),
     ("date", "Date"),
     ("promise", "Promise"),
     ("arena_promise", "Promise"),
@@ -106,6 +108,8 @@ impl ScriptContext {
             fetch: reg_host(HostBuiltin::Fetch),
             map: reg_host(HostBuiltin::Map),
             set: reg_host(HostBuiltin::Set),
+            weak_map: reg_host(HostBuiltin::WeakMap),
+            weak_set: reg_host(HostBuiltin::WeakSet),
             event: reg_host(HostBuiltin::Event),
             custom_event: reg_host(HostBuiltin::CustomEvent),
             abort_controller: reg_host(HostBuiltin::AbortController),
@@ -552,6 +556,8 @@ impl ScriptContext {
             ("Iterator", host_fns.iterator),
             ("Map", host_fns.map),
             ("Set", host_fns.set),
+            ("WeakMap", host_fns.weak_map),
+            ("WeakSet", host_fns.weak_set),
             ("Event", host_fns.event),
             ("Document", host_fns.document),
             ("DocumentFragment", host_fns.document_fragment),
@@ -575,14 +581,8 @@ impl ScriptContext {
         globals.insert("NodeFilter".into(), make_node_filter_object());
         globals.insert("Map".into(), ScriptValue::Function(host_fns.map));
         globals.insert("Set".into(), ScriptValue::Function(host_fns.set));
-        globals.insert(
-            "WeakMap".into(),
-            ScriptValue::Function(reg_host(HostBuiltin::WeakMap)),
-        );
-        globals.insert(
-            "WeakSet".into(),
-            ScriptValue::Function(reg_host(HostBuiltin::WeakSet)),
-        );
+        globals.insert("WeakMap".into(), ScriptValue::Function(host_fns.weak_map));
+        globals.insert("WeakSet".into(), ScriptValue::Function(host_fns.weak_set));
         globals.insert("Event".into(), ScriptValue::Function(host_fns.event));
         for ev_ctor in [
             "UIEvent",
@@ -855,6 +855,7 @@ impl ScriptContext {
             instances: Vec::new(),
             maps: Vec::new(),
             sets: Vec::new(),
+            collection_props: HashMap::new(),
             walkers: Vec::new(),
             iterators: Vec::new(),
             abort_signals: Vec::new(),

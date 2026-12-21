@@ -234,10 +234,8 @@ impl ScriptContext {
                             )
                         } else if *fid == self.host_fns.date {
                             host_object_tag(pairs) == Some("date")
-                        } else if *fid == self.host_fns.map {
-                            host_object_tag(pairs) == Some("map")
-                        } else if *fid == self.host_fns.set {
-                            host_object_tag(pairs) == Some("set")
+                        } else if let Some(kind) = self.collection_constructor(*fid) {
+                            host_object_tag(pairs) == Some(kind.tag())
                         } else if let Some(CallableFn::Host(builtin)) = self.functions.get(*fid) {
                             matches!(
                                 (builtin, host_object_tag(pairs)),

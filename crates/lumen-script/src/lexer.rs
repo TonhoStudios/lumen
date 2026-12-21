@@ -1010,6 +1010,8 @@ impl<'a> Lexer<'a> {
                         TokenKind::Ident(_) | TokenKind::RBracket | TokenKind::RBrace
                     )
             }
+            // Never a property name, even right after `?.`: `s?.replace?.(/re/, x)`.
+            TokenKind::LParen | TokenKind::LBracket => true,
             _ => !is_member_name(before),
         }
     }

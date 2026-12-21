@@ -49,6 +49,25 @@ impl ScriptContext {
                     ),
                 )));
             }
+            if self.native_array_method(method).is_none() {
+                // Not an array method: what the array inherits (`list.constructor(n)`, as
+                // lodash's deep clone does, or a method of `Object.prototype`).
+                let receiver = ScriptValue::Array(array.clone());
+                if let ScriptValue::Function(fn_id) =
+                    self.get_member_value(doc, &receiver, method)?
+                {
+                    let result = self.call_fn_with_this(
+                        doc,
+                        fn_id,
+                        args,
+                        Some(receiver),
+                        fuel,
+                        call_depth,
+                        event_state,
+                    )?;
+                    return Ok((result, None));
+                }
+            }
             self.call_array_method(doc, array, method, args, fuel, call_depth, event_state)
         }
     }

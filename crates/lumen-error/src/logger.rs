@@ -101,12 +101,22 @@ impl ErrorLogger {
         line.push('\n');
 
         let _guard = LOG_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        fs::create_dir_all(&self.dir)?;
         let file_path = self.dir.join(err.tier.file_name());
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(file_path)?;
+        let open = || {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&file_path)
+        };
+        // The directory usually exists: make it only when opening finds it missing, instead
+        // of asking the file system on every record.
+        let mut file = match open() {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(&self.dir)?;
+                open()?
+            }
+            other => other?,
+        };
         file.write_all(line.as_bytes())?;
         Ok(())
     }
@@ -348,6 +358,21 @@ mod tests {
             fs::read_to_string(scope.path().join("critical.jsonl")).expect("read critical log");
         assert!(!critical_content.contains("tok_secret_abc"));
         assert!(critical_content.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn logger_makes_its_directory_when_it_is_missing() {
+        let _sync = SINK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let scope = ScopedThreadLogDir::new_temp("missing_dir");
+        let dir = scope.path().join("nested").join("errors");
+        let logger = ErrorLogger::with_dir(&dir);
+        let err = LumenError::new(ErrorTier::Low, Subsystem::Cli, "TEST", "first");
+        logger.write_error(&err).unwrap();
+        // Removed while the process runs: the next record makes it again.
+        fs::remove_dir_all(&dir).unwrap();
+        logger.write_error(&err).unwrap();
+        let log = fs::read_to_string(dir.join("low.jsonl")).unwrap();
+        assert_eq!(log.lines().count(), 1);
     }
 
     #[test]

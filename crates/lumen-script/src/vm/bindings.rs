@@ -302,7 +302,15 @@ impl ScriptContext {
                         ErrorTier::Medium,
                         Subsystem::Script,
                         "SCRIPT_TYPE_ERROR",
-                        "cannot destructure property of undefined or null",
+                        format!(
+                            "cannot destructure property of {} {}",
+                            if matches!(val, ScriptValue::Null) {
+                                "null"
+                            } else {
+                                "undefined"
+                            },
+                            self.describe_origin()
+                        ),
                     )));
                 }
                 let mut consumed = Vec::new();

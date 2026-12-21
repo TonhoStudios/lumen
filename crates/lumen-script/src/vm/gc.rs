@@ -25,6 +25,7 @@ use lumen_dom::{Document, NodeId};
 use lumen_error::{record, ErrorTier, Subsystem};
 
 use super::coroutines::CoroutineSlot;
+use super::CollectionSlot;
 use super::{
     array_heap_bytes, estimate_value_bytes, CallableFn, HostBuiltin, PromiseReaction,
     ScriptContext, ScriptValue,
@@ -413,6 +414,7 @@ impl ScriptContext {
             instances: _,
             maps: _,
             sets: _,
+            collection_props: _,
             walkers,
             iterators: _,
             abort_signals,
@@ -712,6 +714,9 @@ impl ScriptContext {
                     }
                 }
                 Work::Map(id) => {
+                    if let Some(props) = self.collection_props.get(&CollectionSlot::Map(id)) {
+                        marker.pairs(props);
+                    }
                     if let Some(entries) = self.maps.get(id) {
                         marker.add(48);
                         for (key, value) in entries {
@@ -722,6 +727,9 @@ impl ScriptContext {
                     }
                 }
                 Work::Set(id) => {
+                    if let Some(props) = self.collection_props.get(&CollectionSlot::Set(id)) {
+                        marker.pairs(props);
+                    }
                     if let Some(items) = self.sets.get(id) {
                         marker.add(48 + items.iter().map(estimate_value_bytes).sum::<usize>());
                         marker.values(items);
@@ -988,6 +996,10 @@ impl ScriptContext {
                 stats.others_freed += 1;
             }
         }
+        self.collection_props.retain(|slot, _| match *slot {
+            CollectionSlot::Map(id) => marker.maps.get(id).copied().unwrap_or(false),
+            CollectionSlot::Set(id) => marker.sets.get(id).copied().unwrap_or(false),
+        });
         for (id, entries) in self.maps.iter_mut().enumerate() {
             if !marker.maps[id] && entries.capacity() > 0 {
                 *entries = Vec::new();

@@ -1480,3 +1480,26 @@ fn intl_segmenter_relative_time_and_list_format_work_in_english() {
         text("Hi@0 you@4|a+b|yesterday|5 minutes ago|x, y, or z|sentence")
     );
 }
+
+#[test]
+fn proxies_of_primitives_throw_a_type_error_scripts_can_catch() {
+    // Validation libraries try a proxy for every value and keep primitives as they are.
+    let logs = lumen_error::ScopedThreadLogDir::new_temp("proxy_primitives");
+    let limits = ResourceLimits::strict_for_tests();
+    let mut ctx = ScriptContext::new(limits);
+    let mut doc = Document::new(limits);
+    let value = ctx
+        .eval_script(
+            &mut doc,
+            "var wrap = function (v) { try { return new Proxy(v, {}); } \
+               catch (e) { return e.name === 'TypeError' ? v : 'other'; } }; \
+             var el = document.createElement('p'); \
+             [wrap('s'), wrap(3), wrap(undefined), wrap(el) !== el, wrap(el).tagName].join();",
+        )
+        .unwrap();
+    assert_eq!(value, text("s,3,,true,P"));
+    let low = std::fs::read_to_string(logs.path().join("low.jsonl")).unwrap();
+    assert_eq!(low.matches("SCRIPT_TYPE_IN_TRY").count(), 3);
+    let medium = std::fs::read_to_string(logs.path().join("medium.jsonl")).unwrap_or_default();
+    assert!(!medium.contains("Cannot create proxy"), "{medium}");
+}

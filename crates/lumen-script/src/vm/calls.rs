@@ -159,23 +159,24 @@ impl ScriptContext {
                     HostBuiltin::Proxy => {
                         let target = args.first().cloned().unwrap_or(ScriptValue::Undefined);
                         let handler = args.get(1).cloned().unwrap_or(ScriptValue::Undefined);
-                        let is_obj = |v: &ScriptValue| {
-                            matches!(
-                                v,
-                                ScriptValue::Object(_)
-                                    | ScriptValue::ObjectRef(_)
-                                    | ScriptValue::Array(_)
-                                    | ScriptValue::Binary(_)
-                                    | ScriptValue::Function(_)
-                            )
-                        };
-                        if !is_obj(&target) || !is_obj(&handler) {
-                            return Err(EvalAbort::Lumen(record(
-                                ErrorTier::Medium,
-                                Subsystem::Script,
+                        if !target.is_object() || !handler.is_object() {
+                            // Libraries try a proxy and catch the TypeError for values that
+                            // cannot have one.
+                            let bad = if target.is_object() {
+                                &handler
+                            } else {
+                                &target
+                            };
+                            return Err(self.guarded_error(
                                 "SCRIPT_TYPE_ERROR",
-                                "Cannot create proxy with a non-object as target or handler",
-                            )));
+                                "SCRIPT_TYPE_IN_TRY",
+                                format!(
+                                    "Cannot create proxy with a non-object as target or handler \
+                                     (got {}) {}",
+                                    bad.type_of(),
+                                    self.describe_origin()
+                                ),
+                            ));
                         }
                         self.alloc_heap(48)?;
                         let id = self.proxies.len();
@@ -900,22 +901,32 @@ impl ScriptContext {
                         ))
                     }
                     HostBuiltin::Map | HostBuiltin::WeakMap => {
+                        let kind = if matches!(builtin, HostBuiltin::WeakMap) {
+                            Collection::WeakMap
+                        } else {
+                            Collection::Map
+                        };
                         let items = match args.first() {
                             None | Some(ScriptValue::Undefined | ScriptValue::Null) => Vec::new(),
                             Some(source) => {
                                 self.iterable_values(doc, source, fuel, next_depth, event_state)?
                             }
                         };
-                        Ok(self.construct_map(items)?)
+                        Ok(self.construct_map(kind, items)?)
                     }
                     HostBuiltin::Set | HostBuiltin::WeakSet => {
+                        let kind = if matches!(builtin, HostBuiltin::WeakSet) {
+                            Collection::WeakSet
+                        } else {
+                            Collection::Set
+                        };
                         let items = match args.first() {
                             None | Some(ScriptValue::Undefined | ScriptValue::Null) => Vec::new(),
                             Some(source) => {
                                 self.iterable_values(doc, source, fuel, next_depth, event_state)?
                             }
                         };
-                        Ok(self.construct_set(items)?)
+                        Ok(self.construct_set(kind, items)?)
                     }
                     HostBuiltin::Event => Ok(construct_event(self, &args, false)?),
                     HostBuiltin::CustomEvent => Ok(construct_event(self, &args, true)?),
@@ -947,7 +958,7 @@ impl ScriptContext {
                         Ok(intl::construct(kind, args.first(), &options))
                     }
                     HostBuiltin::Headers | HostBuiltin::FormData => {
-                        Ok(self.construct_map(Vec::new())?)
+                        Ok(self.construct_map(Collection::Map, Vec::new())?)
                     }
                     HostBuiltin::NoopObserver => Ok(ScriptValue::Object(
                         vec![

@@ -14,7 +14,7 @@ use crate::url_api::{
     check_url_bytes_limit, parse_absolute_url, parse_location_or_fallback, resolve_url, ParsedUrl,
 };
 use crate::vm::tree_walker::WalkerMove;
-use crate::vm::{EventRuntimeState, ScriptContext, ScriptValue};
+use crate::vm::{Collection, CollectionSlot, EventRuntimeState, ScriptContext, ScriptValue};
 
 mod adjacent;
 mod cssom;
@@ -157,27 +157,12 @@ pub(crate) fn make_instance_object(instance_id: usize) -> ScriptValue {
     )
 }
 
-pub(crate) fn make_map_object(map_id: usize) -> ScriptValue {
+/// The host object that stands for the collection of `kind` whose entries have id `id`.
+pub(crate) fn make_collection_object(kind: Collection, id: usize) -> ScriptValue {
     ScriptValue::Object(
         vec![
-            (TAG_KEY.to_string(), ScriptValue::String("map".into())),
-            (
-                "__lumen_map_id".to_string(),
-                ScriptValue::Number(map_id as f64),
-            ),
-        ]
-        .into(),
-    )
-}
-
-pub(crate) fn make_set_object(set_id: usize) -> ScriptValue {
-    ScriptValue::Object(
-        vec![
-            (TAG_KEY.to_string(), ScriptValue::String("set".into())),
-            (
-                "__lumen_set_id".to_string(),
-                ScriptValue::Number(set_id as f64),
-            ),
+            (TAG_KEY.to_string(), ScriptValue::String(kind.tag().into())),
+            (kind.id_field().to_string(), ScriptValue::Number(id as f64)),
         ]
         .into(),
     )
@@ -758,8 +743,8 @@ pub(crate) fn host_object_identity_eq(
         "arena_promise" => same_field("__lumen_promise_id"),
         "fn_prototype" => same_field("__lumen_fn_id"),
         "instance" => same_field("__lumen_instance_id"),
-        "map" => same_field("__lumen_map_id"),
-        "set" => same_field("__lumen_set_id"),
+        "map" | "weak_map" => same_field("__lumen_map_id"),
+        "set" | "weak_set" => same_field("__lumen_set_id"),
         "proxy" => same_field("__lumen_proxy_id"),
         "iterator" => same_field("__lumen_iter_id"),
         "generator" | "async_generator" => same_field("__lumen_coroutine_id"),
@@ -2230,28 +2215,31 @@ pub(crate) fn get_host_object_property(
             }
             Ok(Some(value))
         }
-        "map" => {
-            let Some(map_id) = host_usize_field(pairs, "__lumen_map_id") else {
+        "map" | "set" | "weak_map" | "weak_set" => {
+            let Some(kind) = Collection::from_tag(tag) else {
                 return Ok(Some(ScriptValue::Undefined));
             };
-            if prop == "size" {
-                Ok(Some(ScriptValue::Number(ctx.map_len(map_id) as f64)))
-            } else if prop == "@@iterator" {
-                Ok(Some(ScriptValue::Function(ctx.host_fn_ids().make_iterator)))
-            } else {
-                Ok(ctx.collection_method(prop, false))
+            let Some(id) = host_usize_field(pairs, kind.id_field()) else {
+                return Ok(Some(ScriptValue::Undefined));
+            };
+            if let Some((_, slot)) = CollectionSlot::of(pairs) {
+                if let Some(own) = ctx.collection_property(slot, prop) {
+                    return Ok(Some(own));
+                }
             }
-        }
-        "set" => {
-            let Some(set_id) = host_usize_field(pairs, "__lumen_set_id") else {
-                return Ok(Some(ScriptValue::Undefined));
-            };
-            if prop == "size" {
-                Ok(Some(ScriptValue::Number(ctx.set_len(set_id) as f64)))
-            } else if prop == "@@iterator" {
-                Ok(Some(ScriptValue::Function(ctx.host_fn_ids().make_iterator)))
-            } else {
-                Ok(ctx.collection_method(prop, true))
+            match prop {
+                "size" if !kind.is_weak() => {
+                    let len = if kind.holds_values() {
+                        ctx.set_len(id)
+                    } else {
+                        ctx.map_len(id)
+                    };
+                    Ok(Some(ScriptValue::Number(len as f64)))
+                }
+                "@@iterator" if !kind.is_weak() => {
+                    Ok(Some(ScriptValue::Function(ctx.host_fn_ids().make_iterator)))
+                }
+                _ => Ok(ctx.collection_method(prop, kind)),
             }
         }
         "iterator" | "generator" | "async_generator" => {
@@ -2523,8 +2511,13 @@ pub(crate) fn set_host_object_property(
             }
             Ok(true)
         }
-        "url_search_params" | "mutation_observer" | "map" | "set" | "abort_controller"
-        | "abort_signal" => Ok(true),
+        "map" | "set" | "weak_map" | "weak_set" => {
+            if let Some((_, slot)) = CollectionSlot::of(pairs) {
+                ctx.set_collection_property(slot, prop, val)?;
+            }
+            Ok(true)
+        }
+        "url_search_params" | "mutation_observer" | "abort_controller" | "abort_signal" => Ok(true),
         "script_event" => {
             let builtin = matches!(
                 prop,
@@ -3041,16 +3034,27 @@ pub(crate) fn call_host_object_method(
                 _ => Ok(None),
             }
         }
-        "map" => {
+        "map" | "weak_map" => {
+            let kind = if tag == "weak_map" {
+                Collection::WeakMap
+            } else {
+                Collection::Map
+            };
             let Some(map_id) = host_usize_field(pairs, "__lumen_map_id") else {
                 return Ok(Some(ScriptValue::Undefined));
             };
+            if !kind.has_method(method) {
+                return Ok(None);
+            }
             match method {
                 "set" => {
                     let k = args.first().cloned().unwrap_or(ScriptValue::Undefined);
                     let v = args.get(1).cloned().unwrap_or(ScriptValue::Undefined);
+                    if let Some(error) = kind.reject_key(&k) {
+                        return Err(error);
+                    }
                     ctx.map_set(map_id, k, v)?;
-                    Ok(Some(make_map_object(map_id)))
+                    Ok(Some(make_collection_object(kind, map_id)))
                 }
                 "get" => {
                     let k = args.first().cloned().unwrap_or(ScriptValue::Undefined);
@@ -3086,15 +3090,26 @@ pub(crate) fn call_host_object_method(
                 _ => Ok(None),
             }
         }
-        "set" => {
+        "set" | "weak_set" => {
+            let kind = if tag == "weak_set" {
+                Collection::WeakSet
+            } else {
+                Collection::Set
+            };
             let Some(set_id) = host_usize_field(pairs, "__lumen_set_id") else {
                 return Ok(Some(ScriptValue::Undefined));
             };
+            if !kind.has_method(method) {
+                return Ok(None);
+            }
             match method {
                 "add" => {
                     let v = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+                    if let Some(error) = kind.reject_key(&v) {
+                        return Err(error);
+                    }
                     ctx.set_add(set_id, v)?;
-                    Ok(Some(make_set_object(set_id)))
+                    Ok(Some(make_collection_object(kind, set_id)))
                 }
                 "has" => {
                     let v = args.first().cloned().unwrap_or(ScriptValue::Undefined);

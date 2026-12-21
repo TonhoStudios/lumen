@@ -4,6 +4,7 @@
 
 pub mod cascade;
 mod color;
+mod custom_properties;
 mod element_styles;
 mod grid;
 mod hints;
@@ -20,6 +21,7 @@ pub use cascade::{
     apply_keyframes_at_progress, compute_pseudo_styles_with_state, compute_styles,
     compute_styles_with_state, evaluate_animation_progress, recompute_styles_for_state_change,
 };
+pub use custom_properties::CustomProperties;
 pub use element_styles::ElementStyles;
 pub use media::media_query_matches;
 pub use parser::{

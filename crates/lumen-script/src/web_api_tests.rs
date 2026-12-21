@@ -129,3 +129,17 @@ fn classes_inherit_the_static_methods_of_built_ins() {
           Later.resolve(1) instanceof Later, typeof Later.all, typeof Day.now, String(new List())].join()");
     assert_eq!(value, "3,7,true,true,function,function,");
 }
+
+#[test]
+fn media_track_lists_are_empty_iterable_event_targets() {
+    // Video players walk `textTracks` with `for...of` and listen for `change` on it.
+    let value = run(
+        "var v = document.createElement('video'), seen = 0, heard = 0; \
+         for (var t of v.textTracks) seen++; \
+         v.textTracks.addEventListener('change', function () { heard++; }); \
+         v.textTracks.dispatchEvent(new Event('change')); \
+         [seen, heard, v.textTracks.length, v.textTracks === v.textTracks, \
+          v.audioTracks.getTrackById('a'), Array.from(v.videoTracks).length].join()",
+    );
+    assert_eq!(value, "0,1,0,true,,0");
+}

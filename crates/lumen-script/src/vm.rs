@@ -30,13 +30,13 @@ use crate::dom_api::{
     construct_abort_controller, construct_event, construct_mutation_observer, construct_url,
     construct_url_search_params, get_element_property, get_host_object_property,
     host_object_identity_eq, host_object_tag, host_usize_field, make_abort_signal_object,
-    make_arena_promise_object, make_console_object, make_document_object, make_event_object,
-    make_fetch_response_object, make_history_object, make_instance_object, make_json_object,
-    make_location_object, make_map_object, make_math_object, make_mutation_observer_object,
-    make_rejected_promise, make_set_object, make_settled_promise, make_storage_object,
-    make_window_object, serialize_query_entries, set_element_property, set_host_object_property,
-    MutationKind, MutationObserverOptions, MutationObserverState, ObservedTarget,
-    QueuedMutationRecord, SearchParamsState, UrlState, CONSOLE_METHODS, MATH_METHODS,
+    make_arena_promise_object, make_collection_object, make_console_object, make_document_object,
+    make_event_object, make_fetch_response_object, make_history_object, make_instance_object,
+    make_json_object, make_location_object, make_math_object, make_mutation_observer_object,
+    make_rejected_promise, make_settled_promise, make_storage_object, make_window_object,
+    serialize_query_entries, set_element_property, set_host_object_property, MutationKind,
+    MutationObserverOptions, MutationObserverState, ObservedTarget, QueuedMutationRecord,
+    SearchParamsState, UrlState, CONSOLE_METHODS, MATH_METHODS,
 };
 use crate::lexer::tokenize;
 use crate::parser::parse_program;
@@ -605,6 +605,8 @@ pub(crate) struct HostFnIds {
     pub(crate) fetch: usize,
     pub(crate) map: usize,
     pub(crate) set: usize,
+    pub(crate) weak_map: usize,
+    pub(crate) weak_set: usize,
     pub(crate) event: usize,
     pub(crate) custom_event: usize,
     pub(crate) abort_controller: usize,
@@ -778,6 +780,9 @@ pub struct ScriptContext {
     instances: Vec<InstanceState>,
     maps: Vec<Vec<(ScriptValue, ScriptValue)>>,
     sets: Vec<Vec<ScriptValue>>,
+    /// Properties scripts stored on maps and sets (`map.owner = x`, `set.add = wrapper`), by
+    /// collection. The objects that stand for a collection are copies, so they cannot hold them.
+    collection_props: HashMap<CollectionSlot, Vec<(String, ScriptValue)>>,
     /// Snapshot cursors backing `createTreeWalker` / `createNodeIterator`.
     walkers: Vec<tree_walker::WalkerState>,
     /// Snapshot iterators backing `[Symbol.iterator]()` on `Set`, `Map`, `Array`, `String`.
@@ -981,6 +986,7 @@ mod calls;
 mod classes;
 mod coercion;
 mod collections;
+pub(crate) use collections::{Collection, CollectionSlot};
 mod diagnostics;
 mod dom_support;
 mod dom_text;
