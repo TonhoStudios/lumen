@@ -1134,7 +1134,12 @@ fn spawn_worker_process(
         }
     };
 
-    let stream = match accept_with_timeout(&listener, options.limits.worker_timeout_ms) {
+    let stream = match accept_with_timeout(
+        &listener,
+        options.limits.worker_timeout_ms,
+        &mut child,
+        &memory,
+    ) {
         Ok(s) => s,
         Err(err) => {
             let _ = child.kill();
@@ -1322,7 +1327,15 @@ fn await_child_exit_or_kill(child: &mut Child, timeout: Duration) {
     }
 }
 
-fn accept_with_timeout(listener: &TcpListener, timeout_ms: u64) -> Result<TcpStream, LumenError> {
+/// Waits up to `timeout_ms` for the content process to connect. A process that
+/// ends first, for instance stopped at its memory limit while starting, ends
+/// the wait at once with the reason instead of a timeout.
+fn accept_with_timeout(
+    listener: &TcpListener,
+    timeout_ms: u64,
+    child: &mut Child,
+    memory: &ChildMemoryLimit,
+) -> Result<TcpStream, LumenError> {
     listener.set_nonblocking(true).map_err(|err| {
         record(
             ErrorTier::Critical,
@@ -1332,6 +1345,7 @@ fn accept_with_timeout(listener: &TcpListener, timeout_ms: u64) -> Result<TcpStr
         )
     })?;
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut next_child_check = Instant::now();
     loop {
         match listener.accept() {
             Ok((stream, _)) => {
@@ -1339,6 +1353,20 @@ fn accept_with_timeout(listener: &TcpListener, timeout_ms: u64) -> Result<TcpStr
                 return Ok(stream);
             }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= next_child_check {
+                    if memory.limit_reached() {
+                        return Err(memory_limit_error(child.id(), memory));
+                    }
+                    if let Ok(Some(status)) = child.try_wait() {
+                        return Err(record(
+                            ErrorTier::Critical,
+                            Subsystem::Engine,
+                            "SANDBOX_WORKER_EXITED",
+                            format!("sandboxed content worker exited before connecting ({status})"),
+                        ));
+                    }
+                    next_child_check = Instant::now() + MEMORY_CHECK_INTERVAL;
+                }
                 if Instant::now() >= deadline {
                     return Err(record(
                         ErrorTier::Critical,

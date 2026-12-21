@@ -36,4 +36,5 @@
 - Strings têm os métodos HTML legados do Anexo B do ECMAScript (`anchor`, `big`, `blink`, `bold`, `fixed`, `fontcolor`, `fontsize`, `italics`, `link`, `small`, `strike`, `sub`, `sup`). Bibliotecas de polyfill que os verificam, como na página inicial da Microsoft, não param mais com `SCRIPT_TYPE_ERROR`.
 - `getComputedStyle` dá cores semitransparentes com o alfa curto que os navegadores dão (`rgba(0, 0, 255, 0.5)` em vez de `rgba(0, 0, 255, 0.5019608)`), então scripts que comparam cores como texto batem.
 - `new Proxy()` aceita elementos do DOM como alvo.
+- Um processo de conteúdo isolado que termina durante a inicialização, por exemplo parado no limite de memória, é relatado na hora com o motivo em vez de depois do tempo limite de conexão de 5 segundos.
 - Uma propriedade personalizada definida como `unset` mantém o valor herdado, como a especificação de CSS exige, em vez de perdê-lo.

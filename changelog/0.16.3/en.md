@@ -36,4 +36,5 @@
 - `new Proxy()` accepts DOM elements as its target.
 - `getComputedStyle` gives semi-transparent colors with the short alpha browsers give (`rgba(0, 0, 255, 0.5)` instead of `rgba(0, 0, 255, 0.5019608)`), so scripts that compare colors as text match.
 - Strings have the legacy HTML methods of ECMAScript Annex B (`anchor`, `big`, `blink`, `bold`, `fixed`, `fontcolor`, `fontsize`, `italics`, `link`, `small`, `strike`, `sub`, `sup`). Polyfill libraries that check them, as on Microsoft's home page, no longer stop with `SCRIPT_TYPE_ERROR`.
+- A sandboxed content process that ends while starting, for instance stopped at its memory limit, is reported at once with its reason instead of after the 5-second connection timeout.
 - A custom property set to `unset` keeps the value it inherits, as the CSS specification requires, instead of losing it.
