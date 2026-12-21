@@ -412,6 +412,58 @@ mod tests {
     }
 
     #[test]
+    fn system_font_requests_carry_only_plain_file_names() {
+        let _logs = ScopedThreadLogDir::new_temp("view_system_font");
+        let limits = ResourceLimits::default();
+        let request = ContentToHost::SystemFont {
+            request_id: 3,
+            name: "NotoEmoji[wght].ttf".into(),
+        };
+        let bytes = encode_content_to_host(&request, &limits).unwrap();
+        assert_eq!(decode_content_to_host(&bytes, &limits).unwrap(), request);
+        for answer in [
+            HostToContent::SystemFontData {
+                request_id: 3,
+                bytes: Some(vec![1, 2, 3]),
+            },
+            HostToContent::SystemFontData {
+                request_id: 4,
+                bytes: None,
+            },
+        ] {
+            let bytes = encode_host_to_content(&answer, &limits).unwrap();
+            assert_eq!(decode_host_to_content(&bytes, &limits).unwrap(), answer);
+        }
+        let too_long = "a".repeat(super::super::MAX_SYSTEM_FONT_NAME_BYTES + 1);
+        for name in [
+            "../fonts/x.ttf",
+            "C:\\Windows\\x.ttf",
+            "/etc/passwd",
+            ".hidden",
+            "",
+            &too_long,
+        ] {
+            let request = ContentToHost::SystemFont {
+                request_id: 1,
+                name: name.to_string(),
+            };
+            assert!(encode_content_to_host(&request, &limits).is_err(), "{name}");
+        }
+        // A frame that claims an unknown presence flag is corrupt.
+        let mut bytes = encode_host_to_content(
+            &HostToContent::SystemFontData {
+                request_id: 5,
+                bytes: None,
+            },
+            &limits,
+        )
+        .unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] = 7;
+        assert!(decode_host_to_content(&bytes, &limits).is_err());
+    }
+
+    #[test]
     fn image_data_view_frames_and_busy_signals_roundtrip() {
         let _logs = ScopedThreadLogDir::new_temp("view_images");
         let limits = ResourceLimits::default();

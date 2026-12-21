@@ -27,11 +27,17 @@ const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 type Reply = Result<HttpResponse, LumenError>;
 
+/// What the host answers to one request.
+enum Answer {
+    Fetch(Reply),
+    SystemFont(Option<Vec<u8>>),
+}
+
 pub(super) struct Broker {
     writer: Mutex<Box<dyn Write + Send>>,
     limits: ResourceLimits,
     next_id: AtomicU64,
-    waiting: Mutex<HashMap<u64, mpsc::Sender<Reply>>>,
+    waiting: Mutex<HashMap<u64, mpsc::Sender<Answer>>>,
     closed: AtomicBool,
 }
 
@@ -55,7 +61,7 @@ impl Broker {
         }
     }
 
-    fn waiting(&self) -> std::sync::MutexGuard<'_, HashMap<u64, mpsc::Sender<Reply>>> {
+    fn waiting(&self) -> std::sync::MutexGuard<'_, HashMap<u64, mpsc::Sender<Answer>>> {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -92,7 +98,8 @@ impl Broker {
         }
         loop {
             match rx.recv_timeout(CANCEL_POLL) {
-                Ok(reply) => return reply,
+                Ok(Answer::Fetch(reply)) => return reply,
+                Ok(Answer::SystemFont(_)) => return Err(channel_closed()),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if cancel.is_some_and(CancellationToken::is_cancelled) {
                         // The host still answers; with no one waiting, the answer is dropped.
@@ -110,8 +117,42 @@ impl Broker {
         }
     }
 
+    /// Asks the host for the system font `name` and waits for it. `None` when the host has
+    /// none, shares none, or is gone.
+    pub(super) fn system_font(&self, name: &str) -> Option<Vec<u8>> {
+        if self.closed.load(Ordering::Acquire) {
+            return None;
+        }
+        let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = mpsc::channel();
+        self.waiting().insert(request_id, tx);
+        let request = ContentToHost::SystemFont {
+            request_id,
+            name: name.to_owned(),
+        };
+        let sent = write_lipc_frame(
+            &mut *self.writer.lock().unwrap_or_else(PoisonError::into_inner),
+            &request,
+            &self.limits,
+        );
+        if sent.is_err() {
+            self.waiting().remove(&request_id);
+            return None;
+        }
+        match rx.recv() {
+            Ok(Answer::SystemFont(bytes)) => bytes,
+            _ => None,
+        }
+    }
+
     /// Hands an answer to the request waiting for it. Returns every other message.
     pub(super) fn deliver(&self, msg: HostToContent) -> Option<HostToContent> {
+        if let HostToContent::SystemFontData { request_id, bytes } = msg {
+            if let Some(waiter) = self.waiting().remove(&request_id) {
+                let _ = waiter.send(Answer::SystemFont(bytes));
+            }
+            return None;
+        }
         let (request_id, reply) = match msg {
             HostToContent::FetchResponse {
                 request_id,
@@ -144,7 +185,7 @@ impl Broker {
             other => return Some(other),
         };
         if let Some(waiter) = self.waiting().remove(&request_id) {
-            let _ = waiter.send(reply);
+            let _ = waiter.send(Answer::Fetch(reply));
         }
         None
     }
@@ -153,7 +194,7 @@ impl Broker {
     fn close(&self) {
         self.closed.store(true, Ordering::Release);
         for (_, waiter) in self.waiting().drain() {
-            let _ = waiter.send(Err(channel_closed()));
+            let _ = waiter.send(Answer::Fetch(Err(channel_closed())));
         }
     }
 }
@@ -211,6 +252,11 @@ pub(crate) fn fetch(
     BROKER
         .get()
         .map(|broker| broker.fetch(url, method, headers, body, cancel))
+}
+
+/// The system font `name`, asked of the host; `None` without a broker.
+pub(crate) fn system_font(name: &str) -> Option<Vec<u8>> {
+    BROKER.get()?.system_font(name)
 }
 
 /// Whether this process reaches the network through its host.
@@ -314,6 +360,47 @@ mod tests {
             broker.deliver(HostToContent::Shutdown),
             Some(HostToContent::Shutdown)
         );
+    }
+
+    #[test]
+    fn system_fonts_are_asked_of_the_host_by_name() {
+        let _logs = lumen_error::ScopedThreadLogDir::new_temp("broker_fonts");
+        let limits = ResourceLimits::strict_for_tests();
+        let sink = Sink::default();
+        let broker = Arc::new(Broker::new(Box::new(sink.clone()), limits));
+        let asking = {
+            let broker = Arc::clone(&broker);
+            std::thread::spawn(move || broker.system_font("msyh.ttc"))
+        };
+        let requests = wait_for_requests(&sink, &limits, 1);
+        let ContentToHost::SystemFont { request_id, name } = &requests[0] else {
+            panic!("not a system font request: {:?}", requests[0]);
+        };
+        assert_eq!(name, "msyh.ttc");
+        assert!(broker
+            .deliver(HostToContent::SystemFontData {
+                request_id: *request_id,
+                bytes: Some(vec![7; 3]),
+            })
+            .is_none());
+        assert_eq!(asking.join().unwrap(), Some(vec![7; 3]));
+
+        // A host that has none answers with nothing; a closed host gives nothing.
+        let asking = {
+            let broker = Arc::clone(&broker);
+            std::thread::spawn(move || broker.system_font("seguiemj.ttf"))
+        };
+        let requests = wait_for_requests(&sink, &limits, 2);
+        let ContentToHost::SystemFont { request_id, .. } = &requests[1] else {
+            panic!("not a system font request");
+        };
+        broker.deliver(HostToContent::SystemFontData {
+            request_id: *request_id,
+            bytes: None,
+        });
+        assert_eq!(asking.join().unwrap(), None);
+        broker.close();
+        assert_eq!(broker.system_font("malgun.ttf"), None);
     }
 
     #[test]

@@ -23,7 +23,10 @@ use lumen_limits::ResourceLimits;
 use crate::builtin_font::lumen_test_sans_bytes;
 use crate::rasterizer::{embolden, rasterize_contours};
 pub use crate::registry::{normalize_font_family_key, FaceDescriptors, FontRegistry, FontRequest};
-pub use crate::system_fallback::enable_system_fallback_fonts;
+pub use crate::system_fallback::{
+    enable_system_fallback_fonts, enable_system_fallback_fonts_from, system_fallback_font_bytes,
+    system_fallback_fonts_enabled, SystemFontReader,
+};
 
 use crate::ttf::{font_error, parse_ttf, ParsedFontData};
 

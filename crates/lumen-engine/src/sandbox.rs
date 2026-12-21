@@ -282,6 +282,10 @@ pub fn maybe_run_sandbox_worker_from_env() -> bool {
                         let _beat =
                             heartbeat::Heartbeat::start(writer.clone(), busy.clone(), limits);
                         let messages = broker::start(reader, Box::new(writer.clone()), limits);
+                        // Characters the page's fonts lack use the host's system fonts.
+                        lumen_font::enable_system_fallback_fonts_from(Box::new(
+                            broker::system_font,
+                        ));
                         let next = move || match messages.recv() {
                             Ok(Ok(msg)) => Ok(Some(msg)),
                             Ok(Err(err)) if err.code == "IPC_CHANNEL_CLOSED" => Ok(None),
@@ -498,7 +502,9 @@ fn handle_worker_message<W: Write>(
             | HostToContent::TextInput { .. }
             | HostToContent::FocusNode { .. } => {}
             // Answers to requests this process made; without a broker there are none.
-            HostToContent::FetchResponse { .. } | HostToContent::FetchFailed { .. } => {}
+            HostToContent::FetchResponse { .. }
+            | HostToContent::FetchFailed { .. }
+            | HostToContent::SystemFontData { .. } => {}
         }
     }
     Ok(WorkerFlow::Continue)
@@ -735,6 +741,30 @@ pub struct SandboxSupervisor {
     view_images: webview::ViewImages,
     /// What the content process may fetch through this host.
     network: host_fetch::NetworkAccess,
+    /// System fonts already sent to the current content process.
+    served_fonts: SystemFontsServed,
+}
+
+/// The system fallback fonts a host has sent to its content process: each at most once.
+#[derive(Default)]
+pub(crate) struct SystemFontsServed(std::collections::HashSet<String>);
+
+impl SystemFontsServed {
+    /// The answer to a content process asking for system font `name`: its file when this
+    /// host uses system fallback fonts, `name` is one of their fixed candidates and it was
+    /// not sent before; otherwise none.
+    pub(crate) fn answer(&mut self, request_id: u64, name: String) -> HostToContent {
+        let bytes = if lumen_font::system_fallback_fonts_enabled() && self.0.insert(name.clone()) {
+            lumen_font::system_fallback_font_bytes(&name)
+        } else {
+            None
+        };
+        HostToContent::SystemFontData { request_id, bytes }
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
 }
 
 impl SandboxSupervisor {
@@ -783,6 +813,7 @@ impl SandboxSupervisor {
             view_info: Default::default(),
             view_images: Default::default(),
             network: Default::default(),
+            served_fonts: SystemFontsServed::default(),
         })
     }
 
@@ -877,6 +908,11 @@ impl SandboxSupervisor {
                     ));
                 }
                 ContentToHost::FrameReady(list) => break list,
+                ContentToHost::SystemFont { request_id, name } => {
+                    worker
+                        .channel
+                        .send(&self.served_fonts.answer(request_id, name))?;
+                }
                 other => {
                     return Err(record(
                         ErrorTier::High,
@@ -957,6 +993,7 @@ impl SandboxSupervisor {
     fn restart_worker(&mut self) -> Result<u32, LumenError> {
         // A new content process holds no images, and frames from it never refer to old ones.
         self.view_images.clear();
+        self.served_fonts.clear();
         let next_restarts = self.restart_count.saturating_add(1);
         if let Err(violation) = check_limit(
             LimitKind::WorkerRestarts,
@@ -1381,6 +1418,21 @@ fn cleanup_jail_dir(dir: &Path) {
 #[cfg(test)]
 mod profile_env_tests {
     use super::*;
+
+    #[test]
+    fn hosts_without_system_fallback_fonts_share_none() {
+        // This test process never turns system fallback fonts on.
+        let mut served = SystemFontsServed::default();
+        for name in ["msyh.ttc", "../../secret.txt"] {
+            assert_eq!(
+                served.answer(1, name.to_string()),
+                HostToContent::SystemFontData {
+                    request_id: 1,
+                    bytes: None
+                }
+            );
+        }
+    }
 
     #[test]
     fn device_sized_browsing_profiles_travel_with_their_heap() {

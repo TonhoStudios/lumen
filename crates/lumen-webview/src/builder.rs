@@ -67,6 +67,9 @@ impl WebViewBuilder {
             height,
             limits: limits(),
         };
+        // Only a host builds views. Its views draw characters their pages' fonts lack with
+        // the system's fonts, which this process reads and sends to them.
+        lumen_font::enable_system_fallback_fonts();
         let worker = if let Some(path) = self.executable {
             SandboxSupervisor::spawn_executable(options, &path)?
         } else {

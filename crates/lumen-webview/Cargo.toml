@@ -12,6 +12,7 @@ lumen-window = { path = "../lumen-window" }
 lumen-display = { path = "../lumen-display" }
 lumen-error = { path = "../lumen-error" }
 lumen-limits = { path = "../lumen-limits" }
+lumen-font = { path = "../lumen-font" }
 
 [dev-dependencies]
 lumen-raster-cpu = { path = "../lumen-raster-cpu" }

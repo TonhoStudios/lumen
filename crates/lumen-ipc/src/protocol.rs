@@ -14,6 +14,11 @@ pub use webview::{ViewAsset, ViewDocument, ViewInfo, ViewRequest};
 const HTC_VIEW: u8 = 12;
 const HTC_FETCH_RESPONSE: u8 = 13;
 const HTC_FETCH_FAILED: u8 = 14;
+const HTC_SYSTEM_FONT_DATA: u8 = 15;
+/// The longest system font name a content process may ask for.
+pub const MAX_SYSTEM_FONT_NAME_BYTES: usize = 64;
+/// The largest system font a host sends.
+pub const MAX_SYSTEM_FONT_BYTES: usize = 64 * 1024 * 1024;
 const CTH_VIEW_ACK: u8 = 5;
 const HTC_LOAD_DOCUMENT: u8 = 0;
 const HTC_RESIZE: u8 = 1;
@@ -37,6 +42,7 @@ const CTH_IMAGE_DATA: u8 = 6;
 const CTH_VIEW_FRAME: u8 = 7;
 const CTH_BUSY: u8 = 8;
 const CTH_FETCH: u8 = 9;
+const CTH_SYSTEM_FONT: u8 = 10;
 
 const HTN_FETCH: u8 = 0;
 const HTN_CANCEL_FETCH: u8 = 1;
@@ -98,6 +104,12 @@ pub enum HostToContent {
         tier: ErrorTier,
         code: String,
     },
+    /// The answer to [`ContentToHost::SystemFont`]: the font file, or `None` when the host
+    /// has no such font or does not share its fonts.
+    SystemFontData {
+        request_id: u64,
+        bytes: Option<Vec<u8>>,
+    },
 }
 
 /// Messages sent from a content process back to the browser host process.
@@ -132,6 +144,12 @@ pub enum ContentToHost {
         method: String,
         headers: Vec<(String, String)>,
         body: Option<Vec<u8>>,
+    },
+    /// A system fallback font, by file name, the content process needs to draw a character
+    /// its page fonts lack. The host answers with [`HostToContent::SystemFontData`].
+    SystemFont {
+        request_id: u64,
+        name: String,
     },
     RequestResource {
         url: String,
@@ -340,6 +358,18 @@ pub fn encode_host_to_content(
             writer.write_u8(encode_tier(*tier))?;
             writer.write_str(code)?;
         }
+        HostToContent::SystemFontData { request_id, bytes } => {
+            writer.write_u8(HTC_SYSTEM_FONT_DATA)?;
+            writer.write_u64(*request_id)?;
+            match bytes {
+                Some(bytes) => {
+                    check_system_font_bytes(bytes.len())?;
+                    writer.write_u8(1)?;
+                    writer.write_bytes_with_len(bytes)?;
+                }
+                None => writer.write_u8(0)?,
+            }
+        }
     }
     encode_frame(&writer.into_vec(), limits)
 }
@@ -411,6 +441,19 @@ pub fn decode_host_to_content(
             tier: decode_tier(reader.read_u8()?)?,
             code: reader.read_string()?,
         },
+        HTC_SYSTEM_FONT_DATA => {
+            let request_id = reader.read_u64()?;
+            let bytes = match reader.read_u8()? {
+                0 => None,
+                1 => {
+                    let bytes = reader.read_bytes_with_len()?;
+                    check_system_font_bytes(bytes.len())?;
+                    Some(bytes.to_vec())
+                }
+                other => return Err(corrupt_frame(format!("system font flag {other}"))),
+            };
+            HostToContent::SystemFontData { request_id, bytes }
+        }
         other => {
             return Err(corrupt_frame(format!("unknown HostToContent tag {other}")));
         }
@@ -495,6 +538,12 @@ pub fn encode_content_to_host(
             writer.write_str(method)?;
             write_headers(&mut writer, headers, limits)?;
             write_optional_body(&mut writer, body.as_deref(), limits)?;
+        }
+        ContentToHost::SystemFont { request_id, name } => {
+            check_system_font_name(name)?;
+            writer.write_u8(CTH_SYSTEM_FONT)?;
+            writer.write_u64(*request_id)?;
+            writer.write_str(name)?;
         }
         ContentToHost::RequestResource { url } => {
             writer.write_u8(CTH_REQUEST_RESOURCE)?;
@@ -587,6 +636,12 @@ pub fn decode_content_to_host(
                 headers: read_headers(&mut reader, limits)?,
                 body: read_optional_body(&mut reader, limits)?,
             }
+        }
+        CTH_SYSTEM_FONT => {
+            let request_id = reader.read_u64()?;
+            let name = reader.read_string()?;
+            check_system_font_name(&name)?;
+            ContentToHost::SystemFont { request_id, name }
         }
         CTH_REQUEST_RESOURCE => ContentToHost::RequestResource {
             url: reader.read_string()?,
@@ -727,6 +782,30 @@ fn read_headers(
         headers.push((name, value));
     }
     Ok(headers)
+}
+
+/// A system font name is a short file name: no folders, nothing but ASCII letters, digits
+/// and `-_.[]`.
+fn check_system_font_name(name: &str) -> Result<(), LumenError> {
+    let valid = !name.is_empty()
+        && name.len() <= MAX_SYSTEM_FONT_NAME_BYTES
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.[]".contains(&b));
+    if valid {
+        Ok(())
+    } else {
+        Err(corrupt_frame("invalid system font name"))
+    }
+}
+
+fn check_system_font_bytes(len: usize) -> Result<(), LumenError> {
+    if len <= MAX_SYSTEM_FONT_BYTES {
+        Ok(())
+    } else {
+        Err(corrupt_frame(format!("system font of {len} bytes")))
+    }
 }
 
 fn write_body(

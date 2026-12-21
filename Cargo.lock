@@ -271,6 +271,7 @@ dependencies = [
  "lumen-display",
  "lumen-engine",
  "lumen-error",
+ "lumen-font",
  "lumen-ipc",
  "lumen-limits",
  "lumen-net",

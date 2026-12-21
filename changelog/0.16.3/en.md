@@ -2,7 +2,7 @@
 
 ## New features
 
-- Characters that no font of the page can draw, such as Chinese, Japanese and Korean text and emoji, are now drawn with the fonts installed on the system instead of empty boxes (`lumen-cli render` and `open`). Emoji are monochrome for now. TrueType collections (`.ttc`) now load.
+- Characters that no font of the page can draw, such as Chinese, Japanese and Korean text and emoji, are now drawn with the fonts installed on the system instead of empty boxes, in `lumen-cli render` and `open` and in webviews, whose sandboxed content process gets the fonts from its host. Emoji are monochrome for now. TrueType collections (`.ttc`) now load.
 - Fonts with PostScript outlines (OpenType `.otf` fonts, sfnt version `OTTO`, including CID-keyed ones) now load and draw. Before, Lumen rejected them with `TTF_UNSUPPORTED_CFF` and drew their text in the fallback font; MDN's condensed web font, for example, now loads.
 - The operating system now holds every sandboxed content process to its memory budget (`max_sandbox_memory_bytes`). On Windows the process runs in a job object that caps its memory and is killed if the host ends; on Linux the host watches its resident memory and stops it when it goes over. A page that needs more than the budget is reported with `SANDBOX_MEMORY_BYTES` and a fresh content process takes over, instead of the page taking memory from the rest of the system.
 - `lumen-cli render --report-memory` prints the peak memory of the render. Automated tests now render fixed, heavy local pages and fail when their peak memory goes over a budget, so a change that makes Lumen keep memory it does not need is caught before release.

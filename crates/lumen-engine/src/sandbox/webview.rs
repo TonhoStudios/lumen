@@ -458,6 +458,11 @@ impl SandboxSupervisor {
                     };
                     worker.channel.send(&reply)?;
                 }
+                ContentToHost::SystemFont { request_id, name } => {
+                    worker
+                        .channel
+                        .send(&self.served_fonts.answer(request_id, name))?;
+                }
                 ContentToHost::ErrorEvent { tier, code, .. } if code == "WEBVIEW_WARNING" => {
                     diagnostics += 1;
                     if diagnostics > MAX_DIAGNOSTICS {

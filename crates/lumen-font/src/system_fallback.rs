@@ -135,11 +135,20 @@ fn system_font_dirs() -> Vec<PathBuf> {
     }
 }
 
-/// System fonts found in some folders, loaded as characters need them.
+/// Reads a system font file by name, or gives `None` when there is none.
+pub type SystemFontReader = Box<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
+
+/// Where system font files come from.
+enum Source {
+    /// Searched for in these folders.
+    Folders(Vec<PathBuf>, OnceLock<HashMap<String, PathBuf>>),
+    /// Read by someone else, such as the host of a sandboxed content process.
+    Reader(SystemFontReader),
+}
+
+/// System fonts, loaded as characters need them.
 pub(crate) struct SystemFallback {
-    dirs: Vec<PathBuf>,
-    /// File name (lower case) to path, found by one bounded search on first use.
-    files: OnceLock<HashMap<String, PathBuf>>,
+    source: Source,
     /// Loaded fonts by file name; `None` for one that could not be used.
     loaded: Mutex<HashMap<&'static str, Option<&'static FontLink>>>,
     limits: ResourceLimits,
@@ -147,9 +156,12 @@ pub(crate) struct SystemFallback {
 
 impl SystemFallback {
     pub(crate) fn new(dirs: Vec<PathBuf>) -> Self {
+        Self::with_source(Source::Folders(dirs, OnceLock::new()))
+    }
+
+    fn with_source(source: Source) -> Self {
         Self {
-            dirs,
-            files: OnceLock::new(),
+            source,
             loaded: Mutex::new(HashMap::new()),
             limits: system_font_limits(),
         }
@@ -178,13 +190,9 @@ impl SystemFallback {
     }
 
     fn load(&self, name: &str) -> Option<&'static FontLink> {
-        let path = self.files().get(&name.to_ascii_lowercase())?.clone();
-        let bytes = match read_bounded(&path) {
-            Ok(bytes) => bytes,
-            Err(reason) => {
-                skipped(name, &reason);
-                return None;
-            }
+        let bytes = match &self.source {
+            Source::Folders(dirs, files) => read_from_folders(dirs, files, name)?,
+            Source::Reader(read) => read(name)?,
         };
         match crate::ttf::parse_ttf(&bytes, &self.limits) {
             Ok(data) => {
@@ -207,17 +215,37 @@ impl SystemFallback {
             }
         }
     }
+}
 
-    fn files(&self) -> &HashMap<String, PathBuf> {
-        self.files.get_or_init(|| {
-            let mut files = HashMap::new();
-            let mut budget = MAX_SCAN_ENTRIES;
-            for dir in &self.dirs {
-                scan(dir, 0, &mut budget, &mut files);
-            }
-            files
-        })
+/// Reads the candidate `name` from the system font folders `dirs`, searched once.
+fn read_from_folders(
+    dirs: &[PathBuf],
+    files: &OnceLock<HashMap<String, PathBuf>>,
+    name: &str,
+) -> Option<Vec<u8>> {
+    let files = files.get_or_init(|| {
+        let mut files = HashMap::new();
+        let mut budget = MAX_SCAN_ENTRIES;
+        for dir in dirs {
+            scan(dir, 0, &mut budget, &mut files);
+        }
+        files
+    });
+    let path = files.get(&name.to_ascii_lowercase())?;
+    match read_bounded(path) {
+        Ok(bytes) => Some(bytes),
+        Err(reason) => {
+            skipped(name, &reason);
+            None
+        }
     }
+}
+
+/// Whether `name` is one of the system fonts a fallback may use.
+fn is_candidate(name: &str) -> bool {
+    [Script::Emoji, Script::Hangul, Script::Cjk, Script::Other]
+        .into_iter()
+        .any(|script| candidates(script).contains(&name))
 }
 
 /// Limits for system fonts: larger files and glyph sets than web fonts (CJK faces hold
@@ -281,6 +309,36 @@ static ACTIVE: OnceLock<SystemFallback> = OnceLock::new();
 /// nothing until a character needs a fallback.
 pub fn enable_system_fallback_fonts() {
     let _ = ACTIVE.set(SystemFallback::new(system_font_dirs()));
+}
+
+/// Like [`enable_system_fallback_fonts`], with font files read by `reader` instead of from
+/// the system folders: a sandboxed content process asks its host. `reader` is called once
+/// per font name, with one of the fixed candidate names only.
+pub fn enable_system_fallback_fonts_from(reader: SystemFontReader) {
+    let _ = ACTIVE.set(SystemFallback::with_source(Source::Reader(reader)));
+}
+
+/// Whether this process uses system fallback fonts read from the system folders, so it can
+/// share them with the content processes it hosts.
+#[must_use]
+pub fn system_fallback_fonts_enabled() -> bool {
+    ACTIVE
+        .get()
+        .is_some_and(|active| matches!(active.source, Source::Folders(..)))
+}
+
+/// The file of the system fallback font `name`, for a host to send to a content process.
+/// Gives `None` unless system fallback fonts are on here and `name` is one of the fixed
+/// candidate names, so a content process can read no other file.
+#[must_use]
+pub fn system_fallback_font_bytes(name: &str) -> Option<Vec<u8>> {
+    if !is_candidate(name) {
+        return None;
+    }
+    match &ACTIVE.get()?.source {
+        Source::Folders(dirs, files) => read_from_folders(dirs, files, name),
+        Source::Reader(_) => None,
+    }
 }
 
 /// The system fallback for `ch`, when system fallback fonts are on.
@@ -393,6 +451,40 @@ mod tests {
         let single = collection_of(&font_with('中'));
         let font = crate::Font::from_ttf_bytes(&single, &ResourceLimits::default()).unwrap();
         assert_eq!(font.glyph_id_for_char('中'), 1);
+    }
+
+    #[test]
+    fn only_candidate_fonts_are_shared() {
+        assert!(is_candidate(candidates(Script::Cjk)[0]));
+        assert!(is_candidate(candidates(Script::Emoji)[0]));
+        for name in ["../../etc/passwd", "notepad.exe", "", "hosts"] {
+            assert!(!is_candidate(name), "{name}");
+            assert!(system_fallback_font_bytes(name).is_none());
+        }
+    }
+
+    #[test]
+    fn fonts_can_come_from_a_reader() {
+        let _logs = lumen_error::ScopedThreadLogDir::new_temp("system_fallback_reader");
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&asked);
+        let cjk = font_with('中');
+        let fallback = SystemFallback::with_source(Source::Reader(Box::new(move |name| {
+            seen.lock().unwrap().push(name.to_string());
+            (name == candidates(Script::Cjk)[0]).then(|| cjk.clone())
+        })));
+        assert_eq!(fallback.glyph_for('中').map(|(_, g)| g), Some(1));
+        assert_eq!(fallback.glyph_for('中').map(|(_, g)| g), Some(1));
+        // Each font is asked for once, by candidate name.
+        let asked = asked.lock().unwrap();
+        assert_eq!(
+            asked
+                .iter()
+                .filter(|n| *n == candidates(Script::Cjk)[0])
+                .count(),
+            1
+        );
+        assert!(asked.iter().all(|n| is_candidate(n)));
     }
 
     #[test]
