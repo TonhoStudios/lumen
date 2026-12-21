@@ -259,16 +259,11 @@ pub(crate) fn parse_ttf(
 
     let mut r = Reader::new(bytes);
     let sfnt_version = r.read_u32()?;
-    // Accept TrueType 1.0 (0x00010000) and 'true' sfnt signature (0x74727565).
-    // Reject CFF 'OTTO' or non-font payloads cleanly.
+    // Accept TrueType 1.0 (0x00010000), the 'true' signature (0x74727565) and OpenType
+    // with PostScript outlines ('OTTO'); reject other payloads cleanly.
+    let cff_outlines = sfnt_version == 0x4F54_544F;
     match sfnt_version {
-        0x0001_0000 | 0x7472_7565 => {}
-        0x4F54_544F => {
-            return Err(font_error(
-                "TTF_UNSUPPORTED_CFF",
-                "OpenType CFF ('OTTO') outlines are not supported; TrueType ('glyf') required",
-            ));
-        }
+        0x0001_0000 | 0x7472_7565 | 0x4F54_544F => {}
         0x774F_4646 | 0x774F_4632 => {
             // WOFF/WOFF2 container: unpack into a plain sfnt and parse that.
             let sfnt = crate::woff::to_sfnt(bytes, limits)?;
@@ -343,21 +338,26 @@ pub(crate) fn parse_ttf(
     let maxp = require_table(&tables, *b"maxp")?;
     let cmap_bytes = require_table(&tables, *b"cmap")?;
     let hmtx_bytes = require_table(&tables, *b"hmtx")?;
-    let loca_bytes = require_table(&tables, *b"loca")?;
-    let glyf_bytes = require_table(&tables, *b"glyf")?;
 
     let (units_per_em, index_to_loc_format) = parse_head(head)?;
     let num_glyphs = parse_maxp(maxp, limits)?;
     let (ascender, descender, line_gap, number_of_h_metrics) = parse_hhea(hhea)?;
     let hmetrics = parse_hmtx(hmtx_bytes, number_of_h_metrics, num_glyphs)?;
     let cmap = parse_cmap(cmap_bytes)?;
-    let loca_offsets = parse_loca(
-        loca_bytes,
-        num_glyphs,
-        index_to_loc_format,
-        glyf_bytes.len(),
-    )?;
-    let glyphs = parse_all_glyphs(glyf_bytes, &loca_offsets, num_glyphs, limits)?;
+    let glyphs = if cff_outlines {
+        let cff = crate::cff::CffOutlines::parse(require_table(&tables, *b"CFF ")?, num_glyphs)?;
+        parse_all_cff_glyphs(cff, num_glyphs, limits)?
+    } else {
+        let loca_bytes = require_table(&tables, *b"loca")?;
+        let glyf_bytes = require_table(&tables, *b"glyf")?;
+        let loca_offsets = parse_loca(
+            loca_bytes,
+            num_glyphs,
+            index_to_loc_format,
+            glyf_bytes.len(),
+        )?;
+        parse_all_glyphs(glyf_bytes, &loca_offsets, num_glyphs, limits)?
+    };
 
     Ok(ParsedFontData {
         units_per_em,
@@ -870,14 +870,23 @@ enum RawGlyph {
 /// Glyph outlines of a font, parsed when first used.
 ///
 /// Every glyph is checked when the font loads, so a corrupt font is still rejected as a whole;
-/// what the font keeps afterwards is its `glyf` table and the outlines of the glyphs pages
-/// have used, not every outline of every face (icon and CJK fonts hold thousands).
+/// what the font keeps afterwards is its outline table (`glyf` or `CFF `) and the outlines of
+/// the glyphs pages have used, not every outline of every face (icon and CJK fonts hold
+/// thousands).
 #[derive(Debug, Clone)]
 pub(crate) struct GlyphTable {
-    glyf: Box<[u8]>,
-    loca: Box<[usize]>,
+    outlines: Outlines,
     limits: ResourceLimits,
     slots: Box<[OnceLock<Option<ParsedGlyph>>]>,
+}
+
+/// Where a font's outlines come from.
+#[derive(Debug, Clone)]
+enum Outlines {
+    /// TrueType quadratic outlines.
+    Glyf { glyf: Box<[u8]>, loca: Box<[usize]> },
+    /// PostScript cubic outlines, drawn as quadratics.
+    Cff(Box<crate::cff::CffOutlines>),
 }
 
 impl GlyphTable {
@@ -889,24 +898,27 @@ impl GlyphTable {
     pub(crate) fn get(&self, idx: usize) -> Option<&ParsedGlyph> {
         self.slots
             .get(idx)?
-            .get_or_init(|| {
-                let source = LazyRawGlyphs {
-                    glyf: &self.glyf,
-                    loca: &self.loca,
-                    limits: &self.limits,
-                    count: self.slots.len(),
-                };
-                let gid = u16::try_from(idx).ok()?;
-                resolve_glyph(
-                    gid,
-                    &self.glyf,
-                    &source,
-                    &mut HashMap::new(),
-                    &mut Vec::new(),
-                    0,
-                    &self.limits,
-                )
-                .ok()
+            .get_or_init(|| match &self.outlines {
+                Outlines::Glyf { glyf, loca } => {
+                    let source = LazyRawGlyphs {
+                        glyf,
+                        loca,
+                        limits: &self.limits,
+                        count: self.slots.len(),
+                    };
+                    let gid = u16::try_from(idx).ok()?;
+                    resolve_glyph(
+                        gid,
+                        glyf,
+                        &source,
+                        &mut HashMap::new(),
+                        &mut Vec::new(),
+                        0,
+                        &self.limits,
+                    )
+                    .ok()
+                }
+                Outlines::Cff(cff) => cff.glyph(idx, &self.limits).ok(),
             })
             .as_ref()
     }
@@ -995,8 +1007,28 @@ fn parse_all_glyphs(
     drop(cache);
     drop(raw_glyphs);
     Ok(GlyphTable {
-        glyf: glyf.into(),
-        loca: loca_offsets.get(..=count).unwrap_or(loca_offsets).into(),
+        outlines: Outlines::Glyf {
+            glyf: glyf.into(),
+            loca: loca_offsets.get(..=count).unwrap_or(loca_offsets).into(),
+        },
+        limits: *limits,
+        slots: (0..count).map(|_| OnceLock::new()).collect(),
+    })
+}
+
+/// The glyph table of a font with CFF outlines; every glyph is interpreted once now, so a
+/// corrupt font fails as a whole, and again when used.
+fn parse_all_cff_glyphs(
+    cff: crate::cff::CffOutlines,
+    num_glyphs: u16,
+    limits: &ResourceLimits,
+) -> Result<GlyphTable, LumenError> {
+    let count = num_glyphs as usize;
+    for gid in 0..count {
+        cff.glyph(gid, limits)?;
+    }
+    Ok(GlyphTable {
+        outlines: Outlines::Cff(Box::new(cff)),
         limits: *limits,
         slots: (0..count).map(|_| OnceLock::new()).collect(),
     })

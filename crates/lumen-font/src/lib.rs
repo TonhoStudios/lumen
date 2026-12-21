@@ -4,6 +4,9 @@
 //! and deterministic analytical/supersampled glyph rasterizer for Lumen.
 
 mod builtin_font;
+mod cff;
+#[cfg(test)]
+mod cff_tests;
 mod rasterizer;
 mod registry;
 mod ttf;
@@ -403,19 +406,19 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    fn write_u16(out: &mut Vec<u8>, v: u16) {
+    pub(crate) fn write_u16(out: &mut Vec<u8>, v: u16) {
         out.extend_from_slice(&v.to_be_bytes());
     }
 
-    fn write_i16(out: &mut Vec<u8>, v: i16) {
+    pub(crate) fn write_i16(out: &mut Vec<u8>, v: i16) {
         out.extend_from_slice(&v.to_be_bytes());
     }
 
-    fn write_u32(out: &mut Vec<u8>, v: u32) {
+    pub(crate) fn write_u32(out: &mut Vec<u8>, v: u32) {
         out.extend_from_slice(&v.to_be_bytes());
     }
 
-    fn assemble_sfnt(mut tables: Vec<([u8; 4], Vec<u8>)>) -> Vec<u8> {
+    pub(crate) fn assemble_sfnt(mut tables: Vec<([u8; 4], Vec<u8>)>) -> Vec<u8> {
         tables.sort_by_key(|(tag, _)| *tag);
         let num_tables = tables.len() as u16;
         let entry_selector = num_tables.ilog2() as u16;
@@ -448,7 +451,7 @@ mod tests {
         out
     }
 
-    fn make_head(units_per_em: u16, index_to_loc_format: i16) -> Vec<u8> {
+    pub(crate) fn make_head(units_per_em: u16, index_to_loc_format: i16) -> Vec<u8> {
         let mut head = vec![0u8; 54];
         head[0..2].copy_from_slice(&1u16.to_be_bytes());
         head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
@@ -457,7 +460,7 @@ mod tests {
         head
     }
 
-    fn make_hhea(asc: i16, desc: i16, gap: i16, num_h_metrics: u16) -> Vec<u8> {
+    pub(crate) fn make_hhea(asc: i16, desc: i16, gap: i16, num_h_metrics: u16) -> Vec<u8> {
         let mut hhea = vec![0u8; 36];
         hhea[0..2].copy_from_slice(&1u16.to_be_bytes());
         hhea[4..6].copy_from_slice(&asc.to_be_bytes());
@@ -467,7 +470,7 @@ mod tests {
         hhea
     }
 
-    fn make_maxp(num_glyphs: u16) -> Vec<u8> {
+    pub(crate) fn make_maxp(num_glyphs: u16) -> Vec<u8> {
         let mut maxp = Vec::with_capacity(6);
         write_u32(&mut maxp, 0x0000_5000);
         write_u16(&mut maxp, num_glyphs);
@@ -1330,12 +1333,12 @@ mod tests {
     fn validates_bad_tables_and_cache_eviction_deterministically() {
         let _log_scope = lumen_error::ScopedThreadLogDir::new_temp("table_validation");
 
-        // CFF OTTO font cleanly rejected
+        // An 'OTTO' font without its CFF table is rejected cleanly
         let mut otto = Font::builtin_test_font_bytes();
         otto[0..4].copy_from_slice(b"OTTO");
         let err = Font::from_ttf_bytes(&otto, &ResourceLimits::default())
-            .expect_err("OTTO must be rejected");
-        assert_eq!(err.code, "TTF_UNSUPPORTED_CFF");
+            .expect_err("OTTO without CFF must be rejected");
+        assert_eq!(err.code, "TTF_MISSING_TABLE");
 
         // Decreasing loca offsets rejected
         let mut loca_bad = Vec::new();
