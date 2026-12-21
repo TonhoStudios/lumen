@@ -298,19 +298,13 @@ impl ScriptContext {
             }
             BindingPattern::Object(props) => {
                 if matches!(val, ScriptValue::Undefined | ScriptValue::Null) {
-                    return Err(EvalAbort::Lumen(record(
-                        ErrorTier::Medium,
-                        Subsystem::Script,
-                        "SCRIPT_TYPE_ERROR",
-                        format!(
-                            "cannot destructure property of {} {}",
-                            if matches!(val, ScriptValue::Null) {
-                                "null"
-                            } else {
-                                "undefined"
-                            },
-                            self.describe_origin()
-                        ),
+                    return Err(self.method_type_error(format!(
+                        "cannot destructure property of {}",
+                        if matches!(val, ScriptValue::Null) {
+                            "null"
+                        } else {
+                            "undefined"
+                        },
                     )));
                 }
                 let mut consumed = Vec::new();

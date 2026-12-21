@@ -329,6 +329,20 @@ impl ScriptContext {
             "at",
             "toString",
             "valueOf",
+            // Annex B HTML methods.
+            "anchor",
+            "big",
+            "blink",
+            "bold",
+            "fixed",
+            "fontcolor",
+            "fontsize",
+            "italics",
+            "link",
+            "small",
+            "strike",
+            "sub",
+            "sup",
         ]
         .into_iter()
         .map(|name| (name, reg_host(HostBuiltin::StringMethod(name))))

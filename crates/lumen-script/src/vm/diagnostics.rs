@@ -118,16 +118,10 @@ impl ScriptContext {
         let Some(kind) = nullish_kind(obj) else {
             return Ok(());
         };
-        Err(EvalAbort::Lumen(record(
-            ErrorTier::Medium,
-            Subsystem::Script,
-            "SCRIPT_TYPE_ERROR",
-            format!(
-                "cannot read properties of {kind} (reading '{}' of {}) {}",
-                truncate_chars(property, 64),
-                describe_expr(object, 4),
-                self.describe_origin()
-            ),
+        Err(self.method_type_error(format!(
+            "cannot read properties of {kind} (reading '{}' of {})",
+            truncate_chars(property, 64),
+            describe_expr(object, 4),
         )))
     }
 

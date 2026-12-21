@@ -604,15 +604,9 @@ impl ScriptContext {
                                 .ok_or_else(|| self.not_defined_error(fn_name))?,
                         };
                         let ScriptValue::Function(fn_id) = callee_val else {
-                            return Err(EvalAbort::Lumen(record(
-                                ErrorTier::Medium,
-                                Subsystem::Script,
-                                "SCRIPT_TYPE_ERROR",
-                                format!(
-                                    "'{fn_name}' is not a function (binding type {}) {}",
-                                    callee_val.type_of(),
-                                    self.describe_origin()
-                                ),
+                            return Err(self.method_type_error(format!(
+                                "'{fn_name}' is not a function (binding type {})",
+                                callee_val.type_of(),
                             )));
                         };
                         self.call_user_fn(doc, fn_id, arg_vals, fuel, call_depth, event_state)
@@ -789,16 +783,10 @@ impl ScriptContext {
     }
 
     fn not_a_function(&self, callee: &Expr, value: &ScriptValue) -> EvalAbort {
-        EvalAbort::Lumen(record(
-            ErrorTier::Medium,
-            Subsystem::Script,
-            "SCRIPT_TYPE_ERROR",
-            format!(
-                "{} is not a function (it is {}) {}",
-                describe_expr(callee, 4),
-                value.type_of(),
-                self.describe_origin()
-            ),
+        self.method_type_error(format!(
+            "{} is not a function (it is {})",
+            describe_expr(callee, 4),
+            value.type_of(),
         ))
     }
 

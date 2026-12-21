@@ -162,11 +162,10 @@ impl ScriptContext {
                 }
             }
             ScriptValue::Undefined | ScriptValue::Null => {
-                return Err(type_error(format!(
-                    "cannot set properties of {} (setting '{}') {}",
+                return Err(self.method_type_error(format!(
+                    "cannot set properties of {} (setting '{}')",
                     object.to_js_string(),
                     truncate_chars(key, 64),
-                    self.describe_origin()
                 )))
             }
             // Writing to another primitive has no effect.

@@ -17,6 +17,7 @@
 - The unused, opt-in adaptive `SCRIPT_STEPS` budget was removed; scripts stay bounded by the 30-second task time limit. `SCRIPT_STEPS` errors no longer end with a `[reason ...]` code.
 - Pages with thousands of CSS custom properties use far less memory and compute their styles faster. Each element now keeps only the custom properties it changes and shares the rest with its parent, and elements that declare the same values over the same parent share one set. On The New York Times home page, peak memory fell from about 2.9 GB to under 0.9 GB and style computation from 5.5 s to about 1 s.
 - Pages with many CSS declarations Lumen cannot use load faster: each distinct warning is recorded once per style computation instead of once per element, and the error log no longer asks the file system for its folder on every record. The New York Times went from about 21,800 low-severity log lines to about 700.
+- `TypeError`s that a page catches itself (reading a property of `undefined` or `null`, destructuring it, setting a property on it or calling something that is not a function) are recorded as low-severity diagnostics (`SCRIPT_TYPE_IN_TRY`) instead of medium-severity errors. React 19 throws such errors on purpose while it builds component stacks, which filled GitHub's and The New York Times' logs with false errors. Uncaught, they are still medium-severity errors.
 - A `new Proxy()` of a value that cannot have one, which validation libraries try inside `try`/`catch`, is recorded as a low-severity diagnostic instead of a medium-severity error. Error messages for proxies and for destructuring `undefined` or `null` now say where in the script they happened.
 
 ## Fixes
@@ -27,4 +28,5 @@
 - A regular expression right after an optional call, as in `text?.replace?.(/re/, "x")`, no longer fails to parse.
 - `textTracks`, `audioTracks` and `videoTracks` of media elements are empty lists that scripts can iterate with `for...of` and listen to, as video players expect.
 - `new Proxy()` accepts DOM elements as its target.
+- Strings have the legacy HTML methods of ECMAScript Annex B (`anchor`, `big`, `blink`, `bold`, `fixed`, `fontcolor`, `fontsize`, `italics`, `link`, `small`, `strike`, `sub`, `sup`). Polyfill libraries that check them, as on Microsoft's home page, no longer stop with `SCRIPT_TYPE_ERROR`.
 - A custom property set to `unset` keeps the value it inherits, as the CSS specification requires, instead of losing it.

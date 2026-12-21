@@ -546,3 +546,18 @@ fn calls_reuse_frames_without_leaking_bindings() {
         ("(function(){ function add(x, y) { var s = x + y; return s; } var t = 0; for (var i = 0; i < 500; i++) t = add(t, i); return t; })()", "124750"),
     ]);
 }
+
+#[test]
+fn strings_have_the_html_methods_of_annex_b() {
+    check(&[
+        ("'x'.sup() + 'x'.sub() + 'x'.bold()", "<sup>x</sup><sub>x</sub><b>x</b>"),
+        ("'x'.fixed() + 'x'.italics() + 'x'.strike()", "<tt>x</tt><i>x</i><strike>x</strike>"),
+        ("'x'.big() + 'x'.small() + 'x'.blink()", "<big>x</big><small>x</small><blink>x</blink>"),
+        ("'go'.link('a\"b')", "<a href=\"a&quot;b\">go</a>"),
+        ("'n'.anchor()", "<a name=\"undefined\">n</a>"),
+        ("'c'.fontcolor('red') + 'c'.fontsize(7)", "<font color=\"red\">c</font><font size=\"7\">c</font>"),
+        // What core-js checks before it trusts them.
+        ("(function () { var t = ''.sup('\"'); return t === t.toLowerCase() && t.split('\"').length <= 3; })()", "true"),
+        ("[''.anchor.length, ''.sup.length, ''.link.name]", "1,0,link"),
+    ]);
+}

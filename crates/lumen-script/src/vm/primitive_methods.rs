@@ -456,16 +456,34 @@ impl ScriptContext {
                     Ok((ScriptValue::Undefined, None))
                 }
             }
-            _ => Err(EvalAbort::Lumen(record(
-                ErrorTier::Medium,
-                Subsystem::Script,
-                "SCRIPT_TYPE_ERROR",
-                format!(
-                    "unknown string method '{method}' (str len {}) {}",
-                    s.len(),
-                    self.describe_origin()
-                ),
-            ))),
+            _ => {
+                let Some((tag, attribute)) = html_method(method) else {
+                    return Err(EvalAbort::Lumen(record(
+                        ErrorTier::Medium,
+                        Subsystem::Script,
+                        "SCRIPT_TYPE_ERROR",
+                        format!(
+                            "unknown string method '{method}' (str len {}) {}",
+                            s.len(),
+                            self.describe_origin()
+                        ),
+                    )));
+                };
+                // CreateHTML (ECMAScript Annex B.2.2.2.1).
+                let mut res = format!("<{tag}");
+                if !attribute.is_empty() {
+                    let value = args
+                        .first()
+                        .map_or_else(|| "undefined".to_owned(), ScriptValue::to_js_string);
+                    res.push_str(&format!(
+                        " {attribute}=\"{}\"",
+                        value.replace('"', "&quot;")
+                    ));
+                }
+                res.push_str(&format!(">{s}</{tag}>"));
+                self.ensure_heap_room(res.len())?;
+                Ok((ScriptValue::String(res.into()), None))
+            }
         }
     }
 
@@ -551,4 +569,24 @@ impl ScriptContext {
 /// [`char::is_whitespace`], the byte order mark is one and U+0085 is not.
 fn is_script_space(c: char) -> bool {
     c == '\u{feff}' || (c.is_whitespace() && c != '\u{85}')
+}
+
+/// The element and attribute of an Annex B string HTML method, such as `"x".link(url)`.
+fn html_method(method: &str) -> Option<(&'static str, &'static str)> {
+    Some(match method {
+        "anchor" => ("a", "name"),
+        "big" => ("big", ""),
+        "blink" => ("blink", ""),
+        "bold" => ("b", ""),
+        "fixed" => ("tt", ""),
+        "fontcolor" => ("font", "color"),
+        "fontsize" => ("font", "size"),
+        "italics" => ("i", ""),
+        "link" => ("a", "href"),
+        "small" => ("small", ""),
+        "strike" => ("strike", ""),
+        "sub" => ("sub", ""),
+        "sup" => ("sup", ""),
+        _ => return None,
+    })
 }

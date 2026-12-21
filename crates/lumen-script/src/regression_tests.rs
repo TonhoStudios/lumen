@@ -1503,3 +1503,40 @@ fn proxies_of_primitives_throw_a_type_error_scripts_can_catch() {
     let medium = std::fs::read_to_string(logs.path().join("medium.jsonl")).unwrap_or_default();
     assert!(!medium.contains("Cannot create proxy"), "{medium}");
 }
+
+/// React builds component stacks by calling components without props inside `try`/`catch`
+/// on purpose; the `TypeError`s they throw are the page's, not failures of the engine.
+#[test]
+fn caught_type_errors_of_the_language_are_low_severity() {
+    let logs = lumen_error::ScopedThreadLogDir::new_temp("caught_type_errors");
+    let limits = ResourceLimits::strict_for_tests();
+    let mut ctx = ScriptContext::new(limits);
+    let mut doc = Document::new(limits);
+    let caught = ctx
+        .eval_script(
+            &mut doc,
+            r#"
+        var kinds = [];
+        function Component(props) { return props.context; }
+        function Destructure({ match }) { return match; }
+        try { Component(); } catch (e) { kinds.push(e.name); }
+        try { Destructure(); } catch (e) { kinds.push(e.name); }
+        try { var nothing; nothing(); } catch (e) { kinds.push(e.name); }
+        try { var empty = null; empty.x = 1; } catch (e) { kinds.push(e.name); }
+        kinds.join();
+    "#,
+        )
+        .unwrap();
+    assert_eq!(caught, text("TypeError,TypeError,TypeError,TypeError"));
+    let low = std::fs::read_to_string(logs.path().join("low.jsonl")).unwrap();
+    assert_eq!(low.matches("SCRIPT_TYPE_IN_TRY").count(), 4, "{low}");
+    assert!(low.contains("reading 'context' of props"));
+    let medium = std::fs::read_to_string(logs.path().join("medium.jsonl")).unwrap_or_default();
+    assert!(!medium.contains("SCRIPT_TYPE_ERROR"), "{medium}");
+
+    // Uncaught, they stay medium-severity errors.
+    let err = ctx.eval_script(&mut doc, "Component();").unwrap_err();
+    assert_eq!(err.code, "SCRIPT_TYPE_ERROR");
+    let medium = std::fs::read_to_string(logs.path().join("medium.jsonl")).unwrap();
+    assert!(medium.contains("SCRIPT_TYPE_ERROR"));
+}
