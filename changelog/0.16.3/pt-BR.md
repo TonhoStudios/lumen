@@ -23,6 +23,7 @@
 
 ## Correções
 
+- Métodos de array que mudam o array (`push`, `pop`, `shift`, `unshift`, `splice`, `sort`, `reverse`, `fill`, `copyWithin`) agora mudam o objeto parecido com array em que são chamados, como a linguagem exige, em vez de uma cópia. O jQuery 1.8 junta os elementos que encontra assim, então `$('body')` e todo seletor de tag ou classe não achavam nada; o slideshow da página inicial do Python.org agora começa.
 - `WeakMap` e `WeakSet` são tipos próprios em vez de apelidos de `Map` e `Set`. `instanceof`, `Object.prototype.toString`, `WeakMap.prototype` e `WeakSet.prototype` os informam corretamente, eles aceitam só objetos como chaves e têm só os próprios métodos. O código que empacotadores geram para campos privados de classes agora funciona, o que traz de volta os componentes de vídeo do The New York Times.
 - Propriedades que scripts guardam em um `Map` ou `Set`, inclusive um substituto para um dos seus métodos, são mantidas. A biblioteca de eventos do The New York Times não para mais na inicialização.
 - Arrays podem chamar métodos que herdam, como `array.constructor(length)` na cópia profunda do lodash. O módulo da página inicial do The New York Times agora carrega.

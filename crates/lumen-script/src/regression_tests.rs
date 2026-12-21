@@ -1574,3 +1574,22 @@ fn tree_walkers_and_iterators_call_their_filter() {
         text("P>B>I>SPAN|I>B>P>DIV|P>I>SPAN|DIV>P>B>I>U>SPAN|SPAN>U>I>B>P>DIV|134|InvalidStateError|true|true|1")
     );
 }
+
+/// jQuery 1.8 collects matches with `Array.prototype.push.apply(jqueryObject, nodes)`; the
+/// methods are generic, so their changes must reach the object they are called on.
+#[test]
+fn array_methods_change_the_array_like_objects_they_are_called_on() {
+    let value = run("function F() {} F.prototype = { length: 0, push: [].push, splice: [].splice }; \
+        var r = []; \
+        var f = new F(); f.push('a', 'b'); r.push(f.length + f[0] + f[1]); \
+        var g = new F(); [].push.apply(g, ['x', 'y', 'z']); g.splice(1, 1); \
+        r.push(g.length + g[0] + g[1] + (2 in g)); \
+        var o = { length: 0 }; Array.prototype.push.call(o, 1); Array.prototype.unshift.call(o, 0); \
+        r.push(o.length + ':' + o[0] + o[1]); \
+        var p = { 0: 'a', 1: 'b', length: 2 }; var last = Array.prototype.pop.call(p); \
+        r.push(last + p.length + (1 in p)); \
+        var q = { 0: 3, 1: 1, 2: 2, length: 3 }; Array.prototype.sort.call(q); Array.prototype.reverse.call(q); \
+        r.push(q[0] + '' + q[1] + q[2]); \
+        r.join(',');");
+    assert_eq!(value, text("2ab,2xzfalse,2:01,b1false,321"));
+}

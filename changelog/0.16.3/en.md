@@ -23,6 +23,7 @@
 
 ## Fixes
 
+- Array methods that change their array (`push`, `pop`, `shift`, `unshift`, `splice`, `sort`, `reverse`, `fill`, `copyWithin`) now change the array-like object they are called on, as the language requires, instead of a copy. jQuery 1.8 collects the elements it finds this way, so `$('body')` and every tag or class selector found nothing; Python.org's home page slideshow now starts.
 - `WeakMap` and `WeakSet` are their own types instead of aliases of `Map` and `Set`. `instanceof`, `Object.prototype.toString`, `WeakMap.prototype` and `WeakSet.prototype` report them correctly, they accept only objects as keys and have only their own methods. Code that bundlers generate for private class fields now works, which brings back The New York Times video components.
 - Properties that scripts store on a `Map` or `Set`, including a replacement for one of its methods, are kept. The New York Times' event library no longer stops at start-up.
 - Arrays can call methods they inherit, such as `array.constructor(length)` in lodash's deep clone. The New York Times home page module now loads.

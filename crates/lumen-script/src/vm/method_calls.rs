@@ -448,6 +448,20 @@ impl ScriptContext {
                     .array_method_through_proxy(doc, obj, name, args, fuel, call_depth)
                     .map(|value| (value, None));
             }
+            // Shared objects take the changes of mutating methods (jQuery objects use `push`
+            // and `splice` of `Array.prototype` on themselves).
+            Some(ref obj)
+                if mutates_receiver(name)
+                    && match obj {
+                        ScriptValue::ObjectRef(_) => true,
+                        ScriptValue::Object(pairs) => host_object_tag(pairs) == Some("instance"),
+                        _ => false,
+                    } =>
+            {
+                return self
+                    .array_method_through_proxy(doc, obj, name, args, fuel, call_depth)
+                    .map(|value| (value, None));
+            }
             Some(ref obj @ (ScriptValue::Object(_) | ScriptValue::ObjectRef(_))) => {
                 let items = self.array_like_items(doc, obj, fuel, call_depth)?;
                 self.charge_array_bytes(&items)?;
@@ -604,4 +618,20 @@ impl ScriptContext {
         }
         Ok(())
     }
+}
+
+/// Array methods that change the array they are called on.
+fn mutates_receiver(name: &str) -> bool {
+    matches!(
+        name,
+        "push"
+            | "pop"
+            | "shift"
+            | "unshift"
+            | "splice"
+            | "sort"
+            | "reverse"
+            | "fill"
+            | "copyWithin"
+    )
 }

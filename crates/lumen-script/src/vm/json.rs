@@ -393,6 +393,9 @@ impl ScriptContext {
 
     /// Runs an array method on a proxy: the elements are read through its traps, and what the
     /// method changed is written back through them.
+    /// Runs Array method `name` on an array-like object or a proxy (`Array.prototype.push.call
+    /// (object, x)`): on a copy of its items, then writes what the method changed back to it,
+    /// since the methods are generic.
     pub(super) fn array_method_through_proxy(
         &mut self,
         doc: &mut Document,
@@ -427,6 +430,11 @@ impl ScriptContext {
                     let key = index.to_string();
                     self.write_property(doc, proxy, &key, value.clone(), fuel, depth, None)?;
                 }
+            }
+            // Indices past the new end are deleted, as `pop`, `shift` and `splice` do.
+            for index in after.len()..before.len() {
+                self.step_fuel(fuel)?;
+                self.delete_property(doc, proxy, &index.to_string(), fuel, depth, None)?;
             }
             if after.len() != before.len() {
                 let length = ScriptValue::Number(after.len() as f64);
