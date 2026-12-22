@@ -2,6 +2,16 @@
 
 use super::*;
 
+/// What a name refers to.
+pub(super) enum NameRef {
+    /// A binding of an environment, holding this value.
+    Binding(ScriptValue),
+    /// A property of the object of a `with` statement around the code.
+    WithObject(ScriptValue),
+    /// Nothing declares it.
+    Missing,
+}
+
 impl ScriptContext {
     pub(super) fn capture_scopes(&mut self) -> Result<Vec<Scope>, LumenError> {
         let local_scopes = self.scopes.len().saturating_sub(1);
@@ -36,6 +46,47 @@ impl ScriptContext {
             }
         }
         None
+    }
+
+    /// Where `ident` refers to, `with` statements included: like
+    /// [`lookup_ident`](Self::lookup_ident), except that the object of a `with` environment
+    /// on the way answers for the names it has, as [`NameRef::WithObject`].
+    pub(super) fn resolve_ident(&self, doc: &Document, ident: &crate::ident::Ident) -> NameRef {
+        let name: &str = ident.name();
+        let Some(top) = self.scopes.len().checked_sub(1) else {
+            return NameRef::Missing;
+        };
+        if let Some(slot) = ident.slot_hint() {
+            if let Some(value) = self.scopes[top].get_at(slot, name) {
+                return NameRef::Binding(value);
+            }
+        }
+        for (index, scope) in self.scopes.iter().enumerate().rev() {
+            if let Some(object) = self.with_object_holding(doc, scope, name) {
+                return NameRef::WithObject(object);
+            }
+            if let Some((slot, value)) = scope.get_slotted(name) {
+                if let (true, Some(slot)) = (index == top, slot) {
+                    ident.remember_slot(slot);
+                }
+                return NameRef::Binding(value);
+            }
+        }
+        NameRef::Missing
+    }
+
+    /// The object of `scope` when it is a `with` environment whose object has `name`.
+    fn with_object_holding(
+        &self,
+        doc: &Document,
+        scope: &Scope,
+        name: &str,
+    ) -> Option<ScriptValue> {
+        if !scope.is_with() {
+            return None;
+        }
+        let object = scope.with_target()?;
+        self.has_property(doc, &object, name).then_some(object)
     }
 
     /// [`assign_existing_or_global`](Self::assign_existing_or_global) for an identifier of

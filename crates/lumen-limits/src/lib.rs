@@ -361,6 +361,10 @@ impl ResourceLimits {
             max_string_bytes: 16 * 1024 * 1024,
             // Component frameworks queue thousands of promise callbacks while a page starts.
             max_microtasks: 65_536,
+            // Serialized component trees (server-rendered payloads, page state) nest deeper
+            // than 32 levels; browsers bound JSON only by their stack. Parsing recurses a few
+            // small frames per level, far below what the script call depth already allows.
+            max_json_depth: 512,
             // Pages are bounded by time, as browsers bound them: a framework hydrating a large
             // page runs hundreds of millions of steps in one task (BBC's React hydration is
             // about 180 million), so a step count fit for a slow loop would stop real pages.
@@ -1064,6 +1068,8 @@ mod tests {
         assert!(browsing.max_glyph_contours >= 753);
         assert!(browsing.max_script_bytes > 18_626_863);
         assert!(browsing.max_declarations_per_rule > 1_025);
+        // Vercel's page parses JSON nested 33 levels deep.
+        assert!(browsing.max_json_depth > 33);
         for (name, raised, base) in [
             (
                 "external scripts",

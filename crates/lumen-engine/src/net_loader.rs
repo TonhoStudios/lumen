@@ -18,7 +18,9 @@ use lumen_image::decode_image;
 use lumen_ipc::{os_ipc_pair, HostToNet, IpcChannel, NetToHost, OsIpcChannel, OsIpcPair};
 use lumen_layout::{LayoutImage, LayoutInteractionState, ViewportScroll};
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
-use lumen_net::identity::{fetch_metadata_headers, fetch_site, FetchDestination};
+use lumen_net::identity::{
+    default_referrer, fetch_metadata_headers, fetch_site, referrer_from_origin, FetchDestination,
+};
 use lumen_net::{
     requires_cors_preflight, validate_cors_access, validate_cors_preflight, CancellationToken,
     CookieJar, HttpCache, HttpClient, HttpMethod, HttpRequestOptions, HttpResponse, ParsedUrl,
@@ -194,6 +196,13 @@ pub(crate) fn load_assets_for_parsed_url_with_cookies(
                 fetch_site(request.initiator.as_deref(), &url.origin_string()),
                 request.initiator.is_none(),
             );
+            if let Some(referrer) = request
+                .initiator
+                .as_deref()
+                .and_then(|origin| referrer_from_origin(origin, url))
+            {
+                req_headers.push(("Referer".to_string(), referrer));
+            }
             let now_ms = now_epoch_ms();
             if let Some(jar_arc) = cookie_jar {
                 if let Ok(jar) = jar_arc.lock() {
@@ -854,6 +863,15 @@ pub(crate) fn build_fetch_resolver(
                 false,
             ),
         );
+        // The engine computes the referrer; scripts cannot set the header (Fetch lists it as
+        // forbidden).
+        outgoing_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("referer"));
+        if let Some(referrer) = base_parsed
+            .as_ref()
+            .and_then(|base| default_referrer(base, &target))
+        {
+            outgoing_headers.push(("Referer".to_string(), referrer));
+        }
         if is_cacheable_get
             && !outgoing_headers
                 .iter()
@@ -1087,6 +1105,9 @@ fn fetch_limited_network_bytes(
         fetch_site(Some(&base_origin), &target_origin),
         false,
     );
+    if let Some(referrer) = default_referrer(base_url, &target) {
+        req_headers.push(("Referer".to_string(), referrer));
+    }
     let now_ms = now_epoch_ms();
     let is_cross_site = target_origin != base_origin;
     if let Some(jar_arc) = cookie_jar {

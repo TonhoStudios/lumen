@@ -1606,7 +1606,13 @@ pub(crate) fn layout_anon_text_commit_at_position(
         lumen_css::Edges::ZERO,
         (0.0, 0.0, 0.0, 0.0),
     );
-    let box_idx = tree.alloc_box(None, geom, PaintStyle::default(), budget)?;
+    // An anonymous box takes the inherited properties of its parent: `visibility: hidden`
+    // on a flex container hides its loose text too.
+    let paint = PaintStyle {
+        visibility: style.visibility,
+        ..PaintStyle::default()
+    };
+    let box_idx = tree.alloc_box(None, geom, paint, budget)?;
     let mut dummy_queues = LayoutQueues::default();
     let (lines, children, _h) = layout_inline_run_commit(
         ctx,

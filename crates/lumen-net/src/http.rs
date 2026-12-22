@@ -392,6 +392,7 @@ impl HttpClient {
                                 && !name.eq_ignore_ascii_case("authorization")
                         });
                     }
+                    refer_to_redirect_target(&mut current_opts.headers, &next_url, &self.limits);
                     if status == 303
                         || (matches!(status, 301 | 302) && current_opts.method == HttpMethod::Post)
                     {
@@ -514,6 +515,31 @@ pub fn parse_http_response_bytes(
     limits: &ResourceLimits,
 ) -> Result<HttpResponse, LumenError> {
     parse_http_response_stream(bytes, final_url, limits)
+}
+
+/// Recomputes the `Referer` of a redirected request for its new target, as browsers do: a
+/// whole URL becomes its origin for another origin, and the header goes away when the
+/// redirect leads from HTTPS to HTTP.
+fn refer_to_redirect_target(
+    headers: &mut Vec<(String, String)>,
+    target: &ParsedUrl,
+    limits: &ResourceLimits,
+) {
+    let Some(position) = headers
+        .iter()
+        .position(|(name, _)| name.eq_ignore_ascii_case("referer"))
+    else {
+        return;
+    };
+    let updated = ParsedUrl::parse(&headers[position].1, limits)
+        .ok()
+        .and_then(|referrer| crate::identity::default_referrer(&referrer, target));
+    match updated {
+        Some(value) => headers[position].1 = value,
+        None => {
+            headers.remove(position);
+        }
+    }
 }
 
 /// Decompresses an RFC 1952 gzip payload while enforcing `max_output` against gzip bombs.
@@ -1511,6 +1537,11 @@ fn apply_content_encoding(
         }
     }
 
+    // An empty body has nothing to decode, whatever encoding it claims: browsers give it as
+    // empty (servers send `Content-Encoding: gzip` on empty error responses).
+    if data.is_empty() {
+        return Ok(data);
+    }
     for enc in encodings.into_iter().rev() {
         data = match enc.as_str() {
             "gzip" | "x-gzip" => decode_gzip_bounded(&data, max_body_bytes)?,
@@ -1744,4 +1775,32 @@ fn limit_error(kind: LimitKind, attempted: usize, limit: usize) -> LumenError {
         kind.as_str(),
         format!("resource limit {kind} exceeded: attempted {attempted} (limit {limit})"),
     )
+}
+
+#[cfg(test)]
+mod redirect_referrer_tests {
+    use super::*;
+
+    #[test]
+    fn redirects_recompute_the_referrer_for_their_target() {
+        let limits = ResourceLimits::default();
+        let url = |raw: &str| ParsedUrl::parse(raw, &limits).unwrap();
+        let headers = |value: &str| vec![("Referer".to_string(), value.to_string())];
+
+        let mut same = headers("https://a.example/page?q=1");
+        refer_to_redirect_target(&mut same, &url("https://a.example/next"), &limits);
+        assert_eq!(same, headers("https://a.example/page?q=1"));
+
+        let mut cross = headers("https://a.example/page?q=1");
+        refer_to_redirect_target(&mut cross, &url("https://b.example/next"), &limits);
+        assert_eq!(cross, headers("https://a.example/"));
+
+        let mut downgrade = headers("https://a.example/page");
+        refer_to_redirect_target(&mut downgrade, &url("http://b.example/next"), &limits);
+        assert!(downgrade.is_empty());
+
+        let mut none = Vec::new();
+        refer_to_redirect_target(&mut none, &url("https://b.example/next"), &limits);
+        assert!(none.is_empty());
+    }
 }

@@ -383,6 +383,15 @@ fn http_200_content_length_chunked_deflate_and_gzip() {
     let err_br = decode_brotli_bounded(&brotli_bytes[..10], 1024).expect_err("truncated brotli");
     assert_eq!(err_br.code, "BROTLI_ERROR");
 
+    // An empty body that claims an encoding is empty, as in browsers; a truncated one fails.
+    let empty_raw =
+        b"HTTP/1.1 404 Not Found\r\nContent-Encoding: gzip\r\nContent-Length: 0\r\n\r\n";
+    let url_empty = ParsedUrl::parse("http://127.0.0.1/empty", &limits).unwrap();
+    let resp_empty = parse_http_response_bytes(empty_raw, url_empty, &limits).expect("empty gzip");
+    assert!(resp_empty.body.is_empty());
+    let err_short = decode_gzip_bounded(&gzip_bytes[..10], 1024).expect_err("truncated gzip");
+    assert_eq!(err_short.code, "GZIP_INVALID");
+
     // 5. Gzip CRC32 and ISIZE mismatches fail cleanly
     let mut bad_crc = gzip_bytes.clone();
     let last_crc_byte = bad_crc.len() - 6;

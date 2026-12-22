@@ -169,6 +169,27 @@ impl ScriptContext {
                 event_state,
                 in_function,
             ),
+            Stmt::With { object, body } => {
+                let object =
+                    self.eval_expr(doc, object, fuel, call_depth, event_state.as_deref_mut())?;
+                if matches!(object, ScriptValue::Null | ScriptValue::Undefined) {
+                    return Err(self.guarded_error(
+                        "SCRIPT_TYPE_ERROR",
+                        "SCRIPT_TYPE_IN_TRY",
+                        format!(
+                            "cannot use {} as the object of 'with' {}",
+                            object.to_js_string(),
+                            self.describe_origin()
+                        ),
+                    ));
+                }
+                let depth = self.scopes.len();
+                self.alloc_heap(std::mem::size_of::<Scope>())?;
+                self.scopes.push(Scope::with_object(object));
+                let result = self.run_stmt(doc, body, fuel, call_depth, event_state, in_function);
+                self.scopes.truncate(depth);
+                result
+            }
             Stmt::While { cond, body } => self.run_loop(
                 doc,
                 (None, Some(cond), None, body),

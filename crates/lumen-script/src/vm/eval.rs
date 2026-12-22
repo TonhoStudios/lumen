@@ -23,19 +23,30 @@ impl ScriptContext {
                 self.ensure_heap_room(s.len())?;
                 Ok(ScriptValue::String(s.clone()))
             }
-            Expr::Ident(name) => match self.lookup_ident(name) {
-                Some(value) if accessors::accessor_parts(&value).is_some() => self
-                    .resolve_accessor_read(
+            Expr::Ident(name) => match self.resolve_ident(doc, name) {
+                bindings::NameRef::Binding(value)
+                    if accessors::accessor_parts(&value).is_some() =>
+                {
+                    self.resolve_accessor_read(
                         doc,
                         &make_window_object(),
                         value,
                         fuel,
                         call_depth,
                         event_state,
-                    ),
-                Some(value) => Ok(value),
+                    )
+                }
+                bindings::NameRef::Binding(value) => Ok(value),
+                bindings::NameRef::WithObject(object) => self.read_script_property(
+                    doc,
+                    &object,
+                    &ReceiverKey::Named(name),
+                    fuel,
+                    call_depth,
+                    event_state,
+                ),
                 // Properties of `window` are global names too (`innerWidth`, `scrollY`, ...).
-                None => self
+                bindings::NameRef::Missing => self
                     .undeclared_name(doc, name)?
                     .ok_or_else(|| self.not_defined_error(name)),
             },
@@ -560,7 +571,23 @@ impl ScriptContext {
                     Expr::Ident(fn_name) => {
                         // The callee is read before the arguments run: `e(e = 0)` calls the
                         // old `e`.
-                        let mut binding = self.lookup_var(fn_name);
+                        let mut binding = match self.resolve_ident(doc, fn_name) {
+                            bindings::NameRef::Binding(value) => Some(value),
+                            bindings::NameRef::Missing => None,
+                            // A function found on the object of `with` is called on it.
+                            bindings::NameRef::WithObject(object) => {
+                                return self.call_member(
+                                    doc,
+                                    (callee, object, None),
+                                    ReceiverKey::Named(fn_name),
+                                    args,
+                                    false,
+                                    fuel,
+                                    call_depth,
+                                    event_state,
+                                );
+                            }
+                        };
                         if let Some(stored) =
                             binding.take_if(|held| accessors::accessor_parts(held).is_some())
                         {
@@ -645,7 +672,7 @@ impl ScriptContext {
                 }
                 if let (UnaryOp::Typeof, Expr::Ident(name)) = (op, &**expr) {
                     // `typeof` is the one way to ask about a name that may not exist.
-                    if self.lookup_var(name).is_none() {
+                    if matches!(self.resolve_ident(doc, name), bindings::NameRef::Missing) {
                         let value = self.undeclared_name(doc, name)?;
                         return Ok(ScriptValue::String(
                             (value

@@ -70,6 +70,7 @@ impl TestBuilder {
             text_align: parent_style.text_align,
             text_transform: parent_style.text_transform,
             white_space: parent_style.white_space,
+            visibility: parent_style.visibility,
             ..ComputedStyle::default()
         };
         self.ensure_style_slot(id, text_style);
@@ -5626,6 +5627,69 @@ fn visibility_hidden_preserves_layout_but_skips_painting_unless_overridden() {
     assert!(!fills.contains(&Color::rgba(255, 0, 0, 255)));
     assert!(fills.contains(&Color::rgba(0, 255, 0, 255)));
     assert!(fills.contains(&Color::rgba(0, 0, 255, 255)));
+}
+
+#[test]
+fn hidden_flex_containers_hide_their_loose_text() {
+    let limits = ResourceLimits::strict_for_tests();
+    let font = Font::builtin_test_font();
+    let mut b = TestBuilder::new(limits);
+    let body = b.elem(
+        b.root(),
+        "body",
+        ComputedStyle {
+            display: Display::Block,
+            width: Dimension::Px(400.0),
+            ..block_style()
+        },
+    );
+    for (display, visibility, color) in [
+        (
+            Display::Flex,
+            lumen_css::Visibility::Hidden,
+            ColorRgba::rgb(255, 0, 0),
+        ),
+        (
+            Display::Flex,
+            lumen_css::Visibility::Visible,
+            ColorRgba::rgb(0, 0, 255),
+        ),
+    ] {
+        let container = b.elem(
+            body,
+            "div",
+            ComputedStyle {
+                display,
+                visibility,
+                color,
+                ..block_style()
+            },
+        );
+        b.text(container, "AB");
+    }
+    let state = LayoutInteractionState::default();
+    let (_, dl) = layout_with_state(
+        &b.doc,
+        &b.styles,
+        &font,
+        &HashMap::new(),
+        800,
+        600,
+        ViewportScroll::default(),
+        &state,
+        &limits,
+    )
+    .unwrap();
+    let glyph_colors: Vec<Color> = dl
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            DisplayItem::DrawGlyphRun { color, .. } => Some(*color),
+            _ => None,
+        })
+        .collect();
+    assert!(!glyph_colors.contains(&Color::rgba(255, 0, 0, 255)));
+    assert!(glyph_colors.contains(&Color::rgba(0, 0, 255, 255)));
 }
 
 #[test]

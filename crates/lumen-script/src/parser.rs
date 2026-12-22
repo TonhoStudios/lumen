@@ -281,6 +281,16 @@ impl<'a> Parser<'a> {
                 self.parse_import_decl()
             }
             TokenKind::Ident(kw) if kw == "export" => self.parse_export_decl(),
+            // `with` is a reserved word, so `with (` always starts the statement.
+            TokenKind::Ident(kw)
+                if kw == "with"
+                    && matches!(
+                        self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                        Some(TokenKind::LParen)
+                    ) =>
+            {
+                self.parse_with()
+            }
             TokenKind::Ident(_) | TokenKind::Of | TokenKind::Async | TokenKind::Yield
                 if matches!(
                     self.tokens.get(self.pos + 1).map(|t| &t.kind),
@@ -1002,6 +1012,15 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::RParen, "expected ')' after 'while' condition")?;
         let body = Box::new(self.parse_stmt()?);
         Ok(Stmt::While { cond, body })
+    }
+
+    fn parse_with(&mut self) -> Result<Stmt, LumenError> {
+        self.advance(); // 'with'
+        self.expect(&TokenKind::LParen, "expected '(' after 'with'")?;
+        let object = self.parse_expr()?;
+        self.expect(&TokenKind::RParen, "expected ')' after 'with' object")?;
+        let body = Box::new(self.parse_stmt()?);
+        Ok(Stmt::With { object, body })
     }
 
     fn parse_for(&mut self) -> Result<Stmt, LumenError> {
@@ -2104,6 +2123,10 @@ impl<'a> Parser<'a> {
                                     key.clone(),
                                     Expr::Ident(crate::JsStr::name(&key).into()),
                                 ));
+                            } else if matches!(key_tok, TokenKind::Undefined) {
+                                // `undefined` is an identifier, not a reserved word:
+                                // `{undefined}` is shorthand for `{undefined: undefined}`.
+                                pairs.push(ObjectProp::KeyValue(key, Expr::Undefined));
                             } else {
                                 return Err(self.syntax_err("expected ':' in object literal"));
                             }

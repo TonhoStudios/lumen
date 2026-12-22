@@ -1880,3 +1880,37 @@ fn parent_element_is_null_below_fragments_and_shadow_roots() {
         .unwrap();
     assert_eq!(value, text("null,null,null,true,true,true"));
 }
+
+#[test]
+fn undefined_is_a_shorthand_property_name() {
+    let value = run("var options = 1; \
+         var o = {error: 'e', undefined, options}; \
+         [o.error, 'undefined' in o, o.undefined === undefined, o.options].join();");
+    assert_eq!(value, text("e,true,true,1"));
+}
+
+#[test]
+fn with_looks_names_up_on_its_object_first() {
+    // The shape of compiled lodash and underscore templates.
+    let value = run("var title = 'outer', count = 0; \
+         function render(obj) { var __p = ''; \
+           with (obj) { __p += title + ':' + items.map(function (item) { return item + suffix; }).join('|'); \
+             count += 1; total = items.length; } \
+           return __p; } \
+         var data = {title: 'T', items: ['a', 'b'], suffix: '!', total: 0}; \
+         [render(data), title, count, data.total, typeof total].join();");
+    assert_eq!(value, text("T:a!|b!,outer,1,2,undefined"));
+}
+
+#[test]
+fn with_calls_methods_on_its_object_and_lets_closures_keep_it() {
+    let value = run(
+        "var o = {n: 2, twice: function () { return this.n * 2; }}; \
+         var later; with (o) { later = function () { return n + twice(); }; n = 5; } \
+         o.n = 7; \
+         var shadowed = (function () { var n = 'local'; with ({}) { return n; } })(); \
+         var caught; try { with (null) {} } catch (e) { caught = e instanceof TypeError; } \
+         [later(), o.n, typeof n, shadowed, caught].join();",
+    );
+    assert_eq!(value, text("21,7,undefined,local,true"));
+}

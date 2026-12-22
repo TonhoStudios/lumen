@@ -94,3 +94,68 @@ fn document_requests_send_the_browser_identity_and_scripts_read_it() {
         ACCEPT_LANGUAGE.split(',').next().unwrap()
     );
 }
+
+/// Reads one request's header lines from `stream`, then answers it with `body`.
+fn answer(stream: &mut std::net::TcpStream, content_type: &str, body: &str) -> Vec<String> {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut reader = BufReader::new(&*stream);
+    let mut headers = Vec::new();
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        if line == "\r\n" {
+            break;
+        }
+        headers.push(line.trim_end().to_owned());
+    }
+    write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    headers
+}
+
+fn referer(headers: &[String]) -> Option<String> {
+    headers.iter().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.eq_ignore_ascii_case("referer")
+            .then(|| value.trim().to_owned())
+    })
+}
+
+#[test]
+fn subresources_send_the_page_as_their_referrer() {
+    let _logs = ScopedThreadLogDir::new_temp("identity_referrer");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let page = format!("{origin}/page?id=3#part");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let document = answer(
+            &mut stream,
+            "text/html",
+            "<link rel=\"stylesheet\" href=\"/style.css\"><p>referrer</p>",
+        );
+        let (mut stream, _) = listener.accept().unwrap();
+        let style = answer(&mut stream, "text/css", "p { color: red }");
+        (document, style)
+    });
+
+    let mut session = NavigatorSession::new(RenderOptions::default());
+    session.load_url(&page).unwrap();
+    let (document, style) = server.join().unwrap();
+
+    assert_eq!(
+        referer(&document),
+        None,
+        "typed navigations have no referrer"
+    );
+    assert_eq!(
+        referer(&style).as_deref(),
+        Some(format!("{origin}/page?id=3").as_str())
+    );
+}

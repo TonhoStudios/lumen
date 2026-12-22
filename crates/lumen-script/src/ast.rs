@@ -282,6 +282,11 @@ pub(crate) enum Stmt {
         cond: Expr,
         body: Box<Stmt>,
     },
+    /// `with (object) body`: names in `body` are looked up on `object` first.
+    With {
+        object: Expr,
+        body: Box<Stmt>,
+    },
     DoWhile {
         body: Box<Stmt>,
         cond: Expr,
@@ -387,6 +392,7 @@ pub(crate) fn visit_var_names(stmts: &[Stmt], mut visit: impl FnMut(&str)) {
                 pending.push(body);
             }
             Stmt::While { body, .. }
+            | Stmt::With { body, .. }
             | Stmt::DoWhile { body, .. }
             | Stmt::Labeled { body, .. }
             | Stmt::ForOf { body, .. }

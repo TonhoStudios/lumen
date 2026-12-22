@@ -175,9 +175,75 @@ fn site_of(host: &str) -> &str {
     &host[skip..]
 }
 
+/// The `Referer` a browser sends for a request to `target` made by the page at `referrer`,
+/// under the default policy `strict-origin-when-cross-origin`: the whole URL (its fragment
+/// is never kept) to the page's own origin, only the origin to other origins, and nothing
+/// when the request goes from HTTPS to HTTP or the page is not an HTTP(S) page.
+#[must_use]
+pub fn default_referrer(referrer: &crate::ParsedUrl, target: &crate::ParsedUrl) -> Option<String> {
+    let origin = referrer.origin_string();
+    if origin == target.origin_string() {
+        return matches!(
+            referrer.scheme(),
+            crate::UrlScheme::Http | crate::UrlScheme::Https
+        )
+        .then(|| referrer.as_str().to_string());
+    }
+    referrer_from_origin(&origin, target)
+}
+
+/// [`default_referrer`] when only the origin of the requesting page is known (a navigation
+/// it started): the origin, unless the request goes from HTTPS to HTTP.
+#[must_use]
+pub fn referrer_from_origin(origin: &str, target: &crate::ParsedUrl) -> Option<String> {
+    let lower = origin.to_ascii_lowercase();
+    let secure = lower.starts_with("https://");
+    if !secure && !lower.starts_with("http://") {
+        return None;
+    }
+    if secure && target.scheme() == crate::UrlScheme::Http {
+        return None;
+    }
+    Some(format!("{origin}/"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn referrers_follow_strict_origin_when_cross_origin() {
+        let limits = lumen_limits::ResourceLimits::default();
+        let url = |raw: &str| crate::ParsedUrl::parse(raw, &limits).unwrap();
+        let page = url("https://www.example.com/news/today?id=7#top");
+        assert_eq!(
+            default_referrer(&page, &url("https://www.example.com/fonts?f=a")).as_deref(),
+            Some("https://www.example.com/news/today?id=7")
+        );
+        assert_eq!(
+            default_referrer(&page, &url("https://cdn.example.net/a.css")).as_deref(),
+            Some("https://www.example.com/")
+        );
+        assert_eq!(
+            default_referrer(&page, &url("http://cdn.example.net/a.css")),
+            None
+        );
+        let plain = url("http://example.org/page");
+        assert_eq!(
+            default_referrer(&plain, &url("https://example.net/x")).as_deref(),
+            Some("http://example.org/")
+        );
+        let file = url("file:///tmp/page.html");
+        assert_eq!(default_referrer(&file, &url("https://example.net/x")), None);
+        assert_eq!(
+            referrer_from_origin("null", &url("https://example.net/")),
+            None
+        );
+        assert_eq!(
+            referrer_from_origin("https://a.example", &url("https://b.example/")).as_deref(),
+            Some("https://a.example/")
+        );
+    }
 
     #[test]
     fn user_agent_is_chromium_compatible_and_names_lumen() {

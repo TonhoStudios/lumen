@@ -37,7 +37,17 @@ impl ScriptContext {
         mut event: Option<&mut EventRuntimeState>,
     ) -> Result<Place<'a>, EvalAbort> {
         let object = match target {
-            AssignTarget::Ident(name) => return Ok(Place::Binding(name)),
+            AssignTarget::Ident(name) => {
+                return Ok(match self.resolve_ident(doc, name) {
+                    // A name the object of `with` has is its property.
+                    bindings::NameRef::WithObject(object) => Place::Property {
+                        object,
+                        key: ReceiverKey::Named(name),
+                        location: None,
+                    },
+                    _ => Place::Binding(name),
+                });
+            }
             AssignTarget::Member { object, .. } | AssignTarget::Index { object, .. } => object,
             AssignTarget::Pattern(_) => {
                 return Err(Self::syntax_error("invalid destructuring target"))

@@ -140,6 +140,28 @@ fn an_inserted_script_that_cannot_load_fires_error() {
 }
 
 #[test]
+fn messages_posted_while_timers_run_wait_for_the_next_tick() {
+    let limits = ResourceLimits::strict_for_tests();
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    // A port that posts to itself from its own handler, as schedulers do while they have work.
+    ctx.eval_script(
+        &mut doc,
+        "window.count = 0; var ch = new MessageChannel(); \
+         ch.port1.onmessage = function () { count++; ch.port2.postMessage(0); }; \
+         ch.port2.postMessage(0);",
+    )
+    .unwrap();
+    assert_eq!(ctx.tick_timers(&mut doc, 0).unwrap(), 1);
+    assert_eq!(ctx.tick_timers(&mut doc, 16).unwrap(), 1);
+    assert_eq!(
+        ctx.eval_script(&mut doc, "count").unwrap(),
+        ScriptValue::Number(2.0)
+    );
+    assert_eq!(ctx.pending_timer_count(), 1);
+}
+
+#[test]
 fn message_channel_ports_deliver_messages_as_tasks() {
     let limits = ResourceLimits::strict_for_tests();
     let mut doc = Document::new(limits);

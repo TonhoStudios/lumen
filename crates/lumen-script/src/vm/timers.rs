@@ -35,6 +35,11 @@ impl ScriptContext {
         let mut micro_budget =
             BudgetCounter::new(LimitKind::Microtasks, self.limits.max_microtasks);
         let mut fired = 0usize;
+        // Tasks the clamp of nested timers does not slow (message port and XMLHttpRequest
+        // deliveries, `nesting` 0) that are queued while this tick runs wait for the next
+        // one, as each is a separate task in browsers with rendering between them: a port
+        // that posts to itself from its own handler cannot hold the frame forever.
+        let horizon = self.next_timer_id;
 
         loop {
             // Nothing of the previous callback is held here: a safe point to collect.
@@ -43,7 +48,9 @@ impl ScriptContext {
                 .timers
                 .iter()
                 .enumerate()
-                .filter(|(_, t)| t.due_ms <= self.virtual_time_ms)
+                .filter(|(_, t)| {
+                    t.due_ms <= self.virtual_time_ms && (t.id < horizon || t.nesting > 0)
+                })
                 .min_by_key(|(_, t)| (t.due_ms, t.id))
                 .map(|(i, _)| i);
             let Some(idx) = next_idx else {

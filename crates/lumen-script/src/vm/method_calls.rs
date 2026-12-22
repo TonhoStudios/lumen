@@ -307,7 +307,7 @@ impl ScriptContext {
 
     /// Calls the method `key` of a receiver already evaluated from the expression `object`.
     #[allow(clippy::too_many_arguments)]
-    fn call_member(
+    pub(super) fn call_member(
         &mut self,
         doc: &mut Document,
         (object, receiver, location): (&Expr, ScriptValue, Option<ReceiverLocation<'_>>),

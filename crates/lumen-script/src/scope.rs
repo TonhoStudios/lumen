@@ -51,13 +51,21 @@ impl Drop for Environment {
 pub(crate) struct Scope {
     env: Arc<Environment>,
     is_block: bool,
+    /// Whether this is the object environment of a `with` statement: the object is held
+    /// as the binding [`WITH_OBJECT_BINDING`], which no script can name, so ordinary lookups
+    /// pass over it and the collector traces it like any binding.
+    is_with: bool,
 }
+
+/// The binding under which a `with` environment holds its object.
+const WITH_OBJECT_BINDING: &str = "%with";
 
 impl Default for Scope {
     fn default() -> Self {
         Self {
             env: Arc::new(Environment::default()),
             is_block: true,
+            is_with: false,
         }
     }
 }
@@ -73,7 +81,32 @@ impl Scope {
                 sink: OnceLock::new(),
             }),
             is_block: false,
+            is_with: false,
         }
+    }
+
+    /// The environment `with (object)` puts around its body. It declares nothing, so `var`
+    /// and functions declared in the body belong to the enclosing environments.
+    pub(crate) fn with_object(object: ScriptValue) -> Self {
+        let scope = Self {
+            is_with: true,
+            ..Self::default()
+        };
+        scope.insert(crate::JsStr::name(WITH_OBJECT_BINDING), object);
+        scope
+    }
+
+    /// The object of a `with` environment; `None` for every other environment.
+    pub(crate) fn with_target(&self) -> Option<ScriptValue> {
+        if self.is_with {
+            self.get_direct(WITH_OBJECT_BINDING)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) const fn is_with(&self) -> bool {
+        self.is_with
     }
 
     /// Gives this environment's allocation back for another frame if nothing else (no
