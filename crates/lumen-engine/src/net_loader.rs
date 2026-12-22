@@ -745,7 +745,7 @@ pub(crate) fn build_fetch_resolver(
     Arc::new(move |doc_origin: &str, req: &ScriptFetchRequest| {
         crate::sandbox::enforce_network_reachable("script fetch() network request")?;
         // A script element's request is no-cors: no preflight, no CORS check of the response.
-        let is_script = req.kind == ScriptFetchKind::Script;
+        let is_script = matches!(req.kind, ScriptFetchKind::Script | ScriptFetchKind::Style);
         let trimmed = req.url.trim();
         let base_parsed = if has_http_scheme(&base_url_str) {
             Some(ParsedUrl::parse(&base_url_str, &limits)?)
@@ -845,10 +845,10 @@ pub(crate) fn build_fetch_resolver(
         add_missing_headers(
             &mut outgoing_headers,
             fetch_metadata_headers(
-                if is_script {
-                    FetchDestination::Script
-                } else {
-                    FetchDestination::Empty
+                match req.kind {
+                    ScriptFetchKind::Script => FetchDestination::Script,
+                    ScriptFetchKind::Style => FetchDestination::Style,
+                    ScriptFetchKind::Fetch => FetchDestination::Empty,
                 },
                 fetch_site(Some(effective_origin), &target_origin),
                 false,

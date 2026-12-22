@@ -1708,6 +1708,14 @@ impl NavigatorSession {
         self.current_doc = Some(doc);
         self.script_ctx = Some(script_ctx);
         self.last_output = Some(output);
+        // Sheets that the page's scripts inserted while it loaded style it from the first frame.
+        if self
+            .script_ctx
+            .as_ref()
+            .is_some_and(ScriptContext::has_inserted_stylesheets)
+        {
+            self.render_current(include_png)?;
+        }
         self.clamp_scroll();
         self.fire_image_events(include_png)?;
         Ok(self
@@ -1733,6 +1741,10 @@ impl NavigatorSession {
                 "NO_DOCUMENT_LOADED",
                 "no document loaded in navigation session",
             ));
+        }
+        if self.adopt_inserted_stylesheets() {
+            self.cached_stylesheets = None;
+            self.last_css_state = None;
         }
 
         let needs_parse = match self.cached_stylesheets.as_ref() {
@@ -2019,6 +2031,32 @@ impl NavigatorSession {
             ctx.set_container_sizes(self.container_sizes.clone());
         }
         self.layout_rects_dirty = false;
+    }
+
+    /// Takes the sheets that scripts loaded for inserted `<link rel="stylesheet">` elements,
+    /// with their `url()`s made absolute. Returns whether there was any.
+    fn adopt_inserted_stylesheets(&mut self) -> bool {
+        let Some(ctx) = self.script_ctx.as_mut() else {
+            return false;
+        };
+        let sheets = ctx.take_inserted_stylesheets();
+        if sheets.is_empty() {
+            return false;
+        }
+        let limits = self.options.limits;
+        for (href, css) in sheets {
+            let css = match self
+                .base_url
+                .as_ref()
+                .map(|base| base.resolve(&href, &limits))
+            {
+                Some(Ok(sheet_url)) => crate::css_urls::rebase_css_urls(&css, &sheet_url, &limits),
+                _ => css,
+            };
+            self.external_stylesheets.insert(href, css);
+        }
+        ctx.set_external_stylesheets(&self.external_stylesheets);
+        true
     }
 
     fn document_mutated(&mut self) {

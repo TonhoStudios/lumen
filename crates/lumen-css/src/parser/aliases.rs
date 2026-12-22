@@ -97,9 +97,11 @@ fn pair(value: &str, first: &str, second: &str) -> Vec<(String, String)> {
     ]
 }
 
+/// `flex-flow: <direction> || <wrap>`; a component left out takes its initial value.
 fn flex_flow(value: &str) -> Vec<(String, String)> {
-    split_top_level_whitespace(value)
-        .into_iter()
+    let tokens = split_top_level_whitespace(value);
+    let mut out: Vec<(String, String)> = tokens
+        .iter()
         .map(|token| {
             let name = if token.to_ascii_lowercase().contains("wrap") {
                 "flex-wrap"
@@ -108,7 +110,28 @@ fn flex_flow(value: &str) -> Vec<(String, String)> {
             };
             (name.to_string(), token.to_string())
         })
-        .collect()
+        .collect();
+    let keyword_only = tokens.iter().all(|token| {
+        let lower = token.to_ascii_lowercase();
+        matches!(
+            lower.as_str(),
+            "row"
+                | "row-reverse"
+                | "column"
+                | "column-reverse"
+                | "nowrap"
+                | "wrap"
+                | "wrap-reverse"
+        )
+    });
+    if keyword_only {
+        for (name, initial) in [("flex-direction", "row"), ("flex-wrap", "nowrap")] {
+            if !out.iter().any(|(n, _)| n == name) {
+                out.push((name.to_string(), initial.to_string()));
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -159,6 +182,14 @@ mod tests {
         assert_eq!(
             expanded("flex-flow", "column wrap"),
             "flex-direction:column;flex-wrap:wrap;"
+        );
+        assert_eq!(
+            expanded("flex-flow", "row-reverse"),
+            "flex-direction:row-reverse;flex-wrap:nowrap;"
+        );
+        assert_eq!(
+            expanded("flex-flow", "wrap-reverse"),
+            "flex-wrap:wrap-reverse;flex-direction:row;"
         );
         assert_eq!(expanded("margin-top", "1px"), "");
         assert_eq!(expanded("--margin-inline", "1px"), "");

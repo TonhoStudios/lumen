@@ -974,6 +974,7 @@ impl ScriptContext {
             inserted_script_count: 0,
             inserted_script_limit_logged: false,
             inserted_script_errors: Vec::new(),
+            inserted_stylesheets: Default::default(),
             function_properties: IdMap::from_iter([
                 (
                     host_fns.url,

@@ -572,6 +572,7 @@ impl ScriptContext {
             inserted_script_count: _,
             inserted_script_limit_logged: _,
             inserted_script_errors: _,
+            inserted_stylesheets: _,
             function_properties: _,
             function_getters: _,
             function_setters: _,

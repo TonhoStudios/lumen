@@ -384,6 +384,22 @@ impl ComputedStyles {
             ("column-gap", px(style.column_gap)),
             ("flex-grow", style.flex_grow.to_string()),
             ("flex-shrink", style.flex_shrink.to_string()),
+            ("flex-direction", style.flex_direction.keyword().to_owned()),
+            ("flex-wrap", style.flex_wrap.keyword().to_owned()),
+            ("order", style.order.to_string()),
+            (
+                "justify-content",
+                content_distribution(style.justify_content).to_owned(),
+            ),
+            (
+                "align-content",
+                content_distribution(style.align_content).to_owned(),
+            ),
+            ("align-items", item_alignment(style.align_items).to_owned()),
+            (
+                "align-self",
+                style.align_self.map_or("auto", item_alignment).to_owned(),
+            ),
             (
                 "font-family",
                 style
@@ -608,6 +624,31 @@ fn alpha(byte: u8) -> f64 {
         two
     } else {
         (exact * 1000.0).round() / 1000.0
+    }
+}
+
+/// The keyword of a `justify-content` / `align-content` value.
+fn content_distribution(value: lumen_css::JustifyContent) -> &'static str {
+    use lumen_css::JustifyContent as J;
+    match value {
+        J::Normal => "normal",
+        J::FlexStart => "flex-start",
+        J::Center => "center",
+        J::FlexEnd => "flex-end",
+        J::SpaceBetween => "space-between",
+        J::SpaceAround => "space-around",
+        J::SpaceEvenly => "space-evenly",
+    }
+}
+
+/// The keyword of an `align-items` / `align-self` value; the initial `stretch` reads `normal`.
+fn item_alignment(value: lumen_css::AlignItems) -> &'static str {
+    use lumen_css::AlignItems as A;
+    match value {
+        A::Stretch => "normal",
+        A::FlexStart => "flex-start",
+        A::Center => "center",
+        A::FlexEnd => "flex-end",
     }
 }
 

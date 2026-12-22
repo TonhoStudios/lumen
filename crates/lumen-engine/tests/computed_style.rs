@@ -29,7 +29,9 @@ fn computed_styles_give_resolved_values() {
         r#"<html><head><style>
           body { margin: 0; color: rgb(10, 20, 30); font-size: 20px; --gap: 4px }
           #box { width: 100px; padding: 0 10px; border: 2px solid; display: inline-flex;
-                 background-color: rgba(0, 0, 255, 0.5); position: relative; z-index: 3 }
+                 background-color: rgba(0, 0, 255, 0.5); position: relative; z-index: 3;
+                 flex-flow: column-reverse wrap-reverse; justify-content: space-between;
+                 align-items: center }
           li { display: list-item }
           #wrap { display: contents }
           #hidden { display: none; width: 50% }
@@ -56,6 +58,12 @@ fn computed_styles_give_resolved_values() {
         "rgba(0, 0, 255, 0.5)"
     );
     assert_eq!(read(&mut page, "box", "zIndex"), "3");
+    assert_eq!(read(&mut page, "box", "flexDirection"), "column-reverse");
+    assert_eq!(read(&mut page, "box", "flexWrap"), "wrap-reverse");
+    assert_eq!(read(&mut page, "box", "justifyContent"), "space-between");
+    assert_eq!(read(&mut page, "box", "alignItems"), "center");
+    assert_eq!(read(&mut page, "item", "flexDirection"), "row");
+    assert_eq!(read(&mut page, "item", "alignSelf"), "auto");
     assert_eq!(read(&mut page, "item", "zIndex"), "auto");
     // The used width of the content box once laid out; the specified one without a box.
     assert_eq!(read(&mut page, "box", "width"), "100px");

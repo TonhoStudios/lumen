@@ -2365,8 +2365,19 @@ fn resolve_css_var_str<V: VarLookup + ?Sized>(
         if check_limit(LimitKind::StringBytes, next_len, limits.max_string_bytes).is_err() {
             return None;
         }
+        // Substitution works on tokens: a value never merges with what touches the `var()`
+        // (`var(--w)minmax(0,1fr)` is two tracks), so such neighbors get a space.
+        if merges_with(out.chars().next_back(), replacement.chars().next()) {
+            out.push(' ');
+        }
         out.push_str(&replacement);
         cursor = close_paren + 1;
+        if merges_with(
+            replacement.chars().next_back(),
+            input[cursor..].chars().next(),
+        ) {
+            out.push(' ');
+        }
     }
 
     out.push_str(&input[cursor..]);
@@ -2374,6 +2385,16 @@ fn resolve_css_var_str<V: VarLookup + ?Sized>(
         return None;
     }
     Some(out)
+}
+
+/// Whether two characters next to each other would read as one token.
+fn merges_with(before: Option<char>, after: Option<char>) -> bool {
+    let word = |c: Option<char>| {
+        c.is_some_and(|c| {
+            c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '%' | '#') || !c.is_ascii()
+        })
+    };
+    word(before) && word(after)
 }
 
 fn resolve_element_style(
@@ -4276,7 +4297,9 @@ fn apply_declaration(
         "flex-direction" => {
             let parsed = match lower.as_str() {
                 "row" => Some(FlexDirection::Row),
+                "row-reverse" => Some(FlexDirection::RowReverse),
                 "column" => Some(FlexDirection::Column),
+                "column-reverse" => Some(FlexDirection::ColumnReverse),
                 _ => None,
             };
             if let Some(fd) = parsed {
@@ -4292,6 +4315,7 @@ fn apply_declaration(
             let parsed = match lower.as_str() {
                 "nowrap" => Some(FlexWrap::NoWrap),
                 "wrap" => Some(FlexWrap::Wrap),
+                "wrap-reverse" => Some(FlexWrap::WrapReverse),
                 _ => None,
             };
             if let Some(fw) = parsed {
@@ -5963,6 +5987,24 @@ mod tests {
             (actual - expected).abs() < 1e-3,
             "expected {expected}, got {actual}"
         );
+    }
+
+    #[test]
+    fn substituted_values_never_merge_with_their_neighbors() {
+        let limits = ResourceLimits::strict_for_tests();
+        let vars: HashMap<String, String> = [
+            ("--w".to_owned(), "200px".to_owned()),
+            ("--n".to_owned(), "1".to_owned()),
+            ("--s".to_owned(), "solid".to_owned()),
+        ]
+        .into_iter()
+        .collect();
+        let resolve =
+            |text: &str| resolve_css_var_str(text, &vars, &limits, 0, &mut false).unwrap();
+        assert_eq!(resolve("var(--w)minmax(0,1fr)"), "200px minmax(0,1fr)");
+        assert_eq!(resolve("1px var(--s)var(--s)"), "1px solid solid");
+        assert_eq!(resolve("calc(var(--n)*2px)"), "calc(1*2px)");
+        assert_eq!(resolve("rgb(var(--n),var(--n),0)"), "rgb(1,1,0)");
     }
 
     #[test]

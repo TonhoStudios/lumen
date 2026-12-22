@@ -443,7 +443,31 @@ impl WhiteSpace {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlexDirection {
     Row,
+    RowReverse,
     Column,
+    ColumnReverse,
+}
+
+impl FlexDirection {
+    /// Whether the main axis is horizontal.
+    pub fn is_row(self) -> bool {
+        matches!(self, Self::Row | Self::RowReverse)
+    }
+
+    /// Whether items run from the end of the main axis (`row-reverse`, `column-reverse`).
+    pub fn is_reversed(self) -> bool {
+        matches!(self, Self::RowReverse | Self::ColumnReverse)
+    }
+
+    /// The CSS keyword.
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::Row => "row",
+            Self::RowReverse => "row-reverse",
+            Self::Column => "column",
+            Self::ColumnReverse => "column-reverse",
+        }
+    }
 }
 
 /// Supported CSS `flex-wrap` values.
@@ -451,6 +475,24 @@ pub enum FlexDirection {
 pub enum FlexWrap {
     NoWrap,
     Wrap,
+    /// Lines stack from the end of the cross axis.
+    WrapReverse,
+}
+
+impl FlexWrap {
+    /// Whether items may break into several lines.
+    pub fn wraps(self) -> bool {
+        !matches!(self, Self::NoWrap)
+    }
+
+    /// The CSS keyword.
+    pub fn keyword(self) -> &'static str {
+        match self {
+            Self::NoWrap => "nowrap",
+            Self::Wrap => "wrap",
+            Self::WrapReverse => "wrap-reverse",
+        }
+    }
 }
 
 /// Supported CSS `justify-content` and `align-content` values.

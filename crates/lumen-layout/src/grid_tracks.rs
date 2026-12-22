@@ -31,6 +31,7 @@ pub(crate) fn length_of(size: GridTrackSize, reference: Option<f32>) -> Option<f
         GridTrackSize::Px(px) => Dimension::Px(px),
         GridTrackSize::Percent(percent) => Dimension::Percent(percent),
         GridTrackSize::Calc { px, percent } => Dimension::Calc { px, percent },
+        GridTrackSize::Bounded(bounds) => Dimension::Bounded(bounds),
         GridTrackSize::Auto
         | GridTrackSize::MinContent
         | GridTrackSize::MaxContent

@@ -291,6 +291,8 @@ pub enum ScriptFetchKind {
     Fetch,
     /// A `<script src>` a script inserted (no-cors, like the document's own scripts).
     Script,
+    /// A `<link rel="stylesheet">` a script inserted (no-cors).
+    Style,
 }
 
 /// Response payload returned by a host-supplied live `fetch()` resolver.
@@ -937,6 +939,8 @@ pub struct ScriptContext {
     inserted_script_limit_logged: bool,
     /// Errors of inserted scripts, handed to the host with `finish_document`.
     inserted_script_errors: Vec<LumenError>,
+    /// Sheets of inserted `<link rel="stylesheet">` elements (see `vm::inserted_stylesheets`).
+    inserted_stylesheets: inserted_stylesheets::InsertedStylesheets,
     function_properties: IdMap<ObjectProperties>,
     function_getters: IdMap<HashMap<String, (usize, bool, bool)>>,
     /// Static setters of functions (`static set x(v)`, `Object.defineProperty(F, k, { set })`).
@@ -1041,6 +1045,7 @@ mod coroutines;
 mod image_events;
 mod import_map;
 mod inserted_scripts;
+mod inserted_stylesheets;
 pub(crate) mod interfaces;
 mod intl;
 mod intl_text;

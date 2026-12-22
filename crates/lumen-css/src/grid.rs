@@ -16,6 +16,8 @@ pub enum GridTrackSize {
         px: f32,
         percent: f32,
     },
+    /// `min()`, `max()` or `clamp()` that depends on the size of the grid.
+    Bounded(crate::bounded::BoundedLength),
     Fr(f32),
 }
 

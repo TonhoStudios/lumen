@@ -5,8 +5,7 @@
 //! and nested flex containers.
 
 use lumen_css::{
-    AlignItems, ComputedStyle, Dimension, Edges, FlexDirection, FlexWrap, JustifyContent,
-    PseudoElement,
+    AlignItems, ComputedStyle, Dimension, Edges, FlexWrap, JustifyContent, PseudoElement,
 };
 use lumen_dom::{NodeId, NodeKind};
 
@@ -97,6 +96,17 @@ impl FlexItem {
         }
     }
 
+    /// Swaps the left and right margins (`horizontal`) or the top and bottom ones.
+    fn swap_margins(&mut self, horizontal: bool) {
+        if horizontal {
+            std::mem::swap(&mut self.ml, &mut self.mr);
+            std::mem::swap(&mut self.ml_auto, &mut self.mr_auto);
+        } else {
+            std::mem::swap(&mut self.mt, &mut self.mb);
+            std::mem::swap(&mut self.mt_auto, &mut self.mb_auto);
+        }
+    }
+
     fn main_margin_sum(&self, is_row: bool) -> f32 {
         let (a, b, _, _) = self.main_margins(is_row);
         a + b
@@ -172,7 +182,7 @@ pub(crate) fn measure_flex_intrinsic_widths(
 
     let (sources, _) = collect_flex_sources(ctx, node_id, budget);
     let (_, col_gap) = effective_gaps(style);
-    let is_row = style.flex_direction == FlexDirection::Row;
+    let is_row = style.flex_direction.is_row();
 
     let mut min_w = 0.0_f32;
     let mut max_w = 0.0_f32;
@@ -203,7 +213,7 @@ pub(crate) fn measure_flex_intrinsic_widths(
         };
         if is_row {
             max_w += item_intr.max_content;
-            if style.flex_wrap == FlexWrap::Wrap {
+            if style.flex_wrap.wraps() {
                 min_w = min_w.max(item_intr.min_content);
             } else {
                 min_w += item_intr.min_content;
@@ -482,7 +492,7 @@ fn solve_flex_layout(
     containing_h: Option<f32>,
     budget: &mut BudgetTracker,
 ) -> FlexSolution {
-    let is_row = style.flex_direction == FlexDirection::Row;
+    let is_row = style.flex_direction.is_row();
     let (row_gap, col_gap) = effective_gaps(style);
     let main_gap = if is_row { col_gap } else { row_gap };
     let cross_gap = if is_row { row_gap } else { col_gap };
@@ -543,7 +553,7 @@ fn solve_flex_layout(
     }
 
     // Wrap limit along main axis.
-    let wrap_limit = if style.flex_wrap == FlexWrap::Wrap {
+    let wrap_limit = if style.flex_wrap.wraps() {
         if is_row {
             Some(content_w)
         } else {
@@ -605,7 +615,7 @@ fn solve_flex_layout(
     if let Some(c_cross) = container_cross_size {
         if style.flex_wrap == FlexWrap::NoWrap && lines.len() == 1 {
             lines[0].cross_size = c_cross;
-        } else if style.flex_wrap == FlexWrap::Wrap && !lines.is_empty() {
+        } else if style.flex_wrap.wraps() && !lines.is_empty() {
             let gaps_cross = cross_gap * (lines.len().saturating_sub(1) as f32);
             let sum_lines: f32 = lines.iter().map(|l| l.cross_size).sum();
             if c_cross > sum_lines + gaps_cross {
@@ -657,6 +667,27 @@ fn solve_flex_layout(
     };
 
     // Pass 1D: justify-content, align-items, auto margins -> exact FlexPlacements.
+    // A reversed axis (`row-reverse`, `column-reverse`, `wrap-reverse` across lines) is laid out
+    // from its start with the start and end margins swapped, then mirrored in the container.
+    let main_reversed = style.flex_direction.is_reversed();
+    let cross_reversed = style.flex_wrap == FlexWrap::WrapReverse;
+    let swap_h = (main_reversed && is_row) || (cross_reversed && !is_row);
+    let swap_v = (main_reversed && !is_row) || (cross_reversed && is_row);
+    if swap_h || swap_v {
+        for item in &mut items {
+            if swap_h {
+                item.swap_margins(true);
+            }
+            if swap_v {
+                item.swap_margins(false);
+            }
+        }
+    }
+    let (main_extent, cross_extent) = if is_row {
+        (content_w, resolved_content_h)
+    } else {
+        (resolved_content_h, content_w)
+    };
     let mut placements = Vec::with_capacity(items.len());
     let mut cross_cursor = line_space.0;
     let container_main_for_justify = if is_row {
@@ -787,8 +818,21 @@ fn solve_flex_layout(
                 item.mr = m_cross_end;
             }
 
-            let border_main = main_cursor + m_main_start;
-            let border_cross = cross_cursor + cross_offset + m_cross_start;
+            let mut border_main = main_cursor + m_main_start;
+            let mut border_cross = cross_cursor + cross_offset + m_cross_start;
+            if main_reversed {
+                border_main = main_extent - border_main - item.resolved_main;
+            }
+            if cross_reversed {
+                border_cross = cross_extent - border_cross - final_cross;
+            }
+            let (mut mt, mut mr, mut mb, mut ml) = (item.mt, item.mr, item.mb, item.ml);
+            if swap_h {
+                std::mem::swap(&mut ml, &mut mr);
+            }
+            if swap_v {
+                std::mem::swap(&mut mt, &mut mb);
+            }
 
             let (border_x, border_y, border_w, border_h) = if is_row {
                 (
@@ -812,7 +856,7 @@ fn solve_flex_layout(
                 border_y,
                 border_w,
                 border_h,
-                margins: (item.mt, item.mr, item.mb, item.ml),
+                margins: (mt, mr, mb, ml),
             });
 
             main_cursor += item.resolved_outer_main(is_row);

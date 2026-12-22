@@ -65,8 +65,18 @@ impl Size {
             Self::Fr(share) => return GridTrackSize::Fr(share),
             Self::Length(length) => length,
         };
-        if let CssLength::Percent(percent) = length {
-            return GridTrackSize::Percent(percent);
+        match length {
+            CssLength::Percent(percent) => return GridTrackSize::Percent(percent),
+            CssLength::Bounded(_) => {
+                return match length.resolve_dimension(font_size, root_font_size) {
+                    Some(crate::types::Dimension::Px(px)) => GridTrackSize::Px(px),
+                    Some(crate::types::Dimension::Bounded(bounds)) => {
+                        GridTrackSize::Bounded(bounds)
+                    }
+                    _ => GridTrackSize::Auto,
+                };
+            }
+            _ => {}
         }
         match length.resolve_parts(font_size, root_font_size) {
             None => GridTrackSize::Auto,
@@ -277,16 +287,29 @@ fn parts(text: &str) -> Option<Vec<Part<'_>>> {
                 token = rest;
                 continue;
             }
+            // A track ends at a `[` or right after a function closes: minified sheets write
+            // `minmax(0,1fr)max(340px,30%)`.
             let mut depth = 0usize;
-            let end = token.find(|c| {
+            let mut end = token.len();
+            for (index, c) in token.char_indices() {
                 match c {
                     '(' => depth += 1,
+                    ')' if depth == 1 => {
+                        end = index + 1;
+                        break;
+                    }
                     ')' => depth = depth.saturating_sub(1),
+                    '[' if depth == 0 => {
+                        end = index;
+                        break;
+                    }
                     _ => {}
                 }
-                c == '[' && depth == 0
-            });
-            let (track, rest) = token.split_at(end.unwrap_or(token.len()));
+            }
+            if end == 0 {
+                return None;
+            }
+            let (track, rest) = token.split_at(end);
             result.push(Part::Track(track));
             token = rest;
         }
@@ -407,6 +430,31 @@ mod tests {
 
     fn sizes(text: &str) -> Vec<GridTrack> {
         resolve_sizes(&parsed(text).unwrap(), 16.0, 16.0)
+    }
+
+    #[test]
+    fn minified_lists_split_after_each_function() {
+        let track = |least, most| GridTrack { least, most };
+        let tracks = sizes("minmax(0,1fr)max(340px,calc(33.33% - (24px/2)))[end]100px");
+        assert_eq!(tracks.len(), 3);
+        assert_eq!(
+            tracks[0],
+            track(GridTrackSize::Px(0.0), GridTrackSize::Fr(1.0))
+        );
+        let GridTrackSize::Bounded(bounds) = tracks[1].most else {
+            panic!("max() of a percentage is kept: {:?}", tracks[1]);
+        };
+        assert!((bounds.resolve(1216.0) - 393.3).abs() < 0.1);
+        assert!((bounds.resolve(600.0) - 340.0).abs() < 0.01);
+        assert_eq!(
+            tracks[2],
+            track(GridTrackSize::Px(100.0), GridTrackSize::Px(100.0))
+        );
+        assert_eq!(
+            sizes("max(10px,2em)"),
+            [track(GridTrackSize::Px(32.0), GridTrackSize::Px(32.0))]
+        );
+        assert!(parsed("minmax(0,1fr)(").is_none());
     }
 
     #[test]

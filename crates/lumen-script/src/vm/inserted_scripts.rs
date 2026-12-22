@@ -12,6 +12,7 @@ use lumen_dom::{Document, NodeId};
 use lumen_error::{record, report_error, ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, LimitKind};
 
+use super::inserted_stylesheets::LinkOutcome;
 use super::{
     construct_event, decode_fetch_data_url, ScriptContext, ScriptFetchKind, ScriptFetchRequest,
     ScriptValue,
@@ -89,7 +90,11 @@ impl ScriptContext {
             .tag_name(node)
             .is_some_and(|name| name.eq_ignore_ascii_case("link"))
         {
-            self.fire_script_event(doc, node, "load");
+            let kind = match self.load_inserted_link(doc, node) {
+                LinkOutcome::Other | LinkOutcome::Loaded => "load",
+                LinkOutcome::Failed => "error",
+            };
+            self.fire_script_event(doc, node, kind);
             return;
         }
         // `script.type = ...` may be stored as a property instead of the attribute.
@@ -285,7 +290,7 @@ impl ScriptContext {
 
     /// Logs an error of an inserted script, saying which one; while the document loads it is
     /// also handed to the host with the document's other warnings.
-    fn note_inserted_error(&mut self, err: LumenError) {
+    pub(super) fn note_inserted_error(&mut self, err: LumenError) {
         report_error(&err);
         if !self.readiness.started {
             self.inserted_script_errors.push(err);
