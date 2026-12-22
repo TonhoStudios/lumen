@@ -45,9 +45,21 @@ impl ScriptContext {
                 "getComputedStyle expects an element node",
             ));
         }
-        let properties = self
-            .computed_styles
-            .for_element(doc, *node, self.viewport_size())?;
+        // The second argument names a pseudo-element; anything else asks for the element.
+        let pseudo = match args.get(1) {
+            Some(ScriptValue::String(name)) => {
+                let bare = name.strip_prefix("::").or_else(|| name.strip_prefix(':'));
+                match bare.map(str::to_ascii_lowercase).as_deref() {
+                    Some("before") => Some(lumen_css::PseudoElement::Before),
+                    Some("after") => Some(lumen_css::PseudoElement::After),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let properties =
+            self.computed_styles
+                .for_element(doc, *node, pseudo, self.viewport_size())?;
         let bytes = properties.iter().fold(24usize, |size, (key, value)| {
             size.saturating_add(key.len())
                 .saturating_add(estimate_value_bytes(value))

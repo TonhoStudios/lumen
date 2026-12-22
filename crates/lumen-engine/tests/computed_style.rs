@@ -192,3 +192,51 @@ fn relative_colors_resolve_through_custom_properties() {
         "rgba(200, 100, 50, 0.5)|rgb(255, 255, 255)"
     );
 }
+
+#[test]
+fn pseudo_elements_have_their_own_computed_style() {
+    let _logs = ScopedThreadLogDir::new_temp("computed_style_pseudo");
+    let mut page = session(
+        r#"<html><head><style>
+          #badge { color: rgb(1, 2, 3); font-size: 10px }
+          #badge::before { content: "say \"hi\""; color: rgb(200, 0, 0); display: block }
+          #badge:after { content: none }
+          #plain::after { width: 7px }
+        </style></head><body>
+          <span id="badge">x</span><span id="plain">y</span>
+        </body></html>"#,
+    );
+    let read = |page: &mut NavigatorSession, id: &str, pseudo: &str, property: &str| {
+        eval(
+            page,
+            &format!("getComputedStyle(document.getElementById('{id}'), {pseudo}).{property}"),
+        )
+    };
+    assert_eq!(
+        read(&mut page, "badge", "'::before'", "content"),
+        r#""say \"hi\"""#
+    );
+    assert_eq!(
+        read(&mut page, "badge", "':before'", "color"),
+        "rgb(200, 0, 0)"
+    );
+    assert_eq!(read(&mut page, "badge", "'::BEFORE'", "display"), "block");
+    // Inherited from the element.
+    assert_eq!(read(&mut page, "badge", "'::before'", "fontSize"), "10px");
+    assert_eq!(read(&mut page, "badge", "'::after'", "content"), "none");
+    assert_eq!(
+        read(&mut page, "badge", "'::after'", "color"),
+        "rgb(1, 2, 3)"
+    );
+    assert_eq!(read(&mut page, "plain", "'::after'", "content"), "none");
+    // The element itself, and names that are not a pseudo-element.
+    assert_eq!(read(&mut page, "badge", "null", "content"), "normal");
+    assert_eq!(
+        read(&mut page, "badge", "'before'", "color"),
+        "rgb(1, 2, 3)"
+    );
+    assert_eq!(
+        read(&mut page, "badge", "':::before'", "color"),
+        "rgb(1, 2, 3)"
+    );
+}

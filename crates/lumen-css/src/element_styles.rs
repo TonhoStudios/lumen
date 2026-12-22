@@ -7,7 +7,7 @@ use lumen_error::LumenError;
 use lumen_limits::ResourceLimits;
 
 use crate::cascade::{ElementCascade, LineHeightSpec};
-use crate::selectors::{DomView, InteractionState};
+use crate::selectors::{DomView, InteractionState, PseudoElement};
 use crate::types::{ComputedStyle, MediaContext, Stylesheet};
 
 /// The styles of some elements of a document. The style of an element depends on the rules that
@@ -92,6 +92,30 @@ impl ElementStyles {
             self.computed.insert(id, entry);
         }
         Ok(self.computed.get(&node).map(|(style, _)| style))
+    }
+
+    /// The style of the `::before` or `::after` pseudo-element of `node`, or `None` when `node`
+    /// is not an element of the page. Its `content` is `None` when it generates no box.
+    pub fn pseudo_style(
+        &mut self,
+        doc: &Document,
+        stylesheets: &[Stylesheet],
+        node: NodeId,
+        pseudo: PseudoElement,
+        limits: &ResourceLimits,
+    ) -> Result<Option<ComputedStyle>, LumenError> {
+        let Some(element_style) = self.style(doc, stylesheets, node, limits)?.cloned() else {
+            return Ok(None);
+        };
+        Ok(Some(self.cascade.compute_pseudo(
+            doc,
+            node,
+            pseudo,
+            stylesheets,
+            &self.state,
+            limits,
+            &element_style,
+        )))
     }
 }
 

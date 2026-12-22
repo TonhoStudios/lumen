@@ -41,3 +41,4 @@
 - Strings have the legacy HTML methods of ECMAScript Annex B (`anchor`, `big`, `blink`, `bold`, `fixed`, `fontcolor`, `fontsize`, `italics`, `link`, `small`, `strike`, `sub`, `sup`). Polyfill libraries that check them, as on Microsoft's home page, no longer stop with `SCRIPT_TYPE_ERROR`.
 - A sandboxed content process that ends while starting, for instance stopped at its memory limit, is reported at once with its reason instead of after the 5-second connection timeout.
 - A custom property set to `unset` keeps the value it inherits, as the CSS specification requires, instead of losing it.
+- `getComputedStyle(element, "::before")` and `"::after"` give the style of that pseudo-element instead of the element's own, and every computed style has `content` (`normal` on elements, `none` or the generated text as a CSS string on pseudo-elements). Before, `content` was `undefined`.

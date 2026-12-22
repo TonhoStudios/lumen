@@ -41,3 +41,4 @@
 - `new Proxy()` aceita elementos do DOM como alvo.
 - Um processo de conteúdo isolado que termina durante a inicialização, por exemplo parado no limite de memória, é relatado na hora com o motivo em vez de depois do tempo limite de conexão de 5 segundos.
 - Uma propriedade personalizada definida como `unset` mantém o valor herdado, como a especificação de CSS exige, em vez de perdê-lo.
+- `getComputedStyle(elemento, "::before")` e `"::after"` dão o estilo desse pseudo-elemento em vez do estilo do próprio elemento, e todo estilo calculado tem `content` (`normal` em elementos, `none` ou o texto gerado como string CSS em pseudo-elementos). Antes, `content` era `undefined`.

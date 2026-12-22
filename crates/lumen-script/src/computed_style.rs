@@ -4,8 +4,9 @@ use std::collections::HashMap;
 
 use lumen_css::{
     parse_stylesheet_with_media, BoxSizing, ColorRgba, ComputedStyle, Dimension, Display,
-    ElementStyles, Float, MediaContext, OutlineStyle, Overflow, OverflowWrap, Position, Stylesheet,
-    TextAlign, TextTransform, VerticalAlign, Visibility, WhiteSpace, WordBreak,
+    ElementStyles, Float, MediaContext, OutlineStyle, Overflow, OverflowWrap, Position,
+    PseudoElement, Stylesheet, TextAlign, TextTransform, VerticalAlign, Visibility, WhiteSpace,
+    WordBreak,
 };
 use lumen_dom::{Document, NodeId, StylesheetSource};
 use lumen_error::LumenError;
@@ -87,6 +88,7 @@ impl ComputedStyles {
         &mut self,
         doc: &Document,
         node: NodeId,
+        pseudo: Option<PseudoElement>,
         viewport: (u32, u32),
     ) -> Result<Vec<(String, ScriptValue)>, LumenError> {
         if self.stale || self.cached.is_none() {
@@ -120,25 +122,37 @@ impl ComputedStyles {
             None => None,
         };
         let detached;
-        let style = match self
-            .cached
-            .get_or_insert_with(|| {
-                let mut styles = ElementStyles::new(
-                    &self.sheets,
-                    MediaContext::new(viewport.0, viewport.1),
-                    doc.limits(),
-                );
-                styles.set_containers(&self.containers);
-                styles
-            })
-            .style(doc, &self.sheets, node, doc.limits())?
-        {
+        let generated;
+        let styles = self.cached.get_or_insert_with(|| {
+            let mut styles = ElementStyles::new(
+                &self.sheets,
+                MediaContext::new(viewport.0, viewport.1),
+                doc.limits(),
+            );
+            styles.set_containers(&self.containers);
+            styles
+        });
+        let found = match pseudo {
+            Some(pseudo) => {
+                generated = styles.pseudo_style(doc, &self.sheets, node, pseudo, doc.limits())?;
+                generated.as_ref()
+            }
+            None => styles.style(doc, &self.sheets, node, doc.limits())?,
+        };
+        let style = match found {
             Some(style) => style,
             // An element outside the page has the initial values.
             None => {
                 detached = ComputedStyle::default();
                 &detached
             }
+        };
+        // `content` computes to `normal` on elements; a pseudo-element without content has
+        // `none`.
+        let content = match (&style.content, pseudo) {
+            (Some(text), Some(_)) => css_string(text),
+            (_, Some(_)) => "none".to_owned(),
+            (_, None) => "normal".to_owned(),
         };
         let display = match style.display {
             Display::Block if style.list_item => "list-item",
@@ -460,6 +474,7 @@ impl ComputedStyles {
             ),
             ("overflow-wrap", wrap.to_owned()),
             ("word-wrap", wrap.to_owned()),
+            ("content", content),
             (
                 "word-break",
                 match style.word_break {
@@ -502,6 +517,24 @@ impl ComputedStyles {
         );
         Ok(properties)
     }
+}
+
+/// `text` as a CSS string, the way `getComputedStyle` serializes generated content.
+fn css_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len().saturating_add(2));
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '\n' => out.push_str("\\a "),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
 }
 
 pub(crate) fn read_property(
