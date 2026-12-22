@@ -704,8 +704,16 @@ impl ScriptContext {
     /// inherits, unless shadowed.
     pub(super) fn enumerable_keys(&self, object: &ScriptValue) -> Vec<String> {
         let mut keys = self.own_enumerable_keys(object);
+        // The next object of the prototype chain: an `Object.create` link, or the prototype
+        // object of the constructor the object comes from (`M.prototype.bind = ...`).
         let link = |value: &ScriptValue| match value {
-            ScriptValue::ObjectRef(id) => self.object_prototypes.get(id).cloned(),
+            ScriptValue::ObjectRef(id) if self.object_prototypes.contains_key(id) => {
+                self.object_prototypes.get(id).cloned()
+            }
+            ScriptValue::ObjectRef(_) | ScriptValue::Object(_) => self
+                .object_class(value)
+                .filter(|&class| class != self.host_fns.object)
+                .map(|class| self.fn_prototype_value(class)),
             _ => None,
         };
         let mut next = link(object);

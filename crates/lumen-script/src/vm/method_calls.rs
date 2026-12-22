@@ -151,6 +151,32 @@ impl ScriptContext {
             return Ok((result, None));
         }
 
+        // `(5).constructor(x)`, `"".constructor(x)`: the constructor of a primitive's class.
+        if method == "constructor"
+            && matches!(
+                receiver,
+                ScriptValue::String(_)
+                    | ScriptValue::Number(_)
+                    | ScriptValue::Bool(_)
+                    | ScriptValue::BigInt(_)
+            )
+        {
+            if let ScriptValue::Function(fn_id) =
+                self.get_member_value(doc, &receiver, "constructor")?
+            {
+                let result = self.call_user_fn_with_this(
+                    doc,
+                    fn_id,
+                    args,
+                    Some(receiver),
+                    fuel,
+                    call_depth,
+                    event_state,
+                )?;
+                return Ok((result, None));
+            }
+        }
+
         // ShadyDOM aliases the browser's original method as `__shady_native_<name>` before it
         // patches the DOM; without that patching the alias is the unmodified native method.
         if let Some(native_name) = method.strip_prefix("__shady_native_") {

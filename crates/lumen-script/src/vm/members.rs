@@ -300,6 +300,9 @@ impl ScriptContext {
                     "constructor" if matches!(obj, ScriptValue::BigInt(_)) => {
                         self.lookup_var("BigInt").unwrap_or(ScriptValue::Undefined)
                     }
+                    "constructor" if matches!(obj, ScriptValue::Bool(_)) => {
+                        ScriptValue::Function(self.boolean_class)
+                    }
                     _ => self
                         .primitive_prototype_method(obj, prop)
                         .unwrap_or(ScriptValue::Undefined),
@@ -358,6 +361,8 @@ impl ScriptContext {
                     Ok(ScriptValue::String(format!("@@{prop}").into()))
                 }
                 "prototype" => Ok(make_fn_prototype_object(*fn_id)),
+                "name" => Ok(ScriptValue::String("Symbol".into())),
+                "length" => Ok(ScriptValue::Number(0.0)),
                 _ => Ok(ScriptValue::Undefined),
             },
             ScriptValue::Function(fn_id) => match prop {

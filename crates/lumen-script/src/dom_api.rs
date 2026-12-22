@@ -1019,7 +1019,12 @@ pub(crate) fn get_element_property(
         "disabled" => Ok(ScriptValue::Bool(
             doc.get_attribute(node_id, "disabled").is_some(),
         )),
-        "parentElement" | "parentNode" => Ok(doc
+        // A fragment or shadow root is a parent node but never a parent element.
+        "parentElement" => Ok(doc
+            .parent_element(node_id)
+            .filter(|&parent| !ctx.is_fragment(parent) && !doc.is_shadow_root(parent))
+            .map_or(ScriptValue::Null, ScriptValue::Element)),
+        "parentNode" => Ok(doc
             .parent_element(node_id)
             .map_or(ScriptValue::Null, ScriptValue::Element)),
         "children" => Ok(ScriptValue::Array(ctx.live_list(

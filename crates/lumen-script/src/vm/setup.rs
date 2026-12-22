@@ -791,6 +791,31 @@ impl ScriptContext {
             Some(ScriptValue::Function(id)) => *id,
             _ => host_fns.object,
         };
+        // Constructors registered straight into the globals answer `name` with their global
+        // name (`new URL(...).constructor.name === "URL"`).
+        for name in [
+            "Proxy",
+            "URL",
+            "URLSearchParams",
+            "MutationObserver",
+            "CustomEvent",
+            "AbortController",
+            "Image",
+            "XMLHttpRequest",
+            "Headers",
+            "Request",
+            "FormData",
+            "PerformanceObserver",
+            "MessageChannel",
+            "TextEncoder",
+            "TextDecoder",
+            "BigInt",
+            "Boolean",
+        ] {
+            if let Some(ScriptValue::Function(id)) = globals.get(name) {
+                host_fn_names.entry(*id).or_insert(name);
+            }
+        }
         let tag_classes = HOST_CLASSES
             .iter()
             .filter_map(|&(tag, name)| match globals.get(name) {

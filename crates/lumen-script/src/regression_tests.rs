@@ -1785,3 +1785,98 @@ fn saved_native_methods_survive_their_replacement() {
         .unwrap();
     assert_eq!(value, text("true,true,true,replaced"));
 }
+
+#[test]
+fn for_in_visits_the_enumerable_members_of_the_prototype_chain() {
+    let _logs = lumen_error::ScopedThreadLogDir::new_temp("for_in_prototypes");
+    let limits = ResourceLimits::strict_for_tests();
+    let mut ctx = ScriptContext::new(limits);
+    let mut doc = Document::new(limits);
+    // Mousetrap copies the prototype methods of an instance onto its constructor this way.
+    let value = ctx
+        .eval_script(
+            &mut doc,
+            r#"
+        function M(t) { if (!(this instanceof M)) return new M(t); this.t = t; }
+        M.prototype.bind = function (k) { return "bound " + k; };
+        M.prototype.unbind = function (k) { return "unbound " + k; };
+        M.prototype._private = 1;
+        var instance = M(1), keys = [];
+        for (var key in instance) {
+            keys.push(key);
+            if (key.charAt(0) !== "_") {
+                M[key] = (function (name) {
+                    return function () { return instance[name].apply(instance, arguments); };
+                })(key);
+            }
+        }
+        class Base { method() {} }
+        Base.prototype.shared = 1;
+        class Sub extends Base { constructor() { super(); this.own = 1; } }
+        var classKeys = [];
+        for (var k in new Sub()) classKeys.push(k);
+        function P() {}
+        P.prototype = { a: 1 };
+        var p = new P(); p.a = 2; p.b = 3;
+        var shadowed = [];
+        for (var s in p) shadowed.push(s);
+        [keys.join(), M.unbind("x"), classKeys.join(), shadowed.join(), Object.keys(instance).join()].join(" | ");
+    "#,
+        )
+        .unwrap();
+    assert_eq!(
+        value,
+        text("t,bind,unbind,_private | unbound x | own,shared | a,b | t")
+    );
+}
+
+#[test]
+fn every_value_knows_its_constructor_and_its_name() {
+    let _logs = lumen_error::ScopedThreadLogDir::new_temp("constructor_names");
+    let limits = ResourceLimits::strict_for_tests();
+    let mut ctx = ScriptContext::new(limits);
+    let mut doc = Document::new(limits);
+    // CNN's player walks configuration values with `value.constructor.name`.
+    let value = ctx
+        .eval_script(
+            &mut doc,
+            r#"
+        var names = ["s", 5, true, Symbol("q"), 10n, new URL("http://a/"),
+                     new URLSearchParams(""), new TextEncoder()]
+            .map(function (v) { return v.constructor.name; });
+        names.concat([(true).constructor(0), (5).constructor("3") + 1, Symbol.length]).join();
+    "#,
+        )
+        .unwrap();
+    assert_eq!(
+        value,
+        text("String,Number,Boolean,Symbol,BigInt,URL,URLSearchParams,TextEncoder,false,4,0")
+    );
+}
+
+#[test]
+fn parent_element_is_null_below_fragments_and_shadow_roots() {
+    let _logs = lumen_error::ScopedThreadLogDir::new_temp("parent_element_fragments");
+    let limits = ResourceLimits::strict_for_tests();
+    let mut ctx = ScriptContext::new(limits);
+    let mut doc = Document::new(limits);
+    // The NYT video player walks `parentElement` up to read each `tagName`.
+    let value = ctx
+        .eval_script(
+            &mut doc,
+            r#"
+        var host = document.createElement("div");
+        var root = host.attachShadow({ mode: "open" });
+        var a = document.createElement("p"); root.appendChild(a);
+        var f = document.createDocumentFragment();
+        var b = document.createElement("i"); f.appendChild(b);
+        var t = document.createElement("template"); t.innerHTML = "<b></b>";
+        var c = t.content.firstChild;
+        var d = document.createElement("span"); host.appendChild(d);
+        [a.parentElement, b.parentElement, c.parentElement,
+         a.parentNode === root, b.parentNode === f, d.parentElement === host].map(String).join();
+    "#,
+        )
+        .unwrap();
+    assert_eq!(value, text("null,null,null,true,true,true"));
+}
