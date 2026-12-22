@@ -343,6 +343,13 @@ impl ResourceLimits {
             max_ipc_frame_bytes: 80 * 1024 * 1024,
             // Icon and CJK fonts are split into dozens of `unicode-range` faces per family.
             max_web_fonts: 512,
+            // Web fonts may use all the glyphs and points OpenType can address (Google's has
+            // 17,370 glyphs; one of x.com's glyphs has 2,307 points, and emoji faces draw
+            // glyphs of hundreds of contours), as system fonts may. Glyphs are checked and
+            // decoded one at a time, when text first uses them.
+            max_font_glyphs: usize::from(u16::MAX),
+            max_glyph_points: usize::from(u16::MAX),
+            max_glyph_contours: 4_096,
             max_keyframes_rules: 512,
             max_css_rules: 65_536,
             // Design systems put a thousand or more custom properties in one `:root` rule.
@@ -1053,6 +1060,8 @@ mod tests {
         assert!(browsing.max_subresources_per_document >= browsing.max_external_scripts);
         assert!(browsing.max_redirects >= 20);
         assert!(browsing.max_web_fonts > 65);
+        assert!(browsing.max_font_glyphs >= 17_370 && browsing.max_glyph_points >= 2_307);
+        assert!(browsing.max_glyph_contours >= 753);
         assert!(browsing.max_script_bytes > 18_626_863);
         assert!(browsing.max_declarations_per_rule > 1_025);
         for (name, raised, base) in [

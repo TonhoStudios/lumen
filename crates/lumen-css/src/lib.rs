@@ -6,6 +6,7 @@ mod bounded;
 pub mod cascade;
 mod color;
 mod container;
+mod css_string;
 mod custom_properties;
 mod element_styles;
 mod grid;

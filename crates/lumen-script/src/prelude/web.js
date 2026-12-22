@@ -881,6 +881,10 @@
 
   // ---- performance, navigator, screen and window -----------------------------------------
   interfaces("Performance PerformanceEntry PerformanceMark PerformanceMeasure PerformanceNavigationTiming PerformanceResourceTiming PerformanceNavigation CryptoKey SubtleCrypto MessagePort Animation CSSAnimation CSSTransition AnimationEffect IntersectionObserverEntry ResizeObserverEntry MutationRecord MediaError MediaSource MediaStream MediaRecorder RTCPeerConnection ServiceWorker ServiceWorkerContainer ServiceWorkerRegistration SpeechSynthesisUtterance ImageBitmap OffscreenCanvas TimeRanges TextMetrics CustomElementRegistry NamedNodeMap WebGLRenderingContext WebGL2RenderingContext CanvasRenderingContext2D CanvasGradient CanvasPattern Geolocation Clipboard ClipboardItem Permissions PermissionStatus Plugin PluginArray MimeType MimeTypeArray External BarProp VisualViewport ScreenOrientation TrustedHTML TrustedScript TrustedScriptURL NavigatorUAData Scheduler TaskController PushManager PaymentRequest Credential PublicKeyCredential ReadableStreamDefaultReader ReadableStreamDefaultController WritableStreamDefaultWriter AudioContext webkitAudioContext");
+  // Lumen records and decodes no media: no type is supported.
+  var noMediaType = { isTypeSupported(type) { return false; } };
+  missing(MediaRecorder, noMediaType);
+  missing(MediaSource, noMediaType);
   missing(performance, {
     navigation: { type: 0, redirectCount: 0 },
     clearResourceTimings() {}, setResourceTimingBufferSize() {},

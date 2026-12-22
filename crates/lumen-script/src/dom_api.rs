@@ -1958,10 +1958,9 @@ pub(crate) fn call_element_method(
                 .unwrap_or_default();
             Ok(ScriptValue::Bool(ctx.node_has_own_property(node_id, &key)))
         }
-        _ => Err(record(
-            ErrorTier::Medium,
-            Subsystem::Script,
+        _ => Err(ctx.guarded_record(
             "SCRIPT_TYPE_ERROR",
+            "SCRIPT_TYPE_IN_TRY",
             format!(
                 "unknown element method '{method}' called on {} {}",
                 doc.tag_name(node_id).map_or_else(
@@ -4036,10 +4035,10 @@ pub(crate) fn parse_json_value(
     // Syntax errors are recorded here, with the script code that called `JSON.parse`.
     parsed.map_err(|err| {
         if err.code == "JSON_SYNTAX_ERROR" {
-            record(
-                err.tier,
-                err.subsystem,
-                err.code,
+            // Pages test whether a string is JSON by parsing it inside `try`.
+            ctx.guarded_record(
+                "JSON_SYNTAX_ERROR",
+                "JSON_SYNTAX_IN_TRY",
                 format!("{} {}", err.message, ctx.describe_origin()),
             )
         } else {

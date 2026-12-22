@@ -100,7 +100,7 @@ O Lumen é estruturado como um motor de renderização web modular e seguro por 
 
 Antes de aplicar uma folha de estilo, o motor avalia o atributo `media` de cada `style` e `link` de estilos conforme a área de visualização atual. Folhas inativas permanecem disponíveis para um redimensionamento posterior. O mesmo avaliador de consultas de mídia atende a `getComputedStyle()` e às regras CSS. Mais de 32 níveis de parênteses fazem a consulta falhar com `CSS_MEDIA_DEPTH`.
 
-O módulo `web_fonts.rs` verifica as fontes EOT e SVG incompatíveis após registrar as fontes disponíveis. Uma alternativa precisa carregar com sucesso e ter a mesma família, faixa de pesos, estilo e intervalos Unicode. Caso contrário, o motor registra `FONT_UNSUPPORTED_FORMAT` sem a URL de origem.
+O módulo `web_fonts.rs` verifica as fontes EOT e SVG incompatíveis após registrar as fontes disponíveis. Uma alternativa precisa carregar com sucesso e ter a mesma família, faixa de pesos, estilo e intervalos Unicode. Caso contrário, o motor registra `FONT_UNSUPPORTED_FORMAT` (baixa, já que os navegadores atuais também não usam esses formatos) sem a URL de origem.
 
 Blocos comuns aninhados compartilham as posições dos elementos flutuantes dentro de um contexto de formatação de bloco. Cada linha usa o espaço horizontal entre os elementos flutuantes ativos na sua altura. Se eles ocuparem toda a largura, a linha desce até a próxima borda inferior. Cada verificação conta para o limite de passos de layout.
 

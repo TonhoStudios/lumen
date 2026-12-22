@@ -100,7 +100,7 @@ Lumen is structured as a layered, memory-safe web rendering engine written in Ru
 
 The engine evaluates the `media` attribute of each `style` and stylesheet `link` against the current viewport before applying the sheet. Inactive sheets stay available for a later resize. The same media query evaluator serves `getComputedStyle()` and CSS rules. More than 32 nested parentheses cause the query to fail with `CSS_MEDIA_DEPTH`.
 
-`web_fonts.rs` checks unsupported EOT and SVG sources after registering available fonts. An alternative must load successfully and match the family, weight range, style and Unicode ranges. Otherwise the engine reports `FONT_UNSUPPORTED_FORMAT` without the source URL.
+`web_fonts.rs` checks unsupported EOT and SVG sources after registering available fonts. An alternative must load successfully and match the family, weight range, style and Unicode ranges. Otherwise the engine reports `FONT_UNSUPPORTED_FORMAT` (low, as current browsers cannot use these formats either) without the source URL.
 
 Ordinary nested blocks share float positions within a block formatting context. Each line uses the horizontal space between active floats at its height. If they occupy the whole width, the line moves down to the next float edge. Each inspection counts against the layout step budget.
 

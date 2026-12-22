@@ -846,12 +846,7 @@ impl ScriptContext {
                     }
                     // Only classes that extend `Iterator` make one.
                     HostBuiltin::Object if fn_id == self.host_fns.iterator => {
-                        Err(EvalAbort::Lumen(record(
-                            ErrorTier::Medium,
-                            Subsystem::Script,
-                            "SCRIPT_TYPE_ERROR",
-                            format!("Iterator cannot be called {}", self.describe_origin()),
-                        )))
+                        Err(self.method_type_error("Iterator cannot be called".to_owned()))
                     }
                     HostBuiltin::Object => match args.first() {
                         Some(v @ (ScriptValue::Object(_) | ScriptValue::ObjectRef(_))) => {

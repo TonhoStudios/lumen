@@ -467,16 +467,16 @@ impl ScriptContext {
                 self.charge_array_bytes(&items)?;
                 ScriptValue::Array(JsArray::from(items))
             }
-            _ => {
-                return Err(EvalAbort::Lumen(record(
-                    ErrorTier::Medium,
-                    Subsystem::Script,
-                    "SCRIPT_TYPE_ERROR",
-                    format!(
-                        "Array method '{name}' cannot use this receiver {}",
-                        self.describe_origin()
-                    ),
-                )));
+            None | Some(ScriptValue::Undefined | ScriptValue::Null) => {
+                return Err(self
+                    .method_type_error(format!("Array method '{name}' cannot use this receiver")));
+            }
+            // Array methods are generic: any other value is an array-like object with the
+            // items its `length` reaches (an element has none; `Array.prototype.slice.call(
+            // document.documentElement)` is how polyfills test for this).
+            Some(ref other) => {
+                let items = self.array_like_items(doc, other, fuel, call_depth)?;
+                ScriptValue::Array(JsArray::from(items))
             }
         };
         // The native method itself (`Array.prototype.push.call(a)`, a bound `a.push`): never

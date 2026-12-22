@@ -27,6 +27,8 @@
 - `TypeError`s that a page catches itself (reading a property of `undefined` or `null`, destructuring it, setting a property on it or calling something that is not a function) are recorded as low-severity diagnostics (`SCRIPT_TYPE_IN_TRY`) instead of medium-severity errors. React 19 throws such errors on purpose while it builds component stacks, which filled GitHub's and The New York Times' logs with false errors. Uncaught, they are still medium-severity errors.
 - A `new Proxy()` of a value that cannot have one, which validation libraries try inside `try`/`catch`, is recorded as a low-severity diagnostic instead of a medium-severity error. Error messages for proxies and for destructuring `undefined` or `null` now say where in the script they happened.
 - A page that asks for the dark color scheme (`color-scheme: dark`) gets dark defaults, as in browsers: white text, a dark page background where no element paints one, and dark buttons, fields and links. Text in the default color turns white inside a dark part of a light page. Before, `color-scheme` changed only `light-dark()` and system colors the page wrote itself.
+- Web fonts with more than 16,384 glyphs, or glyphs with more than 2,048 points or 128 contours, load while browsing, up to the limits system fonts have. Google's main font (17,370 glyphs), Google's color emoji font and one of x.com's fonts were rejected and their text fell back to another font.
+- Feature tests that fail in browsers too, when a page catches them, are low-severity diagnostics instead of medium-severity errors: `JSON.parse` of a string that is not JSON (`JSON_SYNTAX_IN_TRY`), `new Iterator()` and Internet Explorer's `addBehavior` (`SCRIPT_TYPE_IN_TRY`). `@font-face` rules that offer only EOT or SVG fonts, kept for old browsers, are low-severity as well. Apple's home page went from 42 such medium-severity entries to none.
 
 ## Fixes
 
@@ -42,3 +44,7 @@
 - A sandboxed content process that ends while starting, for instance stopped at its memory limit, is reported at once with its reason instead of after the 5-second connection timeout.
 - A custom property set to `unset` keeps the value it inherits, as the CSS specification requires, instead of losing it.
 - `getComputedStyle(element, "::before")` and `"::after"` give the style of that pseudo-element instead of the element's own, and every computed style has `content` (`normal` on elements, `none` or the generated text as a CSS string on pseudo-elements). Before, `content` was `undefined`.
+- `new Function()` and `Function.apply()` convert their arguments with their own `toString`, so template compilers that build the code in objects (Handlebars, on Apple's home page) get working functions instead of a syntax error.
+- Array methods accept any receiver but `undefined` and `null`, as the language requires: `Array.prototype.slice.call(element)` gives an empty array instead of throwing, so pages no longer replace the native `slice` with a slower polyfill.
+- CSS escapes inside `url()` stand for the characters they encode, as in `url('data:image/svg+xml;utf8,\00003csvg ...')`. Google's check-mark icons, drawn through such a mask, were rejected as images of an unknown format.
+- `MediaRecorder.isTypeSupported` and `MediaSource.isTypeSupported` exist and answer `false`; Google's voice search called the missing method while it loaded.

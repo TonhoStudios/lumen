@@ -288,11 +288,9 @@ impl ScriptContext {
             }
             "flatMap" => {
                 let Some(&ScriptValue::Function(fn_id)) = args.first() else {
-                    return Err(EvalAbort::Lumen(record(
-                        ErrorTier::Medium,
-                        Subsystem::Script,
-                        "SCRIPT_TYPE_ERROR",
-                        "Array.prototype.flatMap expects a function",
+                    return Err(self.method_type_error(format!(
+                        "Array.prototype.flatMap expects a function (got {})",
+                        args.first().map_or("undefined", ScriptValue::type_of)
                     )));
                 };
                 let this_arg = args.get(1).cloned();
@@ -329,11 +327,9 @@ impl ScriptContext {
             }
             "map" | "filter" | "some" | "every" | "find" | "findIndex" | "forEach" => {
                 let Some(&ScriptValue::Function(fn_id)) = args.first() else {
-                    return Err(EvalAbort::Lumen(record(
-                        ErrorTier::Medium,
-                        Subsystem::Script,
-                        "SCRIPT_TYPE_ERROR",
-                        format!("Array.prototype.{method} expects a function"),
+                    return Err(self.method_type_error(format!(
+                        "Array.prototype.{method} expects a function (got {})",
+                        args.first().map_or("undefined", ScriptValue::type_of)
                     )));
                 };
                 let this_arg = args.get(1).cloned();
@@ -428,11 +424,9 @@ impl ScriptContext {
             }
             "findLast" | "findLastIndex" => {
                 let Some(&ScriptValue::Function(fn_id)) = args.first() else {
-                    return Err(EvalAbort::Lumen(record(
-                        ErrorTier::Medium,
-                        Subsystem::Script,
-                        "SCRIPT_TYPE_ERROR",
-                        format!("Array.prototype.{method} expects a function"),
+                    return Err(self.method_type_error(format!(
+                        "Array.prototype.{method} expects a function (got {})",
+                        args.first().map_or("undefined", ScriptValue::type_of)
                     )));
                 };
                 let this_arg = args.get(1).cloned();

@@ -200,6 +200,17 @@ impl ScriptContext {
         protected_code: &'static str,
         message: String,
     ) -> EvalAbort {
+        EvalAbort::Lumen(self.guarded_record(code, protected_code, message))
+    }
+
+    /// Records a script error as `code` (medium), or as `protected_code` (low) when a `catch`
+    /// around the running code will receive it; the error returned keeps `code`.
+    pub(crate) fn guarded_record(
+        &self,
+        code: &'static str,
+        protected_code: &'static str,
+        message: String,
+    ) -> LumenError {
         if self.inside_try_catch {
             let _ = record(
                 ErrorTier::Low,
@@ -207,14 +218,9 @@ impl ScriptContext {
                 protected_code,
                 format!("{message} (inside try with catch)"),
             );
-            return EvalAbort::Lumen(LumenError::new(
-                ErrorTier::Medium,
-                Subsystem::Script,
-                code,
-                message,
-            ));
+            return LumenError::new(ErrorTier::Medium, Subsystem::Script, code, message);
         }
-        EvalAbort::Lumen(record(ErrorTier::Medium, Subsystem::Script, code, message))
+        record(ErrorTier::Medium, Subsystem::Script, code, message)
     }
 
     pub(super) fn method_type_error(&self, message: String) -> EvalAbort {

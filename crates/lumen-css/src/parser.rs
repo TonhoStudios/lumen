@@ -2459,9 +2459,21 @@ pub(crate) fn extract_first_css_url(input: &str) -> Option<String> {
             if let Some(rest) = after_url.strip_prefix('(') {
                 let open_offset = input.len() - rest.len() - 1;
                 if let Some(close_idx) = find_matching_paren(input, open_offset) {
-                    let inner = strip_css_quotes(input[open_offset + 1..close_idx].trim()).trim();
-                    if !inner.is_empty() {
-                        return Some(inner.to_string());
+                    let raw = input[open_offset + 1..close_idx].trim();
+                    // Escapes stand for the characters they encode, in strings
+                    // (`'data:image/svg+xml,\00003csvg'`) and unquoted URLs alike.
+                    let url = if !raw.contains('\\') {
+                        strip_css_quotes(raw).trim().to_owned()
+                    } else if raw.starts_with(['"', '\'']) {
+                        crate::css_string::decode_strings(raw)
+                            .unwrap_or_else(|| strip_css_quotes(raw).to_owned())
+                            .trim()
+                            .to_owned()
+                    } else {
+                        crate::css_string::decode_unquoted(raw)
+                    };
+                    if !url.is_empty() {
+                        return Some(url);
                     }
                 }
             }
@@ -2986,6 +2998,29 @@ mod tests {
     use super::*;
     use lumen_error::ScopedThreadLogDir;
     use std::fs;
+
+    #[test]
+    fn urls_decode_css_escapes() {
+        assert_eq!(
+            extract_first_css_url(
+                r#"url('data:image/svg+xml;utf8,\00003csvg viewBox="0 0 1 1">\00003c/svg>')"#
+            )
+            .as_deref(),
+            Some(r#"data:image/svg+xml;utf8,<svg viewBox="0 0 1 1"></svg>"#)
+        );
+        assert_eq!(
+            extract_first_css_url(r"url(icon\(2\).png)").as_deref(),
+            Some("icon(2).png")
+        );
+        assert_eq!(
+            extract_first_css_url(r#"url("a\"b.png")"#).as_deref(),
+            Some(r#"a"b.png"#)
+        );
+        assert_eq!(
+            extract_first_css_url("url( 'plain.png' )").as_deref(),
+            Some("plain.png")
+        );
+    }
 
     #[test]
     fn font_faces_may_embed_fonts_longer_than_a_url() {

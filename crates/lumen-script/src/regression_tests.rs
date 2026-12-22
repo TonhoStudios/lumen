@@ -1593,3 +1593,111 @@ fn array_methods_change_the_array_like_objects_they_are_called_on() {
         r.join(',');");
     assert_eq!(value, text("2ab,2xzfalse,2:01,b1false,321"));
 }
+
+/// Feature tests that browsers also fail inside `try` (parsing a string to see whether it is
+/// JSON, `new Iterator()`, Internet Explorer's `addBehavior`) are the page's own diagnostics.
+#[test]
+fn caught_feature_tests_are_low_severity() {
+    let logs = lumen_error::ScopedThreadLogDir::new_temp("caught_feature_tests");
+    let limits = ResourceLimits::strict_for_tests();
+    let mut ctx = ScriptContext::new(limits);
+    let mut doc = Document::new(limits);
+    let caught = ctx
+        .eval_script(
+            &mut doc,
+            r#"
+        var kinds = [];
+        try { JSON.parse("key: value"); } catch (e) { kinds.push(e.name); }
+        try { new Iterator({}); } catch (e) { kinds.push(e.name); }
+        try { document.createElement("b").addBehavior("default homePage"); }
+        catch (e) { kinds.push(e.name); }
+        kinds.join();
+    "#,
+        )
+        .unwrap();
+    assert_eq!(caught, text("SyntaxError,TypeError,TypeError"));
+    let low = std::fs::read_to_string(logs.path().join("low.jsonl")).unwrap();
+    assert_eq!(low.matches("JSON_SYNTAX_IN_TRY").count(), 1, "{low}");
+    assert_eq!(low.matches("SCRIPT_TYPE_IN_TRY").count(), 2, "{low}");
+    let medium = std::fs::read_to_string(logs.path().join("medium.jsonl")).unwrap_or_default();
+    assert!(!medium.contains("JSON_SYNTAX_ERROR"), "{medium}");
+    assert!(!medium.contains("SCRIPT_TYPE_ERROR"), "{medium}");
+
+    // Uncaught, a JSON syntax error stays a medium-severity error.
+    let err = ctx.eval_script(&mut doc, "JSON.parse('{');").unwrap_err();
+    assert_eq!(err.code, "JSON_SYNTAX_ERROR");
+    let medium = std::fs::read_to_string(logs.path().join("medium.jsonl")).unwrap();
+    assert!(medium.contains("JSON_SYNTAX_ERROR"));
+}
+
+#[test]
+fn array_methods_take_any_receiver_but_undefined_and_null() {
+    let _logs = lumen_error::ScopedThreadLogDir::new_temp("array_method_receivers");
+    let limits = ResourceLimits::strict_for_tests();
+    let mut ctx = ScriptContext::new(limits);
+    let mut doc = Document::new(limits);
+    let value = ctx
+        .eval_script(
+            &mut doc,
+            r#"
+        var slice = Array.prototype.slice;
+        var out = [
+            slice.call(document.createElement("p")).length,
+            slice.call(5).length,
+            slice.call(true).length,
+            slice.call(function (a, b) {}).length,
+            slice.call("ab").join("-"),
+        ];
+        try { slice.call(null); out.push("no error"); } catch (e) { out.push(e.name); }
+        try { slice.call(undefined); out.push("no error"); } catch (e) { out.push(e.name); }
+        out.join();
+    "#,
+        )
+        .unwrap();
+    // A function's `length` is its parameter count, so it has that many (missing) items.
+    assert_eq!(value, text("0,0,0,2,a-b,TypeError,TypeError"));
+}
+
+/// Template compilers build the source with objects whose own `toString` gives the code.
+#[test]
+fn the_function_constructor_converts_its_arguments_to_strings() {
+    let _logs = lumen_error::ScopedThreadLogDir::new_temp("function_constructor_tostring");
+    let limits = ResourceLimits::strict_for_tests();
+    let mut ctx = ScriptContext::new(limits);
+    let mut doc = Document::new(limits);
+    let value = ctx
+        .eval_script(
+            &mut doc,
+            r#"
+        function Code(text) { this.text = text; }
+        Code.prototype.toString = function () { return this.text; };
+        var order = [];
+        var param = { toString: function () { order.push("param"); return "a"; } };
+        var body = { toString: function () { order.push("body"); return "return a * 2;"; } };
+        var double = Function.apply(null, [param, body]);
+        var add = new Function("x", "y", new Code("return x + y;"));
+        [double(21), add(1, 2), order.join("<")].join();
+    "#,
+        )
+        .unwrap();
+    assert_eq!(value, text("42,3,param<body"));
+}
+
+#[test]
+fn media_interfaces_say_no_type_is_supported() {
+    let _logs = lumen_error::ScopedThreadLogDir::new_temp("media_type_support");
+    let limits = ResourceLimits::strict_for_tests();
+    let mut ctx = ScriptContext::new(limits);
+    let mut doc = Document::new(limits);
+    let value = ctx
+        .eval_script(
+            &mut doc,
+            r#"
+        var recorded = ["audio/ogg", "audio/webm"].filter(MediaRecorder.isTypeSupported)[0]
+            || "audio/wav";
+        [recorded, MediaSource.isTypeSupported('video/mp4; codecs="avc1.42E01E"')].join();
+    "#,
+        )
+        .unwrap();
+    assert_eq!(value, text("audio/wav,false"));
+}

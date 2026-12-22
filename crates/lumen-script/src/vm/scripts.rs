@@ -11,15 +11,14 @@ impl ScriptContext {
         fuel: &mut BudgetCounter,
         depth: usize,
     ) -> Result<ScriptValue, EvalAbort> {
-        let (body, params) = match args.split_last() {
-            Some((body, params)) => (body.to_js_string(), params),
-            None => (String::new(), &[][..]),
-        };
-        let params: Vec<String> = params.iter().map(ScriptValue::to_js_string).collect();
-        let source = format!(
-            "(function anonymous({}\n) {{\n{body}\n}})",
-            params.join(",")
-        );
+        // Every argument goes through `ToString`, in order: template compilers pass code
+        // builders whose own `toString` gives the source.
+        let mut texts = Vec::with_capacity(args.len());
+        for arg in args {
+            texts.push(self.to_text(doc, arg.clone(), fuel, depth, None)?);
+        }
+        let body = texts.pop().unwrap_or_default();
+        let source = format!("(function anonymous({}\n) {{\n{body}\n}})", texts.join(","));
         self.run_in_global_scope(doc, &source, "Function constructor", fuel, depth)
     }
 

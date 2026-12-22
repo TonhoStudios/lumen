@@ -355,7 +355,10 @@ impl ScriptContext {
                 .map(|value| value.array_item_value().clone())
                 .collect(),
             ScriptValue::Binary(value) => value.values(),
-            ScriptValue::Object(_) | ScriptValue::ObjectRef(_) => {
+            ScriptValue::Object(_)
+            | ScriptValue::ObjectRef(_)
+            | ScriptValue::Element(_)
+            | ScriptValue::Function(_) => {
                 let length = self
                     .read_script_property(
                         doc,

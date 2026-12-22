@@ -207,7 +207,9 @@ pub(crate) fn build_font_registry(
     let mut reported = HashSet::new();
     for (face, format) in unsupported {
         if !available.contains(&face_key(face)) && reported.insert(&face.src_url) {
-            warnings.push(record(ErrorTier::Medium, Subsystem::Font, "FONT_UNSUPPORTED_FORMAT",
+            // Browsers other than old Internet Explorer and Safari cannot use these formats
+            // either: pages keep such faces for them, so this is a minor diagnostic.
+            warnings.push(record(ErrorTier::Low, Subsystem::Font, "FONT_UNSUPPORTED_FORMAT",
                 format!("{format} font has no registered alternative with matching family, weight, style and Unicode range")));
         }
     }
@@ -290,6 +292,7 @@ mod tests {
             let warnings = check(different, Font::builtin_test_font_bytes());
             assert_eq!(warnings.len(), 1);
             assert_eq!(warnings[0].code, "FONT_UNSUPPORTED_FORMAT");
+            assert_eq!(warnings[0].tier, ErrorTier::Low);
         }
         let warnings = check("", vec![0; 5]);
         assert!(warnings
