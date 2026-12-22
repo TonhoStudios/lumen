@@ -134,6 +134,22 @@ impl CustomProperties {
         })))
     }
 
+    /// Whether both made the same changes over the same shared set, as an element whose style
+    /// is computed again makes over the set of a parent that kept its own.
+    fn same_changes_over_same_set(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => {
+                let same_parent = match (&a.parent, &b.parent) {
+                    (Some(p), Some(q)) => Arc::ptr_eq(p, q),
+                    (None, None) => true,
+                    _ => false,
+                };
+                same_parent && a.len == b.len && a.own == b.own
+            }
+            _ => false,
+        }
+    }
+
     /// Whether both are the same shared set, which makes them equal without comparing.
     fn same_set(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
@@ -146,7 +162,9 @@ impl CustomProperties {
 
 impl PartialEq for CustomProperties {
     fn eq(&self, other: &Self) -> bool {
-        self.same_set(other) || (self.len() == other.len() && self.to_map() == other.to_map())
+        self.same_set(other)
+            || self.same_changes_over_same_set(other)
+            || (self.len() == other.len() && self.to_map() == other.to_map())
     }
 }
 
@@ -316,6 +334,24 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, a.with_changes(changes(&[("--a", Some("2"))])));
         assert_eq!(a.with_changes(HashMap::new()), a);
+    }
+
+    #[test]
+    fn the_same_changes_over_one_set_compare_equal_and_others_do_not() {
+        let parent = CustomProperties::default()
+            .with_changes(changes(&[("--a", Some("1")), ("--b", Some("2"))]));
+        let one = parent.with_changes(changes(&[("--b", Some("3"))]));
+        let again = parent.with_changes(changes(&[("--b", Some("3"))]));
+        assert!(!one.same_set(&again));
+        assert!(one.same_changes_over_same_set(&again));
+        assert_eq!(one, again);
+        let other = parent.with_changes(changes(&[("--b", Some("4"))]));
+        assert!(!one.same_changes_over_same_set(&other));
+        assert_ne!(one, other);
+        // Equal values over different sets still compare by value.
+        let flat = CustomProperties::from_map(one.to_map());
+        assert!(!one.same_changes_over_same_set(&flat));
+        assert_eq!(one, flat);
     }
 
     #[test]

@@ -267,12 +267,12 @@ pub struct DisplayList {
     /// offset the list was laid out for, rounded. A compositor compares it between frames
     /// to reuse the pixels of content that only scrolled.
     pub page_origin: (i32, i32),
-    /// The index of the first item of the content fixed to the viewport, when it is drawn
-    /// after all the content that scrolls with the page. Items from it on stay in place while
-    /// the page scrolls under them, so a compositor keeps the pixels of the page without them
-    /// and draws them on top each frame. Items after it may still scroll; they are drawn on
-    /// top as well. `None` when the list has no such point.
-    pub fixed_start: Option<u32>,
+    /// The items drawn where they are in the viewport rather than on the page (fixed boxes
+    /// and sticky boxes stuck to the viewport), as `(start, end)` index ranges, in order and
+    /// apart. They stay in place while the page scrolls under them, so a compositor may keep
+    /// the pixels of the page without them and draw them on top each frame, where nothing
+    /// drawn after them covers them.
+    pub fixed_ranges: Vec<(u32, u32)>,
     pub items: Vec<DisplayItem>,
     pub glyphs: Vec<PositionedGlyph>,
 }
@@ -286,7 +286,7 @@ impl DisplayList {
             height,
             background,
             page_origin: (0, 0),
-            fixed_start: None,
+            fixed_ranges: Vec::new(),
             items: Vec::new(),
             glyphs: Vec::new(),
         }

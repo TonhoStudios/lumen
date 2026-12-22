@@ -5,7 +5,9 @@
 //! needs of the layout ([`RetainedLayout`]); while nothing the layout was computed from
 //! changes, [`scroll_page`] draws the next frames from it.
 
+use lumen_css::{ComputedStyle, Display};
 use lumen_display::{Color, DisplayList};
+use lumen_dom::NodeId;
 use lumen_error::LumenError;
 
 use crate::block::build_root_layout;
@@ -69,8 +71,15 @@ pub fn layout_page(
 
     // The document or its styles may have changed since the last layout.
     cache.forget_drawings();
-    let display_list =
-        emit_display_list(inputs, &tree, viewport, scroll, canvas_background, cache)?;
+    let display_list = emit_display_list(
+        inputs,
+        &tree,
+        viewport,
+        scroll,
+        canvas_background,
+        &sticky.stuck_to_viewport(),
+        cache,
+    )?;
 
     let (content_width, content_height) = compute_tree_content_extents(&tree);
     let paint_order = compute_paint_order(&tree);
@@ -143,10 +152,69 @@ pub fn scroll_page(
         viewport,
         scroll,
         retained.canvas_background,
+        &retained.sticky.stuck_to_viewport(),
         cache,
     );
     layout_tree.boxes = tree.boxes;
     layout_tree.css_clips = tree.css_clips;
     retained.internal = tree.internal;
     display_list
+}
+
+/// Gives the boxes of `nodes` the opacity their style in `styles` has now, for a frame whose
+/// styles changed only there and only in `opacity` (a fade), so that it draws the kept layout
+/// instead of laying the page out again. Opacity changes no size or position; it only decides
+/// what makes a stacking context, so the order of the boxes for hit testing is computed again.
+///
+/// Returns `false`, changing nothing, when a node lays out in a line (`display: inline`): its
+/// opacity is part of the line's drawing then, which only a new layout makes.
+pub fn restyle_opacity(
+    layout_tree: &mut LayoutTree,
+    retained: &mut RetainedLayout,
+    styles: &[ComputedStyle],
+    nodes: &[NodeId],
+) -> bool {
+    let style_of = |node: NodeId| styles.get(node.0 as usize);
+    if nodes
+        .iter()
+        .any(|&node| style_of(node).is_none_or(|style| style.display == Display::Inline))
+    {
+        return false;
+    }
+    if layout_tree.boxes.len() != retained.internal.len() {
+        return false;
+    }
+    let mut changed = false;
+    for (layout_box, data) in layout_tree.boxes.iter().zip(retained.internal.iter_mut()) {
+        let Some(node) = layout_box.node_id.filter(|node| nodes.contains(node)) else {
+            continue;
+        };
+        let Some(style) = style_of(node) else {
+            continue;
+        };
+        // As the box was given its opacity when it was laid out.
+        let opacity = if style.opacity.is_finite() {
+            style.opacity.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        if data.paint.opacity != opacity {
+            data.paint.opacity = opacity;
+            changed = true;
+        }
+    }
+    if changed {
+        let tree = InternalTree {
+            boxes: std::mem::take(&mut layout_tree.boxes),
+            internal: std::mem::take(&mut retained.internal),
+            css_clips: std::mem::take(&mut layout_tree.css_clips),
+            root: layout_tree.root,
+            sticky: Vec::new(),
+        };
+        layout_tree.paint_order = compute_paint_order(&tree);
+        layout_tree.boxes = tree.boxes;
+        layout_tree.css_clips = tree.css_clips;
+        retained.internal = tree.internal;
+    }
+    true
 }

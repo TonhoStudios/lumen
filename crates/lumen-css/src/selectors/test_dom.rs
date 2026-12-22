@@ -257,4 +257,12 @@ impl DomView for MockDom {
             _ => None,
         }
     }
+
+    fn for_each_attr_name(&self, id: usize, visit: &mut dyn FnMut(&str)) {
+        if let Some(MockKind::Element { attributes, .. }) = self.nodes.get(id).map(|n| &n.kind) {
+            for (name, _) in attributes {
+                visit(name);
+            }
+        }
+    }
 }

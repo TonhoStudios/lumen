@@ -96,6 +96,10 @@ struct PaintCtx<'a> {
     tile_bytes: usize,
     tile_limit_logged: bool,
     cache: &'a mut PaintCache,
+    /// Sticky boxes stuck to the viewport, sorted.
+    stuck: &'a [usize],
+    /// Whether the box being painted is inside one drawn where it is in the viewport.
+    in_fixed_range: bool,
 }
 
 /// Computes back-to-front box paint order across the entire [`InternalTree`]
@@ -355,6 +359,7 @@ pub(crate) fn emit_display_list(
     (viewport_width, viewport_height): (u32, u32),
     scroll: ViewportScroll,
     canvas_bg: Color,
+    stuck: &[usize],
     cache: &mut PaintCache,
 ) -> Result<DisplayList, LumenError> {
     let PageInputs {
@@ -391,6 +396,8 @@ pub(crate) fn emit_display_list(
         tile_bytes: 0,
         tile_limit_logged: false,
         cache,
+        stuck,
+        in_fixed_range: false,
     };
     let scroll_x = sanitize_finite(scroll.scroll_x);
     let scroll_y = sanitize_finite(scroll.scroll_y);
@@ -425,6 +432,62 @@ fn translate_rect(rect: Rect, scroll_x: f32, scroll_y: f32) -> Rect {
         rect.width,
         rect.height,
     )
+}
+
+/// Starts decoding ahead the images that the box `box_idx` and its descendants draw near the
+/// viewport, for a box that is not painted this frame because it lies outside the viewport.
+fn prefetch_images(ctx: &PaintCtx<'_>, box_idx: usize, scroll: (f32, f32)) {
+    let tree = ctx.tree;
+    let mut stack = vec![(box_idx, scroll)];
+    // Bounded by the tree: each box is visited once.
+    while let Some((idx, (sx, sy))) = stack.pop() {
+        let (Some(lbox), Some(internal)) = (tree.boxes.get(idx), tree.internal.get(idx)) else {
+            continue;
+        };
+        let paint = &internal.paint;
+        let (sx, sy) = if paint.fixed_to_viewport {
+            (0.0, 0.0)
+        } else {
+            (sx, sy)
+        };
+        let geom = &lbox.geometry;
+        let near =
+            |rect: Rect| rect_near_viewport(translate_rect(rect, sx, sy), ctx.vp_w, ctx.vp_h);
+        if let Some(image) = paint.image_src.as_deref().and_then(|s| ctx.images.get(s)) {
+            if image.width > 0 && image.height > 0 {
+                let (draw, _) = compute_object_fit_rect(
+                    geom.content_rect,
+                    image.width,
+                    image.height,
+                    paint.object_fit,
+                );
+                if near(draw) {
+                    image.prefetch(
+                        draw.width.max(0.0).ceil().min(u32::MAX as f32) as u32,
+                        draw.height.max(0.0).ceil().min(u32::MAX as f32) as u32,
+                    );
+                }
+            }
+        }
+        if let Some(image) = paint
+            .background_url
+            .as_deref()
+            .and_then(|s| ctx.images.get(s))
+        {
+            if near(geom.border_rect) {
+                image.prefetch(image.width, image.height);
+            }
+        }
+        let child_scroll = (sx + paint.scroll_offset.0, sy + paint.scroll_offset.1);
+        stack.extend(lbox.children.iter().map(|&child| (child, child_scroll)));
+    }
+}
+
+/// Whether `rect`, in viewport coordinates, lies within one viewport of the viewport: content
+/// a short scroll brings into view, whose images are decoded ahead.
+fn rect_near_viewport(rect: Rect, vp_w: f32, vp_h: f32) -> bool {
+    let near = Rect::new(rect.x + vp_w, rect.y + vp_h, rect.width, rect.height);
+    rect_intersects_viewport(near, vp_w * 3.0, vp_h * 3.0)
 }
 
 #[inline]
@@ -479,6 +542,9 @@ fn paint_box_chrome_and_clip(
         && !outline_stroke(paint, border_rect)
             .is_some_and(|(rect, _, _)| rect_intersects_viewport(rect, ctx.vp_w, ctx.vp_h))
     {
+        if rect_near_viewport(border_rect, ctx.vp_w, ctx.vp_h) {
+            prefetch_images(ctx, box_idx, (eff_scroll_x, eff_scroll_y));
+        }
         return Ok(None);
     }
 
@@ -555,6 +621,17 @@ fn paint_box_chrome_and_clip(
             if let Some(src) = &paint.background_url {
                 tiles::emit(ctx, src, paint, fragment, eff_scroll, false, list)?;
             }
+        } else if rect_near_viewport(border_rect, ctx.vp_w, ctx.vp_h) {
+            // Background layers sample the image at its natural size.
+            if let Some(image) = paint
+                .background_url
+                .as_deref()
+                .and_then(|s| ctx.images.get(s))
+            {
+                image.prefetch(image.width, image.height);
+            }
+        }
+        if box_in_viewport {
             if let Some(ref grad) = paint.background_gradient {
                 emit_linear_gradient_item(ctx, grad, border_rect, paint.border_radii, list)?;
             }
@@ -859,8 +936,9 @@ fn paint_box_leave(
     Ok(())
 }
 
-/// Paints a box and its descendants. The first fixed box in paint order that draws
-/// anything marks where the list's fixed content starts ([`DisplayList::fixed_start`]).
+/// Paints a box and its descendants. The items of a fixed box, or of a sticky box stuck to
+/// the viewport, that is not inside another one form one of the list's
+/// [`DisplayList::fixed_ranges`].
 #[allow(clippy::too_many_arguments)]
 fn paint_box(
     ctx: &mut PaintCtx<'_>,
@@ -873,13 +951,16 @@ fn paint_box(
     glyph_cache: &mut FrameGlyphCache,
     list: &mut DisplayList,
 ) -> Result<(), LumenError> {
-    let fixed = ctx
-        .tree
-        .internal
-        .get(box_idx)
-        .is_some_and(|d| d.paint.fixed_to_viewport);
+    let opens_range = !ctx.in_fixed_range
+        && (ctx
+            .tree
+            .internal
+            .get(box_idx)
+            .is_some_and(|d| d.paint.fixed_to_viewport)
+            || ctx.stuck.binary_search(&box_idx).is_ok());
     let start = list.items.len();
-    paint_box_and_descendants(
+    ctx.in_fixed_range |= opens_range;
+    let painted = paint_box_and_descendants(
         ctx,
         box_idx,
         scroll_x,
@@ -889,13 +970,17 @@ fn paint_box(
         empty_skip,
         glyph_cache,
         list,
-    )?;
-    if fixed && list.items.len() > start {
-        // A fixed descendant may have marked a later start already.
-        let start = u32::try_from(start).unwrap_or(u32::MAX - 1);
-        list.fixed_start = Some(list.fixed_start.map_or(start, |s| s.min(start)));
+    );
+    if opens_range {
+        ctx.in_fixed_range = false;
+        let end = list.items.len();
+        if painted.is_ok() && end > start {
+            if let (Ok(start), Ok(end)) = (u32::try_from(start), u32::try_from(end)) {
+                list.fixed_ranges.push((start, end));
+            }
+        }
     }
-    Ok(())
+    painted
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1552,11 +1637,15 @@ fn emit_layout_image_item(
     let on_screen = |rect: Rect| {
         rect_intersects_viewport(translate_rect(rect, scroll_x, scroll_y), ctx.vp_w, ctx.vp_h)
     };
-    if !on_screen(draw_rect) || (needs_clip && !on_screen(content_rect)) {
-        return Ok(());
-    }
     let need_w = draw_rect.width.max(0.0).ceil().min(u32::MAX as f32) as u32;
     let need_h = draw_rect.height.max(0.0).ceil().min(u32::MAX as f32) as u32;
+    if !on_screen(draw_rect) || (needs_clip && !on_screen(content_rect)) {
+        let shown = translate_rect(draw_rect, scroll_x, scroll_y);
+        if rect_near_viewport(shown, ctx.vp_w, ctx.vp_h) {
+            image.prefetch(need_w, need_h);
+        }
+        return Ok(());
+    }
     let Some((width, height, rgba_pixels)) = image.pixels_for(need_w, need_h) else {
         return Ok(());
     };

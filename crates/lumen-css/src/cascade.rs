@@ -26,6 +26,7 @@ use lumen_dom::{Document, NodeId};
 use lumen_error::{ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, LimitKind, LimitViolation, ResourceLimits};
 
+use crate::ancestor_filter::{AncestorFilter, AncestorFilters};
 use crate::container::{query_holds, ContainerNames, ContainerSpec, ContainerType};
 use crate::custom_properties::{CustomMemo, CustomProperties, Overlay, VarLookup};
 use crate::hints::presentational_hints;
@@ -41,10 +42,7 @@ use crate::parser::{
     ParsedBoxShadow, ParsedTextShadow, TransformOp,
 };
 use crate::rule_index::RuleIndex;
-use crate::selectors::{
-    CompoundSelector, DomView, InteractionState, PseudoClass, PseudoElement, Selector,
-    SelectorTarget,
-};
+use crate::selectors::{DomView, InteractionState, PseudoElement, Selector, SelectorTarget};
 use crate::svg_properties::{svg_property, SvgProperties};
 use crate::types::{
     AlignItems, AnimationDirection, AnimationIterationCount, AspectRatio, AutoEdges, BoxShadowSpec,
@@ -497,6 +495,82 @@ pub fn compute_styles_with_state(
     compute_styles_view_with_state(doc, stylesheets, state, limits)
 }
 
+/// [`compute_styles_with_state`] with what was prepared once for `stylesheets`.
+pub fn compute_styles_prepared(
+    doc: &Document,
+    stylesheets: &[Stylesheet],
+    prepared: &Arc<PreparedSheets>,
+    state: &InteractionState,
+    limits: &ResourceLimits,
+) -> Result<Vec<ComputedStyle>, LumenError> {
+    compute_styles_view_prepared(
+        doc,
+        stylesheets,
+        ElementCascade::with_prepared(prepared, stylesheets, limits),
+        state,
+        limits,
+    )
+}
+
+/// What the cascade of every element shares about one set of sheets: the order of their
+/// layers and an index of their rules. A page keeps it from frame to frame until its sheets
+/// change, instead of indexing every rule again for each restyle.
+#[derive(Debug)]
+pub struct PreparedSheets {
+    layers: LayerRanks,
+    /// One index for each sheet.
+    indexes: Vec<RuleIndex>,
+    sheets_have_custom_props: bool,
+    /// The number of rules and the tree of each sheet, which the sheets given with it are
+    /// checked against.
+    shape: Vec<(usize, Option<usize>)>,
+    /// The indexes of the pseudo-element rules, made when first asked for.
+    pseudo: OnceLock<PseudoIndexes>,
+}
+
+impl PreparedSheets {
+    #[must_use]
+    pub fn new(stylesheets: &[Stylesheet]) -> Self {
+        Self {
+            layers: LayerRanks::new(stylesheets),
+            indexes: stylesheets.iter().map(RuleIndex::new).collect(),
+            sheets_have_custom_props: stylesheets.iter().any(|s| {
+                s.rules
+                    .iter()
+                    .any(|r| r.declarations.iter().any(|d| d.property.starts_with("--")))
+            }),
+            shape: Self::shape_of(stylesheets),
+            pseudo: OnceLock::new(),
+        }
+    }
+
+    /// What the pseudo-element cascade reads of `stylesheets`, when this was prepared for
+    /// them.
+    fn pseudo_sheets(&self, stylesheets: &[Stylesheet]) -> Option<PseudoSheetsRef<'_>> {
+        self.fits(stylesheets).then(|| PseudoSheetsRef {
+            layers: &self.layers,
+            indexes: self.pseudo.get_or_init(|| PseudoIndexes::new(stylesheets)),
+        })
+    }
+
+    fn shape_of(stylesheets: &[Stylesheet]) -> Vec<(usize, Option<usize>)> {
+        stylesheets
+            .iter()
+            .map(|sheet| (sheet.rules.len(), sheet.scope))
+            .collect()
+    }
+
+    /// Whether this was prepared for sheets shaped like `stylesheets`.
+    fn fits(&self, stylesheets: &[Stylesheet]) -> bool {
+        self.shape.len() == stylesheets.len()
+            && self
+                .shape
+                .iter()
+                .zip(stylesheets)
+                .all(|(&(rules, scope), sheet)| rules == sheet.rules.len() && scope == sheet.scope)
+    }
+}
+
 #[allow(dead_code)]
 pub(crate) fn compute_styles_view<D: DomView>(
     dom: &D,
@@ -510,10 +584,7 @@ pub(crate) fn compute_styles_view<D: DomView>(
 /// the rules, the root font size of `rem` lengths and the limits that were already reported.
 #[derive(Debug, Clone)]
 pub(crate) struct ElementCascade {
-    layers: LayerRanks,
-    /// One index for each author sheet.
-    indexes: Vec<RuleIndex>,
-    sheets_have_custom_props: bool,
+    prepared: Arc<PreparedSheets>,
     max_span: u16,
     pub(crate) root_font_size: f32,
     grid_limit_logged: bool,
@@ -527,19 +598,34 @@ pub(crate) struct ElementCascade {
     /// style is first asked for.
     pseudo_indexes: Option<Vec<RuleIndex>>,
     pseudo_run: PseudoCascadeRun,
+    /// The ancestors of the elements of the current document state, for a quick rejection
+    /// of selectors that need ancestors an element does not have.
+    ancestors: AncestorFilters,
 }
 
 impl ElementCascade {
     pub(crate) fn new(stylesheets: &[Stylesheet], limits: &ResourceLimits) -> Self {
+        Self::from_prepared(Arc::new(PreparedSheets::new(stylesheets)), limits)
+    }
+
+    /// A cascade over what was prepared for `stylesheets`; prepared for other sheets, it is
+    /// made again.
+    pub(crate) fn with_prepared(
+        prepared: &Arc<PreparedSheets>,
+        stylesheets: &[Stylesheet],
+        limits: &ResourceLimits,
+    ) -> Self {
+        if prepared.fits(stylesheets) {
+            Self::from_prepared(Arc::clone(prepared), limits)
+        } else {
+            Self::new(stylesheets, limits)
+        }
+    }
+
+    fn from_prepared(prepared: Arc<PreparedSheets>, limits: &ResourceLimits) -> Self {
         warnings::reset();
         Self {
-            layers: LayerRanks::new(stylesheets),
-            indexes: stylesheets.iter().map(RuleIndex::new).collect(),
-            sheets_have_custom_props: stylesheets.iter().any(|s| {
-                s.rules
-                    .iter()
-                    .any(|r| r.declarations.iter().any(|d| d.property.starts_with("--")))
-            }),
+            prepared,
             max_span: limits.max_grid_tracks.clamp(1, u16::MAX as usize) as u16,
             root_font_size: 16.0,
             grid_limit_logged: false,
@@ -551,6 +637,7 @@ impl ElementCascade {
             custom_memo: CustomMemo::default(),
             pseudo_indexes: None,
             pseudo_run: PseudoCascadeRun::new(limits),
+            ancestors: AncestorFilters::default(),
         }
     }
 
@@ -573,15 +660,17 @@ impl ElementCascade {
                 .map(RuleIndex::for_pseudo_elements)
                 .collect()
         });
-        let candidates: Vec<Vec<usize>> = indexes
+        let candidates: Vec<Vec<u32>> = indexes
             .iter()
-            .map(|index| index.candidates(doc, node_id))
+            .map(|index| index.selector_candidates(doc, node_id))
             .collect();
         let element = PseudoOrigin {
             doc,
             node_id,
             trees: NodeTrees::of(doc, node_id),
+            indexes,
             candidates: &candidates,
+            ancestors: self.ancestors.of(doc, node_id),
             parent_style: element_style,
             limits,
         };
@@ -590,7 +679,7 @@ impl ElementCascade {
                 &element,
                 pe,
                 stylesheets,
-                &self.layers,
+                &self.prepared.layers,
                 state,
                 self.root_font_size,
                 true,
@@ -598,9 +687,10 @@ impl ElementCascade {
             .unwrap_or_else(|| element_style.clone())
     }
 
-    /// Forgets the root font size of the last document state.
-    pub(crate) const fn reset(&mut self) {
+    /// Forgets what holds for the last document state: its root font size and its ancestors.
+    pub(crate) fn reset(&mut self) {
         self.root_font_size = 16.0;
+        self.ancestors.clear();
     }
 
     /// The style of the element `node_id`, whose `parent` was computed before it.
@@ -627,14 +717,16 @@ impl ElementCascade {
             None => Vec::new(),
         };
         let hint_decls = presentational_hints(dom, node_id, limits)?;
+        let ancestors = self.ancestors.of(dom, node_id);
         let matched_decls = collect_all_matched_decls(
             dom,
             node_id,
             AuthorSheets {
                 stylesheets,
-                indexes: &self.indexes,
-                layers: &self.layers,
+                indexes: &self.prepared.indexes,
+                layers: &self.prepared.layers,
             },
+            &ancestors,
             state,
             &hint_decls,
             &inline_decls,
@@ -643,7 +735,7 @@ impl ElementCascade {
         // Shared between a parent and every descendant that declares no custom property of its
         // own, so a page with thousands of them does not copy the whole set onto every element.
         let inherited_custom = parent_style.custom_properties.clone();
-        let custom_properties = if self.sheets_have_custom_props
+        let custom_properties = if self.prepared.sheets_have_custom_props
             || !inherited_custom.is_empty()
             || inline_decls.iter().any(|d| d.property.starts_with("--"))
         {
@@ -695,6 +787,22 @@ pub(crate) fn compute_styles_view_with_state<D: DomView>(
     state: &InteractionState,
     limits: &ResourceLimits,
 ) -> Result<Vec<ComputedStyle>, LumenError> {
+    compute_styles_view_prepared(
+        dom,
+        stylesheets,
+        ElementCascade::new(stylesheets, limits),
+        state,
+        limits,
+    )
+}
+
+fn compute_styles_view_prepared<D: DomView>(
+    dom: &D,
+    stylesheets: &[Stylesheet],
+    mut cascade: ElementCascade,
+    state: &InteractionState,
+    limits: &ResourceLimits,
+) -> Result<Vec<ComputedStyle>, LumenError> {
     let node_count = dom.node_count();
     if let Err(v) = check_limit(
         LimitKind::DomNodes,
@@ -710,7 +818,6 @@ pub(crate) fn compute_styles_view_with_state<D: DomView>(
     let mut styles = vec![ComputedStyle::default(); node_count];
     let mut lh_specs = vec![LineHeightSpec::Normal; node_count];
     let order = build_top_down_order(dom, node_count);
-    let mut cascade = ElementCascade::new(stylesheets, limits);
 
     for node_id in order {
         let idx = D::index(node_id);
@@ -756,7 +863,39 @@ pub fn compute_pseudo_styles_with_state(
     state: &InteractionState,
     limits: &ResourceLimits,
 ) -> Result<HashMap<(NodeId, PseudoElement), ComputedStyle>, LumenError> {
-    pseudo_styles_of(doc, stylesheets, element_styles, state, limits, None)
+    let sheets = PseudoSheets::new(stylesheets);
+    pseudo_styles_of(
+        doc,
+        stylesheets,
+        &sheets.borrow(),
+        element_styles,
+        state,
+        limits,
+        None,
+    )
+}
+
+/// [`compute_pseudo_styles_with_state`] with what was prepared once for `stylesheets`.
+pub fn compute_pseudo_styles_prepared(
+    doc: &Document,
+    stylesheets: &[Stylesheet],
+    prepared: &PreparedSheets,
+    element_styles: &[ComputedStyle],
+    state: &InteractionState,
+    limits: &ResourceLimits,
+) -> Result<HashMap<(NodeId, PseudoElement), ComputedStyle>, LumenError> {
+    match prepared.pseudo_sheets(stylesheets) {
+        Some(sheets) => pseudo_styles_of(
+            doc,
+            stylesheets,
+            &sheets,
+            element_styles,
+            state,
+            limits,
+            None,
+        ),
+        None => compute_pseudo_styles_with_state(doc, stylesheets, element_styles, state, limits),
+    }
 }
 
 /// Like [`compute_pseudo_styles_with_state`], for the `::before` and `::after` of `nodes`
@@ -773,17 +912,125 @@ pub fn compute_pseudo_styles_for_nodes(
     if nodes.is_empty() {
         return Ok(HashMap::new());
     }
-    let only: std::collections::HashSet<NodeId> = nodes.iter().copied().collect();
-    pseudo_styles_of(doc, stylesheets, element_styles, state, limits, Some(&only))
+    let sheets = PseudoSheets::new(stylesheets);
+    pseudo_styles_of(
+        doc,
+        stylesheets,
+        &sheets.borrow(),
+        element_styles,
+        state,
+        limits,
+        Some(nodes),
+    )
 }
 
-fn pseudo_styles_of(
+/// [`compute_pseudo_styles_for_nodes`] with what was prepared once for `stylesheets`.
+pub fn compute_pseudo_styles_for_nodes_prepared(
     doc: &Document,
     stylesheets: &[Stylesheet],
+    prepared: &PreparedSheets,
     element_styles: &[ComputedStyle],
     state: &InteractionState,
     limits: &ResourceLimits,
-    only: Option<&std::collections::HashSet<NodeId>>,
+    nodes: &[NodeId],
+) -> Result<HashMap<(NodeId, PseudoElement), ComputedStyle>, LumenError> {
+    if nodes.is_empty() {
+        return Ok(HashMap::new());
+    }
+    match prepared.pseudo_sheets(stylesheets) {
+        Some(sheets) => pseudo_styles_of(
+            doc,
+            stylesheets,
+            &sheets,
+            element_styles,
+            state,
+            limits,
+            Some(nodes),
+        ),
+        None => {
+            compute_pseudo_styles_for_nodes(doc, stylesheets, element_styles, state, limits, nodes)
+        }
+    }
+}
+
+/// The indexes of the `::before` and `::after` rules of a set of sheets.
+#[derive(Debug)]
+struct PseudoIndexes {
+    has_pseudo_rules: bool,
+    /// The rules of each sheet for pseudo-elements.
+    indexes: Vec<RuleIndex>,
+    /// Those of them that can give a pseudo-element content.
+    content_indexes: Vec<RuleIndex>,
+}
+
+impl PseudoIndexes {
+    fn new(stylesheets: &[Stylesheet]) -> Self {
+        let has_pseudo_rules = stylesheets.iter().any(|sheet| {
+            sheet.rules.iter().any(|rule| {
+                rule.selectors
+                    .iter()
+                    .any(|sel| sel.pseudo_element.is_some())
+            })
+        });
+        if !has_pseudo_rules {
+            return Self {
+                has_pseudo_rules,
+                indexes: Vec::new(),
+                content_indexes: Vec::new(),
+            };
+        }
+        Self {
+            has_pseudo_rules,
+            indexes: stylesheets
+                .iter()
+                .map(RuleIndex::for_pseudo_elements)
+                .collect(),
+            content_indexes: stylesheets
+                .iter()
+                .map(RuleIndex::for_generated_content)
+                .collect(),
+        }
+    }
+}
+
+/// The layers and pseudo-element indexes of sheets that were not prepared.
+struct PseudoSheets {
+    layers: LayerRanks,
+    indexes: PseudoIndexes,
+}
+
+impl PseudoSheets {
+    fn new(stylesheets: &[Stylesheet]) -> Self {
+        Self {
+            layers: LayerRanks::new(stylesheets),
+            indexes: PseudoIndexes::new(stylesheets),
+        }
+    }
+
+    fn borrow(&self) -> PseudoSheetsRef<'_> {
+        PseudoSheetsRef {
+            layers: &self.layers,
+            indexes: &self.indexes,
+        }
+    }
+}
+
+/// What the pseudo-element cascade reads of a set of sheets.
+#[derive(Clone, Copy)]
+struct PseudoSheetsRef<'a> {
+    layers: &'a LayerRanks,
+    indexes: &'a PseudoIndexes,
+}
+
+/// The `::before` and `::after` styles of the elements of `doc`, or of `only` those.
+fn pseudo_styles_of(
+    doc: &Document,
+    stylesheets: &[Stylesheet],
+    prepared: &PseudoSheetsRef<'_>,
+    element_styles: &[ComputedStyle],
+    state: &InteractionState,
+    limits: &ResourceLimits,
+    only: Option<&[NodeId]>,
 ) -> Result<HashMap<(NodeId, PseudoElement), ComputedStyle>, LumenError> {
     let node_count = doc.node_count();
     if let Err(v) = check_limit(
@@ -793,42 +1040,55 @@ fn pseudo_styles_of(
     ) {
         return Err(limit_error(v));
     }
-    let has_pseudo_rules = stylesheets.iter().any(|sheet| {
-        sheet.rules.iter().any(|rule| {
-            rule.selectors
-                .iter()
-                .any(|sel| sel.pseudo_element.is_some())
-        })
-    });
+    let PseudoSheetsRef { layers, indexes } = *prepared;
+    let PseudoIndexes {
+        has_pseudo_rules,
+        indexes,
+        content_indexes,
+    } = indexes;
     if !has_pseudo_rules || node_count == 0 {
         return Ok(HashMap::new());
     }
 
-    let root_font_size = doc
-        .descendants(doc.root())
+    let is_html = |id: NodeId| {
+        doc.tag_name(id)
+            .is_some_and(|t| t.eq_ignore_ascii_case("html"))
+    };
+    // The root element is a child of the document, unless a script moved it.
+    let root_element = doc
+        .children(doc.root())
         .into_iter()
-        .find(|&id| {
-            doc.tag_name(id)
-                .is_some_and(|t| t.eq_ignore_ascii_case("html"))
-        })
+        .find(|&id| is_html(id))
+        .or_else(|| {
+            doc.descendants(doc.root())
+                .into_iter()
+                .find(|&id| is_html(id))
+        });
+    let root_font_size = root_element
         .and_then(|id| element_styles.get(id.0 as usize))
         .map_or(16.0_f32, |s| s.font_size);
 
-    let layers = LayerRanks::new(stylesheets);
-    let indexes: Vec<RuleIndex> = stylesheets
-        .iter()
-        .map(RuleIndex::for_pseudo_elements)
-        .collect();
-    let content_indexes: Vec<RuleIndex> = stylesheets
-        .iter()
-        .map(RuleIndex::for_generated_content)
-        .collect();
     let default_style = ComputedStyle::default();
     let mut run = PseudoCascadeRun::new(limits);
+    let mut ancestors = AncestorFilters::default();
     let mut out = HashMap::new();
+    // The elements of the document in tree order, or those of `only` it holds.
+    let nodes = match only {
+        Some(only) => {
+            let mut nodes: Vec<NodeId> = only
+                .iter()
+                .copied()
+                .filter(|&id| doc.is_connected(id))
+                .collect();
+            nodes.sort_unstable();
+            nodes.dedup();
+            nodes
+        }
+        None => doc.descendants(doc.root()),
+    };
 
-    for node_id in doc.descendants(doc.root()) {
-        if !doc.is_element(node_id) || only.is_some_and(|only| !only.contains(&node_id)) {
+    for node_id in nodes {
+        if !doc.is_element(node_id) {
             continue;
         }
         // Rules such as `*, ::before, ::after { box-sizing: border-box }` reach the
@@ -843,9 +1103,9 @@ fn pseudo_styles_of(
         let parent_style = element_styles
             .get(node_id.0 as usize)
             .unwrap_or(&default_style);
-        let candidates: Vec<Vec<usize>> = indexes
+        let candidates: Vec<Vec<u32>> = indexes
             .iter()
-            .map(|index| index.candidates(doc, node_id))
+            .map(|index| index.selector_candidates(doc, node_id))
             .collect();
         if candidates.iter().all(Vec::is_empty) {
             continue;
@@ -854,7 +1114,9 @@ fn pseudo_styles_of(
             doc,
             node_id,
             trees: NodeTrees::of(doc, node_id),
+            indexes,
             candidates: &candidates,
+            ancestors: ancestors.of(doc, node_id),
             parent_style,
             limits,
         };
@@ -863,7 +1125,7 @@ fn pseudo_styles_of(
                 &element,
                 pe,
                 stylesheets,
-                &layers,
+                layers,
                 state,
                 root_font_size,
                 false,
@@ -884,8 +1146,12 @@ struct PseudoOrigin<'a> {
     doc: &'a Document,
     node_id: NodeId,
     trees: NodeTrees,
-    /// The rules of each author sheet that may match the element's pseudo-elements.
-    candidates: &'a [Vec<usize>],
+    /// The pseudo-element index of each author sheet.
+    indexes: &'a [RuleIndex],
+    /// The selectors of each author sheet that may match the element's pseudo-elements.
+    candidates: &'a [Vec<u32>],
+    /// The ancestors of the element.
+    ancestors: AncestorFilter,
     /// The style of the element, which the pseudo-element inherits from.
     parent_style: &'a ComputedStyle,
     limits: &'a ResourceLimits,
@@ -936,7 +1202,9 @@ impl PseudoCascadeRun {
             doc,
             node_id,
             trees,
+            indexes,
             candidates,
+            ancestors,
             parent_style,
             limits,
         } = *element;
@@ -946,31 +1214,52 @@ impl PseudoCascadeRun {
             let Some(target) = sheet_reach(sheet, trees) else {
                 continue;
             };
-            let Some(rules) = candidates.get(index) else {
+            let (Some(selectors), Some(rule_index)) = (candidates.get(index), indexes.get(index))
+            else {
                 continue;
             };
-            for rule in rules.iter().filter_map(|&at| sheet.rules.get(at)) {
-                if let Some(query) = rule.container {
-                    if !query_holds(doc, node_id, true, sheet, query, &state.containers) {
-                        continue;
-                    }
+            // The rules that apply, each with the highest specificity of its selectors that
+            // match; the candidates of one rule come one after another.
+            let mut matched_rules: Vec<(usize, Specificity)> = Vec::new();
+            let mut current: Option<(usize, bool)> = None;
+            for &position in selectors {
+                let Some(entry) = rule_index.entry(position) else {
+                    continue;
+                };
+                if !entry.may_match_under(target, &ancestors) {
+                    continue;
                 }
-                let mut best_spec: Option<Specificity> = None;
-                for sel in &rule.selectors {
-                    if sel.pseudo_element == Some(pe)
-                        && sel.target() == target
-                        && sel.matches_element_ignoring_pseudo_view(doc, node_id, state)
-                        && (target != SelectorTarget::Part
-                            || part_host_in_sheet(sel, doc, node_id, sheet, state))
-                    {
-                        let spec = sel.specificity();
-                        best_spec = Some(match best_spec {
-                            Some(prev) if prev >= spec => prev,
-                            _ => spec,
-                        });
-                    }
+                let Some(rule) = sheet.rules.get(entry.rule) else {
+                    continue;
+                };
+                let Some(sel) = rule.selectors.get(entry.selector) else {
+                    continue;
+                };
+                if sel.pseudo_element != Some(pe) {
+                    continue;
                 }
-                let Some(specificity) = best_spec else {
+                let holds = match current {
+                    Some((at, holds)) if at == entry.rule => holds,
+                    _ => rule.container.is_none_or(|query| {
+                        query_holds(doc, node_id, true, sheet, query, &state.containers)
+                    }),
+                };
+                current = Some((entry.rule, holds));
+                if !holds
+                    || !sel.matches_element_ignoring_pseudo_view(doc, node_id, state)
+                    || (target == SelectorTarget::Part
+                        && !part_host_in_sheet(sel, doc, node_id, sheet, state))
+                {
+                    continue;
+                }
+                let spec = sel.specificity();
+                match matched_rules.last_mut() {
+                    Some((at, best)) if *at == entry.rule => *best = (*best).max(spec),
+                    _ => matched_rules.push((entry.rule, spec)),
+                }
+            }
+            for (position, specificity) in matched_rules {
+                let Some(rule) = sheet.rules.get(position) else {
                     continue;
                 };
                 for decl in &rule.declarations {
@@ -1024,48 +1313,6 @@ impl PseudoCascadeRun {
         );
         Some(computed)
     }
-}
-
-fn compound_has_dynamic_pseudo(compound: &CompoundSelector) -> bool {
-    compound
-        .pseudo_classes
-        .iter()
-        .any(pseudo_has_dynamic_pseudo)
-}
-
-fn pseudo_has_dynamic_pseudo(pseudo: &PseudoClass) -> bool {
-    matches!(
-        pseudo,
-        PseudoClass::Focus
-            | PseudoClass::FocusWithin
-            | PseudoClass::Hover
-            | PseudoClass::Active
-            | PseudoClass::Checked
-            | PseudoClass::Valid
-            | PseudoClass::Invalid
-    ) || pseudo.inner().iter().any(|sel| {
-        sel.parts
-            .iter()
-            .any(|part| compound_has_dynamic_pseudo(&part.compound))
-    })
-}
-
-pub(crate) fn selector_requires_full_cascade(sel: &Selector) -> bool {
-    let non_terminal = &sel.parts[..sel.parts.len().saturating_sub(1)];
-    if non_terminal
-        .iter()
-        .any(|part| compound_has_dynamic_pseudo(&part.compound))
-    {
-        return true;
-    }
-    sel.parts.last().is_some_and(|last| {
-        last.compound.pseudo_classes.iter().any(|p| match p {
-            // Their match depends on the state of other elements.
-            PseudoClass::FocusWithin => true,
-            PseudoClass::Has(_) | PseudoClass::Nth(_) => pseudo_has_dynamic_pseudo(p),
-            _ => p.inner().iter().any(selector_requires_full_cascade),
-        })
-    })
 }
 
 /// Incrementally recomputes styles when interactive DOM state (`:focus`, `:hover`, `:active`, `:checked`)
@@ -1168,6 +1415,7 @@ fn collect_all_matched_decls<'a, D: DomView>(
     dom: &D,
     node_id: D::Id,
     author: AuthorSheets<'a, '_>,
+    ancestors: &AncestorFilter,
     state: &InteractionState,
     hint_decls: &'a [Declaration],
     inline_decls: &'a [Declaration],
@@ -1188,6 +1436,7 @@ fn collect_all_matched_decls<'a, D: DomView>(
             index: usize::MAX,
             layers,
             target: SelectorTarget::Tree,
+            ancestors,
         },
         state,
         &mut matched,
@@ -1216,6 +1465,7 @@ fn collect_all_matched_decls<'a, D: DomView>(
                 index,
                 layers,
                 target,
+                ancestors,
             },
             state,
             &mut matched,
@@ -1909,6 +2159,8 @@ struct SheetUse<'a> {
     layers: &'a LayerRanks,
     /// The selectors that apply: the others pick elements of another tree.
     target: SelectorTarget,
+    /// The ancestors of the element, which selectors needing others cannot match.
+    ancestors: &'a AncestorFilter,
 }
 
 /// Whether `sel` of `sheet` matches the element. A `::part()` rule matches only through a
@@ -1960,27 +2212,46 @@ fn collect_stylesheet_declarations<'a, D: DomView>(
         (CascadeOrigin::AuthorNormal, CascadeOrigin::AuthorImportant)
     };
 
-    for position in index.candidates(dom, node_id) {
-        let rule = &stylesheet.rules[position];
-        if let Some(query) = rule.container {
-            if !query_holds(dom, node_id, false, stylesheet, query, &state.containers) {
-                continue;
-            }
+    // The candidate selectors of one rule come one after another: the rule applies with the
+    // highest specificity among those that match.
+    let mut matched_rules: Vec<(usize, Specificity)> = Vec::new();
+    // The rule being matched, and whether its `@container` query holds once asked.
+    let mut current: Option<(usize, Option<bool>)> = None;
+    for position in index.selector_candidates(dom, node_id) {
+        let Some(entry) = index.entry(position) else {
+            continue;
+        };
+        if !entry.may_match_under(usage.target, usage.ancestors) {
+            continue;
         }
-        let mut best_spec: Option<Specificity> = None;
-        for sel in &rule.selectors {
-            if sel.target() == usage.target
-                && matches_in_sheet(sel, dom, node_id, stylesheet, state)
-            {
-                let spec = sel.specificity();
-                best_spec = Some(match best_spec {
-                    Some(prev) if prev >= spec => prev,
-                    _ => spec,
-                });
-            }
+        let Some(rule) = stylesheet.rules.get(entry.rule) else {
+            continue;
+        };
+        let Some(sel) = rule.selectors.get(entry.selector) else {
+            continue;
+        };
+        let container = match current {
+            Some((at, container)) if at == entry.rule => container,
+            _ => None,
+        };
+        let holds = container.unwrap_or_else(|| {
+            rule.container.is_none_or(|query| {
+                query_holds(dom, node_id, false, stylesheet, query, &state.containers)
+            })
+        });
+        current = Some((entry.rule, Some(holds)));
+        if !holds || !matches_in_sheet(sel, dom, node_id, stylesheet, state) {
+            continue;
         }
+        let spec = sel.specificity();
+        match matched_rules.last_mut() {
+            Some((at, best)) if *at == entry.rule => *best = (*best).max(spec),
+            _ => matched_rules.push((entry.rule, spec)),
+        }
+    }
 
-        let Some(specificity) = best_spec else {
+    for (position, specificity) in matched_rules {
+        let Some(rule) = stylesheet.rules.get(position) else {
             continue;
         };
 

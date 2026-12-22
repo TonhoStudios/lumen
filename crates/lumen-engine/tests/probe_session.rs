@@ -80,13 +80,18 @@ fn probe_scroll() {
                     })
                     .collect();
                 let total_tiles = session.compositor_stats().total_tiles;
+                let slowest = frames
+                    .iter()
+                    .enumerate()
+                    .max_by(|a, b| a.1 .0.total_cmp(&b.1 .0))
+                    .map_or(0, |(index, _)| index);
                 let mut tiles: Vec<usize> = frames.iter().map(|f| f.1).collect();
                 tiles.sort_unstable();
                 frames.sort_by(|a, b| a.0.total_cmp(&b.0));
                 let times: Vec<f64> = frames.iter().map(|f| f.0).collect();
                 println!(
                     "SCROLL {url}: median {:.1} ms, p90 {:.1} ms, worst {:.1} ms, at y={}; \
-                     tiles painted again: median {} of {total_tiles}",
+                     tiles painted again: median {} of {total_tiles}; slowest frame: #{slowest}",
                     times[times.len() / 2],
                     times[times.len() * 9 / 10],
                     times[times.len() - 1],
@@ -202,6 +207,17 @@ fn probe_scroll_diff() {
                 if overlaps && !after.contains(key) {
                     println!("GONE {key}");
                 }
+            }
+            let list = &session.last_output().unwrap().display_list;
+            for &(start, end) in &list.fixed_ranges {
+                let depth = list.items[..start as usize]
+                    .iter()
+                    .fold(0i32, |d, item| match item {
+                        DisplayItem::PushClip { .. } | DisplayItem::PushOpacity { .. } => d + 1,
+                        DisplayItem::PopClip | DisplayItem::PopOpacity => d - 1,
+                        _ => d,
+                    });
+                println!("FIXED items {start}..{end}, clip and opacity depth there {depth}");
             }
             println!("DIFF {shown} new items shown, {} items", second.len());
         })

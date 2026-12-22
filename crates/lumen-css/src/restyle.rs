@@ -5,20 +5,27 @@
 //! The elements whose own matching may have changed are computed again. Their children follow
 //! when their style changed (they inherit from it) and, for document changes, their whole
 //! subtree does (descendant selectors may test what changed). Everything else keeps its style.
+//! A state change reaches as far as the selectors that test it: `a:hover` changes the
+//! element itself, `.card:hover .title` its subtree, `.tab:hover + .panel` its following
+//! siblings too ([`StateReach`]).
 //! The result is the one a full computation gives; the cases this cannot follow locally
-//! (`:has()`, shadow tree sheets, new container sizes, a new root font size) compute every
-//! element again.
+//! (`:has()` testing a state, shadow tree sheets, new container sizes, a new root font size)
+//! compute every element again.
 
 use lumen_dom::{Document, DomChanges, NodeId};
 use lumen_error::LumenError;
 use lumen_limits::LimitKind;
 use lumen_limits::{check_limit, ResourceLimits};
 
+use std::sync::Arc;
+
 use crate::cascade::{
-    build_top_down_order, compute_styles_with_state, inherit_text_style,
-    selector_requires_full_cascade, ElementCascade,
+    build_top_down_order, compute_styles_prepared, inherit_text_style, ElementCascade,
+    PreparedSheets,
 };
-use crate::selectors::{Combinator, DomView, InteractionState, PseudoClass, Selector};
+use crate::selectors::{
+    Combinator, CompoundSelector, DomView, InteractionState, PseudoClass, Selector,
+};
 use crate::types::{ComputedStyle, Stylesheet};
 use crate::ua::default_ua_stylesheet;
 
@@ -56,9 +63,38 @@ pub fn restyle(
     changes: &DomChanges,
     limits: &ResourceLimits,
 ) -> Result<Restyle, LumenError> {
+    let prepared = Arc::new(PreparedSheets::new(stylesheets));
+    restyle_prepared(
+        doc,
+        stylesheets,
+        &prepared,
+        prev_styles,
+        prev_state,
+        new_state,
+        changes,
+        limits,
+    )
+}
+
+/// [`restyle`] with what was prepared once for `stylesheets`.
+///
+/// # Errors
+///
+/// The limit and cascade errors of a full computation.
+#[allow(clippy::too_many_arguments)]
+pub fn restyle_prepared(
+    doc: &Document,
+    stylesheets: &[Stylesheet],
+    prepared: &Arc<PreparedSheets>,
+    prev_styles: Vec<ComputedStyle>,
+    prev_state: &InteractionState,
+    new_state: &InteractionState,
+    changes: &DomChanges,
+    limits: &ResourceLimits,
+) -> Result<Restyle, LumenError> {
     let full = || -> Result<Restyle, LumenError> {
         Ok(Restyle {
-            styles: compute_styles_with_state(doc, stylesheets, new_state, limits)?,
+            styles: compute_styles_prepared(doc, stylesheets, prepared, new_state, limits)?,
             scope: RestyleScope::All,
         })
     };
@@ -91,12 +127,25 @@ pub fn restyle(
                     .any(|rule| rule.selectors.iter().any(test))
             })
     };
+    // How far from an element whose state changed the rules may change matches, and the
+    // rules that reach its descendants or following siblings.
+    let mut triggers = Vec::new();
+    let reach = if state_changed {
+        let changed = ChangedStates::between(prev_state, new_state);
+        std::iter::once(default_ua_stylesheet())
+            .chain(stylesheets.iter())
+            .flat_map(|sheet| sheet.rules.iter().flat_map(|rule| &rule.selectors))
+            .map(|selector| state_reach_into(selector, changed, Some(&mut triggers)))
+            .fold(StateReach::OWN, StateReach::union)
+    } else {
+        StateReach::OWN
+    };
     // Shadow trees change which sheets reach an element, new container sizes and viewports can
     // change any rule, and some selectors test elements far from the one that changed.
     if stylesheets.iter().any(|sheet| sheet.scope.is_some())
         || prev_state.containers != new_state.containers
         || prev_state.viewport != new_state.viewport
-        || (state_changed && any_selector(selector_requires_full_cascade))
+        || reach.anywhere
     {
         return full();
     }
@@ -122,8 +171,63 @@ pub fn restyle(
             *flag = true;
         }
     };
-    for id in state_seeds(doc, prev_state, new_state) {
+    let seeds = state_seeds(doc, prev_state, new_state);
+    for &id in &seeds {
         mark(id);
+    }
+    if reach.ancestors {
+        for &seed in &seeds {
+            // `E:has(.x:hover)` holds for ancestors of the elements whose state changed and,
+            // through `+` and `~`, for siblings of those and of the elements themselves.
+            let chain = std::iter::once(seed)
+                .chain(std::iter::successors(DomView::parent(doc, seed), |&id| {
+                    DomView::parent(doc, id)
+                }))
+                .take(node_count);
+            for id in chain {
+                mark(id);
+                if reach.ancestor_siblings {
+                    if let Some(parent) = DomView::parent(doc, id) {
+                        for sibling in doc.children(parent) {
+                            mark(sibling);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if reach.subtree || reach.siblings {
+        // Elements whose whole subtree is marked already.
+        let mut covered = vec![false; node_count];
+        for &seed in &seeds {
+            // Only the rules whose state compound can be this element reach around it.
+            let seed_reach = triggers
+                .iter()
+                .filter(|trigger| trigger.may_start_at(doc, seed))
+                .fold(StateReach::OWN, |acc, trigger| acc.union(trigger.reach));
+            let top = if seed_reach.siblings {
+                DomView::parent(doc, seed).unwrap_or(seed)
+            } else if seed_reach.subtree {
+                seed
+            } else {
+                continue;
+            };
+            let mut above = std::iter::once(top)
+                .chain(std::iter::successors(DomView::parent(doc, top), |&id| {
+                    DomView::parent(doc, id)
+                }))
+                .take(node_count);
+            if above.any(|id| covered.get(id.0 as usize).copied().unwrap_or(false)) {
+                continue;
+            }
+            mark(top);
+            for id in DomView::descendants(doc, top) {
+                mark(id);
+            }
+            if let Some(flag) = covered.get_mut(top.0 as usize) {
+                *flag = true;
+            }
+        }
     }
     // Ancestors whose own ancestors were already marked for `:has()`.
     let mut has_marked = vec![false; node_count];
@@ -201,7 +305,7 @@ pub fn restyle(
     let mut connected = vec![false; node_count];
     let mut changed = vec![false; node_count];
     let mut computed = Vec::new();
-    let mut cascade = ElementCascade::new(stylesheets, limits);
+    let mut cascade = ElementCascade::with_prepared(prepared, stylesheets, limits);
     let html = order.iter().copied().find(|&id| {
         doc.tag_name(id)
             .is_some_and(|t| t.eq_ignore_ascii_case("html"))
@@ -232,7 +336,7 @@ pub fn restyle(
         if !doc.is_element(id) || !(dirty[idx] || parent_changed || new_node) {
             continue;
         }
-        let (style, _) = cascade.compute(
+        let (mut style, _) = cascade.compute(
             doc,
             id,
             stylesheets,
@@ -240,6 +344,11 @@ pub fn restyle(
             limits,
             parent.map(|p| (&styles[p], styles[p].line_height_spec)),
         )?;
+        // An unchanged set of custom properties stays the one shared before, so the elements
+        // that inherit it compare theirs without reading every property.
+        if !new_node && style.custom_properties == styles[idx].custom_properties {
+            style.custom_properties = styles[idx].custom_properties.clone();
+        }
         if style != styles[idx] || new_node {
             // `rem` lengths everywhere follow the root element's font size.
             if Some(id) == html && style.font_size != styles[idx].font_size {
@@ -268,10 +377,6 @@ pub fn restyle(
 /// the old and new chains they do not share changed.
 fn state_seeds(doc: &Document, prev: &InteractionState, new: &InteractionState) -> Vec<NodeId> {
     let mut seeds = Vec::new();
-    if prev.focused_node != new.focused_node {
-        seeds.extend(prev.focused_node);
-        seeds.extend(new.focused_node);
-    }
     let chain = |start: Option<NodeId>| -> Vec<NodeId> {
         let mut out = Vec::new();
         let mut cursor = start;
@@ -284,7 +389,9 @@ fn state_seeds(doc: &Document, prev: &InteractionState, new: &InteractionState) 
         }
         out
     };
+    // `:hover`, `:active` and `:focus-within` hold for the element and its ancestors.
     for (old, now) in [
+        (prev.focused_node, new.focused_node),
         (prev.hovered_node, new.hovered_node),
         (prev.active_node, new.active_node),
     ] {
@@ -399,6 +506,257 @@ fn uses_sibling_combinator(selector: &Selector) -> bool {
     })
 }
 
+/// Where, around an element whose `:hover`, `:focus`, `:active` or `:checked` state changed, a
+/// selector may pick elements whose match changes with it. No reach at all is the element
+/// itself (`a:hover`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct StateReach {
+    /// Its descendants (`.card:hover .title`).
+    subtree: bool,
+    /// Its parent and everything below it: following siblings and their descendants
+    /// (`.tab:hover + .panel`).
+    siblings: bool,
+    /// Its ancestors (`li:has(a:hover)`).
+    ancestors: bool,
+    /// The siblings of itself and of its ancestors (`h2:has(+ p:hover)`).
+    ancestor_siblings: bool,
+    /// Elements anywhere (`.menu:has(:hover) a`): every element is computed again.
+    anywhere: bool,
+}
+
+impl StateReach {
+    const OWN: Self = Self {
+        subtree: false,
+        siblings: false,
+        ancestors: false,
+        ancestor_siblings: false,
+        anywhere: false,
+    };
+    const ANYWHERE: Self = Self {
+        anywhere: true,
+        ..Self::OWN
+    };
+
+    const fn union(self, other: Self) -> Self {
+        Self {
+            subtree: self.subtree || other.subtree,
+            siblings: self.siblings || other.siblings,
+            ancestors: self.ancestors || other.ancestors,
+            ancestor_siblings: self.ancestor_siblings || other.ancestor_siblings,
+            anywhere: self.anywhere || other.anywhere,
+        }
+    }
+}
+
+/// The interaction states that changed between two frames: a selector reaches nothing
+/// through a state that stayed the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ChangedStates {
+    focus: bool,
+    hover: bool,
+    active: bool,
+    checked: bool,
+}
+
+impl ChangedStates {
+    fn between(prev: &InteractionState, new: &InteractionState) -> Self {
+        Self {
+            focus: prev.focused_node != new.focused_node,
+            hover: prev.hovered_node != new.hovered_node,
+            active: prev.active_node != new.active_node,
+            checked: prev.active_checked != new.active_checked
+                || prev.active_unchecked != new.active_unchecked,
+        }
+    }
+
+    /// Whether `pseudo` itself reads a state that changed (`:valid` and `:invalid` read
+    /// whether a required radio group has a checked button).
+    fn read_by(self, pseudo: &PseudoClass) -> bool {
+        match pseudo {
+            PseudoClass::Focus | PseudoClass::FocusWithin => self.focus,
+            PseudoClass::Hover => self.hover,
+            PseudoClass::Active => self.active,
+            PseudoClass::Checked | PseudoClass::Valid | PseudoClass::Invalid => self.checked,
+            _ => false,
+        }
+    }
+
+    /// Whether `pseudo` or a selector inside it reads a state that changed.
+    fn reached_through(self, pseudo: &PseudoClass) -> bool {
+        self.read_by(pseudo)
+            || pseudo.inner().iter().any(|selector| {
+                selector.parts.iter().any(|part| {
+                    part.compound
+                        .pseudo_classes
+                        .iter()
+                        .any(|inner| self.reached_through(inner))
+                })
+            })
+    }
+}
+
+/// A rule part whose match changes with the state of an element and whose rule then reaches
+/// that element's descendants or following siblings.
+#[derive(Debug, Clone, Copy)]
+struct StateTrigger<'s> {
+    /// The compound the element matches; `None` when the state is read through a selector
+    /// inside (`:is(.a:hover) .b`) and any element may start it.
+    compound: Option<&'s CompoundSelector>,
+    reach: StateReach,
+}
+
+impl StateTrigger<'_> {
+    /// Whether the element `id`, whose state changed, may match the compound: it has the tag,
+    /// ids and classes the compound names (what else the compound tests is left for the
+    /// cascade).
+    fn may_start_at(&self, doc: &Document, id: NodeId) -> bool {
+        let Some(compound) = self.compound else {
+            return true;
+        };
+        !compound.unmatchable
+            && compound.tag.as_ref().is_none_or(|tag| {
+                DomView::tag_name(doc, id).is_some_and(|actual| actual.eq_ignore_ascii_case(tag))
+            })
+            && compound
+                .ids
+                .iter()
+                .all(|wanted| DomView::element_id(doc, id) == Some(wanted.as_str()))
+            && compound
+                .classes
+                .iter()
+                .all(|class| DomView::has_class(doc, id, class))
+    }
+}
+
+#[cfg(test)]
+fn state_reach(selector: &Selector, changed: ChangedStates) -> StateReach {
+    state_reach_into(selector, changed, None)
+}
+
+/// Where a state change changes the elements `selector` picks; with `triggers`, the parts
+/// whose rule then reaches the descendants or following siblings of the element are added.
+fn state_reach_into<'s>(
+    selector: &'s Selector,
+    changed: ChangedStates,
+    mut triggers: Option<&mut Vec<StateTrigger<'s>>>,
+) -> StateReach {
+    let last = selector.parts.len().saturating_sub(1);
+    let mut reach = StateReach::OWN;
+    for (i, part) in selector.parts.iter().enumerate() {
+        // Where a state change changes whether this compound matches an element, and whether
+        // that element is the one whose state changed.
+        let compound = part
+            .compound
+            .pseudo_classes
+            .iter()
+            .filter(|pseudo| changed.reached_through(pseudo))
+            .map(|pseudo| match pseudo {
+                PseudoClass::Has(relative) => (has_state_reach(relative, changed), false),
+                // `:nth-child(… of :hover)` counts siblings in the state.
+                PseudoClass::Nth(_) => (StateReach::ANYWHERE, false),
+                // The seeds hold every element whose `:focus-within` changed.
+                PseudoClass::Focus
+                | PseudoClass::FocusWithin
+                | PseudoClass::Hover
+                | PseudoClass::Active
+                | PseudoClass::Checked
+                | PseudoClass::Valid
+                | PseudoClass::Invalid => (StateReach::OWN, true),
+                // Selectors inside (`:is()`, `:not()`, `:where()`) pick this compound's element:
+                // when they reach no farther than it, it is the one whose state changed.
+                other => {
+                    let inner = other
+                        .inner()
+                        .iter()
+                        .map(|inner| state_reach_into(inner, changed, None))
+                        .fold(StateReach::OWN, StateReach::union);
+                    (inner, inner == StateReach::OWN)
+                }
+            })
+            .reduce(|(a, a_direct), (b, b_direct)| (a.union(b), a_direct && b_direct));
+        let Some((compound, direct)) = compound else {
+            continue;
+        };
+        if i == last {
+            reach = reach.union(compound);
+            if compound.subtree || compound.siblings {
+                if let Some(triggers) = triggers.as_deref_mut() {
+                    triggers.push(StateTrigger {
+                        compound: None,
+                        reach: compound,
+                    });
+                }
+            }
+            continue;
+        }
+        // An earlier compound matches an ancestor or a previous sibling of the element the
+        // selector picks: the elements below or after those its own match changed at.
+        if compound.ancestors || compound.ancestor_siblings {
+            // Below the ancestors of an element is anywhere.
+            return StateReach::ANYWHERE;
+        }
+        let after = &selector.parts[i + 1..];
+        let base = if after.iter().any(|p| {
+            matches!(
+                p.combinator,
+                Some(Combinator::NextSibling | Combinator::SubsequentSibling)
+            )
+        }) {
+            StateReach {
+                siblings: true,
+                ..StateReach::OWN
+            }
+        } else {
+            StateReach {
+                subtree: true,
+                ..StateReach::OWN
+            }
+        };
+        let part_reach = base.union(compound);
+        if let Some(triggers) = triggers.as_deref_mut() {
+            triggers.push(StateTrigger {
+                compound: direct.then_some(&part.compound),
+                reach: part_reach,
+            });
+        }
+        reach = reach.union(part_reach);
+    }
+    reach
+}
+
+/// Where a state change changes whether `:has(relative)` matches an element. The relative
+/// selectors pick descendants of the element and, through `+` and `~`, following siblings of
+/// it and their descendants: the element is an ancestor of one whose state changed, or a
+/// sibling of one of those.
+fn has_state_reach(relative: &[Selector], changed: ChangedStates) -> StateReach {
+    let mut reach = StateReach {
+        ancestors: true,
+        ..StateReach::OWN
+    };
+    for selector in relative {
+        let nested = selector.parts.iter().any(|part| {
+            part.compound.pseudo_classes.iter().any(|pseudo| {
+                !changed.read_by(pseudo)
+                    && !matches!(pseudo, PseudoClass::Anchor)
+                    && changed.reached_through(pseudo)
+            })
+        });
+        if nested {
+            // A state read through another `:has()`, `:is()` or `:nth-child()` inside.
+            return StateReach::ANYWHERE;
+        }
+        if selector.parts.iter().any(|part| {
+            matches!(
+                part.combinator,
+                Some(Combinator::NextSibling | Combinator::SubsequentSibling)
+            )
+        }) {
+            reach.ancestor_siblings = true;
+        }
+    }
+    reach
+}
+
 /// Whether `selector` relates an element to its siblings (`+`, `~`, `:nth-child(… of S)`), so a
 /// change to one element can change its siblings.
 fn selector_tests_siblings(selector: &Selector) -> bool {
@@ -416,6 +774,7 @@ fn selector_tests_siblings(selector: &Selector) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cascade::compute_styles_with_state;
     use crate::parser::parse_stylesheet;
     use crate::selectors::InteractionState;
 
@@ -812,6 +1171,218 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn state_changes_reach_as_far_as_their_selectors() {
+        let every = ChangedStates {
+            focus: true,
+            hover: true,
+            active: true,
+            checked: true,
+        };
+        let reach_on = |css: &str, changed: ChangedStates| {
+            let sheet = parse_stylesheet(css, &ResourceLimits::default()).unwrap();
+            state_reach(&sheet.rules[0].selectors[0], changed)
+        };
+        let reach = |css: &str| reach_on(css, every);
+        const SUBTREE: StateReach = StateReach {
+            subtree: true,
+            ..StateReach::OWN
+        };
+        const SIBLINGS: StateReach = StateReach {
+            siblings: true,
+            ..StateReach::OWN
+        };
+        const ANCESTORS: StateReach = StateReach {
+            ancestors: true,
+            ..StateReach::OWN
+        };
+        assert_eq!(reach("a { color: red }"), StateReach::OWN);
+        assert_eq!(reach("a:hover { color: red }"), StateReach::OWN);
+        assert_eq!(reach(".card:hover .title { color: red }"), SUBTREE);
+        assert_eq!(reach("ul:hover > li { color: red }"), SUBTREE);
+        assert_eq!(reach(".tab:hover + .panel { color: red }"), SIBLINGS);
+        assert_eq!(reach(".a:focus .b ~ .c { color: red }"), SIBLINGS);
+        assert_eq!(reach(":is(.card:hover .title) { color: red }"), SUBTREE);
+        assert_eq!(reach(".x:has(a:hover) { color: red }"), ANCESTORS);
+        assert_eq!(reach(".x:not(:has(.a .b:hover)) { color: red }"), ANCESTORS);
+        assert_eq!(
+            reach("h2:has(+ p:hover) { color: red }"),
+            StateReach {
+                ancestor_siblings: true,
+                ..ANCESTORS
+            }
+        );
+        // Below or after the ancestors of an element is anywhere.
+        assert_eq!(
+            reach(".x:has(a:hover) .y { color: red }"),
+            StateReach::ANYWHERE
+        );
+        assert_eq!(
+            reach(".x:has(:is(.a:hover .b)) { color: red }"),
+            StateReach::ANYWHERE
+        );
+        assert_eq!(reach(".x:focus-within { color: red }"), StateReach::OWN);
+        assert_eq!(reach(".x:focus-within .y { color: red }"), SUBTREE);
+        // A selector reaches nothing through a state that stayed the same.
+        let hover = ChangedStates {
+            focus: false,
+            hover: true,
+            active: false,
+            checked: false,
+        };
+        assert_eq!(
+            reach_on(".x:focus-within .y { color: red }", hover),
+            StateReach::OWN
+        );
+        assert_eq!(
+            reach_on(".x:has(a:focus) { color: red }", hover),
+            StateReach::OWN
+        );
+        assert_eq!(reach_on(".x:has(a:hover) { color: red }", hover), ANCESTORS);
+        assert_eq!(reach_on(".a:hover .b:focus { color: red }", hover), SUBTREE);
+        assert_eq!(
+            reach_on(":not(.x:focus-within) .y:hover { color: red }", hover),
+            StateReach::OWN
+        );
+    }
+
+    #[test]
+    fn hovering_restyles_the_subtrees_descendant_rules_reach() {
+        let limits = ResourceLimits::default();
+        let css = format!(
+            "{CSS} .card:hover .title {{ color: green }} .card:hover + .card {{ padding: 7px }} \
+             .menu:focus-within span {{ color: navy }} .card:has(input:focus) {{ margin: 2px }} \
+             div:has(a:hover) {{ border-left: 2px solid red }} \
+             body > div:not(:has(.title:hover)) {{ opacity: 0.5 }} \
+             .card:has(+ .card:hover) {{ margin-bottom: 4px }}"
+        );
+        let sheets = vec![parse_stylesheet(&css, &limits).unwrap()];
+        let mut doc = page();
+        let mut state = InteractionState::default();
+        let mut styles = compute_styles_with_state(&doc, &sheets, &state, &limits).unwrap();
+        doc.take_style_changes();
+        let a = doc.get_element_by_id("a").unwrap();
+        let link = doc.get_element_by_id("link").unwrap();
+        let menu = doc.get_element_by_id("m").unwrap();
+        let b = doc.get_element_by_id("b").unwrap();
+        let title = doc.children(a)[0];
+        let steps = [
+            Some(a),
+            Some(link),
+            Some(title),
+            Some(menu),
+            Some(b),
+            None,
+            Some(title),
+            Some(a),
+        ];
+        for hovered in steps {
+            let mut next = state.clone();
+            next.hovered_node = hovered;
+            let scope = check_step(&mut doc, &sheets, &mut styles, &mut state, next, |_| {});
+            assert!(
+                matches!(scope, RestyleScope::Nodes(_)),
+                "{hovered:?}: {scope:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn descendant_state_rules_reach_only_below_the_elements_they_name() {
+        let limits = ResourceLimits::default();
+        let css =
+            format!("{CSS} .card:hover .title {{ color: green }} .card:hover + * {{ top: 1px }} .card:not(:hover) .title {{ left: 2px }}");
+        let sheets = vec![parse_stylesheet(&css, &limits).unwrap()];
+        let mut doc = page();
+        let mut state = InteractionState::default();
+        let mut styles = compute_styles_with_state(&doc, &sheets, &state, &limits).unwrap();
+        doc.take_style_changes();
+        let elements = DomView::descendants(&doc, doc.root())
+            .into_iter()
+            .filter(|&id| doc.is_element(id))
+            .count();
+        // The menu, `body` and `html` start hovering: none is a `.card`.
+        let menu_span = doc.children(doc.get_element_by_id("m").unwrap())[0];
+        let mut next = state.clone();
+        next.hovered_node = Some(menu_span);
+        let scope = check_step(&mut doc, &sheets, &mut styles, &mut state, next, |_| {});
+        let RestyleScope::Nodes(nodes) = scope else {
+            panic!("{scope:?}");
+        };
+        // Those, and the children of the menu, whose own `:hover` rule changed its style.
+        assert!(nodes.len() <= 6, "{} of {elements} elements", nodes.len());
+        // A card starts hovering: its subtree and the card after it follow.
+        let mut next = state.clone();
+        next.hovered_node = doc.get_element_by_id("a");
+        let scope = check_step(&mut doc, &sheets, &mut styles, &mut state, next, |_| {});
+        assert!(
+            matches!(scope, RestyleScope::Nodes(ref n) if n.len() > 4),
+            "{scope:?}"
+        );
+    }
+
+    #[test]
+    fn focus_moving_restyles_the_ancestors_focus_within_reaches() {
+        let limits = ResourceLimits::default();
+        let css = format!(
+            "{CSS} .menu:focus-within span {{ color: navy }} div:focus-within {{ margin: 3px }} \
+             body:focus-within > .card {{ padding: 5px }} .card:focus-within + .menu {{ top: 1px }}"
+        );
+        let sheets = vec![parse_stylesheet(&css, &limits).unwrap()];
+        let mut doc = page();
+        let mut state = InteractionState::default();
+        let mut styles = compute_styles_with_state(&doc, &sheets, &state, &limits).unwrap();
+        doc.take_style_changes();
+        let input = doc.get_element_by_id("i").unwrap();
+        let link = doc.get_element_by_id("link").unwrap();
+        for focused in [Some(input), Some(link), None, Some(input), Some(link)] {
+            let mut next = state.clone();
+            next.focused_node = focused;
+            let scope = check_step(&mut doc, &sheets, &mut styles, &mut state, next, |_| {});
+            assert!(
+                matches!(scope, RestyleScope::Nodes(_)),
+                "{focused:?}: {scope:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn sheets_prepared_once_serve_every_restyle_and_others_are_prepared_again() {
+        let limits = ResourceLimits::default();
+        let sheets = sheet();
+        let prepared = Arc::new(PreparedSheets::new(&sheets));
+        let mut doc = page();
+        let state = InteractionState::default();
+        let mut styles =
+            compute_styles_prepared(&doc, &sheets, &prepared, &state, &limits).unwrap();
+        assert_eq!(
+            styles,
+            compute_styles_with_state(&doc, &sheets, &state, &limits).unwrap()
+        );
+        doc.take_style_changes();
+        for class in ["open", "small"] {
+            let a = doc.get_element_by_id("a").unwrap();
+            doc.add_class(a, class).unwrap();
+            let changes = doc.take_style_changes();
+            let result = restyle_prepared(
+                &doc, &sheets, &prepared, styles, &state, &state, &changes, &limits,
+            )
+            .unwrap();
+            assert_eq!(
+                result.styles,
+                compute_styles_with_state(&doc, &sheets, &state, &limits).unwrap()
+            );
+            styles = result.styles;
+        }
+        // Prepared for other sheets: the sheets given are indexed again.
+        let other = vec![parse_stylesheet(".title { color: lime }", &limits).unwrap()];
+        let fresh = compute_styles_prepared(&doc, &other, &prepared, &state, &limits).unwrap();
+        assert_eq!(
+            fresh,
+            compute_styles_with_state(&doc, &other, &state, &limits).unwrap()
+        );
     }
 
     #[test]

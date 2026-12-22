@@ -371,7 +371,19 @@ impl PaintStyle {
                 None
             };
         let focused = ctx.state.focused_node == Some(node_id);
-        let scroll_offset = if matches!(style.overflow, Overflow::Scroll | Overflow::Auto) {
+        // The `overflow` of the root element, or of `<body>` when the root's is `visible`,
+        // applies to the viewport (CSS Overflow, propagation to the viewport): that box
+        // neither clips nor scrolls its content itself.
+        let overflow_to_viewport = is_html
+            || (is_body
+                && ctx
+                    .doc
+                    .node(node_id)
+                    .and_then(|n| n.parent)
+                    .is_some_and(|html| ctx.style_of(html).overflow == Overflow::Visible));
+        let scroll_offset = if overflow_to_viewport {
+            (0.0, 0.0)
+        } else if matches!(style.overflow, Overflow::Scroll | Overflow::Auto) {
             ctx.state
                 .scroll_offsets
                 .get(&node_id)
@@ -389,7 +401,7 @@ impl PaintStyle {
             None
         };
 
-        Self::build(
+        let mut paint = Self::build(
             is_html,
             is_body,
             style,
@@ -401,7 +413,11 @@ impl PaintStyle {
             focused,
             scroll_offset,
             form_control,
-        )
+        );
+        if overflow_to_viewport {
+            paint.overflow_clips = false;
+        }
+        paint
     }
 
     #[allow(clippy::too_many_arguments)]

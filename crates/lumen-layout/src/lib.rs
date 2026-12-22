@@ -43,7 +43,7 @@ use lumen_dom::{Document, NodeId, NodeKind};
 use lumen_error::LumenError;
 use lumen_font::{Font, FontRegistry};
 use lumen_limits::ResourceLimits;
-pub use retained::{layout_page, scroll_page, RetainedLayout};
+pub use retained::{layout_page, restyle_opacity, scroll_page, RetainedLayout};
 
 pub use a11y::{build_accessibility_tree, AccessibilityNode, AccessibilityRole, AccessibilityTree};
 

@@ -7,9 +7,12 @@
 //! [`MAX_CONTAINER_PASSES`] layouts have run. Pages without `@container` rules
 //! skip all of this.
 
+use std::sync::Arc;
+
 use lumen_css::{
-    compute_styles_with_state, sheets_have_container_queries, ComputedStyle, ContainerSizes,
-    InteractionState as CssInteractionState, SizedContainer, Stylesheet,
+    compute_styles_prepared, compute_styles_with_state, sheets_have_container_queries,
+    ComputedStyle, ContainerSizes, InteractionState as CssInteractionState, PreparedSheets,
+    SizedContainer, Stylesheet,
 };
 use lumen_dom::Document;
 use lumen_error::LumenError;
@@ -54,9 +57,11 @@ fn finite(value: f32) -> f32 {
 /// Styles computed with the container sizes they settle at. `styles` were
 /// computed with `css_state`, whose containers this updates; `layout` lays the
 /// document out with a set of styles and the state they were computed with.
+/// `prepared`, made for `sheets`, spares indexing their rules again.
 pub(crate) fn settle_styles(
     doc: &Document,
     sheets: &[Stylesheet],
+    prepared: Option<&Arc<PreparedSheets>>,
     css_state: &mut CssInteractionState,
     mut styles: Vec<ComputedStyle>,
     limits: &ResourceLimits,
@@ -72,7 +77,10 @@ pub(crate) fn settle_styles(
             break;
         }
         css_state.containers = sizes;
-        styles = compute_styles_with_state(doc, sheets, css_state, limits)?;
+        styles = match prepared {
+            Some(prepared) => compute_styles_prepared(doc, sheets, prepared, css_state, limits)?,
+            None => compute_styles_with_state(doc, sheets, css_state, limits)?,
+        };
     }
     Ok(styles)
 }
@@ -84,6 +92,8 @@ pub(crate) struct LayoutInputs<'a> {
     pub layout_state: &'a lumen_layout::LayoutInteractionState,
     pub viewport: (u32, u32),
     pub scroll: lumen_layout::ViewportScroll,
+    /// What was prepared for the sheets, when the caller keeps it.
+    pub prepared: Option<&'a Arc<PreparedSheets>>,
 }
 
 /// [`settle_styles`] for a document laid out with `inputs`, its pseudo-element
@@ -101,23 +111,38 @@ pub(crate) fn settle_document_styles(
         return Ok((styles, None));
     }
     let mut state = css_state.clone();
-    let styles = settle_styles(doc, sheets, &mut state, styles, limits, |styles, state| {
-        let mut layout_state = inputs.layout_state.clone();
-        layout_state.pseudo_styles =
-            lumen_css::compute_pseudo_styles_with_state(doc, sheets, styles, state, limits)?;
-        let (tree, _display_list) = lumen_layout::layout_with_state_and_fonts(
-            doc,
-            styles,
-            inputs.fonts,
-            inputs.images,
-            inputs.viewport.0,
-            inputs.viewport.1,
-            inputs.scroll,
-            &layout_state,
-            limits,
-        )?;
-        Ok(tree)
-    })?;
+    let prepared = inputs.prepared;
+    let styles = settle_styles(
+        doc,
+        sheets,
+        prepared,
+        &mut state,
+        styles,
+        limits,
+        |styles, state| {
+            let mut layout_state = inputs.layout_state.clone();
+            layout_state.pseudo_styles = match prepared {
+                Some(prepared) => lumen_css::compute_pseudo_styles_prepared(
+                    doc, sheets, prepared, styles, state, limits,
+                )?,
+                None => {
+                    lumen_css::compute_pseudo_styles_with_state(doc, sheets, styles, state, limits)?
+                }
+            };
+            let (tree, _display_list) = lumen_layout::layout_with_state_and_fonts(
+                doc,
+                styles,
+                inputs.fonts,
+                inputs.images,
+                inputs.viewport.0,
+                inputs.viewport.1,
+                inputs.scroll,
+                &layout_state,
+                limits,
+            )?;
+            Ok(tree)
+        },
+    )?;
     Ok((styles, Some(state)))
 }
 
@@ -163,7 +188,7 @@ mod tests {
         let mut state = CssInteractionState::default();
         let mut layouts = 0;
         // A layout whose container never keeps its size.
-        settle_styles(&doc, &sheets, &mut state, styles, &limits, |_, _| {
+        settle_styles(&doc, &sheets, None, &mut state, styles, &limits, |_, _| {
             layouts += 1;
             Ok(tree_with(node, layouts as f32 * 100.0))
         })
@@ -174,7 +199,7 @@ mod tests {
         let styles = compute_styles(&doc, &sheets, &limits).unwrap();
         let mut state = CssInteractionState::default();
         let mut layouts = 0;
-        settle_styles(&doc, &sheets, &mut state, styles, &limits, |_, _| {
+        settle_styles(&doc, &sheets, None, &mut state, styles, &limits, |_, _| {
             layouts += 1;
             Ok(tree_with(node, 300.0))
         })

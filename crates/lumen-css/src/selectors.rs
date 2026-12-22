@@ -46,6 +46,8 @@ pub(crate) trait DomView {
     fn next_sibling_element(&self, id: Self::Id) -> Option<Self::Id>;
     fn has_element_or_nonempty_text_children(&self, id: Self::Id) -> bool;
     fn attr_value(&self, id: Self::Id, name: &str) -> Option<&str>;
+    /// Calls `visit` with the name of each attribute of the element `id`.
+    fn for_each_attr_name(&self, id: Self::Id, visit: &mut dyn FnMut(&str));
     /// Index of the shadow root whose tree holds `id`; `None` in the document tree.
     fn style_scope(&self, _id: Self::Id) -> Option<usize> {
         None
@@ -245,6 +247,14 @@ impl DomView for Document {
         match self.node(id).map(|n| &n.kind) {
             Some(NodeKind::Element(el)) => el.attr_value(self.interner(), name),
             _ => None,
+        }
+    }
+
+    fn for_each_attr_name(&self, id: NodeId, visit: &mut dyn FnMut(&str)) {
+        if let Some(NodeKind::Element(el)) = self.node(id).map(|n| &n.kind) {
+            for attr in &el.attributes {
+                visit(self.interner().resolve(attr.name));
+            }
         }
     }
 }

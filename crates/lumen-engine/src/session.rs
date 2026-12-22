@@ -17,10 +17,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use lumen_css::{
-    apply_keyframes_at_progress, compute_pseudo_styles_with_state, compute_styles_with_state,
-    evaluate_animation_progress, ColorRgba, ComputedStyle, CssAnimationSpec, CssTransform2D,
-    Dimension, InteractionState as CssInteractionState, KeyframesRule, MediaContext, PseudoElement,
-    Stylesheet,
+    apply_keyframes_at_progress, evaluate_animation_progress, ColorRgba, ComputedStyle,
+    CssAnimationSpec, CssTransform2D, Dimension, InteractionState as CssInteractionState,
+    KeyframesRule, MediaContext, PseudoElement, Stylesheet,
 };
 use lumen_dom::{Document, NodeId, NodeKind};
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
@@ -130,6 +129,9 @@ pub struct NavigatorSession {
     keyframes_by_name: HashMap<String, KeyframesRule>,
     active_animations: Vec<ActiveAnimation>,
     cached_stylesheets: Option<(u32, u32, Vec<Stylesheet>, Vec<LumenError>)>,
+    /// The layers and rule index of `cached_stylesheets`, made at the first restyle that needs
+    /// them and kept until the sheets change.
+    prepared_sheets: Option<std::sync::Arc<lumen_css::PreparedSheets>>,
     document_warnings: Vec<LumenError>,
     external_stylesheets: HashMap<String, String>,
     external_scripts: HashMap<String, String>,
@@ -210,6 +212,7 @@ impl NavigatorSession {
             keyframes_by_name: HashMap::new(),
             active_animations: Vec::new(),
             cached_stylesheets: None,
+            prepared_sheets: None,
             document_warnings: Vec::new(),
             external_stylesheets: HashMap::new(),
             external_scripts: HashMap::new(),
@@ -1733,6 +1736,7 @@ impl NavigatorSession {
             Vec::new()
         };
         self.sheets_may_have_changed = false;
+        self.prepared_sheets = None;
         self.cached_stylesheets = Some((
             self.options.width,
             self.options.height,
@@ -1843,6 +1847,7 @@ impl NavigatorSession {
                     self.has_transition_rules = stylesheets_have_transitions(&[], doc);
                 }
             } else if let Some((_, _, sheets, _)) = self.cached_stylesheets.take() {
+                self.prepared_sheets = None;
                 if sheets.len() == self.sheet_sources.len() {
                     for (sheet, (key, warnings)) in sheets
                         .into_iter()
@@ -1891,6 +1896,7 @@ impl NavigatorSession {
                 "frame stylesheets parsed: {:.1} ms",
                 parse_t0.elapsed().as_secs_f64() * 1000.0
             );
+            self.prepared_sheets = None;
             self.cached_stylesheets = Some((
                 self.options.width,
                 self.options.height,
@@ -1940,6 +1946,10 @@ impl NavigatorSession {
                     .is_some_and(|kept| kept.images == self.images.len());
             // Which elements the base styles of this frame were computed again for.
             let mut base_scope = lumen_css::RestyleScope::None;
+            let prepared = self
+                .prepared_sheets
+                .get_or_insert_with(|| std::sync::Arc::new(lumen_css::PreparedSheets::new(sheets)))
+                .clone();
             if !keep_base {
                 let restyled = match self.last_css_state.as_ref() {
                     Some(prev_state)
@@ -1954,9 +1964,10 @@ impl NavigatorSession {
                         } else {
                             std::mem::take(&mut self.last_computed_styles)
                         };
-                        lumen_css::restyle(
+                        lumen_css::restyle_prepared(
                             doc,
                             sheets,
+                            &prepared,
                             prev_styles,
                             prev_state,
                             &css_state,
@@ -1965,9 +1976,10 @@ impl NavigatorSession {
                         )?
                     }
                     _ => lumen_css::Restyle {
-                        styles: compute_styles_with_state(
+                        styles: lumen_css::compute_styles_prepared(
                             doc,
                             sheets,
+                            &prepared,
                             &css_state,
                             &self.options.limits,
                         )?,
@@ -1998,6 +2010,7 @@ impl NavigatorSession {
                             layout_state: &layout_state,
                             viewport: (self.options.width, self.options.height),
                             scroll: self.scroll,
+                            prepared: Some(&prepared),
                         },
                         &self.options.limits,
                     )?;
@@ -2083,6 +2096,14 @@ impl NavigatorSession {
                 styled_nodes.sort_unstable();
                 styled_nodes.dedup();
             }
+            // The elements whose animated style may differ from what the last frame drew: those
+            // animated then or now.
+            let mut restyled_nodes = styled_nodes.clone();
+            if let Some(kept) = self.frame_styles.as_ref() {
+                restyled_nodes.extend_from_slice(&kept.styled_nodes);
+                restyled_nodes.sort_unstable();
+                restyled_nodes.dedup();
+            }
             let reusable = self
                 .frame_styles
                 .take()
@@ -2104,9 +2125,10 @@ impl NavigatorSession {
                     redo.dedup();
                     if !redo.is_empty() {
                         pseudo.retain(|(id, _), _| redo.binary_search(id).is_err());
-                        pseudo.extend(lumen_css::compute_pseudo_styles_for_nodes(
+                        pseudo.extend(lumen_css::compute_pseudo_styles_for_nodes_prepared(
                             doc,
                             sheets,
+                            &prepared,
                             styles_slice,
                             &css_state,
                             &self.options.limits,
@@ -2115,9 +2137,10 @@ impl NavigatorSession {
                     }
                     pseudo
                 }
-                None => compute_pseudo_styles_with_state(
+                None => lumen_css::compute_pseudo_styles_prepared(
                     doc,
                     sheets,
+                    &prepared,
                     styles_slice,
                     &css_state,
                     &self.options.limits,
@@ -2174,12 +2197,37 @@ impl NavigatorSession {
             // The layout depends on the document, the styles, the interaction state, the
             // viewport, the fonts (which change only with the sheets) and the image sizes; a
             // frame where none of them changed only draws the last one at the new offset.
+            // Animations of nothing but `opacity` (fades) change no size or position.
+            let fades_only = self
+                .active_transitions
+                .iter()
+                .all(|t| is_opacity(&t.property))
+                && self
+                    .active_animations
+                    .iter()
+                    .filter(|a| !a.finished)
+                    .all(|a| {
+                        self.keyframes_by_name
+                            .get(&a.spec.name)
+                            .is_some_and(|keyframes| {
+                                keyframes
+                                    .stops
+                                    .iter()
+                                    .flat_map(|stop| &stop.declarations)
+                                    .all(|decl| {
+                                        is_opacity(&decl.property)
+                                            || decl
+                                                .property
+                                                .eq_ignore_ascii_case("animation-timing-function")
+                                    })
+                            })
+                    });
             retained_layout = self
                 .retained_frame
                 .take()
                 .filter(|kept| {
                     keep_base
-                        && !animated_frame.changed
+                        && (!animated_frame.changed || fades_only)
                         && kept.holds_for(&layout_state, &self.images, viewport)
                 })
                 .map(|kept| kept.layout);
@@ -2188,6 +2236,23 @@ impl NavigatorSession {
                     .last_output
                     .as_mut()
                     .map(|output| std::mem::take(&mut output.layout_tree));
+            }
+            if animated_frame.changed {
+                // A fade draws the kept layout with the opacity of this frame.
+                let faded = match (previous_tree.as_mut(), retained_layout.as_mut()) {
+                    (Some(tree), Some(layout)) => {
+                        lumen_layout::restyle_opacity(tree, layout, styles_slice, &restyled_nodes)
+                    }
+                    _ => false,
+                };
+                if !faded {
+                    retained_layout = None;
+                    if let (Some(tree), Some(output)) =
+                        (previous_tree.take(), self.last_output.as_mut())
+                    {
+                        output.layout_tree = tree;
+                    }
+                }
             }
             render_existing_document_with_backend_and_styles(
                 doc,
@@ -3579,4 +3644,9 @@ fn lerp_dimension(a: Dimension, b: Dimension, t: f32) -> Dimension {
             }
         }
     }
+}
+
+/// Whether a CSS property name is `opacity`.
+fn is_opacity(property: &str) -> bool {
+    property.trim().eq_ignore_ascii_case("opacity")
 }

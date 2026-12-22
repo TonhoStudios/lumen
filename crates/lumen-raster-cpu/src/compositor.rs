@@ -13,7 +13,10 @@ use lumen_display::{Color, DisplayItem, DisplayList, Framebuffer, PaintBackend, 
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 
-use crate::raster::{paint_display_list_region, validate_display_list_limits};
+mod layers;
+
+use crate::raster::{paint_items_region, validate_display_list_limits};
+use layers::Layers;
 
 /// Edge length in pixels for each compositor tile (`64x64`).
 pub const TILE_SIZE: u32 = 64;
@@ -218,7 +221,10 @@ impl PaintBackend for TileCompositor {
             ));
         }
 
-        let new_hashes = compute_tile_hashes(list, &grid, limits)?;
+        // Content fixed to the viewport is drawn over the page each frame; the tiles hold
+        // the page without it, so the page under it keeps its tiles while it scrolls.
+        let layers = Layers::of(list);
+        let new_hashes = compute_tile_hashes(list, &layers, &grid, limits)?;
         let pending_damage = std::mem::take(&mut self.pending_damage);
         let full_damage = std::mem::take(&mut self.full_damage);
 
@@ -231,8 +237,13 @@ impl PaintBackend for TileCompositor {
 
         if !can_reuse {
             let mut fb = Framebuffer::new_rgba8(list.width, list.height, list.background, limits)?;
-            paint_display_list_region(&mut fb, list, limits, (0, 0, list.width, list.height))?;
-            self.cached_fb = Some(fb.clone());
+            paint_page_region(
+                &mut fb,
+                list,
+                &layers,
+                limits,
+                (0, 0, list.width, list.height),
+            )?;
             self.grid = grid;
             self.tile_hashes = new_hashes;
             self.last_stats = CompositorStats {
@@ -240,7 +251,7 @@ impl PaintBackend for TileCompositor {
                 dirty_tiles: total_tiles,
                 cached_tiles: 0,
             };
-            return Ok(fb);
+            return self.keep_and_draw_fixed(fb, list, &layers, limits);
         }
 
         let mut dirty = vec![false; total_tiles];
@@ -305,7 +316,8 @@ impl PaintBackend for TileCompositor {
                     continue;
                 }
                 clear_fb_region(&mut fb, list.background, (x0, y0, x1, y1));
-                if let Err(err) = paint_display_list_region(&mut fb, list, limits, (x0, y0, x1, y1))
+                if let Err(err) =
+                    paint_page_region(&mut fb, list, &layers, limits, (x0, y0, x1, y1))
                 {
                     self.tile_hashes.clear();
                     return Err(err);
@@ -314,7 +326,6 @@ impl PaintBackend for TileCompositor {
         }
 
         let cached_tiles = total_tiles.saturating_sub(dirty_tiles);
-        self.cached_fb = Some(fb.clone());
         self.grid = grid;
         self.tile_hashes = new_hashes;
         self.last_stats = CompositorStats {
@@ -322,8 +333,53 @@ impl PaintBackend for TileCompositor {
             dirty_tiles,
             cached_tiles,
         };
-        Ok(fb)
+        self.keep_and_draw_fixed(fb, list, &layers, limits)
     }
+}
+
+impl TileCompositor {
+    /// Keeps `page`, the pixels of the page without its fixed content, for the next frame,
+    /// and returns the frame: `page` with the fixed content of `layers` drawn over it.
+    fn keep_and_draw_fixed(
+        &mut self,
+        page: Framebuffer,
+        list: &DisplayList,
+        layers: &Layers,
+        limits: &ResourceLimits,
+    ) -> Result<Framebuffer, LumenError> {
+        if layers.fixed.is_empty() {
+            self.cached_fb = Some(page.clone());
+            return Ok(page);
+        }
+        let mut frame = page.clone();
+        self.cached_fb = Some(page);
+        for range in &layers.fixed {
+            paint_items_region(
+                &mut frame,
+                list,
+                range.clone(),
+                limits,
+                (0, 0, list.width, list.height),
+            )?;
+        }
+        Ok(frame)
+    }
+}
+
+/// Paints the page items of `layers` inside `region`.
+fn paint_page_region(
+    fb: &mut Framebuffer,
+    list: &DisplayList,
+    layers: &Layers,
+    limits: &ResourceLimits,
+    region: (u32, u32, u32, u32),
+) -> Result<(), LumenError> {
+    // Each range starts and ends outside every group, so it paints on its own as it would
+    // in the whole list.
+    for range in &layers.page {
+        paint_items_region(fb, list, range.clone(), limits, region)?;
+    }
+    Ok(())
 }
 
 /// Copies the viewport region `rect` of `dst` from `src`, where the same content sat
@@ -379,8 +435,11 @@ fn clear_fb_region(fb: &mut Framebuffer, fill: Color, region: (u32, u32, u32, u3
     }
 }
 
+/// The hash of each tile of `grid`, from the page items of `layers`: the tiles hold the page
+/// without the content drawn over it.
 fn compute_tile_hashes(
     list: &DisplayList,
+    layers: &Layers,
     grid: &TileGrid,
     limits: &ResourceLimits,
 ) -> Result<Vec<u64>, LumenError> {
@@ -420,7 +479,7 @@ fn compute_tile_hashes(
     let mut opacity_stack: Vec<f32> = Vec::new();
     let full = (0, 0, list.width, list.height);
 
-    for item in &list.items {
+    for item in layers.page_items(list) {
         let clip_bounds = clip_stack.last().map_or(full, |(_, _, b)| *b);
         let cur_opacity = opacity_stack.last().copied().unwrap_or(1.0);
 
@@ -974,6 +1033,61 @@ mod tests {
             let stats = compositor.last_stats();
             assert!(stats.cached_tiles > 0, "{origin:?}: {stats:?}");
             assert!(stats.dirty_tiles > 0, "{origin:?}: {stats:?}");
+        }
+    }
+
+    /// [`scrolled_page`] with its fixed bar, the last item, drawn as the fixed layer, and a
+    /// page-tall fixed panel over it.
+    fn page_with_fixed_layer(origin: (i32, i32), limits: &ResourceLimits) -> DisplayList {
+        let mut list = scrolled_page(origin, limits);
+        let last = u32::try_from(list.items.len()).unwrap();
+        list.fixed_ranges = vec![(last - 1, last + 1)];
+        list.push_item(
+            DisplayItem::FillRect {
+                rect: Rect::new(100.0, 40.0, 90.0, 240.0),
+                color: Color::rgba(200, 30, 30, 160),
+                radii: BorderRadii::uniform(8.0),
+            },
+            limits,
+        )
+        .unwrap();
+        list
+    }
+
+    /// Paints the frames of a scroll and returns the tiles each one painted again, checking
+    /// every frame against a full repaint.
+    fn scroll_dirty_tiles(page: impl Fn((i32, i32)) -> DisplayList) -> Vec<usize> {
+        let limits = ResourceLimits::strict_for_tests();
+        let mut compositor = TileCompositor::new();
+        [(0, 0), (0, 37), (0, 101), (0, 128), (5, 128), (0, 64)]
+            .into_iter()
+            .map(|origin| {
+                let list = page(origin);
+                assert_eq!(
+                    compositor.paint(&list, &limits).unwrap(),
+                    CpuRasterizer.paint(&list, &limits).unwrap(),
+                    "{origin:?}"
+                );
+                compositor.last_stats().dirty_tiles
+            })
+            .collect()
+    }
+
+    #[test]
+    fn fixed_content_is_drawn_over_the_tiles_of_the_page() {
+        let limits = ResourceLimits::strict_for_tests();
+        let layered = scroll_dirty_tiles(|origin| page_with_fixed_layer(origin, &limits));
+        let flat = scroll_dirty_tiles(|origin| {
+            let mut list = page_with_fixed_layer(origin, &limits);
+            list.fixed_ranges.clear();
+            list
+        });
+        assert_eq!(layered[0], flat[0], "the first frame paints every tile");
+        for (frame, (l, f)) in layered.iter().zip(&flat).enumerate().skip(1) {
+            assert!(
+                l < f,
+                "frame {frame}: {l} tiles with the fixed layer, {f} without"
+            );
         }
     }
 

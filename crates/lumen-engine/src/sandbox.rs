@@ -615,6 +615,7 @@ fn render_worker_display_list(
             layout_state: &layout_state,
             viewport: (vp_width, vp_height),
             scroll,
+            prepared: None,
         },
         limits,
     )?;

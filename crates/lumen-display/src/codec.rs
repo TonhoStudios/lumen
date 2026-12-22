@@ -12,9 +12,7 @@ use crate::types::{
 
 const MAGIC: [u8; 4] = *b"LDIS";
 const FORMAT_VERSION: u16 = 3;
-const HEADER_BYTES: usize = 40;
-/// [`DisplayList::fixed_start`] of a list without one.
-const NO_FIXED_START: u32 = u32::MAX;
+const HEADER_BYTES: usize = 36;
 const MIN_GLYPH_BYTES: usize = 38;
 
 const TAG_PUSH_CLIP: u8 = 0;
@@ -124,16 +122,6 @@ impl DisplayList {
         writer.write_color(self.background)?;
         writer.write_i32(self.page_origin.0)?;
         writer.write_i32(self.page_origin.1)?;
-        let fixed_start = match self.fixed_start {
-            Some(start) if start as usize <= self.items.len() && start != NO_FIXED_START => start,
-            Some(_) => {
-                return Err(corrupt_display(
-                    "fixed content starts past the end of the display list",
-                ))
-            }
-            None => NO_FIXED_START,
-        };
-        writer.write_u32(fixed_start)?;
         writer.write_u32(item_count)?;
         writer.write_u32(glyph_count)?;
 
@@ -143,6 +131,15 @@ impl DisplayList {
 
         for glyph in &self.glyphs {
             encode_glyph(&mut writer, glyph)?;
+        }
+
+        check_fixed_ranges(&self.fixed_ranges, self.items.len())?;
+        let range_count = u32::try_from(self.fixed_ranges.len())
+            .map_err(|_| corrupt_display("too many fixed ranges"))?;
+        writer.write_u32(range_count)?;
+        for &(start, end) in &self.fixed_ranges {
+            writer.write_u32(start)?;
+            writer.write_u32(end)?;
         }
 
         Ok(writer.into_vec())
@@ -216,7 +213,6 @@ impl DisplayList {
         let height = reader.read_u32()?;
         let background = reader.read_color()?;
         let page_origin = (reader.read_i32()?, reader.read_i32()?);
-        let fixed_start = reader.read_u32()?;
         let item_count = reader.read_u32()? as usize;
         let glyph_count = reader.read_u32()? as usize;
 
@@ -246,16 +242,6 @@ impl DisplayList {
             ));
         }
 
-        let fixed_start = match fixed_start {
-            NO_FIXED_START => None,
-            start if start as usize <= item_count => Some(start),
-            _ => {
-                return Err(corrupt_display(
-                    "fixed content starts past the end of the display list",
-                ))
-            }
-        };
-
         if item_count > reader.remaining() {
             return Err(corrupt_display(
                 "display item count exceeds remaining payload bytes",
@@ -278,6 +264,19 @@ impl DisplayList {
             glyphs.push(decode_glyph(&mut reader)?);
         }
 
+        let range_count = reader.read_u32()? as usize;
+        // Each range holds at least one item and takes 8 bytes.
+        if range_count > items.len() || range_count.saturating_mul(8) > reader.remaining() {
+            return Err(corrupt_display(
+                "fixed range count exceeds the display list",
+            ));
+        }
+        let mut fixed_ranges = Vec::with_capacity(range_count);
+        for _ in 0..range_count {
+            fixed_ranges.push((reader.read_u32()?, reader.read_u32()?));
+        }
+        check_fixed_ranges(&fixed_ranges, items.len())?;
+
         if reader.remaining() != 0 {
             return Err(corrupt_display(format!(
                 "trailing {} bytes after display list payload",
@@ -290,11 +289,25 @@ impl DisplayList {
             height,
             background,
             page_origin,
-            fixed_start,
+            fixed_ranges,
             items,
             glyphs,
         })
     }
+}
+
+/// Checks that `ranges` are non-empty, in order, apart and within `item_count` items.
+fn check_fixed_ranges(ranges: &[(u32, u32)], item_count: usize) -> Result<(), LumenError> {
+    let mut previous_end = 0u32;
+    for &(start, end) in ranges {
+        if start < previous_end || start >= end || end as usize > item_count {
+            return Err(corrupt_display(format!(
+                "invalid fixed range {start}..{end} in a list of {item_count} items"
+            )));
+        }
+        previous_end = end;
+    }
+    Ok(())
 }
 
 fn encode_item(

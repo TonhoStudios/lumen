@@ -485,6 +485,7 @@ pub(crate) fn precompute_layout_rects_if_needed(
             layout_state,
             viewport: (vp_width, vp_height),
             scroll,
+            prepared: None,
         },
         limits,
     )?;
@@ -1175,6 +1176,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
                     layout_state,
                     viewport: (vp_width, vp_height),
                     scroll,
+                    prepared: None,
                 },
                 &options.limits,
             )?;

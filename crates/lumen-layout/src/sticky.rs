@@ -37,6 +37,7 @@ enum Scrollport {
 /// A sticky box in normal flow.
 #[derive(Debug, Clone, Copy)]
 struct FlowBox {
+    box_idx: usize,
     insets: [Dimension; 4],
     border: Rect,
     containing: Rect,
@@ -99,6 +100,7 @@ impl StickyLayout {
                     })
                     .unwrap_or(Scrollport::Viewport);
                 Some(FlowBox {
+                    box_idx: entry.box_idx,
                     insets: entry.insets,
                     border: tree.boxes[entry.box_idx].geometry.border_rect,
                     containing: tree.boxes[parent].geometry.content_rect,
@@ -186,6 +188,25 @@ impl StickyLayout {
             }
         }
         true
+    }
+}
+
+impl StickyLayout {
+    /// The sticky boxes kept inside the viewport that the last [`Self::place`] moved away
+    /// from normal flow: they stick to the viewport, so they are drawn where they are in it
+    /// rather than on the page. Sorted.
+    pub(crate) fn stuck_to_viewport(&self) -> Vec<usize> {
+        let mut stuck: Vec<usize> = self
+            .boxes
+            .iter()
+            .zip(&self.moved)
+            .filter(|(sticky, moved)| {
+                matches!(sticky.port, Scrollport::Viewport) && **moved != (0.0, 0.0)
+            })
+            .map(|(sticky, _)| sticky.box_idx)
+            .collect();
+        stuck.sort_unstable();
+        stuck
     }
 }
 

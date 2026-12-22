@@ -197,9 +197,8 @@ mod tests {
 
         // Malicious inflated item count without enough bytes must fail without OOM.
         let mut inflated_count = valid.clone();
-        // The item count follows the magic, version, flags, size, background, page origin and
-        // fixed content start.
-        inflated_count[32..36].copy_from_slice(&500_000u32.to_le_bytes());
+        // The item count follows the magic, version, flags, size, background and page origin.
+        inflated_count[28..32].copy_from_slice(&500_000u32.to_le_bytes());
         assert!(DisplayList::decode_binary(&inflated_count, &limits).is_err());
     }
 
@@ -215,31 +214,39 @@ mod tests {
     }
 
     #[test]
-    fn fixed_start_survives_encoding_and_is_checked() {
-        let _scope = ScopedThreadLogDir::new_temp("display_fixed_start");
+    fn fixed_ranges_survive_encoding_and_are_checked() {
+        let _scope = ScopedThreadLogDir::new_temp("display_fixed_ranges");
         let limits = ResourceLimits::strict_for_tests();
         let mut list = DisplayList::new(32, 32, Color::WHITE);
-        for _ in 0..2 {
+        for _ in 0..4 {
             list.push_item(DisplayItem::PopClip, &limits).unwrap();
         }
-        for start in [None, Some(0), Some(1), Some(2)] {
-            list.fixed_start = start;
+        for ranges in [vec![], vec![(0, 4)], vec![(0, 1), (1, 2), (3, 4)]] {
+            list.fixed_ranges = ranges.clone();
             let bytes = list.encode_binary(&limits).unwrap();
             let decoded = DisplayList::decode_binary(&bytes, &limits).unwrap();
-            assert_eq!(decoded.fixed_start, start);
+            assert_eq!(decoded.fixed_ranges, ranges);
+        }
+        for bad in [
+            vec![(0, 5)],
+            vec![(2, 2)],
+            vec![(2, 3), (1, 2)],
+            vec![(0, 2), (1, 3)],
+        ] {
+            list.fixed_ranges = bad.clone();
+            assert!(list.encode_binary(&limits).is_err(), "{bad:?}");
         }
 
-        list.fixed_start = Some(3);
-        assert!(list.encode_binary(&limits).is_err(), "past the last item");
-
-        // A hostile frame naming a start past its items is rejected.
-        list.fixed_start = Some(1);
+        // A hostile frame with ranges past its items, or more of them than it has items, is
+        // rejected.
+        list.fixed_ranges = vec![(1, 2)];
         let mut bytes = list.encode_binary(&limits).unwrap();
-        bytes[28..32].copy_from_slice(&3u32.to_le_bytes());
+        let end = bytes.len();
+        bytes[end - 4..].copy_from_slice(&9u32.to_le_bytes());
         assert!(DisplayList::decode_binary(&bytes, &limits).is_err());
-        bytes[28..32].copy_from_slice(&u32::MAX.to_le_bytes());
-        let decoded = DisplayList::decode_binary(&bytes, &limits).unwrap();
-        assert_eq!(decoded.fixed_start, None);
+        bytes[end - 12..end - 8].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(DisplayList::decode_binary(&bytes, &limits).is_err());
+        assert!(DisplayList::decode_binary(&bytes[..end - 4], &limits).is_err());
     }
 
     #[test]

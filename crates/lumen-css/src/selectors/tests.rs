@@ -97,6 +97,61 @@ fn matches_selectors_and_nested_backtracking_combinators() {
 }
 
 #[test]
+fn failed_steps_skip_only_the_elements_that_cannot_match() {
+    let mut dom = MockDom::new();
+    let html = dom.add_element(0, "html", None, &[], None);
+    let body = dom.add_element(html, "body", None, &[], None);
+    // <div.a><div.b><div.x><div.b><p.c>, then <div.s> <div.t><span.u> as siblings.
+    let a = dom.add_element(body, "div", None, &["a"], None);
+    let b_outer = dom.add_element(a, "div", None, &["b"], None);
+    let x = dom.add_element(b_outer, "div", None, &["x"], None);
+    let b_inner = dom.add_element(x, "div", None, &["b"], None);
+    let c = dom.add_element(b_inner, "p", None, &["c"], None);
+    let s = dom.add_element(body, "div", None, &["s"], None);
+    let _between = dom.add_element(body, "div", None, &["m"], None);
+    let t = dom.add_element(body, "div", None, &["t"], None);
+    let u = dom.add_element(t, "span", None, &["u"], None);
+    let matches = |sel: &str, id: usize| parse_selector(sel).unwrap().matches_view(&dom, id);
+
+    // The nearest `.b` has no `.a` parent; a farther one does.
+    assert!(matches(".a > .b .c", c));
+    assert!(matches(".a > .b > .x .c", c));
+    assert!(!matches(".a > .x .c", c));
+    assert!(matches("body > .a .x > .b > .c", c));
+    assert!(!matches("body > .b .c", c));
+    // Siblings, then ancestors of siblings.
+    assert!(matches(".s ~ .t .u", u));
+    assert!(matches(".a ~ .s ~ .t > .u", u));
+    assert!(!matches(".s + .t .u", u));
+    assert!(matches("body > .s ~ .t .u", u));
+    assert!(!matches(".t ~ .s .u", u));
+    assert!(!matches(".a .b ~ .t .u", u));
+    assert!(matches(".s", s));
+}
+
+#[test]
+fn descendant_chains_on_deep_trees_match_in_bounded_time() {
+    // Every element of a deep chain has the classes of the selector but the last test fails:
+    // matching that retried every ancestor would take time exponential in the parts.
+    let mut dom = MockDom::new();
+    let mut parent = dom.add_element(0, "html", None, &[], None);
+    for _ in 0..400 {
+        parent = dom.add_element(parent, "div", None, &["a"], None);
+    }
+    let selector = parse_selector(".z .a .a .a .a .a .a .a .a .a .a .a").unwrap();
+    let started = std::time::Instant::now();
+    assert!(!selector.matches_view(&dom, parent));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(parse_selector("html .a .a .a .a .a .a .a .a .a .a .a")
+        .unwrap()
+        .matches_view(&dom, parent));
+}
+
+#[test]
 fn parses_and_matches_sibling_combinators_ignoring_text_and_comments() {
     let mut dom = MockDom::new();
     let html = dom.add_element(0, "html", None, &[], None);

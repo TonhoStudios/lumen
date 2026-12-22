@@ -11,10 +11,18 @@
 //! - a frame that does not draw it releases its pixels, and the next one that does decodes it
 //!   again from the encoded bytes.
 //!
+//! Decoding a photo takes long enough to hold up a frame, so a frame that paints an image near
+//! the viewport, but not in it yet, starts decoding it on a background thread
+//! ([`LayoutImage::prefetch`]). By the time the page scrolls it into view the pixels are there;
+//! if they are not, the frame waits for the decode already under way, so what a frame draws
+//! does not depend on timing. One worker thread decodes them in turn; at most
+//! [`MAX_BACKGROUND_DECODES`] wait or run at once, holding at most
+//! [`MAX_BACKGROUND_DECODE_BYTES`] of decoded pixels between them.
+//!
 //! Layout always uses the natural size. Images given as pixels ([`LayoutImage::new`]: SVG
 //! rasterizations, canvases, tests) keep them as they are.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use lumen_display::SharedPixels;
 use lumen_error::LumenError;
@@ -57,8 +65,132 @@ impl std::fmt::Debug for EncodedImage {
 #[derive(Debug, Default)]
 struct PixelState {
     kept: Option<Kept>,
-    /// Whether the frame being painted drew the image.
+    /// A decode running on a background thread.
+    pending: Option<Arc<PendingDecode>>,
+    /// Whether the frame being painted drew the image, or started decoding it.
     used: bool,
+}
+
+/// Decodes running on background threads, across all images.
+/// The decodes running on background threads and the bytes of pixels they hold.
+static BACKGROUND_DECODES: Mutex<(usize, usize)> = Mutex::new((0, 0));
+/// At most this many images wait for or go through the decode worker at once.
+pub const MAX_BACKGROUND_DECODES: usize = 4;
+/// At most this many bytes of pixels are held by background decodes at once: a decode holds
+/// the image at its natural size before reducing it. One image larger than this decodes on its
+/// own, when no other does.
+pub const MAX_BACKGROUND_DECODE_BYTES: usize = 16 * 1024 * 1024;
+
+/// An image the decode worker decodes ahead of the frame that draws it.
+struct DecodeJob {
+    source: EncodedImage,
+    natural: (u32, u32),
+    target: (u32, u32),
+    pending: Arc<PendingDecode>,
+    log_dir: Option<std::path::PathBuf>,
+    /// Its place among the decodes under way, given back once it is done.
+    _slot: DecodeSlot,
+}
+
+/// The thread that decodes images ahead of the frames that draw them, started with the first
+/// such image. One thread, kept for the process, decodes them one after another: the memory a
+/// decode frees is the next one's, where a thread for each image would leave each its own.
+/// `None` when the thread could not start.
+fn decode_worker() -> Option<&'static std::sync::mpsc::SyncSender<DecodeJob>> {
+    static WORKER: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<DecodeJob>>> =
+        std::sync::OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            let (sender, jobs) = std::sync::mpsc::sync_channel::<DecodeJob>(MAX_BACKGROUND_DECODES);
+            std::thread::Builder::new()
+                .name("lumen-image-decode".into())
+                .spawn(move || {
+                    for job in jobs {
+                        lumen_error::set_thread_log_dir_override(job.log_dir.clone());
+                        // Finishes even if decoding panics, so a frame never waits forever.
+                        let pixels = std::panic::catch_unwind(|| {
+                            decode_at(&job.source, job.natural, job.target)
+                        })
+                        .ok()
+                        .flatten();
+                        job.pending.finish(pixels);
+                    }
+                })
+                .ok()
+                .map(|_| sender)
+        })
+        .as_ref()
+}
+
+/// Pixels a background thread decodes at `width` x `height`.
+#[derive(Debug)]
+struct PendingDecode {
+    width: u32,
+    height: u32,
+    /// `None` while decoding; then the pixels, or `None` when the decode failed.
+    result: Mutex<Option<Option<Vec<u8>>>>,
+    done: Condvar,
+}
+
+impl PendingDecode {
+    /// Waits for the decode and takes its pixels.
+    fn wait(&self) -> Option<Vec<u8>> {
+        let mut result = self.result.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(pixels) = result.take() {
+                return pixels;
+            }
+            result = self
+                .done
+                .wait(result)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    fn finish(&self, pixels: Option<Vec<u8>>) {
+        *self.result.lock().unwrap_or_else(PoisonError::into_inner) = Some(pixels);
+        self.done.notify_all();
+    }
+}
+
+/// Counts a background decode while it runs, even if the decoder panics.
+struct DecodeSlot {
+    bytes: usize,
+}
+
+impl DecodeSlot {
+    /// A place for a decode that holds `bytes`, when the decodes running leave one.
+    fn take(bytes: usize) -> Option<Self> {
+        let mut running = BACKGROUND_DECODES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (count, held) = *running;
+        if !admits(count, held, bytes) {
+            return None;
+        }
+        *running = (count + 1, held.saturating_add(bytes));
+        Some(Self { bytes })
+    }
+}
+
+/// Whether one more decode holding `bytes` may start while `count` decodes hold `held`.
+fn admits(count: usize, held: usize, bytes: usize) -> bool {
+    let fits = held
+        .checked_add(bytes)
+        .is_some_and(|total| total <= MAX_BACKGROUND_DECODE_BYTES);
+    count < MAX_BACKGROUND_DECODES && (fits || count == 0)
+}
+
+impl Drop for DecodeSlot {
+    fn drop(&mut self) {
+        let mut running = BACKGROUND_DECODES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *running = (
+            running.0.saturating_sub(1),
+            running.1.saturating_sub(self.bytes),
+        );
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -94,6 +226,7 @@ impl LayoutImage {
                         height,
                         pixels: rgba_pixels.into(),
                     }),
+                    pending: None,
                     used: false,
                 }),
             }),
@@ -127,6 +260,7 @@ impl LayoutImage {
                         height,
                         pixels,
                     }),
+                    pending: None,
                     used: false,
                 }),
             }),
@@ -159,6 +293,16 @@ impl LayoutImage {
                 .map(|kept| (kept.width, kept.height, kept.pixels.clone()));
         };
         let (target_w, target_h) = reduced_size(self.width, self.height, need_width, need_height);
+        // A decode started ahead of this frame: its pixels, once it finishes.
+        if let Some(pending) = state.pending.take() {
+            if let Some(pixels) = pending.wait() {
+                state.kept = Some(Kept {
+                    width: pending.width,
+                    height: pending.height,
+                    pixels: pixels.into(),
+                });
+            }
+        }
         if let Some(kept) = &state.kept {
             if kept.width >= target_w && kept.height >= target_h {
                 if kept.width == target_w && kept.height == target_h {
@@ -176,15 +320,7 @@ impl LayoutImage {
                 return Some(out);
             }
         }
-        let (w, h, full) = (source.decode)(&source.bytes, &source.limits).ok()?;
-        if (w, h) != (self.width, self.height) {
-            return None;
-        }
-        let pixels = if (target_w, target_h) == (w, h) {
-            full
-        } else {
-            downscale(&full, w, h, target_w, target_h)
-        };
+        let pixels = decode_at(source, (self.width, self.height), (target_w, target_h))?;
         let next = Kept {
             width: target_w,
             height: target_h,
@@ -195,12 +331,70 @@ impl LayoutImage {
         Some(out)
     }
 
+    /// Starts decoding, on a background thread, the pixels a frame needs to draw the image at
+    /// `need_width` x `need_height`, so that the frame that draws it does not wait for the
+    /// decode. Keeps the image's pixels through this frame. Does nothing for images given as
+    /// pixels, when the pixels are kept or being decoded, or when the decodes already running
+    /// leave no room ([`MAX_BACKGROUND_DECODES`], [`MAX_BACKGROUND_DECODE_BYTES`]).
+    pub fn prefetch(&self, need_width: u32, need_height: u32) {
+        let mut state = self.pixels.lock();
+        state.used = true;
+        let Some(source) = &self.pixels.source else {
+            return;
+        };
+        let (target_w, target_h) = reduced_size(self.width, self.height, need_width, need_height);
+        let covered = |w: u32, h: u32| w >= target_w && h >= target_h;
+        if state
+            .kept
+            .as_ref()
+            .is_some_and(|k| covered(k.width, k.height))
+            || state
+                .pending
+                .as_ref()
+                .is_some_and(|p| covered(p.width, p.height))
+        {
+            return;
+        }
+        // The decoded image at its natural size, then the reduction kept.
+        let bytes = [(self.width, self.height), (target_w, target_h)]
+            .iter()
+            .map(|&(w, h)| (w as usize).saturating_mul(h as usize).saturating_mul(4))
+            .fold(0usize, usize::saturating_add);
+        let Some(slot) = DecodeSlot::take(bytes) else {
+            return;
+        };
+        let pending = Arc::new(PendingDecode {
+            width: target_w,
+            height: target_h,
+            result: Mutex::new(None),
+            done: Condvar::new(),
+        });
+        let job = EncodedImage {
+            bytes: Arc::clone(&source.bytes),
+            decode: source.decode,
+            limits: source.limits,
+        };
+        let queued = DecodeJob {
+            source: job,
+            natural: (self.width, self.height),
+            target: (target_w, target_h),
+            pending: Arc::clone(&pending),
+            // Errors the decoder records go where this thread's go.
+            log_dir: lumen_error::thread_log_dir_override(),
+            _slot: slot,
+        };
+        if decode_worker().is_some_and(|worker| worker.try_send(queued).is_ok()) {
+            state.pending = Some(pending);
+        }
+    }
+
     /// Ends a frame: an image made from encoded bytes that the frame did not draw gives its
     /// pixels back.
     pub fn end_frame(&self) {
         let mut state = self.pixels.lock();
         if !state.used && self.pixels.source.is_some() {
             state.kept = None;
+            state.pending = None;
         }
         state.used = false;
     }
@@ -214,6 +408,19 @@ impl LayoutImage {
             .as_ref()
             .map_or(0, |kept| kept.pixels.len())
     }
+}
+
+/// Decodes `source`, of natural size `natural`, at `target` (a reduction of it).
+fn decode_at(source: &EncodedImage, natural: (u32, u32), target: (u32, u32)) -> Option<Vec<u8>> {
+    let (w, h, full) = (source.decode)(&source.bytes, &source.limits).ok()?;
+    if (w, h) != natural {
+        return None;
+    }
+    Some(if target == natural {
+        full
+    } else {
+        downscale(&full, w, h, target.0, target.1)
+    })
 }
 
 impl ImagePixels {
@@ -412,6 +619,80 @@ mod tests {
         let out = downscale(&src, 2, 1, 1, 1);
         assert_eq!(&out[..3], &[255, 255, 255]);
         assert_eq!(out[3], 128);
+    }
+
+    #[test]
+    fn background_decodes_are_bounded_by_count_and_bytes() {
+        const MIB: usize = 1024 * 1024;
+        assert!(admits(0, 0, 10 * MIB));
+        assert!(
+            !admits(1, 10 * MIB, 10 * MIB),
+            "two photos exceed the bytes"
+        );
+        assert!(admits(1, 10 * MIB, 6 * MIB));
+        assert!(!admits(MAX_BACKGROUND_DECODES, 0, 1), "too many at once");
+        // An image larger than the budget decodes alone.
+        assert!(admits(0, 0, 64 * MIB));
+        assert!(!admits(1, 64 * MIB, 1));
+        assert!(!admits(1, 1, usize::MAX));
+    }
+
+    static PREFETCH_DECODES: AtomicUsize = AtomicUsize::new(0);
+    static PREFETCH_THREAD: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
+
+    fn decode_for_prefetch(
+        _: &[u8],
+        _: &ResourceLimits,
+    ) -> Result<(u32, u32, Vec<u8>), LumenError> {
+        PREFETCH_DECODES.fetch_add(1, Ordering::Relaxed);
+        *PREFETCH_THREAD.lock().unwrap() = Some(std::thread::current().id());
+        Ok(halves())
+    }
+
+    #[test]
+    fn images_decoded_ahead_are_drawn_without_decoding_again() {
+        let image = photo_with(decode_for_prefetch);
+        image.prefetch(16, 8);
+        image.prefetch(16, 8);
+        image.end_frame();
+        let (w, h, px) = image.pixels_for(16, 8).expect("decoded ahead");
+        assert_eq!((w, h), (16, 8));
+        assert_eq!(&px[..4], &[255, 0, 0, 255]);
+        // A decode slot may be busy with another test: then the frame decodes it itself.
+        let decoder = PREFETCH_THREAD.lock().unwrap().take();
+        if decoder != Some(std::thread::current().id()) {
+            assert_eq!(PREFETCH_DECODES.load(Ordering::Relaxed), 1, "decoded once");
+        }
+        assert!(image.pixels_for(16, 8).is_some());
+        assert_eq!(PREFETCH_DECODES.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn images_decoded_ahead_and_not_drawn_are_released() {
+        let image = photo();
+        image.prefetch(64, 32);
+        image.end_frame();
+        image.end_frame();
+        assert_eq!(image.kept_pixel_bytes(), 0);
+        assert!(image.pixels.lock().pending.is_none());
+    }
+
+    #[test]
+    fn a_decoder_that_panics_ahead_draws_nothing() {
+        fn panics(_: &[u8], _: &ResourceLimits) -> Result<(u32, u32, Vec<u8>), LumenError> {
+            if std::thread::current().name() == Some("lumen-image-decode") {
+                panic!("broken image");
+            }
+            Err(LumenError::new(
+                lumen_error::ErrorTier::Medium,
+                lumen_error::Subsystem::Layout,
+                "TEST",
+                "broken image",
+            ))
+        }
+        let image = photo_with(panics);
+        image.prefetch(64, 32);
+        assert!(image.pixels_for(64, 32).is_none());
     }
 
     #[test]

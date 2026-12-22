@@ -154,3 +154,67 @@ fn running_animations_lay_out_each_changed_frame() {
     session.tick_timers(100).unwrap();
     assert!(session.scroll_by(0.0, 10.0).unwrap().metrics.layout_reused);
 }
+
+const FADE: &str = r#"<style>
+    @keyframes fade { from { opacity: 0.1 } to { opacity: 1 } }
+    .fade { height: 40px; background: #c33; animation: fade 1s linear; }
+    .fade p { margin: 0; background: #33c; height: 10px; }
+    .under { position: relative; height: 30px; background: #3c3; }
+    </style><div class="fade"><p></p></div><div class="under">x</div>
+    <div style="height: 2000px"></div>"#;
+
+/// A session showing `page` after `ticks` steps of 100 ms, scrolled by 10 px after the first.
+fn faded(page: &str, ticks: u32) -> NavigatorSession {
+    let mut session = NavigatorSession::new(options());
+    session.load_html_with_images(page, HashMap::new()).unwrap();
+    session.tick_timers(100).unwrap();
+    session.scroll_by(0.0, 10.0).unwrap();
+    for _ in 0..ticks {
+        session.tick_timers(100).unwrap();
+    }
+    session
+}
+
+#[test]
+fn fades_draw_the_kept_layout_with_their_opacity() {
+    let _logs = ScopedThreadLogDir::new_temp("scroll_reuse_fade");
+    let mut session = faded(FADE, 0);
+    for step in 1..=4 {
+        session.tick_timers(100).unwrap();
+        assert!(
+            last_reused(&session),
+            "step {step}: only the opacity changed"
+        );
+        let pixels = session.last_output().unwrap().framebuffer.pixels.clone();
+        // A session that lays the page out at the same time and offset: a viewport resized
+        // and back lays it out again.
+        let mut fresh = NavigatorSession::new(options());
+        fresh.load_html_with_images(FADE, HashMap::new()).unwrap();
+        fresh.tick_timers(100 * (step + 1)).unwrap();
+        fresh.scroll_by(0.0, 10.0).unwrap();
+        fresh.resize(241, 200).unwrap();
+        let output = fresh.resize(240, 200).unwrap();
+        assert!(!output.metrics.layout_reused);
+        assert!(output.framebuffer.pixels == pixels, "step {step}");
+    }
+}
+
+#[test]
+fn fades_of_inline_elements_and_other_animations_lay_out() {
+    let _logs = ScopedThreadLogDir::new_temp("scroll_reuse_fade_inline");
+    let inline = FADE
+        .replace(".fade p {", "span.fade { display: inline } .fade p {")
+        .replace(
+            "<div class=\"under\">x</div>",
+            "<div class=\"under\"><span class=\"fade\">x</span></div>",
+        );
+    let mut session = faded(&inline, 1);
+    assert!(!last_reused(&session), "an inline fade is part of its line");
+    session.tick_timers(100).unwrap();
+    assert!(!last_reused(&session));
+
+    let moving = FADE.replace("to { opacity: 1 }", "to { opacity: 1; margin-left: 20px }");
+    let mut session = faded(&moving, 1);
+    session.tick_timers(100).unwrap();
+    assert!(!last_reused(&session), "the margin changed");
+}

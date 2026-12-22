@@ -444,32 +444,74 @@ impl<'a, D: DomView> Matcher<'a, D> {
     }
 
     fn matches_at(self, id: D::Id, parts: &[SelectorPart], idx: usize, budget: usize) -> bool {
-        if budget == 0 || !self.matches_compound(id, &parts[idx].compound) {
-            return false;
+        self.match_at(id, parts, idx, budget) == Outcome::Matched
+    }
+
+    /// Matches `parts[..=idx]` with `parts[idx]` at `id`, right to left. A failure says how
+    /// far back the search has to go, so a failed descendant step does not try every
+    /// ancestor again for each of the elements it could have started from.
+    fn match_at(self, id: D::Id, parts: &[SelectorPart], idx: usize, budget: usize) -> Outcome {
+        if budget == 0 {
+            return Outcome::Never;
+        }
+        if !self.matches_compound(id, &parts[idx].compound) {
+            return Outcome::TryLaterSibling;
         }
         if idx == 0 {
-            return true;
+            return Outcome::Matched;
         }
-        match parts[idx].combinator {
-            None => false,
-            Some(Combinator::Child) => self
-                .parent_element(id)
-                .is_some_and(|parent| self.matches_at(parent, parts, idx - 1, budget - 1)),
-            Some(Combinator::NextSibling) => self
-                .dom
-                .prev_sibling_element(id)
-                .is_some_and(|prev| self.matches_at(prev, parts, idx - 1, budget - 1)),
-            Some(Combinator::Descendant) => {
-                std::iter::successors(self.parent_element(id), |node| self.parent_element(*node))
-                    .zip((1..budget).rev())
-                    .any(|(node, left)| self.matches_at(node, parts, idx - 1, left))
+        let Some(combinator) = parts[idx].combinator else {
+            return Outcome::Never;
+        };
+        let mut next = match combinator {
+            Combinator::Child | Combinator::Descendant => self.parent_element(id),
+            Combinator::NextSibling | Combinator::SubsequentSibling => {
+                self.dom.prev_sibling_element(id)
             }
-            Some(Combinator::SubsequentSibling) => self
-                .siblings(id, true)
-                .zip((1..budget).rev())
-                .any(|(node, left)| self.matches_at(node, parts, idx - 1, left)),
+        };
+        let mut left = budget - 1;
+        loop {
+            let Some(candidate) = next else {
+                // No element left to try in this direction.
+                return match combinator {
+                    Combinator::Child | Combinator::Descendant => Outcome::Never,
+                    _ => Outcome::TryDescendant,
+                };
+            };
+            let outcome = self.match_at(candidate, parts, idx - 1, left);
+            match (outcome, combinator) {
+                (Outcome::Matched | Outcome::Never, _) | (_, Combinator::NextSibling) => {
+                    return outcome;
+                }
+                // Another ancestor for this element would be another ancestor for the
+                // elements the search started from too.
+                (_, Combinator::Child) => return Outcome::TryDescendant,
+                (Outcome::TryDescendant, Combinator::SubsequentSibling) => return outcome,
+                _ => {}
+            }
+            if left == 0 {
+                return Outcome::Never;
+            }
+            left -= 1;
+            next = match combinator {
+                Combinator::Descendant => self.parent_element(candidate),
+                _ => self.dom.prev_sibling_element(candidate),
+            };
         }
     }
+}
+
+/// How a selector failed to match from an element, after the matching of selectors in Servo
+/// and Gecko: what the search for the parts further right has to try next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Matched,
+    /// Try an element further back through the nearest sibling combinator to the right.
+    TryLaterSibling,
+    /// Try an element further up through the nearest descendant combinator to the right.
+    TryDescendant,
+    /// No element the search could still try matches.
+    Never,
 }
 
 fn matches_attribute<D: DomView>(dom: &D, id: D::Id, attr: &AttributeSelector) -> bool {
