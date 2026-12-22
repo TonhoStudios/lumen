@@ -14,6 +14,7 @@ mod hints;
 mod layers;
 pub mod media;
 pub mod parser;
+mod restyle;
 mod rule_index;
 pub mod selectors;
 mod svg_properties;
@@ -22,8 +23,9 @@ pub mod ua;
 
 pub use bounded::{BoundedLength, Bounds, Linear};
 pub use cascade::{
-    apply_keyframes_at_progress, compute_pseudo_styles_with_state, compute_styles,
-    compute_styles_with_state, evaluate_animation_progress, recompute_styles_for_state_change,
+    apply_keyframes_at_progress, compute_pseudo_styles_for_nodes, compute_pseudo_styles_with_state,
+    compute_styles, compute_styles_with_state, evaluate_animation_progress,
+    recompute_styles_for_state_change,
 };
 pub use container::{
     sheets_have_container_queries, ContainerSizes, ContainerSpec, ContainerType, SizedContainer,
@@ -35,6 +37,7 @@ pub use parser::{
     is_known_property, parse_css_color, parse_inline_declarations, parse_radial_gradient,
     parse_stylesheet, parse_stylesheet_with_media,
 };
+pub use restyle::{restyle, Restyle, RestyleScope};
 pub use selectors::{
     parse_selector, parse_selector_list, AttributeCase, AttributeMatchOp, AttributeSelector,
     Combinator, CompoundSelector, InteractionState, Nth, PseudoClass, PseudoElement, Selector,

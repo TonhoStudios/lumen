@@ -197,8 +197,20 @@ mod tests {
 
         // Malicious inflated item count without enough bytes must fail without OOM.
         let mut inflated_count = valid.clone();
-        inflated_count[20..24].copy_from_slice(&500_000u32.to_le_bytes());
+        // The item count follows the magic, version, flags, size, background and page origin.
+        inflated_count[28..32].copy_from_slice(&500_000u32.to_le_bytes());
         assert!(DisplayList::decode_binary(&inflated_count, &limits).is_err());
+    }
+
+    #[test]
+    fn page_origin_survives_encoding() {
+        let _scope = ScopedThreadLogDir::new_temp("display_page_origin");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut list = DisplayList::new(32, 32, Color::WHITE);
+        list.page_origin = (-7, 1_234_567);
+        let bytes = list.encode_binary(&limits).unwrap();
+        let decoded = DisplayList::decode_binary(&bytes, &limits).unwrap();
+        assert_eq!(decoded.page_origin, (-7, 1_234_567));
     }
 
     #[test]

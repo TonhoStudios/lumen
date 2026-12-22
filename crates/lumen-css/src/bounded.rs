@@ -280,10 +280,12 @@ mod tests {
 
     /// Bounded lengths keep styles small: a `Dimension` holds only an index.
     /// (1176 bytes with bounded padding; 1184 since `aspect-ratio`, packed in one `f32`; the
-    /// scheme-dependent `color` fits there too, by packing `letter-spacing`/`word-spacing`.)
+    /// scheme-dependent `color` fits there too, by packing `letter-spacing`/`word-spacing`;
+    /// 1192 since the inherited `line-height` form is kept, which restyling only the elements
+    /// a change reaches needs to match a full computation.)
     #[test]
     fn styles_stay_small() {
         assert!(std::mem::size_of::<crate::Dimension>() <= 12);
-        assert!(std::mem::size_of::<crate::ComputedStyle>() <= 1184);
+        assert!(std::mem::size_of::<crate::ComputedStyle>() <= 1192);
     }
 }

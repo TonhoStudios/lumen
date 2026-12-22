@@ -20,7 +20,7 @@ como `Peak memory: N bytes` (o pico do working set no Windows, `VmHWM` no Linux)
 | Variável | Efeito |
 | --- | --- |
 | `LUMEN_LOG_DIR` | Diretório dos quatro arquivos de log de erros (veja [limites e logs](../security/limits-and-logging.md)). |
-| `LUMEN_TRACE` | Mostra cada script ao rodar (`exec external script #N`), quanto tempo levou e quanto tempo levou cada quadro de timers. |
+| `LUMEN_TRACE` | Mostra cada script ao rodar (`exec external script #N`), quanto tempo levou e quanto tempo levou cada quadro de timers. Para cada quadro, mostra também as fases: se as folhas foram interpretadas de novo, se os estilos base foram mantidos ou para quantos elementos foram recalculados (`frame styles (N elements computed)`, `(all computed)`), e os tempos de layout e pintura. |
 | `LUMEN_EVAL` | Uma expressão JavaScript avaliada depois que a página assenta; o valor é mostrado como `EVAL: ...`. Use para inspecionar o DOM, estilos computados ou caixas de layout. |
 | `LUMEN_DUMP_BODY` | Mostra as mensagens do console e o `document.body.innerHTML` final. |
 | `LUMEN_DUMP_SCRIPTS` | Diretório onde cada script executado é salvo como `NNNN-nome.js`, para achar os deslocamentos em bytes das mensagens de erro no código que realmente rodou. |

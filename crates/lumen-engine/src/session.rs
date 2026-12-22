@@ -16,9 +16,9 @@ use std::time::Instant;
 
 use lumen_css::{
     apply_keyframes_at_progress, compute_pseudo_styles_with_state, compute_styles_with_state,
-    evaluate_animation_progress, recompute_styles_for_state_change, ColorRgba, ComputedStyle,
-    CssAnimationSpec, CssTransform2D, Dimension, InteractionState as CssInteractionState,
-    KeyframesRule, MediaContext, PseudoElement, Stylesheet,
+    evaluate_animation_progress, ColorRgba, ComputedStyle, CssAnimationSpec, CssTransform2D,
+    Dimension, InteractionState as CssInteractionState, KeyframesRule, MediaContext, PseudoElement,
+    Stylesheet,
 };
 use lumen_dom::{Document, NodeId, NodeKind};
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
@@ -86,6 +86,19 @@ struct HistoryEntry {
     container_scrolls: HashMap<NodeId, ViewportScroll>,
 }
 
+/// What a frame computed from its base styles (before animations and transitions), for
+/// a next frame whose base styles do not change.
+#[derive(Debug)]
+struct FrameStyles {
+    /// The `::before` and `::after` styles the frame drew.
+    pseudo_styles: HashMap<(NodeId, PseudoElement), ComputedStyle>,
+    /// The elements whose style animations or transitions changed in that frame, sorted.
+    styled_nodes: Vec<NodeId>,
+    /// How many images the base styles were settled with (container queries may depend
+    /// on their sizes).
+    images: usize,
+}
+
 /// Interactive single-tab browsing session supporting local HTML files, HTTP/HTTPS URLs,
 /// virtual pages, external `<link rel="stylesheet">` CSS, embedded images, bounded history
 /// (`back`/`forward`), cooperative load cancellation, scrolling, form interaction, focus
@@ -126,8 +139,18 @@ pub struct NavigatorSession {
     told_images: HashMap<NodeId, String>,
     /// Whether the page or its images may have changed since `<img>` elements were last told.
     images_unsettled: bool,
+    /// The key of each source of the cached sheets, and of each sheet its key and warnings
+    /// (see `crate::parse_document_stylesheets_reusing`).
+    sheet_keys: Vec<u64>,
+    sheet_sources: Vec<(u64, Vec<LumenError>)>,
+    /// Whether scripts changed the document since its sheet sources were last compared.
+    sheets_may_have_changed: bool,
+    /// What the last frame computed that a next frame with the same base styles keeps.
+    frame_styles: Option<FrameStyles>,
     subresource_warnings: Vec<LumenError>,
     scroll: ViewportScroll,
+    /// The part of the last scroll steps smaller than a pixel, not applied yet.
+    scroll_rest: (f32, f32),
     focused_node: Option<NodeId>,
     hovered_node: Option<NodeId>,
     active_node: Option<NodeId>,
@@ -188,8 +211,13 @@ impl NavigatorSession {
             image_state: Default::default(),
             told_images: HashMap::new(),
             images_unsettled: false,
+            frame_styles: None,
+            sheet_keys: Vec::new(),
+            sheet_sources: Vec::new(),
+            sheets_may_have_changed: false,
             subresource_warnings: Vec::new(),
             scroll: ViewportScroll::default(),
+            scroll_rest: (0.0, 0.0),
             focused_node: None,
             hovered_node: None,
             active_node: None,
@@ -1297,13 +1325,27 @@ impl NavigatorSession {
 
     fn apply_scroll_delta(&mut self, delta_x: f32, delta_y: f32) -> bool {
         let prev = self.scroll;
-        if delta_x.is_finite() {
-            self.scroll.scroll_x += delta_x;
-        }
-        if delta_y.is_finite() {
-            self.scroll.scroll_y += delta_y;
-        }
+        // The viewport moves by whole pixels, so content that only scrolled is drawn the same
+        // and the compositor reuses it. What a small step leaves over (a precise touchpad
+        // sends fractions of a pixel) waits for the next one.
+        let step = |offset: &mut f32, rest: &mut f32, delta: f32| {
+            if delta.is_finite() {
+                let target = *offset + *rest + delta;
+                *offset = target.round();
+                *rest = target - *offset;
+            }
+        };
+        step(&mut self.scroll.scroll_x, &mut self.scroll_rest.0, delta_x);
+        step(&mut self.scroll.scroll_y, &mut self.scroll_rest.1, delta_y);
+        let unclamped = self.scroll;
         self.clamp_scroll();
+        // At an edge, what was left over is dropped.
+        if self.scroll.scroll_x != unclamped.scroll_x {
+            self.scroll_rest.0 = 0.0;
+        }
+        if self.scroll.scroll_y != unclamped.scroll_y {
+            self.scroll_rest.1 = 0.0;
+        }
         self.scroll != prev
     }
 
@@ -1617,6 +1659,9 @@ impl NavigatorSession {
         self.container_sizes = res.containers;
         let output = res.output;
         let mut doc = res.document;
+        // The styles were computed for the document as parsed; what history restores below
+        // is computed again in the next frame.
+        doc.take_style_changes();
         for (id, value) in &entry.form_values {
             if doc.tag_name(*id) == Some("textarea") {
                 doc.set_textarea_value(*id, value)?;
@@ -1664,6 +1709,19 @@ impl NavigatorSession {
             );
         }
         self.layout_rects_dirty = false;
+        let media = MediaContext::new(self.options.width, self.options.height);
+        self.sheet_keys = crate::stylesheet_source_keys(&doc, &entry.external_stylesheets, &media);
+        // Each sheet parsed from one source; when one did not parse, their order no longer
+        // tells which is which, and changed sheets parse again from scratch.
+        self.sheet_sources = if self.sheet_keys.len() == stylesheets.len() {
+            self.sheet_keys
+                .iter()
+                .map(|&key| (key, Vec::new()))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.sheets_may_have_changed = false;
         self.cached_stylesheets = Some((
             self.options.width,
             self.options.height,
@@ -1672,6 +1730,7 @@ impl NavigatorSession {
         ));
         self.last_computed_styles = styles;
         self.last_css_state = Some(css_state);
+        self.frame_styles = None;
         self.current_label = entry.label;
         self.base_url = entry.base_url;
         self.current_path = entry.file_path;
@@ -1743,8 +1802,37 @@ impl NavigatorSession {
             ));
         }
         if self.adopt_inserted_stylesheets() {
-            self.cached_stylesheets = None;
-            self.last_css_state = None;
+            self.sheets_may_have_changed = true;
+        }
+
+        let same_viewport = self
+            .cached_stylesheets
+            .as_ref()
+            .is_some_and(|(w, h, _, _)| *w == self.options.width && *h == self.options.height);
+        let media = MediaContext::new(self.options.width, self.options.height);
+        // Sheets whose sources did not change are kept; a changed source parses again and
+        // the unchanged ones are taken from what was parsed before.
+        let mut pool = crate::SheetPool::new();
+        if std::mem::take(&mut self.sheets_may_have_changed) && same_viewport {
+            let doc = self
+                .current_doc
+                .as_ref()
+                .expect("checked current_doc is Some");
+            let keys = crate::stylesheet_source_keys(doc, &self.external_stylesheets, &media);
+            if keys == self.sheet_keys {
+                if !self.has_transition_rules {
+                    self.has_transition_rules = stylesheets_have_transitions(&[], doc);
+                }
+            } else if let Some((_, _, sheets, _)) = self.cached_stylesheets.take() {
+                if sheets.len() == self.sheet_sources.len() {
+                    for (sheet, (key, warnings)) in sheets
+                        .into_iter()
+                        .zip(std::mem::take(&mut self.sheet_sources))
+                    {
+                        pool.entry(key).or_default().push((sheet, warnings));
+                    }
+                }
+            }
         }
 
         let needs_parse = match self.cached_stylesheets.as_ref() {
@@ -1756,15 +1844,19 @@ impl NavigatorSession {
                 .current_doc
                 .as_ref()
                 .expect("checked current_doc is Some");
-            let media = MediaContext::new(self.options.width, self.options.height);
+            let parse_t0 = Instant::now();
             let mut css_warnings = Vec::new();
-            let sheets = crate::parse_document_stylesheets(
+            let parsed = crate::parse_document_stylesheets_reusing(
                 doc,
                 &self.external_stylesheets,
                 &media,
                 &self.options.limits,
                 &mut css_warnings,
+                &mut pool,
             );
+            self.sheet_keys = parsed.keys;
+            self.sheet_sources = parsed.sources;
+            let sheets = parsed.sheets;
             let sheets_have_transitions = stylesheets_have_transitions(&sheets, doc);
             self.keyframes_by_name = collect_keyframes_by_name(&sheets);
             let mut font_warnings = Vec::new();
@@ -1776,6 +1868,10 @@ impl NavigatorSession {
             );
             css_warnings.extend(font_warnings);
             self.web_font_registry = Some(reg);
+            trace!(
+                "frame stylesheets parsed: {:.1} ms",
+                parse_t0.elapsed().as_secs_f64() * 1000.0
+            );
             self.cached_stylesheets = Some((
                 self.options.width,
                 self.options.height,
@@ -1787,6 +1883,14 @@ impl NavigatorSession {
 
         let mut css_state = self.css_interaction_state();
         let mut layout_state = self.layout_interaction_state(HashMap::new());
+        let dom_changes = self
+            .current_doc
+            .as_mut()
+            .map(Document::take_style_changes)
+            .unwrap_or_default();
+        let phase_t0 = Instant::now();
+        let images_before;
+        let frame_styled_nodes;
 
         let output = {
             let doc = self
@@ -1797,74 +1901,113 @@ impl NavigatorSession {
                 .cached_stylesheets
                 .as_ref()
                 .expect("cached_stylesheets populated above");
-            let new_styles = if !needs_parse && self.last_computed_styles.len() == doc.node_count()
-            {
-                if let Some(prev_state) = self.last_css_state.as_ref() {
-                    recompute_styles_for_state_change(
+            // The base styles (before animations and transitions) depend on the document, the
+            // interaction state, the sheets, the viewport and, through container queries, the
+            // images; not on the scroll offset or the time. A frame where none of them changed,
+            // such as one that only scrolls or advances animations, keeps the base styles of
+            // the last frame and the container sizes they were settled with.
+            let keep_base = !needs_parse
+                && dom_changes == lumen_dom::DomChanges::None
+                && !sync_transitions
+                && self.last_computed_styles.len() == doc.node_count()
+                && self.last_css_state.as_ref() == Some(&css_state)
+                && self
+                    .frame_styles
+                    .as_ref()
+                    .is_some_and(|kept| kept.images == self.images.len());
+            // Which elements the base styles of this frame were computed again for.
+            let mut base_scope = lumen_css::RestyleScope::None;
+            if !keep_base {
+                let restyled = match self.last_css_state.as_ref() {
+                    Some(prev_state)
+                        if !needs_parse && self.last_computed_styles.len() <= doc.node_count() =>
+                    {
+                        // Transitions start from the styles before the change, so those stay
+                        // until they are compared.
+                        let prev_styles = if sync_transitions
+                            && (self.has_transition_rules || !self.active_transitions.is_empty())
+                        {
+                            self.last_computed_styles.clone()
+                        } else {
+                            std::mem::take(&mut self.last_computed_styles)
+                        };
+                        lumen_css::restyle(
+                            doc,
+                            sheets,
+                            prev_styles,
+                            prev_state,
+                            &css_state,
+                            &dom_changes,
+                            &self.options.limits,
+                        )?
+                    }
+                    _ => lumen_css::Restyle {
+                        styles: compute_styles_with_state(
+                            doc,
+                            sheets,
+                            &css_state,
+                            &self.options.limits,
+                        )?,
+                        scope: lumen_css::RestyleScope::All,
+                    },
+                };
+                base_scope = restyled.scope;
+                let new_styles = restyled.styles;
+                let new_styles = if lumen_css::sheets_have_container_queries(sheets) {
+                    // Start from the sizes of the last frame: when they still hold, one layout
+                    // confirms them.
+                    let fallback;
+                    let fonts = match self.web_font_registry.as_ref() {
+                        Some(reg) => reg,
+                        None => {
+                            fallback = FontRegistry::new(crate::cached_builtin_font().clone());
+                            &fallback
+                        }
+                    };
+                    let (styles, settled) = crate::container_queries::settle_document_styles(
                         doc,
                         sheets,
-                        &self.last_computed_styles,
-                        prev_state,
                         &css_state,
+                        new_styles,
+                        &crate::container_queries::LayoutInputs {
+                            fonts,
+                            images: &self.images,
+                            layout_state: &layout_state,
+                            viewport: (self.options.width, self.options.height),
+                            scroll: self.scroll,
+                        },
                         &self.options.limits,
-                    )?
-                } else {
-                    compute_styles_with_state(doc, sheets, &css_state, &self.options.limits)?
-                }
-            } else {
-                compute_styles_with_state(doc, sheets, &css_state, &self.options.limits)?
-            };
-            let new_styles = if lumen_css::sheets_have_container_queries(sheets) {
-                // Start from the sizes of the last frame: when they still hold, one layout
-                // confirms them.
-                let fallback;
-                let fonts = match self.web_font_registry.as_ref() {
-                    Some(reg) => reg,
-                    None => {
-                        fallback = FontRegistry::new(crate::cached_builtin_font().clone());
-                        &fallback
+                    )?;
+                    if let Some(state) = settled {
+                        if state.containers != css_state.containers {
+                            // New container sizes computed every style again.
+                            base_scope = lumen_css::RestyleScope::All;
+                        }
+                        self.container_sizes = state.containers.clone();
+                        css_state = state;
                     }
+                    styles
+                } else {
+                    new_styles
                 };
-                let (styles, settled) = crate::container_queries::settle_document_styles(
-                    doc,
-                    sheets,
-                    &css_state,
-                    new_styles,
-                    &crate::container_queries::LayoutInputs {
-                        fonts,
-                        images: &self.images,
-                        layout_state: &layout_state,
-                        viewport: (self.options.width, self.options.height),
-                        scroll: self.scroll,
-                    },
-                    &self.options.limits,
-                )?;
-                if let Some(state) = settled {
-                    self.container_sizes = state.containers.clone();
-                    css_state = state;
+
+                if (sync_transitions || needs_parse)
+                    && (!self.keyframes_by_name.is_empty() || !self.active_animations.is_empty())
+                {
+                    sync_active_animations(
+                        doc,
+                        &new_styles,
+                        &self.keyframes_by_name,
+                        &mut self.active_animations,
+                        &mut self.document_warnings,
+                        self.options.limits.max_active_animations,
+                        true,
+                    );
                 }
-                styles
-            } else {
-                new_styles
-            };
 
-            if (sync_transitions || needs_parse)
-                && (!self.keyframes_by_name.is_empty() || !self.active_animations.is_empty())
-            {
-                sync_active_animations(
-                    doc,
-                    &new_styles,
-                    &self.keyframes_by_name,
-                    &mut self.active_animations,
-                    &mut self.document_warnings,
-                    self.options.limits.max_active_animations,
-                    true,
-                );
-            }
-
-            let any_transitions = self.has_transition_rules;
-            let base_styles: &[ComputedStyle] =
-                if sync_transitions && (any_transitions || !self.active_transitions.is_empty()) {
+                if sync_transitions
+                    && (self.has_transition_rules || !self.active_transitions.is_empty())
+                {
                     sync_transitions_from_styles(
                         doc,
                         new_styles,
@@ -1873,11 +2016,11 @@ impl NavigatorSession {
                         &mut self.document_warnings,
                         self.options.limits.max_active_transitions,
                     );
-                    &self.last_computed_styles
                 } else {
                     self.last_computed_styles = new_styles;
-                    &self.last_computed_styles
-                };
+                }
+            }
+            let base_styles: &[ComputedStyle] = &self.last_computed_styles;
 
             let animated_styles = apply_active_animations(
                 doc,
@@ -1897,13 +2040,69 @@ impl NavigatorSession {
                 ))
             };
             let styles_slice = effective_styles.as_deref().unwrap_or(base_styles);
-            layout_state.pseudo_styles = compute_pseudo_styles_with_state(
-                doc,
-                sheets,
-                styles_slice,
-                &css_state,
-                &self.options.limits,
-            )?;
+            // Animations and transitions change the style of their own element (and of its
+            // text), so only these elements can have pseudo-elements that differ from the
+            // base styles.
+            let mut styled_nodes: Vec<NodeId> = Vec::new();
+            if effective_styles.is_some() {
+                styled_nodes.extend(self.active_animations.iter().map(|a| a.node_id));
+                styled_nodes.extend(self.active_transitions.iter().map(|t| t.node_id));
+                styled_nodes.sort_unstable();
+                styled_nodes.dedup();
+            }
+            let reusable = self
+                .frame_styles
+                .take()
+                .filter(|_| !needs_parse && base_scope != lumen_css::RestyleScope::All);
+            layout_state.pseudo_styles = match reusable {
+                Some(kept) => {
+                    // The last frame's pseudo-elements hold, except those of elements that
+                    // were animated then or are now, and those whose base style was computed
+                    // again.
+                    let mut pseudo = kept.pseudo_styles;
+                    let mut redo = kept.styled_nodes;
+                    redo.extend_from_slice(&styled_nodes);
+                    if let lumen_css::RestyleScope::Nodes(nodes) = &base_scope {
+                        redo.extend_from_slice(nodes);
+                        // Elements the document no longer holds lose theirs.
+                        pseudo.retain(|(id, _), _| doc.is_connected(*id));
+                    }
+                    redo.sort_unstable();
+                    redo.dedup();
+                    if !redo.is_empty() {
+                        pseudo.retain(|(id, _), _| redo.binary_search(id).is_err());
+                        pseudo.extend(lumen_css::compute_pseudo_styles_for_nodes(
+                            doc,
+                            sheets,
+                            styles_slice,
+                            &css_state,
+                            &self.options.limits,
+                            &redo,
+                        )?);
+                    }
+                    pseudo
+                }
+                None => compute_pseudo_styles_with_state(
+                    doc,
+                    sheets,
+                    styles_slice,
+                    &css_state,
+                    &self.options.limits,
+                )?,
+            };
+            images_before = self.images.len();
+            frame_styled_nodes = styled_nodes;
+            trace!(
+                "frame styles ({}): {:.1} ms",
+                match &base_scope {
+                    _ if keep_base => "kept".to_string(),
+                    lumen_css::RestyleScope::None => "unchanged".to_string(),
+                    lumen_css::RestyleScope::Nodes(nodes) =>
+                        format!("{} elements computed", nodes.len()),
+                    lumen_css::RestyleScope::All => "all computed".to_string(),
+                },
+                phase_t0.elapsed().as_secs_f64() * 1000.0
+            );
             FrameImages::Live {
                 images: &mut self.images,
                 state: &mut self.image_state,
@@ -1935,6 +2134,10 @@ impl NavigatorSession {
                     &fallback_registry
                 }
             };
+            trace!(
+                "frame images: {:.1} ms",
+                phase_t0.elapsed().as_secs_f64() * 1000.0
+            );
             render_existing_document_with_backend_and_styles(
                 doc,
                 styles_slice,
@@ -1949,6 +2152,13 @@ impl NavigatorSession {
             )?
         };
 
+        // Keep what the next frame may reuse. The base styles were settled with the images
+        // there were before this frame fetched more.
+        self.frame_styles = Some(FrameStyles {
+            pseudo_styles: std::mem::take(&mut layout_state.pseudo_styles),
+            styled_nodes: frame_styled_nodes,
+            images: images_before,
+        });
         self.last_css_state = Some(css_state);
         self.layout_rects_dirty = true;
         self.last_output = Some(output);
@@ -2060,8 +2270,9 @@ impl NavigatorSession {
     }
 
     fn document_mutated(&mut self) {
-        self.cached_stylesheets = None;
-        self.last_css_state = None;
+        // The next frame compares the sheet sources and computes again the styles of the
+        // elements that changed (the document records them).
+        self.sheets_may_have_changed = true;
         let Some(doc) = self.current_doc.as_ref() else {
             return;
         };

@@ -311,6 +311,35 @@ pub(crate) fn parse_document_stylesheets(
     limits: &ResourceLimits,
     warnings: &mut Vec<LumenError>,
 ) -> Vec<Stylesheet> {
+    parse_document_stylesheets_reusing(
+        doc,
+        external_stylesheets,
+        media,
+        limits,
+        warnings,
+        &mut SheetPool::default(),
+    )
+    .sheets
+}
+
+/// Parsed sheets kept by the key of their source, to take again for an unchanged source.
+pub(crate) type SheetPool = HashMap<u64, Vec<(Stylesheet, Vec<LumenError>)>>;
+
+/// The sheets of a document and what each was parsed from.
+pub(crate) struct ParsedSheets {
+    pub(crate) sheets: Vec<Stylesheet>,
+    /// For each sheet, the key of its source and the warnings its parse gave.
+    pub(crate) sources: Vec<(u64, Vec<LumenError>)>,
+    /// The key of every source, including those that did not parse.
+    pub(crate) keys: Vec<u64>,
+}
+
+/// The sources of the sheets that style `doc` for `media`, with the tree each belongs to.
+fn document_sheet_sources<'a>(
+    doc: &Document,
+    external_stylesheets: &'a HashMap<String, String>,
+    media: &MediaContext,
+) -> Vec<(Option<usize>, std::borrow::Cow<'a, str>)> {
     let active = |query: &str| lumen_css::media_query_matches(query, media);
     let shadow = doc
         .shadow_stylesheet_sources_matching(active)
@@ -320,27 +349,80 @@ pub(crate) fn parse_document_stylesheets(
         .stylesheet_sources_matching(active)
         .into_iter()
         .map(|source| (None, source));
-    let mut sheets = Vec::new();
-    for (scope, source) in shadow.chain(document) {
-        let css = match &source {
-            StylesheetSource::Inline(css) => css,
-            StylesheetSource::ExternalHref(href) => {
-                let Some(css) = external_stylesheets.get(href) else {
-                    continue;
-                };
-                css
-            }
-        };
-        match parse_stylesheet_with_media(css, media, limits) {
+    shadow
+        .chain(document)
+        .filter_map(|(scope, source)| match source {
+            StylesheetSource::Inline(css) => Some((scope, std::borrow::Cow::Owned(css))),
+            StylesheetSource::ExternalHref(href) => external_stylesheets
+                .get(&href)
+                .map(|css| (scope, std::borrow::Cow::Borrowed(css.as_str()))),
+        })
+        .collect()
+}
+
+/// What identifies a sheet source: the tree it styles and its text.
+fn sheet_source_key(scope: Option<usize>, css: &str) -> u64 {
+    let mut bytes = Vec::with_capacity(9);
+    match scope {
+        Some(root) => {
+            bytes.push(1);
+            bytes.extend_from_slice(&(root as u64).to_le_bytes());
+        }
+        None => bytes.push(0),
+    }
+    let head = fnv1a_64(&bytes);
+    fnv1a_64(css.as_bytes()) ^ head.rotate_left(17)
+}
+
+/// The keys of the sheet sources of `doc` for `media`. Sources with the same keys as before
+/// parse to the same sheets, so scripts that change the document without touching its sheets
+/// need no parse.
+pub(crate) fn stylesheet_source_keys(
+    doc: &Document,
+    external_stylesheets: &HashMap<String, String>,
+    media: &MediaContext,
+) -> Vec<u64> {
+    document_sheet_sources(doc, external_stylesheets, media)
+        .iter()
+        .map(|(scope, css)| sheet_source_key(*scope, css))
+        .collect()
+}
+
+/// Parses the sheets of `doc`, taking those whose source has not changed from `pool`.
+pub(crate) fn parse_document_stylesheets_reusing(
+    doc: &Document,
+    external_stylesheets: &HashMap<String, String>,
+    media: &MediaContext,
+    limits: &ResourceLimits,
+    warnings: &mut Vec<LumenError>,
+    pool: &mut SheetPool,
+) -> ParsedSheets {
+    let mut parsed = ParsedSheets {
+        sheets: Vec::new(),
+        sources: Vec::new(),
+        keys: Vec::new(),
+    };
+    for (scope, css) in document_sheet_sources(doc, external_stylesheets, media) {
+        let key = sheet_source_key(scope, &css);
+        parsed.keys.push(key);
+        if let Some((sheet, sheet_warnings)) = pool.get_mut(&key).and_then(Vec::pop) {
+            warnings.extend(sheet_warnings.iter().cloned());
+            parsed.sheets.push(sheet);
+            parsed.sources.push((key, sheet_warnings));
+            continue;
+        }
+        match parse_stylesheet_with_media(&css, media, limits) {
             Ok(mut sheet) => {
-                warnings.append(&mut sheet.dropped_rules);
+                let sheet_warnings = std::mem::take(&mut sheet.dropped_rules);
+                warnings.extend(sheet_warnings.iter().cloned());
                 sheet.scope = scope;
-                sheets.push(sheet);
+                parsed.sheets.push(sheet);
+                parsed.sources.push((key, sheet_warnings));
             }
             Err(err) => warnings.push(err),
         }
     }
-    sheets
+    parsed
 }
 
 pub(crate) fn compute_document_styles(

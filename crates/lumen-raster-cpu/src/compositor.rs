@@ -1,6 +1,13 @@
 #![forbid(unsafe_code)]
 
 //! Deterministic tile-based dirty-region compositor implementing [`PaintBackend`].
+//!
+//! Tiles are anchored to the page, not to the viewport: a tile covers the same part of the
+//! page whatever the scroll offset ([`DisplayList::page_origin`]), and its hash describes
+//! what it holds in page coordinates. When a frame only scrolls, the tiles whose content did
+//! not change are copied to their new place in the viewport and only the newly exposed ones,
+//! and those whose content moved relative to the page (such as fixed elements), are
+//! painted again.
 
 use lumen_display::{Color, DisplayItem, DisplayList, Framebuffer, PaintBackend, Rect};
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
@@ -24,10 +31,87 @@ pub struct CompositorStats {
     pub cached_tiles: usize,
 }
 
+/// The tiles a frame covers: the page tiles from `first` (in tile units) on, `cols` by
+/// `rows`, seen from the viewport at `origin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct TileGrid {
+    origin: (i32, i32),
+    first: (i64, i64),
+    cols: usize,
+    rows: usize,
+}
+
+impl TileGrid {
+    fn of(list: &DisplayList) -> Self {
+        let tile = i64::from(TILE_SIZE);
+        let (ox, oy) = (i64::from(list.page_origin.0), i64::from(list.page_origin.1));
+        let first = (ox.div_euclid(tile), oy.div_euclid(tile));
+        let span = |origin: i64, first: i64, len: u32| -> usize {
+            if len == 0 {
+                return 0;
+            }
+            let last = (origin + i64::from(len) - 1).div_euclid(tile);
+            usize::try_from(last - first + 1).unwrap_or(0)
+        };
+        Self {
+            origin: list.page_origin,
+            first,
+            cols: span(ox, first.0, list.width),
+            rows: span(oy, first.1, list.height),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.cols.saturating_mul(self.rows)
+    }
+
+    /// How far the first column and row start before the viewport's left and top edges.
+    fn offset(&self) -> (u32, u32) {
+        let tile = i64::from(TILE_SIZE);
+        let off = |origin: i32, first: i64| -> u32 {
+            u32::try_from(i64::from(origin) - first * tile).unwrap_or(0)
+        };
+        (
+            off(self.origin.0, self.first.0),
+            off(self.origin.1, self.first.1),
+        )
+    }
+
+    /// The viewport pixels of tile `(col, row)`, clipped to a `width` by `height` viewport.
+    fn viewport_rect(
+        &self,
+        col: usize,
+        row: usize,
+        width: u32,
+        height: u32,
+    ) -> (u32, u32, u32, u32) {
+        let (off_x, off_y) = self.offset();
+        let span = |index: usize, off: u32, len: u32| -> (u32, u32) {
+            let start = (index as i64) * i64::from(TILE_SIZE) - i64::from(off);
+            let end = start + i64::from(TILE_SIZE);
+            let clamp = |v: i64| u32::try_from(v.clamp(0, i64::from(len))).unwrap_or(0);
+            (clamp(start), clamp(end))
+        };
+        let (x0, x1) = span(col, off_x, width);
+        let (y0, y1) = span(row, off_y, height);
+        (x0, y0, x1, y1)
+    }
+
+    /// The index in `self` of the page tile at `(col, row)` of `other`.
+    fn index_of(&self, other: &Self, col: usize, row: usize) -> Option<usize> {
+        let kx = other.first.0 + col as i64 - self.first.0;
+        let ky = other.first.1 + row as i64 - self.first.1;
+        let col = usize::try_from(kx).ok().filter(|&c| c < self.cols)?;
+        let row = usize::try_from(ky).ok().filter(|&r| r < self.rows)?;
+        Some(row * self.cols + col)
+    }
+}
+
 /// Retained tile compositor implementing [`PaintBackend`] with deterministic dirty-tile detection.
 #[derive(Debug, Clone, Default)]
 pub struct TileCompositor {
     cached_fb: Option<Framebuffer>,
+    grid: TileGrid,
     tile_hashes: Vec<u64>,
     last_stats: CompositorStats,
     pending_damage: Vec<Rect>,
@@ -95,6 +179,7 @@ impl TileCompositor {
     /// Clears cached tile hashes and retained pixels so the next frame paints cleanly from scratch.
     pub fn invalidate_all(&mut self) {
         self.cached_fb = None;
+        self.grid = TileGrid::default();
         self.tile_hashes.clear();
         self.last_stats = CompositorStats::default();
         self.pending_damage.clear();
@@ -118,9 +203,8 @@ impl PaintBackend for TileCompositor {
             ));
         }
 
-        let cols = list.width.div_ceil(TILE_SIZE) as usize;
-        let rows = list.height.div_ceil(TILE_SIZE) as usize;
-        let total_tiles = cols.saturating_mul(rows);
+        let grid = TileGrid::of(list);
+        let total_tiles = grid.len();
         if let Err(violation) = check_limit(
             LimitKind::CompositorTiles,
             total_tiles,
@@ -134,21 +218,22 @@ impl PaintBackend for TileCompositor {
             ));
         }
 
-        let new_hashes = compute_tile_hashes(list, cols, rows, limits)?;
+        let new_hashes = compute_tile_hashes(list, &grid, limits)?;
         let pending_damage = std::mem::take(&mut self.pending_damage);
         let full_damage = std::mem::take(&mut self.full_damage);
 
         let can_reuse = !full_damage
-            && self.cached_fb.as_ref().is_some_and(|fb| {
-                fb.width == list.width
-                    && fb.height == list.height
-                    && self.tile_hashes.len() == total_tiles
-            });
+            && self.tile_hashes.len() == self.grid.len()
+            && self
+                .cached_fb
+                .as_ref()
+                .is_some_and(|fb| fb.width == list.width && fb.height == list.height);
 
         if !can_reuse {
             let mut fb = Framebuffer::new_rgba8(list.width, list.height, list.background, limits)?;
             paint_display_list_region(&mut fb, list, limits, (0, 0, list.width, list.height))?;
             self.cached_fb = Some(fb.clone());
+            self.grid = grid;
             self.tile_hashes = new_hashes;
             self.last_stats = CompositorStats {
                 total_tiles,
@@ -158,40 +243,67 @@ impl PaintBackend for TileCompositor {
             return Ok(fb);
         }
 
-        let mut damage_tiles = vec![false; total_tiles];
+        let mut dirty = vec![false; total_tiles];
         let full = (0, 0, list.width, list.height);
         for rect in &pending_damage {
             let bounds = rect_bounds_clipped(*rect, full);
-            mark_tiles(&mut damage_tiles, cols, rows, bounds);
+            mark_tiles(&mut dirty, &grid, bounds);
+        }
+        for row in 0..grid.rows {
+            for col in 0..grid.cols {
+                let idx = row * grid.cols + col;
+                let same = self
+                    .grid
+                    .index_of(&grid, col, row)
+                    .is_some_and(|old| self.tile_hashes[old] == new_hashes[idx]);
+                dirty[idx] |= !same;
+            }
         }
 
-        let mut fb = self
+        let old_fb = self
             .cached_fb
             .take()
             .expect("cached_fb verified present above");
-        let mut dirty_tiles = 0usize;
+        // A frame at the same origin keeps the clean tiles where they are; a scrolled one
+        // copies them from where they were.
+        let mut fb = if grid.origin == self.grid.origin {
+            old_fb
+        } else {
+            let mut fb = Framebuffer::new_rgba8(list.width, list.height, list.background, limits)?;
+            let shift = (
+                i64::from(grid.origin.0) - i64::from(self.grid.origin.0),
+                i64::from(grid.origin.1) - i64::from(self.grid.origin.1),
+            );
+            for row in 0..grid.rows {
+                for col in 0..grid.cols {
+                    let idx = row * grid.cols + col;
+                    if !dirty[idx] {
+                        let rect = grid.viewport_rect(col, row, list.width, list.height);
+                        dirty[idx] = !copy_region(&old_fb, &mut fb, rect, shift);
+                    }
+                }
+            }
+            fb
+        };
 
-        for ty in 0..rows {
-            let y0 = (ty as u32) * TILE_SIZE;
-            let y1 = y0.saturating_add(TILE_SIZE).min(list.height);
-            let mut tx = 0usize;
-            while tx < cols {
-                let idx = ty * cols + tx;
-                if !damage_tiles[idx] && self.tile_hashes[idx] == new_hashes[idx] {
-                    tx += 1;
+        let mut dirty_tiles = 0usize;
+        for row in 0..grid.rows {
+            let mut col = 0usize;
+            while col < grid.cols {
+                if !dirty[row * grid.cols + col] {
+                    col += 1;
                     continue;
                 }
-                let run_start = tx;
-                while tx < cols {
-                    let run_idx = ty * cols + tx;
-                    if !damage_tiles[run_idx] && self.tile_hashes[run_idx] == new_hashes[run_idx] {
-                        break;
-                    }
+                let run_start = col;
+                while col < grid.cols && dirty[row * grid.cols + col] {
                     dirty_tiles += 1;
-                    tx += 1;
+                    col += 1;
                 }
-                let x0 = (run_start as u32) * TILE_SIZE;
-                let x1 = ((tx as u32) * TILE_SIZE).min(list.width);
+                let (x0, y0, _, y1) = grid.viewport_rect(run_start, row, list.width, list.height);
+                let (_, _, x1, _) = grid.viewport_rect(col - 1, row, list.width, list.height);
+                if x0 >= x1 || y0 >= y1 {
+                    continue;
+                }
                 clear_fb_region(&mut fb, list.background, (x0, y0, x1, y1));
                 if let Err(err) = paint_display_list_region(&mut fb, list, limits, (x0, y0, x1, y1))
                 {
@@ -203,6 +315,7 @@ impl PaintBackend for TileCompositor {
 
         let cached_tiles = total_tiles.saturating_sub(dirty_tiles);
         self.cached_fb = Some(fb.clone());
+        self.grid = grid;
         self.tile_hashes = new_hashes;
         self.last_stats = CompositorStats {
             total_tiles,
@@ -211,6 +324,37 @@ impl PaintBackend for TileCompositor {
         };
         Ok(fb)
     }
+}
+
+/// Copies the viewport region `rect` of `dst` from `src`, where the same content sat
+/// `shift` pixels further along (the page moved by `shift` between the frames).
+/// Returns `false`, copying nothing, when the source is not all inside `src`.
+fn copy_region(
+    src: &Framebuffer,
+    dst: &mut Framebuffer,
+    rect: (u32, u32, u32, u32),
+    shift: (i64, i64),
+) -> bool {
+    let (x0, y0, x1, y1) = rect;
+    if x0 >= x1 || y0 >= y1 {
+        return true;
+    }
+    let sx0 = i64::from(x0) + shift.0;
+    let sx1 = i64::from(x1) + shift.0;
+    let sy0 = i64::from(y0) + shift.1;
+    let sy1 = i64::from(y1) + shift.1;
+    // Equal tile hashes mean the tile was as visible before, so the source is inside `src`;
+    // check anyway rather than trust it.
+    if sx0 < 0 || sy0 < 0 || sx1 > i64::from(src.width) || sy1 > i64::from(src.height) {
+        return false;
+    }
+    let span = ((x1 - x0) as usize) * 4;
+    for (dy, sy) in (y0..y1).zip(sy0..sy1) {
+        let d = (dy as usize * dst.width as usize + x0 as usize) * 4;
+        let s = (sy as usize * src.width as usize + sx0 as usize) * 4;
+        dst.pixels[d..d + span].copy_from_slice(&src.pixels[s..s + span]);
+    }
+    true
 }
 
 fn clear_fb_region(fb: &mut Framebuffer, fill: Color, region: (u32, u32, u32, u32)) {
@@ -237,25 +381,47 @@ fn clear_fb_region(fb: &mut Framebuffer, fill: Color, region: (u32, u32, u32, u3
 
 fn compute_tile_hashes(
     list: &DisplayList,
-    cols: usize,
-    rows: usize,
+    grid: &TileGrid,
     limits: &ResourceLimits,
 ) -> Result<Vec<u64>, LumenError> {
     let mut seed = FNV_OFFSET;
     seed = hash_u32(seed, list.width);
     seed = hash_u32(seed, list.height);
     seed = hash_color(seed, list.background);
-    let mut hashes = vec![seed; cols.saturating_mul(rows)];
+    // Each tile also hashes the part of it that is visible, in page coordinates: a tile cut
+    // by the viewport's edge holds only that part, and is not reused where more of it shows.
+    let (ox, oy) = (i64::from(list.page_origin.0), i64::from(list.page_origin.1));
+    let mut hashes = Vec::with_capacity(grid.len());
+    for row in 0..grid.rows {
+        for col in 0..grid.cols {
+            let (x0, y0, x1, y1) = grid.viewport_rect(col, row, list.width, list.height);
+            let mut h = seed;
+            for v in [
+                i64::from(x0) + ox,
+                i64::from(y0) + oy,
+                i64::from(x1) + ox,
+                i64::from(y1) + oy,
+            ] {
+                h = hash_bytes(h, &v.to_le_bytes());
+            }
+            hashes.push(h);
+        }
+    }
     if hashes.is_empty() {
         return Ok(hashes);
     }
+    // Items hash their page position, so content that only scrolled keeps its hashes.
+    let page = Shift {
+        x: list.page_origin.0 as f32,
+        y: list.page_origin.1 as f32,
+    };
 
-    let mut clip_stack: Vec<(Rect, (u32, u32, u32, u32))> = Vec::new();
+    let mut clip_stack: Vec<ClipRegionEntry> = Vec::new();
     let mut opacity_stack: Vec<f32> = Vec::new();
     let full = (0, 0, list.width, list.height);
 
     for item in &list.items {
-        let clip_bounds = clip_stack.last().map_or(full, |(_, b)| *b);
+        let clip_bounds = clip_stack.last().map_or(full, |(_, _, b)| *b);
         let cur_opacity = opacity_stack.last().copied().unwrap_or(1.0);
 
         match item {
@@ -268,8 +434,7 @@ fn compute_tile_hashes(
                 .is_ok()
                 {
                     let bounds = rect_bounds_clipped(*rect, clip_bounds);
-                    let _ = radii;
-                    clip_stack.push((*rect, bounds));
+                    clip_stack.push((*rect, *radii, bounds));
                 }
             }
             DisplayItem::PopClip => {
@@ -290,11 +455,11 @@ fn compute_tile_hashes(
                 let bounds = rect_bounds_clipped(*rect, clip_bounds);
                 if bounds.0 < bounds.2 && bounds.1 < bounds.3 {
                     let mut item_hash =
-                        hash_clip_opacity_tag(FNV_OFFSET, 1, &clip_stack, cur_opacity);
-                    item_hash = hash_rect(item_hash, *rect);
+                        hash_clip_opacity_tag(FNV_OFFSET, 1, &clip_stack, cur_opacity, page);
+                    item_hash = page.hash_rect(item_hash, *rect);
                     item_hash = hash_color(item_hash, *color);
                     item_hash = hash_radii(item_hash, *radii);
-                    stamp_tiles(&mut hashes, cols, rows, bounds, item_hash);
+                    stamp_tiles(&mut hashes, grid, bounds, item_hash);
                 }
             }
             DisplayItem::StrokeBorder {
@@ -306,15 +471,15 @@ fn compute_tile_hashes(
                 let bounds = rect_bounds_clipped(*rect, clip_bounds);
                 if bounds.0 < bounds.2 && bounds.1 < bounds.3 {
                     let mut item_hash =
-                        hash_clip_opacity_tag(FNV_OFFSET, 2, &clip_stack, cur_opacity);
-                    item_hash = hash_rect(item_hash, *rect);
+                        hash_clip_opacity_tag(FNV_OFFSET, 2, &clip_stack, cur_opacity, page);
+                    item_hash = page.hash_rect(item_hash, *rect);
                     item_hash = hash_f32(item_hash, widths.top);
                     item_hash = hash_f32(item_hash, widths.right);
                     item_hash = hash_f32(item_hash, widths.bottom);
                     item_hash = hash_f32(item_hash, widths.left);
                     item_hash = hash_color(item_hash, *color);
                     item_hash = hash_radii(item_hash, *radii);
-                    stamp_tiles(&mut hashes, cols, rows, bounds, item_hash);
+                    stamp_tiles(&mut hashes, grid, bounds, item_hash);
                 }
             }
             DisplayItem::DrawGlyphRun {
@@ -329,7 +494,7 @@ fn compute_tile_hashes(
                     .and_then(|end| list.glyphs.get(start..end))
                 {
                     let base_hash = hash_color(
-                        hash_clip_opacity_tag(FNV_OFFSET, 3, &clip_stack, cur_opacity),
+                        hash_clip_opacity_tag(FNV_OFFSET, 3, &clip_stack, cur_opacity, page),
                         *color,
                     );
                     for g in glyphs {
@@ -342,13 +507,13 @@ fn compute_tile_hashes(
                             Rect::new(gx0 as f32, gy0 as f32, g.width as f32, g.height as f32);
                         let bounds = rect_bounds_clipped(grect, clip_bounds);
                         if bounds.0 < bounds.2 && bounds.1 < bounds.3 {
-                            let mut item_hash = hash_f32(base_hash, g.x);
-                            item_hash = hash_f32(item_hash, g.y);
+                            let mut item_hash = hash_position(base_hash, g.x + page.x);
+                            item_hash = hash_position(item_hash, g.y + page.y);
                             item_hash = hash_u32(item_hash, u32::from(g.glyph_id));
                             item_hash = hash_u32(item_hash, g.width);
                             item_hash = hash_u32(item_hash, g.height);
                             item_hash = hash_bytes(item_hash, &g.coverage);
-                            stamp_tiles(&mut hashes, cols, rows, bounds, item_hash);
+                            stamp_tiles(&mut hashes, grid, bounds, item_hash);
                         }
                     }
                 }
@@ -362,12 +527,12 @@ fn compute_tile_hashes(
                 let bounds = rect_bounds_clipped(*rect, clip_bounds);
                 if bounds.0 < bounds.2 && bounds.1 < bounds.3 {
                     let mut item_hash =
-                        hash_clip_opacity_tag(FNV_OFFSET, 4, &clip_stack, cur_opacity);
-                    item_hash = hash_rect(item_hash, *rect);
+                        hash_clip_opacity_tag(FNV_OFFSET, 4, &clip_stack, cur_opacity, page);
+                    item_hash = page.hash_rect(item_hash, *rect);
                     item_hash = hash_u32(item_hash, *width);
                     item_hash = hash_u32(item_hash, *height);
                     item_hash = hash_bytes(item_hash, &rgba_pixels.digest().to_le_bytes());
-                    stamp_tiles(&mut hashes, cols, rows, bounds, item_hash);
+                    stamp_tiles(&mut hashes, grid, bounds, item_hash);
                 }
             }
         }
@@ -397,53 +562,97 @@ fn rect_bounds_clipped(rect: Rect, clip_bounds: (u32, u32, u32, u32)) -> (u32, u
     }
 }
 
-fn stamp_tiles(
-    hashes: &mut [u64],
-    cols: usize,
-    rows: usize,
+/// The tiles of `grid` that the viewport pixels `bounds` touch, as column and row ranges.
+fn tiles_touched(
+    grid: &TileGrid,
     bounds: (u32, u32, u32, u32),
-    item_hash: u64,
-) {
+) -> Option<(
+    std::ops::RangeInclusive<usize>,
+    std::ops::RangeInclusive<usize>,
+)> {
     let (x0, y0, x1, y1) = bounds;
-    if x0 >= x1 || y0 >= y1 || cols == 0 || rows == 0 {
-        return;
+    if x0 >= x1 || y0 >= y1 || grid.cols == 0 || grid.rows == 0 {
+        return None;
     }
-    let tx0 = (x0 / TILE_SIZE) as usize;
-    let ty0 = (y0 / TILE_SIZE) as usize;
-    let tx1 = ((x1 - 1) / TILE_SIZE) as usize;
-    let ty1 = ((y1 - 1) / TILE_SIZE) as usize;
-    for ty in ty0..=ty1.min(rows - 1) {
-        for tx in tx0..=tx1.min(cols - 1) {
-            let idx = ty * cols + tx;
+    let (off_x, off_y) = grid.offset();
+    let tile = |v: u32, off: u32| ((u64::from(v) + u64::from(off)) / u64::from(TILE_SIZE)) as usize;
+    let cols = tile(x0, off_x)..=tile(x1 - 1, off_x).min(grid.cols - 1);
+    let rows = tile(y0, off_y)..=tile(y1 - 1, off_y).min(grid.rows - 1);
+    Some((cols, rows))
+}
+
+fn stamp_tiles(hashes: &mut [u64], grid: &TileGrid, bounds: (u32, u32, u32, u32), item_hash: u64) {
+    let Some((cols, rows)) = tiles_touched(grid, bounds) else {
+        return;
+    };
+    for row in rows {
+        for col in cols.clone() {
+            let idx = row * grid.cols + col;
             hashes[idx] = (hashes[idx] ^ item_hash).wrapping_mul(FNV_PRIME);
         }
     }
 }
 
-fn mark_tiles(dirty: &mut [bool], cols: usize, rows: usize, bounds: (u32, u32, u32, u32)) {
-    let (x0, y0, x1, y1) = bounds;
-    if x0 >= x1 || y0 >= y1 || cols == 0 || rows == 0 {
+fn mark_tiles(dirty: &mut [bool], grid: &TileGrid, bounds: (u32, u32, u32, u32)) {
+    let Some((cols, rows)) = tiles_touched(grid, bounds) else {
         return;
-    }
-    let tx0 = (x0 / TILE_SIZE) as usize;
-    let ty0 = (y0 / TILE_SIZE) as usize;
-    let tx1 = ((x1 - 1) / TILE_SIZE) as usize;
-    let ty1 = ((y1 - 1) / TILE_SIZE) as usize;
-    for ty in ty0..=ty1.min(rows - 1) {
-        for tx in tx0..=tx1.min(cols - 1) {
-            dirty[ty * cols + tx] = true;
+    };
+    for row in rows {
+        for col in cols.clone() {
+            dirty[row * grid.cols + col] = true;
         }
     }
 }
 
-type ClipRegionEntry = (Rect, (u32, u32, u32, u32));
+/// The translation from viewport to page coordinates.
+#[derive(Debug, Clone, Copy)]
+struct Shift {
+    x: f32,
+    y: f32,
+}
 
-fn hash_clip_opacity_tag(mut h: u64, tag: u8, clips: &[ClipRegionEntry], opacity: f32) -> u64 {
+impl Shift {
+    /// Hashes `rect` at its page position.
+    fn hash_rect(self, h: u64, rect: Rect) -> u64 {
+        let mut out = hash_position(h, rect.x + self.x);
+        out = hash_position(out, rect.y + self.y);
+        out = hash_f32(out, rect.width);
+        hash_f32(out, rect.height)
+    }
+}
+
+/// Hashes a page coordinate to 1/256 of a pixel. Layout gives viewport coordinates, so a
+/// fractional page position comes back from `viewport + scroll` a rounding error away from
+/// where it was before the scroll; such content is still the same and keeps its tiles.
+#[inline]
+fn hash_position(h: u64, v: f32) -> u64 {
+    if v.is_finite() {
+        let units = (f64::from(v) * 256.0).round() as i64;
+        let mut out = h;
+        for b in units.to_le_bytes() {
+            out = hash_byte(out, b);
+        }
+        out
+    } else {
+        hash_f32(h, v)
+    }
+}
+
+type ClipRegionEntry = (Rect, lumen_display::BorderRadii, (u32, u32, u32, u32));
+
+fn hash_clip_opacity_tag(
+    mut h: u64,
+    tag: u8,
+    clips: &[ClipRegionEntry],
+    opacity: f32,
+    page: Shift,
+) -> u64 {
     h = hash_byte(h, tag);
     h = hash_f32(h, opacity);
     h = hash_u32(h, clips.len() as u32);
-    for (clip_rect, _) in clips {
-        h = hash_rect(h, *clip_rect);
+    for (clip_rect, radii, _) in clips {
+        h = page.hash_rect(h, *clip_rect);
+        h = hash_radii(h, *radii);
     }
     h
 }
@@ -483,14 +692,6 @@ fn hash_color(h: u64, c: Color) -> u64 {
     out = hash_byte(out, c.g);
     out = hash_byte(out, c.b);
     hash_byte(out, c.a)
-}
-
-#[inline]
-fn hash_rect(h: u64, r: Rect) -> u64 {
-    let mut out = hash_f32(h, r.x);
-    out = hash_f32(out, r.y);
-    out = hash_f32(out, r.width);
-    hash_f32(out, r.height)
 }
 
 #[inline]
@@ -669,5 +870,157 @@ mod tests {
         let _ = compositor.paint(&list, &limits).unwrap();
         assert_eq!(compositor.last_stats().dirty_tiles, 12);
         assert_eq!(compositor.last_stats().cached_tiles, 0);
+    }
+
+    /// A page of boxes, a rounded clip and text seen from `origin`, with a fixed bar that
+    /// stays at the top of the viewport.
+    fn scrolled_page(origin: (i32, i32), limits: &ResourceLimits) -> DisplayList {
+        let (ox, oy) = (origin.0 as f32, origin.1 as f32);
+        let mut list = DisplayList::new(200, 300, Color::WHITE);
+        list.page_origin = origin;
+        for i in 0..12u8 {
+            let y = f32::from(i) * 37.5 - oy;
+            list.push_item(
+                DisplayItem::FillRect {
+                    rect: Rect::new(10.25 - ox, y, 150.0, 30.0),
+                    color: Color::rgba(20 * i, 90, 200 - 10 * i, 255),
+                    radii: BorderRadii::uniform(f32::from(i % 4) * 3.0),
+                },
+                limits,
+            )
+            .unwrap();
+        }
+        list.push_item(
+            DisplayItem::PushClip {
+                rect: Rect::new(20.0 - ox, 100.5 - oy, 120.0, 90.0),
+                radii: BorderRadii::uniform(12.0),
+            },
+            limits,
+        )
+        .unwrap();
+        list.push_item(
+            DisplayItem::FillRect {
+                rect: Rect::new(0.0 - ox, 90.0 - oy, 200.0, 120.0),
+                color: Color::rgba(250, 200, 0, 200),
+                radii: BorderRadii::ZERO,
+            },
+            limits,
+        )
+        .unwrap();
+        let start = u32::try_from(list.glyphs.len()).unwrap();
+        for i in 0..5u16 {
+            list.push_glyph(
+                lumen_display::PositionedGlyph {
+                    glyph_id: i,
+                    codepoint: 'a',
+                    x: 30.0 + f32::from(i) * 12.0 - ox,
+                    y: 130.0 - oy,
+                    font_size_px: 14.0,
+                    width: 8,
+                    height: 10,
+                    bearing_x: 0,
+                    bearing_y: 9,
+                    coverage: (0..80)
+                        .map(|v| u8::try_from((v * 3) % 256).unwrap())
+                        .collect(),
+                },
+                limits,
+            )
+            .unwrap();
+        }
+        list.push_item(
+            DisplayItem::DrawGlyphRun {
+                glyph_start: start,
+                glyph_count: 5,
+                color: Color::rgba(0, 0, 0, 255),
+            },
+            limits,
+        )
+        .unwrap();
+        list.push_item(DisplayItem::PopClip, limits).unwrap();
+        // Fixed to the viewport: the same viewport position whatever the scroll offset.
+        list.push_item(
+            DisplayItem::FillRect {
+                rect: Rect::new(0.0, 0.0, 200.0, 20.0),
+                color: Color::rgba(30, 30, 30, 255),
+                radii: BorderRadii::ZERO,
+            },
+            limits,
+        )
+        .unwrap();
+        list
+    }
+
+    #[test]
+    fn scrolling_reuses_tiles_and_matches_a_full_repaint() {
+        let limits = ResourceLimits::strict_for_tests();
+        let mut compositor = TileCompositor::new();
+        let mut full_cpu = CpuRasterizer;
+        let first = scrolled_page((0, 0), &limits);
+        assert_eq!(
+            compositor.paint(&first, &limits).unwrap(),
+            full_cpu.paint(&first, &limits).unwrap()
+        );
+        // Down by less than a tile, by a whole one, further, sideways and back up: each
+        // frame keeps the tiles that stay whole in view.
+        for origin in [(0, 37), (0, 101), (0, 128), (5, 128), (0, 64)] {
+            let list = scrolled_page(origin, &limits);
+            let painted = compositor.paint(&list, &limits).unwrap();
+            assert_eq!(
+                painted,
+                full_cpu.paint(&list, &limits).unwrap(),
+                "{origin:?}"
+            );
+            let stats = compositor.last_stats();
+            assert!(stats.cached_tiles > 0, "{origin:?}: {stats:?}");
+            assert!(stats.dirty_tiles > 0, "{origin:?}: {stats:?}");
+        }
+    }
+
+    #[test]
+    fn tiles_are_anchored_to_the_page() {
+        let mut list = DisplayList::new(256, 192, Color::WHITE);
+        list.page_origin = (0, 10);
+        let grid = TileGrid::of(&list);
+        // Rows start at page 0, 64, 128 and 192: the first is cut 10 pixels short.
+        assert_eq!((grid.cols, grid.rows), (4, 4));
+        assert_eq!(grid.offset(), (0, 10));
+        assert_eq!(grid.viewport_rect(0, 0, 256, 192), (0, 0, 64, 54));
+        assert_eq!(grid.viewport_rect(3, 3, 256, 192), (192, 182, 256, 192));
+        list.page_origin = (-70, 0);
+        let grid = TileGrid::of(&list);
+        assert_eq!(grid.first, (-2, 0));
+        assert_eq!(grid.offset(), (58, 0));
+    }
+
+    #[test]
+    fn changing_a_clip_radius_repaints_its_tiles() {
+        let limits = ResourceLimits::strict_for_tests();
+        let list_with = |radius: f32| {
+            let mut list = DisplayList::new(128, 128, Color::WHITE);
+            for item in [
+                DisplayItem::PushClip {
+                    rect: Rect::new(0.0, 0.0, 128.0, 128.0),
+                    radii: BorderRadii::uniform(radius),
+                },
+                DisplayItem::FillRect {
+                    rect: Rect::new(0.0, 0.0, 128.0, 128.0),
+                    color: Color::rgba(0, 0, 0, 255),
+                    radii: BorderRadii::ZERO,
+                },
+                DisplayItem::PopClip,
+            ] {
+                list.push_item(item, &limits).unwrap();
+            }
+            list
+        };
+        let mut compositor = TileCompositor::new();
+        let _ = compositor.paint(&list_with(0.0), &limits).unwrap();
+        let rounded = list_with(30.0);
+        assert_eq!(
+            compositor.paint(&rounded, &limits).unwrap(),
+            CpuRasterizer.paint(&rounded, &limits).unwrap()
+        );
+        assert_eq!(compositor.last_stats().dirty_tiles, 4);
     }
 }

@@ -460,6 +460,7 @@ pub struct Document {
     sheet_rule_bytes: usize,
     /// The nodes whose children or attributes changed, for live lists.
     changes: DomChanges,
+    style_changes: DomChanges,
 }
 
 impl Document {
@@ -491,6 +492,7 @@ impl Document {
             sheet_rules: HashMap::new(),
             sheet_rule_bytes: 0,
             changes: DomChanges::None,
+            style_changes: DomChanges::None,
         }
     }
 

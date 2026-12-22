@@ -20,7 +20,7 @@ the final frame is taken. `--report-memory` prints the peak memory of the render
 | Variable | Effect |
 | --- | --- |
 | `LUMEN_LOG_DIR` | Directory for the four error log files (see [limits and logging](../security/limits-and-logging.md)). |
-| `LUMEN_TRACE` | Prints each script as it runs (`exec external script #N`), how long it took, and how long each timer frame took. |
+| `LUMEN_TRACE` | Prints each script as it runs (`exec external script #N`), how long it took, and how long each timer frame took. For each frame it also prints its phases: whether the sheets were parsed again, whether the base styles were kept or for how many elements they were computed again (`frame styles (N elements computed)`, `(all computed)`), and the layout and paint times. |
 | `LUMEN_EVAL` | A JavaScript expression evaluated after the page settles; its value is printed as `EVAL: ...`. Use it to inspect the DOM, computed styles or layout boxes. |
 | `LUMEN_DUMP_BODY` | Prints the console messages and the final `document.body.innerHTML`. |
 | `LUMEN_DUMP_SCRIPTS` | Directory where every script that runs is saved as `NNNN-name.js`, so the byte offsets in error messages can be looked up in the code that really ran. |

@@ -263,6 +263,10 @@ pub struct DisplayList {
     pub width: u32,
     pub height: u32,
     pub background: Color,
+    /// Where the viewport's top-left corner is on the page, in whole pixels: the scroll
+    /// offset the list was laid out for, rounded. A compositor compares it between frames
+    /// to reuse the pixels of content that only scrolled.
+    pub page_origin: (i32, i32),
     pub items: Vec<DisplayItem>,
     pub glyphs: Vec<PositionedGlyph>,
 }
@@ -275,6 +279,7 @@ impl DisplayList {
             width,
             height,
             background,
+            page_origin: (0, 0),
             items: Vec::new(),
             glyphs: Vec::new(),
         }

@@ -386,6 +386,8 @@ pub(crate) fn emit_display_list(
     };
     let scroll_x = sanitize_finite(scroll.scroll_x);
     let scroll_y = sanitize_finite(scroll.scroll_y);
+    // `as` saturates, so a huge offset stays in range.
+    list.page_origin = (scroll_x.round() as i32, scroll_y.round() as i32);
     let empty_skip = HashSet::new();
     paint_box(
         &mut ctx,

@@ -47,6 +47,8 @@ impl Document {
         let root = self.create_element(SHADOW_ROOT_TAG, &[])?;
         self.shadow_roots.insert(host, root);
         self.shadow_hosts.insert(root, host);
+        // The host's children now take their styles through the shadow tree.
+        self.note_change(host);
         Ok(root)
     }
 

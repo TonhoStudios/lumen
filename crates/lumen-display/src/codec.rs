@@ -11,8 +11,8 @@ use crate::types::{
 };
 
 const MAGIC: [u8; 4] = *b"LDIS";
-const FORMAT_VERSION: u16 = 1;
-const HEADER_BYTES: usize = 28;
+const FORMAT_VERSION: u16 = 2;
+const HEADER_BYTES: usize = 36;
 const MIN_GLYPH_BYTES: usize = 38;
 
 const TAG_PUSH_CLIP: u8 = 0;
@@ -120,6 +120,8 @@ impl DisplayList {
         writer.write_u32(self.width)?;
         writer.write_u32(self.height)?;
         writer.write_color(self.background)?;
+        writer.write_i32(self.page_origin.0)?;
+        writer.write_i32(self.page_origin.1)?;
         writer.write_u32(item_count)?;
         writer.write_u32(glyph_count)?;
 
@@ -201,6 +203,7 @@ impl DisplayList {
         let width = reader.read_u32()?;
         let height = reader.read_u32()?;
         let background = reader.read_color()?;
+        let page_origin = (reader.read_i32()?, reader.read_i32()?);
         let item_count = reader.read_u32()? as usize;
         let glyph_count = reader.read_u32()? as usize;
 
@@ -263,6 +266,7 @@ impl DisplayList {
             width,
             height,
             background,
+            page_origin,
             items,
             glyphs,
         })

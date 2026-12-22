@@ -244,8 +244,12 @@ enum CascadedValue {
     ContainerName(ContainerNames),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum LineHeightSpec {
+/// The `line-height` an element passes on to its children: `normal` and numbers are
+/// inherited as they are and resolved against each child's own font size, lengths and
+/// percentages as the pixels they came to.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum LineHeightSpec {
+    #[default]
     Normal,
     Number(f32),
     FixedPx(f32),
@@ -461,7 +465,7 @@ fn set_winner(winners: &mut Winners, prop: PropertyId, priority: Priority, value
     set_slot_winner(slot, priority, value);
 }
 
-fn limit_error(violation: LimitViolation) -> LumenError {
+pub(crate) fn limit_error(violation: LimitViolation) -> LumenError {
     lumen_error::record(
         ErrorTier::Medium,
         Subsystem::Css,
@@ -511,7 +515,7 @@ pub(crate) struct ElementCascade {
     indexes: Vec<RuleIndex>,
     sheets_have_custom_props: bool,
     max_span: u16,
-    root_font_size: f32,
+    pub(crate) root_font_size: f32,
     grid_limit_logged: bool,
     custom_prop_limit_logged: bool,
     var_cycle_logged: bool,
@@ -718,37 +722,7 @@ pub(crate) fn compute_styles_view_with_state<D: DomView>(
             if let Some(parent_id) = dom.parent(node_id) {
                 let p_idx = D::index(parent_id);
                 if p_idx < node_count {
-                    let color = styles[p_idx].color;
-                    let font_size = styles[p_idx].font_size;
-                    let line_height = styles[p_idx].line_height;
-                    let font_weight = styles[p_idx].font_weight;
-                    let font_italic = styles[p_idx].font_italic;
-                    let text_align = styles[p_idx].text_align;
-                    let text_transform = styles[p_idx].text_transform;
-                    let white_space = styles[p_idx].white_space;
-                    let text_shadow = styles[p_idx].text_shadow;
-                    let font_family = styles[p_idx].font_family.clone();
-                    styles[idx].color = color;
-                    styles[idx].color_alt = styles[p_idx].color_alt;
-                    styles[idx].font_size = font_size;
-                    styles[idx].line_height = line_height;
-                    styles[idx].font_weight = font_weight;
-                    styles[idx].font_italic = font_italic;
-                    styles[idx].text_align = text_align;
-                    styles[idx].text_transform = text_transform;
-                    styles[idx].white_space = white_space;
-                    styles[idx].text_shadow = text_shadow;
-                    styles[idx].font_family = font_family;
-                    styles[idx].text_indent = styles[p_idx].text_indent;
-                    styles[idx].letter_spacing = styles[p_idx].letter_spacing;
-                    styles[idx].word_spacing = styles[p_idx].word_spacing;
-                    styles[idx].word_break = styles[p_idx].word_break;
-                    styles[idx].list_style_type = styles[p_idx].list_style_type;
-                    styles[idx].list_style_inside = styles[p_idx].list_style_inside;
-                    styles[idx].list_style_image = styles[p_idx].list_style_image.clone();
-                    styles[idx].overflow_wrap = styles[p_idx].overflow_wrap;
-                    styles[idx].pointer_events = styles[p_idx].pointer_events;
-                    styles[idx].visibility = styles[p_idx].visibility;
+                    inherit_text_style(&mut styles, idx, p_idx);
                     lh_specs[idx] = lh_specs[p_idx];
                 }
             }
@@ -781,6 +755,35 @@ pub fn compute_pseudo_styles_with_state(
     element_styles: &[ComputedStyle],
     state: &InteractionState,
     limits: &ResourceLimits,
+) -> Result<HashMap<(NodeId, PseudoElement), ComputedStyle>, LumenError> {
+    pseudo_styles_of(doc, stylesheets, element_styles, state, limits, None)
+}
+
+/// Like [`compute_pseudo_styles_with_state`], for the `::before` and `::after` of `nodes`
+/// only. A frame where only these elements changed style, such as animated ones, replaces
+/// their entries in the last frame's map with these.
+pub fn compute_pseudo_styles_for_nodes(
+    doc: &Document,
+    stylesheets: &[Stylesheet],
+    element_styles: &[ComputedStyle],
+    state: &InteractionState,
+    limits: &ResourceLimits,
+    nodes: &[NodeId],
+) -> Result<HashMap<(NodeId, PseudoElement), ComputedStyle>, LumenError> {
+    if nodes.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let only: std::collections::HashSet<NodeId> = nodes.iter().copied().collect();
+    pseudo_styles_of(doc, stylesheets, element_styles, state, limits, Some(&only))
+}
+
+fn pseudo_styles_of(
+    doc: &Document,
+    stylesheets: &[Stylesheet],
+    element_styles: &[ComputedStyle],
+    state: &InteractionState,
+    limits: &ResourceLimits,
+    only: Option<&std::collections::HashSet<NodeId>>,
 ) -> Result<HashMap<(NodeId, PseudoElement), ComputedStyle>, LumenError> {
     let node_count = doc.node_count();
     if let Err(v) = check_limit(
@@ -816,12 +819,25 @@ pub fn compute_pseudo_styles_with_state(
         .iter()
         .map(RuleIndex::for_pseudo_elements)
         .collect();
+    let content_indexes: Vec<RuleIndex> = stylesheets
+        .iter()
+        .map(RuleIndex::for_generated_content)
+        .collect();
     let default_style = ComputedStyle::default();
     let mut run = PseudoCascadeRun::new(limits);
     let mut out = HashMap::new();
 
     for node_id in doc.descendants(doc.root()) {
-        if !doc.is_element(node_id) {
+        if !doc.is_element(node_id) || only.is_some_and(|only| !only.contains(&node_id)) {
+            continue;
+        }
+        // Rules such as `*, ::before, ::after { box-sizing: border-box }` reach the
+        // pseudo-elements of every element, but only those a rule may give content have
+        // a box.
+        if content_indexes
+            .iter()
+            .all(|index| !index.has_candidates(doc, node_id))
+        {
             continue;
         }
         let parent_style = element_styles
@@ -1034,7 +1050,7 @@ fn pseudo_has_dynamic_pseudo(pseudo: &PseudoClass) -> bool {
     })
 }
 
-fn selector_requires_full_cascade(sel: &Selector) -> bool {
+pub(crate) fn selector_requires_full_cascade(sel: &Selector) -> bool {
     let non_terminal = &sel.parts[..sel.parts.len().saturating_sub(1)];
     if non_terminal
         .iter()
@@ -1054,6 +1070,7 @@ fn selector_requires_full_cascade(sel: &Selector) -> bool {
 
 /// Incrementally recomputes styles when interactive DOM state (`:focus`, `:hover`, `:active`, `:checked`)
 /// changes without requiring a full document cascade when rules allow localized updates.
+/// See [`crate::restyle`], which also follows changes to the document.
 pub fn recompute_styles_for_state_change(
     doc: &Document,
     stylesheets: &[Stylesheet],
@@ -1062,188 +1079,55 @@ pub fn recompute_styles_for_state_change(
     new_state: &InteractionState,
     limits: &ResourceLimits,
 ) -> Result<Vec<ComputedStyle>, LumenError> {
-    let node_count = doc.node_count();
-    if prev_styles.len() != node_count {
+    if prev_styles.len() != doc.node_count() {
         return compute_styles_with_state(doc, stylesheets, new_state, limits);
     }
-    if prev_state == new_state {
-        return Ok(prev_styles.to_vec());
-    }
-    if let Err(v) = check_limit(LimitKind::DomNodes, node_count, limits.max_dom_nodes) {
-        return Err(limit_error(v));
-    }
-    if node_count == 0 {
-        return Ok(Vec::new());
-    }
+    Ok(crate::restyle::restyle(
+        doc,
+        stylesheets,
+        prev_styles.to_vec(),
+        prev_state,
+        new_state,
+        &lumen_dom::DomChanges::None,
+        limits,
+    )?
+    .styles)
+}
 
-    let requires_full_cascade = std::iter::once(default_ua_stylesheet())
-        .chain(stylesheets.iter())
-        .any(|sheet| {
-            sheet.rules.iter().any(|rule| {
-                rule.declarations
-                    .iter()
-                    .any(|decl| decl.property.starts_with("--"))
-                    || rule.selectors.iter().any(selector_requires_full_cascade)
-            })
-        });
-    // Shadow trees change which ancestors and sheets reach an element, and new container
-    // sizes can change any `@container` rule; recompute everything.
-    if requires_full_cascade
-        || stylesheets.iter().any(|sheet| sheet.scope.is_some())
-        || prev_state.containers != new_state.containers
-    {
-        return compute_styles_with_state(doc, stylesheets, new_state, limits);
+/// Gives text node `idx` the inherited properties of its parent `p_idx` that text uses.
+pub(crate) fn inherit_text_style(styles: &mut [ComputedStyle], idx: usize, p_idx: usize) {
+    if idx == p_idx {
+        return;
     }
-
-    let mut seeds = Vec::new();
-    if prev_state.focused_node != new_state.focused_node {
-        if let Some(id) = prev_state.focused_node {
-            seeds.push(id);
-        }
-        if let Some(id) = new_state.focused_node {
-            seeds.push(id);
-        }
-    }
-    if prev_state.hovered_node != new_state.hovered_node {
-        for start in [prev_state.hovered_node, new_state.hovered_node]
-            .into_iter()
-            .flatten()
-        {
-            let mut cursor = Some(start);
-            for _ in 0..node_count {
-                let Some(id) = cursor else {
-                    break;
-                };
-                seeds.push(id);
-                cursor = doc.parent(id);
-            }
-        }
-    }
-    if prev_state.active_node != new_state.active_node {
-        for start in [prev_state.active_node, new_state.active_node]
-            .into_iter()
-            .flatten()
-        {
-            let mut cursor = Some(start);
-            for _ in 0..node_count {
-                let Some(id) = cursor else {
-                    break;
-                };
-                seeds.push(id);
-                cursor = doc.parent(id);
-            }
-        }
-    }
-    for &id in &prev_state.active_checked {
-        if !new_state.active_checked.contains(&id) {
-            seeds.push(id);
-        }
-    }
-    for &id in &new_state.active_checked {
-        if !prev_state.active_checked.contains(&id) {
-            seeds.push(id);
-        }
-    }
-    for &id in &prev_state.active_unchecked {
-        if !new_state.active_unchecked.contains(&id) {
-            seeds.push(id);
-        }
-    }
-    for &id in &new_state.active_unchecked {
-        if !prev_state.active_unchecked.contains(&id) {
-            seeds.push(id);
-        }
-    }
-
-    let mut dirty = vec![false; node_count];
-    let mut dirty_nodes = Vec::new();
-    for seed in seeds {
-        let s_idx = seed.0 as usize;
-        if s_idx < node_count && !dirty[s_idx] {
-            dirty[s_idx] = true;
-            dirty_nodes.push(seed);
-        }
-        for desc in doc.descendants(seed) {
-            let d_idx = desc.0 as usize;
-            if d_idx < node_count && !dirty[d_idx] {
-                dirty[d_idx] = true;
-                dirty_nodes.push(desc);
-            }
-        }
-    }
-    if dirty_nodes.is_empty() {
-        return Ok(prev_styles.to_vec());
-    }
-    dirty_nodes.sort_by_cached_key(|&id| doc.depth(id));
-
-    let mut styles = prev_styles.to_vec();
-    let mut lh_specs: Vec<Option<LineHeightSpec>> = vec![None; node_count];
-    let mut cascade = ElementCascade::new(stylesheets, limits);
-    cascade.root_font_size = doc
-        .descendants(doc.root())
-        .into_iter()
-        .find(|&id| {
-            doc.tag_name(id)
-                .is_some_and(|t| t.eq_ignore_ascii_case("html"))
-        })
-        .and_then(|id| prev_styles.get(id.0 as usize))
-        .map_or(16.0_f32, |s| s.font_size);
-
-    for node_id in dirty_nodes {
-        let idx = node_id.0 as usize;
-        if idx >= node_count {
-            continue;
-        }
-        if doc.is_text(node_id) {
-            if let Some(parent_id) = doc.parent(node_id) {
-                let p_idx = parent_id.0 as usize;
-                if p_idx < node_count {
-                    styles[idx].color = styles[p_idx].color;
-                    styles[idx].color_alt = styles[p_idx].color_alt;
-                    styles[idx].font_size = styles[p_idx].font_size;
-                    styles[idx].line_height = styles[p_idx].line_height;
-                    styles[idx].font_weight = styles[p_idx].font_weight;
-                    styles[idx].font_italic = styles[p_idx].font_italic;
-                    styles[idx].text_align = styles[p_idx].text_align;
-                    styles[idx].text_transform = styles[p_idx].text_transform;
-                    styles[idx].white_space = styles[p_idx].white_space;
-                    styles[idx].text_shadow = styles[p_idx].text_shadow;
-                    styles[idx].font_family = styles[p_idx].font_family.clone();
-                    styles[idx].text_indent = styles[p_idx].text_indent;
-                    styles[idx].letter_spacing = styles[p_idx].letter_spacing;
-                    styles[idx].word_spacing = styles[p_idx].word_spacing;
-                    styles[idx].word_break = styles[p_idx].word_break;
-                    styles[idx].list_style_type = styles[p_idx].list_style_type;
-                    styles[idx].list_style_inside = styles[p_idx].list_style_inside;
-                    styles[idx].list_style_image = styles[p_idx].list_style_image.clone();
-                    styles[idx].overflow_wrap = styles[p_idx].overflow_wrap;
-                    styles[idx].pointer_events = styles[p_idx].pointer_events;
-                    styles[idx].visibility = styles[p_idx].visibility;
-                    lh_specs[idx] = lh_specs[p_idx];
-                }
-            }
-            continue;
-        }
-        if !doc.is_element(node_id) {
-            continue;
-        }
-
-        let parent = doc
-            .parent(node_id)
-            .map(|parent| parent.0 as usize)
-            .filter(|&p_idx| p_idx < node_count)
-            .map(|p_idx| {
-                let line_height =
-                    lh_specs[p_idx].unwrap_or(LineHeightSpec::FixedPx(styles[p_idx].line_height));
-                (&styles[p_idx], line_height)
-            });
-        let (computed, resolved_lh) =
-            cascade.compute(doc, node_id, stylesheets, new_state, limits, parent)?;
-        styles[idx] = computed;
-        lh_specs[idx] = Some(resolved_lh);
-    }
-
-    Ok(styles)
+    let (parent, text) = if p_idx < idx {
+        let (head, tail) = styles.split_at_mut(idx);
+        (&head[p_idx], &mut tail[0])
+    } else {
+        let (head, tail) = styles.split_at_mut(p_idx);
+        (&tail[0], &mut head[idx])
+    };
+    text.color = parent.color;
+    text.color_alt = parent.color_alt;
+    text.font_size = parent.font_size;
+    text.line_height = parent.line_height;
+    text.line_height_spec = parent.line_height_spec;
+    text.font_weight = parent.font_weight;
+    text.font_italic = parent.font_italic;
+    text.text_align = parent.text_align;
+    text.text_transform = parent.text_transform;
+    text.white_space = parent.white_space;
+    text.text_shadow = parent.text_shadow;
+    text.font_family.clone_from(&parent.font_family);
+    text.text_indent = parent.text_indent;
+    text.letter_spacing = parent.letter_spacing;
+    text.word_spacing = parent.word_spacing;
+    text.word_break = parent.word_break;
+    text.list_style_type = parent.list_style_type;
+    text.list_style_inside = parent.list_style_inside;
+    text.list_style_image.clone_from(&parent.list_style_image);
+    text.overflow_wrap = parent.overflow_wrap;
+    text.pointer_events = parent.pointer_events;
+    text.visibility = parent.visibility;
 }
 
 /// The author sheets of a document, with the rule index of each and the order of their layers.
@@ -1935,7 +1819,7 @@ fn lerp_text_shadow(
     }
 }
 
-fn build_top_down_order<D: DomView>(dom: &D, node_count: usize) -> Vec<D::Id> {
+pub(crate) fn build_top_down_order<D: DomView>(dom: &D, node_count: usize) -> Vec<D::Id> {
     let mut visited = vec![false; node_count];
     let mut order = Vec::with_capacity(node_count);
 
@@ -3086,6 +2970,7 @@ fn resolve_element_style(
     };
 
     decoration::resolve(&mut style, parent, cascade_winners, root_font_size);
+    style.line_height_spec = lh_spec;
     (style, lh_spec)
 }
 

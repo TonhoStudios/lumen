@@ -951,6 +951,9 @@ pub struct ComputedStyle {
     pub content: Option<String>,
     /// What style rules say about drawing SVG shapes. Not inherited.
     pub svg: Option<std::sync::Arc<SvgProperties>>,
+    /// How `line-height` was given, which children inherit (see
+    /// [`crate::cascade::LineHeightSpec`]).
+    pub line_height_spec: crate::cascade::LineHeightSpec,
 }
 
 impl ComputedStyle {
@@ -967,6 +970,7 @@ impl ComputedStyle {
 impl Default for ComputedStyle {
     fn default() -> Self {
         Self {
+            line_height_spec: crate::cascade::LineHeightSpec::Normal,
             custom_properties: crate::custom_properties::CustomProperties::default(),
             display: Display::Inline,
             display_inline: false,

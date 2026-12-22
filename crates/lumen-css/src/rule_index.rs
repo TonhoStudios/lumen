@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use crate::selectors::{DomView, Selector};
-use crate::types::Stylesheet;
+use crate::types::{Rule, Stylesheet};
 
 /// Rule positions of one [`Stylesheet`], each list in the order of the sheet.
 #[derive(Debug, Clone, Default)]
@@ -16,21 +16,40 @@ pub(crate) struct RuleIndex {
     others: Vec<usize>,
 }
 
+/// Whether `rule` sets `content` to a value that can give a pseudo-element a box.
+fn rule_may_generate_content(rule: &Rule) -> bool {
+    rule.declarations.iter().any(|decl| {
+        decl.property.eq_ignore_ascii_case("content") && {
+            let value = decl.value.trim();
+            !value.eq_ignore_ascii_case("none") && !value.eq_ignore_ascii_case("normal")
+        }
+    })
+}
+
 impl RuleIndex {
     /// Indexes the rules of `sheet` for elements. Selectors of pseudo-elements are left out.
     pub(crate) fn new(sheet: &Stylesheet) -> Self {
-        Self::of(sheet, |selector| selector.pseudo_element.is_none())
+        Self::of(sheet, |_, selector| selector.pseudo_element.is_none())
     }
 
     /// Indexes the rules of `sheet` for `::before` and `::after`.
     pub(crate) fn for_pseudo_elements(sheet: &Stylesheet) -> Self {
-        Self::of(sheet, |selector| selector.pseudo_element.is_some())
+        Self::of(sheet, |_, selector| selector.pseudo_element.is_some())
     }
 
-    fn of(sheet: &Stylesheet, included: impl Fn(&Selector) -> bool) -> Self {
+    /// Indexes the rules of `sheet` that can give a `::before` or `::after` a box: those
+    /// that set its `content` to something other than `none` or `normal`. A pseudo-element
+    /// no such rule matches has no content, so its style need not be computed.
+    pub(crate) fn for_generated_content(sheet: &Stylesheet) -> Self {
+        Self::of(sheet, |rule, selector| {
+            selector.pseudo_element.is_some() && rule_may_generate_content(rule)
+        })
+    }
+
+    fn of(sheet: &Stylesheet, included: impl Fn(&Rule, &Selector) -> bool) -> Self {
         let mut index = Self::default();
         for (position, rule) in sheet.rules.iter().enumerate() {
-            for selector in rule.selectors.iter().filter(|s| included(s)) {
+            for selector in rule.selectors.iter().filter(|s| included(rule, s)) {
                 let list = index.list_for(selector);
                 if list.last() != Some(&position) {
                     list.push(position);
@@ -83,6 +102,36 @@ impl RuleIndex {
         found.sort_unstable();
         found.dedup();
         found
+    }
+
+    /// Whether any rule may match `node`, without listing them.
+    pub(crate) fn has_candidates<D: DomView>(&self, dom: &D, node: D::Id) -> bool {
+        if !self.others.is_empty() {
+            return true;
+        }
+        if self.by_id.is_empty() && self.by_class.is_empty() && self.by_tag.is_empty() {
+            return false;
+        }
+        if dom
+            .element_id(node)
+            .is_some_and(|id| self.by_id.contains_key(id))
+        {
+            return true;
+        }
+        if dom
+            .classes(node)
+            .iter()
+            .any(|class| self.by_class.contains_key(class))
+        {
+            return true;
+        }
+        dom.tag_name(node).is_some_and(|tag| {
+            if tag.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                self.by_tag.contains_key(&tag.to_ascii_lowercase())
+            } else {
+                self.by_tag.contains_key(tag)
+            }
+        })
     }
 }
 

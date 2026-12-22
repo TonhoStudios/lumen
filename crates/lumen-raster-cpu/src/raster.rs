@@ -54,6 +54,73 @@ impl ClipRect {
             && self.contains_point(fx0, fy1)
             && self.contains_point(fx1, fy1)
     }
+
+    /// The pixels `[start, end)` of row `py` that this clip covers whole, as
+    /// [`Self::covers_pixel`] would find them one by one: inside the rectangle, and clear of
+    /// the rounded corners. Painting can skip the per-pixel coverage test there.
+    fn covered_span(&self, py: u32) -> (u32, u32) {
+        if !self.needs_shape_eval {
+            return (self.min_x, self.max_x);
+        }
+        let fy0 = py as f32;
+        let fy1 = (py + 1) as f32;
+        if fy0 < self.y0 || fy1 > self.y1 {
+            return (0, 0);
+        }
+        let r = self.radii;
+        // Between the top and bottom corners no corner test applies; within their rows,
+        // pixels between the left and right corners are clear of them.
+        let (left, right) = if fy0 >= self.y0 + r.tl.max(r.tr) && fy1 <= self.y1 - r.bl.max(r.br) {
+            (self.x0, self.x1)
+        } else {
+            (self.x0 + r.tl.max(r.bl), self.x1 - r.tr.max(r.br))
+        };
+        let start = left.ceil();
+        let end = right.floor();
+        // NaN bounds compare false and also give an empty span.
+        if start.partial_cmp(&end) != Some(std::cmp::Ordering::Less) || end <= 0.0 {
+            return (0, 0);
+        }
+        (
+            clamp_to_u32_range(start.max(0.0), u32::MAX),
+            clamp_to_u32_range(end, u32::MAX),
+        )
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests turn the covered-span shortcuts off to compare them with painting every pixel
+    /// through the coverage tests.
+    static COVERED_SPANS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+#[cfg(test)]
+fn covered_spans_enabled() -> bool {
+    COVERED_SPANS.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+const fn covered_spans_enabled() -> bool {
+    true
+}
+
+/// Narrows `[start, end)` of row `py` to the pixels every shaped clip covers whole. The
+/// result may be empty (`start == end`).
+fn clips_covered_span(clip_stack: &[ClipRect], py: u32, start: u32, end: u32) -> (u32, u32) {
+    if !covered_spans_enabled() {
+        return (start, start);
+    }
+    let (mut lo, mut hi) = (start, end);
+    for clip in clip_stack.iter().filter(|c| c.needs_shape_eval) {
+        let (a, b) = clip.covered_span(py);
+        lo = lo.max(a);
+        hi = hi.min(b);
+        if lo >= hi {
+            return (start, start);
+        }
+    }
+    (lo, hi)
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -482,59 +549,48 @@ fn fill_rect(
         let fy0 = py as f32;
         let fy1 = (py + 1) as f32;
 
-        if !has_complex_clip && fy0 >= y0 && fy1 <= y1 {
+        // The pixels of this row the shape and every clip cover whole get a plain fill;
+        // the rest are tested one by one.
+        let (mut inner_sx, mut inner_ex) = (start_x, start_x);
+        if fy0 >= y0 && fy1 <= y1 {
             let (safe_x0, safe_x1) = if fy0 >= top_band_y && fy1 <= bot_band_y {
                 (x0, x1)
             } else {
                 (left_band_x, right_band_x)
             };
-
             if safe_x1 > safe_x0 {
-                let inner_sx =
+                inner_sx =
                     (safe_x0.ceil() as i64).clamp(i64::from(start_x), i64::from(end_x)) as u32;
-                let inner_ex =
+                inner_ex =
                     (safe_x1.floor() as i64).clamp(i64::from(inner_sx), i64::from(end_x)) as u32;
-
-                if inner_sx < inner_ex {
-                    fill_aligned_span(fb, inner_sx, py, inner_ex, py + 1, color, opacity);
-                    for range in [start_x..inner_sx, inner_ex..end_x] {
-                        for px in range {
-                            fill_rounded_pixel(
-                                &mut fb.pixels[(row_offset + px as usize) * 4..][..4],
-                                px,
-                                fy0,
-                                x0,
-                                y0,
-                                x1,
-                                y1,
-                                norm_radii,
-                                color,
-                                opacity,
-                                has_complex_clip,
-                                clip_stack,
-                            );
-                        }
-                    }
-                    continue;
-                }
             }
         }
-
-        for px in start_x..end_x {
-            fill_rounded_pixel(
-                &mut fb.pixels[(row_offset + px as usize) * 4..][..4],
-                px,
-                fy0,
-                x0,
-                y0,
-                x1,
-                y1,
-                norm_radii,
-                color,
-                opacity,
-                has_complex_clip,
-                clip_stack,
-            );
+        if has_complex_clip && inner_sx < inner_ex {
+            (inner_sx, inner_ex) = clips_covered_span(clip_stack, py, inner_sx, inner_ex);
+        }
+        let ranges = if inner_sx < inner_ex {
+            fill_aligned_span(fb, inner_sx, py, inner_ex, py + 1, color, opacity);
+            [start_x..inner_sx, inner_ex..end_x]
+        } else {
+            [start_x..end_x, end_x..end_x]
+        };
+        for range in ranges {
+            for px in range {
+                fill_rounded_pixel(
+                    &mut fb.pixels[(row_offset + px as usize) * 4..][..4],
+                    px,
+                    fy0,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    norm_radii,
+                    color,
+                    opacity,
+                    has_complex_clip,
+                    clip_stack,
+                );
+            }
         }
     }
 }
@@ -824,6 +880,13 @@ fn draw_glyph_run(
             let ly = (py - gy0) as usize;
             let row_offset = py as usize * fb_width;
             let cov_row = ly * gw;
+            let (covered_x0, covered_x1) = if has_complex_clip {
+                let (a, b) =
+                    clips_covered_span(clip_stack, py as u32, vis_x0 as u32, vis_x1 as u32);
+                (i64::from(a), i64::from(b))
+            } else {
+                (vis_x0, vis_x1)
+            };
 
             for px in vis_x0..vis_x1 {
                 let lx = (px - gx0) as usize;
@@ -832,7 +895,7 @@ fn draw_glyph_run(
                     continue;
                 }
 
-                let clip_cov = if !has_complex_clip {
+                let clip_cov = if (covered_x0..covered_x1).contains(&px) {
                     1.0
                 } else {
                     pixel_clip_coverage(clip_stack, px as u32, py as u32)
@@ -908,10 +971,22 @@ fn draw_image(
         let wy = sy_f - y0 as f32;
         let inv_wy = 1.0 - wy;
 
+        // Pixels of this row inside the image's rectangle and every clip are covered whole.
+        let (mut full_sx, mut full_ex) = (start_x, start_x);
+        if covered_spans_enabled() && fy0 >= rect.y && fy0 + 1.0 <= rect.y + rect.height {
+            full_sx = (rect.x.ceil() as i64).clamp(i64::from(start_x), i64::from(end_x)) as u32;
+            full_ex = ((rect.x + rect.width).floor() as i64)
+                .clamp(i64::from(full_sx), i64::from(end_x)) as u32;
+            if has_complex_clip && full_sx < full_ex {
+                (full_sx, full_ex) = clips_covered_span(clip_stack, py, full_sx, full_ex);
+            }
+        }
+
         for px in start_x..end_x {
             let fx0 = px as f32;
-            let rect_cov = if aligned_rect
-                && (!has_complex_clip || all_clips_cover_pixel(clip_stack, px, py))
+            let rect_cov = if (full_sx..full_ex).contains(&px)
+                || (aligned_rect
+                    && (!has_complex_clip || all_clips_cover_pixel(clip_stack, px, py)))
             {
                 1.0
             } else {
@@ -1324,5 +1399,149 @@ fn clamp_to_u32_range(v: f32, max: u32) -> u32 {
         max
     } else {
         v as u32
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lumen_display::{PositionedGlyph, SharedPixels};
+
+    fn paint_with_spans(list: &DisplayList, limits: &ResourceLimits, spans: bool) -> Framebuffer {
+        COVERED_SPANS.with(|c| c.set(spans));
+        let fb = CpuRasterizer::new().paint(list, limits).unwrap();
+        COVERED_SPANS.with(|c| c.set(true));
+        fb
+    }
+
+    /// Fills, images and text inside rounded and fractional clips, at fractional positions:
+    /// the cases where every pixel used to go through the coverage tests.
+    fn shaped_clip_list(limits: &ResourceLimits) -> DisplayList {
+        let mut list = DisplayList::new(96, 80, Color::WHITE);
+        let mut push = |item| list.push_item(item, limits).unwrap();
+        push(DisplayItem::PushClip {
+            rect: Rect::new(3.4, 2.85, 88.3, 71.6),
+            radii: BorderRadii {
+                top_left: 12.0,
+                top_right: 4.5,
+                bottom_right: 20.0,
+                bottom_left: 0.0,
+            },
+        });
+        push(DisplayItem::FillRect {
+            rect: Rect::new(0.0, 0.0, 96.0, 80.0),
+            color: Color::rgba(20, 90, 200, 255),
+            radii: BorderRadii::ZERO,
+        });
+        push(DisplayItem::PushClip {
+            rect: Rect::new(10.25, 8.0, 70.0, 60.5),
+            radii: BorderRadii::ZERO,
+        });
+        push(DisplayItem::PushOpacity { opacity: 0.7 });
+        push(DisplayItem::FillRect {
+            rect: Rect::new(5.5, 6.3, 60.2, 50.1),
+            color: Color::rgba(240, 200, 10, 180),
+            radii: BorderRadii {
+                top_left: 6.0,
+                top_right: 6.0,
+                bottom_right: 6.0,
+                bottom_left: 6.0,
+            },
+        });
+        push(DisplayItem::PopOpacity);
+        let pixels: Vec<u8> = (0..4 * 3 * 4)
+            .map(|i| u8::try_from((i * 37) % 256).unwrap())
+            .collect();
+        push(DisplayItem::DrawImage {
+            rect: Rect::new(14.6, 20.85, 61.3, 33.2),
+            width: 4,
+            height: 3,
+            rgba_pixels: SharedPixels::new(pixels),
+        });
+        push(DisplayItem::DrawImage {
+            rect: Rect::new(30.0, 30.0, 20.0, 20.0),
+            width: 1,
+            height: 2,
+            rgba_pixels: SharedPixels::new(vec![255, 0, 0, 255, 0, 0, 255, 128]),
+        });
+        push(DisplayItem::PopClip);
+        push(DisplayItem::StrokeBorder {
+            rect: Rect::new(6.0, 5.0, 80.0, 66.0),
+            widths: BorderWidths {
+                top: 3.0,
+                right: 3.0,
+                bottom: 3.0,
+                left: 3.0,
+            },
+            color: Color::rgba(0, 0, 0, 255),
+            radii: BorderRadii::ZERO,
+        });
+        let start = u32::try_from(list.glyphs.len()).unwrap();
+        for i in 0..6u16 {
+            list.push_glyph(
+                PositionedGlyph {
+                    glyph_id: i,
+                    codepoint: 'x',
+                    x: 4.0 + f32::from(i) * 15.0,
+                    y: 74.0,
+                    font_size_px: 16.0,
+                    width: 12,
+                    height: 12,
+                    bearing_x: 0,
+                    bearing_y: 10,
+                    coverage: (0..144)
+                        .map(|v| u8::try_from((v * 7) % 256).unwrap())
+                        .collect(),
+                },
+                limits,
+            )
+            .unwrap();
+        }
+        list.push_item(
+            DisplayItem::DrawGlyphRun {
+                glyph_start: start,
+                glyph_count: 6,
+                color: Color::rgba(10, 10, 10, 255),
+            },
+            limits,
+        )
+        .unwrap();
+        list.push_item(DisplayItem::PopClip, limits).unwrap();
+        list
+    }
+
+    #[test]
+    fn covered_spans_paint_the_same_pixels_as_coverage_tests() {
+        let limits = ResourceLimits::strict_for_tests();
+        let list = shaped_clip_list(&limits);
+        let fast = paint_with_spans(&list, &limits, true);
+        let slow = paint_with_spans(&list, &limits, false);
+        assert_eq!(fast.pixels, slow.pixels);
+        // The clip's corners still cut the fill, and its inside is painted.
+        assert_eq!(fast.pixel(4, 3), Some([255, 255, 255, 255]));
+        assert_eq!(fast.pixel(50, 4), Some([20, 90, 200, 255]));
+    }
+
+    #[test]
+    fn covered_span_stays_inside_rounded_corners() {
+        let clip = build_clip_rect(
+            Rect::new(0.5, 0.25, 40.0, 30.0),
+            BorderRadii {
+                top_left: 10.0,
+                top_right: 10.0,
+                bottom_right: 10.0,
+                bottom_left: 10.0,
+            },
+            (0, 0, 64, 64),
+        );
+        for py in 0..40 {
+            let (start, end) = clip.covered_span(py);
+            for px in start..end {
+                assert!(clip.covers_pixel(px, py), "pixel {px},{py}");
+            }
+        }
+        // Rows outside the clip have no covered pixels; middle rows reach both edges.
+        assert_eq!(clip.covered_span(0), (0, 0));
+        assert_eq!(clip.covered_span(15), (1, 40));
     }
 }
