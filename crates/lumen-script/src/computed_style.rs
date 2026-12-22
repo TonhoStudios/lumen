@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use lumen_css::{
     parse_stylesheet_with_media, BoxSizing, ColorRgba, ComputedStyle, Dimension, Display,
-    ElementStyles, Float, MediaContext, OutlineStyle, Overflow, OverflowWrap, Position,
+    ElementStyles, Float, MediaContext, ObjectFit, OutlineStyle, Overflow, OverflowWrap, Position,
     PseudoElement, Stylesheet, TextAlign, TextTransform, VerticalAlign, Visibility, WhiteSpace,
     WordBreak,
 };
@@ -298,6 +298,23 @@ impl ComputedStyles {
                 .to_owned(),
             ),
             ("background-color", color(style.background_color)),
+            ("background-image", background_image(style)),
+            (
+                "mask-image",
+                style
+                    .mask_image
+                    .as_deref()
+                    .map_or_else(|| "none".to_owned(), css_url),
+            ),
+            (
+                "object-fit",
+                match style.object_fit {
+                    ObjectFit::Fill => "fill",
+                    ObjectFit::Contain => "contain",
+                    ObjectFit::Cover => "cover",
+                }
+                .to_owned(),
+            ),
             ("width", width),
             ("height", height),
             ("top", dimension(style.top)),
@@ -532,6 +549,49 @@ impl ComputedStyles {
                 .map(|(name, value)| (name, ScriptValue::String(value.into()))),
         );
         Ok(properties)
+    }
+}
+
+/// `src` as a CSS `url()` value.
+fn css_url(src: &str) -> String {
+    format!("url({})", css_string(src))
+}
+
+/// The background image layers that the engine paints, topmost first.
+fn background_image(style: &lumen_css::ComputedStyle) -> String {
+    let stops = |stops: &[lumen_css::GradientStop]| {
+        stops
+            .iter()
+            .map(|stop| {
+                let percent = (stop.position * 10_000.0).round() / 100.0;
+                format!("{} {percent}%", color(stop.color))
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut layers = Vec::new();
+    if let Some(gradient) = &style.background_radial_gradient {
+        layers.push(format!("radial-gradient({})", stops(&gradient.stops)));
+    }
+    if let Some(gradient) = &style.background_gradient {
+        // `180deg` (to bottom) is the initial direction, which is left out.
+        let direction = if gradient.angle_deg == 180.0 {
+            String::new()
+        } else {
+            format!("{}deg, ", gradient.angle_deg)
+        };
+        layers.push(format!(
+            "linear-gradient({direction}{})",
+            stops(&gradient.stops)
+        ));
+    }
+    if let Some(src) = &style.background_url {
+        layers.push(css_url(src));
+    }
+    if layers.is_empty() {
+        "none".to_owned()
+    } else {
+        layers.join(", ")
     }
 }
 

@@ -40,6 +40,9 @@
 - Styles are computed again much faster after a change. Rules that test a state away from the element they style now restyle locally too, reaching only where they can: `.card:hover .title` below the cards whose state changed (and only those that are `.card`), `:focus-within` and `:has(:hover)` their ancestors; before, one such rule on a page made every hover or focus change compute every element. Selectors are matched faster: a filter of each element's ancestors rejects most rules that need ancestors it does not have, rules are indexed one selector at a time and by attribute name, and a page's rules are indexed once instead of with every change. A fade that animates only `opacity` keeps the layout. On edition.cnn.com computing every style went from about 650 ms to about 250 ms, and the slowest scroll step from about 830 ms to about 100 ms.
 - Hovering, clicking and other changes restyle only what they affect. A change of `:hover`, `:active`, `:focus` or `:checked`, or a change scripts make to the document, computes again the styles of the elements whose matching may have changed (and of their children when their style changed), with the same result as computing every element; before, a hover computed most of the page again and any custom property made it compute all of it. `:has()` rules are followed locally too. Style sheets are no longer parsed again on every change to the document: only sheets whose text changed are, which saves about 330 ms per change on edition.cnn.com.
 - The browsing profile accepts JSON nested up to 512 levels (was 32), as serialized component trees nest deeper; Vercel's page hit the old limit.
+- Pages choose how much of their address requests reveal: the `Referrer-Policy` header and `<meta name="referrer">` are followed for subresources, scripts' `fetch` and form submissions, instead of always using the default policy.
+- `getComputedStyle` reports `background-image`, `mask-image` and `object-fit`.
+- `lumen-cli render --settle` draws a few frames while it waits, so content that scripts insert with an entrance animation is captured after the animation instead of at its first, usually transparent, instant.
 
 ## Fixes
 
@@ -77,3 +80,5 @@
 - Loose text in a `visibility: hidden` flex container is hidden too. Closed dropdown menus (Vercel's) showed their text over the page.
 - `{undefined}` in an object literal is shorthand for `{undefined: undefined}`; it was a syntax error that stopped a whole script on Vercel.
 - An empty response body that claims `Content-Encoding: gzip` is read as empty instead of failing.
+- Positioned boxes of the same stacking level paint in document order (`order` included, in flex and grid containers), as CSS requires. Before, an absolutely positioned box or pseudo-element covered positioned siblings that come after it; ESPN's logo was hidden this way.
+- Scripts cannot set the request headers that Fetch reserves for the browser (`Cookie`, `Origin`, `Referer`, `Host`, `Sec-*`, `Proxy-*` and others): they are ignored, and the engine's own values are sent.

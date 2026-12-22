@@ -299,6 +299,7 @@ impl NavigatorSession {
         let request = NavigationRequest {
             images: Default::default(),
             post_body: post.then_some(data.as_str()),
+            referrer_policy: self.image_state.referrer_policy(doc),
             initiator: Some(
                 self.base_url
                     .as_ref()

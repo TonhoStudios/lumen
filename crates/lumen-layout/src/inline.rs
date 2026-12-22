@@ -504,6 +504,9 @@ pub(crate) fn layout_inline_nodes_commit(
             tree.alloc_box(box_node_id, crate::BoxGeometry::default(), paint, budget)
         {
             span_box_ids[idx] = Some(box_idx);
+            if let SpanOwner::Pseudo(owner, pseudo) = span.owner {
+                tree.internal[box_idx].document_order = ctx.document_order.of_pseudo(owner, pseudo);
+            }
         } else {
             break;
         }

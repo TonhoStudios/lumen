@@ -280,8 +280,12 @@ fn collect_stacking_children(tree: &InternalTree, sc_root: usize) -> StackingChi
         }
     }
 
-    neg.sort_by_key(|&(z, _)| z);
-    pos.sort_by_key(|&(z, _)| z);
+    // Among equal levels, what comes later in the document is painted on top. The box tree has
+    // absolutely positioned boxes after their siblings, wherever they are written.
+    let place = |idx: usize| tree.internal.get(idx).map_or(0, |data| data.document_order);
+    neg.sort_by_key(|&(z, idx)| (z, place(idx)));
+    zero_layer.sort_by_key(|&idx| place(idx));
+    pos.sort_by_key(|&(z, idx)| (z, place(idx)));
 
     StackingChildren {
         neg: neg.into_iter().map(|(_, idx)| idx).collect(),

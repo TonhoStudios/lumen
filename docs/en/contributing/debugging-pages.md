@@ -11,7 +11,8 @@ cargo run --release -p lumen-cli -- render https://example.org/ out.png --width 
 ```
 
 `--settle` runs timers, transitions and animations for that many virtual milliseconds before
-the final frame is taken. `--report-memory` prints the peak memory of the render as
+the final frame is taken, drawing up to four frames on the way so that entrance animations
+start when their content appears. `--report-memory` prints the peak memory of the render as
 `Peak memory: N bytes` (the peak working set on Windows, `VmHWM` on Linux), or
 `Peak memory: unknown` where the system does not report it.
 

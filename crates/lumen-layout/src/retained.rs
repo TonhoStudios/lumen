@@ -11,6 +11,7 @@ use lumen_dom::NodeId;
 use lumen_error::LumenError;
 
 use crate::block::build_root_layout;
+use crate::document_order::DocumentOrder;
 use crate::paint::{
     compute_clip_metadata, compute_fixed_flags, compute_paint_order, compute_scroll_offsets,
     compute_tree_content_extents, emit_display_list,
@@ -47,7 +48,9 @@ pub fn layout_page(
     let mut budget = BudgetTracker::new(inputs.limits);
     let ordinals = markers::ordinals(inputs.doc, inputs.styles, &mut budget);
     let marker_images = markers::images(inputs.styles, inputs.images, inputs.limits, &mut budget);
+    let document_order = DocumentOrder::new(inputs.doc, inputs.styles);
     let ctx = LayoutReadCtx {
+        document_order: &document_order,
         marker_images: &marker_images,
         ordinals: &ordinals,
         doc: inputs.doc,
@@ -62,6 +65,11 @@ pub fn layout_page(
     let canvas_background = determine_canvas_background(&ctx);
     let mut tree = InternalTree::default();
     build_root_layout(&ctx, &mut tree, &mut budget);
+    for (layout_box, data) in tree.boxes.iter().zip(&mut tree.internal) {
+        if let Some(node) = layout_box.node_id {
+            data.document_order = document_order.of_node(node);
+        }
+    }
     let mut sticky = StickyLayout::new(&mut tree);
     resolve_percent_radii(&mut tree);
     apply_css_transforms(&mut tree);

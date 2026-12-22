@@ -17,7 +17,9 @@ use lumen_engine::{
     fnv1a_64, render_html_to_png, render_url_to_png, render_wpt_json, render_wpt_markdown,
     run_wpt_suite, NavigatorSession, RenderOptions,
 };
-use lumen_error::{install_panic_hook, record, ErrorTier, ScopedThreadLogDir, Subsystem};
+use lumen_error::{
+    install_panic_hook, record, ErrorTier, LumenError, ScopedThreadLogDir, Subsystem,
+};
 use lumen_limits::ResourceLimits;
 use lumen_window::{NativeWindow, WindowBackend, WindowConfig};
 
@@ -387,6 +389,31 @@ fn looks_like_url(input: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("file://")
 }
 
+/// Runs the timers of `session` for `settle_ms` of virtual time, drawing a few frames on the way.
+///
+/// Animations start in the frame that first shows their element. With a single frame at the end,
+/// whatever a script inserted with an entrance animation would be captured at its first instant,
+/// usually transparent.
+fn settle_with_frames(
+    session: &mut NavigatorSession,
+    settle_ms: u64,
+    warnings: &mut Vec<LumenError>,
+) {
+    let stage_ms = settle_ms.div_ceil(4).max(500);
+    let mut remaining = settle_ms;
+    while remaining > 0 {
+        let stage = stage_ms.min(remaining);
+        remaining -= stage;
+        match session.settle_timers(stage, 16) {
+            Ok(timer_warnings) => warnings.extend(timer_warnings),
+            Err(err) => {
+                warnings.push(err);
+                return;
+            }
+        }
+    }
+}
+
 /// Loads `input` in a navigation session and runs its timers for `settle_ms` of virtual time in
 /// 16 ms frames, so pages that build themselves after loading are captured.
 fn render_settled(
@@ -400,10 +427,7 @@ fn render_settled(
         .map_err(|err| format!("failed to render '{input}': {err}"))?
         .warnings
         .clone();
-    match session.settle_timers(settle_ms, 16) {
-        Ok(timer_warnings) => warnings.extend(timer_warnings),
-        Err(err) => warnings.push(err),
-    }
+    settle_with_frames(&mut session, settle_ms, &mut warnings);
     if std::env::var_os("LUMEN_DUMP_BODY").is_some() {
         for line in session.console_logs() {
             eprintln!("CONSOLE: {line}");
@@ -1124,5 +1148,29 @@ mod tests {
         let out = render_html_to_png(&html, &RenderOptions::default()).expect("bench fixture");
         assert!(out.warnings.is_empty());
         assert!(!out.png_data.is_empty());
+    }
+
+    #[test]
+    fn settling_finishes_the_entrance_animation_of_inserted_content() {
+        let _log_scope = ScopedThreadLogDir::new_temp("cli_settle_entrance");
+        let mut session = NavigatorSession::new(RenderOptions {
+            width: 40,
+            height: 40,
+            ..RenderOptions::default()
+        });
+        session
+            .load_html_with_images(
+                "<style>body{margin:0}@keyframes show{0%{opacity:0}100%{opacity:1}}\
+                 .in{width:40px;height:40px;background:#f00;animation:show .2s forwards}</style>\
+                 <script>setTimeout(() => { const e = document.createElement('div');\
+                 e.className = 'in'; document.body.appendChild(e); }, 100);</script>",
+                std::collections::HashMap::new(),
+            )
+            .expect("page");
+        let mut warnings = Vec::new();
+        settle_with_frames(&mut session, 1500, &mut warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let pixels = &session.last_output().expect("output").framebuffer.pixels;
+        assert_eq!(&pixels[..4], &[255, 0, 0, 255]);
     }
 }

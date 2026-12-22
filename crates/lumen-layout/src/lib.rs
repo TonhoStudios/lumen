@@ -8,6 +8,7 @@ mod block;
 mod border_sides;
 mod clipping;
 mod distribution;
+mod document_order;
 mod flex;
 mod grid;
 mod grid_placement;

@@ -2216,6 +2216,7 @@ pub(crate) fn layout_pseudo_box_commit_at_position(
     );
     let paint = PaintStyle::from_pseudo_style(pstyle, margins);
     let idx = tree.alloc_box(None, initial_geom, paint, budget)?;
+    tree.internal[idx].document_order = ctx.document_order.of_pseudo(owner, pseudo);
 
     let mut natural_h = 0.0_f32;
     if pstyle.content.as_deref().is_some_and(|s| !s.is_empty()) {

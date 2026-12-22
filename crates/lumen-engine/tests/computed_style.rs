@@ -248,3 +248,33 @@ fn pseudo_elements_have_their_own_computed_style() {
         "rgb(1, 2, 3)"
     );
 }
+
+#[test]
+fn computed_images_are_serialized() {
+    let _logs = ScopedThreadLogDir::new_temp("computed_style_images");
+    let mut page = session(
+        r#"<style>
+          #g { background-image: linear-gradient(90deg, #f00 0%, rgba(0,0,0,0) 100%) }
+          #d { background: linear-gradient(red, blue) }
+          #o { object-fit: cover }
+        </style><div id="g"></div><div id="d"></div><img id="o"><p id="n"></p>"#,
+    );
+    let mut read = |id: &str, property: &str| {
+        eval(
+            &mut page,
+            &format!("getComputedStyle(document.getElementById('{id}')).{property}"),
+        )
+    };
+    assert_eq!(
+        read("g", "backgroundImage"),
+        "linear-gradient(90deg, rgb(255, 0, 0) 0%, rgba(0, 0, 0, 0) 100%)"
+    );
+    assert_eq!(
+        read("d", "backgroundImage"),
+        "linear-gradient(rgb(255, 0, 0) 0%, rgb(0, 0, 255) 100%)"
+    );
+    assert_eq!(read("n", "backgroundImage"), "none");
+    assert_eq!(read("n", "maskImage"), "none");
+    assert_eq!(read("o", "objectFit"), "cover");
+    assert_eq!(read("n", "objectFit"), "fill");
+}

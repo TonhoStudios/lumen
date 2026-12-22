@@ -18,13 +18,12 @@ use lumen_image::decode_image;
 use lumen_ipc::{os_ipc_pair, HostToNet, IpcChannel, NetToHost, OsIpcChannel, OsIpcPair};
 use lumen_layout::{LayoutImage, LayoutInteractionState, ViewportScroll};
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
-use lumen_net::identity::{
-    default_referrer, fetch_metadata_headers, fetch_site, referrer_from_origin, FetchDestination,
-};
+use lumen_net::identity::{fetch_metadata_headers, fetch_site, FetchDestination};
+use lumen_net::referrer::ReferrerPolicy;
 use lumen_net::{
-    requires_cors_preflight, validate_cors_access, validate_cors_preflight, CancellationToken,
-    CookieJar, HttpCache, HttpClient, HttpMethod, HttpRequestOptions, HttpResponse, ParsedUrl,
-    UrlScheme,
+    is_forbidden_request_header, requires_cors_preflight, validate_cors_access,
+    validate_cors_preflight, CancellationToken, CookieJar, HttpCache, HttpClient, HttpMethod,
+    HttpRequestOptions, HttpResponse, ParsedUrl, UrlScheme,
 };
 use lumen_script::{
     CookieReadFn, CookieWriteFn, FetchResolver, ScriptFetchKind, ScriptFetchRequest,
@@ -147,6 +146,8 @@ pub fn render_url_to_png(url: &str, options: &RenderOptions) -> Result<RenderOut
 pub(crate) struct NavigationRequest<'a> {
     pub post_body: Option<&'a str>,
     pub initiator: Option<String>,
+    /// The policy of the page behind `initiator`.
+    pub referrer_policy: ReferrerPolicy,
     pub images: ImageMode,
 }
 
@@ -199,7 +200,7 @@ pub(crate) fn load_assets_for_parsed_url_with_cookies(
             if let Some(referrer) = request
                 .initiator
                 .as_deref()
-                .and_then(|origin| referrer_from_origin(origin, url))
+                .and_then(|origin| request.referrer_policy.referrer_of_origin(origin, url))
             {
                 req_headers.push(("Referer".to_string(), referrer));
             }
@@ -305,6 +306,7 @@ pub(crate) fn load_assets_for_parsed_url_with_cookies(
             let html =
                 lumen_html::encoding::decode_document(&resp.body, content_type, &options.limits);
             let final_url = resp.final_url;
+            let header_policy = ReferrerPolicy::from_headers(&resp.headers);
             let sub_t0 = std::time::Instant::now();
             crate::trace!(
                 "fetched document {} ({} bytes), loading subresources...",
@@ -314,6 +316,7 @@ pub(crate) fn load_assets_for_parsed_url_with_cookies(
             let mut loaded = load_network_subresources(
                 &html,
                 &final_url,
+                header_policy,
                 cancel,
                 next_request_id,
                 options,
@@ -746,6 +749,7 @@ pub(crate) fn build_cookie_bridge(
 pub(crate) fn build_fetch_resolver(
     default_origin: String,
     base_url_str: String,
+    referrer_policy: ReferrerPolicy,
     limits: ResourceLimits,
     cookie_jar: Arc<Mutex<CookieJar>>,
     http_cache: Arc<Mutex<HttpCache>>,
@@ -778,6 +782,22 @@ pub(crate) fn build_fetch_resolver(
         } else {
             doc_origin
         };
+        // Dropped before anything reads the headers, as Fetch does: the values the engine
+        // computes below (origin, cookies, referrer) are the only ones sent.
+        let script_headers: Vec<(String, String)> = req
+            .headers
+            .iter()
+            .filter(|(name, value)| !is_forbidden_request_header(name, value))
+            .cloned()
+            .collect();
+        if script_headers.len() < req.headers.len() {
+            let _ = record(
+                ErrorTier::Low,
+                Subsystem::Net,
+                "FORBIDDEN_REQUEST_HEADER",
+                "ignored request headers of a script that only the engine may set",
+            );
+        }
         let method = HttpMethod::from_str_ci(&req.method).ok_or_else(|| {
             record(
                 ErrorTier::Medium,
@@ -787,7 +807,7 @@ pub(crate) fn build_fetch_resolver(
             )
         })?;
         let is_cacheable_get = method == HttpMethod::Get
-            && !req.headers.iter().any(|(k, v)| {
+            && !script_headers.iter().any(|(k, v)| {
                 k.eq_ignore_ascii_case("if-none-match")
                     || k.eq_ignore_ascii_case("if-modified-since")
                     || (k.eq_ignore_ascii_case("cache-control")
@@ -816,7 +836,7 @@ pub(crate) fn build_fetch_resolver(
         let target_origin = target.origin_string();
         let cross_origin = target_origin != effective_origin;
 
-        if !is_script && cross_origin && requires_cors_preflight(method, &req.headers) {
+        if !is_script && cross_origin && requires_cors_preflight(method, &script_headers) {
             let preflight_id = req_seq.fetch_add(1, Ordering::Relaxed);
             let mut preflight_headers = vec![
                 ("Origin".to_string(), effective_origin.to_string()),
@@ -825,8 +845,7 @@ pub(crate) fn build_fetch_resolver(
                     method.as_str().to_string(),
                 ),
             ];
-            let req_hdr_names: Vec<String> = req
-                .headers
+            let req_hdr_names: Vec<String> = script_headers
                 .iter()
                 .filter(|(k, v)| !is_cors_safelisted_request_header(k, v))
                 .map(|(k, _)| k.trim().to_ascii_lowercase())
@@ -847,10 +866,10 @@ pub(crate) fn build_fetch_resolver(
                 None,
                 &limits,
             )?;
-            validate_cors_preflight(effective_origin, method, &req.headers, &preflight_resp)?;
+            validate_cors_preflight(effective_origin, method, &script_headers, &preflight_resp)?;
         }
 
-        let mut outgoing_headers = req.headers.clone();
+        let mut outgoing_headers = script_headers;
         add_missing_headers(
             &mut outgoing_headers,
             fetch_metadata_headers(
@@ -863,12 +882,9 @@ pub(crate) fn build_fetch_resolver(
                 false,
             ),
         );
-        // The engine computes the referrer; scripts cannot set the header (Fetch lists it as
-        // forbidden).
-        outgoing_headers.retain(|(name, _)| !name.eq_ignore_ascii_case("referer"));
         if let Some(referrer) = base_parsed
             .as_ref()
-            .and_then(|base| default_referrer(base, &target))
+            .and_then(|base| referrer_policy.referrer(base, &target))
         {
             outgoing_headers.push(("Referer".to_string(), referrer));
         }
@@ -883,22 +899,12 @@ pub(crate) fn build_fetch_resolver(
                 }
             }
         }
-        if !outgoing_headers
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("cookie"))
-        {
-            if let Ok(jar) = cookie_jar.lock() {
-                if let Some(cookie_hdr) = jar.request_cookie_header(&target, cross_origin, now_ms) {
-                    outgoing_headers.push(("Cookie".to_string(), cookie_hdr));
-                }
+        if let Ok(jar) = cookie_jar.lock() {
+            if let Some(cookie_hdr) = jar.request_cookie_header(&target, cross_origin, now_ms) {
+                outgoing_headers.push(("Cookie".to_string(), cookie_hdr));
             }
         }
-        if !is_script
-            && (cross_origin || method != HttpMethod::Get)
-            && !outgoing_headers
-                .iter()
-                .any(|(k, _)| k.eq_ignore_ascii_case("origin"))
-        {
+        if !is_script && (cross_origin || method != HttpMethod::Get) {
             outgoing_headers.push(("Origin".to_string(), effective_origin.to_string()));
         }
 
@@ -1066,6 +1072,7 @@ fn add_missing_headers(headers: &mut Vec<(String, String)>, defaults: Vec<(Strin
 #[allow(clippy::too_many_arguments)]
 fn fetch_limited_network_bytes(
     base_url: &ParsedUrl,
+    referrer_policy: ReferrerPolicy,
     raw_ref: &str,
     subsystem: Subsystem,
     limit_kind: LimitKind,
@@ -1105,7 +1112,7 @@ fn fetch_limited_network_bytes(
         fetch_site(Some(&base_origin), &target_origin),
         false,
     );
-    if let Some(referrer) = default_referrer(base_url, &target) {
+    if let Some(referrer) = referrer_policy.referrer(base_url, &target) {
         req_headers.push(("Referer".to_string(), referrer));
     }
     let now_ms = now_epoch_ms();
@@ -1508,6 +1515,7 @@ mod image_tests {
 /// The subresource downloads of one page, which share its limits, cookies and request numbers.
 struct SubresourceLoader<'a> {
     base_url: &'a ParsedUrl,
+    referrer_policy: ReferrerPolicy,
     cancel: &'a CancellationToken,
     next_request_id: &'a mut u64,
     options: &'a RenderOptions,
@@ -1573,6 +1581,7 @@ impl SubresourceLoader<'_> {
                 );
             }
             let (base_url, options) = (self.base_url, self.options);
+            let referrer_policy = self.referrer_policy;
             let (cancel, cookie_jar) = (self.cancel, self.cookie_jar);
             let results = crate::parallel::run_in_parallel(&jobs, |(src, request_id)| {
                 let mut warnings = Vec::new();
@@ -1586,6 +1595,7 @@ impl SubresourceLoader<'_> {
                 } else {
                     fetch_limited_network_bytes(
                         base_url,
+                        referrer_policy,
                         src,
                         kind.subsystem,
                         kind.bytes.0,
@@ -1625,9 +1635,11 @@ fn unique(srcs: impl IntoIterator<Item = String>) -> Vec<String> {
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_network_subresources(
     html: &str,
     base_url: &ParsedUrl,
+    header_policy: Option<ReferrerPolicy>,
     cancel: &CancellationToken,
     next_request_id: &mut u64,
     options: &RenderOptions,
@@ -1635,11 +1647,13 @@ fn load_network_subresources(
     image_mode: ImageMode,
 ) -> Result<LoadedSubresources, LumenError> {
     let mut loaded = LoadedSubresources::new(image_mode);
+    loaded.image_state.header_policy = header_policy;
     let Ok(parsed) = parse_html(html, &options.limits) else {
         return Ok(loaded);
     };
     let mut loader = SubresourceLoader {
         base_url,
+        referrer_policy: loaded.image_state.referrer_policy(&parsed.document),
         cancel,
         next_request_id,
         options,

@@ -159,3 +159,64 @@ fn subresources_send_the_page_as_their_referrer() {
         Some(format!("{origin}/page?id=3").as_str())
     );
 }
+
+#[test]
+fn scripts_cannot_replace_the_headers_the_browser_controls() {
+    let _logs = ScopedThreadLogDir::new_temp("identity_forbidden_headers");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let page = format!("{origin}/page");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        answer(
+            &mut stream,
+            "text/html",
+            "<script>fetch('/data', { method: 'POST', body: 'x', headers: {\
+             'Cookie': 'forged=1', 'Origin': 'https://forged.test',\
+             'Referer': 'https://forged.test/', 'Host': 'forged.test',\
+             'Sec-Fetch-Site': 'forged', 'X-Custom': 'kept' } });</script>",
+        );
+        let (mut stream, _) = listener.accept().unwrap();
+        answer(&mut stream, "text/plain", "ok")
+    });
+
+    let mut session = NavigatorSession::new(RenderOptions::default());
+    session.load_url(&page).unwrap();
+    session.settle_timers(200, 16).unwrap();
+    let headers = server.join().unwrap();
+
+    assert_eq!(referer(&headers).as_deref(), Some(page.as_str()));
+    let text = headers.join("\n").to_ascii_lowercase();
+    assert!(!text.contains("forged"), "{text}");
+    assert!(text.contains("x-custom: kept"), "{text}");
+}
+
+/// The `Referer` of the script's `fetch` of a page served with `extra_headers`.
+fn fetch_referer(extra_headers: &str, head: &str) -> (String, Option<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let content_type = format!("text/html{extra_headers}");
+    let body = format!("{head}<script>fetch('/data')</script>");
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        answer(&mut stream, &content_type, &body);
+        let (mut stream, _) = listener.accept().unwrap();
+        answer(&mut stream, "text/plain", "ok")
+    });
+    let mut session = NavigatorSession::new(RenderOptions::default());
+    session.load_url(&format!("{origin}/page")).unwrap();
+    session.settle_timers(200, 16).unwrap();
+    (origin, referer(&server.join().unwrap()))
+}
+
+#[test]
+fn pages_choose_their_referrer_policy() {
+    let _logs = ScopedThreadLogDir::new_temp("identity_referrer_policy");
+    let header = "\r\nReferrer-Policy: no-referrer";
+    assert_eq!(fetch_referer(header, "").1, None);
+    let (origin, sent) = fetch_referer("", "<meta name=referrer content=origin>");
+    assert_eq!(sent, Some(format!("{origin}/")));
+    // The document's own policy wins over the header.
+    let (origin, sent) = fetch_referer(header, "<meta name=referrer content=same-origin>");
+    assert_eq!(sent, Some(format!("{origin}/page")));
+}

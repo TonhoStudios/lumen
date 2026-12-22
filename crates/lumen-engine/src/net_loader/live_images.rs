@@ -8,6 +8,8 @@ pub(crate) struct ImageState {
     // Only the network loader, or a host serving a content process's requests, grants this
     // capability. A document address alone never does.
     pub(super) network: Option<ParsedUrl>,
+    /// The policy of the `Referrer-Policy` header the document came with.
+    pub(super) header_policy: Option<ReferrerPolicy>,
     pub(super) started: usize,
     attempted: HashSet<u64>,
     exhausted: bool,
@@ -34,6 +36,21 @@ fn fingerprint(src: &str) -> u64 {
 }
 
 impl ImageState {
+    /// The referrer policy of `doc`: that of its last valid `<meta name="referrer">`, or of the
+    /// response that brought it.
+    pub(crate) fn referrer_policy(&self, doc: &Document) -> ReferrerPolicy {
+        doc.elements_by_tag_name("meta")
+            .into_iter()
+            .filter(|&meta| {
+                doc.get_attribute(meta, "name")
+                    .is_some_and(|name| name.trim().eq_ignore_ascii_case("referrer"))
+            })
+            .filter_map(|meta| ReferrerPolicy::from_meta(doc.get_attribute(meta, "content")?))
+            .next_back()
+            .or(self.header_policy)
+            .unwrap_or_default()
+    }
+
     /// Whether loading `src` (an image source as written, trimmed) has been tried.
     pub(crate) fn was_attempted(&self, src: &str) -> bool {
         self.attempted.contains(&fingerprint(src))
@@ -64,6 +81,14 @@ impl FrameImages<'_> {
         match self {
             Self::Fixed(images) => images,
             Self::Live { images, .. } => images,
+        }
+    }
+
+    /// The referrer policy of `doc`, the page these images belong to.
+    pub(crate) fn referrer_policy(&self, doc: &Document) -> ReferrerPolicy {
+        match self {
+            Self::Fixed(_) => ImageState::default().referrer_policy(doc),
+            Self::Live { state, .. } => state.referrer_policy(doc),
         }
     }
 
@@ -138,6 +163,7 @@ impl FrameImages<'_> {
         if let Some(base_url) = &state.network {
             let mut loader = SubresourceLoader {
                 base_url,
+                referrer_policy: state.referrer_policy(doc),
                 cancel,
                 next_request_id: next_id,
                 options,

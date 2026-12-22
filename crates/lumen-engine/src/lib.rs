@@ -662,6 +662,7 @@ pub(crate) fn execute_document_scripts_with_context(
         local_storage,
         None,
         None,
+        Default::default(),
         limits,
     )
 }
@@ -679,6 +680,7 @@ pub(crate) fn execute_document_scripts_with_context_and_net(
     local_storage: Option<&HashMap<String, Vec<(String, String)>>>,
     cookie_jar: Option<Arc<Mutex<CookieJar>>>,
     http_cache: Option<Arc<Mutex<HttpCache>>>,
+    referrer_policy: lumen_net::referrer::ReferrerPolicy,
     limits: &ResourceLimits,
 ) -> (ScriptContext, Vec<LumenError>) {
     let mut ctx = ScriptContext::new(*limits);
@@ -696,6 +698,7 @@ pub(crate) fn execute_document_scripts_with_context_and_net(
         ctx.set_fetch_resolver(Some(net_loader::build_fetch_resolver(
             effective_origin.to_string(),
             location_href.to_string(),
+            referrer_policy,
             *limits,
             Arc::clone(&jar),
             cache,
@@ -1122,6 +1125,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
             }
 
             let effective_href = location_href.unwrap_or("local://document/");
+            let referrer_policy = images.referrer_policy(&html_out.document);
             let scripts_t0 = Instant::now();
             let (mut script_ctx, script_warnings) = execute_document_scripts_with_context_and_net(
                 &mut html_out.document,
@@ -1135,6 +1139,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
                 local_storage,
                 cookie_jar.clone(),
                 http_cache,
+                referrer_policy,
                 &options.limits,
             );
             trace!(

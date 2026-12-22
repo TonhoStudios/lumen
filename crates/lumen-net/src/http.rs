@@ -184,6 +184,50 @@ pub fn requires_cors_preflight(method: HttpMethod, headers: &[(String, String)])
         .any(|(name, value)| !is_cors_safelisted_header(name, value))
 }
 
+/// Whether only the engine may set the request header `name` (the forbidden request-headers of
+/// the Fetch standard): a script that could set them would forge its origin or cookies, or
+/// change how the message is framed.
+#[must_use]
+pub fn is_forbidden_request_header(name: &str, value: &str) -> bool {
+    const FORBIDDEN: [&str; 21] = [
+        "accept-charset",
+        "accept-encoding",
+        "access-control-request-headers",
+        "access-control-request-method",
+        "connection",
+        "content-length",
+        "cookie",
+        "cookie2",
+        "date",
+        "dnt",
+        "expect",
+        "host",
+        "keep-alive",
+        "origin",
+        "referer",
+        "set-cookie",
+        "te",
+        "trailer",
+        "transfer-encoding",
+        "upgrade",
+        "via",
+    ];
+    let name = name.trim().to_ascii_lowercase();
+    if FORBIDDEN.contains(&name.as_str()) || name.starts_with("proxy-") || name.starts_with("sec-")
+    {
+        return true;
+    }
+    matches!(
+        name.as_str(),
+        "x-http-method" | "x-http-method-override" | "x-method-override"
+    ) && value.split(',').any(|method| {
+        let method = method.trim();
+        ["connect", "trace", "track"]
+            .iter()
+            .any(|forbidden| method.eq_ignore_ascii_case(forbidden))
+    })
+}
+
 fn is_cors_safelisted_header(name: &str, value: &str) -> bool {
     if name.eq_ignore_ascii_case("accept")
         || name.eq_ignore_ascii_case("accept-language")
@@ -1778,8 +1822,34 @@ fn limit_error(kind: LimitKind, attempted: usize, limit: usize) -> LumenError {
 }
 
 #[cfg(test)]
-mod redirect_referrer_tests {
+mod request_header_tests {
     use super::*;
+
+    #[test]
+    fn scripts_cannot_set_the_headers_fetch_forbids() {
+        for name in [
+            "Cookie",
+            "ORIGIN",
+            " host ",
+            "Referer",
+            "Sec-Fetch-Site",
+            "Proxy-Auth",
+        ] {
+            assert!(is_forbidden_request_header(name, "x"), "{name}");
+        }
+        for name in [
+            "Authorization",
+            "Content-Type",
+            "X-Requested-With",
+            "User-Agent",
+            "secure",
+        ] {
+            assert!(!is_forbidden_request_header(name, "x"), "{name}");
+        }
+        let method = "X-HTTP-Method-Override";
+        assert!(is_forbidden_request_header(method, "GET, trace"));
+        assert!(!is_forbidden_request_header(method, "PATCH"));
+    }
 
     #[test]
     fn redirects_recompute_the_referrer_for_their_target() {

@@ -29,6 +29,7 @@ pub(crate) struct LayoutReadCtx<'a> {
     pub viewport_width: f32,
     pub viewport_height: f32,
     pub state: &'a LayoutInteractionState,
+    pub document_order: &'a crate::document_order::DocumentOrder,
 }
 
 /// The [`Font`] for the family, weight and slope of `style`.
@@ -573,6 +574,9 @@ pub(crate) struct InternalBoxData {
     pub paint: PaintStyle,
     pub contents: Vec<BoxContent>,
     pub inline_fragments: Vec<Rect>,
+    /// The box's place in the document (see [`crate::document_order`]); 0 for anonymous boxes,
+    /// which are never positioned.
+    pub document_order: u32,
 }
 
 /// Internal layout tree built during the commit pass before finalizing `LayoutTree`.
@@ -607,6 +611,7 @@ impl InternalTree {
             paint,
             contents: Vec::new(),
             inline_fragments: Vec::new(),
+            document_order: 0,
         });
         Some(idx)
     }
