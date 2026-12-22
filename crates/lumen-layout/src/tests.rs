@@ -1647,12 +1647,17 @@ fn repeated_background_keeps_scroll_phase_and_bounds_total_storage() {
         .items
         .iter()
         .filter_map(|item| match item {
-            DisplayItem::DrawImage { rgba_pixels, .. } => Some(rgba_pixels),
+            DisplayItem::DrawImage {
+                rect, rgba_pixels, ..
+            } => Some((rect.y, rgba_pixels)),
             _ => None,
         })
         .collect();
-    assert_eq!(layers.iter().map(|pixels| pixels.len()).sum::<usize>(), 32);
-    assert_eq!(&layers[0][..4], &[4, 5, 6, 255]);
+    assert_eq!(layers.iter().map(|(_, px)| px.len()).sum::<usize>(), 32);
+    // The layer starts one row above the viewport, whose first row shows the second one.
+    assert_eq!(layers[0].0, -1.0);
+    assert_eq!(&layers[0].1[..4], &[1, 2, 3, 255]);
+    assert_eq!(&layers[0].1[8..12], &[4, 5, 6, 255]);
     assert_eq!(
         std::fs::read_to_string(logs.path().join("medium.jsonl"))
             .unwrap()
@@ -4455,7 +4460,7 @@ fn tall_shadow_keeps_original_edges_when_scrolled_and_limits_visible_buffer() {
             ..block_style()
         },
     );
-    for (scroll_y, expected_h) in [(2000.0, 80), (4960.0, 50)] {
+    for (scroll_y, last_row) in [(2000.0, 79), (4960.0, 49)] {
         let (_, list) = layout_with_images_and_scroll(
             &b.doc,
             &b.styles,
@@ -4470,29 +4475,38 @@ fn tall_shadow_keeps_original_edges_when_scrolled_and_limits_visible_buffer() {
             &limits,
         )
         .unwrap();
-        let (w, h, pixels) = list
-            .items
-            .iter()
-            .find_map(|item| match item {
-                DisplayItem::DrawImage {
+        // The alpha the shadow gives a pixel of the viewport.
+        let alpha = |x: u32, y: u32| {
+            let mut found = None;
+            for item in &list.items {
+                let DisplayItem::DrawImage {
+                    rect,
                     width,
                     height,
                     rgba_pixels,
-                    ..
-                } => Some((*width, *height, rgba_pixels)),
-                _ => None,
-            })
-            .expect("visible shadow");
-        assert_eq!(h, expected_h);
-        assert_eq!(pixels.len(), (w * h * 4) as usize);
-        // The buffer starts 10px left of the box; x = 62 is 2.5px right of it.
-        assert_eq!(rgba_pixel_at(pixels, w, 62, 0)[3], 113);
+                } = item
+                else {
+                    continue;
+                };
+                assert!(*height <= 100, "one buffer holds {height} rows");
+                assert_eq!(rgba_pixels.len(), (width * height * 4) as usize);
+                let row = y as f32 - rect.y;
+                if row >= 0.0 && row < rect.height {
+                    let column = (x as f32 - rect.x) as u32;
+                    let value = rgba_pixel_at(rgba_pixels, *width, column, row as u32)[3];
+                    assert_eq!(found.replace(value), None, "buffers overlap");
+                }
+            }
+            found.expect("visible shadow")
+        };
+        // 2.5px right of the box.
+        assert_eq!(alpha(52, 0), 113);
         // No shadow under the box itself.
-        assert_eq!(rgba_pixel_at(pixels, w, 25, 0)[3], 0);
+        assert_eq!(alpha(15, 0), 0);
         if scroll_y == 2000.0 {
-            assert_eq!(rgba_pixel_at(pixels, w, 62, h - 1)[3], 113);
+            assert_eq!(alpha(52, last_row), 113);
         } else {
-            assert_eq!(rgba_pixel_at(pixels, w, 25, h - 1)[3], 1);
+            assert_eq!(alpha(15, last_row), 1);
         }
     }
     assert!(!logs.path().join("medium.jsonl").exists());

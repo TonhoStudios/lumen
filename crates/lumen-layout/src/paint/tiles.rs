@@ -1,7 +1,7 @@
 //! URL backgrounds and solid fills with alpha masks.
 use super::{
-    emit_background_pixels, validate_raster_buffer, DisplayList, ErrorTier, LumenError, PaintCtx,
-    PaintStyle, Rect, Subsystem,
+    bands, push_rounded_clip, translate_rect, validate_raster_buffer, DisplayItem, DisplayList,
+    ErrorTier, KeyBuilder, LumenError, PaintCtx, PaintStyle, RasterKind, Rect, Subsystem,
 };
 use crate::tree::resolve_dimension;
 use lumen_css::{TilePlacement, TileSize};
@@ -53,11 +53,13 @@ fn coordinate(delta: f32, extent: f32, count: u32, repeat: bool) -> Option<usize
     Some(((offset / extent * count as f32) as usize).min(count as usize - 1))
 }
 
+/// Draws the image layer `src` of a box whose border box is `rect`, in page coordinates.
 pub(super) fn emit(
     ctx: &mut PaintCtx<'_>,
     src: &str,
     paint: &PaintStyle,
     rect: Rect,
+    scroll: (f32, f32),
     mask: bool,
     list: &mut DisplayList,
 ) -> Result<(), LumenError> {
@@ -132,12 +134,13 @@ pub(super) fn emit(
     let Some(tile) = tile_rect(area, placement, image.width as f32, image.height as f32) else {
         return Ok(());
     };
-    // Sample visible pixels rather than allocating one image per repetition.
-    // Keep the original tile origin when the viewport cuts through a tile.
-    let mut left = rect.x.max(0.0);
-    let mut top = rect.y.max(0.0);
-    let mut right = (rect.x + rect.width).min(ctx.vp_w);
-    let mut bottom = (rect.y + rect.height).min(ctx.vp_h);
+    // Sample pixels rather than allocating one image per repetition: those of the visible
+    // columns, in bands of rows that stay the same while the page scrolls. The original tile
+    // origin is kept when the viewport cuts through a tile.
+    let mut left = rect.x.max(scroll.0);
+    let mut top = rect.y;
+    let mut right = (rect.x + rect.width).min(scroll.0 + ctx.vp_w);
+    let mut bottom = rect.y + rect.height;
     if !placement.repeat.0 {
         left = left.max(tile.x);
         right = right.min(tile.x + tile.width);
@@ -147,56 +150,114 @@ pub(super) fn emit(
         bottom = bottom.min(tile.y + tile.height);
     }
     let width = (right - left).max(0.0);
-    let height = (bottom - top).max(0.0);
-    if width == 0.0 || height == 0.0 {
+    if width == 0.0 || top >= bottom {
         return Ok(());
     }
-    let (w, h) = (width.ceil() as u32, height.ceil() as u32);
-    let Some(bytes) = validate_raster_buffer(ctx.limits, w, h) else {
-        return Ok(());
-    };
-    if !reserve(ctx, bytes) {
-        return Ok(());
-    }
-    let mut pixels = vec![0; bytes];
     let color = paint.background_color;
-    for y in 0..h {
-        let dy = top - tile.y + (y as f32 + 0.5) * height / h as f32;
-        let Some(sy) = coordinate(dy, tile.height, image.height, placement.repeat.1) else {
+    let color = mask.then_some([color.r, color.g, color.b, color.a]);
+    let mut rounded = false;
+    for (start, end) in bands::visible(
+        (top, bottom),
+        scroll.1,
+        ctx.vp_h,
+        ctx.limits.max_image_height,
+    ) {
+        let band = Rect::new(left, start, width, end - start);
+        let (w, h) = (band.width.ceil() as u32, band.height.ceil() as u32);
+        let Some(bytes) = validate_raster_buffer(ctx.limits, w, h) else {
             continue;
         };
-        for x in 0..w {
-            let dx = left - tile.x + (x as f32 + 0.5) * width / w as f32;
-            let Some(sx) = coordinate(dx, tile.width, image.width, placement.repeat.0) else {
+        if !reserve(ctx, bytes) {
+            break;
+        }
+        let key = KeyBuilder::new(RasterKind::Tiles)
+            .long(image_pixels.id())
+            .ints(&[
+                u32::from(mask),
+                u32::from(placement.repeat.0),
+                u32::from(placement.repeat.1),
+            ])
+            .color(color.unwrap_or_default())
+            .floats(&[left - tile.x, start - tile.y, tile.width, tile.height])
+            .floats(&[band.width, band.height])
+            .build();
+        let size = (image.width, image.height);
+        let pixels = ctx.cache.get_or_compute(key, || {
+            Some(sample(
+                &image_pixels,
+                size,
+                tile,
+                placement.repeat,
+                band,
+                color,
+                bytes,
+            ))
+        });
+        let Some(rgba_pixels) = pixels else {
+            continue;
+        };
+        if !rounded {
+            let border = translate_rect(rect, scroll.0, scroll.1);
+            rounded = push_rounded_clip(border, paint.border_radii, ctx.limits, list)?;
+        }
+        list.push_item(
+            DisplayItem::DrawImage {
+                rect: translate_rect(band, scroll.0, scroll.1),
+                width: w,
+                height: h,
+                rgba_pixels,
+            },
+            ctx.limits,
+        )?;
+    }
+    if rounded {
+        list.push_item(DisplayItem::PopClip, ctx.limits)?;
+    }
+    Ok(())
+}
+
+/// The pixels (`bytes` of them, RGBA) of the part `area` of a layer that repeats `image` over
+/// tiles like `tile`. With a `mask` color the image only gives its alpha.
+fn sample(
+    image: &[u8],
+    (image_w, image_h): (u32, u32),
+    tile: Rect,
+    repeat: (bool, bool),
+    area: Rect,
+    mask: Option<[u8; 4]>,
+    bytes: usize,
+) -> Vec<u8> {
+    let (w, h) = (area.width.ceil() as u32, area.height.ceil() as u32);
+    let mut pixels = vec![0; bytes];
+    // The column of the image each column of the area shows is the same on every row.
+    let columns: Vec<Option<usize>> = (0..w)
+        .map(|x| {
+            let dx = area.x - tile.x + (x as f32 + 0.5) * area.width / w as f32;
+            coordinate(dx, tile.width, image_w, repeat.0)
+        })
+        .collect();
+    let rows = pixels.chunks_exact_mut(w as usize * 4);
+    for (y, row) in rows.enumerate() {
+        let dy = area.y - tile.y + (y as f32 + 0.5) * area.height / h as f32;
+        let Some(sy) = coordinate(dy, tile.height, image_h, repeat.1) else {
+            continue;
+        };
+        for (out, column) in row.as_chunks_mut::<4>().0.iter_mut().zip(&columns) {
+            let Some(sx) = column else {
                 continue;
             };
-            let i = (sy * image.width as usize + sx) * 4;
-            let j = (y as usize * w as usize + x as usize) * 4;
-            let src = &image_pixels[i..i + 4];
-            if mask {
-                let a = ((u16::from(src[3]) * u16::from(color.a) + 127) / 255) as u8;
-                pixels[j..j + 4].copy_from_slice(&[color.r, color.g, color.b, a]);
-            } else {
-                pixels[j..j + 4].copy_from_slice(src);
+            let i = (sy * image_w as usize + sx) * 4;
+            let src = &image[i..i + 4];
+            match mask {
+                Some([r, g, b, a]) => {
+                    let a = ((u16::from(src[3]) * u16::from(a) + 127) / 255) as u8;
+                    *out = [r, g, b, a];
+                }
+                None => out.copy_from_slice(src),
             }
         }
     }
-    let visible = Rect {
-        x: left,
-        y: top,
-        width,
-        height,
-    };
-    emit_background_pixels(
-        visible,
-        rect,
-        paint.border_radii,
-        w,
-        h,
-        pixels,
-        ctx.limits,
-        list,
-    )
+    pixels
 }
 
 pub(super) fn reserve(ctx: &mut PaintCtx<'_>, bytes: usize) -> bool {

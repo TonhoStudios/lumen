@@ -5,8 +5,12 @@
 //! supporting CSS `z-index` stacking contexts, `Position::Fixed`, `Overflow`
 //! clipping & scrolling, form controls, and focus outlines.
 
+mod bands;
 mod box_shadow;
+mod cache;
 use box_shadow::emit_box_shadow;
+pub use cache::PaintCache;
+use cache::{KeyBuilder, RasterKind};
 mod outline;
 pub(crate) use outline::outline_stroke;
 mod text_area;
@@ -27,7 +31,7 @@ use crate::tree::{
     sanitize_finite, svg_intrinsic_dimensions, BoxContent, FormControlKind, FormControlPaint,
     InternalTree, LineCommand, PaintStyle,
 };
-use crate::{BoxGeometry, LayoutImage, ViewportScroll};
+use crate::{BoxGeometry, LayoutImage, PageInputs, ViewportScroll};
 
 struct FrameGlyphCache {
     /// Plain glyphs by font, character and size, with whether the glyph has a color form.
@@ -91,6 +95,7 @@ struct PaintCtx<'a> {
     pub shadow_blur_logged: bool,
     tile_bytes: usize,
     tile_limit_logged: bool,
+    cache: &'a mut PaintCache,
 }
 
 /// Computes back-to-front box paint order across the entire [`InternalTree`]
@@ -344,19 +349,21 @@ fn record_box_order(
 /// Builds a [`DisplayList`] from `tree` respecting CSS stacking/paint order,
 /// viewport scroll, `Position::Fixed`, overflow clipping/scroll, decoded `images`,
 /// form controls, and `limits`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_display_list(
-    doc: &lumen_dom::Document,
-    styles: &[ComputedStyle],
+    inputs: &PageInputs<'_>,
     tree: &InternalTree,
-    fonts: &FontRegistry,
-    images: &HashMap<String, LayoutImage>,
-    viewport_width: u32,
-    viewport_height: u32,
+    (viewport_width, viewport_height): (u32, u32),
     scroll: ViewportScroll,
     canvas_bg: Color,
-    limits: &ResourceLimits,
+    cache: &mut PaintCache,
 ) -> Result<DisplayList, LumenError> {
+    let PageInputs {
+        doc,
+        styles,
+        fonts,
+        images,
+        limits,
+    } = *inputs;
     let mut list = DisplayList::new(viewport_width, viewport_height, canvas_bg);
     let Some(root_idx) = tree.root else {
         return Ok(list);
@@ -383,6 +390,7 @@ pub(crate) fn emit_display_list(
         shadow_blur_logged: false,
         tile_bytes: 0,
         tile_limit_logged: false,
+        cache,
     };
     let scroll_x = sanitize_finite(scroll.scroll_x);
     let scroll_y = sanitize_finite(scroll.scroll_y);
@@ -405,6 +413,7 @@ pub(crate) fn emit_display_list(
     for image in images.values() {
         image.end_frame();
     }
+    cache.end_frame();
     Ok(list)
 }
 
@@ -508,6 +517,7 @@ fn paint_box_chrome_and_clip(
     } else {
         internal.inline_fragments.as_slice()
     };
+    let eff_scroll = (eff_scroll_x, eff_scroll_y);
     for &fragment in fragments {
         let border_rect = translate_rect(fragment, eff_scroll_x, eff_scroll_y);
         let box_in_viewport = rect_intersects_viewport(border_rect, ctx.vp_w, ctx.vp_h);
@@ -528,7 +538,7 @@ fn paint_box_chrome_and_clip(
             && (paint.mask_image.is_some() || !is_redundant_canvas_fill(paint, ctx.canvas_bg))
         {
             if let Some(src) = &paint.mask_image {
-                tiles::emit(ctx, src, paint, border_rect, true, list)?;
+                tiles::emit(ctx, src, paint, fragment, eff_scroll, true, list)?;
             } else {
                 list.push_item(
                     DisplayItem::FillRect {
@@ -543,10 +553,10 @@ fn paint_box_chrome_and_clip(
 
         if box_in_viewport {
             if let Some(src) = &paint.background_url {
-                tiles::emit(ctx, src, paint, border_rect, false, list)?;
+                tiles::emit(ctx, src, paint, fragment, eff_scroll, false, list)?;
             }
             if let Some(ref grad) = paint.background_gradient {
-                emit_linear_gradient_item(grad, border_rect, paint.border_radii, ctx.limits, list)?;
+                emit_linear_gradient_item(ctx, grad, border_rect, paint.border_radii, list)?;
             }
             if let Some(ref rg) = paint.background_radial_gradient {
                 emit_radial_gradient_item(
@@ -632,7 +642,9 @@ fn paint_box_replaced_and_forms(
 
     if let Some(canvas_id) = paint.canvas_node {
         let doc = ctx.doc;
-        if let Some(surface) = doc.canvas_surface(canvas_id) {
+        let content = translate_rect(geom.content_rect, state.eff_scroll_x, state.eff_scroll_y);
+        let on_screen = rect_intersects_viewport(content, ctx.vp_w, ctx.vp_h);
+        if let Some(surface) = doc.canvas_surface(canvas_id).filter(|_| on_screen) {
             emit_fitted_image_item(
                 ctx,
                 geom.content_rect,
@@ -1249,10 +1261,10 @@ pub(crate) fn validate_raster_buffer(
 }
 
 fn emit_linear_gradient_item(
+    ctx: &mut PaintCtx<'_>,
     grad: &lumen_css::LinearGradient,
     border_rect: Rect,
     radii: BorderRadii,
-    limits: &ResourceLimits,
     list: &mut DisplayList,
 ) -> Result<(), LumenError> {
     if border_rect.width <= 0.0 || border_rect.height <= 0.0 || grad.stops.is_empty() {
@@ -1270,76 +1282,70 @@ fn emit_linear_gradient_item(
     } else {
         (raw_w, raw_h)
     };
-    let Some(byte_len) = validate_raster_buffer(limits, img_w, img_h) else {
+    let Some(byte_len) = validate_raster_buffer(ctx.limits, img_w, img_h) else {
         return Ok(());
     };
-    let total_len = (dx.abs() * border_rect.width + dy.abs() * border_rect.height).max(1e-4);
-    let mut pixels = vec![0u8; byte_len];
-    for py in 0..img_h {
-        let ry = ((py as f32 + 0.5) / img_h as f32 - 0.5) * border_rect.height;
-        for px in 0..img_w {
-            let rx = ((px as f32 + 0.5) / img_w as f32 - 0.5) * border_rect.width;
-            let proj = rx * dx + ry * dy;
-            let t = (proj / total_len + 0.5).clamp(0.0, 1.0);
-            let c = sample_gradient_stops(&grad.stops, t);
-            let idx = ((py as usize) * (img_w as usize) + (px as usize)) * 4;
-            pixels[idx] = c.r;
-            pixels[idx + 1] = c.g;
-            pixels[idx + 2] = c.b;
-            pixels[idx + 3] = c.a;
+    let key = KeyBuilder::new(RasterKind::LinearGradient)
+        .floats(&[grad.angle_deg, border_rect.width, border_rect.height])
+        .stops(&grad.stops)
+        .build();
+    let pixels = ctx.cache.get_or_compute(key, || {
+        let total_len = (dx.abs() * border_rect.width + dy.abs() * border_rect.height).max(1e-4);
+        let mut pixels = vec![0u8; byte_len];
+        for py in 0..img_h {
+            let ry = ((py as f32 + 0.5) / img_h as f32 - 0.5) * border_rect.height;
+            for px in 0..img_w {
+                let rx = ((px as f32 + 0.5) / img_w as f32 - 0.5) * border_rect.width;
+                let proj = rx * dx + ry * dy;
+                let t = (proj / total_len + 0.5).clamp(0.0, 1.0);
+                let c = sample_gradient_stops(&grad.stops, t);
+                let idx = ((py as usize) * (img_w as usize) + (px as usize)) * 4;
+                pixels[idx] = c.r;
+                pixels[idx + 1] = c.g;
+                pixels[idx + 2] = c.b;
+                pixels[idx + 3] = c.a;
+            }
         }
-    }
+        Some(pixels)
+    });
+    let Some(rgba_pixels) = pixels else {
+        return Ok(());
+    };
 
-    emit_background_pixels(
-        border_rect,
-        border_rect,
-        radii,
-        img_w,
-        img_h,
-        pixels,
-        limits,
-        list,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_background_pixels(
-    draw_rect: Rect,
-    border_rect: Rect,
-    radii: BorderRadii,
-    img_w: u32,
-    img_h: u32,
-    pixels: Vec<u8>,
-    limits: &ResourceLimits,
-    list: &mut DisplayList,
-) -> Result<(), LumenError> {
-    let rounded = has_radii(&radii);
-    if rounded {
-        list.push_item(
-            DisplayItem::PushClip {
-                rect: border_rect,
-                radii,
-            },
-            limits,
-        )?;
-    }
+    let rounded = push_rounded_clip(border_rect, radii, ctx.limits, list)?;
     list.push_item(
         DisplayItem::DrawImage {
-            rect: draw_rect,
+            rect: border_rect,
             width: img_w,
             height: img_h,
-            rgba_pixels: pixels.into(),
+            rgba_pixels,
         },
-        limits,
+        ctx.limits,
     )?;
     if rounded {
-        list.push_item(DisplayItem::PopClip, limits)?;
+        list.push_item(DisplayItem::PopClip, ctx.limits)?;
     }
     Ok(())
 }
 
+/// Clips what follows to the rounded corners of `rect`, when it has any. Returns whether a
+/// clip was pushed, for the caller to pop.
+fn push_rounded_clip(
+    rect: Rect,
+    radii: BorderRadii,
+    limits: &ResourceLimits,
+    list: &mut DisplayList,
+) -> Result<bool, LumenError> {
+    let rounded = has_radii(&radii);
+    if rounded {
+        list.push_item(DisplayItem::PushClip { rect, radii }, limits)?;
+    }
+    Ok(rounded)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn emit_radial_gradient_item(
-    ctx: &PaintCtx<'_>,
+    ctx: &mut PaintCtx<'_>,
     rg: &lumen_css::RadialGradient,
     page_border_rect: Rect,
     radii: BorderRadii,
@@ -1359,35 +1365,36 @@ fn emit_radial_gradient_item(
     let Some(byte_len) = validate_raster_buffer(ctx.limits, img_w, img_h) else {
         return Ok(());
     };
-    let cx = img_w as f32 * 0.5;
-    let cy = img_h as f32 * 0.5;
-    let rx = cx.max(1e-4);
-    let ry = cy.max(1e-4);
-    let mut pixels = vec![0u8; byte_len];
-    for py in 0..img_h {
-        let dy = (py as f32 + 0.5 - cy) / ry;
-        for px in 0..img_w {
-            let dx = (px as f32 + 0.5 - cx) / rx;
-            let t = dx.hypot(dy).clamp(0.0, 1.0);
-            let c = sample_gradient_stops(&rg.stops, t);
-            let idx = ((py as usize) * (img_w as usize) + (px as usize)) * 4;
-            pixels[idx] = c.r;
-            pixels[idx + 1] = c.g;
-            pixels[idx + 2] = c.b;
-            pixels[idx + 3] = c.a;
+    let key = KeyBuilder::new(RasterKind::RadialGradient)
+        .ints(&[img_w, img_h])
+        .stops(&rg.stops)
+        .build();
+    let pixels = ctx.cache.get_or_compute(key, || {
+        let cx = img_w as f32 * 0.5;
+        let cy = img_h as f32 * 0.5;
+        let rx = cx.max(1e-4);
+        let ry = cy.max(1e-4);
+        let mut pixels = vec![0u8; byte_len];
+        for py in 0..img_h {
+            let dy = (py as f32 + 0.5 - cy) / ry;
+            for px in 0..img_w {
+                let dx = (px as f32 + 0.5 - cx) / rx;
+                let t = dx.hypot(dy).clamp(0.0, 1.0);
+                let c = sample_gradient_stops(&rg.stops, t);
+                let idx = ((py as usize) * (img_w as usize) + (px as usize)) * 4;
+                pixels[idx] = c.r;
+                pixels[idx + 1] = c.g;
+                pixels[idx + 2] = c.b;
+                pixels[idx + 3] = c.a;
+            }
         }
-    }
+        Some(pixels)
+    });
+    let Some(pixels) = pixels else {
+        return Ok(());
+    };
 
-    let rounded = has_radii(&radii);
-    if rounded {
-        list.push_item(
-            DisplayItem::PushClip {
-                rect: translated,
-                radii,
-            },
-            ctx.limits,
-        )?;
-    }
+    let rounded = push_rounded_clip(translated, radii, ctx.limits, list)?;
     emit_raw_image_item(
         ctx,
         page_border_rect,
@@ -1395,7 +1402,7 @@ fn emit_radial_gradient_item(
         scroll_y,
         img_w,
         img_h,
-        pixels.into(),
+        pixels,
         list,
     )?;
     if rounded {
@@ -1711,11 +1718,30 @@ fn emit_inline_svg_item(
     if validate_raster_buffer(ctx.limits, w, h).is_none() {
         return Ok(());
     }
-    let (pixels, exceeded) = crate::svg::rasterize(ctx.doc, ctx.styles, svg_id, (w, h), ctx.limits);
+    // Drawing a picture costs far more than finding out that it is off screen.
+    let on_screen = |rect: Rect| {
+        rect_intersects_viewport(translate_rect(rect, scroll_x, scroll_y), ctx.vp_w, ctx.vp_h)
+    };
+    if !on_screen(draw_rect) || (needs_clip && !on_screen(content_rect)) {
+        return Ok(());
+    }
+    let key = KeyBuilder::new(RasterKind::Svg)
+        .ints(&[svg_id.0, w, h])
+        .build();
+    let (doc, styles, limits) = (ctx.doc, ctx.styles, ctx.limits);
+    let mut exceeded = None;
+    let pixels = ctx.cache.get_or_compute(key, || {
+        let (pixels, violation) = crate::svg::rasterize(doc, styles, svg_id, (w, h), limits);
+        exceeded = violation;
+        Some(pixels)
+    });
     if let Some(violation) = exceeded.filter(|_| !ctx.svg_segments_logged) {
         ctx.svg_segments_logged = true;
         crate::svg::record_exceeded(&violation);
     }
+    let Some(pixels) = pixels else {
+        return Ok(());
+    };
 
     emit_object_fit_image(
         ctx,
@@ -1726,7 +1752,7 @@ fn emit_inline_svg_item(
         scroll_y,
         w,
         h,
-        pixels.into(),
+        pixels,
         list,
     )
 }

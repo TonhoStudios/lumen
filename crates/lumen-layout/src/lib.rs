@@ -19,6 +19,7 @@ mod measured;
 mod paint;
 mod pseudo_items;
 mod pseudo_positioned;
+mod retained;
 mod sticky;
 mod svg;
 mod table;
@@ -42,20 +43,14 @@ use lumen_dom::{Document, NodeId, NodeKind};
 use lumen_error::LumenError;
 use lumen_font::{Font, FontRegistry};
 use lumen_limits::ResourceLimits;
+pub use retained::{layout_page, scroll_page, RetainedLayout};
 
 pub use a11y::{build_accessibility_tree, AccessibilityNode, AccessibilityRole, AccessibilityTree};
 
-use crate::block::build_root_layout;
-use crate::paint::{
-    compute_clip_metadata, compute_fixed_flags, compute_paint_order, compute_scroll_offsets,
-    compute_tree_content_extents, emit_display_list,
-};
-use crate::tree::{
-    apply_css_transforms, determine_canvas_background, sanitize_finite, BudgetTracker,
-    InternalTree, LayoutReadCtx,
-};
+use crate::tree::sanitize_finite;
 
 pub use image::{ImageDecoder, LayoutImage};
+pub use paint::PaintCache;
 
 /// Viewport scroll offset in CSS/device-independent pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -76,6 +71,17 @@ pub struct LayoutInteractionState {
     pub select_values: HashMap<NodeId, String>,
     pub scroll_offsets: HashMap<NodeId, ViewportScroll>,
     pub pseudo_styles: HashMap<(NodeId, PseudoElement), ComputedStyle>,
+}
+
+/// What laying out and painting a page reads.
+#[derive(Clone, Copy)]
+pub struct PageInputs<'a> {
+    pub doc: &'a Document,
+    /// Computed styles by node.
+    pub styles: &'a [ComputedStyle],
+    pub fonts: &'a FontRegistry,
+    pub images: &'a HashMap<String, LayoutImage>,
+    pub limits: &'a ResourceLimits,
 }
 
 /// Result of hit-testing a point in page coordinates against [`LayoutTree`].
@@ -408,79 +414,17 @@ pub fn layout_with_state_and_fonts(
     state: &LayoutInteractionState,
     limits: &ResourceLimits,
 ) -> Result<(LayoutTree, DisplayList), LumenError> {
-    let mut budget = BudgetTracker::new(limits);
-    let ordinals = markers::ordinals(doc, styles, &mut budget);
-    let marker_images = markers::images(styles, images, limits, &mut budget);
-    let ctx = LayoutReadCtx {
-        marker_images: &marker_images,
-        ordinals: &ordinals,
+    let inputs = PageInputs {
         doc,
         styles,
         fonts,
         images,
-        viewport_width: viewport_width as f32,
-        viewport_height: viewport_height as f32,
-        state,
-    };
-
-    let canvas_bg = determine_canvas_background(&ctx);
-    let mut internal_tree = InternalTree::default();
-
-    build_root_layout(&ctx, &mut internal_tree, &mut budget);
-    sticky::resolve(
-        &mut internal_tree,
-        scroll,
-        (ctx.viewport_width, ctx.viewport_height),
-    );
-    tree::resolve_percent_radii(&mut internal_tree);
-    apply_css_transforms(&mut internal_tree);
-    clipping::resolve(&mut internal_tree);
-
-    let (content_width, content_height) = compute_tree_content_extents(&internal_tree);
-    let paint_order = compute_paint_order(&internal_tree);
-    let fixed_boxes = compute_fixed_flags(&internal_tree);
-    let box_scroll_offsets = compute_scroll_offsets(&internal_tree);
-    let (parent_boxes, clip_boxes) = compute_clip_metadata(&internal_tree);
-    let display_list = emit_display_list(
-        doc,
-        styles,
-        &internal_tree,
-        fonts,
-        images,
-        viewport_width,
-        viewport_height,
-        scroll,
-        canvas_bg,
         limits,
-    )?;
-
-    // Only skip the box itself. A descendant may opt back in, and its
-    // ancestors still participate in clipping and DOM event propagation.
-    let skip_pointer_hit = internal_tree
-        .boxes
-        .iter()
-        .map(|b| {
-            b.node_id.is_some_and(|id| {
-                let style = ctx.style_of(id);
-                !style.pointer_events || style.visibility != lumen_css::Visibility::Visible
-            })
-        })
-        .collect();
-    let layout_tree = LayoutTree {
-        boxes: internal_tree.boxes,
-        root: internal_tree.root,
-        content_width,
-        content_height,
-        paint_order,
-        fixed_boxes,
-        skip_pointer_hit,
-        box_scroll_offsets,
-        parent_boxes,
-        clip_boxes,
-        css_clips: internal_tree.css_clips,
     };
-
-    Ok((layout_tree, display_list))
+    let viewport = (viewport_width, viewport_height);
+    let mut cache = PaintCache::default();
+    let (tree, list, _) = layout_page(&inputs, viewport, scroll, state, &mut cache)?;
+    Ok((tree, list))
 }
 
 /// Rasterizes an `<svg>` element from `doc` into a bounded [`LayoutImage`] at its intrinsic

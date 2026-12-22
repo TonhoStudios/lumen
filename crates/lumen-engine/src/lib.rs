@@ -923,6 +923,7 @@ fn layout_and_transfer_display_list_with_styles(
         layout_t0.elapsed().as_secs_f64() * 1000.0
     );
 
+    let transfer_t0 = Instant::now();
     let ipc_frame_bytes = content.send(&ContentToHost::FrameReady(display_list))?;
     let display_list = match host.recv()? {
         ContentToHost::FrameReady(list) => list,
@@ -936,6 +937,10 @@ fn layout_and_transfer_display_list_with_styles(
         }
     };
 
+    trace!(
+        "display list transfer: {ipc_frame_bytes} bytes in {:.1} ms",
+        transfer_t0.elapsed().as_secs_f64() * 1000.0
+    );
     Ok(FramePipelineData {
         layout_tree,
         display_list,

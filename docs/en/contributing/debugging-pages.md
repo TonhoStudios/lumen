@@ -39,6 +39,7 @@ an environment variable and print what they find:
 | `LUMEN_PARSE_PROBE` | `cargo test -p lumen-script --lib probe_parse_dir -- --ignored --nocapture` | Parses every `.js` file under the directory and prints the first syntax error of each, with the code around it. |
 | `LUMEN_EVAL_PROBE` | `cargo test -p lumen-script --lib probe_eval -- --ignored --nocapture` | Runs the given script in an empty document and prints its result and console output. |
 | `LUMEN_PROBE_URL`, `LUMEN_PROBE_JS` | `cargo test -p lumen-engine --test probe_session -- --ignored --nocapture` | Loads the page in a navigator session, then runs the optional script in it. |
+| `LUMEN_PROBE_SCROLL` | `cargo test --release -p lumen-engine --test probe_session probe_scroll -- --ignored --nocapture` | Loads each page (URLs separated by spaces), scrolls it 40 steps and prints the median, 90th percentile and worst frame time. |
 | `LUMEN_KEEP_MEMORY_PAGES` | `cargo test -p lumen-cli --test memory_budget` | Keeps the generated pages of the memory budget test instead of deleting them, so they can be rendered by hand. |
 
 ## Finding slow scripts

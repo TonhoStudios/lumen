@@ -672,10 +672,45 @@ pub(crate) fn resolve_relative_offset(
     (dx, dy)
 }
 
-#[inline]
-fn shift_rect(rect: &mut Rect, dx: f32, dy: f32) {
-    rect.x += dx;
-    rect.y += dy;
+/// Calls `visit` with the position (`x`, `y`) of everything the box `idx` itself draws or
+/// measures, always in the same order: its fragments, its lines and its box-model rectangles.
+pub(crate) fn visit_box_positions(
+    tree: &mut InternalTree,
+    idx: usize,
+    visit: &mut impl FnMut(&mut f32, &mut f32),
+) {
+    if let Some(internal) = tree.internal.get_mut(idx) {
+        for rect in &mut internal.inline_fragments {
+            visit(&mut rect.x, &mut rect.y);
+        }
+        for content in &mut internal.contents {
+            let BoxContent::InlineLines(lines) = content else {
+                continue;
+            };
+            for cmd in lines.iter_mut().flat_map(|line| &mut line.commands) {
+                match cmd {
+                    LineCommand::MarkerImage { rect, .. }
+                    | LineCommand::FillRect { rect, .. }
+                    | LineCommand::StrokeBorder { rect, .. } => visit(&mut rect.x, &mut rect.y),
+                    LineCommand::TextRun { x, baseline_y, .. } => visit(x, baseline_y),
+                    LineCommand::PushOpacity(_)
+                    | LineCommand::PopOpacity
+                    | LineCommand::InlineBox(_) => {}
+                }
+            }
+        }
+    }
+    if let Some(lbox) = tree.boxes.get_mut(idx) {
+        let geometry = &mut lbox.geometry;
+        for rect in [
+            &mut geometry.content_rect,
+            &mut geometry.padding_rect,
+            &mut geometry.border_rect,
+            &mut geometry.margin_rect,
+        ] {
+            visit(&mut rect.x, &mut rect.y);
+        }
+    }
 }
 
 /// Recursively shifts `box_idx` and its non-fixed subtree by `(dx, dy)`.
@@ -697,44 +732,19 @@ pub(crate) fn shift_box_subtree_recursive(
             break;
         }
         visited += 1;
-        let Some(internal) = tree.internal.get_mut(idx) else {
+        let Some(internal) = tree.internal.get(idx) else {
             continue;
         };
         if !is_root_shift && internal.paint.fixed_to_viewport {
             continue;
         }
-        for rect in &mut internal.inline_fragments {
-            shift_rect(rect, dx, dy);
-        }
-        for content in &mut internal.contents {
-            if let BoxContent::InlineLines(lines) = content {
-                for line in lines {
-                    for cmd in &mut line.commands {
-                        match cmd {
-                            LineCommand::MarkerImage { rect, .. }
-                            | LineCommand::FillRect { rect, .. }
-                            | LineCommand::StrokeBorder { rect, .. } => {
-                                shift_rect(rect, dx, dy);
-                            }
-                            LineCommand::TextRun { x, baseline_y, .. } => {
-                                *x += dx;
-                                *baseline_y += dy;
-                            }
-                            LineCommand::PushOpacity(_)
-                            | LineCommand::PopOpacity
-                            | LineCommand::InlineBox(_) => {}
-                        }
-                    }
-                }
-            }
-        }
-        let Some(lbox) = tree.boxes.get_mut(idx) else {
+        visit_box_positions(tree, idx, &mut |x, y| {
+            *x += dx;
+            *y += dy;
+        });
+        let Some(lbox) = tree.boxes.get(idx) else {
             continue;
         };
-        shift_rect(&mut lbox.geometry.content_rect, dx, dy);
-        shift_rect(&mut lbox.geometry.padding_rect, dx, dy);
-        shift_rect(&mut lbox.geometry.border_rect, dx, dy);
-        shift_rect(&mut lbox.geometry.margin_rect, dx, dy);
         for &child_idx in &lbox.children {
             stack.push((child_idx, false));
         }

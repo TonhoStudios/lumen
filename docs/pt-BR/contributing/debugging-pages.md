@@ -39,6 +39,7 @@ variável de ambiente e mostram o que encontram:
 | `LUMEN_PARSE_PROBE` | `cargo test -p lumen-script --lib probe_parse_dir -- --ignored --nocapture` | Analisa todo arquivo `.js` do diretório e mostra o primeiro erro de sintaxe de cada um, com o código ao redor. |
 | `LUMEN_EVAL_PROBE` | `cargo test -p lumen-script --lib probe_eval -- --ignored --nocapture` | Roda o script dado num documento vazio e mostra o resultado e a saída do console. |
 | `LUMEN_PROBE_URL`, `LUMEN_PROBE_JS` | `cargo test -p lumen-engine --test probe_session -- --ignored --nocapture` | Carrega a página numa sessão de navegação e depois roda nela o script opcional. |
+| `LUMEN_PROBE_SCROLL` | `cargo test --release -p lumen-engine --test probe_session probe_scroll -- --ignored --nocapture` | Carrega cada página (URLs separadas por espaços), rola 40 passos e imprime a mediana, o percentil 90 e o pior tempo de quadro. |
 | `LUMEN_KEEP_MEMORY_PAGES` | `cargo test -p lumen-cli --test memory_budget` | Mantém as páginas geradas do teste de orçamento de memória em vez de apagá-las, para renderizá-las à mão. |
 
 ## Encontrando scripts lentos

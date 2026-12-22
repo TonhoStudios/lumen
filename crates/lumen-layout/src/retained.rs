@@ -1,0 +1,152 @@
+//! Layout kept from one frame to the next.
+//!
+//! Laying a page out costs far more than drawing the part of it on screen, and does not depend
+//! on the viewport's scroll offset. [`layout_page`] gives, with the first frame, what painting
+//! needs of the layout ([`RetainedLayout`]); while nothing the layout was computed from
+//! changes, [`scroll_page`] draws the next frames from it.
+
+use lumen_display::{Color, DisplayList};
+use lumen_error::LumenError;
+
+use crate::block::build_root_layout;
+use crate::paint::{
+    compute_clip_metadata, compute_fixed_flags, compute_paint_order, compute_scroll_offsets,
+    compute_tree_content_extents, emit_display_list,
+};
+use crate::sticky::StickyLayout;
+use crate::tree::{
+    apply_css_transforms, determine_canvas_background, resolve_percent_radii, BudgetTracker,
+    InternalBoxData, InternalTree, LayoutReadCtx,
+};
+use crate::{
+    clipping, markers, LayoutInteractionState, LayoutTree, PageInputs, PaintCache, ViewportScroll,
+};
+
+/// What painting needs of a layout besides its [`LayoutTree`], to draw it at another scroll
+/// offset with [`scroll_page`].
+#[derive(Debug)]
+pub struct RetainedLayout {
+    /// Paint data of each box of the tree.
+    internal: Vec<InternalBoxData>,
+    sticky: StickyLayout,
+    canvas_background: Color,
+    viewport: (u32, u32),
+}
+
+/// Lays a page out and draws it at `scroll`. `cache` keeps computed pixels between the frames
+/// of one page.
+pub fn layout_page(
+    inputs: &PageInputs<'_>,
+    viewport: (u32, u32),
+    scroll: ViewportScroll,
+    state: &LayoutInteractionState,
+    cache: &mut PaintCache,
+) -> Result<(LayoutTree, DisplayList, RetainedLayout), LumenError> {
+    let mut budget = BudgetTracker::new(inputs.limits);
+    let ordinals = markers::ordinals(inputs.doc, inputs.styles, &mut budget);
+    let marker_images = markers::images(inputs.styles, inputs.images, inputs.limits, &mut budget);
+    let ctx = LayoutReadCtx {
+        marker_images: &marker_images,
+        ordinals: &ordinals,
+        doc: inputs.doc,
+        styles: inputs.styles,
+        fonts: inputs.fonts,
+        images: inputs.images,
+        viewport_width: viewport.0 as f32,
+        viewport_height: viewport.1 as f32,
+        state,
+    };
+
+    let canvas_background = determine_canvas_background(&ctx);
+    let mut tree = InternalTree::default();
+    build_root_layout(&ctx, &mut tree, &mut budget);
+    let mut sticky = StickyLayout::new(&mut tree);
+    resolve_percent_radii(&mut tree);
+    apply_css_transforms(&mut tree);
+    clipping::resolve(&mut tree);
+    sticky.record_positions(&mut tree);
+    sticky.place(&mut tree, scroll, (ctx.viewport_width, ctx.viewport_height));
+
+    // The document or its styles may have changed since the last layout.
+    cache.forget_drawings();
+    let display_list =
+        emit_display_list(inputs, &tree, viewport, scroll, canvas_background, cache)?;
+
+    let (content_width, content_height) = compute_tree_content_extents(&tree);
+    let paint_order = compute_paint_order(&tree);
+    let fixed_boxes = compute_fixed_flags(&tree);
+    let box_scroll_offsets = compute_scroll_offsets(&tree);
+    let (parent_boxes, clip_boxes) = compute_clip_metadata(&tree);
+    // Only skip the box itself. A descendant may opt back in, and its
+    // ancestors still participate in clipping and DOM event propagation.
+    let skip_pointer_hit = tree
+        .boxes
+        .iter()
+        .map(|b| {
+            b.node_id.is_some_and(|id| {
+                let style = ctx.style_of(id);
+                !style.pointer_events || style.visibility != lumen_css::Visibility::Visible
+            })
+        })
+        .collect();
+    let layout_tree = LayoutTree {
+        boxes: tree.boxes,
+        root: tree.root,
+        content_width,
+        content_height,
+        paint_order,
+        fixed_boxes,
+        skip_pointer_hit,
+        box_scroll_offsets,
+        parent_boxes,
+        clip_boxes,
+        css_clips: tree.css_clips,
+    };
+    let retained = RetainedLayout {
+        internal: tree.internal,
+        sticky,
+        canvas_background,
+        viewport,
+    };
+    Ok((layout_tree, display_list, retained))
+}
+
+/// Draws at `scroll` a page laid out before by [`layout_page`], moving its sticky boxes in
+/// `layout_tree`. `inputs` must be the ones the layout was computed from; only the pixels of
+/// images and canvases may have changed.
+pub fn scroll_page(
+    inputs: &PageInputs<'_>,
+    layout_tree: &mut LayoutTree,
+    retained: &mut RetainedLayout,
+    scroll: ViewportScroll,
+    cache: &mut PaintCache,
+) -> Result<DisplayList, LumenError> {
+    // Painting reads the boxes and their paint data as one tree.
+    let mut tree = InternalTree {
+        boxes: std::mem::take(&mut layout_tree.boxes),
+        internal: std::mem::take(&mut retained.internal),
+        css_clips: std::mem::take(&mut layout_tree.css_clips),
+        root: layout_tree.root,
+        sticky: Vec::new(),
+    };
+    let viewport = retained.viewport;
+    if retained
+        .sticky
+        .place(&mut tree, scroll, (viewport.0 as f32, viewport.1 as f32))
+    {
+        (layout_tree.content_width, layout_tree.content_height) =
+            compute_tree_content_extents(&tree);
+    }
+    let display_list = emit_display_list(
+        inputs,
+        &tree,
+        viewport,
+        scroll,
+        retained.canvas_background,
+        cache,
+    );
+    layout_tree.boxes = tree.boxes;
+    layout_tree.css_clips = tree.css_clips;
+    retained.internal = tree.internal;
+    display_list
+}

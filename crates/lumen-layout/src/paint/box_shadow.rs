@@ -7,9 +7,9 @@
 //! and every other shadow is rasterized with the border box knocked out.
 
 use super::{
-    clamp_rounded_rect_radii, clamp_shadow_blur, distance_outside_rounded_rect,
+    bands, clamp_rounded_rect_radii, clamp_shadow_blur, distance_outside_rounded_rect,
     rect_intersects_viewport, sanitize_finite, shadow_radii, translate_rect,
-    validate_raster_buffer, PaintCtx,
+    validate_raster_buffer, KeyBuilder, PaintCtx, RasterKind,
 };
 use lumen_display::{BorderRadii, BorderWidths, Color, DisplayItem, DisplayList, Rect};
 use lumen_error::LumenError;
@@ -85,78 +85,141 @@ pub(super) fn emit_box_shadow(
             return Ok(());
         }
     }
-    rasterize(
-        ctx,
-        shadow_vp,
-        s_radii,
-        border,
-        border_radii,
+    let shape = Shape {
+        shadow,
+        shadow_radii: clamp_rounded_rect_radii(s_radii, shadow.width, shadow.height),
+        border: page_border_rect,
+        border_radii: clamp_rounded_rect_radii(
+            border_radii,
+            page_border_rect.width,
+            page_border_rect.height,
+        ),
         blur,
-        bs.color,
-        list,
-    )
+        color: bs.color,
+    };
+    emit_raster(ctx, &shape, (scroll_x, scroll_y), list)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn rasterize(
-    ctx: &mut PaintCtx<'_>,
+/// A shadow drawn pixel by pixel, in page coordinates.
+struct Shape {
     shadow: Rect,
     shadow_radii: BorderRadii,
     border: Rect,
     border_radii: BorderRadii,
     blur: f32,
     color: lumen_css::ColorRgba,
+}
+
+fn emit_raster(
+    ctx: &mut PaintCtx<'_>,
+    shape: &Shape,
+    scroll: (f32, f32),
     list: &mut DisplayList,
 ) -> Result<(), LumenError> {
     // A sharp edge still gets one pixel of antialiasing.
-    let margin = if blur > 0.5 { blur } else { 1.0 };
+    let margin = if shape.blur > 0.5 { shape.blur } else { 1.0 };
     let full = Rect::new(
-        shadow.x - margin,
-        shadow.y - margin,
-        (shadow.width + 2.0 * margin).ceil(),
-        (shadow.height + 2.0 * margin).ceil(),
+        shape.shadow.x - margin,
+        shape.shadow.y - margin,
+        (shape.shadow.width + 2.0 * margin).ceil(),
+        (shape.shadow.height + 2.0 * margin).ceil(),
     );
-    if !rect_intersects_viewport(full, ctx.vp_w, ctx.vp_h) {
+    let full_vp = translate_rect(full, scroll.0, scroll.1);
+    if !rect_intersects_viewport(full_vp, ctx.vp_w, ctx.vp_h) {
         return Ok(());
     }
 
-    // Keep the original pixel grid and rounded edges when a page-sized shadow
-    // extends beyond the viewport. Only the visible samples need storage.
-    let visible_axis = |start: f32, length: f32, viewport: f32| {
-        if length <= viewport {
-            return (0.0, length as u32);
-        }
-        let first = (-start).floor().max(0.0);
-        let end = (viewport - start).ceil().min(length);
-        (first, (end - first).max(0.0) as u32)
+    // Keep the original pixel grid and rounded edges when a page-sized shadow extends beyond
+    // the viewport. Only the visible columns need storage.
+    let (left, width) = if full.width <= ctx.vp_w {
+        (0.0, full.width)
+    } else {
+        let first = (-full_vp.x).floor().max(0.0);
+        let end = (ctx.vp_w - full_vp.x).ceil().min(full.width);
+        (first, (end - first).max(0.0))
     };
-    let (left, w) = visible_axis(full.x, full.width, ctx.vp_w);
-    let (top, h) = visible_axis(full.y, full.height, ctx.vp_h);
-    let dest = Rect::new(full.x + left, full.y + top, w as f32, h as f32);
-
-    let Some(byte_len) = validate_raster_buffer(ctx.limits, w, h) else {
-        return Ok(());
+    // A shadow taller than the viewport is drawn in bands of rows that stay the same while the
+    // page scrolls. They start on whole pixels; nothing shows past the shadow's own edges.
+    let rows = if full.height <= ctx.vp_h {
+        (full.y, full.y + full.height)
+    } else {
+        let fraction = scroll.1 - scroll.1.round();
+        (
+            (full.y - fraction).floor() + fraction,
+            (full.y + full.height - fraction).ceil() + fraction,
+        )
     };
+    let cut = full.height > ctx.vp_h;
+    let whole = (!cut).then_some(rows);
+    let cut = cut.then(|| bands::visible(rows, scroll.1, ctx.vp_h, ctx.limits.max_image_height));
+    for (start, end) in whole.into_iter().chain(cut.into_iter().flatten()) {
+        let area = Rect::new(full.x + left, start, width, end - start);
+        let (w, h) = (area.width as u32, area.height.round() as u32);
+        let Some(byte_len) = validate_raster_buffer(ctx.limits, w, h) else {
+            continue;
+        };
+        let color = shape.color;
+        let key = KeyBuilder::new(RasterKind::Shadow)
+            .ints(&[w, h])
+            .color([color.r, color.g, color.b, color.a])
+            .floats(&[shape.blur])
+            .floats(&relative(shape.shadow, area))
+            .floats(&corners(shape.shadow_radii))
+            .floats(&relative(shape.border, area))
+            .floats(&corners(shape.border_radii))
+            .build();
+        let pixels = ctx
+            .cache
+            .get_or_compute(key, || Some(rasterize(shape, area, (w, h), byte_len)));
+        // Without pixels, no part of the shadow shows here.
+        let Some(rgba_pixels) = pixels.filter(|p| !p.is_empty()) else {
+            continue;
+        };
+        list.push_item(
+            DisplayItem::DrawImage {
+                rect: translate_rect(
+                    Rect::new(area.x, area.y, w as f32, h as f32),
+                    scroll.0,
+                    scroll.1,
+                ),
+                width: w,
+                height: h,
+                rgba_pixels,
+            },
+            ctx.limits,
+        )?;
+    }
+    Ok(())
+}
 
-    let shadow_r = clamp_rounded_rect_radii(shadow_radii, shadow.width, shadow.height);
-    let border_r = clamp_rounded_rect_radii(border_radii, border.width, border.height);
-    // The border box in the buffer's coordinates.
-    let bx0 = border.x - full.x;
-    let by0 = border.y - full.y;
+/// `rect` seen from the corner of `area`.
+fn relative(rect: Rect, area: Rect) -> [f32; 4] {
+    [rect.x - area.x, rect.y - area.y, rect.width, rect.height]
+}
+
+fn corners(r: BorderRadii) -> [f32; 4] {
+    [r.top_left, r.top_right, r.bottom_right, r.bottom_left]
+}
+
+/// The `w` by `h` pixels of the shadow in `area`, or none when all are transparent.
+fn rasterize(shape: &Shape, area: Rect, (w, h): (u32, u32), byte_len: usize) -> Vec<u8> {
+    let [sx0, sy0, sw, sh] = relative(shape.shadow, area);
+    let [bx0, by0, bw, bh] = relative(shape.border, area);
+    let (blur, color) = (shape.blur, shape.color);
     let mut pixels = vec![0u8; byte_len];
     let mut visible = false;
     for py in 0..h {
-        let y = top + py as f32 + 0.5;
+        let y = py as f32 + 0.5;
         for px in 0..w {
-            let x = left + px as f32 + 0.5;
+            let x = px as f32 + 0.5;
             let d = distance_outside_rounded_rect(
                 x,
                 y,
-                margin,
-                margin,
-                margin + shadow.width,
-                margin + shadow.height,
-                shadow_r,
+                sx0,
+                sy0,
+                sx0 + sw,
+                sy0 + sh,
+                shape.shadow_radii,
             );
             let coverage = if blur > 0.5 {
                 let falloff = (1.0 - d / blur).clamp(0.0, 1.0);
@@ -169,9 +232,9 @@ fn rasterize(
                 y,
                 bx0,
                 by0,
-                bx0 + border.width,
-                by0 + border.height,
-                border_r,
+                bx0 + bw,
+                by0 + bh,
+                shape.border_radii,
             )
             .clamp(0.0, 1.0);
             let alpha = (f32::from(color.a) * coverage * outside_box)
@@ -182,25 +245,14 @@ fn rasterize(
             }
             visible = true;
             let idx = ((py as usize) * (w as usize) + (px as usize)) * 4;
-            pixels[idx] = color.r;
-            pixels[idx + 1] = color.g;
-            pixels[idx + 2] = color.b;
-            pixels[idx + 3] = alpha;
+            pixels[idx..idx + 4].copy_from_slice(&[color.r, color.g, color.b, alpha]);
         }
     }
-    if !visible {
-        return Ok(());
+    if visible {
+        pixels
+    } else {
+        Vec::new()
     }
-
-    list.push_item(
-        DisplayItem::DrawImage {
-            rect: dest,
-            width: w,
-            height: h,
-            rgba_pixels: pixels.into(),
-        },
-        ctx.limits,
-    )
 }
 
 fn is_square(r: BorderRadii) -> bool {
