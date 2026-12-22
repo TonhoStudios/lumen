@@ -197,8 +197,9 @@ mod tests {
 
         // Malicious inflated item count without enough bytes must fail without OOM.
         let mut inflated_count = valid.clone();
-        // The item count follows the magic, version, flags, size, background and page origin.
-        inflated_count[28..32].copy_from_slice(&500_000u32.to_le_bytes());
+        // The item count follows the magic, version, flags, size, background, page origin and
+        // fixed content start.
+        inflated_count[32..36].copy_from_slice(&500_000u32.to_le_bytes());
         assert!(DisplayList::decode_binary(&inflated_count, &limits).is_err());
     }
 
@@ -211,6 +212,34 @@ mod tests {
         let bytes = list.encode_binary(&limits).unwrap();
         let decoded = DisplayList::decode_binary(&bytes, &limits).unwrap();
         assert_eq!(decoded.page_origin, (-7, 1_234_567));
+    }
+
+    #[test]
+    fn fixed_start_survives_encoding_and_is_checked() {
+        let _scope = ScopedThreadLogDir::new_temp("display_fixed_start");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut list = DisplayList::new(32, 32, Color::WHITE);
+        for _ in 0..2 {
+            list.push_item(DisplayItem::PopClip, &limits).unwrap();
+        }
+        for start in [None, Some(0), Some(1), Some(2)] {
+            list.fixed_start = start;
+            let bytes = list.encode_binary(&limits).unwrap();
+            let decoded = DisplayList::decode_binary(&bytes, &limits).unwrap();
+            assert_eq!(decoded.fixed_start, start);
+        }
+
+        list.fixed_start = Some(3);
+        assert!(list.encode_binary(&limits).is_err(), "past the last item");
+
+        // A hostile frame naming a start past its items is rejected.
+        list.fixed_start = Some(1);
+        let mut bytes = list.encode_binary(&limits).unwrap();
+        bytes[28..32].copy_from_slice(&3u32.to_le_bytes());
+        assert!(DisplayList::decode_binary(&bytes, &limits).is_err());
+        bytes[28..32].copy_from_slice(&u32::MAX.to_le_bytes());
+        let decoded = DisplayList::decode_binary(&bytes, &limits).unwrap();
+        assert_eq!(decoded.fixed_start, None);
     }
 
     #[test]

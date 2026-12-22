@@ -2,9 +2,11 @@
 
 //! Stateful navigation, local asset resolution, scrolling, and window event driving.
 
+mod animated;
 mod embedded;
 mod forms;
 mod image_events;
+mod retained;
 mod text_area;
 use crate::script_thread::with_script_stack;
 use crate::text_edit::Selection;
@@ -26,7 +28,7 @@ use lumen_font::FontRegistry;
 use lumen_ipc::{HostToContent, IpcChannel};
 use lumen_layout::{
     build_accessibility_tree, AccessibilityTree, HitTestResult, LayoutImage,
-    LayoutInteractionState, ViewportScroll,
+    LayoutInteractionState, LayoutTree, PaintCache, RetainedLayout, ViewportScroll,
 };
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 use lumen_net::{CancellationToken, CookieJar, HttpCache, ParsedUrl, UrlScheme};
@@ -173,6 +175,12 @@ pub struct NavigatorSession {
     back_stack: Vec<HistoryEntry>,
     forward_stack: Vec<HistoryEntry>,
     compositor: TileCompositor,
+    /// The last frame's styles with its animations and transitions applied.
+    animated_styles: animated::AnimatedStyles,
+    /// Pixels painting computed for the frames of the current page.
+    paint_cache: PaintCache,
+    /// The last frame's layout, drawn again by a frame that only scrolls.
+    retained_frame: Option<retained::RetainedFrame>,
     last_output: Option<RenderOutput>,
 }
 
@@ -240,6 +248,9 @@ impl NavigatorSession {
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
             compositor: TileCompositor::new(),
+            animated_styles: animated::AnimatedStyles::default(),
+            paint_cache: PaintCache::default(),
+            retained_frame: None,
             last_output: None,
         }
     }
@@ -1731,6 +1742,7 @@ impl NavigatorSession {
         self.last_computed_styles = styles;
         self.last_css_state = Some(css_state);
         self.frame_styles = None;
+        self.forget_frames();
         self.current_label = entry.label;
         self.base_url = entry.base_url;
         self.current_path = entry.file_path;
@@ -1781,6 +1793,13 @@ impl NavigatorSession {
             .last_output
             .as_ref()
             .expect("last_output was just populated"))
+    }
+
+    /// Drops what the frames of the last page kept for the next ones.
+    fn forget_frames(&mut self) {
+        self.animated_styles = animated::AnimatedStyles::default();
+        self.paint_cache = PaintCache::default();
+        self.retained_frame = None;
     }
 
     fn render_current(&mut self, include_png: bool) -> Result<&RenderOutput, LumenError> {
@@ -1891,8 +1910,12 @@ impl NavigatorSession {
         let phase_t0 = Instant::now();
         let images_before;
         let frame_styled_nodes;
+        let viewport = (self.options.width, self.options.height);
+        // The last frame's layout, when this frame draws it again, and its tree.
+        let mut retained_layout: Option<RetainedLayout>;
+        let mut previous_tree: Option<LayoutTree> = None;
 
-        let output = {
+        let rendered = {
             let doc = self
                 .current_doc
                 .as_ref()
@@ -2021,30 +2044,40 @@ impl NavigatorSession {
                 }
             }
             let base_styles: &[ComputedStyle] = &self.last_computed_styles;
-
-            let animated_styles = apply_active_animations(
-                doc,
-                base_styles,
-                &self.keyframes_by_name,
-                &self.active_animations,
-                &self.options.limits,
-            );
-            let post_anim_slice = animated_styles.as_deref().unwrap_or(base_styles);
-            let effective_styles = if self.active_transitions.is_empty() {
-                animated_styles
+            if !keep_base {
+                self.animated_styles.invalidate();
+            }
+            let animating = !self.active_transitions.is_empty()
+                || (!self.active_animations.is_empty() && !self.keyframes_by_name.is_empty());
+            let (animations, transitions) = (&self.active_animations, &self.active_transitions);
+            let (keyframes, limits) = (&self.keyframes_by_name, &self.options.limits);
+            let animated_frame =
+                self.animated_styles
+                    .update(base_styles, animating, |styles, touched| {
+                        if !animations.is_empty() {
+                            let root_font_size = root_element_font_size(doc, base_styles);
+                            apply_active_animations_in_place(
+                                doc,
+                                styles,
+                                root_font_size,
+                                keyframes,
+                                animations,
+                                limits,
+                                touched,
+                            );
+                        }
+                        apply_active_transitions_in_place(doc, styles, transitions, touched);
+                    });
+            let styles_slice: &[ComputedStyle] = if animated_frame.animated {
+                self.animated_styles.styles()
             } else {
-                Some(apply_active_transitions(
-                    doc,
-                    post_anim_slice,
-                    &self.active_transitions,
-                ))
+                base_styles
             };
-            let styles_slice = effective_styles.as_deref().unwrap_or(base_styles);
             // Animations and transitions change the style of their own element (and of its
             // text), so only these elements can have pseudo-elements that differ from the
             // base styles.
             let mut styled_nodes: Vec<NodeId> = Vec::new();
-            if effective_styles.is_some() {
+            if animated_frame.animated {
                 styled_nodes.extend(self.active_animations.iter().map(|a| a.node_id));
                 styled_nodes.extend(self.active_transitions.iter().map(|t| t.node_id));
                 styled_nodes.sort_unstable();
@@ -2138,6 +2171,24 @@ impl NavigatorSession {
                 "frame images: {:.1} ms",
                 phase_t0.elapsed().as_secs_f64() * 1000.0
             );
+            // The layout depends on the document, the styles, the interaction state, the
+            // viewport, the fonts (which change only with the sheets) and the image sizes; a
+            // frame where none of them changed only draws the last one at the new offset.
+            retained_layout = self
+                .retained_frame
+                .take()
+                .filter(|kept| {
+                    keep_base
+                        && !animated_frame.changed
+                        && kept.holds_for(&layout_state, &self.images, viewport)
+                })
+                .map(|kept| kept.layout);
+            if retained_layout.is_some() {
+                previous_tree = self
+                    .last_output
+                    .as_mut()
+                    .map(|output| std::mem::take(&mut output.layout_tree));
+            }
             render_existing_document_with_backend_and_styles(
                 doc,
                 styles_slice,
@@ -2149,8 +2200,21 @@ impl NavigatorSession {
                 &self.options,
                 include_png,
                 &mut embedded::SessionPaint((!self.embedded).then_some(&mut self.compositor)),
-            )?
+                Some(crate::frame_layout::FrameLayout {
+                    cache: &mut self.paint_cache,
+                    retained: &mut retained_layout,
+                    previous_tree: &mut previous_tree,
+                }),
+            )
         };
+        // A frame that failed leaves the last one in place.
+        if let (Some(tree), Some(output)) = (previous_tree.take(), self.last_output.as_mut()) {
+            output.layout_tree = tree;
+        }
+        let output = rendered?;
+        self.retained_frame = retained_layout.map(|layout| {
+            retained::RetainedFrame::new(layout, &layout_state, &self.images, viewport)
+        });
 
         // Keep what the next frame may reuse. The base styles were settled with the images
         // there were before this frame fetched more.
@@ -3135,19 +3199,20 @@ fn sync_active_animations(
     }
 }
 
-fn apply_active_animations(
+/// Writes into `styles` the values of the active animations, pushing into `touched` each
+/// entry written. `root_font_size` resolves `rem` lengths of the keyframes.
+fn apply_active_animations_in_place(
     doc: &Document,
-    base_styles: &[ComputedStyle],
+    styles: &mut [ComputedStyle],
+    root_font_size: f32,
     keyframes_by_name: &HashMap<String, KeyframesRule>,
     active_animations: &[ActiveAnimation],
     limits: &ResourceLimits,
-) -> Option<Vec<ComputedStyle>> {
-    if active_animations.is_empty() || keyframes_by_name.is_empty() {
-        return None;
+    touched: &mut Vec<usize>,
+) {
+    if keyframes_by_name.is_empty() {
+        return;
     }
-    let mut out: Option<Vec<ComputedStyle>> = None;
-    let mut root_font_size: Option<f32> = None;
-
     for anim in active_animations {
         let Some(rule) = keyframes_by_name.get(&anim.spec.name) else {
             continue;
@@ -3157,15 +3222,25 @@ fn apply_active_animations(
             continue;
         };
         let idx = anim.node_id.0 as usize;
-        let styles_vec = out.get_or_insert_with(|| base_styles.to_vec());
-        let Some(current_style) = styles_vec.get(idx) else {
+        let Some(current_style) = styles.get(idx) else {
             continue;
         };
-        let rfs = *root_font_size.get_or_insert_with(|| root_element_font_size(doc, base_styles));
-        styles_vec[idx] = apply_keyframes_at_progress(current_style, rule, progress, rfs, limits);
-        propagate_text_animation_styles(doc, styles_vec, anim.node_id);
+        styles[idx] =
+            apply_keyframes_at_progress(current_style, rule, progress, root_font_size, limits);
+        touched.push(idx);
+        propagate_text_animation_styles(doc, styles, anim.node_id);
+        push_text_children(doc, anim.node_id, touched);
     }
-    out
+}
+
+/// Pushes into `touched` the text children of `node_id`, whose style follows its own.
+fn push_text_children(doc: &Document, node_id: NodeId, touched: &mut Vec<usize>) {
+    touched.extend(
+        doc.children(node_id)
+            .into_iter()
+            .filter(|&child| matches!(doc.node(child).map(|n| &n.kind), Some(NodeKind::Text(_))))
+            .map(|child| child.0 as usize),
+    );
 }
 
 fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
@@ -3352,33 +3427,47 @@ fn sync_transitions_from_styles(
     *last_computed_styles = new_styles;
 }
 
+/// `base_styles` with the active transitions applied.
 fn apply_active_transitions(
     doc: &Document,
     base_styles: &[ComputedStyle],
     active_transitions: &[ActiveTransition],
 ) -> Vec<ComputedStyle> {
     let mut out = base_styles.to_vec();
+    apply_active_transitions_in_place(doc, &mut out, active_transitions, &mut Vec::new());
+    out
+}
+
+/// Writes into `styles` the values of the active transitions, pushing into `touched` each
+/// entry written.
+fn apply_active_transitions_in_place(
+    doc: &Document,
+    styles: &mut [ComputedStyle],
+    active_transitions: &[ActiveTransition],
+    touched: &mut Vec<usize>,
+) {
     for tr in active_transitions {
         if tr.elapsed_ms < tr.duration_ms && tr.duration_ms > 0 {
             let t = (tr.elapsed_ms as f32 / tr.duration_ms as f32).clamp(0.0, 1.0);
             let idx = tr.node_id.0 as usize;
-            let Some(target) = out.get_mut(idx) else {
+            let Some(target) = styles.get_mut(idx) else {
                 continue;
             };
             apply_transition_interpolation(target, &tr.property, &tr.start_style, &tr.end_style, t);
+            touched.push(idx);
             if tr.property == "color" || tr.property == "all" {
                 let interpolated_color = target.color;
                 for child_id in doc.children(tr.node_id) {
                     if matches!(doc.node(child_id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
-                        if let Some(child_style) = out.get_mut(child_id.0 as usize) {
+                        if let Some(child_style) = styles.get_mut(child_id.0 as usize) {
                             child_style.color = interpolated_color;
+                            touched.push(child_id.0 as usize);
                         }
                     }
                 }
             }
         }
     }
-    out
 }
 
 fn apply_transition_interpolation(

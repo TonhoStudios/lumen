@@ -5,6 +5,7 @@
 mod container_queries;
 mod css_urls;
 mod data_url;
+mod frame_layout;
 mod net_loader;
 mod view_loader;
 mod web_fonts;
@@ -34,8 +35,7 @@ use lumen_font::{Font, FontRegistry};
 use lumen_html::parse_html;
 use lumen_ipc::{os_ipc_pair, ContentToHost, HostToContent, IpcChannel, OsIpcChannel, OsIpcPair};
 use lumen_layout::{
-    layout_with_state, layout_with_state_and_fonts, LayoutImage, LayoutInteractionState,
-    LayoutTree, ViewportScroll,
+    layout_with_state, LayoutImage, LayoutInteractionState, LayoutTree, ViewportScroll,
 };
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 use lumen_net::{CookieJar, HttpCache, ParsedUrl, UrlScheme};
@@ -132,6 +132,9 @@ pub struct RenderMetrics {
     pub positioned_glyphs: usize,
     pub ipc_frame_bytes: usize,
     pub png_bytes: usize,
+    /// Whether the frame drew the last frame's layout again at a new scroll offset instead of
+    /// laying the page out.
+    pub layout_reused: bool,
 }
 
 /// Complete artifacts, metrics, and non-fatal warnings from rendering.
@@ -288,6 +291,7 @@ struct FramePipelineData {
     dom_nodes: usize,
     warnings: Vec<LumenError>,
     ipc_frame_bytes: usize,
+    layout_reused: bool,
 }
 
 /// Records each laid-out box's `border_rect` onto `doc` so DOM geometry queries
@@ -903,40 +907,32 @@ fn layout_and_transfer_display_list_with_styles(
     options: &RenderOptions,
     content: &OsIpcChannel<ContentToHost, HostToContent>,
     host: &OsIpcChannel<HostToContent, ContentToHost>,
+    kept: Option<frame_layout::FrameLayout<'_>>,
 ) -> Result<FramePipelineData, LumenError> {
     let layout_t0 = Instant::now();
-    let (layout_tree, display_list) = layout_with_state_and_fonts(
+    let inputs = lumen_layout::PageInputs {
         doc,
         styles,
-        font_registry,
+        fonts: font_registry,
         images,
-        vp_width,
-        vp_height,
-        scroll,
-        layout_state,
-        &options.limits,
-    )?;
+        limits: &options.limits,
+    };
+    let (layout_tree, display_list, work) =
+        frame_layout::lay_out(&inputs, (vp_width, vp_height), scroll, layout_state, kept)?;
     trace!(
-        "layout: {} boxes, {} items in {:.1} ms",
+        "layout ({}): {} boxes, {} items in {:.1} ms",
+        match work {
+            frame_layout::LayoutWork::LaidOut => "laid out",
+            frame_layout::LayoutWork::Reused => "reused",
+        },
         layout_tree.box_count(),
         display_list.items.len(),
         layout_t0.elapsed().as_secs_f64() * 1000.0
     );
 
     let transfer_t0 = Instant::now();
-    let ipc_frame_bytes = content.send(&ContentToHost::FrameReady(display_list))?;
-    let display_list = match host.recv()? {
-        ContentToHost::FrameReady(list) => list,
-        _ => {
-            return Err(record(
-                ErrorTier::High,
-                Subsystem::Engine,
-                "UNEXPECTED_IPC_MESSAGE",
-                "host endpoint expected FrameReady message",
-            ));
-        }
-    };
-
+    let (display_list, ipc_frame_bytes) =
+        frame_layout::transfer_display_list(display_list, &options.limits, content, host)?;
     trace!(
         "display list transfer: {ipc_frame_bytes} bytes in {:.1} ms",
         transfer_t0.elapsed().as_secs_f64() * 1000.0
@@ -947,6 +943,7 @@ fn layout_and_transfer_display_list_with_styles(
         dom_nodes: doc.live_node_count(),
         warnings,
         ipc_frame_bytes,
+        layout_reused: work == frame_layout::LayoutWork::Reused,
     })
 }
 
@@ -987,6 +984,7 @@ fn finalize_render_output_with_backend<B: PaintBackend>(
             positioned_glyphs,
             ipc_frame_bytes: frame.ipc_frame_bytes,
             png_bytes,
+            layout_reused: frame.layout_reused,
         },
         warnings: frame.warnings,
     })
@@ -1230,6 +1228,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
                 options,
                 content,
                 host,
+                None,
             )?;
             if may_have_scripts || local_storage.is_some() {
                 populate_document_layout_rects(&mut html_out.document, &frame.layout_tree);
@@ -1272,6 +1271,7 @@ pub(crate) fn render_existing_document_with_backend_and_styles<B: PaintBackend>(
     options: &RenderOptions,
     include_png: bool,
     backend: &mut B,
+    kept: Option<frame_layout::FrameLayout<'_>>,
 ) -> Result<RenderOutput, LumenError> {
     let start = Instant::now();
     validate_render_options(options)?;
@@ -1290,6 +1290,7 @@ pub(crate) fn render_existing_document_with_backend_and_styles<B: PaintBackend>(
             options,
             content,
             host,
+            kept,
         )
     })?;
 
@@ -1336,6 +1337,7 @@ pub(crate) fn render_existing_document_with_backend<B: PaintBackend>(
         options,
         include_png,
         backend,
+        None,
     )
 }
 

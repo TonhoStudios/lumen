@@ -859,8 +859,47 @@ fn paint_box_leave(
     Ok(())
 }
 
+/// Paints a box and its descendants. The first fixed box in paint order that draws
+/// anything marks where the list's fixed content starts ([`DisplayList::fixed_start`]).
 #[allow(clippy::too_many_arguments)]
 fn paint_box(
+    ctx: &mut PaintCtx<'_>,
+    box_idx: usize,
+    scroll_x: f32,
+    scroll_y: f32,
+    is_sc_root: bool,
+    hoisted_skip: &HashSet<usize>,
+    empty_skip: &HashSet<usize>,
+    glyph_cache: &mut FrameGlyphCache,
+    list: &mut DisplayList,
+) -> Result<(), LumenError> {
+    let fixed = ctx
+        .tree
+        .internal
+        .get(box_idx)
+        .is_some_and(|d| d.paint.fixed_to_viewport);
+    let start = list.items.len();
+    paint_box_and_descendants(
+        ctx,
+        box_idx,
+        scroll_x,
+        scroll_y,
+        is_sc_root,
+        hoisted_skip,
+        empty_skip,
+        glyph_cache,
+        list,
+    )?;
+    if fixed && list.items.len() > start {
+        // A fixed descendant may have marked a later start already.
+        let start = u32::try_from(start).unwrap_or(u32::MAX - 1);
+        list.fixed_start = Some(list.fixed_start.map_or(start, |s| s.min(start)));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_box_and_descendants(
     ctx: &mut PaintCtx<'_>,
     box_idx: usize,
     scroll_x: f32,

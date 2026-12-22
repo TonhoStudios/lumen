@@ -958,6 +958,7 @@ impl SandboxSupervisor {
                 positioned_glyphs,
                 ipc_frame_bytes: sent_bytes,
                 png_bytes,
+                layout_reused: false,
             },
             warnings,
         })

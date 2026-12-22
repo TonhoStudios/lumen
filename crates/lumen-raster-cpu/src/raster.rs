@@ -285,6 +285,19 @@ pub(crate) fn paint_display_list_region(
     limits: &ResourceLimits,
     region: (u32, u32, u32, u32),
 ) -> Result<(), LumenError> {
+    paint_items_region(fb, list, 0..list.items.len(), limits, region)
+}
+
+/// Paints the items `items` of `list` inside `region`. The range must start where the clip
+/// and opacity stacks are empty; items outside `list` are ignored.
+pub(crate) fn paint_items_region(
+    fb: &mut Framebuffer,
+    list: &DisplayList,
+    items: std::ops::Range<usize>,
+    limits: &ResourceLimits,
+    region: (u32, u32, u32, u32),
+) -> Result<(), LumenError> {
+    let items = list.items.get(items).unwrap_or_default();
     let base_bounds = (
         region.0.min(fb.width),
         region.1.min(fb.height),
@@ -298,7 +311,7 @@ pub(crate) fn paint_display_list_region(
     let mut clip_stack: Vec<ClipRect> = Vec::new();
     let mut opacity_stack: Vec<f32> = Vec::new();
 
-    for item in &list.items {
+    for item in items {
         let (clip_min_x, clip_min_y, clip_max_x, clip_max_y) = clip_stack
             .last()
             .map_or(base_bounds, |c| (c.min_x, c.min_y, c.max_x, c.max_y));

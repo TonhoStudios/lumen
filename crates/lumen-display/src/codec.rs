@@ -11,8 +11,10 @@ use crate::types::{
 };
 
 const MAGIC: [u8; 4] = *b"LDIS";
-const FORMAT_VERSION: u16 = 2;
-const HEADER_BYTES: usize = 36;
+const FORMAT_VERSION: u16 = 3;
+const HEADER_BYTES: usize = 40;
+/// [`DisplayList::fixed_start`] of a list without one.
+const NO_FIXED_START: u32 = u32::MAX;
 const MIN_GLYPH_BYTES: usize = 38;
 
 const TAG_PUSH_CLIP: u8 = 0;
@@ -122,6 +124,16 @@ impl DisplayList {
         writer.write_color(self.background)?;
         writer.write_i32(self.page_origin.0)?;
         writer.write_i32(self.page_origin.1)?;
+        let fixed_start = match self.fixed_start {
+            Some(start) if start as usize <= self.items.len() && start != NO_FIXED_START => start,
+            Some(_) => {
+                return Err(corrupt_display(
+                    "fixed content starts past the end of the display list",
+                ))
+            }
+            None => NO_FIXED_START,
+        };
+        writer.write_u32(fixed_start)?;
         writer.write_u32(item_count)?;
         writer.write_u32(glyph_count)?;
 
@@ -204,6 +216,7 @@ impl DisplayList {
         let height = reader.read_u32()?;
         let background = reader.read_color()?;
         let page_origin = (reader.read_i32()?, reader.read_i32()?);
+        let fixed_start = reader.read_u32()?;
         let item_count = reader.read_u32()? as usize;
         let glyph_count = reader.read_u32()? as usize;
 
@@ -232,6 +245,16 @@ impl DisplayList {
                 violation.to_string(),
             ));
         }
+
+        let fixed_start = match fixed_start {
+            NO_FIXED_START => None,
+            start if start as usize <= item_count => Some(start),
+            _ => {
+                return Err(corrupt_display(
+                    "fixed content starts past the end of the display list",
+                ))
+            }
+        };
 
         if item_count > reader.remaining() {
             return Err(corrupt_display(
@@ -267,6 +290,7 @@ impl DisplayList {
             height,
             background,
             page_origin,
+            fixed_start,
             items,
             glyphs,
         })
