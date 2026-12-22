@@ -9,6 +9,8 @@ use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 
 use crate::interner::{Atom, StringInterner};
 
+mod changes;
+pub use changes::DomChanges;
 mod collect;
 mod cssom;
 mod shadow;
@@ -456,6 +458,8 @@ pub struct Document {
     sheet_rules: HashMap<NodeId, Vec<String>>,
     /// Total bytes of `sheet_rules`, bounded by `max_css_bytes`.
     sheet_rule_bytes: usize,
+    /// The nodes whose children or attributes changed, for live lists.
+    changes: DomChanges,
 }
 
 impl Document {
@@ -486,6 +490,7 @@ impl Document {
             freed_count: 0,
             sheet_rules: HashMap::new(),
             sheet_rule_bytes: 0,
+            changes: DomChanges::None,
         }
     }
 
@@ -732,6 +737,7 @@ impl Document {
         }
 
         self.detach_from_parent(child);
+        self.note_change(parent);
 
         let previous = match reference {
             Some(id) => self.nodes[id.0 as usize].prev_sibling,
@@ -767,8 +773,13 @@ impl Document {
         self.nodes.get(id.0 as usize)
     }
 
-    /// Returns a mutable reference to the node for `id`, if present.
+    /// Returns a mutable reference to the node for `id`, if present. The node is taken to
+    /// have changed.
     pub fn node_mut(&mut self, id: NodeId) -> Option<&mut Node> {
+        if id.0 as usize >= self.nodes.len() {
+            return None;
+        }
+        self.note_change(id);
         self.nodes.get_mut(id.0 as usize)
     }
 
@@ -1288,6 +1299,7 @@ impl Document {
             ));
         }
         let name_atom = intern_ascii_lowercase(&mut self.interner, raw_name, max_str)?;
+        self.note_change(id);
         let Some(Node {
             kind: NodeKind::Element(ref mut data),
             ..
@@ -1351,6 +1363,7 @@ impl Document {
             } else if raw_name.eq_ignore_ascii_case("style") {
                 data.inline_style = None;
             }
+            self.note_change(id);
         }
         Ok(removed)
     }
@@ -1658,6 +1671,7 @@ impl Document {
         };
         let prev = child_node.prev_sibling;
         let next = child_node.next_sibling;
+        self.note_change(old_parent);
 
         if let Some(prev_id) = prev {
             self.nodes[prev_id.0 as usize].next_sibling = next;

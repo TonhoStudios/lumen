@@ -14,6 +14,9 @@ impl ScriptContext {
         call_depth: usize,
         mut event_state: Option<&mut EventRuntimeState>,
     ) -> Result<(ScriptValue, Option<ScriptValue>), EvalAbort> {
+        // A saved native method (`Function.prototype.call.bind(original)`) acts natively even
+        // after the page replaced the prototype member it came from.
+        let native_only = std::mem::take(&mut self.native_receiver_call);
         // `static get method()`, or a getter defined on a function.
         let getter = match &receiver {
             ScriptValue::Function(id)
@@ -84,6 +87,12 @@ impl ScriptContext {
                         (inherited && matches!(self.functions.get(*id), Some(CallableFn::Host(_))))
                             .then(|| self.inherited_function_member(method))
                     })
+                    .or_else(|| {
+                        // `Function.prototype.toString = wrapper` reaches every function.
+                        (!native_only)
+                            .then(|| self.replaced_native_method(self.host_fns.function, method))
+                            .flatten()
+                    })
             }
             ScriptValue::Element(node_id) => self.node_script_property(doc, *node_id, method),
             ScriptValue::String(_) | ScriptValue::Number(_) => {
@@ -107,6 +116,15 @@ impl ScriptContext {
                     }
                     _ => None,
                 }),
+            // `Object.prototype.hasOwnProperty = wrapper` reaches plain objects that have no
+            // prototype of their own and no member of that name.
+            ScriptValue::Object(_) | ScriptValue::ObjectRef(_)
+                if !native_only
+                    && is_object_prototype_method(method)
+                    && self.plain_object_without_prototype(&receiver, method) =>
+            {
+                self.replaced_native_method(self.host_fns.object, method)
+            }
             _ => None,
         };
         if let Some(property) = own_method {
@@ -155,6 +173,42 @@ impl ScriptContext {
             self.flush_elements(doc, fuel, call_depth)?;
         }
         Ok(result)
+    }
+
+    /// A script function stored in place of the native member `method` of `owner.prototype`.
+    fn replaced_native_method(&self, owner: usize, method: &str) -> Option<ScriptValue> {
+        let stored = self
+            .fn_prototypes
+            .get(&owner)?
+            .iter()
+            .find(|(name, _)| name == method)
+            .map(|(_, value)| value.clone())?;
+        match stored {
+            ScriptValue::Function(id)
+                if matches!(self.functions.get(id), Some(CallableFn::Host(_))) =>
+            {
+                None
+            }
+            ScriptValue::Function(_) => Some(stored),
+            _ => None,
+        }
+    }
+
+    /// An ordinary object whose `[[Prototype]]` is `Object.prototype` and that has no own
+    /// member `method`.
+    fn plain_object_without_prototype(&self, receiver: &ScriptValue, method: &str) -> bool {
+        let Some(pairs) = self.object_properties(receiver) else {
+            return false;
+        };
+        if host_object_tag(pairs).is_some() || pairs.iter().any(|(name, _)| name == method) {
+            return false;
+        }
+        if let ScriptValue::ObjectRef(id) = receiver {
+            if self.object_prototypes.contains_key(id) {
+                return false;
+            }
+        }
+        self.object_class(receiver).is_none()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -633,5 +687,18 @@ fn mutates_receiver(name: &str) -> bool {
             | "reverse"
             | "fill"
             | "copyWithin"
+    )
+}
+
+/// The members of `Object.prototype` a page may replace.
+fn is_object_prototype_method(method: &str) -> bool {
+    matches!(
+        method,
+        "hasOwnProperty"
+            | "isPrototypeOf"
+            | "propertyIsEnumerable"
+            | "toString"
+            | "toLocaleString"
+            | "valueOf"
     )
 }

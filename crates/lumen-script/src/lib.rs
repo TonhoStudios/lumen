@@ -1338,9 +1338,13 @@ mod tests {
         let medium_log = std::fs::read_to_string(log_guard.path().join("medium.jsonl"))
             .expect("URL errors must be recorded in medium.jsonl");
         assert!(medium_log.contains("INVALID_URL"));
-        assert!(medium_log.contains("URL constructor input: relative URL without a base (in the function whose body starts at byte"));
         assert!(medium_log.contains("URL constructor base: disallowed"));
         assert!(!medium_log.contains("private-relative-path"));
+        // The probe caught its own error: a low-severity diagnostic that says where.
+        let low_log = std::fs::read_to_string(log_guard.path().join("low.jsonl")).unwrap();
+        assert!(low_log.contains("INVALID_URL_IN_TRY"));
+        assert!(low_log.contains("URL constructor input: relative URL without a base (in the function whose body starts at byte"));
+        assert!(!low_log.contains("private-relative-path"));
         assert!(medium_log.contains("URL_BYTES"));
     }
 

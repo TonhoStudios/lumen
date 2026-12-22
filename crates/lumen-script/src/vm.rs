@@ -898,6 +898,11 @@ pub struct ScriptContext {
     active_origins: Vec<CodeOrigin>,
     /// A synchronous try block with a catch handler is executing.
     inside_try_catch: bool,
+    /// The next `call_method` runs a native method value (`Function.prototype.toString.call
+    /// (f)`): methods scripts put on the built-in prototypes do not replace it.
+    native_receiver_call: bool,
+    /// The live `childNodes`, `children` and `attributes` lists scripts hold.
+    live_lists: live_lists::LiveLists,
     /// Names of the scripts run so far ("inline script #3", ...), indexed by `CodeOrigin::script`.
     script_names: Vec<String>,
     /// Name given by the host for the next script `eval_script` runs.
@@ -1041,6 +1046,7 @@ mod intl;
 mod intl_text;
 mod iteration;
 mod json;
+pub(crate) mod live_lists;
 pub(crate) mod media;
 mod message_channel;
 mod native_base;

@@ -7,6 +7,6 @@ mod tree;
 
 pub use interner::{Atom, StringInterner};
 pub use tree::{
-    Attribute, CanvasSurface, Document, ElementData, Node, NodeId, NodeKind, ScriptSource,
-    StylesheetSource, SHADOW_ROOT_TAG,
+    Attribute, CanvasSurface, Document, DomChanges, ElementData, Node, NodeId, NodeKind,
+    ScriptSource, StylesheetSource, SHADOW_ROOT_TAG,
 };

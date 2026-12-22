@@ -490,7 +490,7 @@ impl ScriptContext {
                     _ => None,
                 };
                 if let Some((object, key)) = member {
-                    return self.eval_member_call(
+                    let result = self.eval_member_call(
                         doc,
                         object,
                         key,
@@ -499,6 +499,12 @@ impl ScriptContext {
                         call_depth,
                         event_state,
                     );
+                    // DOM methods change the document: the lists a script holds follow it
+                    // before the next expression reads them.
+                    if doc.has_changes() {
+                        self.sync_live_lists(doc);
+                    }
+                    return result;
                 }
 
                 match &**callee {

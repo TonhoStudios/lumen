@@ -1701,3 +1701,87 @@ fn media_interfaces_say_no_type_is_supported() {
         .unwrap();
     assert_eq!(value, text("audio/wav,false"));
 }
+
+/// React empties an element's attributes with `for (a = el.attributes; a.length;)
+/// el.removeAttributeNode(a[0])`, which never ends on a snapshot.
+#[test]
+fn child_and_attribute_lists_are_live() {
+    let _logs = lumen_error::ScopedThreadLogDir::new_temp("live_dom_lists");
+    let limits = ResourceLimits::strict_for_tests();
+    let mut ctx = ScriptContext::new(limits);
+    let mut doc = Document::new(limits);
+    let value = ctx
+        .eval_script(
+            &mut doc,
+            r#"
+        var el = document.createElement("div");
+        el.setAttribute("a", "1"); el.setAttribute("b", "2"); el.setAttribute("c", "3");
+        var removed = 0;
+        for (var attrs = el.attributes; attrs.length && removed < 10; removed++)
+            el.removeAttributeNode(attrs[0]);
+        var list = document.createElement("ul");
+        var nodes = list.childNodes, items = list.children;
+        list.appendChild(document.createElement("li"));
+        list.appendChild(document.createTextNode("x"));
+        list.appendChild(document.createElement("li"));
+        var grown = nodes.length + "/" + items.length;
+        var emptied = 0;
+        while (nodes.length && emptied < 10) { list.removeChild(nodes[0]); emptied++; }
+        [removed, attrs.length, grown, emptied, items.length,
+         el.attributes === el.attributes, list.childNodes === nodes,
+         list.children === items].join();
+    "#,
+        )
+        .unwrap();
+    assert_eq!(value, text("3,0,3/2,3,0,true,true,true"));
+}
+
+#[test]
+fn addresses_a_page_tests_are_not_engine_errors() {
+    let logs = lumen_error::ScopedThreadLogDir::new_temp("url_parse_quiet");
+    let limits = ResourceLimits::strict_for_tests();
+    let mut ctx = ScriptContext::new(limits);
+    let mut doc = Document::new(limits);
+    let value = ctx
+        .eval_script(
+            &mut doc,
+            r#"
+        var kinds = [URL.parse("/relative"), URL.parse("/x", "https://a.test/").href];
+        try { new URL("not a url"); } catch (e) { kinds.push(e.name); }
+        kinds.join();
+    "#,
+        )
+        .unwrap();
+    assert_eq!(value, text(",https://a.test/x,TypeError"));
+    let low = std::fs::read_to_string(logs.path().join("low.jsonl")).unwrap();
+    assert_eq!(low.matches("INVALID_URL_IN_TRY").count(), 1, "{low}");
+    let medium = std::fs::read_to_string(logs.path().join("medium.jsonl")).unwrap_or_default();
+    assert!(!medium.contains("INVALID_URL"), "{medium}");
+}
+
+/// Sentry wraps `Function.prototype.toString` and calls the original through
+/// `Function.prototype.call.bind(original)`; the original must stay the native method.
+#[test]
+fn saved_native_methods_survive_their_replacement() {
+    let _logs = lumen_error::ScopedThreadLogDir::new_temp("saved_native_methods");
+    let limits = ResourceLimits::strict_for_tests();
+    let mut ctx = ScriptContext::new(limits);
+    let mut doc = Document::new(limits);
+    let value = ctx
+        .eval_script(
+            &mut doc,
+            r#"
+        var original = Function.prototype.toString;
+        var call = Function.prototype.call.bind(original);
+        Function.prototype.toString = function () { return "wrapped:" + call(this); };
+        var text = (function named() { return 1; }).toString();
+        var direct = original.call(function other() {});
+        var hasOwn = Function.prototype.call.bind(Object.prototype.hasOwnProperty);
+        Object.prototype.hasOwnProperty = function () { return "replaced"; };
+        [text.indexOf("wrapped:function named") === 0, direct.indexOf("function other") === 0,
+         hasOwn({ a: 1 }, "a"), ({ a: 1 }).hasOwnProperty("a")].join();
+    "#,
+        )
+        .unwrap();
+    assert_eq!(value, text("true,true,true,replaced"));
+}

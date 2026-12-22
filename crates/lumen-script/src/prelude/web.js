@@ -163,7 +163,8 @@
   var blobs = new Map();
   missing(URL, {
     parse(url, base) {
-      try { return base === undefined ? new URL(url) : new URL(url, base); } catch (_) { return null; }
+      if (!(base === undefined ? URL.canParse(url) : URL.canParse(url, base))) return null;
+      return base === undefined ? new URL(url) : new URL(url, base);
     },
     createObjectURL(blob) {
       var url = "blob:" + location.origin + "/" + crypto.randomUUID();

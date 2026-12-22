@@ -13,6 +13,7 @@ use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 use crate::url_api::{
     check_url_bytes_limit, parse_absolute_url, parse_location_or_fallback, resolve_url, ParsedUrl,
 };
+use crate::vm::live_lists::LiveKind;
 use crate::vm::tree_walker::WalkerMove;
 use crate::vm::{Collection, CollectionSlot, EventRuntimeState, ScriptContext, ScriptValue};
 
@@ -807,6 +808,33 @@ fn record_attr_mutation(
 }
 
 /// Name and value of every attribute of an element, in document order.
+/// `Attr`-like objects for the attributes of `node_id`, in order.
+pub(crate) fn attribute_objects(doc: &Document, node_id: NodeId) -> Vec<ScriptValue> {
+    element_attributes(doc, node_id)
+        .into_iter()
+        .map(|(name, value)| {
+            ScriptValue::Object(
+                vec![
+                    attribute_identity(node_id, &name),
+                    ("name".to_string(), ScriptValue::String(name.clone().into())),
+                    (
+                        "localName".to_string(),
+                        ScriptValue::String(name.clone().into()),
+                    ),
+                    ("nodeName".to_string(), ScriptValue::String(name.into())),
+                    (
+                        "value".to_string(),
+                        ScriptValue::String(value.clone().into()),
+                    ),
+                    ("nodeValue".to_string(), ScriptValue::String(value.into())),
+                    ("specified".to_string(), ScriptValue::Bool(true)),
+                ]
+                .into(),
+            )
+        })
+        .collect()
+}
+
 fn element_attributes(doc: &Document, node_id: NodeId) -> Vec<(String, String)> {
     match doc.node(node_id).map(|node| &node.kind) {
         Some(NodeKind::Element(el)) => el
@@ -878,35 +906,12 @@ pub(crate) fn get_element_property(
                 ctx, doc, node_id, prop,
             )))
         }
-        // A snapshot of `Attr`-like objects; it is charged to the heap if a script keeps it.
-        "attributes" if doc.tag_name(node_id).is_some() => {
-            Ok(ScriptValue::Array(JsArray::of_kind(
-                element_attributes(doc, node_id)
-                    .into_iter()
-                    .map(|(name, value)| {
-                        ScriptValue::Object(
-                            vec![
-                                attribute_identity(node_id, &name),
-                                ("name".to_string(), ScriptValue::String(name.clone().into())),
-                                (
-                                    "localName".to_string(),
-                                    ScriptValue::String(name.clone().into()),
-                                ),
-                                ("nodeName".to_string(), ScriptValue::String(name.into())),
-                                (
-                                    "value".to_string(),
-                                    ScriptValue::String(value.clone().into()),
-                                ),
-                                ("nodeValue".to_string(), ScriptValue::String(value.into())),
-                                ("specified".to_string(), ScriptValue::Bool(true)),
-                            ]
-                            .into(),
-                        )
-                    })
-                    .collect(),
-                ArrayKind::NamedNodeMap,
-            )))
-        }
+        // Live: removing attributes shrinks the list a script holds.
+        "attributes" if doc.tag_name(node_id).is_some() => Ok(ScriptValue::Array(ctx.live_list(
+            doc,
+            node_id,
+            LiveKind::Attributes,
+        ))),
         "id" => Ok(ScriptValue::String(
             doc.get_attribute(node_id, "id")
                 .unwrap_or("")
@@ -1017,17 +1022,11 @@ pub(crate) fn get_element_property(
         "parentElement" | "parentNode" => Ok(doc
             .parent_element(node_id)
             .map_or(ScriptValue::Null, ScriptValue::Element)),
-        "children" => {
-            let children = doc
-                .element_children(node_id)
-                .into_iter()
-                .map(ScriptValue::Element)
-                .collect();
-            Ok(ScriptValue::Array(JsArray::of_kind(
-                children,
-                ArrayKind::HtmlCollection,
-            )))
-        }
+        "children" => Ok(ScriptValue::Array(ctx.live_list(
+            doc,
+            node_id,
+            LiveKind::Children,
+        ))),
         "firstElementChild" => Ok(doc
             .element_children(node_id)
             .into_iter()
@@ -1096,17 +1095,11 @@ pub(crate) fn get_element_property(
                     .unwrap_or(node_id),
             ))
         }
-        "childNodes" => {
-            let children = doc
-                .children(node_id)
-                .into_iter()
-                .map(ScriptValue::Element)
-                .collect();
-            Ok(ScriptValue::Array(JsArray::of_kind(
-                children,
-                ArrayKind::NodeList,
-            )))
-        }
+        "childNodes" => Ok(ScriptValue::Array(ctx.live_list(
+            doc,
+            node_id,
+            LiveKind::ChildNodes,
+        ))),
         "firstChild" => Ok(doc
             .node(node_id)
             .and_then(|n| n.first_child)
@@ -4325,10 +4318,6 @@ pub(crate) fn is_protected_window_prop(prop: &str) -> bool {
     matches!(prop, "window" | "document" | "location" | "top")
 }
 
-fn invalid_url_error(msg: impl AsRef<str>) -> LumenError {
-    record(ErrorTier::Medium, Subsystem::Script, "INVALID_URL", msg)
-}
-
 fn check_string_bytes_limit(len: usize, max_string_bytes: usize) -> Result<(), LumenError> {
     if let Err(violation) = check_limit(LimitKind::StringBytes, len, max_string_bytes) {
         return Err(record(
@@ -4495,17 +4484,23 @@ pub(crate) fn construct_url(
     ctx: &mut ScriptContext,
     args: &[ScriptValue],
 ) -> Result<ScriptValue, LumenError> {
+    // Pages test addresses with `try { new URL(text) } catch {}`: a caught failure is
+    // theirs to handle.
+    let invalid = |ctx: &ScriptContext, message: String| {
+        ctx.guarded_record(
+            "INVALID_URL",
+            "INVALID_URL_IN_TRY",
+            format!("{message} ({})", ctx.describe_origin()),
+        )
+    };
     let Some(first) = args.first() else {
-        return Err(invalid_url_error(format!(
-            "URL constructor requires an input URL ({})",
-            ctx.describe_origin()
-        )));
+        return Err(invalid(
+            ctx,
+            "URL constructor requires an input URL".to_owned(),
+        ));
     };
     if matches!(first, ScriptValue::Undefined) {
-        return Err(invalid_url_error(format!(
-            "URL input must not be undefined ({})",
-            ctx.describe_origin()
-        )));
+        return Err(invalid(ctx, "URL input must not be undefined".to_owned()));
     }
     let raw_input = value_to_url_string(ctx, first);
     let base_str = args
@@ -4517,7 +4512,7 @@ pub(crate) fn construct_url(
         &raw_input,
         base_str.as_deref(),
         ctx.limits().max_url_bytes,
-        || ctx.describe_origin(),
+        |message| invalid(ctx, message),
     )?;
     let entries = parse_query_entries(
         &parsed.search(),

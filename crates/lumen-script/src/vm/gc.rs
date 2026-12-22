@@ -551,6 +551,9 @@ impl ScriptContext {
             node_interfaces,
             active_origins: _,
             inside_try_catch: _,
+            native_receiver_call: _,
+            // Weak: the lists are traced through the values that hold them.
+            live_lists: _,
             script_names: _,
             next_script_name: _,
             current_script: _,

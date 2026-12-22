@@ -412,6 +412,13 @@ fn regexps_know_every_unicode_script() {
             "true,true,true,true",
         ),
         ("throws(() => new RegExp('\\\\p{Script=Klingon}', 'u'))", "SyntaxError"),
+        // x.com's sentence detection, and the binary properties it relies on.
+        (
+            "[/\\p{Sentence_Terminal}$/u.test('Hi.'), /\\p{STerm}/u.test('\\u3002'), \
+              /^\\p{Terminal_Punctuation}$/u.test(';'), /\\p{Dash}/u.test('\\u2212')]",
+            "true,true,true,true",
+        ),
+        ("throws(() => new RegExp('\\\\p{Alphanumeric}', 'u'))", "SyntaxError"),
         ("throws(() => new RegExp('\\\\p{Script=arabic}', 'u'))", "SyntaxError"),
     ]);
 }

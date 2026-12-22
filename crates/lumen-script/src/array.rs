@@ -6,7 +6,7 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 
 use lumen_error::{record, ErrorTier, Subsystem};
 
@@ -243,6 +243,27 @@ impl JsArray {
     #[must_use]
     pub fn same_array(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// A handle that does not keep the array alive.
+    pub(crate) fn downgrade(&self) -> WeakArray {
+        WeakArray(Arc::downgrade(&self.0))
+    }
+
+    /// Replaces every element, keeping the array's identity and named properties.
+    pub(crate) fn replace_items(&self, items: Vec<ScriptValue>) {
+        *self.items() = items;
+    }
+}
+
+/// An array that is not kept alive by this handle.
+#[derive(Clone, Default)]
+pub(crate) struct WeakArray(Weak<ArrayCell>);
+
+impl WeakArray {
+    /// The array, while something else still holds it.
+    pub(crate) fn upgrade(&self) -> Option<JsArray> {
+        self.0.upgrade().map(JsArray)
     }
 }
 

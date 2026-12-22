@@ -954,6 +954,8 @@ impl ScriptContext {
             node_interfaces: interfaces.node_interfaces.into_iter().collect(),
             active_origins: Vec::new(),
             inside_try_catch: false,
+            native_receiver_call: false,
+            live_lists: live_lists::LiveLists::default(),
             script_names: Vec::new(),
             next_script_name: None,
             current_script: 0,

@@ -195,16 +195,18 @@ pub(crate) fn can_parse(raw: &str, base: Option<&str>, max: usize) -> bool {
     parse_arguments(raw, base, max).is_ok()
 }
 
+/// Parses the arguments of `new URL(raw, base)`; `invalid` records and makes the error of
+/// an address that does not parse, from its message.
 pub(crate) fn constructor_url(
     raw: &str,
     base: Option<&str>,
     max: usize,
-    origin: impl FnOnce() -> String,
+    invalid: impl FnOnce(String) -> LumenError,
 ) -> Result<ParsedUrl, LumenError> {
     parse_arguments(raw, base, max).map_err(|error| match error {
         ArgumentError::Limit(error) => error,
         ArgumentError::Invalid(part, reason) => {
-            invalid_url_error(&format!("URL constructor {part}: {reason} ({})", origin()))
+            invalid(format!("URL constructor {part}: {reason}"))
         }
     })
 }

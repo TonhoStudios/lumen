@@ -358,6 +358,7 @@ impl ScriptContext {
                     HostBuiltin::ThisMethod(name) | HostBuiltin::CollectionMethod(name) => {
                         let receiver = this_val.unwrap_or(ScriptValue::Undefined);
                         self.calling_native = matches!(receiver, ScriptValue::Object(_));
+                        self.native_receiver_call = true;
                         let result = self.call_method(
                             doc,
                             receiver,
@@ -455,6 +456,7 @@ impl ScriptContext {
                     }
                     HostBuiltin::FunctionMethod(name) => {
                         let recv = this_val.unwrap_or(ScriptValue::Undefined);
+                        self.native_receiver_call = true;
                         self.call_method(doc, recv, name, args, fuel, next_depth, event_state)
                             .map(|(value, _)| value)
                     }
