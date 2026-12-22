@@ -371,6 +371,10 @@ const JOB_OBJECT_LIMIT_PROCESS_MEMORY: DWORD = 0x0000_0100;
 const JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION: DWORD = 0x0000_0400;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: DWORD = 0x0000_2000;
 const JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT: DWORD = 9;
+/// Job messages that say the process in the job has ended.
+const JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO: DWORD = 4;
+const JOB_OBJECT_MSG_EXIT_PROCESS: DWORD = 7;
+const JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS: DWORD = 8;
 /// `INVALID_HANDLE_VALUE`, which asks `CreateIoCompletionPort` for a port with no file.
 const INVALID_HANDLE_VALUE: HANDLE = std::ptr::without_provenance_mut(usize::MAX);
 
@@ -460,13 +464,16 @@ pub(crate) struct MemoryJob {
     job: HANDLE,
     /// Receives the job's messages, among them the one sent when the process hits its limit.
     port: HANDLE,
+    /// Set once the job has reported that its process ended.
+    exited: std::sync::atomic::AtomicBool,
 }
 
 // SAFETY: a job object handle and a completion port handle are kernel handles that any
 // thread may use; `MemoryJob` owns both and closes them only in `drop`, which needs `&mut`.
 unsafe impl Send for MemoryJob {}
 // SAFETY: every method taking `&self` only passes the handles to thread-safe kernel calls
-// (`QueryInformationJobObject`, `GetQueuedCompletionStatus`) and never mutates the struct.
+// (`QueryInformationJobObject`, `GetQueuedCompletionStatus`); the only state it changes is
+// the atomic `exited` flag.
 unsafe impl Sync for MemoryJob {}
 
 impl MemoryJob {
@@ -488,7 +495,11 @@ impl MemoryJob {
             return Err(err);
         }
         // From here on, `drop` closes both handles on every early return.
-        let created = Self { job, port };
+        let created = Self {
+            job,
+            port,
+            exited: std::sync::atomic::AtomicBool::new(false),
+        };
         let mut association = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
             completion_key: null_mut(),
             completion_port: port,
@@ -540,26 +551,64 @@ impl MemoryJob {
     /// Whether the process has tried to commit more than its limit since the last call:
     /// reads, without waiting, the messages the job has posted.
     pub(crate) fn limit_hit(&self) -> bool {
+        self.read_messages(0)
+    }
+
+    /// For a process that has exited: waits up to `wait_ms` for the job to report the exit
+    /// and tells whether it reported the limit before. The job posts its messages in order,
+    /// so a limit that stopped the process is never missed for arriving late.
+    pub(crate) fn limit_hit_before_exit(&self, wait_ms: u32) -> bool {
+        use std::sync::atomic::Ordering;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms.into());
         let mut hit = false;
+        while !self.exited.load(Ordering::Relaxed) {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            let wait = DWORD::try_from(left.as_millis())
+                .unwrap_or(DWORD::MAX)
+                .max(1);
+            hit |= self.read_messages(wait);
+        }
+        hit | self.read_messages(0)
+    }
+
+    /// Reads the messages the job has posted, waiting up to `first_wait_ms` for the first;
+    /// returns whether one was the memory limit, and notes an exit.
+    fn read_messages(&self, first_wait_ms: DWORD) -> bool {
+        let mut hit = false;
+        let mut wait = first_wait_ms;
         loop {
             let mut message: DWORD = 0;
             let mut key: usize = 0;
             let mut overlapped: *mut c_void = null_mut();
             // SAFETY: `self.port` is the live completion port this struct owns; the three out
-            // pointers name live, writable locals, and a zero timeout returns at once.
+            // pointers name live, writable locals, and the call returns after at most `wait`
+            // milliseconds (at once when it is zero).
             let got = unsafe {
                 GetQueuedCompletionStatus(
                     self.port,
                     &raw mut message,
                     &raw mut key,
                     &raw mut overlapped,
-                    0,
+                    wait,
                 )
             };
             if got == 0 {
                 return hit;
             }
+            wait = 0;
             hit |= message == JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT;
+            if matches!(
+                message,
+                JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO
+                    | JOB_OBJECT_MSG_EXIT_PROCESS
+                    | JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS
+            ) {
+                self.exited
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 

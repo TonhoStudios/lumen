@@ -18,6 +18,9 @@ use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
+/// How long the host waits for the system to report that a child exited (Windows).
+#[cfg(target_os = "windows")]
+const EXIT_REPORT_WAIT_MS: u32 = 5_000;
 
 /// A memory limit the operating system holds one child process to.
 pub struct ChildMemoryLimit {
@@ -92,6 +95,29 @@ impl ChildMemoryLimit {
             self.reached.store(true, Ordering::Relaxed);
         }
         now
+    }
+
+    /// For a child that has exited: whether it went over its limit, waiting (on Windows) for
+    /// the system's report of the exit so that a limit reported late still counts.
+    pub fn limit_reached_at_exit(&self) -> bool {
+        if self.reached.load(Ordering::Relaxed) {
+            return true;
+        }
+        let now = self.went_over_at_exit();
+        if now {
+            self.reached.store(true, Ordering::Relaxed);
+        }
+        now
+    }
+
+    #[cfg(target_os = "windows")]
+    fn went_over_at_exit(&self) -> bool {
+        self.job.limit_hit_before_exit(EXIT_REPORT_WAIT_MS)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn went_over_at_exit(&self) -> bool {
+        self.went_over()
     }
 
     #[cfg(target_os = "windows")]

@@ -392,7 +392,12 @@ fn parse_face_at(
         let empty = vec![0; usize::from(num_glyphs) + 1];
         parse_all_glyphs(&[], &empty, num_glyphs, limits)?
     } else if cff_outlines {
-        let cff = crate::cff::CffOutlines::parse(require_table(&tables, *b"CFF ")?, num_glyphs)?;
+        let cff = match tables.get(b"CFF ") {
+            Some(table) => crate::cff::CffOutlines::parse(table, num_glyphs)?,
+            None => {
+                crate::cff::CffOutlines::parse_cff2(require_table(&tables, *b"CFF2")?, num_glyphs)?
+            }
+        };
         parse_all_cff_glyphs(cff, num_glyphs, limits)?
     } else {
         let loca_bytes = require_table(&tables, *b"loca")?;

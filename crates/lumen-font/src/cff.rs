@@ -9,6 +9,11 @@
 //! are interpreted into cubic Bézier contours, which become the quadratic contours the
 //! rasterizer draws, within a quarter of a font unit. Hints are skipped.
 //!
+//! `CFF2` tables (OpenType 1.8, the outlines of variable PostScript fonts) share the
+//! charstring interpreter. They draw the font's default instance: `blend` keeps the default
+//! values and drops the deltas of each variation region, whose count comes from the
+//! table's item variation store.
+//!
 //! Everything comes from page content, so every offset is checked, the operand stack,
 //! subroutine nesting and operator count are bounded, and outlines stay within the glyph
 //! contour and point limits.
@@ -22,6 +27,8 @@ use crate::ttf::{font_error, Contour, GlyphBounds, OutlinePoint, ParsedGlyph};
 const MAX_SUBR_DEPTH: usize = 10;
 /// The operand stack size of Type 2 charstrings.
 const MAX_STACK: usize = 48;
+/// The operand stack size of CFF2 charstrings and DICTs.
+const MAX_STACK_CFF2: usize = 513;
 /// Operators one glyph may run, subroutines included: real glyphs run a few hundred.
 const MAX_OPERATORS: usize = 20_000;
 /// How far, in font units, a quadratic piece may stray from the cubic it replaces.
@@ -39,6 +46,11 @@ pub(crate) struct CffOutlines {
     local_subrs: Box<[Index]>,
     /// For CID-keyed fonts, the Font DICT of each glyph; otherwise empty.
     fd_select: Box<[u8]>,
+    /// For `CFF2`: the variation data each Font DICT starts with (its `vsindex`).
+    fd_vsindex: Box<[u16]>,
+    /// For `CFF2`: the count of variation regions of each item variation data.
+    regions: Box<[u16]>,
+    cff2: bool,
 }
 
 /// The item boundaries of a CFF INDEX, as absolute offsets into the table.
@@ -78,15 +90,15 @@ impl CffOutlines {
         let header_size = *table
             .get(2)
             .ok_or_else(|| cff_error("truncated CFF header"))? as usize;
-        let (_names, after_names) = parse_index(table, header_size)?;
-        let (top_dicts, after_top) = parse_index(table, after_names)?;
-        let (_strings, after_strings) = parse_index(table, after_top)?;
-        let (global_subrs, _) = parse_index(table, after_strings)?;
+        let (_names, after_names) = parse_index(table, header_size, false)?;
+        let (top_dicts, after_top) = parse_index(table, after_names, false)?;
+        let (_strings, after_strings) = parse_index(table, after_top, false)?;
+        let (global_subrs, _) = parse_index(table, after_strings, false)?;
 
         let top = top_dicts
             .item(table, 0)
             .ok_or_else(|| cff_error("CFF table has no Top DICT"))?;
-        let top = parse_dict(top)?;
+        let top = parse_dict(top, false)?;
         if let Some(kind) = top.number(op2(6)) {
             if kind != 2.0 {
                 return Err(cff_error(format!("unsupported charstring type {kind}")));
@@ -95,7 +107,7 @@ impl CffOutlines {
         let charstrings_at = top
             .offset(17)
             .ok_or_else(|| cff_error("CFF Top DICT has no CharStrings"))?;
-        let (charstrings, _) = parse_index(table, charstrings_at)?;
+        let (charstrings, _) = parse_index(table, charstrings_at, false)?;
         if charstrings.len() != num_glyphs as usize {
             return Err(cff_error(format!(
                 "CFF has {} charstrings for {num_glyphs} glyphs",
@@ -111,19 +123,19 @@ impl CffOutlines {
             let fd_select_at = top
                 .offset(op2(37))
                 .ok_or_else(|| cff_error("CID-keyed CFF has no FDSelect"))?;
-            let (fd_array, _) = parse_index(table, fd_array_at)?;
+            let (fd_array, _) = parse_index(table, fd_array_at, false)?;
             let mut locals = Vec::with_capacity(fd_array.len());
             for fd in 0..fd_array.len() {
                 let dict = fd_array
                     .item(table, fd)
                     .ok_or_else(|| cff_error("FDArray item out of bounds"))?;
-                locals.push(private_subrs(table, &parse_dict(dict)?)?);
+                locals.push(private_dict(table, &parse_dict(dict, false)?, false)?.0);
             }
             let select = parse_fd_select(table, fd_select_at, num_glyphs, locals.len())?;
             (locals.into_boxed_slice(), select)
         } else {
             (
-                vec![private_subrs(table, &top)?].into_boxed_slice(),
+                vec![private_dict(table, &top, false)?.0].into_boxed_slice(),
                 Box::default(),
             )
         };
@@ -134,6 +146,78 @@ impl CffOutlines {
             global_subrs,
             local_subrs,
             fd_select,
+            fd_vsindex: Box::default(),
+            regions: Box::default(),
+            cff2: false,
+        })
+    }
+
+    /// Parses the `CFF2` table of a font with `num_glyphs` glyphs.
+    pub(crate) fn parse_cff2(table: &[u8], num_glyphs: u16) -> Result<Self, LumenError> {
+        let major = *table.first().ok_or_else(|| cff_error("empty CFF2 table"))?;
+        if major != 2 {
+            return Err(cff_error(format!("unsupported CFF2 major version {major}")));
+        }
+        let header_size = *table
+            .get(2)
+            .ok_or_else(|| cff_error("truncated CFF2 header"))? as usize;
+        let top_length = read_u16(table, 3)? as usize;
+        let top_end = header_size
+            .checked_add(top_length)
+            .ok_or_else(|| cff_error("CFF2 Top DICT overflows"))?;
+        let top = table
+            .get(header_size..top_end)
+            .ok_or_else(|| cff_error("CFF2 Top DICT out of bounds"))?;
+        let top = parse_dict(top, true)?;
+        let (global_subrs, _) = parse_index(table, top_end, true)?;
+
+        let charstrings_at = top
+            .offset(17)
+            .ok_or_else(|| cff_error("CFF2 Top DICT has no CharStrings"))?;
+        let (charstrings, _) = parse_index(table, charstrings_at, true)?;
+        if charstrings.len() != num_glyphs as usize {
+            return Err(cff_error(format!(
+                "CFF2 has {} charstrings for {num_glyphs} glyphs",
+                charstrings.len()
+            )));
+        }
+        let regions = match top.offset(24) {
+            Some(at) => variation_regions(table, at)?,
+            None => Box::default(),
+        };
+
+        let fd_array_at = top
+            .offset(op2(36))
+            .ok_or_else(|| cff_error("CFF2 has no FDArray"))?;
+        let (fd_array, _) = parse_index(table, fd_array_at, true)?;
+        let mut locals = Vec::with_capacity(fd_array.len());
+        let mut vsindexes = Vec::with_capacity(fd_array.len());
+        for fd in 0..fd_array.len() {
+            let dict = fd_array
+                .item(table, fd)
+                .ok_or_else(|| cff_error("FDArray item out of bounds"))?;
+            let (subrs, vsindex) = private_dict(table, &parse_dict(dict, true)?, true)?;
+            locals.push(subrs);
+            vsindexes.push(vsindex);
+        }
+        if locals.is_empty() {
+            return Err(cff_error("CFF2 FDArray is empty"));
+        }
+        let fd_select = match top.offset(op2(37)) {
+            Some(at) => parse_fd_select(table, at, num_glyphs, locals.len())?,
+            None if locals.len() == 1 => Box::default(),
+            None => return Err(cff_error("CFF2 with several Font DICTs has no FDSelect")),
+        };
+
+        Ok(Self {
+            data: table.into(),
+            charstrings,
+            global_subrs,
+            local_subrs: locals.into_boxed_slice(),
+            fd_select,
+            fd_vsindex: vsindexes.into_boxed_slice(),
+            regions,
+            cff2: true,
         })
     }
 
@@ -165,21 +249,26 @@ impl CffOutlines {
             local,
             limits,
             stack: Vec::with_capacity(MAX_STACK),
+            max_stack: if self.cff2 { MAX_STACK_CFF2 } else { MAX_STACK },
             stems: 0,
-            width_seen: false,
+            // CFF2 charstrings carry no advance width.
+            width_seen: self.cff2,
             operators: 0,
             outline: Outline::default(),
             done: false,
+            cff2: self.cff2,
+            regions: &self.regions,
+            vsindex: self.fd_vsindex.get(fd).copied().unwrap_or(0),
         };
         run.execute(charstring, 0)?;
         run.outline.finish(limits)
     }
 }
 
-/// The local subroutines a Private DICT points to, or none.
-fn private_subrs(table: &[u8], dict: &Dict) -> Result<Index, LumenError> {
+/// The local subroutines a Private DICT points to, or none, and its `vsindex` (`CFF2`).
+fn private_dict(table: &[u8], dict: &Dict, cff2: bool) -> Result<(Index, u16), LumenError> {
     let Some(private) = dict.operands(18) else {
-        return Ok(Index::default());
+        return Ok((Index::default(), 0));
     };
     let (Some(&size), Some(&offset)) = (private.first(), private.get(1)) else {
         return Err(cff_error("malformed Private DICT operands"));
@@ -192,16 +281,40 @@ fn private_subrs(table: &[u8], dict: &Dict) -> Result<Index, LumenError> {
     let bytes = table
         .get(offset..end)
         .ok_or_else(|| cff_error("Private DICT out of bounds"))?;
-    let private = parse_dict(bytes)?;
-    match private.offset(19) {
+    let private = parse_dict(bytes, cff2)?;
+    let vsindex = match private.number(22) {
+        Some(value) if cff2 => u16::try_from(to_offset(value)?)
+            .map_err(|_| cff_error("Private DICT vsindex out of range"))?,
+        _ => 0,
+    };
+    let subrs = match private.offset(19) {
         Some(subrs) => {
             let at = offset
                 .checked_add(subrs)
                 .ok_or_else(|| cff_error("local subroutine offset overflows"))?;
-            Ok(parse_index(table, at)?.0)
+            parse_index(table, at, cff2)?.0
         }
-        None => Ok(Index::default()),
+        None => Index::default(),
+    };
+    Ok((subrs, vsindex))
+}
+
+/// The count of regions of each item variation data in the variation store at `at`
+/// (a 16-bit length, then an OpenType `ItemVariationStore`).
+fn variation_regions(table: &[u8], at: usize) -> Result<Box<[u16]>, LumenError> {
+    let store = at
+        .checked_add(2)
+        .ok_or_else(|| cff_error("variation store offset overflows"))?;
+    let count = read_u16(table, store + 6)? as usize;
+    let mut regions = Vec::with_capacity(count);
+    for item in 0..count {
+        let offset = read_u32(table, store + 8 + item * 4)? as usize;
+        let data = store
+            .checked_add(offset)
+            .ok_or_else(|| cff_error("variation data offset overflows"))?;
+        regions.push(read_u16(table, data + 4)?);
     }
+    Ok(regions.into_boxed_slice())
 }
 
 /// The Font DICT of every glyph, from an FDSelect in format 0 or 3.
@@ -240,6 +353,29 @@ fn parse_fd_select(
             }
             select
         }
+        4 => {
+            // CFF2: 32-bit glyph ids and 16-bit Font DICT numbers.
+            let ranges = read_u32(table, at + 1)? as usize;
+            let mut select = vec![0u8; glyphs];
+            for range in 0..ranges {
+                let entry = range
+                    .checked_mul(6)
+                    .and_then(|r| r.checked_add(at + 5))
+                    .ok_or_else(|| cff_error("FDSelect overflows"))?;
+                let first = read_u32(table, entry)? as usize;
+                let fd = u8::try_from(read_u16(table, entry + 4)?)
+                    .map_err(|_| cff_error("FDSelect refers to a missing Font DICT"))?;
+                let next = read_u32(table, entry + 6)? as usize;
+                if first > next || next > glyphs {
+                    return Err(cff_error("FDSelect ranges out of order"));
+                }
+                select
+                    .get_mut(first..next)
+                    .ok_or_else(|| cff_error("FDSelect range out of bounds"))?
+                    .fill(fd);
+            }
+            select
+        }
         other => return Err(cff_error(format!("unsupported FDSelect format {other}"))),
     };
     if select.iter().any(|&fd| fd as usize >= fd_count) {
@@ -248,24 +384,34 @@ fn parse_fd_select(
     Ok(select.into_boxed_slice())
 }
 
-/// Reads the INDEX at `at`; returns it and the offset just past it.
-fn parse_index(table: &[u8], at: usize) -> Result<(Index, usize), LumenError> {
-    let count = read_u16(table, at)? as usize;
+/// Reads the INDEX at `at` (with a 32-bit count in `CFF2`); returns it and the offset just
+/// past it.
+fn parse_index(table: &[u8], at: usize, cff2: bool) -> Result<(Index, usize), LumenError> {
+    let (count, count_size) = if cff2 {
+        (read_u32(table, at)? as usize, 4)
+    } else {
+        (read_u16(table, at)? as usize, 2)
+    };
     if count == 0 {
-        return Ok((Index::default(), at + 2));
+        return Ok((Index::default(), at + count_size));
+    }
+    // Every item takes at least one offset byte: a count past the table is malformed.
+    if count >= table.len() {
+        return Err(cff_error("INDEX count out of bounds"));
     }
     let off_size = *table
-        .get(at + 2)
+        .get(at + count_size)
         .ok_or_else(|| cff_error("INDEX truncated"))? as usize;
     if !(1..=4).contains(&off_size) {
         return Err(cff_error(format!("INDEX offset size {off_size}")));
     }
-    let offsets_at = at + 3;
+    let offsets_at = at + count_size + 1;
     let offsets_len = (count + 1)
         .checked_mul(off_size)
         .ok_or_else(|| cff_error("INDEX size overflows"))?;
-    let offsets = table
-        .get(offsets_at..offsets_at + offsets_len)
+    let offsets = offsets_at
+        .checked_add(offsets_len)
+        .and_then(|end| table.get(offsets_at..end))
         .ok_or_else(|| cff_error("INDEX offsets out of bounds"))?;
     // Offsets count from the byte before the item data.
     let base = offsets_at + offsets_len - 1;
@@ -324,14 +470,17 @@ impl Dict {
     }
 }
 
-fn parse_dict(bytes: &[u8]) -> Result<Dict, LumenError> {
+fn parse_dict(bytes: &[u8], cff2: bool) -> Result<Dict, LumenError> {
+    let max_stack = if cff2 { MAX_STACK_CFF2 } else { MAX_STACK };
     let mut entries = Vec::new();
     let mut operands = Vec::new();
     let mut pos = 0usize;
     while let Some(&b0) = bytes.get(pos) {
         pos += 1;
         match b0 {
-            0..=21 => {
+            // 22 to 24 are the CFF2 operators vsindex, blend and VariationStore; the rest up
+            // to 27 are reserved operators, kept and ignored.
+            0..=27 => {
                 let op = if b0 == 12 {
                     let b1 = *bytes
                         .get(pos)
@@ -341,6 +490,16 @@ fn parse_dict(bytes: &[u8]) -> Result<Dict, LumenError> {
                 } else {
                     u16::from(b0)
                 };
+                if cff2 && op == 23 {
+                    // blend: only hint values are blended, and outlines need none of them, so
+                    // the operands just shrink to the `n` values the entry goes on with.
+                    let n = operands.pop().map_or(Ok(0), to_offset)?;
+                    if n > operands.len() {
+                        return Err(cff_error("DICT blend underflows"));
+                    }
+                    operands.truncate(n);
+                    continue;
+                }
                 entries.push((op, std::mem::take(&mut operands)));
             }
             28 => {
@@ -377,7 +536,7 @@ fn parse_dict(bytes: &[u8]) -> Result<Dict, LumenError> {
             }
             _ => return Err(cff_error(format!("reserved DICT byte {b0}"))),
         }
-        if operands.len() > MAX_STACK {
+        if operands.len() > max_stack {
             return Err(cff_error("DICT has too many operands"));
         }
     }
@@ -415,6 +574,14 @@ fn to_offset(value: f64) -> Result<usize, LumenError> {
     } else {
         Err(cff_error(format!("invalid CFF offset {value}")))
     }
+}
+
+fn read_u32(data: &[u8], at: usize) -> Result<u32, LumenError> {
+    let raw = at
+        .checked_add(4)
+        .and_then(|end| data.get(at..end))
+        .ok_or_else(|| cff_error("CFF data truncated"))?;
+    Ok(u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
 }
 
 fn read_u16(data: &[u8], at: usize) -> Result<u16, LumenError> {
@@ -603,12 +770,18 @@ struct CharstringRun<'a> {
     local: &'a Index,
     limits: &'a ResourceLimits,
     stack: Vec<f32>,
+    max_stack: usize,
     stems: usize,
     /// Whether the optional advance width before the first stack-clearing operator is past.
     width_seen: bool,
     operators: usize,
     outline: Outline,
     done: bool,
+    cff2: bool,
+    /// The count of variation regions of each item variation data (`CFF2`).
+    regions: &'a [u16],
+    /// The item variation data `blend` uses (`CFF2`).
+    vsindex: u16,
 }
 
 impl CharstringRun<'_> {
@@ -677,6 +850,14 @@ impl CharstringRun<'_> {
                             self.execute(body, depth + 1)?;
                         }
                         (11, _) => return Ok(()),
+                        (15, None) if self.cff2 => {
+                            // vsindex
+                            let index = self.pop()?;
+                            self.vsindex = u16::try_from(to_offset(f64::from(index))?)
+                                .map_err(|_| cff_error("vsindex out of range"))?;
+                            self.stack.clear();
+                        }
+                        (16, None) if self.cff2 => self.blend()?,
                         (19 | 20, _) => {
                             // hintmask / cntrmask: stems given just before count as vstems.
                             self.stem_hints();
@@ -694,8 +875,25 @@ impl CharstringRun<'_> {
         Ok(())
     }
 
+    /// `blend` at the default instance: of the `n` values and their deltas for every region,
+    /// keeps the values.
+    fn blend(&mut self) -> Result<(), LumenError> {
+        let n = to_offset(f64::from(self.pop()?))?;
+        let regions = *self
+            .regions
+            .get(usize::from(self.vsindex))
+            .ok_or_else(|| cff_error("blend refers to missing variation data"))?;
+        let total = n
+            .checked_mul(usize::from(regions) + 1)
+            .filter(|&total| total <= self.stack.len())
+            .ok_or_else(|| cff_error("blend underflows the operand stack"))?;
+        let base = self.stack.len() - total;
+        self.stack.truncate(base + n);
+        Ok(())
+    }
+
     fn push(&mut self, value: f32) -> Result<(), LumenError> {
-        if self.stack.len() >= MAX_STACK {
+        if self.stack.len() >= self.max_stack {
             return Err(cff_error("charstring operand stack overflows"));
         }
         self.stack.push(value);

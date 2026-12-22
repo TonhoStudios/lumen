@@ -100,6 +100,11 @@ fn cff_table(charstrings: &[Vec<u8>], global: &[Vec<u8>], local: &[Vec<u8>]) -> 
 
 /// An `OTTO` font mapping 'A' to glyph 1, with 1000 units per em.
 fn otto_font(cff: Vec<u8>, num_glyphs: u16) -> Vec<u8> {
+    otto_font_with(*b"CFF ", cff, num_glyphs)
+}
+
+/// [`otto_font`] with its outlines in the table `tag`.
+fn otto_font_with(tag: [u8; 4], cff: Vec<u8>, num_glyphs: u16) -> Vec<u8> {
     let mut cmap = Vec::new();
     write_u16(&mut cmap, 0);
     write_u16(&mut cmap, 1);
@@ -133,7 +138,7 @@ fn otto_font(cff: Vec<u8>, num_glyphs: u16) -> Vec<u8> {
         (*b"maxp", make_maxp(num_glyphs)),
         (*b"cmap", cmap),
         (*b"hmtx", hmtx),
-        (*b"CFF ", cff),
+        (tag, cff),
     ]);
     bytes[0..4].copy_from_slice(b"OTTO");
     bytes
@@ -437,4 +442,151 @@ fn cid_keyed_cff_fonts_use_the_subroutines_of_each_glyphs_font_dict() {
     let err = Font::from_ttf_bytes(&otto_font(broken, 2), &ResourceLimits::default())
         .expect_err("missing Font DICT");
     assert_eq!(err.code, "CFF_INVALID");
+}
+
+/// A CFF2 INDEX (32-bit count) with 4-byte offsets.
+fn index2(items: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_u32(&mut out, u32::try_from(items.len()).unwrap());
+    if items.is_empty() {
+        return out;
+    }
+    out.extend_from_slice(&index(items)[2..]);
+    out
+}
+
+/// A CFF2 table with these charstrings, one Font DICT and a variation store of one item
+/// variation data with two regions. Its Private DICT blends its `BlueValues`.
+fn cff2_table(charstrings: &[Vec<u8>]) -> Vec<u8> {
+    // Top DICT: CharStrings (17), FDArray (12 36), VariationStore (24).
+    let top_len = 19;
+    let header = [2u8, 0, 5, 0, top_len as u8];
+    let globals = index2(&[]);
+    let vstore_at = header.len() + top_len + globals.len();
+    let mut vstore = Vec::new();
+    write_u16(&mut vstore, 22); // length of what follows
+    write_u16(&mut vstore, 1); // format
+    write_u32(&mut vstore, 12); // region list (not read)
+    write_u16(&mut vstore, 1); // one item variation data
+    write_u32(&mut vstore, 12); // at 12 from the store
+    write_u16(&mut vstore, 0); // item count
+    write_u16(&mut vstore, 0); // word delta count
+    write_u16(&mut vstore, 2); // two regions
+    write_u16(&mut vstore, 0);
+    write_u16(&mut vstore, 1);
+    let chars_at = vstore_at + vstore.len();
+    let chars = index2(charstrings);
+    // Private DICT: vsindex 0 (22), then BlueValues -10 0 with deltas for two regions (6).
+    let mut private = Vec::new();
+    dict_int(&mut private, 0);
+    private.push(22);
+    for v in [-10, 0, 1, 2, 3, 4, 2] {
+        dict_int(&mut private, v);
+    }
+    private.push(23);
+    private.push(6);
+    let private_len = private.len();
+    let mut font_dict = Vec::new();
+    dict_int(&mut font_dict, i32::try_from(private_len).unwrap());
+    dict_int(&mut font_dict, 0); // patched below
+    font_dict.push(18);
+    let fd_array_at = chars_at + chars.len();
+    let fd_array_len = index2(&[font_dict.clone()]).len();
+    let private_at = fd_array_at + fd_array_len;
+    font_dict.clear();
+    dict_int(&mut font_dict, i32::try_from(private_len).unwrap());
+    dict_int(&mut font_dict, i32::try_from(private_at).unwrap());
+    font_dict.push(18);
+
+    let mut top = Vec::new();
+    dict_int(&mut top, i32::try_from(chars_at).unwrap());
+    top.push(17);
+    dict_int(&mut top, i32::try_from(fd_array_at).unwrap());
+    top.extend_from_slice(&[12, 36]);
+    dict_int(&mut top, i32::try_from(vstore_at).unwrap());
+    top.push(24);
+    assert_eq!(top.len(), top_len);
+
+    let mut out = header.to_vec();
+    out.extend(top);
+    out.extend(globals);
+    out.extend(vstore);
+    out.extend(chars);
+    out.extend(index2(&[font_dict]));
+    out.extend(private);
+    out
+}
+
+#[test]
+fn variable_fonts_with_cff2_outlines_draw_their_default_instance() {
+    let _logs = lumen_error::ScopedThreadLogDir::new_temp("cff2_draw");
+    use Cs::{Op, N};
+    // No width and no endchar; `blend` keeps 100 and drops the deltas 50 and 60.
+    let glyph = charstring(&[
+        N(0),
+        Op(15),
+        N(100),
+        N(50),
+        N(60),
+        N(1),
+        Op(16),
+        N(0),
+        Op(21),
+        N(200),
+        N(200),
+        N(-200),
+        Op(6),
+    ]);
+    let font = Font::from_ttf_bytes(
+        &otto_font_with(*b"CFF2", cff2_table(&[Vec::new(), glyph]), 2),
+        &ResourceLimits::default(),
+    )
+    .expect("CFF2 font");
+    let metrics = font.glyph_metrics(1, 100.0).expect("metrics");
+    assert_eq!(
+        (
+            metrics.bounds_xmin,
+            metrics.bounds_ymin,
+            metrics.bounds_xmax,
+            metrics.bounds_ymax
+        ),
+        (100, 0, 300, 200)
+    );
+    let glyph = font.rasterize_char('A', 100.0).expect("rasterize");
+    assert_eq!((glyph.width, glyph.height), (20, 20));
+}
+
+#[test]
+fn malformed_cff2_fonts_are_rejected() {
+    let _logs = lumen_error::ScopedThreadLogDir::new_temp("cff2_malformed");
+    use Cs::{Op, N};
+    let limits = ResourceLimits::default();
+    // A blend of one value needs three operands with two regions.
+    let short = charstring(&[N(100), N(1), Op(16), N(0), Op(21)]);
+    let err = Font::from_ttf_bytes(
+        &otto_font_with(*b"CFF2", cff2_table(&[Vec::new(), short]), 2),
+        &limits,
+    )
+    .expect_err("blend underflow");
+    assert_eq!(err.code, "CFF_INVALID");
+    // A variation data the store does not have.
+    let missing = charstring(&[N(3), Op(15), N(1), N(2), N(3), N(1), Op(16)]);
+    assert!(Font::from_ttf_bytes(
+        &otto_font_with(*b"CFF2", cff2_table(&[Vec::new(), missing]), 2),
+        &limits,
+    )
+    .is_err());
+    // An INDEX whose count runs past the table, and a truncated table.
+    let mut huge = cff2_table(&[Vec::new(), Vec::new()]);
+    let globals_at = 5 + 19;
+    huge[globals_at..globals_at + 4].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert!(Font::from_ttf_bytes(&otto_font_with(*b"CFF2", huge, 2), &limits).is_err());
+    let whole = cff2_table(&[Vec::new(), Vec::new()]);
+    for cut in [0, 3, 10, whole.len() / 2] {
+        let truncated = whole[..cut].to_vec();
+        assert!(
+            Font::from_ttf_bytes(&otto_font_with(*b"CFF2", truncated, 2), &limits).is_err(),
+            "cut at {cut}"
+        );
+    }
 }

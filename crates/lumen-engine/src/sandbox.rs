@@ -51,9 +51,6 @@ const ENV_SANDBOX_SCRIPT_HEAP_MIB: &str = "LUMEN_SANDBOX_SCRIPT_HEAP_MIB";
 
 /// How often the host checks the memory of the content process while it waits for it.
 const MEMORY_CHECK_INTERVAL: Duration = Duration::from_millis(10);
-/// How long the host waits, after a content process exits before connecting, for the report
-/// that its memory limit stopped it.
-const EXIT_REPORT_GRACE: Duration = Duration::from_millis(100);
 
 static JAIL_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1300,7 +1297,7 @@ fn recv_with_timeout(
             // A process the system stopped at its limit closes the channel as it ends.
             Err(err) => {
                 return Err(match memory {
-                    Some(memory) if memory.limit_reached() => {
+                    Some(memory) if memory.limit_reached_at_exit() => {
                         memory_limit_error(worker_pid, memory)
                     }
                     _ => err,
@@ -1376,16 +1373,9 @@ fn accept_with_timeout(
                     }
                     if let Ok(Some(status)) = child.try_wait() {
                         // The limit can stop the child between the check above and this
-                        // one, and its report can trail the exit by a moment.
-                        let grace = Instant::now() + EXIT_REPORT_GRACE;
-                        loop {
-                            if memory.limit_reached() {
-                                return Err(memory_limit_error(child.id(), memory));
-                            }
-                            if Instant::now() >= grace {
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(2));
+                        // one, and its report can trail the exit.
+                        if memory.limit_reached_at_exit() {
+                            return Err(memory_limit_error(child.id(), memory));
                         }
                         return Err(record(
                             ErrorTier::Critical,
