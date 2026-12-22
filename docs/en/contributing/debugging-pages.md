@@ -27,6 +27,19 @@ the final frame is taken. `--report-memory` prints the peak memory of the render
 | `LUMEN_SCRIPT_OVERRIDES` | Directory of replacement scripts: a script whose URL ends in a file name found there runs that file instead, for adding logging to a page's own code. |
 | `LUMEN_TRACE_ERRORS` | Prints every error object scripts create, including those a page catches and keeps to itself. Use it when a page fails silently. |
 | `LUMEN_JS_PROFILE` | File the script profiler writes to when the page's script context ends (see below). |
+| `LUMEN_TRACE_DOM` | Prints each DOM method a script calls, with a short description of its first argument. |
+
+## Local probes
+
+A few tests are ignored by default and only run when you ask for them. They read their input from
+an environment variable and print what they find:
+
+| Variable | Test | Effect |
+| --- | --- | --- |
+| `LUMEN_PARSE_PROBE` | `cargo test -p lumen-script --lib probe_parse_dir -- --ignored --nocapture` | Parses every `.js` file under the directory and prints the first syntax error of each, with the code around it. |
+| `LUMEN_EVAL_PROBE` | `cargo test -p lumen-script --lib probe_eval -- --ignored --nocapture` | Runs the given script in an empty document and prints its result and console output. |
+| `LUMEN_PROBE_URL`, `LUMEN_PROBE_JS` | `cargo test -p lumen-engine --test probe_session -- --ignored --nocapture` | Loads the page in a navigator session, then runs the optional script in it. |
+| `LUMEN_KEEP_MEMORY_PAGES` | `cargo test -p lumen-cli --test memory_budget` | Keeps the generated pages of the memory budget test instead of deleting them, so they can be rendered by hand. |
 
 ## Finding slow scripts
 

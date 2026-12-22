@@ -1,5 +1,6 @@
-//! TEMPORARY local probe (not for commit): parses every `.js` file under
-//! `LUMEN_PARSE_PROBE` and prints the first syntax error of each with context.
+//! Local probes, ignored by default (see `docs/en/contributing/debugging-pages.md`):
+//! `LUMEN_PARSE_PROBE` parses every `.js` file under a directory and prints the first syntax
+//! error of each with context; `LUMEN_EVAL_PROBE` runs a script in an empty document.
 use lumen_limits::ResourceLimits;
 
 #[test]

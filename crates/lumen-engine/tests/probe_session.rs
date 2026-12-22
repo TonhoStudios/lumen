@@ -1,4 +1,5 @@
-//! TEMPORARY local probe (not for commit).
+//! Local probe, ignored by default: loads `LUMEN_PROBE_URL` and runs `LUMEN_PROBE_JS` in it
+//! (see `docs/en/contributing/debugging-pages.md`).
 use lumen_engine::{NavigatorSession, RenderOptions};
 use lumen_limits::ResourceLimits;
 

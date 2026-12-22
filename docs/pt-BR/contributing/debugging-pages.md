@@ -27,6 +27,19 @@ como `Peak memory: N bytes` (o pico do working set no Windows, `VmHWM` no Linux)
 | `LUMEN_SCRIPT_OVERRIDES` | Diretório de scripts substitutos: um script cuja URL termina num nome de arquivo presente ali roda esse arquivo no lugar, para adicionar logs ao código da própria página. |
 | `LUMEN_TRACE_ERRORS` | Imprime todo objeto de erro que os scripts criam, inclusive os que a página captura e guarda para si. Use quando uma página falha em silêncio. |
 | `LUMEN_JS_PROFILE` | Arquivo em que o profiler de scripts escreve quando o contexto de script da página termina (veja abaixo). |
+| `LUMEN_TRACE_DOM` | Mostra cada método do DOM que um script chama, com uma descrição curta do primeiro argumento. |
+
+## Sondas locais
+
+Alguns testes ficam ignorados por padrão e só rodam quando pedidos. Eles leem a entrada de uma
+variável de ambiente e mostram o que encontram:
+
+| Variável | Teste | Efeito |
+| --- | --- | --- |
+| `LUMEN_PARSE_PROBE` | `cargo test -p lumen-script --lib probe_parse_dir -- --ignored --nocapture` | Analisa todo arquivo `.js` do diretório e mostra o primeiro erro de sintaxe de cada um, com o código ao redor. |
+| `LUMEN_EVAL_PROBE` | `cargo test -p lumen-script --lib probe_eval -- --ignored --nocapture` | Roda o script dado num documento vazio e mostra o resultado e a saída do console. |
+| `LUMEN_PROBE_URL`, `LUMEN_PROBE_JS` | `cargo test -p lumen-engine --test probe_session -- --ignored --nocapture` | Carrega a página numa sessão de navegação e depois roda nela o script opcional. |
+| `LUMEN_KEEP_MEMORY_PAGES` | `cargo test -p lumen-cli --test memory_budget` | Mantém as páginas geradas do teste de orçamento de memória em vez de apagá-las, para renderizá-las à mão. |
 
 ## Encontrando scripts lentos
 
