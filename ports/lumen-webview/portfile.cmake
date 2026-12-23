@@ -1,15 +1,15 @@
 if(VCPKG_TARGET_IS_WINDOWS)
     set(archive "windows-x64-LumenWebView-SDK.zip")
-    set(hash "22942104e7ee91505697b46b9725407dc15c9d3e3541acb8d5e84cd80904828a0df38f1bc60f0df417e6e528936987527ea64fb25055695c0468b97adaa9f2e0")
+    set(hash "f6200076b477dfae8fa2fbb7a7d81df6184ee9f292df3fb643b563a686ad598a05943319d012211b21a351090e057b5a8a678ba8fdcfae26355e80b6d2dd6ad4")
 elseif(VCPKG_TARGET_IS_LINUX)
     set(archive "linux-x64-lumen-webview-sdk.tar.gz")
-    set(hash "35a4cb605fc654c9ca640e2199503ec08bba20729537ec6389cd92522e59c71d1c3da2794b5d2e9e7863dab6b840ea0d32dc8c50f40f7907d3f4e576694f55fc")
+    set(hash "6d4fdfd5dee4269cae6cc5d8f40ce576b7d21e846d4c740fbeccd835cd103f45f767c37be215698c30ed3197f51f32c1b45a7a392bdfe3aa4aa8c1328de08a18")
 else()
     message(FATAL_ERROR "Lumen currently supports Windows and Linux")
 endif()
 vcpkg_download_distfile(pkg
-    URLS "https://github.com/TonhoStudios/lumen/releases/download/v0.16.2/${archive}"
-    FILENAME "lumen-0.16.2-${archive}"
+    URLS "https://github.com/TonhoStudios/lumen/releases/download/v0.16.3/${archive}"
+    FILENAME "lumen-0.16.3-${archive}"
     SHA512 "${hash}")
 vcpkg_extract_source_archive(src ARCHIVE "${pkg}" NO_REMOVE_ONE_LEVEL)
 file(INSTALL "${src}/sdk/c/lumen_webview.h" "${src}/sdk/cpp/lumen_webview.hpp" DESTINATION "${CURRENT_PACKAGES_DIR}/include")
