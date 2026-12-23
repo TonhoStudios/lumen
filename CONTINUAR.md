@@ -64,12 +64,12 @@ em uma página de 40 mil nós (relayout de 13 a 16 ms).
 | `window.onerror`, rejeições, cliques sintéticos, formulários POST por script | `lumen-script/src/vm/{error_events,activation}.rs`, `lumen-engine/src/session/activation.rs` |
 | AVIF e orçamento comum de memória para decodificar imagens | `lumen-av1`, `lumen-image/src/{avif,memory.rs}`, `lumen-limits/src/memory_gate.rs` |
 
-Verificação no Windows: fmt, clippy e build OK; 1405 testes passaram. Não testado no Linux.
-O `lumen-cli` tem cerca de 9,73 MB (limite do CI: 10.485.760 bytes) e é todo compilado para velocidade.
+Verificação no Windows: fmt, clippy e build OK; 1405 testes passaram. No CI, os testes também passaram no Linux.
+O `lumen-cli` tem 9.716.736 bytes no Windows e 10.625.872 no Linux (limite do CI: 20.971.520) e é todo compilado para velocidade.
 
 ## Pendências, na ordem sugerida
 
-1. **Linux:** rodar os testes e conferir o tamanho do binário no CI.
+1. **Linux:** testes e tamanho conferidos no CI; falta usar o programa em uma máquina real.
 2. **Interpretador:** o The New York Times leva perto de 50 s no lote; o custo é espalhado por passo, e ganho
    grande pede compilar a árvore para bytecode com variáveis já resolvidas.
 3. **Twitch:** o menu lateral fica vazio (`e.node` indefinido em `sideNav.sections.edges`; defeito do motor ou
