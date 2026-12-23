@@ -10,7 +10,10 @@ use lumen_limits::BudgetCounter;
 fn takes_text(doc: &Document, object: &ScriptValue, key: &str) -> bool {
     match object {
         ScriptValue::Element(node) => node_takes_text(doc, *node, key),
-        ScriptValue::Object(pairs) => matches!(host_object_tag(pairs), Some("style" | "dataset")),
+        ScriptValue::Object(pairs) => matches!(
+            host_object_tag(pairs),
+            Some("style" | "dataset" | "css_rule" | "css_rule_style")
+        ),
         _ => false,
     }
 }
@@ -88,7 +91,7 @@ fn text_arguments(receiver: &ScriptValue, method: &str) -> u32 {
             ) => 1,
             (Some("document"), "write" | "writeln" | "append" | "prepend") => ALL,
             (Some("classList" | "relList"), _) => ALL,
-            (Some("style"), "setProperty") => 0b11,
+            (Some("style" | "css_rule_style"), "setProperty") => 0b11,
             (Some("storage"), "setItem") => 0b11,
             (Some("storage"), "getItem" | "removeItem") => 1,
             _ => 0,

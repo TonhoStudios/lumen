@@ -462,7 +462,11 @@ impl ScriptContext {
                 if let Some(alias_name) = alias {
                     self.set_active_module_export(alias_name, ns_val)?;
                 } else if let ScriptValue::ObjectRef(id) = ns_val {
-                    let props = self.plain_objects.get(id).cloned().unwrap_or_default();
+                    let props = self
+                        .plain_objects
+                        .get(id)
+                        .map(|props| props.to_vec())
+                        .unwrap_or_default();
                     for (k, v) in props {
                         if k != "default" {
                             self.set_active_module_export(&k, v)?;

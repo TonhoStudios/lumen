@@ -12,11 +12,14 @@ mod custom_properties;
 mod element_styles;
 mod grid;
 mod hints;
+mod image_source;
 mod layers;
 pub mod media;
 pub mod parser;
 mod restyle;
+mod rule_edit;
 mod rule_index;
+mod rule_text;
 pub mod selectors;
 mod svg_properties;
 pub mod types;
@@ -35,12 +38,18 @@ pub use container::{
 };
 pub use custom_properties::CustomProperties;
 pub use element_styles::ElementStyles;
+pub use image_source::{image_source, image_sources, ImageSource};
 pub use media::media_query_matches;
 pub use parser::{
     is_known_property, parse_css_color, parse_inline_declarations, parse_radial_gradient,
     parse_stylesheet, parse_stylesheet_with_media,
 };
 pub use restyle::{restyle, restyle_prepared, Restyle, RestyleScope};
+pub use rule_edit::{
+    inner_rule, with_declaration, with_declarations, with_inner_rule, with_prelude,
+    without_declaration,
+};
+pub use rule_text::{split_declarations, split_rules, DeclarationText, RuleText};
 pub use selectors::{
     parse_selector, parse_selector_list, AttributeCase, AttributeMatchOp, AttributeSelector,
     Combinator, CompoundSelector, InteractionState, Nth, PseudoClass, PseudoElement, Selector,

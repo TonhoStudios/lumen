@@ -5,7 +5,20 @@ use lumen_limits::ResourceLimits;
 use crate::{ScriptContext, ScriptValue};
 
 fn run(source: &str) -> ScriptValue {
-    let limits = ResourceLimits::strict_for_tests();
+    run_within(source, ResourceLimits::strict_for_tests())
+}
+
+/// [`run`] for scripts that loop over a few hundred entries.
+fn run_long(source: &str) -> ScriptValue {
+    let limits = ResourceLimits {
+        max_script_steps: 100_000,
+        max_script_heap_bytes: 4 * 1024 * 1024,
+        ..ResourceLimits::strict_for_tests()
+    };
+    run_within(source, limits)
+}
+
+fn run_within(source: &str, limits: ResourceLimits) -> ScriptValue {
     let mut doc = Document::new(limits);
     let mut ctx = ScriptContext::new(limits);
     ctx.eval_script(&mut doc, source).unwrap()
@@ -1913,4 +1926,136 @@ fn with_calls_methods_on_its_object_and_lets_closures_keep_it() {
          [later(), o.n, typeof n, shadowed, caught].join();",
     );
     assert_eq!(value, text("21,7,undefined,local,true"));
+}
+
+#[test]
+fn classes_can_extend_the_wrappers_of_primitives() {
+    // The shape of object-scan's `Wildcard`, whose instances are also property keys.
+    let value = run("class Word extends String { \
+           constructor(value, extra) { super(value); this.extra = extra; } \
+           shout() { return this.toUpperCase() + '!'; } } \
+         class Longer extends Word {} \
+         const w = new Word('foo', 1), o = {}; o[w] = 2; \
+         [w + '', `${w}`, w.valueOf(), w.length, w[1], w.shout(), w == 'foo', w.extra, o.foo, o[w], \
+          'foo' in o, [...w].join('-'), JSON.stringify([w]), typeof w, w instanceof String, \
+          w instanceof Word, new Longer('bar').slice(1)].join();");
+    assert_eq!(
+        value,
+        text("foo,foo,foo,3,o,FOO!,true,1,2,2,true,f-o-o,[\"foo\"],object,true,true,ar")
+    );
+    let value = run("class Count extends Number { twice() { return this * 2; } } \
+         class Flag extends Boolean {} \
+         const n = new Count(21); \
+         [n.twice(), n + 1, n.toFixed(1), `${n}`, JSON.stringify({n}), new Flag(false).valueOf()].join();");
+    assert_eq!(value, text("42,22,21.0,21,{\"n\":21},false"));
+}
+
+#[test]
+fn a_string_subclass_can_convert_in_its_own_way() {
+    let value = run("class Own extends String { toString() { return 'own'; } } \
+         const s = new Own('x'); [`${s}`, s + '', s.toUpperCase()].join();");
+    assert_eq!(value, text("own,x,OWN"));
+}
+
+#[test]
+fn string_objects_give_their_characters() {
+    let value = run(
+        "const s = new String('añb'); let out = ''; for (const c of s) out += c + '.'; \
+         [out, [...s].length, Array.from(s).join('-')].join();",
+    );
+    assert_eq!(value, text("a.ñ.b.,3,a-ñ-b"));
+}
+
+#[test]
+fn string_conversion_of_other_objects_is_a_type_error() {
+    let value = run(
+        "const o = Object.create(String.prototype); let caught = []; \
+         for (const f of [() => o + '', () => `${o}`, () => String.prototype.toString.call({})]) { \
+           try { f(); } catch (e) { caught.push(e.name); } } \
+         [caught.join('|'), String.prototype.toString.call('a')].join();",
+    );
+    assert_eq!(value, text("TypeError|TypeError|TypeError,a"));
+}
+
+#[test]
+fn large_objects_keep_order_and_follow_every_change() {
+    let value = run_long(
+        "const o = {}; for (let i = 0; i < 300; i++) o['k' + i] = i; \
+         let wrong = 0; for (let i = 0; i < 300; i++) if (o['k' + i] !== i) wrong++; \
+         for (let i = 0; i < 300; i += 3) delete o['k' + i]; \
+         for (let i = 0; i < 300; i++) if (('k' + i in o) !== (i % 3 !== 0) \
+           || o.hasOwnProperty('k' + i) !== (i % 3 !== 0)) wrong++; \
+         o.k0 = 'back'; o.k1 = 'new'; Object.defineProperty(o, 'k2', {get() { return 'got'; }}); \
+         const keys = Object.keys(o), copy = {...o}; \
+         [wrong, keys.length, keys[0], keys[1], keys[keys.length - 1], o.k0, o.k1, o.k2, o.k3, \
+          copy.k299, copy.k1].join();",
+    );
+    assert_eq!(value, text("0,201,k1,k2,k0,back,new,got,,299,new"));
+}
+
+#[test]
+fn large_maps_and_sets_compare_keys_as_the_language_does() {
+    let value = run_long(
+        "const m = new Map(), s = new Set(), objs = [], arr = [1]; \
+         for (let i = 0; i < 200; i++) { const o = {i}; objs.push(o); m.set(o, i); m.set(i, 'n' + i); \
+           m.set('' + i, 's' + i); s.add(i); } \
+         m.set(NaN, 'nan'); m.set(arr, 'arr'); s.add(-0); s.add(NaN); s.add(NaN); \
+         let wrong = 0; for (let i = 0; i < 200; i++) \
+           if (m.get(objs[i]) !== i || m.get(i) !== 'n' + i || m.get('' + i) !== 's' + i) wrong++; \
+         m.delete(objs[0]); m.delete(5); s.delete(7); \
+         [wrong, m.size, m.get(-0), m.get(NaN), m.get(arr), m.has([1]), m.has({}), m.has(5), \
+          m.get('5'), m.get(objs[199]), s.size, s.has(0), s.has(7), s.has(8), [...m.keys()][0], \
+          [...s].slice(5, 9).join('|')].join();",
+    );
+    assert_eq!(
+        value,
+        text("0,600,n0,nan,arr,false,false,false,s5,199,200,true,false,true,0,5|6|8|9")
+    );
+}
+
+#[test]
+fn names_resolve_through_reused_frames_and_late_bindings() {
+    let value = run("let a = 'outer'; const seen = []; \
+         function read() { return a; } \
+         function shadow(n) { if (n) { let a = 'inner' + n; seen.push(a, read()); } return a; } \
+         for (let i = 0; i < 3; i++) shadow(i); \
+         function late(p) { const f = () => ab; { const [ab] = [p]; seen.push(ab); } \
+           var ab = p + 1; return f(); } \
+         a = 'changed'; seen.push(shadow(0), late(1), late(2)); \
+         with ({a: 'object'}) seen.push(a); seen.push(a); seen.join();");
+    assert_eq!(
+        value,
+        text("inner1,outer,inner2,outer,1,2,changed,2,3,object,changed")
+    );
+}
+
+#[test]
+fn number_operators_convert_to_integers_as_the_language_does() {
+    let value = run("let x = 5; x += 2.5; x *= 2; x |= 0; x <<= 33; x -= 1; \
+         [x, 4294967297 | 0, -1 >>> 0, 2147483648 | 0, -2147483649 | 0, 1e21 | 0, -1.9 | 0, \
+          4294967295.7 >>> 0, 9007199254740994 | 0, 1e300 ^ 1, NaN | 1, Infinity & 7, 1 << 31, \
+          -8 >> 1, -8 >>> 28, 5 % -3, 1 / (-4 % 2), 1 / (0 * -1), NaN == NaN, NaN !== NaN, \
+          0 === -0, 2 ** 10, 1 < NaN, 1 >= NaN].join();");
+    assert_eq!(
+        value,
+        text(
+            "29,1,4294967295,-2147483648,2147483647,-559939584,-1,4294967295,2,1,1,0,\
+             -2147483648,-4,15,2,-Infinity,-Infinity,false,true,true,1024,false,false"
+        )
+    );
+}
+
+#[test]
+fn only_template_objects_have_raw_strings() {
+    // CSS-in-JS libraries tell a template literal from a list of styles by `raw`.
+    let value = run("function css(...args) { const first = args[0]; \
+           if (first == null || first.raw === undefined) return [].concat(first).join(';'); \
+           return first.reduce((text, part, i) => text + args[i] + part); } \
+         const raw = strings => strings.raw.join('|') + strings.raw.length; \
+         [css(['display:flex', 'gap:4px', 'color:red']), css`margin:${1}px`, raw`a\\n${0}b`, \
+          typeof [].raw, 'raw' in [], (function() { return typeof arguments.raw; })(1)].join();");
+    assert_eq!(
+        value,
+        text("display:flex;gap:4px;color:red,margin:1px,a\\n|b2,undefined,false,undefined")
+    );
 }

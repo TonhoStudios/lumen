@@ -1,8 +1,9 @@
 //! CSS properties that only change how SVG shapes are drawn (`fill`, `stroke`, ...).
 
 /// The properties, in lowercase.
-const NAMES: [&str; 14] = [
+const NAMES: [&str; 16] = [
     "clip-rule",
+    "dominant-baseline",
     "fill",
     "fill-opacity",
     "fill-rule",
@@ -16,6 +17,7 @@ const NAMES: [&str; 14] = [
     "stroke-miterlimit",
     "stroke-opacity",
     "stroke-width",
+    "text-anchor",
 ];
 
 /// The SVG property called `name` (lowercase), if it is one.

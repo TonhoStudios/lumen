@@ -125,6 +125,7 @@ impl ScriptContext {
                 .saturating_add(estimate_value_bytes(&value))
                 .saturating_add(24),
         )?;
+        self.note_handler_property(node_id, name, &value);
         let properties = self.node_properties.entry(node_id).or_default();
         if let Some((_, slot)) = properties.iter_mut().find(|(key, _)| key == name) {
             *slot = value;

@@ -96,6 +96,7 @@ impl ScriptContext {
                             self.interface_native_method(class, prop)
                         })
                         .or_else(|| self.media_property(doc, *node_id, prop))
+                        .or_else(|| self.unset_handler(doc, *node_id, prop))
                         .unwrap_or(ScriptValue::Undefined);
                     if matches!(resolved, ScriptValue::Undefined) {
                         self.note_unsupported_element_member(doc, *node_id, prop);
@@ -130,7 +131,6 @@ impl ScriptContext {
             }
             ScriptValue::Array(items) => match prop {
                 "length" => Ok(ScriptValue::Number(items.len() as f64)),
-                "raw" => Ok(ScriptValue::Array(items.clone())),
                 "@@iterator" => Ok(self
                     .native_array_method("values")
                     .unwrap_or(ScriptValue::Undefined)),
@@ -178,11 +178,11 @@ impl ScriptContext {
                 {
                     return Ok(src_scope.get(src_name).unwrap_or(ScriptValue::Undefined));
                 }
-                if let Some((_, value)) = self.plain_objects.get(*id).and_then(|pairs| {
-                    pairs
-                        .iter()
-                        .find(|(name, _)| crate::text_eq::same_key(name, prop))
-                }) {
+                if let Some((_, value)) = self
+                    .plain_objects
+                    .get(*id)
+                    .and_then(|pairs| pairs.find_entry(prop))
+                {
                     return Ok(value.clone());
                 }
                 if let Some(value) = self
@@ -451,6 +451,27 @@ impl ScriptContext {
         depth: usize,
         event: Option<&mut EventRuntimeState>,
     ) -> Result<ScriptValue, EvalAbort> {
+        if let ScriptValue::Element(node) = obj {
+            let measures = match key {
+                ReceiverKey::Named(name) => crate::dom_api::is_geometry_property(name),
+                ReceiverKey::Indexed(ScriptValue::String(name)) => {
+                    crate::dom_api::is_geometry_property(name)
+                }
+                ReceiverKey::Indexed(_) => false,
+            };
+            if measures {
+                self.settle_layout(doc, *node);
+            }
+            match key {
+                ReceiverKey::Named(name) => {
+                    self.prepare_handler_read(doc, *node, name, fuel, depth);
+                }
+                ReceiverKey::Indexed(ScriptValue::String(name)) => {
+                    self.prepare_handler_read(doc, *node, name, fuel, depth);
+                }
+                ReceiverKey::Indexed(_) => {}
+            }
+        }
         if self.proxy_id(obj).is_some() {
             {
                 let computed;

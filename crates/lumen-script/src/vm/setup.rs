@@ -265,7 +265,7 @@ impl ScriptContext {
         .into_iter()
         .map(|name| (name, reg_host(HostBuiltin::ArrayMethod(name))))
         .collect();
-        let this_methods: HashMap<&'static str, usize> = THIS_METHODS
+        let this_methods: NameTable = THIS_METHODS
             .iter()
             .map(|&name| (name, reg_host(HostBuiltin::ThisMethod(name))))
             .collect();
@@ -280,7 +280,7 @@ impl ScriptContext {
             .into_iter()
             .map(|name| (name, reg_host(HostBuiltin::CollectionMethod(name))))
             .collect();
-        let mut class_method_ids: HashMap<&'static str, usize> = HashMap::new();
+        let mut class_method_ids: NameTable = NameTable::default();
         let class_methods: Vec<(&'static str, &'static str, usize)> = HOST_CLASS_METHODS
             .iter()
             .flat_map(|(class, names)| names.iter().map(move |name| (*class, *name)))
@@ -653,7 +653,7 @@ impl ScriptContext {
         );
         globals.insert("fetch".into(), ScriptValue::Function(host_fns.fetch));
         let error = reg_host(HostBuiltin::Error);
-        let mut error_constructors = HashMap::from([("Error", error)]);
+        let mut error_constructors = NameTable::from_iter([("Error", error)]);
         for name in errors::ERROR_NAMES {
             error_constructors.insert(name, reg_host(HostBuiltin::NamedError(name)));
         }
@@ -825,7 +825,7 @@ impl ScriptContext {
             .chain(iterator_classes)
             .chain(namespaces)
             .collect();
-        let mut host_class_methods: HashMap<usize, HashMap<&'static str, usize>> = HashMap::new();
+        let mut host_class_methods: HashMap<usize, NameTable> = HashMap::new();
         if let Some(&next) = this_methods.get("next") {
             for (_, id) in iterator_classes {
                 host_class_methods
@@ -854,8 +854,8 @@ impl ScriptContext {
             computed_styles: crate::computed_style::ComputedStyles::default(),
             node_methods,
             dom_methods,
-            dom_getters: HashMap::new(),
-            dom_setters: HashMap::new(),
+            dom_getters: NameTable::default(),
+            dom_setters: NameTable::default(),
             object_methods,
             number_methods,
             date_statics,
@@ -879,6 +879,9 @@ impl ScriptContext {
             microtasks: VecDeque::new(),
             fetch_resources: HashMap::new(),
             fetch_resolver: HostFetchHook(None),
+            page_layout: None,
+            parallel_loads: None,
+            early_responses: Vec::new(),
             interactive_fetch: None,
             pending_fetches: Vec::new(),
             origin: "local://document".to_owned(),
@@ -927,6 +930,7 @@ impl ScriptContext {
             next_symbol_id: 1,
             plain_objects: Vec::new(),
             node_properties: HashMap::new(),
+            inline_handlers: HashMap::new(),
             document_fragments: HashSet::new(),
             closed_shadow_roots: HashSet::new(),
             node_prototypes: HashMap::new(),
@@ -981,6 +985,7 @@ impl ScriptContext {
             inside_try_catch: false,
             native_receiver_call: false,
             live_lists: live_lists::LiveLists::default(),
+            rule_lists: Default::default(),
             script_names: Vec::new(),
             next_script_name: None,
             current_script: 0,

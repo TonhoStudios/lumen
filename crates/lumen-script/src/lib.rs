@@ -28,12 +28,15 @@ mod ident;
 mod ident_chars;
 pub mod identity;
 mod js_string;
+mod key_index;
 mod lexer;
 #[cfg(test)]
 mod modern_syntax_tests;
 mod numconv;
 mod object;
 mod object_pairs;
+#[cfg(test)]
+mod parallel_load_tests;
 #[cfg(test)]
 mod parse_probe;
 mod parser;
@@ -59,11 +62,13 @@ use lumen_limits::ResourceLimits;
 pub use array::JsArray;
 pub use bigint::BigInt;
 pub use binary::{Binary, BinaryKind, ElementKind};
+pub use dom_api::cssom::REDIRECTED_SHEET_MARK;
 pub use js_string::JsStr;
 pub use object_pairs::ObjectPairs;
 pub use vm::{
-    CookieReadFn, CookieWriteFn, FetchResolver, GcStats, ImageOutcome, ScriptContext, ScriptEvent,
-    ScriptEventKind, ScriptFetchKind, ScriptFetchRequest, ScriptFetchResponse, ScriptValue,
+    CookieReadFn, CookieWriteFn, FetchResolver, GcStats, ImageOutcome, PageLayout, ScriptContext,
+    ScriptEvent, ScriptEventKind, ScriptFetchKind, ScriptFetchRequest, ScriptFetchResponse,
+    ScriptValue,
 };
 
 /// Collects and executes all inline `<script>` elements in `doc` in document order under `limits`.

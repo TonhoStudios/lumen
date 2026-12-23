@@ -77,7 +77,7 @@ pub(super) struct BinaryClasses {
     base: usize,
     is_view: usize,
     constructors: HashMap<BinaryKind, usize>,
-    methods: HashMap<&'static str, usize>,
+    methods: NameTable,
 }
 
 impl BinaryClasses {
@@ -88,7 +88,7 @@ impl BinaryClasses {
             .chain([BinaryKind::Buffer, BinaryKind::DataView])
             .map(|kind| (kind, reg_host(HostBuiltin::Binary(kind))))
             .collect();
-        let mut methods = HashMap::new();
+        let mut methods = NameTable::default();
         for &name in BUFFER_METHODS
             .iter()
             .chain(VIEW_METHODS)

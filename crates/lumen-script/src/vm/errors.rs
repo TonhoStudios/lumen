@@ -20,7 +20,7 @@ pub(super) fn catchable_error_name(err: &LumenError) -> Option<&'static str> {
         "SCRIPT_SYNTAX_ERROR" | "JSON_SYNTAX_ERROR" | "DOM_SELECTOR_SYNTAX" => "SyntaxError",
         "INVALID_URL" => "TypeError",
         "SCRIPT_DOM_ERROR" | "DOM_ERROR" | "INVALID_COOKIE" => "Error",
-        "HISTORY_ORIGIN_DENIED" => "SecurityError",
+        "HISTORY_ORIGIN_DENIED" | "CSSOM_ORIGIN_DENIED" => "SecurityError",
         "DOM_CYCLE" => "HierarchyRequestError",
         "DOM_REFERENCE_NOT_CHILD" => "NotFoundError",
         "SCRIPT_RANGE_ERROR" | "SCRIPT_CALL_DEPTH" | "SCRIPT_REGEX_LIMIT" => "RangeError",

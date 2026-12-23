@@ -1,7 +1,7 @@
 //! Instances of classes that extend a built-in constructor (`class Cache extends Map`).
 //!
 //! The instance is a script object like any other; what the built-in keeps (the entries of a
-//! map, the elements of an array, the state of a promise) is held in a built-in object stored
+//! map, the elements of an array, the state of a promise, the text of a string) is held in a built-in object stored
 //! with it, its *base*. Reads the class does not answer go to the base, and native methods
 //! called on the instance run on the base.
 
@@ -28,6 +28,8 @@ pub(super) fn holds_contents(builtin: HostBuiltin) -> bool {
             | HostBuiltin::Headers
             | HostBuiltin::FormData
             | HostBuiltin::XmlHttpRequest
+            | HostBuiltin::Number
+            | HostBuiltin::GlobalFn("String" | "Number" | "Boolean")
     )
 }
 
@@ -42,6 +44,8 @@ pub(super) fn reads_contents(builtin: HostBuiltin) -> bool {
             | HostBuiltin::DateGetter(_)
             | HostBuiltin::Xhr(_)
             | HostBuiltin::MakeIterator
+            // The other string methods convert `this` first, which a class can override.
+            | HostBuiltin::StringMethod("toString" | "valueOf")
     )
 }
 

@@ -11,9 +11,29 @@ impl ScriptContext {
     ) -> Option<&'a [(String, ScriptValue)]> {
         match value {
             ScriptValue::Object(pairs) => Some(pairs),
-            ScriptValue::ObjectRef(id) => self.plain_objects.get(*id).map(Vec::as_slice),
+            ScriptValue::ObjectRef(id) => self
+                .plain_objects
+                .get(*id)
+                .map(|properties| properties.as_slice()),
             _ => None,
         }
+    }
+
+    /// The stored property `key` of an object value: like searching
+    /// [`object_properties`](Self::object_properties), without scanning large objects.
+    pub(crate) fn stored_property<'a>(
+        &'a self,
+        value: &'a ScriptValue,
+        key: &str,
+    ) -> Option<&'a ScriptValue> {
+        match value {
+            ScriptValue::Object(pairs) => pairs
+                .iter()
+                .find(|(name, _)| crate::text_eq::same_key(name, key)),
+            ScriptValue::ObjectRef(id) => self.plain_objects.get(*id)?.find_entry(key),
+            _ => None,
+        }
+        .map(|(_, value)| value)
     }
 
     pub(crate) fn alloc_plain_object(
@@ -38,7 +58,7 @@ impl ScriptContext {
     ) -> Result<ScriptValue, LumenError> {
         self.alloc_heap(24)?;
         let id = self.plain_objects.len();
-        self.plain_objects.push(properties);
+        self.plain_objects.push(properties.into());
         Ok(ScriptValue::ObjectRef(id))
     }
 
@@ -55,10 +75,10 @@ impl ScriptContext {
         )?;
         let mut replaced = None;
         if let Some(properties) = self.plain_objects.get_mut(id) {
-            if let Some((_, current)) = properties.iter_mut().find(|(name, _)| name == key) {
+            if let Some((_, current)) = properties.entry_mut(key) {
                 replaced = Some(std::mem::replace(current, value));
             } else {
-                properties.push((key.to_owned(), value));
+                properties.push_entry((key.to_owned(), value));
             }
         }
         if let Some(old) = replaced {

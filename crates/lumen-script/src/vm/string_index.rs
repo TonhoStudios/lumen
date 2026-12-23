@@ -32,9 +32,9 @@ fn hash_string_sample(bytes: &[u8]) -> u64 {
         len.saturating_sub(32)..len,
     ];
     for r in ranges {
-        for &b in &bytes[r] {
-            h ^= u64::from(b);
-            h = h.wrapping_mul(0x100000001b3);
+        // Every range is a whole number of words: only strings past the cache minimum are hashed.
+        for word in bytes[r].as_chunks::<8>().0 {
+            h = (h.rotate_left(5) ^ u64::from_le_bytes(*word)).wrapping_mul(0x517c_c1b7_2722_0a95);
         }
     }
     h

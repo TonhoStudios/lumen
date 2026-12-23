@@ -50,8 +50,17 @@ impl DomChanges {
 impl Document {
     /// Notes that the children or the attributes of `node` changed.
     pub(super) fn note_change(&mut self, node: NodeId) {
+        self.revision += 1;
         self.changes.note(node);
         self.style_changes.note(node);
+        self.layout_changes.note(node);
+    }
+
+    /// A number that grows whenever the tree, its texts or its sheets change, so what was read
+    /// from the document can be kept while it stays the same.
+    #[must_use]
+    pub const fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// Whether any node changed since the changes were last taken.
@@ -75,6 +84,12 @@ impl Document {
     /// Kept apart from [`Self::take_changes`], so live lists and styles each see every change.
     pub fn take_style_changes(&mut self) -> DomChanges {
         std::mem::take(&mut self.style_changes)
+    }
+
+    /// The nodes that changed since the page was last laid out for a script, which starts a new
+    /// record. Frames take their own ([`Self::take_style_changes`]).
+    pub fn take_layout_changes(&mut self) -> DomChanges {
+        std::mem::take(&mut self.layout_changes)
     }
 }
 

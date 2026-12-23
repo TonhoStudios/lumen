@@ -20,27 +20,26 @@ pub(super) fn settled_images(
     images: &HashMap<String, LayoutImage>,
     state: &ImageState,
     told: &HashMap<NodeId, String>,
+    media: &MediaContext,
 ) -> Vec<(NodeId, String, ImageOutcome)> {
     let mut settled = Vec::new();
     for index in 0..doc.node_count() {
         let id = NodeId(u32::try_from(index).unwrap_or(u32::MAX));
-        if !doc
-            .tag_name(id)
-            .is_some_and(|tag| tag.eq_ignore_ascii_case("img"))
-            || !doc.is_connected(id)
-        {
+        if !doc.is_connected(id) {
             continue;
         }
-        let Some(src) = doc.get_attribute(id, "src").map(str::trim) else {
+        let Some(source) = lumen_css::image_source(doc, id, media) else {
             continue;
         };
-        if src.is_empty() || told.get(&id).is_some_and(|last| last == src) {
+        let src = source.url.as_str();
+        if told.get(&id).is_some_and(|last| last == src) {
             continue;
         }
         let outcome = if let Some(image) = images.get(src) {
+            let (width, height) = source.natural_size(image.width, image.height);
             ImageOutcome::Loaded {
-                width: image.width,
-                height: image.height,
+                width: width.round() as u32,
+                height: height.round() as u32,
             }
         } else if state.was_attempted(src) {
             ImageOutcome::Failed
@@ -75,7 +74,13 @@ impl NavigatorSession {
             return false;
         }
         let settled = match self.current_doc.as_ref() {
-            Some(doc) => settled_images(doc, &self.images, &self.image_state, &self.told_images),
+            Some(doc) => settled_images(
+                doc,
+                &self.images,
+                &self.image_state,
+                &self.told_images,
+                &MediaContext::new(self.options.width, self.options.height),
+            ),
             None => return false,
         };
         if settled.is_empty() {

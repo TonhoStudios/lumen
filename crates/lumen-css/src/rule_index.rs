@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use crate::ancestor_filter::{selector_ancestor_keys, AncestorFilter, KeyBits};
-use crate::selectors::{DomView, Selector, SelectorTarget};
+use crate::selectors::{DomView, PseudoElement, Selector, SelectorTarget};
 use crate::types::{Rule, Stylesheet};
 
 /// One selector of a rule, with the keys its element's ancestors must have.
@@ -69,17 +69,20 @@ impl RuleIndex {
         Self::of(sheet, |_, selector| selector.pseudo_element.is_none())
     }
 
-    /// Indexes the rules of `sheet` for `::before` and `::after`.
+    /// Indexes the rules of `sheet` for pseudo-elements.
     pub(crate) fn for_pseudo_elements(sheet: &Stylesheet) -> Self {
         Self::of(sheet, |_, selector| selector.pseudo_element.is_some())
     }
 
     /// Indexes the rules of `sheet` that can give a `::before` or `::after` a box: those
     /// that set its `content` to something other than `none` or `normal`. A pseudo-element
-    /// no such rule matches has no content, so its style need not be computed.
+    /// no such rule matches has no content, so its style need not be computed. The rules of
+    /// `::placeholder`, whose text the page gives as an attribute, are all here.
     pub(crate) fn for_generated_content(sheet: &Stylesheet) -> Self {
-        Self::of(sheet, |rule, selector| {
-            selector.pseudo_element.is_some() && rule_may_generate_content(rule)
+        Self::of(sheet, |rule, selector| match selector.pseudo_element {
+            Some(PseudoElement::Placeholder) => true,
+            Some(_) => rule_may_generate_content(rule),
+            None => false,
         })
     }
 

@@ -13,6 +13,7 @@ pub use view_loader::ViewLoader;
 use web_fonts::build_font_registry;
 mod parallel;
 pub mod sandbox;
+mod script_layout;
 mod script_thread;
 mod session;
 mod text_edit;
@@ -34,9 +35,7 @@ use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_font::{Font, FontRegistry};
 use lumen_html::parse_html;
 use lumen_ipc::{os_ipc_pair, ContentToHost, HostToContent, IpcChannel, OsIpcChannel, OsIpcPair};
-use lumen_layout::{
-    layout_with_state, LayoutImage, LayoutInteractionState, LayoutTree, ViewportScroll,
-};
+use lumen_layout::{LayoutImage, LayoutInteractionState, LayoutTree, ViewportScroll};
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 use lumen_net::{CookieJar, HttpCache, ParsedUrl, UrlScheme};
 use lumen_raster_cpu::{encode_png, CpuRasterizer};
@@ -294,16 +293,32 @@ struct FramePipelineData {
     layout_reused: bool,
 }
 
-/// Records each laid-out box's `border_rect` onto `doc` so DOM geometry queries
-/// (`getBoundingClientRect()`) observe live laid-out coordinates.
-pub(crate) fn populate_document_layout_rects(doc: &mut Document, layout_tree: &LayoutTree) {
+/// Records the border box of each laid-out element onto `doc`, as it was at `revision`, so DOM
+/// geometry queries (`getBoundingClientRect()`) observe live laid-out coordinates.
+pub(crate) fn record_layout_rects(
+    doc: &mut Document,
+    boxes: &[(NodeId, lumen_display::Rect)],
+    revision: u64,
+) {
     doc.clear_layout_rects();
-    for lbox in &layout_tree.boxes {
-        if let Some(node_id) = lbox.node_id {
-            let r = lbox.geometry.border_rect;
-            doc.set_layout_rect(node_id, r.x, r.y, r.width, r.height);
-        }
+    for (node, r) in boxes {
+        doc.set_layout_rect(*node, r.x, r.y, r.width, r.height);
     }
+    doc.set_laid_out_revision(revision);
+}
+
+/// [`record_layout_rects`] for the boxes of a whole layout.
+pub(crate) fn populate_document_layout_rects(
+    doc: &mut Document,
+    layout_tree: &LayoutTree,
+    revision: u64,
+) {
+    let boxes: Vec<_> = layout_tree
+        .boxes
+        .iter()
+        .filter_map(|item| Some((item.node_id?, item.geometry.border_rect)))
+        .collect();
+    record_layout_rects(doc, &boxes, revision);
 }
 
 /// Apply media attributes before parsing. Scoped sheets come first so the outer
@@ -445,77 +460,6 @@ pub(crate) fn compute_document_styles(
     Ok((styles, stylesheets))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn precompute_layout_rects_if_needed(
-    doc: &mut Document,
-    external_stylesheets: &HashMap<String, String>,
-    images: &HashMap<String, LayoutImage>,
-    scroll: ViewportScroll,
-    css_state: &CssInteractionState,
-    layout_state: &LayoutInteractionState,
-    vp_width: u32,
-    vp_height: u32,
-    limits: &ResourceLimits,
-) -> Result<(), LumenError> {
-    let scripts = doc.collect_script_texts();
-    if !scripts.iter().any(|s| s.contains("getBoundingClientRect")) {
-        return Ok(());
-    }
-
-    let mut ignored_warnings = Vec::new();
-    let (styles, stylesheets) = compute_document_styles(
-        doc,
-        external_stylesheets,
-        css_state,
-        vp_width,
-        vp_height,
-        limits,
-        &mut ignored_warnings,
-    )?;
-    let font = cached_builtin_font();
-    let fonts = FontRegistry::new(font.clone());
-    let (mut styles, _) = container_queries::settle_document_styles(
-        doc,
-        &stylesheets,
-        css_state,
-        styles,
-        &container_queries::LayoutInputs {
-            fonts: &fonts,
-            images,
-            layout_state,
-            viewport: (vp_width, vp_height),
-            scroll,
-            prepared: None,
-        },
-        limits,
-    )?;
-    if !stylesheets.iter().all(|s| s.keyframes.is_empty())
-        && styles.iter().any(|s| !s.animations.is_empty())
-    {
-        let keyframes_by_name = collect_keyframes_by_name(&stylesheets);
-        apply_initial_keyframes_in_place(
-            doc,
-            &mut styles,
-            &keyframes_by_name,
-            limits,
-            &mut ignored_warnings,
-        );
-    }
-    let (pre_layout, _dl) = layout_with_state(
-        doc,
-        &styles,
-        font,
-        images,
-        vp_width,
-        vp_height,
-        scroll,
-        layout_state,
-        limits,
-    )?;
-    populate_document_layout_rects(doc, &pre_layout);
-    Ok(())
-}
-
 pub(crate) fn location_href_for_url(base_url: Option<&ParsedUrl>) -> &str {
     match base_url {
         Some(url) if matches!(url.scheme(), UrlScheme::Http | UrlScheme::Https) => url.as_str(),
@@ -637,6 +581,7 @@ pub(crate) fn apply_initial_keyframes_in_place(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_document_scripts_with_context(
     doc: &mut Document,
@@ -663,6 +608,7 @@ pub(crate) fn execute_document_scripts_with_context(
         None,
         None,
         Default::default(),
+        None,
         limits,
     )
 }
@@ -681,9 +627,13 @@ pub(crate) fn execute_document_scripts_with_context_and_net(
     cookie_jar: Option<Arc<Mutex<CookieJar>>>,
     http_cache: Option<Arc<Mutex<HttpCache>>>,
     referrer_policy: lumen_net::referrer::ReferrerPolicy,
+    script_layout: Option<script_layout::ScriptLayout>,
     limits: &ResourceLimits,
 ) -> (ScriptContext, Vec<LumenError>) {
     let mut ctx = ScriptContext::new(*limits);
+    if let Some(layout) = script_layout {
+        ctx.set_page_layout(Arc::new(Mutex::new(layout)));
+    }
     if may_have_scripts {
         ctx.set_external_stylesheets(external_stylesheets);
     }
@@ -703,6 +653,9 @@ pub(crate) fn execute_document_scripts_with_context_and_net(
             Arc::clone(&jar),
             cache,
         )));
+        ctx.enable_parallel_loads(|| {
+            sandbox::enforce_network_reachable("scripts and style sheets of a page")
+        });
         if net_loader::has_http_scheme(location_href) {
             let (reader, writer) =
                 net_loader::build_cookie_bridge(location_href.to_string(), *limits, jar);
@@ -1105,24 +1058,17 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
                 .as_bytes()
                 .windows(7)
                 .any(|w| w.eq_ignore_ascii_case(b"<script"));
-            if may_have_scripts {
-                let t0 = Instant::now();
-                precompute_layout_rects_if_needed(
-                    &mut html_out.document,
-                    external_stylesheets,
-                    images.get(),
+            let script_layout = may_have_scripts.then(|| {
+                script_layout::ScriptLayout::new(script_layout::ScriptLayoutInputs {
+                    fonts: script_layout::PageFonts::Files(web_fonts.clone()),
+                    images: images.get().clone(),
+                    css_state: css_state.clone(),
+                    layout_state: layout_state.clone(),
+                    viewport: (vp_width, vp_height),
                     scroll,
-                    css_state,
-                    layout_state,
-                    vp_width,
-                    vp_height,
-                    &options.limits,
-                )?;
-                trace!(
-                    "precompute_layout_rects: {:.1} ms",
-                    t0.elapsed().as_secs_f64() * 1000.0
-                );
-            }
+                    limits: options.limits,
+                })
+            });
 
             let effective_href = location_href.unwrap_or("local://document/");
             let referrer_policy = images.referrer_policy(&html_out.document);
@@ -1140,6 +1086,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
                 cookie_jar.clone(),
                 http_cache,
                 referrer_policy,
+                script_layout,
                 &options.limits,
             );
             trace!(
@@ -1238,7 +1185,12 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
                 None,
             )?;
             if may_have_scripts || local_storage.is_some() {
-                populate_document_layout_rects(&mut html_out.document, &frame.layout_tree);
+                let revision = html_out.document.revision();
+                populate_document_layout_rects(
+                    &mut html_out.document,
+                    &frame.layout_tree,
+                    revision,
+                );
                 script_ctx.set_container_sizes(css_state.containers.clone());
             }
 

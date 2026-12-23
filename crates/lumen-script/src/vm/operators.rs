@@ -46,8 +46,7 @@ impl ScriptContext {
                     || has_member()
             }
             ScriptValue::Object(_) | ScriptValue::ObjectRef(_) => {
-                self.object_properties(obj)
-                    .is_some_and(|entries| entries.iter().any(|(k, _)| k == key))
+                self.stored_property(obj, key).is_some()
                     || self.inherited_key_exists(obj, key)
                     || has_member()
             }
@@ -122,8 +121,7 @@ impl ScriptContext {
                 let key = left.to_js_string();
                 let found = match &right {
                     ScriptValue::Object(_) | ScriptValue::ObjectRef(_) => {
-                        self.object_properties(&right)
-                            .is_some_and(|entries| entries.iter().any(|(k, _)| k == &key))
+                        self.stored_property(&right, &key).is_some()
                             || self.inherited_key_exists(&right, &key)
                     }
                     ScriptValue::Array(items) => array_has_key(&items.items(), &key),
@@ -291,7 +289,50 @@ fn compare_le(left: &ScriptValue, right: &ScriptValue) -> bool {
     }
 }
 
-pub(super) fn same_value_zero(left: &ScriptValue, right: &ScriptValue) -> bool {
+/// A binary operator between two numbers, which needs no conversion; `None` for the operators
+/// that are not about numbers.
+#[inline]
+pub(super) fn number_binary(op: BinaryOp, left: f64, right: f64) -> Option<ScriptValue> {
+    let int = |value: f64| f64_to_i32(value);
+    let shift = |value: f64| f64_to_i32(value) as u32 & 0x1f;
+    let number = match op {
+        BinaryOp::Add => left + right,
+        BinaryOp::Sub => left - right,
+        BinaryOp::Mul => left * right,
+        BinaryOp::Div => left / right,
+        BinaryOp::Mod => left % right,
+        BinaryOp::BitAnd => f64::from(int(left) & int(right)),
+        BinaryOp::BitOr => f64::from(int(left) | int(right)),
+        BinaryOp::BitXor => f64::from(int(left) ^ int(right)),
+        BinaryOp::Shl => f64::from(int(left).wrapping_shl(shift(right))),
+        BinaryOp::Shr => f64::from(int(left).wrapping_shr(shift(right))),
+        BinaryOp::UShr => f64::from((int(left) as u32).wrapping_shr(shift(right))),
+        BinaryOp::Lt => return Some(ScriptValue::Bool(left < right)),
+        BinaryOp::Le => return Some(ScriptValue::Bool(left <= right)),
+        BinaryOp::Gt => return Some(ScriptValue::Bool(left > right)),
+        BinaryOp::Ge => return Some(ScriptValue::Bool(left >= right)),
+        BinaryOp::StrictEq | BinaryOp::Eq => return Some(ScriptValue::Bool(left == right)),
+        BinaryOp::StrictNe | BinaryOp::Ne => return Some(ScriptValue::Bool(left != right)),
+        BinaryOp::Pow | BinaryOp::In | BinaryOp::Instanceof => return None,
+    };
+    Some(ScriptValue::Number(number))
+}
+
+/// `ToInt32` of a number.
+#[inline]
+fn f64_to_i32(value: f64) -> i32 {
+    let truncated = value as i32;
+    if f64::from(truncated) == value {
+        return truncated;
+    }
+    // Wrapping the integer part keeps its low 32 bits, which is what the conversion asks for.
+    if value.abs() < 9_007_199_254_740_992.0 {
+        return value as i64 as i32;
+    }
+    js_to_i32(&ScriptValue::Number(value))
+}
+
+pub(crate) fn same_value_zero(left: &ScriptValue, right: &ScriptValue) -> bool {
     if let (ScriptValue::Number(a), ScriptValue::Number(b)) = (left, right) {
         if a.is_nan() && b.is_nan() {
             return true;

@@ -13,7 +13,8 @@ fn draw_with(css: &str, attributes: &str, content: &str) -> Drawing {
         .into_iter()
         .find(|node| doc.tag_name(*node) == Some("svg"))
         .unwrap();
-    let (pixels, exceeded) = rasterize(&doc, &styles, svg, (20, 20), &limits);
+    let fonts = FontRegistry::new(lumen_font::Font::builtin_test_font());
+    let (pixels, exceeded) = rasterize(&doc, &styles, svg, (20, 20), Some(&fonts), &limits);
     assert!(exceeded.is_none());
     Drawing(pixels)
 }
@@ -53,6 +54,29 @@ fn style_rules_win_over_attributes_and_are_inherited() {
         "<rect width=5 height=5 fill=blue />",
     );
     assert_eq!(drawing.at(2, 2), RED);
+}
+
+#[test]
+fn attributes_use_custom_properties() {
+    let css = "svg { --ink: red } .blue { --ink: blue } .rule { fill: blue }";
+    let drawing = draw_with(
+        css,
+        "fill=blue",
+        "<rect width=5 height=5 fill='var(--ink)' />\
+         <g class=blue fill='var(--ink)'><rect x=10 width=5 height=5 /></g>\
+         <rect y=10 width=5 height=5 fill='var(--none, red)' />\
+         <rect x=10 y=10 width=5 height=5 fill='var(--ink)' class=rule />\
+         <rect x=15 y=15 width=5 height=5 fill='var(--none)' />",
+    );
+    assert_eq!(drawing.at(2, 2), RED);
+    assert_eq!(
+        drawing.at(12, 2),
+        BLUE,
+        "children inherit what it resolves to"
+    );
+    assert_eq!(drawing.at(2, 12), RED, "the fallback is used");
+    assert_eq!(drawing.at(12, 12), BLUE, "style rules win");
+    assert_eq!(drawing.at(17, 17), BLUE, "an unknown variable inherits");
 }
 
 #[test]
@@ -199,9 +223,126 @@ fn drawings_over_the_segment_limit_stop() {
         .into_iter()
         .find(|node| doc.tag_name(*node) == Some("svg"))
         .unwrap();
-    let (pixels, exceeded) = rasterize(&doc, &[], svg, (20, 20), &limits);
+    let (pixels, exceeded) = rasterize(&doc, &[], svg, (20, 20), None, &limits);
     assert_eq!(exceeded.unwrap().kind, LimitKind::SvgPathSegments);
     let drawing = Drawing(pixels);
     assert_eq!(drawing.at(3, 3), RED);
     assert_eq!(drawing.at(12, 12), CLEAR);
+}
+
+#[test]
+fn masks_show_by_brightness_and_alpha() {
+    let drawing = draw(
+        "<mask id=m maskUnits=userSpaceOnUse x=0 y=0 width=20 height=15>\
+         <rect width=10 height=20 fill=white /><rect x=10 width=5 height=20 fill=black />\
+         <rect x=15 width=5 height=20 fill=white opacity=.5 /></mask>\
+         <g mask='url(#m)'><rect width=20 height=20 fill=red /></g>",
+    );
+    assert_eq!(drawing.at(2, 2), RED);
+    assert_eq!(drawing.at(12, 2), CLEAR, "black hides");
+    assert!((120..=135).contains(&drawing.at(17, 2)[3]));
+    assert_eq!(drawing.at(2, 17), CLEAR, "outside of the mask's rectangle");
+
+    let drawing = draw(
+        "<mask id=m style='mask-type: alpha'><rect width=10 height=20 /></mask>\
+         <rect width=20 height=20 fill=red mask='url(#m)' />",
+    );
+    assert_eq!(drawing.at(2, 2), RED);
+    assert_eq!(drawing.at(12, 2), CLEAR);
+}
+
+#[test]
+fn masks_may_be_measured_by_the_box_of_the_shape() {
+    let drawing = draw(
+        "<mask id=m maskContentUnits=objectBoundingBox>\
+         <rect width=.5 height=1 fill=white /></mask>\
+         <rect x=10 width=10 height=10 fill=red mask='url(#m)' />",
+    );
+    assert_eq!(drawing.at(12, 2), RED);
+    assert_eq!(drawing.at(17, 2), CLEAR);
+}
+
+#[test]
+fn masks_that_are_missing_or_mask_themselves_end() {
+    let shape = "<rect width=20 height=20 fill=red mask='url(#m)' />";
+    assert_eq!(draw(shape).at(2, 2), RED, "no such mask");
+    let own = "<mask id=m><rect width=20 height=20 fill=white mask='url(#m)' /></mask>";
+    assert_eq!(draw(&format!("{own}{shape}")).at(2, 2), RED);
+    let empty = format!("<mask id=m></mask>{shape}");
+    assert_eq!(
+        draw(&empty).at(2, 2),
+        CLEAR,
+        "an empty mask hides everything"
+    );
+}
+
+/// The columns and the rows of the pixels a drawing fills, from the first to the last.
+fn extent(drawing: &Drawing) -> Option<((usize, usize), (usize, usize))> {
+    let drawn = |x: usize, y: usize| drawing.at(x, y)[3] > 127;
+    let xs: Vec<usize> = (0..20).filter(|x| (0..20).any(|y| drawn(*x, y))).collect();
+    let ys: Vec<usize> = (0..20).filter(|y| (0..20).any(|x| drawn(x, *y))).collect();
+    Some(((*xs.first()?, *xs.last()?), (*ys.first()?, *ys.last()?)))
+}
+
+#[test]
+fn text_stands_on_its_position() {
+    let at = |attributes: &str| {
+        extent(&draw(&format!(
+            "<text x=10 y=15 font-size=10 fill=red {attributes}>H</text>"
+        )))
+        .unwrap()
+    };
+    let (start, rows) = at("");
+    assert!(start.0 >= 10 && rows.1 == 14, "{start:?} {rows:?}");
+    let (end, _) = at("text-anchor=end");
+    assert!(end.1 < 10, "{end:?}");
+    let (middle, _) = at("text-anchor=middle");
+    assert!(middle.0 < 10 && middle.1 >= 10, "{middle:?}");
+    let (_, lower) = at("dominant-baseline=central");
+    assert!(lower.1 > rows.1);
+    let (_, moved) = at("dy=-.5em");
+    assert_eq!(moved.1, rows.1 - 5);
+    let (_, shifted) = at("transform='translate(0 2)'");
+    assert_eq!(shifted.1, rows.1 + 2);
+}
+
+#[test]
+fn spans_go_on_after_the_text_before_them() {
+    let drawing = draw(
+        "<text y=10 font-size=8 fill=red>\n I<tspan fill=blue> I</tspan><tspan x=0 y=20>I</tspan></text>",
+    );
+    // Thin strokes cover their pixels in part, which fades the color and does not change it.
+    let has = |color: [u8; 4], rows: std::ops::Range<usize>| {
+        rows.clone().any(|y| {
+            (0..20).any(|x| {
+                let [r, g, b, a] = drawing.at(x, y);
+                a > 0 && [r, g, b] == color[..3]
+            })
+        })
+    };
+    assert!(has(RED, 0..10) && has(BLUE, 0..10));
+    assert!(has(RED, 12..20) && !has(BLUE, 12..20));
+}
+
+#[test]
+fn text_can_be_cut_out_with_a_mask() {
+    let drawing = draw(
+        "<mask id=m><rect width=20 height=20 fill=white />\
+         <text x=2 y=18 font-size=20>H</text></mask>\
+         <rect width=20 height=20 fill=red mask='url(#m)' />",
+    );
+    assert_eq!(drawing.at(0, 0), RED);
+    assert!((0..20).any(|x| drawing.at(x, 10) == CLEAR));
+}
+
+#[test]
+fn fills_follow_the_color_scheme() {
+    let css = "rect { fill: light-dark(red, blue) } .dark { color-scheme: dark }";
+    let drawing = draw_with(
+        css,
+        "",
+        "<rect width=5 height=5 /><rect x=10 width=5 height=5 class=dark />",
+    );
+    assert_eq!(drawing.at(2, 2), RED);
+    assert_eq!(drawing.at(12, 2), BLUE);
 }

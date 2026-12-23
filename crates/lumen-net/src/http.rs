@@ -4,7 +4,7 @@
 //! decoding.
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -901,16 +901,13 @@ fn connect_tcp_bounded(
         )
     })?;
 
-    let addrs: Vec<SocketAddr> = (url.socket_host(), port)
-        .to_socket_addrs()
-        .map_err(|err| {
-            net_error(
-                ErrorTier::Medium,
-                "NET_DNS_FAILED",
-                format!("DNS resolution failed for '{}': {err}", url.host()),
-            )
-        })?
-        .collect();
+    let addrs = crate::dns::lookup(url.socket_host(), port).map_err(|err| {
+        net_error(
+            ErrorTier::Medium,
+            "NET_DNS_FAILED",
+            format!("DNS resolution failed for '{}': {err}", url.host()),
+        )
+    })?;
 
     if addrs.is_empty() {
         return Err(net_error(
@@ -951,6 +948,7 @@ fn connect_tcp_bounded(
     }
 
     check_cancelled(cancel)?;
+    crate::dns::forget(url.socket_host(), port);
     if saw_timeout {
         return Err(net_error(
             ErrorTier::Medium,

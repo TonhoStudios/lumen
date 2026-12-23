@@ -9,10 +9,34 @@ impl ScriptContext {
         expr: &Expr,
         fuel: &mut BudgetCounter,
         call_depth: usize,
-        mut event_state: Option<&mut EventRuntimeState>,
+        event_state: Option<&mut EventRuntimeState>,
     ) -> Result<ScriptValue, EvalAbort> {
         self.step_fuel(fuel)?;
+        // Half of what runs is a literal or a variable where it was last time. Those return
+        // from here, without the large stack frame every other expression needs.
+        match expr {
+            Expr::Null => return Ok(ScriptValue::Null),
+            Expr::Bool(value) => return Ok(ScriptValue::Bool(*value)),
+            Expr::Number(value) => return Ok(ScriptValue::Number(*value)),
+            Expr::Ident(name) => match self.innermost_binding(name) {
+                // An object may stand for an accessor.
+                None | Some(ScriptValue::Object(_)) => {}
+                Some(value) => return Ok(value),
+            },
+            _ => {}
+        }
+        self.eval_node(doc, expr, fuel, call_depth, event_state)
+    }
 
+    /// Evaluates any expression, already counted against `fuel`.
+    fn eval_node(
+        &mut self,
+        doc: &mut Document,
+        expr: &Expr,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
         match expr {
             Expr::Undefined => Ok(ScriptValue::Undefined),
             Expr::Null => Ok(ScriptValue::Null),
@@ -726,6 +750,11 @@ impl ScriptContext {
                 let lv = self.eval_expr(doc, left, fuel, call_depth, event_state.as_deref_mut())?;
                 let rv =
                     self.eval_expr(doc, right, fuel, call_depth, event_state.as_deref_mut())?;
+                if let (ScriptValue::Number(left), ScriptValue::Number(right)) = (&lv, &rv) {
+                    if let Some(result) = operators::number_binary(*op, *left, *right) {
+                        return Ok(result);
+                    }
+                }
                 if *op == BinaryOp::In {
                     let key = self
                         .property_key(doc, lv, fuel, call_depth, event_state.as_deref_mut())?

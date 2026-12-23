@@ -48,6 +48,12 @@ impl ScriptContext {
         None
     }
 
+    /// The value of `ident` if the innermost environment holds it where it was last found.
+    #[inline]
+    pub(super) fn innermost_binding(&self, ident: &crate::ident::Ident) -> Option<ScriptValue> {
+        self.scopes.last()?.get_at(ident.slot_hint()?, ident.name())
+    }
+
     /// Where `ident` refers to, `with` statements included: like
     /// [`lookup_ident`](Self::lookup_ident), except that the object of a `with` environment
     /// on the way answers for the names it has, as [`NameRef::WithObject`].
@@ -97,11 +103,12 @@ impl ScriptContext {
         value: ScriptValue,
     ) -> Result<(), LumenError> {
         let name: &str = ident.name();
-        let (Some(slot), Some(top)) = (ident.slot_hint(), self.scopes.last().cloned()) else {
+        let (Some(slot), Some(top)) = (ident.slot_hint(), self.scopes.len().checked_sub(1)) else {
             return self.assign_existing_or_global(name, value);
         };
         let charged = estimate_value_bytes(&value);
         self.alloc_heap(charged)?;
+        let top = &self.scopes[top];
         match top.assign_at(slot, name, value) {
             Ok(old) => {
                 top.charge(charged, &self.heap_released);
@@ -160,6 +167,9 @@ impl ScriptContext {
         let charged = estimate_value_bytes(&value);
         self.alloc_heap(charged)?;
         for index in (0..self.scopes.len()).rev() {
+            if self.scopes[index].lacks(name) {
+                continue;
+            }
             let scope = self.scopes[index].clone();
             match scope.assign(name, value) {
                 Ok(old) => {

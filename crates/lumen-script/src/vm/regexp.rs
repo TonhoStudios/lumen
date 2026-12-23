@@ -210,7 +210,10 @@ impl ScriptContext {
 
     fn set_regexp_last_index(&mut self, regexp: &mut ScriptValue, index: usize) {
         let pairs = match regexp {
-            ScriptValue::ObjectRef(id) => self.plain_objects.get_mut(*id),
+            ScriptValue::ObjectRef(id) => self
+                .plain_objects
+                .get_mut(*id)
+                .map(|properties| &mut **properties),
             ScriptValue::Object(pairs) => Some(&mut **pairs),
             _ => None,
         };
@@ -475,7 +478,7 @@ impl ScriptContext {
             let compiled = self.regexp_pairs(&source, &flags);
             if let ScriptValue::ObjectRef(id) = &regexp {
                 if let Some(slot) = self.plain_objects.get_mut(*id) {
-                    *slot = compiled;
+                    *slot = compiled.into();
                 }
             }
             return Ok((regexp, None));

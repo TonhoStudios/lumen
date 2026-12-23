@@ -44,7 +44,7 @@ impl ScriptContext {
             let property = self
                 .plain_objects
                 .get(id)
-                .and_then(|pairs| pairs.iter().find(|(name, _)| name == method));
+                .and_then(|pairs| pairs.find_entry(method));
             if let Some((_, ScriptValue::Function(fn_id))) = property {
                 let result = self.call_user_fn_with_this(
                     doc,
@@ -456,7 +456,11 @@ impl ScriptContext {
                 if let (Some(map_id), Some(ScriptValue::Function(fn_id))) =
                     (host_usize_field(&pairs, "__lumen_map_id"), args.first())
                 {
-                    let entries = self.maps.get(map_id).cloned().unwrap_or_default();
+                    let entries = self
+                        .maps
+                        .get(map_id)
+                        .map(|m| m.to_vec())
+                        .unwrap_or_default();
                     let receiver_obj = ScriptValue::Object(pairs);
                     for (k, v) in entries {
                         self.step_fuel(fuel)?;
@@ -476,7 +480,11 @@ impl ScriptContext {
                 if let (Some(set_id), Some(ScriptValue::Function(fn_id))) =
                     (host_usize_field(&pairs, "__lumen_set_id"), args.first())
                 {
-                    let values = self.sets.get(set_id).cloned().unwrap_or_default();
+                    let values = self
+                        .sets
+                        .get(set_id)
+                        .map(|s| s.to_vec())
+                        .unwrap_or_default();
                     let receiver_obj = ScriptValue::Object(pairs);
                     for v in values {
                         self.step_fuel(fuel)?;

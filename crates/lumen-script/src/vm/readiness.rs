@@ -93,6 +93,7 @@ impl ScriptContext {
             && self.readiness.listeners.is_empty()
             && self.readiness.change_handler.is_none()
             && !matches!(self.global_var("onload"), Some(ScriptValue::Function(_)))
+            && !self.body_handles_load(doc)
         {
             self.readiness.started = true;
             self.readiness.complete = true;
@@ -128,7 +129,7 @@ impl ScriptContext {
                 .map(|(_, _, id)| (*id, false))
                 .collect();
             if name == "load" {
-                if let Some(ScriptValue::Function(id)) = self.global_var("onload") {
+                if let Some(id) = self.window_handler(doc, "load", &mut fuel, 0) {
                     handlers.push((id, true));
                 }
             } else if name == "readystatechange" {

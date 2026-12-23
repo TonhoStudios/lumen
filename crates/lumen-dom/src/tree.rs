@@ -454,13 +454,19 @@ pub struct Document {
     freed: Vec<bool>,
     /// How many entries of `freed` are `true`.
     freed_count: usize,
-    /// Rules inserted through the CSSOM into each `<style>` element's sheet.
-    sheet_rules: HashMap<NodeId, Vec<String>>,
+    /// The rules of the sheets that scripts changed through the CSSOM.
+    sheet_rules: HashMap<NodeId, cssom::SheetRules>,
     /// Total bytes of `sheet_rules`, bounded by `max_css_bytes`.
     sheet_rule_bytes: usize,
     /// The nodes whose children or attributes changed, for live lists.
     changes: DomChanges,
     style_changes: DomChanges,
+    layout_changes: DomChanges,
+    /// The revision the recorded layout rectangles were computed for.
+    laid_out_revision: Option<u64>,
+    /// Grows with every change of the tree, its texts and its sheets.
+    revision: u64,
+    rule_edits: u64,
 }
 
 impl Document {
@@ -493,6 +499,10 @@ impl Document {
             sheet_rule_bytes: 0,
             changes: DomChanges::None,
             style_changes: DomChanges::None,
+            layout_changes: DomChanges::None,
+            laid_out_revision: None,
+            revision: 0,
+            rule_edits: 0,
         }
     }
 
@@ -842,6 +852,19 @@ impl Document {
     /// Clears cached laid-out bounding rectangles before recording a fresh layout pass.
     pub fn clear_layout_rects(&mut self) {
         self.layout_rects.clear();
+        self.laid_out_revision = None;
+    }
+
+    /// Notes that the recorded rectangles are all those of the document as it was at
+    /// `revision`: an element without one makes no box.
+    pub fn set_laid_out_revision(&mut self, revision: u64) {
+        self.laid_out_revision = Some(revision);
+    }
+
+    /// Whether nothing changed since the layout whose rectangles are recorded.
+    #[must_use]
+    pub fn is_layout_current(&self) -> bool {
+        self.laid_out_revision == Some(self.revision)
     }
 
     /// Records the laid-out `(x, y, width, height)` bounding rectangle for `node_id`.
@@ -868,11 +891,15 @@ impl Document {
     }
 
     /// Returns the laid-out rectangle for `node_id`, or estimates `(left, top, width, height)`
-    /// from inline style / HTML `width`/`height` attributes when layout has not run yet.
+    /// from inline style / HTML `width`/`height` attributes when layout has not run yet. In an
+    /// up to date layout an element without a rectangle makes no box, so it has no size.
     #[must_use]
     pub fn layout_rect_or_estimate(&self, node_id: NodeId) -> (f32, f32, f32, f32) {
         if let Some(rect) = self.layout_rects.get(&node_id).copied() {
             return rect;
+        }
+        if self.is_layout_current() {
+            return (0.0, 0.0, 0.0, 0.0);
         }
         let Some(NodeKind::Element(ref data)) = self.node(node_id).map(|n| &n.kind) else {
             return (0.0, 0.0, 0.0, 0.0);
@@ -1031,7 +1058,10 @@ impl Document {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    sources.push(StylesheetSource::ExternalHref(href.to_string()));
+                    sources.push(match self.changed_sheet_css(id) {
+                        Some(css) => StylesheetSource::Inline(css),
+                        None => StylesheetSource::ExternalHref(href.to_string()),
+                    });
                 }
             }
         }
@@ -1222,6 +1252,7 @@ impl Document {
         };
         match node.kind {
             NodeKind::Text(_) | NodeKind::Comment(_) => {
+                self.revision += 1;
                 if let Some(Node {
                     kind: NodeKind::Text(ref mut buf) | NodeKind::Comment(ref mut buf),
                     ..

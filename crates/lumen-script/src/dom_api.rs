@@ -18,7 +18,7 @@ use crate::vm::tree_walker::WalkerMove;
 use crate::vm::{Collection, CollectionSlot, EventRuntimeState, ScriptContext, ScriptValue};
 
 mod adjacent;
-mod cssom;
+pub(crate) mod cssom;
 mod shadow;
 
 pub(crate) const TAG_KEY: &str = "__lumen_kind";
@@ -649,7 +649,7 @@ pub(crate) fn make_event_object(
 pub(crate) fn host_object_tag(pairs: &[(String, ScriptValue)]) -> Option<&str> {
     pairs
         .iter()
-        .find(|(k, _)| k == TAG_KEY)
+        .find(|(k, _)| crate::text_eq::same_key(k, TAG_KEY))
         .and_then(|(_, v)| match v {
             ScriptValue::String(s) => Some(s.as_str()),
             _ => None,
@@ -861,6 +861,21 @@ fn camel_to_kebab(prop: &str) -> String {
     out
 }
 
+/// Whether `prop` of an element is read from the layout of the page.
+pub(crate) fn is_geometry_property(prop: &str) -> bool {
+    matches!(
+        prop,
+        "clientWidth"
+            | "clientHeight"
+            | "offsetWidth"
+            | "offsetHeight"
+            | "offsetLeft"
+            | "offsetTop"
+            | "scrollWidth"
+            | "scrollHeight"
+    )
+}
+
 /// The integer box metrics of an element (`clientWidth`, `offsetTop`, ...), from its laid-out
 /// rectangle. Lumen does not track borders or scroll offsets, so the client box equals the
 /// border box and `clientTop`/`clientLeft` are 0. As in browsers, the client size of the root
@@ -897,6 +912,16 @@ pub(crate) fn get_element_property(
         }
     }
     match prop {
+        // The address, as written, of the image an `<img>` shows.
+        "__lumen_image_source" => {
+            let (width, height) = ctx.viewport_size();
+            let media = lumen_css::MediaContext::new(width, height);
+            Ok(ScriptValue::String(
+                lumen_css::image_source(doc, node_id, &media)
+                    .map_or_else(String::new, |source| source.url)
+                    .into(),
+            ))
+        }
         "isConnected" => Ok(ScriptValue::Bool(doc.is_connected(node_id))),
         "clientWidth" | "clientHeight" | "clientTop" | "clientLeft" | "offsetWidth"
         | "offsetHeight" | "offsetLeft" | "offsetTop" | "scrollWidth" | "scrollHeight"
@@ -1015,6 +1040,9 @@ pub(crate) fn get_element_property(
         )),
         "checked" => Ok(ScriptValue::Bool(
             doc.get_attribute(node_id, "checked").is_some(),
+        )),
+        "open" if has_open_state(doc, node_id) => Ok(ScriptValue::Bool(
+            doc.get_attribute(node_id, "open").is_some(),
         )),
         "disabled" => Ok(ScriptValue::Bool(
             doc.get_attribute(node_id, "disabled").is_some(),
@@ -1350,6 +1378,15 @@ pub(crate) fn set_element_property(
             ctx.mark_dom_mutated();
             record_attr_mutation(ctx, doc, node_id, "checked")?;
         }
+        "open" if has_open_state(doc, node_id) => {
+            if val.is_truthy() {
+                doc.set_attribute(node_id, "open", "")?;
+            } else {
+                let _ = doc.remove_attribute(node_id, "open")?;
+            }
+            ctx.mark_dom_mutated();
+            record_attr_mutation(ctx, doc, node_id, "open")?;
+        }
         "disabled" => {
             if val.is_truthy() {
                 doc.set_attribute(node_id, "disabled", "")?;
@@ -1528,6 +1565,7 @@ pub(crate) fn call_element_method(
                 let name = args[0].to_js_string();
                 let value = args[1].to_js_string();
                 doc.set_attribute(node_id, &name, &value)?;
+                ctx.note_handler_attribute(node_id, &name);
                 ctx.mark_dom_mutated();
                 record_attr_mutation(ctx, doc, node_id, &name)?;
             }
@@ -1536,6 +1574,7 @@ pub(crate) fn call_element_method(
         "removeAttribute" => {
             if let Some(name) = args.first().map(ScriptValue::to_js_string) {
                 if doc.remove_attribute(node_id, &name)? {
+                    ctx.note_handler_attribute(node_id, &name);
                     ctx.mark_dom_mutated();
                     record_attr_mutation(ctx, doc, node_id, &name)?;
                 }
@@ -1926,6 +1965,7 @@ pub(crate) fn call_element_method(
             Ok(ScriptValue::Null)
         }
         "getBoundingClientRect" => {
+            ctx.settle_layout(doc, node_id);
             let (x, y, w, h) = doc.layout_rect_or_estimate(node_id);
             let x = f64::from(x);
             let y = f64::from(y);
@@ -2071,7 +2111,9 @@ pub(crate) fn get_host_object_property(
             )),
         },
         "math" => Ok(ctx.math_method(prop)),
-        "css_sheet" => Ok(cssom::sheet_property(doc, pairs, prop)),
+        "css_sheet" => cssom::sheet_property(ctx, doc, pairs, prop),
+        "css_rule" => Ok(cssom::rule_property(ctx, doc, pairs, prop)),
+        "css_rule_style" => Ok(cssom::style_property(ctx, doc, pairs, prop)),
         "console" => Ok(ctx.console_method(prop)),
         "reflect" => Ok(ctx.reflect_method(prop)),
         "json" => Ok(match prop {
@@ -2157,7 +2199,7 @@ pub(crate) fn get_host_object_property(
                 ctx.ready_state().to_string().into(),
             ))),
             "visibilityState" => Ok(Some(ScriptValue::String("visible".into()))),
-            "styleSheets" => Ok(Some(cssom::document_style_sheets(doc))),
+            "styleSheets" => Ok(Some(cssom::document_style_sheets(ctx, doc))),
             "hidden" => Ok(Some(ScriptValue::Bool(false))),
             "compatMode" => Ok(Some(ScriptValue::String("CSS1Compat".into()))),
             "characterSet" | "charset" => Ok(Some(ScriptValue::String("UTF-8".into()))),
@@ -2617,6 +2659,11 @@ pub(crate) fn set_host_object_property(
             record_attr_mutation(ctx, doc, node_id, &attr_name)?;
             Ok(true)
         }
+        "css_rule" => cssom::set_rule_property(ctx, doc, pairs, prop, &val),
+        "css_rule_style" => {
+            cssom::set_style_property(ctx, doc, pairs, prop, &val)?;
+            Ok(true)
+        }
         "storage" => Ok(true),
         "canvas2d" => {
             let Some(node_id) = host_node_id(pairs) else {
@@ -2667,7 +2714,8 @@ pub(crate) fn call_host_object_method(
         return Ok(None);
     };
     match tag {
-        "css_sheet" => cssom::call_sheet_method(doc, pairs, method, &args),
+        "css_sheet" => cssom::call_sheet_method(ctx, doc, pairs, method, &args),
+        "css_rule_style" => cssom::call_style_method(ctx, doc, pairs, method, &args),
         "location" => match method {
             "toString" => Ok(Some(ScriptValue::String(
                 ctx.location_href().to_string().into(),
@@ -4653,6 +4701,12 @@ fn set_url_href(ctx: &mut ScriptContext, url_id: usize, raw: &str) -> Result<(),
     ctx.update_url_parsed(url_id, next);
     ctx.replace_search_params_entries(sp_id, entries);
     Ok(())
+}
+
+/// Whether the `open` property of `node` reflects its attribute.
+fn has_open_state(doc: &Document, node: NodeId) -> bool {
+    doc.tag_name(node)
+        .is_some_and(|tag| matches!(tag, "details" | "dialog"))
 }
 
 fn set_location_hash(ctx: &mut ScriptContext, raw: &str) -> Result<(), LumenError> {

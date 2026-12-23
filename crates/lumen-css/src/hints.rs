@@ -1,5 +1,5 @@
 //! Presentational hints: legacy HTML attributes that set style (`bgcolor`, `<font color>`,
-//! `width` on table cells and the like).
+//! `width` on table cells and the like), and SVG presentation attributes that use `var()`.
 //!
 //! The HTML standard maps these attributes to CSS declarations of the author origin with zero
 //! specificity, placed before every author rule, so any stylesheet or `style` attribute
@@ -9,9 +9,14 @@
 use lumen_error::LumenError;
 use lumen_limits::ResourceLimits;
 
+use crate::cascade::contains_var_call;
 use crate::parser::parse_inline_declarations;
 use crate::selectors::DomView;
+use crate::svg_properties::svg_property;
 use crate::types::Declaration;
+
+/// Longest SVG presentation attribute with `var()` that is read, in bytes.
+const MAX_SVG_HINT_BYTES: usize = 1_024;
 
 /// Returns the declarations that the presentational attributes of element `id` imply, in the
 /// order they should enter the cascade. Elements without such attributes get an empty list.
@@ -98,11 +103,105 @@ pub(crate) fn presentational_hints<D: DomView>(
             dom.attr_value(id, "align").and_then(cell_align),
         );
     }
+    if is_svg_element(&tag) {
+        dom.for_each_attr_name(id, &mut |name| {
+            if let Some(property) = svg_property(name) {
+                push(
+                    property,
+                    dom.attr_value(id, name).and_then(svg_value_with_var),
+                );
+            } else if let Some(property) = svg_font_property(name) {
+                let value = dom.attr_value(id, name).and_then(svg_font_value);
+                push(
+                    property,
+                    value.map(|value| {
+                        let is_length =
+                            matches!(property, "font-size" | "letter-spacing" | "word-spacing");
+                        if is_length && value.parse::<f32>().is_ok_and(f32::is_finite) {
+                            format!("{value}px")
+                        } else {
+                            value
+                        }
+                    }),
+                );
+            }
+        });
+    }
 
     if css.is_empty() {
         return Ok(Vec::new());
     }
     parse_inline_declarations(&css, limits)
+}
+
+/// Whether `tag` is an SVG element whose presentation attributes change what is drawn.
+fn is_svg_element(tag: &str) -> bool {
+    matches!(
+        tag,
+        "svg"
+            | "g"
+            | "a"
+            | "use"
+            | "symbol"
+            | "defs"
+            | "clippath"
+            | "mask"
+            | "path"
+            | "rect"
+            | "circle"
+            | "ellipse"
+            | "line"
+            | "polyline"
+            | "polygon"
+            | "stop"
+            | "text"
+            | "tspan"
+    )
+}
+
+/// The font property the SVG attribute `name` sets. Text is measured with the computed style, so
+/// these take part in the cascade like any other property.
+fn svg_font_property(name: &str) -> Option<&'static str> {
+    [
+        "font-family",
+        "font-size",
+        "font-style",
+        "font-weight",
+        "letter-spacing",
+        "word-spacing",
+    ]
+    .into_iter()
+    .find(|property| *property == name)
+}
+
+/// The value of an SVG font attribute, when it holds nothing but names and numbers. Quotes around
+/// family names are dropped, as names need none.
+fn svg_font_value(value: &str) -> Option<String> {
+    let value: String = value.trim().replace(['"', '\''], "");
+    let safe = |ch: char| ch.is_alphanumeric() || matches!(ch, ' ' | ',' | '-' | '_' | '.' | '%');
+    (!value.is_empty() && value.len() <= MAX_SVG_HINT_BYTES && value.chars().all(safe))
+        .then_some(value)
+}
+
+/// An SVG presentation attribute (`fill="var(--ink)"`) that needs the custom properties of the
+/// element, which only the cascade has. Whoever draws the shapes reads the other values from
+/// the attribute itself, so they are not copied into the style of every shape.
+fn svg_value_with_var(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.len() > MAX_SVG_HINT_BYTES || !contains_var_call(value) {
+        return None;
+    }
+    let mut depth = 0_usize;
+    for byte in value.bytes() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => depth = depth.checked_sub(1)?,
+            // What could end the declaration or hide the ones after it.
+            b';' | b'{' | b'}' | b'[' | b']' | b'!' | b'\\' | b'"' | b'\'' | b'*' => return None,
+            _ => {}
+        }
+    }
+    (depth == 0).then(|| value.to_owned())
 }
 
 /// Parses a legacy color attribute value. Accepts `#rgb`/`#rrggbb`, hex digits without the
@@ -267,5 +366,64 @@ mod tests {
         assert!(hint_pairs(&dom, body).is_empty());
         assert!(hint_pairs(&dom, td).is_empty());
         assert!(hint_pairs(&dom, div).is_empty(), "div has no bgcolor hint");
+    }
+
+    #[test]
+    fn svg_attributes_with_variables_enter_the_cascade() {
+        let mut dom = MockDom::new();
+        let path = dom.add_element_with_attrs(
+            0,
+            "path",
+            None,
+            &[],
+            &[("fill", " var(--ink, red) "), ("stroke", "blue")],
+            None,
+        );
+        assert_eq!(
+            hint_pairs(&dom, path),
+            vec![("fill".into(), "var(--ink, red)".into())]
+        );
+        let long = format!("var(--{})", "x".repeat(MAX_SVG_HINT_BYTES));
+        for bad in [
+            "var(--a);display:none",
+            "var(--a",
+            "var(--a))(",
+            "var(--a) /* ",
+            "var(--a) !important",
+            &long,
+        ] {
+            let path = dom.add_element_with_attrs(0, "path", None, &[], &[("fill", bad)], None);
+            assert!(hint_pairs(&dom, path).is_empty(), "{bad}");
+        }
+        let div = dom.add_element_with_attrs(0, "div", None, &[], &[("fill", "var(--a)")], None);
+        assert!(hint_pairs(&dom, div).is_empty());
+    }
+
+    #[test]
+    fn svg_font_attributes_enter_the_cascade() {
+        let mut dom = MockDom::new();
+        let text = dom.add_element_with_attrs(
+            0,
+            "text",
+            None,
+            &[],
+            &[
+                ("font-size", "12"),
+                ("font-weight", "700"),
+                ("font-family", "'Open Sans', serif"),
+                ("letter-spacing", "1px;color:red"),
+            ],
+            None,
+        );
+        let mut hints = hint_pairs(&dom, text);
+        hints.sort();
+        assert_eq!(
+            hints,
+            vec![
+                ("font-family".into(), "Open Sans, serif".into()),
+                ("font-size".into(), "12px".into()),
+                ("font-weight".into(), "700".into()),
+            ]
+        );
     }
 }

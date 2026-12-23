@@ -215,6 +215,19 @@ impl Document {
         self.children(node)
     }
 
+    /// The parent of `node` in the flat (rendered) tree, the inverse of `flat_children`.
+    #[must_use]
+    pub fn flat_parent(&self, node: NodeId) -> Option<NodeId> {
+        let parent = self.node(node)?.parent?;
+        if self.shadow_roots.is_empty() {
+            return Some(parent);
+        }
+        if self.shadow_root(parent).is_some() {
+            return self.assigned_slot(node);
+        }
+        Some(self.shadow_host(parent).unwrap_or(parent))
+    }
+
     /// The slot that shows `node`, a child of a shadow host.
     #[must_use]
     pub fn assigned_slot(&self, node: NodeId) -> Option<NodeId> {

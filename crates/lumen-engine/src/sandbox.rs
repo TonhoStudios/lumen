@@ -38,6 +38,7 @@ use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 use lumen_raster_cpu::{encode_png, CpuRasterizer};
 use lumen_window::ChildMemoryLimit;
 
+use crate::script_layout::{PageFonts, ScriptLayout, ScriptLayoutInputs};
 use crate::{RenderMetrics, RenderOptions, RenderOutput};
 
 const ENV_SANDBOX_WORKER: &str = "LUMEN_SANDBOX_WORKER";
@@ -565,21 +566,19 @@ fn render_worker_display_list(
         .as_bytes()
         .windows(7)
         .any(|w| w.eq_ignore_ascii_case(b"<script"));
-    if may_have_scripts {
-        crate::precompute_layout_rects_if_needed(
-            &mut html_out.document,
-            &empty_ext,
-            &empty_images,
+    let script_layout = may_have_scripts.then(|| {
+        ScriptLayout::new(ScriptLayoutInputs {
+            fonts: PageFonts::Files(empty_ext_fonts.clone()),
+            images: empty_images.clone(),
+            css_state: css_state.clone(),
+            layout_state: layout_state.clone(),
+            viewport: (vp_width, vp_height),
             scroll,
-            &css_state,
-            &layout_state,
-            vp_width,
-            vp_height,
-            limits,
-        )?;
-    }
+            limits: *limits,
+        })
+    });
 
-    let (_script_ctx, script_warnings) = crate::execute_document_scripts_with_context(
+    let (_script_ctx, script_warnings) = crate::execute_document_scripts_with_context_and_net(
         &mut html_out.document,
         may_have_scripts,
         &empty_ext,
@@ -589,6 +588,10 @@ fn render_worker_display_list(
         "local://document/",
         None,
         None,
+        None,
+        None,
+        Default::default(),
+        script_layout,
         limits,
     );
     warnings.extend(script_warnings);
@@ -650,7 +653,8 @@ fn render_worker_display_list(
         &layout_state,
         limits,
     )?;
-    crate::populate_document_layout_rects(&mut html_out.document, &layout_tree);
+    let revision = html_out.document.revision();
+    crate::populate_document_layout_rects(&mut html_out.document, &layout_tree, revision);
 
     let estimated = (html.len()
         + html_out.document.node_count() * 64
@@ -685,18 +689,11 @@ fn ambient_environment_is_stripped() -> bool {
 
 #[cfg(target_os = "linux")]
 fn estimate_worker_memory_bytes(fallback: u64) -> u64 {
-    if let Ok(status) = fs::read_to_string("/proc/self/status") {
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("VmRSS:") {
-                if let Some(kib_str) = rest.split_whitespace().next() {
-                    if let Ok(kib) = kib_str.parse::<u64>() {
-                        return kib.saturating_mul(1024);
-                    }
-                }
-            }
-        }
-    }
-    fallback
+    fs::read_to_string("/proc/self/status")
+        .ok()
+        .as_deref()
+        .and_then(lumen_window::private_memory_bytes)
+        .unwrap_or(fallback)
 }
 
 #[cfg(not(target_os = "linux"))]

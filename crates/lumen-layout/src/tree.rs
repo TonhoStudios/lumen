@@ -42,11 +42,27 @@ pub(crate) fn font_for_style(fonts: &FontRegistry, style: &ComputedStyle) -> Fon
 }
 
 impl<'a> LayoutReadCtx<'a> {
+    /// The nearest ancestor of `node_id` that makes a box: the inverse of `children`.
+    pub fn box_parent(&self, node_id: NodeId) -> Option<NodeId> {
+        let mut parent = self.doc.flat_parent(node_id);
+        while let Some(id) = parent.filter(|&id| self.makes_no_box(id)) {
+            parent = self.doc.flat_parent(id);
+        }
+        parent
+    }
+
+    /// The image an `<img>` shows in this viewport.
+    pub fn image_source(&self, node_id: NodeId) -> Option<lumen_css::ImageSource> {
+        let (width, height) = (self.viewport_width, self.viewport_height);
+        let media = lumen_css::MediaContext::new(width as u32, height as u32);
+        lumen_css::image_source(self.doc, node_id, &media)
+    }
+
     /// The nodes laid out as children of `node_id`: its shadow tree when it hosts one, with each
     /// element that makes no box (`display: contents`, as slots by default) replaced by what it
     /// holds.
     pub fn children(&self, node_id: NodeId) -> Vec<NodeId> {
-        let children = self.doc.flat_children(node_id);
+        let children = self.shown_children(node_id);
         if !children.iter().any(|child| self.makes_no_box(*child)) {
             return children;
         }
@@ -58,12 +74,32 @@ impl<'a> LayoutReadCtx<'a> {
                 break;
             };
             if self.makes_no_box(child) {
-                open.extend(self.doc.flat_children(child).into_iter().rev());
+                open.extend(self.shown_children(child).into_iter().rev());
             } else {
                 out.push(child);
             }
         }
         out
+    }
+
+    /// The flat tree children of `node_id`, without what a closed `<details>` hides: everything
+    /// but its first `<summary>`, text included. The HTML standard hides it in a slot of its
+    /// own, so no `display` the page sets on the content shows it.
+    fn shown_children(&self, node_id: NodeId) -> Vec<NodeId> {
+        let children = self.doc.flat_children(node_id);
+        let is = |node: NodeId, name: &str| {
+            self.doc
+                .tag_name(node)
+                .is_some_and(|tag| tag.eq_ignore_ascii_case(name))
+        };
+        if !is(node_id, "details") || self.doc.get_attribute(node_id, "open").is_some() {
+            return children;
+        }
+        children
+            .into_iter()
+            .find(|child| is(*child, "summary"))
+            .into_iter()
+            .collect()
     }
 
     fn makes_no_box(&self, node_id: NodeId) -> bool {
@@ -231,6 +267,8 @@ pub(crate) struct FormControlPaint {
     pub kind: FormControlKind,
     pub display_text: String,
     pub is_placeholder: bool,
+    /// The color of the text when it is the placeholder.
+    pub placeholder_color: Color,
     pub font_size: f32,
     pub line_height: f32,
     pub text_color: Color,
@@ -367,7 +405,7 @@ impl PaintStyle {
         };
         let image_src =
             if canvas_node.is_none() && svg_node.is_none() && is_img_tag(ctx.doc, node_id) {
-                img_src_and_attrs(ctx.doc, node_id).0.map(str::to_owned)
+                ctx.image_source(node_id).map(|source| source.url)
             } else {
                 None
             };
@@ -577,6 +615,11 @@ pub(crate) struct InternalBoxData {
     /// The box's place in the document (see [`crate::document_order`]); 0 for anonymous boxes,
     /// which are never positioned.
     pub document_order: u32,
+    /// The element whose `::before` or `::after` made the box.
+    pub pseudo_owner: Option<NodeId>,
+    /// The box around the box's place in the document, for boxes that may hang under another
+    /// one (see [`crate::stacking`]).
+    pub written_in: Option<usize>,
 }
 
 /// Internal layout tree built during the commit pass before finalizing `LayoutTree`.
@@ -588,6 +631,8 @@ pub(crate) struct InternalTree {
     pub root: Option<usize>,
     /// Sticky boxes, moved for the scroll once the whole tree is laid out.
     pub sticky: Vec<crate::sticky::StickyBox>,
+    /// Width and height of the viewport.
+    pub viewport: (f32, f32),
 }
 
 impl InternalTree {
@@ -612,6 +657,8 @@ impl InternalTree {
             contents: Vec::new(),
             inline_fragments: Vec::new(),
             document_order: 0,
+            pseudo_owner: None,
+            written_in: None,
         });
         Some(idx)
     }
@@ -1575,6 +1622,9 @@ pub(crate) fn resolve_select_display_text(
     String::new()
 }
 
+/// The color of a placeholder no `::placeholder` rule matches.
+const DEFAULT_PLACEHOLDER_COLOR: Color = Color::rgba(100, 116, 139, 255);
+
 fn form_control_font_metrics(style: &ComputedStyle) -> (f32, f32) {
     let font_size = if style.font_size.is_finite() && style.font_size > 0.0 {
         style.font_size
@@ -1590,6 +1640,22 @@ fn form_control_font_metrics(style: &ComputedStyle) -> (f32, f32) {
         }
     };
     (font_size, line_height)
+}
+
+/// The color of the placeholder of a field: what `::placeholder` rules give it, faded by their
+/// `opacity`, or a gray.
+fn placeholder_color(ctx: &LayoutReadCtx<'_>, node_id: NodeId) -> Color {
+    let Some(style) = ctx.pseudo_style(node_id, PseudoElement::Placeholder) else {
+        return DEFAULT_PLACEHOLDER_COLOR;
+    };
+    if style.display == lumen_css::Display::None
+        || style.visibility != lumen_css::Visibility::Visible
+    {
+        return Color::TRANSPARENT;
+    }
+    let mut color = to_display_color(style.color);
+    color.a = (f32::from(color.a) * style.opacity.clamp(0.0, 1.0)).round() as u8;
+    color
 }
 
 fn build_form_control_paint(
@@ -1609,6 +1675,7 @@ fn build_form_control_paint(
             kind: FormControlKind::Checkbox { checked },
             display_text: String::new(),
             is_placeholder: false,
+            placeholder_color: DEFAULT_PLACEHOLDER_COLOR,
             font_size,
             line_height,
             text_color,
@@ -1623,6 +1690,7 @@ fn build_form_control_paint(
             kind: FormControlKind::Radio { checked },
             display_text: String::new(),
             is_placeholder: false,
+            placeholder_color: DEFAULT_PLACEHOLDER_COLOR,
             font_size,
             line_height,
             text_color,
@@ -1638,6 +1706,7 @@ fn build_form_control_paint(
             kind: FormControlKind::Select,
             display_text,
             is_placeholder: false,
+            placeholder_color: DEFAULT_PLACEHOLDER_COLOR,
             font_size,
             line_height,
             text_color,
@@ -1673,6 +1742,7 @@ fn build_form_control_paint(
         kind,
         display_text,
         is_placeholder,
+        placeholder_color: placeholder_color(ctx, node_id),
         font_size,
         line_height,
         text_color,
@@ -1754,7 +1824,8 @@ pub(crate) fn resolve_form_control_intrinsic_border_size(
         return (w, h);
     }
 
-    (160.0_f32.max(h_pb), 26.0_f32.max(v_pb))
+    let (_, line_h) = form_control_font_metrics(style);
+    (160.0_f32.max(h_pb), 26.0_f32.max(line_h + v_pb))
 }
 
 /// Resolves `(content_w, content_h)` for a form control honoring explicit CSS width/height.
@@ -1901,24 +1972,20 @@ pub(crate) fn svg_intrinsic_dimensions(doc: &Document, node_id: NodeId) -> (u32,
     (w, h)
 }
 
-/// Returns `(src, html_width, html_height)` for an element node.
+/// The size an element node gives itself with its `width` and `height` attributes.
 #[must_use]
-pub(crate) fn img_src_and_attrs(
-    doc: &Document,
-    node_id: NodeId,
-) -> (Option<&str>, Option<f32>, Option<f32>) {
+fn img_attribute_size(doc: &Document, node_id: NodeId) -> (Option<f32>, Option<f32>) {
     let Some(NodeKind::Element(ref data)) = doc.node(node_id).map(|n| &n.kind) else {
-        return (None, None, None);
+        return (None, None);
     };
     let interner = doc.interner();
-    let src = data.attr_value(interner, "src");
     let html_w = data
         .attr_value(interner, "width")
         .and_then(parse_html_img_dimension);
     let html_h = data
         .attr_value(interner, "height")
         .and_then(parse_html_img_dimension);
-    (src, html_w, html_h)
+    (html_w, html_h)
 }
 
 #[must_use]
@@ -1929,7 +1996,7 @@ pub(crate) fn img_has_definite_width(
     containing_w: Option<f32>,
 ) -> bool {
     resolve_dimension(style.width, containing_w).is_some()
-        || img_src_and_attrs(doc, node_id).1.is_some()
+        || img_attribute_size(doc, node_id).0.is_some()
 }
 
 #[must_use]
@@ -1940,7 +2007,7 @@ pub(crate) fn img_has_definite_height(
     containing_h: Option<f32>,
 ) -> bool {
     resolve_dimension(style.height, containing_h).is_some()
-        || img_src_and_attrs(doc, node_id).2.is_some()
+        || img_attribute_size(doc, node_id).1.is_some()
 }
 
 /// The natural size of a replaced element, reshaped by its `aspect-ratio`: a
@@ -1951,10 +2018,9 @@ fn intrinsic_replaced_size(
     ctx: &LayoutReadCtx<'_>,
     node_id: NodeId,
     style: &ComputedStyle,
-    src_opt: Option<&str>,
 ) -> Option<(f32, f32)> {
     const DEFAULT_OBJECT_WIDTH: f32 = 300.0;
-    let natural = natural_replaced_size(ctx, node_id, src_opt);
+    let natural = natural_replaced_size(ctx, node_id);
     let natural_ratio = natural.and_then(|(w, h)| (w > 0.0 && h > 0.0).then(|| w / h));
     match (natural, style.aspect_ratio.for_box(natural_ratio)) {
         (Some((w, _)), Some(ratio)) if natural_ratio != Some(ratio) && w > 0.0 => {
@@ -1966,11 +2032,7 @@ fn intrinsic_replaced_size(
 }
 
 #[must_use]
-fn natural_replaced_size(
-    ctx: &LayoutReadCtx<'_>,
-    node_id: NodeId,
-    src_opt: Option<&str>,
-) -> Option<(f32, f32)> {
+fn natural_replaced_size(ctx: &LayoutReadCtx<'_>, node_id: NodeId) -> Option<(f32, f32)> {
     if is_canvas_tag(ctx.doc, node_id) {
         let (cw, ch) = ctx.doc.canvas_dimensions(node_id);
         Some((cw as f32, ch as f32))
@@ -1978,9 +2040,10 @@ fn natural_replaced_size(
         let (sw, sh) = svg_intrinsic_dimensions(ctx.doc, node_id);
         Some((sw as f32, sh as f32))
     } else {
-        src_opt
-            .and_then(|s| ctx.images.get(s))
-            .map(|img| (img.width as f32, img.height as f32))
+        let source = ctx.image_source(node_id)?;
+        ctx.images
+            .get(&source.url)
+            .map(|image| source.natural_size(image.width, image.height))
     }
 }
 
@@ -2026,8 +2089,8 @@ pub(crate) fn resolve_img_content_size(
     h_pad_border: f32,
     v_pad_border: f32,
 ) -> (f32, f32) {
-    let (src_opt, html_w, html_h) = img_src_and_attrs(ctx.doc, node_id);
-    let intrinsic = intrinsic_replaced_size(ctx, node_id, style, src_opt);
+    let (html_w, html_h) = img_attribute_size(ctx.doc, node_id);
+    let intrinsic = intrinsic_replaced_size(ctx, node_id, style);
 
     let css_w = resolve_dimension(style.width, containing_w)
         .map(|v| dimension_to_content(v, h_pad_border, style.box_sizing));
@@ -2134,8 +2197,8 @@ pub(crate) fn resolve_img_height_at_content_width(
     containing_h: Option<f32>,
     v_pad_border: f32,
 ) -> f32 {
-    let (src_opt, _, html_h) = img_src_and_attrs(ctx.doc, node_id);
-    let intrinsic = intrinsic_replaced_size(ctx, node_id, style, src_opt);
+    let (_, html_h) = img_attribute_size(ctx.doc, node_id);
+    let intrinsic = intrinsic_replaced_size(ctx, node_id, style);
     let css_h = resolve_dimension(style.height, containing_h)
         .map(|v| dimension_to_content(v, v_pad_border, style.box_sizing));
     let raw_h = css_h

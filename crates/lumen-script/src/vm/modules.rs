@@ -464,7 +464,7 @@ impl ScriptContext {
         }
         if let ScriptValue::ObjectRef(id) = ns_val {
             if let Some(props) = self.plain_objects.get(*id) {
-                if let Some((_, val)) = props.iter().find(|(k, _)| k == name) {
+                if let Some((_, val)) = props.find_entry(name) {
                     return val.clone();
                 }
             }

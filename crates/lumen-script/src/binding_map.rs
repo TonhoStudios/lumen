@@ -111,9 +111,18 @@ impl BindingMap {
         if let Some(index) = &self.index {
             return index.get(name).copied();
         }
-        self.entries
+        // Two plain loops: chaining the parts costs more than the comparisons.
+        let entries = &self.entries;
+        for (at, entry) in entries.inline[..entries.inline_len].iter().enumerate() {
+            if matches!(entry, Some((key, _)) if crate::text_eq::same_key(key, name)) {
+                return Some(at);
+            }
+        }
+        entries
+            .spill
             .iter()
             .position(|(key, _)| crate::text_eq::same_key(key, name))
+            .map(|at| at + INLINE)
     }
 
     pub(crate) fn get(&self, name: &str) -> Option<&ScriptValue> {

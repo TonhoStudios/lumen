@@ -442,7 +442,7 @@ fn strip_keyword<'a>(input: &'a str, kw: &str) -> Option<&'a str> {
 }
 
 /// Splits `input` on `sep` outside parentheses.
-fn split_top_level(input: &str, sep: char) -> Vec<&str> {
+pub(crate) fn split_top_level(input: &str, sep: char) -> Vec<&str> {
     let mut parts = Vec::new();
     let mut depth = 0usize;
     let mut start = 0;

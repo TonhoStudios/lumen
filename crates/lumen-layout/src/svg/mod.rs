@@ -1,14 +1,17 @@
-//! Drawing of `<svg>` elements: shapes, paths, groups, `<use>`, gradients and clips.
+//! Drawing of `<svg>` elements: shapes, paths, groups, `<use>`, gradients, clips, masks
+//! and text.
 //!
-//! Text, filters, masks, patterns and references to other files are not drawn.
+//! Filters, patterns and references to other files are not drawn.
 
 mod geometry;
+mod masks;
 mod path;
 mod raster;
 mod stroke;
 mod style;
 #[cfg(test)]
 mod tests;
+mod text;
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -16,6 +19,7 @@ use std::rc::Rc;
 use lumen_css::ComputedStyle;
 use lumen_dom::{Document, NodeId};
 use lumen_error::{ErrorTier, Subsystem};
+use lumen_font::FontRegistry;
 use lumen_limits::{BudgetCounter, LimitKind, LimitViolation, ResourceLimits};
 
 use crate::tree::parse_svg_viewbox;
@@ -33,19 +37,20 @@ use style::{local_url, parse_opacity, rgba, Paint, ShapeStyle, Styles};
 const TOLERANCE: f32 = 0.1;
 /// How deep groups and `<use>` may nest.
 const MAX_DEPTH: usize = 64;
-/// How many clips one drawing may have. Each one takes as many numbers as the drawing has pixels.
+/// How many clips and masks one drawing may have. Each one takes as many numbers as the drawing has pixels.
 const MAX_CLIPS: usize = 64;
 /// How many gradients may take their stops or attributes from each other.
 const MAX_GRADIENT_LINKS: usize = 8;
 
 /// Draws the `<svg>` element `svg` as `width` by `height` pixels of straight-alpha RGBA. `styles`
-/// are the computed styles by node, and may be empty. When the shapes go over the segment limit,
+/// are the computed styles by node, and may be empty. Without `fonts` or styles, text is left out. When the shapes go over the segment limit,
 /// the drawing ends there and the violation is returned with it.
 pub(crate) fn rasterize(
     doc: &Document,
     styles: &[ComputedStyle],
     svg: NodeId,
     (width, height): (u32, u32),
+    fonts: Option<&FontRegistry>,
     limits: &ResourceLimits,
 ) -> (Vec<u8>, Option<LimitViolation>) {
     let size = (width as f32, height as f32);
@@ -56,6 +61,7 @@ pub(crate) fn rasterize(
     let mut scene = Scene {
         doc,
         styles,
+        fonts,
         canvas: Canvas::new(width as usize, height as usize),
         segments: BudgetCounter::new(LimitKind::SvgPathSegments, limits.max_svg_path_segments),
         exceeded: None,
@@ -97,6 +103,18 @@ struct Place {
     depth: usize,
 }
 
+impl Place {
+    /// Lets through only what both `mask` and the clip already here do.
+    fn narrow(&mut self, mut mask: Mask) {
+        if let Some(outer) = &self.clip {
+            for (held, through) in mask.0.iter_mut().zip(&outer.0) {
+                *held *= through;
+            }
+        }
+        self.clip = Some(Rc::new(mask));
+    }
+}
+
 struct ViewBox {
     transform: Affine,
     size: Point,
@@ -105,6 +123,7 @@ struct ViewBox {
 struct Scene<'a> {
     doc: &'a Document,
     styles: Styles<'a>,
+    fonts: Option<&'a FontRegistry>,
     canvas: Canvas,
     segments: BudgetCounter,
     exceeded: Option<LimitViolation>,
@@ -216,7 +235,10 @@ impl Scene<'_> {
             return;
         };
         let group = matches!(tag.as_str(), "g" | "a" | "switch" | "svg" | "use");
-        if !(group || is_shape(&tag)) || place.depth >= MAX_DEPTH || self.styles.is_hidden(node) {
+        if !(group || tag == "text" || is_shape(&tag))
+            || place.depth >= MAX_DEPTH
+            || self.styles.is_hidden(node)
+        {
             return;
         }
         let style = parent.of_child(self.styles, node);
@@ -229,6 +251,10 @@ impl Scene<'_> {
         if let Some((id, _)) = clip.as_deref().and_then(local_url) {
             self.clip_by(id, node, &mut place);
         }
+        let mask = self.styles.property(node, "mask");
+        if let Some((id, _)) = mask.as_deref().and_then(local_url) {
+            self.mask_by(id, node, &mut place);
+        }
         match tag.as_str() {
             "svg" => {
                 let x = self.length(node, "x", place.view.0).unwrap_or(0.0);
@@ -236,6 +262,7 @@ impl Scene<'_> {
                 self.viewport(node, (x, y), None, &style, &place);
             }
             "use" => self.reuse(node, &style, &place),
+            "text" => self.text(node, &style, &place),
             _ if group => self.children(node, &style, &place),
             _ => {
                 let tolerance = tolerance_under(place.transform);
@@ -647,12 +674,7 @@ impl Scene<'_> {
                 add_to_mask(&mut mask, &polygons, style.clip_rule, width, height);
             }
         }
-        if let Some(outer) = &place.clip {
-            for (held, through) in mask.0.iter_mut().zip(&outer.0) {
-                *held *= through;
-            }
-        }
-        place.clip = Some(Rc::new(mask));
+        place.narrow(mask);
     }
 }
 

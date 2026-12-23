@@ -8,13 +8,15 @@
 //!   allocation past the cap fails inside the child, which ends it, and the job tells the host
 //!   why. Closing the limit (or the host ending) kills the child. The host holds the job's
 //!   handles; the child never sees them and cannot lift its limit.
-//! - **Linux:** the host reads the child's resident memory from `/proc/<pid>/status` each
-//!   time it checks the limit (the sandbox supervisor checks every few milliseconds while it
+//! - **Linux:** the host reads the child's private memory ([`private_memory_bytes`]) from
+//!   `/proc/<pid>/status` each time it checks the limit (the sandbox supervisor checks every few milliseconds while it
 //!   waits for the child), and the supervisor kills a child that went over it.
 //!
 //! Other systems cannot hold a child to a limit, so applying one fails closed.
 
 use std::process::Child;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
@@ -31,6 +33,9 @@ pub struct ChildMemoryLimit {
     job: crate::win32::MemoryJob,
     #[cfg(target_os = "linux")]
     status_path: std::path::PathBuf,
+    /// The most private memory seen so far, in bytes; the system keeps no such record.
+    #[cfg(target_os = "linux")]
+    peak: AtomicU64,
 }
 
 impl ChildMemoryLimit {
@@ -60,7 +65,7 @@ impl ChildMemoryLimit {
         let readable = std::fs::read_to_string(&status_path)
             .ok()
             .as_deref()
-            .and_then(|status| status_kib_field(status, "VmRSS:"))
+            .and_then(private_memory_bytes)
             .is_some();
         if !readable {
             return Err(unsupported(
@@ -71,6 +76,7 @@ impl ChildMemoryLimit {
             limit_bytes,
             reached: AtomicBool::new(false),
             status_path,
+            peak: AtomicU64::new(0),
         })
     }
 
@@ -128,8 +134,7 @@ impl ChildMemoryLimit {
     #[cfg(target_os = "linux")]
     fn went_over(&self) -> bool {
         // A child that has already exited has no status left to read.
-        self.read_status_kib("VmRSS:")
-            .and_then(|kib| kib.checked_mul(1024))
+        self.read_private_bytes()
             .is_some_and(|bytes| bytes > self.limit_bytes)
     }
 
@@ -139,7 +144,8 @@ impl ChildMemoryLimit {
     }
 
     /// The most memory the child has used so far, in bytes: committed memory on Windows,
-    /// resident memory on Linux. `None` once the system no longer reports it.
+    /// the most private memory seen at a check, this one included, on Linux. `None` when the
+    /// system never reported it.
     #[must_use]
     pub fn peak_bytes(&self) -> Option<u64> {
         self.peak_on_system()
@@ -152,8 +158,8 @@ impl ChildMemoryLimit {
 
     #[cfg(target_os = "linux")]
     fn peak_on_system(&self) -> Option<u64> {
-        self.read_status_kib("VmHWM:")
-            .and_then(|kib| kib.checked_mul(1024))
+        let _ = self.read_private_bytes();
+        Some(self.peak.load(Ordering::Relaxed)).filter(|peak| *peak > 0)
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "linux")))]
@@ -162,11 +168,11 @@ impl ChildMemoryLimit {
     }
 
     #[cfg(target_os = "linux")]
-    fn read_status_kib(&self, field: &str) -> Option<u64> {
-        std::fs::read_to_string(&self.status_path)
-            .ok()
-            .as_deref()
-            .and_then(|status| status_kib_field(status, field))
+    fn read_private_bytes(&self) -> Option<u64> {
+        let status = std::fs::read_to_string(&self.status_path).ok()?;
+        let bytes = private_memory_bytes(&status)?;
+        self.peak.fetch_max(bytes, Ordering::Relaxed);
+        Some(bytes)
     }
 }
 
@@ -189,8 +195,27 @@ fn unsupported(reason: &str) -> LumenError {
     )
 }
 
+/// The memory a process took for itself, from its `/proc/<pid>/status` listing, in bytes:
+/// anonymous and shared memory, in RAM or swapped out.
+///
+/// Pages of mapped files are left out. They are mostly the program itself, which the system
+/// shares and can drop at any time, and whose size says nothing about what a page makes the
+/// process use; the committed memory that Windows limits leaves them out as well. Kernels that
+/// do not tell the kinds apart (before 4.5) give the whole resident set.
+#[must_use]
+pub fn private_memory_bytes(status: &str) -> Option<u64> {
+    let resident = match status_kib_field(status, "RssAnon:") {
+        Some(anonymous) => {
+            anonymous.checked_add(status_kib_field(status, "RssShmem:").unwrap_or(0))?
+        }
+        None => status_kib_field(status, "VmRSS:")?,
+    };
+    resident
+        .checked_add(status_kib_field(status, "VmSwap:").unwrap_or(0))?
+        .checked_mul(1024)
+}
+
 /// A `kB` field (such as `VmRSS:`) of a `/proc/<pid>/status` listing, in KiB.
-#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 fn status_kib_field(status: &str, field: &str) -> Option<u64> {
     let line = status.lines().find_map(|line| line.strip_prefix(field))?;
     let mut parts = line.split_whitespace();
@@ -313,5 +338,17 @@ mod tests {
         assert_eq!(status_kib_field(status, "VmSwap:"), None);
         assert_eq!(status_kib_field("VmRSS:\t12 MB\n", "VmRSS:"), None);
         assert_eq!(status_kib_field("VmRSS:\tlots kB\n", "VmRSS:"), None);
+    }
+
+    #[test]
+    fn private_memory_leaves_out_mapped_files_and_counts_swap() {
+        let status = "VmRSS:\t  9000 kB\nRssAnon:\t  1000 kB\nRssFile:\t  7000 kB\n\
+                      RssShmem:\t  1000 kB\nVmSwap:\t  500 kB\n";
+        assert_eq!(private_memory_bytes(status), Some(2_500 * 1024));
+        // Older kernels report only the whole resident set.
+        assert_eq!(private_memory_bytes("VmRSS:\t 9 kB\n"), Some(9 * 1024));
+        assert_eq!(private_memory_bytes("Name:\tlumen\n"), None);
+        let huge = format!("RssAnon:\t{} kB\n", u64::MAX);
+        assert_eq!(private_memory_bytes(&huge), None);
     }
 }

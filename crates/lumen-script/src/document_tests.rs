@@ -276,3 +276,233 @@ fn documents_lack_the_methods_of_elements() {
         ",,,,function,function,function,function"
     );
 }
+
+/// A page at `https://site.test/app/` that links `sheets` and holds one `<style>` with `css`.
+fn page_with_sheets(css: &str, sheets: &[(&str, &str)]) -> (Document, ScriptContext) {
+    let limits = ResourceLimits::strict_for_tests();
+    let mut doc = Document::new(limits);
+    let root = doc.root();
+    let html = doc.create_element("html", &[]).expect("html");
+    doc.append_child(root, html).expect("append");
+    let style = doc.create_element("style", &[]).expect("style");
+    doc.append_child(html, style).expect("append");
+    doc.set_text_content(style, css).expect("text");
+    for (href, _) in sheets {
+        let link = doc
+            .create_element("link", &[("rel", "stylesheet"), ("href", href)])
+            .expect("link");
+        doc.append_child(html, link).expect("append");
+    }
+    let mut ctx = ScriptContext::new(limits);
+    ctx.set_origin("https://site.test");
+    ctx.set_location_href("https://site.test/app/");
+    ctx.set_external_stylesheets(
+        &sheets
+            .iter()
+            .map(|(href, css)| ((*href).to_string(), (*css).to_string()))
+            .collect(),
+    );
+    (doc, ctx)
+}
+
+#[test]
+fn css_rules_list_the_rules_written_in_style_elements() {
+    let (mut doc, mut ctx) = page_with_sheets(
+        "/* note */ .a, .b { color: red; margin-top: 2px !important }\n\
+         @media (min-width: 1px) { .c { --gap: 4px } .d {} } @keyframes spin { to { top: 0 } }",
+        &[],
+    );
+    let out = ctx.eval_script(
+        &mut doc,
+        "var rules = document.styleSheets[0].cssRules, a = rules[0], m = rules[1], k = rules[2]; \
+         [rules.length, rules === document.styleSheets[0].cssRules, a === rules[0], a.selectorText, \
+          a.style.color, a.style.marginTop, a.style.getPropertyPriority('margin-top'), \
+          a.style.getPropertyValue('width') === '', a.style.width === '', a.style.length, a.style[1], \
+          a.style.cssText, a instanceof CSSStyleRule, m instanceof CSSMediaRule, m.conditionText, \
+          m.media.mediaText, m.cssRules.length, m.cssRules[0].style.getPropertyValue('--gap'), \
+          k.name, k.cssRules[0].type, k.cssRules[0].keyText].join('|')",
+    );
+    assert_eq!(
+        show(out),
+        ".a, .b|red|2px|important|true|true|2|margin-top|color: red; margin-top: 2px !important;|\
+         true|true|(min-width: 1px)|(min-width: 1px)|2|4px|spin|8|to"
+            .split_once('|')
+            .map(|(first, rest)| format!("3|true|true|{first}|{rest}"))
+            .unwrap()
+    );
+}
+
+#[test]
+fn inserting_and_deleting_count_the_rules_written_in_the_text() {
+    let (mut doc, mut ctx) = page_with_sheets(".a {} .b {}", &[]);
+    let out = ctx.eval_script(
+        &mut doc,
+        "var sheet = document.styleSheets[0], style = sheet.ownerNode, \
+             list = () => [...sheet.cssRules].map(r => r.selectorText).join(''); \
+         var out = [sheet.insertRule('.c {}', 1), list()]; sheet.deleteRule(0); out.push(list()); \
+         sheet.insertRule('.d {}', sheet.cssRules.length); out.push(list()); \
+         try { sheet.deleteRule(3); } catch (e) { out.push(e.name); } \
+         style.textContent = '.e {}'; out.push(list()); \
+         style.firstChild.data = '.f {}'; out.push(list()); out.join('|')",
+    );
+    assert_eq!(show(out), "1|.a.c.b|.c.b|.c.b.d|IndexSizeError|.e|.f");
+}
+
+#[test]
+fn writing_to_the_style_of_a_rule_changes_its_sheet() {
+    let (mut doc, mut ctx) = page_with_sheets(
+        ".a { color: red; top: 0 !important } @media screen { .b {} .c { left: 0 } } \
+         @media screen { .b {} } @keyframes k { from { top: 0 } }",
+        &[("own.css", ".own { margin: 1px }")],
+    );
+    let out = ctx.eval_script(
+        &mut doc,
+        "var sheet = document.styleSheets[0], a = sheet.cssRules[0], style = a.style, out = []; \
+         style.color = 'blue'; style.marginTop = {toString() { return '2px' }}; style['left'] = 3; \
+         style.color = 'nocolor'; style.width = '1px } .x { top: 0'; style.top = null; \
+         style.setProperty('--Gap', '4px', 'IMPORTANT'); style.setProperty('color', 'red', 'no'); \
+         out.push(style.removeProperty('margin-top'), style.color, a.style.cssText, \
+                  a === sheet.cssRules[0], a.style === style, style.length); \
+         var inner = sheet.cssRules[1].cssRules, c = inner[1]; \
+         c.style.left = '5px'; c.selectorText = '.d, .e'; c.selectorText = '.f {'; \
+         out.push(inner[1] === c, sheet.cssRules[1].cssText, sheet.cssRules[2].cssText); \
+         sheet.insertRule('.first {}', 0); a.style.cssText = 'left: 7px'; \
+         out.push(sheet.cssRules[1].cssText, sheet.cssRules[1] === a); \
+         sheet.cssRules[4].cssRules[0].keyText = '50%'; sheet.cssRules[4].cssRules[0].style = 'top: 9px'; \
+         out.push(sheet.cssRules[4].cssText); \
+         sheet.deleteRule(1); a.style.left = '8px'; out.push(sheet.cssRules.length); \
+         document.styleSheets[1].cssRules[0].style.margin = '2px'; \
+         out.push(document.styleSheets[1].cssRules[0].cssText); \
+         sheet.ownerNode.textContent = '.a {}'; a.style.left = '8px'; \
+         out.push(sheet.cssRules[0].cssText); out.join('|')",
+    );
+    assert_eq!(
+        show(out),
+        "2px|blue|color: blue; left: 3; --Gap: 4px !important;|true|true|3|\
+         true|@media screen { .b {} .d, .e { left: 5px; } }|@media screen { .b {} }|\
+         .a { left: 7px; }|true|@keyframes k { 50% { top: 9px; } }|4|.own { margin: 2px; }|.a {}"
+    );
+}
+
+#[test]
+fn handlers_run_as_properties_and_as_attributes() {
+    let (mut doc, mut ctx) = page_with_sheets("", &[]);
+    let out = ctx.eval_script(
+        &mut doc,
+        "var out = [], body = document.body || document.documentElement.appendChild(document.createElement('body')); \
+         var fire = (el, type) => el.dispatchEvent(new Event(type, { bubbles: true, cancelable: true })); \
+         var d = body.appendChild(document.createElement('div')); \
+         out.push(d.onclick, 'onclick' in d, 'ontouchstart' in d); \
+         d.addEventListener('click', () => out.push('one')); \
+         d.onclick = function (e) { out.push('prop', this === d, e.type); return false; }; \
+         d.addEventListener('click', () => out.push('two')); \
+         out.push(fire(d, 'click')); d.onclick = null; out.push(fire(d, 'click')); \
+         d.onthing = () => out.push('never'); fire(d, 'thing'); \
+         out.push('|'); d.id = 'x'; d.setAttribute('onmouseup', 'out.push(id, this === d, event.type) // end'); \
+         out.push(typeof d.onmouseup); fire(d, 'mouseup'); \
+         d.onmouseup = () => out.push('newer'); fire(d, 'mouseup'); \
+         d.setAttribute('onmouseup', 'return false'); out.push(fire(d, 'mouseup')); \
+         d.removeAttribute('onmouseup'); out.push(d.onmouseup, fire(d, 'mouseup')); \
+         d.setAttribute('onmouseup', 'out.push('); out.push(d.onmouseup, fire(d, 'mouseup')); \
+         out.push('|'); document.onkeyup = function () { out.push(this === document); }; \
+         window.onkeyup = function () { out.push(this === window); }; fire(d, 'keyup'); \
+         out.map(String).join(' ')",
+    );
+    assert_eq!(
+        show(out),
+        "null true false one prop true click two false one two true | \
+         function x true mouseup newer false null true null true | true true"
+    );
+}
+
+#[test]
+fn click_runs_listeners_and_what_the_element_does() {
+    let (mut doc, mut ctx) = page_with_sheets("", &[]);
+    let mut run = |script: &str| show(ctx.eval_script(&mut doc, script));
+    run(
+        "var out = [], $ = id => document.getElementById(id), \
+             body = document.body || document.documentElement.appendChild(document.createElement('body')); \
+         var said = () => out.splice(0).join(' '); \
+         body.innerHTML = '<form onsubmit=\"out.push(`submit`, event.submitter.id); return false\">' \
+           + '<input id=c type=checkbox><input id=r type=radio name=n checked><input id=s type=radio name=n>' \
+           + '<label id=l for=c>x</label><button id=b><i id=i></i></button><button id=off disabled></button></form>' \
+           + '<details id=d><summary id=m>x</summary></details>'; \
+         body.addEventListener('change', e => out.push('change', e.target.id)); \
+         body.addEventListener('click', e => out.push(e.target.id));",
+    );
+    assert_eq!(
+        run("$('c').click(); said() + $('c').checked"),
+        "c change ctrue"
+    );
+    assert_eq!(
+        run("$('l').click(); said() + $('c').checked"),
+        "l c change cfalse"
+    );
+    // The listener sees the new state, which goes back when it cancels the click.
+    assert_eq!(
+        run(
+            "$('c').onclick = function () { out.push(this.checked); return false; }; \
+             $('c').click(); said() + $('c').checked"
+        ),
+        "true cfalse"
+    );
+    assert_eq!(
+        run("$('s').click(); $('s').click(); said() + $('r').checked + $('s').checked"),
+        "s change s sfalsetrue"
+    );
+    assert_eq!(run("$('i').click(); said()"), "i submit b");
+    assert_eq!(
+        run("$('off').click(); $('m').click(); said() + $('d').open"),
+        "mtrue"
+    );
+    assert_eq!(
+        run("$('b').onclick = function () { this.click(); return false; }; $('b').click(); said()"),
+        "b"
+    );
+}
+
+#[test]
+fn linked_sheets_list_rules_only_of_their_own_origin() {
+    let moved = format!("{}.moved {{}}", crate::REDIRECTED_SHEET_MARK);
+    let (mut doc, mut ctx) = page_with_sheets(
+        "",
+        &[
+            ("own.css", ".own {}"),
+            ("https://site.test:443/abs.css", ".abs {}"),
+            ("https://cdn.test/a.css", ".cdn {}"),
+            ("//cdn.test/b.css", ".cdn {}"),
+            ("http://site.test/c.css", ".plain {}"),
+            ("moved.css", &moved),
+        ],
+    );
+    let script = "[...document.styleSheets].slice(1).map(sheet => { \
+           try { return sheet.cssRules.length + sheet.cssRules[0].selectorText; } \
+           catch (e) { return e.name; } }).join('|')";
+    let refused = "SecurityError|SecurityError|SecurityError|SecurityError";
+    assert_eq!(
+        show(ctx.eval_script(&mut doc, script)),
+        format!("1.own|1.abs|{refused}")
+    );
+    let out = ctx.eval_script(
+        &mut doc,
+        "var own = document.styleSheets[1], cdn = document.styleSheets[3], out = []; \
+         own.insertRule('.new {}', 1); out.push(own.cssRules.length); \
+         try { cdn.insertRule('.x {}'); } catch (e) { out.push(e.name); } \
+         cdn.ownerNode.setAttribute('crossorigin', ''); out.push(cdn.cssRules.length); out.join('|')",
+    );
+    assert_eq!(show(out), "2|SecurityError|0");
+    assert!(doc
+        .collect_stylesheet_sources()
+        .contains(&lumen_dom::StylesheetSource::Inline(
+            ".own {}\n.new {}".to_string()
+        )));
+
+    // A sandboxed frame has an origin of its own, and a local file reads what lies beside it.
+    ctx.set_origin("null");
+    assert!(show(ctx.eval_script(&mut doc, script)).starts_with("SecurityError|SecurityError"));
+    let (mut doc, mut ctx) =
+        page_with_sheets("", &[("a.css", ".a {}"), ("http://x.test/b.css", "")]);
+    ctx.set_origin("local://document");
+    ctx.set_location_href("local://document");
+    assert_eq!(show(ctx.eval_script(&mut doc, script)), "1.a|SecurityError");
+}

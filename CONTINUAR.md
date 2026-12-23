@@ -40,27 +40,70 @@ Se faltarem, atualize o repositório (`git pull`) antes de começar.
 Depois dela só mudaram documentação e este arquivo. A ordem de documento custou cerca de 0,4 ms por layout
 em uma página de 40 mil nós (relayout de 13 a 16 ms).
 
+## Já feito (terceira parte, no Linux, ainda sem commit)
+
+| Mudança | Onde |
+| --- | --- |
+| `var()` em atributos de apresentação do SVG (logotipo do Guardian) | `lumen-css/src/hints.rs` |
+| Conteúdo de `<details>` fechado fica escondido com qualquer `display` (menu da Cloudflare) | `shown_children` em `lumen-layout/src/tree.rs`; `lumen-css/src/ua.rs`; `lumen-engine/tests/closed_details.rs` |
+| No Linux, o limite do processo isolado mede a memória privada (com swap), sem as páginas do executável; 7 reftests falhavam por isso | `private_memory_bytes` em `lumen-window/src/process_memory.rs` |
+| `<mask>` de SVG | `lumen-layout/src/svg/masks.rs` |
+| `::placeholder` (cor e opacidade) | `PseudoElement::Placeholder` em `lumen-css`; `placeholder_color` em `lumen-layout/src/tree.rs` |
+| `<summary>` abre e fecha o `<details>` (clique, teclado, `toggle`, `name`) | `lumen-engine/src/session/details.rs` |
+| `<text>`/`<tspan>` de SVG (botão "Sign in" da Stripe) | `lumen-layout/src/svg/text.rs`; `lumen-font/src/outline.rs`; atributos de fonte em `lumen-css/src/hints.rs` |
+| `light-dark()` em `fill`/`stroke` (logotipo da MDN) | fim de `resolve_element_style` em `lumen-css/src/cascade.rs` |
+| Altura automática dos campos de texto (busca do docs.rs) | `resolve_form_control_intrinsic_border_size` em `lumen-layout/src/tree.rs` |
+
 ## Pendências, na ordem sugerida
 
-1. **Cloudflare: menu de idioma desenhado aberto** sobre o topo da página. Causa desconhecida. Não foi verificado
-   se a nova ordem de pintura influencia: compare primeiro com um build de `ed1ba81`. `elementFromPoint(700, 150)`
-   não acha o menu, embora ele apareça na imagem. Próximo passo: achar o elemento com o texto "Language & region"
-   e listar `visibility`, `opacity`, `pointer-events` e `style` dos ancestrais.
-2. **GitHub: topo vazio.** O `h1` existe, mas o ancestral de classe `Intro__content__…` tem `opacity: 0`.
-   Causa desconhecida. Próximo passo: ver no CSS e nos scripts o que deveria levar a opacidade a 1.
-3. **Guardian: logotipo preto.** O SVG embutido usa `fill="var(--masthead-nav-link-text)"`. Hipótese ainda não
-   confirmada no código: `var()` não é resolvido em atributos de apresentação. Comece por
-   `crates/lumen-layout/src/svg/mod.rs` e `crates/lumen-css/src/svg_properties.rs`.
-4. **Outros defeitos visuais:** botão "Sign in" da Stripe preto (`<mask>` de SVG sem suporte), texto cortado na
-   busca do docs.rs, logotipo escuro do MDN, texto do "Sign up" do GitHub que parece escuro na captura
-   (o estilo computado é branco), AVIF sem suporte, `transform: skew` ignorado.
-5. **Scripts:** rejeição não tratada na Twitch (leitura de propriedade de `undefined`); `document.referrer`
+1. **Outros defeitos visuais:** texto do "Sign up" do GitHub que parece escuro na captura (o estilo computado é
+   branco), AVIF sem suporte. Em SVG faltam `textPath`, uma posição por caractere e texto em arquivos usados
+   como imagem.
+2. **Scripts:** rejeição não tratada na Twitch (leitura de propriedade de `undefined`); `document.referrer`
    sempre vazio.
-6. **Lacunas da política de referrer:** atributo `referrerpolicy` nos elementos, `fetch(url, { referrerPolicy })`,
+   O `SCRIPT_TIME` da Cloudflare e do The New York Times era espera de rede (DNS lento, pedidos em fila) e foi
+   corrigido em `lumen-limits` (`waiting`), `lumen-script/src/vm/parallel_loads.rs` e `lumen-net/src/dns.rs`.
+   Falta: na captura (`render`), `XMLHttpRequest` e `fetch()` ainda bloqueiam, um por vez; o `SCRIPT_CALL_DEPTH`
+   do The New York Times era `class extends String` (corrigido em `vm/native_base.rs`). Um quadro dele ainda leva
+   uns 35 s, em grande parte interpretando a hidratação do React (perfil: hash de estilos com `charCodeAt`, visita da AST do
+   GraphQL). O interpretador ganhou índice em objetos, `Map` e `Set` grandes (`key_index.rs`), máscara de nomes
+   por ambiente e atalhos para números e folhas: 3x menos no benchmark local, mas só uns 3% no The New York Times
+   (54,5 s para 52,8 s de CPU, os mesmos 231 milhões de passos). Lá o custo é espalhado por passo (~0,2 µs), sem
+   ponto quente; ganho grande pede outra execução (compilar a árvore para bytecode com variáveis já resolvidas).
+   Ao comparar, confira o número de nós (~16.300 na página completa) e de passos: com falha de rede a página
+   monta pela metade e parece 4x mais rápida. Lote de 17 sites repetido depois disso: 17 renderizam, sem
+   `SCRIPT_TIME` nem `SCRIPT_CALL_DEPTH`; npm, Guardian, GitHub e Mozilla dão o mesmo resultado no binário anterior
+   e no novo. A bandeira animada da Mozilla só aparece em alguns instantes da captura (não comparado com um
+   navegador). A coluna estreita da
+   manchete era `array.raw` respondendo em todo array (o Emotion descartava estilos), corrigido em
+   `vm/members.rs`. O véu do aviso de privacidade ficava atrás das setas
+   do menu e das fotos: caixas fixas perdiam o `z-index` do pai, corrigido em `lumen-layout/src/stacking.rs`.
+   Falta: uma caixa que escapa do recorte (`overflow`) de um pai no caminho ainda usa a ordem antiga.
+   ESPN: a foto do destaque saía cinza porque `srcset` e `<picture>` não eram lidos; feito em
+   `lumen-css/src/image_source.rs`.
+   Os botões sobre os cartões de vídeo (floats dentro de itens flex) e o ícone de play fora do
+   centro (`translateZ`) também foram corrigidos. Medir um elemento criado no mesmo script dava
+   0, e o slick da ESPN gravava `width: 0px`; feito em `lumen-engine/src/script_layout.rs`. Limites:
+   a medida não conta animações em curso, e esgotado o tempo (2 s mais 1/4 do decorrido) vale o
+   último layout. No NYT cada layout leva perto de 1 s.
+   `cssRules` agora lista as regras de `<style>`
+   e `<link>` (`dom_api/cssom.rs`, `lumen-css/src/rule_text.rs`); escrever em `rule.style`, `selectorText` e
+   `keyText` muda a folha (`lumen-css/src/rule_edit.rs`), mas não `media.mediaText` nem as regras de um
+   `new CSSStyleSheet()`, que não têm `style`. Tratadores `on...` (propriedades e
+   atributos) e `elemento.click()` funcionam (`lumen-script/src/vm/event_handlers.rs`); faltam `window.onerror`,
+   a ação padrão em `dispatchEvent(new MouseEvent('click'))` e enviar por script um formulário POST. **Teste instável:** `memory_budget`
+   (fotos) passa de 100 MiB em parte das rodadas no Linux, também no commit `6100bf8` (96 a 113 MiB): as fotos
+   são decodificadas ao mesmo tempo em `parallel.rs`. Folhas de outra
+   origem com `crossorigin` devolvem lista vazia porque não são carregadas com CORS. `Object.keys` de uma instância de
+   subclasse de `String` não lista os índices dos caracteres.
+3. **Lacunas da política de referrer:** atributo `referrerpolicy` nos elementos, `fetch(url, { referrerPolicy })`,
    `same-origin` em redirecionamento para outra origem (hoje envia a origem) e política vinda só do cabeçalho
    dentro de processos de conteúdo isolados (lá só o `<meta>` vale).
+4. **`transform`:** `skew` e `rotate` são ignorados em caixas HTML; a pintura só conhece translação e escala
+   (`CssTransform2D`). É uma etapa própria.
 
-Já descartado: a fonte 404 da BBC é erro do próprio site; quase todos os `SCRIPT_TYPE_ERROR` do lote são
+Já descartado: o topo vazio do GitHub é uma animação de entrada; com `--settle 6000` ele aparece
+completo; a fonte 404 da BBC é erro do próprio site; quase todos os `SCRIPT_TYPE_ERROR` do lote são
 detecção de recursos de bibliotecas; o menu da ESPN que sumia era só a captura no início da animação.
 
 ## Como rodar o lote
@@ -103,6 +146,12 @@ o mais lento levou 67 s. Olhe `shot.png` e os `.jsonl` de `logs/`.
 
 Para investigar uma página, `LUMEN_EVAL="<expressão JS>"` imprime o resultado como `EVAL: …` e `LUMEN_TRACE=1`
 mostra os tempos. O guia está em `docs/pt-BR/contributing/debugging-pages.md`.
+
+Em um computador com pouca RAM (menos de 8 GB), compile sem LTO e com dois jobs, e rode no máximo três sites por vez:
+
+```bash
+CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_BUILD_JOBS=2 cargo build --release -p lumen-cli
+```
 
 ## Antes de encerrar
 

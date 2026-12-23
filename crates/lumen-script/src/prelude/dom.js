@@ -134,12 +134,15 @@
   // What the host found when it fetched the image's current source, if it has looked yet.
   function imageOutcome(image) {
     var outcome = image.__lumen_image;
-    return outcome && outcome.src === (image.getAttribute("src") || "").trim() ? outcome : null;
+    return outcome && outcome.src === image.__lumen_image_source ? outcome : null;
   }
   accessor(HTMLImageElement, "complete", function () {
-    return !this.getAttribute("src") || imageOutcome(this) !== null || document.readyState !== "loading";
+    return !this.__lumen_image_source || imageOutcome(this) !== null || document.readyState !== "loading";
   });
-  accessor(HTMLImageElement, "currentSrc", function () { return this.getAttribute("src") ? this.src : ""; });
+  accessor(HTMLImageElement, "currentSrc", function () {
+    var shown = this.__lumen_image_source;
+    try { return shown && new URL(shown, document.baseURI).href; } catch (_) { return shown; }
+  });
   accessor(HTMLImageElement, "x", function () { return this.getBoundingClientRect().left; });
   accessor(HTMLImageElement, "y", function () { return this.getBoundingClientRect().top; });
   hidden(HTMLImageElement.prototype, { decode() { return Promise.resolve(); } });
@@ -365,6 +368,57 @@
     requestSubmit(submitter) {
       if (!this.noValidate && !this.checkValidity()) return;
       if (this.dispatchEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true, submitter: submitter || null }))) this.submit();
+    }
+  });
+
+  // What a click does after its listeners ran, unless one of them cancelled it.
+  var press = function (element) {
+    var at = element.closest("a[href],area[href],button,input,label,summary");
+    if (!at || at.disabled) return;
+    var kind = at.type;
+    if (at.tagName === "BUTTON" || at.tagName === "INPUT") {
+      if (!at.isConnected || !at.form) return;
+      if (kind === "submit" || kind === "image") at.form.requestSubmit(at);
+      else if (kind === "reset") at.form.reset();
+    } else if (at.tagName === "LABEL") {
+      if (at.control && !at.control.contains(element)) at.control.click();
+    } else if (at.tagName === "SUMMARY") {
+      var details = at.parentElement;
+      if (!details || details.tagName !== "DETAILS" || details.querySelector("summary") !== at) return;
+      details.open = !details.open;
+      setTimeout(function () { details.dispatchEvent(new Event("toggle")); }, 0);
+    } else if (at.isConnected && !at.hasAttribute("download") && !/^javascript:/i.test(at.href)) {
+      location.href = at.href;
+    }
+  };
+  var clicking = new WeakSet();
+  hidden(HTMLElement.prototype, {
+    click() {
+      if (this.disabled === true && /^(BUTTON|INPUT|SELECT|TEXTAREA)$/.test(this.tagName) || clicking.has(this)) return;
+      clicking.add(this);
+      try {
+        var box = this.tagName === "INPUT" && /^(checkbox|radio)$/.test(this.type), held = this.checked, others = [];
+        if (box) {
+          if (this.type === "radio" && this.name) {
+            others = Array.from((this.form || document).querySelectorAll("input[type=radio]")).filter(function (other) {
+              return other !== this && other.checked && other.name === this.name && other.form === this.form;
+            }, this);
+          }
+          others.forEach(function (other) { other.checked = false; });
+          this.checked = this.type === "radio" || !held;
+        }
+        var event = new MouseEvent("click", { bubbles: true, cancelable: true, composed: true, view: global });
+        if (!this.dispatchEvent(event)) {
+          if (box) {
+            this.checked = held;
+            others.forEach(function (other) { other.checked = true; });
+          }
+        } else if (!box) press(this);
+        else if (this.isConnected && this.checked !== held) {
+          this.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+          this.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+      } finally { clicking.delete(this); }
     }
   });
 

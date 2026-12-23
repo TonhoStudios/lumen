@@ -12,7 +12,8 @@ use lumen_dom::{Document, NodeId};
 use lumen_error::{record, report_error, ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, LimitKind};
 
-use super::inserted_stylesheets::LinkOutcome;
+use super::inserted_stylesheets::{stylesheet_href, LinkOutcome};
+use super::parallel_loads::BATCH;
 use super::{
     construct_event, decode_fetch_data_url, ScriptContext, ScriptFetchKind, ScriptFetchRequest,
     ScriptValue,
@@ -29,6 +30,17 @@ fn is_javascript_type(raw_type: Option<&str>) -> bool {
             || t.eq_ignore_ascii_case("javascript")
             || t.eq_ignore_ascii_case("module")
     })
+}
+
+fn is_data_url(src: &str) -> bool {
+    src.get(..5)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+}
+
+/// A script element that holds or names JavaScript.
+struct InsertedScript {
+    src: Option<String>,
+    is_module: bool,
 }
 
 /// FNV-1a hash of a script URL without its query, so logs name a source without the URL.
@@ -78,11 +90,50 @@ impl ScriptContext {
         }
         self.running_inserted_scripts = true;
         while !self.pending_scripts.is_empty() {
-            for node in std::mem::take(&mut self.pending_scripts) {
-                self.run_inserted_script(doc, node);
+            for batch in std::mem::take(&mut self.pending_scripts).chunks(BATCH) {
+                self.load_early(doc, batch);
+                for &node in batch {
+                    self.run_inserted_script(doc, node);
+                }
+                self.early_responses.clear();
             }
         }
         self.running_inserted_scripts = false;
+    }
+
+    /// How the script element `node` runs, or `None` when it does not hold JavaScript.
+    fn inserted_script(&self, doc: &Document, node: NodeId) -> Option<InsertedScript> {
+        // `script.type = ...` may be stored as a property instead of the attribute.
+        let type_property = match self.node_script_property(doc, node, "type") {
+            Some(ScriptValue::String(value)) => Some(value),
+            _ => None,
+        };
+        let script_type = doc.get_attribute(node, "type").or(type_property.as_deref());
+        if !is_javascript_type(script_type) || doc.is_fallback_script(node) {
+            return None;
+        }
+        Some(InsertedScript {
+            src: doc
+                .get_attribute(node, "src")
+                .map(str::trim)
+                .filter(|src| !src.is_empty())
+                .map(str::to_string),
+            is_module: script_type.is_some_and(|value| value.trim().eq_ignore_ascii_case("module")),
+        })
+    }
+
+    /// What the inserted element `node` asks the host for.
+    pub(super) fn inserted_source(
+        &self,
+        doc: &Document,
+        node: NodeId,
+    ) -> Option<(ScriptFetchKind, String)> {
+        if doc.tag_name(node)?.eq_ignore_ascii_case("link") {
+            let href = stylesheet_href(doc, node)?;
+            return Some((ScriptFetchKind::Style, href.to_string()));
+        }
+        let src = self.inserted_script(doc, node)?.src?;
+        (!is_data_url(&src)).then_some((ScriptFetchKind::Script, src))
     }
 
     fn run_inserted_script(&mut self, doc: &mut Document, node: NodeId) {
@@ -97,22 +148,9 @@ impl ScriptContext {
             self.fire_script_event(doc, node, kind);
             return;
         }
-        // `script.type = ...` may be stored as a property instead of the attribute.
-        let type_property = match self.node_script_property(doc, node, "type") {
-            Some(ScriptValue::String(value)) => Some(value),
-            _ => None,
-        };
-        let script_type = doc.get_attribute(node, "type").or(type_property.as_deref());
-        if !is_javascript_type(script_type) || doc.is_fallback_script(node) {
+        let Some(InsertedScript { src, is_module }) = self.inserted_script(doc, node) else {
             return;
-        }
-        let is_module =
-            script_type.is_some_and(|value| value.trim().eq_ignore_ascii_case("module"));
-        let src = doc
-            .get_attribute(node, "src")
-            .map(str::trim)
-            .filter(|src| !src.is_empty())
-            .map(str::to_string);
+        };
         let number = self.inserted_script_count.saturating_add(1);
         let label = match &src {
             Some(src) => format!("inserted script #{number} (source {:016x})", source_id(src)),
@@ -205,10 +243,7 @@ impl ScriptContext {
 
     /// The text of the script at `src`: decoded from a `data:` URL, or fetched by the host.
     fn load_inserted_script(&mut self, src: &str) -> Result<String, LumenError> {
-        if src
-            .get(..5)
-            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
-        {
+        if is_data_url(src) {
             return decode_fetch_data_url(src, self.limits.max_script_bytes)
                 .map(|(_, body)| body)
                 .map_err(|(code, message)| {
@@ -230,7 +265,7 @@ impl ScriptContext {
             body: None,
             kind: ScriptFetchKind::Script,
         };
-        let response = resolver(&self.origin, &request)?;
+        let response = self.load_for_element(&resolver, &request)?;
         if !(200..300).contains(&response.status) {
             return Err(record(
                 ErrorTier::Medium,
@@ -242,7 +277,7 @@ impl ScriptContext {
         Ok(response.body)
     }
 
-    /// Runs the element's `on<kind>` handler, then its `kind` listeners.
+    /// Runs the element's `on<kind>` handler and its `kind` listeners.
     pub(super) fn fire_script_event(&mut self, doc: &mut Document, node: NodeId, kind: &str) {
         let mut fuel = self.begin_step_budget();
         let event =
@@ -253,22 +288,6 @@ impl ScriptContext {
                     return;
                 }
             };
-        if let Some(ScriptValue::Function(handler)) =
-            self.node_script_property(doc, node, &format!("on{kind}"))
-        {
-            let result = self.call_user_fn_with_this(
-                doc,
-                handler,
-                vec![event.clone()],
-                Some(ScriptValue::Element(node)),
-                &mut fuel,
-                0,
-                None,
-            );
-            if let Err(err) = result {
-                self.report_inserted_script_abort(err, kind);
-            }
-        }
         if let Err(err) = self.dispatch_script_event(doc, node, &[event], &mut fuel, 0, None) {
             self.report_inserted_script_abort(err, kind);
         }

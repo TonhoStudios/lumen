@@ -22,11 +22,36 @@ impl ScriptContext {
     /// Supplies local external stylesheets fetched for this document.
     pub fn set_external_stylesheets(&mut self, stylesheets: &HashMap<String, String>) {
         self.computed_styles.set_external(stylesheets);
+        self.rule_lists.clear();
+    }
+
+    /// Installs what lays the page out when a script measures it. Without one, scripts read
+    /// the rectangles the host recorded last.
+    pub fn set_page_layout(&mut self, layout: Arc<std::sync::Mutex<dyn PageLayout>>) {
+        self.page_layout = Some(layout);
+    }
+
+    /// Lays the page out if it changed since its last layout, before `node` is measured.
+    pub(crate) fn settle_layout(&mut self, doc: &mut Document, node: NodeId) {
+        if doc.is_layout_current() || !doc.is_connected(node) {
+            return;
+        }
+        let Some(layout) = self.page_layout.clone() else {
+            return;
+        };
+        // The time goes to the layout's own limit, not to that of the script.
+        let containers = lumen_limits::waiting(|| {
+            let mut layout = layout.lock().ok()?;
+            layout.lay_out(doc, self.computed_styles.external())
+        });
+        if let Some(containers) = containers {
+            self.set_container_sizes(containers);
+        }
     }
 
     pub(crate) fn get_computed_style(
         &mut self,
-        doc: &Document,
+        doc: &mut Document,
         args: &[ScriptValue],
     ) -> Result<ScriptValue, LumenError> {
         let Some(ScriptValue::Element(node)) = args.first() else {
@@ -52,11 +77,13 @@ impl ScriptContext {
                 match bare.map(str::to_ascii_lowercase).as_deref() {
                     Some("before") => Some(lumen_css::PseudoElement::Before),
                     Some("after") => Some(lumen_css::PseudoElement::After),
+                    Some("placeholder") => Some(lumen_css::PseudoElement::Placeholder),
                     _ => None,
                 }
             }
             _ => None,
         };
+        self.settle_layout(doc, *node);
         let properties =
             self.computed_styles
                 .for_element(doc, *node, pseudo, self.viewport_size())?;

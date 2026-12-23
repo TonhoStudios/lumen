@@ -303,7 +303,7 @@ impl ScriptContext {
                     if let Some((_, value)) = self
                         .plain_objects
                         .get(*pid)
-                        .and_then(|pairs| pairs.iter().find(|(name, _)| name == prop))
+                        .and_then(|pairs| pairs.find_entry(prop))
                     {
                         let value = value.clone();
                         return Ok(Some((holder, value)));
@@ -359,7 +359,7 @@ impl ScriptContext {
                     if self
                         .plain_objects
                         .get(*pid)
-                        .is_some_and(|pairs| pairs.iter().any(|(k, _)| k == key))
+                        .is_some_and(|pairs| pairs.position_of(key).is_some())
                     {
                         return true;
                     }
@@ -553,15 +553,19 @@ impl ScriptContext {
     /// class for an instance, or the prototype it was created with (`Object.create`,
     /// `Object.setPrototypeOf`). A function's prototype object answers with its parent.
     pub(super) fn object_class(&self, obj: &ScriptValue) -> Option<usize> {
-        let pairs = self.object_properties(obj)?;
-        if let Some(proto) = host_usize_field(pairs, "__lumen_proto_fn_id") {
+        let id_field = |name: &str| match self.stored_property(obj, name) {
+            Some(ScriptValue::Number(id)) if *id >= 0.0 && id.is_finite() => Some(*id as usize),
+            _ => None,
+        };
+        if let Some(proto) = id_field("__lumen_proto_fn_id") {
             return Some(proto);
         }
-        if matches!(obj, ScriptValue::Object(_)) && host_object_tag(pairs) == Some("fn_prototype") {
-            let owner = host_usize_field(pairs, "__lumen_fn_id")?;
-            return self.prototype_parent(owner);
+        if let ScriptValue::Object(pairs) = obj {
+            if host_object_tag(pairs) == Some("fn_prototype") {
+                return self.prototype_parent(id_field("__lumen_fn_id")?);
+            }
         }
-        host_usize_field(pairs, "__lumen_instance_id")
+        id_field("__lumen_instance_id")
             .and_then(|id| self.instances.get(id))
             .map(|inst| inst.class_fn_id)
     }
@@ -631,7 +635,7 @@ impl ScriptContext {
         }
         if let Some(ScriptValue::ObjectRef(statics)) = self.function_property(id, "__lib_statics") {
             let members = self.plain_objects.get(*statics)?;
-            if let Some((_, value)) = members.iter().find(|(name, _)| name == key) {
+            if let Some((_, value)) = members.find_entry(key) {
                 return Some(value.clone());
             }
         }
@@ -988,12 +992,11 @@ impl ScriptContext {
                 }
             }
             if let Some(&obj_id) = self.fn_prototype_objects.get(&cur) {
-                if let Some(val) = self.plain_objects.get(obj_id).and_then(|entries| {
-                    entries
-                        .iter()
-                        .find(|(k, _)| k == prop)
-                        .map(|(_, v)| v.clone())
-                }) {
+                if let Some(val) = self
+                    .plain_objects
+                    .get(obj_id)
+                    .and_then(|entries| entries.find_entry(prop).map(|(_, v)| v.clone()))
+                {
                     return Some(val);
                 }
                 // `Sub.prototype = Object.create(object)`: the chain goes on through the object.
@@ -1004,7 +1007,7 @@ impl ScriptContext {
             if let Some(val) = self.fn_prototypes.get(&cur).and_then(|entries| {
                 entries
                     .iter()
-                    .find(|(k, _)| k == prop)
+                    .find(|(k, _)| crate::text_eq::same_key(k, prop))
                     .map(|(_, v)| v.clone())
             }) {
                 return Some(val);
@@ -1049,7 +1052,10 @@ impl ScriptContext {
                         .and_then(|id| self.instances.get(id))
                         .map(|instance| instance.fields.as_slice())
                 }
-                ScriptValue::ObjectRef(id) => self.plain_objects.get(*id).map(Vec::as_slice),
+                ScriptValue::ObjectRef(id) => self
+                    .plain_objects
+                    .get(*id)
+                    .map(|properties| properties.as_slice()),
                 ScriptValue::Object(pairs) => Some(pairs.as_slice()),
                 _ => None,
             };
@@ -1088,7 +1094,7 @@ impl ScriptContext {
                 .is_some_and(|&obj_id| {
                     self.plain_objects
                         .get(obj_id)
-                        .is_some_and(|props| props.iter().any(|(name, _)| name == key))
+                        .is_some_and(|props| props.position_of(key).is_some())
                 })
         {
             return true;
@@ -1246,11 +1252,10 @@ impl ScriptContext {
         let fn_id = self.prototype_owner(fn_id);
         if let Some(&obj_id) = self.fn_prototype_objects.get(&fn_id) {
             if let Some(entries) = self.plain_objects.get_mut(obj_id) {
-                let replaced = if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| k == &prop)
-                {
+                let replaced = if let Some((_, slot)) = entries.entry_mut(&prop) {
                     Some(std::mem::replace(slot, val))
                 } else {
-                    entries.push((prop.clone(), val));
+                    entries.push_entry((prop.clone(), val));
                     None
                 };
                 if let Some(old) = replaced {

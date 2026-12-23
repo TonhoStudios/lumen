@@ -26,6 +26,7 @@ use lumen_error::{record, ErrorTier, Subsystem};
 
 use super::coroutines::CoroutineSlot;
 use super::CollectionSlot;
+use super::KeyedList;
 use super::{
     array_heap_bytes, estimate_value_bytes, CallableFn, HostBuiltin, PromiseReaction,
     ScriptContext, ScriptValue,
@@ -471,6 +472,9 @@ impl ScriptContext {
             microtasks,
             fetch_resources,
             fetch_resolver: _,
+            page_layout: _,
+            parallel_loads: _,
+            early_responses: _,
             interactive_fetch: _,
             pending_fetches: _,
             origin: _,
@@ -517,6 +521,7 @@ impl ScriptContext {
             plain_objects: _,
             // Expandos and prototypes of nodes are traced with their nodes.
             node_properties: _,
+            inline_handlers,
             document_fragments: _,
             node_prototypes: _,
             closed_shadow_roots: _,
@@ -554,6 +559,8 @@ impl ScriptContext {
             native_receiver_call: _,
             // Weak: the lists are traced through the values that hold them.
             live_lists: _,
+            // Frozen lists of objects that hold only text and numbers.
+            rule_lists: _,
             script_names: _,
             next_script_name: _,
             current_script: _,
@@ -742,6 +749,7 @@ impl ScriptContext {
         marker.functions(upgraded.values().map(|upgrade| upgrade.class));
         marker.functions(attribute_reactions.class_ids());
         marker.functions(pending_definitions.values().copied());
+        marker.functions(inline_handlers.values().flatten().copied());
         marker.functions(node_interfaces.iter().copied());
         marker.functions(idle_time_remaining.iter().copied());
     }
@@ -749,7 +757,12 @@ impl ScriptContext {
     /// Follows marked values and nodes until nothing new is reached.
     fn trace(&self, doc: &Document, marker: &mut Marker) {
         let mut listeners: HashMap<NodeId, Vec<usize>> = HashMap::new();
-        for listener in &self.listeners {
+        // A handler is marked with the property that holds it.
+        for listener in self
+            .listeners
+            .iter()
+            .filter(|l| l.fn_id != super::event_handlers::HANDLER_SLOT)
+        {
             listeners
                 .entry(listener.node_id)
                 .or_default()
@@ -795,7 +808,7 @@ impl ScriptContext {
                     }
                     if let Some(entries) = self.maps.get(id) {
                         marker.add(48);
-                        for (key, value) in entries {
+                        for (key, value) in entries.iter() {
                             marker.add(estimate_value_bytes(key) + estimate_value_bytes(value));
                             marker.value(key);
                             marker.value(value);
@@ -808,7 +821,7 @@ impl ScriptContext {
                     }
                     if let Some(items) = self.sets.get(id) {
                         marker.add(48 + items.iter().map(estimate_value_bytes).sum::<usize>());
-                        marker.values(items);
+                        marker.values(items.as_slice());
                     }
                 }
                 Work::Iterator(id) => {
@@ -1036,7 +1049,7 @@ impl ScriptContext {
         let mut stats = GcStats::default();
         for (id, properties) in self.plain_objects.iter_mut().enumerate() {
             if !marker.objects[id] && properties.capacity() > 0 {
-                *properties = Vec::new();
+                *properties = KeyedList::default();
                 stats.objects_freed += 1;
             }
         }
@@ -1078,13 +1091,13 @@ impl ScriptContext {
         });
         for (id, entries) in self.maps.iter_mut().enumerate() {
             if !marker.maps[id] && entries.capacity() > 0 {
-                *entries = Vec::new();
+                *entries = KeyedList::default();
                 stats.others_freed += 1;
             }
         }
         for (id, items) in self.sets.iter_mut().enumerate() {
             if !marker.sets[id] && items.capacity() > 0 {
-                *items = Vec::new();
+                *items = KeyedList::default();
                 stats.others_freed += 1;
             }
         }

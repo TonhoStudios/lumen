@@ -100,6 +100,11 @@ impl ScriptContext {
         fuel: &mut BudgetCounter,
         depth: usize,
     ) -> Result<Option<ScriptValue>, EvalAbort> {
+        if let Some(base) = self.native_base(&value) {
+            if boxed::primitive_of(&base).is_some() {
+                value = base;
+            }
+        }
         if let ScriptValue::Object(pairs) = &value {
             match host_object_tag(pairs) {
                 Some("date") => {

@@ -8,6 +8,7 @@ mod cff;
 #[cfg(test)]
 mod cff_tests;
 mod color;
+mod outline;
 mod rasterizer;
 mod registry;
 mod system_fallback;

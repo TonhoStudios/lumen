@@ -4,8 +4,9 @@
 //! can read and patch `X.prototype` as they do in browsers. Polyfills and frameworks walk such
 //! lists at startup (`window[name].prototype`), and a missing one stops the whole script.
 //! Instances are not tagged with these interfaces: `instanceof` answers for the core ones.
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
+use super::NameTable;
 use super::{HostBuiltin, HostFnIds};
 
 /// The interface a listed one inherits from.
@@ -321,7 +322,7 @@ pub(super) struct Interfaces {
     pub(super) prototype_parents: Vec<(usize, usize)>,
     pub(super) node_interfaces: HashSet<usize>,
     /// Lowercase tag name to the interface its elements are instances of.
-    pub(super) tag_interfaces: HashMap<&'static str, usize>,
+    pub(super) tag_interfaces: NameTable,
     /// The `Text` and `Comment` interfaces.
     pub(super) text: Option<usize>,
     pub(super) comment: Option<usize>,
@@ -332,12 +333,12 @@ pub(super) fn register(
     reg_host: &mut impl FnMut(HostBuiltin) -> usize,
     host_fns: &HostFnIds,
 ) -> Interfaces {
-    let mut ids: HashMap<&'static str, usize> = HashMap::new();
+    let mut ids: NameTable = NameTable::default();
     let mut registered = Interfaces {
         globals: Vec::with_capacity(INTERFACES.len()),
         prototype_parents: Vec::new(),
         node_interfaces: HashSet::new(),
-        tag_interfaces: HashMap::new(),
+        tag_interfaces: NameTable::default(),
         text: None,
         comment: None,
     };

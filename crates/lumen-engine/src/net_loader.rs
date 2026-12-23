@@ -9,6 +9,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use lumen_css::{parse_stylesheet_with_media, MediaContext};
 use lumen_dom::{Document, ScriptSource, StylesheetSource};
@@ -755,7 +756,7 @@ pub(crate) fn build_fetch_resolver(
     http_cache: Arc<Mutex<HttpCache>>,
 ) -> FetchResolver {
     let req_seq = Arc::new(AtomicU64::new(10_000));
-    Arc::new(move |doc_origin: &str, req: &ScriptFetchRequest| {
+    let resolver = move |doc_origin: &str, req: &ScriptFetchRequest| {
         crate::sandbox::enforce_network_reachable("script fetch() network request")?;
         // A script element's request is no-cors: no preflight, no CORS check of the response.
         let is_script = matches!(req.kind, ScriptFetchKind::Script | ScriptFetchKind::Style);
@@ -825,11 +826,7 @@ pub(crate) fn build_fetch_resolver(
                 if !is_script {
                     validate_cors_access(effective_origin, &cached_resp)?;
                 }
-                return Ok(ScriptFetchResponse::from_bytes(
-                    cached_resp.status,
-                    cached_resp.headers,
-                    cached_resp.body,
-                ));
+                return Ok(script_response(req.kind, &target, cached_resp));
             }
         }
 
@@ -946,12 +943,52 @@ pub(crate) fn build_fetch_resolver(
             }
         }
 
-        Ok(ScriptFetchResponse::from_bytes(
-            resp.status,
-            resp.headers,
-            resp.body,
-        ))
+        Ok(script_response(req.kind, &target, resp))
+    };
+    Arc::new(move |doc_origin: &str, req: &ScriptFetchRequest| {
+        let started = Instant::now();
+        let result = resolver(doc_origin, req);
+        crate::trace!(
+            "script request ({:?}) to {} in {:.1} ms: {}",
+            req.kind,
+            traced_origin(&req.url),
+            started.elapsed().as_secs_f64() * 1000.0,
+            match &result {
+                Ok(response) => response.status.to_string(),
+                Err(err) => err.code.to_string(),
+            }
+        );
+        result
     })
+}
+
+/// What a script request to `target` gets from `response`.
+fn script_response(
+    kind: ScriptFetchKind,
+    target: &ParsedUrl,
+    response: HttpResponse,
+) -> ScriptFetchResponse {
+    let redirected = kind == ScriptFetchKind::Style
+        && response.final_url.origin_string() != target.origin_string();
+    let body = if redirected {
+        mark_redirected_sheet(response.body)
+    } else {
+        response.body
+    };
+    ScriptFetchResponse::from_bytes(response.status, response.headers, body)
+}
+
+/// The scheme and host of `url` for traces, which leave out paths and queries.
+fn traced_origin(url: &str) -> &str {
+    let url = url.trim();
+    let Some(start) = url.find("://").map(|at| at + 3) else {
+        return "the document's origin";
+    };
+    let rest = url.get(start..).unwrap_or_default();
+    let end = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+    let host = rest.get(..end).unwrap_or_default();
+    // User information, when the URL has it, stands before the last `@`.
+    host.rsplit('@').next().unwrap_or_default()
 }
 
 fn collect_style_resources(
@@ -1069,6 +1106,12 @@ fn add_missing_headers(headers: &mut Vec<(String, String)>, defaults: Vec<(Strin
     }
 }
 
+/// Marks the text of a sheet that a redirect took from another origin than the one its address
+/// names, so scripts cannot read its rules.
+fn mark_redirected_sheet(body: Vec<u8>) -> Vec<u8> {
+    [lumen_script::REDIRECTED_SHEET_MARK.as_bytes(), &body].concat()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fetch_limited_network_bytes(
     base_url: &ParsedUrl,
@@ -1176,6 +1219,9 @@ fn fetch_limited_network_bytes(
                     format!("{violation} ({resource})"),
                 ));
                 return Ok(None);
+            }
+            if subsystem == Subsystem::Css && resp.final_url.origin_string() != target_origin {
+                return Ok(Some(mark_redirected_sheet(resp.body)));
             }
             Ok(Some(resp.body))
         }
@@ -1775,11 +1821,12 @@ fn load_page_resources(
     }
 
     let images = unique(
-        parsed
-            .document
-            .collect_image_srcs()
-            .into_iter()
-            .chain(style_images),
+        lumen_css::image_sources(
+            &parsed.document,
+            &MediaContext::new(options.width, options.height),
+        )
+        .into_iter()
+        .chain(style_images),
     );
     loaded.image_state.remember(&images, limits);
     if loaded.image_mode == ImageMode::KeepEncoded {
@@ -1997,11 +2044,12 @@ fn load_local_subresources(
         }
     }
 
-    let sources = parsed
-        .document
-        .collect_image_srcs()
-        .into_iter()
-        .chain(style_images);
+    let sources = lumen_css::image_sources(
+        &parsed.document,
+        &MediaContext::new(options.width, options.height),
+    )
+    .into_iter()
+    .chain(style_images);
     load_images(
         sources,
         &mut loaded,
@@ -2045,12 +2093,13 @@ pub(super) fn render_inline(
             options,
             &mut loaded.warnings,
         );
-        let sources = parsed
-            .document
-            .collect_image_srcs()
-            .into_iter()
-            .chain(style_images)
-            .filter(|src| crate::data_url::is_data_url(src));
+        let sources = lumen_css::image_sources(
+            &parsed.document,
+            &MediaContext::new(options.width, options.height),
+        )
+        .into_iter()
+        .chain(style_images)
+        .filter(|src| crate::data_url::is_data_url(src));
         load_images(
             sources,
             &mut loaded,

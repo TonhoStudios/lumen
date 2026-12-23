@@ -1,7 +1,7 @@
 //! Live lexical environments shared by function declarations and their closures.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use lumen_error::{record, ErrorTier, Subsystem};
@@ -24,6 +24,10 @@ pub(crate) type HeapReleaseSink = Arc<AtomicUsize>;
 #[derive(Debug, Default)]
 struct Environment {
     bindings: Mutex<Bindings>,
+    /// The [`name_bit`]s of every name bound here, so that looking a name up through the
+    /// enclosing environments passes over most of those without it, lock and all. A removed
+    /// name may leave its bit behind.
+    names: AtomicU64,
     live_links: Mutex<HashMap<String, (Scope, String)>>,
     /// Whether `live_links` holds anything; most environments never link, and reading this
     /// spares looking up a missing name twice.
@@ -32,6 +36,25 @@ struct Environment {
     charged: AtomicUsize,
     /// Where `charged` goes back when the environment is dropped; set on the first charge.
     sink: OnceLock<HeapReleaseSink>,
+}
+
+/// One of 64 bits for `name`, from its length and first and last bytes.
+#[inline]
+fn name_bit(name: &str) -> u64 {
+    let bytes = name.as_bytes();
+    let (Some(first), Some(last)) = (bytes.first(), bytes.last()) else {
+        return 1;
+    };
+    let mixed = usize::from(*first)
+        .wrapping_add(usize::from(*last).wrapping_mul(7))
+        .wrapping_add(bytes.len().wrapping_mul(31));
+    1 << (mixed & 63)
+}
+
+fn name_bits(bindings: &Bindings) -> u64 {
+    bindings
+        .iter()
+        .fold(0, |bits, (name, _)| bits | name_bit(name))
 }
 
 impl Drop for Environment {
@@ -74,6 +97,7 @@ impl Scope {
     pub(crate) fn new(bindings: Bindings) -> Self {
         Self {
             env: Arc::new(Environment {
+                names: AtomicU64::new(name_bits(&bindings)),
                 bindings: Mutex::new(bindings),
                 live_links: Mutex::new(HashMap::new()),
                 has_live_links: AtomicBool::new(false),
@@ -128,6 +152,7 @@ impl Scope {
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        *env.names.get_mut() = 0;
         *env.has_live_links.get_mut() = false;
         Some(self)
     }
@@ -137,6 +162,7 @@ impl Scope {
     pub(crate) fn reuse_or_new(spare: Option<Self>, bindings: Bindings) -> Self {
         if let Some(mut scope) = spare {
             if let Some(env) = Arc::get_mut(&mut scope.env) {
+                *env.names.get_mut() = name_bits(&bindings);
                 *env.bindings.get_mut().unwrap_or_else(|e| e.into_inner()) = bindings;
                 return scope;
             }
@@ -205,6 +231,9 @@ impl Scope {
     }
 
     pub(crate) fn get(&self, name: &str) -> Option<ScriptValue> {
+        if self.lacks(name) {
+            return None;
+        }
         if let Some(val) = self.bindings().get(name).cloned() {
             return Some(val);
         }
@@ -218,6 +247,13 @@ impl Scope {
         None
     }
 
+    /// Whether `name` is certainly neither bound nor linked here.
+    #[inline]
+    pub(crate) fn lacks(&self, name: &str) -> bool {
+        self.env.names.load(Ordering::Acquire) & name_bit(name) == 0
+            && !self.env.has_live_links.load(Ordering::Acquire)
+    }
+
     /// The value at `slot` if the binding there is `name` itself (the same text allocation):
     /// the check a remembered position needs.
     pub(crate) fn get_at(&self, slot: usize, name: &str) -> Option<ScriptValue> {
@@ -227,6 +263,9 @@ impl Scope {
     /// Like [`get`](Self::get), also giving the binding's position (`None` for a name found
     /// through a live link).
     pub(crate) fn get_slotted(&self, name: &str) -> Option<(Option<usize>, ScriptValue)> {
+        if self.lacks(name) {
+            return None;
+        }
         if let Some((slot, value)) = self.bindings().get_slotted(name) {
             return Some((Some(slot), value.clone()));
         }
@@ -269,12 +308,19 @@ impl Scope {
 
     /// Stores `value` under `name` and returns the value it replaced, if any.
     pub(crate) fn insert(&self, name: crate::JsStr, value: ScriptValue) -> Option<ScriptValue> {
+        self.note_name(&name);
         self.bindings().insert(name, value)
+    }
+
+    /// Records that `name` is about to be bound here.
+    fn note_name(&self, name: &str) {
+        self.env.names.fetch_or(name_bit(name), Ordering::AcqRel);
     }
 
     pub(crate) fn declare_undefined(&self, name: &crate::JsStr) {
         let mut bindings = self.bindings();
         if !bindings.contains_key(name.as_str()) {
+            self.note_name(name);
             bindings.insert(name.clone(), ScriptValue::Undefined);
         }
     }
@@ -286,6 +332,9 @@ impl Scope {
         name: &str,
         value: ScriptValue,
     ) -> Result<ScriptValue, ScriptValue> {
+        if self.lacks(name) {
+            return Err(value);
+        }
         if let Some(binding) = self.bindings().get_mut(name) {
             Ok(std::mem::replace(binding, value))
         } else {

@@ -6,7 +6,7 @@
 //! changes, [`scroll_page`] draws the next frames from it.
 
 use lumen_css::{ComputedStyle, Display};
-use lumen_display::{Color, DisplayList};
+use lumen_display::{Color, DisplayList, Rect};
 use lumen_dom::NodeId;
 use lumen_error::LumenError;
 
@@ -18,11 +18,12 @@ use crate::paint::{
 };
 use crate::sticky::StickyLayout;
 use crate::tree::{
-    apply_css_transforms, determine_canvas_background, resolve_percent_radii, BudgetTracker,
-    InternalBoxData, InternalTree, LayoutReadCtx,
+    apply_css_transforms, determine_canvas_background, is_out_of_flow, resolve_percent_radii,
+    BudgetTracker, InternalBoxData, InternalTree, LayoutReadCtx,
 };
 use crate::{
-    clipping, markers, LayoutInteractionState, LayoutTree, PageInputs, PaintCache, ViewportScroll,
+    clipping, markers, stacking, LayoutInteractionState, LayoutTree, PageInputs, PaintCache,
+    ViewportScroll,
 };
 
 /// What painting needs of a layout besides its [`LayoutTree`], to draw it at another scroll
@@ -34,6 +35,64 @@ pub struct RetainedLayout {
     sticky: StickyLayout,
     canvas_background: Color,
     viewport: (u32, u32),
+}
+
+/// The boxes of a page, where they are drawn at `scroll`.
+fn place_boxes(
+    ctx: &LayoutReadCtx<'_>,
+    scroll: ViewportScroll,
+    budget: &mut BudgetTracker,
+) -> (InternalTree, StickyLayout) {
+    let mut tree = InternalTree::default();
+    build_root_layout(ctx, &mut tree, budget);
+    for (layout_box, data) in tree.boxes.iter().zip(&mut tree.internal) {
+        if let Some(node) = layout_box.node_id {
+            data.document_order = ctx.document_order.of_node(node);
+        }
+    }
+    tree.viewport = (ctx.viewport_width, ctx.viewport_height);
+    stacking::record_written_places(ctx.doc, &mut tree, |node| {
+        is_out_of_flow(ctx.style_of(node))
+    });
+    let mut sticky = StickyLayout::new(&mut tree);
+    resolve_percent_radii(&mut tree);
+    apply_css_transforms(&mut tree);
+    clipping::resolve(&mut tree);
+    sticky.record_positions(&mut tree);
+    sticky.place(&mut tree, scroll, (ctx.viewport_width, ctx.viewport_height));
+    (tree, sticky)
+}
+
+/// Lays a page out without drawing it, and gives the border box of each element: what
+/// [`layout_page`] would give with the same arguments.
+#[must_use]
+pub fn measure_page(
+    inputs: &PageInputs<'_>,
+    viewport: (u32, u32),
+    scroll: ViewportScroll,
+    state: &LayoutInteractionState,
+) -> Vec<(NodeId, Rect)> {
+    let mut budget = BudgetTracker::new(inputs.limits);
+    let ordinals = markers::ordinals(inputs.doc, inputs.styles, &mut budget);
+    let marker_images = markers::images(inputs.styles, inputs.images, inputs.limits, &mut budget);
+    let document_order = DocumentOrder::new(inputs.doc, inputs.styles);
+    let ctx = LayoutReadCtx {
+        document_order: &document_order,
+        marker_images: &marker_images,
+        ordinals: &ordinals,
+        doc: inputs.doc,
+        styles: inputs.styles,
+        fonts: inputs.fonts,
+        images: inputs.images,
+        viewport_width: viewport.0 as f32,
+        viewport_height: viewport.1 as f32,
+        state,
+    };
+    let (tree, _) = place_boxes(&ctx, scroll, &mut budget);
+    tree.boxes
+        .iter()
+        .filter_map(|item| Some((item.node_id?, item.geometry.border_rect)))
+        .collect()
 }
 
 /// Lays a page out and draws it at `scroll`. `cache` keeps computed pixels between the frames
@@ -63,19 +122,7 @@ pub fn layout_page(
     };
 
     let canvas_background = determine_canvas_background(&ctx);
-    let mut tree = InternalTree::default();
-    build_root_layout(&ctx, &mut tree, &mut budget);
-    for (layout_box, data) in tree.boxes.iter().zip(&mut tree.internal) {
-        if let Some(node) = layout_box.node_id {
-            data.document_order = document_order.of_node(node);
-        }
-    }
-    let mut sticky = StickyLayout::new(&mut tree);
-    resolve_percent_radii(&mut tree);
-    apply_css_transforms(&mut tree);
-    clipping::resolve(&mut tree);
-    sticky.record_positions(&mut tree);
-    sticky.place(&mut tree, scroll, (ctx.viewport_width, ctx.viewport_height));
+    let (tree, sticky) = place_boxes(&ctx, scroll, &mut budget);
 
     // The document or its styles may have changed since the last layout.
     cache.forget_drawings();
@@ -145,6 +192,7 @@ pub fn scroll_page(
         css_clips: std::mem::take(&mut layout_tree.css_clips),
         root: layout_tree.root,
         sticky: Vec::new(),
+        viewport: (retained.viewport.0 as f32, retained.viewport.1 as f32),
     };
     let viewport = retained.viewport;
     if retained
@@ -218,6 +266,7 @@ pub fn restyle_opacity(
             css_clips: std::mem::take(&mut layout_tree.css_clips),
             root: layout_tree.root,
             sticky: Vec::new(),
+            viewport: (retained.viewport.0 as f32, retained.viewport.1 as f32),
         };
         layout_tree.paint_order = compute_paint_order(&tree);
         layout_tree.boxes = tree.boxes;

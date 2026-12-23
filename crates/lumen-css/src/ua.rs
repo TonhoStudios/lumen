@@ -39,7 +39,7 @@ slot {
     display: contents;
 }
 
-details:not([open]) > :not(summary), [popover]:not(:popover-open) {
+[popover]:not(:popover-open) {
     display: none;
 }
 

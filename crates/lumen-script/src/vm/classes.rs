@@ -538,6 +538,8 @@ impl ScriptContext {
                     }
                     let base =
                         self.call_user_fn(doc, class_fn_id, args, fuel, call_depth, event_state)?;
+                    // `String`, `Number` and `Boolean` called as functions give a primitive.
+                    let base = self.object_from(Some(base))?;
                     self.set_native_base(&this_val, base)?;
                 }
                 Ok(this_val)

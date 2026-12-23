@@ -404,6 +404,8 @@ pub enum SelectorTarget {
 pub enum PseudoElement {
     Before,
     After,
+    /// The hint text of an empty text field.
+    Placeholder,
 }
 
 /// Interactive DOM state used when matching dynamic pseudo-classes (`:focus`, `:hover`, `:active`, `:checked`).

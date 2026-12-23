@@ -6,6 +6,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 /// A map keyed by a heap id (function, object or node number), hashed without SipHash.
 pub(crate) type IdMap<V> = HashMap<usize, V, crate::fast_hash::FastHashState>;
+/// A table of built-in members by name, hashed without SipHash: its keys are the engine's own.
+pub(crate) type NameTable = HashMap<&'static str, usize, crate::fast_hash::FastHashState>;
 /// A set of heap ids, hashed without SipHash.
 pub(crate) type IdSet = HashSet<usize, crate::fast_hash::FastHashState>;
 use std::fmt;
@@ -14,6 +16,7 @@ use std::sync::Arc;
 use crate::array::{ArrayKind, JsArray};
 use crate::bigint::BigInt;
 use crate::binary::{Binary, BinaryKind};
+pub(crate) use crate::key_index::KeyedList;
 use crate::scope::{HeapReleaseSink, Scope};
 
 use lumen_dom::{Document, NodeId, NodeKind};
@@ -51,6 +54,8 @@ pub enum ScriptEventKind {
     Focus,
     KeyDown,
     Submit,
+    /// A `<details>` opened or closed.
+    Toggle,
 }
 
 impl ScriptEventKind {
@@ -64,6 +69,7 @@ impl ScriptEventKind {
             Self::Focus => "focus",
             Self::KeyDown => "keydown",
             Self::Submit => "submit",
+            Self::Toggle => "toggle",
         }
     }
 }
@@ -348,6 +354,19 @@ impl fmt::Debug for HostFetchHook {
             "HostFetchHook(None)"
         })
     }
+}
+
+/// Lays the page out for a script that measures it. The host installs one with
+/// [`ScriptContext::set_page_layout`].
+pub trait PageLayout: Send + fmt::Debug {
+    /// Lays `doc` out as it is now and records the rectangle of each element in it.
+    /// `external_stylesheets` holds the linked sheets by the address the page gives them.
+    /// Returns the sizes of the query containers, or `None` when no layout was made.
+    fn lay_out(
+        &mut self,
+        doc: &mut Document,
+        external_stylesheets: &HashMap<String, String>,
+    ) -> Option<lumen_css::ContainerSizes>;
 }
 
 #[derive(Clone, Default)]
@@ -727,37 +746,37 @@ pub struct ScriptContext {
     scopes: Vec<Scope>,
     functions: Vec<CallableFn>,
     host_fns: HostFnIds,
-    math_methods: HashMap<&'static str, usize>,
-    console_methods: HashMap<&'static str, usize>,
-    reflect_methods: HashMap<&'static str, usize>,
+    math_methods: NameTable,
+    console_methods: NameTable,
+    reflect_methods: NameTable,
     computed_styles: crate::computed_style::ComputedStyles,
-    node_methods: HashMap<&'static str, usize>,
+    node_methods: NameTable,
     /// Extra element/document methods exposed as function values on DOM prototypes.
-    dom_methods: HashMap<&'static str, usize>,
-    dom_getters: HashMap<&'static str, usize>,
-    dom_setters: HashMap<&'static str, usize>,
-    object_methods: HashMap<&'static str, usize>,
-    number_methods: HashMap<&'static str, usize>,
+    dom_methods: NameTable,
+    dom_getters: NameTable,
+    dom_setters: NameTable,
+    object_methods: NameTable,
+    number_methods: NameTable,
     /// `Date` and `Symbol` statics as function values, by name.
-    date_statics: HashMap<&'static str, usize>,
-    symbol_statics: HashMap<&'static str, usize>,
-    array_static_methods: HashMap<&'static str, usize>,
-    array_methods: HashMap<&'static str, usize>,
-    string_methods: HashMap<&'static str, usize>,
-    collection_methods: HashMap<&'static str, usize>,
+    date_statics: NameTable,
+    symbol_statics: NameTable,
+    array_static_methods: NameTable,
+    array_methods: NameTable,
+    string_methods: NameTable,
+    collection_methods: NameTable,
     /// Native methods of the other host classes, by constructor and name (`URL`, `Storage`,
     /// `DOMTokenList`...).
-    host_class_methods: IdMap<HashMap<&'static str, usize>>,
+    host_class_methods: IdMap<NameTable>,
     /// The next host method call runs the native method even when a page replaced it: it is
     /// the page calling the original it kept.
     calling_native: bool,
     /// Native methods of promises, numbers and booleans as function values.
-    this_methods: HashMap<&'static str, usize>,
+    this_methods: NameTable,
     /// `Promise` static methods as function values.
-    promise_statics: HashMap<&'static str, usize>,
-    date_getters: HashMap<&'static str, usize>,
-    regexp_methods: HashMap<&'static str, usize>,
-    function_methods: HashMap<&'static str, usize>,
+    promise_statics: NameTable,
+    date_getters: NameTable,
+    regexp_methods: NameTable,
+    function_methods: NameTable,
     listeners: Vec<RegisteredListener>,
     readiness: readiness::Readiness,
     timers: Vec<ScheduledTimer>,
@@ -767,6 +786,9 @@ pub struct ScriptContext {
     microtasks: VecDeque<Microtask>,
     fetch_resources: HashMap<String, (u16, String)>,
     fetch_resolver: HostFetchHook,
+    page_layout: Option<Arc<std::sync::Mutex<dyn PageLayout>>>,
+    parallel_loads: Option<fn() -> Result<(), LumenError>>,
+    early_responses: Vec<parallel_loads::EarlyResponse>,
     interactive_fetch: Option<fn() -> Result<(), LumenError>>,
     pending_fetches: Vec<crate::background_fetch::PendingFetch>,
     origin: String,
@@ -780,8 +802,8 @@ pub struct ScriptContext {
     mutation_observers: Vec<MutationObserverState>,
     proxies: Vec<(ScriptValue, ScriptValue)>,
     instances: Vec<InstanceState>,
-    maps: Vec<Vec<(ScriptValue, ScriptValue)>>,
-    sets: Vec<Vec<ScriptValue>>,
+    maps: Vec<KeyedList<(ScriptValue, ScriptValue)>>,
+    sets: Vec<KeyedList<ScriptValue>>,
     /// Properties scripts stored on maps and sets (`map.owner = x`, `set.add = wrapper`), by
     /// collection. The objects that stand for a collection are copies, so they cannot hold them.
     collection_props: HashMap<CollectionSlot, Vec<(String, ScriptValue)>>,
@@ -809,7 +831,7 @@ pub struct ScriptContext {
     /// Calls of generators and async functions.
     coroutines: Vec<coroutines::CoroutineSlot>,
     /// The error constructors by name.
-    error_constructors: HashMap<&'static str, usize>,
+    error_constructors: NameTable,
     /// The labels written before the loop about to start.
     loop_labels: Vec<String>,
     local_storage: HashMap<String, Vec<(String, String)>>,
@@ -836,8 +858,10 @@ pub struct ScriptContext {
     next_timer_id: usize,
     timer_nesting: u8,
     next_symbol_id: usize,
-    plain_objects: Vec<ObjectProperties>,
+    plain_objects: Vec<KeyedList<(String, ScriptValue)>>,
     node_properties: HashMap<NodeId, ObjectProperties>,
+    /// The functions of `on...` attributes by their text, `None` for code that does not parse.
+    inline_handlers: HashMap<String, Option<usize>>,
     document_fragments: HashSet<NodeId>,
     /// Nodes whose prototype a script replaced (`node.__proto__ = X.prototype`,
     /// `Object.setPrototypeOf(node, X.prototype)`): the function whose prototype they now use.
@@ -849,7 +873,7 @@ pub struct ScriptContext {
     /// The `ShadowRoot` interface object, the prototype of every shadow root.
     shadow_root_interface: usize,
     /// The interface of each HTML tag that has its own (`button` -> `HTMLButtonElement`).
-    tag_interfaces: HashMap<&'static str, usize>,
+    tag_interfaces: NameTable,
     /// The `Text` and `Comment` interfaces.
     text_interface: Option<usize>,
     comment_interface: Option<usize>,
@@ -871,7 +895,7 @@ pub struct ScriptContext {
     /// Global names of the host constructors (`HTMLElement.name`).
     host_fn_names: IdMap<&'static str>,
     /// The constructor of each kind of host object, by the tag the objects carry.
-    tag_classes: HashMap<&'static str, usize>,
+    tag_classes: NameTable,
     binary_classes: binaries::BinaryClasses,
     fn_prototypes: IdMap<ObjectProperties>,
     /// Live `ObjectRef` prototypes assigned via `F.prototype = obj`.
@@ -905,6 +929,8 @@ pub struct ScriptContext {
     native_receiver_call: bool,
     /// The live `childNodes`, `children` and `attributes` lists scripts hold.
     live_lists: live_lists::LiveLists,
+    /// The lists of sheets and rules read last (see `dom_api::cssom`).
+    pub(crate) rule_lists: crate::dom_api::cssom::RuleLists,
     /// Names of the scripts run so far ("inline script #3", ...), indexed by `CodeOrigin::script`.
     script_names: Vec<String>,
     /// Name given by the host for the next script `eval_script` runs.
@@ -1007,6 +1033,7 @@ mod embedder;
 mod encoding;
 mod errors;
 mod eval;
+mod event_handlers;
 mod events;
 mod exec;
 mod fetch;
@@ -1025,6 +1052,7 @@ mod object_methods;
 mod object_statics;
 mod objects;
 mod operators;
+mod parallel_loads;
 mod primitive_methods;
 mod profiler;
 mod promises;
@@ -1084,9 +1112,8 @@ use self::globals::{
 };
 use self::heap::{array_heap_bytes, estimate_value_bytes};
 use self::natives::{COLLECTION_METHODS, THIS_METHODS};
-use self::operators::{
-    array_has_key, assign_op_to_binary, js_to_i32, js_to_u32, same_value_zero, strict_eq,
-};
+pub(crate) use self::operators::same_value_zero;
+use self::operators::{array_has_key, assign_op_to_binary, js_to_i32, js_to_u32, strict_eq};
 use self::promises::{arena_promise_id, PROMISE_STATICS};
 use self::string_index::{resolve_slice_index, str_index_of, str_last_index_of, StringIndexCache};
 use self::urls::resolve_relative_http_url;

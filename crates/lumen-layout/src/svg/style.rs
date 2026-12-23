@@ -17,7 +17,7 @@ pub(super) struct Styles<'a> {
 }
 
 impl<'a> Styles<'a> {
-    fn computed(self, node: NodeId) -> Option<&'a ComputedStyle> {
+    pub fn computed(self, node: NodeId) -> Option<&'a ComputedStyle> {
         self.computed.get(node.0 as usize)
     }
 
@@ -97,6 +97,25 @@ pub(super) fn local_url(text: &str) -> Option<(&str, &str)> {
     Some((id, after.trim()))
 }
 
+/// Which part of a chunk of text its position is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Anchor {
+    Start,
+    Middle,
+    End,
+}
+
+/// Which line of the text its vertical position is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Baseline {
+    Alphabetic,
+    Central,
+    Middle,
+    Hanging,
+    Top,
+    Bottom,
+}
+
 /// The style of one element, with what it inherited.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct ShapeStyle {
@@ -111,6 +130,8 @@ pub(super) struct ShapeStyle {
     /// The opacities of the element and of the groups it is in, multiplied.
     pub opacity: f32,
     pub color: ColorRgba,
+    pub anchor: Anchor,
+    pub baseline: Baseline,
 }
 
 impl Default for ShapeStyle {
@@ -133,6 +154,8 @@ impl Default for ShapeStyle {
             visible: true,
             opacity: 1.0,
             color: ColorRgba::BLACK,
+            anchor: Anchor::Start,
+            baseline: Baseline::Alphabetic,
         }
     }
 }
@@ -220,6 +243,23 @@ impl ShapeStyle {
         }
         if let Some(rule) = given("clip-rule") {
             self.clip_rule = parse_rule(&rule);
+        }
+        if let Some(anchor) = given("text-anchor") {
+            self.anchor = match anchor.trim() {
+                "middle" => Anchor::Middle,
+                "end" => Anchor::End,
+                _ => Anchor::Start,
+            };
+        }
+        if let Some(baseline) = given("dominant-baseline") {
+            self.baseline = match baseline.trim() {
+                "central" => Baseline::Central,
+                "middle" => Baseline::Middle,
+                "hanging" => Baseline::Hanging,
+                "text-before-edge" | "text-top" => Baseline::Top,
+                "text-after-edge" | "text-bottom" | "ideographic" => Baseline::Bottom,
+                _ => Baseline::Alphabetic,
+            };
         }
         let stroke = &mut self.stroke_style;
         if let Some(width) = given("stroke-width")

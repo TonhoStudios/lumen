@@ -22,7 +22,7 @@ use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_limits::ResourceLimits;
 
 pub use headless::HeadlessWindow;
-pub use process_memory::ChildMemoryLimit;
+pub use process_memory::{private_memory_bytes, ChildMemoryLimit};
 pub use system_memory::{peak_memory_bytes, physical_memory_bytes};
 
 /// Configuration used when opening a [`HeadlessWindow`] or [`NativeWindow`].

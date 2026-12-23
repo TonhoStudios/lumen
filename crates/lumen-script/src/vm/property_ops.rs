@@ -212,7 +212,7 @@ impl ScriptContext {
     fn owns_plain_property(&self, id: usize, key: &str) -> bool {
         self.plain_objects
             .get(id)
-            .is_some_and(|pairs| pairs.iter().any(|(name, _)| name == key))
+            .is_some_and(|pairs| pairs.position_of(key).is_some())
     }
 
     /// `delete object.key`. Returns whether the property is gone, and the new version of a
@@ -260,7 +260,9 @@ impl ScriptContext {
                     return Ok((!self.owns_plain_property(*id, key), None));
                 }
                 if let Some(pairs) = self.plain_objects.get_mut(*id) {
-                    pairs.retain(|(name, _)| name != key);
+                    while let Some(at) = pairs.position_of(key) {
+                        pairs.remove_at(at);
+                    }
                 }
                 self.forget_non_enumerable(*id, key);
                 if let Some(limits) = self.restrictions.get_mut(id) {
@@ -297,6 +299,7 @@ impl ScriptContext {
                 }
             }
             ScriptValue::Element(node) => {
+                self.note_handler_property(*node, key, &ScriptValue::Undefined);
                 if let Some(pairs) = self.node_properties.get_mut(node) {
                     pairs.retain(|(name, _)| name != key);
                 }
@@ -496,7 +499,7 @@ impl ScriptContext {
                 .plain_objects
                 .get(*id)
                 .filter(|_| !crate::object::is_hidden_key(key))
-                .and_then(|pairs| pairs.iter().find(|(name, _)| name == key))
+                .and_then(|pairs| pairs.find_entry(key))
                 .map(|(_, value)| value.clone()),
             _ => self
                 .own_property_entries(object)
@@ -648,7 +651,7 @@ impl ScriptContext {
                 let names = self
                     .plain_objects
                     .get(*id)
-                    .map(Vec::as_slice)
+                    .map(|properties| properties.as_slice())
                     .unwrap_or_default();
                 let all = |set: &HashSet<String>| names.iter().all(|(name, _)| set.contains(name));
                 let sealed = limits.sealed || all(&limits.permanent);

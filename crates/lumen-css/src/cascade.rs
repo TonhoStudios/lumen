@@ -13,7 +13,7 @@ mod lists;
 mod outline;
 mod placement;
 mod tiles;
-mod viewport_units;
+pub(crate) mod viewport_units;
 mod warnings;
 
 use grid_tracks::GridTracksValue;
@@ -223,6 +223,7 @@ enum CascadedValue {
     WhiteSpace(WhiteSpace),
     OverflowWrap(OverflowWrap),
     ListItem,
+    FlowRoot,
     ListStyleType(crate::ListStyleType),
     ListStyleInside(bool),
     WordBreak(WordBreak),
@@ -1136,12 +1137,39 @@ fn pseudo_styles_of(
                 out.insert((node_id, pe), computed);
             }
         }
+        let has_hint = doc
+            .tag_name(node_id)
+            .is_some_and(|tag| matches!(tag, "input" | "textarea"))
+            && doc.get_attribute(node_id, "placeholder").is_some();
+        if has_hint {
+            let pe = PseudoElement::Placeholder;
+            let style = run.style(
+                &element,
+                pe,
+                stylesheets,
+                layers,
+                state,
+                root_font_size,
+                false,
+            );
+            if let Some(computed) = style {
+                out.insert((node_id, pe), computed);
+            }
+        }
     }
 
     Ok(out)
 }
 
-/// The element a `::before` or `::after` style is computed for, with what its cascade needs.
+/// The color browsers give the hint text of a field when the page gives it none.
+static PLACEHOLDER_COLOR: std::sync::LazyLock<Declaration> =
+    std::sync::LazyLock::new(|| Declaration {
+        property: "color".to_owned(),
+        value: "#64748b".to_owned(),
+        important: false,
+    });
+
+/// The element a pseudo-element style is computed for, with what its cascade needs.
 struct PseudoOrigin<'a> {
     doc: &'a Document,
     node_id: NodeId,
@@ -1283,6 +1311,15 @@ impl PseudoCascadeRun {
         }
         if matched_decls.is_empty() && !unmatched {
             return None;
+        }
+        if pe == PseudoElement::Placeholder {
+            let priority = Priority {
+                origin: CascadeOrigin::UaNormal,
+                layer: 0,
+                specificity: Specificity::ZERO,
+                order: 0,
+            };
+            matched_decls.push((priority, &PLACEHOLDER_COLOR));
         }
         let custom_properties = resolve_node_custom_properties(
             parent_style.custom_properties.clone(),
@@ -2383,7 +2420,7 @@ fn resolve_node_custom_properties(
     result
 }
 
-fn contains_var_call(s: &str) -> bool {
+pub(crate) fn contains_var_call(s: &str) -> bool {
     let bytes = s.as_bytes();
     if bytes.len() < 4 {
         return false;
@@ -2714,7 +2751,7 @@ fn resolve_element_style(
     style.display = match winners[PropertyId::Display as usize] {
         Some((_, CascadedValue::Inherit)) => parent.display,
         Some((_, CascadedValue::Initial)) => default.display,
-        Some((_, CascadedValue::ListItem)) => Display::Block,
+        Some((_, CascadedValue::ListItem | CascadedValue::FlowRoot)) => Display::Block,
         Some((_, CascadedValue::Display(v) | CascadedValue::InlineDisplay(v))) => v,
         _ => default.display,
     };
@@ -3229,7 +3266,17 @@ fn resolve_element_style(
     if !cascade_winners.svg.is_empty() {
         let mut properties = SvgProperties::default();
         for (_, name, value) in &cascade_winners.svg {
-            properties.set(name, value.as_str());
+            // Whoever draws the shapes does not know the color scheme.
+            let schemed = match parse_color(value) {
+                Some(color @ ColorValue::LightDark { .. })
+                    if matches!(*name, "fill" | "stroke" | "stop-color") =>
+                {
+                    let ColorRgba { r, g, b, a } = colors.resolve(color);
+                    Some(format!("#{r:02x}{g:02x}{b:02x}{a:02x}"))
+                }
+                _ => None,
+            };
+            properties.set(name, schemed.as_deref().unwrap_or(value));
         }
         style.svg = Some(std::sync::Arc::new(properties));
     }
@@ -3741,7 +3788,16 @@ fn apply_declaration(
                     );
                     return;
                 }
-                "flow-root" | "-webkit-box" => Some(Display::Block),
+                "flow-root" => {
+                    set_winner(
+                        winners,
+                        PropertyId::Display,
+                        priority,
+                        CascadedValue::FlowRoot,
+                    );
+                    return;
+                }
+                "-webkit-box" => Some(Display::Block),
                 "-webkit-flex" => Some(Display::Flex),
                 _ => None,
             };

@@ -3,11 +3,13 @@
 //! Stateful navigation, local asset resolution, scrolling, and window event driving.
 
 mod animated;
+mod details;
 mod embedded;
 mod forms;
 mod image_events;
 mod retained;
 mod text_area;
+use crate::script_layout::{PageFonts, ScriptLayout, ScriptLayoutInputs};
 use crate::script_thread::with_script_stack;
 use crate::text_edit::Selection;
 use crate::trace;
@@ -162,6 +164,10 @@ pub struct NavigatorSession {
     has_active_rules: bool,
     has_transition_rules: bool,
     layout_rects_dirty: bool,
+    /// The revision of the document the last frame drew.
+    frame_revision: u64,
+    /// Lays the page out for scripts that measure it between frames.
+    script_layout: Option<Arc<Mutex<ScriptLayout>>>,
     selections: HashMap<NodeId, Selection>,
     form_values: HashMap<NodeId, String>,
     checked_overrides: HashMap<NodeId, bool>,
@@ -236,6 +242,8 @@ impl NavigatorSession {
             has_active_rules: false,
             has_transition_rules: false,
             layout_rects_dirty: false,
+            frame_revision: 0,
+            script_layout: None,
             selections: HashMap::new(),
             form_values: HashMap::new(),
             checked_overrides: HashMap::new(),
@@ -1673,6 +1681,7 @@ impl NavigatorSession {
         self.container_sizes = res.containers;
         let output = res.output;
         let mut doc = res.document;
+        self.frame_revision = doc.revision();
         // The styles were computed for the document as parsed; what history restores below
         // is computed again in the next frame.
         doc.take_style_changes();
@@ -1722,7 +1731,9 @@ impl NavigatorSession {
                 false,
             );
         }
-        self.layout_rects_dirty = false;
+        // Scripts now get a layout with the page's state in the session.
+        self.layout_rects_dirty = true;
+        self.script_layout = None;
         let media = MediaContext::new(self.options.width, self.options.height);
         self.sheet_keys = crate::stylesheet_source_keys(&doc, &entry.external_stylesheets, &media);
         // Each sheet parsed from one source; when one did not parse, their order no longer
@@ -2290,6 +2301,7 @@ impl NavigatorSession {
         });
         self.last_css_state = Some(css_state);
         self.layout_rects_dirty = true;
+        self.frame_revision = self.current_doc.as_ref().map_or(0, Document::revision);
         self.last_output = Some(output);
         Ok(self
             .last_output
@@ -2364,10 +2376,34 @@ impl NavigatorSession {
             return;
         }
         if let (Some(doc), Some(output)) = (self.current_doc.as_mut(), self.last_output.as_ref()) {
-            populate_document_layout_rects(doc, &output.layout_tree);
+            populate_document_layout_rects(doc, &output.layout_tree, self.frame_revision);
         }
+        let inputs = ScriptLayoutInputs {
+            fonts: PageFonts::Registry(match self.web_font_registry.as_ref() {
+                Some(registry) => registry.clone(),
+                None => FontRegistry::new(crate::cached_builtin_font().clone()),
+            }),
+            images: self.images.clone(),
+            css_state: self.css_interaction_state(),
+            layout_state: self.layout_interaction_state(HashMap::new()),
+            viewport: (self.options.width, self.options.height),
+            scroll: self.scroll,
+            limits: self.options.limits,
+        };
+        let kept = self.script_layout.take();
+        let layout = match kept.as_ref().and_then(|kept| kept.lock().ok()) {
+            Some(mut layout) => {
+                layout.update(inputs);
+                kept.clone()
+            }
+            None => Some(Arc::new(Mutex::new(ScriptLayout::new(inputs)))),
+        };
+        self.script_layout = layout;
         if let Some(ctx) = self.script_ctx.as_mut() {
             ctx.set_container_sizes(self.container_sizes.clone());
+            if let Some(layout) = self.script_layout.clone() {
+                ctx.set_page_layout(layout);
+            }
         }
         self.layout_rects_dirty = false;
     }
@@ -2417,7 +2453,11 @@ impl NavigatorSession {
     }
 
     fn dispatch_ui_event(&mut self, event: &ScriptEvent) -> (bool, bool) {
-        if !matches!(self.script_ctx.as_ref(), Some(ctx) if ctx.has_listeners()) {
+        let handled = match (self.script_ctx.as_ref(), self.current_doc.as_ref()) {
+            (Some(ctx), Some(doc)) => ctx.may_handle(doc, event),
+            _ => false,
+        };
+        if !handled {
             return (true, false);
         }
         self.ensure_layout_rects_synced();
@@ -2504,6 +2544,17 @@ impl NavigatorSession {
                     });
                     return self.activate_control_click(target, allowed, include_png);
                 }
+            }
+            let details = self
+                .current_doc
+                .as_ref()
+                .filter(|_| hit.link_href.is_none())
+                .and_then(|doc| details::clicked_details(doc, target));
+            if let Some(details) = details {
+                self.focused_node = None;
+                self.toggle_details(details);
+                self.render_current_internal(include_png, true)?;
+                return Ok(true);
             }
             let href = if dom_mutated {
                 self.current_doc.as_ref().and_then(|doc| {
@@ -2875,6 +2926,27 @@ impl NavigatorSession {
             }
             return Ok(mutated);
         }
+        if details::details_of(doc, focused).is_some() {
+            let (allowed, mutated) = self.dispatch_ui_event(&ScriptEvent {
+                kind: ScriptEventKind::Click,
+                target: focused,
+                key: None,
+                value: None,
+            });
+            // The listeners may have moved the summary.
+            let details = self
+                .current_doc
+                .as_ref()
+                .filter(|_| allowed)
+                .and_then(|doc| details::details_of(doc, focused));
+            if let Some(details) = details {
+                self.toggle_details(details);
+            }
+            if mutated || details.is_some() {
+                self.render_current_internal(include_png, true)?;
+            }
+            return Ok(mutated || details.is_some());
+        }
         if is_checkbox_element(doc, focused) {
             self.toggle_checkbox_and_notify(focused);
             let _ = self.render_current_internal(include_png, true)?;
@@ -2935,7 +3007,9 @@ fn build_css_interaction_state(
 }
 
 fn is_focusable_element(doc: &Document, id: NodeId) -> bool {
-    is_form_control_focusable(doc, id) || link_href_on_element(doc, id).is_some()
+    is_form_control_focusable(doc, id)
+        || link_href_on_element(doc, id).is_some()
+        || details::details_of(doc, id).is_some()
 }
 
 fn is_form_control_focusable(doc: &Document, id: NodeId) -> bool {

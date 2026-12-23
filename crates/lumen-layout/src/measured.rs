@@ -3,6 +3,7 @@
 //! Flex and grid containers ask their items for sizes more than once, and so do the containers
 //! around them: without this, the work would double with every level of nesting.
 
+use crate::block::FloatBandTracker;
 use std::collections::HashMap;
 
 use lumen_dom::NodeId;
@@ -17,6 +18,7 @@ type Sizes = (u32, Option<u32>, Option<u32>);
 pub(crate) struct Measured {
     widths: HashMap<NodeId, IntrinsicWidths>,
     heights: HashMap<(NodeId, Sizes), f32>,
+    escaped_floats: HashMap<(NodeId, Sizes), FloatBandTracker>,
 }
 
 impl Measured {
@@ -55,5 +57,28 @@ impl Measured {
     ) {
         let key = (node, Self::sizes(width, containing));
         self.heights.insert(key, height);
+    }
+
+    /// The floats that stick out of a block that does not hold them, relative to its content
+    /// box, if measuring its height found any.
+    pub fn escaped_floats(
+        &self,
+        node: NodeId,
+        width: f32,
+        containing: (Option<f32>, Option<f32>),
+    ) -> Option<&FloatBandTracker> {
+        self.escaped_floats
+            .get(&(node, Self::sizes(width, containing)))
+    }
+
+    pub fn keep_escaped_floats(
+        &mut self,
+        node: NodeId,
+        width: f32,
+        containing: (Option<f32>, Option<f32>),
+        floats: FloatBandTracker,
+    ) {
+        let key = (node, Self::sizes(width, containing));
+        self.escaped_floats.insert(key, floats);
     }
 }

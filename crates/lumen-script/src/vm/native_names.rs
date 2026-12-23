@@ -414,7 +414,7 @@ fn owned(names: &[&str]) -> Vec<String> {
     names.iter().map(|&name| name.to_owned()).collect()
 }
 
-fn keys<V>(table: &HashMap<&'static str, V>) -> Vec<String> {
+fn keys<V>(table: &HashMap<&'static str, V, crate::fast_hash::FastHashState>) -> Vec<String> {
     table.keys().map(|&name| name.to_owned()).collect()
 }
 

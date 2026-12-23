@@ -399,6 +399,7 @@ impl ScriptContext {
             self.note_accessor_defined();
         }
         self.alloc_heap(key.len().saturating_add(estimate_value_bytes(&value)))?;
+        self.note_handler_property(doc.root(), key, &value);
         let entries = self.node_properties.entry(doc.root()).or_default();
         if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| k == key) {
             *slot = value;

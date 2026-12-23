@@ -203,9 +203,20 @@ impl ScriptContext {
                 value
             } else {
                 let op = assign_op_to_binary(op);
-                let (left, right) =
-                    self.primitive_operands(doc, op, current, value, fuel, depth)?;
-                self.eval_binary(op, left, right)?
+                let of_numbers = match (&current, &value) {
+                    (ScriptValue::Number(left), ScriptValue::Number(right)) => {
+                        operators::number_binary(op, *left, *right)
+                    }
+                    _ => None,
+                };
+                match of_numbers {
+                    Some(result) => result,
+                    None => {
+                        let (left, right) =
+                            self.primitive_operands(doc, op, current, value, fuel, depth)?;
+                        self.eval_binary(op, left, right)?
+                    }
+                }
             }
         };
         self.write_place(doc, place, result.clone(), fuel, depth, event)?;

@@ -34,6 +34,16 @@ impl ComputedStyles {
         self.invalidate();
     }
 
+    /// The linked sheets by address.
+    pub(crate) const fn external(&self) -> &HashMap<String, String> {
+        &self.external
+    }
+
+    /// The text of the linked sheet at `href`, once loaded.
+    pub(crate) fn external_text(&self, href: &str) -> Option<&str> {
+        self.external.get(href).map(String::as_str)
+    }
+
     pub(crate) fn invalidate(&mut self) {
         self.stale = true;
     }
@@ -156,6 +166,7 @@ impl ComputedStyles {
         };
         let display = match style.display {
             Display::Block if style.list_item => "list-item",
+            Display::Block if style.flow_root => "flow-root",
             Display::Block => "block",
             Display::Inline => "inline",
             Display::InlineBlock => "inline-block",

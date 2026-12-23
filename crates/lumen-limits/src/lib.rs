@@ -2,6 +2,7 @@
 
 //! Resource budgets and hard security limits for every subsystem in Lumen.
 
+use std::cell::Cell;
 use std::error::Error;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -470,7 +471,6 @@ impl ResourceLimits {
             max_form_text_bytes: 256,
             max_worker_restarts: 2,
             worker_timeout_ms: 1_000,
-            // Linux accounts for the entire debug test process in VmRSS at startup.
             max_sandbox_memory_bytes: 16 * 1024 * 1024,
             max_script_bytes: 16 * 1024,
             max_script_steps: 4_096,
@@ -802,6 +802,21 @@ pub fn note_progress() {
     PROGRESS.fetch_add(1, Ordering::Relaxed);
 }
 
+thread_local! {
+    /// How long this thread has waited for others inside [`waiting`].
+    static WAITED: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+}
+
+/// Runs `wait`, which waits for something outside this thread, such as the network. The time
+/// it takes does not count against the deadlines of this thread's [`BudgetCounter`]s, up to as
+/// much time as each deadline allows, so waiting at most doubles it.
+pub fn waiting<T>(wait: impl FnOnce() -> T) -> T {
+    let started = Instant::now();
+    let result = wait();
+    WAITED.set(WAITED.get().saturating_add(started.elapsed()));
+    result
+}
+
 /// A number that changes whenever [`note_progress`] runs, so a watchdog thread can tell slow
 /// work from work that stopped.
 #[must_use]
@@ -814,6 +829,8 @@ pub fn progress_marker() -> u64 {
 struct Deadline {
     kind: LimitKind,
     started: Instant,
+    /// What [`WAITED`] was then.
+    waited_before: Duration,
     limit_ms: u64,
     /// The usage at which the clock is read next.
     next_check: usize,
@@ -843,13 +860,15 @@ impl BudgetCounter {
 
     /// Also fails with `kind` once `limit_ms` milliseconds have passed since this call. The
     /// clock is read every few thousand units, so the limit costs nothing per unit and is
-    /// noticed within a few thousand units of passing. `0` adds no deadline.
+    /// noticed within a few thousand units of passing. Time inside [`waiting`] is left out, up
+    /// to `limit_ms`. `0` adds no deadline.
     #[must_use]
     pub fn with_deadline(mut self, kind: LimitKind, limit_ms: u64) -> Self {
         if limit_ms > 0 {
             self.deadline = Some(Deadline {
                 kind,
                 started: Instant::now(),
+                waited_before: WAITED.get(),
                 limit_ms,
                 next_check: self.used.saturating_add(CLOCK_CHECK_INTERVAL),
             });
@@ -858,16 +877,28 @@ impl BudgetCounter {
     }
 
     /// Attempts to consume `amount` units from the budget.
+    #[inline]
     pub fn consume(&mut self, amount: usize) -> Result<(), LimitViolation> {
         let next = self.used.saturating_add(amount);
         check_limit(self.kind, next, self.limit)?;
         self.used = next;
+        match &self.deadline {
+            Some(deadline) if next >= deadline.next_check => self.check_deadline(next),
+            _ => Ok(()),
+        }
+    }
+
+    /// Reads the clock, which [`consume`](Self::consume) does only every few thousand units.
+    #[cold]
+    fn check_deadline(&mut self, next: usize) -> Result<(), LimitViolation> {
         if let Some(deadline) = &mut self.deadline {
             if next >= deadline.next_check {
                 deadline.next_check = next.saturating_add(CLOCK_CHECK_INTERVAL);
                 note_progress();
-                let elapsed = deadline.started.elapsed();
-                if elapsed > Duration::from_millis(deadline.limit_ms) {
+                let limit = Duration::from_millis(deadline.limit_ms);
+                let waited = WAITED.get().saturating_sub(deadline.waited_before);
+                let elapsed = deadline.started.elapsed().saturating_sub(waited.min(limit));
+                if elapsed > limit {
                     let to_usize = |ms: u128| usize::try_from(ms).unwrap_or(usize::MAX);
                     return Err(LimitViolation {
                         kind: deadline.kind,
@@ -881,6 +912,7 @@ impl BudgetCounter {
     }
 
     /// Consumes a single unit from the budget.
+    #[inline]
     pub fn step(&mut self) -> Result<(), LimitViolation> {
         self.consume(1)
     }
@@ -913,6 +945,24 @@ impl BudgetCounter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deadlines_leave_out_waiting_up_to_their_own_length() {
+        let sleep = |ms| waiting(|| std::thread::sleep(Duration::from_millis(ms)));
+        let counter = |ms| {
+            BudgetCounter::new(LimitKind::ScriptSteps, usize::MAX)
+                .with_deadline(LimitKind::ScriptTime, ms)
+        };
+        // Waiting from before the deadline started is not taken off either.
+        sleep(60);
+        let mut patient = counter(1_000);
+        sleep(1_200);
+        assert!(patient.consume(CLOCK_CHECK_INTERVAL).is_ok());
+        let mut endless = counter(20);
+        sleep(60);
+        let violation = endless.consume(CLOCK_CHECK_INTERVAL).unwrap_err();
+        assert_eq!(violation.kind, LimitKind::ScriptTime);
+    }
 
     #[test]
     fn timed_counters_mark_progress_each_time_they_read_the_clock() {

@@ -42,7 +42,7 @@ enum BlockRun {
     InlineRun(Vec<InlineNode>, RunIndent),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct FloatBandTracker {
     /// Active left floats: `(right_edge_x, bottom_y)`.
     left: Vec<(f32, f32)>,
@@ -167,6 +167,13 @@ impl FloatBandTracker {
         }
     }
 
+    /// Adds the floats that leave a box whose content starts at `(x, y)`.
+    fn adopt(&mut self, escaped: &Self, x: f32, y: f32) {
+        let moved = |&(edge, bottom): &(f32, f32)| (edge + x, bottom + y);
+        self.left.extend(escaped.left.iter().map(moved));
+        self.right.extend(escaped.right.iter().map(moved));
+    }
+
     /// The lowest bottom edge of the floats, if there are any. Coordinates may be negative, as
     /// for a box placed above the page with `top: -1000px`.
     fn max_bottom(&self) -> Option<f32> {
@@ -180,6 +187,7 @@ impl FloatBandTracker {
 
 fn establishes_bfc_for_floats(style: &ComputedStyle) -> bool {
     style.float != Float::None
+        || style.flow_root
         || style.overflow != Overflow::Visible
         || matches!(
             style.display,
@@ -190,6 +198,21 @@ fn establishes_bfc_for_floats(style: &ComputedStyle) -> bool {
                 | Display::TableCell
         )
         || is_out_of_flow(style)
+}
+
+/// Whether the box of `node_id` holds the floats inside it. An item of a flex or grid
+/// container always does.
+fn contains_floats(
+    ctx: &LayoutReadCtx<'_>,
+    node_id: Option<NodeId>,
+    style: &ComputedStyle,
+) -> bool {
+    establishes_bfc_for_floats(style)
+        || node_id
+            .and_then(|id| ctx.box_parent(id))
+            .is_some_and(|parent| {
+                matches!(ctx.style_of(parent).display, Display::Flex | Display::Grid)
+            })
 }
 
 fn resolve_float_box_size(
@@ -1113,7 +1136,7 @@ fn border_height(
                 let c_brd = resolve_border_widths(c_style);
                 let c_h_pb = c_pad.left + c_pad.right + c_brd.left + c_brd.right;
                 let c_v_pb = c_pad.top + c_pad.bottom + c_brd.top + c_brd.bottom;
-                let (c_content_w, _, _) = resolve_block_level_width_and_h_margins(
+                let (c_content_w, c_ml, _) = resolve_block_level_width_and_h_margins(
                     ctx, child_id, c_style, content_w, None, c_h_pb, c_v_pb, budget,
                 );
                 let c_mt = resolve_dimension(c_style.margin.top, Some(content_w)).unwrap_or(0.0);
@@ -1131,6 +1154,18 @@ fn border_height(
                     None,
                     budget,
                 );
+                let containing = (Some(content_w), None);
+                if let Some(escaped) =
+                    budget
+                        .measured
+                        .escaped_floats(child_id, c_content_w + c_h_pb, containing)
+                {
+                    floats.adopt(
+                        escaped,
+                        c_ml + c_brd.left + c_pad.left,
+                        cursor_y + gap + c_brd.top + c_pad.top,
+                    );
+                }
                 cursor_y += gap + c_border_h;
                 pending_margin = Some(c_mb);
             }
@@ -1178,9 +1213,14 @@ fn border_height(
     if crate::markers::enabled(ctx, node_id) && !style.list_style_inside {
         cursor_y = cursor_y.max(crate::markers::height(ctx, node_id));
     }
-    if establishes_bfc_for_floats(style) {
-        if let Some(bottom) = floats.max_bottom() {
+    if let Some(bottom) = floats.max_bottom() {
+        if contains_floats(ctx, Some(node_id), style) {
             cursor_y = cursor_y.max(bottom);
+        } else if !budget.is_exhausted() {
+            let containing = (containing_w, containing_h);
+            budget
+                .measured
+                .keep_escaped_floats(node_id, border_w, containing, floats);
         }
     }
 
@@ -1937,7 +1977,7 @@ fn layout_block_children_commit(
     if let Some(last_mb) = pending_margin {
         cursor_y += last_mb;
     }
-    if establishes_bfc_for_floats(container_style) {
+    if contains_floats(ctx, parent_owner, container_style) {
         if let Some(bottom) = floats.max_bottom() {
             cursor_y = cursor_y.max(bottom);
         }
@@ -2217,6 +2257,7 @@ pub(crate) fn layout_pseudo_box_commit_at_position(
     let paint = PaintStyle::from_pseudo_style(pstyle, margins);
     let idx = tree.alloc_box(None, initial_geom, paint, budget)?;
     tree.internal[idx].document_order = ctx.document_order.of_pseudo(owner, pseudo);
+    tree.internal[idx].pseudo_owner = Some(owner);
 
     let mut natural_h = 0.0_f32;
     if pstyle.content.as_deref().is_some_and(|s| !s.is_empty()) {

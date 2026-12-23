@@ -226,7 +226,7 @@ impl ScriptContext {
         let Some(pairs) = self.object_properties(receiver) else {
             return false;
         };
-        if host_object_tag(pairs).is_some() || pairs.iter().any(|(name, _)| name == method) {
+        if host_object_tag(pairs).is_some() || self.stored_property(receiver, method).is_some() {
             return false;
         }
         if let ScriptValue::ObjectRef(id) = receiver {

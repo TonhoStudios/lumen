@@ -103,6 +103,11 @@ pub(super) fn resolve(winners: &Winners, style: &mut ComputedStyle, parent: &Com
         Some((_, CascadedValue::Inherit)) => parent.list_item,
         _ => false,
     };
+    style.flow_root = match winners[PropertyId::Display as usize] {
+        Some((_, CascadedValue::FlowRoot)) => true,
+        Some((_, CascadedValue::Inherit)) => parent.flow_root,
+        _ => false,
+    };
     style.list_style_type = match winners[PropertyId::ListStyleType as usize] {
         Some((_, CascadedValue::ListStyleType(kind))) => kind,
         Some((_, CascadedValue::Initial)) => Kind::Disc,

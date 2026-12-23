@@ -401,6 +401,15 @@ impl ScriptContext {
                                 )))
                             }
                         };
+                        // Converting an object here would call this same method again.
+                        if matches!(name, "toString" | "valueOf")
+                            && boxed::primitive_of(&receiver).is_none()
+                            && self.converts_through_methods(&receiver)
+                        {
+                            return Err(self.method_type_error(format!(
+                                "String.prototype.{name} requires that 'this' be a String"
+                            )));
+                        }
                         let text = self.to_text(
                             doc,
                             receiver,
@@ -562,6 +571,9 @@ impl ScriptContext {
                     HostBuiltin::DomGetter(name) => {
                         let value = match this_val {
                             Some(ScriptValue::Element(node)) => {
+                                if crate::dom_api::is_geometry_property(name) {
+                                    self.settle_layout(doc, node);
+                                }
                                 get_element_property(self, doc, node, name)?
                             }
                             Some(ScriptValue::Object(pairs))
@@ -747,6 +759,11 @@ impl ScriptContext {
                         Ok(value)
                     }
                     HostBuiltin::MakeIterator => {
+                        // A `String` object gives the characters of its text.
+                        let this_val = match this_val.as_ref().and_then(boxed::primitive_of) {
+                            Some(primitive) => Some(primitive.clone()),
+                            None => this_val,
+                        };
                         if let Some(ScriptValue::Object(ref pairs)) = this_val {
                             if matches!(
                                 host_object_tag(pairs),

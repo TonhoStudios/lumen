@@ -10,7 +10,7 @@ use crate::types::MediaContext;
 
 /// The value with every viewport length turned into `px`, or `None` when it holds none.
 /// Strings and `url()` arguments are left untouched.
-pub(super) fn substitute(value: &str, viewport: &MediaContext) -> Option<String> {
+pub(crate) fn substitute(value: &str, viewport: &MediaContext) -> Option<String> {
     let bytes = value.as_bytes();
     if !bytes.iter().any(|b| b.eq_ignore_ascii_case(&b'v')) {
         return None;

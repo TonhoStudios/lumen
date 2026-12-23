@@ -22,6 +22,24 @@ pub(crate) struct InsertedStylesheets {
     limit_logged: bool,
 }
 
+impl InsertedStylesheets {
+    /// How many sheets inserted links asked for.
+    pub(super) fn count(&self) -> usize {
+        self.count
+    }
+}
+
+/// The address of the sheet `node` loads, when it is a stylesheet link with one.
+pub(super) fn stylesheet_href(doc: &Document, node: NodeId) -> Option<&str> {
+    let is_stylesheet = doc.get_attribute(node, "rel").is_some_and(|rel| {
+        rel.split_whitespace()
+            .any(|token| token.eq_ignore_ascii_case("stylesheet"))
+    });
+    doc.get_attribute(node, "href")
+        .map(str::trim)
+        .filter(|href| is_stylesheet && !href.is_empty())
+}
+
 /// What became of an inserted `<link>`.
 pub(super) enum LinkOutcome {
     /// Not a stylesheet link, or one with nothing to load: it fires `load` as before.
@@ -42,17 +60,20 @@ impl ScriptContext {
         !self.inserted_stylesheets.loaded.is_empty()
     }
 
+    /// The text of the linked sheet at `href`, once loaded.
+    pub(crate) fn linked_sheet_text(&self, href: &str) -> Option<&str> {
+        self.inserted_stylesheets
+            .loaded
+            .iter()
+            .rev()
+            .find(|(loaded, _)| loaded == href)
+            .map(|(_, css)| css.as_str())
+            .or_else(|| self.computed_styles.external_text(href))
+    }
+
     /// Loads the sheet of an inserted `<link>` when it is a stylesheet link.
     pub(super) fn load_inserted_link(&mut self, doc: &Document, node: NodeId) -> LinkOutcome {
-        let is_stylesheet = doc.get_attribute(node, "rel").is_some_and(|rel| {
-            rel.split_whitespace()
-                .any(|token| token.eq_ignore_ascii_case("stylesheet"))
-        });
-        let href = doc
-            .get_attribute(node, "href")
-            .map(str::trim)
-            .filter(|href| !href.is_empty());
-        let (true, Some(href)) = (is_stylesheet, href) else {
+        let Some(href) = stylesheet_href(doc, node) else {
             return LinkOutcome::Other;
         };
         let Some(resolver) = self.fetch_resolver.0.clone() else {
@@ -84,7 +105,7 @@ impl ScriptContext {
             body: None,
             kind: ScriptFetchKind::Style,
         };
-        let response = match resolver(&self.origin, &request) {
+        let response = match self.load_for_element(&resolver, &request) {
             Ok(response) => response,
             Err(err) => {
                 self.note_inserted_error(LumenError::new(
@@ -119,6 +140,7 @@ impl ScriptContext {
             return LinkOutcome::Failed;
         }
         self.inserted_stylesheets.loaded.push((href, response.body));
+        self.rule_lists.clear();
         LinkOutcome::Loaded
     }
 }

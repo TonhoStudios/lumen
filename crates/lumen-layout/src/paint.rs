@@ -27,6 +27,7 @@ use lumen_error::{ErrorTier, LumenError, Subsystem};
 use lumen_font::{Font, FontRegistry, FontRequest, RasterizedGlyph};
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 
+use crate::stacking::Adoptions;
 use crate::tree::{
     sanitize_finite, svg_intrinsic_dimensions, BoxContent, FormControlKind, FormControlPaint,
     InternalTree, LineCommand, PaintStyle,
@@ -98,6 +99,7 @@ struct PaintCtx<'a> {
     cache: &'a mut PaintCache,
     /// Sticky boxes stuck to the viewport, sorted.
     stuck: &'a [usize],
+    adoptions: Adoptions,
     /// Whether the box being painted is inside one drawn where it is in the viewport.
     in_fixed_range: bool,
 }
@@ -110,7 +112,8 @@ pub(crate) fn compute_paint_order(tree: &InternalTree) -> Vec<usize> {
         return order;
     };
     let empty_skip = HashSet::new();
-    record_box_order(tree, root_idx, true, &empty_skip, &mut order);
+    let adoptions = Adoptions::new(tree);
+    record_box_order(tree, &adoptions, root_idx, true, &empty_skip, &mut order);
     order
 }
 
@@ -197,9 +200,17 @@ pub(crate) fn compute_clip_metadata(tree: &InternalTree) -> (Vec<Option<usize>>,
     (parents, clips)
 }
 
+/// The `z-index` of a box, 0 where it does not apply.
+pub(crate) fn effective_z_index(paint: &PaintStyle) -> i32 {
+    if paint.can_stack_z {
+        paint.z_index
+    } else {
+        0
+    }
+}
+
 pub(crate) fn creates_stacking_context(paint: &PaintStyle) -> bool {
-    let eff_z = if paint.can_stack_z { paint.z_index } else { 0 };
-    eff_z != 0
+    effective_z_index(paint) != 0
         || paint.fixed_to_viewport
         || paint.is_sticky
         || paint.isolate
@@ -217,7 +228,11 @@ struct StackingChildren {
     hoisted: HashSet<usize>,
 }
 
-fn collect_stacking_children(tree: &InternalTree, sc_root: usize) -> StackingChildren {
+fn collect_stacking_children(
+    tree: &InternalTree,
+    adoptions: &Adoptions,
+    sc_root: usize,
+) -> StackingChildren {
     let mut neg: Vec<(i32, usize)> = Vec::new();
     let mut zero_layer: Vec<usize> = Vec::new();
     let mut pos: Vec<(i32, usize)> = Vec::new();
@@ -229,6 +244,7 @@ fn collect_stacking_children(tree: &InternalTree, sc_root: usize) -> StackingChi
             stack.push(c);
         }
     }
+    stack.extend(adoptions.adopted_by(sc_root));
 
     let max_visits = tree.boxes.len();
     let mut visits = 0usize;
@@ -240,11 +256,14 @@ fn collect_stacking_children(tree: &InternalTree, sc_root: usize) -> StackingChi
         let Some(internal) = tree.internal.get(idx) else {
             continue;
         };
-        let eff_z = if internal.paint.can_stack_z {
-            internal.paint.z_index
-        } else {
-            0
-        };
+        if adoptions
+            .painter(idx)
+            .is_some_and(|painter| painter != sc_root)
+        {
+            hoisted.insert(idx);
+            continue;
+        }
+        let eff_z = effective_z_index(&internal.paint);
         if eff_z < 0 {
             neg.push((eff_z, idx));
             hoisted.insert(idx);
@@ -297,6 +316,7 @@ fn collect_stacking_children(tree: &InternalTree, sc_root: usize) -> StackingChi
 
 fn record_box_order(
     tree: &InternalTree,
+    adoptions: &Adoptions,
     box_idx: usize,
     is_sc_root: bool,
     hoisted_skip: &HashSet<usize>,
@@ -315,9 +335,9 @@ fn record_box_order(
     order.push(box_idx);
 
     if is_sc_root {
-        let sc = collect_stacking_children(tree, box_idx);
+        let sc = collect_stacking_children(tree, adoptions, box_idx);
         for neg_idx in sc.neg {
-            record_box_order(tree, neg_idx, true, &HashSet::new(), order);
+            record_box_order(tree, adoptions, neg_idx, true, &HashSet::new(), order);
         }
         for &child_idx in &lbox.children {
             if sc.hoisted.contains(&child_idx) {
@@ -327,17 +347,17 @@ fn record_box_order(
                 .internal
                 .get(child_idx)
                 .is_some_and(|d| creates_stacking_context(&d.paint));
-            record_box_order(tree, child_idx, child_is_sc, &sc.hoisted, order);
+            record_box_order(tree, adoptions, child_idx, child_is_sc, &sc.hoisted, order);
         }
         for zero_idx in sc.zero_layer {
             let child_is_sc = tree
                 .internal
                 .get(zero_idx)
                 .is_some_and(|d| creates_stacking_context(&d.paint));
-            record_box_order(tree, zero_idx, child_is_sc, &sc.hoisted, order);
+            record_box_order(tree, adoptions, zero_idx, child_is_sc, &sc.hoisted, order);
         }
         for pos_idx in sc.pos {
-            record_box_order(tree, pos_idx, true, &HashSet::new(), order);
+            record_box_order(tree, adoptions, pos_idx, true, &HashSet::new(), order);
         }
     } else {
         let _ = internal;
@@ -349,7 +369,7 @@ fn record_box_order(
                 .internal
                 .get(child_idx)
                 .is_some_and(|d| creates_stacking_context(&d.paint));
-            record_box_order(tree, child_idx, child_is_sc, hoisted_skip, order);
+            record_box_order(tree, adoptions, child_idx, child_is_sc, hoisted_skip, order);
         }
     }
 }
@@ -401,6 +421,7 @@ pub(crate) fn emit_display_list(
         tile_limit_logged: false,
         cache,
         stuck,
+        adoptions: Adoptions::new(tree),
         in_fixed_range: false,
     };
     let scroll_x = sanitize_finite(scroll.scroll_x);
@@ -1009,7 +1030,11 @@ fn paint_box_and_descendants(
     };
 
     let sc_children = if is_sc_root {
-        Some(Box::new(collect_stacking_children(tree, box_idx)))
+        Some(Box::new(collect_stacking_children(
+            tree,
+            &ctx.adoptions,
+            box_idx,
+        )))
     } else {
         None
     };
@@ -1265,7 +1290,7 @@ fn emit_form_control_text(
     }
 
     let text_color = if fc.is_placeholder {
-        Color::rgba(100, 116, 139, 255)
+        fc.placeholder_color
     } else {
         fc.text_color
     };
@@ -1800,7 +1825,7 @@ pub(crate) fn rasterize_svg_document(
         .collect();
     let styles = lumen_css::compute_styles(doc, &sheets, limits).unwrap_or_default();
     let (rgba_pixels, exceeded) =
-        crate::svg::rasterize(doc, &styles, svg_id, (width, height), limits);
+        crate::svg::rasterize(doc, &styles, svg_id, (width, height), None, limits);
     if let Some(violation) = exceeded {
         crate::svg::record_exceeded(&violation);
     }
@@ -1860,10 +1885,11 @@ fn emit_inline_svg_item(
     let key = KeyBuilder::new(RasterKind::Svg)
         .ints(&[svg_id.0, w, h])
         .build();
-    let (doc, styles, limits) = (ctx.doc, ctx.styles, ctx.limits);
+    let (doc, styles, fonts, limits) = (ctx.doc, ctx.styles, ctx.fonts, ctx.limits);
     let mut exceeded = None;
     let pixels = ctx.cache.get_or_compute(key, || {
-        let (pixels, violation) = crate::svg::rasterize(doc, styles, svg_id, (w, h), limits);
+        let (pixels, violation) =
+            crate::svg::rasterize(doc, styles, svg_id, (w, h), Some(fonts), limits);
         exceeded = violation;
         Some(pixels)
     });

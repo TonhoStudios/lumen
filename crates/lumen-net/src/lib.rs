@@ -5,6 +5,7 @@
 pub mod cache;
 mod connect;
 pub mod cookies;
+mod dns;
 pub mod http;
 pub mod identity;
 pub mod referrer;

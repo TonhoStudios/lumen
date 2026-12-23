@@ -54,7 +54,6 @@ const UNDRAWN: &[&str] = &[
     "part",
     "picker",
     "picker-icon",
-    "placeholder",
     "scroll-button",
     "scroll-marker",
     "scroll-marker-group",
@@ -106,6 +105,12 @@ impl Functions<'_> {
                 } else {
                     compound.pseudo_element = Some(PseudoElement::After);
                 }
+            }
+            ("placeholder" | "-webkit-input-placeholder", None) => {
+                if compound.pseudo_element.is_some() {
+                    compound.unmatchable = true;
+                }
+                compound.pseudo_element = Some(PseudoElement::Placeholder);
             }
             ("slotted", Some(inner)) => {
                 let Some(list) = self.list(inner, Reading::Strict)? else {

@@ -819,6 +819,8 @@ pub struct ComputedStyle {
     /// Whether a `Flex`, `Grid` or `Table` box stands in a line of text (`inline-flex`).
     pub display_inline: bool,
     pub list_item: bool,
+    /// Whether a `Block` box holds the floats inside it whatever else it is (`flow-root`).
+    pub flow_root: bool,
     pub list_style_type: ListStyleType,
     pub list_style_inside: bool,
     pub list_style_image: Option<std::sync::Arc<str>>,
@@ -975,6 +977,7 @@ impl Default for ComputedStyle {
             display: Display::Inline,
             display_inline: false,
             list_item: false,
+            flow_root: false,
             list_style_type: ListStyleType::Disc,
             list_style_inside: false,
             list_style_image: None,

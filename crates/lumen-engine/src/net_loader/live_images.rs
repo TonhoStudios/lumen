@@ -1,6 +1,7 @@
 //! Images introduced by scripts, style changes and media queries.
 use super::*;
 use lumen_css::ComputedStyle;
+use std::borrow::Cow;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 #[derive(Clone, Debug, Default)]
@@ -115,18 +116,27 @@ impl FrameImages<'_> {
         }
         let limits = &options.limits;
         let mut pending = Vec::new();
+        let media = MediaContext::new(options.width, options.height);
         let sources = styles
             .iter()
             .enumerate()
             .flat_map(|(i, style)| {
                 let id = lumen_dom::NodeId(i as u32);
-                let img = (doc.tag_name(id) == Some("img"))
-                    .then(|| doc.get_attribute(id, "src"))
-                    .flatten();
-                img.into_iter().chain(style_urls(style))
+                let shown =
+                    lumen_css::image_source(doc, id, &media).map(|source| Cow::Owned(source.url));
+                shown
+                    .into_iter()
+                    .chain(style_urls(style).map(Cow::Borrowed))
             })
-            .chain(layout.pseudo_styles.values().flat_map(style_urls));
-        for src in sources.map(str::trim) {
+            .chain(
+                layout
+                    .pseudo_styles
+                    .values()
+                    .flat_map(style_urls)
+                    .map(Cow::Borrowed),
+            );
+        for src in sources {
+            let src = src.trim();
             if src.is_empty()
                 || src.starts_with('#')
                 || images.contains_key(src)

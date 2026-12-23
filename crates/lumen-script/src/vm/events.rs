@@ -290,6 +290,10 @@ impl ScriptContext {
                 break;
             };
             path.push(cid);
+            if event.kind == super::ScriptEventKind::Toggle {
+                // It does not bubble.
+                break;
+            }
             // Events from the page (clicks, input, ...) are composed: they leave a shadow
             // tree through its root to the host.
             cursor = doc
@@ -302,9 +306,9 @@ impl ScriptContext {
             if state.propagation_stopped {
                 break;
             }
-            let matching_fns = self.take_listeners(current_target, &event_type);
+            let calls = self.listener_calls(doc, current_target, &event_type, &mut fuel, 0);
 
-            for fn_id in matching_fns {
+            for call in calls {
                 let evt_obj = make_event_object(
                     event_id,
                     &event_type,
@@ -313,17 +317,16 @@ impl ScriptContext {
                     event.key.as_deref(),
                     event.value.as_deref(),
                 );
-                let this =
-                    (current_target != doc.root()).then_some(ScriptValue::Element(current_target));
                 let result = self.call_user_fn_with_this(
                     doc,
-                    fn_id,
+                    call.fn_id,
                     vec![evt_obj],
-                    this,
+                    call.this.clone(),
                     &mut fuel,
                     0,
                     Some(&mut state),
                 );
+                state.default_prevented |= call.cancels(&result);
                 self.report_listener_result(&event_type, result)
                     .map_err(|abort| abort_to_lumen_error(self, abort))?;
             }
@@ -455,7 +458,6 @@ impl ScriptContext {
             path.push(target);
         }
 
-        let root = doc.root();
         for current_target in path {
             if self
                 .script_events
@@ -467,24 +469,25 @@ impl ScriptContext {
             if let Some(ev) = self.script_events.get_mut(ev_id) {
                 ev.current_target = Some(current_target);
             }
-            let matching_fns = self.take_listeners(current_target, &event_type);
+            let calls = self.listener_calls(doc, current_target, &event_type, fuel, call_depth);
 
-            for fn_id in matching_fns {
+            for call in calls {
                 self.step_fuel(fuel)?;
                 if self.script_event_halted(ev_id) {
                     break;
                 }
-                // The listeners of `window` and `document` are kept on the root.
-                let this = (current_target != root).then_some(ScriptValue::Element(current_target));
                 let result = self.call_user_fn_with_this(
                     doc,
-                    fn_id,
+                    call.fn_id,
                     vec![given.clone()],
-                    this,
+                    call.this.clone(),
                     fuel,
                     call_depth,
                     event_state.as_deref_mut(),
                 );
+                if call.cancels(&result) {
+                    self.prevent_script_event_default(ev_id);
+                }
                 self.report_listener_result(&event_type, result)?;
             }
         }

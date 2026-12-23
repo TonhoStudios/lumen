@@ -46,7 +46,7 @@ pub(crate) enum CssLength {
 impl CssLength {
     /// The expression of a `Bounded` length with ems and rems resolved, and whether it
     /// depends on a percentage.
-    fn bounded(
+    pub(crate) fn bounded(
         self,
         em_base: f32,
         rem_base: f32,
@@ -275,6 +275,18 @@ fn supports_declaration_value(decl: &Declaration) -> bool {
     }
 }
 
+/// Whether a script may set `property` to `value`. An unknown color leaves the old one, as in
+/// browsers; the values of other properties are not checked.
+pub(crate) fn accepts_value(property: &str, value: &str) -> bool {
+    // Paints may also be `none` or an address, as in `url(#gradient)`.
+    matches!(property, "fill" | "stroke")
+        || supports_declaration_value(&Declaration {
+            property: property.to_owned(),
+            value: value.to_owned(),
+            important: false,
+        })
+}
+
 fn is_css_wide_keyword(value: &str) -> bool {
     ["inherit", "initial", "unset", "revert", "revert-layer"]
         .iter()
@@ -421,7 +433,7 @@ fn is_active_media_query(prelude: &str, media: &MediaContext) -> bool {
 
 /// Strips `/* ... */` comments outside quoted strings, inserting a space when needed to keep
 /// adjacent identifier/numeric tokens separated.
-fn strip_css_comments(input: &str) -> String {
+pub(crate) fn strip_css_comments(input: &str) -> String {
     if !input.contains("/*") {
         return input.to_string();
     }
@@ -528,7 +540,10 @@ fn read_at_rule_name(src: &str, start: usize) -> (&str, usize) {
     (&src[start..pos], pos)
 }
 
-fn read_until_brace_or_semicolon(src: &str, start: usize) -> (&str, Option<char>, usize) {
+pub(crate) fn read_until_brace_or_semicolon(
+    src: &str,
+    start: usize,
+) -> (&str, Option<char>, usize) {
     let mut pos = start;
     let mut quote: Option<char> = None;
     let mut escaped = false;
@@ -663,7 +678,7 @@ fn read_balanced_block(src: &str, start: usize) -> (&str, usize) {
     (&src[start..pos], pos)
 }
 
-fn split_top_level_semicolons(input: &str) -> Vec<&str> {
+pub(crate) fn split_top_level_semicolons(input: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0usize;
     let mut quote: Option<char> = None;
@@ -703,7 +718,7 @@ fn split_top_level_semicolons(input: &str) -> Vec<&str> {
     out
 }
 
-fn split_first_top_level_colon(input: &str) -> Option<(&str, &str)> {
+pub(crate) fn split_first_top_level_colon(input: &str) -> Option<(&str, &str)> {
     let mut quote: Option<char> = None;
     let mut escaped = false;
     let mut paren_depth = 0usize;
@@ -736,7 +751,7 @@ fn split_first_top_level_colon(input: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn strip_important(raw: &str) -> (&str, bool) {
+pub(crate) fn strip_important(raw: &str) -> (&str, bool) {
     let trimmed = raw.trim_end();
     if trimmed.len() >= 9 {
         let split_idx = trimmed.len() - 9;
@@ -1977,7 +1992,35 @@ fn parse_translate_length(raw: &str) -> Option<CssLength> {
     Some(len)
 }
 
-/// Parses a CSS `transform` value (`none` or ordered `translate*` / `scale*` functions).
+/// Whether `angle` is a turn of nothing.
+fn is_zero_angle(angle: &str) -> bool {
+    let lower = angle.trim().to_ascii_lowercase();
+    let number = ["deg", "grad", "rad", "turn"]
+        .iter()
+        .find_map(|unit| lower.strip_suffix(unit))
+        .unwrap_or(&lower);
+    parse_f32_finite(number) == Some(0.0)
+}
+
+/// The operations of a `matrix()` that neither turns nor skews.
+fn parse_flat_matrix(args: &[&str]) -> Option<[TransformOp; 2]> {
+    let mut numbers = [0.0; 6];
+    if args.len() != numbers.len() {
+        return None;
+    }
+    for (number, arg) in numbers.iter_mut().zip(args) {
+        *number = parse_f32_finite(arg)?;
+    }
+    let [a, b, c, d, x, y] = numbers;
+    (b == 0.0 && c == 0.0).then_some([
+        TransformOp::Translate(CssLength::Px(x), CssLength::Px(y)),
+        TransformOp::Scale(a, d),
+    ])
+}
+
+/// Parses a CSS `transform` value: `none`, or ordered functions that move and scale. Those of
+/// depth, which pages add to have a box drawn by the GPU, leave a flat page as it is. A list
+/// with a function that turns or skews is refused.
 pub(crate) fn parse_transform(input: &str) -> Option<Vec<TransformOp>> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
@@ -2000,7 +2043,7 @@ pub(crate) fn parse_transform(input: &str) -> Option<Vec<TransformOp>> {
         }
 
         let name_start = pos;
-        while pos < bytes.len() && bytes[pos].is_ascii_alphabetic() {
+        while pos < bytes.len() && bytes[pos].is_ascii_alphanumeric() {
             pos += 1;
         }
         if pos == name_start || bytes.get(pos) != Some(&b'(') {
@@ -2016,6 +2059,54 @@ pub(crate) fn parse_transform(input: &str) -> Option<Vec<TransformOp>> {
                 [tx] => TransformOp::Translate(parse_translate_length(tx)?, CssLength::Px(0.0)),
                 [tx, ty] => {
                     TransformOp::Translate(parse_translate_length(tx)?, parse_translate_length(ty)?)
+                }
+                _ => return None,
+            },
+            "translate3d" => match args.as_slice() {
+                [tx, ty, tz] => {
+                    parse_translate_length(tz)?;
+                    TransformOp::Translate(parse_translate_length(tx)?, parse_translate_length(ty)?)
+                }
+                _ => return None,
+            },
+            "translatez" => match args.as_slice() {
+                [tz] => {
+                    parse_translate_length(tz)?;
+                    TransformOp::Scale(1.0, 1.0)
+                }
+                _ => return None,
+            },
+            "perspective" => match args.as_slice() {
+                [distance]
+                    if distance.trim().eq_ignore_ascii_case("none")
+                        || parse_translate_length(distance).is_some() =>
+                {
+                    TransformOp::Scale(1.0, 1.0)
+                }
+                _ => return None,
+            },
+            "rotate" | "rotatex" | "rotatey" | "rotatez" | "skewx" | "skewy" => {
+                match args.as_slice() {
+                    [angle] if is_zero_angle(angle) => TransformOp::Scale(1.0, 1.0),
+                    _ => return None,
+                }
+            }
+            "matrix" => {
+                let [movement, scale] = parse_flat_matrix(&args)?;
+                ops.push(movement);
+                scale
+            }
+            "scale3d" => match args.as_slice() {
+                [sx, sy, sz] => {
+                    parse_f32_finite(sz)?;
+                    TransformOp::Scale(parse_f32_finite(sx)?, parse_f32_finite(sy)?)
+                }
+                _ => return None,
+            },
+            "scalez" => match args.as_slice() {
+                [sz] => {
+                    parse_f32_finite(sz)?;
+                    TransformOp::Scale(1.0, 1.0)
                 }
                 _ => return None,
             },
@@ -3625,5 +3716,46 @@ mod tests {
             Some("a.eot")
         );
         assert_eq!(select_font_face_src("local(Arial)"), None);
+    }
+}
+
+#[cfg(test)]
+mod transform_tests {
+    use super::{parse_transform, CssLength, TransformOp};
+
+    #[test]
+    fn functions_of_depth_leave_the_rest_of_the_list_alone() {
+        let moved = |x, y| TransformOp::Translate(x, y);
+        let (zero, half) = (CssLength::Px(0.0), CssLength::Percent(-50.0));
+        assert_eq!(
+            parse_transform("translateY(-50%) scale(1) translateZ(0)"),
+            parse_transform("translateY(-50%) scale(1) scale(1)")
+        );
+        assert_eq!(
+            parse_transform("translate3d(-20px, -50%, 0px)"),
+            Some(vec![moved(CssLength::Px(-20.0), half)])
+        );
+        assert_eq!(
+            parse_transform("matrix(2, 0, 0, 3, 10, 0)"),
+            Some(vec![
+                moved(CssLength::Px(10.0), zero),
+                TransformOp::Scale(2.0, 3.0)
+            ])
+        );
+        for flat in [
+            "perspective(500px) rotateX(0deg)",
+            "scale3d(1, 1, 1) rotate(0)",
+        ] {
+            assert!(parse_transform(flat).is_some(), "{flat}");
+        }
+        for refused in [
+            "rotate(5deg)",
+            "matrix(1, 1, 0, 1, 0, 0)",
+            "matrix(1, 0, 0, 1)",
+            "translate3d(1px, 2px)",
+            "translateZ(x)",
+        ] {
+            assert_eq!(parse_transform(refused), None, "{refused}");
+        }
     }
 }
