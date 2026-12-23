@@ -35,7 +35,7 @@ use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_font::{Font, FontRegistry};
 use lumen_html::parse_html;
 use lumen_ipc::{os_ipc_pair, ContentToHost, HostToContent, IpcChannel, OsIpcChannel, OsIpcPair};
-use lumen_layout::{LayoutImage, LayoutInteractionState, LayoutTree, ViewportScroll};
+use lumen_layout::{LayoutImage, LayoutInteractionState, LayoutTree, MeasuredPage, ViewportScroll};
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 use lumen_net::{CookieJar, HttpCache, ParsedUrl, UrlScheme};
 use lumen_raster_cpu::{encode_png, CpuRasterizer};
@@ -293,16 +293,16 @@ struct FramePipelineData {
     layout_reused: bool,
 }
 
-/// Records the border box of each laid-out element onto `doc`, as it was at `revision`, so DOM
-/// geometry queries (`getBoundingClientRect()`) observe live laid-out coordinates.
-pub(crate) fn record_layout_rects(
-    doc: &mut Document,
-    boxes: &[(NodeId, lumen_display::Rect)],
-    revision: u64,
-) {
+/// Records onto `doc`, as it was at `revision`, the border box of each laid-out element and
+/// where transformed ones show, so DOM geometry queries (`getBoundingClientRect()`) observe
+/// live laid-out coordinates.
+pub(crate) fn record_layout_rects(doc: &mut Document, page: &MeasuredPage, revision: u64) {
     doc.clear_layout_rects();
-    for (node, r) in boxes {
+    for (node, r) in &page.border_boxes {
         doc.set_layout_rect(*node, r.x, r.y, r.width, r.height);
+    }
+    for (node, r) in &page.transformed_bounds {
+        doc.set_transformed_rect(*node, r.x, r.y, r.width, r.height);
     }
     doc.set_laid_out_revision(revision);
 }
@@ -313,12 +313,16 @@ pub(crate) fn populate_document_layout_rects(
     layout_tree: &LayoutTree,
     revision: u64,
 ) {
-    let boxes: Vec<_> = layout_tree
+    let border_boxes = layout_tree
         .boxes
         .iter()
         .filter_map(|item| Some((item.node_id?, item.geometry.border_rect)))
         .collect();
-    record_layout_rects(doc, &boxes, revision);
+    let page = MeasuredPage {
+        border_boxes,
+        transformed_bounds: layout_tree.transformed_bounds(),
+    };
+    record_layout_rects(doc, &page, revision);
 }
 
 /// Apply media attributes before parsing. Scoped sheets come first so the outer
@@ -608,6 +612,7 @@ pub(crate) fn execute_document_scripts_with_context(
         None,
         None,
         Default::default(),
+        "",
         None,
         limits,
     )
@@ -627,6 +632,7 @@ pub(crate) fn execute_document_scripts_with_context_and_net(
     cookie_jar: Option<Arc<Mutex<CookieJar>>>,
     http_cache: Option<Arc<Mutex<HttpCache>>>,
     referrer_policy: lumen_net::referrer::ReferrerPolicy,
+    document_referrer: &str,
     script_layout: Option<script_layout::ScriptLayout>,
     limits: &ResourceLimits,
 ) -> (ScriptContext, Vec<LumenError>) {
@@ -664,6 +670,7 @@ pub(crate) fn execute_document_scripts_with_context_and_net(
     }
     ctx.set_viewport_size(vp_width, vp_height);
     ctx.set_location_href(location_href);
+    ctx.set_document_referrer(document_referrer);
     if !may_have_scripts {
         let warnings = ctx.finish_document(doc);
         return (ctx, warnings);
@@ -792,6 +799,9 @@ fn run_script_batch(
                 let script_t0 = Instant::now();
                 ctx.set_current_script_element(Some(element));
                 let is_module = doc.is_module_script(element);
+                if !is_module {
+                    ctx.set_next_script_source(&src);
+                }
                 let result = if is_module {
                     ctx.eval_module(doc, code, Some(&src))
                         .map(|_| lumen_script::ScriptValue::Undefined)
@@ -1086,6 +1096,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
                 cookie_jar.clone(),
                 http_cache,
                 referrer_policy,
+                images.referrer(),
                 script_layout,
                 &options.limits,
             );

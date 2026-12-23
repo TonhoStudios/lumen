@@ -142,6 +142,31 @@ impl CookieJar {
         is_cross_site: bool,
         now_ms: u64,
     ) -> Option<String> {
+        self.cookie_header(url, now_ms, |same_site| {
+            !is_cross_site || same_site == SameSitePolicy::None
+        })
+    }
+
+    /// The `Cookie` header of a `GET` that opens a page: one another site started still carries
+    /// `SameSite=Lax` cookies, but no `Strict` ones.
+    #[must_use]
+    pub fn navigation_cookie_header(
+        &self,
+        url: &ParsedUrl,
+        is_cross_site: bool,
+        now_ms: u64,
+    ) -> Option<String> {
+        self.cookie_header(url, now_ms, |same_site| {
+            !is_cross_site || same_site != SameSitePolicy::Strict
+        })
+    }
+
+    fn cookie_header(
+        &self,
+        url: &ParsedUrl,
+        now_ms: u64,
+        allows: impl Fn(SameSitePolicy) -> bool,
+    ) -> Option<String> {
         if url.scheme() == UrlScheme::File {
             return None;
         }
@@ -160,11 +185,8 @@ impl CookieJar {
             if cookie.same_site == SameSitePolicy::None && (!cookie.secure || !is_https) {
                 continue;
             }
-            if is_cross_site {
-                match cookie.same_site {
-                    SameSitePolicy::Strict | SameSitePolicy::Lax => continue,
-                    SameSitePolicy::None => {}
-                }
+            if !allows(cookie.same_site) {
+                continue;
             }
             pairs.push(format!("{}={}", cookie.name, cookie.value));
         }

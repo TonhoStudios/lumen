@@ -22,6 +22,7 @@ mod rule_index;
 mod rule_text;
 pub mod selectors;
 mod svg_properties;
+mod transform;
 pub mod types;
 pub mod ua;
 
@@ -56,17 +57,21 @@ pub use selectors::{
     SelectorPart, SelectorTarget,
 };
 pub use svg_properties::SvgProperties;
+pub use transform::{
+    CssTransform, IndividualTransform, IndividualTransforms, LengthPercentage, TransformFunction,
+    TransformMatrix, TransformOrigin,
+};
 pub use types::{
     AlignItems, AnimationDirection, AnimationIterationCount, AspectRatio, AutoEdges, BoxShadowSpec,
     BoxSizing, Clear, ColorRgba, ColorScheme, ComputedStyle, ContainerQuery, CornerRadii,
-    CssAnimationSpec, CssTransform2D, CssTransitionSpec, Declaration, Dimension, Display, Edges,
-    FlexDirection, FlexWrap, Float, FontFaceRule, GradientStop, GridArea, GridAreas, GridAutoFlow,
-    GridAutoRepeat, GridLine, GridLineNames, GridNamedLines, GridPlacement, GridTrack,
-    GridTrackSize, JustifyContent, KeyframeStop, KeyframesRule, LinearGradient, ListStyleType,
-    MediaContext, ObjectFit, Outline, OutlineStyle, Overflow, OverflowWrap, Position,
-    RadialGradient, Rule, Spacing, Specificity, Stylesheet, TextAlign, TextDecoration, TextIndent,
-    TextShadowSpec, TextTransform, TilePlacement, TileSize, VerticalAlign, Visibility, WhiteSpace,
-    WordBreak, FOCUS_RING_COLOR,
+    CssAnimationSpec, CssTransitionSpec, Declaration, Dimension, Display, Edges, FlexDirection,
+    FlexWrap, Float, FontFaceRule, GradientStop, GridArea, GridAreas, GridAutoFlow, GridAutoRepeat,
+    GridLine, GridLineNames, GridNamedLines, GridPlacement, GridTrack, GridTrackSize,
+    JustifyContent, KeyframeStop, KeyframesRule, LinearGradient, ListStyleType, MediaContext,
+    ObjectFit, Outline, OutlineStyle, Overflow, OverflowWrap, Position, RadialGradient, Rule,
+    Spacing, Specificity, Stylesheet, TextAlign, TextDecoration, TextIndent, TextShadowSpec,
+    TextTransform, TilePlacement, TileSize, VerticalAlign, Visibility, WhiteSpace, WordBreak,
+    FOCUS_RING_COLOR,
 };
 pub use ua::{default_ua_stylesheet, DEFAULT_UA_CSS};
 

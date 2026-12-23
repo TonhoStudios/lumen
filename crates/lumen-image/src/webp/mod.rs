@@ -13,7 +13,7 @@ mod yuv;
 use lumen_error::LumenError;
 use lumen_limits::ResourceLimits;
 
-use crate::{image_error, limit_to_image_error, DecodedImage, ImageFormat};
+use crate::{image_error, limit_to_image_error, DecodeMemory, DecodedImage, ImageFormat};
 
 pub(crate) type WebpResult<T> = Result<T, LumenError>;
 
@@ -57,7 +57,11 @@ fn u24(bytes: &[u8]) -> u32 {
 }
 
 /// Decodes a WebP file into RGBA8 while enforcing `limits`.
-pub(crate) fn decode_webp(bytes: &[u8], limits: &ResourceLimits) -> WebpResult<DecodedImage> {
+pub(crate) fn decode_webp(
+    bytes: &[u8],
+    limits: &ResourceLimits,
+    memory: &mut DecodeMemory,
+) -> WebpResult<DecodedImage> {
     if !is_webp(bytes) {
         return Err(webp_error("missing RIFF/WEBP header"));
     }
@@ -69,9 +73,9 @@ pub(crate) fn decode_webp(bytes: &[u8], limits: &ResourceLimits) -> WebpResult<D
         return Err(webp_error("file has no chunks"));
     };
     let (width, height, rgba) = match &first.tag {
-        b"VP8 " => decode_lossy(None, first.data, limits)?,
-        b"VP8L" => decode_lossless(first.data, limits)?,
-        b"VP8X" => decode_extended(first.data, &list[1..], limits)?,
+        b"VP8 " => decode_lossy(None, first.data, limits, memory, 0)?,
+        b"VP8L" => decode_lossless(first.data, limits, memory, 0)?,
+        b"VP8X" => decode_extended(first.data, &list[1..], limits, memory)?,
         other => {
             return Err(webp_error(format!(
                 "unknown first chunk '{}'",
@@ -93,6 +97,7 @@ fn decode_extended(
     header: &[u8],
     rest: &[Chunk<'_>],
     limits: &ResourceLimits,
+    memory: &mut DecodeMemory,
 ) -> WebpResult<(u32, u32, Vec<u8>)> {
     if header.len() < 10 {
         return Err(webp_error("VP8X chunk is too short"));
@@ -115,7 +120,7 @@ fn decode_extended(
         let x0 = u24(&data[0..3]) * 2;
         let y0 = u24(&data[3..6]) * 2;
         let frame_chunks = chunks(&data[16..])?;
-        let (fw, fh, pixels) = decode_still(&frame_chunks, limits)?;
+        let (fw, fh, pixels) = decode_still(&frame_chunks, limits, memory, canvas_len)?;
         if u64::from(x0) + u64::from(fw) > u64::from(canvas_w)
             || u64::from(y0) + u64::from(fh) > u64::from(canvas_h)
         {
@@ -131,7 +136,7 @@ fn decode_extended(
         return Ok((canvas_w, canvas_h, canvas));
     }
 
-    let (w, h, pixels) = decode_still(rest, limits)?;
+    let (w, h, pixels) = decode_still(rest, limits, memory, 0)?;
     if w != canvas_w || h != canvas_h {
         return Err(webp_error(format!(
             "image is {w}x{h} but the canvas is {canvas_w}x{canvas_h}"
@@ -141,7 +146,13 @@ fn decode_extended(
 }
 
 /// Decodes the image chunk (`VP8 ` or `VP8L`) among `list`, with its `ALPH` chunk if any.
-fn decode_still(list: &[Chunk<'_>], limits: &ResourceLimits) -> WebpResult<(u32, u32, Vec<u8>)> {
+/// `extra` is the memory the caller allocates next to the result.
+fn decode_still(
+    list: &[Chunk<'_>],
+    limits: &ResourceLimits,
+    memory: &mut DecodeMemory,
+    extra: usize,
+) -> WebpResult<(u32, u32, Vec<u8>)> {
     let alpha = list.iter().find(|chunk| &chunk.tag == b"ALPH");
     let Some(image) = list
         .iter()
@@ -151,15 +162,28 @@ fn decode_still(list: &[Chunk<'_>], limits: &ResourceLimits) -> WebpResult<(u32,
     };
     if &image.tag == b"VP8L" {
         // A VP8L image carries its own alpha; an `ALPH` chunk next to it is ignored.
-        decode_lossless(image.data, limits)
+        decode_lossless(image.data, limits, memory, extra)
     } else {
-        decode_lossy(alpha.map(|chunk| chunk.data), image.data, limits)
+        decode_lossy(
+            alpha.map(|chunk| chunk.data),
+            image.data,
+            limits,
+            memory,
+            extra,
+        )
     }
 }
 
 /// Decodes a `VP8L` payload.
-fn decode_lossless(data: &[u8], limits: &ResourceLimits) -> WebpResult<(u32, u32, Vec<u8>)> {
-    let image = lossless::decode(data, limits)?;
+fn decode_lossless(
+    data: &[u8],
+    limits: &ResourceLimits,
+    memory: &mut DecodeMemory,
+    extra: usize,
+) -> WebpResult<(u32, u32, Vec<u8>)> {
+    let image = lossless::decode(data, limits, |rgba_len| {
+        memory.reserve(argb_peak(rgba_len).saturating_add(extra));
+    })?;
     Ok((image.width, image.height, argb_to_rgba(&image.pixels)))
 }
 
@@ -168,17 +192,39 @@ fn decode_lossy(
     alpha: Option<&[u8]>,
     data: &[u8],
     limits: &ResourceLimits,
+    memory: &mut DecodeMemory,
+    extra: usize,
 ) -> WebpResult<(u32, u32, Vec<u8>)> {
-    let frame = lossy::decode(data, limits)?;
-    let (w, h) = (frame.width as usize, frame.height as usize);
+    let frame = lossy::decode(data, limits, |rgba_len, planes_len| {
+        // The planes are gone when the alpha plane is unpacked.
+        let alpha_peak = if alpha.is_some() {
+            argb_peak(rgba_len)
+        } else {
+            0
+        };
+        memory.reserve(
+            rgba_len
+                .saturating_add(planes_len.max(alpha_peak))
+                .saturating_add(extra),
+        );
+    })?;
+    let (width, height) = (frame.width, frame.height);
+    let (w, h) = (width as usize, height as usize);
     let mut rgba = yuv::to_rgba(&frame);
+    drop(frame);
     if let Some(alpha_data) = alpha {
         let plane = alpha::decode(alpha_data, w, h, limits)?;
         for (pixel, a) in rgba.as_chunks_mut::<4>().0.iter_mut().zip(plane) {
             pixel[3] = a;
         }
     }
-    Ok((frame.width, frame.height, rgba))
+    Ok((width, height, rgba))
+}
+
+/// The most memory a VP8L image of `rgba_len` bytes of pixels takes: its pixels twice, before
+/// and after the last transform or in ARGB and RGBA order, and the images of the transforms.
+fn argb_peak(rgba_len: usize) -> usize {
+    rgba_len.saturating_mul(2).saturating_add(rgba_len / 8)
 }
 
 fn argb_to_rgba(pixels: &[u32]) -> Vec<u8> {

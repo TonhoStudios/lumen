@@ -59,6 +59,8 @@ pub struct AccessibilityTree {
 struct A11yBuilder<'a> {
     doc: &'a Document,
     layout_tree: &'a LayoutTree,
+    /// Where the elements that transforms change show.
+    transformed: HashMap<NodeId, Rect>,
     state: &'a LayoutInteractionState,
     limits: &'a ResourceLimits,
     labels_by_for: HashMap<String, String>,
@@ -139,7 +141,11 @@ impl<'a> A11yBuilder<'a> {
             value,
             focused,
             checked,
-            bounds: lbox.geometry.border_rect,
+            bounds: self
+                .transformed
+                .get(&node_id)
+                .copied()
+                .unwrap_or(lbox.geometry.border_rect),
             children: Vec::new(),
         };
 
@@ -173,6 +179,7 @@ pub fn build_accessibility_tree(
     let mut builder = A11yBuilder {
         doc,
         layout_tree,
+        transformed: layout_tree.transformed_bounds().into_iter().collect(),
         state,
         limits,
         labels_by_for,

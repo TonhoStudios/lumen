@@ -4,12 +4,12 @@
 //! A list names its fixed content as item ranges ([`DisplayList::fixed_ranges`]). Drawing a
 //! range after the page instead of in its place gives the same pixels only when nothing the
 //! page draws after the range covers it, and when the range starts and ends outside every
-//! clip and opacity group. Ranges that do not qualify are drawn with the page, as any other
+//! clip, opacity and transform group. Ranges that do not qualify are drawn with the page, as any other
 //! content.
 
 use std::ops::Range;
 
-use lumen_display::{DisplayItem, DisplayList};
+use lumen_display::{Affine, DisplayItem, DisplayList};
 
 /// At most this many ranges are drawn apart; the others are drawn with the page.
 const MAX_FIXED_RANGES: usize = 32;
@@ -33,10 +33,7 @@ impl Layers {
         let mut accepted = vec![false; candidates.len()];
         if !candidates.is_empty() {
             let first = candidates[0].start;
-            let bounds: Vec<Option<Bounds>> = list.items[first..]
-                .iter()
-                .map(|item| item_bounds(list, item))
-                .collect();
+            let bounds = bounds_from(list, first);
             let bounds_of = |index: usize| bounds[index - first];
             let balanced = balanced_ranges(list, &candidates);
             // From the last range back: whether a range is drawn apart depends on what is drawn
@@ -112,7 +109,7 @@ fn candidates(list: &DisplayList) -> Vec<Range<usize>> {
     ranges
 }
 
-/// Whether each range starts and ends outside every clip and opacity group, and never closes
+/// Whether each range starts and ends outside every clip, opacity and transform group, and never closes
 /// one it did not open.
 fn balanced_ranges(list: &DisplayList, ranges: &[Range<usize>]) -> Vec<bool> {
     let mut balanced = vec![false; ranges.len()];
@@ -127,8 +124,12 @@ fn balanced_ranges(list: &DisplayList, ranges: &[Range<usize>]) -> Vec<bool> {
             }
         }
         match item {
-            DisplayItem::PushClip { .. } | DisplayItem::PushOpacity { .. } => depth += 1,
-            DisplayItem::PopClip | DisplayItem::PopOpacity => depth = depth.saturating_sub(1),
+            DisplayItem::PushClip { .. }
+            | DisplayItem::PushOpacity { .. }
+            | DisplayItem::PushTransform { .. } => depth += 1,
+            DisplayItem::PopClip | DisplayItem::PopOpacity | DisplayItem::PopTransform => {
+                depth = depth.saturating_sub(1);
+            }
             _ => {}
         }
         if let Some((start_depth, lowest)) = inside.as_mut() {
@@ -143,7 +144,43 @@ fn balanced_ranges(list: &DisplayList, ranges: &[Range<usize>]) -> Vec<bool> {
     balanced
 }
 
-/// The viewport area `item` may draw, with a pixel of margin for antialiasing; `None` for
+/// What each item from `first` on may draw.
+fn bounds_from(list: &DisplayList, first: usize) -> Vec<Option<Bounds>> {
+    let mut transforms: Vec<Affine> = Vec::new();
+    let mut bounds = Vec::with_capacity(list.items.len() - first);
+    for (index, item) in list.items.iter().enumerate() {
+        match item {
+            DisplayItem::PushTransform { matrix } => {
+                let outer = transforms.last().copied().unwrap_or(Affine::IDENTITY);
+                transforms.push(outer.then_inner(*matrix));
+            }
+            DisplayItem::PopTransform => {
+                transforms.pop();
+            }
+            _ => {}
+        }
+        if index < first {
+            continue;
+        }
+        let own = item_bounds(list, item);
+        bounds.push(match transforms.last() {
+            None => own,
+            Some(matrix) => own.map(|[left, top, right, bottom]| {
+                let area = lumen_display::Rect::new(left, top, right - left, bottom - top);
+                let area = matrix.map_rect(area);
+                [
+                    area.x - 1.0,
+                    area.y - 1.0,
+                    area.x + area.width + 1.0,
+                    area.y + area.height + 1.0,
+                ]
+            }),
+        });
+    }
+    bounds
+}
+
+/// The area `item` may draw, in its own coordinates, with a pixel of margin for antialiasing; `None` for
 /// items that draw nothing themselves.
 fn item_bounds(list: &DisplayList, item: &DisplayItem) -> Option<Bounds> {
     let rect_bounds = |rect: lumen_display::Rect| -> Option<Bounds> {
@@ -180,7 +217,9 @@ fn item_bounds(list: &DisplayList, item: &DisplayItem) -> Option<Bounds> {
         DisplayItem::PushClip { .. }
         | DisplayItem::PopClip
         | DisplayItem::PushOpacity { .. }
-        | DisplayItem::PopOpacity => None,
+        | DisplayItem::PopOpacity
+        | DisplayItem::PushTransform { .. }
+        | DisplayItem::PopTransform => None,
     }?;
     Some([
         bounds[0] - 1.0,

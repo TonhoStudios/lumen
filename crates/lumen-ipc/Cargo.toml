@@ -9,6 +9,7 @@ lumen-window = { path = "../lumen-window" }
 lumen-limits = { path = "../lumen-limits" }
 lumen-error = { path = "../lumen-error" }
 lumen-display = { path = "../lumen-display" }
+lumen-url = { path = "../lumen-url" }
 
 [lints]
 workspace = true

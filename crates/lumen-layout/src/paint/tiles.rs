@@ -1,7 +1,7 @@
 //! URL backgrounds and solid fills with alpha masks.
 use super::{
-    bands, push_rounded_clip, translate_rect, validate_raster_buffer, DisplayItem, DisplayList,
-    ErrorTier, KeyBuilder, LumenError, PaintCtx, PaintStyle, RasterKind, Rect, Subsystem,
+    push_rounded_clip, translate_rect, validate_raster_buffer, DisplayItem, DisplayList, ErrorTier,
+    KeyBuilder, LumenError, PaintCtx, PaintStyle, RasterKind, Rect, Subsystem,
 };
 use crate::tree::resolve_dimension;
 use lumen_css::{TilePlacement, TileSize};
@@ -137,9 +137,9 @@ pub(super) fn emit(
     // Sample pixels rather than allocating one image per repetition: those of the visible
     // columns, in bands of rows that stay the same while the page scrolls. The original tile
     // origin is kept when the viewport cuts through a tile.
-    let mut left = rect.x.max(scroll.0);
+    let mut left = rect.x.max(scroll.0 + ctx.view.x);
     let mut top = rect.y;
-    let mut right = (rect.x + rect.width).min(scroll.0 + ctx.vp_w);
+    let mut right = (rect.x + rect.width).min(scroll.0 + ctx.view.x + ctx.view.width);
     let mut bottom = rect.y + rect.height;
     if !placement.repeat.0 {
         left = left.max(tile.x);
@@ -156,12 +156,7 @@ pub(super) fn emit(
     let color = paint.background_color;
     let color = mask.then_some([color.r, color.g, color.b, color.a]);
     let mut rounded = false;
-    for (start, end) in bands::visible(
-        (top, bottom),
-        scroll.1,
-        ctx.vp_h,
-        ctx.limits.max_image_height,
-    ) {
+    for (start, end) in ctx.bands((top, bottom), scroll.1) {
         let band = Rect::new(left, start, width, end - start);
         let (w, h) = (band.width.ceil() as u32, band.height.ceil() as u32);
         let Some(bytes) = validate_raster_buffer(ctx.limits, w, h) else {

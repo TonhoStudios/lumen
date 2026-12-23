@@ -168,6 +168,7 @@ impl ScriptContext {
         let mut method = "GET".to_string();
         let mut req_headers: Vec<(String, String)> = Vec::new();
         let mut req_body: Option<Vec<u8>> = None;
+        let mut referrer = ScriptReferrer::default();
 
         let mut signal = None;
         if let Some(init_pairs) = args.get(1).and_then(|value| self.object_properties(value)) {
@@ -199,6 +200,34 @@ impl ScriptContext {
                         )));
                     }
                     method = normalized;
+                }
+            }
+
+            let text_option = |name: &str| {
+                init_pairs
+                    .iter()
+                    .find(|(k, v)| k == name && !matches!(v, ScriptValue::Undefined))
+                    .map(|(_, v)| v.to_js_string())
+            };
+            referrer = ScriptReferrer {
+                url: text_option("referrer").filter(|url| url != "about:client"),
+                policy: text_option("referrerPolicy")
+                    .and_then(|name| lumen_url::ReferrerPolicy::from_keyword(&name)),
+            };
+            if let Some(url) = &referrer.url {
+                if let Err(violation) =
+                    check_limit(LimitKind::UrlBytes, url.len(), self.limits.max_url_bytes)
+                {
+                    let err = record(
+                        ErrorTier::Medium,
+                        Subsystem::Script,
+                        violation.kind.as_str(),
+                        violation.to_string(),
+                    );
+                    return Ok(make_rejected_promise(format!(
+                        "{}: {}",
+                        err.code, err.message
+                    )));
                 }
             }
 
@@ -392,6 +421,7 @@ impl ScriptContext {
                 headers: req_headers,
                 body: req_body,
                 kind: ScriptFetchKind::Fetch,
+                referrer,
             };
             if let Some(authorize) = self
                 .interactive_fetch

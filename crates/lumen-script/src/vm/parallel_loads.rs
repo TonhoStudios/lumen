@@ -11,7 +11,9 @@ use std::sync::OnceLock;
 use lumen_dom::{Document, NodeId};
 use lumen_error::LumenError;
 
-use super::{ScriptContext, ScriptFetchKind, ScriptFetchRequest, ScriptFetchResponse};
+use super::{
+    ScriptContext, ScriptFetchKind, ScriptFetchRequest, ScriptFetchResponse, ScriptReferrer,
+};
 
 /// The most requests at once.
 const WORKERS: usize = 4;
@@ -24,8 +26,7 @@ type Response = Result<ScriptFetchResponse, LumenError>;
 /// A response an element of the batch in progress asks for later.
 #[derive(Debug, Clone)]
 pub(super) struct EarlyResponse {
-    kind: ScriptFetchKind,
-    url: String,
+    request: ScriptFetchRequest,
     response: Response,
 }
 
@@ -66,14 +67,16 @@ impl ScriptContext {
                 continue;
             }
             *left -= 1;
-            if !requests.iter().any(|r| r.kind == kind && r.url == url) {
-                requests.push(ScriptFetchRequest {
-                    url,
-                    method: "GET".to_string(),
-                    headers: Vec::new(),
-                    body: None,
-                    kind,
-                });
+            let request = ScriptFetchRequest {
+                url,
+                method: "GET".to_string(),
+                headers: Vec::new(),
+                body: None,
+                kind,
+                referrer: ScriptReferrer::of_element(doc, node),
+            };
+            if !requests.contains(&request) {
+                requests.push(request);
             }
         }
         if requests.len() < 2 || authorize().is_err() {
@@ -111,8 +114,7 @@ impl ScriptContext {
             .zip(responses)
             .filter_map(|(request, response)| {
                 Some(EarlyResponse {
-                    kind: request.kind,
-                    url: request.url,
+                    request,
                     response: response.into_inner()?,
                 })
             })
@@ -128,7 +130,7 @@ impl ScriptContext {
         let early = self
             .early_responses
             .iter()
-            .position(|early| early.kind == request.kind && early.url == request.url);
+            .position(|early| early.request == *request);
         match early {
             Some(index) => self.early_responses.swap_remove(index).response,
             None => resolver(&self.origin, request),

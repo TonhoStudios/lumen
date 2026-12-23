@@ -243,7 +243,9 @@ impl Scene<'_> {
         }
         let style = parent.of_child(self.styles, node);
         let mut place = Place {
-            transform: place.transform.then_inner(self.own_transform(node)),
+            transform: place
+                .transform
+                .then_inner(self.own_transform(node, place.view)),
             depth: place.depth + 1,
             ..place.clone()
         };
@@ -273,21 +275,35 @@ impl Scene<'_> {
         }
     }
 
-    fn own_transform(&self, node: NodeId) -> Affine {
-        let css = self.styles.css_transform(node);
-        if !css.is_identity() {
-            return Affine::new(
-                css.scale_x,
-                0.0,
-                0.0,
-                css.scale_y,
-                css.translate_x,
-                css.translate_y,
-            );
-        }
-        self.attribute(node, "transform")
-            .and_then(parse_transform)
-            .unwrap_or(Affine::IDENTITY)
+    /// The transform of `node`, from style rules or else its attribute. Percentages are of
+    /// `view`, and it turns around the origin of the user units unless a rule says otherwise.
+    fn own_transform(&self, node: NodeId, view: Point) -> Affine {
+        let style = self.styles.computed(node);
+        let css = style
+            .map(ComputedStyle::full_transform)
+            .filter(|css| !css.is_none());
+        let own = match css {
+            Some(css) => {
+                let [a, b, c, d, e, f] = css.matrix(view.0, view.1).map(|v| v as f32);
+                let own = Affine::new(a, b, c, d, e, f);
+                // Numbers too large to tell leave nothing to see.
+                Some(own)
+                    .filter(|own| own.is_finite())
+                    .unwrap_or(Affine::scale(0.0, 0.0))
+            }
+            None => self
+                .attribute(node, "transform")
+                .and_then(parse_transform)
+                .unwrap_or(Affine::IDENTITY),
+        };
+        let Some(origin) = style.and_then(|style| style.transform_origin.as_deref()) else {
+            return own;
+        };
+        let (x, y) = origin.resolve(view.0, view.1);
+        let (x, y) = (x as f32, y as f32);
+        Affine::translate(x, y)
+            .then_inner(own)
+            .then_inner(Affine::translate(-x, -y))
     }
 
     /// Draws the content of an `<svg>` or `<symbol>` at `at`.
@@ -631,7 +647,7 @@ impl Scene<'_> {
                 .then_inner(Affine::translate(low.0, low.1))
                 .then_inner(Affine::scale(high.0 - low.0, high.1 - low.1));
         }
-        transform = transform.then_inner(self.own_transform(clip));
+        transform = transform.then_inner(self.own_transform(clip, place.view));
         let (width, height) = (self.canvas.width, self.canvas.height);
         let mut mask = Mask(vec![0.0; width * height]);
         let style = ShapeStyle::default().of_child(self.styles, clip);
@@ -644,7 +660,7 @@ impl Scene<'_> {
             }
             let style = style.of_child(self.styles, child);
             let mut inner = Place {
-                transform: transform.then_inner(self.own_transform(child)),
+                transform: transform.then_inner(self.own_transform(child, place.view)),
                 ..place.clone()
             };
             let (mut shape, mut tag) = (child, tag);
@@ -657,7 +673,7 @@ impl Scene<'_> {
                 inner.transform = inner
                     .transform
                     .then_inner(Affine::translate(x, y))
-                    .then_inner(self.own_transform(target));
+                    .then_inner(self.own_transform(target, place.view));
                 shape = target;
                 tag = self
                     .doc

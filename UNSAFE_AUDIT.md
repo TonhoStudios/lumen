@@ -1,5 +1,16 @@
 # `unsafe` Code Audit
 
+## AVIF images: AV1 decoder boundary
+
+`crates/lumen-av1` decodes the AV1 frames of AVIF images through the external crate `heifer-av1-dec` (`1.9.0`, pinned exactly). No `unsafe` code enters the workspace: `lumen-av1` keeps the workspace `unsafe_code = "forbid"` lint, and `heifer-av1-dec` forbids `unsafe` itself, has no dependencies and no build script, and uses no file, network, process or environment API. The compiler enforces the lint on every build. The boundary exists because the decoder runs in the content process on hostile input and was not written by this project.
+
+| Risk | Handling |
+| --- | --- |
+| Oversized pictures | `lumen-av1` parses the headers first and checks the picture against the caller's pixel limit before it decodes. It also bounds the coded size, the frames and the units of a stream. |
+| Panic on malformed data | A panic would end the sandboxed content process, not corrupt memory. Before adoption, 120,000 mutated streams were decoded with overflow checks and debug assertions on without a panic. |
+| Wrong pixels | The planes of 404 public conformance and sample pictures were identical to those of an independent decoder. Tests keep checksums of synthetic streams for every sample layout and bit depth. |
+| Update of the crate | Repeat the checks above and look for `unsafe`, a build script and new dependencies before changing the pinned version. |
+
 ## Runtime 0.16.3: content process memory limit
 
 The operating system now holds every sandboxed content process to `max_sandbox_memory_bytes` through `lumen_window::ChildMemoryLimit` (`crates/lumen-window/src/process_memory.rs`, which keeps `#![forbid(unsafe_code)]`). On Linux the host reads the child's `VmRSS` from `/proc/<pid>/status` with safe Rust and kills a child over its limit. On Windows the new `MemoryJob` in `win32.rs` puts the child in a job object with `JOB_OBJECT_LIMIT_PROCESS_MEMORY`, `JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION` and `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and associates a completion port so the host learns exactly when the child hits the limit (`JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT`). This adds seven FFI declarations from `kernel32` (`CreateJobObjectW`, `SetInformationJobObject`, `QueryInformationJobObject`, `AssignProcessToJobObject`, `CreateIoCompletionPort`, `GetQueuedCompletionStatus`, `CloseHandle`), four `#[repr(C)]` structs (`JOBOBJECT_BASIC_LIMIT_INFORMATION`, `IO_COUNTERS`, `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`, `JOBOBJECT_ASSOCIATE_COMPLETION_PORT`), `unsafe impl Send` and `unsafe impl Sync` for `MemoryJob`, and the `unsafe` blocks listed in section 4. Only the host holds the job and port handles; the child never receives them, so it cannot lift its own limit. Each handle is created by `MemoryJob::limit`, owned by one `MemoryJob` and closed exactly once in its `Drop` (or, for the job handle, right away when creating the port fails). The process handle passed to `AssignProcessToJobObject` comes from `std::process::Child::as_raw_handle` and is borrowed from a live `Child` for the length of the call.

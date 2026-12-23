@@ -50,7 +50,9 @@ impl Scene<'_> {
         place.narrow(Mask(
             drawn
                 .pixels
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .map(|pixel| shown_by(pixel, by_alpha))
                 .collect(),
         ));

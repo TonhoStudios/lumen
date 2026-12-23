@@ -346,3 +346,105 @@ fn late_requests_go_through_the_host_with_its_cookies() {
     assert_eq!(v.title(), "refused");
     assert_eq!(seen.lock().unwrap().len(), 3);
 }
+
+/// Serves pages with a `Referrer-Policy` header, recording each request's path and `Referer`.
+fn serve_referrer_pages() -> (String, SeenRequests) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let seen = SeenRequests::default();
+    let log = std::sync::Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().map_while(Result::ok) {
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut lines = BufReader::new(&stream).lines().map_while(Result::ok);
+            let Some(line) = lines.next() else { continue };
+            let path = line.split(' ').nth(1).unwrap_or("").to_owned();
+            let mut referrer = String::new();
+            for header in lines.take_while(|line| !line.is_empty()) {
+                if let Some((name, value)) = header.split_once(':') {
+                    if name.eq_ignore_ascii_case("referer") {
+                        referrer = value.trim().to_owned();
+                    }
+                }
+            }
+            log.lock().unwrap().push((path.clone(), referrer));
+            let link = |to: &str, more: &str| {
+                format!(
+                    "<style>body{{margin:0}}a{{display:block;height:50px}}</style>\
+                     <a href='{to}' {more}>go</a>\
+                     <script>fetch('{path}/data');\
+                     fetch('{path}/open', {{ referrerPolicy: 'unsafe-url' }});</script>"
+                )
+            };
+            let (status, extra, body) = match path.as_str() {
+                "/a" => (
+                    "200 OK",
+                    "Referrer-Policy: no-referrer\r\n",
+                    link("/moved", "referrerpolicy=unsafe-url"),
+                ),
+                "/moved" => (
+                    "302 Found",
+                    "Location: /b\r\nReferrer-Policy: origin\r\n",
+                    String::new(),
+                ),
+                "/b" => ("200 OK", "", link("/c", "rel=noreferrer")),
+                _ => ("200 OK", "", String::new()),
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: text/html\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (origin, seen)
+}
+
+#[test]
+fn isolated_pages_follow_header_policies_and_know_their_referrer() {
+    let _logs = ScopedThreadLogDir::new_temp("view_referrer");
+    let (origin, seen) = serve_referrer_pages();
+    let mut v = view();
+    let referrer_of = |path: &str| {
+        let seen = seen.lock().unwrap();
+        let found: Vec<_> = seen.iter().filter(|(p, _)| p == path).collect();
+        assert!(!found.is_empty(), "no request for {path} in {seen:?}");
+        found[found.len() - 1].1.clone()
+    };
+    let click = |v: &mut LumenWebView| {
+        v.handle_event(WindowEvent::MouseDown {
+            x: 5.,
+            y: 5.,
+            button: MouseButton::Left,
+        })
+        .unwrap();
+    };
+    v.load_url(&format!("{origin}/a")).unwrap();
+    v.tick(16).unwrap();
+    assert_eq!(v.evaluate("document.referrer").unwrap(), "");
+    assert_eq!(referrer_of("/a/data"), "", "the header's policy");
+    assert_eq!(referrer_of("/a/open"), format!("{origin}/a"));
+
+    click(&mut v);
+    assert_eq!(v.url(), format!("{origin}/b"));
+    assert_eq!(referrer_of("/moved"), format!("{origin}/a"));
+    assert_eq!(
+        referrer_of("/b"),
+        format!("{origin}/"),
+        "the redirect's policy"
+    );
+    let said = v.evaluate("document.referrer").unwrap();
+    assert_eq!(said, format!("{origin}/"));
+    v.tick(16).unwrap();
+    assert_eq!(referrer_of("/b/data"), format!("{origin}/b"));
+
+    click(&mut v);
+    assert_eq!(v.url(), format!("{origin}/c"));
+    assert_eq!(referrer_of("/c"), "");
+    assert_eq!(v.evaluate("document.referrer").unwrap(), "");
+
+    // History entries load again with the referrer they had.
+    v.back().unwrap();
+    assert_eq!(v.evaluate("document.referrer").unwrap(), said);
+}

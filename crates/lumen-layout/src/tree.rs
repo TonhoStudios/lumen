@@ -8,13 +8,14 @@ use std::collections::HashMap;
 use lumen_css::{
     BoxSizing, ColorRgba, ComputedStyle, Dimension, Edges, Overflow, Position, PseudoElement,
 };
-use lumen_display::{BorderRadii, BorderWidths, Color, Rect};
+use lumen_display::{Affine, BorderRadii, BorderWidths, Color, Rect};
 use lumen_dom::{Document, NodeId, NodeKind};
 use lumen_error::{ErrorTier, Subsystem};
 use lumen_font::{Font, FontRegistry, FontRequest};
 use lumen_limits::{check_limit, BudgetCounter, LimitKind, ResourceLimits};
 
 use crate::measured::Measured;
+use crate::transforms::BoxTransforms;
 use crate::{BoxGeometry, LayoutBox, LayoutImage, LayoutInteractionState};
 
 /// Shared read-only context passed across layout passes.
@@ -303,7 +304,8 @@ pub(crate) struct PaintStyle {
     pub image_src: Option<String>,
     pub canvas_node: Option<NodeId>,
     pub svg_node: Option<NodeId>,
-    pub transform: lumen_css::CssTransform2D,
+    pub transform: lumen_css::CssTransform,
+    pub transform_origin: Option<std::sync::Arc<lumen_css::TransformOrigin>>,
     pub z_index: i32,
     pub is_positioned: bool,
     pub can_stack_z: bool,
@@ -347,7 +349,8 @@ impl Default for PaintStyle {
             image_src: None,
             canvas_node: None,
             svg_node: None,
-            transform: lumen_css::CssTransform2D::IDENTITY,
+            transform: lumen_css::CssTransform::NONE,
+            transform_origin: None,
             z_index: 0,
             is_positioned: false,
             can_stack_z: false,
@@ -524,10 +527,11 @@ impl PaintStyle {
             image_src,
             canvas_node,
             svg_node,
-            transform: style.transform,
+            transform: style.full_transform(),
+            transform_origin: style.transform_origin.clone(),
             z_index: style.z_index,
             is_positioned,
-            can_stack_z: is_positioned || is_flex_or_grid_item || !style.transform.is_identity(),
+            can_stack_z: is_positioned || is_flex_or_grid_item || style.is_transformed(),
             fixed_to_viewport: style.position == Position::Fixed,
             is_sticky: style.position == Position::Sticky,
             isolate: style.isolation,
@@ -628,6 +632,7 @@ pub(crate) struct InternalTree {
     pub boxes: Vec<LayoutBox>,
     pub internal: Vec<InternalBoxData>,
     pub css_clips: HashMap<usize, Rect>,
+    pub transforms: BoxTransforms,
     pub root: Option<usize>,
     /// Sticky boxes, moved for the scroll once the whole tree is laid out.
     pub sticky: Vec<crate::sticky::StickyBox>,
@@ -819,52 +824,34 @@ pub(crate) fn shift_box_subtree_recursive(
     }
 }
 
-#[inline]
-fn scale_rect_around(rect: &mut Rect, ox: f32, oy: f32, sx: f32, sy: f32) {
-    rect.x = ox + (rect.x - ox) * sx;
-    rect.y = oy + (rect.y - oy) * sy;
-    rect.width *= sx;
-    rect.height *= sy;
-}
-
-/// Applies 2D CSS `transform` (`translate` / `scale`) to laid-out boxes and their subtrees.
+/// Applies the CSS `transform` of the laid-out boxes. One that only moves its box moves the
+/// box and its subtree; the matrix of any other goes to [`InternalTree::transforms`], and the
+/// boxes under it stay where layout placed them.
 pub(crate) fn apply_css_transforms(tree: &mut InternalTree) {
     for idx in 0..tree.boxes.len() {
-        let Some(t) = tree.internal.get(idx).map(|d| d.paint.transform) else {
-            continue;
-        };
-        if t.is_identity() {
+        let paint = &tree.internal[idx].paint;
+        if paint.transform.is_none() {
             continue;
         }
-        let sx = if t.scale_x.is_finite() {
-            t.scale_x.max(0.0)
+        let border = tree.boxes[idx].geometry.border_rect;
+        let origin = paint.transform_origin.as_deref();
+        // The boxes of inline text are not transformable: they only move.
+        let only_moves = !tree.internal[idx].inline_fragments.is_empty();
+        let matrix = if only_moves {
+            let [.., x, y] = paint.transform.matrix(border.width, border.height);
+            Affine::translate(x, y)
         } else {
-            1.0
+            let around = paint
+                .transform
+                .matrix_around(origin, border.width, border.height);
+            Affine::new(around)
         };
-        let sy = if t.scale_y.is_finite() {
-            t.scale_y.max(0.0)
+        if matrix.is_translation() {
+            let (dx, dy) = (matrix.e as f32, matrix.f as f32);
+            shift_box_subtree_recursive(tree, idx, sanitize_finite(dx), sanitize_finite(dy));
         } else {
-            1.0
-        };
-        if (sx - 1.0).abs() > 1e-5 || (sy - 1.0).abs() > 1e-5 {
-            if let Some(lbox) = tree.boxes.get_mut(idx) {
-                let ox = lbox.geometry.border_rect.x;
-                let oy = lbox.geometry.border_rect.y;
-                for rect in &mut tree.internal[idx].inline_fragments {
-                    scale_rect_around(rect, ox, oy, sx, sy);
-                }
-                scale_rect_around(&mut lbox.geometry.content_rect, ox, oy, sx, sy);
-                scale_rect_around(&mut lbox.geometry.padding_rect, ox, oy, sx, sy);
-                scale_rect_around(&mut lbox.geometry.border_rect, ox, oy, sx, sy);
-                scale_rect_around(&mut lbox.geometry.margin_rect, ox, oy, sx, sy);
-            }
+            tree.transforms.insert(idx, matrix);
         }
-        let (box_w, box_h) = tree.boxes.get(idx).map_or((0.0, 0.0), |b| {
-            (b.geometry.border_rect.width, b.geometry.border_rect.height)
-        });
-        let dx = sanitize_finite(t.translate_x) + sanitize_finite(t.translate_x_pct) * box_w;
-        let dy = sanitize_finite(t.translate_y) + sanitize_finite(t.translate_y_pct) * box_h;
-        shift_box_subtree_recursive(tree, idx, dx, dy);
     }
 }
 

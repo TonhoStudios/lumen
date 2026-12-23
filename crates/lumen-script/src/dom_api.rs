@@ -1028,16 +1028,26 @@ pub(crate) fn get_element_property(
             )?;
             Ok(ScriptValue::String(html.into()))
         }
-        "value" if !is_custom_element(doc, node_id) => Ok(ScriptValue::String(
-            if doc.tag_name(node_id) == Some("textarea") {
-                doc.textarea_value(node_id).into()
-            } else {
-                doc.get_attribute(node_id, "value")
-                    .unwrap_or("")
-                    .to_owned()
-                    .into()
-            },
-        )),
+        // The value of a `<select>` is that of its chosen option (`prelude/dom.js`).
+        "value" if doc.tag_name(node_id) != Some("select") && !is_custom_element(doc, node_id) => {
+            Ok(ScriptValue::String(
+                if doc.tag_name(node_id) == Some("textarea") {
+                    doc.textarea_value(node_id).into()
+                } else if doc.tag_name(node_id) == Some("option")
+                    && doc.get_attribute(node_id, "value").is_none()
+                {
+                    // Without the attribute, an option is worth its text.
+                    let text = doc.text_content(node_id);
+                    let words: Vec<&str> = text.split_ascii_whitespace().collect();
+                    words.join(" ").into()
+                } else {
+                    doc.get_attribute(node_id, "value")
+                        .unwrap_or("")
+                        .to_owned()
+                        .into()
+                },
+            ))
+        }
         "checked" => Ok(ScriptValue::Bool(
             doc.get_attribute(node_id, "checked").is_some(),
         )),
@@ -1757,7 +1767,7 @@ pub(crate) fn call_element_method(
                 return Ok(ScriptValue::Undefined);
             }
             if method == "removeEventListener" {
-                ctx.unregister_listener(node_id, &event_type, &listener);
+                ctx.unregister_listener(node_id, &event_type, &listener, false);
             } else if let Some(fn_id) = ctx.listener_callback(doc, &listener)? {
                 let once = match args.get(2) {
                     Some(options @ (ScriptValue::Object(_) | ScriptValue::ObjectRef(_))) => {
@@ -1765,7 +1775,7 @@ pub(crate) fn call_element_method(
                     }
                     _ => false,
                 };
-                ctx.register_listener_with(node_id, event_type, fn_id, once);
+                ctx.register_listener_with(node_id, event_type, fn_id, once, false);
             }
             Ok(ScriptValue::Undefined)
         }
@@ -1966,7 +1976,7 @@ pub(crate) fn call_element_method(
         }
         "getBoundingClientRect" => {
             ctx.settle_layout(doc, node_id);
-            let (x, y, w, h) = doc.layout_rect_or_estimate(node_id);
+            let (x, y, w, h) = doc.bounding_rect_or_estimate(node_id);
             let x = f64::from(x);
             let y = f64::from(y);
             let width = f64::from(w);
@@ -2206,7 +2216,10 @@ pub(crate) fn get_host_object_property(
             "URL" | "documentURI" => Ok(Some(ScriptValue::String(
                 ctx.location_href().to_string().into(),
             ))),
-            "referrer" | "domain" => Ok(Some(ScriptValue::String(String::new().into()))),
+            "referrer" => Ok(Some(ScriptValue::String(
+                ctx.document_referrer().to_string().into(),
+            ))),
+            "domain" => Ok(Some(ScriptValue::String(String::new().into()))),
             "location" => Ok(Some(make_location_object())),
             "defaultView" => Ok(Some(make_window_object())),
             "nodeType" => Ok(Some(ScriptValue::Number(9.0))),

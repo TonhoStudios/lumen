@@ -6,11 +6,13 @@
 mod host;
 mod path;
 mod percent;
+mod referrer;
 #[cfg(test)]
 mod tests;
 
 pub use host::{host_to_ascii, parse_host};
 pub use percent::{percent_decode, percent_encode, Component};
+pub use referrer::ReferrerPolicy;
 
 /// Why a URL could not be parsed. The text never repeats the URL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

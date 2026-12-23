@@ -81,7 +81,8 @@ impl LumenWebView {
                     self.pixels = Some(frame);
                     self.redraw = true;
                 }
-                let target = worker.view_info().navigate.clone();
+                let info = worker.view_info();
+                let (target, policy) = (info.navigate.clone(), info.navigate_policy);
                 if !target.is_empty() {
                     if !self.navigation.web_document() {
                         return Err(error(
@@ -89,7 +90,7 @@ impl LumenWebView {
                             "document cannot navigate",
                         ));
                     }
-                    self.load_url(&target)?;
+                    self.follow_link(&target, policy)?;
                 }
                 Ok(())
             }

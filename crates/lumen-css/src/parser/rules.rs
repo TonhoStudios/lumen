@@ -2,6 +2,7 @@
 //! and cascade layers.
 
 use super::*;
+use crate::types::RegisteredProperty;
 
 /// The most characters a nested selector may have once its parent is written into it, as a
 /// multiple of the limit for one selector. A chain of `&&` doubles in size at each level.
@@ -249,9 +250,56 @@ impl<'a> SheetParser<'a> {
                     self.sheet.font_faces.push(rule);
                 }
             }
+            "property" => self.property(prelude, block)?,
             _ => {}
         }
         Ok(after_block)
+    }
+
+    /// Reads an `@property` rule. One without `syntax` or `inherits`, or without an initial
+    /// value that stands on its own, is left out.
+    fn property(&mut self, prelude: &str, block: &str) -> Result<(), LumenError> {
+        let name = prelude.trim();
+        let valid = name.len() > 2
+            && name.starts_with("--")
+            && !name.contains(|c: char| c.is_whitespace() || c == ',')
+            && name.len() <= self.limits.max_string_bytes;
+        if !valid {
+            return Ok(());
+        }
+        let (mut syntax, mut inherits, mut initial) = (None, None, None);
+        for part in split_top_level_semicolons(block) {
+            let Some((descriptor, value)) = part.split_once(':') else {
+                continue;
+            };
+            let value = value.trim();
+            match descriptor.trim().to_ascii_lowercase().as_str() {
+                "syntax" => syntax = Some(value.trim_matches(['"', '\'']).trim()),
+                "inherits" => inherits = value.to_ascii_lowercase().parse::<bool>().ok(),
+                "initial-value" => initial = Some(value),
+                _ => {}
+            }
+        }
+        let (Some(syntax), Some(inherits)) = (syntax, inherits) else {
+            return Ok(());
+        };
+        let usable = match initial {
+            None => syntax == "*",
+            Some(value) => {
+                value.len() <= self.limits.max_string_bytes
+                    && !crate::cascade::contains_var_call(value)
+            }
+        };
+        if !usable {
+            return Ok(());
+        }
+        self.rule_budget.step().map_err(limit_error)?;
+        self.sheet.registered.push(RegisteredProperty {
+            name: name.to_owned(),
+            inherits,
+            initial: initial.map(str::to_owned),
+        });
+        Ok(())
     }
 
     /// Stores the `@container` prelude `[<name>] <condition>` and gives its index. `None`

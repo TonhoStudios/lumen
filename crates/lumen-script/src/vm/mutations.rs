@@ -201,17 +201,20 @@ impl ScriptContext {
                 let array_bytes = array_heap_bytes(&js_records);
                 self.alloc_heap(array_bytes)?;
                 let observer_obj = make_mutation_observer_object(obs_idx);
-                let delivered = self
-                    .call_user_fn(
-                        doc,
-                        fn_id,
-                        vec![ScriptValue::Array(JsArray::from(js_records)), observer_obj],
-                        fuel,
-                        0,
-                        event_state.as_deref_mut(),
-                    )
-                    .map(|_| ())
-                    .map_err(|abort| abort_to_lumen_error(self, abort));
+                let called = self.call_user_fn(
+                    doc,
+                    fn_id,
+                    vec![ScriptValue::Array(JsArray::from(js_records)), observer_obj],
+                    fuel,
+                    0,
+                    event_state.as_deref_mut(),
+                );
+                let script = self.function_script(fn_id);
+                let delivered = match called {
+                    Ok(_) => Ok(()),
+                    Err(abort) => self.report_uncaught(doc, abort, script, fuel, 0),
+                }
+                .map_err(|abort| abort_to_lumen_error(self, abort));
                 self.release_heap(array_bytes);
                 delivered?;
             }

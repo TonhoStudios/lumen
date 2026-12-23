@@ -591,6 +591,7 @@ fn render_worker_display_list(
         None,
         None,
         Default::default(),
+        "",
         script_layout,
         limits,
     );

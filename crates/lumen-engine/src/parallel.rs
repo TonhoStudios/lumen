@@ -1,6 +1,10 @@
 //! Runs independent jobs of a page load, such as its downloads, at the same time.
 //!
 //! Inside the content sandbox no thread is started and the jobs run one after another.
+//!
+//! Jobs that decode images do not add up their memory: `lumen-image` bounds what the decodes
+//! of the process hold together, so photos wait for each other while downloads and small images
+//! overlap.
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 

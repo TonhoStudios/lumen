@@ -23,6 +23,13 @@
 - Clicar no `<summary>` de um `<details>`, ou apertar Enter ou Espaço nele, o abre e fecha, com um evento `toggle`. Abrir um fecha os outros com o mesmo `name`. Scripts podem ler e definir `details.open`.
 - `<text>` e `<tspan>` de desenhos SVG dentro da página são desenhados, com as fontes da página, `text-anchor`, `dominant-baseline`, `dx`/`dy` e os atributos de fonte (`font-size`, `font-family`, `font-weight`, ...), também dentro de máscaras. Texto ao longo de um caminho, uma posição por caractere e texto em arquivos SVG usados como imagem ainda não são desenhados.
 - Imagens responsivas: um `<img>` mostra a melhor imagem do seu `srcset` e `sizes`, ou dos `<source>` do `<picture>` em volta, escolhida por `media`, `type`, densidade e largura. Imagens oferecidas num formato que o Lumen não decodifica, como AVIF, são puladas. `currentSrc`, `naturalWidth` e o evento `load` seguem a imagem escolhida, e redimensionar a janela escolhe de novo. Páginas cujas fotos não têm `src`, como a espn.com, mostravam uma caixa cinza.
+- Imagens AVIF são exibidas, incluindo imagens de 10 e 12 bits, transparência, rotação, recorte e grades. AVIF animado mostra a primeira imagem.
+- `transform` aceita `rotate`, `rotateZ`, `skew`, `skewX`, `skewY` e qualquer `matrix` em caixas HTML e formas SVG, com `transform-origin`. Cliques, `getBoundingClientRect()`, transições e animações acompanham o que aparece na tela, e `getComputedStyle` informa `transform` e `transform-origin`.
+- As páginas podem tratar erros não capturados com `window.onerror` e o evento `error`, e rejeições de promessas com `unhandledrejection` e `rejectionhandled`.
+- Scripts podem enviar formulários por POST com `form.submit()`, `form.requestSubmit()` ou um clique simulado, e formulários podem ser enviados como `multipart/form-data` e `text/plain`.
+- As páginas podem escolher o que cada pedido revela sobre o seu endereço: o atributo `referrerpolicy` em links, imagens, scripts e folhas de estilo, `rel="noreferrer"` em links e formulários, e as opções `referrer` e `referrerPolicy` de `fetch()` e `Request`.
+- `translate`, `rotate` e `scale` funcionam como propriedades próprias, aplicadas em volta de `transform`, com transições, animações e `getComputedStyle`. Páginas feitas com frameworks recentes de classes utilitárias movem e centralizam caixas com elas; essas caixas ficavam fora do lugar.
+- `@property` registra propriedades personalizadas: o valor inicial vale onde nada as define, e `inherits: false` impede que cheguem aos filhos. A `syntax` delas não é verificada, e elas mudam de uma vez em animações.
 
 ## Melhorias
 
@@ -49,6 +56,12 @@
 - `getComputedStyle` informa `background-image`, `mask-image` e `object-fit`.
 - `lumen-cli render --settle` desenha alguns quadros enquanto espera, então o conteúdo que scripts inserem com animação de entrada é capturado depois da animação, e não no primeiro instante, geralmente transparente.
 - Scripts não ficam mais lentos com o tamanho dos objetos, mapas e conjuntos que usam: procurar uma chave em um com milhares de entradas leva o mesmo tempo que em um pequeno. Num benchmark local, preencher e ler um objeto de 20.000 chaves passou de 2,8 para 0,17 segundo. Aritmética, laços e acesso a variáveis também ficaram mais rápidos.
+- Páginas com muitas fotos grandes usam menos memória: imagens decodificadas ao mesmo tempo dividem um orçamento fixo de memória, e fotos PNG e JPEG precisam de menos memória para decodificar. Páginas que baixam muitas fotos JPEG grandes de uma vez demoram mais para mostrar todas.
+- Textos e imagens dentro de caixas com escala são desenhados no tamanho em que aparecem e ficam nítidos.
+- Cliques simulados por scripts ativam links, checkboxes, botões de opção, botões de formulário, labels e `<summary>`, como os cliques do usuário.
+- Links para uma parte da mesma página rolam até ela sem carregar a página de novo.
+- Seguir um link informa ao próximo site de qual página ele veio, conforme a política de referrer da página, e `document.referrer` mostra esse endereço.
+- Páginas abertas a partir de outro site recebem os cookies `SameSite=Lax`, mas não mais os `SameSite=Strict`, como em outros navegadores.
 
 ## Correções
 
@@ -104,3 +117,12 @@
 - Scripts que mudam a página e a medem na mesma tarefa leem o tamanho depois da mudança: `getBoundingClientRect()`, `offsetWidth` e semelhantes, e o `width` e `height` de `getComputedStyle()` refazem o layout quando a página mudou. Eles davam os tamanhos do último quadro, e 0 para um elemento novo, o que quebrava carrosséis que dimensionam seus slides ao iniciar. O tempo gasto é limitado; depois disso, os scripts leem o último layout.
 - Escrever no estilo de uma regra CSS muda a página: `rule.style.color = ...`, `setProperty`, `removeProperty` e `rule.style.cssText`, também em regras dentro de `@media` e nos quadros de `@keyframes`, assim como `rule.selectorText` e `keyText`. As outras declarações da regra ficam como estavam, valores inválidos são ignorados, e uma regra guardada por um script continua apontando para a sua regra depois que outras são inseridas ou removidas. Um tratador de evento que só insere ou remove uma regra agora redesenha a página.
 - Tratadores de evento são executados: `elemento.onclick = f` e as outras propriedades `on...`, atributos `onclick="..."` (também em páginas sem scripts), os de `window` e `document` e `<body onload="...">`. Devolver `false` cancela o evento, como em `onsubmit="return false"`. `elemento.click()` executa os ouvintes e depois faz o que o elemento faz: marca uma caixa, envia ou limpa um formulário, segue um link, abre um `<details>`.
+- `scale` vale para tudo dentro da caixa e cresce a partir do meio dela, e as funções de um `transform` são aplicadas na ordem escrita.
+- Caixas fixas e absolutas dentro de uma caixa transformada são posicionadas em relação a ela.
+- `select.value` e `option.value` devolvem a opção escolhida, também quando ela não tem o atributo `value`.
+- Elementos `<option>` e `<optgroup>` sem tag de fechamento não ficam mais aninhados uns nos outros.
+- `Object.keys` lista os caracteres de instâncias de classes que estendem `String`.
+- Checkboxes alterados por um script depois de um clique do usuário são desenhados no estado atual.
+- Os redirecionamentos aplicam de novo a política de referrer a cada passo, inclusive a definida pelo próprio redirecionamento; `same-origin` não revela mais a origem da página a outro site.
+- O cabeçalho `Referrer-Policy` também vale para os pedidos que páginas em processos de conteúdo isolados fazem depois de carregar.
+- Um GIF malformado não consegue mais pedir gigabytes de memória pelo tamanho de um quadro.

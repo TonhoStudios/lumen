@@ -87,10 +87,14 @@ impl ScriptContext {
                 timer.args
             };
             let previous = std::mem::replace(&mut self.timer_nesting, timer.nesting);
-            let outcome = self
-                .call_user_fn(doc, timer.fn_id, call_args, &mut fuel, 0, None)
+            let script = self.function_script(timer.fn_id);
+            let outcome =
+                match self.call_user_fn(doc, timer.fn_id, call_args, &mut fuel, 0, None) {
+                    Ok(_) => Ok(()),
+                    Err(abort) => self.report_uncaught(doc, abort, script, &mut fuel, 0),
+                }
                 .map_err(|abort| abort_to_lumen_error(self, abort))
-                .and_then(|_| {
+                .and_then(|()| {
                     self.drain_microtasks_and_observers(doc, &mut fuel, &mut micro_budget, None)
                 });
             self.timer_nesting = previous;

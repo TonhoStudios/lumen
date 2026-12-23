@@ -153,5 +153,5 @@ fn traps_descendants(paint: &PaintStyle) -> bool {
         || paint.is_sticky
         || paint.isolate
         || paint.opacity < 1.0 - 1e-6
-        || !paint.transform.is_identity()
+        || !paint.transform.is_none()
 }

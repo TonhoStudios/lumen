@@ -17,6 +17,7 @@ use crate::paint::{
     compute_tree_content_extents, emit_display_list,
 };
 use crate::sticky::StickyLayout;
+use crate::transforms::bounding_rects;
 use crate::tree::{
     apply_css_transforms, determine_canvas_background, is_out_of_flow, resolve_percent_radii,
     BudgetTracker, InternalBoxData, InternalTree, LayoutReadCtx,
@@ -63,6 +64,15 @@ fn place_boxes(
     (tree, sticky)
 }
 
+/// Where the elements of a page are, from [`measure_page`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MeasuredPage {
+    /// The border box of each element.
+    pub border_boxes: Vec<(NodeId, Rect)>,
+    /// See [`LayoutTree::transformed_bounds`].
+    pub transformed_bounds: Vec<(NodeId, Rect)>,
+}
+
 /// Lays a page out without drawing it, and gives the border box of each element: what
 /// [`layout_page`] would give with the same arguments.
 #[must_use]
@@ -71,7 +81,7 @@ pub fn measure_page(
     viewport: (u32, u32),
     scroll: ViewportScroll,
     state: &LayoutInteractionState,
-) -> Vec<(NodeId, Rect)> {
+) -> MeasuredPage {
     let mut budget = BudgetTracker::new(inputs.limits);
     let ordinals = markers::ordinals(inputs.doc, inputs.styles, &mut budget);
     let marker_images = markers::images(inputs.styles, inputs.images, inputs.limits, &mut budget);
@@ -89,10 +99,15 @@ pub fn measure_page(
         state,
     };
     let (tree, _) = place_boxes(&ctx, scroll, &mut budget);
-    tree.boxes
+    let border_boxes = tree
+        .boxes
         .iter()
         .filter_map(|item| Some((item.node_id?, item.geometry.border_rect)))
-        .collect()
+        .collect();
+    MeasuredPage {
+        border_boxes,
+        transformed_bounds: bounding_rects(&tree.boxes, tree.root, &tree.transforms),
+    }
 }
 
 /// Lays a page out and draws it at `scroll`. `cache` keeps computed pixels between the frames
@@ -165,6 +180,7 @@ pub fn layout_page(
         parent_boxes,
         clip_boxes,
         css_clips: tree.css_clips,
+        transforms: tree.transforms,
     };
     let retained = RetainedLayout {
         internal: tree.internal,
@@ -190,6 +206,7 @@ pub fn scroll_page(
         boxes: std::mem::take(&mut layout_tree.boxes),
         internal: std::mem::take(&mut retained.internal),
         css_clips: std::mem::take(&mut layout_tree.css_clips),
+        transforms: std::mem::take(&mut layout_tree.transforms),
         root: layout_tree.root,
         sticky: Vec::new(),
         viewport: (retained.viewport.0 as f32, retained.viewport.1 as f32),
@@ -213,6 +230,7 @@ pub fn scroll_page(
     );
     layout_tree.boxes = tree.boxes;
     layout_tree.css_clips = tree.css_clips;
+    layout_tree.transforms = tree.transforms;
     retained.internal = tree.internal;
     display_list
 }
@@ -264,6 +282,7 @@ pub fn restyle_opacity(
             boxes: std::mem::take(&mut layout_tree.boxes),
             internal: std::mem::take(&mut retained.internal),
             css_clips: std::mem::take(&mut layout_tree.css_clips),
+            transforms: std::mem::take(&mut layout_tree.transforms),
             root: layout_tree.root,
             sticky: Vec::new(),
             viewport: (retained.viewport.0 as f32, retained.viewport.1 as f32),
@@ -271,6 +290,7 @@ pub fn restyle_opacity(
         layout_tree.paint_order = compute_paint_order(&tree);
         layout_tree.boxes = tree.boxes;
         layout_tree.css_clips = tree.css_clips;
+        layout_tree.transforms = tree.transforms;
         retained.internal = tree.internal;
     }
     true

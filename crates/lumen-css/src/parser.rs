@@ -17,6 +17,7 @@ use crate::types::{
 
 mod aliases;
 mod rules;
+mod transforms;
 
 use rules::SheetParser;
 
@@ -24,6 +25,9 @@ const MAX_MEDIA_NESTING_DEPTH: usize = 16;
 const MAX_UNKNOWN_LOG_DEDUP: usize = 64;
 
 pub(crate) use crate::color::{parse_color, ColorContext, ColorValue};
+pub(crate) use transforms::{
+    parse_individual_transform, parse_transform, parse_transform_origin, TransformOp,
+};
 
 /// Parsed CSS length or dimension token before resolving `em` / `rem`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -975,6 +979,10 @@ pub fn is_known_property(name: &str) -> bool {
                 | "grid-row-end"
                 | "border-collapse"
                 | "transform"
+                | "translate"
+                | "rotate"
+                | "scale"
+                | "transform-origin"
                 | "transition"
                 | "transition-property"
                 | "transition-duration"
@@ -1947,12 +1955,6 @@ pub(crate) fn parse_object_fit(input: &str) -> Option<ObjectFit> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum TransformOp {
-    Translate(CssLength, CssLength),
-    Scale(f32, f32),
-}
-
 /// Finds the byte index of the matching `)` for the `(` at `open_idx`, ignoring quoted strings.
 pub(crate) fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
     let bytes = s.as_bytes();
@@ -1984,167 +1986,6 @@ pub(crate) fn find_matching_paren(s: &str, open_idx: usize) -> Option<usize> {
         }
     }
     None
-}
-
-fn parse_translate_length(raw: &str) -> Option<CssLength> {
-    let len = parse_length(raw, false)?;
-    len.resolve_parts(16.0, 16.0)?;
-    Some(len)
-}
-
-/// Whether `angle` is a turn of nothing.
-fn is_zero_angle(angle: &str) -> bool {
-    let lower = angle.trim().to_ascii_lowercase();
-    let number = ["deg", "grad", "rad", "turn"]
-        .iter()
-        .find_map(|unit| lower.strip_suffix(unit))
-        .unwrap_or(&lower);
-    parse_f32_finite(number) == Some(0.0)
-}
-
-/// The operations of a `matrix()` that neither turns nor skews.
-fn parse_flat_matrix(args: &[&str]) -> Option<[TransformOp; 2]> {
-    let mut numbers = [0.0; 6];
-    if args.len() != numbers.len() {
-        return None;
-    }
-    for (number, arg) in numbers.iter_mut().zip(args) {
-        *number = parse_f32_finite(arg)?;
-    }
-    let [a, b, c, d, x, y] = numbers;
-    (b == 0.0 && c == 0.0).then_some([
-        TransformOp::Translate(CssLength::Px(x), CssLength::Px(y)),
-        TransformOp::Scale(a, d),
-    ])
-}
-
-/// Parses a CSS `transform` value: `none`, or ordered functions that move and scale. Those of
-/// depth, which pages add to have a box drawn by the GPU, leave a flat page as it is. A list
-/// with a function that turns or skews is refused.
-pub(crate) fn parse_transform(input: &str) -> Option<Vec<TransformOp>> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if trimmed.eq_ignore_ascii_case("none") {
-        return Some(Vec::new());
-    }
-
-    let bytes = trimmed.as_bytes();
-    let mut pos = 0usize;
-    let mut ops = Vec::new();
-
-    while pos < bytes.len() {
-        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-            pos += 1;
-        }
-        if pos >= bytes.len() {
-            break;
-        }
-
-        let name_start = pos;
-        while pos < bytes.len() && bytes[pos].is_ascii_alphanumeric() {
-            pos += 1;
-        }
-        if pos == name_start || bytes.get(pos) != Some(&b'(') {
-            return None;
-        }
-        let fn_name = trimmed[name_start..pos].to_ascii_lowercase();
-        let close_idx = find_matching_paren(trimmed, pos)?;
-        let inner = &trimmed[pos + 1..close_idx];
-        let args = split_top_level_commas(inner);
-
-        let op = match fn_name.as_str() {
-            "translate" => match args.as_slice() {
-                [tx] => TransformOp::Translate(parse_translate_length(tx)?, CssLength::Px(0.0)),
-                [tx, ty] => {
-                    TransformOp::Translate(parse_translate_length(tx)?, parse_translate_length(ty)?)
-                }
-                _ => return None,
-            },
-            "translate3d" => match args.as_slice() {
-                [tx, ty, tz] => {
-                    parse_translate_length(tz)?;
-                    TransformOp::Translate(parse_translate_length(tx)?, parse_translate_length(ty)?)
-                }
-                _ => return None,
-            },
-            "translatez" => match args.as_slice() {
-                [tz] => {
-                    parse_translate_length(tz)?;
-                    TransformOp::Scale(1.0, 1.0)
-                }
-                _ => return None,
-            },
-            "perspective" => match args.as_slice() {
-                [distance]
-                    if distance.trim().eq_ignore_ascii_case("none")
-                        || parse_translate_length(distance).is_some() =>
-                {
-                    TransformOp::Scale(1.0, 1.0)
-                }
-                _ => return None,
-            },
-            "rotate" | "rotatex" | "rotatey" | "rotatez" | "skewx" | "skewy" => {
-                match args.as_slice() {
-                    [angle] if is_zero_angle(angle) => TransformOp::Scale(1.0, 1.0),
-                    _ => return None,
-                }
-            }
-            "matrix" => {
-                let [movement, scale] = parse_flat_matrix(&args)?;
-                ops.push(movement);
-                scale
-            }
-            "scale3d" => match args.as_slice() {
-                [sx, sy, sz] => {
-                    parse_f32_finite(sz)?;
-                    TransformOp::Scale(parse_f32_finite(sx)?, parse_f32_finite(sy)?)
-                }
-                _ => return None,
-            },
-            "scalez" => match args.as_slice() {
-                [sz] => {
-                    parse_f32_finite(sz)?;
-                    TransformOp::Scale(1.0, 1.0)
-                }
-                _ => return None,
-            },
-            "translatex" => match args.as_slice() {
-                [tx] => TransformOp::Translate(parse_translate_length(tx)?, CssLength::Px(0.0)),
-                _ => return None,
-            },
-            "translatey" => match args.as_slice() {
-                [ty] => TransformOp::Translate(CssLength::Px(0.0), parse_translate_length(ty)?),
-                _ => return None,
-            },
-            "scale" => match args.as_slice() {
-                [sx] => {
-                    let s = parse_f32_finite(sx)?;
-                    TransformOp::Scale(s, s)
-                }
-                [sx, sy] => TransformOp::Scale(parse_f32_finite(sx)?, parse_f32_finite(sy)?),
-                _ => return None,
-            },
-            "scalex" => match args.as_slice() {
-                [sx] => TransformOp::Scale(parse_f32_finite(sx)?, 1.0),
-                _ => return None,
-            },
-            "scaley" => match args.as_slice() {
-                [sy] => TransformOp::Scale(1.0, parse_f32_finite(sy)?),
-                _ => return None,
-            },
-            _ => return None,
-        };
-        ops.push(op);
-        pos = close_idx + 1;
-    }
-
-    if ops.is_empty() {
-        None
-    } else {
-        Some(ops)
-    }
 }
 
 /// Parses a CSS time literal (`ms` or `s`) into non-negative whole milliseconds.
@@ -3402,7 +3243,6 @@ mod tests {
                 CssLength::Px(0.0)
             )])
         );
-        assert_eq!(parse_transform("rotate(45deg)"), None);
         assert_eq!(parse_transform("scale(NaN)"), None);
 
         assert_eq!(
@@ -3716,46 +3556,5 @@ mod tests {
             Some("a.eot")
         );
         assert_eq!(select_font_face_src("local(Arial)"), None);
-    }
-}
-
-#[cfg(test)]
-mod transform_tests {
-    use super::{parse_transform, CssLength, TransformOp};
-
-    #[test]
-    fn functions_of_depth_leave_the_rest_of_the_list_alone() {
-        let moved = |x, y| TransformOp::Translate(x, y);
-        let (zero, half) = (CssLength::Px(0.0), CssLength::Percent(-50.0));
-        assert_eq!(
-            parse_transform("translateY(-50%) scale(1) translateZ(0)"),
-            parse_transform("translateY(-50%) scale(1) scale(1)")
-        );
-        assert_eq!(
-            parse_transform("translate3d(-20px, -50%, 0px)"),
-            Some(vec![moved(CssLength::Px(-20.0), half)])
-        );
-        assert_eq!(
-            parse_transform("matrix(2, 0, 0, 3, 10, 0)"),
-            Some(vec![
-                moved(CssLength::Px(10.0), zero),
-                TransformOp::Scale(2.0, 3.0)
-            ])
-        );
-        for flat in [
-            "perspective(500px) rotateX(0deg)",
-            "scale3d(1, 1, 1) rotate(0)",
-        ] {
-            assert!(parse_transform(flat).is_some(), "{flat}");
-        }
-        for refused in [
-            "rotate(5deg)",
-            "matrix(1, 1, 0, 1, 0, 0)",
-            "matrix(1, 0, 0, 1)",
-            "translate3d(1px, 2px)",
-            "translateZ(x)",
-        ] {
-            assert_eq!(parse_transform(refused), None, "{refused}");
-        }
     }
 }

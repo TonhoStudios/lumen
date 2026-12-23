@@ -68,6 +68,7 @@ impl ScriptContext {
                 EvalAbort::Lumen(err)
             })?;
         let name = format!("{what} #{}", self.script_names.len() + 1);
+        self.inherit_script_source();
         let script = self.register_script(name, source);
         // Only the global scope is visible to the code, as for indirect eval.
         let global_only = self.scopes.first().cloned().into_iter().collect();
@@ -110,7 +111,10 @@ impl ScriptContext {
     ) -> Result<ScriptValue, LumenError> {
         let mut res = self.eval_script_inner(doc, source);
         if let Err(ref mut err) = res {
-            enrich_error_line_col(&mut err.message, source);
+            // A syntax error already says its line.
+            if !err.message.contains("(line ") {
+                enrich_error_line_col(&mut err.message, source);
+            }
         }
         res
     }
@@ -173,12 +177,43 @@ impl ScriptContext {
         }
         self.total_script_bytes = next_bytes;
 
-        let tokens = tokenize(source, &self.limits)?;
-        let program = parse_program(&tokens, &self.limits)?;
-
         let mut fuel = self.begin_step_budget();
         let mut micro_budget =
             BudgetCounter::new(LimitKind::Microtasks, self.limits.max_microtasks);
+        let script = self.current_script;
+        let (value, thrown) = match self.run_script_body(doc, source, &mut fuel) {
+            Ok(value) => (value, None),
+            Err(abort) => (
+                ScriptValue::Undefined,
+                self.report_uncaught(doc, abort, Some(script), &mut fuel, 0)
+                    .err(),
+            ),
+        };
+        if let Some(abort) = thrown {
+            let error = abort_to_lumen_error(self, abort);
+            // What the script queued before it stopped still runs, but not once it ran out of
+            // a budget.
+            if error.code == "SCRIPT_UNCAUGHT_THROW" || catchable_error_name(&error).is_some() {
+                self.drain_microtasks_and_observers(doc, &mut fuel, &mut micro_budget, None)?;
+            }
+            return Err(error);
+        }
+        let _ = self.drain_microtasks_and_observers(doc, &mut fuel, &mut micro_budget, None)?;
+        Ok(value)
+    }
+
+    fn run_script_body(
+        &mut self,
+        doc: &mut Document,
+        source: &str,
+        fuel: &mut BudgetCounter,
+    ) -> Result<ScriptValue, EvalAbort> {
+        let program = tokenize(source, &self.limits)
+            .and_then(|tokens| parse_program(&tokens, &self.limits))
+            .map_err(|mut err| {
+                enrich_error_line_col(&mut err.message, source);
+                err
+            })?;
         crate::ast::visit_var_names(&program.statements, |name| {
             self.declare_undefined_for_kind(&crate::JsStr::from(name), true)
         });
@@ -188,15 +223,14 @@ impl ScriptContext {
             if matches!(stmt, Stmt::FnDecl(_)) {
                 continue;
             }
-            let (cf, val) = self.exec_stmt(doc, stmt, &mut fuel, 0, None, false)?;
+            let (cf, val) = self.exec_stmt(doc, stmt, fuel, 0, None, false)?;
             last = val;
             match cf {
                 ControlFlow::None => {}
-                ControlFlow::Throw(err_val) => return Err(uncaught_throw_error(self, &err_val)),
+                ControlFlow::Throw(err_val) => return Err(EvalAbort::JsThrow(err_val)),
                 ControlFlow::Return(_) | ControlFlow::Break(_) | ControlFlow::Continue(_) => break,
             }
         }
-        let _ = self.drain_microtasks_and_observers(doc, &mut fuel, &mut micro_budget, None)?;
         Ok(last)
     }
 }

@@ -84,7 +84,12 @@ jobs:
           ALLOC_CRATE = "lumen-alloc"
           ALLOWED_ALLOC_DIRECT_EXTERNAL = {"mimalloc"}
           ALLOC_USERS = {"lumen-cli", "lumen-content", "lumen-runtime"}
-          BOUNDARIES = {NET_CRATE, ALLOC_CRATE}
+          # The AV1 decoder behind AVIF images: only the image crate links it, and it links
+          # nothing else.
+          AV1_CRATE = "lumen-av1"
+          ALLOWED_AV1_EXTERNAL = {"heifer-av1-dec"}
+          AV1_USERS = {"lumen-image"}
+          BOUNDARIES = {NET_CRATE, ALLOC_CRATE, AV1_CRATE}
           STRICT_ISOLATED_CRATES = {
               "lumen-limits",
               "lumen-error",
@@ -101,7 +106,7 @@ jobs:
               "lumen-script",
           }
 
-          def walk_deps(root_id, stop_at_net=False):
+          def walk_deps(root_id, stop_at=frozenset()):
               visited = set()
               stack = [root_id]
               while stack:
@@ -109,7 +114,7 @@ jobs:
                   if cur in visited:
                       continue
                   visited.add(cur)
-                  if stop_at_net and cur != root_id and packages[cur]["name"] in BOUNDARIES:
+                  if cur != root_id and packages[cur]["name"] in stop_at:
                       continue
                   for dep_id in resolve_nodes.get(cur, []):
                       stack.append(dep_id)
@@ -118,6 +123,7 @@ jobs:
           found_names = set()
           net_id = None
           alloc_id = None
+          av1_id = None
 
           for wid in sorted(workspace_ids):
               pkg = packages[wid]
@@ -139,6 +145,11 @@ jobs:
                       f"ERROR: Only executables {sorted(ALLOC_USERS)} may depend on {ALLOC_CRATE}, found: {name}"
                   )
 
+              if AV1_CRATE in direct_ws and name not in AV1_USERS:
+                  sys.exit(
+                      f"ERROR: Only {sorted(AV1_USERS)} may depend on {AV1_CRATE}, found: {name}"
+                  )
+
               if name == NET_CRATE:
                   net_id = wid
                   unexpected = sorted(set(direct_ext) - ALLOWED_NET_DIRECT_EXTERNAL)
@@ -153,12 +164,25 @@ jobs:
                       sys.exit(
                           f"ERROR: {ALLOC_CRATE} has unapproved direct external deps: {unexpected}"
                       )
+              elif name == AV1_CRATE:
+                  av1_id = wid
+                  # The whole closure, not only the direct dependencies: content crates link it.
+                  unexpected = sorted(
+                      packages[d]["name"]
+                      for d in walk_deps(wid)
+                      if packages[d]["source"] is not None
+                      and packages[d]["name"] not in ALLOWED_AV1_EXTERNAL
+                  )
+                  if unexpected:
+                      sys.exit(
+                          f"ERROR: {AV1_CRATE} reaches unapproved external deps: {unexpected}"
+                      )
               else:
                   if direct_ext:
                       sys.exit(
                           f"ERROR: Workspace crate {name} must have 0 direct external deps, found: {direct_ext}"
                       )
-                  no_net_closure = walk_deps(wid, stop_at_net=True)
+                  no_net_closure = walk_deps(wid, BOUNDARIES)
                   leaked_ext = sorted(
                       f"{packages[d]['name']}@{packages[d]['version']}"
                       for d in no_net_closure
@@ -169,7 +193,7 @@ jobs:
                           f"ERROR: Workspace crate {name} reaches external deps outside {sorted(BOUNDARIES)}: {leaked_ext}"
                       )
                   if name in STRICT_ISOLATED_CRATES:
-                      full_closure = walk_deps(wid, stop_at_net=False)
+                      full_closure = walk_deps(wid, {AV1_CRATE})
                       if any(packages[d]["name"] == NET_CRATE for d in full_closure):
                           sys.exit(
                               f"ERROR: Core/content crate {name} must not depend on {NET_CRATE}."
@@ -192,8 +216,10 @@ jobs:
               sys.exit(f"ERROR: Expected workspace crate {NET_CRATE} not found.")
           if alloc_id is None:
               sys.exit(f"ERROR: Expected workspace crate {ALLOC_CRATE} not found.")
+          if av1_id is None:
+              sys.exit(f"ERROR: Expected workspace crate {AV1_CRATE} not found.")
 
-          net_reachable = walk_deps(net_id, stop_at_net=False) | walk_deps(alloc_id, stop_at_net=False)
+          net_reachable = walk_deps(net_id) | walk_deps(alloc_id) | walk_deps(av1_id)
           all_external = {
               pid for pid, pkg in packages.items() if pkg["source"] is not None
           }
@@ -208,7 +234,7 @@ jobs:
 
           print(
               f"Verified dependency isolation across {len(workspace_ids)} workspace crates "
-              f"({len(all_external)} locked external crates enter exclusively via {NET_CRATE} and {ALLOC_CRATE})."
+              f"({len(all_external)} locked external crates enter exclusively via {sorted(BOUNDARIES)})."
           )
           PY
 

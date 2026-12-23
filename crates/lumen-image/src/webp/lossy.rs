@@ -203,8 +203,13 @@ const CAT4: &[u8] = &[176, 155, 140, 135];
 const CAT5: &[u8] = &[180, 157, 141, 134, 130];
 const CAT6: &[u8] = &[254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129];
 
-/// Decodes a `VP8 ` chunk payload (a key frame).
-pub(super) fn decode(data: &[u8], limits: &ResourceLimits) -> WebpResult<Frame> {
+/// Decodes a `VP8 ` chunk payload (a key frame). `reserve` is called before anything is
+/// allocated, with the bytes its pixels take as RGBA and those of its sample planes.
+pub(super) fn decode(
+    data: &[u8],
+    limits: &ResourceLimits,
+    reserve: impl FnOnce(usize, usize),
+) -> WebpResult<Frame> {
     if data.len() < 10 {
         return Err(webp_error("VP8 frame is too short"));
     }
@@ -221,9 +226,15 @@ pub(super) fn decode(data: &[u8], limits: &ResourceLimits) -> WebpResult<Frame> 
     }
     let width = u32::from(u16::from_le_bytes([data[6], data[7]]) & 0x3FFF);
     let height = u32::from(u16::from_le_bytes([data[8], data[9]]) & 0x3FFF);
-    limits
+    let rgba_len = limits
         .validate_image_dimensions(width, height)
         .map_err(limit_to_image_error)?;
+    // 4:2:0 planes of whole macroblocks, and what is kept of each macroblock.
+    let macroblocks = (width as usize).div_ceil(16) * (height as usize).div_ceil(16);
+    reserve(
+        rgba_len,
+        macroblocks * (384 + std::mem::size_of::<MacroblockInfo>()),
+    );
     let rest = &data[10..];
     let first = rest
         .get(..first_partition_len)

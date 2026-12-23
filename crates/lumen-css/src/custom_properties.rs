@@ -10,6 +10,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::types::RegisteredProperty;
+
 /// Layers a lookup walks at most before a new set is copied into one layer.
 const MAX_LAYERS: usize = 16;
 
@@ -174,11 +176,81 @@ impl std::fmt::Debug for CustomProperties {
     }
 }
 
+/// The custom properties the sheets of a page register with `@property`.
+#[derive(Debug, Default)]
+pub(crate) struct Registered {
+    /// The value each has where nothing sets it.
+    initial: CustomProperties,
+    /// Those that do not inherit.
+    own: HashMap<String, Option<String>>,
+}
+
+impl Registered {
+    /// What `properties` register, at most `most` of them; the last one of a name counts.
+    pub(crate) fn new<'r>(
+        properties: impl Iterator<Item = &'r RegisteredProperty>,
+        most: usize,
+    ) -> Self {
+        let mut known: HashMap<&str, &RegisteredProperty> = HashMap::new();
+        for property in properties {
+            if known.len() < most || known.contains_key(property.name.as_str()) {
+                known.insert(&property.name, property);
+            }
+        }
+        let mut initial = HashMap::new();
+        let mut own = HashMap::new();
+        for (name, property) in known {
+            if let Some(value) = &property.initial {
+                initial.insert(name.to_owned(), value.clone());
+            }
+            if !property.inherits {
+                own.insert(name.to_owned(), property.initial.clone());
+            }
+        }
+        Self {
+            initial: CustomProperties::from_map(initial),
+            own,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.initial.is_empty() && self.own.is_empty()
+    }
+
+    /// How many have a value without any declaration.
+    pub(crate) fn len(&self) -> usize {
+        self.initial.len()
+    }
+
+    /// The value of `name` where nothing sets it.
+    pub(crate) fn initial(&self, name: &str) -> Option<&str> {
+        self.initial.get(name)
+    }
+
+    /// What an element has before its own declarations, when its parent has `parent`.
+    fn inherited_from(&self, parent: &CustomProperties) -> CustomProperties {
+        let Some(layer) = parent.0.as_deref() else {
+            return self.initial.clone();
+        };
+        // The parent started from a set without values to take back, so only what it changed
+        // itself can have some.
+        let changes = layer
+            .own
+            .keys()
+            .filter_map(|name| Some((name.clone(), self.own.get(name)?.clone())))
+            .collect();
+        parent.with_changes(changes)
+    }
+}
+
 /// Sets already made in one cascade, by the set they were made over and the custom
 /// property declarations the element matched. Elements that share both get the same set.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CustomMemo {
     made: HashMap<MemoKey, Made>,
+    /// The start of the children of an element, by its set, with that set, which keeps its
+    /// address from being reused.
+    starts: HashMap<usize, (CustomProperties, CustomProperties)>,
 }
 
 /// The inherited set and the matched declarations, by identity and in cascade order, each
@@ -204,6 +276,30 @@ struct Made {
 const MAX_MEMO: usize = 4_096;
 
 impl CustomMemo {
+    /// What an element has before its own declarations, when its parent has `parent`.
+    pub(crate) fn start(
+        &mut self,
+        parent: CustomProperties,
+        registered: &Registered,
+    ) -> CustomProperties {
+        if registered.is_empty() {
+            return parent;
+        }
+        let address = parent
+            .0
+            .as_ref()
+            .map_or(0, |layer| Arc::as_ptr(layer) as usize);
+        if let Some((_, start)) = self.starts.get(&address) {
+            return start.clone();
+        }
+        if self.starts.len() >= MAX_MEMO {
+            self.starts.clear();
+        }
+        let start = registered.inherited_from(&parent);
+        self.starts.insert(address, (parent, start.clone()));
+        start
+    }
+
     pub(crate) fn key(
         inherited: &CustomProperties,
         declarations: Vec<(usize, u32, u64)>,

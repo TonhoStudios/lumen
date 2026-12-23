@@ -446,6 +446,8 @@ pub struct Document {
     root: NodeId,
     canvases: HashMap<NodeId, CanvasSurface>,
     layout_rects: HashMap<NodeId, (f32, f32, f32, f32)>,
+    /// Where the elements that CSS transforms change show; empty for nearly every page.
+    transformed_rects: HashMap<NodeId, (f32, f32, f32, f32)>,
     /// Shadow root attached to each host element.
     shadow_roots: HashMap<NodeId, NodeId>,
     /// Host of each shadow root.
@@ -491,6 +493,7 @@ impl Document {
             root,
             canvases: HashMap::new(),
             layout_rects: HashMap::new(),
+            transformed_rects: HashMap::new(),
             shadow_roots: HashMap::new(),
             shadow_hosts: HashMap::new(),
             freed: Vec::new(),
@@ -852,6 +855,7 @@ impl Document {
     /// Clears cached laid-out bounding rectangles before recording a fresh layout pass.
     pub fn clear_layout_rects(&mut self) {
         self.layout_rects.clear();
+        self.transformed_rects.clear();
         self.laid_out_revision = None;
     }
 
@@ -867,21 +871,35 @@ impl Document {
         self.laid_out_revision == Some(self.revision)
     }
 
-    /// Records the laid-out `(x, y, width, height)` bounding rectangle for `node_id`.
+    /// Records the laid-out `(x, y, width, height)` border box of `node_id`, before CSS
+    /// transforms other than movements.
     pub fn set_layout_rect(&mut self, node_id: NodeId, x: f32, y: f32, width: f32, height: f32) {
-        let sx = if x.is_finite() { x } else { 0.0 };
-        let sy = if y.is_finite() { y } else { 0.0 };
-        let sw = if width.is_finite() {
-            width.max(0.0)
-        } else {
-            0.0
-        };
-        let sh = if height.is_finite() {
-            height.max(0.0)
-        } else {
-            0.0
-        };
-        self.layout_rects.insert(node_id, (sx, sy, sw, sh));
+        self.layout_rects
+            .insert(node_id, finite_rect(x, y, width, height));
+    }
+
+    /// Records the upright `(x, y, width, height)` rectangle around where `node_id` shows, for
+    /// an element that a CSS transform turns, scales or skews.
+    pub fn set_transformed_rect(
+        &mut self,
+        node_id: NodeId,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    ) {
+        self.transformed_rects
+            .insert(node_id, finite_rect(x, y, width, height));
+    }
+
+    /// The upright rectangle around where `node_id` shows: its transformed rectangle, or else
+    /// what [`Self::layout_rect_or_estimate`] gives.
+    #[must_use]
+    pub fn bounding_rect_or_estimate(&self, node_id: NodeId) -> (f32, f32, f32, f32) {
+        match self.transformed_rects.get(&node_id) {
+            Some(rect) => *rect,
+            None => self.layout_rect_or_estimate(node_id),
+        }
     }
 
     /// Returns the recorded layout bounding rectangle `(x, y, width, height)` for `node_id`, if set.
@@ -1939,6 +1957,17 @@ fn camel_to_kebab(prop: &str) -> String {
     out
 }
 
+/// `(x, y, width, height)` with zeros in place of what is not a finite size or place.
+fn finite_rect(x: f32, y: f32, width: f32, height: f32) -> (f32, f32, f32, f32) {
+    let finite = |value: f32| if value.is_finite() { value } else { 0.0 };
+    (
+        finite(x),
+        finite(y),
+        finite(width).max(0.0),
+        finite(height).max(0.0),
+    )
+}
+
 fn parse_px_or_number_hint(raw: &str) -> Option<f32> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -2477,8 +2506,23 @@ mod tests {
             doc.layout_rect_or_estimate(child_a),
             (15.0, 22.0, 48.0, 18.0)
         );
+        assert_eq!(
+            doc.bounding_rect_or_estimate(child_a),
+            (15.0, 22.0, 48.0, 18.0)
+        );
+        doc.set_transformed_rect(child_a, 30.0, f32::NAN, 18.0, -48.0);
+        assert_eq!(
+            doc.bounding_rect_or_estimate(child_a),
+            (30.0, 0.0, 18.0, 0.0)
+        );
+        assert_eq!(doc.layout_rect(child_a), Some((15.0, 22.0, 48.0, 18.0)));
+
         doc.clear_layout_rects();
         assert_eq!(doc.layout_rect(child_a), None);
+        assert_eq!(
+            doc.bounding_rect_or_estimate(child_a),
+            doc.layout_rect_or_estimate(child_a)
+        );
     }
 
     #[test]

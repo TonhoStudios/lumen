@@ -434,6 +434,7 @@ impl SandboxSupervisor {
                     method,
                     headers,
                     body,
+                    referrer,
                 } => {
                     fetches += 1;
                     check_limit(
@@ -442,7 +443,10 @@ impl SandboxSupervisor {
                         limits.max_subresources_per_document,
                     )
                     .map_err(|v| LumenError::from_limit(ErrorTier::Medium, Subsystem::Net, v))?;
-                    let reply = match self.network.serve(&url, &method, headers, body, &limits) {
+                    let reply = match self
+                        .network
+                        .serve(&url, &method, headers, body, referrer, &limits)
+                    {
                         Ok(response) => HostToContent::FetchResponse {
                             request_id,
                             status: response.status,
@@ -517,6 +521,8 @@ mod tests {
         ViewRequest::Document(ViewDocument {
             html: html.into(),
             url: String::new(),
+            referrer: String::new(),
+            referrer_policy: None,
             width: 64,
             height: 64,
             assets: Vec::new(),

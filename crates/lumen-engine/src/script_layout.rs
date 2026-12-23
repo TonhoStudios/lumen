@@ -210,7 +210,7 @@ impl ScriptLayout {
             &state,
             limits,
         )?;
-        let boxes = lumen_layout::measure_page(
+        let page = lumen_layout::measure_page(
             &PageInputs {
                 doc,
                 styles: &styles,
@@ -222,7 +222,7 @@ impl ScriptLayout {
             inputs.scroll,
             &layout_state,
         );
-        crate::record_layout_rects(doc, &boxes, doc.revision());
+        crate::record_layout_rects(doc, &page, doc.revision());
         let containers = state.containers.clone();
         self.inputs.css_state.containers = containers.clone();
         self.styled = Some((styles, state));

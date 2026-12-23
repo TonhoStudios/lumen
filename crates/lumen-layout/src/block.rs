@@ -1283,6 +1283,7 @@ pub(crate) fn layout_box_commit_at_position(
     let is_html = is_html_tag(ctx.doc, node_id);
     let is_body = is_body_tag(ctx.doc, node_id);
     let queue_mark = queues.abs_queue.len();
+    let fixed_mark = queues.fixed_queue.len();
 
     let box_idx = if is_img_tag(ctx.doc, node_id)
         || is_form_control_tag(ctx.doc, node_id)
@@ -1402,18 +1403,50 @@ pub(crate) fn layout_box_commit_at_position(
         _ => {}
     }
 
-    if style.position != Position::Static {
-        let pending_abs: Vec<DeferredPositioned> = queues.abs_queue.drain(queue_mark..).collect();
-        let cb_rect = tree.boxes[box_idx].geometry.padding_rect;
-        for entry in pending_abs {
-            if budget.is_exhausted() {
-                break;
-            }
-            commit_positioned_entry(ctx, entry, cb_rect, box_idx, tree, queues, budget);
-        }
-    }
+    let marks = (queue_mark, fixed_mark);
+    commit_contained(ctx, style, box_idx, marks, tree, queues, budget);
 
     Some(box_idx)
+}
+
+/// Lays out in the box `box_idx` the out-of-flow boxes left in the queues past `marks` that
+/// it is the containing block of.
+#[inline(never)]
+fn commit_contained(
+    ctx: &LayoutReadCtx<'_>,
+    style: &ComputedStyle,
+    box_idx: usize,
+    (queue_mark, fixed_mark): (usize, usize),
+    tree: &mut InternalTree,
+    queues: &mut LayoutQueues,
+    budget: &mut BudgetTracker,
+) {
+    let transformed = style.is_transformed();
+    if style.position == Position::Static && !transformed {
+        return;
+    }
+    let pending_abs: Vec<DeferredPositioned> = queues.abs_queue.drain(queue_mark..).collect();
+    let cb_rect = tree.boxes[box_idx].geometry.padding_rect;
+    for entry in pending_abs {
+        if budget.is_exhausted() {
+            break;
+        }
+        commit_positioned_entry(ctx, entry, cb_rect, box_idx, tree, queues, budget);
+    }
+    // A transformed box takes the place of the viewport for the fixed boxes in it. Laying one
+    // out may leave more of them.
+    while transformed && queues.fixed_queue.len() > fixed_mark && !budget.is_exhausted() {
+        let pending: Vec<DeferredPositioned> = queues.fixed_queue.drain(fixed_mark..).collect();
+        for entry in pending {
+            let first_new = tree.boxes[box_idx].children.len();
+            commit_positioned_entry(ctx, entry, cb_rect, box_idx, tree, queues, budget);
+            if let Some(&fixed) = tree.boxes[box_idx].children.get(first_new) {
+                let paint = &mut tree.internal[fixed].paint;
+                paint.fixed_to_viewport = false;
+                paint.isolate = true;
+            }
+        }
+    }
 }
 
 #[inline(never)]

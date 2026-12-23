@@ -37,6 +37,14 @@ impl Spacing {
             .sum()
     }
 
+    /// The spacing of text drawn `scale` times as large.
+    pub(crate) fn scaled(self, scale: f32) -> Self {
+        Self {
+            letter: self.letter * scale,
+            word: self.word * scale,
+        }
+    }
+
     // Keep the pen monotonic even with large negative spacing.
     pub(crate) fn advance(base: f32, extra: f32) -> f32 {
         let value = base + extra;

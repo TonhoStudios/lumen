@@ -46,6 +46,7 @@ O Lumen trata todas as entradas de documentos, folhas de estilos, scripts, fonte
 | `max_framebuffer_bytes` | `FRAMEBUFFER_BYTES` | 64 MiB (`67.108.864`) | 4 MiB (`4.194.304`) |
 | `max_clip_stack_depth` | `CLIP_STACK_DEPTH` | `64` | `16` |
 | `max_opacity_stack_depth` | `OPACITY_STACK_DEPTH` | `64` | `16` |
+| `max_transform_stack_depth` | `TRANSFORM_STACK_DEPTH` | `64` | `16` |
 | `max_ipc_frame_bytes` | `IPC_FRAME_BYTES` | 16 MiB (`16.777.216`) | 1 MiB (`1.048.576`) |
 | `max_image_width` | `IMAGE_WIDTH` | `4.096` px | `1.024` px |
 | `max_image_height` | `IMAGE_HEIGHT` | `4.096` px | `1.024` px |
@@ -101,6 +102,7 @@ O Lumen trata todas as entradas de documentos, folhas de estilos, scripts, fonte
 
 - `ResourceLimits::validate_framebuffer_dimensions(width, height)` usa multiplicação verificada (`checked_mul`) antes de validar `max_framebuffer_bytes`, evitando que dimensões forjadas causem overflow em `usize`.
 - `ResourceLimits::validate_image_dimensions(width, height)` rejeita dimensões nulas (`ImageWidth` / `ImageHeight`), valida contra `max_image_width` e `max_image_height` e checa `width * height * 4` via `checked_mul` contra `max_image_bytes` antes de alocar buffers RGBA de imagem.
+- Os decodificadores de imagem reservam seu pico de memória em um orçamento comum de 64 MiB (`MAX_CONCURRENT_DECODE_BYTES`, por meio de `lumen_limits::MemoryGate`) depois de ler o cabeçalho e antes de alocar, e esperam em ordem de chegada quando ele está cheio. Uma imagem maior que o orçamento é decodificada sozinha.
 - `BudgetCounter` rastreia o consumo incremental (como `LayoutSteps`, `GridTracks`, `AccessibilityNodes`, `ScriptSteps`, cabeçalhos/corpos HTTP e subrecursos de documento) com `saturating_add`, retornando `LimitViolation` sem overflow e sem avançar o estado além do teto.
 - `max_grid_tracks` limita definições de trilhas CSS Grid por eixo (`grid-template-columns` / `grid-template-rows`), `max_accessibility_nodes` limita os nós semânticos exportados por `build_accessibility_tree` e `max_form_text_bytes` limita buffers UTF-8 em controles interativos de formulário e edições via `HostToContent::TextInput`.
 - `max_worker_restarts` limita reinicializações automáticas de workers em sandbox após quedas no `SandboxSupervisor`, `worker_timeout_ms` limita inicialização e espera de quadros IPC e `max_sandbox_memory_bytes` limita os orçamentos dos workers isolados em conjunto com `set_sandbox_log_sink_enabled(false)`.

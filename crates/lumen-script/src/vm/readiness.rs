@@ -66,9 +66,15 @@ impl ScriptContext {
             "domcontentloaded" | "readystatechange" | "load"
         ) {
             if remove {
-                self.unregister_listener(doc.root(), &name, listener);
+                self.unregister_listener(doc.root(), &name, listener, window);
             } else if let Some(id) = self.listener_callback(doc, listener)? {
-                self.register_listener(doc.root(), name, id);
+                let once = match args.get(2) {
+                    Some(options @ (ScriptValue::Object(_) | ScriptValue::ObjectRef(_))) => {
+                        self.get_member_value(doc, options, "once")?.is_truthy()
+                    }
+                    _ => false,
+                };
+                self.register_listener_with(doc.root(), name, id, once, window);
             }
             return Ok(());
         }
@@ -165,20 +171,24 @@ impl ScriptContext {
                     ]
                     .into(),
                 );
-                let result = self
-                    .call_user_fn_with_this(
-                        doc,
-                        id,
-                        vec![event],
-                        Some(receiver),
-                        &mut fuel,
-                        0,
-                        None,
-                    )
-                    .map_err(|abort| abort_to_lumen_error(self, abort))
-                    .and_then(|_| {
-                        self.drain_microtasks_and_observers(doc, &mut fuel, &mut micro, None)
-                    });
+                let called = self.call_user_fn_with_this(
+                    doc,
+                    id,
+                    vec![event],
+                    Some(receiver),
+                    &mut fuel,
+                    0,
+                    None,
+                );
+                let script = self.function_script(id);
+                let result = match called {
+                    Ok(_) => Ok(()),
+                    Err(abort) => self.report_uncaught(doc, abort, script, &mut fuel, 0),
+                }
+                .map_err(|abort| abort_to_lumen_error(self, abort))
+                .and_then(|()| {
+                    self.drain_microtasks_and_observers(doc, &mut fuel, &mut micro, None)
+                });
                 if let Err(error) = result {
                     let stop = error.code != "SCRIPT_UNCAUGHT_THROW";
                     errors.push(error);

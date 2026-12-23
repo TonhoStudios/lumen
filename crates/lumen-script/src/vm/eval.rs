@@ -308,7 +308,7 @@ impl ScriptContext {
                     self.eval_expr(doc, inner, fuel, call_depth, event_state.as_deref_mut())?;
                 let mut micro_budget =
                     BudgetCounter::new(LimitKind::Microtasks, self.limits.max_microtasks);
-                self.drain_microtasks_and_observers(
+                self.run_queued_microtasks(
                     doc,
                     fuel,
                     &mut micro_budget,
@@ -319,7 +319,7 @@ impl ScriptContext {
                     && self.inspect_settled_promise(&val).is_none()
                 {
                     self.poll_fetches()?;
-                    self.drain_microtasks_and_observers(
+                    self.run_queued_microtasks(
                         doc,
                         fuel,
                         &mut micro_budget,
@@ -330,6 +330,7 @@ impl ScriptContext {
                     }
                 }
                 if let Some((ok, settled)) = self.inspect_settled_promise(&val) {
+                    self.set_promise_handled(&val, true);
                     if ok {
                         Ok(settled)
                     } else {

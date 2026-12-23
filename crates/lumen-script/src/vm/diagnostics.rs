@@ -43,6 +43,11 @@ impl ScriptContext {
             }
         }
         self.script_names.push(name);
+        let source = self
+            .next_script_source
+            .take()
+            .unwrap_or_else(|| self.own_script_source());
+        self.script_sources.push(source);
         if let Some(profiler) = self.profiler.as_mut() {
             profiler.set_script_names(&self.script_names);
         }

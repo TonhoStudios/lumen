@@ -7,6 +7,7 @@ use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use crate::Affine;
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 
@@ -233,6 +234,13 @@ pub enum DisplayItem {
         opacity: f32,
     },
     PopOpacity,
+    /// Draws what follows, up to the matching [`DisplayItem::PopTransform`], through `matrix`:
+    /// it gives where each point goes in the coordinates around the item. Clips keep the place
+    /// they had when they were pushed. A matrix without an inverse draws nothing.
+    PushTransform {
+        matrix: Affine,
+    },
+    PopTransform,
     FillRect {
         rect: Rect,
         color: Color,

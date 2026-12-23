@@ -58,7 +58,7 @@ pub struct GcStats {
 #[derive(Debug, Clone, Default)]
 pub(super) struct GcState {
     /// Public entry points currently running; collections run only when this is zero.
-    entries: usize,
+    pub(super) entries: usize,
     /// Heap charge at which the next collection runs (zero: not set yet).
     next_collection: usize,
     /// Live DOM nodes at which the next collection runs (zero: not set yet).
@@ -479,6 +479,8 @@ impl ScriptContext {
             pending_fetches: _,
             origin: _,
             location_href: _,
+            document_referrer: _,
+            module_referrer: _,
             viewport_width: _,
             viewport_height: _,
             history_entries,
@@ -506,6 +508,14 @@ impl ScriptContext {
             // Traced from the promises and generator objects that resume them.
             coroutines: _,
             error_constructors,
+            page_requests,
+            library,
+            window_dispatch: _,
+            reporting_exception: _,
+            failed_script: _,
+            telling_rejections: _,
+            module_failure: _,
+            late_handled: _,
             loop_labels: _,
             local_storage,
             session_storage,
@@ -562,6 +572,8 @@ impl ScriptContext {
             // Frozen lists of objects that hold only text and numbers.
             rule_lists: _,
             script_names: _,
+            script_sources: _,
+            next_script_source: _,
             next_script_name: _,
             current_script: _,
             current_script_url: _,
@@ -617,6 +629,12 @@ impl ScriptContext {
                 .sum(),
         );
         marker.functions(readiness.function_ids());
+        for node in page_requests.nodes() {
+            marker.node(node);
+        }
+        if let Some(library) = library {
+            marker.value(library);
+        }
         for timer in timers {
             marker.add(64);
             marker.function(timer.fn_id);

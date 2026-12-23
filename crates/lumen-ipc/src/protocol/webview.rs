@@ -1,4 +1,7 @@
-use super::{corrupt_frame, LumenError, PayloadReader, PayloadWriter};
+use super::{
+    check_ipc_limit, corrupt_frame, read_policy, LimitKind, LumenError, PayloadReader,
+    PayloadWriter, ReferrerPolicy, ResourceLimits,
+};
 use lumen_window::{KeyCode, MouseButton, WindowEvent};
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -6,6 +9,8 @@ pub struct ViewInfo {
     pub title: String,
     pub value: String,
     pub navigate: String,
+    /// How much of the page's address the server at `navigate` may see.
+    pub navigate_policy: ReferrerPolicy,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -22,6 +27,10 @@ pub enum ViewAsset {
 pub struct ViewDocument {
     pub html: String,
     pub url: String,
+    /// What `document.referrer` says; empty when the page has no referrer.
+    pub referrer: String,
+    /// The policy of the `Referrer-Policy` header the page came with.
+    pub referrer_policy: Option<ReferrerPolicy>,
     pub width: u32,
     pub height: u32,
     pub assets: Vec<(String, ViewAsset)>,
@@ -115,7 +124,11 @@ fn decode_asset(r: &mut PayloadReader<'_>) -> Result<(String, ViewAsset), LumenE
 }
 
 impl ViewRequest {
-    pub(super) fn encode(&self, w: &mut PayloadWriter) -> Result<(), LumenError> {
+    pub(super) fn encode(
+        &self,
+        w: &mut PayloadWriter,
+        limits: &ResourceLimits,
+    ) -> Result<(), LumenError> {
         use WindowEvent::*;
         match self {
             Self::Evaluate(source) => {
@@ -128,6 +141,16 @@ impl ViewRequest {
                 w.write_u32(doc.height)?;
                 w.write_str(&doc.url)?;
                 w.write_str(&doc.html)?;
+                check_ipc_limit(
+                    LimitKind::UrlBytes,
+                    doc.referrer.len(),
+                    limits.max_url_bytes,
+                )?;
+                w.write_str(&doc.referrer)?;
+                w.write_bool(doc.referrer_policy.is_some())?;
+                if let Some(policy) = doc.referrer_policy {
+                    w.write_u8(policy.code())?;
+                }
                 w.write_u32(
                     u32::try_from(doc.assets.len()).map_err(|_| corrupt_frame("asset count"))?,
                 )?;
@@ -210,7 +233,10 @@ impl ViewRequest {
         }
     }
 
-    pub(super) fn decode(r: &mut PayloadReader<'_>) -> Result<Self, LumenError> {
+    pub(super) fn decode(
+        r: &mut PayloadReader<'_>,
+        limits: &ResourceLimits,
+    ) -> Result<Self, LumenError> {
         use WindowEvent::*;
         let tag = r.read_u8()?;
         Ok(Self::Event(match tag {
@@ -231,6 +257,9 @@ impl ViewRequest {
                 let height = r.read_u32()?;
                 let url = r.read_string()?;
                 let html = r.read_string()?;
+                let referrer = r.read_string()?;
+                check_ipc_limit(LimitKind::UrlBytes, referrer.len(), limits.max_url_bytes)?;
+                let referrer_policy = r.read_bool()?.then(|| read_policy(r)).transpose()?;
                 let count = r.read_u32()?;
                 if count > 4096 {
                     return Err(corrupt_frame("asset count"));
@@ -244,6 +273,8 @@ impl ViewRequest {
                     height,
                     url,
                     html,
+                    referrer,
+                    referrer_policy,
                     assets,
                 }));
             }
@@ -365,6 +396,10 @@ mod tests {
             method: "POST".into(),
             headers: vec![("Content-Type".into(), "text/plain".into())],
             body: Some(b"payload".to_vec()),
+            referrer: Some(FetchReferrer {
+                url: "https://a.test/page".into(),
+                policy: ReferrerPolicy::SameOrigin,
+            }),
         };
         let bytes = encode_content_to_host(&request, &limits).unwrap();
         assert_eq!(decode_content_to_host(&bytes, &limits).unwrap(), request);
@@ -397,6 +432,7 @@ mod tests {
             method: "GET".into(),
             headers: vec![("a".into(), "1".into()), ("b".into(), "2".into())],
             body: None,
+            referrer: None,
         };
         assert!(encode_content_to_host(&too_many, &small).is_err());
         let too_long = HostToContent::FetchResponse {
@@ -409,6 +445,86 @@ mod tests {
         assert!(encode_host_to_content(&too_long, &small).is_err());
         let bytes = encode_host_to_content(&too_long, &limits).unwrap();
         assert!(decode_host_to_content(&bytes, &small).is_err());
+    }
+
+    #[test]
+    fn referrers_and_their_policies_are_validated() {
+        let _logs = ScopedThreadLogDir::new_temp("view_referrer");
+        let limits = ResourceLimits::default();
+        let document = |referrer: &str, referrer_policy| {
+            HostToContent::View(ViewRequest::Document(ViewDocument {
+                html: "<p>x</p>".into(),
+                url: "https://a.test/".into(),
+                referrer: referrer.into(),
+                referrer_policy,
+                width: 10,
+                height: 10,
+                assets: Vec::new(),
+            }))
+        };
+        for msg in [
+            document("https://b.test/", Some(ReferrerPolicy::NoReferrer)),
+            document("", None),
+        ] {
+            let bytes = encode_host_to_content(&msg, &limits).unwrap();
+            assert_eq!(decode_host_to_content(&bytes, &limits).unwrap(), msg);
+        }
+        // The policy stands before the four bytes of the asset count.
+        let msg = document("", Some(ReferrerPolicy::NoReferrer));
+        let mut bytes = encode_host_to_content(&msg, &limits).unwrap();
+        let policy = bytes.len() - 5;
+        bytes[policy] = 8;
+        let err = decode_host_to_content(&bytes, &limits).unwrap_err();
+        assert_eq!(err.code, "IPC_CORRUPT_FRAME");
+
+        let request = |url: &str| ContentToHost::Fetch {
+            request_id: 1,
+            url: "https://a.test/".into(),
+            method: "GET".into(),
+            headers: Vec::new(),
+            body: None,
+            referrer: Some(FetchReferrer {
+                url: url.into(),
+                policy: ReferrerPolicy::Origin,
+            }),
+        };
+        let mut bytes = encode_content_to_host(&request("https://a.test/p"), &limits).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] = 200;
+        let err = decode_content_to_host(&bytes, &limits).unwrap_err();
+        assert_eq!(err.code, "IPC_CORRUPT_FRAME");
+        // A frame that ends before the policy it announces.
+        let payload = decode_frame(&bytes, &limits).unwrap();
+        let cut = encode_frame(&payload[..payload.len() - 1], &limits).unwrap();
+        assert!(decode_content_to_host(&cut, &limits).is_err());
+
+        let small = ResourceLimits {
+            max_url_bytes: 20,
+            ..limits
+        };
+        let long = "https://a.test/too-long-for-the-limit";
+        assert!(encode_content_to_host(&request(long), &small).is_err());
+        let bytes = encode_content_to_host(&request(long), &limits).unwrap();
+        let err = decode_content_to_host(&bytes, &small).unwrap_err();
+        assert_eq!(err.code, "URL_BYTES");
+        assert!(encode_host_to_content(&document(long, None), &small).is_err());
+        let bytes = encode_host_to_content(&document(long, None), &limits).unwrap();
+        assert!(decode_host_to_content(&bytes, &small).is_err());
+
+        let ack = ContentToHost::ViewAck {
+            info: ViewInfo {
+                navigate: "https://b.test/".into(),
+                navigate_policy: ReferrerPolicy::UnsafeUrl,
+                ..ViewInfo::default()
+            },
+            redraw: false,
+            pointer: false,
+        };
+        let mut bytes = encode_content_to_host(&ack, &limits).unwrap();
+        assert_eq!(decode_content_to_host(&bytes, &limits).unwrap(), ack);
+        let last = bytes.len() - 1;
+        bytes[last] = 9;
+        assert!(decode_content_to_host(&bytes, &limits).is_err());
     }
 
     #[test]

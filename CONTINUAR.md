@@ -54,53 +54,34 @@ em uma página de 40 mil nós (relayout de 13 a 16 ms).
 | `light-dark()` em `fill`/`stroke` (logotipo da MDN) | fim de `resolve_element_style` em `lumen-css/src/cascade.rs` |
 | Altura automática dos campos de texto (busca do docs.rs) | `resolve_form_control_intrinsic_border_size` em `lumen-layout/src/tree.rs` |
 
+## Já feito (quarta parte, no Windows)
+
+| Mudança | Onde |
+| --- | --- |
+| `rotate`, `skew`, `matrix`, `transform-origin` em caixas HTML e SVG; propriedades `translate`, `rotate`, `scale` | `lumen-css/src/transform.rs`, `lumen-layout/src/transforms.rs`, `lumen-raster-cpu/src/raster/transformed.rs` |
+| `@property` (valor inicial e `inherits`; `syntax` não é verificada) | `Registered` em `lumen-css/src/custom_properties.rs` |
+| `referrerpolicy`, `rel="noreferrer"`, opções do `fetch`, redirecionamentos, processos isolados, `document.referrer` | `lumen-url/src/referrer.rs`, `lumen-net`, `lumen-engine` |
+| `window.onerror`, rejeições, cliques sintéticos, formulários POST por script | `lumen-script/src/vm/{error_events,activation}.rs`, `lumen-engine/src/session/activation.rs` |
+| AVIF e orçamento comum de memória para decodificar imagens | `lumen-av1`, `lumen-image/src/{avif,memory.rs}`, `lumen-limits/src/memory_gate.rs` |
+
+Verificação no Windows: fmt, clippy e build OK; 1405 testes passaram. Não testado no Linux.
+O `lumen-cli` tem 8.273.920 bytes, perto do limite de 8.388.608: o decodificador AV1 e crates frios são
+compilados para tamanho (`Cargo.toml`), o que deixa o AVIF cerca de 2,5x mais lento de decodificar.
+
 ## Pendências, na ordem sugerida
 
-1. **Outros defeitos visuais:** texto do "Sign up" do GitHub que parece escuro na captura (o estilo computado é
-   branco), AVIF sem suporte. Em SVG faltam `textPath`, uma posição por caractere e texto em arquivos usados
-   como imagem.
-2. **Scripts:** rejeição não tratada na Twitch (leitura de propriedade de `undefined`); `document.referrer`
-   sempre vazio.
-   O `SCRIPT_TIME` da Cloudflare e do The New York Times era espera de rede (DNS lento, pedidos em fila) e foi
-   corrigido em `lumen-limits` (`waiting`), `lumen-script/src/vm/parallel_loads.rs` e `lumen-net/src/dns.rs`.
-   Falta: na captura (`render`), `XMLHttpRequest` e `fetch()` ainda bloqueiam, um por vez; o `SCRIPT_CALL_DEPTH`
-   do The New York Times era `class extends String` (corrigido em `vm/native_base.rs`). Um quadro dele ainda leva
-   uns 35 s, em grande parte interpretando a hidratação do React (perfil: hash de estilos com `charCodeAt`, visita da AST do
-   GraphQL). O interpretador ganhou índice em objetos, `Map` e `Set` grandes (`key_index.rs`), máscara de nomes
-   por ambiente e atalhos para números e folhas: 3x menos no benchmark local, mas só uns 3% no The New York Times
-   (54,5 s para 52,8 s de CPU, os mesmos 231 milhões de passos). Lá o custo é espalhado por passo (~0,2 µs), sem
-   ponto quente; ganho grande pede outra execução (compilar a árvore para bytecode com variáveis já resolvidas).
-   Ao comparar, confira o número de nós (~16.300 na página completa) e de passos: com falha de rede a página
-   monta pela metade e parece 4x mais rápida. Lote de 17 sites repetido depois disso: 17 renderizam, sem
-   `SCRIPT_TIME` nem `SCRIPT_CALL_DEPTH`; npm, Guardian, GitHub e Mozilla dão o mesmo resultado no binário anterior
-   e no novo. A bandeira animada da Mozilla só aparece em alguns instantes da captura (não comparado com um
-   navegador). A coluna estreita da
-   manchete era `array.raw` respondendo em todo array (o Emotion descartava estilos), corrigido em
-   `vm/members.rs`. O véu do aviso de privacidade ficava atrás das setas
-   do menu e das fotos: caixas fixas perdiam o `z-index` do pai, corrigido em `lumen-layout/src/stacking.rs`.
-   Falta: uma caixa que escapa do recorte (`overflow`) de um pai no caminho ainda usa a ordem antiga.
-   ESPN: a foto do destaque saía cinza porque `srcset` e `<picture>` não eram lidos; feito em
-   `lumen-css/src/image_source.rs`.
-   Os botões sobre os cartões de vídeo (floats dentro de itens flex) e o ícone de play fora do
-   centro (`translateZ`) também foram corrigidos. Medir um elemento criado no mesmo script dava
-   0, e o slick da ESPN gravava `width: 0px`; feito em `lumen-engine/src/script_layout.rs`. Limites:
-   a medida não conta animações em curso, e esgotado o tempo (2 s mais 1/4 do decorrido) vale o
-   último layout. No NYT cada layout leva perto de 1 s.
-   `cssRules` agora lista as regras de `<style>`
-   e `<link>` (`dom_api/cssom.rs`, `lumen-css/src/rule_text.rs`); escrever em `rule.style`, `selectorText` e
-   `keyText` muda a folha (`lumen-css/src/rule_edit.rs`), mas não `media.mediaText` nem as regras de um
-   `new CSSStyleSheet()`, que não têm `style`. Tratadores `on...` (propriedades e
-   atributos) e `elemento.click()` funcionam (`lumen-script/src/vm/event_handlers.rs`); faltam `window.onerror`,
-   a ação padrão em `dispatchEvent(new MouseEvent('click'))` e enviar por script um formulário POST. **Teste instável:** `memory_budget`
-   (fotos) passa de 100 MiB em parte das rodadas no Linux, também no commit `6100bf8` (96 a 113 MiB): as fotos
-   são decodificadas ao mesmo tempo em `parallel.rs`. Folhas de outra
-   origem com `crossorigin` devolvem lista vazia porque não são carregadas com CORS. `Object.keys` de uma instância de
-   subclasse de `String` não lista os índices dos caracteres.
-3. **Lacunas da política de referrer:** atributo `referrerpolicy` nos elementos, `fetch(url, { referrerPolicy })`,
-   `same-origin` em redirecionamento para outra origem (hoje envia a origem) e política vinda só do cabeçalho
-   dentro de processos de conteúdo isolados (lá só o `<meta>` vale).
-4. **`transform`:** `skew` e `rotate` são ignorados em caixas HTML; a pintura só conhece translação e escala
-   (`CssTransform2D`). É uma etapa própria.
+1. **Linux:** rodar os testes e conferir o tamanho do binário no CI.
+2. **Interpretador:** o The New York Times leva perto de 50 s no lote; o custo é espalhado por passo, e ganho
+   grande pede compilar a árvore para bytecode com variáveis já resolvidas.
+3. **Twitch:** o menu lateral fica vazio (`e.node` indefinido em `sideNav.sections.edges`; defeito do motor ou
+   resposta incompleta, não determinado). A rejeição não tratada vem de um script que parece ser detecção de
+   robôs: não mexer.
+4. **Visual:** "Sign up" do GitHub parece escuro (o estilo computado é branco) e os números dos cartões saem uma
+   letra por linha. Em SVG faltam `textPath`, uma posição por caractere e texto em arquivos usados como imagem.
+5. **Scripts:** `location.href = ...`, `assign` e `replace` não carregam página; `XMLHttpRequest` e `fetch()`
+   bloqueiam na captura; `media.mediaText` e as regras de `new CSSStyleSheet()` não mudam a folha.
+6. **Referrer:** fontes e imagens de uma folha usam a página como referrer, e não a folha; depois de
+   `history.pushState` vale o endereço em que a página foi carregada.
 
 Já descartado: o topo vazio do GitHub é uma animação de entrada; com `--settle 6000` ele aparece
 completo; a fonte 404 da BBC é erro do próprio site; quase todos os `SCRIPT_TYPE_ERROR` do lote são

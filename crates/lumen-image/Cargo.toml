@@ -8,6 +8,7 @@ license.workspace = true
 lumen-limits = { path = "../lumen-limits" }
 lumen-error = { path = "../lumen-error" }
 lumen-compress = { path = "../lumen-compress" }
+lumen-av1 = { path = "../lumen-av1" }
 
 [lints]
 workspace = true

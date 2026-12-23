@@ -16,7 +16,7 @@ use super::inserted_stylesheets::{stylesheet_href, LinkOutcome};
 use super::parallel_loads::BATCH;
 use super::{
     construct_event, decode_fetch_data_url, ScriptContext, ScriptFetchKind, ScriptFetchRequest,
-    ScriptValue,
+    ScriptReferrer, ScriptValue,
 };
 
 /// Whether the `type` attribute of a script element names JavaScript (as the parser checks).
@@ -174,23 +174,28 @@ impl ScriptContext {
         }
         self.inserted_script_count = number;
         let source = match &src {
-            Some(src) => match self.load_inserted_script(src) {
-                Ok(source) => source,
-                Err(err) => {
-                    self.note_inserted_error(LumenError::new(
-                        ErrorTier::Low,
-                        err.subsystem,
-                        err.code,
-                        format!("{label} was not loaded and did not run: {}", err.message),
-                    ));
-                    self.fire_script_event(doc, node, "error");
-                    return;
+            Some(src) => {
+                match self.load_inserted_script(src, ScriptReferrer::of_element(doc, node)) {
+                    Ok(source) => source,
+                    Err(err) => {
+                        self.note_inserted_error(LumenError::new(
+                            ErrorTier::Low,
+                            err.subsystem,
+                            err.code,
+                            format!("{label} was not loaded and did not run: {}", err.message),
+                        ));
+                        self.fire_script_event(doc, node, "error");
+                        return;
+                    }
                 }
-            },
+            }
             None => doc.text_content(node),
         };
         if !source.trim().is_empty() {
             self.set_next_script_name(label.clone());
+            if let Some(src) = &src {
+                self.set_next_script_source(src);
+            }
             // `document.currentScript` is null while a module runs.
             let previous = std::mem::replace(
                 &mut self.current_script_element,
@@ -203,7 +208,11 @@ impl ScriptContext {
                         .unwrap_or_else(|| src.clone()),
                     None => self.location_href.clone(),
                 };
-                self.eval_module_source(doc, &source, &url, src.is_none())
+                let referrer = ScriptReferrer::of_element(doc, node);
+                let outer = std::mem::replace(&mut self.module_referrer, referrer);
+                let result = self.eval_module_source(doc, &source, &url, src.is_none());
+                self.module_referrer = outer;
+                result
             } else {
                 self.eval_inserted_source(doc, &source)
             };
@@ -242,7 +251,11 @@ impl ScriptContext {
     }
 
     /// The text of the script at `src`: decoded from a `data:` URL, or fetched by the host.
-    fn load_inserted_script(&mut self, src: &str) -> Result<String, LumenError> {
+    fn load_inserted_script(
+        &mut self,
+        src: &str,
+        referrer: ScriptReferrer,
+    ) -> Result<String, LumenError> {
         if is_data_url(src) {
             return decode_fetch_data_url(src, self.limits.max_script_bytes)
                 .map(|(_, body)| body)
@@ -264,6 +277,7 @@ impl ScriptContext {
             headers: Vec::new(),
             body: None,
             kind: ScriptFetchKind::Script,
+            referrer,
         };
         let response = self.load_for_element(&resolver, &request)?;
         if !(200..300).contains(&response.status) {

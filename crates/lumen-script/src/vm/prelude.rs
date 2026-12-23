@@ -54,7 +54,10 @@ impl ScriptContext {
         static HELD: OnceLock<usize> = OnceLock::new();
         let before = HELD.get().is_none().then(|| self.reachable_bytes(doc));
         let script = std::mem::replace(&mut self.current_script, PRELUDE_SCRIPT);
-        if let Err(err) = self.share_global_objects() {
+        if let Err(err) = self
+            .share_global_objects()
+            .and_then(|()| self.offer_library())
+        {
             let _logged = record(ErrorTier::High, Subsystem::Script, err.code, err.message);
         }
         for (name, program) in programs() {
@@ -71,6 +74,7 @@ impl ScriptContext {
                 );
             }
         }
+        self.keep_library();
         self.note_built_in_globals();
         self.current_script = script;
         self.prelude_bytes = *HELD.get_or_init(|| {

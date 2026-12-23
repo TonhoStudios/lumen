@@ -1,6 +1,7 @@
 // Properties and methods of nodes that follow from attributes and tree structure alone.
 (function (global) {
   "use strict";
+  var host = global.__lib_host, MouseEvent = host.MouseEvent;
   var hidden = function (target, members) {
     Reflect.ownKeys(members).forEach(function (name) {
       var held = Object.getOwnPropertyDescriptor(members, name);
@@ -284,10 +285,14 @@
   var judge = function (field) {
     var out = {}, value = field.value === undefined ? "" : String(field.value), kind = field.type;
     flaws.forEach(function (flaw) { out[flaw] = false; });
-    if (field.required) {
-      out.valueMissing = kind === "checkbox" ? !field.checked
-        : kind === "radio" ? !Array.from((field.form || document).querySelectorAll("input[type=radio]")).some(function (other) { return other.name === field.name && other.checked; })
-          : value === "";
+    if (kind === "radio") {
+      // One required button makes its whole group required.
+      var group = field.name ? Array.from(field.getRootNode().querySelectorAll("input[type=radio]")).filter(function (other) {
+        return other.name === field.name && other.form === field.form;
+      }) : [field];
+      out.valueMissing = group.some(function (other) { return other.required; }) && !group.some(function (other) { return other.checked; });
+    } else if (field.required) {
+      out.valueMissing = kind === "checkbox" ? !field.checked : kind === "file" ? !field.files.length : value === "";
     }
     if (value !== "") {
       if (kind === "email") out.typeMismatch = !/^[^\s@]+@[^\s@]+$/.test(value);
@@ -306,7 +311,7 @@
   };
   fields.forEach(function (type) {
     accessor(type, "validity", function () { return judge(this); });
-    accessor(type, "willValidate", function () { return !this.disabled && !this.readOnly && !/^(hidden|button|reset)$/.test(this.type); });
+    accessor(type, "willValidate", function () { return !host.request("isDisabled", this) && !this.readOnly && !/^(hidden|button|reset|fieldset|output)$/.test(this.type) && !this.closest("datalist"); });
     accessor(type, "validationMessage", function () {
       var state = judge(this);
       return state.valid ? "" : this.__lib_message || (state.valueMissing ? "Please fill out this field." : "Please match the requested format.");
@@ -339,12 +344,10 @@
     });
     return list;
   };
+  var listed = "input,button,select,textarea,fieldset,output,object";
   var controls = function (owner) {
-    var found = Array.from(owner.querySelectorAll("input,button,select,textarea,fieldset,output,object")).filter(function (field) { return field.type !== "image" && !field.getAttribute("form"); });
-    if (owner.id) {
-      Array.from(document.querySelectorAll("[form]")).forEach(function (field) { if (field.getAttribute("form") === owner.id) found.push(field); });
-    }
-    return named(found);
+    var form = owner.tagName === "FORM", all = form && owner.id ? owner.getRootNode() : owner;
+    return named(Array.from(all.querySelectorAll(listed)).filter(function (field) { return field.type !== "image" && (!form || field.form === owner); }));
   };
   types("Form FieldSet").forEach(function (type) { accessor(type, "elements", function () { return controls(this); }); });
   accessor(HTMLFormElement, "length", function () { return controls(this).length; });
@@ -359,68 +362,81 @@
         else if (field.defaultValue !== undefined && !/^(submit|button|reset|image|hidden)$/.test(field.type)) field.value = field.defaultValue;
       });
     },
-    submit() {
-      if (this.method !== "get") return;
-      var target = new URL(this.action || location.href);
-      target.search = String(new URLSearchParams([...new FormData(this)]));
-      location.href = target.href;
-    },
+    submit() { send(this, null); },
     requestSubmit(submitter) {
-      if (!this.noValidate && !this.checkValidity()) return;
-      if (this.dispatchEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true, submitter: submitter || null }))) this.submit();
+      if (submitter === undefined) submitter = null;
+      if (submitter !== null) {
+        if (!host.request("isSubmitButton", submitter)) throw new TypeError("Failed to execute 'requestSubmit' on 'HTMLFormElement': the specified element is not a submit button.");
+        if (submitter.form !== this) throw new DOMException("The specified element is not owned by this form element.", "NotFoundError");
+      }
+      submit(this, submitter);
     }
   });
 
-  // What a click does after its listeners ran, unless one of them cancelled it.
-  var press = function (element) {
-    var at = element.closest("a[href],area[href],button,input,label,summary");
-    if (!at || at.disabled) return;
-    var kind = at.type;
-    if (at.tagName === "BUTTON" || at.tagName === "INPUT") {
-      if (!at.isConnected || !at.form) return;
-      if (kind === "submit" || kind === "image") at.form.requestSubmit(at);
-      else if (kind === "reset") at.form.reset();
-    } else if (at.tagName === "LABEL") {
-      if (at.control && !at.control.contains(element)) at.control.click();
-    } else if (at.tagName === "SUMMARY") {
-      var details = at.parentElement;
-      if (!details || details.tagName !== "DETAILS" || details.querySelector("summary") !== at) return;
-      details.open = !details.open;
-      setTimeout(function () { details.dispatchEvent(new Event("toggle")); }, 0);
-    } else if (at.isConnected && !at.hasAttribute("download") && !/^javascript:/i.test(at.href)) {
-      location.href = at.href;
+  // Loads what the form asks for, without the `submit` event.
+  var send = function (form, submitter) {
+    if (!form.isConnected) return;
+    var data = host.entriesOf(form, submitter);
+    if (!data || !form.isConnected) return;
+    var setting = function (name) {
+      var held = submitter && submitter.getAttribute("form" + name);
+      return held === null ? form.getAttribute(name) : held;
+    };
+    var method = (setting("method") || "").trim().toLowerCase(), enctype = (setting("enctype") || "").trim().toLowerCase();
+    if (method === "dialog") {
+      var dialog = form.closest("dialog");
+      if (dialog && dialog.open) dialog.close(submitter && submitter.hasAttribute("value") ? submitter.getAttribute("value") : undefined);
+      return;
     }
+    var action = (setting("action") || "").trim(), url = action, target = setting("target");
+    try { url = action ? new URL(action, document.baseURI).href : location.href; } catch (_) { /* the engine reports it */ }
+    if (method === "post") {
+      var body = host.encodeForm(data, enctype);
+      host.request("send", url, body.text, body.type, target, form);
+      return;
+    }
+    var parts = /^([^?#]*)(?:\?[^#]*)?(#[^]*)?$/.exec(url);
+    host.request("send", parts[1] + "?" + host.encodeForm(data, "").text + (parts[2] || ""), null, "", target, form);
+  };
+  // Whether the user may submit the form. Otherwise its first wrong field gets the focus.
+  var acceptable = function (form, submitter) {
+    if (form.hasAttribute("novalidate") || (submitter && submitter.hasAttribute("formnovalidate"))) return true;
+    var wrong = controls(form).filter(function (field) { return field.willValidate && !judge(field).valid; });
+    var untold = wrong.filter(function (field) { return field.dispatchEvent(new Event("invalid", { cancelable: true })); });
+    if (untold.length) host.request("focus", untold[0]);
+    return !wrong.length;
+  };
+  var submitting = new WeakSet();
+  var submit = function (form, submitter) {
+    if (!form.isConnected || submitting.has(form)) return;
+    submitting.add(form);
+    var allowed = false;
+    try {
+      allowed = acceptable(form, submitter)
+        && form.dispatchEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true, submitter: submitter }));
+    } finally { submitting.delete(form); }
+    if (allowed) send(form, submitter);
   };
   var clicking = new WeakSet();
-  hidden(HTMLElement.prototype, {
-    click() {
-      if (this.disabled === true && /^(BUTTON|INPUT|SELECT|TEXTAREA)$/.test(this.tagName) || clicking.has(this)) return;
-      clicking.add(this);
-      try {
-        var box = this.tagName === "INPUT" && /^(checkbox|radio)$/.test(this.type), held = this.checked, others = [];
-        if (box) {
-          if (this.type === "radio" && this.name) {
-            others = Array.from((this.form || document).querySelectorAll("input[type=radio]")).filter(function (other) {
-              return other !== this && other.checked && other.name === this.name && other.form === this.form;
-            }, this);
-          }
-          others.forEach(function (other) { other.checked = false; });
-          this.checked = this.type === "radio" || !held;
-        }
-        var event = new MouseEvent("click", { bubbles: true, cancelable: true, composed: true, view: global });
-        if (!this.dispatchEvent(event)) {
-          if (box) {
-            this.checked = held;
-            others.forEach(function (other) { other.checked = true; });
-          }
-        } else if (!box) press(this);
-        else if (this.isConnected && this.checked !== held) {
-          this.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
-          this.dispatchEvent(new Event("change", { bubbles: true }));
-        }
-      } finally { clicking.delete(this); }
-    }
-  });
+  // The engine does what a click of the element does, whoever dispatches the event.
+  var click = function (element) {
+    if (clicking.has(element) || host.request("isDisabled", element)) return;
+    clicking.add(element);
+    try {
+      element.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, composed: true, view: global }));
+    } finally { clicking.delete(element); }
+  };
+  hidden(HTMLElement.prototype, { click() { click(this); } });
+  var reset = HTMLFormElement.prototype.reset;
+  host.submit = submit;
+  host.reset = function (form) { reset.call(form); };
+  host.click = click;
+  host.toggled = function (details) {
+    var open = details.hasAttribute("open");
+    setTimeout(function () {
+      details.dispatchEvent(new ToggleEvent("toggle", { oldState: open ? "closed" : "open", newState: open ? "open" : "closed" }));
+    }, 0);
+  };
 
   var optionsOf = function (select) { return named(Array.from(select.querySelectorAll("option"))); };
   var chosen = function (select) {
@@ -1084,6 +1100,10 @@
   hidden(Range, { START_TO_START: 0, START_TO_END: 1, END_TO_END: 2, END_TO_START: 3 });
   hidden(global, { Range: Range, StaticRange: class StaticRange { constructor(init) { Object.assign(this, init); } } });
   hidden(Document.prototype, { createRange() { return new Range(); } });
+  var plainEvent = document.createEvent;
+  hidden(Document.prototype, {
+    createEvent(type) { return /^mouseevents?$/i.test(type) ? new MouseEvent("") : plainEvent.call(this, type); }
+  });
 
   hidden(global, {
     XMLSerializer: class XMLSerializer {

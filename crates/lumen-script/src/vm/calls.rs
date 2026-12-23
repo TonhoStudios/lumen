@@ -32,6 +32,9 @@ impl ScriptContext {
         let result =
             self.call_fn_with_this(doc, fn_id, args, this_val, fuel, call_depth, event_state);
         self.active_origins.truncate(active);
+        if active == 0 && result.is_err() {
+            self.failed_script = self.function_script(fn_id);
+        }
         result
     }
 
@@ -241,11 +244,10 @@ impl ScriptContext {
                                 "queueMicrotask requires a function callback",
                             )));
                         };
-                        let child_id = self.alloc_promise(PromiseStatus::Pending)?;
                         self.enqueue_microtask(Microtask {
                             reaction: PromiseReaction {
                                 on_fulfilled: Some(*cb_id),
-                                child_promise_id: child_id,
+                                is_callback: true,
                                 ..PromiseReaction::default()
                             },
                             settled_ok: true,
@@ -305,6 +307,21 @@ impl ScriptContext {
                             &[callback, ScriptValue::Number(1.0), deadline],
                             false,
                         )?)
+                    }
+                    HostBuiltin::GlobalFn("hostRequest") => Ok(self.library_request(doc, &args)?),
+                    HostBuiltin::GlobalFn("reportError") => {
+                        let value = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+                        let script = self.active_origins.last().map(|origin| origin.script);
+                        let result = Err(EvalAbort::JsThrow(value));
+                        self.report_callback_result(
+                            doc,
+                            "reportError",
+                            result,
+                            script,
+                            fuel,
+                            next_depth,
+                        )?;
+                        Ok(ScriptValue::Undefined)
                     }
                     HostBuiltin::GlobalFn("cancelIdleCallback") => {
                         Ok(self.builtin_clear_timer(&args))
@@ -632,10 +649,9 @@ impl ScriptContext {
                                 if name == "dispatchEvent"
                                     && dispatches_at_document_root(&pairs) =>
                             {
-                                let root = doc.root();
-                                return self.dispatch_script_event(
+                                return self.dispatch_at_root(
                                     doc,
-                                    root,
+                                    &pairs,
                                     &args,
                                     fuel,
                                     call_depth,

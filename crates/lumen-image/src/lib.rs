@@ -1,15 +1,22 @@
 #![forbid(unsafe_code)]
 
-//! Pure-Rust PNG, baseline JPEG, GIF87a/89a and WebP (lossy, lossless, alpha, first animation
-//! frame) image decoders for Lumen.
+//! PNG, JPEG, GIF87a/89a, WebP (lossy, lossless, alpha, first animation frame) and AVIF image
+//! decoders for Lumen.
+//!
+//! Decodes that run at the same time share a bounded amount of memory ([`MAX_CONCURRENT_DECODE_BYTES`]).
 
+mod avif;
 mod gif;
 mod jpeg;
+mod memory;
 mod png;
 mod webp;
 
+use memory::DecodeMemory;
+pub use memory::MAX_CONCURRENT_DECODE_BYTES;
+
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
-use lumen_limits::{LimitViolation, ResourceLimits};
+use lumen_limits::{LimitViolation, MemoryReservation, ResourceLimits};
 
 const PNG_SIGNATURE: [u8; 8] = [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n'];
 const JPEG_SOI: [u8; 2] = [0xFF, 0xD8];
@@ -21,6 +28,7 @@ pub enum ImageFormat {
     Jpeg,
     Gif,
     WebP,
+    Avif,
 }
 
 /// Decoded 8-bit RGBA image buffer in top-down row-major pixel order.
@@ -43,6 +51,8 @@ pub fn detect_format(bytes: &[u8]) -> Option<ImageFormat> {
         Some(ImageFormat::Gif)
     } else if webp::is_webp(bytes) {
         Some(ImageFormat::WebP)
+    } else if avif::is_avif(bytes) {
+        Some(ImageFormat::Avif)
     } else {
         None
     }
@@ -60,7 +70,7 @@ fn describe_payload(bytes: &[u8]) -> String {
     } else if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP".as_slice()) {
         "WebP".to_string()
     } else if head.get(4..8) == Some(b"ftyp".as_slice()) {
-        "AVIF or HEIF".to_string()
+        "HEIF".to_string()
     } else if head.starts_with(&[0, 0, 1, 0]) {
         "ICO".to_string()
     } else if head.starts_with(b"BM") {
@@ -77,15 +87,37 @@ fn describe_payload(bytes: &[u8]) -> String {
 
 /// Detects the format from `bytes` and decodes the image while enforcing `limits`.
 pub fn decode_image(bytes: &[u8], limits: &ResourceLimits) -> Result<DecodedImage, LumenError> {
+    decode_image_reserved(bytes, limits).map(|(image, _)| image)
+}
+
+/// Decodes like [`decode_image`]. The pixels count as memory of the images being decoded until
+/// the reservation is dropped: for callers that reduce the pixels and free them. A thread
+/// must not decode another image while it holds one.
+pub fn decode_image_reserved(
+    bytes: &[u8],
+    limits: &ResourceLimits,
+) -> Result<(DecodedImage, Option<MemoryReservation<'static>>), LumenError> {
+    let mut memory = DecodeMemory::default();
+    let image = decode_into(bytes, limits, &mut memory)?;
+    let reservation = memory.finish(image.rgba_pixels.len());
+    Ok((image, reservation))
+}
+
+fn decode_into(
+    bytes: &[u8],
+    limits: &ResourceLimits,
+    memory: &mut DecodeMemory,
+) -> Result<DecodedImage, LumenError> {
     match detect_format(bytes) {
-        Some(ImageFormat::Png) => decode_png(bytes, limits),
-        Some(ImageFormat::Jpeg) => decode_jpeg(bytes, limits),
-        Some(ImageFormat::Gif) => gif::decode_gif(bytes, limits),
-        Some(ImageFormat::WebP) => webp::decode_webp(bytes, limits),
+        Some(ImageFormat::Png) => png::decode_png(bytes, limits, memory),
+        Some(ImageFormat::Jpeg) => jpeg::decode_jpeg(bytes, limits, memory),
+        Some(ImageFormat::Gif) => gif::decode_gif(bytes, limits, memory),
+        Some(ImageFormat::WebP) => webp::decode_webp(bytes, limits, memory),
+        Some(ImageFormat::Avif) => avif::decode_avif(bytes, limits, memory),
         None => Err(image_error(
             "IMAGE_UNSUPPORTED_FORMAT",
             format!(
-                "unsupported image format: {}; PNG, JPEG, GIF and WebP are decoded",
+                "unsupported image format: {}; PNG, JPEG, GIF, WebP and AVIF are decoded",
                 describe_payload(bytes)
             ),
         )),
@@ -94,12 +126,12 @@ pub fn decode_image(bytes: &[u8], limits: &ResourceLimits) -> Result<DecodedImag
 
 /// Decodes a PNG byte stream into RGBA8 while enforcing `limits`.
 pub fn decode_png(bytes: &[u8], limits: &ResourceLimits) -> Result<DecodedImage, LumenError> {
-    png::decode_png(bytes, limits)
+    png::decode_png(bytes, limits, &mut DecodeMemory::default())
 }
 
 /// Decodes a baseline JPEG byte stream into RGBA8 while enforcing `limits`.
 pub fn decode_jpeg(bytes: &[u8], limits: &ResourceLimits) -> Result<DecodedImage, LumenError> {
-    jpeg::decode_jpeg(bytes, limits)
+    jpeg::decode_jpeg(bytes, limits, &mut DecodeMemory::default())
 }
 
 /// Encodes an RGBA8 image into a valid PNG using DEFLATE fixed Huffman blocks (`BTYPE=01`).

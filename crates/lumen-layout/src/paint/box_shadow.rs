@@ -7,9 +7,8 @@
 //! and every other shadow is rasterized with the border box knocked out.
 
 use super::{
-    bands, clamp_rounded_rect_radii, clamp_shadow_blur, distance_outside_rounded_rect,
-    rect_intersects_viewport, sanitize_finite, shadow_radii, translate_rect,
-    validate_raster_buffer, KeyBuilder, PaintCtx, RasterKind,
+    clamp_rounded_rect_radii, clamp_shadow_blur, distance_outside_rounded_rect, sanitize_finite,
+    shadow_radii, translate_rect, validate_raster_buffer, KeyBuilder, PaintCtx, RasterKind,
 };
 use lumen_display::{BorderRadii, BorderWidths, Color, DisplayItem, DisplayList, Rect};
 use lumen_error::LumenError;
@@ -48,7 +47,7 @@ pub(super) fn emit_box_shadow(
     if blur <= 0.5 {
         if is_square(s_radii) && is_square(border_radii) {
             for piece in subtract(shadow_vp, border) {
-                if rect_intersects_viewport(piece, ctx.vp_w, ctx.vp_h) {
+                if ctx.shows(piece) {
                     list.push_item(
                         DisplayItem::FillRect {
                             rect: piece,
@@ -71,7 +70,7 @@ pub(super) fn emit_box_shadow(
             .iter()
             .all(|w| *w >= 0.0)
         {
-            if rect_intersects_viewport(shadow_vp, ctx.vp_w, ctx.vp_h) {
+            if ctx.shows(shadow_vp) {
                 list.push_item(
                     DisplayItem::StrokeBorder {
                         rect: shadow_vp,
@@ -125,22 +124,23 @@ fn emit_raster(
         (shape.shadow.height + 2.0 * margin).ceil(),
     );
     let full_vp = translate_rect(full, scroll.0, scroll.1);
-    if !rect_intersects_viewport(full_vp, ctx.vp_w, ctx.vp_h) {
+    if !ctx.shows(full_vp) {
         return Ok(());
     }
 
     // Keep the original pixel grid and rounded edges when a page-sized shadow extends beyond
     // the viewport. Only the visible columns need storage.
-    let (left, width) = if full.width <= ctx.vp_w {
+    let view = ctx.view;
+    let (left, width) = if full.width <= view.width {
         (0.0, full.width)
     } else {
-        let first = (-full_vp.x).floor().max(0.0);
-        let end = (ctx.vp_w - full_vp.x).ceil().min(full.width);
+        let first = (view.x - full_vp.x).floor().max(0.0);
+        let end = (view.x + view.width - full_vp.x).ceil().min(full.width);
         (first, (end - first).max(0.0))
     };
     // A shadow taller than the viewport is drawn in bands of rows that stay the same while the
     // page scrolls. They start on whole pixels; nothing shows past the shadow's own edges.
-    let rows = if full.height <= ctx.vp_h {
+    let rows = if full.height <= view.height {
         (full.y, full.y + full.height)
     } else {
         let fraction = scroll.1 - scroll.1.round();
@@ -149,9 +149,9 @@ fn emit_raster(
             (full.y + full.height - fraction).ceil() + fraction,
         )
     };
-    let cut = full.height > ctx.vp_h;
+    let cut = full.height > view.height;
     let whole = (!cut).then_some(rows);
-    let cut = cut.then(|| bands::visible(rows, scroll.1, ctx.vp_h, ctx.limits.max_image_height));
+    let cut = cut.then(|| ctx.bands(rows, scroll.1));
     for (start, end) in whole.into_iter().chain(cut.into_iter().flatten()) {
         let area = Rect::new(full.x + left, start, width, end - start);
         let (w, h) = (area.width as u32, area.height.round() as u32);

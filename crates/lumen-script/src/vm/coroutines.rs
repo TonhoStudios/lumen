@@ -633,6 +633,9 @@ impl ScriptContext {
             self.current_script_url = caller_url;
         }
         self.active_origins.truncate(active);
+        if active == 0 && matches!(result, Ok(Outcome::Threw(_))) {
+            self.failed_script = Some(coroutine.origin.script);
+        }
         self.active_super_class = caller_super;
         coroutine.scopes = self.scopes.split_off(1);
         let caller_scopes = self.parked_scopes.pop().unwrap_or_default();

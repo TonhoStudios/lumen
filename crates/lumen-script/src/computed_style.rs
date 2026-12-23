@@ -4,9 +4,9 @@ use std::collections::HashMap;
 
 use lumen_css::{
     parse_stylesheet_with_media, BoxSizing, ColorRgba, ComputedStyle, Dimension, Display,
-    ElementStyles, Float, MediaContext, ObjectFit, OutlineStyle, Overflow, OverflowWrap, Position,
-    PseudoElement, Stylesheet, TextAlign, TextTransform, VerticalAlign, Visibility, WhiteSpace,
-    WordBreak,
+    ElementStyles, Float, IndividualTransform, LengthPercentage, MediaContext, ObjectFit,
+    OutlineStyle, Overflow, OverflowWrap, Position, PseudoElement, Stylesheet, TextAlign,
+    TextTransform, TransformFunction, VerticalAlign, Visibility, WhiteSpace, WordBreak,
 };
 use lumen_dom::{Document, NodeId, StylesheetSource};
 use lumen_error::LumenError;
@@ -264,6 +264,20 @@ impl ComputedStyles {
             ("display", display.to_owned()),
             ("position", position.to_owned()),
             ("opacity", style.opacity.to_string()),
+            ("transform", transform(style, layout)),
+            (
+                "translate",
+                individual_transform(style, IndividualTransform::Translate),
+            ),
+            (
+                "rotate",
+                individual_transform(style, IndividualTransform::Rotate),
+            ),
+            (
+                "scale",
+                individual_transform(style, IndividualTransform::Scale),
+            ),
+            ("transform-origin", transform_origin(style, layout)),
             (
                 "list-style-image",
                 style.list_style_image.as_deref().map_or_else(
@@ -560,6 +574,65 @@ impl ComputedStyles {
                 .map(|(name, value)| (name, ScriptValue::String(value.into()))),
         );
         Ok(properties)
+    }
+}
+
+/// The `transform` of a style as a matrix, for the border box `layout` gives; percentages of a
+/// box that is not laid out count as nothing.
+fn transform(style: &ComputedStyle, layout: Option<(f32, f32, f32, f32)>) -> String {
+    if style.transform.is_none() {
+        return "none".to_owned();
+    }
+    let (width, height) = layout.map_or((0.0, 0.0), |(_, _, width, height)| (width, height));
+    let matrix = style.transform.matrix(width, height);
+    // Six decimals, as browsers give; `+ 0.0` turns a negative zero into zero.
+    let numbers = matrix.map(|value| ((value * 1e6).round() / 1e6 + 0.0).to_string());
+    format!("matrix({})", numbers.join(", "))
+}
+
+/// The `translate`, `rotate` or `scale` of a style, as computed.
+fn individual_transform(style: &ComputedStyle, property: IndividualTransform) -> String {
+    let value = style.individual_transforms.get(property);
+    match value.functions() {
+        [TransformFunction::Translate(x, y)] if *y == LengthPercentage::default() => {
+            length_percentage(*x)
+        }
+        [TransformFunction::Translate(x, y)] => {
+            format!("{} {}", length_percentage(*x), length_percentage(*y))
+        }
+        [TransformFunction::Rotate(degrees)] => format!("{degrees}deg"),
+        [TransformFunction::Scale(x, y)] if x == y => x.to_string(),
+        [TransformFunction::Scale(x, y)] => format!("{x} {y}"),
+        _ => "none".to_owned(),
+    }
+}
+
+/// The `transform-origin` of a style: in pixels of the border box `layout` gives, or as
+/// computed without one.
+fn transform_origin(style: &ComputedStyle, layout: Option<(f32, f32, f32, f32)>) -> String {
+    let origin = style
+        .transform_origin
+        .as_deref()
+        .copied()
+        .unwrap_or_default();
+    if let Some((_, _, width, height)) = layout {
+        let (x, y) = origin.resolve(width, height);
+        return format!("{}px {}px", x as f32, y as f32);
+    }
+    format!(
+        "{} {}",
+        length_percentage(origin.x),
+        length_percentage(origin.y)
+    )
+}
+
+fn length_percentage(length: LengthPercentage) -> String {
+    let percent = length.fraction * 100.0;
+    match (length.px, percent) {
+        (px, 0.0) => format!("{px}px"),
+        (0.0, percent) => format!("{percent}%"),
+        (px, percent) if px < 0.0 => format!("calc({percent}% - {}px)", -px),
+        (px, percent) => format!("calc({percent}% + {px}px)"),
     }
 }
 

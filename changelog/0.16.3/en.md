@@ -23,6 +23,13 @@
 - Clicking the `<summary>` of a `<details>`, or pressing Enter or Space on it, opens and closes it, with a `toggle` event. Opening one closes the others with the same `name`. Scripts can read and set `details.open`.
 - `<text>` and `<tspan>` of SVG drawings inside a page are drawn, with the fonts of the page, `text-anchor`, `dominant-baseline`, `dx`/`dy` and the font attributes (`font-size`, `font-family`, `font-weight`, ...), also inside masks. Text along a path, one position per character, and text in SVG files used as images are not drawn yet.
 - Responsive images: an `<img>` shows the best image of its `srcset` and `sizes`, or of the `<source>`s of the `<picture>` around it, chosen by `media`, `type`, density and width. Images offered in a format Lumen does not decode, such as AVIF, are passed over. `currentSrc`, `naturalWidth` and the `load` event follow the image chosen, and resizing the window chooses again. Pages whose pictures have no `src`, such as espn.com, showed a gray box.
+- AVIF images are displayed, including 10 and 12 bit pictures, transparency, rotation, cropping and grids. Animated AVIF shows its first image.
+- `transform` supports `rotate`, `rotateZ`, `skew`, `skewX`, `skewY` and any `matrix` on HTML boxes and SVG shapes, with `transform-origin`. Clicks, `getBoundingClientRect()`, transitions and animations follow what is shown, and `getComputedStyle` gives `transform` and `transform-origin`.
+- Pages can handle uncaught errors with `window.onerror` and the `error` event, and promise rejections with `unhandledrejection` and `rejectionhandled`.
+- Scripts can submit forms by POST with `form.submit()`, `form.requestSubmit()` or a simulated click, and forms can be sent as `multipart/form-data` and `text/plain`.
+- Pages can choose what each request reveals about their address: the `referrerpolicy` attribute on links, images, scripts and style sheets, `rel="noreferrer"` on links and forms, and the `referrer` and `referrerPolicy` options of `fetch()` and `Request`.
+- `translate`, `rotate` and `scale` work as properties of their own, applied around `transform`, with transitions, animations and `getComputedStyle`. Pages built with recent utility-class frameworks move and center boxes with them; those boxes stayed out of place.
+- `@property` registers custom properties: their initial value holds where nothing sets them, and `inherits: false` keeps them from reaching the children. Their `syntax` is not checked, and they change at once in animations.
 
 ## Improvements
 
@@ -49,6 +56,12 @@
 - `getComputedStyle` reports `background-image`, `mask-image` and `object-fit`.
 - `lumen-cli render --settle` draws a few frames while it waits, so content that scripts insert with an entrance animation is captured after the animation instead of at its first, usually transparent, instant.
 - Scripts no longer slow down with the size of the objects, maps and sets they use: looking up a key in one with thousands of entries takes the same time as in a small one. In a local benchmark, filling and reading an object of 20,000 keys went from 2.8 to 0.17 seconds. Arithmetic, loops and variable access are also faster.
+- Pages with many large photos use less memory: images decoded at the same time share a fixed memory budget, and PNG and JPEG photos need less memory to decode. Pages that download many large JPEG photos at once take longer to show them all.
+- Text and images inside scaled boxes are drawn at the size they show at, so they stay sharp.
+- Clicks simulated by scripts activate links, checkboxes, radio buttons, form buttons, labels and `<summary>`, as clicks of the user do.
+- Links to a part of the same page scroll to it without loading the page again.
+- Following a link tells the next site which page it came from, as the page's referrer policy allows, and `document.referrer` shows it.
+- Pages opened from another site receive `SameSite=Lax` cookies but no longer `SameSite=Strict` ones, as in other browsers.
 
 ## Fixes
 
@@ -104,3 +117,12 @@
 - Scripts that change the page and measure it in the same task read the size after the change: `getBoundingClientRect()`, `offsetWidth` and its kin, and the `width` and `height` of `getComputedStyle()` lay the page out again when it changed. They gave the last frame's sizes, and 0 for a new element, which broke carousels that size their slides when they start. The time spent is limited; past it, scripts read the last layout.
 - Writing to the style of a CSS rule changes the page: `rule.style.color = ...`, `setProperty`, `removeProperty` and `rule.style.cssText`, also for rules inside `@media` and the frames of `@keyframes`, and so do `rule.selectorText` and `keyText`. The other declarations of the rule stay as they were, values that are not valid are ignored, and a rule a script holds still points to its rule after others are inserted or deleted. An event handler that only inserts or deletes a rule now repaints the page.
 - Event handlers run: `element.onclick = f` and the other `on...` properties, `onclick="..."` attributes (also on pages without scripts), those of `window` and `document`, and `<body onload="...">`. Returning `false` cancels the event, as in `onsubmit="return false"`. `element.click()` runs the listeners and then does what the element does: checks a box, submits or resets a form, follows a link, opens a `<details>`.
+- `scale` applies to everything inside the box and grows from its middle, and the functions of a `transform` apply in the order written.
+- Fixed and absolute boxes inside a transformed box are placed relative to it.
+- `select.value` and `option.value` return the chosen option, also when it has no `value` attribute.
+- `<option>` and `<optgroup>` elements without an end tag are no longer nested in each other.
+- `Object.keys` lists the characters of instances of classes that extend `String`.
+- Checkboxes changed by a script after the user clicked them are drawn in their current state.
+- Redirects apply the referrer policy again at each step, including one set by the redirect itself; `same-origin` no longer reveals the page's origin to another site.
+- A `Referrer-Policy` header also applies to requests that pages in isolated content processes make after loading.
+- A malformed GIF can no longer request gigabytes of memory through the size of a frame.

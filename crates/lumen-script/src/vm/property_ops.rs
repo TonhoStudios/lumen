@@ -457,6 +457,9 @@ impl ScriptContext {
                 .collect(),
             _ => {
                 let mut names = self.native_own_names(object);
+                if let Some(text) = self.instance_text(object) {
+                    names.extend(self.own_names(&text));
+                }
                 let natives = names.len();
                 for (name, _) in self.own_property_entries(object).unwrap_or_default() {
                     if natives == 0 || !names[..natives].contains(&name) {
@@ -501,10 +504,15 @@ impl ScriptContext {
                 .filter(|_| !crate::object::is_hidden_key(key))
                 .and_then(|pairs| pairs.find_entry(key))
                 .map(|(_, value)| value.clone()),
-            _ => self
-                .own_property_entries(object)
-                .and_then(|entries| entries.into_iter().find(|(name, _)| name == key))
-                .map(|(_, value)| value),
+            _ => (key == "length" || array_index(key).is_some())
+                .then(|| self.instance_text(object))
+                .flatten()
+                .and_then(|text| self.own_value(&text, key))
+                .or_else(|| {
+                    self.own_property_entries(object)
+                        .and_then(|entries| entries.into_iter().find(|(name, _)| name == key))
+                        .map(|(_, value)| value)
+                }),
         }
     }
 

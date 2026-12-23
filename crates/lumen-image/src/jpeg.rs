@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use lumen_error::LumenError;
 use lumen_limits::ResourceLimits;
 
-use crate::{image_error, limit_to_image_error, DecodedImage, ImageFormat, JPEG_SOI};
+use crate::{image_error, limit_to_image_error, DecodeMemory, DecodedImage, ImageFormat, JPEG_SOI};
 
 const ZIGZAG: [u8; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
@@ -310,6 +310,7 @@ impl<'a> EntropyBitReader<'a> {
 pub(crate) fn decode_jpeg(
     bytes: &[u8],
     limits: &ResourceLimits,
+    memory: &mut DecodeMemory,
 ) -> Result<DecodedImage, LumenError> {
     if !bytes.starts_with(&JPEG_SOI) {
         return Err(image_error(
@@ -376,6 +377,7 @@ pub(crate) fn decode_jpeg(
                 is_progressive = marker == 0xC2;
                 let payload = read_marker_payload(bytes, &mut pos)?;
                 let parsed = parse_sof0(payload, limits)?;
+                memory.reserve(peak_bytes(&parsed, is_progressive));
                 planes = allocate_component_planes(&parsed)?;
                 if is_progressive {
                     prog_coeffs = parsed
@@ -476,6 +478,7 @@ pub(crate) fn decode_jpeg(
 
     if is_progressive {
         finalize_progressive_planes(&frame_hdr, &qt_tables, &prog_coeffs, &mut planes)?;
+        drop(prog_coeffs);
     }
 
     let rgba_pixels = assemble_rgba(&frame_hdr, &planes);
@@ -604,6 +607,28 @@ fn parse_sof0(payload: &[u8], limits: &ResourceLimits) -> Result<FrameHeader, Lu
         mcu_rows,
         rgba_byte_len,
     })
+}
+
+/// The most memory decoding `frame` takes: the sample planes with, next to them, the RGBA
+/// pixels or, before those, the coefficients of a progressive image.
+fn peak_bytes(frame: &FrameHeader, progressive: bool) -> usize {
+    let samples: usize = frame
+        .components
+        .iter()
+        .map(|comp| {
+            [comp.h, comp.v, 64]
+                .iter()
+                .fold(frame.mcu_cols.saturating_mul(frame.mcu_rows), |a, &b| {
+                    a.saturating_mul(b)
+                })
+        })
+        .fold(0, usize::saturating_add);
+    let coefficients = if progressive {
+        samples.saturating_mul(std::mem::size_of::<i16>())
+    } else {
+        0
+    };
+    samples.saturating_add(coefficients.max(frame.rgba_byte_len))
 }
 
 fn allocate_component_planes(frame: &FrameHeader) -> Result<Vec<Vec<u8>>, LumenError> {
@@ -1809,6 +1834,7 @@ pub(crate) fn encode_test_jpeg(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decode_jpeg;
     use lumen_error::{ErrorTier, ScopedThreadLogDir, Subsystem};
 
     #[test]

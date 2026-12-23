@@ -1,5 +1,6 @@
 use super::*;
 use lumen_engine::{RenderOptions, ViewLoader};
+use lumen_net::referrer::Referrer;
 use lumen_net::ParsedUrl;
 use std::path::{Path, PathBuf};
 
@@ -7,7 +8,8 @@ use std::path::{Path, PathBuf};
 enum Page {
     Html(std::sync::Arc<str>),
     File(PathBuf),
-    Web(String),
+    /// A web address, and the page whose link led to it.
+    Web(String, Option<Referrer>),
 }
 
 #[derive(Default)]
@@ -57,14 +59,17 @@ impl LumenWebView {
             Page::File(_) if self.navigation.no_files => {
                 return Err(error("WEBVIEW_FILE_DENIED", "local files disabled"))
             }
-            Page::Web(_) if self.navigation.offline => {
+            Page::Web(..) if self.navigation.offline => {
                 return Err(error("WEBVIEW_NETWORK_DENIED", "network disabled"))
             }
             Page::File(path) => {
                 ViewRequest::Document(self.navigation.loader.file(path, options, cancel)?)
             }
-            Page::Web(address) => {
-                let doc = self.navigation.loader.url(address, options, cancel)?;
+            Page::Web(address, from) => {
+                let doc = self
+                    .navigation
+                    .loader
+                    .url(address, from.as_ref(), options, cancel)?;
                 url = doc.url.clone();
                 ViewRequest::Document(doc)
             }
@@ -109,7 +114,21 @@ impl LumenWebView {
         url: &str,
         cancel: &CancellationToken,
     ) -> Result<(), LumenError> {
-        self.navigate(Page::Web(url.to_owned()), None, cancel)
+        self.navigate(Page::Web(url.to_owned(), None), None, cancel)
+    }
+    /// Follows a link of the current page. Its address comes from the host, never from the
+    /// content process.
+    pub(super) fn follow_link(
+        &mut self,
+        url: &str,
+        policy: lumen_net::referrer::ReferrerPolicy,
+    ) -> Result<(), LumenError> {
+        let source = ParsedUrl::parse(self.url(), &limits())?;
+        self.navigate(
+            Page::Web(url.to_owned(), Some(Referrer { source, policy })),
+            None,
+            &CancellationToken::new(),
+        )
     }
     pub fn can_go_back(&self) -> bool {
         self.navigation.position > 0

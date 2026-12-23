@@ -2,6 +2,10 @@
 
 //! Resource budgets and hard security limits for every subsystem in Lumen.
 
+mod memory_gate;
+
+pub use memory_gate::{MemoryGate, MemoryReservation};
+
 use std::cell::Cell;
 use std::error::Error;
 use std::fmt;
@@ -60,6 +64,8 @@ pub struct ResourceLimits {
     pub max_clip_stack_depth: usize,
     /// Maximum nested opacity stack depth in the rasterizer.
     pub max_opacity_stack_depth: usize,
+    /// Maximum nested transform depth in layout painting and the rasterizer.
+    pub max_transform_stack_depth: usize,
     /// Maximum serialized IPC frame size in bytes.
     pub max_ipc_frame_bytes: usize,
     /// Maximum decoded image width in pixels.
@@ -195,6 +201,7 @@ impl Default for ResourceLimits {
             max_framebuffer_bytes: 64 * 1024 * 1024,
             max_clip_stack_depth: 64,
             max_opacity_stack_depth: 64,
+            max_transform_stack_depth: 64,
             max_ipc_frame_bytes: 16 * 1024 * 1024,
             max_image_width: 4096,
             max_image_height: 4096,
@@ -452,6 +459,7 @@ impl ResourceLimits {
             max_framebuffer_bytes: 4 * 1024 * 1024,
             max_clip_stack_depth: 16,
             max_opacity_stack_depth: 16,
+            max_transform_stack_depth: 16,
             max_ipc_frame_bytes: 1024 * 1024,
             max_image_width: 1024,
             max_image_height: 1024,
@@ -616,6 +624,7 @@ pub enum LimitKind {
     FramebufferBytes,
     ClipStackDepth,
     OpacityStackDepth,
+    TransformStackDepth,
     IpcFrameBytes,
     ImageWidth,
     ImageHeight,
@@ -695,6 +704,7 @@ impl LimitKind {
             Self::FramebufferBytes => "FRAMEBUFFER_BYTES",
             Self::ClipStackDepth => "CLIP_STACK_DEPTH",
             Self::OpacityStackDepth => "OPACITY_STACK_DEPTH",
+            Self::TransformStackDepth => "TRANSFORM_STACK_DEPTH",
             Self::IpcFrameBytes => "IPC_FRAME_BYTES",
             Self::ImageWidth => "IMAGE_WIDTH",
             Self::ImageHeight => "IMAGE_HEIGHT",
@@ -1286,6 +1296,7 @@ mod tests {
             LimitKind::FramebufferBytes,
             LimitKind::ClipStackDepth,
             LimitKind::OpacityStackDepth,
+            LimitKind::TransformStackDepth,
             LimitKind::IpcFrameBytes,
             LimitKind::ImageWidth,
             LimitKind::ImageHeight,

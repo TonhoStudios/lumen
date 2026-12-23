@@ -5,6 +5,7 @@
 use lumen_display::DisplayList;
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
+use lumen_url::ReferrerPolicy;
 
 const FRAME_MAGIC: [u8; 4] = *b"LIPC";
 const FRAME_HEADER_BYTES: usize = 8;
@@ -112,6 +113,14 @@ pub enum HostToContent {
     },
 }
 
+/// Who makes a request, for its `Referer` header. The address is what the sender claims: a
+/// host checks it against the document it gave the content process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchReferrer {
+    pub url: String,
+    pub policy: ReferrerPolicy,
+}
+
 /// Messages sent from a content process back to the browser host process.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ContentToHost {
@@ -144,6 +153,7 @@ pub enum ContentToHost {
         method: String,
         headers: Vec<(String, String)>,
         body: Option<Vec<u8>>,
+        referrer: Option<FetchReferrer>,
     },
     /// A system fallback font, by file name, the content process needs to draw a character
     /// its page fonts lack. The host answers with [`HostToContent::SystemFontData`].
@@ -188,6 +198,7 @@ pub enum HostToNet {
         method: String,
         headers: Vec<(String, String)>,
         body: Option<Vec<u8>>,
+        referrer: Option<FetchReferrer>,
     },
 }
 
@@ -290,7 +301,7 @@ pub fn encode_host_to_content(
         }
         HostToContent::View(request) => {
             writer.write_u8(HTC_VIEW)?;
-            request.encode(&mut writer)?;
+            request.encode(&mut writer, limits)?;
         }
         HostToContent::Shutdown => {
             writer.write_u8(HTC_SHUTDOWN)?;
@@ -400,7 +411,7 @@ pub fn decode_host_to_content(
             y: reader.read_f32()?,
             pressed: reader.read_bool()?,
         },
-        HTC_VIEW => HostToContent::View(ViewRequest::decode(&mut reader)?),
+        HTC_VIEW => HostToContent::View(ViewRequest::decode(&mut reader, limits)?),
         HTC_SHUTDOWN => HostToContent::Shutdown,
         HTC_NAVIGATE_BACK => HostToContent::NavigateBack,
         HTC_NAVIGATE_FORWARD => HostToContent::NavigateForward,
@@ -494,6 +505,7 @@ pub fn encode_content_to_host(
             writer.write_str(&info.title)?;
             writer.write_str(&info.value)?;
             writer.write_str(&info.navigate)?;
+            writer.write_u8(info.navigate_policy.code())?;
         }
         ContentToHost::FrameReady(list) => {
             let encoded_list = list.encode_binary(limits).map_err(|err| {
@@ -530,6 +542,7 @@ pub fn encode_content_to_host(
             method,
             headers,
             body,
+            referrer,
         } => {
             check_ipc_limit(LimitKind::UrlBytes, url.len(), limits.max_url_bytes)?;
             writer.write_u8(CTH_FETCH)?;
@@ -538,6 +551,7 @@ pub fn encode_content_to_host(
             writer.write_str(method)?;
             write_headers(&mut writer, headers, limits)?;
             write_optional_body(&mut writer, body.as_deref(), limits)?;
+            write_referrer(&mut writer, referrer.as_ref(), limits)?;
         }
         ContentToHost::SystemFont { request_id, name } => {
             check_system_font_name(name)?;
@@ -598,6 +612,7 @@ pub fn decode_content_to_host(
                 title: reader.read_string()?,
                 value: reader.read_string()?,
                 navigate: reader.read_string()?,
+                navigate_policy: read_policy(&mut reader)?,
             },
         },
         CTH_FRAME_READY => {
@@ -635,6 +650,7 @@ pub fn decode_content_to_host(
                 method: reader.read_string()?,
                 headers: read_headers(&mut reader, limits)?,
                 body: read_optional_body(&mut reader, limits)?,
+                referrer: read_referrer(&mut reader, limits)?,
             }
         }
         CTH_SYSTEM_FONT => {
@@ -689,6 +705,7 @@ pub fn encode_host_to_net(msg: &HostToNet, limits: &ResourceLimits) -> Result<Ve
             method,
             headers,
             body,
+            referrer,
         } => {
             check_ipc_limit(LimitKind::UrlBytes, url.len(), limits.max_url_bytes)?;
             writer.write_u8(HTN_FETCH_REQUEST)?;
@@ -697,6 +714,7 @@ pub fn encode_host_to_net(msg: &HostToNet, limits: &ResourceLimits) -> Result<Ve
             writer.write_str(method)?;
             write_headers(&mut writer, headers, limits)?;
             write_optional_body(&mut writer, body.as_deref(), limits)?;
+            write_referrer(&mut writer, referrer.as_ref(), limits)?;
         }
     }
     encode_frame(&writer.into_vec(), limits)
@@ -721,12 +739,14 @@ pub fn decode_host_to_net(frame: &[u8], limits: &ResourceLimits) -> Result<HostT
             let method = reader.read_string()?;
             let headers = read_headers(&mut reader, limits)?;
             let body = read_optional_body(&mut reader, limits)?;
+            let referrer = read_referrer(&mut reader, limits)?;
             HostToNet::FetchRequest {
                 request_id,
                 url,
                 method,
                 headers,
                 body,
+                referrer,
             }
         }
         other => {
@@ -782,6 +802,41 @@ fn read_headers(
         headers.push((name, value));
     }
     Ok(headers)
+}
+
+fn write_referrer(
+    writer: &mut PayloadWriter,
+    referrer: Option<&FetchReferrer>,
+    limits: &ResourceLimits,
+) -> Result<(), LumenError> {
+    writer.write_bool(referrer.is_some())?;
+    if let Some(FetchReferrer { url, policy }) = referrer {
+        check_ipc_limit(LimitKind::UrlBytes, url.len(), limits.max_url_bytes)?;
+        writer.write_str(url)?;
+        writer.write_u8(policy.code())?;
+    }
+    Ok(())
+}
+
+fn read_referrer(
+    reader: &mut PayloadReader<'_>,
+    limits: &ResourceLimits,
+) -> Result<Option<FetchReferrer>, LumenError> {
+    if !reader.read_bool()? {
+        return Ok(None);
+    }
+    let url = reader.read_string()?;
+    check_ipc_limit(LimitKind::UrlBytes, url.len(), limits.max_url_bytes)?;
+    Ok(Some(FetchReferrer {
+        url,
+        policy: read_policy(reader)?,
+    }))
+}
+
+fn read_policy(reader: &mut PayloadReader<'_>) -> Result<ReferrerPolicy, LumenError> {
+    let code = reader.read_u8()?;
+    ReferrerPolicy::from_code(code)
+        .ok_or_else(|| corrupt_frame(format!("unknown referrer policy {code}")))
 }
 
 /// A system font name is a short file name: no folders, nothing but ASCII letters, digits

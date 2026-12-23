@@ -1,7 +1,7 @@
 //! What decides how a shape looks: style rules first, then the `style` attribute, then attributes
 //! such as `fill="red"`, then the parent.
 
-use lumen_css::{ColorRgba, ComputedStyle, CssTransform2D, Display, Visibility};
+use lumen_css::{ColorRgba, ComputedStyle, Display, Visibility};
 use lumen_dom::{Document, NodeId};
 
 use super::geometry::{length, Numbers};
@@ -39,12 +39,6 @@ impl<'a> Styles<'a> {
                 .doc
                 .get_attribute(node, "display")
                 .is_some_and(|display| display.trim() == "none")
-    }
-
-    /// The `transform` style rules set.
-    pub fn css_transform(self, node: NodeId) -> CssTransform2D {
-        self.computed(node)
-            .map_or(CssTransform2D::IDENTITY, |style| style.transform)
     }
 
     fn color(self, node: NodeId) -> ColorRgba {

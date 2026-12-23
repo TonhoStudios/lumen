@@ -1,6 +1,8 @@
 // Web platform APIs that are not tied to the document tree: events, fetch, files, streams.
 (function (global) {
   "use strict";
+  // What the engine calls in here, and `request`, which asks the engine for something.
+  var host = global.__lib_host;
   var hidden = function (target, members) {
     Reflect.ownKeys(members).forEach(function (name) {
       var held = Object.getOwnPropertyDescriptor(members, name);
@@ -94,7 +96,15 @@
     get x() { return this.clientX; }, get y() { return this.clientY; },
     get pageX() { return this.clientX + global.scrollX; }, get pageY() { return this.clientY + global.scrollY; },
     get offsetX() { return this.clientX; }, get offsetY() { return this.clientY; },
-    initMouseEvent(kind, bubbles, cancelable) { this.initEvent(kind, bubbles, cancelable); }
+    initMouseEvent(kind, bubbles, cancelable, view, detail, screenX, screenY, clientX, clientY, ctrlKey, altKey, shiftKey, metaKey, button, relatedTarget) {
+      this.initEvent(kind, bubbles, cancelable);
+      this.view = view || null;
+      this.screenX = Number(screenX) || 0; this.screenY = Number(screenY) || 0;
+      this.clientX = Number(clientX) || 0; this.clientY = Number(clientY) || 0;
+      this.ctrlKey = !!ctrlKey; this.altKey = !!altKey; this.shiftKey = !!shiftKey; this.metaKey = !!metaKey;
+      this.button = Number(button) || 0;
+      this.relatedTarget = relatedTarget || null;
+    }
   }, modifier));
   eventType("PointerEvent", Mouse, {
     pointerId: 0, width: 1, height: 1, pressure: 0, tiltX: 0, tiltY: 0, pointerType: "", isPrimary: false
@@ -106,26 +116,43 @@
   eventType("InputEvent", UI, { data: null, inputType: "", isComposing: false, dataTransfer: null });
   eventType("CompositionEvent", UI, { data: "" });
   eventType("TouchEvent", UI, Object.assign({ touches: [], targetTouches: [], changedTouches: [] }, modifiers));
-  eventType("ErrorEvent", Event, { message: "", filename: "", lineno: 0, colno: 0, error: undefined });
+  var Failure = eventType("ErrorEvent", Event, { message: "", filename: "", lineno: 0, colno: 0, error: undefined });
   eventType("MessageEvent", Event, { data: null, origin: "", lastEventId: "", source: null, ports: [] });
-  eventType("HashChangeEvent", Event, { oldURL: "", newURL: "" });
-  eventType("PopStateEvent", Event, { state: null });
+  var HashChange = eventType("HashChangeEvent", Event, { oldURL: "", newURL: "" });
+  var PopState = eventType("PopStateEvent", Event, { state: null });
   eventType("TransitionEvent", Event, { propertyName: "", elapsedTime: 0, pseudoElement: "" });
   eventType("AnimationEvent", Event, { animationName: "", elapsedTime: 0, pseudoElement: "" });
   eventType("AnimationPlaybackEvent", Event, { currentTime: null, timelineTime: null });
   eventType("ProgressEvent", Event, { lengthComputable: false, loaded: 0, total: 0 });
   eventType("CloseEvent", Event, { wasClean: false, code: 0, reason: "" });
   eventType("SubmitEvent", Event, { submitter: null });
-  eventType("FormDataEvent", Event, { formData: null });
+  var FormDataReady = eventType("FormDataEvent", Event, { formData: null });
   eventType("StorageEvent", Event, { key: null, oldValue: null, newValue: null, url: "", storageArea: null });
   eventType("PageTransitionEvent", Event, { persisted: false });
-  eventType("PromiseRejectionEvent", Event, { promise: null, reason: undefined });
+  var Rejection = eventType("PromiseRejectionEvent", Event, { promise: null, reason: undefined });
   eventType("ClipboardEvent", Event, { clipboardData: null });
   eventType("ToggleEvent", Event, { oldState: "", newState: "" });
   eventType("MediaQueryListEvent", Event, { media: "", matches: false });
   eventType("SecurityPolicyViolationEvent", Event, { blockedURI: "", violatedDirective: "" });
   eventType("BeforeUnloadEvent", Event, {});
   eventType("TrackEvent", Event, { track: null });
+  host.MouseEvent = Mouse;
+  host.ErrorEvent = Failure;
+  host.errorEvent = function (message, filename, lineno, colno, error) {
+    return new Failure("error", { cancelable: true, message: message, filename: filename, lineno: lineno, colno: colno, error: error });
+  };
+  host.rejectionEvent = function (name, promise, reason) {
+    return new Rejection(name, { cancelable: name === "unhandledrejection", promise: promise, reason: reason });
+  };
+  host.hashChanged = function (oldURL, newURL) {
+    later(function () {
+      global.dispatchEvent(new PopState("popstate", { state: null }));
+      global.dispatchEvent(new HashChange("hashchange", { oldURL: oldURL, newURL: newURL }));
+    });
+  };
+  "onerror onunhandledrejection onrejectionhandled".split(" ").forEach(function (name) {
+    if (global[name] === undefined) global[name] = null;
+  });
   expose({
     Touch: class Touch { constructor(init) { copy(this, init, { identifier: 0, target: null, clientX: 0, clientY: 0, screenX: 0, screenY: 0, pageX: 0, pageY: 0, radiusX: 0, radiusY: 0, rotationAngle: 0, force: 0 }); } }
   });
@@ -282,19 +309,53 @@
   hidden(Headers.prototype, listed(function (headers) {
     return [...headers.__lib_map].sort(function (a, b) { return a[0] < b[0] ? -1 : 1; });
   }));
+  // The entries a form is submitted with (HTML Standard, "constructing the entry list").
+  var filling = new WeakSet();
+  var fill = function (data, form, submitter) {
+    var add = function (name, value) { data.__lib_list.push([name, value]); };
+    var all = form.id ? form.getRootNode() : form;
+    Array.from(all.querySelectorAll("input,button,select,textarea")).forEach(function (field) {
+      if (field.form !== form || host.request("isDisabled", field) || field.closest("datalist")) return;
+      var tag = field.tagName, kind = tag === "INPUT" || tag === "BUTTON" ? field.type : "", name = field.getAttribute("name") || "";
+      if (/^(submit|image|reset|button)$/.test(kind) && field !== submitter) return;
+      if (/^(checkbox|radio)$/.test(kind) && !field.checked) return;
+      if (kind === "image") {
+        add(name ? name + ".x" : "x", "0");
+        add(name ? name + ".y" : "y", "0");
+      } else if (!name) {
+        return;
+      } else if (tag === "SELECT") {
+        Array.from(field.selectedOptions).forEach(function (option) {
+          if (!option.disabled && !option.closest("optgroup[disabled]")) add(name, option.value);
+        });
+      } else if (/^(checkbox|radio)$/.test(kind)) {
+        add(name, field.hasAttribute("value") ? field.getAttribute("value") : "on");
+      } else if (kind === "file") {
+        var files = Array.from(field.files || []);
+        if (!files.length) files = [new File([], "", { type: "application/octet-stream" })];
+        files.forEach(function (file) { add(name, file); });
+      } else if (kind === "hidden" && name.toLowerCase() === "_charset_") {
+        add(name, "UTF-8");
+      } else {
+        add(name, String(field.value));
+      }
+    });
+  };
   var FormData = class FormData {
     constructor(form, submitter) {
       this.__lib_list = [];
-      if (!form) return;
-      var self = this;
-      Array.from(form.elements).forEach(function (field) {
-        if (!field.name || field.disabled || (field.tagName === "BUTTON" && field !== submitter)) return;
-        if (/^(submit|image|reset|button|file)$/.test(field.type) && field !== submitter) return;
-        if (/^(checkbox|radio)$/.test(field.type) && !field.checked) return;
-        if (field.tagName === "SELECT") {
-          Array.from(field.selectedOptions).forEach(function (option) { self.append(field.name, option.value); });
-        } else self.append(field.name, field.value || (/^(checkbox|radio)$/.test(field.type) ? "on" : ""));
-      });
+      if (form === undefined) return;
+      if (!(form instanceof HTMLFormElement)) throw new TypeError("Failed to construct 'FormData': parameter 1 is not of type 'HTMLFormElement'.");
+      if (submitter !== undefined && submitter !== null) {
+        if (!host.request("isSubmitButton", submitter)) throw new TypeError("Failed to construct 'FormData': the specified element is not a submit button.");
+        if (submitter.form !== form) throw new DOMException("The specified element is not owned by this form element.", "NotFoundError");
+      }
+      if (filling.has(form)) throw new DOMException("The form is constructing its entry list.", "InvalidStateError");
+      filling.add(form);
+      try {
+        fill(this, form, submitter);
+        form.dispatchEvent(new FormDataReady("formdata", { bubbles: true, formData: this }));
+      } finally { filling.delete(form); }
     }
     append(name, value, file) {
       if (value instanceof Blob && !(value instanceof File)) value = new File([value], file || "blob", { type: value.type });
@@ -314,6 +375,20 @@
   };
   hidden(FormData.prototype, listed(function (data) { return data.__lib_list.slice(); }));
 
+  var crlf = function (text) { return text.replace(/\r\n?|\n/g, "\r\n"); };
+  // What a submitted form sends for `data`, encoded as its `enctype` says.
+  host.encodeForm = function (data, enctype) {
+    if (enctype === "multipart/form-data") return bodyOf(data);
+    var pairs = data.__lib_list.map(function (entry) {
+      return [crlf(entry[0]), crlf(entry[1] instanceof Blob ? entry[1].name : entry[1])];
+    });
+    if (enctype === "text/plain") {
+      return { text: pairs.map(function (pair) { return pair[0] + "=" + pair[1] + "\r\n"; }).join(""), type: enctype };
+    }
+    return { text: String(new URLSearchParams(pairs)), type: "application/x-www-form-urlencoded" };
+  };
+  // The entries of `form`; null while a `formdata` listener of it is running.
+  host.entriesOf = function (form, submitter) { return filling.has(form) ? null : new FormData(form, submitter); };
   // The text and the media type a request or response body is sent as.
   var bodyOf = function (body) {
     if (body === undefined || body === null) return { text: null, type: null };
@@ -322,10 +397,12 @@
     if (body instanceof URLSearchParams) return { text: String(body), type: "application/x-www-form-urlencoded;charset=UTF-8" };
     if (body instanceof FormData) {
       var mark = "----LumenFormBoundary" + crypto.randomUUID().replace(/-/g, "").slice(0, 16), parts = [];
-      body.forEach(function (value, name) {
-        var text = "--" + mark + "\r\nContent-Disposition: form-data; name=\"" + name + "\"";
-        if (value instanceof Blob) text += "; filename=\"" + value.name + "\"\r\nContent-Type: " + (value.type || "application/octet-stream");
-        parts.push(text + "\r\n\r\n", partOf(value), "\r\n");
+      var quoted = function (text) { return text.replace(/\n/g, "%0A").replace(/\r/g, "%0D").replace(/"/g, "%22"); };
+      body.__lib_list.forEach(function (entry) {
+        var value = entry[1], file = value instanceof Blob;
+        var text = "--" + mark + "\r\nContent-Disposition: form-data; name=\"" + quoted(crlf(entry[0])) + "\"";
+        if (file) text += "; filename=\"" + quoted(value.name) + "\"\r\nContent-Type: " + (value.type || "application/octet-stream");
+        parts.push(text + "\r\n\r\n", file ? partOf(value) : crlf(value), "\r\n");
       });
       return { text: joined(parts.concat("--" + mark + "--\r\n")), type: "multipart/form-data; boundary=" + mark };
     }
@@ -375,6 +452,15 @@
       });
     }
   };
+  var referrerPolicies = ["", "no-referrer", "no-referrer-when-downgrade", "same-origin", "origin", "strict-origin", "origin-when-cross-origin", "strict-origin-when-cross-origin", "unsafe-url"];
+  var requestOptions = ["method", "headers", "body", "referrer", "referrerPolicy", "mode", "credentials", "cache", "redirect", "integrity", "keepalive", "signal", "priority", "duplex", "window"];
+  // The referrer a page asks for: "" for none, an address of its own origin, or its own.
+  var referrerOf = function (given) {
+    given = String(given);
+    if (given === "") return "";
+    var parsed = new URL(given, document.baseURI);
+    return parsed.href === "about:client" || parsed.origin !== location.origin ? "about:client" : parsed.href;
+  };
   var Request = class Request {
     constructor(input, init) {
       init = init || {};
@@ -386,9 +472,16 @@
       this.headers = new Headers(init.headers || from.headers);
       this.signal = init.signal || from.signal || new AbortController().signal;
       var self = this;
-      Object.entries({ mode: "cors", credentials: "same-origin", cache: "default", redirect: "follow", referrer: "about:client", referrerPolicy: "", integrity: "", keepalive: false, priority: "auto", destination: "", duplex: "half" }).forEach(function (pair) {
+      Object.entries({ mode: "cors", credentials: "same-origin", cache: "default", redirect: "follow", integrity: "", keepalive: false, priority: "auto", destination: "", duplex: "half" }).forEach(function (pair) {
         self[pair[0]] = init[pair[0]] !== undefined ? init[pair[0]] : from[pair[0]] !== undefined ? from[pair[0]] : pair[1];
       });
+      // Any option makes the request the page's own: what `input` said of its referrer is gone.
+      var changed = requestOptions.some(function (name) { return init[name] !== undefined; });
+      this.referrer = init.referrer !== undefined ? referrerOf(init.referrer) : changed || from.__lib_referrer === undefined ? "about:client" : from.__lib_referrer;
+      this.referrerPolicy = init.referrerPolicy !== undefined ? String(init.referrerPolicy) : changed || from.__lib_policy === undefined ? "" : from.__lib_policy;
+      if (!referrerPolicies.includes(this.referrerPolicy)) throw new TypeError("The provided value '" + this.referrerPolicy + "' is not a valid enum value of type ReferrerPolicy.");
+      this.__lib_referrer = this.referrer;
+      this.__lib_policy = this.referrerPolicy;
       var body = init.body !== undefined ? bodyOf(init.body) : { text: from.__lib_body === undefined ? null : from.__lib_body, type: null };
       if (body.text !== null && /^(GET|HEAD)$/.test(this.method)) throw new TypeError("Request with GET/HEAD method cannot have body.");
       this.__lib_body = body.text;
@@ -447,7 +540,7 @@
       }
       var headers = {};
       request.headers.forEach(function (value, name) { headers[name] = value; });
-      var options = { method: request.method, headers: headers, credentials: request.credentials, mode: request.mode, signal: running.signal };
+      var options = { method: request.method, headers: headers, credentials: request.credentials, mode: request.mode, signal: running.signal, referrer: request.__lib_referrer, referrerPolicy: request.__lib_policy };
       if (request.__lib_body !== null) options.body = request.__lib_body;
       var failed = function (error) {
         reject(error instanceof Error ? error : new TypeError("Failed to fetch: " + error));

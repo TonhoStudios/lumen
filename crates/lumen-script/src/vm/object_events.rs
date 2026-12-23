@@ -28,13 +28,42 @@ impl ScriptContext {
     /// of a budget still ends the dispatch.
     pub(super) fn report_listener_result(
         &mut self,
+        doc: &mut Document,
         event_type: &str,
         result: Result<ScriptValue, EvalAbort>,
+        listener: usize,
+        fuel: &mut BudgetCounter,
+        depth: usize,
     ) -> Result<(), EvalAbort> {
-        let value = match result {
-            Ok(_) => return Ok(()),
-            Err(EvalAbort::JsThrow(value)) => value,
-            Err(EvalAbort::Lumen(err)) => match self.caught_error(&err) {
+        if result.is_ok() {
+            return Ok(());
+        }
+        let script = self.function_script(listener);
+        let what = format!("'{event_type}' event listener");
+        self.report_callback_result(doc, &what, result, script, fuel, depth)
+    }
+
+    /// Reports the exception of a callback of `script` the engine called: to the page, and to
+    /// the log and the console when the page does not cancel it.
+    pub(super) fn report_callback_result(
+        &mut self,
+        doc: &mut Document,
+        what: &str,
+        result: Result<ScriptValue, EvalAbort>,
+        script: Option<u32>,
+        fuel: &mut BudgetCounter,
+        depth: usize,
+    ) -> Result<(), EvalAbort> {
+        let Err(abort) = result else {
+            return Ok(());
+        };
+        self.failed_script = None;
+        let Err(abort) = self.report_uncaught(doc, abort, script, fuel, depth) else {
+            return Ok(());
+        };
+        let value = match abort {
+            EvalAbort::JsThrow(value) => value,
+            EvalAbort::Lumen(err) => match self.caught_error(&err) {
                 Some(value) => value,
                 None => return Err(EvalAbort::Lumen(err)),
             },
@@ -44,10 +73,7 @@ impl ScriptContext {
             ErrorTier::Medium,
             Subsystem::Script,
             "SCRIPT_LISTENER_ERROR",
-            format!(
-                "'{event_type}' event listener: {text} {}",
-                self.describe_origin()
-            ),
+            format!("{what}: {text} {}", self.describe_origin()),
         );
         self.push_console_log(format!("Uncaught {text}"))?;
         Ok(())
@@ -215,7 +241,7 @@ impl ScriptContext {
                 depth,
                 None,
             );
-            self.report_listener_result(&kind, result)?;
+            self.report_listener_result(doc, &kind, result, callback, fuel, depth)?;
         }
         let prevented = ev_id
             .and_then(|id| self.script_events.get(id))

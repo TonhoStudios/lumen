@@ -10,15 +10,15 @@ use lumen_display::{DisplayItem, DisplayList};
 use lumen_dom::Document;
 use lumen_error::{LumenError, ScopedThreadLogDir};
 use lumen_font::Font;
-use lumen_layout::{layout_with_images_and_scroll, LayoutImage, ViewportScroll};
+use lumen_layout::{layout_with_images_and_scroll, DecodedPixels, LayoutImage, ViewportScroll};
 use lumen_limits::ResourceLimits;
 
 static DECODES: AtomicUsize = AtomicUsize::new(0);
 
 /// A 400 x 200 gray image.
-fn decode_photo(_: &[u8], _: &ResourceLimits) -> Result<(u32, u32, Vec<u8>), LumenError> {
+fn decode_photo(_: &[u8], _: &ResourceLimits) -> Result<DecodedPixels, LumenError> {
     DECODES.fetch_add(1, Ordering::Relaxed);
-    Ok((400, 200, [128, 128, 128, 255].repeat(400 * 200)))
+    Ok((400, 200, [128, 128, 128, 255].repeat(400 * 200)).into())
 }
 
 fn images(limits: &ResourceLimits) -> HashMap<String, LayoutImage> {

@@ -496,6 +496,7 @@ impl ScriptContext {
             handled: true,
             reported_unhandled: false,
             locked: false,
+            muted: false,
         };
         if let ScriptValue::Object(pairs) = &mut navigator {
             let mut container = vec![
@@ -886,6 +887,8 @@ impl ScriptContext {
             pending_fetches: Vec::new(),
             origin: "local://document".to_owned(),
             location_href: initial_href.clone(),
+            document_referrer: String::new(),
+            module_referrer: ScriptReferrer::default(),
             viewport_width: 800,
             viewport_height: 600,
             history_entries: vec![(initial_href, ScriptValue::Null)],
@@ -914,6 +917,16 @@ impl ScriptContext {
             loop_labels: Vec::new(),
             local_storage: HashMap::new(),
             session_storage: HashMap::new(),
+            page_requests: activation::PageRequests::default(),
+            library: None,
+            window_dispatch: false,
+            reporting_exception: false,
+            failed_script: None,
+            telling_rejections: false,
+            module_failure: None,
+            late_handled: Vec::new(),
+            script_sources: Vec::new(),
+            next_script_source: None,
             console_logs: Vec::new(),
             total_script_bytes: 0,
             heap_bytes_used: 0,

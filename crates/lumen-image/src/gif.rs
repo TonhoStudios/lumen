@@ -3,9 +3,9 @@
 //! Pure-Rust, bounded GIF87a / GIF89a first-frame decoder.
 
 use lumen_error::LumenError;
-use lumen_limits::ResourceLimits;
+use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 
-use crate::{image_error, limit_to_image_error, DecodedImage, ImageFormat};
+use crate::{image_error, limit_to_image_error, DecodeMemory, DecodedImage, ImageFormat};
 
 const MAX_LZW_TABLE: usize = 4096;
 const INTERLACE_PASSES: [(usize, usize); 4] = [(0, 8), (4, 8), (2, 4), (1, 2)];
@@ -14,6 +14,7 @@ const INTERLACE_PASSES: [(usize, usize); 4] = [(0, 8), (4, 8), (2, 4), (1, 2)];
 pub(crate) fn decode_gif(
     bytes: &[u8],
     limits: &ResourceLimits,
+    memory: &mut DecodeMemory,
 ) -> Result<DecodedImage, LumenError> {
     if bytes.len() < 13 || (!bytes.starts_with(b"GIF87a") && !bytes.starts_with(b"GIF89a")) {
         return Err(image_error("IMAGE_INVALID_GIF", "invalid GIF header"));
@@ -131,6 +132,18 @@ pub(crate) fn decode_gif(
                 let pixel_count = (img_w as usize)
                     .checked_mul(img_h as usize)
                     .ok_or_else(|| image_error("IMAGE_INVALID_GIF", "GIF frame size overflow"))?;
+                // A frame may be larger than the screen that clips it; it is bounded like one.
+                check_limit(
+                    LimitKind::ImageBytes,
+                    pixel_count.saturating_mul(4),
+                    limits.max_image_bytes,
+                )
+                .map_err(limit_to_image_error)?;
+                memory.reserve(
+                    rgba_byte_len
+                        .saturating_add(pixel_count)
+                        .saturating_add(compressed.len()),
+                );
                 let indices = lzw_decompress(&compressed, min_code_size, pixel_count)?;
 
                 let mut rgba = vec![0u8; rgba_byte_len];
@@ -402,7 +415,12 @@ fn write_frame_rgba(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DecodeMemory;
     use lumen_error::ScopedThreadLogDir;
+
+    fn decode_gif(bytes: &[u8], limits: &ResourceLimits) -> Result<DecodedImage, LumenError> {
+        super::decode_gif(bytes, limits, &mut DecodeMemory::default())
+    }
 
     #[test]
     fn decodes_1x1_transparent_gif89a() {

@@ -941,6 +941,7 @@ fn validates_origin_string_and_fail_closed_cors_policy() {
             .map(|v| vec![("Access-Control-Allow-Origin".to_string(), v.to_string())])
             .unwrap_or_default(),
         body: b"{}".to_vec(),
+        referrer: None,
     };
 
     // Same-origin passes without ACAO.
@@ -1032,6 +1033,7 @@ fn http_client_request_methods_head_no_body_and_limits() {
             ("X-Trace".to_string(), "trace-99".to_string()),
         ],
         body: Some(b"hello-world".to_vec()),
+        referrer: None,
     };
     let resp = client
         .request(&format!("http://{addr}/api/items"), &opts, None)
@@ -1085,6 +1087,7 @@ fn http_client_request_methods_head_no_body_and_limits() {
                 method: lumen_net::HttpMethod::Get,
                 headers: vec![("X-Test".to_string(), "super_secret\r\nEvil: 1".to_string())],
                 body: None,
+                referrer: None,
             },
             None,
         )
@@ -1099,6 +1102,7 @@ fn http_client_request_methods_head_no_body_and_limits() {
                 method: lumen_net::HttpMethod::Get,
                 headers: vec![("X-Bad\0Name".to_string(), "another_secret".to_string())],
                 body: None,
+                referrer: None,
             },
             None,
         )
@@ -1130,6 +1134,7 @@ fn http_client_request_methods_head_no_body_and_limits() {
                     ("B".to_string(), "2".to_string()),
                 ],
                 body: None,
+                referrer: None,
             },
             None,
         )
@@ -1143,6 +1148,7 @@ fn http_client_request_methods_head_no_body_and_limits() {
                 method: lumen_net::HttpMethod::Get,
                 headers: vec![("X-Long-Header".to_string(), "1234567890".to_string())],
                 body: None,
+                referrer: None,
             },
             None,
         )
@@ -1156,6 +1162,7 @@ fn http_client_request_methods_head_no_body_and_limits() {
                 method: lumen_net::HttpMethod::Post,
                 headers: vec![],
                 body: Some(vec![1, 2, 3, 4, 5]),
+                referrer: None,
             },
             None,
         )
@@ -1211,6 +1218,7 @@ fn cors_preflight_detection_and_validation() {
             ),
         ],
         body: Vec::new(),
+        referrer: None,
     };
     let req_headers = vec![
         ("Content-Type".to_string(), "application/json".to_string()),

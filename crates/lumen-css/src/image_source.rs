@@ -108,6 +108,7 @@ fn is_supported_type(kind: &str) -> bool {
             "image/jpg",
             "image/gif",
             "image/webp",
+            "image/avif",
             "image/svg+xml",
         ]
         .iter()
@@ -309,12 +310,14 @@ mod tests {
 
     #[test]
     fn the_first_source_that_applies_wins() {
-        let picture = "<picture><source srcset='a.avif' type='image/avif'>\
+        let picture = "<picture><source srcset='a.jxl' type='image/jxl'>\
              <source srcset='small.webp' type='image/webp' media='(max-width: 500px)'>\
              <source media='(min-width: 900px)'><source srcset='wide.jpg' media='(min-width: 900px)'>\
              <img src=plain.png><source srcset=late.png></picture>";
         assert_eq!(url(picture, 400), "small.webp");
         assert_eq!(url(picture, 700), "plain.png");
+        let avif = "<picture><source srcset=a.avif type='image/avif'><img src=a.jpg></picture>";
+        assert_eq!(url(avif, 700), "a.avif");
         assert_eq!(url(picture, 1000), "wide.jpg");
         assert_eq!(
             url(

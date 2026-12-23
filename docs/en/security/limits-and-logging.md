@@ -46,6 +46,7 @@ Lumen treats all document inputs, stylesheets, scripts, fonts, images, network r
 | `max_framebuffer_bytes` | `FRAMEBUFFER_BYTES` | 64 MiB (`67,108,864`) | 4 MiB (`4,194,304`) |
 | `max_clip_stack_depth` | `CLIP_STACK_DEPTH` | `64` | `16` |
 | `max_opacity_stack_depth` | `OPACITY_STACK_DEPTH` | `64` | `16` |
+| `max_transform_stack_depth` | `TRANSFORM_STACK_DEPTH` | `64` | `16` |
 | `max_ipc_frame_bytes` | `IPC_FRAME_BYTES` | 16 MiB (`16,777,216`) | 1 MiB (`1,048,576`) |
 | `max_image_width` | `IMAGE_WIDTH` | `4,096` px | `1,024` px |
 | `max_image_height` | `IMAGE_HEIGHT` | `4,096` px | `1,024` px |
@@ -101,6 +102,7 @@ Lumen treats all document inputs, stylesheets, scripts, fonts, images, network r
 
 - `ResourceLimits::validate_framebuffer_dimensions(width, height)` uses checked multiplication (`checked_mul`) before checking `max_framebuffer_bytes` so crafted dimensions cannot wrap `usize`.
 - `ResourceLimits::validate_image_dimensions(width, height)` rejects zero-sized dimensions (`ImageWidth` / `ImageHeight`), checks `max_image_width` and `max_image_height`, and validates `width * height * 4` via `checked_mul` against `max_image_bytes` before allocating RGBA image pixel buffers.
+- Image decoders reserve their peak memory from a shared budget of 64 MiB (`MAX_CONCURRENT_DECODE_BYTES`, through `lumen_limits::MemoryGate`) after reading the header and before allocating, and wait in order of arrival when it is full. An image larger than the budget is decoded alone.
 - `BudgetCounter` tracks incremental usage (such as `LayoutSteps`, `GridTracks`, `AccessibilityNodes`, `ScriptSteps`, HTTP response headers/bodies, and document subresources) with `saturating_add`, returning a `LimitViolation` without overflowing or mutating state past the cap.
 - `max_grid_tracks` bounds CSS Grid track definitions per axis (`grid-template-columns` / `grid-template-rows`), `max_accessibility_nodes` caps semantic nodes exported by `build_accessibility_tree`, and `max_form_text_bytes` caps UTF-8 text buffers in interactive form controls and `HostToContent::TextInput` edits.
 - `max_worker_restarts` limits automatic respawns of crashed sandboxed workers in `SandboxSupervisor`, `worker_timeout_ms` bounds worker startup and IPC frame waits, and `max_sandbox_memory_bytes` caps sandboxed content-worker budgets alongside `set_sandbox_log_sink_enabled(false)`.

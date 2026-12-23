@@ -5,9 +5,9 @@ use std::fs;
 
 use lumen_css::{
     AlignItems, AutoEdges, BoxShadowSpec, BoxSizing, ColorRgba, ComputedStyle, CornerRadii,
-    CssTransform2D, Dimension, Display, Edges, FlexDirection, FlexWrap, GradientStop,
-    GridTrackSize, JustifyContent, ObjectFit, Overflow, Position, PseudoElement, RadialGradient,
-    TextAlign, TextShadowSpec, TextTransform, WhiteSpace,
+    CssTransform, Dimension, Display, Edges, FlexDirection, FlexWrap, GradientStop, GridTrackSize,
+    JustifyContent, ObjectFit, Overflow, Position, PseudoElement, RadialGradient, TextAlign,
+    TextShadowSpec, TextTransform, WhiteSpace,
 };
 use lumen_display::{BorderRadii, Color, DisplayItem, Rect};
 use lumen_dom::{Document, NodeId};
@@ -4172,13 +4172,7 @@ fn css_transform_2d_updates_box_geometry_and_shifts_child_subtrees() {
             padding: Edges::all(5.0),
             border_width: Edges::all(5.0),
             background_color: ColorRgba::rgb(10, 20, 30),
-            transform: lumen_css::CssTransform2D {
-                translate_x: 20.0,
-                translate_y: 10.0,
-                scale_x: 2.0,
-                scale_y: 1.5,
-                ..lumen_css::CssTransform2D::IDENTITY
-            },
+            transform: moved_and_scaled((20.0, 10.0), (2.0, 1.5)),
             ..block_style()
         },
     );
@@ -4208,49 +4202,51 @@ fn css_transform_2d_updates_box_geometry_and_shifts_child_subtrees() {
     let (tree, dl) = layout_and_build_display_list(&b.doc, &b.styles, &font, 400, 400, &limits)
         .expect("transform layout succeeds");
 
-    let parent_geom = tree.find_by_node(transformed).unwrap().geometry;
-    // Original border_rect: (0, 0, 120, 70), padding_rect: (5, 5, 110, 60), content_rect: (10, 10, 100, 50)
-    // Scaled (2, 1.5) around (0, 0) + translated (20, 10):
-    assert!(approx_eq(parent_geom.border_rect.x, 20.0));
-    assert!(approx_eq(parent_geom.border_rect.y, 10.0));
-    assert!(approx_eq(parent_geom.border_rect.width, 240.0));
-    assert!(approx_eq(parent_geom.border_rect.height, 105.0));
+    // The boxes stay where they are laid out...
+    let border_of = |node| tree.find_by_node(node).unwrap().geometry.border_rect;
+    assert_eq!(border_of(transformed), Rect::new(0.0, 0.0, 120.0, 70.0));
+    assert_eq!(border_of(child), Rect::new(10.0, 10.0, 20.0, 10.0));
+    // ...and the transformed box is the containing block of the fixed one in it.
+    assert_eq!(border_of(fixed_child), Rect::new(10.0, 10.0, 10.0, 10.0));
 
-    assert!(approx_eq(parent_geom.padding_rect.x, 30.0));
-    assert!(approx_eq(parent_geom.padding_rect.y, 17.5));
-    assert!(approx_eq(parent_geom.padding_rect.width, 220.0));
-    assert!(approx_eq(parent_geom.padding_rect.height, 90.0));
+    // Scaled (2, 1.5) around the middle (60, 35) and moved (20, 10).
+    let bounds: HashMap<_, _> = tree.transformed_bounds().into_iter().collect();
+    assert_eq!(bounds[&transformed], Rect::new(-40.0, -7.5, 240.0, 105.0));
+    assert_eq!(bounds[&child], Rect::new(-20.0, 7.5, 40.0, 15.0));
+    assert!(!bounds.contains_key(&root));
 
-    assert!(approx_eq(parent_geom.content_rect.x, 40.0));
-    assert!(approx_eq(parent_geom.content_rect.y, 25.0));
-    assert!(approx_eq(parent_geom.content_rect.width, 200.0));
-    assert!(approx_eq(parent_geom.content_rect.height, 75.0));
-
-    // Normal child subtree shifted by (+20, +10) from original (10, 10) -> (30, 20)
-    let child_border = tree.find_by_node(child).unwrap().geometry.border_rect;
-    assert!(approx_eq(child_border.x, 30.0));
-    assert!(approx_eq(child_border.y, 20.0));
-
-    // Fixed child stays viewport-pinned at (5, 5)
-    let fixed_border = tree.find_by_node(fixed_child).unwrap().geometry.border_rect;
-    assert!(approx_eq(fixed_border.x, 5.0));
-    assert!(approx_eq(fixed_border.y, 5.0));
-
-    // Hit-test & DisplayList match transformed geometry
+    // Hit-test, page size and display list match what shows.
     let hit = tree
-        .hit_test(&b.doc, 250.0, 110.0)
+        .hit_test(&b.doc, 190.0, 90.0)
         .expect("hits transformed parent box");
     assert_eq!(hit.node_id, transformed);
-    assert!(tree.content_width >= 260.0 && tree.content_height >= 115.0);
-    assert!(dl.items.iter().any(|it| matches!(
-        it,
-        DisplayItem::FillRect { rect, color, .. }
-            if *color == Color::rgba(10, 20, 30, 255)
-                && approx_eq(rect.x, 20.0)
-                && approx_eq(rect.y, 10.0)
-                && approx_eq(rect.width, 240.0)
-                && approx_eq(rect.height, 105.0)
-    )));
+    assert!(tree
+        .hit_test(&b.doc, 205.0, 90.0)
+        .is_none_or(|hit| hit.node_id != transformed));
+    assert_eq!(tree.content_height, 97.5);
+    let push = dl
+        .items
+        .iter()
+        .find_map(|item| match item {
+            DisplayItem::PushTransform { matrix } => Some(*matrix),
+            _ => None,
+        })
+        .expect("a transform is drawn");
+    assert_eq!(push.map_rect(border_of(transformed)), bounds[&transformed]);
+    assert_eq!(dl.items.last(), Some(&DisplayItem::PopTransform));
+}
+
+/// `translate(..) scale(..)`.
+fn moved_and_scaled((x, y): (f32, f32), (sx, sy): (f32, f32)) -> CssTransform {
+    use lumen_css::{LengthPercentage, TransformFunction};
+    let mut list = vec![TransformFunction::Translate(
+        LengthPercentage::px(x),
+        LengthPercentage::px(y),
+    )];
+    if (sx, sy) != (1.0, 1.0) {
+        list.push(TransformFunction::Scale(sx, sy));
+    }
+    CssTransform::new(list)
 }
 
 #[test]
@@ -4298,13 +4294,7 @@ fn box_shadow_sharp_offset_spread_radii_and_paint_order() {
                 bottom_right: 8.0,
                 bottom_left: 0.0,
             },
-            transform: CssTransform2D {
-                translate_x: 10.0,
-                translate_y: 5.0,
-                scale_x: 1.0,
-                scale_y: 1.0,
-                ..CssTransform2D::IDENTITY
-            },
+            transform: moved_and_scaled((10.0, 5.0), (1.0, 1.0)),
             box_shadow: Some(BoxShadowSpec {
                 offset_x: 6.0,
                 offset_y: -4.0,
@@ -4622,13 +4612,7 @@ fn text_shadow_sharp_and_blurred_clusters() {
             "p",
             ComputedStyle {
                 color: ColorRgba::rgb(255, 255, 255),
-                transform: CssTransform2D {
-                    translate_x: 15.0,
-                    translate_y: 20.0,
-                    scale_x: 1.0,
-                    scale_y: 1.0,
-                    ..CssTransform2D::IDENTITY
-                },
+                transform: moved_and_scaled((15.0, 20.0), (1.0, 1.0)),
                 text_shadow: Some(TextShadowSpec {
                     offset_x: 3.0,
                     offset_y: 4.0,
@@ -5713,11 +5697,10 @@ fn percentage_translate_shifts_box_by_own_dimensions() {
             display: Display::Block,
             width: Dimension::Px(120.0),
             height: Dimension::Px(60.0),
-            transform: CssTransform2D {
-                translate_x_pct: 1.0,
-                translate_y_pct: -0.5,
-                ..CssTransform2D::IDENTITY
-            },
+            transform: CssTransform::new(vec![lumen_css::TransformFunction::Translate(
+                lumen_css::LengthPercentage::fraction(1.0),
+                lumen_css::LengthPercentage::fraction(-0.5),
+            )]),
             ..block_style()
         },
     );
@@ -5988,10 +5971,7 @@ fn isolation_sticky_opacity_and_transform_trap_high_z_children() {
             "transform",
             ComputedStyle {
                 position: Position::Relative,
-                transform: lumen_css::CssTransform2D {
-                    translate_x: 1.0,
-                    ..lumen_css::CssTransform2D::IDENTITY
-                },
+                transform: moved_and_scaled((1.0, 0.0), (1.0, 1.0)),
                 width: Dimension::Px(100.0),
                 height: Dimension::Px(100.0),
                 ..block_style()

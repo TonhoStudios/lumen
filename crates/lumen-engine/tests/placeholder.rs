@@ -18,7 +18,9 @@ fn ink(css: &str, field: &str) -> Vec<[u8; 3]> {
     let frame = render_html_to_png(&html, &options).unwrap().framebuffer;
     frame
         .pixels
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|pixel| [pixel[0], pixel[1], pixel[2]])
         .filter(|pixel| *pixel != [255; 3])
         .collect()

@@ -1,5 +1,19 @@
 # Dependencies & Third-Party Attribution
 
+## AVIF images: AV1 still-picture decoder
+
+AVIF stores its pixels as AV1 frames. `lumen-image` reads the AVIF container and converts the colors with its own code; the new boundary crate `crates/lumen-av1` decodes the AV1 frames through `heifer-av1-dec`. `lumen-av1` is the only crate that depends on it, only `lumen-image` depends on `lumen-av1`, and CI enforces both rules.
+
+| Crate | Version | Authors / Maintainers | SPDX License | Repository | Role |
+| :--- | :---: | :--- | :--- | :--- | :--- |
+| `heifer-av1-dec` | `=1.9.0` | HarpeLm and the heifer contributors | `MIT OR Apache-2.0` | `https://github.com/HarpeLm/Heifer` | AV1 decoder in safe Rust, used for the pictures of AVIF images |
+
+The crate forbids `unsafe` code, has no dependencies and no build script, and needs no system tool. The version is pinned exactly because the project is young: an update is a deliberate change that repeats the checks in [`UNSAFE_AUDIT.md`](UNSAFE_AUDIT.md).
+
+Notice:
+
+- **heifer-av1-dec (`1.9.0`) — `MIT OR Apache-2.0`:** `Copyright (c) 2026 heifer contributors`. The package builder copies both license files of the crate into `THIRD_PARTY_LICENSES`.
+
 ## Runtime 0.16.2: process allocator
 
 The executables `LumenRuntime`, `LumenContent` and `lumen-cli` allocate memory through [mimalloc](https://github.com/microsoft/mimalloc). The script interpreter allocates and frees many small, short-lived blocks, which mimalloc serves faster than the platform heaps. The new boundary crate `crates/lumen-alloc` is the only crate that depends on it, and only those three executables depend on `lumen-alloc`. Every library crate, including everything an embedder links, keeps its previous dependency set and the embedder's own allocator. CI enforces both rules.

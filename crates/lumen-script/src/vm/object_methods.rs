@@ -685,9 +685,8 @@ impl ScriptContext {
                 return Ok((value, None));
             }
             if method == "dispatchEvent" && dispatches_at_document_root(&pairs) {
-                let root = doc.root();
                 let res =
-                    self.dispatch_script_event(doc, root, &args, fuel, call_depth, event_state)?;
+                    self.dispatch_at_root(doc, &pairs, &args, fuel, call_depth, event_state)?;
                 return Ok((res, None));
             }
             if host_object_tag(&pairs) == Some("json") {

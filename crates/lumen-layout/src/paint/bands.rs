@@ -42,6 +42,24 @@ pub(super) fn visible(
     .filter(|(start, end)| start < end)
 }
 
+/// The rows `top..bottom` that a viewport like that of [`visible`] shows, cut only where
+/// images may not be taller. A turned image has soft edges, which would show between bands.
+pub(super) fn uncut(
+    (top, bottom): (f32, f32),
+    scroll: f32,
+    viewport: f32,
+    max_rows: u32,
+) -> impl Iterator<Item = (f32, f32)> {
+    let end = bottom.min(scroll + viewport);
+    let rows = max_rows.max(1) as f32;
+    let mut start = top.max(scroll);
+    std::iter::from_fn(move || {
+        // Past what an `f32` can tell apart the pieces no longer advance.
+        let next = (start + rows).min(end);
+        (next > start).then(|| (std::mem::replace(&mut start, next), next))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,6 +97,15 @@ mod tests {
         let pieces: Vec<_> = visible((0.0, 150.0), 0.0, 600.0, 100).collect();
         assert_eq!(pieces, [(0.0, 100.0), (100.0, 150.0)]);
         assert!(visible((0.0, 150.0), 0.0, 600.0, 0).count() <= 600);
+    }
+
+    #[test]
+    fn uncut_rows_are_one_piece_unless_images_may_not_be_that_tall() {
+        let uncut = |rows, max| super::uncut(rows, 100.0, 1000.0, max).collect::<Vec<_>>();
+        assert_eq!(uncut((0.0, 5000.0), 4096), [(100.0, 1100.0)]);
+        assert_eq!(uncut((150.0, 400.0), 200), [(150.0, 350.0), (350.0, 400.0)]);
+        assert!(uncut((2000.0, 5000.0), 4096).is_empty());
+        assert!(uncut((f32::NAN, f32::NAN), 4096).len() <= 1);
     }
 
     #[test]

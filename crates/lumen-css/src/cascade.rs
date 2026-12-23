@@ -28,30 +28,32 @@ use lumen_limits::{check_limit, LimitKind, LimitViolation, ResourceLimits};
 
 use crate::ancestor_filter::{AncestorFilter, AncestorFilters};
 use crate::container::{query_holds, ContainerNames, ContainerSpec, ContainerType};
-use crate::custom_properties::{CustomMemo, CustomProperties, Overlay, VarLookup};
+use crate::custom_properties::{CustomMemo, CustomProperties, Overlay, Registered, VarLookup};
 use crate::hints::presentational_hints;
 use crate::layers::LayerRanks;
 use crate::parser::{
     check_css_math_depth, find_matching_paren, parse_animation_direction_list,
     parse_animation_duration_list, parse_animation_iteration_count_list, parse_animation_name_list,
     parse_animation_shorthand, parse_box_shadow, parse_color, parse_f32_finite,
-    parse_inline_declarations, parse_length, parse_linear_gradient, parse_object_fit,
-    parse_radial_gradient_with_color, parse_text_shadow, parse_transform,
-    parse_transition_duration_list, parse_transition_property_list, parse_transition_shorthand,
-    record_unknown_property, split_top_level_whitespace, ColorContext, ColorValue, CssLength,
-    ParsedBoxShadow, ParsedTextShadow, TransformOp,
+    parse_individual_transform, parse_inline_declarations, parse_length, parse_linear_gradient,
+    parse_object_fit, parse_radial_gradient_with_color, parse_text_shadow, parse_transform,
+    parse_transform_origin, parse_transition_duration_list, parse_transition_property_list,
+    parse_transition_shorthand, record_unknown_property, split_top_level_whitespace, ColorContext,
+    ColorValue, CssLength, ParsedBoxShadow, ParsedTextShadow, TransformOp,
 };
 use crate::rule_index::RuleIndex;
 use crate::selectors::{DomView, InteractionState, PseudoElement, Selector, SelectorTarget};
 use crate::svg_properties::{svg_property, SvgProperties};
+use crate::transform::{
+    CssTransform, IndividualTransform, LengthPercentage, TransformFunction, TransformOrigin,
+};
 use crate::types::{
     AlignItems, AnimationDirection, AnimationIterationCount, AspectRatio, AutoEdges, BoxShadowSpec,
     BoxSizing, Clear, ColorRgba, ColorScheme, ComputedStyle, CornerRadii, CssAnimationSpec,
-    CssTransform2D, CssTransitionSpec, Declaration, Dimension, Display, Edges, FlexDirection,
-    FlexWrap, Float, GridAreas, GridAutoFlow, GridLine, JustifyContent, KeyframeStop,
-    KeyframesRule, ObjectFit, Overflow, OverflowWrap, Position, Spacing, Specificity, Stylesheet,
-    TextAlign, TextIndent, TextShadowSpec, TextTransform, VerticalAlign, Visibility, WhiteSpace,
-    WordBreak,
+    CssTransitionSpec, Declaration, Dimension, Display, Edges, FlexDirection, FlexWrap, Float,
+    GridAreas, GridAutoFlow, GridLine, JustifyContent, KeyframeStop, KeyframesRule, ObjectFit,
+    Overflow, OverflowWrap, Position, Spacing, Specificity, Stylesheet, TextAlign, TextIndent,
+    TextShadowSpec, TextTransform, VerticalAlign, Visibility, WhiteSpace, WordBreak,
 };
 use crate::ua::default_ua_stylesheet;
 
@@ -280,6 +282,13 @@ enum TransformValue {
     Ops(Vec<TransformOp>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum TransformOriginValue {
+    Inherit,
+    Initial,
+    At(CssLength, CssLength),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum TransitionPropertyValue {
     Inherit,
@@ -376,6 +385,9 @@ struct CascadeWinners {
     background_tile: tiles::Winners,
     mask_tile: tiles::Winners,
     transform: Option<(Priority, TransformValue)>,
+    /// `translate`, `rotate` and `scale`.
+    individual_transforms: [Option<(Priority, TransformValue)>; 3],
+    transform_origin: Option<(Priority, TransformOriginValue)>,
     transition_property: Option<(Priority, TransitionPropertyValue)>,
     transition_duration: Option<(Priority, TransitionDurationValue)>,
     box_shadow: Option<(Priority, BoxShadowValue)>,
@@ -409,6 +421,8 @@ impl CascadeWinners {
             background_tile: Default::default(),
             mask_tile: Default::default(),
             transform: None,
+            individual_transforms: Default::default(),
+            transform_origin: None,
             transition_property: None,
             transition_duration: None,
             box_shadow: None,
@@ -522,6 +536,7 @@ pub struct PreparedSheets {
     /// One index for each sheet.
     indexes: Vec<RuleIndex>,
     sheets_have_custom_props: bool,
+    registered: Registered,
     /// The number of rules and the tree of each sheet, which the sheets given with it are
     /// checked against.
     shape: Vec<(usize, Option<usize>)>,
@@ -540,6 +555,7 @@ impl PreparedSheets {
                     .iter()
                     .any(|r| r.declarations.iter().any(|d| d.property.starts_with("--")))
             }),
+            registered: registered_in(stylesheets),
             shape: Self::shape_of(stylesheets),
             pseudo: OnceLock::new(),
         }
@@ -550,6 +566,7 @@ impl PreparedSheets {
     fn pseudo_sheets(&self, stylesheets: &[Stylesheet]) -> Option<PseudoSheetsRef<'_>> {
         self.fits(stylesheets).then(|| PseudoSheetsRef {
             layers: &self.layers,
+            registered: &self.registered,
             indexes: self.pseudo.get_or_init(|| PseudoIndexes::new(stylesheets)),
         })
     }
@@ -571,6 +588,15 @@ impl PreparedSheets {
                 .all(|(&(rules, scope), sheet)| rules == sheet.rules.len() && scope == sheet.scope)
     }
 }
+
+/// What the document sheets among `stylesheets` register; shadow trees cannot.
+fn registered_in(stylesheets: &[Stylesheet]) -> Registered {
+    let document = stylesheets.iter().filter(|sheet| sheet.scope.is_none());
+    Registered::new(document.flat_map(|sheet| &sheet.registered), MAX_REGISTERED)
+}
+
+/// How many custom properties a page may register.
+const MAX_REGISTERED: usize = 1_024;
 
 #[allow(dead_code)]
 pub(crate) fn compute_styles_view<D: DomView>(
@@ -681,6 +707,7 @@ impl ElementCascade {
                 pe,
                 stylesheets,
                 &self.prepared.layers,
+                &self.prepared.registered,
                 state,
                 self.root_font_size,
                 true,
@@ -737,12 +764,14 @@ impl ElementCascade {
         // own, so a page with thousands of them does not copy the whole set onto every element.
         let inherited_custom = parent_style.custom_properties.clone();
         let custom_properties = if self.prepared.sheets_have_custom_props
+            || !self.prepared.registered.is_empty()
             || !inherited_custom.is_empty()
             || inline_decls.iter().any(|d| d.property.starts_with("--"))
         {
             resolve_node_custom_properties(
                 inherited_custom,
                 &mut self.custom_memo,
+                &self.prepared.registered,
                 &matched_decls,
                 limits,
                 &mut self.custom_prop_limit_logged,
@@ -997,6 +1026,7 @@ impl PseudoIndexes {
 /// The layers and pseudo-element indexes of sheets that were not prepared.
 struct PseudoSheets {
     layers: LayerRanks,
+    registered: Registered,
     indexes: PseudoIndexes,
 }
 
@@ -1004,6 +1034,7 @@ impl PseudoSheets {
     fn new(stylesheets: &[Stylesheet]) -> Self {
         Self {
             layers: LayerRanks::new(stylesheets),
+            registered: registered_in(stylesheets),
             indexes: PseudoIndexes::new(stylesheets),
         }
     }
@@ -1011,6 +1042,7 @@ impl PseudoSheets {
     fn borrow(&self) -> PseudoSheetsRef<'_> {
         PseudoSheetsRef {
             layers: &self.layers,
+            registered: &self.registered,
             indexes: &self.indexes,
         }
     }
@@ -1020,6 +1052,7 @@ impl PseudoSheets {
 #[derive(Clone, Copy)]
 struct PseudoSheetsRef<'a> {
     layers: &'a LayerRanks,
+    registered: &'a Registered,
     indexes: &'a PseudoIndexes,
 }
 
@@ -1041,7 +1074,11 @@ fn pseudo_styles_of(
     ) {
         return Err(limit_error(v));
     }
-    let PseudoSheetsRef { layers, indexes } = *prepared;
+    let PseudoSheetsRef {
+        layers,
+        registered,
+        indexes,
+    } = *prepared;
     let PseudoIndexes {
         has_pseudo_rules,
         indexes,
@@ -1127,6 +1164,7 @@ fn pseudo_styles_of(
                 pe,
                 stylesheets,
                 layers,
+                registered,
                 state,
                 root_font_size,
                 false,
@@ -1148,6 +1186,7 @@ fn pseudo_styles_of(
                 pe,
                 stylesheets,
                 layers,
+                registered,
                 state,
                 root_font_size,
                 false,
@@ -1222,6 +1261,7 @@ impl PseudoCascadeRun {
         pe: PseudoElement,
         stylesheets: &[Stylesheet],
         layers: &LayerRanks,
+        registered: &Registered,
         state: &InteractionState,
         root_font_size: f32,
         unmatched: bool,
@@ -1324,6 +1364,7 @@ impl PseudoCascadeRun {
         let custom_properties = resolve_node_custom_properties(
             parent_style.custom_properties.clone(),
             &mut self.custom_memo,
+            registered,
             &matched_decls,
             limits,
             &mut self.custom_prop_limit_logged,
@@ -1669,7 +1710,8 @@ pub fn apply_keyframes_at_progress(
     let mut height_kf: Vec<(f32, Dimension)> = Vec::new();
     let mut bg_kf: Vec<(f32, ColorRgba)> = Vec::new();
     let mut color_kf: Vec<(f32, ColorRgba)> = Vec::new();
-    let mut transform_kf: Vec<(f32, CssTransform2D)> = Vec::new();
+    let mut transform_kf: Vec<(f32, CssTransform)> = Vec::new();
+    let mut individual_kf: [Vec<(f32, CssTransform)>; 3] = Default::default();
     let mut box_shadow_kf: Vec<(f32, Option<BoxShadowSpec>)> = Vec::new();
     let mut text_shadow_kf: Vec<(f32, Option<TextShadowSpec>)> = Vec::new();
 
@@ -1686,7 +1728,7 @@ pub fn apply_keyframes_at_progress(
         let mut stop_height: Option<Dimension> = None;
         let mut stop_bg: Option<ColorValue> = None;
         let mut stop_color: Option<ColorRgba> = None;
-        let mut stop_transform: Option<CssTransform2D> = None;
+        let mut stop_transform: Option<CssTransform> = None;
         let mut stop_box_shadow: Option<Option<ParsedBoxShadow>> = None;
         let mut stop_text_shadow: Option<Option<ParsedTextShadow>> = None;
 
@@ -1757,12 +1799,32 @@ pub fn apply_keyframes_at_progress(
                     }
                     "transform" => {
                         if lower_val == "inherit" {
-                            stop_transform = Some(base_style.transform);
+                            stop_transform = Some(base_style.transform.clone());
                         } else if lower_val == "initial" || lower_val == "unset" {
-                            stop_transform = Some(CssTransform2D::IDENTITY);
+                            stop_transform = Some(CssTransform::NONE);
                         } else if let Some(ops) = parse_transform(val) {
-                            stop_transform =
-                                Some(eval_transform_ops(&ops, self_fs, root_font_size));
+                            stop_transform = Some(compute_transform(&ops, self_fs, root_font_size));
+                        }
+                    }
+                    "translate" | "rotate" | "scale" => {
+                        let Some(property) = IndividualTransform::from_property(&lower_prop) else {
+                            continue;
+                        };
+                        let value = match lower_val.as_str() {
+                            "inherit" => {
+                                Some(base_style.individual_transforms.get(property).clone())
+                            }
+                            "initial" | "unset" => Some(CssTransform::NONE),
+                            _ => parse_individual_transform(property, val)
+                                .map(|ops| compute_transform(&ops, self_fs, root_font_size)),
+                        };
+                        if let Some(value) = value {
+                            let track = &mut individual_kf[property as usize];
+                            // A later declaration of the same stop replaces an earlier one.
+                            if track.last().is_some_and(|(at, _)| *at == offset) {
+                                track.pop();
+                            }
+                            track.push((offset, value));
                         }
                     }
                     "box-shadow" => {
@@ -1887,9 +1949,17 @@ pub fn apply_keyframes_at_progress(
         interpolate_track(&bg_kf, &base_style.background_color, t, |&a, &b, f| {
             lerp_color(a, b, f)
         });
-    out.transform = interpolate_track(&transform_kf, &base_style.transform, t, |&a, &b, f| {
-        lerp_transform(a, b, f)
+    out.transform = interpolate_track(&transform_kf, &base_style.transform, t, |a, b, f| {
+        a.interpolate(b, f)
     });
+    for property in IndividualTransform::ALL {
+        let track = &individual_kf[property as usize];
+        if !track.is_empty() {
+            let base = base_style.individual_transforms.get(property);
+            let value = interpolate_track(track, base, t, |a, b, f| a.interpolate(b, f));
+            out.individual_transforms.set(property, value);
+        }
+    }
     out.box_shadow = interpolate_track(&box_shadow_kf, &base_style.box_shadow, t, |&a, &b, f| {
         lerp_box_shadow(a, b, f, max_blur)
     });
@@ -1995,17 +2065,6 @@ fn lerp_dimension(a: Dimension, b: Dimension, t: f32) -> Dimension {
                 b
             }
         }
-    }
-}
-
-fn lerp_transform(a: CssTransform2D, b: CssTransform2D, t: f32) -> CssTransform2D {
-    CssTransform2D {
-        translate_x: lerp_f32(a.translate_x, b.translate_x, t),
-        translate_y: lerp_f32(a.translate_y, b.translate_y, t),
-        translate_x_pct: lerp_f32(a.translate_x_pct, b.translate_x_pct, t),
-        translate_y_pct: lerp_f32(a.translate_y_pct, b.translate_y_pct, t),
-        scale_x: lerp_f32(a.scale_x, b.scale_x, t),
-        scale_y: lerp_f32(a.scale_y, b.scale_y, t),
     }
 }
 
@@ -2304,15 +2363,18 @@ fn collect_stylesheet_declarations<'a, D: DomView>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_node_custom_properties(
-    inherited: CustomProperties,
+    parent: CustomProperties,
     memo: &mut CustomMemo,
+    registered: &Registered,
     matched_decls: &[(Priority, &Declaration)],
     limits: &ResourceLimits,
     custom_prop_limit_logged: &mut bool,
     var_cycle_logged: &mut bool,
     var_depth_logged: &mut bool,
 ) -> CustomProperties {
+    let inherited = memo.start(parent.clone(), registered);
     let custom: Vec<(Priority, &Declaration)> = matched_decls
         .iter()
         .copied()
@@ -2362,13 +2424,19 @@ fn resolve_node_custom_properties(
     // `var()`, as inherited ones were resolved where they were declared.
     let mut own: HashMap<String, Option<String>> = HashMap::new();
     let mut declared = Vec::with_capacity(winners.len());
-    let mut visible = inherited.len();
+    // What the page only registers does not count as declared.
+    let mut visible = inherited.len().saturating_sub(registered.len());
     for (name, (_prio, val)) in winners {
         let trimmed = val.trim();
-        if trimmed.eq_ignore_ascii_case("initial") {
+        let keyword = |keyword| trimmed.eq_ignore_ascii_case(keyword);
+        if keyword("inherit") && inherited.get(name) != parent.get(name) {
+            // One that does not inherit takes the value of the parent when asked to.
+            own.insert(name.to_owned(), parent.get(name).map(str::to_owned));
+        } else if keyword("initial") {
             if inherited.contains(name) {
-                visible -= 1;
-                own.insert(name.to_owned(), None);
+                visible = visible.saturating_sub(1);
+                let initial = registered.initial(name).map(str::to_owned);
+                own.insert(name.to_owned(), initial);
             }
         } else if trimmed.eq_ignore_ascii_case("inherit") || trimmed.eq_ignore_ascii_case("unset") {
             // Custom properties inherit: the parent's value stays.
@@ -3224,10 +3292,29 @@ fn resolve_element_style(
 
     style.transform = resolve_transform_slot(
         cascade_winners.transform.as_ref(),
-        parent.transform,
+        &parent.transform,
         self_fs,
         root_font_size,
     );
+    for property in IndividualTransform::ALL {
+        let slot = cascade_winners.individual_transforms[property as usize].as_ref();
+        if slot.is_some() {
+            let value = resolve_transform_slot(
+                slot,
+                parent.individual_transforms.get(property),
+                self_fs,
+                root_font_size,
+            );
+            style.individual_transforms.set(property, value);
+        }
+    }
+    style.transform_origin = match cascade_winners.transform_origin {
+        Some((_, TransformOriginValue::Inherit)) => parent.transform_origin.clone(),
+        Some((_, TransformOriginValue::Initial)) | None => None,
+        Some((_, TransformOriginValue::At(x, y))) => {
+            compute_transform_origin(x, y, self_fs, root_font_size)
+        }
+    };
     style.transitions = resolve_transitions_slot(
         cascade_winners.transition_property.as_ref(),
         cascade_winners.transition_duration.as_ref(),
@@ -3292,49 +3379,56 @@ fn resolve_element_style(
     (style, lh_spec)
 }
 
-fn eval_transform_ops(ops: &[TransformOp], self_fs: f32, root_fs: f32) -> CssTransform2D {
-    let mut out = CssTransform2D::IDENTITY;
-    for &op in ops {
-        match op {
-            TransformOp::Translate(lx, ly) => {
-                let Some((px, percent)) = lx.resolve_parts(self_fs, root_fs) else {
-                    return CssTransform2D::IDENTITY;
-                };
-                out.translate_x += px;
-                out.translate_x_pct += percent / 100.0;
-                let Some((px, percent)) = ly.resolve_parts(self_fs, root_fs) else {
-                    return CssTransform2D::IDENTITY;
-                };
-                out.translate_y += px;
-                out.translate_y_pct += percent / 100.0;
-            }
-            TransformOp::Scale(sx, sy) => {
-                out.scale_x *= sx;
-                out.scale_y *= sy;
-            }
-        }
-    }
-    if out.translate_x.is_finite()
-        && out.translate_y.is_finite()
-        && out.scale_x.is_finite()
-        && out.scale_y.is_finite()
-    {
-        out
-    } else {
-        CssTransform2D::IDENTITY
-    }
+/// A length of a transform with its `em` and `rem` resolved.
+fn transform_length(length: CssLength, self_fs: f32, root_fs: f32) -> Option<LengthPercentage> {
+    let (px, percent) = length.resolve_parts(self_fs, root_fs)?;
+    let fraction = percent / 100.0;
+    (px.is_finite() && fraction.is_finite()).then_some(LengthPercentage { px, fraction })
+}
+
+/// The computed transform of a list; `none` when one of its lengths is out of range.
+fn compute_transform(ops: &[TransformOp], self_fs: f32, root_fs: f32) -> CssTransform {
+    let functions: Option<Vec<TransformFunction>> = ops
+        .iter()
+        .map(|op| {
+            Some(match *op {
+                TransformOp::Translate(x, y) => TransformFunction::Translate(
+                    transform_length(x, self_fs, root_fs)?,
+                    transform_length(y, self_fs, root_fs)?,
+                ),
+                TransformOp::Scale(x, y) => TransformFunction::Scale(x, y),
+                TransformOp::Rotate(degrees) => TransformFunction::Rotate(degrees),
+                TransformOp::Skew(x, y) => TransformFunction::Skew(x, y),
+                TransformOp::Matrix(numbers) => TransformFunction::Matrix(numbers),
+            })
+        })
+        .collect();
+    functions.map_or(CssTransform::NONE, CssTransform::new)
+}
+
+/// The computed `transform-origin`.
+fn compute_transform_origin(
+    x: CssLength,
+    y: CssLength,
+    self_fs: f32,
+    root_fs: f32,
+) -> Option<Arc<TransformOrigin>> {
+    Some(Arc::new(TransformOrigin {
+        x: transform_length(x, self_fs, root_fs)?,
+        y: transform_length(y, self_fs, root_fs)?,
+    }))
 }
 
 fn resolve_transform_slot(
     slot: Option<&(Priority, TransformValue)>,
-    parent_transform: CssTransform2D,
+    parent_transform: &CssTransform,
     self_fs: f32,
     root_fs: f32,
-) -> CssTransform2D {
+) -> CssTransform {
     match slot {
-        Some((_, TransformValue::Inherit)) => parent_transform,
-        Some((_, TransformValue::Initial)) | None => CssTransform2D::IDENTITY,
-        Some((_, TransformValue::Ops(ops))) => eval_transform_ops(ops, self_fs, root_fs),
+        Some((_, TransformValue::Inherit)) => parent_transform.clone(),
+        Some((_, TransformValue::Initial)) | None => CssTransform::NONE,
+        Some((_, TransformValue::Ops(ops))) => compute_transform(ops, self_fs, root_fs),
     }
 }
 
@@ -4719,6 +4813,26 @@ fn apply_declaration(
                 );
             }
         }
+        "translate" | "rotate" | "scale" => {
+            if let Some(property) = IndividualTransform::from_property(prop) {
+                if let Some(ops) = parse_individual_transform(property, val) {
+                    set_slot_winner(
+                        &mut cascade_winners.individual_transforms[property as usize],
+                        priority,
+                        TransformValue::Ops(ops),
+                    );
+                }
+            }
+        }
+        "transform-origin" => {
+            if let Some((x, y)) = parse_transform_origin(val) {
+                set_slot_winner(
+                    &mut cascade_winners.transform_origin,
+                    priority,
+                    TransformOriginValue::At(x, y),
+                );
+            }
+        }
         "transition" => {
             if let Some(specs) = parse_transition_shorthand(val) {
                 if specs.is_empty() {
@@ -5304,13 +5418,25 @@ fn apply_keyword_to_property(
         "z-index" => set_winner(winners, PropertyId::ZIndex, priority, kw),
         "isolation" => set_winner(winners, PropertyId::Isolation, priority, kw),
         "border-collapse" => {}
-        "transform" => {
+        "transform" | "translate" | "rotate" | "scale" => {
             let val = if matches!(kw, CascadedValue::Inherit) {
                 TransformValue::Inherit
             } else {
                 TransformValue::Initial
             };
-            set_slot_winner(&mut cascade_winners.transform, priority, val);
+            let slot = match IndividualTransform::from_property(prop) {
+                Some(property) => &mut cascade_winners.individual_transforms[property as usize],
+                None => &mut cascade_winners.transform,
+            };
+            set_slot_winner(slot, priority, val);
+        }
+        "transform-origin" => {
+            let val = if matches!(kw, CascadedValue::Inherit) {
+                TransformOriginValue::Inherit
+            } else {
+                TransformOriginValue::Initial
+            };
+            set_slot_winner(&mut cascade_winners.transform_origin, priority, val);
         }
         "transition" => {
             let (prop_val, dur_val) = if matches!(kw, CascadedValue::Inherit) {
@@ -7081,7 +7207,7 @@ mod tests {
             #reset {
                 transform: translateX(10px) scale(2);
                 transform: none;
-                transform: rotate(45deg);
+                transform: rotate(45px);
                 transition: opacity 120ms;
                 transition: none;
             }
@@ -7100,14 +7226,12 @@ mod tests {
         let styled = compute_styles(&doc, &[sheet], &limits).unwrap();
 
         // #parent: font_size=20, root=10
-        // translate_x = 1*20 + 5 = 25, translate_y = 2*10 - 4 = 16
-        // scale_x = 2 * 0.5 = 1.0, scale_y = 2 * 1.5 = 3.0
-        let p_tx = styled[parent.0 as usize].transform;
-        assert_approx(p_tx.translate_x, 25.0);
-        assert_approx(p_tx.translate_y, 16.0);
-        assert_approx(p_tx.scale_x, 1.0);
-        assert_approx(p_tx.scale_y, 3.0);
-        assert!(!p_tx.is_identity());
+        // Each function works in the coordinates the ones before it leave:
+        // x = 1*20 + 2 * 5 = 30, y = 2*10 + (2 * 1.5) * -4 = 8
+        // scale = (2 * 0.5, 2 * 1.5) = (1, 3)
+        let p_tx = styled[parent.0 as usize].transform.clone();
+        assert_eq!(p_tx.matrix(0.0, 0.0), [1.0, 0.0, 0.0, 3.0, 30.0, 8.0]);
+        assert_eq!(p_tx.functions().len(), 6);
         assert_eq!(
             styled[parent.0 as usize].transitions,
             vec![
@@ -7133,18 +7257,14 @@ mod tests {
             styled[parent.0 as usize].transitions
         );
 
-        // #reset: `none` resets to identity/empty; invalid `rotate(45deg)` does not clobber.
-        assert_eq!(styled[reset.0 as usize].transform, CssTransform2D::IDENTITY);
-        assert!(styled[reset.0 as usize].transform.is_identity());
+        // #reset: `none` resets to identity/empty; invalid `rotate(45px)` does not clobber.
+        assert!(styled[reset.0 as usize].transform.is_none());
         assert!(styled[reset.0 as usize].transitions.is_empty());
 
         // #longhand: calc + clamp translate (font_size=20, root=10 -> 10+40=50, clamp(4, 10, 20)=10)
         // and transition-property + single transition-duration cycling.
-        let l_tx = styled[longhand.0 as usize].transform;
-        assert_approx(l_tx.translate_x, 50.0);
-        assert_approx(l_tx.translate_y, 10.0);
-        assert_approx(l_tx.scale_x, 1.0);
-        assert_approx(l_tx.scale_y, 1.0);
+        let l_tx = styled[longhand.0 as usize].transform.matrix(0.0, 0.0);
+        assert_eq!(l_tx, [1.0, 0.0, 0.0, 1.0, 50.0, 10.0]);
         assert_eq!(
             styled[longhand.0 as usize].transitions,
             vec![
@@ -7162,11 +7282,144 @@ mod tests {
         // `<svg>` UA default display is `inline-block`.
         assert_eq!(styled[svg.0 as usize].display, Display::InlineBlock);
 
-        // #deep: exceeds max_css_math_depth -> stays identity and logs CSS_MATH_DEPTH.
-        assert!(styled[deep.0 as usize].transform.is_identity());
+        // #deep: exceeds max_css_math_depth -> stays `none` and logs CSS_MATH_DEPTH.
+        assert!(styled[deep.0 as usize].transform.is_none());
         let medium_log =
             std::fs::read_to_string(scope.path().join("medium.jsonl")).expect("medium.jsonl");
         assert!(medium_log.contains("CSS_MATH_DEPTH"));
+    }
+
+    /// Elements with these ids, each in the body or in the one at the given place in the list.
+    fn tree(nodes: &[(&str, Option<usize>)]) -> Document {
+        let mut doc = Document::new(ResourceLimits::default());
+        let mut made: Vec<NodeId> = Vec::new();
+        for &(id, parent) in nodes {
+            let parent = parent.map_or(doc.root(), |at| made[at]);
+            let node = doc.create_element("div", &[("id", id)]).unwrap();
+            doc.append_child(parent, node).unwrap();
+            made.push(node);
+        }
+        doc
+    }
+
+    #[test]
+    fn registered_custom_properties_start_from_their_initial_value() {
+        let _logs = ScopedThreadLogDir::new_temp("cascade_registered");
+        let css = "@property --y{syntax:'*';inherits:false;initial-value:0} \
+            @property --c{syntax:\"<length>\";inherits:true;initial-value:3px} \
+            @property --none{syntax:'*';inherits:false} \
+            @property --bad{syntax:'*';initial-value:1} \
+            @property --typed{syntax:'<length>';inherits:true} \
+            @property --loop{syntax:'*';inherits:true;initial-value:var(--y)} \
+            @property x{syntax:'*';inherits:true;initial-value:1} \
+            #a{--y:5px;--c:7px;--none:9} #keep{--y:inherit} #back{--c:initial} \
+            #a,#b,#keep{translate:1px var(--y)} #a::before{content:var(--y);translate:2px var(--y)}";
+        let limits = ResourceLimits::default();
+        let doc = tree(&[
+            ("a", None),
+            ("b", Some(0)),
+            ("in", Some(1)),
+            ("keep", Some(0)),
+            ("back", Some(0)),
+        ]);
+        let sheet = crate::parse_stylesheet(css, &limits).unwrap();
+        assert_eq!(sheet.registered.len(), 3);
+        let styles = compute_styles_view(&doc, std::slice::from_ref(&sheet), &limits).unwrap();
+        let read = |id: &str, name: &str| {
+            let node = doc.get_element_by_id(id).unwrap();
+            styles[node.0 as usize]
+                .custom_properties
+                .get(name)
+                .map(str::to_owned)
+        };
+        let some = |value: &str| Some(value.to_owned());
+        assert_eq!(read("a", "--y"), some("5px"));
+        assert_eq!(read("a", "--none"), some("9"));
+        for id in ["b", "in", "back"] {
+            assert_eq!(read(id, "--y"), some("0"), "{id}");
+            assert_eq!(read(id, "--none"), None, "{id}");
+        }
+        assert_eq!(read("in", "--c"), some("7px"));
+        assert_eq!(read("back", "--c"), some("3px"));
+        assert_eq!(read("keep", "--y"), some("5px"));
+        for name in ["--bad", "--typed", "--loop", "x"] {
+            assert_eq!(read("in", name), None, "{name}");
+        }
+        let moved = |style: &ComputedStyle| style.full_transform().matrix(0.0, 0.0);
+        let of = |id: &str| moved(&styles[doc.get_element_by_id(id).unwrap().0 as usize]);
+        assert_eq!(of("a")[4..], [1.0, 5.0]);
+        assert_eq!(of("b")[4..], [1.0, 0.0]);
+        assert_eq!(of("keep")[4..], [1.0, 5.0]);
+    }
+
+    #[test]
+    fn individual_transforms_cascade_and_apply_around_transform() {
+        let _logs = ScopedThreadLogDir::new_temp("cascade_individual");
+        let css = "#p{font-size:10px;translate:1em 50%;rotate:90deg;scale:2 3;transform:scale(5)} \
+            #i{translate:inherit;scale:2;scale:none;rotate:1turn;rotate:45px} #u{translate:unset}";
+        let limits = ResourceLimits::default();
+        let doc = tree(&[("p", None), ("i", Some(0)), ("u", Some(0))]);
+        let sheet = crate::parse_stylesheet(css, &limits).unwrap();
+        let styles = compute_styles_view(&doc, std::slice::from_ref(&sheet), &limits).unwrap();
+        let style = |id: &str| &styles[doc.get_element_by_id(id).unwrap().0 as usize];
+        assert_eq!(
+            style("p").full_transform().matrix(0.0, 40.0),
+            [0.0, 10.0, -15.0, 0.0, 10.0, 20.0]
+        );
+        // Only the translation came from the parent; a wrong value keeps the one before.
+        let inherited = style("i").full_transform();
+        assert_eq!(inherited.functions().len(), 2);
+        assert_eq!(inherited.functions()[1], TransformFunction::Rotate(360.0));
+        assert!(!style("u").is_transformed());
+        assert_eq!(
+            crate::IndividualTransforms::default(),
+            style("u").individual_transforms
+        );
+    }
+
+    #[test]
+    fn transform_origins_cascade_and_whole_turns_animate() {
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = Document::new(limits);
+        let parent = doc.create_element("div", &[("id", "p")]).unwrap();
+        doc.append_child(doc.root(), parent).unwrap();
+        let children: Vec<_> = ["i", "u", "bad", "same"]
+            .into_iter()
+            .map(|id| {
+                let child = doc.create_element("p", &[("id", id)]).unwrap();
+                doc.append_child(parent, child).unwrap();
+                child
+            })
+            .collect();
+        let css = "#p{font-size:10px;-webkit-transform:rotate(90deg);transform-origin:2em 100%} \
+            #i{transform-origin:inherit} #u{transform-origin:unset} \
+            #bad{transform-origin:0 0;transform-origin:up} #same{transform-origin:center} \
+            @keyframes spin{to{transform:rotate(1turn)}}";
+        let sheet = parse_stylesheet(css, &limits).unwrap();
+        let styles = compute_styles(&doc, std::slice::from_ref(&sheet), &limits).unwrap();
+        let origin = |id: NodeId| {
+            let style = &styles[id.0 as usize];
+            style
+                .transform_origin
+                .as_deref()
+                .map(|o| o.resolve(40.0, 8.0))
+        };
+        assert_eq!(
+            styles[parent.0 as usize].transform.functions(),
+            [TransformFunction::Rotate(90.0)]
+        );
+        assert_eq!(origin(parent), Some((20.0, 8.0)));
+        assert_eq!(origin(children[0]), Some((20.0, 8.0)));
+        assert_eq!(origin(children[1]), None);
+        assert_eq!(origin(children[2]), Some((0.0, 0.0)));
+        assert_eq!(origin(children[3]), Some((20.0, 4.0)));
+
+        let base = ComputedStyle::default();
+        let quarter = apply_keyframes_at_progress(&base, &sheet.keyframes[0], 0.25, 16.0, &limits);
+        assert_eq!(
+            quarter.transform.functions(),
+            [TransformFunction::Rotate(90.0)]
+        );
     }
 
     #[test]
@@ -7435,7 +7688,6 @@ mod tests {
             height: Dimension::Px(50.0),
             color: ColorRgba::rgb(255, 0, 0),
             background_color: ColorRgba::rgb(0, 0, 255),
-            transform: CssTransform2D::IDENTITY,
             ..ComputedStyle::default()
         };
 
@@ -7454,10 +7706,10 @@ mod tests {
         assert_eq!(at_half.height, Dimension::Px(75.0));
         assert_eq!(at_half.background_color, ColorRgba::rgb(255, 0, 0));
         assert_eq!(at_half.color, ColorRgba::rgb(128, 0, 128));
-        assert_approx(at_half.transform.translate_x, 20.0);
-        assert_approx(at_half.transform.translate_y, 10.0);
-        assert_approx(at_half.transform.scale_x, 1.5);
-        assert_approx(at_half.transform.scale_y, 1.5);
+        assert_eq!(
+            at_half.transform.matrix(0.0, 0.0),
+            [1.5, 0.0, 0.0, 1.5, 20.0, 10.0]
+        );
         assert_eq!(
             at_half.box_shadow,
             Some(BoxShadowSpec {

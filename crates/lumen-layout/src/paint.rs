@@ -14,7 +14,9 @@ use cache::{KeyBuilder, RasterKind};
 mod outline;
 pub(crate) use outline::outline_stroke;
 mod text_area;
+mod through;
 mod tiles;
+use through::Through;
 
 use std::collections::{HashMap, HashSet};
 
@@ -87,13 +89,16 @@ struct PaintCtx<'a> {
     fonts: &'a FontRegistry,
     images: &'a HashMap<String, LayoutImage>,
     canvas_bg: Color,
-    vp_w: f32,
-    vp_h: f32,
+    /// The part of the viewport to draw, in the coordinates items are given in: those of the
+    /// viewport, or of the innermost transformed box being painted.
+    view: Rect,
+    through: Through,
     limits: &'a ResourceLimits,
     pub svg_elements_seen: usize,
     pub svg_elements_logged: bool,
     pub svg_segments_logged: bool,
     pub shadow_blur_logged: bool,
+    transform_depth_logged: bool,
     tile_bytes: usize,
     tile_limit_logged: bool,
     cache: &'a mut PaintCache,
@@ -218,7 +223,7 @@ pub(crate) fn creates_stacking_context(paint: &PaintStyle) -> bool {
         || paint.inset.is_some()
         || paint.overflow_clips
         || paint.opacity < 1.0 - 1e-6
-        || !paint.transform.is_identity()
+        || !paint.transform.is_none()
 }
 
 struct StackingChildren {
@@ -410,13 +415,14 @@ pub(crate) fn emit_display_list(
         fonts,
         images,
         canvas_bg,
-        vp_w: viewport_width as f32,
-        vp_h: viewport_height as f32,
+        view: Rect::new(0.0, 0.0, viewport_width as f32, viewport_height as f32),
+        through: Through::NOTHING,
         limits,
         svg_elements_seen: 0,
         svg_elements_logged: false,
         svg_segments_logged: false,
         shadow_blur_logged: false,
+        transform_depth_logged: false,
         tile_bytes: 0,
         tile_limit_logged: false,
         cache,
@@ -476,8 +482,7 @@ fn prefetch_images(ctx: &PaintCtx<'_>, box_idx: usize, scroll: (f32, f32)) {
             (sx, sy)
         };
         let geom = &lbox.geometry;
-        let near =
-            |rect: Rect| rect_near_viewport(translate_rect(rect, sx, sy), ctx.vp_w, ctx.vp_h);
+        let near = |rect: Rect| ctx.near(translate_rect(rect, sx, sy));
         if let Some(image) = paint.image_src.as_deref().and_then(|s| ctx.images.get(s)) {
             if image.width > 0 && image.height > 0 {
                 let (draw, _) = compute_object_fit_rect(
@@ -488,8 +493,8 @@ fn prefetch_images(ctx: &PaintCtx<'_>, box_idx: usize, scroll: (f32, f32)) {
                 );
                 if near(draw) {
                     image.prefetch(
-                        draw.width.max(0.0).ceil().min(u32::MAX as f32) as u32,
-                        draw.height.max(0.0).ceil().min(u32::MAX as f32) as u32,
+                        (draw.width.max(0.0) * ctx.through.scale).ceil() as u32,
+                        (draw.height.max(0.0) * ctx.through.scale).ceil() as u32,
                     );
                 }
             }
@@ -508,21 +513,31 @@ fn prefetch_images(ctx: &PaintCtx<'_>, box_idx: usize, scroll: (f32, f32)) {
     }
 }
 
-/// Whether `rect`, in viewport coordinates, lies within one viewport of the viewport: content
-/// a short scroll brings into view, whose images are decoded ahead.
-fn rect_near_viewport(rect: Rect, vp_w: f32, vp_h: f32) -> bool {
-    let near = Rect::new(rect.x + vp_w, rect.y + vp_h, rect.width, rect.height);
-    rect_intersects_viewport(near, vp_w * 3.0, vp_h * 3.0)
-}
+impl PaintCtx<'_> {
+    /// Whether part of `rect`, in the coordinates of [`Self::view`], is drawn.
+    #[inline]
+    fn shows(&self, rect: Rect) -> bool {
+        let view = &self.view;
+        rect.width > 0.0
+            && rect.height > 0.0
+            && rect.x < view.x + view.width
+            && rect.y < view.y + view.height
+            && (rect.x + rect.width) > view.x
+            && (rect.y + rect.height) > view.y
+    }
 
-#[inline]
-fn rect_intersects_viewport(rect: Rect, vp_w: f32, vp_h: f32) -> bool {
-    rect.width > 0.0
-        && rect.height > 0.0
-        && rect.x < vp_w
-        && rect.y < vp_h
-        && (rect.x + rect.width) > 0.0
-        && (rect.y + rect.height) > 0.0
+    /// Whether `rect` lies within one viewport of what is drawn: content a short scroll brings
+    /// into view, whose images are decoded ahead.
+    fn near(&self, rect: Rect) -> bool {
+        let (w, h) = (self.view.width, self.view.height);
+        self.shows(Rect::new(
+            rect.x - w,
+            rect.y - h,
+            rect.width + 2.0 * w,
+            rect.height + 2.0 * h,
+        )) && rect.width > 0.0
+            && rect.height > 0.0
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -563,11 +578,10 @@ fn paint_box_chrome_and_clip(
     let border_rect = translate_rect(geom.border_rect, eff_scroll_x, eff_scroll_y);
 
     if paint.overflow_clips
-        && !rect_intersects_viewport(border_rect, ctx.vp_w, ctx.vp_h)
-        && !outline_stroke(paint, border_rect)
-            .is_some_and(|(rect, _, _)| rect_intersects_viewport(rect, ctx.vp_w, ctx.vp_h))
+        && !ctx.shows(border_rect)
+        && !outline_stroke(paint, border_rect).is_some_and(|(rect, _, _)| ctx.shows(rect))
     {
-        if rect_near_viewport(border_rect, ctx.vp_w, ctx.vp_h) {
+        if ctx.near(border_rect) {
             prefetch_images(ctx, box_idx, (eff_scroll_x, eff_scroll_y));
         }
         return Ok(None);
@@ -575,7 +589,7 @@ fn paint_box_chrome_and_clip(
 
     if let Some(clip) = tree.css_clips.get(&box_idx) {
         let rect = translate_rect(*clip, eff_scroll_x, eff_scroll_y);
-        if !rect_intersects_viewport(rect, ctx.vp_w, ctx.vp_h) {
+        if !ctx.shows(rect) {
             return Ok(None);
         }
         list.push_item(
@@ -586,7 +600,7 @@ fn paint_box_chrome_and_clip(
             ctx.limits,
         )?;
     }
-    let box_in_viewport = rect_intersects_viewport(border_rect, ctx.vp_w, ctx.vp_h);
+    let box_in_viewport = ctx.shows(border_rect);
 
     let is_visible = paint.visibility == lumen_css::Visibility::Visible;
     let pushed_opacity = if is_visible && paint.opacity < 1.0 - 1e-6 {
@@ -611,7 +625,7 @@ fn paint_box_chrome_and_clip(
     let eff_scroll = (eff_scroll_x, eff_scroll_y);
     for &fragment in fragments {
         let border_rect = translate_rect(fragment, eff_scroll_x, eff_scroll_y);
-        let box_in_viewport = rect_intersects_viewport(border_rect, ctx.vp_w, ctx.vp_h);
+        let box_in_viewport = ctx.shows(border_rect);
         if let Some(bs) = paint.box_shadow {
             emit_box_shadow(
                 ctx,
@@ -646,7 +660,7 @@ fn paint_box_chrome_and_clip(
             if let Some(src) = &paint.background_url {
                 tiles::emit(ctx, src, paint, fragment, eff_scroll, false, list)?;
             }
-        } else if rect_near_viewport(border_rect, ctx.vp_w, ctx.vp_h) {
+        } else if ctx.near(border_rect) {
             // Background layers sample the image at its natural size.
             if let Some(image) = paint
                 .background_url
@@ -745,7 +759,7 @@ fn paint_box_replaced_and_forms(
     if let Some(canvas_id) = paint.canvas_node {
         let doc = ctx.doc;
         let content = translate_rect(geom.content_rect, state.eff_scroll_x, state.eff_scroll_y);
-        let on_screen = rect_intersects_viewport(content, ctx.vp_w, ctx.vp_h);
+        let on_screen = ctx.shows(content);
         if let Some(surface) = doc.canvas_surface(canvas_id).filter(|_| on_screen) {
             emit_fitted_image_item(
                 ctx,
@@ -824,7 +838,7 @@ fn paint_inline_line_cmd(
     match cmd {
         LineCommand::MarkerImage { rect, node } => {
             let rect = translate_rect(*rect, child_scroll_x, child_scroll_y);
-            if rect_intersects_viewport(rect, ctx.vp_w, ctx.vp_h) {
+            if ctx.shows(rect) {
                 let Some(image) = ctx
                     .styles
                     .get(node.0 as usize)
@@ -833,8 +847,9 @@ fn paint_inline_line_cmd(
                 else {
                     return Ok(());
                 };
-                let need = (rect.width.ceil() as u32, rect.height.ceil() as u32);
-                let Some((width, height, rgba_pixels)) = image.pixels_for(need.0, need.1) else {
+                let scale = ctx.through.scale;
+                let need = [rect.width, rect.height].map(|side| (side * scale).ceil() as u32);
+                let Some((width, height, rgba_pixels)) = image.pixels_for(need[0], need[1]) else {
                     return Ok(());
                 };
                 if tiles::reserve(ctx, rgba_pixels.len()) {
@@ -863,7 +878,7 @@ fn paint_inline_line_cmd(
         }
         LineCommand::FillRect { rect, color, radii } => {
             let translated = translate_rect(*rect, child_scroll_x, child_scroll_y);
-            if rect_intersects_viewport(translated, ctx.vp_w, ctx.vp_h) {
+            if ctx.shows(translated) {
                 list.push_item(
                     DisplayItem::FillRect {
                         rect: translated,
@@ -881,7 +896,7 @@ fn paint_inline_line_cmd(
             radii,
         } => {
             let translated = translate_rect(*rect, child_scroll_x, child_scroll_y);
-            if rect_intersects_viewport(translated, ctx.vp_w, ctx.vp_h) {
+            if ctx.shows(translated) {
                 list.push_item(
                     DisplayItem::StrokeBorder {
                         rect: translated,
@@ -938,7 +953,7 @@ fn paint_box_leave(
         let paint = &internal.paint;
         if let Some((rect, widths, color)) = outline_stroke(paint, lbox.geometry.border_rect) {
             let rect = translate_rect(rect, state.eff_scroll_x, state.eff_scroll_y);
-            if rect_intersects_viewport(rect, ctx.vp_w, ctx.vp_h) {
+            if ctx.shows(rect) {
                 list.push_item(
                     DisplayItem::StrokeBorder {
                         rect,
@@ -985,7 +1000,14 @@ fn paint_box(
             || ctx.stuck.binary_search(&box_idx).is_ok());
     let start = list.items.len();
     ctx.in_fixed_range |= opens_range;
-    let painted = paint_box_and_descendants(
+    // Most boxes take the short way: nesting is deep on some pages, and each step of it costs
+    // stack.
+    let paint = if ctx.tree.transforms.contains_key(&box_idx) {
+        through::paint_box
+    } else {
+        paint_box_and_descendants
+    };
+    let painted = paint(
         ctx,
         box_idx,
         scroll_x,
@@ -1510,7 +1532,7 @@ fn emit_radial_gradient_item(
         return Ok(());
     }
     let translated = translate_rect(page_border_rect, scroll_x, scroll_y);
-    if !rect_intersects_viewport(translated, ctx.vp_w, ctx.vp_h) {
+    if !ctx.shows(translated) {
         return Ok(());
     }
     let img_w = page_border_rect.width.ceil().clamp(1.0, 256.0) as u32;
@@ -1663,14 +1685,13 @@ fn emit_layout_image_item(
     }
     let (draw_rect, needs_clip) =
         compute_object_fit_rect(content_rect, image.width, image.height, object_fit);
-    let on_screen = |rect: Rect| {
-        rect_intersects_viewport(translate_rect(rect, scroll_x, scroll_y), ctx.vp_w, ctx.vp_h)
-    };
-    let need_w = draw_rect.width.max(0.0).ceil().min(u32::MAX as f32) as u32;
-    let need_h = draw_rect.height.max(0.0).ceil().min(u32::MAX as f32) as u32;
+    let on_screen = |rect: Rect| ctx.shows(translate_rect(rect, scroll_x, scroll_y));
+    // `as` saturates.
+    let need_w = (draw_rect.width.max(0.0) * ctx.through.scale).ceil() as u32;
+    let need_h = (draw_rect.height.max(0.0) * ctx.through.scale).ceil() as u32;
     if !on_screen(draw_rect) || (needs_clip && !on_screen(content_rect)) {
         let shown = translate_rect(draw_rect, scroll_x, scroll_y);
-        if rect_near_viewport(shown, ctx.vp_w, ctx.vp_h) {
+        if ctx.near(shown) {
             image.prefetch(need_w, need_h);
         }
         return Ok(());
@@ -1740,11 +1761,11 @@ fn emit_object_fit_image(
     }
     let clipped_content_rect = translate_rect(content_rect, scroll_x, scroll_y);
     let draw_vp_rect = translate_rect(draw_rect, scroll_x, scroll_y);
-    if !rect_intersects_viewport(draw_vp_rect, ctx.vp_w, ctx.vp_h) {
+    if !ctx.shows(draw_vp_rect) {
         return Ok(());
     }
     if needs_clip {
-        if !rect_intersects_viewport(clipped_content_rect, ctx.vp_w, ctx.vp_h) {
+        if !ctx.shows(clipped_content_rect) {
             return Ok(());
         }
         list.push_item(
@@ -1785,7 +1806,7 @@ fn emit_raw_image_item(
         return Ok(());
     }
     let translated = translate_rect(content_rect, scroll_x, scroll_y);
-    if rect_intersects_viewport(translated, ctx.vp_w, ctx.vp_h) {
+    if ctx.shows(translated) {
         list.push_item(
             DisplayItem::DrawImage {
                 rect: translated,
@@ -1875,10 +1896,12 @@ fn emit_inline_svg_item(
     if validate_raster_buffer(ctx.limits, w, h).is_none() {
         return Ok(());
     }
+    // Drawn larger through a transform, unless pictures may not be that large.
+    let (w, h) = Some([w, h].map(|side| (side as f32 * ctx.through.scale.max(1.0)).ceil() as u32))
+        .filter(|&[w, h]| ctx.limits.validate_image_dimensions(w, h).is_ok())
+        .map_or((w, h), |[w, h]| (w, h));
     // Drawing a picture costs far more than finding out that it is off screen.
-    let on_screen = |rect: Rect| {
-        rect_intersects_viewport(translate_rect(rect, scroll_x, scroll_y), ctx.vp_w, ctx.vp_h)
-    };
+    let on_screen = |rect: Rect| ctx.shows(translate_rect(rect, scroll_x, scroll_y));
     if !on_screen(draw_rect) || (needs_clip && !on_screen(content_rect)) {
         return Ok(());
     }
@@ -2046,6 +2069,29 @@ fn emit_glyph_run_with_shadow(
     glyph_cache: &mut FrameGlyphCache,
     list: &mut DisplayList,
 ) -> Result<(), LumenError> {
+    if let Some(scale) = ctx.through.text_scale(font_size_px) {
+        return through::larger(ctx, scale, list, |ctx, list| {
+            let shadow = text_shadow.map(|shadow| lumen_css::TextShadowSpec {
+                offset_x: shadow.offset_x * scale,
+                offset_y: shadow.offset_y * scale,
+                blur_radius: shadow.blur_radius * scale,
+                ..shadow
+            });
+            emit_glyph_run_with_shadow(
+                ctx,
+                font,
+                start_x * scale,
+                baseline_y * scale,
+                text,
+                font_size_px * scale,
+                spacing.scaled(scale),
+                color,
+                shadow,
+                glyph_cache,
+                list,
+            )
+        });
+    }
     if let Some(ts) = text_shadow {
         if ts.color.a > 0 {
             let blur = clamp_shadow_blur(ctx, ts.blur_radius);
@@ -2061,8 +2107,7 @@ fn emit_glyph_run_with_shadow(
                     font_size_px,
                     spacing,
                     shadow_color,
-                    ctx.vp_w,
-                    ctx.vp_h,
+                    ctx.view,
                     ctx.limits,
                     glyph_cache,
                     list,
@@ -2087,8 +2132,7 @@ fn emit_glyph_run_with_shadow(
                         font_size_px,
                         spacing,
                         tap_color,
-                        ctx.vp_w,
-                        ctx.vp_h,
+                        ctx.view,
                         ctx.limits,
                         glyph_cache,
                         list,
@@ -2106,8 +2150,7 @@ fn emit_glyph_run_with_shadow(
         font_size_px,
         spacing,
         color,
-        ctx.vp_w,
-        ctx.vp_h,
+        ctx.view,
         ctx.limits,
         glyph_cache,
         list,
@@ -2123,8 +2166,7 @@ fn emit_glyph_run(
     font_size_px: f32,
     spacing: crate::inline::Spacing,
     color: Color,
-    vp_w: f32,
-    vp_h: f32,
+    view: Rect,
     limits: &ResourceLimits,
     glyph_cache: &mut FrameGlyphCache,
     list: &mut DisplayList,
@@ -2133,9 +2175,9 @@ fn emit_glyph_run(
         || !font_size_px.is_finite()
         || font_size_px <= 0.0
         || text.is_empty()
-        || baseline_y - font_size_px * 1.5 >= vp_h
-        || baseline_y + font_size_px <= 0.0
-        || start_x >= vp_w
+        || baseline_y - font_size_px * 1.5 >= view.y + view.height
+        || baseline_y + font_size_px <= view.y
+        || start_x >= view.x + view.width
     {
         return Ok(());
     }
@@ -2147,7 +2189,7 @@ fn emit_glyph_run(
     let font_key = font.identity();
 
     for (ch, extra) in spacing.characters(text) {
-        if pen_x >= vp_w {
+        if pen_x >= view.x + view.width {
             break;
         }
         if ch == ' ' {
@@ -2170,7 +2212,7 @@ fn emit_glyph_run(
                 .or_insert((gid, rast, colored))
         };
         let advance = crate::inline::Spacing::advance(rasterized.advance_x, extra);
-        if pen_x + rasterized.advance_x <= 0.0 {
+        if pen_x + rasterized.advance_x <= view.x {
             pen_x += advance;
             continue;
         }
@@ -2275,8 +2317,14 @@ fn has_radii(r: &BorderRadii) -> bool {
 pub(crate) fn compute_tree_content_extents(tree: &InternalTree) -> (f32, f32) {
     let mut max_w = 0.0_f32;
     let mut max_h = 0.0_f32;
-    for lbox in &tree.boxes {
-        let g: &BoxGeometry = &lbox.geometry;
+    let shown = through::shown_extents(tree);
+    for (idx, lbox) in tree.boxes.iter().enumerate() {
+        let mapped = shown.get(&idx).map(|matrix| BoxGeometry {
+            border_rect: matrix.map_rect(lbox.geometry.border_rect),
+            margin_rect: matrix.map_rect(lbox.geometry.margin_rect),
+            ..lbox.geometry
+        });
+        let g = mapped.as_ref().unwrap_or(&lbox.geometry);
         let br_x =
             (g.border_rect.x + g.border_rect.width).max(g.margin_rect.x + g.margin_rect.width);
         let br_y =

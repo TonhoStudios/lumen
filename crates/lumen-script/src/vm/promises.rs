@@ -29,6 +29,7 @@ impl ScriptContext {
     }
 
     pub(super) fn alloc_promise(&mut self, status: PromiseStatus) -> Result<usize, LumenError> {
+        let muted = matches!(status, PromiseStatus::Rejected(_)) && self.is_rejection_muted();
         self.alloc_heap(48)?;
         let id = self.promises.len();
         self.promises.push(PromiseEntry {
@@ -37,6 +38,7 @@ impl ScriptContext {
             handled: false,
             reported_unhandled: false,
             locked: false,
+            muted,
         });
         Ok(id)
     }
@@ -65,12 +67,14 @@ impl ScriptContext {
         ok: bool,
         value: ScriptValue,
     ) -> Result<(), LumenError> {
+        let muted = !ok && self.is_rejection_muted();
         let Some(entry) = self.promises.get_mut(promise_id) else {
             return Ok(());
         };
         if !matches!(entry.status, PromiseStatus::Pending) {
             return Ok(());
         }
+        entry.muted = muted;
         entry.status = if ok {
             PromiseStatus::Fulfilled(value.clone())
         } else {
@@ -94,6 +98,9 @@ impl ScriptContext {
     ) -> Result<(), LumenError> {
         let settled = match self.promises.get_mut(promise_id) {
             Some(entry) => {
+                if entry.reported_unhandled && !entry.handled {
+                    self.late_handled.push(promise_id);
+                }
                 entry.handled = true;
                 match &entry.status {
                     PromiseStatus::Pending => {
@@ -116,7 +123,9 @@ impl ScriptContext {
         Ok(())
     }
 
-    pub(super) fn drain_microtasks_and_observers(
+    /// Runs the queued microtasks, `MutationObserver` callbacks and inserted scripts until none
+    /// is left.
+    pub(super) fn run_queued_microtasks(
         &mut self,
         doc: &mut Document,
         fuel: &mut BudgetCounter,
@@ -155,24 +164,6 @@ impl ScriptContext {
             if !progressed {
                 break;
             }
-        }
-        let mut unhandled = Vec::new();
-        for entry in &mut self.promises {
-            if !entry.handled && !entry.reported_unhandled {
-                if let PromiseStatus::Rejected(reason) = &entry.status {
-                    entry.reported_unhandled = true;
-                    unhandled.push(reason.clone());
-                }
-            }
-        }
-        for reason in unhandled {
-            let text = crate::dom_api::console_text(self, &reason);
-            let _logged = record(
-                ErrorTier::Medium,
-                Subsystem::Script,
-                "SCRIPT_UNHANDLED_REJECTION",
-                format!("unhandled promise rejection: {text}"),
-            );
         }
         Ok(count)
     }
@@ -253,6 +244,13 @@ impl ScriptContext {
             return Ok(());
         };
 
+        if reaction.is_callback {
+            let result = self.call_user_fn(doc, fn_id, Vec::new(), fuel, 0, event_state);
+            let script = self.function_script(fn_id);
+            return self
+                .report_callback_result(doc, "microtask", result, script, fuel, 0)
+                .map_err(|abort| abort_to_lumen_error(self, abort));
+        }
         let call_res =
             self.call_user_fn(doc, fn_id, vec![task.settled_value], fuel, 0, event_state);
         match call_res {

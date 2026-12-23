@@ -36,6 +36,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "heifer-av1-dec"
+version = "1.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "adf08e1c090904d1c3fd2b78a60d388357b6d5ee1740262483c915d24226a89a"
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -55,6 +61,13 @@ name = "lumen-alloc"
 version = "0.16.2"
 dependencies = [
  "mimalloc",
+]
+
+[[package]]
+name = "lumen-av1"
+version = "0.16.2"
+dependencies = [
+ "heifer-av1-dec",
 ]
 
 [[package]]
@@ -171,6 +184,7 @@ dependencies = [
 name = "lumen-image"
 version = "0.16.2"
 dependencies = [
+ "lumen-av1",
  "lumen-compress",
  "lumen-error",
  "lumen-limits",
@@ -183,6 +197,7 @@ dependencies = [
  "lumen-display",
  "lumen-error",
  "lumen-limits",
+ "lumen-url",
  "lumen-window",
 ]
 

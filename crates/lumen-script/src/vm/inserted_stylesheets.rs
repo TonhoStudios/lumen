@@ -11,7 +11,7 @@ use lumen_dom::{Document, NodeId};
 use lumen_error::{ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, LimitKind};
 
-use super::{ScriptContext, ScriptFetchKind, ScriptFetchRequest};
+use super::{ScriptContext, ScriptFetchKind, ScriptFetchRequest, ScriptReferrer};
 
 /// Sheets loaded for inserted `<link>` elements.
 #[derive(Debug, Clone, Default)]
@@ -104,6 +104,7 @@ impl ScriptContext {
             headers: Vec::new(),
             body: None,
             kind: ScriptFetchKind::Style,
+            referrer: ScriptReferrer::of_element(doc, node),
         };
         let response = match self.load_for_element(&resolver, &request) {
             Ok(response) => response,

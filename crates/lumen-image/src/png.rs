@@ -8,9 +8,11 @@ use std::borrow::Cow;
 use lumen_error::LumenError;
 use lumen_limits::ResourceLimits;
 
-use crate::{image_error, limit_to_image_error, DecodedImage, ImageFormat, PNG_SIGNATURE};
+use crate::{
+    image_error, limit_to_image_error, DecodeMemory, DecodedImage, ImageFormat, PNG_SIGNATURE,
+};
 use lumen_compress::deflate::{
-    compress_zlib_dynamic_huffman, compress_zlib_fixed_huffman, decompress_zlib,
+    compress_zlib_dynamic_huffman, compress_zlib_fixed_huffman, decompress_zlib_sized,
 };
 
 const CRC32_TABLE: [u32; 256] = {
@@ -99,6 +101,7 @@ enum TrnsData {
 pub(crate) fn decode_png(
     bytes: &[u8],
     limits: &ResourceLimits,
+    memory: &mut DecodeMemory,
 ) -> Result<DecodedImage, LumenError> {
     if !bytes.starts_with(&PNG_SIGNATURE) {
         return Err(image_error("PNG_BAD_SIGNATURE", "invalid PNG signature"));
@@ -161,7 +164,14 @@ pub(crate) fn decode_png(
                     "PNG stream must begin with a 13-byte IHDR chunk",
                 ));
             }
-            ihdr = Some(parse_ihdr(data, limits)?);
+            let info = parse_ihdr(data, limits)?;
+            // The scanlines, with the joined chunks while they are unpacked and the pixels
+            // after that.
+            memory.reserve(
+                info.expected_raw_len
+                    .saturating_add(info.rgba_byte_len.max(bytes.len())),
+            );
+            ihdr = Some(info);
             continue;
         };
 
@@ -295,7 +305,8 @@ pub(crate) fn decode_png(
                             "PNG IDAT stream exceeds bounded compressed budget",
                         ));
                     }
-                    let mut buf = Vec::with_capacity(combined_len);
+                    // Room for every chunk that may follow, so that it never grows.
+                    let mut buf = Vec::with_capacity(max_idat.min(bytes.len()).max(combined_len));
                     buf.extend_from_slice(first);
                     buf.extend_from_slice(data);
                     idat_owned = Some(buf);
@@ -355,7 +366,8 @@ pub(crate) fn decode_png(
         None => Cow::Borrowed(first_idat.unwrap_or(&[])),
     };
 
-    let raw = decompress_zlib(&idat_bytes, info.expected_raw_len)?;
+    let mut raw = decompress_zlib_sized(&idat_bytes, info.expected_raw_len)?;
+    drop(idat_bytes);
     if raw.len() != info.expected_raw_len {
         return Err(image_error(
             "PNG_SIZE_MISMATCH",
@@ -367,7 +379,7 @@ pub(crate) fn decode_png(
         ));
     }
 
-    let rgba_pixels = unfilter_and_expand_rgba(&raw, info, palette.as_deref(), trns_data)?;
+    let rgba_pixels = unfilter_and_expand_rgba(&mut raw, info, palette.as_deref(), trns_data)?;
 
     Ok(DecodedImage {
         width: info.width,
@@ -450,23 +462,14 @@ fn parse_ihdr(data: &[u8], limits: &ResourceLimits) -> Result<Ihdr, LumenError> 
     Ok(info)
 }
 
-/// Undoes the scanline filters of a `width` x `height` sub-image whose filtered rows start
-/// `raw`; returns the unfiltered rows (without filter bytes).
-fn unfilter(raw: &[u8], info: &Ihdr, width: usize, height: usize) -> Result<Vec<u8>, LumenError> {
-    let row_bytes = info.row_bytes(width).unwrap_or(0);
-    let bpp = info.filter_bpp();
+/// Undoes, in place, the scanline filters of the rows of `raw`, each of `row_bytes` bytes after
+/// the byte that names its filter.
+fn unfilter(raw: &mut [u8], bpp: usize, row_bytes: usize) -> Result<(), LumenError> {
     let stride = row_bytes + 1;
-    let mut out = vec![0u8; row_bytes * height];
-    for y in 0..height {
-        let filter_type = raw[y * stride];
-        let src = &raw[y * stride + 1..(y + 1) * stride];
-        let (done, rest) = out.split_at_mut(y * row_bytes);
-        let prev = if y > 0 {
-            Some(&done[(y - 1) * row_bytes..])
-        } else {
-            None
-        };
-        let curr = &mut rest[..row_bytes];
+    for y in 0..raw.len() / stride {
+        let (done, rest) = raw.split_at_mut(y * stride);
+        let prev = (y > 0).then(|| &done[(y - 1) * stride + 1..]);
+        let (filter_type, curr) = (rest[0], &mut rest[1..stride]);
         for i in 0..row_bytes {
             let a = if i >= bpp { curr[i - bpp] } else { 0 };
             let b = prev.map_or(0, |row| row[i]);
@@ -487,10 +490,10 @@ fn unfilter(raw: &[u8], info: &Ihdr, width: usize, height: usize) -> Result<Vec<
                     ));
                 }
             };
-            curr[i] = src[i].wrapping_add(predicted);
+            curr[i] = curr[i].wrapping_add(predicted);
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Reads sample `index` (in units of `bit_depth`) of an unfiltered row.
@@ -582,7 +585,7 @@ fn pixel_rgba(
 }
 
 fn unfilter_and_expand_rgba(
-    raw: &[u8],
+    raw: &mut [u8],
     info: Ihdr,
     palette: Option<&[[u8; 4]]>,
     trns: Option<TrnsData>,
@@ -603,10 +606,11 @@ fn unfilter_and_expand_rgba(
         }
         let row_bytes = info.row_bytes(pw).unwrap_or(0);
         let len = (row_bytes + 1) * ph;
-        let rows = unfilter(&raw[offset..offset + len], &info, pw, ph)?;
+        let rows = &mut raw[offset..offset + len];
+        unfilter(rows, info.filter_bpp(), row_bytes)?;
         offset += len;
         for py in 0..ph {
-            let row = &rows[py * row_bytes..(py + 1) * row_bytes];
+            let row = &rows[py * (row_bytes + 1) + 1..(py + 1) * (row_bytes + 1)];
             let y = y0 + py * dy;
             for px in 0..pw {
                 let x = x0 + px * dx;
@@ -713,6 +717,7 @@ pub(crate) fn encode_test_png_dynamic_huffman(width: u32, height: u32, rgba: &[u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decode_png;
     use lumen_compress::deflate::adler32;
     use lumen_error::{ErrorTier, ScopedThreadLogDir, Subsystem};
 

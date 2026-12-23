@@ -2,9 +2,11 @@
 
 //! Flat, serializable DisplayList and PaintBackend contract for Lumen.
 
+mod affine;
 pub mod codec;
 pub mod types;
 
+pub use affine::Affine;
 pub use types::{
     BorderRadii, BorderWidths, Color, DisplayItem, DisplayList, Framebuffer, PaintBackend,
     PositionedGlyph, Rect, SharedPixels,
@@ -200,6 +202,28 @@ mod tests {
         // The item count follows the magic, version, flags, size, background and page origin.
         inflated_count[28..32].copy_from_slice(&500_000u32.to_le_bytes());
         assert!(DisplayList::decode_binary(&inflated_count, &limits).is_err());
+    }
+
+    #[test]
+    fn transforms_survive_encoding_and_must_be_finite() {
+        let _scope = ScopedThreadLogDir::new_temp("display_transforms");
+        let limits = ResourceLimits::strict_for_tests();
+        let with = |matrix| {
+            let mut list = DisplayList::new(8, 8, Color::WHITE);
+            list.push_item(DisplayItem::PushTransform { matrix }, &limits)
+                .unwrap();
+            list.push_item(DisplayItem::PopTransform, &limits).unwrap();
+            list
+        };
+        let list = with(Affine::new([0.5, -0.25, 1e-9, 2.0, 123_456.789, -3.0]));
+        let bytes = list.encode_binary(&limits).unwrap();
+        assert_eq!(DisplayList::decode_binary(&bytes, &limits).unwrap(), list);
+        assert!(DisplayList::decode_binary(&bytes[..bytes.len() - 9], &limits).is_err());
+
+        for bad in [f64::NAN, f64::INFINITY] {
+            let bytes = with(Affine::scale(bad)).encode_binary(&limits).unwrap();
+            assert!(DisplayList::decode_binary(&bytes, &limits).is_err());
+        }
     }
 
     #[test]

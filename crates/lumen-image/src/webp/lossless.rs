@@ -16,8 +16,13 @@ pub(super) struct ArgbImage {
     pub pixels: Vec<u32>,
 }
 
-/// Decodes a complete `VP8L` chunk payload.
-pub(super) fn decode(data: &[u8], limits: &ResourceLimits) -> WebpResult<ArgbImage> {
+/// Decodes a complete `VP8L` chunk payload. `reserve` is called with the bytes its pixels take,
+/// before they are allocated.
+pub(super) fn decode(
+    data: &[u8],
+    limits: &ResourceLimits,
+    reserve: impl FnOnce(usize),
+) -> WebpResult<ArgbImage> {
     let mut br = BitReader::new(data);
     if br.read(8) != u32::from(SIGNATURE) {
         return Err(webp_error("bad VP8L signature"));
@@ -28,9 +33,10 @@ pub(super) fn decode(data: &[u8], limits: &ResourceLimits) -> WebpResult<ArgbIma
     if br.read(3) != 0 {
         return Err(webp_error("unknown VP8L version"));
     }
-    limits
+    let rgba_len = limits
         .validate_image_dimensions(width, height)
         .map_err(limit_to_image_error)?;
+    reserve(rgba_len);
     let mut decoder = Decoder::new(limits);
     let pixels = decoder.image_stream(&mut br, width as usize, height as usize, true)?;
     if br.overrun() {

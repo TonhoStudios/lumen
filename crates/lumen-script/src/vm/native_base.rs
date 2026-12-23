@@ -62,6 +62,15 @@ impl ScriptContext {
         self.instance_base(host_usize_field(pairs, "__lumen_instance_id")?)
     }
 
+    /// The text of an instance of a class that extends `String`, whose characters are its own
+    /// properties.
+    pub(super) fn instance_text(&self, value: &ScriptValue) -> Option<ScriptValue> {
+        let base = self.native_base(value)?;
+        let text = boxed::primitive_of(&base).unwrap_or(&base);
+        matches!(text, ScriptValue::String(text) if !crate::symbols::is_symbol(text))
+            .then(|| text.clone())
+    }
+
     pub(super) fn set_native_base(
         &mut self,
         this: &ScriptValue,

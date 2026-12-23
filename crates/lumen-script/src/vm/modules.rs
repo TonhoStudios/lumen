@@ -75,7 +75,13 @@ impl ScriptContext {
             None => self.location_href.clone(),
         };
         self.enter_script_task(doc);
+        let referrer = self
+            .current_script_element
+            .map(|script| ScriptReferrer::of_element(doc, script))
+            .unwrap_or_default();
+        let outer = std::mem::replace(&mut self.module_referrer, referrer);
         let mut res = self.eval_module_source(doc, source, &module_url, url.is_none());
+        self.module_referrer = outer;
         if let Err(ref mut err) = res {
             enrich_error_line_col(&mut err.message, source);
         }
@@ -93,16 +99,39 @@ impl ScriptContext {
         module_url: &str,
         inline: bool,
     ) -> Result<ScriptValue, LumenError> {
-        if !inline {
-            return self.eval_module_inner(doc, source, module_url);
-        }
-        let document = self.modules.remove(module_url);
-        let result = self.eval_module_inner(doc, source, module_url);
-        match document {
-            Some(module) => self.modules.insert(module_url.to_string(), module),
-            None => self.modules.remove(module_url),
+        self.module_failure = None;
+        let result = if inline {
+            let document = self.modules.remove(module_url);
+            let result = self.eval_module_inner(doc, source, module_url);
+            match document {
+                Some(module) => self.modules.insert(module_url.to_string(), module),
+                None => self.modules.remove(module_url),
+            };
+            result
+        } else {
+            self.eval_module_inner(doc, source, module_url)
         };
-        result
+        let failure = self.module_failure.take();
+        let Err(err) = result else {
+            return result;
+        };
+        // The module that failed may be one that this module imports.
+        let (abort, script) = match failure {
+            Some((value, script)) => (EvalAbort::JsThrow(value), Some(script)),
+            None => (EvalAbort::Lumen(err.clone()), None),
+        };
+        let mut fuel = self.begin_step_budget();
+        let mut micro_budget =
+            BudgetCounter::new(LimitKind::Microtasks, self.limits.max_microtasks);
+        let handled = self
+            .report_uncaught(doc, abort, script, &mut fuel, 0)
+            .is_ok();
+        self.drain_microtasks_and_observers(doc, &mut fuel, &mut micro_budget, None)?;
+        if handled {
+            Ok(ScriptValue::Undefined)
+        } else {
+            Err(err)
+        }
     }
 
     pub(super) fn eval_module_inner(
@@ -138,6 +167,9 @@ impl ScriptContext {
         self.modules.insert(module_url.to_string(), ns_val.clone());
 
         let prev_script_name = self.current_script;
+        if module_url != self.location_href {
+            self.set_next_script_source(module_url);
+        }
         self.current_script = self.register_script(module_url.to_string(), source);
         let prev_url = self.current_script_url.replace(module_url.to_string());
         let prev_origins = std::mem::take(&mut self.active_origins);
@@ -209,14 +241,18 @@ impl ScriptContext {
         for stmt in statements {
             match self.exec_stmt(doc, stmt, fuel, 0, None, false)?.0 {
                 ControlFlow::None => {}
-                ControlFlow::Throw(err_val) => return Err(uncaught_throw_error(self, &err_val)),
+                ControlFlow::Throw(err_val) => {
+                    let err = uncaught_throw_error(self, &err_val);
+                    self.module_failure = Some((err_val, self.current_script));
+                    return Err(err);
+                }
                 ControlFlow::Return(_) | ControlFlow::Break(_) | ControlFlow::Continue(_) => break,
             }
         }
         Ok(())
     }
 
-    fn set_promise_handled(&mut self, promise: &ScriptValue, handled: bool) {
+    pub(super) fn set_promise_handled(&mut self, promise: &ScriptValue, handled: bool) {
         if let Some(entry) = arena_promise_id(promise).and_then(|id| self.promises.get_mut(id)) {
             entry.handled = handled;
         }
@@ -405,6 +441,7 @@ impl ScriptContext {
             headers: Vec::new(),
             body: None,
             kind: ScriptFetchKind::Script,
+            referrer: self.module_referrer.clone(),
         };
         let resp = resolver(&resolved_url, &req)?;
         if resp.status >= 400 {

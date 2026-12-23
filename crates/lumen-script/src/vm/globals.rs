@@ -121,21 +121,6 @@ pub(super) fn call_global_builtin(
             Ok(Some(make_arena_promise_object(pid)))
         }
         "serviceWorker.noop" => Ok(Some(ScriptValue::Undefined)),
-        "reportError" => {
-            let message = args
-                .first()
-                .map(|value| format_js_exception(ctx, value))
-                .unwrap_or_default();
-            let line = format!("Uncaught {message}");
-            let _logged = record(
-                ErrorTier::Medium,
-                Subsystem::Script,
-                "SCRIPT_REPORTED_ERROR",
-                format!("reportError: {message} {}", ctx.describe_origin()),
-            );
-            ctx.push_console_log(line)?;
-            Ok(Some(ScriptValue::Undefined))
-        }
         _ => Ok(None),
     }
 }

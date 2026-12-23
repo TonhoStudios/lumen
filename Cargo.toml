@@ -14,6 +14,7 @@ members = [
     "crates/lumen-raster-cpu",
     "crates/lumen-ipc",
     "crates/lumen-compress",
+    "crates/lumen-av1",
     "crates/lumen-image",
     "crates/lumen-window",
     "crates/lumen-net",
@@ -42,3 +43,36 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# The AV1 decoder is unusably slow unoptimized; its overflow checks stay on.
+[profile.dev.package.heifer-av1-dec]
+opt-level = 2
+
+# Built for size, to keep `lumen-cli` under its 8 MB limit: the AV1 decoder, whose code is large,
+# and crates whose speed does not show in page load times.
+[profile.release.package.heifer-av1-dec]
+opt-level = "z"
+
+[profile.release.package.rustls]
+opt-level = "s"
+
+[profile.release.package.rustls-webpki]
+opt-level = "s"
+
+[profile.release.package.lumen-cli]
+opt-level = "s"
+
+[profile.release.package.lumen-engine]
+opt-level = "s"
+
+[profile.release.package.lumen-error]
+opt-level = "s"
+
+[profile.release.package.lumen-ipc]
+opt-level = "s"
+
+[profile.release.package.lumen-net]
+opt-level = "s"
+
+[profile.release.package.lumen-window]
+opt-level = "s"

@@ -107,6 +107,16 @@ impl ScriptContext {
         &self.origin
     }
 
+    /// Sets `document.referrer`: the address the server was told the document was reached from,
+    /// empty when it was told none.
+    pub fn set_document_referrer(&mut self, referrer: &str) {
+        self.document_referrer = referrer.to_owned();
+    }
+
+    pub(crate) fn document_referrer(&self) -> &str {
+        &self.document_referrer
+    }
+
     /// Sets the active Web Storage origin used to isolate `localStorage` and `sessionStorage`.
     pub fn set_origin(&mut self, origin: &str) {
         let trimmed = origin.trim();

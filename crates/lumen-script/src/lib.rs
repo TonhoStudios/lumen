@@ -22,11 +22,14 @@ mod date;
 mod document_tests;
 mod dom_api;
 mod fast_hash;
+pub mod forms;
 #[cfg(test)]
 mod gc_tests;
 mod ident;
 mod ident_chars;
 pub mod identity;
+#[cfg(test)]
+mod interaction_tests;
 mod js_string;
 mod key_index;
 mod lexer;
@@ -66,9 +69,9 @@ pub use dom_api::cssom::REDIRECTED_SHEET_MARK;
 pub use js_string::JsStr;
 pub use object_pairs::ObjectPairs;
 pub use vm::{
-    CookieReadFn, CookieWriteFn, FetchResolver, GcStats, ImageOutcome, PageLayout, ScriptContext,
-    ScriptEvent, ScriptEventKind, ScriptFetchKind, ScriptFetchRequest, ScriptFetchResponse,
-    ScriptValue,
+    ClickOutcome, CookieReadFn, CookieWriteFn, FetchResolver, FormSubmission, GcStats,
+    ImageOutcome, PageLayout, PageNavigation, ScriptContext, ScriptEvent, ScriptEventKind,
+    ScriptFetchKind, ScriptFetchRequest, ScriptFetchResponse, ScriptReferrer, ScriptValue,
 };
 
 /// Collects and executes all inline `<script>` elements in `doc` in document order under `limits`.

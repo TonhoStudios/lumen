@@ -11,7 +11,8 @@ pub use os_channel::{os_ipc_pair, read_lipc_frame, write_lipc_frame, OsIpcChanne
 pub use protocol::{
     decode_content_to_host, decode_frame, decode_host_to_content, decode_host_to_net,
     decode_net_to_host, encode_content_to_host, encode_frame, encode_host_to_content,
-    encode_host_to_net, encode_net_to_host, ContentToHost, HostToContent, HostToNet, NetToHost,
+    encode_host_to_net, encode_net_to_host, ContentToHost, FetchReferrer, HostToContent, HostToNet,
+    NetToHost,
 };
 
 #[cfg(test)]
@@ -177,6 +178,7 @@ mod tests {
             method: "HEAD".to_string(),
             headers: vec![("Accept".to_string(), "application/json".to_string())],
             body: None,
+            referrer: None,
         };
         let req_no_body_bytes = encode_host_to_net(&fetch_req_no_body, &limits).unwrap();
         assert_eq!(req_no_body_bytes[8], 2);
@@ -194,6 +196,7 @@ mod tests {
                 ("X-Trace".to_string(), "abc123".to_string()),
             ],
             body: Some(br#"{"ok":true}"#.to_vec()),
+            referrer: None,
         };
         let req_body_bytes = encode_host_to_net(&fetch_req_body, &limits).unwrap();
         assert_eq!(req_body_bytes[8], 2);
@@ -219,6 +222,7 @@ mod tests {
             method: "GET".to_string(),
             headers: vec![],
             body: None,
+            referrer: None,
         };
         let err_url = encode_host_to_net(&over_url, &url_limits).unwrap_err();
         assert_eq!(err_url.code, "URL_BYTES");
@@ -237,6 +241,7 @@ mod tests {
                 ("B".to_string(), "2".to_string()),
             ],
             body: None,
+            referrer: None,
         };
         let err_hdr_count = encode_host_to_net(&over_hdr_count, &hdr_count_limits).unwrap_err();
         assert_eq!(err_hdr_count.code, "HTTP_HEADERS");
@@ -252,6 +257,7 @@ mod tests {
             method: "GET".to_string(),
             headers: vec![("X-Long".to_string(), "123456".to_string())],
             body: None,
+            referrer: None,
         };
         let err_hdr_bytes = encode_host_to_net(&over_hdr_bytes, &hdr_bytes_limits).unwrap_err();
         assert_eq!(err_hdr_bytes.code, "HTTP_HEADER_BYTES");
@@ -267,6 +273,7 @@ mod tests {
             method: "POST".to_string(),
             headers: vec![],
             body: Some(vec![1, 2, 3, 4, 5]),
+            referrer: None,
         };
         let err_body = encode_host_to_net(&over_body, &body_limits).unwrap_err();
         assert_eq!(err_body.code, "HTTP_BODY_BYTES");

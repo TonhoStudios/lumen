@@ -322,6 +322,8 @@ impl TreeBuilder {
                     self.close_tr_if_open();
                 } else if matches!(name.as_str(), "td" | "th") {
                     self.close_cell_if_open();
+                } else if matches!(name.as_str(), "option" | "optgroup") {
+                    self.close_options_if_open(name == "optgroup");
                 }
 
                 let parent = self.current_parent();
@@ -459,6 +461,21 @@ impl TreeBuilder {
             |tag| tag == "li",
             |tag| matches!(tag, "ul" | "ol" | "menu" | "dir" | "table" | "td" | "th"),
         );
+    }
+
+    /// An `<option>` ends where the next one or an `<optgroup>` starts, and an `<optgroup>`
+    /// where the next one does.
+    fn close_options_if_open(&mut self, groups: bool) {
+        self.close_if_open_before(
+            |tag| tag == "option",
+            |tag| matches!(tag, "select" | "datalist" | "optgroup"),
+        );
+        if groups {
+            self.close_if_open_before(
+                |tag| tag == "optgroup",
+                |tag| matches!(tag, "select" | "datalist"),
+            );
+        }
     }
 
     fn close_dt_or_dd_if_open(&mut self) {

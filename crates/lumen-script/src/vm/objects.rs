@@ -780,13 +780,19 @@ impl ScriptContext {
             ScriptValue::Object(_)
             | ScriptValue::ObjectRef(_)
             | ScriptValue::Function(_)
-            | ScriptValue::Element(_) => self
-                .own_property_entries(value)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(k, _)| k)
-                .filter(|k| self.is_enumerable_own(value, k))
-                .collect(),
+            | ScriptValue::Element(_) => {
+                let mut keys = self
+                    .instance_text(value)
+                    .map(|text| self.own_enumerable_keys(&text))
+                    .unwrap_or_default();
+                let own = self.own_property_entries(value).unwrap_or_default();
+                keys.extend(
+                    own.into_iter()
+                        .map(|(k, _)| k)
+                        .filter(|k| self.is_enumerable_own(value, k)),
+                );
+                keys
+            }
             _ => Vec::new(),
         }
     }
@@ -814,10 +820,18 @@ impl ScriptContext {
                 .collect(),
             ScriptValue::Object(pairs) => {
                 if host_object_tag(pairs) == Some("instance") {
-                    host_usize_field(pairs, "__lumen_instance_id")
-                        .and_then(|id| self.instance_fields(id))
-                        .map(<[(String, ScriptValue)]>::to_vec)
-                        .unwrap_or_default()
+                    let mut out = self
+                        .instance_text(val)
+                        .map(|text| self.extract_object_spread_pairs(&text))
+                        .unwrap_or_default();
+                    out.extend(
+                        host_usize_field(pairs, "__lumen_instance_id")
+                            .and_then(|id| self.instance_fields(id))
+                            .into_iter()
+                            .flatten()
+                            .cloned(),
+                    );
+                    out
                 } else {
                     pairs
                         .iter()

@@ -12,15 +12,17 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use lumen_css::{parse_stylesheet_with_media, MediaContext};
-use lumen_dom::{Document, ScriptSource, StylesheetSource};
+use lumen_dom::{Document, NodeId, ScriptSource, StylesheetSource};
 use lumen_error::{record, report_error, ErrorTier, LumenError, Subsystem};
 use lumen_html::parse_html;
-use lumen_image::decode_image;
-use lumen_ipc::{os_ipc_pair, HostToNet, IpcChannel, NetToHost, OsIpcChannel, OsIpcPair};
+use lumen_image::decode_image_reserved;
+use lumen_ipc::{
+    os_ipc_pair, FetchReferrer, HostToNet, IpcChannel, NetToHost, OsIpcChannel, OsIpcPair,
+};
 use lumen_layout::{LayoutImage, LayoutInteractionState, ViewportScroll};
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 use lumen_net::identity::{fetch_metadata_headers, fetch_site, FetchDestination};
-use lumen_net::referrer::ReferrerPolicy;
+use lumen_net::referrer::{Referrer, ReferrerPolicy};
 use lumen_net::{
     is_forbidden_request_header, requires_cors_preflight, validate_cors_access,
     validate_cors_preflight, CancellationToken, CookieJar, HttpCache, HttpClient, HttpMethod,
@@ -28,7 +30,7 @@ use lumen_net::{
 };
 use lumen_script::{
     CookieReadFn, CookieWriteFn, FetchResolver, ScriptFetchKind, ScriptFetchRequest,
-    ScriptFetchResponse,
+    ScriptFetchResponse, ScriptReferrer,
 };
 
 use crate::css_urls::rebase_css_urls;
@@ -145,10 +147,15 @@ pub fn render_url_to_png(url: &str, options: &RenderOptions) -> Result<RenderOut
 
 #[derive(Default)]
 pub(crate) struct NavigationRequest<'a> {
-    pub post_body: Option<&'a str>,
+    pub post_body: Option<&'a [u8]>,
+    /// The media type of `post_body`; without it, that of a URL-encoded form.
+    pub post_type: Option<&'a str>,
     pub initiator: Option<String>,
-    /// The policy of the page behind `initiator`.
-    pub referrer_policy: ReferrerPolicy,
+    /// Whether the user started it, by following a link.
+    pub user_activated: bool,
+    /// The address of the page behind `initiator`, when it has one, and what the server may
+    /// see of it.
+    pub referrer: Option<Referrer>,
     pub images: ImageMode,
 }
 
@@ -196,26 +203,20 @@ pub(crate) fn load_assets_for_parsed_url_with_cookies(
             let mut req_headers = fetch_metadata_headers(
                 FetchDestination::Document,
                 fetch_site(request.initiator.as_deref(), &url.origin_string()),
-                request.initiator.is_none(),
+                request.initiator.is_none() || request.user_activated,
             );
-            if let Some(referrer) = request
-                .initiator
-                .as_deref()
-                .and_then(|origin| request.referrer_policy.referrer_of_origin(origin, url))
-            {
-                req_headers.push(("Referer".to_string(), referrer));
-            }
             let now_ms = now_epoch_ms();
             if let Some(jar_arc) = cookie_jar {
                 if let Ok(jar) = jar_arc.lock() {
-                    if let Some(cookie_hdr) = jar.request_cookie_header(
-                        url,
-                        request
-                            .initiator
-                            .as_ref()
-                            .is_some_and(|origin| *origin != url.origin_string()),
-                        now_ms,
-                    ) {
+                    let origin = url.origin_string();
+                    let cookies = if request.post_body.is_some() {
+                        let cross_origin = request.initiator.as_ref().is_some_and(|o| *o != origin);
+                        jar.request_cookie_header(url, cross_origin, now_ms)
+                    } else {
+                        let site = fetch_site(request.initiator.as_deref(), &origin);
+                        jar.navigation_cookie_header(url, site == "cross-site", now_ms)
+                    };
+                    if let Some(cookie_hdr) = cookies {
                         req_headers.push(("Cookie".to_string(), cookie_hdr));
                     }
                 }
@@ -223,9 +224,16 @@ pub(crate) fn load_assets_for_parsed_url_with_cookies(
             let method = if request.post_body.is_some() {
                 req_headers.push((
                     "Content-Type".into(),
-                    "application/x-www-form-urlencoded".into(),
+                    request
+                        .post_type
+                        .unwrap_or("application/x-www-form-urlencoded")
+                        .into(),
                 ));
                 if let Some(origin) = request.initiator {
+                    let origin = request
+                        .referrer
+                        .as_ref()
+                        .map_or(origin, |referrer| referrer.form_origin_for(url));
                     req_headers.push(("Origin".into(), origin));
                 }
                 HttpMethod::Post
@@ -237,7 +245,8 @@ pub(crate) fn load_assets_for_parsed_url_with_cookies(
                 url,
                 method,
                 &req_headers,
-                request.post_body.map(str::as_bytes),
+                request.post_body,
+                request.referrer.as_ref(),
                 Some(cancel),
                 &options.limits,
             )?;
@@ -308,6 +317,7 @@ pub(crate) fn load_assets_for_parsed_url_with_cookies(
                 lumen_html::encoding::decode_document(&resp.body, content_type, &options.limits);
             let final_url = resp.final_url;
             let header_policy = ReferrerPolicy::from_headers(&resp.headers);
+            let referrer = resp.referrer.unwrap_or_default();
             let sub_t0 = std::time::Instant::now();
             crate::trace!(
                 "fetched document {} ({} bytes), loading subresources...",
@@ -334,6 +344,7 @@ pub(crate) fn load_assets_for_parsed_url_with_cookies(
                 loaded.warnings.len()
             );
             loaded.warnings.extend(cookie_warnings);
+            loaded.image_state.referrer = referrer;
             let label = format_url_label(&final_url);
 
             Ok(LoadedPageAssets {
@@ -473,23 +484,26 @@ pub(crate) fn now_epoch_ms() -> u64 {
 
 /// Executes a general HTTP/HTTPS request (`GET`, `POST`, `PUT`, `DELETE`, `OPTIONS`, `HEAD`,
 /// `PATCH`) with custom headers and optional body across `HostToNet` / `NetToHost` OS IPC framing.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn fetch_request_via_ipc(
     request_id: u64,
     url: &ParsedUrl,
     method: HttpMethod,
     headers: &[(String, String)],
     body: Option<&[u8]>,
+    referrer: Option<&Referrer>,
     cancel: Option<&CancellationToken>,
     limits: &ResourceLimits,
 ) -> Result<HttpResponse, LumenError> {
     // A sandboxed content process reaches the network through its host.
-    if let Some(reply) = crate::sandbox::broker::fetch(url, method, headers, body, cancel) {
+    if let Some(reply) = crate::sandbox::broker::fetch(url, method, headers, body, referrer, cancel)
+    {
         return reply;
     }
     crate::sandbox::enforce_sandbox_network_access("HTTP/HTTPS network fetch")?;
     with_net_os_ipc_pair(*limits, |host, net| {
         fetch_request_over_channel(
-            host, net, request_id, url, method, headers, body, cancel, limits,
+            host, net, request_id, url, method, headers, body, referrer, cancel, limits,
         )
     })
 }
@@ -503,10 +517,11 @@ fn fetch_request_over_channel(
     method: HttpMethod,
     headers: &[(String, String)],
     body: Option<&[u8]>,
+    referrer: Option<&Referrer>,
     cancel: Option<&CancellationToken>,
     limits: &ResourceLimits,
 ) -> Result<HttpResponse, LumenError> {
-    if method == HttpMethod::Get && headers.is_empty() && body.is_none() {
+    if method == HttpMethod::Get && headers.is_empty() && body.is_none() && referrer.is_none() {
         host.send(&HostToNet::Fetch {
             request_id,
             url: url.as_str().to_string(),
@@ -518,12 +533,13 @@ fn fetch_request_over_channel(
             method: method.as_str().to_string(),
             headers: headers.to_vec(),
             body: body.map(<[u8]>::to_vec),
+            referrer: referrer.map(referrer_message),
         })?;
     }
 
-    let (req_id, req_url_str, req_method, req_headers, req_body) = match net.recv()? {
+    let (req_id, req_url_str, req_method, req_headers, req_body, req_referrer) = match net.recv()? {
         HostToNet::Fetch { request_id, url } => {
-            (request_id, url, HttpMethod::Get, Vec::new(), None)
+            (request_id, url, HttpMethod::Get, Vec::new(), None, None)
         }
         HostToNet::FetchRequest {
             request_id,
@@ -531,6 +547,7 @@ fn fetch_request_over_channel(
             method,
             headers,
             body,
+            referrer,
         } => {
             let parsed_method = HttpMethod::from_str_ci(&method).ok_or_else(|| {
                 record(
@@ -540,7 +557,7 @@ fn fetch_request_over_channel(
                     format!("unsupported HTTP method in IPC fetch: {method}"),
                 )
             })?;
-            (request_id, url, parsed_method, headers, body)
+            (request_id, url, parsed_method, headers, body, referrer)
         }
         HostToNet::CancelFetch { .. } => {
             return Err(record(
@@ -576,6 +593,11 @@ fn fetch_request_over_channel(
         method: req_method,
         headers: req_headers,
         body: req_body,
+        referrer: req_referrer
+            .map(|FetchReferrer { url, policy }| {
+                ParsedUrl::parse(&url, limits).map(|source| Referrer { source, policy })
+            })
+            .transpose()?,
     };
     let response = match HttpClient::new(*limits).request(parsed.as_str(), &req_opts, cancel) {
         Ok(resp) => resp,
@@ -661,6 +683,7 @@ fn fetch_request_over_channel(
             status,
             headers: response.headers,
             body: reassembled,
+            referrer: response.referrer,
         }),
         NetToHost::FetchError {
             tier,
@@ -680,6 +703,37 @@ fn fetch_request_over_channel(
             "expected ResponseEnd from network endpoint",
         )),
     }
+}
+
+/// `referrer` as other processes receive it.
+pub(crate) fn referrer_message(referrer: &Referrer) -> FetchReferrer {
+    FetchReferrer {
+        url: referrer.source.as_str().to_owned(),
+        policy: referrer.policy,
+    }
+}
+
+/// The referrer of a script's request from the page at `page`: that page, or what the script
+/// gave in its place, which may only be an address of the same origin.
+fn script_referrer(
+    asked: &ScriptReferrer,
+    page: &ParsedUrl,
+    policy: ReferrerPolicy,
+    limits: &ResourceLimits,
+) -> Option<Referrer> {
+    let source = match asked.url.as_deref().map(str::trim) {
+        Some("") => return None,
+        Some(url) => page
+            .resolve(url, limits)
+            .ok()
+            .filter(|url| url.origin_string() == page.origin_string())
+            .unwrap_or_else(|| page.clone()),
+        None => page.clone(),
+    };
+    Some(Referrer {
+        source,
+        policy: asked.policy.unwrap_or(policy),
+    })
 }
 
 fn is_cors_safelisted_request_header(name: &str, value: &str) -> bool {
@@ -832,6 +886,9 @@ pub(crate) fn build_fetch_resolver(
 
         let target_origin = target.origin_string();
         let cross_origin = target_origin != effective_origin;
+        let referrer = base_parsed
+            .as_ref()
+            .and_then(|page| script_referrer(&req.referrer, page, referrer_policy, &limits));
 
         if !is_script && cross_origin && requires_cors_preflight(method, &script_headers) {
             let preflight_id = req_seq.fetch_add(1, Ordering::Relaxed);
@@ -860,6 +917,7 @@ pub(crate) fn build_fetch_resolver(
                 HttpMethod::Options,
                 &preflight_headers,
                 None,
+                referrer.as_ref(),
                 None,
                 &limits,
             )?;
@@ -879,12 +937,6 @@ pub(crate) fn build_fetch_resolver(
                 false,
             ),
         );
-        if let Some(referrer) = base_parsed
-            .as_ref()
-            .and_then(|base| referrer_policy.referrer(base, &target))
-        {
-            outgoing_headers.push(("Referer".to_string(), referrer));
-        }
         if is_cacheable_get
             && !outgoing_headers
                 .iter()
@@ -912,6 +964,7 @@ pub(crate) fn build_fetch_resolver(
             method,
             &outgoing_headers,
             req.body.as_deref(),
+            referrer.as_ref(),
             None,
             &limits,
         )?;
@@ -1155,9 +1208,6 @@ fn fetch_limited_network_bytes(
         fetch_site(Some(&base_origin), &target_origin),
         false,
     );
-    if let Some(referrer) = referrer_policy.referrer(base_url, &target) {
-        req_headers.push(("Referer".to_string(), referrer));
-    }
     let now_ms = now_epoch_ms();
     let is_cross_site = target_origin != base_origin;
     if let Some(jar_arc) = cookie_jar {
@@ -1173,6 +1223,10 @@ fn fetch_limited_network_bytes(
         HttpMethod::Get,
         &req_headers,
         None,
+        Some(&Referrer {
+            source: base_url.clone(),
+            policy: referrer_policy,
+        }),
         Some(cancel),
         &options.limits,
     );
@@ -1268,6 +1322,7 @@ fn read_limited_local_bytes(
             &target,
             HttpMethod::Get,
             &req_headers,
+            None,
             None,
             Some(cancel),
             &options.limits,
@@ -1380,7 +1435,7 @@ pub(crate) fn decode_image_or_svg(
     }
     // Decoding now checks the image and finds its size; layout decodes it again, at the size
     // it is drawn at, when a frame draws it. Small images keep their pixels.
-    let decoded = decode_image(bytes, limits)?;
+    let (decoded, _memory) = decode_image_reserved(bytes, limits)?;
     let keep = (decoded.rgba_pixels.len() <= KEEP_DECODED_IMAGE_BYTES)
         .then(|| lumen_layout::SharedPixels::new(decoded.rgba_pixels));
     Ok(LayoutImage::encoded(
@@ -1398,8 +1453,17 @@ pub(crate) fn decode_image_or_svg(
 const KEEP_DECODED_IMAGE_BYTES: usize = 256 * 1024;
 
 /// The decoder layout uses to decode a bitmap image again.
-fn decode_bitmap(bytes: &[u8], limits: &ResourceLimits) -> Result<(u32, u32, Vec<u8>), LumenError> {
-    decode_image(bytes, limits).map(|image| (image.width, image.height, image.rgba_pixels))
+fn decode_bitmap(
+    bytes: &[u8],
+    limits: &ResourceLimits,
+) -> Result<lumen_layout::DecodedPixels, LumenError> {
+    let (image, memory) = decode_image_reserved(bytes, limits)?;
+    Ok(lumen_layout::DecodedPixels {
+        width: image.width,
+        height: image.height,
+        pixels: image.rgba_pixels,
+        memory,
+    })
 }
 
 #[cfg(test)]
@@ -1571,6 +1635,15 @@ struct SubresourceLoader<'a> {
     warnings: Vec<LumenError>,
 }
 
+/// A resource to download: its address, and the referrer policy of the element that asks for
+/// it, if it has its own.
+type Requested = (String, Option<ReferrerPolicy>);
+
+/// The policy of the `referrerpolicy` attribute of `element`.
+pub(crate) fn element_policy(doc: &Document, element: NodeId) -> Option<ReferrerPolicy> {
+    ReferrerPolicy::from_keyword(doc.get_attribute(element, "referrerpolicy")?)
+}
+
 /// What [`SubresourceLoader::load`] downloads for.
 #[derive(Clone, Copy)]
 struct SubresourceKind {
@@ -1588,7 +1661,7 @@ impl SubresourceLoader<'_> {
     /// the page may not download anything else.
     fn load<T: Send>(
         &mut self,
-        srcs: Vec<String>,
+        srcs: Vec<Requested>,
         kind: SubresourceKind,
         already_loaded: usize,
         decode: impl Fn(&str, Vec<u8>) -> Result<T, LumenError> + Sync,
@@ -1620,46 +1693,46 @@ impl SubresourceLoader<'_> {
                     may_continue = false;
                     break;
                 }
-                jobs.extend(
-                    waiting
-                        .next()
-                        .map(|src| (src, allocate_request_id(self.next_request_id))),
-                );
+                jobs.extend(waiting.next().map(|(src, policy)| {
+                    let policy = policy.unwrap_or(self.referrer_policy);
+                    (src, policy, allocate_request_id(self.next_request_id))
+                }));
             }
             let (base_url, options) = (self.base_url, self.options);
-            let referrer_policy = self.referrer_policy;
             let (cancel, cookie_jar) = (self.cancel, self.cookie_jar);
-            let results = crate::parallel::run_in_parallel(&jobs, |(src, request_id)| {
-                let mut warnings = Vec::new();
-                let fetched = if cancel.is_cancelled() {
-                    Err(record(
-                        ErrorTier::Medium,
-                        Subsystem::Net,
-                        "FETCH_CANCELLED",
-                        "subresource loading cancelled",
-                    ))
-                } else {
-                    fetch_limited_network_bytes(
-                        base_url,
-                        referrer_policy,
-                        src,
-                        kind.subsystem,
-                        kind.bytes.0,
-                        kind.bytes.1,
-                        cancel,
-                        *request_id,
-                        options,
-                        cookie_jar,
-                        &mut warnings,
-                    )
-                };
-                let decoded = fetched.map(|bytes| {
-                    bytes
-                        .and_then(|bytes| decode(src, bytes).map_err(|err| warnings.push(err)).ok())
+            let results =
+                crate::parallel::run_in_parallel(&jobs, |(src, referrer_policy, request_id)| {
+                    let mut warnings = Vec::new();
+                    let fetched = if cancel.is_cancelled() {
+                        Err(record(
+                            ErrorTier::Medium,
+                            Subsystem::Net,
+                            "FETCH_CANCELLED",
+                            "subresource loading cancelled",
+                        ))
+                    } else {
+                        fetch_limited_network_bytes(
+                            base_url,
+                            *referrer_policy,
+                            src,
+                            kind.subsystem,
+                            kind.bytes.0,
+                            kind.bytes.1,
+                            cancel,
+                            *request_id,
+                            options,
+                            cookie_jar,
+                            &mut warnings,
+                        )
+                    };
+                    let decoded = fetched.map(|bytes| {
+                        bytes.and_then(|bytes| {
+                            decode(src, bytes).map_err(|err| warnings.push(err)).ok()
+                        })
+                    });
+                    (decoded, warnings)
                 });
-                (decoded, warnings)
-            });
-            for ((src, _), (result, warnings)) in jobs.into_iter().zip(results) {
+            for ((src, _, _), (result, warnings)) in jobs.into_iter().zip(results) {
                 self.warnings.extend(warnings);
                 if let Some(resource) = result? {
                     loaded.push((src, resource));
@@ -1673,11 +1746,11 @@ impl SubresourceLoader<'_> {
     }
 }
 
-/// The items of `srcs` without the repeated ones.
-fn unique(srcs: impl IntoIterator<Item = String>) -> Vec<String> {
+/// The items of `srcs` without the repeated addresses: the first element with one decides.
+fn unique(srcs: impl IntoIterator<Item = Requested>) -> Vec<Requested> {
     let mut seen = HashSet::new();
     srcs.into_iter()
-        .filter(|src| seen.insert(src.clone()))
+        .filter(|(src, _)| seen.insert(src.clone()))
         .collect()
 }
 
@@ -1722,12 +1795,28 @@ fn load_page_resources(
     let (base_url, options) = (loader.base_url, loader.options);
     let limits = &options.limits;
 
+    let doc = &parsed.document;
+    let mut link_policies = HashMap::new();
+    for link in doc.elements_by_tag_name("link") {
+        let is_sheet = doc.get_attribute(link, "rel").is_some_and(|rel| {
+            rel.split_ascii_whitespace()
+                .any(|token| token.eq_ignore_ascii_case("stylesheet"))
+        });
+        if let Some(href) = doc.get_attribute(link, "href").filter(|_| is_sheet) {
+            link_policies
+                .entry(href.trim())
+                .or_insert_with(|| element_policy(doc, link));
+        }
+    }
     let sheets = unique(
         parsed
             .stylesheet_sources
             .iter()
             .filter_map(|source| match source {
-                StylesheetSource::ExternalHref(href) => Some(href.clone()),
+                StylesheetSource::ExternalHref(href) => Some((
+                    href.clone(),
+                    link_policies.get(href.as_str()).copied().flatten(),
+                )),
                 StylesheetSource::Inline(_) => None,
             }),
     );
@@ -1751,17 +1840,17 @@ fn load_page_resources(
     let scripts = unique(
         parsed
             .document
-            .collect_script_sources()
+            .collect_script_elements()
             .into_iter()
-            .filter_map(|source| match source {
-                ScriptSource::External(src) => Some(src),
+            .filter_map(|(script, source)| match source {
+                ScriptSource::External(src) => Some((src, element_policy(doc, script))),
                 ScriptSource::Inline(_) => None,
             }),
     );
-    let (embedded, remote): (Vec<String>, Vec<String>) = scripts
+    let (embedded, remote): (Vec<Requested>, Vec<Requested>) = scripts
         .into_iter()
-        .partition(|src| crate::data_url::is_data_url(src));
-    for src in embedded {
+        .partition(|(src, _)| crate::data_url::is_data_url(src));
+    for (src, _) in embedded {
         if let Err(violation) = check_limit(
             LimitKind::ExternalScripts,
             loaded.external_scripts.len() + 1,
@@ -1814,21 +1903,25 @@ fn load_page_resources(
         bytes: (LimitKind::FontBytes, limits.max_font_bytes),
         count: Some((LimitKind::WebFonts, limits.max_web_fonts)),
     };
+    let fonts = fonts.into_iter().map(|src| (src, None)).collect();
     let (fonts, may_continue) = loader.load(fonts, kind, 0, |_, bytes| Ok(bytes))?;
     loaded.web_fonts.extend(fonts);
     if !may_continue {
         return Ok(());
     }
 
-    let images = unique(
-        lumen_css::image_sources(
-            &parsed.document,
-            &MediaContext::new(options.width, options.height),
-        )
+    let media = MediaContext::new(options.width, options.height);
+    let shown = doc
+        .elements_by_tag_name("img")
         .into_iter()
-        .chain(style_images),
-    );
-    loaded.image_state.remember(&images, limits);
+        .filter_map(|img| {
+            let source = lumen_css::image_source(doc, img, &media)?;
+            Some((source.url, element_policy(doc, img)))
+        });
+    let images = unique(shown.chain(style_images.into_iter().map(|src| (src, None))));
+    loaded
+        .image_state
+        .remember(images.iter().map(|(src, _)| src.as_str()), limits);
     if loaded.image_mode == ImageMode::KeepEncoded {
         let (images, _) = loader.load(images, image_kind(limits), 0, |_, bytes| Ok(bytes))?;
         loaded.encoded_images.extend(images);
@@ -1851,7 +1944,7 @@ fn image_kind(limits: &ResourceLimits) -> SubresourceKind {
 
 fn load_network_images(
     loader: &mut SubresourceLoader<'_>,
-    images: Vec<String>,
+    images: Vec<Requested>,
     already_loaded: usize,
 ) -> Result<Vec<(String, LayoutImage)>, LumenError> {
     let (base_url, limits) = (loader.base_url, &loader.options.limits);
@@ -2192,7 +2285,7 @@ fn load_images(
         loaded.image_state.started = subresource_count;
         loaded
             .image_state
-            .remember(std::slice::from_ref(&src_trimmed), &options.limits);
+            .remember(std::iter::once(src_trimmed.as_str()), &options.limits);
         if let Some(bytes) = read(&src_trimmed, &mut loaded.warnings)? {
             if loaded.image_mode == ImageMode::KeepEncoded {
                 loaded.encoded_images.push((src_trimmed, bytes));

@@ -2,6 +2,7 @@
 use crate::{net_loader::*, RenderOptions};
 use lumen_error::{record, report_error, ErrorTier, LumenError, Subsystem};
 use lumen_ipc::protocol::{ViewAsset, ViewDocument};
+use lumen_net::referrer::Referrer;
 use lumen_net::{CancellationToken, CookieJar, ParsedUrl, UrlScheme};
 use std::{
     path::Path,
@@ -24,9 +25,12 @@ impl ViewLoader {
         self.cookies = Arc::new(Mutex::new(CookieJar::new()));
     }
 
+    /// Loads the page at `url`. `from` is the page whose link was followed, `None` when the user
+    /// or the host gave the address.
     pub fn url(
         &mut self,
         url: &str,
+        from: Option<&Referrer>,
         options: RenderOptions,
         cancel: &CancellationToken,
     ) -> Result<ViewDocument, LumenError> {
@@ -43,7 +47,11 @@ impl ViewLoader {
             &target,
             NavigationRequest {
                 images: ImageMode::KeepEncoded,
-                ..NavigationRequest::default()
+                initiator: from.map(|from| from.source.origin_string()),
+                user_activated: from.is_some(),
+                referrer: from.cloned(),
+                post_body: None,
+                post_type: None,
             },
             None,
             cancel,
@@ -94,9 +102,12 @@ impl ViewLoader {
             .filter(|url| matches!(url.scheme(), UrlScheme::Http | UrlScheme::Https))
             .map(|url| url.as_str().to_owned())
             .unwrap_or_default();
+        let (referrer_policy, referrer) = page.image_state.into_referrer();
         ViewDocument {
             html: page.html,
             url,
+            referrer,
+            referrer_policy,
             width: options.width,
             height: options.height,
             assets,

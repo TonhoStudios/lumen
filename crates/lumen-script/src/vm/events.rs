@@ -139,7 +139,7 @@ impl ScriptContext {
     }
 
     pub(crate) fn register_listener(&mut self, node_id: NodeId, event_type: String, fn_id: usize) {
-        self.register_listener_with(node_id, event_type, fn_id, false);
+        self.register_listener_with(node_id, event_type, fn_id, false, false);
     }
 
     /// Adds a listener unless the same one is already registered (DOM Standard).
@@ -149,12 +149,14 @@ impl ScriptContext {
         event_type: String,
         fn_id: usize,
         once: bool,
+        window: bool,
     ) {
-        if self
-            .listeners
-            .iter()
-            .any(|l| l.node_id == node_id && l.event_type == event_type && l.fn_id == fn_id)
-        {
+        if self.listeners.iter().any(|l| {
+            l.node_id == node_id
+                && l.event_type == event_type
+                && l.fn_id == fn_id
+                && l.window == window
+        }) {
             return;
         }
         self.listeners.push(RegisteredListener {
@@ -162,6 +164,7 @@ impl ScriptContext {
             event_type,
             fn_id,
             once,
+            window,
         });
     }
 
@@ -223,9 +226,11 @@ impl ScriptContext {
         node_id: NodeId,
         event_type: &str,
         listener: &ScriptValue,
+        window: bool,
     ) {
         let matches = |ctx: &Self, l: &RegisteredListener| {
             l.node_id == node_id
+                && l.window == window
                 && l.event_type == event_type
                 && match listener {
                     ScriptValue::Function(id) => l.fn_id == *id,
@@ -238,16 +243,23 @@ impl ScriptContext {
     }
 
     /// The listeners of `event_type` on `node_id`, in registration order; `once` listeners
-    /// are removed before they run.
-    pub(super) fn take_listeners(&mut self, node_id: NodeId, event_type: &str) -> Vec<usize> {
+    /// are removed before they run. With `window_only`, those of `document` are left out.
+    pub(super) fn take_listeners(
+        &mut self,
+        node_id: NodeId,
+        event_type: &str,
+        window_only: bool,
+    ) -> Vec<usize> {
+        let wanted = |l: &RegisteredListener| {
+            l.node_id == node_id && l.event_type == event_type && (l.window || !window_only)
+        };
         let fns = self
             .listeners
             .iter()
-            .filter(|l| l.node_id == node_id && l.event_type == event_type)
+            .filter(|l| wanted(l))
             .map(|l| l.fn_id)
             .collect();
-        self.listeners
-            .retain(|l| !(l.once && l.node_id == node_id && l.event_type == event_type));
+        self.listeners.retain(|l| !(l.once && wanted(l)));
         fns
     }
 
@@ -306,7 +318,7 @@ impl ScriptContext {
             if state.propagation_stopped {
                 break;
             }
-            let calls = self.listener_calls(doc, current_target, &event_type, &mut fuel, 0);
+            let calls = self.listener_calls(doc, current_target, &event_type, false, &mut fuel, 0);
 
             for call in calls {
                 let evt_obj = make_event_object(
@@ -327,7 +339,7 @@ impl ScriptContext {
                     Some(&mut state),
                 );
                 state.default_prevented |= call.cancels(&result);
-                self.report_listener_result(&event_type, result)
+                self.report_listener_result(doc, &event_type, result, call.fn_id, &mut fuel, 0)
                     .map_err(|abort| abort_to_lumen_error(self, abort))?;
             }
         }
@@ -388,6 +400,39 @@ impl ScriptContext {
         Ok(())
     }
 
+    /// Dispatches an event whose target is the window: only its own listeners and handler run.
+    pub(super) fn dispatch_at_window(
+        &mut self,
+        doc: &mut Document,
+        args: &[ScriptValue],
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        self.window_dispatch = true;
+        let result =
+            self.dispatch_script_event(doc, doc.root(), args, fuel, call_depth, event_state);
+        self.window_dispatch = false;
+        result
+    }
+
+    /// `dispatchEvent` of the host object `pairs`, which is `window` or `document`.
+    pub(super) fn dispatch_at_root(
+        &mut self,
+        doc: &mut Document,
+        pairs: &[(String, ScriptValue)],
+        args: &[ScriptValue],
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        if host_object_tag(pairs) == Some("window") {
+            return self.dispatch_at_window(doc, args, fuel, call_depth, event_state);
+        }
+        let root = doc.root();
+        self.dispatch_script_event(doc, root, args, fuel, call_depth, event_state)
+    }
+
     pub(super) fn dispatch_script_event(
         &mut self,
         doc: &mut Document,
@@ -397,6 +442,7 @@ impl ScriptContext {
         call_depth: usize,
         mut event_state: Option<&mut EventRuntimeState>,
     ) -> Result<ScriptValue, EvalAbort> {
+        let at_window = std::mem::take(&mut self.window_dispatch);
         let given = args.first().cloned().unwrap_or(ScriptValue::Undefined);
         let event = self.native_base(&given).unwrap_or_else(|| given.clone());
         let ev_pairs = match &event {
@@ -435,12 +481,18 @@ impl ScriptContext {
             let Some(ev) = self.script_events.get_mut(ev_id) else {
                 return Ok(ScriptValue::Bool(true));
             };
-            ev.target = Some(target);
-            ev.target_object = None;
+            ev.target = (!at_window).then_some(target);
+            ev.target_object = at_window.then(make_window_object);
             ev.current_target = None;
             ev.propagation_stopped = false;
             ev.immediately_stopped = false;
             (ev.event_type.to_ascii_lowercase(), ev.bubbles)
+        };
+
+        let click = if at_window {
+            None
+        } else {
+            self.start_script_click(doc, target, &given, &event_type, bubbles)
         };
 
         let mut path = Vec::new();
@@ -467,37 +519,78 @@ impl ScriptContext {
                 break;
             }
             if let Some(ev) = self.script_events.get_mut(ev_id) {
-                ev.current_target = Some(current_target);
+                ev.current_target = (!at_window).then_some(current_target);
             }
-            let calls = self.listener_calls(doc, current_target, &event_type, fuel, call_depth);
+            let calls = self.listener_calls(
+                doc,
+                current_target,
+                &event_type,
+                at_window,
+                fuel,
+                call_depth,
+            );
 
             for call in calls {
                 self.step_fuel(fuel)?;
                 if self.script_event_halted(ev_id) {
                     break;
                 }
+                // `window.onerror(message, url, line, column, error)` cancels with `true`.
+                let error_args = if call.is_window_error {
+                    self.window_error_args(doc, &given)?
+                } else {
+                    None
+                };
+                let takes_message = error_args.is_some();
                 let result = self.call_user_fn_with_this(
                     doc,
                     call.fn_id,
-                    vec![given.clone()],
+                    error_args.unwrap_or_else(|| vec![given.clone()]),
                     call.this.clone(),
                     fuel,
                     call_depth,
                     event_state.as_deref_mut(),
                 );
-                if call.cancels(&result) {
+                let cancels = if takes_message {
+                    matches!(result, Ok(ScriptValue::Bool(true)))
+                } else {
+                    call.cancels(&result)
+                };
+                if cancels {
                     self.prevent_script_event_default(ev_id);
                 }
-                self.report_listener_result(&event_type, result)?;
+                self.report_listener_result(
+                    doc,
+                    &event_type,
+                    result,
+                    call.fn_id,
+                    fuel,
+                    call_depth,
+                )?;
             }
         }
 
         if let Some(ev) = self.script_events.get_mut(ev_id) {
             ev.current_target = None;
         }
+        if let Some(click) = click {
+            let prevented = self
+                .script_events
+                .get(ev_id)
+                .is_some_and(|event| event.default_prevented);
+            let result = self
+                .finish_click(doc, click, target, prevented, fuel, call_depth)
+                .map(|()| ScriptValue::Undefined);
+            self.report_callback_result(doc, "click", result, None, fuel, call_depth)?;
+        }
         let mut micro_budget =
             BudgetCounter::new(LimitKind::Microtasks, self.limits.max_microtasks);
-        let _ = self.drain_microtasks_and_observers(doc, fuel, &mut micro_budget, event_state)?;
+        // A promise the running script rejected may still get its handler.
+        if call_depth == 0 && self.active_origins.is_empty() && !self.reporting_exception {
+            self.drain_microtasks_and_observers(doc, fuel, &mut micro_budget, event_state)?;
+        } else {
+            self.run_queued_microtasks(doc, fuel, &mut micro_budget, event_state)?;
+        }
 
         let default_prevented = self
             .script_events

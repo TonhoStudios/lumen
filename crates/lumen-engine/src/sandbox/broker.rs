@@ -18,6 +18,7 @@ use std::time::Duration;
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_ipc::{read_lipc_frame, write_lipc_frame, ContentToHost, HostToContent, IpcMessage};
 use lumen_limits::ResourceLimits;
+use lumen_net::referrer::Referrer;
 use lumen_net::{CancellationToken, HttpMethod, HttpResponse, ParsedUrl};
 
 static BROKER: OnceLock<Arc<Broker>> = OnceLock::new();
@@ -72,6 +73,7 @@ impl Broker {
         method: HttpMethod,
         headers: &[(String, String)],
         body: Option<&[u8]>,
+        referrer: Option<&Referrer>,
         cancel: Option<&CancellationToken>,
     ) -> Reply {
         if self.closed.load(Ordering::Acquire) {
@@ -86,6 +88,7 @@ impl Broker {
             method: method.as_str().to_owned(),
             headers: headers.to_vec(),
             body: body.map(<[u8]>::to_vec),
+            referrer: referrer.map(crate::net_loader::referrer_message),
         };
         let sent = write_lipc_frame(
             &mut *self.writer.lock().unwrap_or_else(PoisonError::into_inner),
@@ -167,6 +170,7 @@ impl Broker {
                     status,
                     headers,
                     body,
+                    referrer: None,
                 }),
             ),
             HostToContent::FetchFailed {
@@ -247,11 +251,12 @@ pub(crate) fn fetch(
     method: HttpMethod,
     headers: &[(String, String)],
     body: Option<&[u8]>,
+    referrer: Option<&Referrer>,
     cancel: Option<&CancellationToken>,
 ) -> Option<Reply> {
     BROKER
         .get()
-        .map(|broker| broker.fetch(url, method, headers, body, cancel))
+        .map(|broker| broker.fetch(url, method, headers, body, referrer, cancel))
 }
 
 /// The system font `name`, asked of the host; `None` without a broker.
@@ -325,7 +330,7 @@ mod tests {
                 let broker = Arc::clone(&broker);
                 std::thread::spawn(move || {
                     let url = ParsedUrl::parse(url, &limits).unwrap();
-                    broker.fetch(&url, HttpMethod::Get, &[], None, None)
+                    broker.fetch(&url, HttpMethod::Get, &[], None, None, None)
                 })
             })
             .collect();
@@ -413,7 +418,7 @@ mod tests {
 
         let waiting = {
             let (broker, url) = (Arc::clone(&broker), url.clone());
-            std::thread::spawn(move || broker.fetch(&url, HttpMethod::Get, &[], None, None))
+            std::thread::spawn(move || broker.fetch(&url, HttpMethod::Get, &[], None, None, None))
         };
         let id = request_id(&wait_for_requests(&sink, &limits, 1)[0]);
         broker.deliver(HostToContent::FetchFailed {
@@ -426,7 +431,7 @@ mod tests {
         let cancel = CancellationToken::new();
         cancel.cancel();
         let err = broker
-            .fetch(&url, HttpMethod::Get, &[], None, Some(&cancel))
+            .fetch(&url, HttpMethod::Get, &[], None, None, Some(&cancel))
             .unwrap_err();
         assert_eq!(err.code, "FETCH_CANCELLED");
         // A late answer for the cancelled request is dropped.
@@ -441,7 +446,7 @@ mod tests {
 
         let waiting = {
             let (broker, url) = (Arc::clone(&broker), url.clone());
-            std::thread::spawn(move || broker.fetch(&url, HttpMethod::Get, &[], None, None))
+            std::thread::spawn(move || broker.fetch(&url, HttpMethod::Get, &[], None, None, None))
         };
         wait_for_requests(&sink, &limits, 3);
         broker.close();
@@ -451,7 +456,7 @@ mod tests {
         );
         assert_eq!(
             broker
-                .fetch(&url, HttpMethod::Get, &[], None, None)
+                .fetch(&url, HttpMethod::Get, &[], None, None, None)
                 .unwrap_err()
                 .code,
             "IPC_CHANNEL_CLOSED"

@@ -11,6 +11,8 @@ pub(crate) struct ImageState {
     pub(super) network: Option<ParsedUrl>,
     /// The policy of the `Referrer-Policy` header the document came with.
     pub(super) header_policy: Option<ReferrerPolicy>,
+    /// The `Referer` the server got when it sent the document, which `document.referrer` says.
+    pub(super) referrer: String,
     pub(super) started: usize,
     attempted: HashSet<u64>,
     exhausted: bool,
@@ -19,12 +21,19 @@ pub(crate) struct ImageState {
 impl ImageState {
     /// Images of a page in a content process whose host serves its requests: they load through
     /// the host. `None` when no host does, so the page loads no images by address.
-    pub(crate) fn through_host(base_url: Option<&ParsedUrl>, started: usize) -> Self {
+    pub(crate) fn through_host(
+        base_url: Option<&ParsedUrl>,
+        started: usize,
+        header_policy: Option<ReferrerPolicy>,
+        referrer: String,
+    ) -> Self {
         Self {
             network: base_url
                 .filter(|_| crate::sandbox::broker::available())
                 .cloned(),
             started,
+            header_policy,
+            referrer,
             ..Self::default()
         }
     }
@@ -52,12 +61,21 @@ impl ImageState {
             .unwrap_or_default()
     }
 
+    /// The policy of the header the document came with, and its referrer.
+    pub(crate) fn into_referrer(self) -> (Option<ReferrerPolicy>, String) {
+        (self.header_policy, self.referrer)
+    }
+
     /// Whether loading `src` (an image source as written, trimmed) has been tried.
     pub(crate) fn was_attempted(&self, src: &str) -> bool {
         self.attempted.contains(&fingerprint(src))
     }
 
-    pub(super) fn remember(&mut self, sources: &[String], limits: &ResourceLimits) {
+    pub(super) fn remember<'a>(
+        &mut self,
+        sources: impl Iterator<Item = &'a str>,
+        limits: &ResourceLimits,
+    ) {
         for src in sources {
             if self.attempted.len() >= limits.max_subresources_per_document {
                 break;
@@ -93,6 +111,14 @@ impl FrameImages<'_> {
         }
     }
 
+    /// What `document.referrer` says.
+    pub(crate) fn referrer(&self) -> &str {
+        match self {
+            Self::Fixed(_) => "",
+            Self::Live { state, .. } => &state.referrer,
+        }
+    }
+
     pub(crate) fn refresh(
         &mut self,
         doc: &Document,
@@ -122,20 +148,20 @@ impl FrameImages<'_> {
             .enumerate()
             .flat_map(|(i, style)| {
                 let id = lumen_dom::NodeId(i as u32);
-                let shown =
-                    lumen_css::image_source(doc, id, &media).map(|source| Cow::Owned(source.url));
+                let shown = lumen_css::image_source(doc, id, &media)
+                    .map(|source| (Cow::Owned(source.url), Some(id)));
                 shown
                     .into_iter()
-                    .chain(style_urls(style).map(Cow::Borrowed))
+                    .chain(style_urls(style).map(|src| (Cow::Borrowed(src), None)))
             })
             .chain(
                 layout
                     .pseudo_styles
                     .values()
                     .flat_map(style_urls)
-                    .map(Cow::Borrowed),
+                    .map(|src| (Cow::Borrowed(src), None)),
             );
-        for src in sources {
+        for (src, img) in sources {
             let src = src.trim();
             if src.is_empty()
                 || src.starts_with('#')
@@ -165,7 +191,7 @@ impl FrameImages<'_> {
                 break;
             }
             state.attempted.insert(key);
-            pending.push(src.to_owned());
+            pending.push((src.to_owned(), img.and_then(|img| element_policy(doc, img))));
         }
         if pending.is_empty() {
             return Ok(());
@@ -186,7 +212,7 @@ impl FrameImages<'_> {
             warnings.append(&mut loader.warnings);
             images.extend(result?);
         } else {
-            for src in pending {
+            for (src, _) in pending {
                 if images.len() >= limits.max_images_per_document {
                     warnings.push(record(
                         ErrorTier::Medium,

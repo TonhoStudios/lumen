@@ -9,7 +9,7 @@
 //! and those whose content moved relative to the page (such as fixed elements), are
 //! painted again.
 
-use lumen_display::{Color, DisplayItem, DisplayList, Framebuffer, PaintBackend, Rect};
+use lumen_display::{Affine, Color, DisplayItem, DisplayList, Framebuffer, PaintBackend, Rect};
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 
@@ -477,13 +477,31 @@ fn compute_tile_hashes(
 
     let mut clip_stack: Vec<ClipRegionEntry> = Vec::new();
     let mut opacity_stack: Vec<f32> = Vec::new();
+    // Each with those around it; `None` for one that draws nothing.
+    let mut transforms: Vec<Option<Affine>> = Vec::new();
     let full = (0, 0, list.width, list.height);
 
     for item in layers.page_items(list) {
-        let clip_bounds = clip_stack.last().map_or(full, |(_, _, b)| *b);
+        let clip_bounds = clip_stack.last().map_or(full, |(_, _, bounds, _)| *bounds);
         let cur_opacity = opacity_stack.last().copied().unwrap_or(1.0);
+        let place = match transforms.last() {
+            None => Place::Page,
+            Some(Some(matrix)) => Place::Through(*matrix),
+            Some(None) => Place::Nowhere,
+        };
 
         match item {
+            DisplayItem::PushTransform { matrix } => {
+                let matrix = match place {
+                    Place::Page => Some(*matrix),
+                    Place::Through(outer) => Some(outer.then_inner(*matrix)),
+                    Place::Nowhere => None,
+                };
+                transforms.push(matrix.filter(|matrix| matrix.inverse().is_some()));
+            }
+            DisplayItem::PopTransform => {
+                let _ = transforms.pop();
+            }
             DisplayItem::PushClip { rect, radii } => {
                 if check_limit(
                     LimitKind::ClipStackDepth,
@@ -492,8 +510,8 @@ fn compute_tile_hashes(
                 )
                 .is_ok()
                 {
-                    let bounds = rect_bounds_clipped(*rect, clip_bounds);
-                    clip_stack.push((*rect, *radii, bounds));
+                    let bounds = place.bounds(*rect, clip_bounds);
+                    clip_stack.push((*rect, *radii, bounds, place));
                 }
             }
             DisplayItem::PopClip => {
@@ -511,11 +529,11 @@ fn compute_tile_hashes(
                 let _ = opacity_stack.pop();
             }
             DisplayItem::FillRect { rect, color, radii } => {
-                let bounds = rect_bounds_clipped(*rect, clip_bounds);
+                let bounds = place.bounds(*rect, clip_bounds);
                 if bounds.0 < bounds.2 && bounds.1 < bounds.3 {
                     let mut item_hash =
                         hash_clip_opacity_tag(FNV_OFFSET, 1, &clip_stack, cur_opacity, page);
-                    item_hash = page.hash_rect(item_hash, *rect);
+                    item_hash = page.hash_placed(item_hash, *rect, place);
                     item_hash = hash_color(item_hash, *color);
                     item_hash = hash_radii(item_hash, *radii);
                     stamp_tiles(&mut hashes, grid, bounds, item_hash);
@@ -527,11 +545,11 @@ fn compute_tile_hashes(
                 color,
                 radii,
             } => {
-                let bounds = rect_bounds_clipped(*rect, clip_bounds);
+                let bounds = place.bounds(*rect, clip_bounds);
                 if bounds.0 < bounds.2 && bounds.1 < bounds.3 {
                     let mut item_hash =
                         hash_clip_opacity_tag(FNV_OFFSET, 2, &clip_stack, cur_opacity, page);
-                    item_hash = page.hash_rect(item_hash, *rect);
+                    item_hash = page.hash_placed(item_hash, *rect, place);
                     item_hash = hash_f32(item_hash, widths.top);
                     item_hash = hash_f32(item_hash, widths.right);
                     item_hash = hash_f32(item_hash, widths.bottom);
@@ -564,10 +582,24 @@ fn compute_tile_hashes(
                         let gy0 = (g.y.round() as i64) - i64::from(g.bearing_y);
                         let grect =
                             Rect::new(gx0 as f32, gy0 as f32, g.width as f32, g.height as f32);
-                        let bounds = rect_bounds_clipped(grect, clip_bounds);
+                        // Through a transform the bitmap is not on whole pixels: with its
+                        // soft edge, it may reach a pixel further.
+                        let bounds = match place {
+                            Place::Page => rect_bounds_clipped(grect, clip_bounds),
+                            _ => place.bounds(grown(grect, 2.0), clip_bounds),
+                        };
                         if bounds.0 < bounds.2 && bounds.1 < bounds.3 {
-                            let mut item_hash = hash_position(base_hash, g.x + page.x);
-                            item_hash = hash_position(item_hash, g.y + page.y);
+                            let mut item_hash = match place {
+                                Place::Page => hash_position(
+                                    hash_position(base_hash, g.x + page.x),
+                                    g.y + page.y,
+                                ),
+                                _ => page.hash_placed(
+                                    base_hash,
+                                    Rect::new(g.x, g.y, 0.0, 0.0),
+                                    place,
+                                ),
+                            };
                             item_hash = hash_u32(item_hash, u32::from(g.glyph_id));
                             item_hash = hash_u32(item_hash, g.width);
                             item_hash = hash_u32(item_hash, g.height);
@@ -583,11 +615,11 @@ fn compute_tile_hashes(
                 height,
                 rgba_pixels,
             } => {
-                let bounds = rect_bounds_clipped(*rect, clip_bounds);
+                let bounds = place.bounds(*rect, clip_bounds);
                 if bounds.0 < bounds.2 && bounds.1 < bounds.3 {
                     let mut item_hash =
                         hash_clip_opacity_tag(FNV_OFFSET, 4, &clip_stack, cur_opacity, page);
-                    item_hash = page.hash_rect(item_hash, *rect);
+                    item_hash = page.hash_placed(item_hash, *rect, place);
                     item_hash = hash_u32(item_hash, *width);
                     item_hash = hash_u32(item_hash, *height);
                     item_hash = hash_bytes(item_hash, &rgba_pixels.digest().to_le_bytes());
@@ -598,6 +630,37 @@ fn compute_tile_hashes(
     }
 
     Ok(hashes)
+}
+
+/// Where the coordinates of an item are drawn.
+#[derive(Debug, Clone, Copy)]
+enum Place {
+    /// At those coordinates of the viewport.
+    Page,
+    /// Where the transform takes them.
+    Through(Affine),
+    /// Not drawn.
+    Nowhere,
+}
+
+impl Place {
+    /// The viewport pixels `rect` may reach inside `clip_bounds`.
+    fn bounds(self, rect: Rect, clip_bounds: (u32, u32, u32, u32)) -> (u32, u32, u32, u32) {
+        match self {
+            Self::Page => rect_bounds_clipped(rect, clip_bounds),
+            Self::Through(matrix) => rect_bounds_clipped(matrix.map_rect(rect), clip_bounds),
+            Self::Nowhere => (0, 0, 0, 0),
+        }
+    }
+}
+
+fn grown(rect: Rect, by: f32) -> Rect {
+    Rect::new(
+        rect.x - by,
+        rect.y - by,
+        rect.width + 2.0 * by,
+        rect.height + 2.0 * by,
+    )
 }
 
 fn rect_bounds_clipped(rect: Rect, clip_bounds: (u32, u32, u32, u32)) -> (u32, u32, u32, u32) {
@@ -678,6 +741,22 @@ impl Shift {
         out = hash_f32(out, rect.width);
         hash_f32(out, rect.height)
     }
+
+    /// Hashes `rect` where `place` draws it: at the page position its corner goes to, with the
+    /// part of the transform that does not depend on the scroll offset.
+    fn hash_placed(self, h: u64, rect: Rect, place: Place) -> u64 {
+        let Place::Through(matrix) = place else {
+            return self.hash_rect(h, rect);
+        };
+        let (x, y) = matrix.apply(f64::from(rect.x), f64::from(rect.y));
+        let mut out = hash_position(h, (x + f64::from(self.x)) as f32);
+        out = hash_position(out, (y + f64::from(self.y)) as f32);
+        for value in [matrix.a, matrix.b, matrix.c, matrix.d] {
+            out = hash_bytes(out, &value.to_le_bytes());
+        }
+        out = hash_f32(out, rect.width);
+        hash_f32(out, rect.height)
+    }
 }
 
 /// Hashes a page coordinate to 1/256 of a pixel. Layout gives viewport coordinates, so a
@@ -697,7 +776,12 @@ fn hash_position(h: u64, v: f32) -> u64 {
     }
 }
 
-type ClipRegionEntry = (Rect, lumen_display::BorderRadii, (u32, u32, u32, u32));
+type ClipRegionEntry = (
+    Rect,
+    lumen_display::BorderRadii,
+    (u32, u32, u32, u32),
+    Place,
+);
 
 fn hash_clip_opacity_tag(
     mut h: u64,
@@ -709,8 +793,8 @@ fn hash_clip_opacity_tag(
     h = hash_byte(h, tag);
     h = hash_f32(h, opacity);
     h = hash_u32(h, clips.len() as u32);
-    for (clip_rect, radii, _) in clips {
-        h = page.hash_rect(h, *clip_rect);
+    for (clip_rect, radii, _, place) in clips {
+        h = page.hash_placed(h, *clip_rect, *place);
         h = hash_radii(h, *radii);
     }
     h

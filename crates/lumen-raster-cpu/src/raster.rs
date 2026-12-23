@@ -2,13 +2,21 @@
 
 //! Deterministic CPU 2D RGBA8 rasterizer implementing [`PaintBackend`].
 
+mod transformed;
+
 use lumen_display::{
-    BorderRadii, BorderWidths, Color, DisplayItem, DisplayList, Framebuffer, PaintBackend, Rect,
+    Affine, BorderRadii, BorderWidths, Color, DisplayItem, DisplayList, Framebuffer, PaintBackend,
+    PositionedGlyph, Rect,
 };
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
+use transformed::Transform;
 
 const SUBPIXEL_OFFSETS: [f32; 4] = [0.125, 0.375, 0.625, 0.875];
+
+// The per-pixel functions below are `inline(always)`: painting through transforms calls them
+// too, and with those callers the compiler stops inlining them on its own, which made pages
+// without any transform a third slower to rasterize.
 
 /// Deterministic software 2D RGBA8 rasterizer.
 #[derive(Debug, Default, Clone)]
@@ -34,10 +42,20 @@ struct ClipRect {
     y1: f32,
     radii: NormalizedRadii,
     needs_shape_eval: bool,
+    /// Takes viewport points to the coordinates of the rectangle, for a clip pushed under a
+    /// transform that turns, skews or mirrors it.
+    to_local: Option<Affine>,
 }
 
 impl ClipRect {
     fn contains_point(&self, x: f32, y: f32) -> bool {
+        let (x, y) = match self.to_local {
+            None => (x, y),
+            Some(to_local) => {
+                let (x, y) = to_local.apply(f64::from(x), f64::from(y));
+                (x as f32, y as f32)
+            }
+        };
         point_in_rounded_rect(x, y, self.x0, self.y0, self.x1, self.y1, self.radii)
     }
 
@@ -61,6 +79,9 @@ impl ClipRect {
     fn covered_span(&self, py: u32) -> (u32, u32) {
         if !self.needs_shape_eval {
             return (self.min_x, self.max_x);
+        }
+        if let Some(to_local) = self.to_local {
+            return transformed::clip_covered_span(self, to_local, py);
         }
         let fy0 = py as f32;
         let fy1 = (py + 1) as f32;
@@ -288,8 +309,8 @@ pub(crate) fn paint_display_list_region(
     paint_items_region(fb, list, 0..list.items.len(), limits, region)
 }
 
-/// Paints the items `items` of `list` inside `region`. The range must start where the clip
-/// and opacity stacks are empty; items outside `list` are ignored.
+/// Paints the items `items` of `list` inside `region`. The range must start where the clip,
+/// opacity and transform stacks are empty; items outside `list` are ignored.
 pub(crate) fn paint_items_region(
     fb: &mut Framebuffer,
     list: &DisplayList,
@@ -310,6 +331,7 @@ pub(crate) fn paint_items_region(
 
     let mut clip_stack: Vec<ClipRect> = Vec::new();
     let mut opacity_stack: Vec<f32> = Vec::new();
+    let mut transforms: Vec<Transform> = Vec::new();
 
     for item in items {
         let (clip_min_x, clip_min_y, clip_max_x, clip_max_y) = clip_stack
@@ -332,11 +354,11 @@ pub(crate) fn paint_items_region(
                     ));
                 }
 
-                let clip = build_clip_rect(
-                    *rect,
-                    *radii,
-                    (clip_min_x, clip_min_y, clip_max_x, clip_max_y),
-                );
+                let around = (clip_min_x, clip_min_y, clip_max_x, clip_max_y);
+                let clip = match transforms.last() {
+                    None => build_clip_rect(*rect, *radii, around),
+                    Some(transform) => transform.clip(*rect, *radii, around),
+                };
                 clip_stack.push(clip);
             }
             DisplayItem::PopClip => {
@@ -379,6 +401,37 @@ pub(crate) fn paint_items_region(
                     ));
                 }
             }
+            DisplayItem::PushTransform { matrix } => {
+                if let Err(violation) = check_limit(
+                    LimitKind::TransformStackDepth,
+                    transforms.len().saturating_add(1),
+                    limits.max_transform_stack_depth,
+                ) {
+                    return Err(record(
+                        ErrorTier::Medium,
+                        Subsystem::RasterCpu,
+                        violation.kind.as_str(),
+                        violation.to_string(),
+                    ));
+                }
+                transforms.push(Transform::new(transforms.last(), *matrix));
+            }
+            DisplayItem::PopTransform => {
+                if transforms.pop().is_none() {
+                    return Err(record(
+                        ErrorTier::Medium,
+                        Subsystem::RasterCpu,
+                        "TRANSFORM_STACK_UNDERFLOW",
+                        "PopTransform encountered with empty transform stack",
+                    ));
+                }
+            }
+            drawn if !transforms.is_empty() => {
+                if let Some(transform) = transforms.last() {
+                    let bounds = (clip_min_x, clip_min_y, clip_max_x, clip_max_y);
+                    transform.paint(fb, list, drawn, current_opacity, &clip_stack, bounds)?;
+                }
+            }
             DisplayItem::FillRect { rect, color, radii } => {
                 fill_rect(
                     fb,
@@ -415,8 +468,8 @@ pub(crate) fn paint_items_region(
                 draw_glyph_run(
                     fb,
                     list,
-                    *glyph_start,
-                    *glyph_count,
+                    (*glyph_start, *glyph_count),
+                    (0.0, 0.0),
                     *color,
                     current_opacity,
                     &clip_stack,
@@ -479,6 +532,7 @@ fn build_clip_rect(
             y1: 0.0,
             radii: NormalizedRadii::default(),
             needs_shape_eval: false,
+            to_local: None,
         };
     }
 
@@ -517,6 +571,7 @@ fn build_clip_rect(
         y1,
         radii: norm_radii,
         needs_shape_eval,
+        to_local: None,
     }
 }
 
@@ -609,7 +664,7 @@ fn fill_rect(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[inline]
+#[inline(always)]
 fn fill_rounded_pixel(
     dst: &mut [u8],
     px: u32,
@@ -813,17 +868,12 @@ fn stroke_border(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw_glyph_run(
-    fb: &mut Framebuffer,
+/// The glyphs of a run.
+fn glyph_run(
     list: &DisplayList,
     glyph_start: u32,
     glyph_count: u32,
-    color: Color,
-    opacity: f32,
-    clip_stack: &[ClipRect],
-    clip_bounds: (u32, u32, u32, u32),
-) -> Result<(), LumenError> {
+) -> Result<&[PositionedGlyph], LumenError> {
     let start = glyph_start as usize;
     let count = glyph_count as usize;
     let Some(end) = start.checked_add(count) else {
@@ -834,8 +884,8 @@ fn draw_glyph_run(
             format!("glyph run overflow: start={glyph_start}, count={glyph_count}"),
         ));
     };
-    let Some(glyphs) = list.glyphs.get(start..end) else {
-        return Err(record(
+    list.glyphs.get(start..end).ok_or_else(|| {
+        record(
             ErrorTier::Medium,
             Subsystem::RasterCpu,
             "GLYPH_RUN_OUT_OF_BOUNDS",
@@ -843,8 +893,42 @@ fn draw_glyph_run(
                 "glyph run {start}..{end} out of bounds for {} positioned glyphs",
                 list.glyphs.len()
             ),
-        ));
-    };
+        )
+    })
+}
+
+/// Checks that a glyph's bitmap has the size it says.
+fn check_coverage(glyph: &PositionedGlyph) -> Result<(), LumenError> {
+    let expected = (glyph.width as usize).checked_mul(glyph.height as usize);
+    if expected == Some(glyph.coverage.len()) {
+        return Ok(());
+    }
+    Err(record(
+        ErrorTier::Medium,
+        Subsystem::RasterCpu,
+        "INVALID_GLYPH_COVERAGE",
+        format!(
+            "glyph coverage length {} does not match {}x{}",
+            glyph.coverage.len(),
+            glyph.width,
+            glyph.height
+        ),
+    ))
+}
+
+/// Draws a run of glyphs moved by `by`.
+#[allow(clippy::too_many_arguments)]
+fn draw_glyph_run(
+    fb: &mut Framebuffer,
+    list: &DisplayList,
+    (glyph_start, glyph_count): (u32, u32),
+    by: (f32, f32),
+    color: Color,
+    opacity: f32,
+    clip_stack: &[ClipRect],
+    clip_bounds: (u32, u32, u32, u32),
+) -> Result<(), LumenError> {
+    let glyphs = glyph_run(list, glyph_start, glyph_count)?;
 
     if opacity <= 0.0 || color.a == 0 {
         return Ok(());
@@ -855,27 +939,14 @@ fn draw_glyph_run(
     let fb_width = fb.width as usize;
 
     for glyph in glyphs {
-        let expected_cov = (glyph.width as usize).checked_mul(glyph.height as usize);
-        if expected_cov != Some(glyph.coverage.len()) {
-            return Err(record(
-                ErrorTier::Medium,
-                Subsystem::RasterCpu,
-                "INVALID_GLYPH_COVERAGE",
-                format!(
-                    "glyph coverage length {} does not match {}x{}",
-                    glyph.coverage.len(),
-                    glyph.width,
-                    glyph.height
-                ),
-            ));
-        }
+        check_coverage(glyph)?;
 
         if glyph.width == 0 || glyph.height == 0 || !glyph.x.is_finite() || !glyph.y.is_finite() {
             continue;
         }
 
-        let gx0 = (glyph.x.round() as i64) + i64::from(glyph.bearing_x);
-        let gy0 = (glyph.y.round() as i64) - i64::from(glyph.bearing_y);
+        let gx0 = ((glyph.x + by.0).round() as i64) + i64::from(glyph.bearing_x);
+        let gy0 = ((glyph.y + by.1).round() as i64) - i64::from(glyph.bearing_y);
         let gx1 = gx0.saturating_add(i64::from(glyph.width));
         let gy1 = gy0.saturating_add(i64::from(glyph.height));
 
@@ -931,6 +1002,25 @@ fn draw_glyph_run(
     Ok(())
 }
 
+/// Checks that an image has the pixels its size asks for.
+fn check_image(width: u32, height: u32, rgba_pixels: &[u8]) -> Result<(), LumenError> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4));
+    if expected == Some(rgba_pixels.len()) {
+        return Ok(());
+    }
+    Err(record(
+        ErrorTier::Medium,
+        Subsystem::RasterCpu,
+        "INVALID_IMAGE_PIXELS",
+        format!(
+            "image buffer length {} does not match {width}x{height} RGBA",
+            rgba_pixels.len()
+        ),
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_image(
     fb: &mut Framebuffer,
@@ -942,20 +1032,7 @@ fn draw_image(
     clip_stack: &[ClipRect],
     clip_bounds: (u32, u32, u32, u32),
 ) -> Result<(), LumenError> {
-    let expected_len = (src_width as usize)
-        .checked_mul(src_height as usize)
-        .and_then(|n| n.checked_mul(4));
-    if expected_len != Some(rgba_pixels.len()) {
-        return Err(record(
-            ErrorTier::Medium,
-            Subsystem::RasterCpu,
-            "INVALID_IMAGE_PIXELS",
-            format!(
-                "image buffer length {} does not match {src_width}x{src_height} RGBA",
-                rgba_pixels.len()
-            ),
-        ));
-    }
+    check_image(src_width, src_height, rgba_pixels)?;
 
     if opacity <= 0.0 || src_width == 0 || src_height == 0 || !is_valid_positive_rect(rect) {
         return Ok(());
@@ -1072,7 +1149,7 @@ fn draw_image(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[inline]
+#[inline(always)]
 fn sample_premultiplied_bilinear(
     p00: &[u8],
     p10: &[u8],
@@ -1134,12 +1211,14 @@ fn fill_aligned_span(
     }
 }
 
+#[inline(always)]
 fn all_clips_cover_pixel(clip_stack: &[ClipRect], px: u32, py: u32) -> bool {
     clip_stack
         .iter()
         .all(|c| !c.needs_shape_eval || c.covers_pixel(px, py))
 }
 
+#[inline(always)]
 fn all_clips_contain_point(clip_stack: &[ClipRect], x: f32, y: f32) -> bool {
     clip_stack
         .iter()
@@ -1165,6 +1244,7 @@ fn pixel_clip_coverage(clip_stack: &[ClipRect], px: u32, py: u32) -> f32 {
     hits as f32 / 16.0
 }
 
+#[inline(always)]
 fn point_in_rounded_rect(
     x: f32,
     y: f32,
@@ -1251,7 +1331,7 @@ fn point_in_elliptical_rounded_rect(
     true
 }
 
-#[inline]
+#[inline(always)]
 fn blend_pixel(dst: &mut [u8], color: Color, eff_alpha: f32) {
     let src_a = (f32::from(color.a) / 255.0) * eff_alpha;
     if src_a <= 0.0 || !src_a.is_finite() {
@@ -1303,7 +1383,7 @@ fn blend_pixel(dst: &mut [u8], color: Color, eff_alpha: f32) {
     dst[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
 }
 
-#[inline]
+#[inline(always)]
 fn blend_premultiplied(dst: &mut [u8], pr: f32, pg: f32, pb: f32, src_a: f32) {
     if src_a <= 0.0 || !src_a.is_finite() {
         return;

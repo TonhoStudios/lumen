@@ -75,7 +75,7 @@ impl Affine {
         (self.a * self.d - self.b * self.c).abs().sqrt()
     }
 
-    fn is_finite(self) -> bool {
+    pub fn is_finite(self) -> bool {
         [self.a, self.b, self.c, self.d, self.e, self.f]
             .iter()
             .all(|value| value.is_finite())

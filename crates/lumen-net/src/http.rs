@@ -15,6 +15,7 @@ use lumen_compress::deflate::{
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, BudgetCounter, LimitKind, ResourceLimits};
 
+use crate::referrer::Referrer;
 use crate::tls::connect_tls;
 use crate::url::{ParsedUrl, UrlScheme};
 
@@ -111,6 +112,9 @@ pub struct HttpRequestOptions {
     pub method: HttpMethod,
     pub headers: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
+    /// Who makes the request. The client writes the `Referer` header from it, again for each
+    /// redirect.
+    pub referrer: Option<Referrer>,
 }
 
 /// Decoded HTTP/1.1 response returned by [`HttpClient`] and response parsers.
@@ -120,6 +124,8 @@ pub struct HttpResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+    /// The `Referer` sent to `final_url`.
+    pub referrer: Option<String>,
 }
 
 impl HttpResponse {
@@ -418,9 +424,24 @@ impl HttpClient {
                 ));
             }
 
+            let sent_referrer = current_opts
+                .referrer
+                .as_ref()
+                .and_then(|referrer| referrer.header_for(&current_url));
+            if opts.referrer.is_some() {
+                set_referer(&mut current_opts.headers, sent_referrer.as_deref());
+            }
+
             match self.fetch_once(&current_url, &current_opts, cancel)? {
-                FetchOutcome::Complete(resp) => return Ok(resp),
-                FetchOutcome::Redirect { status, location } => {
+                FetchOutcome::Complete(mut resp) => {
+                    resp.referrer = sent_referrer;
+                    return Ok(resp);
+                }
+                FetchOutcome::Redirect {
+                    status,
+                    location,
+                    headers,
+                } => {
                     if redirects_followed >= self.limits.max_redirects {
                         return Err(limit_error(
                             LimitKind::HttpRedirects,
@@ -434,9 +455,12 @@ impl HttpClient {
                         current_opts.headers.retain(|(name, _)| {
                             !name.eq_ignore_ascii_case("cookie")
                                 && !name.eq_ignore_ascii_case("authorization")
+                                && !name.eq_ignore_ascii_case("referer")
                         });
                     }
-                    refer_to_redirect_target(&mut current_opts.headers, &next_url, &self.limits);
+                    current_opts.referrer = current_opts.referrer.and_then(|referrer| {
+                        referrer.after_redirect(sent_referrer.as_deref(), &headers, &self.limits)
+                    });
                     if status == 303
                         || (matches!(status, 301 | 302) && current_opts.method == HttpMethod::Post)
                     {
@@ -511,6 +535,7 @@ impl HttpClient {
                 return Ok(FetchOutcome::Redirect {
                     status: head.status,
                     location: location.to_string(),
+                    headers: head.headers,
                 });
             }
         }
@@ -529,7 +554,17 @@ impl HttpClient {
 
 enum FetchOutcome {
     Complete(HttpResponse),
-    Redirect { status: u16, location: String },
+    Redirect {
+        status: u16,
+        location: String,
+        headers: Vec<(String, String)>,
+    },
+}
+
+/// Replaces the `Referer` of `headers` with `referrer`, or removes it.
+fn set_referer(headers: &mut Vec<(String, String)>, referrer: Option<&str>) {
+    headers.retain(|(name, _)| !name.eq_ignore_ascii_case("referer"));
+    headers.extend(referrer.map(|value| ("Referer".to_string(), value.to_string())));
 }
 
 /// Parses a complete bounded HTTP/1.1 response from an arbitrary [`Read`] stream.
@@ -559,31 +594,6 @@ pub fn parse_http_response_bytes(
     limits: &ResourceLimits,
 ) -> Result<HttpResponse, LumenError> {
     parse_http_response_stream(bytes, final_url, limits)
-}
-
-/// Recomputes the `Referer` of a redirected request for its new target, as browsers do: a
-/// whole URL becomes its origin for another origin, and the header goes away when the
-/// redirect leads from HTTPS to HTTP.
-fn refer_to_redirect_target(
-    headers: &mut Vec<(String, String)>,
-    target: &ParsedUrl,
-    limits: &ResourceLimits,
-) {
-    let Some(position) = headers
-        .iter()
-        .position(|(name, _)| name.eq_ignore_ascii_case("referer"))
-    else {
-        return;
-    };
-    let updated = ParsedUrl::parse(&headers[position].1, limits)
-        .ok()
-        .and_then(|referrer| crate::identity::default_referrer(&referrer, target));
-    match updated {
-        Some(value) => headers[position].1 = value,
-        None => {
-            headers.remove(position);
-        }
-    }
 }
 
 /// Decompresses an RFC 1952 gzip payload while enforcing `max_output` against gzip bombs.
@@ -1370,6 +1380,7 @@ fn finish_http_response_body_with_method<R: Read>(
                 status: head.status,
                 headers: head.headers,
                 body: Vec::new(),
+                referrer: None,
             });
         }
         BodyFraming::Chunked => read_chunked_body(&mut body_reader, limits, head.headers.len())?,
@@ -1384,6 +1395,7 @@ fn finish_http_response_body_with_method<R: Read>(
         status: head.status,
         headers: head.headers,
         body: decoded_body,
+        referrer: None,
     })
 }
 
@@ -1847,28 +1859,5 @@ mod request_header_tests {
         let method = "X-HTTP-Method-Override";
         assert!(is_forbidden_request_header(method, "GET, trace"));
         assert!(!is_forbidden_request_header(method, "PATCH"));
-    }
-
-    #[test]
-    fn redirects_recompute_the_referrer_for_their_target() {
-        let limits = ResourceLimits::default();
-        let url = |raw: &str| ParsedUrl::parse(raw, &limits).unwrap();
-        let headers = |value: &str| vec![("Referer".to_string(), value.to_string())];
-
-        let mut same = headers("https://a.example/page?q=1");
-        refer_to_redirect_target(&mut same, &url("https://a.example/next"), &limits);
-        assert_eq!(same, headers("https://a.example/page?q=1"));
-
-        let mut cross = headers("https://a.example/page?q=1");
-        refer_to_redirect_target(&mut cross, &url("https://b.example/next"), &limits);
-        assert_eq!(cross, headers("https://a.example/"));
-
-        let mut downgrade = headers("https://a.example/page");
-        refer_to_redirect_target(&mut downgrade, &url("http://b.example/next"), &limits);
-        assert!(downgrade.is_empty());
-
-        let mut none = Vec::new();
-        refer_to_redirect_target(&mut none, &url("https://b.example/next"), &limits);
-        assert!(none.is_empty());
     }
 }

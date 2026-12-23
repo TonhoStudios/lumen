@@ -8,6 +8,7 @@ pub use crate::grid::{
 };
 use crate::selectors::Selector;
 use crate::svg_properties::SvgProperties;
+use crate::transform::{CssTransform, IndividualTransforms, TransformOrigin};
 
 /// An 8-bit per channel RGBA color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -689,46 +690,6 @@ pub struct RadialGradient {
     pub stops: Vec<GradientStop>,
 }
 
-/// A 2D CSS transform representing translation and scaling.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct CssTransform2D {
-    pub translate_x: f32,
-    pub translate_y: f32,
-    pub translate_x_pct: f32,
-    pub translate_y_pct: f32,
-    pub scale_x: f32,
-    pub scale_y: f32,
-}
-
-impl CssTransform2D {
-    /// The identity 2D transform (`translate(0, 0) scale(1, 1)`).
-    pub const IDENTITY: Self = Self {
-        translate_x: 0.0,
-        translate_y: 0.0,
-        translate_x_pct: 0.0,
-        translate_y_pct: 0.0,
-        scale_x: 1.0,
-        scale_y: 1.0,
-    };
-
-    /// Returns `true` when this transform has no translation or scaling effect.
-    #[must_use]
-    pub fn is_identity(self) -> bool {
-        self.translate_x == 0.0
-            && self.translate_y == 0.0
-            && self.translate_x_pct == 0.0
-            && self.translate_y_pct == 0.0
-            && self.scale_x == 1.0
-            && self.scale_y == 1.0
-    }
-}
-
-impl Default for CssTransform2D {
-    fn default() -> Self {
-        Self::IDENTITY
-    }
-}
-
 /// A parsed CSS `transition` specification for a single property.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CssTransitionSpec {
@@ -944,7 +905,12 @@ pub struct ComputedStyle {
     pub grid_row: GridPlacement,
     /// The sides of the item that are at lines with a name.
     pub grid_named_lines: GridNamedLines,
-    pub transform: CssTransform2D,
+    pub transform: CssTransform,
+    /// `translate`, `rotate` and `scale`, which apply around `transform`.
+    pub individual_transforms: IndividualTransforms,
+    /// `transform-origin`; `None` when no rule gives one: the middle of the box, or the origin of
+    /// the user units in a drawing.
+    pub transform_origin: Option<std::sync::Arc<TransformOrigin>>,
     pub transitions: Vec<CssTransitionSpec>,
     pub box_shadow: Option<BoxShadowSpec>,
     pub text_shadow: Option<TextShadowSpec>,
@@ -959,6 +925,19 @@ pub struct ComputedStyle {
 }
 
 impl ComputedStyle {
+    /// Every function that moves, turns or sizes the box: those of `translate`, `rotate` and
+    /// `scale`, then those of `transform`.
+    #[must_use]
+    pub fn full_transform(&self) -> CssTransform {
+        self.individual_transforms.around(&self.transform)
+    }
+
+    /// Whether any of `transform`, `translate`, `rotate` and `scale` is not `none`.
+    #[must_use]
+    pub fn is_transformed(&self) -> bool {
+        !self.transform.is_none() || !self.individual_transforms.is_none()
+    }
+
     /// The light and dark values of `color`.
     #[must_use]
     pub const fn color_pair(&self) -> [ColorRgba; 2] {
@@ -1072,7 +1051,9 @@ impl Default for ComputedStyle {
             grid_column: GridPlacement::default(),
             grid_row: GridPlacement::default(),
             grid_named_lines: GridNamedLines::default(),
-            transform: CssTransform2D::IDENTITY,
+            transform: CssTransform::NONE,
+            individual_transforms: IndividualTransforms::default(),
+            transform_origin: None,
             transitions: Vec::new(),
             box_shadow: None,
             text_shadow: None,
@@ -1154,6 +1135,16 @@ pub struct ContainerQuery {
     pub parent: Option<u32>,
 }
 
+/// A custom property registered with `@property`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegisteredProperty {
+    pub name: String,
+    /// Whether elements that do not set it take the value of their parent.
+    pub inherits: bool,
+    /// Its value where nothing sets it.
+    pub initial: Option<String>,
+}
+
 /// A parsed CSS stylesheet containing ordered rules, `@keyframes`, and `@font-face` definitions.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Stylesheet {
@@ -1164,6 +1155,8 @@ pub struct Stylesheet {
     pub layers: Vec<String>,
     /// The `@container` conditions its rules depend on.
     pub container_queries: Vec<ContainerQuery>,
+    /// The custom properties it registers with `@property`.
+    pub registered: Vec<RegisteredProperty>,
     /// Arena index of the shadow root whose `<style>` this sheet came from: its rules apply
     /// only inside that shadow tree, plus `:host` rules to the host. `None` is a document sheet.
     pub scope: Option<usize>,

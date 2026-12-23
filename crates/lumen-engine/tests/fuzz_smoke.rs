@@ -408,6 +408,9 @@ fn build_rich_display_list_bytes(limits: &ResourceLimits) -> Vec<u8> {
         limits,
     );
     let _ = list.push_item(DisplayItem::PushOpacity { opacity: 0.5 }, limits);
+    let matrix = lumen_display::Affine::new([0.8, 0.6, -0.6, 0.8, 4.0, -2.0]);
+    let _ = list.push_item(DisplayItem::PushTransform { matrix }, limits);
+    let _ = list.push_item(DisplayItem::PopTransform, limits);
     let _ = list.push_item(
         DisplayItem::StrokeBorder {
             rect: Rect::new(2.0, 2.0, 80.0, 40.0),

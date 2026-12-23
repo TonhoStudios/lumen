@@ -528,6 +528,7 @@ impl ScriptContext {
             headers,
             body,
             kind: ScriptFetchKind::Fetch,
+            referrer: Default::default(),
         };
         let response = resolver(&self.origin, &request)?;
         check_limit(

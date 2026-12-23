@@ -9,9 +9,10 @@ use crate::types::{
     validate_glyph_coverage, validate_rgba_buffer, BorderRadii, BorderWidths, Color, DisplayItem,
     DisplayList, PositionedGlyph, Rect, SharedPixels,
 };
+use crate::Affine;
 
 const MAGIC: [u8; 4] = *b"LDIS";
-const FORMAT_VERSION: u16 = 3;
+const FORMAT_VERSION: u16 = 4;
 const HEADER_BYTES: usize = 36;
 const MIN_GLYPH_BYTES: usize = 38;
 
@@ -24,6 +25,8 @@ const TAG_STROKE_BORDER: u8 = 5;
 const TAG_DRAW_GLYPH_RUN: u8 = 6;
 const TAG_DRAW_IMAGE: u8 = 7;
 const TAG_DRAW_IMAGE_REF: u8 = 8;
+const TAG_PUSH_TRANSFORM: u8 = 9;
+const TAG_POP_TRANSFORM: u8 = 10;
 
 /// Header flag: images are written as references to pixels the receiver already holds.
 const FLAG_IMAGE_REFS: u16 = 1;
@@ -331,6 +334,15 @@ fn encode_item(
         DisplayItem::PopOpacity => {
             writer.write_u8(TAG_POP_OPACITY)?;
         }
+        DisplayItem::PushTransform { matrix } => {
+            writer.write_u8(TAG_PUSH_TRANSFORM)?;
+            for value in [matrix.a, matrix.b, matrix.c, matrix.d, matrix.e, matrix.f] {
+                writer.write_u64(value.to_bits())?;
+            }
+        }
+        DisplayItem::PopTransform => {
+            writer.write_u8(TAG_POP_TRANSFORM)?;
+        }
         DisplayItem::FillRect { rect, color, radii } => {
             writer.write_u8(TAG_FILL_RECT)?;
             writer.write_rect(*rect)?;
@@ -426,6 +438,19 @@ fn decode_item(
             opacity: reader.read_f32()?,
         }),
         TAG_POP_OPACITY => Ok(DisplayItem::PopOpacity),
+        TAG_PUSH_TRANSFORM => {
+            let mut numbers = [0.0; 6];
+            for number in &mut numbers {
+                *number = f64::from_bits(reader.read_u64()?);
+                if !number.is_finite() {
+                    return Err(corrupt_display("transform matrix is not finite"));
+                }
+            }
+            Ok(DisplayItem::PushTransform {
+                matrix: Affine::new(numbers),
+            })
+        }
+        TAG_POP_TRANSFORM => Ok(DisplayItem::PopTransform),
         TAG_FILL_RECT => Ok(DisplayItem::FillRect {
             rect: reader.read_rect()?,
             color: reader.read_color()?,

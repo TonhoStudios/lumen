@@ -287,6 +287,29 @@ pub struct ScriptFetchRequest {
     pub body: Option<Vec<u8>>,
     /// What the request is for: `fetch()` is checked against CORS, a script is not.
     pub kind: ScriptFetchKind,
+    pub referrer: ScriptReferrer,
+}
+
+/// What a request says about its referrer. The host checks the address: a page can only name
+/// addresses of its own origin.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScriptReferrer {
+    /// The address given in place of the document's; empty for no referrer at all.
+    pub url: Option<String>,
+    /// The policy given in place of the document's.
+    pub policy: Option<lumen_url::ReferrerPolicy>,
+}
+
+impl ScriptReferrer {
+    /// The referrer of what `element` loads, following its `referrerpolicy` attribute.
+    pub(crate) fn of_element(doc: &Document, element: NodeId) -> Self {
+        Self {
+            url: None,
+            policy: doc
+                .get_attribute(element, "referrerpolicy")
+                .and_then(lumen_url::ReferrerPolicy::from_keyword),
+        }
+    }
 }
 
 /// The kind of a [`ScriptFetchRequest`].
@@ -400,6 +423,9 @@ struct PromiseReaction {
     /// The `then` method of the settled value, an object the child promise takes its state
     /// from.
     then_method: Option<usize>,
+    /// The callback of `queueMicrotask`, which has no child promise: what it throws is an
+    /// uncaught exception.
+    is_callback: bool,
 }
 
 /// State shared by the settle callbacks of one `Promise.all`-style combinator call.
@@ -436,6 +462,8 @@ struct PromiseEntry {
     /// Resolved with another promise or thenable, so later calls of its resolving functions do
     /// nothing.
     locked: bool,
+    /// Rejected by another origin's script, so the page does not hear about it.
+    muted: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -710,6 +738,9 @@ struct RegisteredListener {
     fn_id: usize,
     /// Removed before its first invocation (`{ once: true }`).
     once: bool,
+    /// Registered on `window`. Its listeners stay on the document root, with those of
+    /// `document`.
+    window: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -793,6 +824,10 @@ pub struct ScriptContext {
     pending_fetches: Vec<crate::background_fetch::PendingFetch>,
     origin: String,
     location_href: String,
+    /// `document.referrer`.
+    document_referrer: String,
+    /// The referrer of what the running module script imports.
+    module_referrer: ScriptReferrer,
     viewport_width: u32,
     viewport_height: u32,
     history_entries: Vec<(String, ScriptValue)>,
@@ -832,6 +867,22 @@ pub struct ScriptContext {
     coroutines: Vec<coroutines::CoroutineSlot>,
     /// The error constructors by name.
     error_constructors: NameTable,
+    /// What the page asked the host for: see `vm::activation`.
+    page_requests: activation::PageRequests,
+    /// The functions of the built-in library the engine calls: see `vm::error_events`.
+    library: Option<ScriptValue>,
+    /// The event about to be dispatched is for the window, not for the document.
+    window_dispatch: bool,
+    /// An `error` event is being delivered to the page.
+    reporting_exception: bool,
+    /// The script of the function that failed last, until a promise is rejected for it.
+    failed_script: Option<u32>,
+    /// Whether the page is being told about unhandled rejections.
+    telling_rejections: bool,
+    /// The exception that stopped a module, and the script it left. Lives within one task.
+    module_failure: Option<(ScriptValue, u32)>,
+    /// Promises the page was told about that got a handler since.
+    late_handled: Vec<usize>,
     /// The labels written before the loop about to start.
     loop_labels: Vec<String>,
     local_storage: HashMap<String, Vec<(String, String)>>,
@@ -933,6 +984,10 @@ pub struct ScriptContext {
     pub(crate) rule_lists: crate::dom_api::cssom::RuleLists,
     /// Names of the scripts run so far ("inline script #3", ...), indexed by `CodeOrigin::script`.
     script_names: Vec<String>,
+    /// Where those scripts came from, by the same index.
+    script_sources: Vec<error_events::ScriptSource>,
+    /// Where the next script that runs came from, when it is not the document's own.
+    next_script_source: Option<error_events::ScriptSource>,
     /// Name given by the host for the next script `eval_script` runs.
     next_script_name: Option<String>,
     /// The script whose top level is running, or that ran last.
@@ -1013,6 +1068,7 @@ enum ReceiverLocation<'a> {
 }
 
 mod accessors;
+mod activation;
 mod array_methods;
 mod assignment;
 mod bigints;
@@ -1031,6 +1087,7 @@ mod dom_text;
 mod elements;
 mod embedder;
 mod encoding;
+mod error_events;
 mod errors;
 mod eval;
 mod event_handlers;
@@ -1067,6 +1124,7 @@ mod storage;
 mod string_index;
 mod timers;
 mod urls;
+pub use activation::{ClickOutcome, FormSubmission, PageNavigation};
 pub use gc::GcStats;
 pub use image_events::ImageOutcome;
 mod coroutines;

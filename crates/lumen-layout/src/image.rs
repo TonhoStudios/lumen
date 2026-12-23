@@ -26,10 +26,33 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use lumen_display::SharedPixels;
 use lumen_error::LumenError;
-use lumen_limits::ResourceLimits;
+use lumen_limits::{MemoryReservation, ResourceLimits};
 
-/// Decodes encoded image bytes into `(width, height, RGBA8 pixels)`.
-pub type ImageDecoder = fn(&[u8], &ResourceLimits) -> Result<(u32, u32, Vec<u8>), LumenError>;
+/// Decodes encoded image bytes.
+pub type ImageDecoder = fn(&[u8], &ResourceLimits) -> Result<DecodedPixels, LumenError>;
+
+/// What an [`ImageDecoder`] returns.
+#[derive(Debug)]
+pub struct DecodedPixels {
+    pub width: u32,
+    pub height: u32,
+    /// RGBA8 pixels of that size.
+    pub pixels: Vec<u8>,
+    /// Counts the pixels as memory of the images being decoded, until they are reduced to the
+    /// size drawn. `None` when the decoder does not account for its memory.
+    pub memory: Option<MemoryReservation<'static>>,
+}
+
+impl From<(u32, u32, Vec<u8>)> for DecodedPixels {
+    fn from((width, height, pixels): (u32, u32, Vec<u8>)) -> Self {
+        Self {
+            width,
+            height,
+            pixels,
+            memory: None,
+        }
+    }
+}
 
 /// An image asset supplied to layout for `<img>` sizing and painting, CSS backgrounds and
 /// list markers.
@@ -412,14 +435,16 @@ impl LayoutImage {
 
 /// Decodes `source`, of natural size `natural`, at `target` (a reduction of it).
 fn decode_at(source: &EncodedImage, natural: (u32, u32), target: (u32, u32)) -> Option<Vec<u8>> {
-    let (w, h, full) = (source.decode)(&source.bytes, &source.limits).ok()?;
+    let decoded = (source.decode)(&source.bytes, &source.limits).ok()?;
+    let (w, h) = (decoded.width, decoded.height);
     if (w, h) != natural {
         return None;
     }
+    // `decoded.memory` is given back on return, after the pixels it stands for are reduced.
     Some(if target == natural {
-        full
+        decoded.pixels
     } else {
-        downscale(&full, w, h, target.0, target.1)
+        downscale(&decoded.pixels, w, h, target.0, target.1)
     })
 }
 
@@ -510,19 +535,19 @@ mod tests {
     static RELEASE_DECODES: AtomicUsize = AtomicUsize::new(0);
     static RESIZE_DECODES: AtomicUsize = AtomicUsize::new(0);
 
-    fn decode_halves(bytes: &[u8], _: &ResourceLimits) -> Result<(u32, u32, Vec<u8>), LumenError> {
+    fn decode_halves(bytes: &[u8], _: &ResourceLimits) -> Result<DecodedPixels, LumenError> {
         assert_eq!(bytes, b"img");
-        Ok(halves())
+        Ok(halves().into())
     }
 
-    fn decode_for_release(_: &[u8], _: &ResourceLimits) -> Result<(u32, u32, Vec<u8>), LumenError> {
+    fn decode_for_release(_: &[u8], _: &ResourceLimits) -> Result<DecodedPixels, LumenError> {
         RELEASE_DECODES.fetch_add(1, Ordering::Relaxed);
-        Ok(halves())
+        Ok(halves().into())
     }
 
-    fn decode_for_resize(_: &[u8], _: &ResourceLimits) -> Result<(u32, u32, Vec<u8>), LumenError> {
+    fn decode_for_resize(_: &[u8], _: &ResourceLimits) -> Result<DecodedPixels, LumenError> {
         RESIZE_DECODES.fetch_add(1, Ordering::Relaxed);
-        Ok(halves())
+        Ok(halves().into())
     }
 
     fn photo_with(decode: ImageDecoder) -> LayoutImage {
@@ -640,13 +665,10 @@ mod tests {
     static PREFETCH_DECODES: AtomicUsize = AtomicUsize::new(0);
     static PREFETCH_THREAD: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
 
-    fn decode_for_prefetch(
-        _: &[u8],
-        _: &ResourceLimits,
-    ) -> Result<(u32, u32, Vec<u8>), LumenError> {
+    fn decode_for_prefetch(_: &[u8], _: &ResourceLimits) -> Result<DecodedPixels, LumenError> {
         PREFETCH_DECODES.fetch_add(1, Ordering::Relaxed);
         *PREFETCH_THREAD.lock().unwrap() = Some(std::thread::current().id());
-        Ok(halves())
+        Ok(halves().into())
     }
 
     #[test]
@@ -679,7 +701,7 @@ mod tests {
 
     #[test]
     fn a_decoder_that_panics_ahead_draws_nothing() {
-        fn panics(_: &[u8], _: &ResourceLimits) -> Result<(u32, u32, Vec<u8>), LumenError> {
+        fn panics(_: &[u8], _: &ResourceLimits) -> Result<DecodedPixels, LumenError> {
             if std::thread::current().name() == Some("lumen-image-decode") {
                 panic!("broken image");
             }
@@ -697,8 +719,8 @@ mod tests {
 
     #[test]
     fn failed_or_mismatched_decodes_draw_nothing() {
-        fn broken(_: &[u8], _: &ResourceLimits) -> Result<(u32, u32, Vec<u8>), LumenError> {
-            Ok((3, 3, vec![0; 36]))
+        fn broken(_: &[u8], _: &ResourceLimits) -> Result<DecodedPixels, LumenError> {
+            Ok((3, 3, vec![0; 36]).into())
         }
         let image = LayoutImage::encoded(
             64,

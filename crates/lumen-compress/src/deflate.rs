@@ -340,6 +340,25 @@ fn fixed_huffman_lengths() -> ([u8; 288], [u8; 32]) {
 /// (`stored`, `fixed Huffman`, `dynamic Huffman`), enforcing `max_decompressed_bytes`
 /// before every output insertion to prevent decompression bombs.
 pub fn decompress_zlib(zlib: &[u8], max_decompressed_bytes: usize) -> Result<Vec<u8>, LumenError> {
+    decompress_zlib_with(zlib, max_decompressed_bytes, decompress_deflate_raw)
+}
+
+/// Decompresses a zlib stream that should hold `expected_bytes`, and never more. The output is
+/// allocated once at that size, or less when the stream is too short to fill it, instead of
+/// growing: growing takes up to three times the memory for a moment.
+pub fn decompress_zlib_sized(zlib: &[u8], expected_bytes: usize) -> Result<Vec<u8>, LumenError> {
+    decompress_zlib_with(zlib, expected_bytes, |deflate_bytes, max| {
+        // A bit pair codes at most a 258-byte match, so DEFLATE expands at most 1032 times.
+        let capacity = deflate_bytes.len().saturating_mul(1032).min(max);
+        decompress_deflate_into(deflate_bytes, max, Vec::with_capacity(capacity))
+    })
+}
+
+fn decompress_zlib_with(
+    zlib: &[u8],
+    max_decompressed_bytes: usize,
+    inflate: impl FnOnce(&[u8], usize) -> Result<Vec<u8>, LumenError>,
+) -> Result<Vec<u8>, LumenError> {
     if zlib.len() < 6 {
         return Err(compress_error("ZLIB_TRUNCATED", "zlib stream is truncated"));
     }
@@ -373,7 +392,7 @@ pub fn decompress_zlib(zlib: &[u8], max_decompressed_bytes: usize) -> Result<Vec
 
     let trailer_pos = zlib.len() - 4;
     let deflate_bytes = &zlib[2..trailer_pos];
-    let out = decompress_deflate_raw(deflate_bytes, max_decompressed_bytes)?;
+    let out = inflate(deflate_bytes, max_decompressed_bytes)?;
 
     let expected_adler = u32::from_be_bytes([
         zlib[trailer_pos],
@@ -400,14 +419,25 @@ pub fn decompress_deflate_raw(
     deflate_bytes: &[u8],
     max_decompressed_bytes: usize,
 ) -> Result<Vec<u8>, LumenError> {
-    let mut reader = BitReader::new(deflate_bytes);
-
     let initial_cap = deflate_bytes
         .len()
         .saturating_mul(2)
         .min(max_decompressed_bytes)
         .min(256 * 1024);
-    let mut out = Vec::with_capacity(initial_cap);
+    decompress_deflate_into(
+        deflate_bytes,
+        max_decompressed_bytes,
+        Vec::with_capacity(initial_cap),
+    )
+}
+
+/// Decompresses into `out`, which starts empty.
+fn decompress_deflate_into(
+    deflate_bytes: &[u8],
+    max_decompressed_bytes: usize,
+    mut out: Vec<u8>,
+) -> Result<Vec<u8>, LumenError> {
+    let mut reader = BitReader::new(deflate_bytes);
 
     loop {
         let is_final = reader.read_bits(1)? == 1;

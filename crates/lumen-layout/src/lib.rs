@@ -25,6 +25,7 @@ mod stacking;
 mod sticky;
 mod svg;
 mod table;
+mod transforms;
 mod tree;
 
 #[cfg(test)]
@@ -45,14 +46,18 @@ use lumen_dom::{Document, NodeId, NodeKind};
 use lumen_error::LumenError;
 use lumen_font::{Font, FontRegistry};
 use lumen_limits::ResourceLimits;
-pub use retained::{layout_page, measure_page, restyle_opacity, scroll_page, RetainedLayout};
+pub use retained::{
+    layout_page, measure_page, restyle_opacity, scroll_page, MeasuredPage, RetainedLayout,
+};
 
 pub use a11y::{build_accessibility_tree, AccessibilityNode, AccessibilityRole, AccessibilityTree};
 
+use crate::transforms::Pointer;
 use crate::tree::sanitize_finite;
 
-pub use image::{ImageDecoder, LayoutImage};
+pub use image::{DecodedPixels, ImageDecoder, LayoutImage};
 pub use paint::PaintCache;
+pub use transforms::BoxTransforms;
 
 /// Viewport scroll offset in CSS/device-independent pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -133,6 +138,8 @@ pub struct LayoutTree {
     pub clip_boxes: Vec<bool>,
     #[doc(hidden)]
     pub css_clips: HashMap<usize, lumen_display::Rect>,
+    #[doc(hidden)]
+    pub transforms: BoxTransforms,
 }
 
 impl LayoutTree {
@@ -152,6 +159,14 @@ impl LayoutTree {
     #[must_use]
     pub fn find_by_node(&self, node_id: NodeId) -> Option<&LayoutBox> {
         self.boxes.iter().find(|b| b.node_id == Some(node_id))
+    }
+
+    /// The upright rectangle, in page coordinates, around where the border box of each element
+    /// that is transformed (other than just moved) or inside such an element shows. Other
+    /// elements show where [`BoxGeometry::border_rect`] says.
+    #[must_use]
+    pub fn transformed_bounds(&self) -> Vec<(NodeId, lumen_display::Rect)> {
+        transforms::bounding_rects(&self.boxes, self.root, &self.transforms)
     }
 
     fn pointer_candidates(&self) -> impl Iterator<Item = (usize, &LayoutBox, NodeId)> {
@@ -177,26 +192,7 @@ impl LayoutTree {
         if !page_x.is_finite() || !page_y.is_finite() {
             return None;
         }
-        for (box_index, lbox, node_id) in self.pointer_candidates() {
-            let r = lbox.geometry.border_rect;
-            if r.width > 0.0
-                && r.height > 0.0
-                && page_x >= r.x
-                && page_x < r.x + r.width
-                && page_y >= r.y
-                && page_y < r.y + r.height
-                && self.within_clip_ancestors(box_index, 0.0, 0.0, page_x, page_y, false)
-            {
-                let (link_node_id, link_href) = find_enclosing_link(doc, node_id);
-                return Some(HitTestResult {
-                    node_id,
-                    box_index,
-                    link_node_id,
-                    link_href,
-                });
-            }
-        }
-        None
+        self.hit_test_pointer(doc, Pointer::new(self, (page_x, page_y), None))
     }
 
     /// Hit-tests `(vp_x, vp_y)` in viewport coordinates with `scroll` applied,
@@ -215,23 +211,16 @@ impl LayoutTree {
         }
         let sx = sanitize_finite(scroll.scroll_x);
         let sy = sanitize_finite(scroll.scroll_y);
+        self.hit_test_pointer(doc, Pointer::new(self, (vp_x, vp_y), Some((sx, sy))))
+    }
+
+    fn hit_test_pointer(&self, doc: &Document, mut pointer: Pointer<'_>) -> Option<HitTestResult> {
         for (box_index, lbox, node_id) in self.pointer_candidates() {
-            let is_fixed = self.fixed_boxes.get(box_index).copied().unwrap_or(false);
-            let (ox, oy) = self
-                .box_scroll_offsets
-                .get(box_index)
-                .copied()
-                .unwrap_or((0.0, 0.0));
-            let test_x = if is_fixed { vp_x + ox } else { vp_x + sx + ox };
-            let test_y = if is_fixed { vp_y + oy } else { vp_y + sy + oy };
             let r = lbox.geometry.border_rect;
             if r.width > 0.0
                 && r.height > 0.0
-                && test_x >= r.x
-                && test_x < r.x + r.width
-                && test_y >= r.y
-                && test_y < r.y + r.height
-                && self.within_clip_ancestors(box_index, sx, sy, vp_x, vp_y, true)
+                && pointer.over(box_index).is_some_and(|at| contains(&r, at))
+                && self.within_clip_ancestors(box_index, &mut pointer)
             {
                 let (link_node_id, link_href) = find_enclosing_link(doc, node_id);
                 return Some(HitTestResult {
@@ -245,48 +234,21 @@ impl LayoutTree {
         None
     }
 
-    fn within_clip_ancestors(
-        &self,
-        box_index: usize,
-        sx: f32,
-        sy: f32,
-        coord_x: f32,
-        coord_y: f32,
-        is_viewport_coords: bool,
-    ) -> bool {
+    fn within_clip_ancestors(&self, box_index: usize, pointer: &mut Pointer<'_>) -> bool {
         let mut cur = Some(box_index);
-        let mut steps = 0usize;
-        let max_steps = self.boxes.len();
-        while let Some(anc_idx) = cur {
-            if steps >= max_steps {
-                break;
-            }
-            steps += 1;
+        // Bounded by the tree: each step goes to a parent.
+        for _ in 0..self.boxes.len() {
+            let Some(anc_idx) = cur else { break };
             let css_clip = self.css_clips.get(&anc_idx);
             let overflow =
                 anc_idx != box_index && self.clip_boxes.get(anc_idx).copied().unwrap_or(false);
             if overflow || css_clip.is_some() {
                 if let Some(anc_box) = self.boxes.get(anc_idx) {
-                    let is_fixed = self.fixed_boxes.get(anc_idx).copied().unwrap_or(false);
-                    let (ox, oy) = self
-                        .box_scroll_offsets
-                        .get(anc_idx)
-                        .copied()
-                        .unwrap_or((0.0, 0.0));
-                    let (tx, ty) = if is_viewport_coords {
-                        if is_fixed {
-                            (coord_x + ox, coord_y + oy)
-                        } else {
-                            (coord_x + sx + ox, coord_y + sy + oy)
-                        }
-                    } else {
-                        (coord_x, coord_y)
+                    let Some(at) = pointer.over(anc_idx) else {
+                        return false;
                     };
-                    let outside = |r: &lumen_display::Rect| {
-                        tx < r.x || tx >= r.x + r.width || ty < r.y || ty >= r.y + r.height
-                    };
-                    if css_clip.is_some_and(outside)
-                        || (overflow && outside(&anc_box.geometry.padding_rect))
+                    if css_clip.is_some_and(|clip| !contains(clip, at))
+                        || (overflow && !contains(&anc_box.geometry.padding_rect, at))
                     {
                         return false;
                     }
@@ -296,6 +258,10 @@ impl LayoutTree {
         }
         true
     }
+}
+
+fn contains(r: &lumen_display::Rect, (x, y): (f32, f32)) -> bool {
+    x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
 }
 
 fn find_enclosing_link(doc: &Document, start: NodeId) -> (Option<NodeId>, Option<String>) {

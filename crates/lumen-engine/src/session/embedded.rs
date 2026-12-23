@@ -75,6 +75,8 @@ fn embedded_document_address_does_not_enable_image_downloads() {
         ViewDocument {
             html: "<img src='/not-provided.png'>".into(),
             url: "https://example.invalid/".into(),
+            referrer: String::new(),
+            referrer_policy: None,
             width: 80,
             height: 40,
             assets: Vec::new(),
@@ -87,6 +89,30 @@ fn embedded_document_address_does_not_enable_image_downloads() {
     .unwrap();
     assert!(session.last_output().unwrap().warnings.is_empty());
     assert!(session.images.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn embedded_documents_refuse_referrers_that_are_not_web_addresses() {
+    let _logs = lumen_error::ScopedThreadLogDir::new_temp("embedded_referrer");
+    let open = |referrer: &str| {
+        NavigatorSession::embedded_document(
+            ViewDocument {
+                html: "<p>page</p>".into(),
+                url: "https://example.invalid/".into(),
+                referrer: referrer.into(),
+                referrer_policy: None,
+                width: 80,
+                height: 40,
+                assets: Vec::new(),
+            },
+            ResourceLimits::strict_for_tests(),
+        )
+    };
+    assert!(open("https://other.invalid/").is_ok());
+    for bad in ["file:///etc/hosts", "javascript:alert(1)", "not an address"] {
+        assert_eq!(open(bad).unwrap_err().code, "WEBVIEW_PROTOCOL", "{bad}");
+    }
 }
 
 impl NavigatorSession {
@@ -116,8 +142,24 @@ impl NavigatorSession {
             }
             Some(url)
         };
+        let is_web = |url: &ParsedUrl| matches!(url.scheme(), UrlScheme::Http | UrlScheme::Https);
+        if !doc.referrer.is_empty()
+            && !ParsedUrl::parse(&doc.referrer, &limits).is_ok_and(|url| is_web(&url))
+        {
+            return Err(record(
+                ErrorTier::High,
+                Subsystem::Ipc,
+                "WEBVIEW_PROTOCOL",
+                "invalid document referrer",
+            ));
+        }
         // Images a page references later load through the host, if the page has a web address.
-        let image_state = ImageState::through_host(base_url.as_ref(), doc.assets.len());
+        let image_state = ImageState::through_host(
+            base_url.as_ref(),
+            doc.assets.len(),
+            doc.referrer_policy,
+            doc.referrer,
+        );
         let mut page = LoadedPageAssets {
             image_state,
             html: doc.html,
@@ -174,6 +216,7 @@ impl NavigatorSession {
             value,
             title,
             navigate: std::mem::take(&mut self.pending_navigation),
+            navigate_policy: self.pending_policy,
         }
     }
 }

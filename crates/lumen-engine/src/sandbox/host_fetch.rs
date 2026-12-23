@@ -8,16 +8,19 @@
 use std::sync::{Arc, Mutex};
 
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
+use lumen_ipc::FetchReferrer;
 use lumen_limits::ResourceLimits;
+use lumen_net::referrer::Referrer;
 use lumen_net::{CookieJar, HttpMethod, HttpResponse, ParsedUrl, UrlScheme};
 
 use crate::net_loader::{fetch_request_via_ipc, now_epoch_ms};
 
-/// Headers the host owns: cookies come from its jar, connection management from its network
-/// process.
+/// Headers the host owns: cookies come from its jar, the referrer from the document it loaded,
+/// connection management from its network process.
 const HOST_OWNED_HEADERS: &[&str] = &[
     "cookie",
     "cookie2",
+    "referer",
     "host",
     "content-length",
     "connection",
@@ -44,6 +47,31 @@ fn host_owned(name: &str) -> bool {
         || name.len() >= 6 && name[..6].eq_ignore_ascii_case("proxy-")
 }
 
+/// The referrer a content process asks for, when it is an address of `document`'s origin. A
+/// process that claims any other page's address gets none.
+fn checked_referrer(
+    asked: Option<FetchReferrer>,
+    document: &ParsedUrl,
+    limits: &ResourceLimits,
+) -> Option<Referrer> {
+    let FetchReferrer { url, policy } = asked?;
+    let source = ParsedUrl::parse(&url, limits)
+        .ok()
+        .filter(|source| source.origin_string() == document.origin_string());
+    if source.is_none() {
+        let _ = record(
+            ErrorTier::Medium,
+            Subsystem::Net,
+            "FETCH_REFERRER_DENIED",
+            "a content process gave a referrer that is not of its document's origin",
+        );
+    }
+    Some(Referrer {
+        source: source?,
+        policy,
+    })
+}
+
 /// What a host lets a content process reach.
 #[derive(Default)]
 pub(super) struct NetworkAccess {
@@ -62,6 +90,7 @@ impl NetworkAccess {
         method: &str,
         headers: Vec<(String, String)>,
         body: Option<Vec<u8>>,
+        referrer: Option<FetchReferrer>,
         limits: &ResourceLimits,
     ) -> Result<HttpResponse, LumenError> {
         let jar = self
@@ -84,6 +113,7 @@ impl NetworkAccess {
                 "unsupported HTTP method in a content process request",
             )
         })?;
+        let referrer = checked_referrer(referrer, document, limits);
         let mut headers: Vec<_> = headers
             .into_iter()
             .filter(|(name, _)| !host_owned(name))
@@ -102,6 +132,7 @@ impl NetworkAccess {
             method,
             &headers,
             body.as_deref(),
+            referrer.as_ref(),
             None,
             limits,
         )?;
@@ -127,7 +158,7 @@ mod tests {
         let mut access = NetworkAccess::default();
         let fetch = |access: &mut NetworkAccess, url: &str| {
             access
-                .serve(url, "GET", Vec::new(), None, &limits)
+                .serve(url, "GET", Vec::new(), None, None, &limits)
                 .unwrap_err()
                 .code
         };
@@ -147,7 +178,7 @@ mod tests {
         );
         assert_eq!(
             access
-                .serve("https://a.test/", "BREW", Vec::new(), None, &limits)
+                .serve("https://a.test/", "BREW", Vec::new(), None, None, &limits)
                 .unwrap_err()
                 .code,
             "UNSUPPORTED_HTTP_METHOD"
@@ -155,10 +186,45 @@ mod tests {
     }
 
     #[test]
+    fn a_content_process_cannot_claim_the_address_of_another_site() {
+        let logs = lumen_error::ScopedThreadLogDir::new_temp("host_fetch_referrer");
+        let limits = ResourceLimits::strict_for_tests();
+        let document = ParsedUrl::parse("https://a.test/page", &limits).unwrap();
+        let check = |url: &str| {
+            let asked = FetchReferrer {
+                url: url.into(),
+                policy: lumen_net::referrer::ReferrerPolicy::UnsafeUrl,
+            };
+            checked_referrer(Some(asked), &document, &limits)
+                .map(|referrer| referrer.source.as_str().to_owned())
+        };
+        assert_eq!(
+            check("https://a.test/other").as_deref(),
+            Some("https://a.test/other")
+        );
+        assert_eq!(checked_referrer(None, &document, &limits), None);
+        assert!(!logs.path().join("medium.jsonl").exists());
+        for forged in [
+            "https://b.test/",
+            "http://a.test/",
+            "file:///etc/hosts",
+            "https://a.test@b.test/",
+            "\r\nCookie: x",
+            "",
+        ] {
+            assert_eq!(check(forged), None, "{forged}");
+        }
+        let log = std::fs::read_to_string(logs.path().join("medium.jsonl")).unwrap();
+        assert!(log.contains("FETCH_REFERRER_DENIED"));
+        assert!(!log.contains("b.test"));
+    }
+
+    #[test]
     fn the_host_owns_cookie_and_connection_headers() {
         for name in [
             "Cookie",
             "cookie2",
+            "Referer",
             "HOST",
             "Content-Length",
             "Proxy-Authorization",

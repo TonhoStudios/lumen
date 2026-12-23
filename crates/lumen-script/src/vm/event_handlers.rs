@@ -109,6 +109,9 @@ const HANDLER_EVENTS: &[&str] = &[
 /// Events whose handler on `<body>` is the handler of the window.
 const BODY_WINDOW_EVENTS: &[&str] = &["blur", "error", "focus", "load", "resize", "scroll"];
 
+/// Events only the window has handlers for.
+const WINDOW_EVENTS: &[&str] = &["hashchange", "rejectionhandled", "unhandledrejection"];
+
 /// A function to call for an event on one node of its path.
 pub(super) struct ListenerCall {
     pub(super) fn_id: usize,
@@ -116,6 +119,8 @@ pub(super) struct ListenerCall {
     pub(super) this: Option<ScriptValue>,
     /// A handler cancels the event by returning `false`.
     pub(super) is_handler: bool,
+    /// `window.onerror`, which takes a message instead of an `ErrorEvent`.
+    pub(super) is_window_error: bool,
 }
 
 impl ListenerCall {
@@ -238,6 +243,7 @@ impl ScriptContext {
              {source}\n}} }})"
         );
         let what = format!("{name} attribute");
+        self.next_script_source = Some(self.own_script_source());
         let compiled = match self.run_in_global_scope(doc, &code, &what, fuel, depth) {
             Ok(ScriptValue::Function(id)) => Some(id),
             Ok(_) => None,
@@ -283,7 +289,9 @@ impl ScriptContext {
         depth: usize,
     ) -> Option<usize> {
         let name = format!("on{event}");
-        handler_event(&name)?;
+        if !WINDOW_EVENTS.contains(&event) {
+            handler_event(&name)?;
+        }
         if let Some(ScriptValue::Function(id)) = self.global_var(&name) {
             return Some(id);
         }
@@ -296,31 +304,37 @@ impl ScriptContext {
 
     /// Whether `<body>` holds the `load` handler of the window.
     pub(super) fn body_handles_load(&self, doc: &Document) -> bool {
+        self.body_handles(doc, "onload")
+    }
+
+    /// Whether `<body>` holds the handler `name` of the window.
+    pub(super) fn body_handles(&self, doc: &Document, name: &str) -> bool {
         body_of(doc).is_some_and(|body| {
-            doc.get_attribute(body, "onload").is_some()
-                || self.node_has_own_property(body, "onload")
+            doc.get_attribute(body, name).is_some() || self.node_has_own_property(body, name)
         })
     }
 
-    /// What to call for `event` on `node`, in order. `once` listeners are removed.
+    /// What to call for `event` on `node`, in order. `once` listeners are removed. With
+    /// `at_window`, `node` is the root and the event is for the window alone.
     #[inline(never)]
     pub(super) fn listener_calls(
         &mut self,
         doc: &mut Document,
         node: NodeId,
         event: &str,
+        at_window: bool,
         fuel: &mut BudgetCounter,
         depth: usize,
     ) -> Vec<ListenerCall> {
         let is_root = node == doc.root();
         let element = (!is_root).then_some(ScriptValue::Element(node));
-        let fns = self.take_listeners(node, event);
+        let fns = self.take_listeners(node, event, at_window);
         let of_window = !is_root
             && BODY_WINDOW_EVENTS.contains(&event)
             && doc
                 .tag_name(node)
                 .is_some_and(|tag| tag.eq_ignore_ascii_case("body"));
-        let handler = if of_window {
+        let handler = if of_window || at_window {
             None
         } else {
             self.node_handler(doc, node, event, fuel, depth)
@@ -329,6 +343,7 @@ impl ScriptContext {
             fn_id,
             this: Some(element.clone().unwrap_or_else(make_document_object)),
             is_handler: true,
+            is_window_error: false,
         });
         let mut calls = Vec::with_capacity(fns.len() + 1);
         let mut handler = handler;
@@ -343,17 +358,19 @@ impl ScriptContext {
                     fn_id,
                     this: element.clone(),
                     is_handler: false,
+                    is_window_error: false,
                 });
             }
         }
-        // `window.onerror` takes a message instead of the event; it is not called from here.
-        if is_root && event != "error" {
+        // The `error` event does not bubble: only one fired at the window reaches its handler.
+        if is_root && (at_window || event != "error") {
             calls.extend(
                 self.window_handler(doc, event, fuel, depth)
                     .map(|fn_id| ListenerCall {
                         fn_id,
                         this: Some(make_window_object()),
                         is_handler: true,
+                        is_window_error: event == "error",
                     }),
             );
         }

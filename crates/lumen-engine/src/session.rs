@@ -2,10 +2,9 @@
 
 //! Stateful navigation, local asset resolution, scrolling, and window event driving.
 
+mod activation;
 mod animated;
-mod details;
 mod embedded;
-mod forms;
 mod image_events;
 mod retained;
 mod text_area;
@@ -20,7 +19,7 @@ use std::time::Instant;
 
 use lumen_css::{
     apply_keyframes_at_progress, evaluate_animation_progress, ColorRgba, ComputedStyle,
-    CssAnimationSpec, CssTransform2D, Dimension, InteractionState as CssInteractionState,
+    CssAnimationSpec, Dimension, IndividualTransform, InteractionState as CssInteractionState,
     KeyframesRule, MediaContext, PseudoElement, Stylesheet,
 };
 use lumen_dom::{Document, NodeId, NodeKind};
@@ -32,14 +31,15 @@ use lumen_layout::{
     LayoutInteractionState, LayoutTree, PaintCache, RetainedLayout, ViewportScroll,
 };
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
+use lumen_net::referrer::{Referrer, ReferrerPolicy};
 use lumen_net::{CancellationToken, CookieJar, HttpCache, ParsedUrl, UrlScheme};
-use lumen_script::{ScriptContext, ScriptEvent, ScriptEventKind, ScriptValue};
+use lumen_script::{forms, ScriptContext, ScriptEvent, ScriptEventKind, ScriptValue};
 use lumen_window::{CursorIcon, KeyCode, MouseButton, WindowBackend, WindowEvent};
 
 use crate::net_loader::{
     has_http_scheme, has_non_http_blocked_scheme, load_assets_for_parsed_url_with_cookies,
     load_assets_from_local_path, resolve_safe_local_path, FrameImages, ImageState,
-    LoadedPageAssets,
+    LoadedPageAssets, NavigationRequest,
 };
 use crate::{
     collect_keyframes_by_name, location_href_for_url, origin_for_url,
@@ -110,6 +110,8 @@ struct FrameStyles {
 pub struct NavigatorSession {
     embedded: bool,
     pending_navigation: String,
+    /// The referrer policy of the link behind `pending_navigation`.
+    pending_policy: ReferrerPolicy,
     options: RenderOptions,
     root_dir: Option<PathBuf>,
     base_dir: Option<PathBuf>,
@@ -178,6 +180,10 @@ pub struct NavigatorSession {
     close_requested: bool,
     active_cancel: CancellationToken,
     next_request_id: u64,
+    /// Pages that scripts loaded since the last click or key of the user.
+    script_navigations: u32,
+    /// Whether the user clicked or typed in this page.
+    page_had_input: bool,
     virtual_pages: HashMap<String, String>,
     virtual_images: HashMap<String, HashMap<String, LayoutImage>>,
     back_stack: Vec<HistoryEntry>,
@@ -200,6 +206,7 @@ impl NavigatorSession {
             options,
             embedded: false,
             pending_navigation: String::new(),
+            pending_policy: ReferrerPolicy::default(),
             root_dir: None,
             base_dir: None,
             base_url: None,
@@ -254,6 +261,8 @@ impl NavigatorSession {
             close_requested: false,
             active_cancel: CancellationToken::new(),
             next_request_id: 1,
+            script_navigations: 0,
+            page_had_input: false,
             virtual_pages: HashMap::new(),
             virtual_images: HashMap::new(),
             back_stack: Vec::new(),
@@ -352,7 +361,7 @@ impl NavigatorSession {
         self.cancel_active_loads();
         let cancel = self.active_cancel.clone();
         let parsed = ParsedUrl::parse(url, &self.options.limits)?;
-        self.load_parsed_url_internal(&parsed, &cancel, true, true)
+        self.load_parsed_url_internal(&parsed, NavigationRequest::default(), &cancel, true, true)
     }
 
     /// Navigates the session to `url` while observing a caller-provided [`CancellationToken`].
@@ -364,7 +373,7 @@ impl NavigatorSession {
         self.active_cancel.cancel();
         self.active_cancel = cancel.clone();
         let parsed = ParsedUrl::parse(url, &self.options.limits)?;
-        self.load_parsed_url_internal(&parsed, cancel, true, true)
+        self.load_parsed_url_internal(&parsed, NavigationRequest::default(), cancel, true, true)
     }
 
     /// Scrolls the viewport by `(delta_x, delta_y)` clamped to document bounds and re-renders.
@@ -457,6 +466,7 @@ impl NavigatorSession {
             let _ = self.render_current_internal(!self.embedded, true)?;
             self.fire_image_events(!self.embedded)?;
         }
+        self.follow_page_requests(!self.embedded, false)?;
         value
     }
 
@@ -501,6 +511,7 @@ impl NavigatorSession {
             self.document_mutated();
             let _ = self.render_current_internal(true, true)?;
         }
+        self.follow_page_requests(true, false)?;
         default_prevented.map(|prevented| !prevented)
     }
 
@@ -535,7 +546,11 @@ impl NavigatorSession {
         let Some(lbox) = output.layout_tree.find_by_node(node_id) else {
             return;
         };
-        let r = lbox.geometry.border_rect;
+        let transformed = output.layout_tree.transformed_bounds();
+        let r = transformed
+            .iter()
+            .find(|(node, _)| *node == node_id)
+            .map_or(lbox.geometry.border_rect, |(_, bounds)| *bounds);
         if !r.x.is_finite()
             || !r.y.is_finite()
             || !r.width.is_finite()
@@ -631,6 +646,7 @@ impl NavigatorSession {
             let _ = self.render_current_internal(true, dom_mutated)?;
             self.prune_finished_transitions();
         }
+        self.follow_page_requests(true, false)?;
         fired
     }
 
@@ -642,7 +658,7 @@ impl NavigatorSession {
         total_ms: u64,
         step_ms: u64,
     ) -> Result<Vec<LumenError>, LumenError> {
-        let origin = self.document_origin(self.base_url.as_ref());
+        let mut origin = self.document_origin(self.base_url.as_ref());
         if self.current_doc.is_none() || self.script_ctx.is_none() {
             return Err(record(
                 ErrorTier::Medium,
@@ -705,6 +721,12 @@ impl NavigatorSession {
             if mutated || transition_progressed || animation_progressed {
                 any_visual_progressed = true;
             }
+            if self.has_page_requests() && self.follow_page_requests(true, false)? {
+                // The rest of the time belongs to the new page.
+                origin = self.document_origin(self.base_url.as_ref());
+                any_dom_mutated = false;
+                any_visual_progressed = false;
+            }
         }
 
         if any_visual_progressed {
@@ -712,6 +734,7 @@ impl NavigatorSession {
             self.prune_finished_transitions();
         }
         self.fire_image_events(true)?;
+        self.follow_page_requests(true, false)?;
         Ok(warnings)
     }
 
@@ -912,6 +935,7 @@ impl NavigatorSession {
             && self.active_animation_count() == 0
             && self.pending_timer_count() == 0
             && !self.has_pending_fetches()
+            && !self.has_page_requests()
         {
             return Ok((false, false));
         }
@@ -1033,6 +1057,10 @@ impl NavigatorSession {
                     let shift = matches!(event, WindowEvent::ModifiedKeyDown { shift: true, .. });
                     let control =
                         matches!(event, WindowEvent::ModifiedKeyDown { control: true, .. });
+                    self.note_user_input();
+                    if let Some(ctx) = self.script_ctx.as_mut() {
+                        ctx.note_user_activation();
+                    }
                     if let Some(target) = self
                         .focused_node
                         .or_else(|| self.current_doc.as_ref().map(Document::root))
@@ -1246,6 +1274,12 @@ impl NavigatorSession {
             }
         }
 
+        if self.has_page_requests() && self.follow_page_requests(false, false)? {
+            needs_rerender = false;
+            transition_progressed = false;
+            animation_progressed = false;
+            dirty_present = true;
+        }
         if transition_progressed {
             let nodes: Vec<NodeId> = self.active_transitions.iter().map(|t| t.node_id).collect();
             for node_id in nodes {
@@ -1402,12 +1436,50 @@ impl NavigatorSession {
         self.scroll.scroll_y = self.scroll.scroll_y.clamp(0.0, max_y);
     }
 
-    fn navigate_href_with_png(&mut self, href: &str, include_png: bool) -> Result<(), LumenError> {
+    /// The origin of the current page, as the starter of a navigation.
+    fn initiator_origin(&self) -> String {
+        self.base_url
+            .as_ref()
+            .filter(|url| url.scheme() != UrlScheme::File)
+            .map_or_else(|| "null".into(), ParsedUrl::origin_string)
+    }
+
+    /// The current page as the referrer of a navigation it starts, if it has a web address.
+    fn page_referrer(&self, policy: ReferrerPolicy) -> Option<Referrer> {
+        Some(Referrer {
+            source: self
+                .base_url
+                .clone()
+                .filter(|url| url.scheme() != UrlScheme::File)?,
+            policy,
+        })
+    }
+
+    /// How much of the page's address the server of a navigation may see: what the link or form
+    /// says, or else the policy of the page.
+    fn navigation_policy(&self, own: Option<ReferrerPolicy>) -> ReferrerPolicy {
+        own.unwrap_or_else(|| {
+            self.current_doc
+                .as_ref()
+                .map(|doc| self.image_state.referrer_policy(doc))
+                .unwrap_or_default()
+        })
+    }
+
+    /// Follows a link of the current page to `href`, telling its server what `policy` allows.
+    fn navigate_href_with_png(
+        &mut self,
+        href: &str,
+        policy: ReferrerPolicy,
+        by_user: bool,
+        include_png: bool,
+    ) -> Result<(), LumenError> {
         if self.embedded {
             if let Some(base) = &self.base_url {
                 let target = base.resolve(href.trim(), &self.options.limits)?;
                 if matches!(target.scheme(), UrlScheme::Http | UrlScheme::Https) {
                     self.pending_navigation = target.as_str().to_owned();
+                    self.pending_policy = policy;
                     return Ok(());
                 }
             }
@@ -1462,14 +1534,16 @@ impl NavigatorSession {
         if let Some(base_url) = self.base_url.clone() {
             let target = base_url.resolve(trimmed, &self.options.limits)?;
             let cancel = self.active_cancel.clone();
-            let _ = self.load_parsed_url_internal(&target, &cancel, true, include_png)?;
+            let request = self.link_request(policy, by_user);
+            let _ = self.load_parsed_url_internal(&target, request, &cancel, true, include_png)?;
             return Ok(());
         }
 
         if has_http_scheme(trimmed) {
             let target = ParsedUrl::parse(trimmed, &self.options.limits)?;
             let cancel = self.active_cancel.clone();
-            let _ = self.load_parsed_url_internal(&target, &cancel, true, include_png)?;
+            let request = self.link_request(policy, by_user);
+            let _ = self.load_parsed_url_internal(&target, request, &cancel, true, include_png)?;
             return Ok(());
         }
 
@@ -1506,9 +1580,19 @@ impl NavigatorSession {
         Ok(())
     }
 
+    fn link_request(&self, policy: ReferrerPolicy, by_user: bool) -> NavigationRequest<'static> {
+        NavigationRequest {
+            initiator: Some(self.initiator_origin()),
+            user_activated: by_user,
+            referrer: self.page_referrer(policy),
+            ..NavigationRequest::default()
+        }
+    }
+
     fn load_parsed_url_internal(
         &mut self,
         target: &ParsedUrl,
+        request: NavigationRequest<'_>,
         cancel: &CancellationToken,
         record_history: bool,
         include_png: bool,
@@ -1520,7 +1604,7 @@ impl NavigatorSession {
         };
         let assets = load_assets_for_parsed_url_with_cookies(
             target,
-            crate::net_loader::NavigationRequest::default(),
+            request,
             root_guard,
             cancel,
             &mut self.next_request_id,
@@ -1793,6 +1877,7 @@ impl NavigatorSession {
         self.container_scrolls = entry.container_scrolls;
         self.current_doc = Some(doc);
         self.script_ctx = Some(script_ctx);
+        self.page_had_input = false;
         self.last_output = Some(output);
         // Sheets that the page's scripts inserted while it loaded style it from the first frame.
         if self
@@ -2441,6 +2526,9 @@ impl NavigatorSession {
         let Some(doc) = self.current_doc.as_ref() else {
             return;
         };
+        for (id, checked) in &mut self.checked_overrides {
+            *checked = doc.get_attribute(*id, "checked").is_some();
+        }
         self.hovered_node = self.hovered_node.filter(|id| doc.is_connected(*id));
         self.active_node = self.active_node.filter(|id| doc.is_connected(*id));
         if self
@@ -2510,207 +2598,57 @@ impl NavigatorSession {
         } else {
             doc.parent_element(hit.node_id).unwrap_or(hit.node_id)
         };
-        let (not_prevented, dom_mutated) = self.dispatch_ui_event(&ScriptEvent {
-            kind: ScriptEventKind::Click,
-            target,
-            key: None,
-            value: None,
-        });
-        if dom_mutated
-            && !self
-                .current_doc
-                .as_ref()
-                .is_some_and(|doc| doc.is_connected(target))
-        {
-            self.render_current_internal(include_png, true)?;
+        self.note_user_input();
+        let control = self.find_enclosing_focusable_control(target);
+        let blurred = control.is_none() && self.focused_node.take().is_some();
+        if let Some(control) = control {
+            self.focus_clicked(control);
+        }
+        let (outcome, mutated) = self.click_node(target);
+        if let Some(control) = outcome.label_control {
+            self.focus_clicked(control);
+        }
+        let is_select = |id: &NodeId| {
+            self.current_doc.as_ref().is_some_and(|doc| {
+                doc.is_connected(*id)
+                    && is_select_element(doc, *id)
+                    && is_form_control_focusable(doc, *id)
+            })
+        };
+        if let Some(select) = control.filter(|id| !outcome.prevented && is_select(id)) {
+            let _ = self.step_select_and_notify(select, 1);
+        }
+        if self.follow_page_requests(include_png, true)? {
             return Ok(true);
         }
-        if let Some(control_id) = self.find_enclosing_focusable_control(target) {
-            let activated = self.activate_control_click(control_id, not_prevented, include_png)?;
-            return Ok(activated || dom_mutated);
-        }
-        if not_prevented {
-            if hit.link_href.is_none() {
-                if let Some(target) = self
-                    .current_doc
-                    .as_ref()
-                    .and_then(|doc| forms::label_target(doc, target))
-                {
-                    let (allowed, _) = self.dispatch_ui_event(&ScriptEvent {
-                        kind: ScriptEventKind::Click,
-                        target,
-                        key: None,
-                        value: None,
-                    });
-                    return self.activate_control_click(target, allowed, include_png);
-                }
-            }
-            let details = self
-                .current_doc
-                .as_ref()
-                .filter(|_| hit.link_href.is_none())
-                .and_then(|doc| details::clicked_details(doc, target));
-            if let Some(details) = details {
-                self.focused_node = None;
-                self.toggle_details(details);
-                self.render_current_internal(include_png, true)?;
-                return Ok(true);
-            }
-            let href = if dom_mutated {
-                self.current_doc.as_ref().and_then(|doc| {
-                    hit.link_node_id
-                        .filter(|id| doc.contains(*id, target))
-                        .and_then(|id| link_href_on_element(doc, id))
-                })
-            } else {
-                hit.link_href
-            };
-            if let Some(href) = href {
-                self.navigate_href_with_png(&href, include_png)?;
-                return Ok(true);
-            }
-        }
-        if self.focused_node.take().is_some() || dom_mutated {
+        let changed = control.is_some() || mutated || outcome.activated;
+        if changed || blurred {
             let _ = self.render_current_internal(include_png, true)?;
         }
-        Ok(dom_mutated)
+        Ok(changed)
     }
 
-    fn activate_control_click(
-        &mut self,
-        control_id: NodeId,
-        allow_default: bool,
-        include_png: bool,
-    ) -> Result<bool, LumenError> {
-        if !self.current_doc.as_ref().is_some_and(|doc| {
-            doc.is_connected(control_id) && is_form_control_focusable(doc, control_id)
-        }) {
-            self.render_current_internal(include_png, true)?;
-            return Ok(true);
+    /// Gives the focus to the control `id` that the user clicked, or whose label.
+    fn focus_clicked(&mut self, id: NodeId) {
+        let focusable = self
+            .current_doc
+            .as_ref()
+            .is_some_and(|doc| doc.is_connected(id) && is_form_control_focusable(doc, id));
+        if !focusable {
+            return;
         }
-        let prev_focus = self.focused_node;
-        self.focused_node = Some(control_id);
+        let previous = self.focused_node.replace(id);
         let _ = self.dispatch_ipc_control(&HostToContent::FocusNode {
-            node_id: Some(control_id.0),
+            node_id: Some(id.0),
         });
-        if prev_focus != Some(control_id) {
+        if previous != Some(id) {
             let _ = self.dispatch_ui_event(&ScriptEvent {
                 kind: ScriptEventKind::Focus,
-                target: control_id,
+                target: id,
                 key: None,
                 value: None,
             });
         }
-        if allow_default {
-            if let Some(form) = self
-                .current_doc
-                .as_ref()
-                .and_then(|doc| forms::submit_button_form(doc, control_id))
-            {
-                self.submit_form(form, Some(control_id), include_png)?;
-                return Ok(true);
-            }
-            if self
-                .current_doc
-                .as_ref()
-                .is_some_and(|doc| is_checkbox_element(doc, control_id))
-            {
-                self.toggle_checkbox_and_notify(control_id);
-            } else if self
-                .current_doc
-                .as_ref()
-                .is_some_and(|doc| is_radio_element(doc, control_id))
-            {
-                self.select_radio_and_notify(control_id);
-            } else if self
-                .current_doc
-                .as_ref()
-                .is_some_and(|doc| is_select_element(doc, control_id))
-            {
-                let _ = self.step_select_and_notify(control_id, 1);
-            }
-        }
-        let _ = self.render_current_internal(include_png, true)?;
-        Ok(true)
-    }
-
-    fn toggle_checkbox_and_notify(&mut self, control_id: NodeId) {
-        let next = !self.is_checkbox_checked(control_id);
-        self.checked_overrides.insert(control_id, next);
-        if let Some(doc) = self.current_doc.as_mut() {
-            if next {
-                let _ = doc.set_attribute(control_id, "checked", "");
-            } else {
-                let _ = doc.remove_attribute(control_id, "checked");
-            }
-        }
-        let _ = self.dispatch_ui_event(&ScriptEvent {
-            kind: ScriptEventKind::Change,
-            target: control_id,
-            key: None,
-            value: Some(if next { "true" } else { "false" }.to_string()),
-        });
-    }
-
-    fn select_radio_and_notify(&mut self, control_id: NodeId) {
-        let (group_name, radio_val) = self
-            .current_doc
-            .as_ref()
-            .and_then(|doc| {
-                let NodeKind::Element(el) = &doc.node(control_id)?.kind else {
-                    return None;
-                };
-                let name = el
-                    .attr_value(doc.interner(), "name")
-                    .map(str::trim)
-                    .filter(|n| !n.is_empty())
-                    .map(str::to_owned);
-                let val = el
-                    .attr_value(doc.interner(), "value")
-                    .unwrap_or("on")
-                    .to_string();
-                Some((name, Some(val)))
-            })
-            .unwrap_or((None, None));
-
-        self.checked_overrides.insert(control_id, true);
-        if let Some(doc) = self.current_doc.as_mut() {
-            let mut siblings_to_uncheck = Vec::new();
-            let form = forms::owner(doc, control_id);
-            if let Some(name) = group_name.as_deref() {
-                for id in doc.descendants(doc.root()) {
-                    if id == control_id || !is_radio_element(doc, id) {
-                        continue;
-                    }
-                    let matches_group = matches!(
-                        doc.node(id).map(|n| &n.kind),
-                        Some(NodeKind::Element(el))
-                            if el.attr_value(doc.interner(), "name").map(str::trim) == Some(name)
-                    );
-                    if matches_group && forms::owner(doc, id) == form {
-                        siblings_to_uncheck.push(id);
-                    }
-                }
-            }
-            let _ = doc.set_attribute(control_id, "checked", "");
-            for other_id in siblings_to_uncheck {
-                self.checked_overrides.insert(other_id, false);
-                let _ = doc.remove_attribute(other_id, "checked");
-            }
-        }
-
-        let _ = self.dispatch_ui_event(&ScriptEvent {
-            kind: ScriptEventKind::Input,
-            target: control_id,
-            key: None,
-            value: radio_val.clone(),
-        });
-        let _ = self.dispatch_ui_event(&ScriptEvent {
-            kind: ScriptEventKind::Change,
-            target: control_id,
-            key: None,
-            value: radio_val,
-        });
     }
 
     fn is_focused_select(&self) -> bool {
@@ -2762,6 +2700,10 @@ impl NavigatorSession {
                     let _ = doc.remove_attribute(opt.node_id, "selected");
                 }
             }
+        }
+        if let Some(ctx) = self.script_ctx.as_mut() {
+            let nodes = options.iter().map(|option| option.node_id);
+            ctx.forget_selection(std::iter::once(control_id).chain(nodes));
         }
         let _ = self.dispatch_ui_event(&ScriptEvent {
             kind: ScriptEventKind::Input,
@@ -2904,58 +2846,19 @@ impl NavigatorSession {
         let (Some(doc), Some(focused)) = (&self.current_doc, self.focused_node) else {
             return Ok(false);
         };
-        if doc.tag_name(focused) == Some("button") || forms::is_submit_button(doc, focused) {
-            let (allowed, mutated) = self.dispatch_ui_event(&ScriptEvent {
-                kind: ScriptEventKind::Click,
-                target: focused,
-                key: None,
-                value: None,
-            });
-            if allowed && self.focused_node == Some(focused) {
-                if let Some(form) = self
-                    .current_doc
-                    .as_ref()
-                    .and_then(|doc| forms::submit_button_form(doc, focused))
-                {
-                    self.submit_form(form, Some(focused), include_png)?;
-                    return Ok(true);
-                }
+        let kind = doc.get_attribute(focused, "type").unwrap_or("").trim();
+        let clickable = match doc.tag_name(focused) {
+            Some("button") => true,
+            Some("input") => ["submit", "image", "reset", "button", "checkbox", "radio"]
+                .iter()
+                .any(|name| kind.eq_ignore_ascii_case(name)),
+            _ => {
+                forms::details_of(doc, focused).is_some()
+                    || (!is_space && link_href_on_element(doc, focused).is_some())
             }
-            if mutated {
-                self.render_current_internal(include_png, true)?;
-            }
-            return Ok(mutated);
-        }
-        if details::details_of(doc, focused).is_some() {
-            let (allowed, mutated) = self.dispatch_ui_event(&ScriptEvent {
-                kind: ScriptEventKind::Click,
-                target: focused,
-                key: None,
-                value: None,
-            });
-            // The listeners may have moved the summary.
-            let details = self
-                .current_doc
-                .as_ref()
-                .filter(|_| allowed)
-                .and_then(|doc| details::details_of(doc, focused));
-            if let Some(details) = details {
-                self.toggle_details(details);
-            }
-            if mutated || details.is_some() {
-                self.render_current_internal(include_png, true)?;
-            }
-            return Ok(mutated || details.is_some());
-        }
-        if is_checkbox_element(doc, focused) {
-            self.toggle_checkbox_and_notify(focused);
-            let _ = self.render_current_internal(include_png, true)?;
-            return Ok(true);
-        }
-        if is_radio_element(doc, focused) {
-            self.select_radio_and_notify(focused);
-            let _ = self.render_current_internal(include_png, true)?;
-            return Ok(true);
+        };
+        if clickable {
+            return self.press_node(focused, include_png);
         }
         if is_select_element(doc, focused) {
             if self.step_select_and_notify(focused, 1) {
@@ -2964,15 +2867,12 @@ impl NavigatorSession {
             }
             return Ok(false);
         }
-        if !is_space {
-            if doc.tag_name(focused) == Some("input") && is_editable_text_control(doc, focused) {
-                if let Some(form) = forms::owner(doc, focused) {
-                    return self.submit_implicitly(form, include_png);
-                }
-            }
-            if let Some(href) = link_href_on_element(doc, focused) {
-                self.navigate_href_with_png(&href, include_png)?;
-                return Ok(true);
+        if !is_space
+            && doc.tag_name(focused) == Some("input")
+            && is_editable_text_control(doc, focused)
+        {
+            if let Some(form) = forms::form_owner(doc, focused) {
+                return self.submit_implicitly(form, include_png);
             }
         }
         Ok(false)
@@ -3009,7 +2909,7 @@ fn build_css_interaction_state(
 fn is_focusable_element(doc: &Document, id: NodeId) -> bool {
     is_form_control_focusable(doc, id)
         || link_href_on_element(doc, id).is_some()
-        || details::details_of(doc, id).is_some()
+        || forms::details_of(doc, id).is_some()
 }
 
 fn is_form_control_focusable(doc: &Document, id: NodeId) -> bool {
@@ -3020,29 +2920,7 @@ fn is_form_control_focusable(doc: &Document, id: NodeId) -> bool {
             .is_some_and(|t| t.trim().eq_ignore_ascii_case("hidden")),
         _ => false,
     };
-    candidate && !forms::disabled(doc, id)
-}
-
-fn is_checkbox_element(doc: &Document, id: NodeId) -> bool {
-    let Some(NodeKind::Element(el)) = doc.node(id).map(|n| &n.kind) else {
-        return false;
-    };
-    doc.tag_name(id)
-        .is_some_and(|t| t.eq_ignore_ascii_case("input"))
-        && el
-            .attr_value(doc.interner(), "type")
-            .is_some_and(|t| t.trim().eq_ignore_ascii_case("checkbox"))
-}
-
-fn is_radio_element(doc: &Document, id: NodeId) -> bool {
-    let Some(NodeKind::Element(el)) = doc.node(id).map(|n| &n.kind) else {
-        return false;
-    };
-    doc.tag_name(id)
-        .is_some_and(|t| t.eq_ignore_ascii_case("input"))
-        && el
-            .attr_value(doc.interner(), "type")
-            .is_some_and(|t| t.trim().eq_ignore_ascii_case("radio"))
+    candidate && !forms::is_disabled(doc, id)
 }
 
 fn is_select_element(doc: &Document, id: NodeId) -> bool {
@@ -3436,7 +3314,16 @@ fn advance_active_transitions(transitions: &mut [ActiveTransition], delta_ms: u6
 fn is_supported_transition_property(prop: &str) -> bool {
     matches!(
         prop,
-        "all" | "opacity" | "width" | "height" | "background-color" | "color" | "transform"
+        "all"
+            | "opacity"
+            | "width"
+            | "height"
+            | "background-color"
+            | "color"
+            | "transform"
+            | "translate"
+            | "rotate"
+            | "scale"
     )
 }
 
@@ -3447,24 +3334,23 @@ fn transition_property_changed(prop: &str, a: &ComputedStyle, b: &ComputedStyle)
         "height" => a.height != b.height,
         "background-color" => a.background_color != b.background_color,
         "color" => a.color != b.color,
-        "transform" => transform_changed(a.transform, b.transform),
+        "transform" => a.transform != b.transform,
+        "translate" | "rotate" | "scale" => {
+            IndividualTransform::from_property(prop).is_some_and(|property| {
+                a.individual_transforms.get(property) != b.individual_transforms.get(property)
+            })
+        }
         "all" => {
             (a.opacity - b.opacity).abs() > 1e-4
                 || a.width != b.width
                 || a.height != b.height
                 || a.background_color != b.background_color
                 || a.color != b.color
-                || transform_changed(a.transform, b.transform)
+                || a.transform != b.transform
+                || a.individual_transforms != b.individual_transforms
         }
         _ => false,
     }
-}
-
-fn transform_changed(a: CssTransform2D, b: CssTransform2D) -> bool {
-    (a.translate_x - b.translate_x).abs() > 1e-4
-        || (a.translate_y - b.translate_y).abs() > 1e-4
-        || (a.scale_x - b.scale_x).abs() > 1e-4
-        || (a.scale_y - b.scale_y).abs() > 1e-4
 }
 
 fn sync_transitions_from_styles(
@@ -3633,23 +3519,13 @@ fn apply_transition_interpolation(
             target.color = lerp_color(start.color, end.color, t);
             target.color_alt = target.color;
         }
+        "translate" | "rotate" | "scale" => {
+            if let Some(part) = IndividualTransform::from_property(property) {
+                move_individual_transform(target, part, start, end, t);
+            }
+        }
         "transform" => {
-            target.transform = CssTransform2D {
-                translate_x: lerp_f32(start.transform.translate_x, end.transform.translate_x, t),
-                translate_y: lerp_f32(start.transform.translate_y, end.transform.translate_y, t),
-                translate_x_pct: lerp_f32(
-                    start.transform.translate_x_pct,
-                    end.transform.translate_x_pct,
-                    t,
-                ),
-                translate_y_pct: lerp_f32(
-                    start.transform.translate_y_pct,
-                    end.transform.translate_y_pct,
-                    t,
-                ),
-                scale_x: lerp_f32(start.transform.scale_x, end.transform.scale_x, t),
-                scale_y: lerp_f32(start.transform.scale_y, end.transform.scale_y, t),
-            };
+            target.transform = start.transform.interpolate(&end.transform, t);
         }
         "all" => {
             target.opacity = lerp_f32(start.opacity, end.opacity, t).clamp(0.0, 1.0);
@@ -3658,25 +3534,26 @@ fn apply_transition_interpolation(
             target.background_color = lerp_color(start.background_color, end.background_color, t);
             target.color = lerp_color(start.color, end.color, t);
             target.color_alt = target.color;
-            target.transform = CssTransform2D {
-                translate_x: lerp_f32(start.transform.translate_x, end.transform.translate_x, t),
-                translate_y: lerp_f32(start.transform.translate_y, end.transform.translate_y, t),
-                translate_x_pct: lerp_f32(
-                    start.transform.translate_x_pct,
-                    end.transform.translate_x_pct,
-                    t,
-                ),
-                translate_y_pct: lerp_f32(
-                    start.transform.translate_y_pct,
-                    end.transform.translate_y_pct,
-                    t,
-                ),
-                scale_x: lerp_f32(start.transform.scale_x, end.transform.scale_x, t),
-                scale_y: lerp_f32(start.transform.scale_y, end.transform.scale_y, t),
-            };
+            target.transform = start.transform.interpolate(&end.transform, t);
+            for part in IndividualTransform::ALL {
+                move_individual_transform(target, part, start, end, t);
+            }
         }
         _ => {}
     }
+}
+
+/// Gives `target` the `part` a fraction `t` of the way from `start` to `end`.
+fn move_individual_transform(
+    target: &mut ComputedStyle,
+    part: IndividualTransform,
+    start: &ComputedStyle,
+    end: &ComputedStyle,
+    t: f32,
+) {
+    let from = start.individual_transforms.get(part);
+    let value = from.interpolate(end.individual_transforms.get(part), t);
+    target.individual_transforms.set(part, value);
 }
 
 fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {

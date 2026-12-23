@@ -146,6 +146,22 @@ mod tests {
     }
 
     #[test]
+    fn options_and_their_groups_end_where_the_next_one_starts() {
+        let html = "<select><option>a<option>b<optgroup label=g><option>c<optgroup label=h>\
+            <option>d</select><p>after";
+        let doc = parse_html(html, &ResourceLimits::default())
+            .expect("parse options")
+            .document;
+        let texts = |tag: &str| {
+            let found = doc.elements_by_tag_name(tag).into_iter();
+            found.map(|id| doc.text_content(id)).collect::<Vec<_>>()
+        };
+        assert_eq!(texts("option"), ["a", "b", "c", "d"]);
+        assert_eq!(texts("optgroup"), ["c", "d"]);
+        assert_eq!(texts("select"), ["abcd"]);
+    }
+
+    #[test]
     fn implicitly_closes_paragraphs_and_list_items_and_recovers_malformed_tags() {
         let html = concat!(
             "<p>A<div>B</div>",
