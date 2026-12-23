@@ -56,7 +56,7 @@
 - `getComputedStyle` reports `background-image`, `mask-image` and `object-fit`.
 - `lumen-cli render --settle` draws a few frames while it waits, so content that scripts insert with an entrance animation is captured after the animation instead of at its first, usually transparent, instant.
 - Scripts no longer slow down with the size of the objects, maps and sets they use: looking up a key in one with thousands of entries takes the same time as in a small one. In a local benchmark, filling and reading an object of 20,000 keys went from 2.8 to 0.17 seconds. Arithmetic, loops and variable access are also faster.
-- Pages with many large photos use less memory: images decoded at the same time share a fixed memory budget, and PNG and JPEG photos need less memory to decode. Pages that download many large JPEG photos at once take longer to show them all.
+- PNG photos need less memory to decode and pages with many of them load faster. Images decoded at the same time share a fixed memory budget, so a page made of huge images cannot exhaust the memory.
 - Text and images inside scaled boxes are drawn at the size they show at, so they stay sharp.
 - Clicks simulated by scripts activate links, checkboxes, radio buttons, form buttons, labels and `<summary>`, as clicks of the user do.
 - Links to a part of the same page scroll to it without loading the page again.

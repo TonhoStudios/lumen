@@ -65,8 +65,7 @@ em uma página de 40 mil nós (relayout de 13 a 16 ms).
 | AVIF e orçamento comum de memória para decodificar imagens | `lumen-av1`, `lumen-image/src/{avif,memory.rs}`, `lumen-limits/src/memory_gate.rs` |
 
 Verificação no Windows: fmt, clippy e build OK; 1405 testes passaram. Não testado no Linux.
-O `lumen-cli` tem 8.273.920 bytes, perto do limite de 8.388.608: o decodificador AV1 e crates frios são
-compilados para tamanho (`Cargo.toml`), o que deixa o AVIF cerca de 2,5x mais lento de decodificar.
+O `lumen-cli` tem cerca de 9,73 MB (limite do CI: 10.485.760 bytes) e é todo compilado para velocidade.
 
 ## Pendências, na ordem sugerida
 

@@ -7,12 +7,14 @@
 
 use lumen_limits::{MemoryGate, MemoryReservation};
 
-/// Bytes that the images being decoded may hold at once, intermediate buffers included: several
-/// photos of a few megapixels, or dozens of icons and thumbnails. A larger image decodes alone.
+/// Bytes that the images being decoded may hold at once, intermediate buffers included. A
+/// larger image decodes alone.
 ///
-/// Measured on pages of large photos loaded in parallel: half of this makes JPEG photos load
-/// about 1.5 times slower, and more of it shortens the load less than it raises the peak.
-pub const MAX_CONCURRENT_DECODE_BYTES: usize = 64 * 1024 * 1024;
+/// This guards against pages made to exhaust memory and must not slow ordinary ones: it has
+/// room for a photo of several megapixels on every loader thread. Measured on pages of 20 to 24
+/// photos of 2 and 3 megapixels, it loads them as fast as no limit does, while a quarter of it
+/// made JPEG photos about 1.4 times slower.
+pub const MAX_CONCURRENT_DECODE_BYTES: usize = 256 * 1024 * 1024;
 
 static DECODES: MemoryGate = MemoryGate::new(MAX_CONCURRENT_DECODE_BYTES);
 

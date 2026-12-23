@@ -242,7 +242,7 @@ jobs:
         shell: bash
         run: cargo build --workspace --release
 
-      - name: Verify lumen-cli release binary size (< 8 MB)
+      - name: Verify lumen-cli release binary size (< 10 MB)
         shell: bash
         run: |
           set -euo pipefail
@@ -258,10 +258,10 @@ jobs:
           fi
 
           SIZE_BYTES=$(wc -c < "${BIN_PATH}" | tr -d '[:space:]')
-          MAX_BYTES=8388608
+          MAX_BYTES=10485760
           echo "lumen-cli release binary size (${RUNNER_OS}): ${SIZE_BYTES} bytes (limit: < ${MAX_BYTES} bytes)"
 
           if [ "${SIZE_BYTES}" -ge "${MAX_BYTES}" ]; then
-            echo "ERROR: lumen-cli binary size (${SIZE_BYTES} bytes) exceeds 8 MB (${MAX_BYTES} bytes) limit."
+            echo "ERROR: lumen-cli binary size (${SIZE_BYTES} bytes) exceeds 10 MB (${MAX_BYTES} bytes) limit."
             exit 1
           fi

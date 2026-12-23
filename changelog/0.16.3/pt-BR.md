@@ -56,7 +56,7 @@
 - `getComputedStyle` informa `background-image`, `mask-image` e `object-fit`.
 - `lumen-cli render --settle` desenha alguns quadros enquanto espera, então o conteúdo que scripts inserem com animação de entrada é capturado depois da animação, e não no primeiro instante, geralmente transparente.
 - Scripts não ficam mais lentos com o tamanho dos objetos, mapas e conjuntos que usam: procurar uma chave em um com milhares de entradas leva o mesmo tempo que em um pequeno. Num benchmark local, preencher e ler um objeto de 20.000 chaves passou de 2,8 para 0,17 segundo. Aritmética, laços e acesso a variáveis também ficaram mais rápidos.
-- Páginas com muitas fotos grandes usam menos memória: imagens decodificadas ao mesmo tempo dividem um orçamento fixo de memória, e fotos PNG e JPEG precisam de menos memória para decodificar. Páginas que baixam muitas fotos JPEG grandes de uma vez demoram mais para mostrar todas.
+- Fotos PNG precisam de menos memória para decodificar, e páginas com muitas delas carregam mais rápido. Imagens decodificadas ao mesmo tempo dividem um orçamento fixo de memória, então uma página feita de imagens enormes não consegue esgotar a memória.
 - Textos e imagens dentro de caixas com escala são desenhados no tamanho em que aparecem e ficam nítidos.
 - Cliques simulados por scripts ativam links, checkboxes, botões de opção, botões de formulário, labels e `<summary>`, como os cliques do usuário.
 - Links para uma parte da mesma página rolam até ela sem carregar a página de novo.

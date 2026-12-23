@@ -113,8 +113,8 @@ The engine must keep only what it needs in memory and spend only the work it nee
 - **No Idle Data:** Do not retain data that is no longer used or not needed yet. Decode, parse and allocate on demand, and release what leaves use.
 - **Bounded & Compact:** Every cache and buffer must be bounded and justified. Prefer compact representations for data kept in large numbers (syntax trees, DOM, styles, glyphs, images).
 - **Measure & Protect:** Measure the memory impact of changes to hot data structures or pipelines, and protect important gains with regression tests (size assertions or memory budgets on fixed local pages).
-- **Measured Performance:** Measure hot paths (parsing, script execution, style, layout, paint, rasterization) before and after changes to them. Do not accept a slowdown without a stated, measured reason.
-- **Conscious Trade-offs:** When memory and speed trade off, state the trade-off briefly and choose by measured benefit, not by assumption.
+- **Measured Performance:** Measure hot paths (parsing, script execution, style, layout, paint, rasterization) before and after changes to them. Do not accept a measurable slowdown.
+- **Speed and Memory Together:** An optimization must not make the engine measurably slower. Memory or binary-size savings that cost speed are not adopted; find an approach that keeps both. The only exception is a limit required for security or stability against hostile content, set wide enough not to slow ordinary pages.
 
 ---
 

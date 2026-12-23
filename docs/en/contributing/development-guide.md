@@ -29,7 +29,7 @@ Manual CI runs (`workflow_dispatch`) execute on both `ubuntu-latest` and `window
 2. Zero warnings under `cargo clippy --workspace --all-targets -- -D warnings`
 3. Passing unit and integration tests (`cargo test --workspace`)
 4. **Dependency Isolation Gate (M3–M12):** `cargo metadata --format-version 1 --locked` and `Cargo.lock` verify that every workspace member except `lumen-net`, `lumen-av1` and `lumen-alloc` declares `0` direct external dependencies, core/content/script/IPC/window crates have `0` transitive external dependencies besides the AV1 decoder described below, and external TLS crates (`rustls` and `webpki-roots` plus their locked transitive graph) enter strictly through `lumen-net`. Since `0.16.2` a second boundary, `lumen-alloc`, is the only crate allowed to depend on `mimalloc`, and only the executables `lumen-cli`, `lumen-runtime` and `lumen-content` may depend on `lumen-alloc`. A third boundary, `lumen-av1`, is the only crate allowed to depend on `heifer-av1-dec` and may reach no other external crate; only `lumen-image` may depend on `lumen-av1`.
-5. **Release Binary Size Gate:** `lumen-cli` release executable strictly `< 8 MB` (`8,388,608` bytes) on both Linux and Windows. The AV1 decoder and the crates whose speed does not show in page load times are built for size (`[profile.release.package.*]` in `Cargo.toml`).
+5. **Release Binary Size Gate:** `lumen-cli` release executable strictly `< 10 MB` (`10,485,760` bytes) on both Linux and Windows. Every crate is built for speed: size is not saved at the cost of speed.
 
 ---
 

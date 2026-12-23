@@ -29,7 +29,7 @@ As execuções manuais de CI (`workflow_dispatch`) rodam em `ubuntu-latest` e `w
 2. Zero avisos sob `cargo clippy --workspace --all-targets -- -D warnings`
 3. Aprovação nos testes unitários e de integração (`cargo test --workspace`)
 4. **Portão de Isolamento de Dependências (M3–M12):** `cargo metadata --format-version 1 --locked` e `Cargo.lock` verificam que todos os membros do workspace, exceto `lumen-net`, `lumen-av1` e `lumen-alloc`, declaram `0` dependências externas diretas, os crates de núcleo/conteúdo/script/IPC/janela têm `0` dependências externas transitivas além do decodificador AV1 descrito abaixo e os crates TLS externos (`rustls` e `webpki-roots` com seu grafo transitivo travado) entram estritamente por `lumen-net`. Desde a `0.16.2`, uma segunda fronteira, `lumen-alloc`, é o único crate que pode depender do `mimalloc`, e só os executáveis `lumen-cli`, `lumen-runtime` e `lumen-content` podem depender de `lumen-alloc`. Uma terceira fronteira, `lumen-av1`, é o único crate que pode depender do `heifer-av1-dec` e não pode alcançar nenhum outro crate externo; só o `lumen-image` pode depender de `lumen-av1`.
-5. **Portão de Tamanho do Binário Release:** executável de release `lumen-cli` estritamente `< 8 MB` (`8.388.608` bytes) no Linux e no Windows. O decodificador AV1 e os crates cuja velocidade não aparece no tempo de carregamento são compilados para tamanho (`[profile.release.package.*]` no `Cargo.toml`).
+5. **Portão de Tamanho do Binário Release:** executável de release `lumen-cli` estritamente `< 10 MB` (`10.485.760` bytes) no Linux e no Windows. Todos os crates são compilados para velocidade: não se economiza tamanho à custa de velocidade.
 
 ---
 

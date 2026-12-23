@@ -2,9 +2,8 @@
 //!
 //! Inside the content sandbox no thread is started and the jobs run one after another.
 //!
-//! Jobs that decode images do not add up their memory: `lumen-image` bounds what the decodes
-//! of the process hold together, so photos wait for each other while downloads and small images
-//! overlap.
+//! `lumen-image` bounds the memory that the decodes of the process hold together: only very
+//! large images wait for each other.
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
