@@ -1,4 +1,4 @@
-"""Lumen WebView 0.16.2 preview. Use each instance on one thread."""
+"""Lumen WebView 0.16.3 preview. Use each instance on one thread."""
 import ctypes as c
 import os
 import sys

@@ -31,7 +31,7 @@ Notices:
 - **mimalloc C library (`2.3.2`) — `MIT`:** `Copyright (c) 2018-2025 Microsoft Corporation, Daan Leijen`. The full license text ships as [`packaging/common/licenses/mimalloc-LICENSE`](packaging/common/licenses/mimalloc-LICENSE).
 - **`mimalloc` (`0.1.52`) and `libmimalloc-sys` (`0.1.49`) — `MIT`:** `Copyright 2019 Octavian Oncescu` (`LICENSE.txt` of each crate; the package builder copies both into `THIRD_PARTY_LICENSES`).
 
-## Distribution preview 0.16.2
+## Distribution preview 0.16.3
 
 The release workflow uses the NuGet team's [NuGet/login action](https://github.com/NuGet/login/tree/8d196754b4036150537f80ac539e15c2f1028841) to obtain a short-lived publishing key. Its [Apache License 2.0](packaging/common/licenses/nuget-login-LICENSE) applies to this CI tool.
 
@@ -186,7 +186,7 @@ All adopted third-party crates use permissive licenses compatible with Lumen's `
 - `lumen-html` (`0.12.0`) — `lumen-limits`, `lumen-error`, `lumen-dom` (`0` external crates)
 - `lumen-css` (`0.12.0`) — `lumen-limits`, `lumen-error`, `lumen-dom` (`0` external crates)
 - `lumen-script` (`0.12.0`) — `lumen-limits`, `lumen-error`, `lumen-dom`, `lumen-html`, `lumen-css` (`0` external crates; `lumen-html` added as an internal workspace dependency in M12 for bounded `innerHTML` parsing)
-- `lumen-compress` (`0.16.2`) — `lumen-error` (`0` external crates; embeds the Brotli static dictionary, see *Third-Party Data* below)
+- `lumen-compress` (`0.16.3`) — `lumen-error` (`0` external crates; embeds the Brotli static dictionary, see *Third-Party Data* below)
 - `lumen-font` (`0.12.0`) — `lumen-limits`, `lumen-error`, `lumen-compress` (`0` external crates)
 - `lumen-image` (`0.12.0`) — `lumen-limits`, `lumen-error`, `lumen-compress` (`0` external crates)
 - `lumen-display` (`0.12.0`) — `lumen-limits`, `lumen-error` (`0` external crates)

@@ -88,7 +88,7 @@ python tools/distribution/smoke.py
 python tools/distribution/registries.py
 ```
 
-Find portable binaries and archives under `target/distribution/0.16.2/`. Keep the content helper beside the runtime. This preview may change its APIs.
+Find portable binaries and archives under `target/distribution/0.16.3/`. Keep the content helper beside the runtime. This preview may change its APIs.
 
 ### Embed HTML in a Rust application
 

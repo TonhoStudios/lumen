@@ -1,6 +1,6 @@
 # Lumen WebView
 
-**0.16.2 experimental preview** — The [Rust component](../architecture/webview.md) and [runtime SDKs](../architecture/distribution.md) support host windows, standalone pages and offscreen frames.
+**0.16.3 experimental preview** — The [Rust component](../architecture/webview.md) and [runtime SDKs](../architecture/distribution.md) support host windows, standalone pages and offscreen frames.
 
 ## Validation
 

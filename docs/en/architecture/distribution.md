@@ -1,6 +1,6 @@
 # Lumen WebView distribution
 
-Version 0.16.2 is an experimental x64 preview. APIs may change. The executable and the SDKs share protocol 1. Publication depends on registry access and a signed release.
+Version 0.16.3 is an experimental x64 preview. APIs may change. The executable and the SDKs share protocol 1. Publication depends on registry access and a signed release.
 
 ## Run a page
 
@@ -70,7 +70,7 @@ python tools/distribution/registries.py
 python tools/distribution/test_update.py
 ```
 
-The output is under `target/distribution/0.16.2`. Verify `SHA256SUMS` before installing. The offline updater accepts `--apply PATH_TO_UPDATE_LUP` and `--rollback`. Close running views first. An update must be signed for this platform and have a newer compatible version. Local builds without a pinned key reject updates. No automatic downloads occur.
+The output is under `target/distribution/0.16.3`. Verify `SHA256SUMS` before installing. The offline updater accepts `--apply PATH_TO_UPDATE_LUP` and `--rollback`. Close running views first. An update must be signed for this platform and have a newer compatible version. Local builds without a pinned key reject updates. No automatic downloads occur.
 
 ### Publishing from a tag
 
