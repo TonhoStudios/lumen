@@ -3,11 +3,14 @@
 use super::*;
 
 impl ScriptContext {
-    /// `Function(p1, ..., body)`: compiles a function whose scope is the global one.
+    /// `Function(p1, ..., body)` (and `AsyncFunction`, `GeneratorFunction`,
+    /// `AsyncGeneratorFunction`): compiles a function whose scope is the global one.
     pub(super) fn construct_function_from_source(
         &mut self,
         doc: &mut Document,
         args: &[ScriptValue],
+        is_async: bool,
+        is_generator: bool,
         fuel: &mut BudgetCounter,
         depth: usize,
     ) -> Result<ScriptValue, EvalAbort> {
@@ -18,7 +21,13 @@ impl ScriptContext {
             texts.push(self.to_text(doc, arg.clone(), fuel, depth, None)?);
         }
         let body = texts.pop().unwrap_or_default();
-        let source = format!("(function anonymous({}\n) {{\n{body}\n}})", texts.join(","));
+        let prefix = match (is_async, is_generator) {
+            (false, false) => "function",
+            (true, false) => "async function",
+            (false, true) => "function*",
+            (true, true) => "async function*",
+        };
+        let source = format!("({prefix} anonymous({}\n) {{\n{body}\n}})", texts.join(","));
         self.run_in_global_scope(doc, &source, "Function constructor", fuel, depth)
     }
 

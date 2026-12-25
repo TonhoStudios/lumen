@@ -3492,10 +3492,12 @@ pub(crate) fn call_document_method(
                 .into(),
             ))
         }
-        _ => Err(record(
-            ErrorTier::Medium,
-            Subsystem::Script,
+        "toString" | "toLocaleString" => Ok(ScriptValue::String("[object HTMLDocument]".into())),
+        "valueOf" => Ok(make_document_object()),
+        "hasOwnProperty" | "propertyIsEnumerable" | "isPrototypeOf" => Ok(ScriptValue::Bool(false)),
+        _ => Err(ctx.guarded_record(
             "SCRIPT_TYPE_ERROR",
+            "SCRIPT_TYPE_IN_TRY",
             format!("unknown document method '{method}'"),
         )),
     }

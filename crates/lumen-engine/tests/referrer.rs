@@ -421,6 +421,7 @@ fn stylesheet_fonts_and_images_use_the_stylesheet_as_referrer() {
             }
             "/css/theme.css" => {
                 r#"@font-face { font-family: TestFont; src: url(../fonts/test.woff2); }
+                body { font-family: TestFont; }
                 .box { background-image: url(../img/sheet.svg); }
                 .late-bg { background-image: url(../img/late-sheet.svg); }"#
             }

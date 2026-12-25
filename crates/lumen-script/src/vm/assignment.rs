@@ -38,15 +38,17 @@ impl ScriptContext {
     ) -> Result<Place<'a>, EvalAbort> {
         let object = match target {
             AssignTarget::Ident(name) => {
-                return Ok(match self.resolve_ident(doc, name) {
-                    // A name the object of `with` has is its property.
-                    bindings::NameRef::WithObject(object) => Place::Property {
-                        object,
-                        key: ReceiverKey::Named(name),
-                        location: None,
+                return Ok(
+                    match self.resolve_ident(doc, name, fuel, depth, event.as_deref_mut())? {
+                        // A name the object of `with` has is its property.
+                        bindings::NameRef::WithObject(object) => Place::Property {
+                            object,
+                            key: ReceiverKey::Named(name),
+                            location: None,
+                        },
+                        _ => Place::Binding(name),
                     },
-                    _ => Place::Binding(name),
-                });
+                );
             }
             AssignTarget::Member { object, .. } | AssignTarget::Index { object, .. } => object,
             AssignTarget::Pattern(_) => {

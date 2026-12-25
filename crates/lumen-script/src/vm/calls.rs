@@ -684,6 +684,34 @@ impl ScriptContext {
                             Some(ScriptValue::Element(node)) => {
                                 call_element_method(self, doc, node, name, args)?
                             }
+                            // Script-backed documents (`DOMParser.parseFromString`,
+                            // `DOMImplementation.createHTMLDocument`, `iframe.contentDocument`)
+                            // store their root fragment in `__lib_holder`; allow extracted
+                            // `Document.prototype.*` / `Element.prototype.*` methods via `.call()`.
+                            Some(
+                                ref target @ (ScriptValue::ObjectRef(_) | ScriptValue::Object(_)),
+                            ) if matches!(
+                                self.object_properties(target).and_then(|pairs| {
+                                    pairs
+                                        .iter()
+                                        .find(|(k, _)| k == "__lib_holder")
+                                        .map(|(_, v)| v)
+                                }),
+                                Some(ScriptValue::Element(_))
+                            ) =>
+                            {
+                                let Some(ScriptValue::Element(holder)) =
+                                    self.object_properties(target).and_then(|pairs| {
+                                        pairs
+                                            .iter()
+                                            .find(|(k, _)| k == "__lib_holder")
+                                            .map(|(_, v)| v.clone())
+                                    })
+                                else {
+                                    unreachable!()
+                                };
+                                call_element_method(self, doc, holder, name, args)?
+                            }
                             // `EventTarget.prototype.addEventListener.call(window, ...)`.
                             Some(ScriptValue::Object(pairs))
                                 if matches!(
@@ -721,14 +749,8 @@ impl ScriptContext {
                                     }
                                     Some(value) => format!("a value of type {}", value.type_of()),
                                 };
-                                return Err(EvalAbort::Lumen(record(
-                                    ErrorTier::Medium,
-                                    Subsystem::Script,
-                                    "SCRIPT_TYPE_ERROR",
-                                    format!(
-                                        "{name} called on an incompatible receiver ({receiver}) {}",
-                                        self.describe_origin()
-                                    ),
+                                return Err(self.method_type_error(format!(
+                                    "{name} called on an incompatible receiver ({receiver})"
                                 )));
                             }
                         };
@@ -873,9 +895,14 @@ impl ScriptContext {
                     {
                         Ok(this_val.unwrap_or(ScriptValue::Undefined))
                     }
-                    HostBuiltin::Object if fn_id == self.host_fns.function => {
-                        self.construct_function_from_source(doc, &args, fuel, next_depth)
-                    }
+                    HostBuiltin::Object if fn_id == self.host_fns.function => self
+                        .construct_function_from_source(doc, &args, false, false, fuel, next_depth),
+                    HostBuiltin::Object if fn_id == self.host_fns.async_function => self
+                        .construct_function_from_source(doc, &args, true, false, fuel, next_depth),
+                    HostBuiltin::Object if fn_id == self.host_fns.generator_function => self
+                        .construct_function_from_source(doc, &args, false, true, fuel, next_depth),
+                    HostBuiltin::Object if fn_id == self.host_fns.async_generator_function => self
+                        .construct_function_from_source(doc, &args, true, true, fuel, next_depth),
                     HostBuiltin::Object if fn_id == self.host_fns.object => {
                         Ok(self.object_from(args.into_iter().next())?)
                     }

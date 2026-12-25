@@ -56,43 +56,108 @@ impl ScriptContext {
 
     /// Where `ident` refers to, `with` statements included: like
     /// [`lookup_ident`](Self::lookup_ident), except that the object of a `with` environment
-    /// on the way answers for the names it has, as [`NameRef::WithObject`].
-    pub(super) fn resolve_ident(&self, doc: &Document, ident: &crate::ident::Ident) -> NameRef {
+    /// on the way answers for the names it has (including `Proxy` `has` traps and
+    /// `Symbol.unscopables`), as [`NameRef::WithObject`].
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn resolve_ident(
+        &mut self,
+        doc: &mut Document,
+        ident: &crate::ident::Ident,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<NameRef, EvalAbort> {
         let name: &str = ident.name();
         let Some(top) = self.scopes.len().checked_sub(1) else {
-            return NameRef::Missing;
+            return Ok(NameRef::Missing);
         };
         if let Some(slot) = ident.slot_hint() {
             if let Some(value) = self.scopes[top].get_at(slot, name) {
-                return NameRef::Binding(value);
+                return Ok(NameRef::Binding(value));
             }
         }
-        for (index, scope) in self.scopes.iter().enumerate().rev() {
-            if let Some(object) = self.with_object_holding(doc, scope, name) {
-                return NameRef::WithObject(object);
+        for index in (0..self.scopes.len()).rev() {
+            if self.scopes[index].is_with() {
+                if let Some(object) = self.scopes[index].with_target() {
+                    if self.with_object_has(
+                        doc,
+                        &object,
+                        name,
+                        fuel,
+                        call_depth,
+                        event_state.as_deref_mut(),
+                    )? {
+                        return Ok(NameRef::WithObject(object));
+                    }
+                }
             }
-            if let Some((slot, value)) = scope.get_slotted(name) {
+            if let Some((slot, value)) = self.scopes[index].get_slotted(name) {
                 if let (true, Some(slot)) = (index == top, slot) {
                     ident.remember_slot(slot);
                 }
-                return NameRef::Binding(value);
+                return Ok(NameRef::Binding(value));
             }
         }
-        NameRef::Missing
+        Ok(NameRef::Missing)
     }
 
-    /// The object of `scope` when it is a `with` environment whose object has `name`.
-    fn with_object_holding(
-        &self,
-        doc: &Document,
-        scope: &Scope,
+    /// Whether a `with` statement's target object binds `name` (ES `HasBinding` for an
+    /// Object Environment Record: `HasProperty` including `Proxy` `has` trap, then
+    /// `Symbol.unscopables` check).
+    #[allow(clippy::too_many_arguments)]
+    fn with_object_has(
+        &mut self,
+        doc: &mut Document,
+        object: &ScriptValue,
         name: &str,
-    ) -> Option<ScriptValue> {
-        if !scope.is_with() {
-            return None;
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<bool, EvalAbort> {
+        let has = if self.proxy_id(object).is_some() {
+            self.contains_property(
+                doc,
+                object,
+                name,
+                fuel,
+                call_depth,
+                event_state.as_deref_mut(),
+            )?
+        } else {
+            self.has_property(doc, object, name)
+        };
+        if !has {
+            return Ok(false);
         }
-        let object = scope.with_target()?;
-        self.has_property(doc, &object, name).then_some(object)
+        // Check `object[Symbol.unscopables][name]` when `Symbol.unscopables` is an object.
+        let unscopables = self.read_script_property(
+            doc,
+            object,
+            &ReceiverKey::Named("@@unscopables"),
+            fuel,
+            call_depth,
+            event_state.as_deref_mut(),
+        )?;
+        if matches!(
+            unscopables,
+            ScriptValue::Object(_)
+                | ScriptValue::ObjectRef(_)
+                | ScriptValue::Array(_)
+                | ScriptValue::Function(_)
+        ) {
+            let blocked = self.read_script_property(
+                doc,
+                &unscopables,
+                &ReceiverKey::Named(name),
+                fuel,
+                call_depth,
+                event_state,
+            )?;
+            if blocked.is_truthy() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// [`assign_existing_or_global`](Self::assign_existing_or_global) for an identifier of

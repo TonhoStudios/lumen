@@ -93,3 +93,56 @@ fn font_collections_are_reported() {
     assert_eq!(error.code, "WOFF2_INVALID");
     assert!(error.message.contains("collections"));
 }
+
+#[test]
+fn reconstruct_glyf_upgrades_short_loca_when_glyf_exceeds_u16_range() {
+    let num_glyphs: usize = 600;
+    let points_per_glyph: usize = 100;
+    let mut n_contours = Vec::with_capacity(num_glyphs * 2);
+    let mut n_points = Vec::with_capacity(num_glyphs);
+    let mut flags = Vec::with_capacity(num_glyphs * points_per_glyph);
+    let mut glyphs = Vec::with_capacity(num_glyphs * (points_per_glyph + 1));
+    for _ in 0..num_glyphs {
+        n_contours.extend_from_slice(&1i16.to_be_bytes());
+        n_points.push(points_per_glyph as u8);
+        // Flag 20: dx = -(1 + 0 + (b1 >> 4)), dy = -(1 + 0 + (b1 & 0x0F)) -> both non-zero,
+        // consuming 1 byte per point from `glyphs`.
+        flags.extend(std::iter::repeat_n(20u8, points_per_glyph));
+        glyphs.extend(std::iter::repeat_n(0x11u8, points_per_glyph));
+        glyphs.push(0u8); // instruction_len = 0
+    }
+    let bbox = vec![0u8; 4 * num_glyphs.div_ceil(32)];
+
+    let mut data = Vec::new();
+    data.extend_from_slice(&0u16.to_be_bytes()); // reserved
+    data.extend_from_slice(&0u16.to_be_bytes()); // option_flags
+    data.extend_from_slice(&(num_glyphs as u16).to_be_bytes());
+    data.extend_from_slice(&0u16.to_be_bytes()); // index_format = 0 (short loca)
+    for len in [
+        n_contours.len(),
+        n_points.len(),
+        flags.len(),
+        glyphs.len(),
+        0,
+        bbox.len(),
+        0,
+    ] {
+        data.extend_from_slice(&(len as u32).to_be_bytes());
+    }
+    data.extend_from_slice(&n_contours);
+    data.extend_from_slice(&n_points);
+    data.extend_from_slice(&flags);
+    data.extend_from_slice(&glyphs);
+    data.extend_from_slice(&bbox);
+
+    let rebuilt = super::reconstruct_glyf(&data, 1_000_000).expect("should upgrade to long loca");
+    assert!(rebuilt.glyf.len() > usize::from(u16::MAX) * 2);
+    assert!(rebuilt.upgraded_to_long_loca);
+    assert_eq!(rebuilt.loca.len(), (num_glyphs + 1) * 4);
+    let last_offset = u32::from_be_bytes(
+        rebuilt.loca[rebuilt.loca.len() - 4..]
+            .try_into()
+            .expect("4 bytes"),
+    );
+    assert_eq!(last_offset as usize, rebuilt.glyf.len());
+}

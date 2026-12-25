@@ -1063,6 +1063,7 @@ fn collect_style_resources(
 ) -> (Vec<Requested>, Vec<Requested>, HashMap<String, ParsedUrl>) {
     let media = MediaContext::new(options.width, options.height);
     let mut sheets = Vec::new();
+    let mut candidate_fonts: Vec<(lumen_css::FontFaceRule, Option<ParsedUrl>)> = Vec::new();
     let mut srcs = Vec::new();
     let mut seen = HashSet::new();
     let mut style_referrers: HashMap<String, ParsedUrl> = HashMap::new();
@@ -1093,13 +1094,12 @@ fn collect_style_resources(
         match parse_stylesheet_with_media(&css, &media, &options.limits) {
             Ok(sheet) => {
                 for face in &sheet.font_faces {
-                    let s = face.src_url.trim().to_owned();
+                    let s = face.src_url.trim();
                     if !s.is_empty()
-                        && !crate::data_url::is_data_url(&s)
-                        && crate::web_fonts::unsupported_webfont_ext(&s).is_none()
-                        && seen.insert(s.clone())
+                        && !crate::data_url::is_data_url(s)
+                        && crate::web_fonts::unsupported_webfont_ext(s).is_none()
                     {
-                        srcs.push(Requested::from_sheet(s, sheet_url.clone()));
+                        candidate_fonts.push((face.clone(), sheet_url.clone()));
                     }
                 }
                 sheets.push(sheet);
@@ -1107,11 +1107,32 @@ fn collect_style_resources(
             Err(err) => warnings.push(err),
         }
     }
-    let style_images = matched_style_images(doc, &sheets, &options.limits)
-        .unwrap_or_else(|err| {
-            warnings.push(err);
-            Vec::new()
-        })
+    let has_candidate_fonts = !candidate_fonts.is_empty();
+    let (style_image_urls, used_font_families, doc_chars) =
+        matched_style_resources(doc, &sheets, &options.limits, has_candidate_fonts).unwrap_or_else(
+            |err| {
+                warnings.push(err);
+                (Vec::new(), None, Vec::new())
+            },
+        );
+    for (face, sheet_url) in candidate_fonts {
+        if let Some(ref used) = used_font_families {
+            let key = lumen_font::normalize_font_family_key(&face.font_family);
+            if !used.contains(&key) {
+                continue;
+            }
+            if !face.unicode_ranges.is_empty()
+                && !doc_chars_match_ranges(&doc_chars, &face.unicode_ranges)
+            {
+                continue;
+            }
+        }
+        let s = face.src_url.trim().to_owned();
+        if seen.insert(s.clone()) {
+            srcs.push(Requested::from_sheet(s, sheet_url));
+        }
+    }
+    let style_images = style_image_urls
         .into_iter()
         .map(|src| {
             let referrer_url = style_referrers.get(&src).cloned();
@@ -1121,11 +1142,14 @@ fn collect_style_resources(
     (srcs, style_images, style_referrers)
 }
 
-fn matched_style_images(
+type MatchedStyleResources = (Vec<String>, Option<HashSet<String>>, Vec<u32>);
+
+fn matched_style_resources(
     doc: &Document,
     sheets: &[lumen_css::Stylesheet],
     limits: &ResourceLimits,
-) -> Result<Vec<String>, LumenError> {
+    collect_fonts: bool,
+) -> Result<MatchedStyleResources, LumenError> {
     // Include custom properties containing URLs, but avoid an extra cascade on
     // pages that only use variables for colors and dimensions.
     let has_url = |value: &str| {
@@ -1151,8 +1175,8 @@ fn matched_style_images(
             doc.get_attribute(lumen_dom::NodeId(i as u32), "style")
                 .is_some_and(has_url)
         });
-    if !has_images {
-        return Ok(Vec::new());
+    if !has_images && !collect_fonts {
+        return Ok((Vec::new(), None, Vec::new()));
     }
     let styles = lumen_css::compute_styles(doc, sheets, limits)?;
     let pseudo = lumen_css::compute_pseudo_styles_with_state(
@@ -1164,14 +1188,64 @@ fn matched_style_images(
     )?;
     let mut style_images = Vec::new();
     let mut seen = HashSet::new();
+    let mut used_families = collect_fonts.then(HashSet::new);
+    let mut doc_chars = Vec::new();
     for style in styles.iter().chain(pseudo.values()) {
-        for src in live_images::style_urls(style) {
-            if !src.starts_with('#') && seen.insert(src) {
-                style_images.push(src.to_owned());
+        if has_images {
+            for src in live_images::style_urls(style) {
+                if !src.starts_with('#') && seen.insert(src) {
+                    style_images.push(src.to_owned());
+                }
+            }
+        }
+        if let Some(ref mut families) = used_families {
+            if let Some(ref list) = style.font_family {
+                for raw in list.split(',') {
+                    let key = lumen_font::normalize_font_family_key(raw);
+                    if !key.is_empty() {
+                        families.insert(key);
+                    }
+                }
+            }
+            if let Some(ref content) = style.content {
+                doc_chars.extend(content.chars().map(u32::from));
             }
         }
     }
-    Ok(style_images)
+    if collect_fonts {
+        collect_document_codepoints(doc, &mut doc_chars);
+        doc_chars.sort_unstable();
+        doc_chars.dedup();
+    }
+    Ok((style_images, used_families, doc_chars))
+}
+
+fn collect_document_codepoints(doc: &Document, out: &mut Vec<u32>) {
+    for i in 0..doc.node_count() {
+        let id = lumen_dom::NodeId(i as u32);
+        if let Some(node) = doc.node(id) {
+            match &node.kind {
+                lumen_dom::NodeKind::Text(text) => {
+                    out.extend(text.chars().map(u32::from));
+                }
+                lumen_dom::NodeKind::Element(_) => {
+                    for attr in ["value", "placeholder", "alt"] {
+                        if let Some(val) = doc.get_attribute(id, attr) {
+                            out.extend(val.chars().map(u32::from));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn doc_chars_match_ranges(sorted_chars: &[u32], ranges: &[(u32, u32)]) -> bool {
+    ranges.iter().any(|&(lo, hi)| {
+        let idx = sorted_chars.partition_point(|&c| c < lo);
+        sorted_chars.get(idx).is_some_and(|&c| c <= hi)
+    })
 }
 
 /// Fetch Metadata destination of a subresource loaded for `subsystem`.
@@ -2539,4 +2613,37 @@ pub(crate) fn has_non_http_blocked_scheme(href: &str) -> bool {
         || lower.starts_with("mailto:")
         || lower.starts_with("about:")
         || lower.starts_with("blob:")
+}
+
+#[cfg(test)]
+mod font_filter_tests {
+    use super::*;
+
+    #[test]
+    fn unused_font_families_and_non_matching_unicode_ranges_are_skipped() {
+        let html = r#"<!doctype html>
+            <html lang="en">
+            <head><style>
+                @font-face { font-family: "UsedLatin"; src: url("latin.woff2"); unicode-range: U+0000-00FF; }
+                @font-face { font-family: "UsedLatin"; src: url("cjk.woff2"); unicode-range: U+4E00-9FFF; }
+                @font-face { font-family: "UnusedCjk"; src: url("unused.woff2"); }
+                body { font-family: "UsedLatin", sans-serif; }
+                .never-matched { font-family: "UnusedCjk", sans-serif; }
+            </style></head>
+            <body><p>Hello world</p></body>
+            </html>"#;
+        let limits = ResourceLimits::default();
+        let doc = lumen_html::parse_html(html, &limits).expect("parse html");
+        let options = RenderOptions::default();
+        let mut warnings = Vec::new();
+        let (fonts, _, _) = collect_style_resources(
+            &doc.document,
+            None,
+            &HashMap::new(),
+            &options,
+            &mut warnings,
+        );
+        let urls: Vec<&str> = fonts.iter().map(|r| r.url.as_str()).collect();
+        assert_eq!(urls, vec!["latin.woff2"]);
+    }
 }

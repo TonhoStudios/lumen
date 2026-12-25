@@ -458,15 +458,9 @@ impl ScriptContext {
                 )?;
                 return Ok((parts, None));
             }
-            return Err(EvalAbort::Lumen(record(
-                ErrorTier::Medium,
-                Subsystem::Script,
-                "SCRIPT_TYPE_ERROR",
-                format!(
-                    "RegExp.prototype.{method} called on an incompatible receiver ({}) {}",
-                    regexp.type_of(),
-                    self.describe_origin()
-                ),
+            return Err(self.method_type_error(format!(
+                "RegExp.prototype.{method} called on an incompatible receiver ({})",
+                regexp.type_of()
             )));
         }
         if method == "toString" {

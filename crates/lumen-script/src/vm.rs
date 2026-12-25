@@ -669,6 +669,9 @@ pub(crate) struct HostFnIds {
     pub(crate) string_from_char_code: usize,
     pub(crate) string_from_code_point: usize,
     pub(crate) function: usize,
+    pub(crate) async_function: usize,
+    pub(crate) generator_function: usize,
+    pub(crate) async_generator_function: usize,
     pub(crate) object: usize,
     /// `EventTarget`: the prototype parent of `Node`, `Window` and `AbortSignal`.
     pub(crate) event_target: usize,

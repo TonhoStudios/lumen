@@ -55,19 +55,23 @@ impl ScriptContext {
         args: &[ScriptValue],
     ) -> Result<ScriptValue, LumenError> {
         let Some(ScriptValue::Element(node)) = args.first() else {
-            return Err(record(
-                ErrorTier::Medium,
-                Subsystem::Script,
+            return Err(self.guarded_record(
                 "SCRIPT_TYPE_ERROR",
-                "getComputedStyle expects an element",
+                "SCRIPT_TYPE_IN_TRY",
+                format!(
+                    "getComputedStyle expects an element {}",
+                    self.describe_origin()
+                ),
             ));
         };
         if doc.tag_name(*node).is_none() {
-            return Err(record(
-                ErrorTier::Medium,
-                Subsystem::Script,
+            return Err(self.guarded_record(
                 "SCRIPT_TYPE_ERROR",
-                "getComputedStyle expects an element node",
+                "SCRIPT_TYPE_IN_TRY",
+                format!(
+                    "getComputedStyle expects an element node {}",
+                    self.describe_origin()
+                ),
             ));
         }
         // The second argument names a pseudo-element; anything else asks for the element.

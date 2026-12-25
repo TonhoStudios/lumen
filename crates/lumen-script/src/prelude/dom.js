@@ -195,6 +195,29 @@
   reflect(types("Object"), "data", link);
   reflect(types("Track"), "kind srclang label", text);
   reflect(types("Track"), "default", flag);
+  function cueList() {
+    var list = Object.assign([], { getCueById() { return null; } });
+    return list;
+  }
+  function makeTextTrack(el) {
+    var track = Object.assign(new EventTarget(), {
+      kind: el.kind || "subtitles",
+      label: el.label || "",
+      language: el.srclang || "",
+      id: el.id || "",
+      mode: "disabled",
+      cues: cueList(),
+      activeCues: cueList(),
+      addCue() {},
+      removeCue() {}
+    });
+    return track;
+  }
+  accessor(HTMLTrackElement, "track", function () {
+    return this.__lib_track || (this.__lib_track = makeTextTrack(this));
+  });
+  accessor(HTMLTrackElement, "readyState", function () { return 0; });
+  Object.assign(HTMLTrackElement, { NONE: 0, LOADING: 1, LOADED: 2, ERROR: 3 });
   reflect(types("Time Mod"), "dateTime", text);
   reflect(types("TableCell"), "headers scope abbr", text);
   reflect(types("TableCell"), "colSpan rowSpan", number(1));

@@ -2079,12 +2079,17 @@ impl NavigatorSession {
             let sheets_have_transitions = stylesheets_have_transitions(&sheets, doc);
             self.keyframes_by_name = collect_keyframes_by_name(&sheets);
             let mut font_warnings = Vec::new();
-            let reg = crate::build_font_registry(
+            let mut failed_fonts = std::collections::HashSet::new();
+            let reg = crate::web_fonts::build_font_registry_tracking_failures(
                 &sheets,
                 &self.web_fonts,
                 &self.options.limits,
                 &mut font_warnings,
+                &mut failed_fonts,
             );
+            for src in failed_fonts {
+                self.web_fonts.remove(&src);
+            }
             css_warnings.extend(font_warnings);
             self.web_font_registry = Some(reg);
             trace!(

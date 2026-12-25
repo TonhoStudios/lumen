@@ -498,9 +498,11 @@ impl HttpClient {
             HttpMethod::Get | HttpMethod::Head | HttpMethod::Options
         );
 
-        // Try a pooled keep-alive connection first for idempotent requests (and non-idempotent
-        // requests when the caller did not ask for `Connection: close`).
-        if !crate::pool::connection_header_closes(&opts.headers) {
+        // Try a pooled keep-alive connection only for idempotent requests (when the caller did
+        // not ask for `Connection: close`). Non-idempotent requests (e.g. POST) open a fresh
+        // connection so an idle socket closed by the peer without TLS `close_notify` never
+        // causes a spurious read error or an unsafe retry.
+        if idempotent && !crate::pool::connection_header_closes(&opts.headers) {
             if let Some(pooled) = crate::pool::take(&pool_key) {
                 let deadline = Instant::now() + transfer_timeout;
                 match self.execute_http_exchange(
@@ -510,7 +512,7 @@ impl HttpClient {
                     deadline,
                     cancel,
                     Some(&pool_key),
-                    idempotent,
+                    true,
                 ) {
                     Ok(outcome) => return Ok(outcome),
                     Err(ExchangeError::StalePooled) => {

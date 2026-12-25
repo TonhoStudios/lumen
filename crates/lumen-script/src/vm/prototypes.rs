@@ -452,7 +452,23 @@ impl ScriptContext {
                 self.fn_prototype_value(self.node_class(doc, *node))
             }
             Some(ScriptValue::Function(id)) => self.function_parent(*id).map_or_else(
-                || make_fn_prototype_object(self.host_fns.function),
+                || {
+                    let proto_fn = match self.functions.get(*id) {
+                        Some(CallableFn::User { node, .. })
+                            if node.is_async && node.is_generator =>
+                        {
+                            self.host_fns.async_generator_function
+                        }
+                        Some(CallableFn::User { node, .. }) if node.is_async => {
+                            self.host_fns.async_function
+                        }
+                        Some(CallableFn::User { node, .. }) if node.is_generator => {
+                            self.host_fns.generator_function
+                        }
+                        _ => self.host_fns.function,
+                    };
+                    make_fn_prototype_object(proto_fn)
+                },
                 ScriptValue::Function,
             ),
             Some(obj @ (ScriptValue::ObjectRef(_) | ScriptValue::Object(_))) => {

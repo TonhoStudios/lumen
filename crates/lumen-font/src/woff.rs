@@ -360,6 +360,7 @@ fn woff2_to_sfnt(bytes: &[u8], limits: &ResourceLimits) -> WoffResult<Vec<u8>> {
 
     let mut tables = Vec::with_capacity(entries.len());
     let mut glyph_x_mins: Option<Vec<i16>> = None;
+    let mut upgraded_to_long_loca = false;
     if let Some((glyf_entry, glyf_data)) = find(b"glyf") {
         let Some((loca_entry, _)) = find(b"loca") else {
             return Err(font_error(CODE, "'glyf' table without 'loca'"));
@@ -372,12 +373,13 @@ fn woff2_to_sfnt(bytes: &[u8], limits: &ResourceLimits) -> WoffResult<Vec<u8>> {
         }
         if glyf_entry.transformed {
             let rebuilt = reconstruct_glyf(glyf_data, budget)?;
-            if rebuilt.loca.len() != loca_entry.orig_length {
+            if !rebuilt.upgraded_to_long_loca && rebuilt.loca.len() != loca_entry.orig_length {
                 return Err(font_error(
                     CODE,
                     "reconstructed 'loca' has the wrong length",
                 ));
             }
+            upgraded_to_long_loca = rebuilt.upgraded_to_long_loca;
             glyph_x_mins = Some(rebuilt.x_mins);
             tables.push(SfntTable {
                 tag: *b"glyf",
@@ -393,7 +395,7 @@ fn woff2_to_sfnt(bytes: &[u8], limits: &ResourceLimits) -> WoffResult<Vec<u8>> {
         if entry.transformed && (&entry.tag == b"glyf" || &entry.tag == b"loca") {
             continue;
         }
-        let data = if entry.transformed {
+        let mut data = if entry.transformed {
             // Only 'hmtx' remains.
             let Some(x_mins) = &glyph_x_mins else {
                 return Err(font_error(
@@ -410,6 +412,11 @@ fn woff2_to_sfnt(bytes: &[u8], limits: &ResourceLimits) -> WoffResult<Vec<u8>> {
         } else {
             data.to_vec()
         };
+        if upgraded_to_long_loca && &entry.tag == b"head" && data.len() >= 52 {
+            // Reconstructed `glyf` exceeded the 16-bit short `loca` range, so `loca` was
+            // emitted as 32-bit offsets; update `head.indexToLocFormat` (offset 50) to 1.
+            data[50..52].copy_from_slice(&1i16.to_be_bytes());
+        }
         tables.push(SfntTable {
             tag: entry.tag,
             data,
@@ -422,6 +429,7 @@ struct RebuiltGlyf {
     glyf: Vec<u8>,
     loca: Vec<u8>,
     x_mins: Vec<i16>,
+    upgraded_to_long_loca: bool,
 }
 
 /// Rebuilds `glyf` and `loca` from the WOFF2 transformed `glyf` table (section 5.1).
@@ -574,7 +582,10 @@ fn reconstruct_glyf(data: &[u8], budget: usize) -> WoffResult<RebuiltGlyf> {
                 overlap_bitmap.is_some_and(|bits| bits[glyph >> 3] & (0x80 >> (glyph & 7)) != 0);
             encode_simple_points(&points, overlap, &mut glyf);
         }
-        glyf.resize((glyf.len() + 3) & !3, 0);
+        // Short `loca` only requires 2-byte alignment (offsets are stored divided by 2);
+        // long `loca` uses 4-byte alignment.
+        let align_mask = if index_format == 0 { 1 } else { 3 };
+        glyf.resize((glyf.len() + align_mask) & !align_mask, 0);
         if glyf.len() > budget {
             return Err(font_error(
                 "WOFF_TOO_LARGE",
@@ -584,17 +595,29 @@ fn reconstruct_glyf(data: &[u8], budget: usize) -> WoffResult<RebuiltGlyf> {
     }
     offsets.push(glyf.len());
 
-    let mut loca = Vec::with_capacity(offsets.len() * 4);
+    // Re-encoding simple glyphs without repeat-flag compression can push a borderline
+    // `glyf` past 131,070 bytes (u16::MAX * 2). Upgrade to 32-bit long `loca` instead of
+    // rejecting a valid font; the caller updates `head.indexToLocFormat` to 1.
+    let use_long_loca = index_format != 0 || glyf.len() > usize::from(u16::MAX) * 2;
+    let upgraded_to_long_loca = index_format == 0 && use_long_loca;
+    let mut loca = Vec::with_capacity(offsets.len() * if use_long_loca { 4 } else { 2 });
     for offset in offsets {
-        if index_format == 0 {
+        if !use_long_loca {
             let half = u16::try_from(offset / 2)
                 .map_err(|_| font_error(CODE, "'glyf' too large for a short 'loca'"))?;
             loca.extend_from_slice(&half.to_be_bytes());
         } else {
-            loca.extend_from_slice(&(offset as u32).to_be_bytes());
+            let off32 = u32::try_from(offset)
+                .map_err(|_| font_error(CODE, "'glyf' too large for a long 'loca'"))?;
+            loca.extend_from_slice(&off32.to_be_bytes());
         }
     }
-    Ok(RebuiltGlyf { glyf, loca, x_mins })
+    Ok(RebuiltGlyf {
+        glyf,
+        loca,
+        x_mins,
+        upgraded_to_long_loca,
+    })
 }
 
 /// Decodes one WOFF2 point triplet (section 5.2); returns the (dx, dy) delta.

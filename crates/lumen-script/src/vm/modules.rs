@@ -335,15 +335,21 @@ impl ScriptContext {
     }
 
     pub(super) fn active_module_base_url(&self) -> &str {
-        if let Some(url) = self.current_script_url.as_deref() {
-            return url;
-        }
+        // Per ECMAScript GetActiveScriptOrModule, a function's own defining script/module
+        // takes precedence over whatever outer script invoked it (e.g. a dynamic `import()`
+        // or `import.meta.url` inside a module callback called from an inline script).
         if let Some(origin) = self.active_origins.last() {
             if let Some(name) = self.script_names.get(origin.script as usize) {
-                if name.starts_with("http://") || name.starts_with("https://") {
+                if name.starts_with("http://")
+                    || name.starts_with("https://")
+                    || name.starts_with("file://")
+                {
                     return name.as_str();
                 }
             }
+        }
+        if let Some(url) = self.current_script_url.as_deref() {
+            return url;
         }
         &self.location_href
     }

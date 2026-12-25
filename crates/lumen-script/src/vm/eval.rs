@@ -47,33 +47,35 @@ impl ScriptContext {
                 self.ensure_heap_room(s.len())?;
                 Ok(ScriptValue::String(s.clone()))
             }
-            Expr::Ident(name) => match self.resolve_ident(doc, name) {
-                bindings::NameRef::Binding(value)
-                    if accessors::accessor_parts(&value).is_some() =>
-                {
-                    self.resolve_accessor_read(
+            Expr::Ident(name) => {
+                match self.resolve_ident(doc, name, fuel, call_depth, event_state.as_deref_mut())? {
+                    bindings::NameRef::Binding(value)
+                        if accessors::accessor_parts(&value).is_some() =>
+                    {
+                        self.resolve_accessor_read(
+                            doc,
+                            &make_window_object(),
+                            value,
+                            fuel,
+                            call_depth,
+                            event_state,
+                        )
+                    }
+                    bindings::NameRef::Binding(value) => Ok(value),
+                    bindings::NameRef::WithObject(object) => self.read_script_property(
                         doc,
-                        &make_window_object(),
-                        value,
+                        &object,
+                        &ReceiverKey::Named(name),
                         fuel,
                         call_depth,
                         event_state,
-                    )
+                    ),
+                    // Properties of `window` are global names too (`innerWidth`, `scrollY`, ...).
+                    bindings::NameRef::Missing => self
+                        .undeclared_name(doc, name)?
+                        .ok_or_else(|| self.not_defined_error(name)),
                 }
-                bindings::NameRef::Binding(value) => Ok(value),
-                bindings::NameRef::WithObject(object) => self.read_script_property(
-                    doc,
-                    &object,
-                    &ReceiverKey::Named(name),
-                    fuel,
-                    call_depth,
-                    event_state,
-                ),
-                // Properties of `window` are global names too (`innerWidth`, `scrollY`, ...).
-                bindings::NameRef::Missing => self
-                    .undeclared_name(doc, name)?
-                    .ok_or_else(|| self.not_defined_error(name)),
-            },
+            }
             Expr::This => Ok(self.lookup_var("this").unwrap_or(ScriptValue::Undefined)),
             Expr::Array(items) => {
                 let mut out = Vec::with_capacity(items.len());
@@ -596,7 +598,13 @@ impl ScriptContext {
                     Expr::Ident(fn_name) => {
                         // The callee is read before the arguments run: `e(e = 0)` calls the
                         // old `e`.
-                        let mut binding = match self.resolve_ident(doc, fn_name) {
+                        let mut binding = match self.resolve_ident(
+                            doc,
+                            fn_name,
+                            fuel,
+                            call_depth,
+                            event_state.as_deref_mut(),
+                        )? {
                             bindings::NameRef::Binding(value) => Some(value),
                             bindings::NameRef::Missing => None,
                             // A function found on the object of `with` is called on it.
@@ -697,15 +705,42 @@ impl ScriptContext {
                 }
                 if let (UnaryOp::Typeof, Expr::Ident(name)) = (op, &**expr) {
                     // `typeof` is the one way to ask about a name that may not exist.
-                    if matches!(self.resolve_ident(doc, name), bindings::NameRef::Missing) {
-                        let value = self.undeclared_name(doc, name)?;
-                        return Ok(ScriptValue::String(
-                            (value
-                                .map_or("undefined", |value| value.type_of())
-                                .to_string())
+                    let resolved = match self.resolve_ident(
+                        doc,
+                        name,
+                        fuel,
+                        call_depth,
+                        event_state.as_deref_mut(),
+                    )? {
+                        bindings::NameRef::Binding(value)
+                            if accessors::accessor_parts(&value).is_some() =>
+                        {
+                            Some(self.resolve_accessor_read(
+                                doc,
+                                &make_window_object(),
+                                value,
+                                fuel,
+                                call_depth,
+                                event_state,
+                            )?)
+                        }
+                        bindings::NameRef::Binding(value) => Some(value),
+                        bindings::NameRef::WithObject(object) => Some(self.read_script_property(
+                            doc,
+                            &object,
+                            &ReceiverKey::Named(name),
+                            fuel,
+                            call_depth,
+                            event_state,
+                        )?),
+                        bindings::NameRef::Missing => self.undeclared_name(doc, name)?,
+                    };
+                    return Ok(ScriptValue::String(
+                        resolved
+                            .map_or("undefined", |value| value.type_of())
+                            .to_string()
                             .into(),
-                        ));
-                    }
+                    ));
                 }
                 let v = self.eval_expr(doc, expr, fuel, call_depth, event_state)?;
                 let v = if matches!(op, UnaryOp::Neg | UnaryOp::Pos | UnaryOp::BitNot) {

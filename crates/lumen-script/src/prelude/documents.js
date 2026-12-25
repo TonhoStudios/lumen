@@ -3,8 +3,10 @@
 (function (global) {
   "use strict";
   var page = global.document;
-  // Elements of the document of template contents are not upgraded.
-  var inert = page.createElement("template").content.ownerDocument;
+  // Elements of the document of template contents are not upgraded. Created lazily so
+  // large pages near the DOM node limit never fail prelude initialization.
+  var inertDoc = null;
+  var getInert = function () { return inertDoc || (inertDoc = page.createElement("template").content.ownerDocument); };
   var HEAD_TAGS = /^(BASE|LINK|META|NOSCRIPT|SCRIPT|STYLE|TEMPLATE|TITLE)$/;
   var define = function (target, members) {
     Reflect.ownKeys(members).forEach(function (name) {
@@ -86,7 +88,7 @@
     getElementsByName: function (name) {
       return Array.from(this.__lib_holder.querySelectorAll("[name]")).filter(function (held) { return held.getAttribute("name") === String(name); });
     },
-    createElement: function (name) { return inert.createElement(name); },
+    createElement: function (name) { return getInert().createElement(name); },
     createElementNS: function (namespace, name) { return page.createElementNS(namespace, name); },
     createTextNode: function (text) { return page.createTextNode(text); },
     createComment: function (text) { return page.createComment(text); },
@@ -125,11 +127,12 @@
   var attributes = function (from, source, tag) {
     var start = new RegExp("<" + tag + "(\\s[^>]*)>", "i").exec(source);
     if (!start) return;
-    var held = inert.createElement("div");
+    var held = getInert().createElement("div");
     held.innerHTML = "<i" + start[1] + "></i>";
     Array.from(held.firstElementChild.attributes).forEach(function (attribute) { from.setAttribute(attribute.name, attribute.value); });
   };
   var html = function (source) {
+    var inert = getInert();
     var result = begin("text/html"), root = inert.createElement("html");
     var head = inert.createElement("head"), body = inert.createElement("body"), parsed = inert.createElement("div");
     result.appendChild(root);

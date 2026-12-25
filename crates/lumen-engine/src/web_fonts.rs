@@ -124,6 +124,23 @@ pub(crate) fn build_font_registry(
     limits: &ResourceLimits,
     warnings: &mut Vec<LumenError>,
 ) -> FontRegistry {
+    let mut failed_srcs = HashSet::new();
+    build_font_registry_tracking_failures(
+        stylesheets,
+        loaded_web_fonts,
+        limits,
+        warnings,
+        &mut failed_srcs,
+    )
+}
+
+pub(crate) fn build_font_registry_tracking_failures(
+    stylesheets: &[Stylesheet],
+    loaded_web_fonts: &HashMap<String, Vec<u8>>,
+    limits: &ResourceLimits,
+    warnings: &mut Vec<LumenError>,
+    failed_srcs: &mut HashSet<String>,
+) -> FontRegistry {
     let mut registry = FontRegistry::new(cached_builtin_font().clone());
     let mut registered_count = 0usize;
     let mut available = HashSet::new();
@@ -137,6 +154,9 @@ pub(crate) fn build_font_registry(
             }
             let embedded = crate::data_url::is_data_url(src);
             if !embedded {
+                if failed_srcs.contains(src) {
+                    continue;
+                }
                 if let Some(format) = unsupported_webfont_ext(src) {
                     unsupported.push((face, format));
                     continue;
@@ -172,6 +192,7 @@ pub(crate) fn build_font_registry(
                 if let Err(violation) =
                     check_limit(LimitKind::FontBytes, bytes.len(), limits.max_font_bytes)
                 {
+                    failed_srcs.insert(src.to_owned());
                     warnings.push(record(
                         ErrorTier::Medium,
                         Subsystem::Font,
@@ -191,6 +212,9 @@ pub(crate) fn build_font_registry(
                     available.insert(face_key(face));
                 }
                 Err(err) => {
+                    if !embedded {
+                        failed_srcs.insert(src.to_owned());
+                    }
                     let shown = if embedded {
                         "data: URL"
                     } else {
@@ -303,5 +327,28 @@ mod tests {
             .any(|err| err.code != "FONT_UNSUPPORTED_FORMAT"));
         let log = std::fs::read_to_string(logs.path().join("medium.jsonl")).unwrap();
         assert!(!log.contains("private-query"));
+    }
+
+    #[test]
+    fn failed_web_fonts_are_tracked_and_not_redecoded_within_the_same_build() {
+        let _logs = lumen_error::ScopedThreadLogDir::new_temp("failed_web_fonts_tracked");
+        let limits = ResourceLimits::default();
+        let sheet = parse_stylesheet(
+            "@font-face { font-family: BadA; src: url(bad.woff2); } \
+             @font-face { font-family: BadB; src: url(bad.woff2); }",
+            &limits,
+        )
+        .unwrap();
+        let mut warnings = Vec::new();
+        let mut failed = HashSet::new();
+        build_font_registry_tracking_failures(
+            &[sheet],
+            &HashMap::from([("bad.woff2".to_owned(), vec![0u8; 8])]),
+            &limits,
+            &mut warnings,
+            &mut failed,
+        );
+        assert!(failed.contains("bad.woff2"));
+        assert_eq!(warnings.len(), 1);
     }
 }

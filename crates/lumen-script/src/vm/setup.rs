@@ -120,6 +120,9 @@ impl ScriptContext {
             string_from_char_code: reg_host(HostBuiltin::StringStaticMethod("fromCharCode")),
             string_from_code_point: reg_host(HostBuiltin::StringStaticMethod("fromCodePoint")),
             function: reg_host(HostBuiltin::Object),
+            async_function: reg_host(HostBuiltin::Object),
+            generator_function: reg_host(HostBuiltin::Object),
+            async_generator_function: reg_host(HostBuiltin::Object),
             object: reg_host(HostBuiltin::Object),
             event_target: reg_host(HostBuiltin::EventTarget),
             element: reg_host(HostBuiltin::Object),
@@ -564,6 +567,9 @@ impl ScriptContext {
             ("String", host_fns.string),
             ("Number", host_fns.number),
             ("Function", host_fns.function),
+            ("AsyncFunction", host_fns.async_function),
+            ("GeneratorFunction", host_fns.generator_function),
+            ("AsyncGeneratorFunction", host_fns.async_generator_function),
             ("Date", host_fns.date),
             ("RegExp", host_fns.regexp),
             ("Promise", host_fns.promise),
@@ -982,6 +988,9 @@ impl ScriptContext {
                 (host_fns.document_fragment, host_fns.node),
                 (host_fns.document, host_fns.node),
                 (host_fns.character_data, host_fns.node),
+                (host_fns.async_function, host_fns.function),
+                (host_fns.generator_function, host_fns.function),
+                (host_fns.async_generator_function, host_fns.function),
             ]
             .into_iter()
             .chain(interfaces.prototype_parents)

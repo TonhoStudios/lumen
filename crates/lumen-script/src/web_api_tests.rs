@@ -143,3 +143,69 @@ fn media_track_lists_are_empty_iterable_event_targets() {
     );
     assert_eq!(value, "0,1,0,true,,0");
 }
+
+#[test]
+fn track_element_exposes_text_track_with_cues() {
+    let value = run("var el = document.createElement('track'); \
+         el.kind = 'captions'; el.label = 'English'; el.srclang = 'en'; \
+         var t = el.track; \
+         [t === el.track, t.kind, t.label, t.language, t.mode, \
+          t.cues.length, t.cues.getCueById('c1'), Array.from(t.cues).length, \
+          t.activeCues.length, el.readyState, HTMLTrackElement.NONE].join(',')");
+    assert_eq!(value, "true,captions,English,en,disabled,0,,0,0,0,0");
+}
+
+#[test]
+fn with_statement_respects_proxy_has_trap_and_unscopables() {
+    let value = run(
+        "var backing = { openCategory: 'cloud', count: 1, hidden: 'no' }; \
+         var scope = new Proxy({}, { \
+           has: function (_, k) { return k in backing; }, \
+           get: function (_, k) { return k === Symbol.unscopables ? { hidden: true } : backing[k]; }, \
+           set: function (_, k, v) { backing[k] = v; return true; } \
+         }); \
+         var hidden = 'outer'; \
+         var seen, seenHidden, seenTypeof; \
+         with (scope) { \
+           seen = openCategory; \
+           count = count + 4; \
+           seenHidden = hidden; \
+           seenTypeof = typeof openCategory; \
+         } \
+         [seen, backing.count, seenHidden, seenTypeof].join(',')",
+    );
+    assert_eq!(value, "cloud,5,outer,string");
+}
+
+#[test]
+fn async_and_generator_function_constructors_keep_their_kind() {
+    let value = run(
+        "var AsyncFunction = Object.getPrototypeOf(async function () {}).constructor; \
+         var GeneratorFunction = Object.getPrototypeOf(function* () {}).constructor; \
+         var AsyncGeneratorFunction = Object.getPrototypeOf(async function* () {}).constructor; \
+         var af = new AsyncFunction('x', 'return await Promise.resolve(x + 1);'); \
+         var gf = new GeneratorFunction('x', 'yield x; yield x + 1;'); \
+         var p = af(41); \
+         var gen = gf(10); \
+         [AsyncFunction.name, GeneratorFunction.name, AsyncGeneratorFunction.name, \
+          typeof p.then, typeof p.catch, af instanceof Function, af instanceof AsyncFunction, \
+          gen.next().value, gen.next().value, \
+          Object.getPrototypeOf(AsyncFunction.prototype) === Function.prototype].join(',')",
+    );
+    assert_eq!(
+        value,
+        "AsyncFunction,GeneratorFunction,AsyncGeneratorFunction,function,function,true,true,10,11,true"
+    );
+}
+
+#[test]
+fn document_object_methods_and_parsed_document_call_receivers_work() {
+    let value = run(
+        "var parsed = new DOMParser().parseFromString('<p><span>hi</span></p>', 'text/html'); \
+         var spans = Document.prototype.getElementsByTagName.call(parsed, 'span'); \
+         var q = Document.prototype.querySelector.call(parsed, 'span'); \
+         [document.toString(), document.valueOf() === document, \
+          spans.length, spans[0].textContent, q.textContent].join(',')",
+    );
+    assert_eq!(value, "[object HTMLDocument],true,1,hi,hi");
+}
