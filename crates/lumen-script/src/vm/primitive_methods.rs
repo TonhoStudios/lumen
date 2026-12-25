@@ -39,14 +39,8 @@ impl ScriptContext {
             if self.native_array_method(method).is_some()
                 && self.array_native_method(&array, method).is_none()
             {
-                return Err(EvalAbort::Lumen(record(
-                    ErrorTier::Medium,
-                    Subsystem::Script,
-                    "SCRIPT_TYPE_ERROR",
-                    format!(
-                        "{method} is not a function: the list is not an array {}",
-                        self.describe_origin()
-                    ),
+                return Err(self.method_type_error(format!(
+                    "{method} is not a function: the list is not an array"
                 )));
             }
             if self.native_array_method(method).is_none() {
@@ -143,15 +137,8 @@ impl ScriptContext {
                     None => false,
                 };
                 if refused {
-                    return Err(EvalAbort::Lumen(record(
-                        ErrorTier::Medium,
-                        Subsystem::Script,
-                        "SCRIPT_TYPE_ERROR",
-                        format!(
-                            "First argument to String.prototype.{method} must not be a regular \
-                             expression {}",
-                            self.describe_origin()
-                        ),
+                    return Err(self.method_type_error(format!(
+                        "First argument to String.prototype.{method} must not be a regular expression"
                     )));
                 }
                 let needle =
@@ -238,12 +225,10 @@ impl ScriptContext {
                     if self.is_regexp(pattern) {
                         let flags = self.get_member_value(doc, pattern, "flags")?.to_js_string();
                         if !flags.contains('g') {
-                            return Err(EvalAbort::Lumen(record(
-                                ErrorTier::Medium,
-                                Subsystem::Script,
-                                "SCRIPT_TYPE_ERROR",
-                                "String.prototype.matchAll needs a regular expression with the g flag",
-                            )));
+                            return Err(self.method_type_error(
+                                "String.prototype.matchAll needs a regular expression with the g flag"
+                                    .to_owned(),
+                            ));
                         }
                     }
                 }
@@ -458,15 +443,9 @@ impl ScriptContext {
             }
             _ => {
                 let Some((tag, attribute)) = html_method(method) else {
-                    return Err(EvalAbort::Lumen(record(
-                        ErrorTier::Medium,
-                        Subsystem::Script,
-                        "SCRIPT_TYPE_ERROR",
-                        format!(
-                            "unknown string method '{method}' (str len {}) {}",
-                            s.len(),
-                            self.describe_origin()
-                        ),
+                    return Err(self.method_type_error(format!(
+                        "unknown string method '{method}' (str len {})",
+                        s.len()
                     )));
                 };
                 // CreateHTML (ECMAScript Annex B.2.2.2.1).
@@ -530,14 +509,8 @@ impl ScriptContext {
                 };
                 match out {
                     Some(text) => Ok((ScriptValue::String(text.into()), None)),
-                    None => Err(EvalAbort::Lumen(record(
-                        ErrorTier::Medium,
-                        Subsystem::Script,
-                        "SCRIPT_RANGE_ERROR",
-                        format!(
-                            "{method}() argument must be between 0 and 100 {}",
-                            self.describe_origin()
-                        ),
+                    None => Err(self.script_range_error(format!(
+                        "{method}() argument must be between 0 and 100"
                     ))),
                 }
             }

@@ -288,6 +288,9 @@ pub struct ScriptFetchRequest {
     /// What the request is for: `fetch()` is checked against CORS, a script is not.
     pub kind: ScriptFetchKind,
     pub referrer: ScriptReferrer,
+    /// Current document URL (`location.href`) at the time the request was initiated, so
+    /// updates from `history.pushState`/`replaceState` apply to relative URLs and `Referer`.
+    pub document_url: Option<String>,
 }
 
 /// What a request says about its referrer. The host checks the address: a page can only name
@@ -822,6 +825,7 @@ pub struct ScriptContext {
     early_responses: Vec<parallel_loads::EarlyResponse>,
     interactive_fetch: Option<fn() -> Result<(), LumenError>>,
     pending_fetches: Vec<crate::background_fetch::PendingFetch>,
+    pending_xhrs: Vec<crate::background_fetch::PendingXhr>,
     origin: String,
     location_href: String,
     /// `document.referrer`.

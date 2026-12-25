@@ -4001,7 +4001,19 @@ fn apply_declaration(
             }
         }
         "width" | "height" | "min-width" | "min-height" => {
-            if let Some(len) = parse_non_negative_length(val, true) {
+            let len = match lower.as_str() {
+                "min-content" | "-webkit-min-content" | "-moz-min-content" => {
+                    Some(CssLength::MinContent)
+                }
+                "max-content" | "-webkit-max-content" | "-moz-max-content" => {
+                    Some(CssLength::MaxContent)
+                }
+                "fit-content" | "-webkit-fit-content" | "-moz-fit-content" => {
+                    Some(CssLength::FitContent)
+                }
+                _ => parse_non_negative_length(val, true),
+            };
+            if let Some(len) = len {
                 let target = match prop {
                     "width" => PropertyId::Width,
                     "height" => PropertyId::Height,
@@ -4012,10 +4024,18 @@ fn apply_declaration(
             }
         }
         "max-width" | "max-height" => {
-            let len = if lower == "none" {
-                Some(CssLength::Auto)
-            } else {
-                parse_non_negative_length(val, true)
+            let len = match lower.as_str() {
+                "none" => Some(CssLength::Auto),
+                "min-content" | "-webkit-min-content" | "-moz-min-content" => {
+                    Some(CssLength::MinContent)
+                }
+                "max-content" | "-webkit-max-content" | "-moz-max-content" => {
+                    Some(CssLength::MaxContent)
+                }
+                "fit-content" | "-webkit-fit-content" | "-moz-fit-content" => {
+                    Some(CssLength::FitContent)
+                }
+                _ => parse_non_negative_length(val, true),
             };
             if let Some(l) = len {
                 let target = if prop == "max-width" {
@@ -5644,7 +5664,9 @@ fn parse_text_indent(value: &str) -> Option<TextIndent<CssLength>> {
 fn parse_non_negative_length(input: &str, allow_auto: bool) -> Option<CssLength> {
     let len = parse_length(input, allow_auto)?;
     let valid = match len {
-        CssLength::Auto => true,
+        CssLength::Auto | CssLength::MinContent | CssLength::MaxContent | CssLength::FitContent => {
+            true
+        }
         CssLength::Px(v) | CssLength::Em(v) | CssLength::Rem(v) | CssLength::Percent(v) => v >= 0.0,
         // Its sign is only known with the container: a negative one counts as zero.
         CssLength::Calc { percent, .. } if percent != 0.0 => true,

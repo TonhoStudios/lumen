@@ -178,9 +178,19 @@ pub(crate) fn measure_grid_intrinsic_widths(
         h_pb,
         style.box_sizing,
     );
-    IntrinsicWidths {
-        min_content: min_b,
-        max_content: max_b.max(min_b),
+    match style.width {
+        Dimension::MaxContent => IntrinsicWidths {
+            min_content: max_b.max(min_b),
+            max_content: max_b.max(min_b),
+        },
+        Dimension::MinContent => IntrinsicWidths {
+            min_content: min_b,
+            max_content: min_b,
+        },
+        _ => IntrinsicWidths {
+            min_content: min_b,
+            max_content: max_b.max(min_b),
+        },
     }
 }
 

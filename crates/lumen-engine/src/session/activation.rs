@@ -189,6 +189,7 @@ impl NavigatorSession {
         }
         // A page that leaves before the user did anything is not one to come back to.
         let passing = !by_user && !self.page_had_input;
+        let replace = matches!(navigation, PageNavigation::Location { replace: true, .. });
         let back = self.back_stack.len();
         let loaded = match navigation {
             PageNavigation::Link { href, url, policy } => {
@@ -200,12 +201,21 @@ impl NavigatorSession {
                 let policy = self.navigation_policy(policy);
                 self.navigate_href_with_png(&href, policy, by_user, include_png)
             }
+            PageNavigation::Location { href, url, .. } => {
+                let href = if self.virtual_pages.contains_key(href.trim()) {
+                    href
+                } else {
+                    url.unwrap_or(href)
+                };
+                let policy = self.navigation_policy(None);
+                self.navigate_href_with_png(&href, policy, by_user, include_png)
+            }
             PageNavigation::Form(form) => self.send_form(&form, by_user, include_png),
             PageNavigation::Fragment(_) => Ok(()),
         };
         match loaded {
             Ok(()) => {
-                if passing && self.back_stack.len() > back {
+                if (passing || replace) && self.back_stack.len() > back {
                     self.back_stack.pop();
                 }
                 Ok(true)

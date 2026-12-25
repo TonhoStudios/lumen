@@ -11,7 +11,6 @@ use super::{
 };
 use crate::array::{ArrayKind, JsArray};
 use lumen_dom::Document;
-use lumen_error::{record, ErrorTier, Subsystem};
 use lumen_limits::BudgetCounter;
 
 /// Result of an array method: its value, and the receiver to store back (always `None` here,
@@ -31,15 +30,9 @@ impl ScriptContext {
         match args.first() {
             None | Some(ScriptValue::Undefined) => Ok(None),
             Some(ScriptValue::Function(id)) => Ok(Some(*id)),
-            Some(_) => Err(EvalAbort::Lumen(record(
-                ErrorTier::Medium,
-                Subsystem::Script,
-                "SCRIPT_TYPE_ERROR",
-                format!(
-                    "The comparison function must be either a function or undefined {}",
-                    self.describe_origin()
-                ),
-            ))),
+            Some(_) => Err(self.method_type_error(
+                "The comparison function must be either a function or undefined".to_owned(),
+            )),
         }
     }
 
@@ -479,11 +472,8 @@ impl ScriptContext {
                 let idx = args.first().map_or(0isize, |v| v.to_number() as isize);
                 let resolved = if idx < 0 { len + idx } else { idx };
                 if !(0..len).contains(&resolved) {
-                    return Err(EvalAbort::Lumen(record(
-                        ErrorTier::Medium,
-                        Subsystem::Script,
-                        "SCRIPT_RANGE_ERROR",
-                        format!("Array.prototype.with index {idx} out of range"),
+                    return Err(self.script_range_error(format!(
+                        "Array.prototype.with index {idx} out of range"
                     )));
                 }
                 items[resolved as usize] = args.get(1).cloned().unwrap_or(ScriptValue::Undefined);
@@ -530,12 +520,7 @@ impl ScriptContext {
                 }
                 Ok((ScriptValue::Array(array), None))
             }
-            _ => Err(EvalAbort::Lumen(record(
-                ErrorTier::Medium,
-                Subsystem::Script,
-                "SCRIPT_TYPE_ERROR",
-                format!("unknown array method '{method}' {}", self.describe_origin()),
-            ))),
+            _ => Err(self.method_type_error(format!("unknown array method '{method}'"))),
         }
     }
 

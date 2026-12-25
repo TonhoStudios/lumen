@@ -299,3 +299,19 @@ fn optional_calls_take_regex_arguments() {
           none?.replace?.(/a/, 'b'), [/q/][0]?.[ 'source' ], 4 / 2 / 1].join();");
     assert_eq!(value, text("https://www/x,,q,2"));
 }
+
+#[test]
+fn yield_star_of_super_property_assignment_and_svg_animated_string() {
+    let value = run("function* of(x) { yield x; yield x + 1; } \
+         function* g(flag) { flag ? yield* of(10) : yield of; } \
+         class Base {} \
+         class Sub extends Base { \
+           constructor(b) { \
+             super(); \
+             b ? super.custom = true : super['alt'] = 42; \
+           } \
+         } \
+         var s1 = new Sub(true), s2 = new Sub(false); \
+         [Array.from(g(true)).join('-'), s1.custom, s2.alt, typeof SVGAnimatedString].join(',');");
+    assert_eq!(value, text("10-11,true,42,function"));
+}

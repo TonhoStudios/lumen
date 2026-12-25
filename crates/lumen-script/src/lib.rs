@@ -1414,8 +1414,7 @@ mod tests {
                 ];
 
                 location.hash = "sec2";
-                location.search = "?tab=2";
-                const afterLocAssign = location.href;
+                const afterHashAssign = location.href;
                 location.href = "/dashboard?ok=1";
                 const afterHrefAssign = location.href;
 
@@ -1454,7 +1453,7 @@ mod tests {
                     [tid > 0],
                     initialProps,
                     [
-                        afterLocAssign,
+                        afterHashAssign,
                         afterHrefAssign,
                         len3,
                         s3,
@@ -1519,8 +1518,8 @@ mod tests {
                     ScriptValue::Null,
                 ])),
                 ScriptValue::Array(JsArray::from(vec![
-                    ScriptValue::String("https://app.example:8443/home?tab=2#sec2".into()),
-                    ScriptValue::String("https://app.example:8443/dashboard?ok=1".into()),
+                    ScriptValue::String("https://app.example:8443/home?mode=view#sec2".into()),
+                    ScriptValue::String("https://app.example:8443/home?mode=view#sec2".into()),
                     ScriptValue::Number(3.0),
                     ScriptValue::Number(3.0),
                     ScriptValue::String("https://app.example:8443/p2?x=1".into()),
@@ -1539,14 +1538,42 @@ mod tests {
             ]))
         );
 
-        // Cross-origin location.href and history URLs must be rejected with HISTORY_ORIGIN_DENIED.
-        let loc_denied = ctx
-            .eval_script(&mut doc, r#"location.href = "https://evil.example/phish";"#)
-            .expect_err("cross-origin location.href must be denied");
-        assert_eq!(loc_denied.tier, ErrorTier::Medium);
-        assert_eq!(loc_denied.subsystem, Subsystem::Script);
-        assert_eq!(loc_denied.code, "HISTORY_ORIGIN_DENIED");
+        // `location.href = "/dashboard?ok=1"` queued a navigation without mutating the document's URL.
+        assert_eq!(
+            ctx.take_navigation(),
+            Some(PageNavigation::Location {
+                href: "/dashboard?ok=1".to_string(),
+                url: Some("https://app.example:8443/dashboard?ok=1".to_string()),
+                replace: false,
+            })
+        );
 
+        // Cross-origin location.href queues a navigation without spoofing location.href or origin.
+        ctx.eval_script(&mut doc, r#"location.href = "https://other.example/next";"#)
+            .expect("cross-origin location.href queues navigation");
+        assert_eq!(ctx.location_href(), "https://app.example:8443/p4-replaced");
+        assert_eq!(
+            ctx.take_navigation(),
+            Some(PageNavigation::Location {
+                href: "https://other.example/next".to_string(),
+                url: Some("https://other.example/next".to_string()),
+                replace: false,
+            })
+        );
+
+        // location.replace sets replace: true.
+        ctx.eval_script(&mut doc, r#"location.replace("/replaced");"#)
+            .expect("location.replace queues replacement navigation");
+        assert_eq!(
+            ctx.take_navigation(),
+            Some(PageNavigation::Location {
+                href: "/replaced".to_string(),
+                url: Some("https://app.example:8443/replaced".to_string()),
+                replace: true,
+            })
+        );
+
+        // Cross-origin history URLs must be rejected with HISTORY_ORIGIN_DENIED.
         let push_denied = ctx
             .eval_script(
                 &mut doc,
@@ -2287,6 +2314,86 @@ mod tests {
         assert_eq!(
             rejected,
             ScriptValue::String("TypeError: Failed to fetch: HTTP_BODY_BYTES".into())
+        );
+    }
+
+    #[test]
+    fn interactive_async_xhr_runs_in_background_and_respects_abort() {
+        use std::sync::{Arc, Condvar, Mutex};
+        let _log = ScopedThreadLogDir::new_temp("m13_xhr_bg");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = build_sample_doc(limits);
+        let mut ctx = ScriptContext::new(limits);
+        ctx.set_location_href("http://localhost/index.html");
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_worker = Arc::clone(&gate);
+        ctx.set_fetch_resolver(Some(Arc::new(move |_, req| {
+            let (lock, cvar) = &*gate_worker;
+            let mut ready = lock.lock().unwrap();
+            while !*ready {
+                ready = cvar.wait(ready).unwrap();
+            }
+            Ok(ScriptFetchResponse {
+                status: 200,
+                headers: vec![("content-type".into(), "text/plain".into())],
+                body: format!("ok:{}", req.url),
+                binary_body: None,
+            })
+        })));
+        ctx.enable_interactive_fetch(|| Ok(()));
+        ctx.eval_script(
+            &mut doc,
+            r#"
+            let order = [];
+            let result = "";
+            let abortedFired = false;
+            const x1 = new XMLHttpRequest();
+            x1.open("GET", "/data", true);
+            x1.onloadstart = () => order.push("loadstart");
+            x1.onload = () => { result = x1.responseText; order.push("load"); };
+            x1.send();
+            order.push("after-send");
+
+            const x2 = new XMLHttpRequest();
+            x2.open("GET", "/cancel", true);
+            x2.onload = () => { abortedFired = true; };
+            x2.send();
+            x2.abort();
+        "#,
+        )
+        .unwrap();
+        // `send()` returned immediately without blocking on the gated worker.
+        assert!(ctx.has_pending_fetches());
+        assert_eq!(
+            ctx.eval_script(&mut doc, "order.join(',')").unwrap(),
+            ScriptValue::String("loadstart,after-send".into())
+        );
+
+        // Release the worker and poll until delivered.
+        {
+            let (lock, cvar) = &*gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        for _ in 0..100 {
+            ctx.tick_timers(&mut doc, 0).unwrap();
+            if !ctx.has_pending_fetches() && ctx.pending_timer_count() == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!ctx.has_pending_fetches());
+        assert_eq!(
+            ctx.eval_script(&mut doc, "result").unwrap(),
+            ScriptValue::String("ok:http://localhost/data".into())
+        );
+        assert_eq!(
+            ctx.eval_script(&mut doc, "order.join(',')").unwrap(),
+            ScriptValue::String("loadstart,after-send,load".into())
+        );
+        assert_eq!(
+            ctx.eval_script(&mut doc, "abortedFired").unwrap(),
+            ScriptValue::Bool(false)
         );
     }
 

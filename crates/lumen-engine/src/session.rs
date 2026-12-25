@@ -184,6 +184,10 @@ pub struct NavigatorSession {
     script_navigations: u32,
     /// Whether the user clicked or typed in this page.
     page_had_input: bool,
+    /// Guards against recursive `follow_page_requests` when a loaded page immediately redirects.
+    following_page_requests: bool,
+    /// Whether `fetch()` and async `XMLHttpRequest` run on background workers instead of blocking.
+    interactive_fetch: bool,
     virtual_pages: HashMap<String, String>,
     virtual_images: HashMap<String, HashMap<String, LayoutImage>>,
     back_stack: Vec<HistoryEntry>,
@@ -263,6 +267,8 @@ impl NavigatorSession {
             next_request_id: 1,
             script_navigations: 0,
             page_had_input: false,
+            following_page_requests: false,
+            interactive_fetch: false,
             virtual_pages: HashMap::new(),
             virtual_images: HashMap::new(),
             back_stack: Vec::new(),
@@ -579,6 +585,17 @@ impl NavigatorSession {
             .map_or(0, ScriptContext::pending_timer_count)
     }
 
+    /// Runs `fetch()` and async `XMLHttpRequest` on bounded background workers instead of
+    /// blocking script execution.
+    pub fn enable_interactive_fetch(&mut self) {
+        self.interactive_fetch = true;
+        if let Some(ctx) = self.script_ctx.as_mut() {
+            ctx.enable_interactive_fetch(|| {
+                crate::sandbox::enforce_network_reachable("interactive script fetch")
+            });
+        }
+    }
+
     /// Whether a live script request still needs a window tick to settle.
     pub fn has_pending_fetches(&self) -> bool {
         self.script_ctx
@@ -679,7 +696,7 @@ impl NavigatorSession {
             elapsed += delta;
 
             let frame_started = Instant::now();
-            let has_pending = self.pending_timer_count() > 0;
+            let has_pending = self.pending_timer_count() > 0 || self.has_pending_fetches();
             if has_pending {
                 self.ensure_layout_rects_synced();
             }
@@ -726,6 +743,44 @@ impl NavigatorSession {
                 origin = self.document_origin(self.base_url.as_ref());
                 any_dom_mutated = false;
                 any_visual_progressed = false;
+            }
+        }
+
+        // If background `fetch()` / async `XMLHttpRequest` calls are still in flight, give them
+        // a bounded wall-clock window to finish and deliver their callbacks.
+        if self.has_pending_fetches() {
+            let deadline = Instant::now() + std::time::Duration::from_millis(total_ms.min(1500));
+            while self.has_pending_fetches() && Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                let (tick_res, mutated) = {
+                    let (Some(doc), Some(ctx)) =
+                        (self.current_doc.as_mut(), self.script_ctx.as_mut())
+                    else {
+                        break;
+                    };
+                    ctx.set_origin(&origin);
+                    ctx.set_viewport_size(self.options.width, self.options.height);
+                    ctx.clear_dom_mutated();
+                    let tick_res = with_script_stack(ctx, "timers", |ctx| ctx.tick_timers(doc, 0))
+                        .and_then(|result| result);
+                    self.local_storage_snapshot = ctx.local_storage_snapshot();
+                    let mutated = ctx.dom_mutated();
+                    ctx.clear_dom_mutated();
+                    (tick_res, mutated)
+                };
+                if let Err(err) = tick_res {
+                    warnings.push(err);
+                }
+                if mutated {
+                    self.document_mutated();
+                    any_dom_mutated = true;
+                    any_visual_progressed = true;
+                }
+                if self.has_page_requests() && self.follow_page_requests(true, false)? {
+                    origin = self.document_origin(self.base_url.as_ref());
+                    any_dom_mutated = false;
+                    any_visual_progressed = false;
+                }
             }
         }
 
@@ -1444,15 +1499,43 @@ impl NavigatorSession {
             .map_or_else(|| "null".into(), ParsedUrl::origin_string)
     }
 
+    /// Keeps `self.base_url` and `self.image_state.network` aligned with `location.href` when
+    /// scripts update the URL via `history.pushState`/`replaceState`/`go` within the same origin.
+    fn sync_script_location(&mut self) {
+        let Some(ctx) = self.script_ctx.as_ref() else {
+            return;
+        };
+        let href = ctx.location_href();
+        self.image_state
+            .sync_document_url(href, &self.options.limits);
+        let Some(current) = self.base_url.as_ref() else {
+            return;
+        };
+        if current.as_str() == href || !crate::net_loader::has_http_scheme(href) {
+            return;
+        }
+        if let Ok(parsed) = ParsedUrl::parse(href, &self.options.limits) {
+            if parsed.origin_string() == current.origin_string() {
+                self.base_url = Some(parsed);
+            }
+        }
+    }
+
     /// The current page as the referrer of a navigation it starts, if it has a web address.
     fn page_referrer(&self, policy: ReferrerPolicy) -> Option<Referrer> {
-        Some(Referrer {
-            source: self
-                .base_url
-                .clone()
-                .filter(|url| url.scheme() != UrlScheme::File)?,
-            policy,
-        })
+        let base = self
+            .base_url
+            .clone()
+            .filter(|url| url.scheme() != UrlScheme::File)?;
+        let source = self
+            .script_ctx
+            .as_ref()
+            .map(ScriptContext::location_href)
+            .filter(|href| crate::net_loader::has_http_scheme(href))
+            .and_then(|href| ParsedUrl::parse(href, &self.options.limits).ok())
+            .filter(|parsed| parsed.origin_string() == base.origin_string())
+            .unwrap_or(base);
+        Some(Referrer { source, policy })
     }
 
     /// How much of the page's address the server of a navigation may see: what the link or form
@@ -1758,6 +1841,7 @@ impl NavigatorSession {
             Some(Arc::clone(&self.cookie_jar)),
             Some(Arc::clone(&self.http_cache)),
             &self.options,
+            self.interactive_fetch,
             include_png,
             &mut embedded::SessionPaint((!self.embedded).then_some(&mut self.compositor)),
         )?;
@@ -1877,6 +1961,7 @@ impl NavigatorSession {
         self.container_scrolls = entry.container_scrolls;
         self.current_doc = Some(doc);
         self.script_ctx = Some(script_ctx);
+        self.sync_script_location();
         self.page_had_input = false;
         self.last_output = Some(output);
         // Sheets that the page's scripts inserted while it loaded style it from the first frame.
@@ -1889,6 +1974,19 @@ impl NavigatorSession {
         }
         self.clamp_scroll();
         self.fire_image_events(include_png)?;
+        if !self.following_page_requests && self.has_page_requests() {
+            self.following_page_requests = true;
+            let result = (|| -> Result<(), LumenError> {
+                while self.has_page_requests() {
+                    if !self.follow_page_requests(include_png, false)? {
+                        break;
+                    }
+                }
+                Ok(())
+            })();
+            self.following_page_requests = false;
+            result?;
+        }
         Ok(self
             .last_output
             .as_ref()
@@ -1920,6 +2018,7 @@ impl NavigatorSession {
                 "no document loaded in navigation session",
             ));
         }
+        self.sync_script_location();
         if self.adopt_inserted_stylesheets() {
             self.sheets_may_have_changed = true;
         }
@@ -2510,7 +2609,12 @@ impl NavigatorSession {
                 .as_ref()
                 .map(|base| base.resolve(&href, &limits))
             {
-                Some(Ok(sheet_url)) => crate::css_urls::rebase_css_urls(&css, &sheet_url, &limits),
+                Some(Ok(sheet_url)) => {
+                    let rebased = crate::css_urls::rebase_css_urls(&css, &sheet_url, &limits);
+                    self.image_state
+                        .remember_style_referrers(&rebased, &sheet_url, &limits);
+                    rebased
+                }
                 _ => css,
             };
             self.external_stylesheets.insert(href, css);

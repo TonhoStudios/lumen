@@ -6,7 +6,6 @@
 //! success return `true` instead of the object.
 
 use lumen_dom::Document;
-use lumen_error::{record, ErrorTier, Subsystem};
 use lumen_limits::BudgetCounter;
 
 use super::property_ops::Written;
@@ -35,13 +34,8 @@ pub(super) const REFLECT_METHODS: [&str; 13] = [
     "setPrototypeOf",
 ];
 
-fn type_error(message: String) -> EvalAbort {
-    EvalAbort::Lumen(record(
-        ErrorTier::Medium,
-        Subsystem::Script,
-        "SCRIPT_TYPE_ERROR",
-        message,
-    ))
+fn type_error(ctx: &ScriptContext, message: String) -> EvalAbort {
+    ctx.guarded_error("SCRIPT_TYPE_ERROR", "SCRIPT_TYPE_IN_TRY", message)
 }
 
 impl ScriptContext {
@@ -82,19 +76,25 @@ impl ScriptContext {
             _ => 0,
         };
         if list_at > 0 && !args.get(list_at).is_some_and(ScriptValue::is_object) {
-            return Err(type_error(format!(
-                "Reflect.{name}: the arguments list must be an object {}",
-                self.describe_origin()
-            )));
+            return Err(type_error(
+                self,
+                format!(
+                    "Reflect.{name}: the arguments list must be an object {}",
+                    self.describe_origin()
+                ),
+            ));
         }
         match name {
             "construct" => {
                 let ScriptValue::Function(fn_id) = target else {
-                    return Err(type_error(format!(
-                        "Reflect.construct: target ({}) is not a constructor {}",
-                        target.type_of(),
-                        self.describe_origin()
-                    )));
+                    return Err(type_error(
+                        self,
+                        format!(
+                            "Reflect.construct: target ({}) is not a constructor {}",
+                            target.type_of(),
+                            self.describe_origin()
+                        ),
+                    ));
                 };
                 if let Some(ScriptValue::Function(new_target)) = args.get(2) {
                     if let Some(element) = self.element_for_new_target(doc, fn_id, *new_target)? {
@@ -149,11 +149,14 @@ impl ScriptContext {
             }
             "apply" => {
                 let ScriptValue::Function(fn_id) = target else {
-                    return Err(type_error(format!(
-                        "Reflect.apply: target ({}) is not a function {}",
-                        target.type_of(),
-                        self.describe_origin()
-                    )));
+                    return Err(type_error(
+                        self,
+                        format!(
+                            "Reflect.apply: target ({}) is not a function {}",
+                            target.type_of(),
+                            self.describe_origin()
+                        ),
+                    ));
                 };
                 let this = args.get(1).cloned().unwrap_or(ScriptValue::Undefined);
                 let values = match args.get(2) {
@@ -231,10 +234,13 @@ impl ScriptContext {
                 Ok(ScriptValue::Bool(true))
             }
             "isExtensible" => self.object_static(doc, name, args, fuel, depth, event_state),
-            _ => Err(type_error(format!(
-                "Reflect.{name} is not a function {}",
-                self.describe_origin()
-            ))),
+            _ => Err(type_error(
+                self,
+                format!(
+                    "Reflect.{name} is not a function {}",
+                    self.describe_origin()
+                ),
+            )),
         }
     }
 

@@ -231,6 +231,14 @@ impl ScriptContext {
         )
     }
 
+    pub(super) fn script_range_error(&self, message: String) -> EvalAbort {
+        self.guarded_error(
+            "SCRIPT_RANGE_ERROR",
+            "SCRIPT_RANGE_IN_TRY",
+            format!("{message} {}", self.describe_origin()),
+        )
+    }
+
     /// Makes the error object scripts catch. `name` is an error constructor or the name of a
     /// `DOMException`.
     pub(super) fn error_value(

@@ -442,6 +442,7 @@ impl ScriptContext {
             body: None,
             kind: ScriptFetchKind::Script,
             referrer: self.module_referrer.clone(),
+            document_url: Some(self.location_href.clone()),
         };
         let resp = resolver(&resolved_url, &req)?;
         if resp.status >= 400 {

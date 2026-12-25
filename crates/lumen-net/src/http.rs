@@ -483,54 +483,118 @@ impl HttpClient {
         opts: &HttpRequestOptions,
         cancel: Option<&CancellationToken>,
     ) -> Result<FetchOutcome, LumenError> {
-        let stream = connect_tcp_bounded(url, &self.limits, cancel)?;
-        let transfer_timeout = Duration::from_millis(self.limits.net_read_timeout_ms);
-        let deadline = Instant::now() + transfer_timeout;
+        if url.scheme() == UrlScheme::File {
+            return Err(net_error(
+                ErrorTier::Medium,
+                "FILE_URL_REQUIRES_LOCAL_READER",
+                "file:// URLs must be opened by the local file reader, not HttpClient",
+            ));
+        }
 
+        let transfer_timeout = Duration::from_millis(self.limits.net_read_timeout_ms);
+        let pool_key = crate::pool::PoolKey::for_url(url);
+        let idempotent = matches!(
+            opts.method,
+            HttpMethod::Get | HttpMethod::Head | HttpMethod::Options
+        );
+
+        // Try a pooled keep-alive connection first for idempotent requests (and non-idempotent
+        // requests when the caller did not ask for `Connection: close`).
+        if !crate::pool::connection_header_closes(&opts.headers) {
+            if let Some(pooled) = crate::pool::take(&pool_key) {
+                let deadline = Instant::now() + transfer_timeout;
+                match self.execute_http_exchange(
+                    pooled,
+                    url,
+                    opts,
+                    deadline,
+                    cancel,
+                    Some(&pool_key),
+                    idempotent,
+                ) {
+                    Ok(outcome) => return Ok(outcome),
+                    Err(ExchangeError::StalePooled) => {
+                        // Server closed the idle socket; fall through silently to a fresh dial.
+                    }
+                    Err(ExchangeError::Fatal(err)) => return Err(err),
+                }
+            }
+        }
+
+        let stream = connect_tcp_bounded(url, &self.limits, cancel)?;
+        let _ = stream.set_nodelay(true);
+        let deadline = Instant::now() + transfer_timeout;
         let initial_io_timeout = transfer_timeout.max(Duration::from_millis(1));
         let _ = stream.set_read_timeout(Some(initial_io_timeout));
         let _ = stream.set_write_timeout(Some(initial_io_timeout));
 
-        match url.scheme() {
-            UrlScheme::Http => self.execute_http_exchange(stream, url, opts, deadline, cancel),
+        let transport = match url.scheme() {
+            UrlScheme::Http => crate::pool::PooledStream::Plain(stream),
             UrlScheme::Https => {
                 let tls_stream = connect_tls(stream, url.host())?;
                 check_cancelled(cancel)?;
-                self.execute_http_exchange(tls_stream, url, opts, deadline, cancel)
+                crate::pool::PooledStream::Tls(Box::new(tls_stream))
             }
-            UrlScheme::File => Err(net_error(
+            UrlScheme::File => unreachable!(),
+        };
+
+        self.execute_http_exchange(
+            transport,
+            url,
+            opts,
+            deadline,
+            cancel,
+            Some(&pool_key),
+            false,
+        )
+        .map_err(|err| match err {
+            ExchangeError::Fatal(e) => e,
+            ExchangeError::StalePooled => net_error(
                 ErrorTier::Medium,
-                "FILE_URL_REQUIRES_LOCAL_READER",
-                "file:// URLs must be opened by the local file reader, not HttpClient",
-            )),
-        }
+                "NET_READ_FAILED",
+                "connection closed unexpectedly",
+            ),
+        })
     }
 
-    fn execute_http_exchange<S: Read + Write + TimeoutControl>(
+    #[allow(clippy::too_many_arguments)]
+    fn execute_http_exchange(
         &self,
-        mut stream: S,
+        mut stream: crate::pool::PooledStream,
         url: &ParsedUrl,
         opts: &HttpRequestOptions,
         deadline: Instant,
         cancel: Option<&CancellationToken>,
-    ) -> Result<FetchOutcome, LumenError> {
-        write_http_request(&mut stream, url, opts, deadline, cancel)?;
+        pool_key: Option<&crate::pool::PoolKey>,
+        retry_on_stale: bool,
+    ) -> Result<FetchOutcome, ExchangeError> {
+        if let Err(err) = write_http_request(&mut stream, url, opts, deadline, cancel) {
+            if retry_on_stale && err.code == "NET_WRITE_FAILED" {
+                return Err(ExchangeError::StalePooled);
+            }
+            return Err(ExchangeError::Fatal(err));
+        }
 
         let mut timed = TimedCancelStream {
             inner: stream,
             deadline,
             cancel,
         };
-        let head = parse_http_headers_from_stream(&mut timed, &self.limits, cancel)?;
+        let head = parse_http_headers_from_stream_checked(
+            &mut timed,
+            &self.limits,
+            cancel,
+            retry_on_stale,
+        )?;
 
         if is_redirect_status(head.status) {
             if let Some(location) = find_header(&head.headers, "location") {
                 if location.is_empty() {
-                    return Err(net_error(
+                    return Err(ExchangeError::Fatal(net_error(
                         ErrorTier::Medium,
                         "HTTP_MALFORMED_RESPONSE",
                         "HTTP redirect response has empty Location header",
-                    ));
+                    )));
                 }
                 return Ok(FetchOutcome::Redirect {
                     status: head.status,
@@ -540,16 +604,32 @@ impl HttpClient {
             }
         }
 
-        let response = finish_http_response_body_with_method(
+        let (response, reusable) = finish_http_response_body_with_keepalive(
             &mut timed,
             url.clone(),
             head,
             opts.method,
             &self.limits,
             cancel,
-        )?;
+        )
+        .map_err(ExchangeError::Fatal)?;
+
+        if reusable
+            && !crate::pool::connection_header_closes(&opts.headers)
+            && !crate::pool::connection_header_closes(&response.headers)
+        {
+            if let Some(key) = pool_key {
+                crate::pool::put(key.clone(), timed.inner);
+            }
+        }
+
         Ok(FetchOutcome::Complete(response))
     }
+}
+
+enum ExchangeError {
+    StalePooled,
+    Fatal(LumenError),
 }
 
 enum FetchOutcome {
@@ -816,7 +896,7 @@ fn ieee_crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-trait TimeoutControl {
+pub(crate) trait TimeoutControl {
     fn set_io_timeouts(&mut self, read: Option<Duration>, write: Option<Duration>);
 }
 
@@ -1095,7 +1175,7 @@ fn write_http_request<S: Write + TimeoutControl>(
         head.push_str("Accept-Encoding: gzip, deflate, br\r\n");
     }
     if find_header(&opts.headers, "connection").is_none() {
-        head.push_str("Connection: close\r\n");
+        head.push_str("Connection: keep-alive\r\n");
     }
 
     for (name, value) in &opts.headers {
@@ -1159,43 +1239,71 @@ fn parse_http_headers_from_stream<R: Read>(
     limits: &ResourceLimits,
     cancel: Option<&CancellationToken>,
 ) -> Result<ParsedHead, LumenError> {
+    parse_http_headers_from_stream_checked(reader, limits, cancel, false).map_err(|err| match err {
+        ExchangeError::Fatal(e) => e,
+        ExchangeError::StalePooled => net_error(
+            ErrorTier::Medium,
+            "HTTP_MALFORMED_RESPONSE",
+            "unexpected EOF while reading HTTP response headers",
+        ),
+    })
+}
+
+fn parse_http_headers_from_stream_checked<R: Read>(
+    reader: &mut R,
+    limits: &ResourceLimits,
+    cancel: Option<&CancellationToken>,
+    retry_on_stale: bool,
+) -> Result<ParsedHead, ExchangeError> {
     let max_header_bytes = limits.max_http_header_bytes;
     let mut buf = Vec::with_capacity(max_header_bytes.min(4096));
     let mut scratch = [0u8; 4096];
 
     let (head_end, header_bytes_used) = loop {
-        check_cancelled(cancel)?;
+        check_cancelled(cancel).map_err(ExchangeError::Fatal)?;
         if let Some(pos) = find_crlf_crlf(&buf) {
             let total_head_bytes = pos + 4;
             if total_head_bytes > max_header_bytes {
-                return Err(limit_error(
+                return Err(ExchangeError::Fatal(limit_error(
                     LimitKind::HttpHeaderBytes,
                     total_head_bytes,
                     max_header_bytes,
-                ));
+                )));
             }
             break (pos, total_head_bytes);
         }
 
         if buf.len() > max_header_bytes {
-            return Err(limit_error(
+            return Err(ExchangeError::Fatal(limit_error(
                 LimitKind::HttpHeaderBytes,
                 buf.len(),
                 max_header_bytes,
-            ));
+            )));
         }
 
         let to_read = (max_header_bytes + 1)
             .saturating_sub(buf.len())
             .min(scratch.len())
             .max(1);
-        let n = read_stream_chunk(reader, &mut scratch[..to_read], cancel)?;
+        let n = if retry_on_stale && buf.is_empty() {
+            match read_stream_chunk_quiet(reader, &mut scratch[..to_read], cancel) {
+                Ok(n) => n,
+                Err(QuietReadErr::Stale) => return Err(ExchangeError::StalePooled),
+                Err(QuietReadErr::Fatal(err)) => return Err(ExchangeError::Fatal(err)),
+            }
+        } else {
+            read_stream_chunk(reader, &mut scratch[..to_read], cancel)
+                .map_err(ExchangeError::Fatal)?
+        };
         if n == 0 {
-            return Err(net_error(
+            if retry_on_stale && buf.is_empty() {
+                return Err(ExchangeError::StalePooled);
+            }
+            return Err(ExchangeError::Fatal(net_error(
                 ErrorTier::Medium,
                 "HTTP_MALFORMED_RESPONSE",
                 "unexpected EOF while reading HTTP response headers",
-            ));
+            )));
         }
         buf.extend_from_slice(&scratch[..n]);
     };
@@ -1204,35 +1312,35 @@ fn parse_http_headers_from_stream<R: Read>(
     buf.truncate(head_end);
 
     let head_str = std::str::from_utf8(&buf).map_err(|_| {
-        net_error(
+        ExchangeError::Fatal(net_error(
             ErrorTier::Medium,
             "HTTP_MALFORMED_RESPONSE",
             "HTTP response headers are not valid UTF-8",
-        )
+        ))
     })?;
 
     let mut lines = head_str.split("\r\n");
     let status_line = lines.next().ok_or_else(|| {
-        net_error(
+        ExchangeError::Fatal(net_error(
             ErrorTier::Medium,
             "HTTP_MALFORMED_RESPONSE",
             "missing HTTP status line",
-        )
+        ))
     })?;
-    let status = parse_status_line(status_line)?;
+    let status = parse_status_line(status_line).map_err(ExchangeError::Fatal)?;
 
     let mut header_count = BudgetCounter::new(LimitKind::HttpHeaders, limits.max_http_headers);
     let mut headers = Vec::new();
     for line in lines {
         header_count.step().map_err(|violation| {
-            record(
+            ExchangeError::Fatal(record(
                 ErrorTier::Medium,
                 Subsystem::Net,
                 violation.kind.as_str(),
                 violation.to_string(),
-            )
+            ))
         })?;
-        let (name, value) = parse_header_line(line)?;
+        let (name, value) = parse_header_line(line).map_err(ExchangeError::Fatal)?;
         headers.push((name, value));
     }
 
@@ -1365,7 +1473,20 @@ fn finish_http_response_body_with_method<R: Read>(
     limits: &ResourceLimits,
     cancel: Option<&CancellationToken>,
 ) -> Result<HttpResponse, LumenError> {
+    finish_http_response_body_with_keepalive(reader, final_url, head, method, limits, cancel)
+        .map(|(resp, _)| resp)
+}
+
+fn finish_http_response_body_with_keepalive<R: Read>(
+    reader: &mut R,
+    final_url: ParsedUrl,
+    head: ParsedHead,
+    method: HttpMethod,
+    limits: &ResourceLimits,
+    cancel: Option<&CancellationToken>,
+) -> Result<(HttpResponse, bool), LumenError> {
     let body_encoding = determine_body_framing(method, head.status, &head.headers, limits)?;
+    let framed = !matches!(body_encoding, BodyFraming::UntilEof);
     let mut body_reader = BufferedBodyReader {
         buf: head.leftover,
         pos: 0,
@@ -1375,28 +1496,36 @@ fn finish_http_response_body_with_method<R: Read>(
 
     let raw_body = match body_encoding {
         BodyFraming::Empty => {
-            return Ok(HttpResponse {
-                final_url,
-                status: head.status,
-                headers: head.headers,
-                body: Vec::new(),
-                referrer: None,
-            });
+            let reusable = framed && body_reader.pos == body_reader.buf.len();
+            return Ok((
+                HttpResponse {
+                    final_url,
+                    status: head.status,
+                    headers: head.headers,
+                    body: Vec::new(),
+                    referrer: None,
+                },
+                reusable,
+            ));
         }
         BodyFraming::Chunked => read_chunked_body(&mut body_reader, limits, head.headers.len())?,
         BodyFraming::ContentLength(len) => body_reader.read_exact_bounded(len)?,
         BodyFraming::UntilEof => body_reader.read_to_end_bounded(limits.max_http_body_bytes)?,
     };
 
+    let reusable = framed && body_reader.pos == body_reader.buf.len();
     let decoded_body = apply_content_encoding(&head.headers, raw_body, limits.max_http_body_bytes)?;
 
-    Ok(HttpResponse {
-        final_url,
-        status: head.status,
-        headers: head.headers,
-        body: decoded_body,
-        referrer: None,
-    })
+    Ok((
+        HttpResponse {
+            final_url,
+            status: head.status,
+            headers: head.headers,
+            body: decoded_body,
+            referrer: None,
+        },
+        reusable,
+    ))
 }
 
 enum BodyFraming {
@@ -1680,7 +1809,7 @@ impl<R: Read> BufferedBodyReader<'_, R> {
         let mut scratch = [0u8; 8192];
         loop {
             check_cancelled(self.cancel)?;
-            let n = read_stream_chunk(self.reader, &mut scratch, self.cancel)?;
+            let n = read_stream_chunk_eof_ok(self.reader, &mut scratch, self.cancel)?;
             if n == 0 {
                 break;
             }
@@ -1761,6 +1890,76 @@ impl<R: Read> BufferedBodyReader<'_, R> {
             ));
         }
         Ok(())
+    }
+}
+
+enum QuietReadErr {
+    Stale,
+    Fatal(LumenError),
+}
+
+/// Reads the first chunk on a reused keep-alive socket without recording a medium-tier error
+/// when the peer closed the idle connection (including TLS without `close_notify`).
+fn read_stream_chunk_quiet<R: Read>(
+    reader: &mut R,
+    buf: &mut [u8],
+    cancel: Option<&CancellationToken>,
+) -> Result<usize, QuietReadErr> {
+    loop {
+        check_cancelled(cancel).map_err(QuietReadErr::Fatal)?;
+        match reader.read(buf) {
+            Ok(n) => {
+                check_cancelled(cancel).map_err(QuietReadErr::Fatal)?;
+                return Ok(n);
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) => {
+                check_cancelled(cancel).map_err(QuietReadErr::Fatal)?;
+                if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                    return Err(QuietReadErr::Fatal(net_error(
+                        ErrorTier::Medium,
+                        "NET_TIMEOUT",
+                        "HTTP response read timed out",
+                    )));
+                }
+                return Err(QuietReadErr::Stale);
+            }
+        }
+    }
+}
+
+/// Like [`read_stream_chunk`], but treats `ErrorKind::UnexpectedEof` (common when a peer closes
+/// a close-delimited TLS response without `close_notify`) as EOF (`Ok(0)`).
+fn read_stream_chunk_eof_ok<R: Read>(
+    reader: &mut R,
+    buf: &mut [u8],
+    cancel: Option<&CancellationToken>,
+) -> Result<usize, LumenError> {
+    loop {
+        check_cancelled(cancel)?;
+        match reader.read(buf) {
+            Ok(n) => {
+                check_cancelled(cancel)?;
+                return Ok(n);
+            }
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == ErrorKind::UnexpectedEof => return Ok(0),
+            Err(err) => {
+                check_cancelled(cancel)?;
+                if matches!(err.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) {
+                    return Err(net_error(
+                        ErrorTier::Medium,
+                        "NET_TIMEOUT",
+                        "HTTP response read timed out",
+                    ));
+                }
+                return Err(net_error(
+                    ErrorTier::Medium,
+                    "HTTP_READ_FAILED",
+                    format!("HTTP response stream read failed: {err}"),
+                ));
+            }
+        }
     }
 }
 

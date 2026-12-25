@@ -139,6 +139,7 @@ pub fn render_url_to_png(url: &str, options: &RenderOptions) -> Result<RenderOut
         Some(cookie_jar),
         Some(http_cache),
         options,
+        false,
         true,
         &mut rasterizer,
     )?;
@@ -815,10 +816,19 @@ pub(crate) fn build_fetch_resolver(
         // A script element's request is no-cors: no preflight, no CORS check of the response.
         let is_script = matches!(req.kind, ScriptFetchKind::Script | ScriptFetchKind::Style);
         let trimmed = req.url.trim();
-        let base_parsed = if has_http_scheme(&base_url_str) {
+        let initial_base = if has_http_scheme(&base_url_str) {
             Some(ParsedUrl::parse(&base_url_str, &limits)?)
         } else {
             None
+        };
+        let base_parsed = match (initial_base.as_ref(), req.document_url.as_deref()) {
+            (Some(initial), Some(doc_url)) if has_http_scheme(doc_url) => {
+                ParsedUrl::parse(doc_url, &limits)
+                    .ok()
+                    .filter(|parsed| parsed.origin_string() == initial.origin_string())
+                    .or(initial_base)
+            }
+            _ => initial_base,
         };
         let target = if has_http_scheme(trimmed) {
             ParsedUrl::parse(trimmed, &limits)?
@@ -1046,22 +1056,40 @@ fn traced_origin(url: &str) -> &str {
 
 fn collect_style_resources(
     doc: &Document,
+    base_url: Option<&ParsedUrl>,
     external_stylesheets: &HashMap<String, String>,
     options: &RenderOptions,
     warnings: &mut Vec<LumenError>,
-) -> (Vec<String>, Vec<String>) {
+) -> (Vec<Requested>, Vec<Requested>, HashMap<String, ParsedUrl>) {
     let media = MediaContext::new(options.width, options.height);
     let mut sheets = Vec::new();
     let mut srcs = Vec::new();
     let mut seen = HashSet::new();
+    let mut style_referrers: HashMap<String, ParsedUrl> = HashMap::new();
+    let max_refs = options.limits.max_subresources_per_document;
     for source in doc.stylesheet_sources_matching(|q| lumen_css::media_query_matches(q, &media)) {
-        let css_opt = match source {
-            StylesheetSource::Inline(css) => Some(css),
-            StylesheetSource::ExternalHref(href) => external_stylesheets.get(&href).cloned(),
+        let (css_opt, sheet_url) = match source {
+            StylesheetSource::Inline(css) => (Some(css), None),
+            StylesheetSource::ExternalHref(href) => (
+                external_stylesheets.get(&href).cloned(),
+                base_url.and_then(|base| base.resolve(&href, &options.limits).ok()),
+            ),
         };
         let Some(css) = css_opt else {
             continue;
         };
+        if let Some(ref url) = sheet_url {
+            for reference in crate::css_urls::extract_css_urls(&css, max_refs) {
+                if style_referrers.len() >= max_refs && !style_referrers.contains_key(&reference) {
+                    break;
+                }
+                style_referrers.insert(reference, url.clone());
+            }
+        } else {
+            for reference in crate::css_urls::extract_css_urls(&css, max_refs) {
+                style_referrers.remove(&reference);
+            }
+        }
         match parse_stylesheet_with_media(&css, &media, &options.limits) {
             Ok(sheet) => {
                 for face in &sheet.font_faces {
@@ -1071,7 +1099,7 @@ fn collect_style_resources(
                         && crate::web_fonts::unsupported_webfont_ext(&s).is_none()
                         && seen.insert(s.clone())
                     {
-                        srcs.push(s);
+                        srcs.push(Requested::from_sheet(s, sheet_url.clone()));
                     }
                 }
                 sheets.push(sheet);
@@ -1079,11 +1107,18 @@ fn collect_style_resources(
             Err(err) => warnings.push(err),
         }
     }
-    let style_images = matched_style_images(doc, &sheets, &options.limits).unwrap_or_else(|err| {
-        warnings.push(err);
-        Vec::new()
-    });
-    (srcs, style_images)
+    let style_images = matched_style_images(doc, &sheets, &options.limits)
+        .unwrap_or_else(|err| {
+            warnings.push(err);
+            Vec::new()
+        })
+        .into_iter()
+        .map(|src| {
+            let referrer_url = style_referrers.get(&src).cloned();
+            Requested::from_sheet(src, referrer_url)
+        })
+        .collect();
+    (srcs, style_images, style_referrers)
 }
 
 fn matched_style_images(
@@ -1168,6 +1203,7 @@ fn mark_redirected_sheet(body: Vec<u8>) -> Vec<u8> {
 #[allow(clippy::too_many_arguments)]
 fn fetch_limited_network_bytes(
     base_url: &ParsedUrl,
+    referrer_source: &ParsedUrl,
     referrer_policy: ReferrerPolicy,
     raw_ref: &str,
     subsystem: Subsystem,
@@ -1224,7 +1260,7 @@ fn fetch_limited_network_bytes(
         &req_headers,
         None,
         Some(&Referrer {
-            source: base_url.clone(),
+            source: referrer_source.clone(),
             policy: referrer_policy,
         }),
         Some(cancel),
@@ -1635,9 +1671,33 @@ struct SubresourceLoader<'a> {
     warnings: Vec<LumenError>,
 }
 
-/// A resource to download: its address, and the referrer policy of the element that asks for
-/// it, if it has its own.
-type Requested = (String, Option<ReferrerPolicy>);
+/// A resource to download: its address, the referrer policy of the element that asks for it
+/// (if it has its own), and an explicit referrer URL (for example a stylesheet that referenced
+/// a font or image).
+#[derive(Clone)]
+struct Requested {
+    url: String,
+    referrer_policy: Option<ReferrerPolicy>,
+    referrer_url: Option<ParsedUrl>,
+}
+
+impl Requested {
+    fn from_page(url: String, referrer_policy: Option<ReferrerPolicy>) -> Self {
+        Self {
+            url,
+            referrer_policy,
+            referrer_url: None,
+        }
+    }
+
+    fn from_sheet(url: String, referrer_url: Option<ParsedUrl>) -> Self {
+        Self {
+            url,
+            referrer_policy: None,
+            referrer_url,
+        }
+    }
+}
 
 /// The policy of the `referrerpolicy` attribute of `element`.
 pub(crate) fn element_policy(doc: &Document, element: NodeId) -> Option<ReferrerPolicy> {
@@ -1693,15 +1753,21 @@ impl SubresourceLoader<'_> {
                     may_continue = false;
                     break;
                 }
-                jobs.extend(waiting.next().map(|(src, policy)| {
-                    let policy = policy.unwrap_or(self.referrer_policy);
-                    (src, policy, allocate_request_id(self.next_request_id))
+                jobs.extend(waiting.next().map(|req| {
+                    let policy = req.referrer_policy.unwrap_or(self.referrer_policy);
+                    (
+                        req.url,
+                        policy,
+                        req.referrer_url,
+                        allocate_request_id(self.next_request_id),
+                    )
                 }));
             }
             let (base_url, options) = (self.base_url, self.options);
             let (cancel, cookie_jar) = (self.cancel, self.cookie_jar);
-            let results =
-                crate::parallel::run_in_parallel(&jobs, |(src, referrer_policy, request_id)| {
+            let results = crate::parallel::run_in_parallel(
+                &jobs,
+                |(src, referrer_policy, referrer_url, request_id)| {
                     let mut warnings = Vec::new();
                     let fetched = if cancel.is_cancelled() {
                         Err(record(
@@ -1711,8 +1777,10 @@ impl SubresourceLoader<'_> {
                             "subresource loading cancelled",
                         ))
                     } else {
+                        let referrer_source = referrer_url.as_ref().unwrap_or(base_url);
                         fetch_limited_network_bytes(
                             base_url,
+                            referrer_source,
                             *referrer_policy,
                             src,
                             kind.subsystem,
@@ -1731,8 +1799,9 @@ impl SubresourceLoader<'_> {
                         })
                     });
                     (decoded, warnings)
-                });
-            for ((src, _, _), (result, warnings)) in jobs.into_iter().zip(results) {
+                },
+            );
+            for ((src, _, _, _), (result, warnings)) in jobs.into_iter().zip(results) {
                 self.warnings.extend(warnings);
                 if let Some(resource) = result? {
                     loaded.push((src, resource));
@@ -1750,7 +1819,7 @@ impl SubresourceLoader<'_> {
 fn unique(srcs: impl IntoIterator<Item = Requested>) -> Vec<Requested> {
     let mut seen = HashSet::new();
     srcs.into_iter()
-        .filter(|(src, _)| seen.insert(src.clone()))
+        .filter(|req| seen.insert(req.url.clone()))
         .collect()
 }
 
@@ -1813,7 +1882,7 @@ fn load_page_resources(
             .stylesheet_sources
             .iter()
             .filter_map(|source| match source {
-                StylesheetSource::ExternalHref(href) => Some((
+                StylesheetSource::ExternalHref(href) => Some(Requested::from_page(
                     href.clone(),
                     link_policies.get(href.as_str()).copied().flatten(),
                 )),
@@ -1843,14 +1912,17 @@ fn load_page_resources(
             .collect_script_elements()
             .into_iter()
             .filter_map(|(script, source)| match source {
-                ScriptSource::External(src) => Some((src, element_policy(doc, script))),
+                ScriptSource::External(src) => {
+                    Some(Requested::from_page(src, element_policy(doc, script)))
+                }
                 ScriptSource::Inline(_) => None,
             }),
     );
     let (embedded, remote): (Vec<Requested>, Vec<Requested>) = scripts
         .into_iter()
-        .partition(|(src, _)| crate::data_url::is_data_url(src));
-    for (src, _) in embedded {
+        .partition(|req| crate::data_url::is_data_url(&req.url));
+    for req in embedded {
+        let src = req.url;
         if let Err(violation) = check_limit(
             LimitKind::ExternalScripts,
             loaded.external_scripts.len() + 1,
@@ -1892,18 +1964,19 @@ fn load_page_resources(
         return Ok(());
     }
 
-    let (fonts, style_images) = collect_style_resources(
+    let (fonts, style_images, style_referrers) = collect_style_resources(
         &parsed.document,
+        Some(base_url),
         &loaded.external_stylesheets,
         options,
         &mut loader.warnings,
     );
+    loaded.image_state.style_referrers = style_referrers;
     let kind = SubresourceKind {
         subsystem: Subsystem::Font,
         bytes: (LimitKind::FontBytes, limits.max_font_bytes),
         count: Some((LimitKind::WebFonts, limits.max_web_fonts)),
     };
-    let fonts = fonts.into_iter().map(|src| (src, None)).collect();
     let (fonts, may_continue) = loader.load(fonts, kind, 0, |_, bytes| Ok(bytes))?;
     loaded.web_fonts.extend(fonts);
     if !may_continue {
@@ -1916,12 +1989,12 @@ fn load_page_resources(
         .into_iter()
         .filter_map(|img| {
             let source = lumen_css::image_source(doc, img, &media)?;
-            Some((source.url, element_policy(doc, img)))
+            Some(Requested::from_page(source.url, element_policy(doc, img)))
         });
-    let images = unique(shown.chain(style_images.into_iter().map(|src| (src, None))));
+    let images = unique(shown.chain(style_images));
     loaded
         .image_state
-        .remember(images.iter().map(|(src, _)| src.as_str()), limits);
+        .remember(images.iter().map(|req| req.url.as_str()), limits);
     if loaded.image_mode == ImageMode::KeepEncoded {
         let (images, _) = loader.load(images, image_kind(limits), 0, |_, bytes| Ok(bytes))?;
         loaded.encoded_images.extend(images);
@@ -2092,14 +2165,16 @@ fn load_local_subresources(
         }
     }
 
-    let (font_srcs, style_images) = collect_style_resources(
+    let (font_srcs, style_images, _) = collect_style_resources(
         &parsed.document,
+        None,
         &loaded.external_stylesheets,
         options,
         &mut loaded.warnings,
     );
     let mut font_count = 0usize;
-    for src in font_srcs {
+    for req in font_srcs {
+        let src = req.url;
         if let Err(violation) = check_limit(
             LimitKind::WebFonts,
             font_count.saturating_add(1),
@@ -2142,7 +2217,7 @@ fn load_local_subresources(
         &MediaContext::new(options.width, options.height),
     )
     .into_iter()
-    .chain(style_images);
+    .chain(style_images.into_iter().map(|req| req.url));
     load_images(
         sources,
         &mut loaded,
@@ -2180,8 +2255,9 @@ pub(super) fn render_inline(
             .any(|s| s.eq_ignore_ascii_case(b"data:"))
     {
         let parsed = parse_html(html, &options.limits)?;
-        let (_, style_images) = collect_style_resources(
+        let (_, style_images, _) = collect_style_resources(
             &parsed.document,
+            None,
             &loaded.external_stylesheets,
             options,
             &mut loaded.warnings,
@@ -2191,7 +2267,7 @@ pub(super) fn render_inline(
             &MediaContext::new(options.width, options.height),
         )
         .into_iter()
-        .chain(style_images)
+        .chain(style_images.into_iter().map(|req| req.url))
         .filter(|src| crate::data_url::is_data_url(src));
         load_images(
             sources,
@@ -2229,6 +2305,7 @@ pub(super) fn render_inline(
         None,
         None,
         options,
+        false,
         true,
         &mut lumen_raster_cpu::CpuRasterizer::new(),
     )?;

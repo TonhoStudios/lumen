@@ -1845,8 +1845,14 @@ pub(crate) fn rasterize_svg_document(
         .filter_map(|text| lumen_css::parse_stylesheet(text, limits).ok())
         .collect();
     let styles = lumen_css::compute_styles(doc, &sheets, limits).unwrap_or_default();
+    static SVG_IMAGE_FONTS: std::sync::OnceLock<lumen_font::FontRegistry> =
+        std::sync::OnceLock::new();
+    let fonts = (!doc.elements_by_tag_name("text").is_empty()).then(|| {
+        SVG_IMAGE_FONTS
+            .get_or_init(|| lumen_font::FontRegistry::new(lumen_font::Font::builtin_test_font()))
+    });
     let (rgba_pixels, exceeded) =
-        crate::svg::rasterize(doc, &styles, svg_id, (width, height), None, limits);
+        crate::svg::rasterize(doc, &styles, svg_id, (width, height), fonts, limits);
     if let Some(violation) = exceeded {
         crate::svg::record_exceeded(&violation);
     }

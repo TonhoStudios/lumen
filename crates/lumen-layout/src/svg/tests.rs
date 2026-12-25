@@ -346,3 +346,60 @@ fn fills_follow_the_color_scheme() {
     assert_eq!(drawing.at(2, 2), RED);
     assert_eq!(drawing.at(12, 2), BLUE);
 }
+
+#[test]
+fn text_supports_per_character_positions_and_rotation() {
+    let drawing = draw("<text x='1 13' y='9 18' font-size=8 fill=red>II</text>");
+    let has_in = |xs: std::ops::Range<usize>, ys: std::ops::Range<usize>| {
+        ys.clone()
+            .any(|y| xs.clone().any(|x| drawing.at(x, y)[3] > 64))
+    };
+    // First 'I' is placed near (1, 9); second 'I' jumps to (13, 18).
+    assert!(has_in(0..8, 1..10));
+    assert!(has_in(12..20, 10..20));
+    assert!(!has_in(12..20, 0..8));
+}
+
+#[test]
+fn text_path_follows_referenced_and_inline_paths() {
+    // Vertical path going down at x=10: text laid along it spreads vertically across rows.
+    let drawing = draw(
+        "<defs><path id=p d='M 10 0 L 10 20' /></defs>\
+         <text font-size=8 fill=red><textPath href='#p' startOffset='10%'>HHH</textPath></text>",
+    );
+    let top = (1..10).any(|y| (4..18).any(|x| drawing.at(x, y)[3] > 64));
+    let bottom = (10..20).any(|y| (4..18).any(|x| drawing.at(x, y)[3] > 64));
+    assert!(
+        top && bottom,
+        "textPath along vertical path should draw top and bottom"
+    );
+
+    // Inline `path` attribute (SVG 2) with `startOffset="50%"` and `text-anchor="middle"`.
+    let inline = draw(
+        "<text font-size=8 fill=blue text-anchor=middle>\
+         <textPath path='M 0 14 L 20 14' startOffset='50%'>I</textPath></text>",
+    );
+    assert!(
+        (6..14).any(|x| (4..16).any(|y| inline.at(x, y)[3] > 64)),
+        "inline textPath should draw centered along the path"
+    );
+}
+
+#[test]
+fn svg_image_document_renders_text() {
+    let limits = ResourceLimits::strict_for_tests();
+    let parsed = lumen_html::parse_html(
+        "<svg width=20 height=20><text x=2 y=15 font-size=12 fill=red>H</text></svg>",
+        &limits,
+    )
+    .unwrap();
+    let svg = parsed.document.elements_by_tag_name("svg")[0];
+    let img = crate::try_rasterize_svg_document(&parsed.document, svg, &limits).unwrap();
+    let pixels = img.rgba_pixels().unwrap();
+    let has_red = pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|px| px[0] > 200 && px[1] < 50 && px[3] > 127);
+    assert!(has_red, "SVG rasterized as an image must render <text>");
+}

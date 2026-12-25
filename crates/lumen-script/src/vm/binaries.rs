@@ -129,22 +129,12 @@ impl BinaryClasses {
     }
 }
 
-fn range_error(message: String) -> EvalAbort {
-    EvalAbort::Lumen(record(
-        ErrorTier::Medium,
-        Subsystem::Script,
-        "SCRIPT_RANGE_ERROR",
-        message,
-    ))
+fn range_error(ctx: &ScriptContext, message: String) -> EvalAbort {
+    ctx.guarded_error("SCRIPT_RANGE_ERROR", "SCRIPT_RANGE_IN_TRY", message)
 }
 
-fn type_error(message: String) -> EvalAbort {
-    EvalAbort::Lumen(record(
-        ErrorTier::Medium,
-        Subsystem::Script,
-        "SCRIPT_TYPE_ERROR",
-        message,
-    ))
+fn type_error(ctx: &ScriptContext, message: String) -> EvalAbort {
+    ctx.guarded_error("SCRIPT_TYPE_ERROR", "SCRIPT_TYPE_IN_TRY", message)
 }
 
 /// A position or length argument: a whole number from 0 (`ToIndex`).
@@ -207,11 +197,14 @@ impl ScriptContext {
                 let size = element.map_or(1, ElementKind::size);
                 let available = buffer.byte_len();
                 let invalid = |what: &str| {
-                    range_error(format!(
-                        "invalid {what} for a {} over {available} bytes {}",
-                        kind.class_name(),
-                        self.describe_origin()
-                    ))
+                    range_error(
+                        self,
+                        format!(
+                            "invalid {what} for a {} over {available} bytes {}",
+                            kind.class_name(),
+                            self.describe_origin()
+                        ),
+                    )
                 };
                 let offset = to_index(args.get(1))
                     .filter(|offset| offset % size == 0 && *offset <= available)
@@ -229,10 +222,13 @@ impl ScriptContext {
                     &buffer, kind, offset, length,
                 )))
             }
-            (None, _) => Err(type_error(format!(
-                "First argument to DataView constructor must be an ArrayBuffer {}",
-                self.describe_origin()
-            ))),
+            (None, _) => Err(type_error(
+                self,
+                format!(
+                    "First argument to DataView constructor must be an ArrayBuffer {}",
+                    self.describe_origin()
+                ),
+            )),
             (Some(element), Some(ScriptValue::Binary(source))) => {
                 if source
                     .element_kind()
@@ -276,17 +272,23 @@ impl ScriptContext {
         let bytes = to_index(length)
             .and_then(|length| length.checked_mul(size))
             .ok_or_else(|| {
-                range_error(format!(
-                    "Invalid typed array length: {} {}",
-                    length.map_or_else(String::new, ScriptValue::to_js_string),
-                    self.describe_origin()
-                ))
+                range_error(
+                    self,
+                    format!(
+                        "Invalid typed array length: {} {}",
+                        length.map_or_else(String::new, ScriptValue::to_js_string),
+                        self.describe_origin()
+                    ),
+                )
             })?;
         if bytes > self.limits.max_script_heap_bytes {
-            return Err(range_error(format!(
-                "Array buffer allocation failed: {bytes} bytes {}",
-                self.describe_origin()
-            )));
+            return Err(range_error(
+                self,
+                format!(
+                    "Array buffer allocation failed: {bytes} bytes {}",
+                    self.describe_origin()
+                ),
+            ));
         }
         self.alloc_heap(bytes.saturating_add(64))?;
         Ok(bytes)
@@ -299,10 +301,13 @@ impl ScriptContext {
     }
 
     fn mixed_element_types(&self) -> EvalAbort {
-        type_error(format!(
-            "Cannot mix BigInt and other types, use explicit conversions {}",
-            self.describe_origin()
-        ))
+        type_error(
+            self,
+            format!(
+                "Cannot mix BigInt and other types, use explicit conversions {}",
+                self.describe_origin()
+            ),
+        )
     }
 
     fn typed_array(
@@ -586,10 +591,13 @@ impl ScriptContext {
             self.binary_class_method(class, name).is_some()
         });
         let Some(target) = allowed else {
-            return Err(type_error(format!(
-                "'{name}' called on an object that is not a matching buffer or typed array {}",
-                self.describe_origin()
-            )));
+            return Err(type_error(
+                self,
+                format!(
+                    "'{name}' called on an object that is not a matching buffer or typed array {}",
+                    self.describe_origin()
+                ),
+            ));
         };
         self.call_binary_method(doc, &target, name, args, fuel, depth, event)
     }
@@ -629,10 +637,10 @@ impl ScriptContext {
             let length = match args.first() {
                 None | Some(ScriptValue::Undefined) => target.byte_len(),
                 Some(length) => to_index(Some(length)).ok_or_else(|| {
-                    range_error(format!(
-                        "invalid ArrayBuffer length {}",
-                        self.describe_origin()
-                    ))
+                    range_error(
+                        self,
+                        format!("invalid ArrayBuffer length {}", self.describe_origin()),
+                    )
                 })?,
             };
             self.alloc_heap(length.saturating_sub(target.byte_len()))?;
@@ -673,10 +681,13 @@ impl ScriptContext {
             at.and_then(|at| target.read_at(at, kind, little_endian))
         };
         done.ok_or_else(|| {
-            range_error(format!(
-                "Offset is outside the bounds of the DataView {}",
-                self.describe_origin()
-            ))
+            range_error(
+                self,
+                format!(
+                    "Offset is outside the bounds of the DataView {}",
+                    self.describe_origin()
+                ),
+            )
         })
     }
 
@@ -817,10 +828,10 @@ impl ScriptContext {
                 target.write_bytes(start, &bytes);
                 Ok(())
             }
-            None => Err(range_error(format!(
-                "offset is out of bounds {}",
-                self.describe_origin()
-            ))),
+            None => Err(range_error(
+                self,
+                format!("offset is out of bounds {}", self.describe_origin()),
+            )),
         }
     }
 

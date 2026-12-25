@@ -422,6 +422,7 @@ fn render_settled(
     settle_ms: u64,
 ) -> Result<lumen_engine::RenderOutput, String> {
     let mut session = NavigatorSession::new(options);
+    session.enable_interactive_fetch();
     let mut warnings = session
         .load_url(input)
         .map_err(|err| format!("failed to render '{input}': {err}"))?

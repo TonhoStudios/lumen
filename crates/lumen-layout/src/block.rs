@@ -843,9 +843,19 @@ fn intrinsic_widths(
         h_pad_border,
         style.box_sizing,
     );
-    IntrinsicWidths {
-        min_content: min_border,
-        max_content: max_border.max(min_border),
+    match style.width {
+        Dimension::MaxContent => IntrinsicWidths {
+            min_content: max_border.max(min_border),
+            max_content: max_border.max(min_border),
+        },
+        Dimension::MinContent => IntrinsicWidths {
+            min_content: min_border,
+            max_content: min_border,
+        },
+        _ => IntrinsicWidths {
+            min_content: min_border,
+            max_content: max_border.max(min_border),
+        },
     }
 }
 
@@ -903,6 +913,26 @@ pub(crate) fn measure_box_for_inline_block(
         let cw = dimension_to_content(w_val, h_pad_border, style.box_sizing);
         clamp_border_size(
             cw + h_pad_border,
+            style.min_width,
+            style.max_width,
+            Some(avail_width),
+            h_pad_border,
+            style.box_sizing,
+        )
+    } else if matches!(
+        style.width,
+        Dimension::MinContent | Dimension::MaxContent | Dimension::FitContent
+    ) {
+        let intr = measure_node_intrinsic_widths(ctx, node_id, budget);
+        let avail_border = (avail_width - margins.1 - margins.3).max(h_pad_border);
+        let raw_w = match style.width {
+            Dimension::MinContent => intr.min_content,
+            Dimension::MaxContent => intr.max_content,
+            Dimension::FitContent => intr.max_content.min(avail_border).max(intr.min_content),
+            _ => unreachable!(),
+        };
+        clamp_border_size(
+            raw_w,
             style.min_width,
             style.max_width,
             Some(avail_width),

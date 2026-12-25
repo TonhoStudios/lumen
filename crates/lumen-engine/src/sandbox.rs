@@ -593,6 +593,7 @@ fn render_worker_display_list(
         Default::default(),
         "",
         script_layout,
+        false,
         limits,
     );
     warnings.extend(script_warnings);

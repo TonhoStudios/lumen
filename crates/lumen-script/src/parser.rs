@@ -191,7 +191,8 @@ impl<'a> Parser<'a> {
 
     fn syntax_err(&self, detail: impl AsRef<str>) -> LumenError {
         let offset = self.tokens.get(self.pos).map_or(0, |t| t.offset);
-        let message = format!("{} at byte {offset}", detail.as_ref());
+        let found = token_summary(self.peek());
+        let message = format!("{} (found {found}) at byte {offset}", detail.as_ref());
         if self.speculative > 0 {
             return LumenError::new(
                 ErrorTier::Medium,
@@ -1416,21 +1417,21 @@ impl<'a> Parser<'a> {
         if matches!(self.peek(), TokenKind::Yield) {
             self.advance();
             let delegate = !self.at_new_line() && self.take_star();
-            let value = if self.at_new_line()
-                || matches!(
-                    self.peek(),
-                    TokenKind::Semicolon
-                        | TokenKind::RBrace
-                        | TokenKind::RParen
-                        | TokenKind::RBracket
-                        | TokenKind::Comma
-                        | TokenKind::Colon
-                        | TokenKind::In
-                        | TokenKind::Of
-                        | TokenKind::TemplateMid(..)
-                        | TokenKind::TemplateEnd(..)
-                        | TokenKind::Eof
-                ) {
+            let value = if !delegate
+                && (self.at_new_line()
+                    || matches!(
+                        self.peek(),
+                        TokenKind::Semicolon
+                            | TokenKind::RBrace
+                            | TokenKind::RParen
+                            | TokenKind::RBracket
+                            | TokenKind::Comma
+                            | TokenKind::Colon
+                            | TokenKind::In
+                            | TokenKind::TemplateMid(..)
+                            | TokenKind::TemplateEnd(..)
+                            | TokenKind::Eof
+                    )) {
                 Expr::Undefined
             } else {
                 self.parse_assignment()?
@@ -2291,10 +2292,50 @@ fn expr_to_assign_target(expr: Expr) -> Option<AssignTarget> {
         Expr::Ident(name) => Some(AssignTarget::Ident(name)),
         Expr::Member { object, property } => Some(AssignTarget::Member { object, property }),
         Expr::Index { object, index } => Some(AssignTarget::Index { object, index }),
+        Expr::SuperMember { property } => Some(AssignTarget::Member {
+            object: Box::new(Expr::This),
+            property,
+        }),
+        Expr::SuperIndex(index) => Some(AssignTarget::Index {
+            object: Box::new(Expr::This),
+            index,
+        }),
         Expr::Array(_) | Expr::Object(_) => {
             expr_to_assign_pattern(expr).map(|pattern| AssignTarget::Pattern(Box::new(pattern)))
         }
         _ => None,
+    }
+}
+
+/// Short, sanitized label of a token for syntax error diagnostics (never includes raw string
+/// literals or user data).
+fn token_summary(kind: &TokenKind) -> &'static str {
+    match kind {
+        TokenKind::Ident(_) => "identifier",
+        TokenKind::Number(_) => "number",
+        TokenKind::BigInt(_) => "bigint",
+        TokenKind::Str(_) => "string",
+        TokenKind::Regex { .. } => "regexp",
+        TokenKind::TemplateMid(..) | TokenKind::TemplateEnd(..) => "template",
+        TokenKind::PrivateName(_) => "private name",
+        TokenKind::Eof => "end of input",
+        TokenKind::Semicolon => "';'",
+        TokenKind::Colon => "':'",
+        TokenKind::Comma => "','",
+        TokenKind::Dot => "'.'",
+        TokenKind::LParen => "'('",
+        TokenKind::RParen => "')'",
+        TokenKind::LBrace => "'{'",
+        TokenKind::RBrace => "'}'",
+        TokenKind::LBracket => "'['",
+        TokenKind::RBracket => "']'",
+        TokenKind::Assign => "'='",
+        TokenKind::Question => "'?'",
+        TokenKind::Of => "'of'",
+        TokenKind::In => "'in'",
+        TokenKind::Yield => "'yield'",
+        TokenKind::Super => "'super'",
+        _ => "token",
     }
 }
 

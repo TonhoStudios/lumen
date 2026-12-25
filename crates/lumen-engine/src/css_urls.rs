@@ -48,6 +48,48 @@ pub(crate) fn rebase_css_urls(css: &str, sheet_url: &ParsedUrl, limits: &Resourc
     out
 }
 
+/// Extracts non-empty, non-fragment, non-`data:` `url(...)` references from `css`, bounded by
+/// `max_urls`.
+pub(crate) fn extract_css_urls(css: &str, max_urls: usize) -> Vec<String> {
+    let bytes = css.as_bytes();
+    let mut urls = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() && urls.len() < max_urls {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i = css[i + 2..]
+                    .find("*/")
+                    .map_or(bytes.len(), |end| i + end + 4);
+            }
+            quote @ (b'"' | b'\'') => i = skip_string(bytes, i, quote),
+            b'u' | b'U' if starts_url_function(bytes, i) => {
+                let open = i + 4;
+                let start = open + css[open..].len() - css[open..].trim_start().len();
+                let (from, to, next) = match bytes.get(start) {
+                    Some(&quote @ (b'"' | b'\'')) => {
+                        let next = skip_string(bytes, start, quote);
+                        (start + 1, next.saturating_sub(1).max(start + 1), next)
+                    }
+                    _ => {
+                        let end = css[start..].find(')').map_or(bytes.len(), |n| start + n);
+                        (start, start + css[start..end].trim_end().len(), end)
+                    }
+                };
+                let reference = css[from..to].trim();
+                if !reference.is_empty()
+                    && !reference.starts_with('#')
+                    && !crate::data_url::is_data_url(reference)
+                {
+                    urls.push(reference.to_owned());
+                }
+                i = next.max(open);
+            }
+            _ => i += 1,
+        }
+    }
+    urls
+}
+
 fn starts_url_function(bytes: &[u8], i: usize) -> bool {
     let is_name_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
     bytes

@@ -735,6 +735,9 @@ fn maximum(value: Dimension) -> String {
 fn dimension(value: Dimension) -> String {
     match value {
         Dimension::Auto => "auto".to_owned(),
+        Dimension::MinContent => "min-content".to_owned(),
+        Dimension::MaxContent => "max-content".to_owned(),
+        Dimension::FitContent => "fit-content".to_owned(),
         Dimension::Px(px) => format!("{px}px"),
         Dimension::Percent(pct) => format!("{pct}%"),
         Dimension::Calc { px, percent } => {

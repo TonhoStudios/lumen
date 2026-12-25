@@ -11,8 +11,9 @@ use lumen_error::{record, report_error, ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, BudgetCounter, LimitKind};
 
 use super::{
-    decode_fetch_data_url, resolve_relative_http_url, truncate_chars, EvalAbort, ScheduledTimer,
-    ScriptContext, ScriptFetchKind, ScriptFetchRequest, ScriptFetchResponse, ScriptValue,
+    decode_fetch_data_url, resolve_relative_http_url, truncate_chars, EvalAbort, FetchResolver,
+    ScheduledTimer, ScriptContext, ScriptFetchKind, ScriptFetchRequest, ScriptFetchResponse,
+    ScriptValue,
 };
 
 const METHOD_KEY: &str = "__lumen_xhr_method";
@@ -351,12 +352,76 @@ impl ScriptContext {
         if let Some(body) = &body {
             self.alloc_heap(body.len())?;
         }
-        let (status, response_url, response) = match self.xhr_request(&method, &url, headers, body)
-        {
+        let is_async = !matches!(
+            self.xhr_field(xhr, ASYNC_KEY),
+            Some(ScriptValue::Bool(false))
+        );
+        if is_async {
+            if let Some(authorize) = self.interactive_fetch {
+                let trimmed = url.trim();
+                let lower = trimmed.to_ascii_lowercase();
+                if !lower.starts_with("data:") && !self.fetch_resources.contains_key(trimmed) {
+                    self.set_xhr_field(xhr, ACTIVE_KEY, ScriptValue::Bool(true))?;
+                    self.xhr_fire(doc, xhr, "loadstart", fuel, depth)?;
+                    if !matches!(
+                        self.xhr_field(xhr, ACTIVE_KEY),
+                        Some(ScriptValue::Bool(true))
+                    ) {
+                        return Ok(());
+                    }
+                    let started = authorize().and_then(|()| {
+                        let (target, resolver, request) =
+                            self.xhr_prepare_network(&method, &url, headers, body)?;
+                        crate::background_fetch::PendingXhr::start(
+                            xhr.clone(),
+                            method.to_string(),
+                            url.clone(),
+                            target,
+                            resolver,
+                            self.origin.clone(),
+                            request,
+                            self.pending_fetches.len() + self.pending_xhrs.len(),
+                            self.limits.max_subresources_per_document,
+                        )
+                    });
+                    match started {
+                        Ok(pending) => {
+                            self.pending_xhrs.push(pending);
+                            return Ok(());
+                        }
+                        Err(err) => {
+                            self.xhr_finish_response(xhr, &method, &url, Err(err))?;
+                            self.xhr_enqueue_deliver(xhr)?;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        let outcome = self.xhr_request(&method, &url, headers, body);
+        self.xhr_finish_response(xhr, &method, &url, outcome)?;
+        self.set_xhr_field(xhr, ACTIVE_KEY, ScriptValue::Bool(true))?;
+
+        if !is_async {
+            return self.xhr_deliver(doc, xhr.clone(), fuel, depth);
+        }
+        self.xhr_fire(doc, xhr, "loadstart", fuel, depth)?;
+        self.xhr_enqueue_deliver(xhr)?;
+        Ok(())
+    }
+
+    fn xhr_finish_response(
+        &mut self,
+        xhr: &ScriptValue,
+        method: &str,
+        url: &str,
+        outcome: Result<(String, ScriptFetchResponse), LumenError>,
+    ) -> Result<(), LumenError> {
+        let (status, response_url, response) = match outcome {
             Ok((response_url, response)) => (response.status, response_url, Some(response)),
             Err(err) => {
                 if err.code == LimitKind::HttpBodyBytes.as_str() {
-                    return Err(EvalAbort::Lumen(err));
+                    return Err(err);
                 }
                 report_error(&LumenError::new(
                     ErrorTier::Medium,
@@ -364,8 +429,8 @@ impl ScriptContext {
                     "SCRIPT_XHR_FAILED",
                     format!(
                         "the page's XMLHttpRequest {} to {} failed ({}): {}",
-                        truncate_chars(&method, 16),
-                        truncate_chars(url_without_query(&url), 200),
+                        truncate_chars(method, 16),
+                        truncate_chars(url_without_query(url), 200),
                         err.code,
                         truncate_chars(&err.message, 300)
                     ),
@@ -414,28 +479,22 @@ impl ScriptContext {
             PENDING_URL_KEY,
             ScriptValue::String(response_url.into()),
         )?;
-        self.set_xhr_field(xhr, ACTIVE_KEY, ScriptValue::Bool(true))?;
+        Ok(())
+    }
 
-        let is_async = !matches!(
-            self.xhr_field(xhr, ASYNC_KEY),
-            Some(ScriptValue::Bool(false))
-        );
-        if !is_async {
-            return self.xhr_deliver(doc, xhr.clone(), fuel, depth);
-        }
-        self.xhr_fire(doc, xhr, "loadstart", fuel, depth)?;
+    fn xhr_enqueue_deliver(&mut self, xhr: &ScriptValue) -> Result<(), LumenError> {
         check_limit(
             LimitKind::PendingTimers,
             self.timers.len().saturating_add(1),
             self.limits.max_pending_timers,
         )
         .map_err(|violation| {
-            EvalAbort::Lumen(record(
+            record(
                 ErrorTier::Medium,
                 Subsystem::Script,
                 violation.kind.as_str(),
                 format!("XMLHttpRequest.send: {violation}"),
-            ))
+            )
         })?;
         let id = self.next_timer_id;
         self.next_timer_id = self.next_timer_id.saturating_add(1);
@@ -451,41 +510,54 @@ impl ScriptContext {
         Ok(())
     }
 
-    /// Resolves the URL and gets the response. Returns the absolute URL and the response.
-    fn xhr_request(
-        &mut self,
+    /// Polls background async `XMLHttpRequest` workers and schedules delivery for finished ones.
+    pub(super) fn poll_pending_xhrs(&mut self) -> Result<(), LumenError> {
+        let mut i = 0;
+        while i < self.pending_xhrs.len() {
+            if !matches!(
+                self.xhr_field(&self.pending_xhrs[i].xhr, ACTIVE_KEY),
+                Some(ScriptValue::Bool(true))
+            ) {
+                self.pending_xhrs.remove(i);
+                continue;
+            }
+            if self.pending_xhrs[i].result.get().is_none() {
+                i += 1;
+                continue;
+            }
+            let pending = self.pending_xhrs.remove(i);
+            let result = pending.result.get().expect("completed xhr request").clone();
+            let outcome = result.and_then(|response| {
+                check_limit(
+                    LimitKind::HttpBodyBytes,
+                    response.body.len(),
+                    self.limits.max_http_body_bytes,
+                )
+                .map_err(|violation| {
+                    record(
+                        ErrorTier::Medium,
+                        Subsystem::Script,
+                        violation.kind.as_str(),
+                        violation.to_string(),
+                    )
+                })?;
+                Ok((pending.target, response))
+            });
+            self.xhr_finish_response(&pending.xhr, &pending.method, &pending.url, outcome)?;
+            self.xhr_enqueue_deliver(&pending.xhr)?;
+        }
+        Ok(())
+    }
+
+    fn xhr_prepare_network(
+        &self,
         method: &str,
         url: &str,
         headers: Vec<(String, String)>,
         body: Option<Vec<u8>>,
-    ) -> Result<(String, ScriptFetchResponse), LumenError> {
+    ) -> Result<(String, FetchResolver, ScriptFetchRequest), LumenError> {
         let trimmed = url.trim();
         let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("data:") {
-            let (status, body) = decode_fetch_data_url(trimmed, self.limits.max_http_body_bytes)
-                .map_err(|(code, message)| {
-                    LumenError::new(ErrorTier::Medium, Subsystem::Script, code, message)
-                })?;
-            let headers = vec![("content-type".to_string(), "text/plain".to_string())];
-            return Ok((
-                trimmed.to_string(),
-                ScriptFetchResponse {
-                    status,
-                    headers,
-                    body,
-                    binary_body: None,
-                },
-            ));
-        }
-        if let Some((status, body)) = self.fetch_resources.get(trimmed) {
-            let response = ScriptFetchResponse {
-                status: *status,
-                headers: Vec::new(),
-                body: body.clone(),
-                binary_body: None,
-            };
-            return Ok((trimmed.to_string(), response));
-        }
         check_limit(
             LimitKind::UrlBytes,
             trimmed.len(),
@@ -529,7 +601,47 @@ impl ScriptContext {
             body,
             kind: ScriptFetchKind::Fetch,
             referrer: Default::default(),
+            document_url: Some(self.location_href.clone()),
         };
+        Ok((target, resolver, request))
+    }
+
+    /// Resolves the URL and gets the response. Returns the absolute URL and the response.
+    fn xhr_request(
+        &mut self,
+        method: &str,
+        url: &str,
+        headers: Vec<(String, String)>,
+        body: Option<Vec<u8>>,
+    ) -> Result<(String, ScriptFetchResponse), LumenError> {
+        let trimmed = url.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("data:") {
+            let (status, body) = decode_fetch_data_url(trimmed, self.limits.max_http_body_bytes)
+                .map_err(|(code, message)| {
+                    LumenError::new(ErrorTier::Medium, Subsystem::Script, code, message)
+                })?;
+            let headers = vec![("content-type".to_string(), "text/plain".to_string())];
+            return Ok((
+                trimmed.to_string(),
+                ScriptFetchResponse {
+                    status,
+                    headers,
+                    body,
+                    binary_body: None,
+                },
+            ));
+        }
+        if let Some((status, body)) = self.fetch_resources.get(trimmed) {
+            let response = ScriptFetchResponse {
+                status: *status,
+                headers: Vec::new(),
+                body: body.clone(),
+                binary_body: None,
+            };
+            return Ok((trimmed.to_string(), response));
+        }
+        let (target, resolver, request) = self.xhr_prepare_network(method, url, headers, body)?;
         let response = resolver(&self.origin, &request)?;
         check_limit(
             LimitKind::HttpBodyBytes,

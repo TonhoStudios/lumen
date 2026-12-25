@@ -112,9 +112,10 @@ pub(crate) fn decode_gif(
                     None
                 };
 
-                let palette = lct.or(gct).ok_or_else(|| {
-                    image_error("IMAGE_INVALID_GIF", "GIF frame missing color table")
-                })?;
+                // Per GIF89a, a frame without a local or global color table is valid (commonly
+                // used for 1x1 transparent spacer GIFs); fall back to a 2-entry monochrome table.
+                const DEFAULT_PALETTE: &[u8] = &[0, 0, 0, 255, 255, 255];
+                let palette = lct.or(gct).unwrap_or(DEFAULT_PALETTE);
 
                 if pos >= bytes.len() {
                     return Err(image_error("IMAGE_INVALID_GIF", "missing GIF LZW min code"));
@@ -454,5 +455,22 @@ mod tests {
         assert_eq!(decoded.width, 2);
         assert_eq!(decoded.height, 1);
         assert_eq!(decoded.rgba_pixels, vec![255, 0, 0, 255, 0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn decodes_gif_frame_without_color_table() {
+        let _logs = ScopedThreadLogDir::new_temp("gif_no_ct");
+        let limits = ResourceLimits::strict_for_tests();
+        // 1x1 GIF89a with neither Global Color Table (packed=0x00) nor Local Color Table
+        // (packed=0x00) and transparent index 0.
+        let gif: &[u8] = &[
+            0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x21,
+            0xF9, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00,
+            0x01, 0x00, 0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3B,
+        ];
+        let decoded = decode_gif(gif, &limits).expect("GIF without color table must decode");
+        assert_eq!(decoded.width, 1);
+        assert_eq!(decoded.height, 1);
+        assert_eq!(decoded.rgba_pixels, vec![0, 0, 0, 0]);
     }
 }

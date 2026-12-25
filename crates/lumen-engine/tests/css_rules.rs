@@ -142,3 +142,154 @@ fn writing_to_a_rule_paints_the_page_again() {
         "rgba(0, 0, 0, 0)40px"
     );
 }
+
+#[test]
+fn media_text_and_constructed_stylesheets_update_rendering() {
+    let _logs = ScopedThreadLogDir::new_temp("css_media_and_constructed");
+    let mut session = NavigatorSession::new(RenderOptions::default());
+    session
+        .load_html_with_images(
+            "<!doctype html>\
+             <style id='s1' media='print'>.a { width: 50px; height: 20px; background: #0f0; }</style>\
+             <style id='s2'>@media print { .b { width: 60px; height: 20px; background: #00f; } }</style>\
+             <div class='a'></div><div class='b'></div><div class='c'></div>",
+            Default::default(),
+        )
+        .unwrap();
+
+    // Initially `media="print"` does not apply on screen.
+    assert_eq!(
+        session
+            .eval_script("getComputedStyle(document.querySelector('.a')).width")
+            .unwrap()
+            .to_js_string(),
+        "784px"
+    );
+    assert_eq!(
+        session
+            .eval_script("getComputedStyle(document.querySelector('.b')).width")
+            .unwrap()
+            .to_js_string(),
+        "784px"
+    );
+
+    // Changing `sheet.media.mediaText` activates the sheet.
+    session
+        .eval_script("document.getElementById('s1').sheet.media.mediaText = 'screen';")
+        .unwrap();
+    assert_eq!(
+        session
+            .eval_script("getComputedStyle(document.querySelector('.a')).width")
+            .unwrap()
+            .to_js_string(),
+        "50px"
+    );
+    assert_eq!(
+        session
+            .eval_script("document.getElementById('s1').sheet.media.mediaText")
+            .unwrap()
+            .to_js_string(),
+        "screen"
+    );
+
+    // Changing `@media` rule's `media.mediaText` activates the rule.
+    session
+        .eval_script("document.getElementById('s2').sheet.cssRules[0].media.mediaText = 'screen';")
+        .unwrap();
+    assert_eq!(
+        session
+            .eval_script("getComputedStyle(document.querySelector('.b')).width")
+            .unwrap()
+            .to_js_string(),
+        "60px"
+    );
+
+    // Constructed `new CSSStyleSheet()` rules, `style`, `selectorText`, `media.mediaText`, and
+    // `disabled` all live-update the document.
+    session
+        .eval_script(
+            "window.cs = new CSSStyleSheet();\
+             cs.replaceSync('.c { width: 70px; height: 20px; background: #f00; }');\
+             document.adoptedStyleSheets = [cs];",
+        )
+        .unwrap();
+    assert_eq!(
+        session
+            .eval_script("getComputedStyle(document.querySelector('.c')).width")
+            .unwrap()
+            .to_js_string(),
+        "70px"
+    );
+
+    // Mutate rule.style on the constructed stylesheet.
+    session
+        .eval_script("cs.cssRules[0].style.width = '90px';")
+        .unwrap();
+    assert_eq!(
+        session
+            .eval_script("getComputedStyle(document.querySelector('.c')).width")
+            .unwrap()
+            .to_js_string(),
+        "90px"
+    );
+
+    // Toggle `cs.media.mediaText` to `print` and back to `screen`.
+    session
+        .eval_script("cs.media.mediaText = 'print';")
+        .unwrap();
+    assert_eq!(
+        session
+            .eval_script("getComputedStyle(document.querySelector('.c')).width")
+            .unwrap()
+            .to_js_string(),
+        "784px"
+    );
+    session
+        .eval_script("cs.media.mediaText = 'screen';")
+        .unwrap();
+    assert_eq!(
+        session
+            .eval_script("getComputedStyle(document.querySelector('.c')).width")
+            .unwrap()
+            .to_js_string(),
+        "90px"
+    );
+
+    // Toggle `cs.disabled`.
+    session.eval_script("cs.disabled = true;").unwrap();
+    assert_eq!(
+        session
+            .eval_script("getComputedStyle(document.querySelector('.c')).width")
+            .unwrap()
+            .to_js_string(),
+        "784px"
+    );
+    session.eval_script("cs.disabled = false;").unwrap();
+    assert_eq!(
+        session
+            .eval_script("getComputedStyle(document.querySelector('.c')).width")
+            .unwrap()
+            .to_js_string(),
+        "90px"
+    );
+
+    // Adopting one `CSSStyleSheet` into multiple detached and connected shadow roots must not
+    // fail (web components on MDN and Microsoft do this in `connectedCallback`).
+    let shadow_ok = session
+        .eval_script(
+            "const shared = new CSSStyleSheet();\
+             shared.replaceSync('.part { width: 42px; }');\
+             const h1 = document.createElement('div');\
+             const s1 = h1.attachShadow({ mode: 'open' });\
+             s1.adoptedStyleSheets = [shared];\
+             const h2 = document.createElement('div');\
+             const s2 = h2.attachShadow({ mode: 'open' });\
+             s2.adoptedStyleSheets = [shared];\
+             document.body.appendChild(h1);\
+             document.body.appendChild(h2);\
+             shared.cssRules.length;",
+        )
+        .unwrap()
+        .to_js_string();
+    assert_eq!(shadow_ok, "1");
+}

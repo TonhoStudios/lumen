@@ -278,6 +278,7 @@ impl ScriptContext {
             body: None,
             kind: ScriptFetchKind::Script,
             referrer,
+            document_url: Some(self.location_href.clone()),
         };
         let response = self.load_for_element(&resolver, &request)?;
         if !(200..300).contains(&response.status) {

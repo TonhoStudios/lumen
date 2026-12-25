@@ -27,6 +27,15 @@ pub enum PageNavigation {
         /// What the server may see of this page, when the link itself says it.
         policy: Option<ReferrerPolicy>,
     },
+    /// A navigation requested by scripts via `location.href = ...`, `location.assign(...)`,
+    /// `location.replace(...)`, `location.reload()`, `location.pathname = ...`, or
+    /// `location.search = ...`.
+    Location {
+        href: String,
+        url: Option<String>,
+        /// Whether this replaces the current history entry (`location.replace` / `reload`).
+        replace: bool,
+    },
     /// A part of the page already shown. The context has updated `location`.
     Fragment(String),
     /// A form that was submitted.
@@ -95,6 +104,69 @@ impl ScriptContext {
     #[must_use = "the request is forgotten"]
     pub fn take_focus_request(&mut self) -> Option<NodeId> {
         self.page_requests.focus.take()
+    }
+
+    /// Records a navigation requested via `location.href = ...`, `location.assign(...)`,
+    /// `location.replace(...)`, `location.pathname = ...`, or `location.search = ...`.
+    pub(crate) fn request_location_navigation(
+        &mut self,
+        raw: &str,
+        replace: bool,
+    ) -> Result<(), LumenError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let resolved = resolve_url(
+            trimmed,
+            None,
+            &self.location_href,
+            self.limits.max_url_bytes,
+        )?;
+        let current = self.location_href.clone();
+        let is_same_page_hash = resolved.href.contains('#')
+            && without_fragment(&resolved.href) == without_fragment(&current);
+        if is_same_page_hash {
+            let fragment = resolved
+                .href
+                .split_once('#')
+                .map_or("", |(_, f)| f)
+                .to_owned();
+            if resolved.href != current
+                && (replace
+                    || self
+                        .push_history_state(ScriptValue::Null, resolved.href.clone())
+                        .is_err())
+            {
+                self.replace_history_state(ScriptValue::Null, resolved.href)?;
+            }
+            self.page_requests.navigation = Some(PageNavigation::Fragment(fragment));
+            return Ok(());
+        }
+        let is_web = |url: &str| url.starts_with("http://") || url.starts_with("https://");
+        let url = is_web(&resolved.href).then_some(resolved.href);
+        self.page_requests.navigation = Some(PageNavigation::Location {
+            href: trimmed.to_owned(),
+            url,
+            replace,
+        });
+        Ok(())
+    }
+
+    /// Records a fragment scroll for `location.hash = ...`.
+    pub(crate) fn request_fragment_navigation(&mut self, fragment: String) {
+        self.page_requests.navigation = Some(PageNavigation::Fragment(fragment));
+    }
+
+    /// Records a reload requested via `location.reload()`.
+    pub(crate) fn request_location_reload(&mut self) {
+        let current = self.location_href.clone();
+        let is_web = current.starts_with("http://") || current.starts_with("https://");
+        self.page_requests.navigation = Some(PageNavigation::Location {
+            href: current.clone(),
+            url: is_web.then_some(current),
+            replace: true,
+        });
     }
 
     /// Whether the page asked for something the host has not taken yet.

@@ -105,6 +105,7 @@ impl ScriptContext {
             body: None,
             kind: ScriptFetchKind::Style,
             referrer: ScriptReferrer::of_element(doc, node),
+            document_url: Some(self.location_href.clone()),
         };
         let response = match self.load_for_element(&resolver, &request) {
             Ok(response) => response,

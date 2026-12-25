@@ -859,7 +859,9 @@ pub(crate) fn apply_css_transforms(tree: &mut InternalTree) {
 #[must_use]
 pub(crate) fn resolve_dimension(dim: Dimension, reference: Option<f32>) -> Option<f32> {
     match dim {
-        Dimension::Auto => None,
+        Dimension::Auto | Dimension::MinContent | Dimension::MaxContent | Dimension::FitContent => {
+            None
+        }
         Dimension::Px(v) => Some(sanitize_finite(v)),
         Dimension::Percent(p) => {
             reference.map(|r| sanitize_finite(r) * (sanitize_finite(p) / 100.0))
@@ -1157,6 +1159,29 @@ pub(crate) fn resolve_block_level_width_and_h_margins(
     } else if is_button_tag(ctx.doc, node_id) && style.width == Dimension::Auto {
         let widths = crate::block::measure_node_intrinsic_widths(ctx, node_id, budget);
         let border_w = widths.max_content.min(avail_width).max(widths.min_content);
+        let content_w = (border_w - h_pad_border).max(0.0);
+        distribute_block_h_margins(style, avail_width, content_w, h_pad_border, true)
+    } else if matches!(
+        style.width,
+        Dimension::MinContent | Dimension::MaxContent | Dimension::FitContent
+    ) {
+        let widths = crate::block::measure_node_intrinsic_widths(ctx, node_id, budget);
+        let margins = resolve_margins_zero_auto(style, avail_width);
+        let avail_border = (avail_width - margins.1 - margins.3).max(h_pad_border);
+        let border_w = match style.width {
+            Dimension::MinContent => widths.min_content,
+            Dimension::MaxContent => widths.max_content,
+            Dimension::FitContent => widths.max_content.min(avail_border).max(widths.min_content),
+            _ => unreachable!(),
+        };
+        let border_w = clamp_border_size(
+            border_w,
+            style.min_width,
+            style.max_width,
+            Some(avail_width),
+            h_pad_border,
+            style.box_sizing,
+        );
         let content_w = (border_w - h_pad_border).max(0.0);
         distribute_block_h_margins(style, avail_width, content_w, h_pad_border, true)
     } else if style.display == lumen_css::Display::Table {

@@ -23,12 +23,7 @@ const fn is_primitive(value: &ScriptValue) -> bool {
 
 impl ScriptContext {
     fn object_type_error(&self, message: &str) -> EvalAbort {
-        EvalAbort::Lumen(record(
-            ErrorTier::Medium,
-            Subsystem::Script,
-            "SCRIPT_TYPE_ERROR",
-            format!("{message} {}", self.describe_origin()),
-        ))
+        self.method_type_error(message.to_owned())
     }
 
     /// The own enumerable properties of any value, with getters run.

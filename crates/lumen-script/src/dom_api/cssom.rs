@@ -5,10 +5,10 @@
 //! not support. The first change of a sheet gives it a list of rules of its own in
 //! `lumen-dom`, which is then the CSS the page is rendered with.
 //!
-//! Writing to `rule.style`, `rule.selectorText` or `keyText` replaces the text of the rule in
-//! that list. A rule object knows its rule by an address (see [`RuleAddress`]), so it follows
-//! the rule while others are inserted and deleted; a rule that is gone keeps its last text read
-//! and ignores writes. Conditions (`media.mediaText`) are read-only.
+//! Writing to `rule.style`, `rule.selectorText`, `keyText`, or `media.mediaText` replaces the
+//! text of the rule (or the element's `media` attribute) in that list. A rule object knows its
+//! rule by an address (see [`RuleAddress`]), so it follows the rule while others are inserted
+//! and deleted; a rule that is gone keeps its last text read and ignores writes.
 //!
 //! Scripts may read only sheets of their own origin. The rules of other sheets throw a
 //! `SecurityError`, as in browsers; those of a cross-origin `<link crossorigin>` are an empty
@@ -218,13 +218,23 @@ pub(crate) fn element_sheet(doc: &Document, node: NodeId) -> Option<ScriptValue>
     if !tag.eq_ignore_ascii_case("style") && !tag.eq_ignore_ascii_case("link") {
         return None;
     }
-    if tag.eq_ignore_ascii_case("style") && in_created_document(doc, node) {
+    if tag.eq_ignore_ascii_case("style")
+        && (in_created_document(doc, node) || in_shadow_root(doc, node))
+    {
         return Some(make_sheet_object(node));
     }
     if !doc.is_connected(node) || !doc.stylesheet_owner_nodes().contains(&node) {
         return Some(ScriptValue::Null);
     }
     Some(make_sheet_object(node))
+}
+
+/// Whether `node` lives inside a `ShadowRoot` (connected or detached).
+fn in_shadow_root(doc: &Document, node: NodeId) -> bool {
+    std::iter::successors(doc.node(node).and_then(|n| n.parent), |parent| {
+        doc.node(*parent).and_then(|n| n.parent)
+    })
+    .any(|parent| doc.is_shadow_root(parent))
 }
 
 /// Whether `node` is in a document a script made, whose `<html>` is in no page.
@@ -472,7 +482,11 @@ pub(crate) fn rule_property(
         "conditionText" if matches!(kind, 0.0 | 4.0 | 12.0) => {
             string(condition().unwrap_or_default())
         }
-        "media" if kind == 4.0 => Some(media_object(condition().unwrap_or_default())),
+        "media" if kind == 4.0 => Some(rule_media_object(
+            doc,
+            &RuleAddress::of(pairs)?,
+            condition().unwrap_or_default(),
+        )),
         "cssRules" | "rules" if is_group => {
             let max = doc.limits().max_css_rules;
             let address = RuleAddress::of(pairs)?;
@@ -724,22 +738,210 @@ pub(crate) fn call_style_method(
     Ok(Some(ScriptValue::String(text.into())))
 }
 
-/// The `MediaList` of a sheet or of a `@media` rule.
-fn media_object(query: &str) -> ScriptValue {
-    let queries = query.split(',').filter(|part| !part.trim().is_empty());
+const MEDIA_TAG: &str = "css_media_list";
+
+/// The live `MediaList` of a `<style>` or `<link>` sheet.
+fn sheet_media_object(node: NodeId) -> ScriptValue {
     ScriptValue::Object(
         vec![
             (
-                "mediaText".to_string(),
-                ScriptValue::String(query.to_string().into()),
+                "__lumen_kind".to_string(),
+                ScriptValue::String(MEDIA_TAG.into()),
             ),
             (
-                "length".to_string(),
-                ScriptValue::Number(queries.count() as f64),
+                IDENTITY_KEY.to_string(),
+                ScriptValue::String(format!("media_sheet {}", node.0).into()),
             ),
+            (NODE_FIELD.to_string(), ScriptValue::Number(node.0 as f64)),
         ]
         .into(),
     )
+}
+
+/// The live `MediaList` of a `@media` rule.
+fn rule_media_object(doc: &Document, address: &RuleAddress, query: &str) -> ScriptValue {
+    ScriptValue::Object(
+        vec![
+            (
+                "__lumen_kind".to_string(),
+                ScriptValue::String(MEDIA_TAG.into()),
+            ),
+            address.identity("media_rule"),
+            (
+                TEXT_FIELD.to_string(),
+                ScriptValue::String(query.to_string().into()),
+            ),
+            edits_now(doc),
+        ]
+        .into(),
+    )
+}
+
+fn rule_condition_text(rule_text: &str) -> &str {
+    let rule = RuleText::new(rule_text);
+    let Some((_, rest)) = rule
+        .prelude
+        .split_once(|ch: char| ch.is_whitespace() || ch == '(')
+    else {
+        return "";
+    };
+    let start = rule.prelude.len() - rest.len();
+    let start = start - usize::from(rule.prelude[..start].ends_with('('));
+    rule.prelude[start..].trim()
+}
+
+fn current_media_text(
+    ctx: &ScriptContext,
+    doc: &Document,
+    pairs: &[(String, ScriptValue)],
+) -> String {
+    if let Some(n) = host_usize_field(pairs, NODE_FIELD).and_then(|n| u32::try_from(n).ok()) {
+        return doc
+            .get_attribute(NodeId(n), "media")
+            .unwrap_or_default()
+            .to_owned();
+    }
+    if let Some(text) = edited_text(ctx, doc, pairs) {
+        return rule_condition_text(&text).to_owned();
+    }
+    match field(pairs, TEXT_FIELD) {
+        Some(ScriptValue::String(s)) => s.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn media_parts(text: &str) -> Vec<String> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn write_media_text(
+    ctx: &mut ScriptContext,
+    doc: &mut Document,
+    pairs: &[(String, ScriptValue)],
+    text: &str,
+) -> Result<(), LumenError> {
+    let trimmed = text.trim();
+    if let Some(n) = host_usize_field(pairs, NODE_FIELD).and_then(|n| u32::try_from(n).ok()) {
+        let node = NodeId(n);
+        if trimmed.is_empty() {
+            let _ = doc.remove_attribute(node, "media");
+        } else {
+            doc.set_attribute(node, "media", trimmed)?;
+        }
+        ctx.mark_dom_mutated();
+        return Ok(());
+    }
+    if let Some(address) = RuleAddress::of(pairs) {
+        let prelude = if trimmed.is_empty() {
+            "@media".to_owned()
+        } else {
+            format!("@media {trimmed}")
+        };
+        edit_rule(ctx, doc, &address, |rule| {
+            (rule_type(rule) == 4.0)
+                .then(|| with_prelude(rule, &prelude))
+                .flatten()
+        })?;
+    }
+    Ok(())
+}
+
+/// Reads a property of a `MediaList` (`mediaText`, `length`, or numeric index).
+#[must_use]
+pub(crate) fn media_property(
+    ctx: &ScriptContext,
+    doc: &Document,
+    pairs: &[(String, ScriptValue)],
+    prop: &str,
+) -> Option<ScriptValue> {
+    let text = current_media_text(ctx, doc, pairs);
+    match prop {
+        "mediaText" => Some(ScriptValue::String(text.into())),
+        "length" => Some(ScriptValue::Number(media_parts(&text).len() as f64)),
+        _ => prop
+            .parse::<usize>()
+            .ok()
+            .and_then(|idx| media_parts(&text).into_iter().nth(idx))
+            .map(|part| ScriptValue::String(part.into())),
+    }
+}
+
+/// Writes `mediaText` on a `MediaList`, updating the owning sheet or `@media` rule.
+pub(crate) fn set_media_property(
+    ctx: &mut ScriptContext,
+    doc: &mut Document,
+    pairs: &[(String, ScriptValue)],
+    prop: &str,
+    value: &ScriptValue,
+) -> Result<bool, LumenError> {
+    if prop == "mediaText" {
+        let text = written_text(Some(value));
+        write_media_text(ctx, doc, pairs, &text)?;
+        return Ok(true);
+    }
+    Ok(prop == "length" || prop.starts_with("__lumen_"))
+}
+
+/// Calls a method on a `MediaList` (`item`, `appendMedium`, `deleteMedium`, `toString`).
+pub(crate) fn call_media_method(
+    ctx: &mut ScriptContext,
+    doc: &mut Document,
+    pairs: &[(String, ScriptValue)],
+    method: &str,
+    args: &[ScriptValue],
+) -> Result<Option<ScriptValue>, LumenError> {
+    let text = current_media_text(ctx, doc, pairs);
+    match method {
+        "toString" => Ok(Some(ScriptValue::String(text.into()))),
+        "item" => {
+            let idx = args.first().map_or(0.0, ScriptValue::to_number);
+            let value = if idx >= 0.0 && idx.is_finite() {
+                media_parts(&text)
+                    .into_iter()
+                    .nth(idx as usize)
+                    .map_or(ScriptValue::Null, |part| ScriptValue::String(part.into()))
+            } else {
+                ScriptValue::Null
+            };
+            Ok(Some(value))
+        }
+        "appendMedium" => {
+            let medium = args
+                .first()
+                .map(ScriptValue::to_js_string)
+                .unwrap_or_default();
+            let trimmed = medium.trim();
+            if !trimmed.is_empty() {
+                let mut parts = media_parts(&text);
+                if !parts.iter().any(|p| p.eq_ignore_ascii_case(trimmed)) {
+                    parts.push(trimmed.to_owned());
+                    write_media_text(ctx, doc, pairs, &parts.join(", "))?;
+                }
+            }
+            Ok(Some(ScriptValue::Undefined))
+        }
+        "deleteMedium" => {
+            let medium = args
+                .first()
+                .map(ScriptValue::to_js_string)
+                .unwrap_or_default();
+            let trimmed = medium.trim();
+            if !trimmed.is_empty() {
+                let mut parts = media_parts(&text);
+                let before = parts.len();
+                parts.retain(|p| !p.eq_ignore_ascii_case(trimmed));
+                if parts.len() != before {
+                    write_media_text(ctx, doc, pairs, &parts.join(", "))?;
+                }
+            }
+            Ok(Some(ScriptValue::Undefined))
+        }
+        _ => Ok(None),
+    }
 }
 
 fn is_link(doc: &Document, node: NodeId) -> bool {
@@ -860,7 +1062,7 @@ pub(crate) fn sheet_property(
                 ScriptValue::String(h.to_string().into())
             }),
         "href" | "title" | "parentStyleSheet" | "ownerRule" => ScriptValue::Null,
-        "media" => media_object(doc.get_attribute(node, "media").unwrap_or_default()),
+        "media" => sheet_media_object(node),
         _ => return Ok(None),
     };
     Ok(Some(value))

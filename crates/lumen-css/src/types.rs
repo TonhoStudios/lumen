@@ -522,6 +522,9 @@ pub enum AlignItems {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Dimension {
     Auto,
+    MinContent,
+    MaxContent,
+    FitContent,
     Px(f32),
     Percent(f32),
     /// `calc()` of a length and a percentage.

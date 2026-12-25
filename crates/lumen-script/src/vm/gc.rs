@@ -477,6 +477,7 @@ impl ScriptContext {
             early_responses: _,
             interactive_fetch: _,
             pending_fetches: _,
+            pending_xhrs,
             origin: _,
             location_href: _,
             document_referrer: _,
@@ -667,6 +668,9 @@ impl ScriptContext {
         }
         for (url, (_, body)) in fetch_resources {
             marker.add(url.len() + body.len() + 64);
+        }
+        for pending in pending_xhrs {
+            marker.value(&pending.xhr);
         }
         for (url, state) in history_entries {
             marker.add(url.len() + estimate_value_bytes(state) + 16);

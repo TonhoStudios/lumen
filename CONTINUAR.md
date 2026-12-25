@@ -67,6 +67,21 @@ em uma página de 40 mil nós (relayout de 13 a 16 ms).
 Verificação no Windows: fmt, clippy e build OK; 1405 testes passaram. No CI, os testes também passaram no Linux.
 O `lumen-cli` tem 9.716.736 bytes no Windows e 10.625.872 no Linux (limite do CI: 20.971.520) e é todo compilado para velocidade.
 
+## Já feito (quinta parte, no Windows, ainda sem commit)
+
+| Mudança | Onde |
+| --- | --- |
+| Fontes e imagens de folhas externas usam o endereço da folha como `Referer`; `history.pushState`/`replaceState`/`go` atualizam o `Referer` de `fetch`, `XHR`, imagens e navegações | `lumen-engine/src/{css_urls,net_loader,session}.rs`, `net_loader/live_images.rs`; `lumen-script/src/vm.rs`; `lumen-engine/tests/referrer.rs` |
+| `location.href = ...`, `assign`, `replace`, `reload`, `pathname` e `search` carregam a página (com suporte a `replace` no histórico e navegação entre origens) | `lumen-script/src/{dom_api.rs,vm/activation.rs}`; `lumen-engine/src/session{,/activation}.rs`; `lumen-engine/tests/location_navigation.rs` |
+| `media.mediaText` (`appendMedium`/`deleteMedium`) em folhas e `@media`, e regras vivas em `new CSSStyleSheet()` (`style`, `selectorText`, `media`, `disabled`) | `lumen-script/src/{dom_api/cssom.rs,dom_api.rs,prelude/dom.js}`; `lumen-engine/tests/css_rules.rs` |
+| `XMLHttpRequest` assíncrono e `fetch()` em segundo plano sem bloquear a captura (`lumen-cli render --settle`) | `lumen-script/src/{background_fetch.rs,vm/xhr.rs,vm/fetch.rs}`; `lumen-engine/src/session.rs`; `lumen-cli/src/main.rs` |
+| SVG `<text>`/`<tspan>`: listas de `x`/`y`/`dx`/`dy`/`rotate` por caractere, `<textPath>` (`href`, `path`, `startOffset`, `text-anchor`, `side`), e `<text>` em arquivos SVG usados como imagem | `lumen-layout/src/{svg/text.rs,paint.rs,svg/tests.rs}` |
+| `min-content`, `max-content` e `fit-content` em `width`/`height`/`min-*`/`max-*` (corrige números dos cartões do GitHub saindo uma letra por linha) | `lumen-css/src/{types,parser,cascade}.rs`; `lumen-layout/src/{tree,block,grid,table}.rs`; `lumen-script/src/computed_style.rs`; `lumen-layout/tests/intrinsic_keywords.rs` |
+| `<style>` dentro de `ShadowRoot` expõe `.sheet` vivo (elimina 496 erros em Microsoft e MDN) | `lumen-script/src/dom_api/cssom.rs`; `lumen-engine/tests/css_rules.rs` |
+| Quadros GIF sem tabela de cores usam paleta padrão GIF89a (elimina erro na Apple) | `lumen-image/src/gif.rs` |
+| Pool limitado de conexões HTTP/1.1 `keep-alive` (`lumen-net/src/pool.rs`, 32 conexões / 6 por host / TTL 25 s / `TCP_NODELAY`) | `lumen-net/src/{pool,http,lib}.rs` |
+| Sondagens `TypeError`/`RangeError` em `try`/`catch` registradas em `low.jsonl` (`SCRIPT_TYPE_IN_TRY`/`SCRIPT_RANGE_IN_TRY`) | `lumen-script/src/vm/{errors,binaries,reflect,array_methods,primitive_methods,calls,object_statics,object_methods}.rs` |
+
 ## Pendências, na ordem sugerida
 
 1. **Linux:** testes e tamanho conferidos no CI; falta usar o programa em uma máquina real.
@@ -75,12 +90,9 @@ O `lumen-cli` tem 9.716.736 bytes no Windows e 10.625.872 no Linux (limite do CI
 3. **Twitch:** o menu lateral fica vazio (`e.node` indefinido em `sideNav.sections.edges`; defeito do motor ou
    resposta incompleta, não determinado). A rejeição não tratada vem de um script que parece ser detecção de
    robôs: não mexer.
-4. **Visual:** "Sign up" do GitHub parece escuro (o estilo computado é branco) e os números dos cartões saem uma
-   letra por linha. Em SVG faltam `textPath`, uma posição por caractere e texto em arquivos usados como imagem.
-5. **Scripts:** `location.href = ...`, `assign` e `replace` não carregam página; `XMLHttpRequest` e `fetch()`
-   bloqueiam na captura; `media.mediaText` e as regras de `new CSSStyleSheet()` não mudam a folha.
-6. **Referrer:** fontes e imagens de uma folha usam a página como referrer, e não a folha; depois de
-   `history.pushState` vale o endereço em que a página foi carregada.
+4. **Fontes variáveis (`fvar`/`gvar`):** o "Sign up" do GitHub (e todo o texto da página) parece fino/escuro no
+   botão preto porque a fonte variável `Mona Sans` está sendo desenhada na instância padrão `glyf` (peso 200
+   ExtraLight) em vez do peso pedido (`wght` 400/500/600); a cor computada e os pixels são brancos.
 
 Já descartado: o topo vazio do GitHub é uma animação de entrada; com `--settle 6000` ele aparece
 completo; a fonte 404 da BBC é erro do próprio site; quase todos os `SCRIPT_TYPE_ERROR` do lote são

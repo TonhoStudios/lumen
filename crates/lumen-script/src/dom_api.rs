@@ -2124,6 +2124,7 @@ pub(crate) fn get_host_object_property(
         "css_sheet" => cssom::sheet_property(ctx, doc, pairs, prop),
         "css_rule" => Ok(cssom::rule_property(ctx, doc, pairs, prop)),
         "css_rule_style" => Ok(cssom::style_property(ctx, doc, pairs, prop)),
+        "css_media_list" => Ok(cssom::media_property(ctx, doc, pairs, prop)),
         "console" => Ok(ctx.console_method(prop)),
         "reflect" => Ok(ctx.reflect_method(prop)),
         "json" => Ok(match prop {
@@ -2536,7 +2537,7 @@ pub(crate) fn set_host_object_property(
         "window" => {
             if prop == "location" {
                 let s = val.to_js_string();
-                set_location_href_checked(ctx, &s)?;
+                set_location_href_checked(ctx, &s, false)?;
                 return Ok(true);
             }
             if !is_protected_window_prop(prop) && !prop.starts_with("__lumen_") {
@@ -2550,7 +2551,7 @@ pub(crate) fn set_host_object_property(
                 "hash" => set_location_hash(ctx, &s)?,
                 "search" => set_location_search(ctx, &s)?,
                 "pathname" => set_location_pathname(ctx, &s)?,
-                "href" => set_location_href_checked(ctx, &s)?,
+                "href" => set_location_href_checked(ctx, &s, false)?,
                 _ => {}
             }
             Ok(true)
@@ -2677,6 +2678,7 @@ pub(crate) fn set_host_object_property(
             cssom::set_style_property(ctx, doc, pairs, prop, &val)?;
             Ok(true)
         }
+        "css_media_list" => cssom::set_media_property(ctx, doc, pairs, prop, &val),
         "storage" => Ok(true),
         "canvas2d" => {
             let Some(node_id) = host_node_id(pairs) else {
@@ -2729,14 +2731,24 @@ pub(crate) fn call_host_object_method(
     match tag {
         "css_sheet" => cssom::call_sheet_method(ctx, doc, pairs, method, &args),
         "css_rule_style" => cssom::call_style_method(ctx, doc, pairs, method, &args),
+        "css_media_list" => cssom::call_media_method(ctx, doc, pairs, method, &args),
         "location" => match method {
             "toString" => Ok(Some(ScriptValue::String(
                 ctx.location_href().to_string().into(),
             ))),
-            "reload" => Ok(Some(ScriptValue::Undefined)),
-            "assign" | "replace" => {
+            "reload" => {
+                ctx.request_location_reload();
+                Ok(Some(ScriptValue::Undefined))
+            }
+            "assign" => {
                 if let Some(url) = args.first().map(ScriptValue::to_js_string) {
-                    set_location_href_checked(ctx, &url)?;
+                    set_location_href_checked(ctx, &url, false)?;
+                }
+                Ok(Some(ScriptValue::Undefined))
+            }
+            "replace" => {
+                if let Some(url) = args.first().map(ScriptValue::to_js_string) {
+                    set_location_href_checked(ctx, &url, true)?;
                 }
                 Ok(Some(ScriptValue::Undefined))
             }
@@ -4725,40 +4737,30 @@ fn has_open_state(doc: &Document, node: NodeId) -> bool {
 fn set_location_hash(ctx: &mut ScriptContext, raw: &str) -> Result<(), LumenError> {
     let cur = parse_location_or_fallback(ctx.location_href());
     let next = cur.with_component("hash", raw, ctx.limits().max_url_bytes)?;
+    let fragment = next.href.split_once('#').map_or("", |(_, f)| f).to_owned();
     ctx.set_runtime_location_href(next.href);
+    ctx.request_fragment_navigation(fragment);
     Ok(())
 }
 
 fn set_location_search(ctx: &mut ScriptContext, raw: &str) -> Result<(), LumenError> {
     let cur = parse_location_or_fallback(ctx.location_href());
     let next = cur.with_component("search", raw, ctx.limits().max_url_bytes)?;
-    ctx.set_runtime_location_href(next.href);
-    Ok(())
+    ctx.request_location_navigation(&next.href, false)
 }
 
 fn set_location_pathname(ctx: &mut ScriptContext, raw: &str) -> Result<(), LumenError> {
     let cur = parse_location_or_fallback(ctx.location_href());
     let next = cur.with_component("pathname", raw, ctx.limits().max_url_bytes)?;
-    ctx.set_runtime_location_href(next.href);
-    Ok(())
+    ctx.request_location_navigation(&next.href, false)
 }
 
-fn set_location_href_checked(ctx: &mut ScriptContext, raw: &str) -> Result<(), LumenError> {
-    let resolved = resolve_url(raw, None, ctx.location_href(), ctx.limits().max_url_bytes)?;
-    if resolved.origin != ctx.origin() {
-        return Err(record(
-            ErrorTier::Medium,
-            Subsystem::Script,
-            "HISTORY_ORIGIN_DENIED",
-            format!(
-                "location.href target origin '{}' does not match active origin '{}'",
-                resolved.origin,
-                ctx.origin()
-            ),
-        ));
-    }
-    ctx.set_runtime_location_href(resolved.href);
-    Ok(())
+fn set_location_href_checked(
+    ctx: &mut ScriptContext,
+    raw: &str,
+    replace: bool,
+) -> Result<(), LumenError> {
+    ctx.request_location_navigation(raw, replace)
 }
 
 fn call_url_search_params_method(

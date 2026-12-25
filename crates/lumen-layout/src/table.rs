@@ -317,7 +317,9 @@ fn compute_column_intrinsic_bounds(
                         )
                     })
                 }
-                Dimension::Auto => None,
+                Dimension::MinContent => Some(intr.min_content),
+                Dimension::MaxContent => Some(intr.max_content),
+                Dimension::Auto | Dimension::FitContent => None,
             };
 
             let cell_min = explicit_w.unwrap_or(intr.min_content).max(intr.min_content);

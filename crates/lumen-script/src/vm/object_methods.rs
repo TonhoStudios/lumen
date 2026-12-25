@@ -180,14 +180,8 @@ impl ScriptContext {
             } else {
                 String::new()
             };
-            Err(EvalAbort::Lumen(record(
-                ErrorTier::Medium,
-                Subsystem::Script,
-                "SCRIPT_TYPE_ERROR",
-                format!(
-                    "method '{method}' not found on object (receiver plain object; host or prototype property missing; stored property {own_type}{keys_preview}) {}",
-                    self.describe_origin()
-                ),
+            Err(self.method_type_error(format!(
+                "method '{method}' not found on object (receiver plain object; host or prototype property missing; stored property {own_type}{keys_preview})"
             )))
         }
     }
@@ -833,14 +827,8 @@ impl ScriptContext {
                 .as_ref()
                 .map_or("missing", ScriptValue::type_of);
             let own_type = own_property.map_or("missing", ScriptValue::type_of);
-            Err(EvalAbort::Lumen(record(
-                ErrorTier::Medium,
-                Subsystem::Script,
-                "SCRIPT_TYPE_ERROR",
-                format!(
-                    "method '{method}' not found on object (receiver {receiver_kind}; host or prototype property {host_type}; stored property {own_type}) {}",
-                    self.describe_origin()
-                ),
+            Err(self.method_type_error(format!(
+                "method '{method}' not found on object (receiver {receiver_kind}; host or prototype property {host_type}; stored property {own_type})"
             )))
         }
     }

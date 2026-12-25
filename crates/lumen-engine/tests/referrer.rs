@@ -403,3 +403,94 @@ fn links_from_other_sites_keep_lax_cookies() {
         Some("?1")
     );
 }
+
+#[test]
+fn stylesheet_fonts_and_images_use_the_stylesheet_as_referrer() {
+    let _logs = ScopedThreadLogDir::new_temp("referrer_stylesheet");
+    let site = Server::start(Box::new(|path| {
+        let body = match path {
+            "/page" => {
+                r#"<link rel="stylesheet" href="/css/theme.css">
+                <style>.inline { background-image: url(/img/inline.svg); }</style>
+                <div class="box"></div>
+                <div class="inline"></div>
+                <div id="late"></div>
+                <script>
+                document.getElementById('late').className = 'late-bg';
+                </script>"#
+            }
+            "/css/theme.css" => {
+                r#"@font-face { font-family: TestFont; src: url(../fonts/test.woff2); }
+                .box { background-image: url(../img/sheet.svg); }
+                .late-bg { background-image: url(../img/late-sheet.svg); }"#
+            }
+            path if path.ends_with(".svg") => SVG,
+            _ => "",
+        };
+        (String::new(), body.to_owned())
+    }));
+    let page = format!("{}/page", site.origin);
+    let sheet = format!("{}/css/theme.css", site.origin);
+    let _session = open(&page);
+
+    assert_eq!(
+        site.referer("/fonts/test.woff2").as_deref(),
+        Some(sheet.as_str())
+    );
+    assert_eq!(
+        site.referer("/img/sheet.svg").as_deref(),
+        Some(sheet.as_str())
+    );
+    assert_eq!(
+        site.referer("/img/late-sheet.svg").as_deref(),
+        Some(sheet.as_str())
+    );
+    assert_eq!(
+        site.referer("/img/inline.svg").as_deref(),
+        Some(page.as_str())
+    );
+}
+
+#[test]
+fn push_state_updates_referrer_for_fetches_images_and_navigation() {
+    let _logs = ScopedThreadLogDir::new_temp("referrer_push_state");
+    let site = Server::start(Box::new(|path| {
+        let body = match path {
+            "/start" => {
+                r#"<style>body{margin:0}a{display:block;height:50px}</style>
+                <a href="/dest">go</a>
+                <script>
+                history.pushState({ step: 1 }, '', '/pushed/view');
+                fetch('/api/from-fetch');
+                var xhr = new XMLHttpRequest();
+                xhr.open('GET', '/api/from-xhr', false);
+                xhr.send();
+                var img = document.createElement('img');
+                img.src = '/after-push.svg';
+                document.body.appendChild(img);
+                </script>"#
+            }
+            path if path.ends_with(".svg") => SVG,
+            _ => "",
+        };
+        (String::new(), body.to_owned())
+    }));
+    let start = format!("{}/start", site.origin);
+    let pushed = format!("{}/pushed/view", site.origin);
+    let mut session = open(&start);
+    assert!(session.handle_click(5.0, 5.0).unwrap());
+
+    assert_eq!(
+        site.referer("/api/from-fetch").as_deref(),
+        Some(pushed.as_str())
+    );
+    assert_eq!(
+        site.referer("/api/from-xhr").as_deref(),
+        Some(pushed.as_str())
+    );
+    assert_eq!(
+        site.referer("/after-push.svg").as_deref(),
+        Some(pushed.as_str())
+    );
+    assert_eq!(site.referer("/dest").as_deref(), Some(pushed.as_str()));
+}

@@ -931,32 +931,85 @@
     var name = /^@(?:-\w+-)?([\w-]+)/.exec(head);
     return { import: 3, media: 4, "font-face": 5, page: 6, keyframes: 7, namespace: 10, supports: 12 }[name && name[1].toLowerCase()] || 0;
   };
-  var describe = function (cssText, sheet) {
-    var head = cssText.slice(0, cssText.indexOf("{")).trim();
-    return { cssText: cssText, selectorText: head, type: ruleType(head), parentStyleSheet: sheet, parentRule: null };
+  var backingDoc = null;
+  var getBackingDoc = function () {
+    return backingDoc || (backingDoc = document.implementation.createHTMLDocument(""));
   };
   var CSSStyleSheet = class CSSStyleSheet {
     constructor(options) {
-      this.__lib_rules = [];
+      var doc = getBackingDoc();
+      this.__lib_backing = doc.createElement("style");
+      doc.head.appendChild(this.__lib_backing);
+      var media = options && options.media ? String(options.media.mediaText || options.media) : "";
+      if (media) this.__lib_backing.setAttribute("media", media);
+      this.__lib_disabled = !!(options && options.disabled);
       this.__lib_uses = [];
-      this.media = { mediaText: options && options.media ? String(options.media.mediaText || options.media) : "", length: 0 };
-      this.disabled = !!(options && options.disabled);
       this.ownerNode = null; this.ownerRule = null; this.parentStyleSheet = null; this.href = null; this.title = null; this.type = "text/css";
     }
-    get cssRules() { var sheet = this; return this.__lib_rules.map(function (rule) { return describe(rule, sheet); }); }
-    get rules() { return this.cssRules; }
-    replaceSync(css) { this.__lib_rules = rulesOf(String(css)).filter(function (rule) { return !/^@import/i.test(rule); }); this.__lib_update(); }
-    replace(css) { this.replaceSync(css); return Promise.resolve(this); }
-    insertRule(rule, index) { index = index || 0; this.__lib_rules.splice(index, 0, String(rule)); this.__lib_update(); return index; }
-    addRule(selector, body, index) { this.insertRule(selector + "{" + body + "}", index === undefined ? this.__lib_rules.length : index); return -1; }
-    deleteRule(index) { this.__lib_rules.splice(index, 1); this.__lib_update(); }
-    removeRule(index) { this.deleteRule(index || 0); }
-    __lib_text() {
-      if (this.disabled) return "";
-      var css = this.__lib_rules.join("\n");
-      return this.media.mediaText ? "@media " + this.media.mediaText + "{" + css + "}" : css;
+    get media() { return this.__lib_backing.sheet.media; }
+    get disabled() { return this.__lib_disabled; }
+    set disabled(v) {
+      var next = !!v;
+      if (next === this.__lib_disabled) return;
+      this.__lib_disabled = next;
+      this.__lib_sync_all();
     }
-    __lib_update() { var css = this.__lib_text(); this.__lib_uses.forEach(function (style) { style.textContent = css; }); }
+    get cssRules() { return this.__lib_backing.sheet.cssRules; }
+    get rules() { return this.cssRules; }
+    replaceSync(css) {
+      var rules = rulesOf(String(css)).filter(function (rule) { return !/^@import/i.test(rule); });
+      this.__lib_backing.textContent = rules.join("\n");
+      this.__lib_sync_clones();
+    }
+    replace(css) { this.replaceSync(css); return Promise.resolve(this); }
+    insertRule(rule, index) {
+      var res = this.__lib_backing.sheet.insertRule(String(rule), index === undefined ? 0 : index);
+      this.__lib_sync_clones();
+      return res;
+    }
+    addRule(selector, body, index) {
+      var res = this.__lib_backing.sheet.addRule(String(selector), String(body), index);
+      this.__lib_sync_clones();
+      return res;
+    }
+    deleteRule(index) {
+      this.__lib_backing.sheet.deleteRule(index);
+      this.__lib_sync_clones();
+    }
+    removeRule(index) { this.deleteRule(index || 0); }
+    __lib_backing_css() {
+      var rules = this.__lib_backing.sheet.cssRules;
+      var out = [];
+      for (var i = 0; i < rules.length; i++) out.push(rules[i].cssText);
+      return out.join("\n");
+    }
+    __lib_sync_clones() {
+      if (this.__lib_uses.length <= 1) return;
+      var css = this.__lib_disabled ? "" : this.__lib_backing_css();
+      var media = this.__lib_backing.getAttribute("media") || "";
+      for (var i = 0; i < this.__lib_uses.length; i++) {
+        var use = this.__lib_uses[i];
+        if (use.style !== this.__lib_backing) {
+          use.style.textContent = css;
+          if (media) use.style.setAttribute("media", media);
+          else use.style.removeAttribute("media");
+        }
+      }
+    }
+    __lib_sync_all() {
+      if (this.__lib_disabled) {
+        getBackingDoc().head.appendChild(this.__lib_backing);
+        this.__lib_sync_clones();
+      } else {
+        for (var i = 0; i < this.__lib_uses.length; i++) {
+          var use = this.__lib_uses[i];
+          if (use.style === this.__lib_backing) {
+            use.parent.appendChild(this.__lib_backing);
+          }
+        }
+        this.__lib_sync_clones();
+      }
+    }
     get [Symbol.toStringTag]() { return "CSSStyleSheet"; }
   };
   hidden(global, { CSSStyleSheet: CSSStyleSheet, StyleSheet: class StyleSheet {}, StyleSheetList: class StyleSheetList {} });
@@ -979,18 +1032,33 @@
   });
   hidden(global, { MediaList: class MediaList {} });
   // Each adopted sheet is kept as a `<style>` element at the end of the tree that adopts it.
+  // The first adopter uses the sheet's own backing `<style>` directly so edits to its rules and
+  // `media.mediaText` immediately affect the rendered document.
   var adopt = function (owner, parent, sheets) {
     var held = owner.__lib_adopted || [];
     held.forEach(function (entry) {
-      if (entry.style.parentNode) entry.style.parentNode.removeChild(entry.style);
-      entry.sheet.__lib_uses = entry.sheet.__lib_uses.filter(function (style) { return style !== entry.style; });
+      entry.sheet.__lib_uses = entry.sheet.__lib_uses.filter(function (use) { return use.style !== entry.style; });
+      if (entry.style === entry.sheet.__lib_backing) {
+        getBackingDoc().head.appendChild(entry.style);
+      } else if (entry.style.parentNode) {
+        entry.style.parentNode.removeChild(entry.style);
+      }
     });
     owner.__lib_adopted = sheets.map(function (sheet) {
       if (!(sheet instanceof CSSStyleSheet)) throw new TypeError("Failed to convert value to 'CSSStyleSheet'.");
-      var style = document.createElement("style");
-      style.textContent = sheet.__lib_text();
-      sheet.__lib_uses.push(style);
-      parent.appendChild(style);
+      var usesBacking = !sheet.__lib_uses.some(function (use) { return use.style === sheet.__lib_backing; });
+      var style;
+      if (usesBacking) {
+        style = sheet.__lib_backing;
+        if (!sheet.__lib_disabled) parent.appendChild(style);
+      } else {
+        style = document.createElement("style");
+        style.textContent = sheet.__lib_disabled ? "" : sheet.__lib_backing_css();
+        var media = sheet.__lib_backing.getAttribute("media") || "";
+        if (media) style.setAttribute("media", media);
+        parent.appendChild(style);
+      }
+      sheet.__lib_uses.push({ parent: parent, style: style });
       return { sheet: sheet, style: style };
     });
   };

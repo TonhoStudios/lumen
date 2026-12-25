@@ -33,6 +33,9 @@ pub(crate) use transforms::{
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum CssLength {
     Auto,
+    MinContent,
+    MaxContent,
+    FitContent,
     Px(f32),
     Em(f32),
     Rem(f32),
@@ -69,7 +72,11 @@ impl CssLength {
     #[must_use]
     pub(crate) fn resolve_px(self, em_base: f32, rem_base: f32) -> Option<f32> {
         let val = match self {
-            Self::Auto | Self::Percent(_) => return None,
+            Self::Auto
+            | Self::MinContent
+            | Self::MaxContent
+            | Self::FitContent
+            | Self::Percent(_) => return None,
             Self::Px(px) => px,
             Self::Em(em) => em * em_base,
             Self::Rem(rem) => rem * rem_base,
@@ -120,6 +127,9 @@ impl CssLength {
     pub(crate) fn resolve_dimension(self, em_base: f32, rem_base: f32) -> Option<Dimension> {
         match self {
             Self::Auto => Some(Dimension::Auto),
+            Self::MinContent => Some(Dimension::MinContent),
+            Self::MaxContent => Some(Dimension::MaxContent),
+            Self::FitContent => Some(Dimension::FitContent),
             Self::Percent(percent) => Some(Dimension::Percent(percent)),
             Self::Bounded(_) => match self.bounded(em_base, rem_base)? {
                 (bounds, false) => Some(Dimension::Px(bounds.resolve(0.0))),
@@ -1821,7 +1831,9 @@ fn is_gradient_length_or_pct(tok: &str, non_negative: bool) -> bool {
         return false;
     };
     match len {
-        CssLength::Auto => false,
+        CssLength::Auto | CssLength::MinContent | CssLength::MaxContent | CssLength::FitContent => {
+            false
+        }
         CssLength::Px(v) | CssLength::Em(v) | CssLength::Rem(v) | CssLength::Percent(v) => {
             !non_negative || v >= 0.0
         }
@@ -2571,7 +2583,11 @@ fn parse_shadow_length(raw: &str) -> Option<CssLength> {
 
 fn is_non_negative_shadow_length(len: CssLength) -> bool {
     match len {
-        CssLength::Auto | CssLength::Percent(_) => false,
+        CssLength::Auto
+        | CssLength::MinContent
+        | CssLength::MaxContent
+        | CssLength::FitContent
+        | CssLength::Percent(_) => false,
         CssLength::Px(v) | CssLength::Em(v) | CssLength::Rem(v) => v >= 0.0,
         CssLength::Calc { .. } | CssLength::Bounded(_) => {
             len.resolve_px(16.0, 16.0).is_some_and(|v| v >= 0.0)

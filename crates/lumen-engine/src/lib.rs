@@ -614,6 +614,7 @@ pub(crate) fn execute_document_scripts_with_context(
         Default::default(),
         "",
         None,
+        false,
         limits,
     )
 }
@@ -634,6 +635,7 @@ pub(crate) fn execute_document_scripts_with_context_and_net(
     referrer_policy: lumen_net::referrer::ReferrerPolicy,
     document_referrer: &str,
     script_layout: Option<script_layout::ScriptLayout>,
+    interactive_fetch: bool,
     limits: &ResourceLimits,
 ) -> (ScriptContext, Vec<LumenError>) {
     let mut ctx = ScriptContext::new(*limits);
@@ -662,6 +664,11 @@ pub(crate) fn execute_document_scripts_with_context_and_net(
         ctx.enable_parallel_loads(|| {
             sandbox::enforce_network_reachable("scripts and style sheets of a page")
         });
+        if interactive_fetch {
+            ctx.enable_interactive_fetch(|| {
+                sandbox::enforce_network_reachable("interactive script fetch")
+            });
+        }
         if net_loader::has_http_scheme(location_href) {
             let (reader, writer) =
                 net_loader::build_cookie_bridge(location_href.to_string(), *limits, jar);
@@ -1002,6 +1009,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage<B: PaintBackend>
         None,
         None,
         options,
+        false,
         include_png,
         backend,
     )
@@ -1024,6 +1032,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
     cookie_jar: Option<Arc<Mutex<CookieJar>>>,
     http_cache: Option<Arc<Mutex<HttpCache>>>,
     options: &RenderOptions,
+    interactive_fetch: bool,
     include_png: bool,
     backend: &mut B,
 ) -> Result<PipelineRenderResult, LumenError> {
@@ -1098,6 +1107,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
                 referrer_policy,
                 images.referrer(),
                 script_layout,
+                interactive_fetch,
                 &options.limits,
             );
             trace!(
@@ -1106,6 +1116,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
                 script_warnings.len()
             );
             warnings.extend(script_warnings);
+            images.sync_document_url(script_ctx.location_href(), &options.limits);
 
             drop(html_out.stylesheet_sources);
             script_ctx.clear_dom_mutated();

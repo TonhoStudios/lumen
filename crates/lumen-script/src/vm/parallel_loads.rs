@@ -74,6 +74,7 @@ impl ScriptContext {
                 body: None,
                 kind,
                 referrer: ScriptReferrer::of_element(doc, node),
+                document_url: Some(self.location_href.clone()),
             };
             if !requests.contains(&request) {
                 requests.push(request);

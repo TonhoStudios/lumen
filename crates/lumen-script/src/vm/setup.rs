@@ -885,6 +885,7 @@ impl ScriptContext {
             early_responses: Vec::new(),
             interactive_fetch: None,
             pending_fetches: Vec::new(),
+            pending_xhrs: Vec::new(),
             origin: "local://document".to_owned(),
             location_href: initial_href.clone(),
             document_referrer: String::new(),

@@ -89,7 +89,9 @@ pub(super) fn apply(prop: &str, value: &str, priority: Priority, cascade: &mut C
 
 fn pixels(dim: Dimension, font: f32, auto: f32) -> f32 {
     let px = match dim {
-        Dimension::Auto => auto,
+        Dimension::Auto | Dimension::MinContent | Dimension::MaxContent | Dimension::FitContent => {
+            auto
+        }
         Dimension::Px(px) => px,
         Dimension::Percent(percent) => font * (percent / 100.0),
         Dimension::Calc { px, percent } => px + font * (percent / 100.0),

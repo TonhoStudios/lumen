@@ -1051,15 +1051,9 @@ impl ScriptContext {
                         Ok(ScriptValue::Object(fields.into()))
                     }
                     HostBuiltin::Binary(kind) if self.pending_new_target.take().is_none() => {
-                        Err(EvalAbort::Lumen(record(
-                            ErrorTier::Medium,
-                            Subsystem::Script,
-                            "SCRIPT_TYPE_ERROR",
-                            format!(
-                                "Constructor {} requires 'new' {}",
-                                kind.class_name(),
-                                self.describe_origin()
-                            ),
+                        Err(self.method_type_error(format!(
+                            "Constructor {} requires 'new'",
+                            kind.class_name()
                         )))
                     }
                     HostBuiltin::Binary(kind) => {

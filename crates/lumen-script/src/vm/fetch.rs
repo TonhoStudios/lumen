@@ -86,7 +86,7 @@ impl ScriptContext {
 
     /// Whether the host should continue polling for live responses.
     pub fn has_pending_fetches(&self) -> bool {
-        !self.pending_fetches.is_empty()
+        !self.pending_fetches.is_empty() || !self.pending_xhrs.is_empty()
     }
 
     pub(super) fn poll_fetches(&mut self) -> Result<(), LumenError> {
@@ -126,6 +126,7 @@ impl ScriptContext {
                 )?,
             }
         }
+        self.poll_pending_xhrs()?;
         Ok(())
     }
 
@@ -422,6 +423,7 @@ impl ScriptContext {
                 body: req_body,
                 kind: ScriptFetchKind::Fetch,
                 referrer,
+                document_url: Some(self.location_href.clone()),
             };
             if let Some(authorize) = self
                 .interactive_fetch
@@ -437,7 +439,7 @@ impl ScriptContext {
                     resolver,
                     self.origin.clone(),
                     req,
-                    self.pending_fetches.len(),
+                    self.pending_fetches.len() + self.pending_xhrs.len(),
                     self.limits.max_subresources_per_document,
                 ) {
                     Ok(job) => self.pending_fetches.push(job),

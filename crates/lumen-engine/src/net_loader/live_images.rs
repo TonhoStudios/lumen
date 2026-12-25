@@ -13,6 +13,8 @@ pub(crate) struct ImageState {
     pub(super) header_policy: Option<ReferrerPolicy>,
     /// The `Referer` the server got when it sent the document, which `document.referrer` says.
     pub(super) referrer: String,
+    /// Stylesheet URL that referenced each CSS image URL, used as its `Referer`.
+    pub(super) style_referrers: HashMap<String, ParsedUrl>,
     pub(super) started: usize,
     attempted: HashSet<u64>,
     exhausted: bool,
@@ -71,6 +73,40 @@ impl ImageState {
         self.attempted.contains(&fingerprint(src))
     }
 
+    /// Updates the document URL used as referrer when `history.pushState`/`replaceState`
+    /// changes `location.href` within the same origin.
+    pub(crate) fn sync_document_url(&mut self, location_href: &str, limits: &ResourceLimits) {
+        let Some(current) = self.network.as_ref() else {
+            return;
+        };
+        if current.as_str() == location_href || !has_http_scheme(location_href) {
+            return;
+        }
+        if let Ok(parsed) = ParsedUrl::parse(location_href, limits) {
+            if parsed.origin_string() == current.origin_string() {
+                self.network = Some(parsed);
+            }
+        }
+    }
+
+    /// Records the stylesheet URL that referenced each `url(...)` in an external sheet.
+    pub(crate) fn remember_style_referrers(
+        &mut self,
+        css: &str,
+        sheet_url: &ParsedUrl,
+        limits: &ResourceLimits,
+    ) {
+        let max_refs = limits.max_subresources_per_document;
+        for reference in crate::css_urls::extract_css_urls(css, max_refs) {
+            if self.style_referrers.len() >= max_refs
+                && !self.style_referrers.contains_key(&reference)
+            {
+                break;
+            }
+            self.style_referrers.insert(reference, sheet_url.clone());
+        }
+    }
+
     pub(super) fn remember<'a>(
         &mut self,
         sources: impl Iterator<Item = &'a str>,
@@ -116,6 +152,14 @@ impl FrameImages<'_> {
         match self {
             Self::Fixed(_) => "",
             Self::Live { state, .. } => &state.referrer,
+        }
+    }
+
+    /// Updates the document URL used as referrer when scripts change `location.href` via
+    /// `history.pushState`/`replaceState`.
+    pub(crate) fn sync_document_url(&mut self, location_href: &str, limits: &ResourceLimits) {
+        if let Self::Live { state, .. } = self {
+            state.sync_document_url(location_href, limits);
         }
     }
 
@@ -191,7 +235,13 @@ impl FrameImages<'_> {
                 break;
             }
             state.attempted.insert(key);
-            pending.push((src.to_owned(), img.and_then(|img| element_policy(doc, img))));
+            let req = match img {
+                Some(img) => Requested::from_page(src.to_owned(), element_policy(doc, img)),
+                None => {
+                    Requested::from_sheet(src.to_owned(), state.style_referrers.get(src).cloned())
+                }
+            };
+            pending.push(req);
         }
         if pending.is_empty() {
             return Ok(());
@@ -212,7 +262,8 @@ impl FrameImages<'_> {
             warnings.append(&mut loader.warnings);
             images.extend(result?);
         } else {
-            for (src, _) in pending {
+            for req in pending {
+                let src = req.url;
                 if images.len() >= limits.max_images_per_document {
                     warnings.push(record(
                         ErrorTier::Medium,
