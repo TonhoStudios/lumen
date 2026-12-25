@@ -912,6 +912,17 @@ pub struct ScriptContext {
     spare_arg_lists: Vec<Vec<ScriptValue>>,
     /// Emptied frame environments no closure kept, for the next calls' frames.
     spare_frames: Vec<Scope>,
+    /// The registers of the compiled functions that are running: see `vm::bytecode_run`.
+    bc_stack: Vec<ScriptValue>,
+    /// Runs every function in the tree walker, to compare it with the bytecode.
+    #[cfg(test)]
+    pub(crate) tree_walking_only: bool,
+    /// Calls that ran as bytecode.
+    #[cfg(test)]
+    pub(crate) compiled_calls: usize,
+    /// Calls before a function without a loop is compiled.
+    #[cfg(test)]
+    pub(crate) compile_after: u8,
     dom_mutated: bool,
     next_event_id: usize,
     next_timer_id: usize,
@@ -1084,6 +1095,7 @@ mod binaries;
 mod bindings;
 mod boxed;
 mod builtin_methods;
+mod bytecode_run;
 mod calls;
 mod classes;
 mod coercion;
@@ -1161,6 +1173,12 @@ pub(crate) mod tree_walker;
 mod xhr;
 
 use self::coercion::Hint;
+
+/// An expression as error messages show it.
+pub(crate) fn describe_source(expr: &Expr) -> String {
+    describe_expr(expr, 4)
+}
+
 use self::encoding::{
     decode_base64_bounded, decode_fetch_data_url, encode_base64, percent_decode_uri,
     percent_encode_uri,

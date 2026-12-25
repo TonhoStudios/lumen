@@ -6,11 +6,14 @@
 //! ceilings before decoding outline contours and composite glyph hierarchies.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
 use lumen_error::{ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
+
+use crate::variations::{VariationTables, VariedGlyph};
 
 /// A single point along a TrueType glyph contour in unscaled font units.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -120,6 +123,8 @@ pub(crate) struct ParsedFontData {
     pub glyphs: GlyphTable,
     /// Color forms of glyphs (emoji), when the face has any.
     pub color: Option<Box<crate::color::ColorTables>>,
+    /// Variation tables of a variable face with `glyf` outlines.
+    pub variations: Option<Box<VariationTables>>,
 }
 
 /// Records a medium-tier font error via `lumen-error`.
@@ -411,6 +416,18 @@ fn parse_face_at(
         parse_all_glyphs(glyf_bytes, &loca_offsets, num_glyphs, limits)?
     };
 
+    let variations = if cff_outlines || bitmap_only {
+        None
+    } else {
+        VariationTables::parse(
+            tables.get(b"fvar").copied(),
+            tables.get(b"avar").copied(),
+            tables.get(b"gvar").copied(),
+            tables.get(b"HVAR").copied(),
+            num_glyphs,
+        )
+    };
+
     Ok(ParsedFontData {
         units_per_em,
         ascender,
@@ -420,6 +437,7 @@ fn parse_face_at(
         hmetrics,
         glyphs,
         color,
+        variations,
     })
 }
 
@@ -976,6 +994,58 @@ impl GlyphTable {
             .as_ref()
     }
 
+    /// The outline of glyph `idx` at the variation `coords`, not cached here. `None` when the
+    /// glyph or its variation data is unusable.
+    pub(crate) fn vary(
+        &self,
+        idx: u16,
+        variations: &VariationTables,
+        coords: &[i16],
+    ) -> Option<VariedGlyph> {
+        let Outlines::Glyf { glyf, loca } = &self.outlines else {
+            return None;
+        };
+        if usize::from(idx) >= self.slots.len() {
+            return None;
+        }
+        let source = VariedRawGlyphs {
+            base: LazyRawGlyphs {
+                glyf,
+                loca,
+                limits: &self.limits,
+                count: self.slots.len(),
+            },
+            variations,
+            coords,
+            top: idx,
+            phantoms: Cell::new((0.0, 0.0)),
+        };
+        let mut outline = resolve_glyph(
+            idx,
+            glyf,
+            &source,
+            &mut HashMap::new(),
+            &mut Vec::new(),
+            0,
+            &self.limits,
+        )
+        .ok()?;
+        // The phantom points are the glyph's origin and advance: keep the origin at 0.
+        let (origin, end) = source.phantoms.get();
+        if origin != 0.0 {
+            for point in outline.contours.iter_mut().flat_map(|c| &mut c.points) {
+                point.x -= origin;
+            }
+        }
+        if let Some(bounds) = bounds_of(&outline.contours) {
+            outline.bounds = bounds;
+        }
+        Some(VariedGlyph {
+            outline,
+            advance_delta: end - origin,
+        })
+    }
+
     /// How many outlines have been parsed so far.
     #[cfg(test)]
     pub(crate) fn parsed_count(&self) -> usize {
@@ -990,6 +1060,129 @@ impl GlyphTable {
 trait RawGlyphSource {
     fn count(&self) -> usize;
     fn raw(&self, gid: u16) -> Result<Cow<'_, RawGlyph>, LumenError>;
+
+    /// Moves the points of the simple (or empty) glyph `gid` to the instance being drawn.
+    fn vary_simple(&self, _gid: u16, _glyph: &mut ParsedGlyph) -> Result<(), LumenError> {
+        Ok(())
+    }
+
+    /// How far each component of the composite glyph `gid` moves in the instance being
+    /// drawn; empty when none does.
+    fn component_deltas(&self, _gid: u16, _slice: &[u8]) -> Result<Vec<(f32, f32)>, LumenError> {
+        Ok(Vec::new())
+    }
+}
+
+/// The glyphs of a font at one point of its variation space.
+struct VariedRawGlyphs<'a> {
+    base: LazyRawGlyphs<'a>,
+    variations: &'a VariationTables,
+    coords: &'a [i16],
+    /// The glyph being drawn, and the x deltas of its first two phantom points.
+    top: u16,
+    phantoms: Cell<(f32, f32)>,
+}
+
+impl VariedRawGlyphs<'_> {
+    /// Deltas of `points` followed by the four phantom points, which are dropped from the
+    /// result after those of the glyph being drawn are noted.
+    fn deltas(
+        &self,
+        gid: u16,
+        mut points: Vec<(f32, f32)>,
+        contour_ends: &[usize],
+    ) -> Result<Vec<(f32, f32)>, LumenError> {
+        let count = points.len();
+        points.resize(count + 4, (0.0, 0.0));
+        let mut deltas = self.variations.gvar.deltas(
+            gid,
+            self.coords,
+            &points,
+            contour_ends,
+            self.base.limits,
+        )?;
+        if gid == self.top {
+            let x = |i: usize| deltas.get(i).map_or(0.0, |d| d.0);
+            self.phantoms.set((x(count), x(count + 1)));
+        }
+        deltas.truncate(count);
+        Ok(deltas)
+    }
+}
+
+impl RawGlyphSource for VariedRawGlyphs<'_> {
+    fn count(&self) -> usize {
+        self.base.count()
+    }
+
+    fn raw(&self, gid: u16) -> Result<Cow<'_, RawGlyph>, LumenError> {
+        self.base.raw(gid)
+    }
+
+    fn vary_simple(&self, gid: u16, glyph: &mut ParsedGlyph) -> Result<(), LumenError> {
+        let mut points = Vec::new();
+        let mut ends = Vec::with_capacity(glyph.contours.len());
+        for contour in &glyph.contours {
+            points.extend(contour.points.iter().map(|p| (p.x, p.y)));
+            ends.push(points.len());
+        }
+        let deltas = self.deltas(gid, points, &ends)?;
+        let all = glyph.contours.iter_mut().flat_map(|c| &mut c.points);
+        for (point, (dx, dy)) in all.zip(deltas) {
+            point.x += dx;
+            point.y += dy;
+        }
+        Ok(())
+    }
+
+    fn component_deltas(&self, gid: u16, slice: &[u8]) -> Result<Vec<(f32, f32)>, LumenError> {
+        let count = count_components(slice, self.base.limits)?;
+        // Components are not on contours, so those left out do not move.
+        self.deltas(gid, vec![(0.0, 0.0); count], &[])
+    }
+}
+
+/// Number of components of a composite glyph.
+fn count_components(slice: &[u8], limits: &ResourceLimits) -> Result<usize, LumenError> {
+    let mut r = Reader::new(slice);
+    let mut count = 0usize;
+    loop {
+        let flags = r.read_u16()?;
+        let args = if (flags & 0x0001) != 0 { 4 } else { 2 };
+        let transform = if (flags & 0x0008) != 0 {
+            2
+        } else if (flags & 0x0040) != 0 {
+            4
+        } else if (flags & 0x0080) != 0 {
+            8
+        } else {
+            0
+        };
+        r.skip(2 + args + transform)?;
+        count += 1;
+        check_limit(LimitKind::GlyphPoints, count, limits.max_glyph_points)
+            .map_err(font_limit_error)?;
+        if (flags & 0x0020) == 0 {
+            return Ok(count);
+        }
+    }
+}
+
+fn bounds_of(contours: &[Contour]) -> Option<GlyphBounds> {
+    let mut points = contours.iter().flat_map(|c| &c.points);
+    let first = points.next()?;
+    let (mut min, mut max) = ((first.x, first.y), (first.x, first.y));
+    for p in points {
+        min = (min.0.min(p.x), min.1.min(p.y));
+        max = (max.0.max(p.x), max.1.max(p.y));
+    }
+    // Float to integer casts saturate.
+    Some(GlyphBounds {
+        xmin: min.0.floor() as i16,
+        ymin: min.1.floor() as i16,
+        xmax: max.0.ceil() as i16,
+        ymax: max.1.ceil() as i16,
+    })
 }
 
 impl RawGlyphSource for [RawGlyph] {
@@ -1273,28 +1466,31 @@ fn resolve_glyph<S: RawGlyphSource + ?Sized>(
     let raw = raw_glyphs.raw(gid)?;
 
     let glyph = match raw.as_ref() {
-        RawGlyph::Empty => ParsedGlyph {
-            bounds: GlyphBounds::default(),
-            contours: Vec::new(),
-        },
-        RawGlyph::Simple(simple) => simple.clone(),
+        RawGlyph::Empty => {
+            let mut empty = ParsedGlyph {
+                bounds: GlyphBounds::default(),
+                contours: Vec::new(),
+            };
+            raw_glyphs.vary_simple(gid, &mut empty)?;
+            empty
+        }
+        RawGlyph::Simple(simple) => {
+            let mut simple = simple.clone();
+            raw_glyphs.vary_simple(gid, &mut simple)?;
+            simple
+        }
         RawGlyph::Composite {
             bounds,
             slice_start,
             slice_end,
         } => {
+            let slice = glyf.get(*slice_start..*slice_end).ok_or_else(|| {
+                font_error("TTF_GLYF_OUT_OF_BOUNDS", "composite glyph slice invalid")
+            })?;
+            let deltas = raw_glyphs.component_deltas(gid, slice)?;
             visiting.push(gid);
             let comp_res = resolve_composite_glyph(
-                *bounds,
-                glyf.get(*slice_start..*slice_end).ok_or_else(|| {
-                    font_error("TTF_GLYF_OUT_OF_BOUNDS", "composite glyph slice invalid")
-                })?,
-                glyf,
-                raw_glyphs,
-                cache,
-                visiting,
-                depth,
-                limits,
+                *bounds, slice, &deltas, glyf, raw_glyphs, cache, visiting, depth, limits,
             );
             visiting.pop();
             comp_res?
@@ -1309,6 +1505,7 @@ fn resolve_glyph<S: RawGlyphSource + ?Sized>(
 fn resolve_composite_glyph<S: RawGlyphSource + ?Sized>(
     bounds: GlyphBounds,
     comp_slice: &[u8],
+    deltas: &[(f32, f32)],
     glyf: &[u8],
     raw_glyphs: &S,
     cache: &mut HashMap<u16, ParsedGlyph>,
@@ -1337,6 +1534,7 @@ fn resolve_composite_glyph<S: RawGlyphSource + ?Sized>(
     let mut r = Reader::new(comp_slice);
     let mut contours = Vec::new();
     let mut total_points = 0usize;
+    let mut component_index = 0usize;
 
     let last_flags = loop {
         let flags = r.read_u16()?;
@@ -1390,9 +1588,11 @@ fn resolve_composite_glyph<S: RawGlyphSource + ?Sized>(
             limits,
         )?;
 
+        let delta = deltas.get(component_index).copied().unwrap_or_default();
+        component_index += 1;
         let (dx, dy) = if (flags & ARGS_ARE_XY_VALUES) != 0 {
-            let raw_dx = arg1 as f32;
-            let raw_dy = arg2 as f32;
+            let raw_dx = arg1 as f32 + delta.0;
+            let raw_dy = arg2 as f32 + delta.1;
             if (flags & SCALED_COMPONENT_OFFSET) != 0 && (flags & UNSCALED_COMPONENT_OFFSET) == 0 {
                 (a * raw_dx + c * raw_dy, b * raw_dx + d * raw_dy)
             } else {

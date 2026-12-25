@@ -14,6 +14,9 @@ mod binary;
 #[cfg(test)]
 mod binary_tests;
 mod binding_map;
+mod bytecode;
+#[cfg(test)]
+mod bytecode_bench;
 mod computed_style;
 #[cfg(test)]
 mod conformance_tests;

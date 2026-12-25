@@ -1,6 +1,7 @@
 //! `receiver.method(...)` calls and writing receivers back after a call.
 
 use super::*;
+use crate::bytecode::Location;
 
 impl ScriptContext {
     #[allow(clippy::too_many_arguments)]
@@ -398,26 +399,7 @@ impl ScriptContext {
             let mut args =
                 self.eval_call_args(doc, remaining, fuel, call_depth, event_state.as_deref_mut())?;
             if property == "apply" {
-                args = match args.first() {
-                    Some(ScriptValue::Array(items)) => items
-                        .items()
-                        .iter()
-                        .map(|value| value.array_item_value().clone())
-                        .collect(),
-                    None | Some(ScriptValue::Null | ScriptValue::Undefined) => Vec::new(),
-                    Some(list @ (ScriptValue::Object(_) | ScriptValue::ObjectRef(_))) => {
-                        let list = list.clone();
-                        self.array_like_items(doc, &list, fuel, call_depth)?
-                    }
-                    _ => {
-                        return Err(EvalAbort::Lumen(record(
-                            ErrorTier::Medium,
-                            Subsystem::Script,
-                            "SCRIPT_TYPE_ERROR",
-                            "Array method apply expects an array of arguments",
-                        )))
-                    }
-                };
+                args = self.apply_arguments(doc, &args, fuel, call_depth)?;
             }
             let (result, updated) = self.invoke_array_method(
                 doc,
@@ -478,6 +460,16 @@ impl ScriptContext {
         property: &str,
         args: &'a [CallArg],
     ) -> Option<(&'static str, &'a Expr, &'a [CallArg])> {
+        let name = self.array_method_of_call(receiver, property)?;
+        let (CallArg::Expr(this_expr), rest) = args.split_first()? else {
+            return None;
+        };
+        Some((name, this_expr, rest))
+    }
+
+    /// The array method that `receiver.call` or `receiver.apply` runs, when the receiver is a
+    /// native one.
+    fn array_method_of_call(&self, receiver: &ScriptValue, property: &str) -> Option<&'static str> {
         let ScriptValue::Function(id) = receiver else {
             return None;
         };
@@ -488,10 +480,110 @@ impl ScriptContext {
         let CallableFn::Host(HostBuiltin::ArrayMethod(name)) = self.functions.get(*id)? else {
             return None;
         };
-        let (CallArg::Expr(this_expr), rest) = args.split_first()? else {
-            return None;
-        };
-        Some((name, this_expr, rest))
+        Some(name)
+    }
+
+    /// The arguments `apply` takes from its second parameter.
+    fn apply_arguments(
+        &mut self,
+        doc: &mut Document,
+        args: &[ScriptValue],
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+    ) -> Result<Vec<ScriptValue>, EvalAbort> {
+        Ok(match args.first() {
+            Some(ScriptValue::Array(items)) => items
+                .items()
+                .iter()
+                .map(|value| value.array_item_value().clone())
+                .collect(),
+            None | Some(ScriptValue::Null | ScriptValue::Undefined) => Vec::new(),
+            Some(list @ (ScriptValue::Object(_) | ScriptValue::ObjectRef(_))) => {
+                let list = list.clone();
+                self.array_like_items(doc, &list, fuel, call_depth)?
+            }
+            _ => {
+                return Err(EvalAbort::Lumen(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_TYPE_ERROR",
+                    "Array method apply expects an array of arguments",
+                )))
+            }
+        })
+    }
+
+    /// [`call_member`](Self::call_member) for compiled code, whose receiver and arguments are
+    /// values already. Gives the result, the new version of a receiver held by value and which
+    /// of `(location, first_location)` it came from.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn invoke_member_values<'l>(
+        &mut self,
+        doc: &mut Document,
+        receiver: ScriptValue,
+        property: &str,
+        indexed: bool,
+        mut args: Vec<ScriptValue>,
+        (location, first_location): (&'l Location, &'l Location),
+        label: &str,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<(ScriptValue, Option<ScriptValue>, &'l Location), EvalAbort> {
+        if let (true, ScriptValue::Array(items), Ok(index)) =
+            (indexed, &receiver, property.parse::<usize>())
+        {
+            let function = items.items().get(index).cloned();
+            let Some(ScriptValue::Function(id)) = function else {
+                return Err(EvalAbort::Lumen(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_TYPE_ERROR",
+                    "array item is not callable",
+                )));
+            };
+            let result = self.call_user_fn_with_this(
+                doc,
+                id,
+                args,
+                Some(receiver),
+                fuel,
+                call_depth,
+                event_state,
+            )?;
+            return Ok((result, None, location));
+        }
+        if let Some(name) = self
+            .array_method_of_call(&receiver, property)
+            .filter(|_| !args.is_empty())
+        {
+            let target = args.remove(0);
+            if property == "apply" {
+                args = self.apply_arguments(doc, &args, fuel, call_depth)?;
+            }
+            let (result, updated) = self.invoke_array_method(
+                doc,
+                name,
+                Some(target),
+                args,
+                fuel,
+                call_depth,
+                event_state,
+            )?;
+            return Ok((result, updated, first_location));
+        }
+        match self.call_method(doc, receiver, property, args, fuel, call_depth, event_state) {
+            Ok((result, updated)) => Ok((result, updated, location)),
+            Err(EvalAbort::Lumen(mut err)) if err.code == "SCRIPT_TYPE_ERROR" => {
+                err.message = format!(
+                    "{} (calling {label}.{})",
+                    err.message,
+                    truncate_chars(property, 64)
+                );
+                Err(EvalAbort::Lumen(err))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -636,67 +728,79 @@ impl ScriptContext {
                     return Ok(());
                 }
                 ReceiverLocation::Property { owner, key, outer } => {
-                    let property = match &key {
-                        ReceiverKey::Named(name) => std::borrow::Cow::Borrowed(*name),
-                        ReceiverKey::Indexed(index) => {
-                            std::borrow::Cow::Owned(index.to_js_string())
+                    match self.store_into_owner(doc, owner, key, updated)? {
+                        Some(holder) => {
+                            updated = holder;
+                            location = outer.map(|location| *location);
                         }
-                    };
-                    updated = match owner {
-                        ScriptValue::Function(id) => {
-                            return self.set_function_property(id, &property, updated);
-                        }
-                        ScriptValue::Element(node_id) => {
-                            return set_element_property(self, doc, node_id, &property, updated);
-                        }
-                        ScriptValue::ObjectRef(id) => {
-                            return self.set_plain_property(id, &property, updated);
-                        }
-                        ScriptValue::Object(mut pairs) => {
-                            if set_host_object_property(
-                                self,
-                                doc,
-                                &pairs,
-                                &property,
-                                updated.clone(),
-                            )? {
-                                return Ok(());
-                            }
-                            if let Some((_, slot)) =
-                                pairs.iter_mut().find(|(name, _)| name == property.as_ref())
-                            {
-                                *slot = updated;
-                            } else {
-                                self.alloc_heap(
-                                    property
-                                        .len()
-                                        .saturating_add(estimate_value_bytes(&updated)),
-                                )?;
-                                pairs.push((property.into_owned(), updated));
-                            }
-                            ScriptValue::Object(pairs)
-                        }
-                        ScriptValue::Array(items) => {
-                            let ReceiverKey::Indexed(index) = key else {
-                                return Ok(());
-                            };
-                            let index = index.to_number();
-                            if !index.is_finite() || index < 0.0 {
-                                return Ok(());
-                            }
-                            if let Some(slot) = items.items().get_mut(index as usize) {
-                                *slot = updated;
-                            }
-                            // The array is shared, so the change is already visible to its holders.
-                            return Ok(());
-                        }
-                        _ => return Ok(()),
-                    };
-                    location = outer.map(|location| *location);
+                        None => return Ok(()),
+                    }
                 }
             }
         }
         Ok(())
+    }
+
+    /// Stores `updated` as `owner[key]`, and gives the new version of `owner` when it is held
+    /// by value and so has to be stored in turn.
+    pub(super) fn store_into_owner(
+        &mut self,
+        doc: &mut Document,
+        owner: ScriptValue,
+        key: ReceiverKey<'_>,
+        updated: ScriptValue,
+    ) -> Result<Option<ScriptValue>, LumenError> {
+        let property = match &key {
+            ReceiverKey::Named(name) => std::borrow::Cow::Borrowed(*name),
+            ReceiverKey::Indexed(index) => std::borrow::Cow::Owned(index.to_js_string()),
+        };
+        Ok(Some(match owner {
+            ScriptValue::Function(id) => {
+                self.set_function_property(id, &property, updated)?;
+                return Ok(None);
+            }
+            ScriptValue::Element(node_id) => {
+                set_element_property(self, doc, node_id, &property, updated)?;
+                return Ok(None);
+            }
+            ScriptValue::ObjectRef(id) => {
+                self.set_plain_property(id, &property, updated)?;
+                return Ok(None);
+            }
+            ScriptValue::Object(mut pairs) => {
+                if set_host_object_property(self, doc, &pairs, &property, updated.clone())? {
+                    return Ok(None);
+                }
+                if let Some((_, slot)) =
+                    pairs.iter_mut().find(|(name, _)| name == property.as_ref())
+                {
+                    *slot = updated;
+                } else {
+                    self.alloc_heap(
+                        property
+                            .len()
+                            .saturating_add(estimate_value_bytes(&updated)),
+                    )?;
+                    pairs.push((property.into_owned(), updated));
+                }
+                ScriptValue::Object(pairs)
+            }
+            ScriptValue::Array(items) => {
+                let ReceiverKey::Indexed(index) = key else {
+                    return Ok(None);
+                };
+                let index = index.to_number();
+                if !index.is_finite() || index < 0.0 {
+                    return Ok(None);
+                }
+                if let Some(slot) = items.items().get_mut(index as usize) {
+                    *slot = updated;
+                }
+                // The array is shared, so the change is already visible to its holders.
+                return Ok(None);
+            }
+            _ => return Ok(None),
+        }))
     }
 }
 

@@ -202,6 +202,7 @@ impl SystemFallback {
                     ranges: Arc::from([]),
                     bold: false,
                     oblique: false,
+                    instance: None,
                 };
                 // Loaded once per process and kept for it, like the fonts of the system.
                 Some(Box::leak(Box::new(link)))

@@ -120,13 +120,26 @@ impl ScriptContext {
         object: &Expr,
         property: &str,
     ) -> Result<(), EvalAbort> {
+        if nullish_kind(obj).is_none() {
+            return Ok(());
+        }
+        self.reject_nullish_source(obj, &describe_expr(object, 4), property)
+    }
+
+    /// [`reject_nullish_read`](Self::reject_nullish_read) for an object the source wrote as
+    /// `object`.
+    pub(super) fn reject_nullish_source(
+        &self,
+        obj: &ScriptValue,
+        object: &str,
+        property: &str,
+    ) -> Result<(), EvalAbort> {
         let Some(kind) = nullish_kind(obj) else {
             return Ok(());
         };
         Err(self.method_type_error(format!(
-            "cannot read properties of {kind} (reading '{}' of {})",
+            "cannot read properties of {kind} (reading '{}' of {object})",
             truncate_chars(property, 64),
-            describe_expr(object, 4),
         )))
     }
 

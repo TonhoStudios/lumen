@@ -127,19 +127,38 @@ impl ScriptContext {
                 location,
             } => (object, key, location),
         };
+        if let Some(updated) = self.write_member(doc, &object, &key, value, fuel, depth, event)? {
+            self.store_method_receiver(doc, location, updated)?;
+        }
+        Ok(())
+    }
+
+    /// Writes a property of `object`. A host object held by value gives back its new
+    /// version, for the caller to store where the object came from.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn write_member(
+        &mut self,
+        doc: &mut Document,
+        object: &ScriptValue,
+        key: &ReceiverKey<'_>,
+        value: ScriptValue,
+        fuel: &mut BudgetCounter,
+        depth: usize,
+        event: Option<&mut EventRuntimeState>,
+    ) -> Result<Option<ScriptValue>, EvalAbort> {
         // The common case first: an existing element of an array.
         if let (ScriptValue::Array(array), ReceiverKey::Indexed(ScriptValue::Number(position))) =
-            (&object, &key)
+            (object, key)
         {
             if *position >= 0.0 && position.fract() == 0.0 && array.restriction() == 0 {
                 if let Some(slot) = array.items().get_mut(*position as usize) {
                     *slot = value;
-                    return Ok(());
+                    return Ok(None);
                 }
             }
         }
         if let (ScriptValue::Binary(target), ReceiverKey::Indexed(ScriptValue::Number(position))) =
-            (&object, &key)
+            (object, key)
         {
             if *position >= 0.0
                 && position.fract() == 0.0
@@ -147,18 +166,31 @@ impl ScriptContext {
                 && target.element_kind().is_some_and(|kind| !kind.is_bigint())
             {
                 target.set(*position as usize, &value);
-                return Ok(());
+                return Ok(None);
             }
         }
-        let name = match &key {
+        let name = match key {
             ReceiverKey::Named(name) => std::borrow::Cow::Borrowed(*name),
             ReceiverKey::Indexed(index) => index.key_text(),
         };
-        let written = self.write_property(doc, &object, &name, value, fuel, depth, event)?;
-        if let property_ops::Written::Replaced(updated) = written {
-            self.store_method_receiver(doc, location, updated)?;
-        }
-        Ok(())
+        let written = self.write_property(doc, object, &name, value, fuel, depth, event)?;
+        Ok(match written {
+            property_ops::Written::Replaced(updated) => Some(updated),
+            _ => None,
+        })
+    }
+
+    /// Assigns a variable or global by name, running its setter if it has one.
+    pub(super) fn store_name(
+        &mut self,
+        doc: &mut Document,
+        name: &crate::ident::Ident,
+        value: ScriptValue,
+        fuel: &mut BudgetCounter,
+        depth: usize,
+        event: Option<&mut EventRuntimeState>,
+    ) -> Result<(), EvalAbort> {
+        self.write_place(doc, Place::Binding(name), value, fuel, depth, event)
     }
 
     /// `target op value`.
@@ -256,37 +288,43 @@ impl ScriptContext {
     ) -> Result<ScriptValue, EvalAbort> {
         let place = self.resolve_place(doc, target, fuel, depth, event.as_deref_mut())?;
         let current = self.read_place(doc, &place, fuel, depth, event.as_deref_mut())?;
+        let (old, new) =
+            self.step_value(doc, current, delta < 0.0, fuel, depth, event.as_deref_mut())?;
+        self.write_place(doc, place, new.clone(), fuel, depth, event)?;
+        Ok(if prefix { new } else { old })
+    }
+
+    /// The numeric value of `current` and the one `++` or `--` gives it.
+    pub(super) fn step_value(
+        &mut self,
+        doc: &mut Document,
+        current: ScriptValue,
+        decrement: bool,
+        fuel: &mut BudgetCounter,
+        depth: usize,
+        event: Option<&mut EventRuntimeState>,
+    ) -> Result<(ScriptValue, ScriptValue), EvalAbort> {
+        let delta = if decrement { -1.0 } else { 1.0 };
         let old = match current {
             ScriptValue::Number(number) => number,
             ScriptValue::BigInt(old) => {
                 let one = Arc::new(BigInt::one());
                 let new = self.eval_binary(
-                    if delta > 0.0 {
-                        BinaryOp::Add
-                    } else {
+                    if decrement {
                         BinaryOp::Sub
+                    } else {
+                        BinaryOp::Add
                     },
                     ScriptValue::BigInt(Arc::clone(&old)),
                     ScriptValue::BigInt(one),
                 )?;
-                self.write_place(doc, place, new.clone(), fuel, depth, event)?;
-                return Ok(if prefix {
-                    new
-                } else {
-                    ScriptValue::BigInt(old)
-                });
+                return Ok((ScriptValue::BigInt(old), new));
             }
             other => self
-                .to_primitive(doc, other, Hint::Number, fuel, depth, event.as_deref_mut())?
+                .to_primitive(doc, other, Hint::Number, fuel, depth, event)?
                 .to_number(),
         };
-        let new = ScriptValue::Number(old + delta);
-        self.write_place(doc, place, new.clone(), fuel, depth, event)?;
-        Ok(if prefix {
-            new
-        } else {
-            ScriptValue::Number(old)
-        })
+        Ok((ScriptValue::Number(old), ScriptValue::Number(old + delta)))
     }
 
     /// `delete target`: removes a property; anything else is evaluated and kept.

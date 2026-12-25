@@ -30,6 +30,7 @@
 - As páginas podem escolher o que cada pedido revela sobre o seu endereço: o atributo `referrerpolicy` em links, imagens, scripts e folhas de estilo, `rel="noreferrer"` em links e formulários, e as opções `referrer` e `referrerPolicy` de `fetch()` e `Request`.
 - `translate`, `rotate` e `scale` funcionam como propriedades próprias, aplicadas em volta de `transform`, com transições, animações e `getComputedStyle`. Páginas feitas com frameworks recentes de classes utilitárias movem e centralizam caixas com elas; essas caixas ficavam fora do lugar.
 - `@property` registra propriedades personalizadas: o valor inicial vale onde nada as define, e `inherits: false` impede que cheguem aos filhos. A `syntax` delas não é verificada, e elas mudam de uma vez em animações.
+- Fontes variáveis (TrueType fvar/gvar, com avar e HVAR) agora são desenhadas e medidas no font-weight pedido, em vez de sempre usar a instância padrão.
 
 ## Melhorias
 
@@ -62,6 +63,7 @@
 - Links para uma parte da mesma página rolam até ela sem carregar a página de novo.
 - Seguir um link informa ao próximo site de qual página ele veio, conforme a política de referrer da página, e `document.referrer` mostra esse endereço.
 - Páginas abertas a partir de outro site recebem os cookies `SameSite=Lax`, mas não mais os `SameSite=Strict`, como em outros navegadores.
+- Funções JavaScript executadas com frequência agora são compiladas para bytecode, com as variáveis resolvidas para registradores numerados em vez de buscadas pelo nome. Funções com laço são compiladas na primeira chamada; as demais, após 32 chamadas. A aritmética com variáveis locais fica cerca de 4 vezes mais rápida, closures cerca de 2,5 vezes, e a recursão alcança mais níveis (de 53 para 85 em chamadas simples). Funções que criam closures ou usam eval, with, try, arguments ou iteradores continuam no interpretador de árvore, com os mesmos resultados.
 
 ## Correções
 

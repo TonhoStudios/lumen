@@ -77,6 +77,10 @@ pub(crate) struct FnNode {
     pub(crate) uses_arguments: bool,
     /// Byte offset of the body in its script, for error messages.
     pub(crate) offset: usize,
+    /// The bytecode of the body, when it was worth compiling.
+    pub(crate) compiled: crate::bytecode::Compiled,
+    /// Calls made before the body was compiled.
+    pub(crate) calls: crate::bytecode::CallCount,
 }
 
 /// Statements of a body that can suspend, with what they declare.

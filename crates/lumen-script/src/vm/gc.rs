@@ -610,8 +610,16 @@ impl ScriptContext {
             parked_scopes,
             spare_arg_lists: _,
             spare_frames: _,
+            bc_stack,
+            #[cfg(test)]
+                tree_walking_only: _,
+            #[cfg(test)]
+                compiled_calls: _,
+            #[cfg(test)]
+                compile_after: _,
         } = self;
 
+        marker.values(bc_stack);
         marker.node(doc.root());
         for scope in scopes.iter().chain(parked_scopes.iter().flatten()) {
             marker.env(scope);

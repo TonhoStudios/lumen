@@ -11,6 +11,7 @@ use lumen_error::{ErrorTier, LumenError, Subsystem};
 use lumen_limits::ResourceLimits;
 
 use crate::ttf::font_error;
+use crate::variations::WGHT;
 use crate::{Font, FontLink};
 
 /// Weight from which text counts as bold.
@@ -95,13 +96,22 @@ impl Face {
 
     fn link(&self, request: &FontRequest<'_>) -> FontLink {
         let primary = self.font.primary();
-        // Lumen draws the default instance of a variable font, which is its regular weight.
-        let covers_bold = *self.weights.start() >= BOLD;
+        // A variable font is drawn at the weight asked for, within what the rule and the
+        // `wght` axis cover (CSS Fonts 4 §7.2).
+        let ruled = request
+            .weight
+            .clamp(*self.weights.start(), *self.weights.end());
+        let wght = primary.inner.weight_value(ruled);
+        let instance = wght.and_then(|value| primary.inner.instance(&[(WGHT, value)]));
+        let covers_bold = wght.map_or(*self.weights.start() >= BOLD, |value| {
+            value >= f32::from(BOLD)
+        });
         FontLink {
             inner: Arc::clone(&primary.inner),
             ranges: Arc::clone(&self.ranges),
             bold: request.weight >= BOLD && !covers_bold,
             oblique: request.italic && !self.italic,
+            instance,
         }
     }
 }
@@ -245,6 +255,7 @@ impl FontRegistry {
                 ranges: Arc::from([]),
                 bold: request.weight >= BOLD,
                 oblique: request.italic,
+                instance: None,
             });
             Font::from_chain(chain)
         };

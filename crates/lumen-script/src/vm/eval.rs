@@ -47,35 +47,7 @@ impl ScriptContext {
                 self.ensure_heap_room(s.len())?;
                 Ok(ScriptValue::String(s.clone()))
             }
-            Expr::Ident(name) => {
-                match self.resolve_ident(doc, name, fuel, call_depth, event_state.as_deref_mut())? {
-                    bindings::NameRef::Binding(value)
-                        if accessors::accessor_parts(&value).is_some() =>
-                    {
-                        self.resolve_accessor_read(
-                            doc,
-                            &make_window_object(),
-                            value,
-                            fuel,
-                            call_depth,
-                            event_state,
-                        )
-                    }
-                    bindings::NameRef::Binding(value) => Ok(value),
-                    bindings::NameRef::WithObject(object) => self.read_script_property(
-                        doc,
-                        &object,
-                        &ReceiverKey::Named(name),
-                        fuel,
-                        call_depth,
-                        event_state,
-                    ),
-                    // Properties of `window` are global names too (`innerWidth`, `scrollY`, ...).
-                    bindings::NameRef::Missing => self
-                        .undeclared_name(doc, name)?
-                        .ok_or_else(|| self.not_defined_error(name)),
-                }
-            }
+            Expr::Ident(name) => self.read_name(doc, name, fuel, call_depth, event_state),
             Expr::This => Ok(self.lookup_var("this").unwrap_or(ScriptValue::Undefined)),
             Expr::Array(items) => {
                 let mut out = Vec::with_capacity(items.len());
@@ -641,42 +613,15 @@ impl ScriptContext {
                             call_depth,
                             event_state.as_deref_mut(),
                         )?;
-                        // A global built-in by name only while the name still refers to it,
-                        // so a page's own `open` or `scroll` function runs instead.
-                        let is_builtin = match &binding {
-                            None => true,
-                            Some(ScriptValue::Function(id)) => matches!(
-                                self.functions.get(*id),
-                                Some(CallableFn::Host(HostBuiltin::GlobalFn(name))) if *name == fn_name.as_str()
-                            ),
-                            Some(_) => false,
-                        };
-                        if is_builtin {
-                            let converted = self.primitive_arguments(
-                                doc,
-                                fn_name,
-                                arg_vals.clone(),
-                                fuel,
-                                call_depth,
-                                event_state.as_deref_mut(),
-                            )?;
-                            if let Some(val) = call_global_builtin(self, fn_name, &converted)? {
-                                return Ok(val);
-                            }
-                        }
-                        let callee_val = match binding {
-                            Some(value) => value,
-                            None => self
-                                .undeclared_name(doc, fn_name)?
-                                .ok_or_else(|| self.not_defined_error(fn_name))?,
-                        };
-                        let ScriptValue::Function(fn_id) = callee_val else {
-                            return Err(self.method_type_error(format!(
-                                "'{fn_name}' is not a function (binding type {})",
-                                callee_val.type_of(),
-                            )));
-                        };
-                        self.call_user_fn(doc, fn_id, arg_vals, fuel, call_depth, event_state)
+                        self.call_named(
+                            doc,
+                            fn_name,
+                            binding,
+                            arg_vals,
+                            fuel,
+                            call_depth,
+                            event_state,
+                        )
                     }
                     other => {
                         let callee_val = self.eval_expr(
@@ -705,76 +650,10 @@ impl ScriptContext {
                     return self.eval_delete(doc, expr, fuel, call_depth, event_state);
                 }
                 if let (UnaryOp::Typeof, Expr::Ident(name)) = (op, &**expr) {
-                    // `typeof` is the one way to ask about a name that may not exist.
-                    let resolved = match self.resolve_ident(
-                        doc,
-                        name,
-                        fuel,
-                        call_depth,
-                        event_state.as_deref_mut(),
-                    )? {
-                        bindings::NameRef::Binding(value)
-                            if accessors::accessor_parts(&value).is_some() =>
-                        {
-                            Some(self.resolve_accessor_read(
-                                doc,
-                                &make_window_object(),
-                                value,
-                                fuel,
-                                call_depth,
-                                event_state,
-                            )?)
-                        }
-                        bindings::NameRef::Binding(value) => Some(value),
-                        bindings::NameRef::WithObject(object) => Some(self.read_script_property(
-                            doc,
-                            &object,
-                            &ReceiverKey::Named(name),
-                            fuel,
-                            call_depth,
-                            event_state,
-                        )?),
-                        bindings::NameRef::Missing => self.undeclared_name(doc, name)?,
-                    };
-                    return Ok(ScriptValue::String(
-                        resolved
-                            .map_or("undefined", |value| value.type_of())
-                            .to_string()
-                            .into(),
-                    ));
+                    return self.typeof_name(doc, name, fuel, call_depth, event_state);
                 }
                 let v = self.eval_expr(doc, expr, fuel, call_depth, event_state)?;
-                let v = if matches!(op, UnaryOp::Neg | UnaryOp::Pos | UnaryOp::BitNot) {
-                    self.to_primitive(doc, v, Hint::Number, fuel, call_depth, None)?
-                } else {
-                    v
-                };
-                if let ScriptValue::BigInt(value) = &v {
-                    match op {
-                        UnaryOp::Neg => return Ok(ScriptValue::BigInt(Arc::new(value.negated()))),
-                        UnaryOp::BitNot => {
-                            return Ok(ScriptValue::BigInt(Arc::new(value.bit_not())));
-                        }
-                        UnaryOp::Pos => {
-                            return Err(EvalAbort::Lumen(record(
-                                ErrorTier::Medium,
-                                Subsystem::Script,
-                                "SCRIPT_TYPE_ERROR",
-                                "Cannot convert a BigInt value to a number",
-                            )));
-                        }
-                        _ => {}
-                    }
-                }
-                Ok(match op {
-                    UnaryOp::Not => ScriptValue::Bool(!v.is_truthy()),
-                    UnaryOp::Neg => ScriptValue::Number(-v.to_number()),
-                    UnaryOp::Pos => ScriptValue::Number(v.to_number()),
-                    UnaryOp::BitNot => ScriptValue::Number(f64::from(!js_to_i32(&v))),
-                    UnaryOp::Typeof => ScriptValue::String(crate::JsStr::constant(v.type_of())),
-                    UnaryOp::Void => ScriptValue::Undefined,
-                    UnaryOp::Delete => ScriptValue::Bool(true),
-                })
+                self.unary_value(doc, *op, v, fuel, call_depth)
             }
             Expr::Update { target, op, prefix } => {
                 let delta = match op {
@@ -787,55 +666,7 @@ impl ScriptContext {
                 let lv = self.eval_expr(doc, left, fuel, call_depth, event_state.as_deref_mut())?;
                 let rv =
                     self.eval_expr(doc, right, fuel, call_depth, event_state.as_deref_mut())?;
-                if let (ScriptValue::Number(left), ScriptValue::Number(right)) = (&lv, &rv) {
-                    if let Some(result) = operators::number_binary(*op, *left, *right) {
-                        return Ok(result);
-                    }
-                }
-                if *op == BinaryOp::In {
-                    let key = self
-                        .property_key(doc, lv, fuel, call_depth, event_state.as_deref_mut())?
-                        .to_js_string();
-                    return self
-                        .contains_property(doc, &rv, &key, fuel, call_depth, event_state)
-                        .map(ScriptValue::Bool);
-                }
-                if let (
-                    BinaryOp::Instanceof,
-                    ScriptValue::Element(node),
-                    ScriptValue::Function(fid),
-                ) = (*op, &lv, &rv)
-                {
-                    return Ok(ScriptValue::Bool(
-                        self.node_is_instance_of(doc, *node, *fid),
-                    ));
-                }
-                if let (BinaryOp::Instanceof, ScriptValue::Function(fid)) = (*op, &rv) {
-                    if !matches!(self.functions.get(*fid), Some(CallableFn::Host(_))) {
-                        let test = self.static_member(*fid, "@@hasInstance");
-                        if let Some(StaticMember::Value(ScriptValue::Function(test))) = test {
-                            let result = self.call_user_fn_with_this(
-                                doc,
-                                test,
-                                vec![lv],
-                                Some(rv),
-                                fuel,
-                                call_depth,
-                                event_state,
-                            )?;
-                            return Ok(ScriptValue::Bool(result.is_truthy()));
-                        }
-                    }
-                }
-                if let (BinaryOp::Instanceof, ScriptValue::Function(fid)) = (*op, &rv) {
-                    let on_chain = self.prototype_chain_has(doc, &lv, *fid);
-                    // The class of an instance says nothing about a prototype set later.
-                    if on_chain || self.linked_prototypes.contains_key(fid) {
-                        return Ok(ScriptValue::Bool(on_chain));
-                    }
-                }
-                let (lv, rv) = self.primitive_operands(doc, *op, lv, rv, fuel, call_depth)?;
-                Ok(self.eval_binary(*op, lv, rv)?)
+                self.binary_values(doc, *op, lv, rv, fuel, call_depth, event_state)
             }
             Expr::Logical { op, left, right } => {
                 let lv = self.eval_expr(doc, left, fuel, call_depth, event_state.as_deref_mut())?;
@@ -882,9 +713,13 @@ impl ScriptContext {
     }
 
     fn not_a_function(&self, callee: &Expr, value: &ScriptValue) -> EvalAbort {
+        self.not_a_function_source(&describe_expr(callee, 4), value)
+    }
+
+    /// The `TypeError` of calling `value`, which the source wrote as `callee`.
+    pub(super) fn not_a_function_source(&self, callee: &str, value: &ScriptValue) -> EvalAbort {
         self.method_type_error(format!(
-            "{} is not a function (it is {})",
-            describe_expr(callee, 4),
+            "{callee} is not a function (it is {})",
             value.type_of(),
         ))
     }
@@ -999,19 +834,263 @@ impl ScriptContext {
             let label = match callee {
                 Expr::Ident(name) => format!("'{name}'"),
                 Expr::Member { property, .. } => format!("'.{property}'"),
-                _ => format!("({})", callee_val.type_of()),
+                _ => String::new(),
             };
-            return Err(EvalAbort::Lumen(record(
-                ErrorTier::Medium,
-                Subsystem::Script,
-                "SCRIPT_TYPE_ERROR",
-                format!(
-                    "new target {label} ({}) is not a constructor {}",
-                    callee_val.type_of(),
-                    self.describe_origin()
-                ),
-            )));
+            return Err(self.not_a_constructor(&label, &callee_val));
         };
         self.construct_function(doc, fn_id, arg_vals, fuel, call_depth, event_state)
+    }
+
+    /// The value of a variable or global, getters included.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn read_name(
+        &mut self,
+        doc: &mut Document,
+        name: &crate::ident::Ident,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        match self.resolve_ident(doc, name, fuel, call_depth, event_state.as_deref_mut())? {
+            bindings::NameRef::Binding(value) if accessors::accessor_parts(&value).is_some() => {
+                self.resolve_accessor_read(
+                    doc,
+                    &make_window_object(),
+                    value,
+                    fuel,
+                    call_depth,
+                    event_state,
+                )
+            }
+            bindings::NameRef::Binding(value) => Ok(value),
+            bindings::NameRef::WithObject(object) => self.read_script_property(
+                doc,
+                &object,
+                &ReceiverKey::Named(name),
+                fuel,
+                call_depth,
+                event_state,
+            ),
+            // Properties of `window` are global names too (`innerWidth`, `scrollY`, ...).
+            bindings::NameRef::Missing => self
+                .undeclared_name(doc, name)?
+                .ok_or_else(|| self.not_defined_error(name)),
+        }
+    }
+
+    /// `typeof name`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn typeof_name(
+        &mut self,
+        doc: &mut Document,
+        name: &crate::ident::Ident,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        // `typeof` is the one way to ask about a name that may not exist.
+        let resolved =
+            match self.resolve_ident(doc, name, fuel, call_depth, event_state.as_deref_mut())? {
+                bindings::NameRef::Binding(value)
+                    if accessors::accessor_parts(&value).is_some() =>
+                {
+                    Some(self.resolve_accessor_read(
+                        doc,
+                        &make_window_object(),
+                        value,
+                        fuel,
+                        call_depth,
+                        event_state,
+                    )?)
+                }
+                bindings::NameRef::Binding(value) => Some(value),
+                bindings::NameRef::WithObject(object) => Some(self.read_script_property(
+                    doc,
+                    &object,
+                    &ReceiverKey::Named(name),
+                    fuel,
+                    call_depth,
+                    event_state,
+                )?),
+                bindings::NameRef::Missing => self.undeclared_name(doc, name)?,
+            };
+        Ok(ScriptValue::String(
+            resolved
+                .map_or("undefined", |value| value.type_of())
+                .to_string()
+                .into(),
+        ))
+    }
+
+    /// A unary operator other than `delete`, applied to its operand's value.
+    pub(super) fn unary_value(
+        &mut self,
+        doc: &mut Document,
+        op: UnaryOp,
+        v: ScriptValue,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+    ) -> Result<ScriptValue, EvalAbort> {
+        let v = if matches!(op, UnaryOp::Neg | UnaryOp::Pos | UnaryOp::BitNot) {
+            self.to_primitive(doc, v, Hint::Number, fuel, call_depth, None)?
+        } else {
+            v
+        };
+        if let ScriptValue::BigInt(value) = &v {
+            match op {
+                UnaryOp::Neg => return Ok(ScriptValue::BigInt(Arc::new(value.negated()))),
+                UnaryOp::BitNot => {
+                    return Ok(ScriptValue::BigInt(Arc::new(value.bit_not())));
+                }
+                UnaryOp::Pos => {
+                    return Err(EvalAbort::Lumen(record(
+                        ErrorTier::Medium,
+                        Subsystem::Script,
+                        "SCRIPT_TYPE_ERROR",
+                        "Cannot convert a BigInt value to a number",
+                    )));
+                }
+                _ => {}
+            }
+        }
+        Ok(match op {
+            UnaryOp::Not => ScriptValue::Bool(!v.is_truthy()),
+            UnaryOp::Neg => ScriptValue::Number(-v.to_number()),
+            UnaryOp::Pos => ScriptValue::Number(v.to_number()),
+            UnaryOp::BitNot => ScriptValue::Number(f64::from(!js_to_i32(&v))),
+            UnaryOp::Typeof => ScriptValue::String(crate::JsStr::constant(v.type_of())),
+            UnaryOp::Void => ScriptValue::Undefined,
+            UnaryOp::Delete => ScriptValue::Bool(true),
+        })
+    }
+
+    /// A binary operator applied to the values of its operands.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn binary_values(
+        &mut self,
+        doc: &mut Document,
+        op: BinaryOp,
+        lv: ScriptValue,
+        rv: ScriptValue,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        if let (ScriptValue::Number(left), ScriptValue::Number(right)) = (&lv, &rv) {
+            if let Some(result) = operators::number_binary(op, *left, *right) {
+                return Ok(result);
+            }
+        }
+        if op == BinaryOp::In {
+            let key = self
+                .property_key(doc, lv, fuel, call_depth, event_state.as_deref_mut())?
+                .to_js_string();
+            return self
+                .contains_property(doc, &rv, &key, fuel, call_depth, event_state)
+                .map(ScriptValue::Bool);
+        }
+        if let (BinaryOp::Instanceof, ScriptValue::Element(node), ScriptValue::Function(fid)) =
+            (op, &lv, &rv)
+        {
+            return Ok(ScriptValue::Bool(
+                self.node_is_instance_of(doc, *node, *fid),
+            ));
+        }
+        if let (BinaryOp::Instanceof, ScriptValue::Function(fid)) = (op, &rv) {
+            if !matches!(self.functions.get(*fid), Some(CallableFn::Host(_))) {
+                let test = self.static_member(*fid, "@@hasInstance");
+                if let Some(StaticMember::Value(ScriptValue::Function(test))) = test {
+                    let result = self.call_user_fn_with_this(
+                        doc,
+                        test,
+                        vec![lv],
+                        Some(rv),
+                        fuel,
+                        call_depth,
+                        event_state,
+                    )?;
+                    return Ok(ScriptValue::Bool(result.is_truthy()));
+                }
+            }
+        }
+        if let (BinaryOp::Instanceof, ScriptValue::Function(fid)) = (op, &rv) {
+            let on_chain = self.prototype_chain_has(doc, &lv, *fid);
+            // The class of an instance says nothing about a prototype set later.
+            if on_chain || self.linked_prototypes.contains_key(fid) {
+                return Ok(ScriptValue::Bool(on_chain));
+            }
+        }
+        let (lv, rv) = self.primitive_operands(doc, op, lv, rv, fuel, call_depth)?;
+        Ok(self.eval_binary(op, lv, rv)?)
+    }
+
+    /// Calls what a name referred to before its arguments ran (`None`: nothing declares it).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn call_named(
+        &mut self,
+        doc: &mut Document,
+        fn_name: &str,
+        binding: Option<ScriptValue>,
+        arg_vals: Vec<ScriptValue>,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        // A global built-in by name only while the name still refers to it,
+        // so a page's own `open` or `scroll` function runs instead.
+        let is_builtin = match &binding {
+            None => true,
+            Some(ScriptValue::Function(id)) => matches!(
+                self.functions.get(*id),
+                Some(CallableFn::Host(HostBuiltin::GlobalFn(name))) if *name == fn_name
+            ),
+            Some(_) => false,
+        };
+        if is_builtin {
+            let converted = self.primitive_arguments(
+                doc,
+                fn_name,
+                arg_vals.clone(),
+                fuel,
+                call_depth,
+                event_state.as_deref_mut(),
+            )?;
+            if let Some(val) = call_global_builtin(self, fn_name, &converted)? {
+                return Ok(val);
+            }
+        }
+        let callee_val = match binding {
+            Some(value) => value,
+            None => self
+                .undeclared_name(doc, fn_name)?
+                .ok_or_else(|| self.not_defined_error(fn_name))?,
+        };
+        let ScriptValue::Function(fn_id) = callee_val else {
+            return Err(self.method_type_error(format!(
+                "'{fn_name}' is not a function (binding type {})",
+                callee_val.type_of(),
+            )));
+        };
+        self.call_user_fn(doc, fn_id, arg_vals, fuel, call_depth, event_state)
+    }
+
+    /// The error of `new` on a value that is not a function; `label` is empty for a callee
+    /// that has no name.
+    pub(super) fn not_a_constructor(&self, label: &str, value: &ScriptValue) -> EvalAbort {
+        let label = if label.is_empty() {
+            format!("({})", value.type_of())
+        } else {
+            label.to_string()
+        };
+        EvalAbort::Lumen(record(
+            ErrorTier::Medium,
+            Subsystem::Script,
+            "SCRIPT_TYPE_ERROR",
+            format!(
+                "new target {label} ({}) is not a constructor {}",
+                value.type_of(),
+                self.describe_origin()
+            ),
+        ))
     }
 }

@@ -1,0 +1,637 @@
+//! Runs the bytecode of a function (`crate::bytecode`).
+//!
+//! Registers of all running frames share one stack, `bc_stack`, which the collector traces.
+//! A frame's variables are charged to the script heap as the bindings of an environment are.
+
+use super::*;
+use crate::ast::FnNode;
+#[cfg(not(test))]
+use crate::bytecode::CALLS_BEFORE_COMPILING;
+use crate::bytecode::{Code, Key, Location, Op, Reg, Site, MAX_STACK_REGISTERS, THIS};
+use crate::ident::Ident;
+
+/// A running frame: where its registers start and what its variables are charged.
+struct Frame<'c> {
+    code: &'c Code,
+    base: usize,
+    charged: usize,
+}
+
+impl ScriptContext {
+    /// The bytecode to call `node` with, when it has one and this call can use it.
+    pub(super) fn compiled_code<'n>(
+        &self,
+        node: &'n FnNode,
+        captured: &[Scope],
+    ) -> Option<&'n Code> {
+        #[cfg(test)]
+        if self.tree_walking_only {
+            return None;
+        }
+        // Inside `with`, a free name may be a property of its object: the tree walker asks.
+        if captured.iter().any(Scope::is_with) {
+            return None;
+        }
+        #[cfg(not(test))]
+        let after = CALLS_BEFORE_COMPILING;
+        #[cfg(test)]
+        let after = self.compile_after;
+        crate::bytecode::code_of(node, after)
+            .filter(|code| self.bc_stack.len() + usize::from(code.registers) <= MAX_STACK_REGISTERS)
+    }
+
+    /// Calls a compiled function and gives what it returned or threw.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn run_compiled(
+        &mut self,
+        doc: &mut Document,
+        code: &Code,
+        captured: Arc<[Scope]>,
+        args: Vec<ScriptValue>,
+        this: ScriptValue,
+        super_class: Option<usize>,
+        fuel: &mut BudgetCounter,
+        depth: usize,
+        event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        #[cfg(test)]
+        {
+            self.compiled_calls += 1;
+        }
+        let base = self.bc_stack.len();
+        self.bc_stack
+            .resize(base + usize::from(code.registers), ScriptValue::Undefined);
+        let mut frame = Frame {
+            code,
+            base,
+            charged: 0,
+        };
+        self.set_reg(&frame, THIS, this);
+        let mut args = args;
+        let mut given = args.drain(..);
+        for &(reg, rest) in &code.params {
+            if rest {
+                let remaining: Vec<ScriptValue> = given.by_ref().collect();
+                self.set_reg(&frame, reg, ScriptValue::Array(JsArray::from(remaining)));
+                break;
+            }
+            let value = given.next().unwrap_or(ScriptValue::Undefined);
+            self.set_reg(&frame, reg, value);
+        }
+        drop(given);
+        self.recycle_args(args);
+
+        // Free names are looked up in the globals and what the function captured.
+        let mut callee_scopes = self.spare_scope_stacks.pop().unwrap_or_default();
+        callee_scopes.reserve(captured.len() + 1);
+        callee_scopes.push(self.scopes[0].clone());
+        callee_scopes.extend(captured.iter().cloned());
+        drop(captured);
+        let caller_scopes = std::mem::replace(&mut self.scopes, callee_scopes);
+        self.parked_scopes.push(caller_scopes);
+        let previous_super = std::mem::replace(&mut self.active_super_class, super_class);
+
+        self.relieve_heap_pressure(doc);
+        let result = self.run_ops(doc, &mut frame, fuel, depth, event_state);
+        if doc.has_changes() {
+            self.sync_live_lists(doc);
+        }
+
+        self.active_super_class = previous_super;
+        let caller_scopes = self.parked_scopes.pop().unwrap_or_default();
+        let mut used = std::mem::replace(&mut self.scopes, caller_scopes);
+        used.clear();
+        if self.spare_scope_stacks.len() < 64 {
+            self.spare_scope_stacks.push(used);
+        }
+        self.bc_stack.truncate(base);
+        self.release_heap(frame.charged);
+        result
+    }
+
+    fn reg_ref(&self, frame: &Frame<'_>, reg: Reg) -> &ScriptValue {
+        self.bc_stack
+            .get(frame.base + usize::from(reg))
+            .unwrap_or(&ScriptValue::Undefined)
+    }
+
+    fn reg(&self, frame: &Frame<'_>, reg: Reg) -> ScriptValue {
+        self.reg_ref(frame, reg).clone()
+    }
+
+    fn set_reg(&mut self, frame: &Frame<'_>, reg: Reg, value: ScriptValue) {
+        if let Some(slot) = self.bc_stack.get_mut(frame.base + usize::from(reg)) {
+            *slot = value;
+        }
+    }
+
+    /// Stores into a variable: charges the new value and returns the charge of the old one,
+    /// as far as this frame was charged for it.
+    fn set_local(
+        &mut self,
+        frame: &mut Frame<'_>,
+        reg: Reg,
+        value: ScriptValue,
+    ) -> Result<(), LumenError> {
+        let new = estimate_value_bytes(&value);
+        let old = estimate_value_bytes(self.reg_ref(frame, reg));
+        // A number replacing a number, the common case in a loop, changes no charge.
+        if new != old || frame.charged < old {
+            self.alloc_heap(new)?;
+            let released = old.min(frame.charged);
+            frame.charged = frame.charged - released + new;
+            self.release_heap(released);
+        }
+        self.set_reg(frame, reg, value);
+        Ok(())
+    }
+
+    fn run_ops(
+        &mut self,
+        doc: &mut Document,
+        frame: &mut Frame<'_>,
+        fuel: &mut BudgetCounter,
+        depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        let code = frame.code;
+        let mut at = 0usize;
+        loop {
+            self.step_fuel(fuel)?;
+            let Some(&op) = code.ops.get(at) else {
+                return Ok(ScriptValue::Undefined);
+            };
+            at += 1;
+            match op {
+                Op::Number { dst, value } => {
+                    self.set_reg(frame, dst, ScriptValue::Number(value));
+                }
+                Op::Bool { dst, value } => self.set_reg(frame, dst, ScriptValue::Bool(value)),
+                Op::Null { dst } => self.set_reg(frame, dst, ScriptValue::Null),
+                Op::Undefined { dst } => self.set_reg(frame, dst, ScriptValue::Undefined),
+                Op::Move { dst, src } => {
+                    let value = self.reg(frame, src);
+                    self.set_reg(frame, dst, value);
+                }
+                Op::SetLocal { dst, src } => {
+                    let value = self.reg(frame, src);
+                    self.set_local(frame, dst, value)?;
+                }
+                Op::Binary {
+                    op,
+                    dst,
+                    left,
+                    right,
+                } => {
+                    let numbers = match (self.reg_ref(frame, left), self.reg_ref(frame, right)) {
+                        (ScriptValue::Number(left), ScriptValue::Number(right)) => {
+                            operators::number_binary(op, *left, *right)
+                        }
+                        _ => None,
+                    };
+                    let value = match numbers {
+                        Some(value) => value,
+                        None => {
+                            let left = self.reg(frame, left);
+                            let right = self.reg(frame, right);
+                            self.binary_values(
+                                doc,
+                                op,
+                                left,
+                                right,
+                                fuel,
+                                depth,
+                                event_state.as_deref_mut(),
+                            )?
+                        }
+                    };
+                    self.set_reg(frame, dst, value);
+                }
+                Op::Jump { to } => at = to as usize,
+                Op::Loop { to } => {
+                    at = to as usize;
+                    self.relieve_heap_pressure(doc);
+                }
+                Op::JumpIfFalse { cond, to } => {
+                    if !self.reg_ref(frame, cond).is_truthy() {
+                        at = to as usize;
+                    }
+                }
+                Op::JumpIfTrue { cond, to } => {
+                    if self.reg_ref(frame, cond).is_truthy() {
+                        at = to as usize;
+                    }
+                }
+                Op::JumpIfNullish { cond, to } => {
+                    if nullish_kind(self.reg_ref(frame, cond)).is_some() {
+                        at = to as usize;
+                    }
+                }
+                Op::JumpIfNotNullish { cond, to } => {
+                    if nullish_kind(self.reg_ref(frame, cond)).is_none() {
+                        at = to as usize;
+                    }
+                }
+                Op::JumpIfStrictEq { left, right, to } => {
+                    if strict_eq(self.reg_ref(frame, left), self.reg_ref(frame, right)) {
+                        at = to as usize;
+                    }
+                }
+                Op::Return { src } => return Ok(self.reg(frame, src)),
+                Op::ReturnUndefined => return Ok(ScriptValue::Undefined),
+                Op::Throw { src } => return Err(EvalAbort::JsThrow(self.reg(frame, src))),
+                other => self.run_op(doc, frame, other, fuel, depth, event_state.as_deref_mut())?,
+            }
+        }
+    }
+
+    /// The instructions that do more than move values. Kept out of the loop so that the loop's
+    /// stack frame stays small: every script call has one.
+    #[allow(clippy::too_many_lines)]
+    #[inline(never)]
+    fn run_op(
+        &mut self,
+        doc: &mut Document,
+        frame: &mut Frame<'_>,
+        op: Op,
+        fuel: &mut BudgetCounter,
+        depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<(), EvalAbort> {
+        let code = frame.code;
+        match op {
+            Op::Str { dst, text } => {
+                if let Some(text) = code.strings.get(usize::from(text)) {
+                    self.ensure_heap_room(text.len())?;
+                    self.set_reg(frame, dst, ScriptValue::String(text.clone()));
+                }
+            }
+            Op::BigInt { dst, value } => {
+                if let Some(value) = code.bigints.get(usize::from(value)) {
+                    self.set_reg(frame, dst, ScriptValue::BigInt(Arc::clone(value)));
+                }
+            }
+            Op::LoadName { dst, name } => {
+                let name = self.code_name(code, name)?;
+                let value = match self.innermost_binding(name) {
+                    Some(value) if !matches!(value, ScriptValue::Object(_)) => value,
+                    _ => self.read_name(doc, name, fuel, depth, event_state)?,
+                };
+                self.set_reg(frame, dst, value);
+            }
+            Op::StoreName { name, src } => {
+                let name = self.code_name(code, name)?;
+                let value = self.reg(frame, src);
+                self.store_name(doc, name, value, fuel, depth, event_state)?;
+            }
+            Op::TypeofName { dst, name } => {
+                let name = self.code_name(code, name)?;
+                let value = self.typeof_name(doc, name, fuel, depth, event_state)?;
+                self.set_reg(frame, dst, value);
+            }
+            Op::LoadCallee { dst, name } => {
+                let name = self.code_name(code, name)?;
+                let mut value = self.lookup_ident(name);
+                if let Some(stored) =
+                    value.take_if(|held| accessors::accessor_parts(held).is_some())
+                {
+                    value = Some(self.resolve_accessor_read(
+                        doc,
+                        &make_window_object(),
+                        stored,
+                        fuel,
+                        depth,
+                        event_state,
+                    )?);
+                }
+                // An array hole is never the value of a binding: it stands for no binding.
+                self.set_reg(frame, dst, value.unwrap_or(ScriptValue::ArrayHole));
+            }
+            Op::Unary { op, dst, src } => {
+                let value = self.reg(frame, src);
+                let value = self.unary_value(doc, op, value, fuel, depth)?;
+                self.set_reg(frame, dst, value);
+            }
+            Op::Step {
+                dst,
+                value,
+                decrement,
+            } => {
+                let current = self.reg(frame, value);
+                let (old, new) =
+                    self.step_value(doc, current, decrement, fuel, depth, event_state)?;
+                self.set_reg(frame, value, old);
+                self.set_reg(frame, dst, new);
+            }
+            Op::Key { reg } => {
+                let value = self.reg(frame, reg);
+                if !matches!(value, ScriptValue::Number(_) | ScriptValue::String(_)) {
+                    let key = self.property_key(doc, value, fuel, depth, event_state)?;
+                    self.set_reg(frame, reg, key);
+                }
+            }
+            Op::Member { dst, object, site } => {
+                let Site::Read {
+                    key,
+                    object: source,
+                } = self.code_site(code, site)?
+                else {
+                    return Err(Self::bad_code());
+                };
+                let receiver = self.reg(frame, object);
+                let key = match key {
+                    Key::Named(name) => ReceiverKey::Named(name),
+                    Key::Register(reg) => ReceiverKey::Indexed(self.reg(frame, *reg)),
+                };
+                if let Some(source) = source {
+                    if nullish_kind(&receiver).is_some() {
+                        let name = match &key {
+                            ReceiverKey::Named(name) => (*name).to_string(),
+                            ReceiverKey::Indexed(index) => index.to_js_string(),
+                        };
+                        self.reject_nullish_source(&receiver, source, &name)?;
+                    }
+                }
+                let value =
+                    self.read_script_property(doc, &receiver, &key, fuel, depth, event_state)?;
+                self.set_reg(frame, dst, value);
+            }
+            Op::SetMember {
+                object,
+                value,
+                site,
+            } => {
+                let Site::Write { key, location } = self.code_site(code, site)? else {
+                    return Err(Self::bad_code());
+                };
+                let receiver = self.reg(frame, object);
+                let value = self.reg(frame, value);
+                let key = match key {
+                    Key::Named(name) => ReceiverKey::Named(name),
+                    Key::Register(reg) => ReceiverKey::Indexed(match self.reg(frame, *reg) {
+                        key @ (ScriptValue::Number(_) | ScriptValue::String(_)) => key,
+                        other => ScriptValue::String(other.to_js_string().into()),
+                    }),
+                };
+                if let Some(updated) =
+                    self.write_member(doc, &receiver, &key, value, fuel, depth, event_state)?
+                {
+                    self.set_reg(frame, object, updated.clone());
+                    self.store_at(doc, frame, location, updated)?;
+                }
+                if doc.has_changes() {
+                    self.sync_live_lists(doc);
+                }
+            }
+            Op::Spread { reg } => {
+                let value = self.reg(frame, reg);
+                let values = self.iterable_values(doc, &value, fuel, depth, event_state)?;
+                self.set_reg(frame, reg, ScriptValue::Array(JsArray::from(values)));
+            }
+            Op::CallNamed { dst, callee, site } => {
+                let Site::Call { args, label, .. } = self.code_site(code, site)? else {
+                    return Err(Self::bad_code());
+                };
+                let binding = match self.reg(frame, callee) {
+                    ScriptValue::ArrayHole => None,
+                    value => Some(value),
+                };
+                let args = self.collect_args(frame, args);
+                let value = self.call_named(doc, label, binding, args, fuel, depth, event_state)?;
+                if doc.has_changes() {
+                    self.sync_live_lists(doc);
+                }
+                self.set_reg(frame, dst, value);
+            }
+            Op::CallValue { dst, callee, site } => {
+                let Site::Call { args, label, .. } = self.code_site(code, site)? else {
+                    return Err(Self::bad_code());
+                };
+                let callee = self.reg(frame, callee);
+                let args = self.collect_args(frame, args);
+                let ScriptValue::Function(id) = callee else {
+                    return Err(self.not_a_function_source(label, &callee));
+                };
+                let value = self.call_user_fn(doc, id, args, fuel, depth, event_state)?;
+                if doc.has_changes() {
+                    self.sync_live_lists(doc);
+                }
+                self.set_reg(frame, dst, value);
+            }
+            Op::CallMethod {
+                dst,
+                receiver,
+                site,
+            } => {
+                let value = self.run_method_call(
+                    doc,
+                    frame,
+                    receiver,
+                    site,
+                    fuel,
+                    depth,
+                    event_state.as_deref_mut(),
+                )?;
+                if doc.has_changes() {
+                    self.sync_live_lists(doc);
+                }
+                self.set_reg(frame, dst, value);
+            }
+            Op::Construct { dst, callee, site } => {
+                let Site::Call { args, label, .. } = self.code_site(code, site)? else {
+                    return Err(Self::bad_code());
+                };
+                let callee = self.reg(frame, callee);
+                let args = self.collect_args(frame, args);
+                let ScriptValue::Function(id) = callee else {
+                    return Err(self.not_a_constructor(label, &callee));
+                };
+                let value = self.construct_function(doc, id, args, fuel, depth, event_state)?;
+                if doc.has_changes() {
+                    self.sync_live_lists(doc);
+                }
+                self.set_reg(frame, dst, value);
+            }
+            Op::Array { dst, site } => {
+                let Site::Array { items } = self.code_site(code, site)? else {
+                    return Err(Self::bad_code());
+                };
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    match *item {
+                        None => out.push(ScriptValue::ArrayHole),
+                        Some((reg, false)) => out.push(self.reg(frame, reg)),
+                        Some((reg, true)) => {
+                            if let ScriptValue::Array(values) = self.reg_ref(frame, reg) {
+                                out.extend(values.items().iter().cloned());
+                            }
+                        }
+                    }
+                }
+                self.charge_array_bytes(&out)?;
+                self.set_reg(frame, dst, ScriptValue::Array(JsArray::from(out)));
+            }
+            Op::Object { dst, site } => {
+                let Site::Object { entries } = self.code_site(code, site)? else {
+                    return Err(Self::bad_code());
+                };
+                let mut out: Vec<(String, ScriptValue)> = Vec::with_capacity(entries.len());
+                for (key, reg) in entries {
+                    let value = self.reg(frame, *reg);
+                    match out.iter_mut().find(|(known, _)| known.as_str() == &**key) {
+                        Some((_, slot)) => *slot = value,
+                        None => out.push((key.to_string(), value)),
+                    }
+                }
+                let value = self.alloc_plain_object(out)?;
+                self.set_reg(frame, dst, value);
+            }
+            Op::ToText { reg } => {
+                let value = self.reg(frame, reg);
+                let text = self.to_text(doc, value, fuel, depth, event_state)?;
+                self.set_reg(frame, reg, ScriptValue::String(text.into()));
+            }
+            Op::Template { dst, site } => {
+                let Site::Template { strings, parts } = self.code_site(code, site)? else {
+                    return Err(Self::bad_code());
+                };
+                let mut text = strings.first().cloned().unwrap_or_default();
+                for (index, &part) in parts.iter().enumerate() {
+                    if let ScriptValue::String(part) = self.reg_ref(frame, part) {
+                        text.push_str(part);
+                    }
+                    text.push_str(strings.get(index + 1).map_or("", String::as_str));
+                    self.ensure_heap_room(text.len())?;
+                }
+                self.ensure_heap_room(text.len())?;
+                self.set_reg(frame, dst, ScriptValue::String(text.into()));
+            }
+            // The loop runs the others itself.
+            _ => return Err(Self::bad_code()),
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn run_method_call(
+        &mut self,
+        doc: &mut Document,
+        frame: &mut Frame<'_>,
+        object: Reg,
+        site: u16,
+        fuel: &mut BudgetCounter,
+        depth: usize,
+        event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        let Site::Call {
+            args,
+            method: Some(method),
+            location,
+            first_location,
+            label,
+        } = self.code_site(frame.code, site)?
+        else {
+            return Err(Self::bad_code());
+        };
+        let receiver = self.reg(frame, object);
+        let computed;
+        let property: &str = match method {
+            Key::Named(name) => name,
+            Key::Register(reg) => {
+                computed = self.reg(frame, *reg).to_js_string();
+                &computed
+            }
+        };
+        let args = self.collect_args(frame, args);
+        let indexed = matches!(method, Key::Register(_));
+        let (result, updated, location) = self.invoke_member_values(
+            doc,
+            receiver,
+            property,
+            indexed,
+            args,
+            (location, first_location),
+            label,
+            fuel,
+            depth,
+            event_state,
+        )?;
+        if let Some(updated) = updated {
+            self.store_at(doc, frame, location, updated)?;
+        }
+        Ok(result)
+    }
+
+    fn collect_args(&mut self, frame: &Frame<'_>, args: &[(Reg, bool)]) -> Vec<ScriptValue> {
+        if args.is_empty() {
+            return Vec::new();
+        }
+        let mut out = self.spare_arg_lists.pop().unwrap_or_default();
+        out.reserve(args.len());
+        for &(reg, spread) in args {
+            if !spread {
+                out.push(self.reg(frame, reg));
+            } else if let ScriptValue::Array(values) = self.reg_ref(frame, reg) {
+                out.extend(values.items().iter().cloned());
+            }
+        }
+        out
+    }
+
+    /// Stores a new version of a receiver where it came from.
+    fn store_at(
+        &mut self,
+        doc: &mut Document,
+        frame: &mut Frame<'_>,
+        mut location: &Location,
+        mut updated: ScriptValue,
+    ) -> Result<(), LumenError> {
+        loop {
+            match location {
+                Location::Nowhere => return Ok(()),
+                Location::Local(reg) => return self.set_local(frame, *reg, updated),
+                Location::Name(name) => {
+                    let Some(name) = frame.code.names.get(usize::from(*name)) else {
+                        return Ok(());
+                    };
+                    return self.assign_existing_or_global(name.name(), updated);
+                }
+                Location::Property { owner, key, outer } => {
+                    let key = match key {
+                        Key::Named(name) => ReceiverKey::Named(name),
+                        Key::Register(reg) => ReceiverKey::Indexed(self.reg(frame, *reg)),
+                    };
+                    let holder = self.reg(frame, *owner);
+                    match self.store_into_owner(doc, holder, key, updated)? {
+                        Some(holder) => {
+                            self.set_reg(frame, *owner, holder.clone());
+                            updated = holder;
+                            location = outer;
+                        }
+                        None => return Ok(()),
+                    }
+                }
+            }
+        }
+    }
+
+    fn code_name<'c>(&self, code: &'c Code, name: u16) -> Result<&'c Ident, EvalAbort> {
+        code.names.get(usize::from(name)).ok_or_else(Self::bad_code)
+    }
+
+    fn code_site<'c>(&self, code: &'c Code, site: u16) -> Result<&'c Site, EvalAbort> {
+        code.sites.get(usize::from(site)).ok_or_else(Self::bad_code)
+    }
+
+    /// An instruction that does not fit its tables: a compiler bug, reported instead of a
+    /// panic.
+    fn bad_code() -> EvalAbort {
+        EvalAbort::Lumen(record(
+            ErrorTier::High,
+            Subsystem::Script,
+            "SCRIPT_BYTECODE_ERROR",
+            "compiled function is inconsistent",
+        ))
+    }
+}

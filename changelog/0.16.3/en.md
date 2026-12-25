@@ -30,6 +30,7 @@
 - Pages can choose what each request reveals about their address: the `referrerpolicy` attribute on links, images, scripts and style sheets, `rel="noreferrer"` on links and forms, and the `referrer` and `referrerPolicy` options of `fetch()` and `Request`.
 - `translate`, `rotate` and `scale` work as properties of their own, applied around `transform`, with transitions, animations and `getComputedStyle`. Pages built with recent utility-class frameworks move and center boxes with them; those boxes stayed out of place.
 - `@property` registers custom properties: their initial value holds where nothing sets them, and `inherits: false` keeps them from reaching the children. Their `syntax` is not checked, and they change at once in animations.
+- Variable fonts (TrueType fvar/gvar, with avar and HVAR) are now drawn and measured at the requested font-weight, instead of always using their default instance.
 
 ## Improvements
 
@@ -62,6 +63,7 @@
 - Links to a part of the same page scroll to it without loading the page again.
 - Following a link tells the next site which page it came from, as the page's referrer policy allows, and `document.referrer` shows it.
 - Pages opened from another site receive `SameSite=Lax` cookies but no longer `SameSite=Strict` ones, as in other browsers.
+- JavaScript functions that run often now compile to bytecode, with their variables resolved to numbered registers instead of looked up by name. Functions with a loop compile on their first call, others after 32 calls. Arithmetic on local variables runs about 4 times faster, closures about 2.5 times, and recursion can go deeper (53 to 85 levels for plain calls). Functions that make closures or use eval, with, try, arguments or iterators keep running in the tree walker, with the same results.
 
 ## Fixes
 

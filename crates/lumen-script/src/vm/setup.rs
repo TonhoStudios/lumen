@@ -946,6 +946,13 @@ impl ScriptContext {
             spare_scope_stacks: Vec::new(),
             parked_scopes: Vec::new(),
             spare_arg_lists: Vec::new(),
+            bc_stack: Vec::new(),
+            #[cfg(test)]
+            tree_walking_only: false,
+            #[cfg(test)]
+            compiled_calls: 0,
+            #[cfg(test)]
+            compile_after: crate::bytecode::CALLS_BEFORE_COMPILING,
             spare_frames: Vec::new(),
             dom_mutated: false,
             next_event_id: 1,

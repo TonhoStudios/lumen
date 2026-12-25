@@ -16,10 +16,11 @@ mod system_fallback;
 #[doc(hidden)]
 pub mod test_fonts;
 mod ttf;
+mod variations;
 mod woff;
 
 use std::collections::{HashMap, VecDeque};
-use std::ops::RangeInclusive;
+use std::ops::{Deref, RangeInclusive};
 use std::sync::{Arc, Mutex};
 
 use lumen_error::{ErrorTier, LumenError, Subsystem};
@@ -33,9 +34,12 @@ pub use crate::system_fallback::{
     system_fallback_fonts_enabled, SystemFontReader,
 };
 
-use crate::ttf::{font_error, parse_ttf, ParsedFontData};
+use crate::ttf::{font_error, parse_ttf, ParsedFontData, ParsedGlyph};
+use crate::variations::{Instance, VariedGlyph, WGHT};
 
 const MAX_RASTER_CACHE_ENTRIES: usize = 4096;
+/// Most variation instances one font keeps for reuse.
+const MAX_INSTANCES: usize = 16;
 /// Most color glyphs one font keeps drawn, and the most bytes their pixels may take.
 const MAX_COLOR_CACHE_ENTRIES: usize = 256;
 const MAX_COLOR_CACHE_BYTES: usize = 8 << 20;
@@ -127,8 +131,9 @@ impl ColorCache {
     }
 }
 
-/// Glyph, size bits, and whether it is drawn bolder or slanted.
-type RasterKey = (u16, u32, bool, bool);
+/// Glyph, size bits, whether it is drawn bolder or slanted, and the variation instance
+/// (0 for the default).
+type RasterKey = (u16, u32, bool, bool, u64);
 
 #[derive(Debug, Default)]
 struct RasterCache {
@@ -164,6 +169,8 @@ struct FontInner {
     limits: ResourceLimits,
     cache: Mutex<RasterCache>,
     color_cache: Mutex<ColorCache>,
+    /// Recently used variation instances, oldest first.
+    instances: Mutex<Vec<Arc<Instance>>>,
 }
 
 impl FontInner {
@@ -173,6 +180,50 @@ impl FontInner {
             limits,
             cache: Mutex::new(RasterCache::default()),
             color_cache: Mutex::new(ColorCache::default()),
+            instances: Mutex::default(),
+        }
+    }
+
+    /// The instance at the user-space axis values `settings`; `None` for the default one,
+    /// which is also what a font that does not vary has.
+    fn instance(&self, settings: &[([u8; 4], f32)]) -> Option<Arc<Instance>> {
+        let tables = self.data.variations.as_deref()?;
+        let coords = tables.normalize(settings);
+        if coords.iter().all(|&coord| coord == 0) {
+            return None;
+        }
+        let mut instances = self.instances.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(found) = instances.iter().find(|i| *i.coords == *coords) {
+            return Some(Arc::clone(found));
+        }
+        if instances.len() >= MAX_INSTANCES {
+            instances.remove(0);
+        }
+        let instance = Arc::new(Instance::new(tables, coords));
+        instances.push(Arc::clone(&instance));
+        Some(instance)
+    }
+
+    /// The `wght` value the font draws when `weight` is asked for; `None` without the axis.
+    fn weight_value(&self, weight: u16) -> Option<f32> {
+        let axis = self.data.variations.as_deref()?.axis(WGHT)?;
+        Some(f32::from(weight).clamp(axis.min, axis.max))
+    }
+}
+
+/// A glyph outline of the default instance, or of a varied one.
+enum Outline<'a> {
+    Default(&'a ParsedGlyph),
+    Varied(Arc<VariedGlyph>),
+}
+
+impl Deref for Outline<'_> {
+    type Target = ParsedGlyph;
+
+    fn deref(&self) -> &ParsedGlyph {
+        match self {
+            Self::Default(glyph) => glyph,
+            Self::Varied(varied) => &varied.outline,
         }
     }
 }
@@ -186,6 +237,8 @@ struct FontLink {
     ranges: Arc<[RangeInclusive<u32>]>,
     bold: bool,
     oblique: bool,
+    /// Point of the variation space to draw; `None` for the default instance.
+    instance: Option<Arc<Instance>>,
 }
 
 impl FontLink {
@@ -206,8 +259,49 @@ impl FontLink {
     }
 
     fn advance(&self, glyph_id: u16, font_size_px: f32) -> f32 {
-        let metrics = self.inner.data.hmetrics.get(usize::from(glyph_id));
-        metrics.map_or(0.0, |m| f32::from(m.advance_width)) * self.scale_for(font_size_px)
+        self.advance_units(glyph_id) * self.scale_for(font_size_px)
+    }
+
+    /// The advance of `glyph_id` in font units, 0 for a glyph the font does not have.
+    fn advance_units(&self, glyph_id: u16) -> f32 {
+        let data = &self.inner.data;
+        let Some(metrics) = data.hmetrics.get(usize::from(glyph_id)) else {
+            return 0.0;
+        };
+        let default = f32::from(metrics.advance_width);
+        let (Some(instance), Some(tables)) = (&self.instance, data.variations.as_deref()) else {
+            return default;
+        };
+        let delta = instance
+            .hvar_advance_delta(tables, glyph_id)
+            .or_else(|| self.varied(glyph_id).map(|glyph| glyph.advance_delta))
+            .unwrap_or(0.0);
+        (default + delta.round()).max(0.0)
+    }
+
+    fn varied(&self, glyph_id: u16) -> Option<Arc<VariedGlyph>> {
+        let instance = self.instance.as_ref()?;
+        let data = &self.inner.data;
+        let tables = data.variations.as_deref()?;
+        instance.glyph(glyph_id, |coords| {
+            // A failure is kept as the default outline, so it is found and logged once.
+            data.glyphs.vary(glyph_id, tables, coords).or_else(|| {
+                Some(VariedGlyph {
+                    outline: data.glyphs.get(usize::from(glyph_id))?.clone(),
+                    advance_delta: 0.0,
+                })
+            })
+        })
+    }
+
+    /// The outline to draw for `glyph_id`. A glyph whose variation data is unusable keeps its
+    /// default outline.
+    fn outline(&self, glyph_id: u16) -> Option<Outline<'_>> {
+        if let Some(varied) = self.varied(glyph_id) {
+            return Some(Outline::Varied(varied));
+        }
+        let glyph = self.inner.data.glyphs.get(usize::from(glyph_id))?;
+        Some(Outline::Default(glyph))
     }
 }
 
@@ -242,6 +336,7 @@ impl Font {
             ranges: Arc::from([]),
             bold: false,
             oblique: false,
+            instance: None,
         }]))
     }
 
@@ -250,6 +345,21 @@ impl Font {
         Self {
             chain: chain.into(),
         }
+    }
+
+    /// This font at the variation axis values `settings` (`(*b"wght", 600.0)`, say), in user
+    /// units and clamped to each axis. Files without variations are unchanged.
+    #[must_use]
+    pub fn with_variations(&self, settings: &[([u8; 4], f32)]) -> Self {
+        Self::from_chain(
+            self.chain
+                .iter()
+                .map(|link| FontLink {
+                    instance: link.inner.instance(settings),
+                    ..link.clone()
+                })
+                .collect(),
+        )
     }
 
     /// The file that gives line metrics: the first one that may draw a space.
@@ -359,13 +469,13 @@ impl Font {
     pub fn glyph_metrics(&self, glyph_id: u16, font_size_px: f32) -> Option<GlyphMetrics> {
         let idx = glyph_id as usize;
         let link = self.primary();
-        let glyph = link.inner.data.glyphs.get(idx)?;
+        let glyph = link.outline(glyph_id)?;
         let hm = link.inner.data.hmetrics.get(idx)?;
         let scale = link.scale_for(font_size_px);
 
         Some(GlyphMetrics {
             glyph_id,
-            advance_width: (hm.advance_width as f32) * scale,
+            advance_width: link.advance_units(glyph_id) * scale,
             left_side_bearing: (hm.left_side_bearing as f32) * scale,
             bounds_xmin: glyph.bounds.xmin,
             bounds_ymin: glyph.bounds.ymin,
@@ -437,8 +547,7 @@ impl FontLink {
             ));
         }
 
-        let idx = glyph_id as usize;
-        let glyph = self.inner.data.glyphs.get(idx).ok_or_else(|| {
+        let glyph = self.outline(glyph_id).ok_or_else(|| {
             lumen_error::record(
                 ErrorTier::Medium,
                 Subsystem::Font,
@@ -466,6 +575,7 @@ impl FontLink {
             canonical_px_bits(font_size_px),
             self.bold,
             self.oblique,
+            self.instance.as_ref().map_or(0, |instance| instance.id),
         );
         {
             let guard = self.inner.cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -511,7 +621,10 @@ impl FontLink {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(cached) = guard.entries.get(&key) {
-                return cached.clone();
+                return cached.clone().map(|glyph| ColorGlyph {
+                    advance_x: self.advance(glyph_id, font_size_px),
+                    ..glyph
+                });
             }
         }
         let drawn = self

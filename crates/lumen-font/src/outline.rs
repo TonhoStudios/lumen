@@ -21,7 +21,7 @@ impl Font {
     ) -> Vec<Vec<(f32, f32)>> {
         let (link, glyph_id) = self.pick(ch);
         let scale = link.scale_for(font_size_px);
-        let Some(glyph) = link.inner.data.glyphs.get(usize::from(glyph_id)) else {
+        let Some(glyph) = link.outline(glyph_id) else {
             return Vec::new();
         };
         let slant = if link.oblique { OBLIQUE_SLANT } else { 0.0 };

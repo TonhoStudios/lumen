@@ -1264,6 +1264,40 @@ impl ScriptContext {
             }
         };
 
+        if let Some(code) = self.compiled_code(&node, &captured) {
+            self.pending_new_target = None;
+            let this = if node.is_arrow {
+                captured
+                    .iter()
+                    .rev()
+                    .chain(self.scopes.first())
+                    .find_map(|scope| scope.get("this"))
+                    .unwrap_or(ScriptValue::Undefined)
+            } else {
+                match this_val {
+                    None | Some(ScriptValue::Undefined | ScriptValue::Null) if !node.is_strict => {
+                        make_window_object()
+                    }
+                    given => given.unwrap_or(ScriptValue::Undefined),
+                }
+            };
+            let result = self.run_compiled(
+                doc,
+                code,
+                captured,
+                args,
+                this,
+                fn_super_class,
+                fuel,
+                next_depth,
+                event_state,
+            );
+            if node.is_async {
+                return self.settled_by(result);
+            }
+            return result;
+        }
+
         let mut frame =
             crate::scope::bindings_with_capacity(node.params.len() + node.vars.len() + 2);
         // Arrow functions see `this`, `new.target` and `arguments` of the code around them.
