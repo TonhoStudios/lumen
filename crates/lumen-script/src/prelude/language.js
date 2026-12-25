@@ -182,23 +182,40 @@
   var helper = function (make) {
     return function (...args) { return make(this, ...args); };
   };
+  var direct = function* (it) {
+    if (!it || (typeof it !== "object" && typeof it !== "function")) {
+      throw new TypeError("Iterator helper called on non-object");
+    }
+    var next = it.next;
+    if (typeof next !== "function") {
+      throw new TypeError("Iterator has no next() method");
+    }
+    while (true) {
+      var step = next.call(it);
+      if (!step || (typeof step !== "object" && typeof step !== "function")) {
+        throw new TypeError("Iterator result is not an object");
+      }
+      if (step.done) return;
+      yield step.value;
+    }
+  };
   define(Iterator.prototype, {
-    map: helper(function* (it, fn) { var i = 0; for (var v of it) yield fn(v, i++); }),
-    filter: helper(function* (it, fn) { var i = 0; for (var v of it) if (fn(v, i++)) yield v; }),
-    take: helper(function* (it, count) { if (count <= 0) return; for (var v of it) { yield v; if (--count <= 0) return; } }),
-    drop: helper(function* (it, count) { for (var v of it) if (count-- <= 0) yield v; }),
-    flatMap: helper(function* (it, fn) { var i = 0; for (var v of it) yield* fn(v, i++); }),
+    map: helper(function* (it, fn) { var i = 0; for (var v of direct(it)) yield fn(v, i++); }),
+    filter: helper(function* (it, fn) { var i = 0; for (var v of direct(it)) if (fn(v, i++)) yield v; }),
+    take: helper(function* (it, count) { if (count <= 0) return; for (var v of direct(it)) { yield v; if (--count <= 0) return; } }),
+    drop: helper(function* (it, count) { for (var v of direct(it)) if (count-- <= 0) yield v; }),
+    flatMap: helper(function* (it, fn) { var i = 0; for (var v of direct(it)) yield* fn(v, i++); }),
     reduce(fn, ...rest) {
       var has = rest.length > 0, held = rest[0], i = 0;
-      for (var v of this) { if (has) held = fn(held, v, i); else { held = v; has = true; } i++; }
+      for (var v of direct(this)) { if (has) held = fn(held, v, i); else { held = v; has = true; } i++; }
       if (!has) throw new TypeError("Reduce of a done iterator with no initial value");
       return held;
     },
-    toArray() { return [...this]; },
-    forEach(fn) { var i = 0; for (var v of this) fn(v, i++); },
-    some(fn) { var i = 0; for (var v of this) if (fn(v, i++)) return true; return false; },
-    every(fn) { var i = 0; for (var v of this) if (!fn(v, i++)) return false; return true; },
-    find(fn) { var i = 0; for (var v of this) if (fn(v, i++)) return v; }
+    toArray() { var out = []; for (var v of direct(this)) out.push(v); return out; },
+    forEach(fn) { var i = 0; for (var v of direct(this)) fn(v, i++); },
+    some(fn) { var i = 0; for (var v of direct(this)) if (fn(v, i++)) return true; return false; },
+    every(fn) { var i = 0; for (var v of direct(this)) if (!fn(v, i++)) return false; return true; },
+    find(fn) { var i = 0; for (var v of direct(this)) if (fn(v, i++)) return v; }
   });
 
   global.escape = function escape(text) {

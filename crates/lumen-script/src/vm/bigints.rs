@@ -5,19 +5,6 @@ use std::cmp::Ordering;
 use super::*;
 use crate::bigint::BigIntError;
 
-fn bigint_error(error: BigIntError) -> LumenError {
-    record(
-        ErrorTier::Medium,
-        Subsystem::Script,
-        if error == BigIntError::NotANumeral {
-            "SCRIPT_SYNTAX_ERROR"
-        } else {
-            "SCRIPT_RANGE_ERROR"
-        },
-        error.to_string(),
-    )
-}
-
 /// Compares a BigInt with another primitive, in either order. `None` when they have no order,
 /// as with `NaN` or text that names no integer.
 pub(super) fn compare(left: &ScriptValue, right: &ScriptValue) -> Option<Ordering> {
@@ -33,6 +20,19 @@ pub(super) fn compare(left: &ScriptValue, right: &ScriptValue) -> Option<Orderin
 }
 
 impl ScriptContext {
+    fn record_bigint_error(&self, error: BigIntError) -> LumenError {
+        let (code, protected) = if error == BigIntError::NotANumeral {
+            ("SCRIPT_SYNTAX_ERROR", "SCRIPT_SYNTAX_IN_TRY")
+        } else {
+            ("SCRIPT_RANGE_ERROR", "SCRIPT_RANGE_IN_TRY")
+        };
+        self.guarded_record(
+            code,
+            protected,
+            format!("{error} {}", self.describe_origin()),
+        )
+    }
+
     /// `BigInt(value)`.
     pub(super) fn make_bigint(
         &mut self,
@@ -43,15 +43,9 @@ impl ScriptContext {
             Some(ScriptValue::Number(number)) => BigInt::from_f64(*number),
             Some(ScriptValue::Bool(flag)) => BigInt::from_f64(f64::from(u8::from(*flag))),
             None | Some(ScriptValue::Undefined | ScriptValue::Null | ScriptValue::ArrayHole) => {
-                return Err(EvalAbort::Lumen(record(
-                    ErrorTier::Medium,
-                    Subsystem::Script,
-                    "SCRIPT_TYPE_ERROR",
-                    format!(
-                        "Cannot convert {} to a BigInt {}",
-                        value.map_or("undefined".to_owned(), ScriptValue::to_js_string),
-                        self.describe_origin()
-                    ),
+                return Err(self.method_type_error(format!(
+                    "Cannot convert {} to a BigInt",
+                    value.map_or("undefined".to_owned(), ScriptValue::to_js_string),
                 )));
             }
             Some(other) => BigInt::parse(&other.to_js_string()),
@@ -60,7 +54,7 @@ impl ScriptContext {
     }
 
     fn new_bigint(&mut self, made: Result<BigInt, BigIntError>) -> Result<ScriptValue, LumenError> {
-        let value = made.map_err(bigint_error)?;
+        let value = made.map_err(|err| self.record_bigint_error(err))?;
         self.ensure_heap_room(value.byte_len())?;
         Ok(ScriptValue::BigInt(Arc::new(value)))
     }

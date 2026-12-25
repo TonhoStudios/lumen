@@ -1518,6 +1518,16 @@ pub(crate) fn decode_image_or_svg(
     bytes: &[u8],
     limits: &ResourceLimits,
 ) -> Result<LayoutImage, LumenError> {
+    // Tracking pixels and analytics beacons frequently return HTTP 200/204 with a 0-byte body;
+    // record that as a low-severity diagnostic rather than a corrupt-image medium error.
+    if bytes.is_empty() {
+        return Err(record(
+            ErrorTier::Low,
+            Subsystem::Image,
+            "IMAGE_EMPTY_RESPONSE",
+            "image response body is empty",
+        ));
+    }
     // The bitmap decoder records failures immediately, even when SVG would succeed.
     if bytes
         .first()

@@ -496,11 +496,12 @@ impl ScriptContext {
                         Ok(make_arena_promise_object(pid))
                     }
                     Err(err) => {
+                        let shown = truncate_chars(&spec, 160);
                         let _ = record(
                             ErrorTier::Medium,
                             Subsystem::Script,
                             "MODULE_DYNAMIC_IMPORT_ERROR",
-                            format!("import('{spec}') failed: {}", err.message),
+                            format!("import('{shown}') failed: {}", err.message),
                         );
                         let err_obj = self.error_value("TypeError", &err.message)?;
                         let pid = self.alloc_promise(PromiseStatus::Rejected(err_obj))?;

@@ -269,13 +269,15 @@ impl ScriptContext {
         )
     }
 
-    /// The array `exec` returns: the match and its groups, with `index`, `input` and `groups`.
+    /// The array `exec` returns: the match and its groups, with `index`, `input`, `groups`
+    /// and (when the `d` flag is set) `indices`.
     fn match_array(
         &mut self,
         chars: &[char],
         input: &str,
         groups: &CaptureSpans,
         names: &GroupNames,
+        has_indices: bool,
     ) -> Result<ScriptValue, LumenError> {
         let text = |span: &Option<(usize, usize)>| match span {
             Some((from, to)) => ScriptValue::String(chars[*from..*to].iter().collect()),
@@ -294,6 +296,24 @@ impl ScriptContext {
         array.set_named_property("index", ScriptValue::Number(start as f64));
         array.set_named_property("input", ScriptValue::String(input.to_string().into()));
         array.set_named_property("groups", named);
+        if has_indices {
+            let pair = |span: &Option<(usize, usize)>| match span {
+                Some((from, to)) => ScriptValue::Array(
+                    vec![
+                        ScriptValue::Number(*from as f64),
+                        ScriptValue::Number(*to as f64),
+                    ]
+                    .into(),
+                ),
+                None => ScriptValue::Undefined,
+            };
+            let indices: JsArray = groups.iter().map(pair).collect();
+            let named_indices = self.groups_object(names, |slot| {
+                groups.get(slot).map_or(ScriptValue::Undefined, pair)
+            })?;
+            indices.set_named_property("groups", named_indices);
+            array.set_named_property("indices", ScriptValue::Array(indices));
+        }
         Ok(ScriptValue::Array(array))
     }
 
@@ -344,7 +364,7 @@ impl ScriptContext {
         }
         let chars: Vec<char> = input.chars().collect();
         let names = regex_group_names(&pattern, &flags);
-        Ok(self.match_array(&chars, input, &groups, &names)?)
+        Ok(self.match_array(&chars, input, &groups, &names, flags.contains('d'))?)
     }
 
     /// `RegExpExec`: the regexp's own or patched `exec` when a script replaced it, which must
@@ -613,7 +633,7 @@ impl ScriptContext {
             let chars: Vec<char> = input.chars().collect();
             for groups in &matches {
                 self.step_fuel(fuel)?;
-                items.push(self.match_array(&chars, input, groups, &names)?);
+                items.push(self.match_array(&chars, input, groups, &names, flags.contains('d'))?);
             }
         }
         self.charge_array_bytes(&items)?;

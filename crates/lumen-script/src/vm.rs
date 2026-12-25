@@ -572,6 +572,7 @@ enum HostBuiltin {
     IntlSupportedLocales,
     /// The global `addEventListener` / `removeEventListener` (`true`): the window's.
     WindowListener(bool),
+    WindowDispatchEvent,
     /// `CSS.supports(...)`.
     CssSupports,
     Request,

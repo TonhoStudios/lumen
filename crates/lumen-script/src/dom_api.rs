@@ -83,6 +83,35 @@ pub(crate) struct MutationObserverState {
 
 /// The `window` object. Every `window` is the same object, so this hands out clones of one
 /// value per thread (its properties are copied only if a caller changes its copy).
+pub(crate) fn inline_style_property_names(
+    doc: &Document,
+    pairs: &[(String, ScriptValue)],
+) -> Vec<String> {
+    let Some(node_id) = host_node_id(pairs) else {
+        return Vec::new();
+    };
+    let Some(raw) = doc.get_attribute(node_id, "style") else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for decl in raw.split(';') {
+        if let Some((prop, val)) = decl.split_once(':') {
+            let prop = prop.trim();
+            if !prop.is_empty() && !val.trim().is_empty() {
+                let normalized = if prop.starts_with("--") {
+                    prop.to_string()
+                } else {
+                    prop.to_ascii_lowercase()
+                };
+                if !names.contains(&normalized) {
+                    names.push(normalized);
+                }
+            }
+        }
+    }
+    names
+}
+
 pub(crate) fn make_window_object() -> ScriptValue {
     thread_local! {
         static WINDOW: ScriptValue = ScriptValue::Object(
@@ -2410,6 +2439,18 @@ pub(crate) fn get_host_object_property(
             let Some(node_id) = host_node_id(pairs) else {
                 return Ok(Some(ScriptValue::Undefined));
             };
+            if prop == "length" {
+                let len = inline_style_property_names(doc, pairs).len();
+                return Ok(Some(ScriptValue::Number(len as f64)));
+            }
+            if let Ok(index) = prop.parse::<usize>() {
+                let names = inline_style_property_names(doc, pairs);
+                return Ok(Some(
+                    names.get(index).map_or(ScriptValue::Undefined, |name| {
+                        ScriptValue::String(name.clone().into())
+                    }),
+                ));
+            }
             let val = doc
                 .get_inline_style_property(node_id, prop)
                 .unwrap_or_default();
@@ -4055,6 +4096,42 @@ fn call_canvas2d_method(
                 .filter(|w| w.is_finite() && *w > 0.0);
             surface.fill_text_bars(&text, x, y, max_w);
             ctx.mark_dom_mutated();
+        }
+        "measureText" => {
+            let text = args
+                .first()
+                .map(ScriptValue::to_js_string)
+                .unwrap_or_default();
+            let font_px = 10.0f64;
+            let width = text.chars().count() as f64 * (font_px * 0.6);
+            let metrics = ctx.alloc_plain_object(vec![
+                ("width".to_string(), ScriptValue::Number(width)),
+                (
+                    "actualBoundingBoxLeft".to_string(),
+                    ScriptValue::Number(0.0),
+                ),
+                (
+                    "actualBoundingBoxRight".to_string(),
+                    ScriptValue::Number(width),
+                ),
+                (
+                    "actualBoundingBoxAscent".to_string(),
+                    ScriptValue::Number(font_px * 0.8),
+                ),
+                (
+                    "actualBoundingBoxDescent".to_string(),
+                    ScriptValue::Number(font_px * 0.2),
+                ),
+                (
+                    "fontBoundingBoxAscent".to_string(),
+                    ScriptValue::Number(font_px * 0.8),
+                ),
+                (
+                    "fontBoundingBoxDescent".to_string(),
+                    ScriptValue::Number(font_px * 0.2),
+                ),
+            ])?;
+            return Ok(metrics);
         }
         _ => {
             return Err(record(

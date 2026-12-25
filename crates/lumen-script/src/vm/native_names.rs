@@ -171,6 +171,7 @@ pub(super) fn builtin_name(builtin: HostBuiltin) -> &'static str {
         HostBuiltin::IsFinite => "isFinite",
         HostBuiltin::WindowListener(false) => "addEventListener",
         HostBuiltin::WindowListener(true) => "removeEventListener",
+        HostBuiltin::WindowDispatchEvent => "dispatchEvent",
         HostBuiltin::CssSupports => "supports",
         HostBuiltin::UrlCanParse => "canParse",
         HostBuiltin::IsBinaryView => "isView",

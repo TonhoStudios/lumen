@@ -17,6 +17,7 @@
 - Erros de sintaxe JavaScript agora incluem um resumo higienizado do token inesperado (sem registrar literais de string) para facilitar o diagnóstico.
 - Web fonts `@font-face` agora só são baixadas quando sua `font-family` é usada nos estilos computados do documento e seu `unicode-range` (quando declarado) inclui caracteres presentes no documento, evitando megabytes de subsets de idiomas não usados (como fontes CJK em páginas em inglês como `mongodb.com`).
 - Web fonts que falham na decodificação ou excedem `max_font_bytes` agora são descartadas imediatamente da memória da sessão em vez de permanecerem retidas e serem re-decodificadas a cada frame seguinte.
+- Respostas de imagem vazias de 0 bytes (comuns em beacons de analytics e pixels de rastreamento como no `g1.globo.com` e `shopify.com`) agora são registradas como diagnósticos de baixa gravidade (`IMAGE_EMPTY_RESPONSE`) em vez de erros de imagem corrompida de gravidade média.
 
 ## Correções
 
@@ -36,3 +37,11 @@
 - `documents.js` agora cria seu documento `<template>` inerte sob demanda em vez de na inicialização do prelude, evitando `SCRIPT_PRELUDE_FAILED` (`DOM_NODES`) em documentos muito grandes no limite de nós DOM (como `html.spec.whatwg.org`).
 - `document.toString()`, `document.valueOf()` e métodos de `Object.prototype` agora funcionam em `document`, e métodos extraídos de `Document.prototype` (como `Document.prototype.getElementsByTagName.call(parsedDoc, ...)`, usado pelo DOMPurify no `dropbox.com`) agora funcionam em documentos criados via script (`DOMParser`, `createHTMLDocument`, `iframe.contentDocument`).
 - `import()` dinâmico e `import.meta.url` dentro de callbacks definidos em um módulo externo agora resolvem especificadores relativos usando a URL do módulo onde a função foi definida antes de recorrer ao script chamador (corrigindo imports relativos 404 no `jetbrains.com`).
+- `import` estático e `import()` dinâmico de módulos ES agora suportam URLs `data:` (percent-encoded e base64, limitados por `max_script_bytes`), corrigindo erros `UNSUPPORTED_URL_SCHEME` em sites que carregam módulos inline via `data:text/javascript,...` (como `reddit.com`).
+- `dispatchEvent(...)` global agora está exposto no escopo global junto com `addEventListener`/`removeEventListener` (corrigindo `ReferenceError: dispatchEvent is not defined` no `gov.br`).
+- `element.style` inline (`CSSStyleDeclaration`) agora é iterável (`Array.from(el.style)`, `for...of`, `style.length`, `style[i]`) conforme o CSSOM (corrigindo `value is not iterable (object tag: style)` no `slack.com`).
+- `CanvasRenderingContext2D.measureText(text)` agora retorna um objeto `TextMetrics` (corrigindo `unknown Canvas2D method 'measureText'` no `render.com`).
+- `performance.mark()` e `performance.measure()` agora retornam objetos `PerformanceMark` / `PerformanceMeasure` (com `name`, `entryType`, `startTime`, `duration`, `detail`) conforme User Timing Level 3 (corrigindo falhas de renderização React no `ted.com`).
+- Os helpers de `Iterator.prototype` do ES2025 (`map`, `filter`, `take`, `drop`, `flatMap`, `reduce`, `toArray`, `forEach`, `some`, `every`, `find`) agora consomem iteradores diretamente via `.next()` (`GetIteratorDirect`) em vez de exigir `[Symbol.iterator]` (corrigindo erros `value is not iterable` em `heroku.com`, `dropbox.com` e `mercadolivre.com.br`).
+- Índices de captura de `RegExp` do ES2022 (flag `d` / `hasIndices`) agora preenchem `match.indices` e `match.indices.groups` nos resultados de `exec()`, `match()` e `matchAll()` (corrigindo `reading '0' of s.indices` no `css-tricks.com`).
+- `performance.getEntriesByType('navigation')` agora retorna uma entrada `PerformanceNavigationTiming` conforme Navigation Timing Level 2 (corrigindo erros de `reading 'domContentLoadedEventStart'` no `techcrunch.com`).

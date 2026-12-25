@@ -209,3 +209,65 @@ fn document_object_methods_and_parsed_document_call_receivers_work() {
     );
     assert_eq!(value, "[object HTMLDocument],true,1,hi,hi");
 }
+
+#[test]
+fn data_url_es_modules_can_be_imported_statically_and_dynamically() {
+    let limits = ResourceLimits::browsing();
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    let value = ctx
+        .eval_module(
+            &mut doc,
+            r#"
+            import { a } from "data:text/javascript,export%20const%20a%20%3D%2040%3B";
+            const dyn = await import("data:text/javascript;base64,ZXhwb3J0IGNvbnN0IGIgPSAyOw==");
+            globalThis.__dataModResult = a + dyn.b;
+            "#,
+            Some("https://example.test/app.js"),
+        )
+        .unwrap();
+    let _ = value;
+    ctx.drain_microtasks(&mut doc).unwrap();
+    let result = ctx
+        .eval_script(&mut doc, "String(__dataModResult)")
+        .unwrap();
+    assert_eq!(result, ScriptValue::String("42".into()));
+}
+
+#[test]
+fn global_dispatch_event_and_iterable_inline_style_work() {
+    let value = run("var heard = 0; \
+         addEventListener('ping', function (e) { heard += e.detail; }); \
+         dispatchEvent(new CustomEvent('ping', { detail: 7 })); \
+         var el = document.createElement('div'); \
+         el.setAttribute('style', 'color: red; --accent: blue; font-size: 12px'); \
+         var list = Array.from(el.style); \
+         [heard, el.style.length, el.style[0], el.style[1], list.join('|')].join(',')");
+    assert_eq!(value, "7,3,color,--accent,color|--accent|font-size");
+}
+
+#[test]
+fn canvas_measure_text_performance_measure_and_direct_iterator_helpers_work() {
+    let value = run(
+        "var c = document.createElement('canvas').getContext('2d'); \
+         var m = c.measureText('hello'); \
+         var mk = performance.mark('a'); \
+         var ms = performance.measure('b', 'a'); \
+         var n = 0; \
+         var plainIter = { next: function () { return n < 3 ? { value: ++n, done: false } : { value: undefined, done: true }; } }; \
+         var doubled = Iterator.prototype.map.call(plainIter, function (x) { return x * 2; }).toArray(); \
+         [m.width > 0, mk.entryType, mk.name, ms.entryType, typeof ms.duration, doubled.join('|')].join(',')",
+    );
+    assert_eq!(value, "true,mark,a,measure,number,2|4|6");
+}
+
+#[test]
+fn regexp_d_flag_indices_and_navigation_timing_entry_work() {
+    let value = run("var re = /(?<word>[a-z]+)(\\d+)?/d; \
+         var m = re.exec('  foo12!'); \
+         var nav = performance.getEntriesByType('navigation'); \
+         [m.indices[0].join(':'), m.indices[1].join(':'), m.indices[2].join(':'), \
+          m.indices.groups.word.join(':'), /foo/.exec('foo').indices === undefined, \
+          nav.length, nav[0].entryType, typeof nav[0].domContentLoadedEventStart].join(',')");
+    assert_eq!(value, "2:7,2:5,5:7,2:5,true,1,navigation,number");
+}

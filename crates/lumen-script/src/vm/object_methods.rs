@@ -552,12 +552,86 @@ impl ScriptContext {
                         ))
                     }
                     "toJSON" => Ok((ScriptValue::Object(Vec::new().into()), None)),
-                    "getEntriesByName" | "getEntriesByType" | "getEntries" => {
+                    "getEntriesByType" => {
+                        let kind = args
+                            .first()
+                            .map(ScriptValue::to_js_string)
+                            .unwrap_or_default();
+                        if kind == "navigation" {
+                            let origin = pairs
+                                .iter()
+                                .find(|(k, _)| k == "timeOrigin")
+                                .map_or(0.0, |(_, v)| v.to_number());
+                            let now = (current_epoch_ms() - origin).max(0.0);
+                            let nav = self.alloc_plain_object(vec![
+                                (
+                                    "name".to_string(),
+                                    ScriptValue::String(self.location_href.clone().into()),
+                                ),
+                                (
+                                    "entryType".to_string(),
+                                    ScriptValue::String("navigation".into()),
+                                ),
+                                ("startTime".to_string(), ScriptValue::Number(0.0)),
+                                ("duration".to_string(), ScriptValue::Number(now)),
+                                (
+                                    "initiatorType".to_string(),
+                                    ScriptValue::String("navigation".into()),
+                                ),
+                                ("type".to_string(), ScriptValue::String("navigate".into())),
+                                ("fetchStart".to_string(), ScriptValue::Number(0.0)),
+                                ("domainLookupStart".to_string(), ScriptValue::Number(0.0)),
+                                ("domainLookupEnd".to_string(), ScriptValue::Number(0.0)),
+                                ("connectStart".to_string(), ScriptValue::Number(0.0)),
+                                ("connectEnd".to_string(), ScriptValue::Number(0.0)),
+                                ("requestStart".to_string(), ScriptValue::Number(0.0)),
+                                ("responseStart".to_string(), ScriptValue::Number(0.0)),
+                                ("responseEnd".to_string(), ScriptValue::Number(0.0)),
+                                ("domInteractive".to_string(), ScriptValue::Number(now)),
+                                (
+                                    "domContentLoadedEventStart".to_string(),
+                                    ScriptValue::Number(now),
+                                ),
+                                (
+                                    "domContentLoadedEventEnd".to_string(),
+                                    ScriptValue::Number(now),
+                                ),
+                                ("domComplete".to_string(), ScriptValue::Number(now)),
+                                ("loadEventStart".to_string(), ScriptValue::Number(now)),
+                                ("loadEventEnd".to_string(), ScriptValue::Number(now)),
+                                ("transferSize".to_string(), ScriptValue::Number(0.0)),
+                                ("encodedBodySize".to_string(), ScriptValue::Number(0.0)),
+                                ("decodedBodySize".to_string(), ScriptValue::Number(0.0)),
+                                ("redirectCount".to_string(), ScriptValue::Number(0.0)),
+                            ])?;
+                            Ok((ScriptValue::Array(JsArray::from(vec![nav])), None))
+                        } else {
+                            Ok((ScriptValue::Array(JsArray::from(Vec::new())), None))
+                        }
+                    }
+                    "getEntriesByName" | "getEntries" => {
                         Ok((ScriptValue::Array(JsArray::from(Vec::new())), None))
                     }
-                    "mark" | "measure" | "clearMarks" | "clearMeasures" => {
-                        Ok((ScriptValue::Undefined, None))
+                    "mark" | "measure" => {
+                        let origin = pairs
+                            .iter()
+                            .find(|(k, _)| k == "timeOrigin")
+                            .map_or(0.0, |(_, v)| v.to_number());
+                        let now = (current_epoch_ms() - origin).max(0.0);
+                        let name = args
+                            .first()
+                            .map(ScriptValue::to_js_string)
+                            .unwrap_or_default();
+                        let entry = self.alloc_plain_object(vec![
+                            ("name".to_string(), ScriptValue::String(name.into())),
+                            ("entryType".to_string(), ScriptValue::String(method.into())),
+                            ("startTime".to_string(), ScriptValue::Number(now)),
+                            ("duration".to_string(), ScriptValue::Number(0.0)),
+                            ("detail".to_string(), ScriptValue::Null),
+                        ])?;
+                        Ok((entry, None))
                     }
+                    "clearMarks" | "clearMeasures" => Ok((ScriptValue::Undefined, None)),
                     _ => Ok((ScriptValue::Undefined, None)),
                 };
             }

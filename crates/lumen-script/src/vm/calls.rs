@@ -1198,6 +1198,19 @@ impl ScriptContext {
                         self.document_listener(doc, true, remove, &args)?;
                         Ok(ScriptValue::Undefined)
                     }
+                    HostBuiltin::WindowDispatchEvent => {
+                        let ScriptValue::Object(window_pairs) = make_window_object() else {
+                            unreachable!()
+                        };
+                        self.dispatch_at_root(
+                            doc,
+                            &window_pairs,
+                            &args,
+                            fuel,
+                            next_depth,
+                            event_state,
+                        )
+                    }
                     HostBuiltin::CssSupports => Ok(ScriptValue::Bool(css_supports(&args))),
                     HostBuiltin::IntlSupportedLocales => {
                         Ok(intl::supported_locales_of(args.first()))

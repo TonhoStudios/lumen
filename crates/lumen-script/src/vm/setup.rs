@@ -773,6 +773,10 @@ impl ScriptContext {
             );
         }
         globals.insert(
+            "dispatchEvent".into(),
+            ScriptValue::Function(reg_host(HostBuiltin::WindowDispatchEvent)),
+        );
+        globals.insert(
             "CSS".into(),
             ScriptValue::Object(
                 vec![(

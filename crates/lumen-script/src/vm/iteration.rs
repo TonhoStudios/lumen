@@ -54,7 +54,7 @@ impl ScriptContext {
         depth: usize,
         mut event: Option<&mut EventRuntimeState>,
     ) -> Result<ScriptIterator, EvalAbort> {
-        if let Some(iterator) = self.builtin_iterator(value)? {
+        if let Some(iterator) = self.builtin_iterator(doc, value)? {
             return Ok(iterator);
         }
         if matches!(value, ScriptValue::Object(_) | ScriptValue::ObjectRef(_)) {
@@ -80,7 +80,7 @@ impl ScriptContext {
                     ScriptValue::Object(pairs)
                         if matches!(host_object_tag(pairs), Some("iterator" | "generator")) =>
                     {
-                        self.builtin_iterator(&iterator)?
+                        self.builtin_iterator(doc, &iterator)?
                             .unwrap_or(ScriptIterator::Script(iterator))
                     }
                     _ => ScriptIterator::Script(iterator),
@@ -93,6 +93,7 @@ impl ScriptContext {
     /// The iterator over a built-in iterable; `None` when `value` is not one.
     fn builtin_iterator(
         &mut self,
+        doc: &Document,
         value: &ScriptValue,
     ) -> Result<Option<ScriptIterator>, LumenError> {
         Ok(match value {
@@ -104,6 +105,14 @@ impl ScriptContext {
                     host_usize_field(pairs, "__lumen_iter_id").map(ScriptIterator::Builtin)
                 }
                 Some("generator") => Self::sync_generator_id(value).map(ScriptIterator::Generator),
+                Some("style") => {
+                    let props = crate::dom_api::inline_style_property_names(doc, pairs);
+                    let values: Vec<ScriptValue> = props
+                        .into_iter()
+                        .map(|name| ScriptValue::String(name.into()))
+                        .collect();
+                    Some(ScriptIterator::Values(values.into_iter()))
+                }
                 _ => self
                     .builtin_iterable_items(value)?
                     .map(|items| ScriptIterator::Values(items.into_iter())),

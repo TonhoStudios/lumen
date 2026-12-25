@@ -422,6 +422,16 @@ impl ScriptContext {
         if let Some(cached) = self.modules.get(&resolved_url).cloned() {
             return Ok(cached);
         }
+        if resolved_url
+            .get(..5)
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
+        {
+            let (_status, body) =
+                decode_fetch_data_url(&resolved_url, self.limits.max_script_bytes).map_err(
+                    |(code, msg)| record(ErrorTier::Medium, Subsystem::Script, code, msg),
+                )?;
+            return self.eval_module_inner(doc, &body, &resolved_url);
+        }
         if let Some((status, body)) = self.fetch_resources.get(&resolved_url).cloned() {
             if status >= 400 {
                 return Err(record(
