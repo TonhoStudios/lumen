@@ -7,6 +7,7 @@
 
 | Version · Versão | Status | Notes · Notas |
 | --- | --- | --- |
+| 0.16.4 | **In development · Em desenvolvimento** | [EN](0.16.4/en.md) · [PT-BR](0.16.4/pt-BR.md) |
 | 0.16.3 | **Latest release · Última publicada** | [EN](0.16.3/en.md) · [PT-BR](0.16.3/pt-BR.md) |
 | 0.16.2 | Released · Publicada | [EN](0.16.2/en.md) · [PT-BR](0.16.2/pt-BR.md) |
 | 0.16.1 | Released · Publicada | [EN](0.16.1/en.md) · [PT-BR](0.16.1/pt-BR.md) |
