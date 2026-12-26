@@ -223,12 +223,32 @@ impl ScriptContext {
                 };
                 if let (true, Some(pattern)) = (method == "matchAll", args.first()) {
                     if self.is_regexp(pattern) {
-                        let flags = self.get_member_value(doc, pattern, "flags")?.to_js_string();
+                        let flags = self
+                            .read_script_property(
+                                doc,
+                                pattern,
+                                &ReceiverKey::Named("flags"),
+                                fuel,
+                                call_depth,
+                                event_state.as_deref_mut(),
+                            )?
+                            .to_js_string();
                         if !flags.contains('g') {
-                            return Err(self.method_type_error(
-                                "String.prototype.matchAll needs a regular expression with the g flag"
-                                    .to_owned(),
-                            ));
+                            let source = self
+                                .read_script_property(
+                                    doc,
+                                    pattern,
+                                    &ReceiverKey::Named("source"),
+                                    fuel,
+                                    call_depth,
+                                    event_state.as_deref_mut(),
+                                )
+                                .map(|v| v.to_js_string())
+                                .unwrap_or_default();
+                            return Err(self.method_type_error(format!(
+                                "String.prototype.matchAll needs a regular expression with the g flag \
+                                 (got /{source}/{flags})"
+                            )));
                         }
                     }
                 }

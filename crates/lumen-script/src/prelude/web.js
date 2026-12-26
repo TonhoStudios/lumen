@@ -870,8 +870,12 @@
   failing("EventSource", "open message error", { CONNECTING: 0, OPEN: 1, CLOSED: 2 }, { withCredentials: false });
   failing("Worker", "message messageerror error", {}, { postMessage() {}, terminate() {} });
   failing("SharedWorker", "error", {}, { get port() { return new MessageChannel().port1; } });
+  interfaces("IDBFactory IDBDatabase IDBObjectStore IDBTransaction IDBRequest IDBOpenDBRequest IDBCursor IDBIndex IDBKeyRange Cache CacheStorage");
+  Object.setPrototypeOf(global.IDBRequest.prototype, EventTarget.prototype);
+  Object.setPrototypeOf(global.IDBOpenDBRequest.prototype, global.IDBRequest.prototype);
   var request = function (error) {
     var made = new EventTarget();
+    Object.setPrototypeOf(made, global.IDBOpenDBRequest.prototype);
     Object.assign(made, { result: undefined, error: null, readyState: "pending", onerror: null, onsuccess: null, onupgradeneeded: null, onblocked: null });
     later(function () {
       made.readyState = "done";
@@ -882,7 +886,6 @@
     });
     return made;
   };
-  interfaces("IDBFactory IDBDatabase IDBObjectStore IDBTransaction IDBRequest IDBOpenDBRequest IDBCursor IDBIndex IDBKeyRange Cache CacheStorage");
   missing(global, {
     indexedDB: {
       open() { return request("IndexedDB is not available"); },

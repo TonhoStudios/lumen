@@ -175,12 +175,10 @@ fn unsupported_constructs_stay_in_the_tree_walker() {
         "return arguments.length;",
         "return eval('1 + 1');",
         "class A {} return typeof A;",
-        "try { throw 1; } catch (e) { return e; }",
-        "var k; for (k in { a: 1 }) {} return k;",
+        "try { return 1; } finally {}",
         "var v, s = 0; for (v of [1, 2]) { s += v; } return s;",
         "var [a, b] = [1, 2]; return a + b;",
         "outer: for (;;) { break outer; } return 1;",
-        "return /a+/.test('aa');",
     ] {
         walked(&format!("function f() {{ {body} }} f(); f();"));
     }
@@ -194,6 +192,12 @@ fn delete_object_spread_computed_keys_and_optional_calls_compile() {
         "var o = { a: 1, b: 2 }; delete o.a; delete o['b']; return ('a' in o) + ',' + ('b' in o);",
         "var k = 'x'; var o = { ...{ a: 1, x: 0 }, [k]: 9 }; return o.a + ':' + o.x;",
         "var h = { inc(v) { return v + 1; } }; var n = null; return String(h?.inc(4)) + ':' + String(n?.inc(4));",
+        "return /a+/.test('aa') + ':' + /b/i.test('B');",
+        "var k, out = ''; for (k in { a: 1, b: 2 }) { out += k; } return out;",
+        "var out = ''; for (let k in { x: 1, y: 2 }) { out += k; } return out;",
+        "const { a, b = 5, c: d } = { a: 1, c: 9 }; return a + ':' + b + ':' + d;",
+        "try { throw 41; } catch (e) { return e + 1; }",
+        "try { try { null.x; } catch (a) { throw a.name + ':ok'; } } catch (b) { return b; }",
     ] {
         compiled(&format!("function f() {{ {body} }} f(); f();"));
     }

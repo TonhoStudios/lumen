@@ -378,3 +378,25 @@ fn nested_callable_proxy_native_promise_capture_and_bytecode_features_work() {
         "proxied:42|function|running|1:9:false:false::|1:9:false:false:13:14"
     );
 }
+
+#[test]
+fn match_all_invokes_regexp_prototype_flags_getter() {
+    let value = run("Object.defineProperty(RegExp.prototype, 'flags', { \
+           configurable: true, \
+           get() { return (this.global ? 'g' : '') + (this.ignoreCase ? 'i' : ''); } \
+         }); \
+         Array.from('a1b2'.matchAll(/\\d/g), function (m) { return m[0]; }).join(',')");
+    assert_eq!(value, "1,2");
+}
+
+#[test]
+fn idb_request_inherits_idb_open_db_request_and_event_target() {
+    let value = run(
+        "var req = indexedDB.open('db', 1); \
+         var heard = 0; \
+         req.addEventListener('ping', function () { heard++; }); \
+         req.dispatchEvent(new Event('ping')); \
+         [req instanceof IDBOpenDBRequest, req instanceof IDBRequest, req instanceof EventTarget, heard].join(',')",
+    );
+    assert_eq!(value, "true,true,true,1");
+}

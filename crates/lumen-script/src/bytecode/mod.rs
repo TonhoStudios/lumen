@@ -52,6 +52,15 @@ pub(crate) enum Op {
         dst: Reg,
         text: u16,
     },
+    RegExp {
+        dst: Reg,
+        pattern: u16,
+        flags: u16,
+    },
+    ForInKeys {
+        dst: Reg,
+        object: Reg,
+    },
     BigInt {
         dst: Reg,
         value: u16,
@@ -268,11 +277,21 @@ pub(crate) enum Site {
     },
 }
 
+/// An exception handler covering `[start, end)` in `Code::ops`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TryHandler {
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+    pub(crate) catch_pc: u32,
+    pub(crate) catch_reg: Option<Reg>,
+}
+
 /// A compiled function body.
 #[derive(Debug)]
 pub(crate) struct Code {
     pub(crate) ops: Box<[Op]>,
     pub(crate) sites: Box<[Site]>,
+    pub(crate) handlers: Box<[TryHandler]>,
     pub(crate) names: Box<[Ident]>,
     pub(crate) strings: Box<[JsStr]>,
     pub(crate) bigints: Box<[Arc<BigInt>]>,

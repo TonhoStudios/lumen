@@ -3,11 +3,11 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::{Code, Key, Location, ObjectEntry, Op, Reg, Site, THIS};
+use super::{Code, Key, Location, ObjectEntry, Op, Reg, Site, TryHandler, THIS};
 use super::{MAX_CODE_OPS, MAX_COMPILE_DEPTH, MAX_FRAME_REGISTERS};
 use crate::ast::{
     ArrayItem, AssignOp, AssignTarget, BinaryOp, BindingPattern, CallArg, Expr, FnNode, LogicalOp,
-    ObjectProp, Stmt, SwitchCase, UnaryOp, UpdateOp,
+    ObjectPatternProp, ObjectProp, Stmt, SwitchCase, UnaryOp, UpdateOp,
 };
 use crate::bigint::BigInt;
 use crate::ident::Ident;
@@ -19,7 +19,9 @@ pub(super) fn has_loop(stmts: &[Stmt]) -> bool {
     let mut pending: Vec<&Stmt> = stmts.iter().collect();
     while let Some(stmt) = pending.pop() {
         match stmt {
-            Stmt::While { .. } | Stmt::DoWhile { .. } | Stmt::For { .. } => return true,
+            Stmt::While { .. } | Stmt::DoWhile { .. } | Stmt::For { .. } | Stmt::ForIn { .. } => {
+                return true
+            }
             Stmt::Block(list) => pending.extend(list),
             Stmt::If {
                 then_branch,
@@ -28,6 +30,17 @@ pub(super) fn has_loop(stmts: &[Stmt]) -> bool {
             } => {
                 pending.push(then_branch);
                 pending.extend(else_branch.as_deref());
+            }
+            Stmt::Try {
+                try_block,
+                catch_block,
+                finally_block: None,
+                ..
+            } => {
+                pending.extend(try_block);
+                if let Some(catch_block) = catch_block {
+                    pending.extend(catch_block);
+                }
             }
             _ => {}
         }
@@ -73,12 +86,28 @@ pub(super) fn compile(node: &FnNode) -> Option<Code> {
     Some(Code {
         ops: compiler.ops.into_boxed_slice(),
         sites: compiler.sites.into_boxed_slice(),
+        handlers: compiler.handlers.into_boxed_slice(),
         names: compiler.names.into_boxed_slice(),
         strings: compiler.strings.into_boxed_slice(),
         bigints: compiler.bigints.into_boxed_slice(),
         params: params.into_boxed_slice(),
         registers: u16::try_from(compiler.most).ok()?,
     })
+}
+
+/// Visits every identifier bound by `pattern` for lexical register reservation.
+fn visit_pattern_idents(pattern: &BindingPattern, visit: &mut impl FnMut(&JsStr)) {
+    match pattern {
+        BindingPattern::Ident(name) => visit(name),
+        BindingPattern::Object(props) => {
+            for prop in props {
+                if let ObjectPatternProp::Prop { pattern, .. } = prop {
+                    visit_pattern_idents(pattern, visit);
+                }
+            }
+        }
+        BindingPattern::Array(_) | BindingPattern::Target(_) => {}
+    }
 }
 
 /// Calls `visit` for every `let` and `const` declaration in the statements the compiler
@@ -88,10 +117,10 @@ fn visit_lexical(stmts: &[Stmt], visit: &mut impl FnMut(&JsStr)) {
     while let Some(stmt) = pending.pop() {
         match stmt {
             Stmt::VarDecl {
-                pattern: BindingPattern::Ident(name),
+                pattern,
                 is_var: false,
                 ..
-            } => visit(name),
+            } => visit_pattern_idents(pattern, visit),
             Stmt::Block(list) | Stmt::VarDeclList(list) => pending.extend(list),
             Stmt::If {
                 then_branch,
@@ -110,7 +139,25 @@ fn visit_lexical(stmts: &[Stmt], visit: &mut impl FnMut(&JsStr)) {
                 pending.extend(init.as_deref());
                 pending.push(body);
             }
+            Stmt::ForIn { pattern, body, .. } => {
+                visit_pattern_idents(pattern, visit);
+                pending.push(body);
+            }
             Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => pending.push(body),
+            Stmt::Try {
+                try_block,
+                catch_param,
+                catch_block,
+                finally_block: None,
+            } => {
+                pending.extend(try_block);
+                if let Some(param) = catch_param {
+                    visit(param);
+                }
+                if let Some(catch_block) = catch_block {
+                    pending.extend(catch_block);
+                }
+            }
             _ => {}
         }
     }
@@ -128,6 +175,7 @@ struct Breakable {
 struct Compiler {
     ops: Vec<Op>,
     sites: Vec<Site>,
+    handlers: Vec<TryHandler>,
     names: Vec<Ident>,
     name_ids: HashMap<JsStr, u16>,
     strings: Vec<JsStr>,
@@ -255,10 +303,10 @@ impl Compiler {
             Stmt::Empty => {}
             Stmt::Expr(expr) => self.effect(expr)?,
             Stmt::VarDecl {
-                pattern: BindingPattern::Ident(name),
+                pattern,
                 init,
                 is_var,
-            } => self.var_decl(name, init.as_deref(), *is_var)?,
+            } => self.var_decl_pattern(pattern, init.as_deref(), *is_var)?,
             Stmt::VarDeclList(list) => {
                 for decl in list {
                     self.nested(|compiler| compiler.stmt_node(decl))?;
@@ -304,6 +352,11 @@ impl Compiler {
                 self.loop_stmt(cond.as_deref(), update.as_deref(), body, false)?;
                 self.scopes.pop();
             }
+            Stmt::ForIn {
+                pattern,
+                iterable,
+                body,
+            } => self.for_in_stmt(pattern, iterable, body)?,
             Stmt::Switch {
                 discriminant,
                 cases,
@@ -332,7 +385,218 @@ impl Compiler {
                 let src = self.operand(expr)?;
                 self.emit(Op::Throw { src })?;
             }
+            Stmt::Try {
+                try_block,
+                catch_param,
+                catch_block: Some(catch_block),
+                finally_block: None,
+            } => {
+                let start = self.here()?;
+                self.scopes.push(HashMap::new());
+                for stmt in try_block {
+                    self.stmt(stmt)?;
+                }
+                self.scopes.pop();
+                let end = self.here()?;
+                let skip_catch = self.emit(Op::Jump { to: 0 })?;
+                let catch_pc = self.here()?;
+                self.scopes.push(HashMap::new());
+                let catch_reg = match catch_param {
+                    Some(name) => {
+                        if is_reserved(name) {
+                            self.scopes.pop();
+                            return None;
+                        }
+                        let reg = Reg::try_from(self.next_lexical).ok()?;
+                        self.next_lexical += 1;
+                        self.scopes.last_mut()?.insert(name.clone(), reg);
+                        Some(reg)
+                    }
+                    None => None,
+                };
+                self.handlers.push(TryHandler {
+                    start,
+                    end,
+                    catch_pc,
+                    catch_reg,
+                });
+                for stmt in catch_block {
+                    self.stmt(stmt)?;
+                }
+                self.scopes.pop();
+                self.patch_here(skip_catch)?;
+            }
             _ => return None,
+        }
+        Some(())
+    }
+
+    fn var_decl_pattern(
+        &mut self,
+        pattern: &BindingPattern,
+        init: Option<&Expr>,
+        is_var: bool,
+    ) -> Option<()> {
+        match pattern {
+            BindingPattern::Ident(name) => self.var_decl(name, init, is_var),
+            BindingPattern::Object(_) => {
+                let src = self.value(init?)?;
+                self.bind_pattern(pattern, src, is_var)
+            }
+            BindingPattern::Array(_) | BindingPattern::Target(_) => None,
+        }
+    }
+
+    fn bind_ident(&mut self, name: &JsStr, src: Reg, is_var: bool) -> Option<()> {
+        let dst = if is_var {
+            self.local(name)?
+        } else {
+            if is_reserved(name) {
+                return None;
+            }
+            match self.scopes.last()?.get(name) {
+                Some(&reg) => reg,
+                None => {
+                    let reg = Reg::try_from(self.next_lexical).ok()?;
+                    self.next_lexical += 1;
+                    self.scopes.last_mut()?.insert(name.clone(), reg);
+                    reg
+                }
+            }
+        };
+        self.emit(Op::SetLocal { dst, src }).map(drop)
+    }
+
+    fn bind_pattern(&mut self, pattern: &BindingPattern, src: Reg, is_var: bool) -> Option<()> {
+        match pattern {
+            BindingPattern::Ident(name) => self.bind_ident(name, src, is_var),
+            BindingPattern::Object(props) if !props.is_empty() => {
+                for prop in props {
+                    let ObjectPatternProp::Prop {
+                        key,
+                        computed,
+                        pattern,
+                        default,
+                    } = prop
+                    else {
+                        return None;
+                    };
+                    let prop_key = match computed {
+                        Some(expr) => Key::Register(self.key(expr)?),
+                        None => Key::Named(key.as_str().into()),
+                    };
+                    let val = self.temp()?;
+                    let site = self.read_site(prop_key, None)?;
+                    self.emit(Op::Member {
+                        dst: val,
+                        object: src,
+                        site,
+                    })?;
+                    if let Some(def) = default {
+                        let undef = self.temp()?;
+                        self.emit(Op::Undefined { dst: undef })?;
+                        let use_default = self.emit(Op::JumpIfStrictEq {
+                            left: val,
+                            right: undef,
+                            to: 0,
+                        })?;
+                        let done = self.emit(Op::Jump { to: 0 })?;
+                        self.patch_here(use_default)?;
+                        self.expr_into(def, val)?;
+                        self.patch_here(done)?;
+                    }
+                    self.bind_pattern(pattern, val, is_var)?;
+                }
+                Some(())
+            }
+            BindingPattern::Target(target) => {
+                let (_, store) = self.place(target, src, src, false)?;
+                self.emit(store).map(drop)
+            }
+            _ => None,
+        }
+    }
+
+    fn for_in_stmt(
+        &mut self,
+        pattern: &BindingPattern,
+        iterable: &Expr,
+        body: &Stmt,
+    ) -> Option<()> {
+        let obj = self.operand(iterable)?;
+        let keys = self.temp()?;
+        self.emit(Op::ForInKeys {
+            dst: keys,
+            object: obj,
+        })?;
+        let len = self.temp()?;
+        let len_site = self.read_site(Key::Named("length".into()), None)?;
+        self.emit(Op::Member {
+            dst: len,
+            object: keys,
+            site: len_site,
+        })?;
+        let idx = self.temp()?;
+        self.emit(Op::Number {
+            dst: idx,
+            value: 0.0,
+        })?;
+        let cond = self.temp()?;
+        let item = self.temp()?;
+        let one = self.temp()?;
+        self.emit(Op::Number {
+            dst: one,
+            value: 1.0,
+        })?;
+
+        let start = self.here()?;
+        self.emit(Op::Binary {
+            op: BinaryOp::Lt,
+            dst: cond,
+            left: idx,
+            right: len,
+        })?;
+        let exit = self.emit(Op::JumpIfFalse { cond, to: 0 })?;
+
+        let item_site = self.read_site(Key::Register(idx), None)?;
+        self.emit(Op::Member {
+            dst: item,
+            object: keys,
+            site: item_site,
+        })?;
+
+        self.scopes.push(HashMap::new());
+        match pattern {
+            BindingPattern::Ident(name) => {
+                let is_var = self.local(name).is_some();
+                self.bind_ident(name, item, is_var)?;
+            }
+            BindingPattern::Target(_) => self.bind_pattern(pattern, item, false)?,
+            _ => {
+                self.scopes.pop();
+                return None;
+            }
+        }
+        self.breakables.push(Breakable {
+            is_loop: true,
+            ..Breakable::default()
+        });
+        self.stmt(body)?;
+        self.scopes.pop();
+        let breakable = self.breakables.pop()?;
+        for jump in breakable.continues {
+            self.patch_here(jump)?;
+        }
+        self.emit(Op::Binary {
+            op: BinaryOp::Add,
+            dst: idx,
+            left: idx,
+            right: one,
+        })?;
+        self.emit(Op::Loop { to: start })?;
+        self.patch_here(exit)?;
+        for jump in breakable.breaks {
+            self.patch_here(jump)?;
         }
         Some(())
     }
@@ -533,6 +797,17 @@ impl Compiler {
                 let id = u16::try_from(self.strings.len()).ok()?;
                 self.strings.push(text.clone());
                 Op::Str { dst, text: id }
+            }
+            Expr::Regex { pattern, flags } => {
+                let pat_id = u16::try_from(self.strings.len()).ok()?;
+                self.strings.push(JsStr::from(pattern.as_ref()));
+                let flags_id = u16::try_from(self.strings.len()).ok()?;
+                self.strings.push(JsStr::from(flags.as_ref()));
+                Op::RegExp {
+                    dst,
+                    pattern: pat_id,
+                    flags: flags_id,
+                }
             }
             Expr::BigInt(value) => {
                 let id = u16::try_from(self.bigints.len()).ok()?;

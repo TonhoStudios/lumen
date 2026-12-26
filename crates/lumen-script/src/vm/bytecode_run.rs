@@ -152,12 +152,64 @@ impl ScriptContext {
         frame: &mut Frame<'_>,
         fuel: &mut BudgetCounter,
         depth: usize,
+        event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        let prev_in_try = self.inside_try_catch;
+        let result = self.run_ops_loop(doc, frame, fuel, depth, event_state, prev_in_try);
+        self.inside_try_catch = prev_in_try;
+        result
+    }
+
+    fn catch_bytecode_abort(
+        &mut self,
+        code: &Code,
+        frame: &mut Frame<'_>,
+        pc: u32,
+        abort: EvalAbort,
+    ) -> Result<usize, EvalAbort> {
+        let Some(handler) = code
+            .handlers
+            .iter()
+            .filter(|h| pc >= h.start && pc < h.end)
+            .min_by_key(|h| h.end - h.start)
+        else {
+            return Err(abort);
+        };
+        let caught = match &abort {
+            EvalAbort::JsThrow(val) => val.clone(),
+            EvalAbort::Lumen(err) => match self.caught_error(err) {
+                Some(val) => val,
+                None => return Err(abort),
+            },
+        };
+        if let Some(reg) = handler.catch_reg {
+            self.set_local(frame, reg, caught)?;
+        }
+        Ok(handler.catch_pc as usize)
+    }
+
+    fn run_ops_loop(
+        &mut self,
+        doc: &mut Document,
+        frame: &mut Frame<'_>,
+        fuel: &mut BudgetCounter,
+        depth: usize,
         mut event_state: Option<&mut EventRuntimeState>,
+        prev_in_try: bool,
     ) -> Result<ScriptValue, EvalAbort> {
         let code = frame.code;
+        let has_handlers = !code.handlers.is_empty();
         let mut at = 0usize;
         loop {
             self.step_fuel(fuel)?;
+            let op_pc = at as u32;
+            if has_handlers {
+                self.inside_try_catch = prev_in_try
+                    || code
+                        .handlers
+                        .iter()
+                        .any(|h| op_pc >= h.start && op_pc < h.end);
+            }
             let Some(&op) = code.ops.get(at) else {
                 return Ok(ScriptValue::Undefined);
             };
@@ -194,7 +246,7 @@ impl ScriptContext {
                         None => {
                             let left = self.reg(frame, left);
                             let right = self.reg(frame, right);
-                            self.binary_values(
+                            match self.binary_values(
                                 doc,
                                 op,
                                 left,
@@ -202,7 +254,14 @@ impl ScriptContext {
                                 fuel,
                                 depth,
                                 event_state.as_deref_mut(),
-                            )?
+                            ) {
+                                Ok(v) => v,
+                                Err(abort) if has_handlers => {
+                                    at = self.catch_bytecode_abort(code, frame, op_pc, abort)?;
+                                    continue;
+                                }
+                                Err(abort) => return Err(abort),
+                            }
                         }
                     };
                     self.set_reg(frame, dst, value);
@@ -239,8 +298,25 @@ impl ScriptContext {
                 }
                 Op::Return { src } => return Ok(self.reg(frame, src)),
                 Op::ReturnUndefined => return Ok(ScriptValue::Undefined),
-                Op::Throw { src } => return Err(EvalAbort::JsThrow(self.reg(frame, src))),
-                other => self.run_op(doc, frame, other, fuel, depth, event_state.as_deref_mut())?,
+                Op::Throw { src } => {
+                    let abort = EvalAbort::JsThrow(self.reg(frame, src));
+                    if has_handlers {
+                        at = self.catch_bytecode_abort(code, frame, op_pc, abort)?;
+                        continue;
+                    }
+                    return Err(abort);
+                }
+                other => {
+                    if let Err(abort) =
+                        self.run_op(doc, frame, other, fuel, depth, event_state.as_deref_mut())
+                    {
+                        if has_handlers {
+                            at = self.catch_bytecode_abort(code, frame, op_pc, abort)?;
+                            continue;
+                        }
+                        return Err(abort);
+                    }
+                }
             }
         }
     }
@@ -265,6 +341,29 @@ impl ScriptContext {
                     self.ensure_heap_room(text.len())?;
                     self.set_reg(frame, dst, ScriptValue::String(text.clone()));
                 }
+            }
+            Op::RegExp {
+                dst,
+                pattern,
+                flags,
+            } => {
+                let Some(pattern) = code.strings.get(usize::from(pattern)) else {
+                    return Err(Self::bad_code());
+                };
+                let Some(flags) = code.strings.get(usize::from(flags)) else {
+                    return Err(Self::bad_code());
+                };
+                let re = self.new_regexp(pattern, flags)?;
+                self.set_reg(frame, dst, re);
+            }
+            Op::ForInKeys { dst, object } => {
+                let object = self.reg(frame, object);
+                let keys: Vec<ScriptValue> = self
+                    .enumerable_keys(&object)
+                    .into_iter()
+                    .map(|s| ScriptValue::String(s.into()))
+                    .collect();
+                self.set_reg(frame, dst, ScriptValue::Array(JsArray::from(keys)));
             }
             Op::BigInt { dst, value } => {
                 if let Some(value) = code.bigints.get(usize::from(value)) {
