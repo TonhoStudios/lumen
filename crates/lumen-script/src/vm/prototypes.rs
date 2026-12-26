@@ -3,6 +3,10 @@
 use super::*;
 
 impl ScriptContext {
+    pub(crate) fn noop_host_fn(&self) -> usize {
+        self.host_fns.port_noop
+    }
+
     pub(crate) fn instance_fields(&self, inst_id: usize) -> Option<&[(String, ScriptValue)]> {
         self.instances.get(inst_id).map(|i| i.fields.as_slice())
     }
@@ -451,26 +455,31 @@ impl ScriptContext {
             Some(ScriptValue::Element(node)) => {
                 self.fn_prototype_value(self.node_class(doc, *node))
             }
-            Some(ScriptValue::Function(id)) => self.function_parent(*id).map_or_else(
-                || {
-                    let proto_fn = match self.functions.get(*id) {
-                        Some(CallableFn::User { node, .. })
-                            if node.is_async && node.is_generator =>
-                        {
-                            self.host_fns.async_generator_function
-                        }
-                        Some(CallableFn::User { node, .. }) if node.is_async => {
-                            self.host_fns.async_function
-                        }
-                        Some(CallableFn::User { node, .. }) if node.is_generator => {
-                            self.host_fns.generator_function
-                        }
-                        _ => self.host_fns.function,
-                    };
-                    make_fn_prototype_object(proto_fn)
-                },
-                ScriptValue::Function,
-            ),
+            Some(ScriptValue::Function(id)) => {
+                if let Some(proto) = self.function_proto_objects.get(id) {
+                    return proto.clone();
+                }
+                self.function_parent(*id).map_or_else(
+                    || {
+                        let proto_fn = match self.functions.get(*id) {
+                            Some(CallableFn::User { node, .. })
+                                if node.is_async && node.is_generator =>
+                            {
+                                self.host_fns.async_generator_function
+                            }
+                            Some(CallableFn::User { node, .. }) if node.is_async => {
+                                self.host_fns.async_function
+                            }
+                            Some(CallableFn::User { node, .. }) if node.is_generator => {
+                                self.host_fns.generator_function
+                            }
+                            _ => self.host_fns.function,
+                        };
+                        make_fn_prototype_object(proto_fn)
+                    },
+                    ScriptValue::Function,
+                )
+            }
             Some(obj @ (ScriptValue::ObjectRef(_) | ScriptValue::Object(_))) => {
                 let parent = self
                     .object_properties(obj)
@@ -510,10 +519,17 @@ impl ScriptContext {
             ScriptValue::Function(child) => match proto {
                 ScriptValue::Function(parent) if parent != child => {
                     self.alloc_heap(16)?;
+                    self.function_proto_objects.remove(child);
                     self.function_parents.insert(*child, *parent);
+                }
+                ScriptValue::ObjectRef(_) | ScriptValue::Object(_) => {
+                    self.alloc_heap(24)?;
+                    self.function_parents.remove(child);
+                    self.function_proto_objects.insert(*child, proto.clone());
                 }
                 ScriptValue::Null => {
                     self.function_parents.remove(child);
+                    self.function_proto_objects.remove(child);
                 }
                 _ => return Ok(false),
             },
@@ -655,6 +671,15 @@ impl ScriptContext {
                 return Some(value.clone());
             }
         }
+        if id == self.host_fns.string {
+            return match key {
+                "fromCharCode" => Some(ScriptValue::Function(self.host_fns.string_from_char_code)),
+                "fromCodePoint" => {
+                    Some(ScriptValue::Function(self.host_fns.string_from_code_point))
+                }
+                _ => None,
+            };
+        }
         let natives = if id == self.host_fns.array {
             &self.array_static_methods
         } else if id == self.host_fns.promise {
@@ -665,6 +690,8 @@ impl ScriptContext {
             &self.number_methods
         } else if id == self.host_fns.object {
             &self.object_methods
+        } else if id == self.host_fns.symbol {
+            &self.symbol_statics
         } else {
             return None;
         };

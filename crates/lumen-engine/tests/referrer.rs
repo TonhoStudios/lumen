@@ -495,3 +495,30 @@ fn push_state_updates_referrer_for_fetches_images_and_navigation() {
     );
     assert_eq!(site.referer("/dest").as_deref(), Some(pushed.as_str()));
 }
+
+#[test]
+fn fetch_no_cors_resolves_with_opaque_response_cross_origin() {
+    let _logs = ScopedThreadLogDir::new_temp("fetch_no_cors_opaque");
+    let other = Server::start(Box::new(|_| {
+        // Deliberately no Access-Control-Allow-Origin header.
+        (String::new(), "secret-body".to_owned())
+    }));
+    let target = format!("{}/ping", other.origin);
+    let site = Server::start(Box::new(move |_| {
+        (
+            String::new(),
+            format!(
+                r#"<script>
+                var out = 'pending';
+                fetch('{target}', {{ mode: 'no-cors' }}).then(function (r) {{
+                    return r.text().then(function (t) {{
+                        out = [r.type, r.status, r.ok, t.length].join(',');
+                    }});
+                }}).catch(function (e) {{ out = 'ERR:' + e; }});
+                </script>"#
+            ),
+        )
+    }));
+    let mut session = open(&format!("{}/page", site.origin));
+    assert_eq!(text(&mut session, "out"), "opaque,0,false,0");
+}

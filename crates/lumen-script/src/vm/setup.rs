@@ -150,6 +150,17 @@ impl ScriptContext {
             get_computed_style: reg_host(HostBuiltin::GetComputedStyle),
             json_parse: reg_host(HostBuiltin::JsonParse),
             json_stringify: reg_host(HostBuiltin::JsonStringify),
+            perf_entry_to_json: reg_host(HostBuiltin::PerformanceEntryToJson),
+            storage_methods: [
+                ("getItem", reg_host(HostBuiltin::StorageMethod("getItem"))),
+                ("setItem", reg_host(HostBuiltin::StorageMethod("setItem"))),
+                (
+                    "removeItem",
+                    reg_host(HostBuiltin::StorageMethod("removeItem")),
+                ),
+                ("clear", reg_host(HostBuiltin::StorageMethod("clear"))),
+                ("key", reg_host(HostBuiltin::StorageMethod("key"))),
+            ],
         };
 
         let console_methods = CONSOLE_METHODS
@@ -982,6 +993,7 @@ impl ScriptContext {
             host_fn_names: host_fn_names.into_iter().collect(),
             tag_classes,
             function_parents: binary_classes.parents().collect(),
+            function_proto_objects: IdMap::default(),
             binary_classes,
             fn_prototypes: std::iter::once((host_fns.node, node_type_constants()))
                 .chain(error_prototypes)

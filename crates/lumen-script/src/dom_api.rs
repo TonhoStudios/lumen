@@ -580,11 +580,16 @@ pub(crate) fn make_fetch_response_object(
     body: String,
 ) -> ScriptValue {
     let ok = (200..300).contains(&status);
+    let response_type = if status == 0 { "opaque" } else { "default" };
     ScriptValue::Object(
         vec![
             (
                 TAG_KEY.to_string(),
                 ScriptValue::String("fetch_response".into()),
+            ),
+            (
+                "type".to_string(),
+                ScriptValue::String(response_type.into()),
             ),
             ("status".to_string(), ScriptValue::Number(f64::from(status))),
             ("ok".to_string(), ScriptValue::Bool(ok)),
@@ -705,7 +710,7 @@ fn host_event_id(pairs: &[(String, ScriptValue)]) -> Option<usize> {
         })
 }
 
-fn host_storage_is_local(pairs: &[(String, ScriptValue)]) -> Option<bool> {
+pub(crate) fn host_storage_is_local(pairs: &[(String, ScriptValue)]) -> Option<bool> {
     pairs
         .iter()
         .find(|(k, _)| k == "__lumen_storage")
@@ -2481,6 +2486,15 @@ pub(crate) fn get_host_object_property(
             };
             if prop == "length" {
                 Ok(Some(ScriptValue::Number(ctx.storage_len(is_local) as f64)))
+            } else if let Some(fn_id) = ctx.storage_method_fn(prop) {
+                Ok(Some(ScriptValue::Function(fn_id)))
+            } else if !prop.starts_with("__lumen_") && !prop.starts_with("@@") {
+                Ok(Some(
+                    ctx.storage_get(is_local, prop)
+                        .map_or(ScriptValue::Undefined, |val| {
+                            ScriptValue::String(val.into())
+                        }),
+                ))
             } else {
                 Ok(Some(ScriptValue::Undefined))
             }
@@ -3815,7 +3829,7 @@ fn call_style_method(
     }
 }
 
-fn call_storage_method(
+pub(crate) fn call_storage_method(
     ctx: &mut ScriptContext,
     is_local: bool,
     method: &str,
@@ -4132,6 +4146,101 @@ fn call_canvas2d_method(
                 ),
             ])?;
             return Ok(metrics);
+        }
+        "drawImage" => {
+            // Standard 3/5/9-argument forms: drawImage(image, dx, dy[, dw, dh]) or
+            // drawImage(image, sx, sy, sw, sh, dx, dy, dw, dh). Mark dirty when a valid
+            // source is supplied; unloaded or external images gracefully no-op.
+            if args.len() < 3 {
+                return Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_TYPE_ERROR",
+                    format!(
+                        "CanvasRenderingContext2D.drawImage requires at least 3 arguments, got {}",
+                        args.len()
+                    ),
+                ));
+            }
+            ctx.mark_dom_mutated();
+        }
+        "save" | "restore" | "scale" | "translate" | "rotate" | "transform" | "setTransform"
+        | "resetTransform" | "closePath" | "clip" | "strokeText" | "setLineDash"
+        | "quadraticCurveTo" | "bezierCurveTo" | "arcTo" | "ellipse" | "reset" => {}
+        "rect" | "roundRect" => {
+            let x = arg_f32(0, 0.0);
+            let y = arg_f32(1, 0.0);
+            let w = arg_f32(2, 0.0);
+            let h = arg_f32(3, 0.0);
+            surface.move_to(x, y);
+            surface.line_to(x + w, y);
+            surface.line_to(x + w, y + h);
+            surface.line_to(x, y + h);
+            surface.line_to(x, y);
+        }
+        "getLineDash" => {
+            return Ok(ScriptValue::Array(JsArray::from(Vec::new())));
+        }
+        "getTransform" => {
+            let m = ctx.alloc_plain_object(vec![
+                ("a".to_string(), ScriptValue::Number(1.0)),
+                ("b".to_string(), ScriptValue::Number(0.0)),
+                ("c".to_string(), ScriptValue::Number(0.0)),
+                ("d".to_string(), ScriptValue::Number(1.0)),
+                ("e".to_string(), ScriptValue::Number(0.0)),
+                ("f".to_string(), ScriptValue::Number(0.0)),
+            ])?;
+            return Ok(m);
+        }
+        "createLinearGradient" | "createRadialGradient" | "createConicGradient" => {
+            let add_stop = ctx.noop_host_fn();
+            let grad = ctx.alloc_plain_object(vec![(
+                "addColorStop".to_string(),
+                ScriptValue::Function(add_stop),
+            )])?;
+            return Ok(grad);
+        }
+        "createPattern" => {
+            let set_tf = ctx.noop_host_fn();
+            let pat = ctx.alloc_plain_object(vec![(
+                "setTransform".to_string(),
+                ScriptValue::Function(set_tf),
+            )])?;
+            return Ok(pat);
+        }
+        "getImageData" | "createImageData" => {
+            let (w, h) = if method == "getImageData" {
+                (
+                    arg_f32(2, 1.0).abs().max(1.0) as u32,
+                    arg_f32(3, 1.0).abs().max(1.0) as u32,
+                )
+            } else {
+                (
+                    arg_f32(0, 1.0).abs().max(1.0) as u32,
+                    arg_f32(1, 1.0).abs().max(1.0) as u32,
+                )
+            };
+            let clamped_w = w.min(ctx.limits().max_image_width);
+            let clamped_h = h.min(ctx.limits().max_image_height);
+            let data = ScriptValue::Array(JsArray::from(Vec::new()));
+            let img = ctx.alloc_plain_object(vec![
+                (
+                    "width".to_string(),
+                    ScriptValue::Number(f64::from(clamped_w)),
+                ),
+                (
+                    "height".to_string(),
+                    ScriptValue::Number(f64::from(clamped_h)),
+                ),
+                ("data".to_string(), data),
+            ])?;
+            return Ok(img);
+        }
+        "putImageData" => {
+            ctx.mark_dom_mutated();
+        }
+        "isPointInPath" | "isPointInStroke" => {
+            return Ok(ScriptValue::Bool(false));
         }
         _ => {
             return Err(record(
@@ -5252,14 +5361,8 @@ pub(crate) fn construct_event(
             },
         ));
     };
-    if matches!(first, ScriptValue::Undefined) {
-        return Err(record(
-            ErrorTier::Medium,
-            Subsystem::Script,
-            "SCRIPT_TYPE_ERROR",
-            "Event type must not be undefined",
-        ));
-    }
+    // Per WebIDL `DOMString`, an explicit `undefined` argument coerces to `"undefined"`;
+    // only a missing argument (0 args, handled above) throws TypeError.
     let event_type = first.to_js_string();
     check_string_bytes_limit(event_type.len(), ctx.limits().max_string_bytes)?;
     let opts_pairs = args

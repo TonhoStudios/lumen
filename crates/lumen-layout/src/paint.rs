@@ -1822,12 +1822,42 @@ fn emit_raw_image_item(
 
 /// Rasterizes an `<svg>` element from `doc` into a bounded [`LayoutImage`] at its intrinsic
 /// dimensions. Preserves the specific resource limit for the image loader.
+fn clamp_svg_raster_dimensions(width: u32, height: u32, limits: &ResourceLimits) -> (u32, u32) {
+    if width == 0 || height == 0 || limits.max_image_width == 0 || limits.max_image_height == 0 {
+        return (width, height);
+    }
+    let mut w = f64::from(width);
+    let mut h = f64::from(height);
+    let max_w = f64::from(limits.max_image_width);
+    let max_h = f64::from(limits.max_image_height);
+    if w > max_w || h > max_h {
+        let scale = (max_w / w).min(max_h / h);
+        w = (w * scale).floor().max(1.0);
+        h = (h * scale).floor().max(1.0);
+    }
+    let max_pixels = (limits.max_image_bytes / 4) as f64;
+    if max_pixels >= 1.0 && w * h > max_pixels {
+        let scale = (max_pixels / (w * h)).sqrt();
+        w = (w * scale).floor().max(1.0);
+        h = (h * scale).floor().max(1.0);
+    }
+    (
+        (w as u32).clamp(1, limits.max_image_width),
+        (h as u32).clamp(1, limits.max_image_height),
+    )
+}
+
 pub(crate) fn rasterize_svg_document(
     doc: &Document,
     svg_id: NodeId,
     limits: &ResourceLimits,
 ) -> Result<LayoutImage, LumenError> {
-    let (width, height) = svg_intrinsic_dimensions(doc, svg_id);
+    let (intrinsic_w, intrinsic_h) = svg_intrinsic_dimensions(doc, svg_id);
+    // SVGs are vector graphics: instead of rejecting a valid SVG whose intrinsic size or
+    // `viewBox` exceeds the bitmap dimension limit, scale the rasterized target down
+    // proportionally so the output stays strictly within `max_image_width` / `max_image_height`
+    // and `max_image_pixels`.
+    let (width, height) = clamp_svg_raster_dimensions(intrinsic_w, intrinsic_h, limits);
     limits
         .validate_image_dimensions(width, height)
         .map_err(|v| {
@@ -1899,6 +1929,7 @@ fn emit_inline_svg_item(
         intr_h
     };
 
+    let (w, h) = clamp_svg_raster_dimensions(w, h, ctx.limits);
     if validate_raster_buffer(ctx.limits, w, h).is_none() {
         return Ok(());
     }

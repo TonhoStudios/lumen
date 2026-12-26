@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use super::{Code, Key, Location, Op, Reg, Site, THIS};
+use super::{Code, Key, Location, ObjectEntry, Op, Reg, Site, THIS};
 use super::{MAX_CODE_OPS, MAX_COMPILE_DEPTH, MAX_FRAME_REGISTERS};
 use crate::ast::{
     ArrayItem, AssignOp, AssignTarget, BinaryOp, BindingPattern, CallArg, Expr, FnNode, LogicalOp,
@@ -588,6 +588,28 @@ impl Compiler {
                 return self.expr_into(last, dst);
             }
             Expr::Unary { op, expr } => match (op, &**expr) {
+                (UnaryOp::Delete, Expr::Member { object, property }) => {
+                    let (receiver, location) = self.receiver(object)?;
+                    let site = self.site(Site::Write {
+                        key: Key::Named(property.as_str().into()),
+                        location,
+                    })?;
+                    Op::DeleteMember {
+                        dst,
+                        object: receiver,
+                        site,
+                    }
+                }
+                (UnaryOp::Delete, Expr::Index { object, index }) => {
+                    let (receiver, location) = self.receiver(object)?;
+                    let key = Key::Register(self.key(index)?);
+                    let site = self.site(Site::Write { key, location })?;
+                    Op::DeleteMember {
+                        dst,
+                        object: receiver,
+                        site,
+                    }
+                }
                 (UnaryOp::Delete, _) => return None,
                 (UnaryOp::Typeof, Expr::Ident(ident)) if self.local(ident.name()).is_none() => {
                     Op::TypeofName {
@@ -687,7 +709,18 @@ impl Compiler {
                 for prop in props {
                     match prop {
                         ObjectProp::KeyValue(key, value) if key != "__proto__" => {
-                            entries.push((Box::from(key.as_str()), self.value(value)?));
+                            entries.push(ObjectEntry::Named(
+                                Box::from(key.as_str()),
+                                self.value(value)?,
+                            ));
+                        }
+                        ObjectProp::Computed(key, value) => {
+                            let key_reg = self.key(key)?;
+                            let val_reg = self.value(value)?;
+                            entries.push(ObjectEntry::Computed(key_reg, val_reg));
+                        }
+                        ObjectProp::Spread(expr) => {
+                            entries.push(ObjectEntry::Spread(self.value(expr)?));
                         }
                         _ => return None,
                     }
@@ -985,10 +1018,38 @@ impl Compiler {
                     site,
                 }
             }
-            Expr::OptionalMember { .. }
-            | Expr::OptionalIndex { .. }
-            | Expr::SuperMember { .. }
-            | Expr::SuperIndex(_) => return None,
+            Expr::OptionalMember { object, .. } | Expr::OptionalIndex { object, .. } => {
+                let label = describe_source(object);
+                let first_location = match args.first() {
+                    Some(CallArg::Expr(first @ (Expr::Ident(_) | Expr::This))) => {
+                        self.location(first)?
+                    }
+                    _ => Location::Nowhere,
+                };
+                let (receiver, location) = self.receiver(object)?;
+                let skip = self.emit(Op::JumpIfNullish {
+                    cond: receiver,
+                    to: 0,
+                })?;
+                let key = match callee {
+                    Expr::OptionalMember { property, .. } => Key::Named(property.as_str().into()),
+                    Expr::OptionalIndex { index, .. } => Key::Register(self.key(index)?),
+                    _ => return None,
+                };
+                let args = self.arguments(args)?;
+                let site = self.call_site(args, Some(key), location, first_location, label)?;
+                self.emit(Op::CallMethod {
+                    dst,
+                    receiver,
+                    site,
+                })?;
+                let done = self.emit(Op::Jump { to: 0 })?;
+                self.patch_here(skip)?;
+                self.emit(Op::Undefined { dst })?;
+                self.patch_here(done)?;
+                return Some(());
+            }
+            Expr::SuperMember { .. } | Expr::SuperIndex(_) => return None,
             _ => {
                 let label = describe_source(callee);
                 let callee = self.value(callee)?;

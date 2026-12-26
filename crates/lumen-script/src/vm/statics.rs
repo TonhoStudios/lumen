@@ -441,31 +441,66 @@ impl ScriptContext {
                 self.ensure_heap_room(text.len())?;
                 Ok((ScriptValue::String(text.into()), None))
             }
-            // Methods scripts installed on `Function.prototype` or `Object.prototype`.
-            _ => match self.inherited_function_member(method) {
-                ScriptValue::Function(inherited) => {
-                    let result = self.call_user_fn_with_this(
-                        doc,
-                        inherited,
-                        args,
-                        Some(receiver),
-                        fuel,
-                        call_depth,
-                        event_state,
-                    )?;
-                    Ok((result, None))
+            // Methods inherited from a custom `[[Prototype]]` object, superclass statics,
+            // or scripts installed on `Function.prototype` / `Object.prototype`.
+            _ => {
+                if let Some(proto) = self.function_proto_objects.get(&fn_id).cloned() {
+                    if let ScriptValue::Function(inherited) =
+                        self.get_member_value(doc, &proto, method)?
+                    {
+                        let result = self.call_user_fn_with_this(
+                            doc,
+                            inherited,
+                            args,
+                            Some(receiver),
+                            fuel,
+                            call_depth,
+                            event_state,
+                        )?;
+                        return Ok((result, None));
+                    }
                 }
-                _ => Err(EvalAbort::Lumen(record(
-                    ErrorTier::Medium,
-                    Subsystem::Script,
-                    "SCRIPT_TYPE_ERROR",
-                    format!(
-                        "{}.{method} is not a function {}",
-                        self.function_name(fn_id),
-                        self.describe_origin()
-                    ),
-                ))),
-            },
+                if let Some(parent) = self.function_parent(fn_id) {
+                    if let Some(StaticMember::Value(ScriptValue::Function(inherited))) =
+                        self.static_member(parent, method)
+                    {
+                        let result = self.call_user_fn_with_this(
+                            doc,
+                            inherited,
+                            args,
+                            Some(receiver),
+                            fuel,
+                            call_depth,
+                            event_state,
+                        )?;
+                        return Ok((result, None));
+                    }
+                }
+                match self.inherited_function_member(method) {
+                    ScriptValue::Function(inherited) => {
+                        let result = self.call_user_fn_with_this(
+                            doc,
+                            inherited,
+                            args,
+                            Some(receiver),
+                            fuel,
+                            call_depth,
+                            event_state,
+                        )?;
+                        Ok((result, None))
+                    }
+                    _ => Err(EvalAbort::Lumen(record(
+                        ErrorTier::Medium,
+                        Subsystem::Script,
+                        "SCRIPT_TYPE_ERROR",
+                        format!(
+                            "{}.{method} is not a function {}",
+                            self.function_name(fn_id),
+                            self.describe_origin()
+                        ),
+                    ))),
+                }
+            }
         }
     }
 }

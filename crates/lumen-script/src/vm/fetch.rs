@@ -170,6 +170,7 @@ impl ScriptContext {
         let mut req_headers: Vec<(String, String)> = Vec::new();
         let mut req_body: Option<Vec<u8>> = None;
         let mut referrer = ScriptReferrer::default();
+        let mut no_cors = false;
 
         let mut signal = None;
         if let Some(init_pairs) = args.get(1).and_then(|value| self.object_properties(value)) {
@@ -215,6 +216,11 @@ impl ScriptContext {
                 policy: text_option("referrerPolicy")
                     .and_then(|name| lumen_url::ReferrerPolicy::from_keyword(&name)),
             };
+            if let Some(mode) = text_option("mode") {
+                if mode.eq_ignore_ascii_case("no-cors") {
+                    no_cors = true;
+                }
+            }
             if let Some(url) = &referrer.url {
                 if let Err(violation) =
                     check_limit(LimitKind::UrlBytes, url.len(), self.limits.max_url_bytes)
@@ -416,12 +422,21 @@ impl ScriptContext {
                     err.message
                 )));
             };
+            if no_cors && !matches!(method.as_str(), "GET" | "HEAD" | "POST") {
+                return Ok(make_rejected_promise(format!(
+                    "TypeError: '{method}' is unsupported in no-cors mode"
+                )));
+            }
             let req = ScriptFetchRequest {
                 url: target_url,
                 method,
                 headers: req_headers,
                 body: req_body,
-                kind: ScriptFetchKind::Fetch,
+                kind: if no_cors {
+                    ScriptFetchKind::FetchNoCors
+                } else {
+                    ScriptFetchKind::Fetch
+                },
                 referrer,
                 document_url: Some(self.location_href.clone()),
             };

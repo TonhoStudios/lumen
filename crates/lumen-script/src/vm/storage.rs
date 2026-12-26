@@ -38,6 +38,14 @@ impl ScriptContext {
         }
     }
 
+    pub(crate) fn storage_method_fn(&self, name: &str) -> Option<usize> {
+        self.host_fns
+            .storage_methods
+            .iter()
+            .find(|&&(method, _)| method == name)
+            .map(|&(_, id)| id)
+    }
+
     pub(crate) fn storage_get(&self, is_local: bool, key: &str) -> Option<String> {
         self.storage_map(is_local)
             .get(&self.origin)

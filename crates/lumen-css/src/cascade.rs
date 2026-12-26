@@ -19,7 +19,7 @@ mod warnings;
 use grid_tracks::GridTracksValue;
 use placement::Named;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use lumen_dom::{Document, NodeId};
@@ -620,6 +620,7 @@ pub(crate) struct ElementCascade {
     var_depth_logged: bool,
     math_depth_logged: bool,
     shadow_blur_limit_logged: bool,
+    unknown_props_seen: HashSet<String>,
     custom_memo: CustomMemo,
     /// One index of `::before`/`::after` rules for each author sheet, made when a pseudo-element
     /// style is first asked for.
@@ -661,6 +662,7 @@ impl ElementCascade {
             var_depth_logged: false,
             math_depth_logged: false,
             shadow_blur_limit_logged: false,
+            unknown_props_seen: HashSet::new(),
             custom_memo: CustomMemo::default(),
             pseudo_indexes: None,
             pseudo_run: PseudoCascadeRun::new(limits),
@@ -790,6 +792,7 @@ impl ElementCascade {
             &mut self.var_depth_logged,
             &mut self.grid_limit_logged,
             &mut self.math_depth_logged,
+            &mut self.unknown_props_seen,
         );
         let (mut computed, resolved_lh) = resolve_element_style(
             &winners,
@@ -1236,6 +1239,7 @@ pub(crate) struct PseudoCascadeRun {
     var_depth_logged: bool,
     math_depth_logged: bool,
     shadow_blur_limit_logged: bool,
+    unknown_props_seen: HashSet<String>,
 }
 
 impl PseudoCascadeRun {
@@ -1249,6 +1253,7 @@ impl PseudoCascadeRun {
             var_depth_logged: false,
             math_depth_logged: false,
             shadow_blur_limit_logged: false,
+            unknown_props_seen: HashSet::new(),
         }
     }
 
@@ -1379,6 +1384,7 @@ impl PseudoCascadeRun {
             &mut self.var_depth_logged,
             &mut self.grid_limit_logged,
             &mut self.math_depth_logged,
+            &mut self.unknown_props_seen,
         );
         let (computed, _) = resolve_element_style(
             &winners,
@@ -1560,6 +1566,7 @@ fn collect_all_matched_decls<'a, D: DomView>(
     matched.decls
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_cascade_winners(
     matched_decls: &[(Priority, &Declaration)],
     current_custom: &CustomProperties,
@@ -1568,6 +1575,7 @@ fn resolve_cascade_winners(
     var_depth_logged: &mut bool,
     grid_limit_logged: &mut bool,
     math_depth_logged: &mut bool,
+    unknown_props_seen: &mut HashSet<String>,
 ) -> CascadeWinners {
     let mut winners = CascadeWinners::new();
     for &(priority, decl) in matched_decls {
@@ -1603,6 +1611,7 @@ fn resolve_cascade_winners(
             limits,
             grid_limit_logged,
             math_depth_logged,
+            unknown_props_seen,
         );
     }
     winners
@@ -3807,6 +3816,7 @@ const fn resolve_relative_weight(parent: u16, delta: i16) -> u16 {
 
 mod decoration;
 
+#[allow(clippy::too_many_arguments)]
 fn apply_declaration(
     decl: &Declaration,
     priority: Priority,
@@ -3814,6 +3824,7 @@ fn apply_declaration(
     limits: &ResourceLimits,
     grid_limit_logged: &mut bool,
     math_depth_logged: &mut bool,
+    unknown_props_seen: &mut HashSet<String>,
 ) {
     let prop_owned;
     let prop = if decl.property.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -5023,7 +5034,8 @@ fn apply_declaration(
         }
         other => match svg_property(other) {
             Some(name) => cascade_winners.set_svg(priority, name, val),
-            None => record_unknown_property(other, None),
+            None if crate::parser::is_known_property(other) => {}
+            None => record_unknown_property(other, Some(unknown_props_seen)),
         },
     }
 }

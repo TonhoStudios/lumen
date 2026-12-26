@@ -1,7 +1,7 @@
 // Properties and methods of nodes that follow from attributes and tree structure alone.
 (function (global) {
   "use strict";
-  var host = global.__lib_host, MouseEvent = host.MouseEvent;
+  var host = global.__lib_host, MouseEvent = host.MouseEvent, NativePromise = Promise;
   var hidden = function (target, members) {
     Reflect.ownKeys(members).forEach(function (name) {
       var held = Object.getOwnPropertyDescriptor(members, name);
@@ -146,7 +146,7 @@
   });
   accessor(HTMLImageElement, "x", function () { return this.getBoundingClientRect().left; });
   accessor(HTMLImageElement, "y", function () { return this.getBoundingClientRect().top; });
-  hidden(HTMLImageElement.prototype, { decode() { return Promise.resolve(); } });
+  hidden(HTMLImageElement.prototype, { decode() { return NativePromise.resolve(); } });
 
   reflect(types("Script"), "charset integrity referrerPolicy event", text);
   reflect(types("Script Style Source Embed Object"), "type", text);
@@ -671,12 +671,12 @@
   // keyframe when those are kept (`fill: "forwards"`).
   var animation = function (element, frames, options) {
     var made = new EventTarget(), fill = options && options.fill;
-    var settled = Promise.withResolvers();
+    var settled = NativePromise.withResolvers();
     settled.promise.catch(function () {});
     Object.assign(made, {
       effect: { target: element, getKeyframes() { return frames || []; }, getTiming() { return options || {}; }, getComputedTiming() { return options || {}; }, updateTiming() {} },
       playState: "running", currentTime: 0, startTime: 0, playbackRate: 1, id: options && options.id || "", timeline: timeline, pending: false,
-      onfinish: null, oncancel: null, onremove: null, ready: Promise.resolve(made), finished: settled.promise,
+      onfinish: null, oncancel: null, onremove: null, ready: NativePromise.resolve(made), finished: settled.promise,
       play() {}, pause() { this.playState = "paused"; }, reverse() {}, updatePlaybackRate() {}, persist() {}, commitStyles() {},
       cancel() { this.playState = "idle"; if (this.oncancel) this.oncancel(new Event("cancel")); },
       finish() {
@@ -706,7 +706,7 @@
     checkVisibility() { return this.isConnected && this.getClientRects().length > 0 && getComputedStyle(this).visibility !== "hidden"; },
     animate(frames, options) { return animation(this, frames, typeof options === "number" ? { duration: options } : options); },
     getAnimations() { return []; },
-    requestFullscreen() { return Promise.reject(new TypeError("Fullscreen request denied")); },
+    requestFullscreen() { return NativePromise.reject(new TypeError("Fullscreen request denied")); },
     setPointerCapture() {}, releasePointerCapture() {}, hasPointerCapture() { return false; }, requestPointerLock() {},
     getHTML() { return this.innerHTML; },
     setHTMLUnsafe(value) { this.innerHTML = value; },
@@ -840,8 +840,8 @@
   root("designMode", function () { return "off"; }, function () {});
   root("timeline", function () { return timeline; });
   var FontFace = class FontFace {
-    constructor(family, source, descriptors) { Object.assign(this, { family: family, style: "normal", weight: "normal", stretch: "normal", unicodeRange: "U+0-10FFFF", display: "auto", status: "unloaded" }, descriptors); this.loaded = Promise.resolve(this); }
-    load() { this.status = "loaded"; return Promise.resolve(this); }
+    constructor(family, source, descriptors) { Object.assign(this, { family: family, style: "normal", weight: "normal", stretch: "normal", unicodeRange: "U+0-10FFFF", display: "auto", status: "unloaded" }, descriptors); this.loaded = NativePromise.resolve(this); }
+    load() { this.status = "loaded"; return NativePromise.resolve(this); }
   };
   global.FontFace = FontFace;
   var fonts = null;
@@ -852,10 +852,10 @@
     Object.assign(fonts, {
       status: "loaded", onloading: null, onloadingdone: null, onloadingerror: null,
       add(face) { faces.add(face); return this; }, delete(face) { return faces.delete(face); }, clear() { faces.clear(); }, has(face) { return faces.has(face); },
-      load() { return Promise.resolve([]); }, check() { return true; }, forEach(run) { faces.forEach(run); }, values() { return faces.values(); },
+      load() { return NativePromise.resolve([]); }, check() { return true; }, forEach(run) { faces.forEach(run); }, values() { return faces.values(); },
       [Symbol.iterator]() { return faces.values(); }
     });
-    fonts.ready = Promise.resolve(fonts);
+    fonts.ready = NativePromise.resolve(fonts);
     Object.defineProperty(fonts, "size", { get() { return faces.size; } });
     return fonts;
   });
@@ -886,10 +886,10 @@
     open() { return this; },
     close() {},
     execCommand() { return false; }, queryCommandSupported() { return false; }, queryCommandEnabled() { return false; }, queryCommandState() { return false; },
-    exitFullscreen() { return Promise.resolve(); }, exitPointerLock() {}, getAnimations() { return []; },
-    hasStorageAccess() { return Promise.resolve(true); }, requestStorageAccess() { return Promise.resolve(); },
+    exitFullscreen() { return NativePromise.resolve(); }, exitPointerLock() {}, getAnimations() { return []; },
+    hasStorageAccess() { return NativePromise.resolve(true); }, requestStorageAccess() { return NativePromise.resolve(); },
     startViewTransition(update) {
-      var run = Promise.resolve(typeof update === "function" ? update() : undefined);
+      var run = NativePromise.resolve(typeof update === "function" ? update() : undefined);
       return { updateCallbackDone: run, ready: run, finished: run, skipTransition() {}, types: new Set() };
     }
   });
@@ -984,7 +984,7 @@
       this.__lib_backing.textContent = rules.join("\n");
       this.__lib_sync_clones();
     }
-    replace(css) { this.replaceSync(css); return Promise.resolve(this); }
+    replace(css) { this.replaceSync(css); return NativePromise.resolve(this); }
     insertRule(rule, index) {
       var res = this.__lib_backing.sheet.insertRule(String(rule), index === undefined ? 0 : index);
       this.__lib_sync_clones();

@@ -383,6 +383,23 @@ impl ScriptContext {
                     self.sync_live_lists(doc);
                 }
             }
+            Op::DeleteMember { dst, object, site } => {
+                let Site::Write { key, location } = self.code_site(code, site)? else {
+                    return Err(Self::bad_code());
+                };
+                let receiver = self.reg(frame, object);
+                let key_text = match key {
+                    Key::Named(name) => name.to_string(),
+                    Key::Register(reg) => self.reg(frame, *reg).to_js_string(),
+                };
+                let (deleted, updated) =
+                    self.delete_property(doc, &receiver, &key_text, fuel, depth, event_state)?;
+                if let Some(updated) = updated {
+                    self.set_reg(frame, object, updated.clone());
+                    self.store_at(doc, frame, location, updated)?;
+                }
+                self.set_reg(frame, dst, ScriptValue::Bool(deleted));
+            }
             Op::Spread { reg } => {
                 let value = self.reg(frame, reg);
                 let values = self.iterable_values(doc, &value, fuel, depth, event_state)?;
@@ -476,11 +493,42 @@ impl ScriptContext {
                     return Err(Self::bad_code());
                 };
                 let mut out: Vec<(String, ScriptValue)> = Vec::with_capacity(entries.len());
-                for (key, reg) in entries {
-                    let value = self.reg(frame, *reg);
-                    match out.iter_mut().find(|(known, _)| known.as_str() == &**key) {
-                        Some((_, slot)) => *slot = value,
-                        None => out.push((key.to_string(), value)),
+                for entry in entries {
+                    match entry {
+                        crate::bytecode::ObjectEntry::Named(key, reg) => {
+                            let value = self.reg(frame, *reg);
+                            match out.iter_mut().find(|(known, _)| known.as_str() == &**key) {
+                                Some((_, slot)) => *slot = value,
+                                None => out.push((key.to_string(), value)),
+                            }
+                        }
+                        crate::bytecode::ObjectEntry::Computed(key_reg, val_reg) => {
+                            let key = self.reg(frame, *key_reg).to_js_string();
+                            let value = self.reg(frame, *val_reg);
+                            match out.iter_mut().find(|(known, _)| known == &key) {
+                                Some((_, slot)) => *slot = value,
+                                None => out.push((key, value)),
+                            }
+                        }
+                        crate::bytecode::ObjectEntry::Spread(src_reg) => {
+                            let src = self.reg(frame, *src_reg);
+                            if !matches!(src, ScriptValue::Null | ScriptValue::Undefined) {
+                                let pairs = self.copied_properties(
+                                    doc,
+                                    &src,
+                                    &[],
+                                    fuel,
+                                    depth,
+                                    event_state.as_deref_mut(),
+                                )?;
+                                for (key, value) in pairs {
+                                    match out.iter_mut().find(|(known, _)| known == &key) {
+                                        Some((_, slot)) => *slot = value,
+                                        None => out.push((key, value)),
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 let value = self.alloc_plain_object(out)?;

@@ -551,6 +551,44 @@ impl ScriptContext {
                     HostBuiltin::HistoryMethod(name) => {
                         Ok(crate::dom_api::call_history_method(self, name, &args)?)
                     }
+                    HostBuiltin::StorageMethod(name) => {
+                        let Some(ScriptValue::Object(pairs)) = &this_val else {
+                            return Err(self.method_type_error(format!(
+                                "Storage.prototype.{name} called on an incompatible receiver"
+                            )));
+                        };
+                        let Some(is_local) = crate::dom_api::host_storage_is_local(pairs) else {
+                            return Err(self.method_type_error(format!(
+                                "Storage.prototype.{name} called on an incompatible receiver"
+                            )));
+                        };
+                        Ok(crate::dom_api::call_storage_method(
+                            self, is_local, name, &args,
+                        )?)
+                    }
+                    HostBuiltin::PerformanceEntryToJson => {
+                        let Some(ref target) = this_val else {
+                            return Err(self.method_type_error(
+                                "PerformanceEntry.prototype.toJSON called on an incompatible receiver"
+                                    .to_owned(),
+                            ));
+                        };
+                        let pairs: Vec<(String, ScriptValue)> = self
+                            .object_properties(target)
+                            .map(|entries| {
+                                entries
+                                    .iter()
+                                    .filter(|(k, v)| {
+                                        !k.starts_with("__lumen_")
+                                            && !k.starts_with("@@")
+                                            && !matches!(v, ScriptValue::Function(_))
+                                    })
+                                    .cloned()
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        Ok(self.alloc_plain_object(pairs)?)
+                    }
                     HostBuiltin::RegistryMethod(name) => {
                         let Some(receiver @ ScriptValue::Object(_)) = this_val else {
                             return Err(EvalAbort::Lumen(record(

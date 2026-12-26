@@ -2,7 +2,7 @@
 (function (global) {
   "use strict";
   // What the engine calls in here, and `request`, which asks the engine for something.
-  var host = global.__lib_host;
+  var host = global.__lib_host, NativePromise = Promise;
   var hidden = function (target, members) {
     Reflect.ownKeys(members).forEach(function (name) {
       var held = Object.getOwnPropertyDescriptor(members, name);
@@ -229,8 +229,8 @@
     }
     get size() { return asBytes(this.__lib_data).length; }
     get type() { return this.__lib_type; }
-    text() { return Promise.resolve(asText(this.__lib_data)); }
-    bytes() { return Promise.resolve(asBytes(this.__lib_data).slice()); }
+    text() { return NativePromise.resolve(asText(this.__lib_data)); }
+    bytes() { return NativePromise.resolve(asBytes(this.__lib_data).slice()); }
     arrayBuffer() { return this.bytes().then(function (bytes) { return bytes.buffer; }); }
     slice(start, end, type) {
       var part = new Blob([], { type: type || "" });
@@ -411,7 +411,7 @@
   };
   // The body of a request or response, which can be read once.
   var takeBody = function (owner) {
-    if (owner.__lib_used) return Promise.reject(new TypeError("body stream already read"));
+    if (owner.__lib_used) return NativePromise.reject(new TypeError("body stream already read"));
     owner.__lib_used = true;
     if (owner.__lib_body === null && owner.__lib_stream) {
       var reader = owner.__lib_stream.getReader(), out = [];
@@ -422,7 +422,7 @@
       };
       return reader.read().then(step);
     }
-    return Promise.resolve(owner.__lib_body || "");
+    return NativePromise.resolve(owner.__lib_body || "");
   };
   // `text()`, `json()` and the other ways to read a body, once.
   var readable = {
@@ -527,7 +527,7 @@
   var nativeFetch = global.fetch, NativeController = global.AbortController;
   var fetch = function fetch(input) {
     var init = arguments[1];
-    return new Promise(function (resolve, reject) {
+    return new NativePromise(function (resolve, reject) {
       var request = new Request(input, init), signal = request.signal;
       if (signal.aborted) return reject(signal.reason);
       // What the request was built with: pages may redefine `request.url`.
@@ -547,12 +547,17 @@
       };
       nativeFetch(url, options).then(function (got) {
         got.text().then(function (text) {
-          var bare = /^(204|205|304)$/.test(got.status);
-          var made = new Response(bare ? null : got.__lumen_bytes || text, { status: got.status, statusText: got.statusText || "", headers: got.headers.__lumen_headers });
-          if (!got.headers.has("content-type")) made.headers.delete("content-type");
-          made.url = got.url || url;
-          made.type = "basic";
-          made.redirected = made.url !== url;
+          var opaque = got.type === "opaque" || got.status === 0;
+          var bare = opaque || /^(204|205|304)$/.test(got.status);
+          var made = new Response(bare ? null : got.__lumen_bytes || text, {
+            status: opaque ? 0 : got.status,
+            statusText: opaque ? "" : got.statusText || "",
+            headers: opaque ? [] : got.headers.__lumen_headers
+          });
+          if (opaque || !got.headers.has("content-type")) made.headers.delete("content-type");
+          made.url = opaque ? "" : got.url || url;
+          made.type = opaque ? "opaque" : "basic";
+          made.redirected = !opaque && made.url !== url;
           resolve(made);
         }, failed);
       }, failed);
@@ -615,7 +620,7 @@
       this.__lib_state = "readable";
       this.__lib_waiting = [];
       this.__lib_source = source;
-      this.__lib_closed = Promise.withResolvers();
+      this.__lib_closed = NativePromise.withResolvers();
       this.locked = false;
       this.__lib_closed.promise.catch(function () {});
       var controller = this.__lib_controller = {
@@ -640,7 +645,7 @@
         }
       };
       var begun = source.start ? source.start(controller) : undefined;
-      this.__lib_ready = Promise.resolve(begun).catch(function (error) { controller.error(error); });
+      this.__lib_ready = NativePromise.resolve(begun).catch(function (error) { controller.error(error); });
     }
     static from(items) {
       var iterator = (items[Symbol.asyncIterator] || items[Symbol.iterator]).call(items);
@@ -648,10 +653,10 @@
     }
     __lib_read() {
       var stream = this;
-      if (stream.__lib_queue.length) return Promise.resolve({ value: stream.__lib_queue.shift(), done: false });
-      if (stream.__lib_state === "closed") return Promise.resolve({ value: undefined, done: true });
-      if (stream.__lib_state === "errored") return Promise.reject(stream.__lib_error);
-      var waiting = Promise.withResolvers();
+      if (stream.__lib_queue.length) return NativePromise.resolve({ value: stream.__lib_queue.shift(), done: false });
+      if (stream.__lib_state === "closed") return NativePromise.resolve({ value: undefined, done: true });
+      if (stream.__lib_state === "errored") return NativePromise.reject(stream.__lib_error);
+      var waiting = NativePromise.withResolvers();
       stream.__lib_waiting.push(waiting);
       if (stream.__lib_source.pull) {
         stream.__lib_ready.then(function () {
@@ -674,7 +679,7 @@
     cancel(reason) {
       this.__lib_controller.close();
       this.__lib_queue = [];
-      return Promise.resolve(this.__lib_source.cancel && this.__lib_source.cancel(reason));
+      return NativePromise.resolve(this.__lib_source.cancel && this.__lib_source.cancel(reason));
     }
     tee() {
       var reader = this.getReader(), halves = [], pending = null;
@@ -714,17 +719,17 @@
     constructor(sink) {
       this.__lib_sink = sink || {};
       this.locked = false;
-      this.__lib_tail = Promise.resolve(this.__lib_sink.start && this.__lib_sink.start({ error() {} }));
+      this.__lib_tail = NativePromise.resolve(this.__lib_sink.start && this.__lib_sink.start({ error() {} }));
     }
     getWriter() {
-      var stream = this, sink = this.__lib_sink, done = Promise.withResolvers();
+      var stream = this, sink = this.__lib_sink, done = NativePromise.withResolvers();
       stream.locked = true;
       var next = function (step) { return stream.__lib_tail = stream.__lib_tail.then(step); };
       return {
-        desiredSize: 1, ready: Promise.resolve(), closed: done.promise,
+        desiredSize: 1, ready: NativePromise.resolve(), closed: done.promise,
         write(chunk) { return next(function () { return sink.write && sink.write(chunk, {}); }); },
         close() { return next(function () { return sink.close && sink.close(); }).then(function () { done.resolve(); }); },
-        abort(reason) { return Promise.resolve(sink.abort && sink.abort(reason)); },
+        abort(reason) { return NativePromise.resolve(sink.abort && sink.abort(reason)); },
         releaseLock() { stream.locked = false; }
       };
     }
@@ -882,19 +887,19 @@
     indexedDB: {
       open() { return request("IndexedDB is not available"); },
       deleteDatabase() { return request("IndexedDB is not available"); },
-      databases() { return Promise.resolve([]); },
+      databases() { return NativePromise.resolve([]); },
       cmp(a, b) { return a < b ? -1 : a > b ? 1 : 0; }
     },
     caches: {
-      open() { return Promise.reject(new DOMException("Cache storage is not available", "SecurityError")); },
-      match() { return Promise.resolve(undefined); }, has() { return Promise.resolve(false); },
-      keys() { return Promise.resolve([]); }, delete() { return Promise.resolve(false); }
+      open() { return NativePromise.reject(new DOMException("Cache storage is not available", "SecurityError")); },
+      match() { return NativePromise.resolve(undefined); }, has() { return NativePromise.resolve(false); },
+      keys() { return NativePromise.resolve([]); }, delete() { return NativePromise.resolve(false); }
     }
   });
   var Notification = class Notification extends EventTarget {
     constructor(title, options) { super(); this.title = title; Object.assign(this, options); later(() => this.dispatchEvent(new Event("error"))); }
     close() {}
-    static requestPermission(callback) { if (callback) callback("denied"); return Promise.resolve("denied"); }
+    static requestPermission(callback) { if (callback) callback("denied"); return NativePromise.resolve("denied"); }
   };
   hidden(Notification, { permission: "default", maxActions: 0 });
   handlers(Notification, "click show error close");
@@ -956,7 +961,7 @@
     return h;
   };
   var unsupported = function () {
-    return Promise.reject(new DOMException("The operation is not supported", "NotSupportedError"));
+    return NativePromise.reject(new DOMException("The operation is not supported", "NotSupportedError"));
   };
   var subtle = {
     digest(algorithm, data) {
@@ -967,14 +972,96 @@
       run(Array.from(asBytes(data))).forEach(function (word, n) {
         for (var i = 0; i < 4; i++) out[n * 4 + i] = (word >>> (24 - i * 8)) & 255;
       });
-      return Promise.resolve(out.buffer);
+      return NativePromise.resolve(out.buffer);
     }
   };
   "encrypt decrypt sign verify generateKey deriveKey deriveBits importKey exportKey wrapKey unwrapKey".split(" ").forEach(function (name) { subtle[name] = unsupported; });
   if (crypto.subtle === undefined) crypto.subtle = subtle;
 
   // ---- performance, navigator, screen and window -----------------------------------------
-  interfaces("Performance PerformanceEntry PerformanceMark PerformanceMeasure PerformanceNavigationTiming PerformanceResourceTiming PerformanceNavigation CryptoKey SubtleCrypto MessagePort Animation CSSAnimation CSSTransition AnimationEffect IntersectionObserverEntry ResizeObserverEntry MutationRecord MediaError MediaSource MediaStream MediaRecorder RTCPeerConnection ServiceWorker ServiceWorkerContainer ServiceWorkerRegistration SpeechSynthesisUtterance ImageBitmap OffscreenCanvas TimeRanges TextMetrics CustomElementRegistry NamedNodeMap WebGLRenderingContext WebGL2RenderingContext CanvasRenderingContext2D CanvasGradient CanvasPattern Geolocation Clipboard ClipboardItem Permissions PermissionStatus Plugin PluginArray MimeType MimeTypeArray External BarProp VisualViewport ScreenOrientation TrustedHTML TrustedScript TrustedScriptURL NavigatorUAData Scheduler TaskController PushManager PaymentRequest Credential PublicKeyCredential ReadableStreamDefaultReader ReadableStreamDefaultController WritableStreamDefaultWriter AudioContext webkitAudioContext");
+  interfaces("Performance PerformanceEntry PerformanceMark PerformanceMeasure PerformanceNavigationTiming PerformanceResourceTiming PerformanceNavigation CryptoKey SubtleCrypto MessagePort Animation CSSAnimation CSSTransition AnimationEffect IntersectionObserverEntry ResizeObserverEntry MutationRecord MediaError MediaSource MediaStream MediaRecorder RTCPeerConnection ServiceWorker ServiceWorkerContainer ServiceWorkerRegistration ImageBitmap TimeRanges TextMetrics CustomElementRegistry NamedNodeMap WebGLRenderingContext WebGL2RenderingContext CanvasRenderingContext2D CanvasGradient CanvasPattern Geolocation Clipboard Permissions PermissionStatus Plugin PluginArray MimeType MimeTypeArray External BarProp VisualViewport ScreenOrientation TrustedHTML TrustedScript TrustedScriptURL NavigatorUAData Scheduler PushManager PaymentRequest Credential PublicKeyCredential ReadableStreamDefaultReader ReadableStreamDefaultController WritableStreamDefaultWriter AudioContext webkitAudioContext NetworkInformation HighlightRegistry");
+  var TaskController = class TaskController extends AbortController {
+    constructor(options) { super(); this.signal.priority = (options && options.priority) || "user-visible"; }
+    setPriority(priority) { this.signal.priority = String(priority); }
+  };
+  var SpeechSynthesisUtterance = class SpeechSynthesisUtterance extends EventTarget {
+    constructor(text) { super(); this.text = text === undefined ? "" : String(text); this.lang = ""; this.voice = null; this.volume = 1; this.rate = 1; this.pitch = 1; }
+  };
+  var OffscreenCanvas = class OffscreenCanvas extends EventTarget {
+    constructor(width, height) { super(); this.width = Number(width) || 0; this.height = Number(height) || 0; }
+    getContext() { return null; }
+    convertToBlob() { return NativePromise.resolve(new Blob([], { type: "image/png" })); }
+  };
+  var ClipboardItem = class ClipboardItem {
+    constructor(items, options) {
+      this.__lib_items = Object.assign({}, items);
+      this.presentationStyle = (options && options.presentationStyle) || "unspecified";
+    }
+    get types() { return Object.keys(this.__lib_items); }
+    getType(type) {
+      if (!Object.prototype.hasOwnProperty.call(this.__lib_items, type)) {
+        return NativePromise.reject(new DOMException("Type not found", "NotFoundError"));
+      }
+      return NativePromise.resolve(this.__lib_items[type]);
+    }
+  };
+  var Highlight = class Highlight extends Set {
+    constructor() {
+      super();
+      for (var i = 0; i < arguments.length; i++) this.add(arguments[i]);
+      this.priority = 0;
+      this.type = "highlight";
+    }
+  };
+  if (global.CSS && global.CSS.highlights === undefined) {
+    global.CSS.highlights = new Map();
+  }
+  var XPathResult = class XPathResult {
+    constructor(nodes) {
+      this.__lib_nodes = nodes || [];
+      this.__lib_index = 0;
+      this.resultType = 0;
+      this.invalidIteratorState = false;
+      this.snapshotLength = this.__lib_nodes.length;
+      this.singleNodeValue = this.__lib_nodes[0] || null;
+      this.numberValue = NaN;
+      this.stringValue = this.singleNodeValue ? (this.singleNodeValue.textContent || "") : "";
+      this.booleanValue = this.__lib_nodes.length > 0;
+    }
+    iterateNext() { return this.__lib_index < this.__lib_nodes.length ? this.__lib_nodes[this.__lib_index++] : null; }
+    snapshotItem(i) { return this.__lib_nodes[i] || null; }
+  };
+  Object.assign(XPathResult, {
+    ANY_TYPE: 0, NUMBER_TYPE: 1, STRING_TYPE: 2, BOOLEAN_TYPE: 3,
+    UNORDERED_NODE_ITERATOR_TYPE: 4, ORDERED_NODE_ITERATOR_TYPE: 5,
+    UNORDERED_NODE_SNAPSHOT_TYPE: 6, ORDERED_NODE_SNAPSHOT_TYPE: 7,
+    ANY_UNORDERED_NODE_TYPE: 8, FIRST_ORDERED_NODE_TYPE: 9
+  });
+  var XPathEvaluator = class XPathEvaluator {
+    createExpression(expression) {
+      return { evaluate: function (node, type, result) { return new XPathEvaluator().evaluate(expression, node, null, type, result); } };
+    }
+    createNSResolver(node) { return node; }
+    evaluate(expression, contextNode, resolver, type) {
+      var res = new XPathResult([]);
+      res.resultType = type || 0;
+      return res;
+    }
+  };
+  expose({
+    TaskController: TaskController,
+    SpeechSynthesisUtterance: SpeechSynthesisUtterance,
+    OffscreenCanvas: OffscreenCanvas,
+    ClipboardItem: ClipboardItem,
+    Highlight: Highlight,
+    XPathResult: XPathResult,
+    XPathEvaluator: XPathEvaluator
+  });
+  if (global.Document && global.Document.prototype && !global.Document.prototype.evaluate) {
+    global.Document.prototype.evaluate = function evaluate(expr, ctx, res, type, result) {
+      return new XPathEvaluator().evaluate(expr, ctx, res, type, result);
+    };
+  }
   // Lumen records and decodes no media: no type is supported.
   var noMediaType = { isTypeSupported(type) { return false; } };
   missing(MediaRecorder, noMediaType);
@@ -984,30 +1071,31 @@
     clearResourceTimings() {}, setResourceTimingBufferSize() {},
     toJSON() { return { timeOrigin: this.timeOrigin, timing: this.timing, navigation: this.navigation }; }
   });
-  var never = function () { return new Promise(function () {}); };
+  var never = function () { return new NativePromise(function () {}); };
   var refused = function (name) {
-    return function () { return Promise.reject(new DOMException("The request is not allowed", name || "NotAllowedError")); };
+    return function () { return NativePromise.reject(new DOMException("The request is not allowed", name || "NotAllowedError")); };
   };
   var plain = function (members) { return Object.assign(new EventTarget(), members); };
   missing(navigator, {
     clipboard: plain({ readText: refused(), writeText: refused(), read: refused(), write: refused() }),
-    permissions: { query(what) { return Promise.resolve(plain({ name: what && what.name, state: "denied", onchange: null })); } },
-    mediaDevices: plain({ enumerateDevices() { return Promise.resolve([]); }, getUserMedia: refused(), getDisplayMedia: refused(), getSupportedConstraints() { return {}; } }),
+    permissions: { query(what) { return NativePromise.resolve(plain({ name: what && what.name, state: "denied", onchange: null })); } },
+    mediaDevices: plain({ enumerateDevices() { return NativePromise.resolve([]); }, getUserMedia: refused(), getDisplayMedia: refused(), getSupportedConstraints() { return {}; } }),
     storage: {
-      estimate() { return Promise.resolve({ quota: 0, usage: 0 }); },
-      persist() { return Promise.resolve(false); }, persisted() { return Promise.resolve(false); },
+      estimate() { return NativePromise.resolve({ quota: 0, usage: 0 }); },
+      persist() { return NativePromise.resolve(false); }, persisted() { return NativePromise.resolve(false); },
       getDirectory: refused("SecurityError")
     },
     geolocation: {
       getCurrentPosition(_, fail) { if (fail) later(function () { fail({ code: 1, message: "User denied Geolocation", PERMISSION_DENIED: 1, POSITION_UNAVAILABLE: 2, TIMEOUT: 3 }); }); },
       watchPosition(_, fail) { this.getCurrentPosition(_, fail); return 0; }, clearWatch() {}
     },
-    credentials: { get() { return Promise.resolve(null); }, store: refused(), create: refused(), preventSilentAccess() { return Promise.resolve(); } },
+    credentials: { get() { return NativePromise.resolve(null); }, store: refused(), create: refused(), preventSilentAccess() { return NativePromise.resolve(); } },
     locks: {
-      request(name, options, callback) { return Promise.resolve((callback || options)({ name: name, mode: "exclusive" })); },
-      query() { return Promise.resolve({ held: [], pending: [] }); }
+      request(name, options, callback) { return NativePromise.resolve((callback || options)({ name: name, mode: "exclusive" })); },
+      query() { return NativePromise.resolve({ held: [], pending: [] }); }
     },
     userActivation: { hasBeenActive: false, isActive: false },
+    connection: plain({ effectiveType: "4g", type: "wifi", downlink: 10, rtt: 50, saveData: false, onchange: null }),
     requestMediaKeySystemAccess: refused("NotSupportedError"),
     registerProtocolHandler() {}
   });
@@ -1030,18 +1118,18 @@
     moveBy() {}, resizeBy() {}, captureEvents() {}, releaseEvents() {}, find() { return false; },
     createImageBitmap: refused("InvalidStateError"),
     cookieStore: plain({
-      getAll() { return Promise.resolve(document.cookie.split("; ").filter(Boolean).map(function (pair) { var at = pair.indexOf("="); return { name: pair.slice(0, at), value: pair.slice(at + 1) }; })); },
+      getAll() { return NativePromise.resolve(document.cookie.split("; ").filter(Boolean).map(function (pair) { var at = pair.indexOf("="); return { name: pair.slice(0, at), value: pair.slice(at + 1) }; })); },
       get(name) { return this.getAll().then(function (all) { return all.find(function (c) { return c.name === (name.name || name); }) || null; }); },
-      set(name, value) { document.cookie = typeof name === "object" ? name.name + "=" + name.value : name + "=" + value; return Promise.resolve(); },
-      delete(name) { document.cookie = (name.name || name) + "=; max-age=0"; return Promise.resolve(); }
+      set(name, value) { document.cookie = typeof name === "object" ? name.name + "=" + name.value : name + "=" + value; return NativePromise.resolve(); },
+      delete(name) { document.cookie = (name.name || name) + "=; max-age=0"; return NativePromise.resolve(); }
     }),
     visualViewport: plain({
       get width() { return global.innerWidth; }, get height() { return global.innerHeight; },
       scale: 1, offsetLeft: 0, offsetTop: 0, pageLeft: 0, pageTop: 0, onresize: null, onscroll: null
     }),
     scheduler: {
-      postTask(callback, options) { return new Promise(function (resolve, reject) { setTimeout(function () { try { resolve(callback()); } catch (e) { reject(e); } }, options && options.delay || 0); }); },
-      yield() { return new Promise(function (resolve) { setTimeout(resolve, 0); }); }
+      postTask(callback, options) { return new NativePromise(function (resolve, reject) { setTimeout(function () { try { resolve(callback()); } catch (e) { reject(e); } }, options && options.delay || 0); }); },
+      yield() { return new NativePromise(function (resolve) { setTimeout(resolve, 0); }); }
     }
   });
   missing(history, { scrollRestoration: "auto" });

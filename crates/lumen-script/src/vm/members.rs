@@ -78,8 +78,14 @@ impl ScriptContext {
             }
             // Inherited static data members (getters need a call: see `read_script_property`).
             if !matches!(prop, "prototype" | "name" | "length") {
-                if let Some(parent) = self.function_parents.get(id) {
-                    if let Some(StaticMember::Value(value)) = self.static_member(*parent, prop) {
+                if let Some(proto) = self.function_proto_objects.get(id) {
+                    let inherited = self.get_member_value(doc, proto, prop)?;
+                    if !matches!(inherited, ScriptValue::Undefined) {
+                        return Ok(inherited);
+                    }
+                }
+                if let Some(parent) = self.function_parent(*id) {
+                    if let Some(StaticMember::Value(value)) = self.static_member(parent, prop) {
                         return Ok(value);
                     }
                 }

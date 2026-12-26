@@ -4129,7 +4129,7 @@ fn svg_limits_elements_segments_and_oversized_dimensions_log_medium() {
         .iter()
         .any(|it| matches!(it, DisplayItem::DrawImage { .. })));
 
-    // 3. Oversized SVG rejected cleanly by validate_image_dimensions
+    // 3. Oversized inline SVG is proportionally scaled down to fit within max_image_width
     let limits_dim = ResourceLimits {
         max_image_width: 64,
         ..ResourceLimits::strict_for_tests()
@@ -4143,17 +4143,18 @@ fn svg_limits_elements_segments_and_oversized_dimensions_log_medium() {
     );
     let (_t3, dl3) =
         layout_and_build_display_list(&b3.doc, &b3.styles, &font, 200, 200, &limits_dim)
-            .expect("oversized svg degrades cleanly");
-    assert!(!dl3
-        .items
-        .iter()
-        .any(|it| matches!(it, DisplayItem::DrawImage { .. })));
+            .expect("oversized svg scales cleanly");
+    let scaled_svg = dl3.items.iter().find_map(|it| match it {
+        DisplayItem::DrawImage { width, height, .. } => Some((*width, *height)),
+        _ => None,
+    });
+    assert_eq!(scaled_svg, Some((64, 16)));
 
     let medium_log =
         fs::read_to_string(log_scope.path().join("medium.jsonl")).expect("medium log written");
     assert!(medium_log.contains("SVG_ELEMENTS"));
     assert!(medium_log.contains("SVG_PATH_SEGMENTS"));
-    assert!(medium_log.contains("IMAGE_WIDTH"));
+    assert!(!medium_log.contains("IMAGE_WIDTH"));
 }
 
 #[test]

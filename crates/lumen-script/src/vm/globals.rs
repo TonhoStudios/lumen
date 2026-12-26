@@ -192,6 +192,29 @@ pub(super) fn make_custom_elements_object(
 
 pub(super) fn make_performance_object() -> ScriptValue {
     let now = current_epoch_ms();
+    let timing_fields: [(&str, f64); 21] = [
+        ("navigationStart", now),
+        ("unloadEventStart", 0.0),
+        ("unloadEventEnd", 0.0),
+        ("redirectStart", 0.0),
+        ("redirectEnd", 0.0),
+        ("fetchStart", now),
+        ("domainLookupStart", now),
+        ("domainLookupEnd", now),
+        ("connectStart", now),
+        ("connectEnd", now),
+        ("secureConnectionStart", 0.0),
+        ("requestStart", now),
+        ("responseStart", now),
+        ("responseEnd", now),
+        ("domLoading", now),
+        ("domInteractive", now),
+        ("domContentLoadedEventStart", now),
+        ("domContentLoadedEventEnd", now),
+        ("domComplete", now),
+        ("loadEventStart", now),
+        ("loadEventEnd", now),
+    ];
     ScriptValue::Object(
         (vec![
             (
@@ -202,14 +225,11 @@ pub(super) fn make_performance_object() -> ScriptValue {
             (
                 "timing".to_string(),
                 ScriptValue::Object(
-                    vec![
-                        ("navigationStart".to_string(), ScriptValue::Number(now)),
-                        (
-                            "domContentLoadedEventEnd".to_string(),
-                            ScriptValue::Number(now),
-                        ),
-                    ]
-                    .into(),
+                    timing_fields
+                        .into_iter()
+                        .map(|(name, val)| (name.to_string(), ScriptValue::Number(val)))
+                        .collect::<Vec<_>>()
+                        .into(),
                 ),
             ),
         ])
@@ -273,21 +293,6 @@ pub(super) fn make_navigator_object() -> ScriptValue {
             (
                 "mimeTypes".to_string(),
                 ScriptValue::Array(JsArray::from(Vec::new())),
-            ),
-            (
-                "connection".to_string(),
-                ScriptValue::Object(
-                    vec![
-                        (
-                            "effectiveType".to_string(),
-                            ScriptValue::String("4g".into()),
-                        ),
-                        ("downlink".to_string(), ScriptValue::Number(10.0)),
-                        ("rtt".to_string(), ScriptValue::Number(50.0)),
-                        ("saveData".to_string(), ScriptValue::Bool(false)),
-                    ]
-                    .into(),
-                ),
             ),
         ])
         .into(),

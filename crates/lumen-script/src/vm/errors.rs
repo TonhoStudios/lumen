@@ -175,12 +175,33 @@ pub(super) fn abort_to_lumen_error(ctx: &ScriptContext, abort: EvalAbort) -> Lum
 }
 
 pub(super) fn uncaught_throw_error(ctx: &ScriptContext, val: &ScriptValue) -> LumenError {
+    let stack_suffix = ctx
+        .own_property_entries(val)
+        .and_then(|pairs| {
+            pairs
+                .into_iter()
+                .find(|(k, _)| k == "stack")
+                .map(|(_, v)| v)
+        })
+        .and_then(|v| match v {
+            ScriptValue::String(s) if !s.trim().is_empty() => {
+                let compact = s
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                Some(format!(" [stack: {}]", truncate_chars(&compact, 240)))
+            }
+            _ => None,
+        })
+        .unwrap_or_default();
     record(
         ErrorTier::Medium,
         Subsystem::Script,
         "SCRIPT_UNCAUGHT_THROW",
         format!(
-            "uncaught script exception: {} ({})",
+            "uncaught script exception: {} ({}){stack_suffix}",
             format_js_exception(ctx, val),
             ctx.describe_origin()
         ),

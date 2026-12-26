@@ -597,6 +597,7 @@ impl ScriptContext {
             function_getters: _,
             function_setters: _,
             function_parents: _,
+            function_proto_objects: _,
             accessors_defined: _,
             reported_dom_members: _,
             virtual_time_ms: _,
@@ -1072,6 +1073,9 @@ impl ScriptContext {
         if let Some(parent) = self.function_parents.get(&id) {
             marker.function(*parent);
         }
+        if let Some(proto) = self.function_proto_objects.get(&id) {
+            marker.value(proto);
+        }
     }
 
     /// Empties every arena slot the marker did not reach.
@@ -1105,6 +1109,7 @@ impl ScriptContext {
             self.fn_prototype_parents.remove(&id);
             self.fn_prototype_aliases.remove(&id);
             self.function_parents.remove(&id);
+            self.function_proto_objects.remove(&id);
             stats.functions_freed += 1;
         }
         for (id, instance) in self.instances.iter_mut().enumerate() {

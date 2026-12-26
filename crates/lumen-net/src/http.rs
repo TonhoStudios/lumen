@@ -290,8 +290,12 @@ pub fn validate_cors_preflight(
     }
 
     let method_str = requested_method.as_str();
-    let method_allowed =
-        header_token_list(&preflight_response.headers, "access-control-allow-methods")
+    let is_safelisted_method = matches!(
+        requested_method,
+        HttpMethod::Get | HttpMethod::Head | HttpMethod::Post
+    );
+    let method_allowed = is_safelisted_method
+        || header_token_list(&preflight_response.headers, "access-control-allow-methods")
             .any(|token| token == "*" || token.eq_ignore_ascii_case(method_str));
     if !method_allowed {
         return Err(record(
@@ -2060,5 +2064,44 @@ mod request_header_tests {
         let method = "X-HTTP-Method-Override";
         assert!(is_forbidden_request_header(method, "GET, trace"));
         assert!(!is_forbidden_request_header(method, "PATCH"));
+    }
+
+    #[test]
+    fn cors_preflight_allows_safelisted_post_without_allow_methods_but_rejects_delete() {
+        let _logs = lumen_error::ScopedThreadLogDir::new_temp("cors_preflight_post");
+        let limits = ResourceLimits::default();
+        let url = ParsedUrl::parse("https://api.example.test/collect", &limits).unwrap();
+        let preflight = HttpResponse {
+            final_url: url,
+            status: 204,
+            headers: vec![
+                (
+                    "Access-Control-Allow-Origin".to_string(),
+                    "https://app.example.test".to_string(),
+                ),
+                (
+                    "Access-Control-Allow-Headers".to_string(),
+                    "content-type".to_string(),
+                ),
+            ],
+            body: Vec::new(),
+            referrer: None,
+        };
+        let req_headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+        assert!(validate_cors_preflight(
+            "https://app.example.test",
+            HttpMethod::Post,
+            &req_headers,
+            &preflight,
+        )
+        .is_ok());
+        let err = validate_cors_preflight(
+            "https://app.example.test",
+            HttpMethod::Delete,
+            &req_headers,
+            &preflight,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "CORS_PREFLIGHT_DENIED");
     }
 }

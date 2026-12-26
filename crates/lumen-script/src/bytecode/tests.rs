@@ -179,15 +179,24 @@ fn unsupported_constructs_stay_in_the_tree_walker() {
         "var k; for (k in { a: 1 }) {} return k;",
         "var v, s = 0; for (v of [1, 2]) { s += v; } return s;",
         "var [a, b] = [1, 2]; return a + b;",
-        "var o = { a: 1 }; delete o.a; return o.a;",
         "outer: for (;;) { break outer; } return 1;",
         "return /a+/.test('aa');",
-        "return { ...{ a: 1 } }.a;",
     ] {
         walked(&format!("function f() {{ {body} }} f(); f();"));
     }
     walked("var w = { v: 1 }, f; with (w) { f = function () { return v; }; } f(); f();");
     walked("function* g() { yield 1; } g().next().value + g().next().value;");
+}
+
+#[test]
+fn delete_object_spread_computed_keys_and_optional_calls_compile() {
+    for body in [
+        "var o = { a: 1, b: 2 }; delete o.a; delete o['b']; return ('a' in o) + ',' + ('b' in o);",
+        "var k = 'x'; var o = { ...{ a: 1, x: 0 }, [k]: 9 }; return o.a + ':' + o.x;",
+        "var h = { inc(v) { return v + 1; } }; var n = null; return String(h?.inc(4)) + ':' + String(n?.inc(4));",
+    ] {
+        compiled(&format!("function f() {{ {body} }} f(); f();"));
+    }
 }
 
 #[test]

@@ -404,6 +404,8 @@ impl ResourceLimits {
             // rules of more than 64) and animations with dozens of stops (WhatsApp Web).
             max_selectors_per_rule: 1_024,
             max_keyframes_stops: 256,
+            max_active_animations: 1_024,
+            max_active_transitions: 1_024,
             // Long articles and feeds: tens of thousands of boxes and glyphs per frame.
             max_layout_boxes: 200_000,
             max_layout_steps: 2_000_000,

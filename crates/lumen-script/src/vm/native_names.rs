@@ -131,6 +131,7 @@ pub(super) fn builtin_name(builtin: HostBuiltin) -> &'static str {
         | HostBuiltin::DomSetter(name)
         | HostBuiltin::RegistryMethod(name)
         | HostBuiltin::HistoryMethod(name)
+        | HostBuiltin::StorageMethod(name)
         | HostBuiltin::ObjectStaticMethod(name)
         | HostBuiltin::ReflectMethod(name)
         | HostBuiltin::NumberStaticMethod(name)
@@ -172,6 +173,7 @@ pub(super) fn builtin_name(builtin: HostBuiltin) -> &'static str {
         HostBuiltin::WindowListener(false) => "addEventListener",
         HostBuiltin::WindowListener(true) => "removeEventListener",
         HostBuiltin::WindowDispatchEvent => "dispatchEvent",
+        HostBuiltin::PerformanceEntryToJson => "toJSON",
         HostBuiltin::CssSupports => "supports",
         HostBuiltin::UrlCanParse => "canParse",
         HostBuiltin::IsBinaryView => "isView",

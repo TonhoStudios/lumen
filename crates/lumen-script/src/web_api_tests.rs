@@ -271,3 +271,110 @@ fn regexp_d_flag_indices_and_navigation_timing_entry_work() {
           nav.length, nav[0].entryType, typeof nav[0].domContentLoadedEventStart].join(',')");
     assert_eq!(value, "2:7,2:5,5:7,2:5,true,1,navigation,number");
 }
+
+#[test]
+fn for_in_on_null_prototype_storage_method_properties_and_perf_entry_to_json_work() {
+    let value = run(
+        "var n = Object.create(null); n.a = 1; n.b = 2; \
+         var keys = []; for (var k in n) keys.push(k); \
+         function iterNull(o) { var out = []; for (var k in o) out.push(k); return out.join(':'); } \
+         var hot = ''; for (var i = 0; i < 20; i++) hot = iterNull(n); \
+         var stOk = typeof localStorage.getItem === 'function' && typeof localStorage['setItem'] === 'function'; \
+         localStorage['setItem'].apply(localStorage, ['k', 'v']); \
+         var stVal = localStorage['getItem'].apply(localStorage, ['k']); \
+         var nav = performance.getEntriesByType('navigation')[0]; \
+         var navJson = JSON.stringify(nav.toJSON()); \
+         var mk = performance.mark('m1'); \
+         var ev = new CustomEvent(undefined); \
+         [keys.join(':'), hot, stOk, stVal, typeof nav.toJSON, navJson.indexOf('\"entryType\":\"navigation\"') >= 0, \
+          mk.toJSON().name, ev.type].join(',')",
+    );
+    assert_eq!(value, "a:b,a:b,true,v,function,true,m1,undefined");
+}
+
+#[test]
+fn performance_timing_highlight_xpath_constructors_and_connection_work() {
+    let value = run(
+        "var t = performance.timing; \
+         var h = new Highlight(document.createRange()); \
+         CSS.highlights.set('search', h); \
+         var xp = new XPathEvaluator().evaluate('//div', document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null); \
+         var tc = new TaskController({ priority: 'background' }); \
+         tc.setPriority('user-blocking'); \
+         var u = new SpeechSynthesisUtterance('hi'); \
+         var oc = new OffscreenCanvas(10, 20); \
+         var ci = new ClipboardItem({ 'text/plain': new Blob(['x']) }); \
+         var heard = 0; \
+         navigator.connection.addEventListener('change', function () { heard++; }); \
+         navigator.connection.dispatchEvent(new Event('change')); \
+         [typeof t.domainLookupStart, typeof t.domInteractive, typeof t.loadEventEnd, \
+          h.size, CSS.highlights.get('search') === h, xp.snapshotLength, XPathResult.FIRST_ORDERED_NODE_TYPE, \
+          tc.signal.priority, u.text, oc.width, ci.types[0], navigator.connection.effectiveType, heard].join(',')",
+    );
+    assert_eq!(
+        value,
+        "number,number,number,1,true,0,9,user-blocking,hi,10,text/plain,4g,1"
+    );
+}
+
+#[test]
+fn function_object_prototype_builtin_static_inheritance_and_canvas2d_work() {
+    let value = run(
+        "class Base { freeze() { return 'frozen:' + this.tag; } } \
+         var proto = new Base(); \
+         var fn = function () { return 'called'; }; \
+         fn.tag = 'ok'; \
+         Object.setPrototypeOf(fn, proto); \
+         class SubPromise extends Promise {} \
+         class SubObj extends Object {} \
+         var c = document.createElement('canvas'); \
+         var ctx = c.getContext('2d'); \
+         ctx.save(); ctx.translate(1, 2); ctx.scale(2, 2); ctx.rotate(0.5); \
+         var tf = ctx.getTransform(); \
+         ctx.rect(0, 0, 10, 10); ctx.closePath(); \
+         ctx.drawImage(c, 0, 0, 10, 10); \
+         var badDraw = false; try { ctx.drawImage(c); } catch (e) { badDraw = e instanceof TypeError; } \
+         var grad = ctx.createLinearGradient(0, 0, 10, 10); grad.addColorStop(0, 'red'); \
+         var img = ctx.createImageData(4, 3); \
+         ctx.putImageData(img, 0, 0); \
+         ctx.restore(); \
+         [fn(), Object.getPrototypeOf(fn) === proto, fn.freeze(), \
+          typeof SubPromise.allSettled, typeof SubPromise.resolve, typeof SubObj.freeze, \
+          tf.a, img.width, img.height, ctx.isPointInPath(1, 1), badDraw].join(',')",
+    );
+    assert_eq!(
+        value,
+        "called,true,frozen:ok,function,function,function,1,4,3,false,true"
+    );
+}
+
+#[test]
+fn nested_callable_proxy_native_promise_capture_and_bytecode_features_work() {
+    let value = run("var inner = new Proxy(function () { return 'raw'; }, { \
+           apply(t, thisArg, args) { return 'proxied:' + args[0]; } \
+         }); \
+         var outer = new Proxy({}, { get(t, p) { return p === 'pubads' ? inner : undefined; } }); \
+         var proxyRes = outer.pubads(42); \
+         var origPromise = Promise; \
+         Promise = function FakePromise(fn) { return new origPromise(fn); }; \
+         var rs = new ReadableStream({ start(c) { c.enqueue('hi'); c.close(); } }); \
+         var anim = document.createElement('div').animate([], { duration: 10 }); \
+         Promise = origPromise; \
+         function hot(base, k, maybe) { \
+           var o = { ...base, [k]: 9, extra: 1, rm: 2 }; \
+           delete o.extra; \
+           delete o['rm']; \
+           var m1 = maybe?.add(3); \
+           var m2 = maybe?.['add'](4); \
+           return [o.a, o[k], 'extra' in o, 'rm' in o, m1, m2].join(':'); \
+         } \
+         var helper = { add(x) { return x + 10; } }; \
+         var last = ''; \
+         for (var i = 0; i < 40; i++) { last = hot({ a: 1 }, 'b', i % 2 === 0 ? helper : null); } \
+         var hit = hot({ a: 1 }, 'b', helper); \
+         [proxyRes, typeof rs.getReader, anim.playState, last, hit].join('|')");
+    assert_eq!(
+        value,
+        "proxied:42|function|running|1:9:false:false::|1:9:false:false:13:14"
+    );
+}

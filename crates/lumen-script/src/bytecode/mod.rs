@@ -151,6 +151,11 @@ pub(crate) enum Op {
         value: Reg,
         site: u16,
     },
+    DeleteMember {
+        dst: Reg,
+        object: Reg,
+        site: u16,
+    },
     Spread {
         reg: Reg,
     },
@@ -196,6 +201,14 @@ pub(crate) enum Op {
     Throw {
         src: Reg,
     },
+}
+
+/// One property entry in an object literal compiled to bytecode.
+#[derive(Debug, Clone)]
+pub(crate) enum ObjectEntry {
+    Named(Box<str>, Reg),
+    Computed(Reg, Reg),
+    Spread(Reg),
 }
 
 /// A property key written in the code or computed in a register.
@@ -247,7 +260,7 @@ pub(crate) enum Site {
         items: Box<[Option<(Reg, bool)>]>,
     },
     Object {
-        entries: Box<[(Box<str>, Reg)]>,
+        entries: Box<[ObjectEntry]>,
     },
     Template {
         strings: Box<[String]>,

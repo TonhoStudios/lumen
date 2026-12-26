@@ -813,8 +813,11 @@ pub(crate) fn build_fetch_resolver(
     let req_seq = Arc::new(AtomicU64::new(10_000));
     let resolver = move |doc_origin: &str, req: &ScriptFetchRequest| {
         crate::sandbox::enforce_network_reachable("script fetch() network request")?;
-        // A script element's request is no-cors: no preflight, no CORS check of the response.
+        // A script element's request or `fetch(..., { mode: "no-cors" })` skips preflight and
+        // CORS response validation; cross-origin `FetchNoCors` returns an opaque response.
         let is_script = matches!(req.kind, ScriptFetchKind::Script | ScriptFetchKind::Style);
+        let is_no_cors_fetch = matches!(req.kind, ScriptFetchKind::FetchNoCors);
+        let skip_cors = is_script || is_no_cors_fetch;
         let trimmed = req.url.trim();
         let initial_base = if has_http_scheme(&base_url_str) {
             Some(ParsedUrl::parse(&base_url_str, &limits)?)
@@ -852,7 +855,10 @@ pub(crate) fn build_fetch_resolver(
         let script_headers: Vec<(String, String)> = req
             .headers
             .iter()
-            .filter(|(name, value)| !is_forbidden_request_header(name, value))
+            .filter(|(name, value)| {
+                !is_forbidden_request_header(name, value)
+                    && (!is_no_cors_fetch || is_cors_safelisted_request_header(name, value))
+            })
             .cloned()
             .collect();
         if script_headers.len() < req.headers.len() {
@@ -887,7 +893,16 @@ pub(crate) fn build_fetch_resolver(
                 .ok()
                 .and_then(|cache| cache.lookup_fresh(target.as_str(), now_ms).cloned());
             if let Some(cached_resp) = cached_opt {
-                if !is_script {
+                let cached_cross_origin = cached_resp.final_url.origin_string() != effective_origin;
+                if is_no_cors_fetch && cached_cross_origin {
+                    return Ok(ScriptFetchResponse {
+                        status: 0,
+                        headers: Vec::new(),
+                        body: String::new(),
+                        binary_body: None,
+                    });
+                }
+                if !skip_cors {
                     validate_cors_access(effective_origin, &cached_resp)?;
                 }
                 return Ok(script_response(req.kind, &target, cached_resp));
@@ -900,7 +915,7 @@ pub(crate) fn build_fetch_resolver(
             .as_ref()
             .and_then(|page| script_referrer(&req.referrer, page, referrer_policy, &limits));
 
-        if !is_script && cross_origin && requires_cors_preflight(method, &script_headers) {
+        if !skip_cors && cross_origin && requires_cors_preflight(method, &script_headers) {
             let preflight_id = req_seq.fetch_add(1, Ordering::Relaxed);
             let mut preflight_headers = vec![
                 ("Origin".to_string(), effective_origin.to_string()),
@@ -941,7 +956,9 @@ pub(crate) fn build_fetch_resolver(
                 match req.kind {
                     ScriptFetchKind::Script => FetchDestination::Script,
                     ScriptFetchKind::Style => FetchDestination::Style,
-                    ScriptFetchKind::Fetch => FetchDestination::Empty,
+                    ScriptFetchKind::Fetch | ScriptFetchKind::FetchNoCors => {
+                        FetchDestination::Empty
+                    }
                 },
                 fetch_site(Some(effective_origin), &target_origin),
                 false,
@@ -988,7 +1005,7 @@ pub(crate) fn build_fetch_resolver(
             }
         }
 
-        if !is_script {
+        if !skip_cors {
             validate_cors_access(effective_origin, &resp)?;
         }
 
@@ -1004,6 +1021,16 @@ pub(crate) fn build_fetch_resolver(
             if let Ok(mut cache) = http_cache.lock() {
                 let _ = cache.store(target.as_str(), resp.clone(), now_ms, &limits);
             }
+        }
+
+        if is_no_cors_fetch && (cross_origin || resp.final_url.origin_string() != effective_origin)
+        {
+            return Ok(ScriptFetchResponse {
+                status: 0,
+                headers: Vec::new(),
+                body: String::new(),
+                binary_body: None,
+            });
         }
 
         Ok(script_response(req.kind, &target, resp))
@@ -1384,6 +1411,41 @@ fn fetch_limited_network_bytes(
                 ));
                 return Ok(None);
             }
+            if subsystem == Subsystem::Font {
+                if let Some((_, ct)) = resp
+                    .headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                {
+                    let mime = ct
+                        .split(';')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    if mime.starts_with("text/")
+                        || mime.starts_with("image/")
+                        || matches!(
+                            mime.as_str(),
+                            "application/json"
+                                | "application/javascript"
+                                | "application/x-javascript"
+                                | "application/xml"
+                                | "application/xhtml+xml"
+                        )
+                    {
+                        warnings.push(record(
+                            ErrorTier::Low,
+                            Subsystem::Font,
+                            "FONT_NON_FONT_RESPONSE",
+                            format!(
+                                "skipped non-font response with Content-Type '{mime}' ({resource})"
+                            ),
+                        ));
+                        return Ok(None);
+                    }
+                }
+            }
             if subsystem == Subsystem::Css && resp.final_url.origin_string() != target_origin {
                 return Ok(Some(mark_redirected_sheet(resp.body)));
             }
@@ -1705,12 +1767,21 @@ mod image_tests {
         let image =
             decode_image_or_svg(br#"<svg width="1in" viewBox="0 0 6000 3000"/>"#, &limits).unwrap();
         assert_eq!((image.width, image.height), (96, 48));
-        let error = decode_image_or_svg(
+        let scaled = decode_image_or_svg(
             br#"<svg width="100in" height="1pt" viewBox="0 0 4 4"/>"#,
             &limits,
         )
-        .unwrap_err();
-        assert_eq!(error.code, "IMAGE_WIDTH");
+        .unwrap();
+        assert!(scaled.width <= limits.max_image_width && scaled.height <= limits.max_image_height);
+        let large_vb = decode_image_or_svg(
+            br#"<svg viewBox="0 0 8000 8000"><rect width="8000" height="8000" fill="blue"/></svg>"#,
+            &limits,
+        )
+        .unwrap();
+        assert!(
+            large_vb.width <= limits.max_image_width && large_vb.height <= limits.max_image_height
+        );
+        assert_eq!(large_vb.width, large_vb.height);
     }
 
     #[test]
@@ -1727,13 +1798,13 @@ mod image_tests {
         let logs = ScopedThreadLogDir::new_temp("svg_failure");
         let mut limits = ResourceLimits::strict_for_tests();
         limits.max_image_width = 12;
-        let error =
-            decode_image_or_svg(br#"<svg width="13" height="6"></svg>"#, &limits).unwrap_err();
-        assert_eq!(error.code, "IMAGE_WIDTH");
+        let scaled =
+            decode_image_or_svg(br#"<svg width="24" height="12"></svg>"#, &limits).unwrap();
+        assert_eq!((scaled.width, scaled.height), (12, 6));
         let error = decode_image_or_svg(b"<!-- <svg> -->", &limits).unwrap_err();
         assert_eq!(error.code, "SVG_MISSING_ROOT");
         let log = fs::read_to_string(logs.path().join("medium.jsonl")).unwrap();
-        assert!(log.contains("IMAGE_WIDTH") && log.contains("SVG_MISSING_ROOT"));
+        assert!(log.contains("SVG_MISSING_ROOT"));
         assert!(!log.contains("IMAGE_UNSUPPORTED_FORMAT"));
         assert_eq!(
             decode_image_or_svg(b"unknown", &limits).unwrap_err().code,

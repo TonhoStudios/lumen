@@ -321,6 +321,8 @@ pub enum ScriptFetchKind {
     /// A `fetch()` call: the response is checked against CORS.
     #[default]
     Fetch,
+    /// A `fetch(url, { mode: "no-cors" })` call: no preflight, opaque cross-origin response.
+    FetchNoCors,
     /// A `<script src>` a script inserted (no-cors, like the document's own scripts).
     Script,
     /// A `<link rel="stylesheet">` a script inserted (no-cors).
@@ -525,6 +527,8 @@ enum HostBuiltin {
     RegistryMethod(&'static str),
     /// `history.pushState` and the other `History` methods read as values.
     HistoryMethod(&'static str),
+    StorageMethod(&'static str),
+    PerformanceEntryToJson,
     /// Static methods on `Object` (`Object.defineProperties`, `Object.create`, `Object.assign`, …)
     /// exposed as first-class function values.
     ObjectStaticMethod(&'static str),
@@ -702,6 +706,8 @@ pub(crate) struct HostFnIds {
     pub(crate) get_computed_style: usize,
     pub(crate) json_parse: usize,
     pub(crate) json_stringify: usize,
+    pub(crate) perf_entry_to_json: usize,
+    pub(crate) storage_methods: [(&'static str, usize); 5],
 }
 
 #[derive(Debug, Clone)]
@@ -1048,6 +1054,9 @@ pub struct ScriptContext {
     /// `[[Prototype]]` of functions set with `Object.setPrototypeOf(F, G)` (how transpiled
     /// classes inherit static members); classes fall back to their `extends` parent.
     function_parents: IdMap<usize>,
+    /// Non-function `[[Prototype]]` of functions set with `Object.setPrototypeOf(fn, obj)`
+    /// (used by callable-object patterns such as `unified`/`remark` processors).
+    function_proto_objects: IdMap<ScriptValue>,
     /// Set once a script defines an accessor property: see `vm::accessors`.
     accessors_defined: bool,
     /// Standard DOM members already logged as missing: see `vm::dom_support`.

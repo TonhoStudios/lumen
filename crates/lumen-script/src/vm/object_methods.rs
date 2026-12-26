@@ -256,14 +256,21 @@ impl ScriptContext {
                     )?;
                     return Ok((result, None));
                 }
-                return Err(EvalAbort::Lumen(record(
-                    ErrorTier::Medium,
-                    Subsystem::Script,
-                    "SCRIPT_TYPE_ERROR",
-                    format!(
-                        "proxy method '{method}' is not a function {}",
-                        self.describe_origin()
-                    ),
+                if let Some(callable_proxy_id) = self.proxy_id(&prop_val) {
+                    let result = self.proxy_apply(
+                        doc,
+                        callable_proxy_id,
+                        args,
+                        Some(proxy_val),
+                        fuel,
+                        call_depth,
+                        event_state,
+                    )?;
+                    return Ok((result, None));
+                }
+                return Err(self.method_type_error(format!(
+                    "proxy method '{method}' is not a function {}",
+                    self.describe_origin()
                 )));
             }
             if host_object_tag(&pairs) == Some("arena_promise") {
@@ -603,6 +610,10 @@ impl ScriptContext {
                                 ("encodedBodySize".to_string(), ScriptValue::Number(0.0)),
                                 ("decodedBodySize".to_string(), ScriptValue::Number(0.0)),
                                 ("redirectCount".to_string(), ScriptValue::Number(0.0)),
+                                (
+                                    "toJSON".to_string(),
+                                    ScriptValue::Function(self.host_fns.perf_entry_to_json),
+                                ),
                             ])?;
                             Ok((ScriptValue::Array(JsArray::from(vec![nav])), None))
                         } else {
@@ -628,6 +639,10 @@ impl ScriptContext {
                             ("startTime".to_string(), ScriptValue::Number(now)),
                             ("duration".to_string(), ScriptValue::Number(0.0)),
                             ("detail".to_string(), ScriptValue::Null),
+                            (
+                                "toJSON".to_string(),
+                                ScriptValue::Function(self.host_fns.perf_entry_to_json),
+                            ),
                         ])?;
                         Ok((entry, None))
                     }
