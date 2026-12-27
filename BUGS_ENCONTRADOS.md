@@ -57,7 +57,7 @@ Ao corrigir cada item abaixo, seguir `AGENTS.MD`:
   ```
 - **Correção aplicada:** cada entrada de `Map`/`Set` recebe um serial de inserção crescente e nunca reutilizado (`map_serials`/`set_serials` em `crates/lumen-script/src/vm.rs`, mantidos em `crates/lumen-script/src/vm/collections.rs`). O `forEach` (`crates/lumen-script/src/vm/object_methods.rs`) avança pelo próximo serial ainda não visitado, então visita entradas adicionadas durante a iteração e pula entradas removidas antes de serem visitadas, mesmo quando remoções deslocam as entradas seguintes. Testes: `set_and_map_for_each_visit_entries_added_while_iterating` e `set_and_map_for_each_follow_live_deletions_and_reinsertions` em `crates/lumen-script/src/runtime_builtins_tests.rs`.
 - **Verificação:** no `lumen-cli` `--release`, a página local da Twitch (`twitch-local.html`) não registra mais `cannot read properties of undefined (reading 'id' of e.node)`, e o menu lateral renderiza as seções com os canais (`/kennzy`, `/rodil`, `/faturetosl`, ...).
-- **Observação:** os iteradores de `Set`/`Map` (`for..of`, `values()`, `keys()`, `entries()`, spread) ainda usam uma cópia feita na criação; o Apollo não depende deles nesse caminho, mas isso continua diferente da especificação.
+- **Iteradores:** os iteradores de `Set`/`Map` (`for..of`, `values()`, `keys()`, `entries()`, `[Symbol.iterator]()`, spread, `Array.from`, `new Set(set)`, `new Map(map)`) agora também iteram ao vivo, com o mesmo serial de inserção do `forEach`: entradas adicionadas durante a iteração são visitadas, entradas removidas antes de serem visitadas são puladas e um iterador já esgotado continua esgotado. Um iterador ao vivo mantém a coleção viva no GC até ser esgotado. Ainda não commitado.
 - **Onde foi olhado:** bundle do Apollo salvo em `C:\Users\Admin\AppData\Local\Temp\lumen-twitch-debug\scripts1\0036-external_script__37__source_7710a664667590a2_.js` (região ~650000–725000 bytes) e a implementação correspondente no motor (`crates/lumen-script`).
 
 ---
@@ -130,3 +130,48 @@ Ao corrigir cada item abaixo, seguir `AGENTS.MD`:
   - Microsoft: `disconnect` em `undefined` (1).
   - NYTimes: timeouts de rede (2).
   - Twitch: erros secundários do lote (3 — incluindo o sintoma do bug #1 acima).
+
+---
+
+## 7. `template.innerHTML` descartava elementos `<script>` inertes (2 erros `medium` — NYTimes) — **RESOLVIDO na `main` (sem commit, `changelog/0.16.4/`)**
+
+- **Crate:** `lumen-script` (`crates/lumen-script/src/dom_api.rs`)
+- **Sintoma:** `Unhandled Promise Rejection: TypeError: cannot read properties of undefined (reading 'attributes' of e)` em `util-D9lsfsv5.js` no The New York Times (2 ocorrências `medium`).
+- **Causa raiz:** `set_element_inner_html` removia todas as subárvores `<script>` mesmo quando o destino era o fragmento inerte `template.content`. O NYTimes analisa marcações de script via `const t = document.createElement('template'); t.innerHTML = html; t.content.children[0]` e recebia `undefined`.
+- **Correção aplicada:** `set_element_inner_html` preserva elementos `<script>` quando o destino é um fragmento de `<template>` (incluindo `<template>` aninhados) e marca cada `<script>` criado como já iniciado (`mark_scripts_started`), garantindo que nunca execute automaticamente mesmo se movido para o DOM vivo; `innerHTML` em elementos comuns continua removendo `<script>`.
+- **Melhorias de diagnóstico aplicadas na mesma rodada (2026-12-27):**
+  - `NET_TIMEOUT` e `HTTP_READ_FAILED` em `lumen-net` agora incluem o host (sem caminho/query) e a fase (`headers`, `body`, escrita ou prazo).
+  - Chamadas de método em `null` em `lumen-script` agora informam `non-object value (null)` em vez de `(object)` (`ScriptValue::diagnostic_type_name`), preservando `typeof null === "object"`.
+  - `CSS_VAR_CYCLE` em `lumen-css` agora lista até 6 nomes ordenados das propriedades `--*` em ciclo (limitados a 64 caracteres cada).
+- **Verificação:** no `lumen-cli` em `--release`, o NYTimes caiu de 3 para 1 erro `medium` (as 2 rejeições de `attributes` sumiram); o `CSS_VAR_CYCLE` da Microsoft passou a listar `--ds-icon-svg-height, --ds-icon-svg-position, --ds-icon-svg-top-pos`; e o `SCRIPT_TYPE_IN_TRY` da Apple passou a relatar `(null)`.
+- **Pendências observadas no lote de 2026-12-27 para a próxima rodada:**
+  - NYTimes: 1 erro `medium` restante (`Minified React error #418`, divergência de hidratação) e lentidão (~30 s isolado, ~95 s no lote paralelo de 4 sites; `frame styles (all computed)` ~1 s x2 e `layout for a script` ~1,3 s).
+  - Guardian: 1 `CONSOLE_ERROR` `medium` (`ERROR in messagingWithoutDetection: Error: invalid bit length`).
+  - Windows `lumen-net`: `HTTP_READ_FAILED` com `os error 997` (`ERROR_IO_PENDING`) observado esporadicamente em `cdn-dynmedia-1.microsoft.com`.
+---
+
+## Lote paralelo de 30 sites em `--release` (27/12/2026)
+
+- **Resumo do lote:** 30 sites reais (ondas paralelas de 6, timeout 90s, 157,1s total): 27 com exit 0, 2 com exit 1 por resposta HTTP externa (Wikipedia 429 Varnish, StackOverflow 403 Cloudflare challenge), 1 timeout (NYTimes 90s sob carga paralela). Totais de erros: `critical=0`, `high=0`, `medium=83`, `low=10.559`.
+
+## 8. `Date.now()` e `new Date()` retornavam milissegundos fracionários (2 erros `medium` — Linear) — **RESOLVIDO na `main` (sem commit, `changelog/0.16.4/`)**
+
+- **Causa raiz:** `current_epoch_ms()` em `crates/lumen-script/src/vm/globals.rs` retornava `d.as_secs_f64() * 1000.0` (float com fração sub-milissegundo), fazendo `Number.isInteger(Date.now())` retornar `false` em desacordo com ECMA-262 §21.4.1.1 / §21.4.3.1 (e expondo precisão sub-milissegundo em `Date.now()`). Na Linear, o gerador UUIDv7 (`fromFieldsV7`) validava `Number.isInteger(Date.now())`, lançava `RangeError: invalid field value` e quebrava o `import('./BA1sHnex.js')`.
+- **Correção aplicada:** adicionada `current_epoch_ms_int()` (`d.as_millis() as f64`) para `Date.now()`, `Date()` e `new Date()`, mantendo `current_epoch_ms()` para `performance.now()`. Teste determinístico `date_now_and_new_date_return_integer_milliseconds` adicionado em `runtime_builtins_tests.rs`. Re-teste na Linear caiu de `med=2` para `med=0`.
+
+## 9. `Promise.prototype.then`/`catch`/`finally` ignoravam `Symbol.species` (11 erros `medium` — The Verge e G1) — **RESOLVIDO na `main` (sem commit, `changelog/0.16.4/`)**
+
+- **Causa raiz:** `Promise.prototype.then` sempre alocava um `arena_promise` nativo sem executar `SpeciesConstructor(this, %Promise%)` (ECMA-262 §27.2.5.4). Com isso, o teste de conformidade do `core-js` (`(t.constructor = {})[Symbol.species] = e; t.then(() => {}) instanceof e`) falhava e o `core-js` substituía `window.Promise` por um polyfill em JS mais lento e sem `Promise.allSettled`, causando `_.allSettled is not a function` (7x no The Verge) e `D.allSettled is not a function` (4x no G1), além de quebrar subclasses `class Sub extends Promise`.
+- **Correção aplicada:** implementado `promise_reaction_with_species` em `crates/lumen-script/src/vm/promises.rs` (com caminho rápido sem alocação extra para `Promise` nativo sem override de `constructor`), captura transitória `HostBuiltin::PromiseCapabilityCapture` rastreada no GC (`vm/gc.rs`) e suporte direto a subclasses em `vm/object_methods.rs` e `vm/calls.rs`. Teste determinístico `promise_then_honors_symbol_species_and_subclasses` adicionado em `runtime_builtins_tests.rs`. Re-teste eliminou todos os erros de `allSettled` no The Verge (`med` 29→23) e no G1 (`med` 11→10).
+
+## Melhoria de diagnóstico: desestruturação de `null`/`undefined` agora nomeia a propriedade — **APLICADA na `main` (sem commit, `changelog/0.16.4/`)**
+
+- **Antes:** `cannot destructure property of undefined` (230x em `try` no The Verge e 1 `medium` no Reddit) sem informar qual propriedade estava sendo desestruturada.
+- **Depois:** `crates/lumen-script/src/vm/bindings.rs` inclui o primeiro identificador estático do padrão (`cannot destructure property '<chave>' of undefined|null`), sem expor valores de runtime. Teste `destructuring_null_or_undefined_names_property` adicionado em `runtime_builtins_tests.rs`.
+
+## Bugs abertos do lote de 30 sites (próximo ciclo)
+
+- **10. Reddit — `assignedElements` em `<span>` / `<rpl-tooltip>` (10 `medium`), `SCRIPT_CALL_DEPTH` (2 `medium`) e `connectedCallback` de `<auth-flow-sso-buttons>` (1 `medium`)**: investigar por que o componente Lit recebe `<span>`/`<rpl-tooltip>` em vez de `<slot>` e a profundidade de chamada recursiva.
+- **11. Mercado Livre — `Class constructor 'fe' cannot be invoked without 'new' (calling t.apply)` (2 `medium`)**: no upgrade do custom element `<andes-modal>`, investigar por que o helper de superclasse invocou `t.apply` sobre um construtor `class`.
+- **12. The Verge — `TypeError: Invalid attempt to spread non-iterable instance` (2 `medium`) e NYTimes — timeout de 90s sob carga paralela**: investigar qual objeto falhou na iteração de spread e o gargalo de CPU/rede no NYTimes em carga paralela.
+

@@ -23,6 +23,68 @@ pub(crate) enum CollectionSlot {
     Set(usize),
 }
 
+/// An entry of a built-in iterator arena.
+#[derive(Clone, Debug)]
+pub(crate) enum BuiltinIterator {
+    /// Values copied when the iterator was made (`Array`, `String`, ...).
+    Snapshot {
+        items: Vec<ScriptValue>,
+        position: usize,
+    },
+    /// A `Map` or `Set` read as the iterator is stepped, by insertion serial, so entries
+    /// added while it runs are visited and entries deleted before they are visited are skipped.
+    Collection {
+        slot: CollectionSlot,
+        projection: CollectionProjection,
+        next_serial: u64,
+        done: bool,
+    },
+}
+
+impl BuiltinIterator {
+    /// The snapshot values still held, if this is a snapshot iterator.
+    pub(crate) fn snapshot_items(&self) -> Option<&Vec<ScriptValue>> {
+        match self {
+            Self::Snapshot { items, .. } => Some(items),
+            Self::Collection { .. } => None,
+        }
+    }
+
+    /// The `Map` or `Set` a live iterator still reads; `None` once it is exhausted, as the
+    /// specification drops the iterator's reference to its collection when it is done.
+    pub(crate) fn live_collection(&self) -> Option<CollectionSlot> {
+        match self {
+            Self::Collection {
+                slot, done: false, ..
+            } => Some(*slot),
+            _ => None,
+        }
+    }
+
+    /// Drops what an unreachable iterator holds.
+    pub(crate) fn release(&mut self) -> bool {
+        match self {
+            Self::Snapshot { items, .. } if items.capacity() > 0 => {
+                *items = Vec::new();
+                true
+            }
+            Self::Collection { done, .. } if !*done => {
+                *done = true;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Which part of each entry a collection iterator yields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CollectionProjection {
+    Keys,
+    Values,
+    Entries,
+}
+
 impl CollectionSlot {
     /// The collection a host object stands for, with the kind it is.
     pub(crate) fn of(pairs: &[(String, ScriptValue)]) -> Option<(Collection, Self)> {
@@ -215,6 +277,10 @@ impl ScriptContext {
     /// An iterator object over `items`. `class` names its prototype (`array_iterator`).
     pub(crate) fn iterator_over(&mut self, items: Vec<ScriptValue>, class: &str) -> ScriptValue {
         let id = self.iterator_new(items);
+        Self::iterator_object(id, class)
+    }
+
+    fn iterator_object(id: usize, class: &str) -> ScriptValue {
         ScriptValue::Object(
             vec![
                 (
@@ -235,17 +301,114 @@ impl ScriptContext {
     }
 
     pub(crate) fn iterator_new(&mut self, items: Vec<ScriptValue>) -> usize {
-        self.iterators.push((items, 0));
+        self.iterators
+            .push(BuiltinIterator::Snapshot { items, position: 0 });
         self.iterators.len() - 1
     }
 
-    pub(crate) fn iterator_next(&mut self, iter_id: usize) -> Result<ScriptValue, LumenError> {
-        let next_item = self.iterators.get_mut(iter_id).and_then(|(items, pos)| {
-            let item = items.get(*pos).cloned()?;
-            *pos += 1;
-            Some(item)
+    /// A live iterator object over the `Map` or `Set` `slot`. `class` names its prototype
+    /// (`map_iterator`, `set_iterator`).
+    pub(crate) fn collection_iterator_over(
+        &mut self,
+        slot: CollectionSlot,
+        projection: CollectionProjection,
+        class: &str,
+    ) -> ScriptValue {
+        self.iterators.push(BuiltinIterator::Collection {
+            slot,
+            projection,
+            next_serial: 0,
+            done: false,
         });
-        match next_item {
+        let id = self.iterators.len() - 1;
+        Self::iterator_object(id, class)
+    }
+
+    /// A live iterator over the `Map` or `Set` `value`, for `for...of`, spread and
+    /// destructuring that read the collection directly; `None` when `value` is not one.
+    pub(crate) fn live_collection_iterator(&mut self, value: &ScriptValue) -> Option<usize> {
+        let ScriptValue::Object(pairs) = value else {
+            return None;
+        };
+        let (kind, slot) = CollectionSlot::of(pairs)?;
+        if kind.is_weak() {
+            return None;
+        }
+        self.iterators.push(BuiltinIterator::Collection {
+            slot,
+            projection: CollectionProjection::Entries,
+            next_serial: 0,
+            done: false,
+        });
+        // A Set is iterated by its values, a Map by its [key, value] entries.
+        if let (true, Some(BuiltinIterator::Collection { projection, .. })) =
+            (kind.holds_values(), self.iterators.last_mut())
+        {
+            *projection = CollectionProjection::Values;
+        }
+        Some(self.iterators.len() - 1)
+    }
+
+    /// The next value of the built-in iterator `iter_id`; `None` once it is done.
+    pub(crate) fn builtin_iterator_next(
+        &mut self,
+        iter_id: usize,
+    ) -> Result<Option<ScriptValue>, LumenError> {
+        let (slot, projection, from) = match self.iterators.get_mut(iter_id) {
+            Some(BuiltinIterator::Snapshot { items, position }) => {
+                let item = items.get(*position).cloned();
+                *position = position.saturating_add(1);
+                return Ok(item);
+            }
+            Some(BuiltinIterator::Collection {
+                slot,
+                projection,
+                next_serial,
+                done,
+            }) => {
+                if *done {
+                    return Ok(None);
+                }
+                (*slot, *projection, *next_serial)
+            }
+            None => return Ok(None),
+        };
+        let found = match slot {
+            CollectionSlot::Map(map_id) => self.map_entry_from_serial(map_id, from),
+            CollectionSlot::Set(set_id) => self
+                .set_value_from_serial(set_id, from)
+                .map(|(serial, value)| (serial, value.clone(), value)),
+        };
+        let Some((serial, key, value)) = found else {
+            // Exhausted: stays done even if entries are added later.
+            if let Some(BuiltinIterator::Collection { done, .. }) = self.iterators.get_mut(iter_id)
+            {
+                *done = true;
+            }
+            return Ok(None);
+        };
+        if let Some(BuiltinIterator::Collection { next_serial, .. }) =
+            self.iterators.get_mut(iter_id)
+        {
+            *next_serial = serial.saturating_add(1);
+        }
+        Ok(Some(match (slot, projection) {
+            (CollectionSlot::Map(_), CollectionProjection::Keys) => key,
+            (CollectionSlot::Set(_), CollectionProjection::Keys | CollectionProjection::Values)
+            | (_, CollectionProjection::Values) => value,
+            (_, CollectionProjection::Entries) => {
+                self.alloc_heap(
+                    estimate_value_bytes(&key)
+                        .saturating_add(estimate_value_bytes(&value))
+                        .saturating_add(32),
+                )?;
+                ScriptValue::Array(JsArray::from(vec![key, value]))
+            }
+        }))
+    }
+
+    pub(crate) fn iterator_next(&mut self, iter_id: usize) -> Result<ScriptValue, LumenError> {
+        match self.builtin_iterator_next(iter_id)? {
             Some(v) => self.alloc_plain_object(vec![
                 ("value".to_string(), v),
                 ("done".to_string(), ScriptValue::Bool(false)),
@@ -264,20 +427,6 @@ impl ScriptContext {
         if let Some(serials) = self.map_serials.get_mut(map_id) {
             serials.clear();
         }
-    }
-
-    pub(crate) fn map_keys(&self, map_id: usize) -> Vec<ScriptValue> {
-        self.maps
-            .get(map_id)
-            .map(|entries| entries.iter().map(|(k, _)| k.clone()).collect())
-            .unwrap_or_default()
-    }
-
-    pub(crate) fn map_values(&self, map_id: usize) -> Vec<ScriptValue> {
-        self.maps
-            .get(map_id)
-            .map(|entries| entries.iter().map(|(_, v)| v.clone()).collect())
-            .unwrap_or_default()
     }
 
     pub(crate) fn map_entries(&self, map_id: usize) -> Vec<ScriptValue> {

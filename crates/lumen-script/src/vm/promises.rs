@@ -608,6 +608,140 @@ impl ScriptContext {
     }
 }
 
+impl ScriptContext {
+    /// `Promise.prototype.then` / `catch` / `finally` with `SpeciesConstructor(this, %Promise%)`.
+    /// Fast-paths plain native promises with no own `constructor` override.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn promise_reaction_with_species(
+        &mut self,
+        doc: &mut Document,
+        receiver: &ScriptValue,
+        pid: usize,
+        on_fulfilled: Option<usize>,
+        on_rejected: Option<usize>,
+        on_finally: Option<usize>,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        mut event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        let is_plain_native = matches!(
+            receiver,
+            ScriptValue::Object(pairs)
+                if host_object_tag(pairs) == Some("arena_promise")
+                    && !pairs.iter().any(|(k, _)| k == "constructor")
+        );
+        let species_ctor = if is_plain_native {
+            None
+        } else {
+            let ctor = self.read_script_property(
+                doc,
+                receiver,
+                &ReceiverKey::Named("constructor"),
+                fuel,
+                call_depth,
+                event_state.as_deref_mut(),
+            )?;
+            match ctor {
+                ScriptValue::Undefined => None,
+                ScriptValue::Function(id) if id == self.host_fns.promise => None,
+                ScriptValue::Object(_) | ScriptValue::ObjectRef(_) | ScriptValue::Function(_) => {
+                    let species = self.read_script_property(
+                        doc,
+                        &ctor,
+                        &ReceiverKey::Named("@@species"),
+                        fuel,
+                        call_depth,
+                        event_state.as_deref_mut(),
+                    )?;
+                    match species {
+                        ScriptValue::Undefined | ScriptValue::Null => None,
+                        ScriptValue::Function(id) if id == self.host_fns.promise => None,
+                        ScriptValue::Function(id) => Some(id),
+                        _ => {
+                            return Err(self.method_type_error(
+                                "Promise SpeciesConstructor: Symbol.species is not a constructor"
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    return Err(self.method_type_error(
+                        "Promise SpeciesConstructor: constructor is not an object".to_string(),
+                    ));
+                }
+            }
+        };
+
+        let child_id = self.alloc_promise(PromiseStatus::Pending)?;
+        let Some(species_fn) = species_ctor else {
+            self.attach_promise_reaction(
+                pid,
+                PromiseReaction {
+                    on_fulfilled,
+                    on_rejected,
+                    on_finally,
+                    child_promise_id: child_id,
+                    ..PromiseReaction::default()
+                },
+            )?;
+            return Ok(make_arena_promise_object(child_id));
+        };
+
+        // `NewPromiseCapability(species_fn)`: construct with an executor that captures
+        // `(resolve, reject)`, popping the transient capture slot even if construction throws.
+        let slot = self.promise_capability_captures.len();
+        self.promise_capability_captures
+            .push((ScriptValue::Undefined, ScriptValue::Undefined));
+        let exec_fn = self.functions.len();
+        self.functions
+            .push(CallableFn::Host(HostBuiltin::PromiseCapabilityCapture(
+                slot,
+            )));
+        let constructed = self.construct_function(
+            doc,
+            species_fn,
+            vec![ScriptValue::Function(exec_fn)],
+            fuel,
+            call_depth,
+            event_state,
+        );
+        let captured = self
+            .promise_capability_captures
+            .pop()
+            .unwrap_or((ScriptValue::Undefined, ScriptValue::Undefined));
+        let result_obj = constructed?;
+        let (ScriptValue::Function(cap_resolve), ScriptValue::Function(cap_reject)) = captured
+        else {
+            return Err(self.method_type_error(
+                "Promise capability resolve or reject function is not callable".to_string(),
+            ));
+        };
+
+        self.attach_promise_reaction(
+            pid,
+            PromiseReaction {
+                on_fulfilled,
+                on_rejected,
+                on_finally,
+                child_promise_id: child_id,
+                ..PromiseReaction::default()
+            },
+        )?;
+        let sink_id = self.alloc_promise(PromiseStatus::Pending)?;
+        self.attach_promise_reaction(
+            child_id,
+            PromiseReaction {
+                on_fulfilled: Some(cap_resolve),
+                on_rejected: Some(cap_reject),
+                child_promise_id: sink_id,
+                ..PromiseReaction::default()
+            },
+        )?;
+        Ok(result_obj)
+    }
+}
+
 pub(super) fn arena_promise_id(val: &ScriptValue) -> Option<usize> {
     let ScriptValue::Object(pairs) = val else {
         return None;

@@ -588,6 +588,7 @@ impl HttpClient {
         };
         let head = parse_http_headers_from_stream_checked(
             &mut timed,
+            url.host(),
             &self.limits,
             cancel,
             retry_on_stale,
@@ -669,7 +670,7 @@ pub fn parse_http_response_stream_with_cancel<R: Read>(
     limits: &ResourceLimits,
     cancel: Option<&CancellationToken>,
 ) -> Result<HttpResponse, LumenError> {
-    let head = parse_http_headers_from_stream(&mut reader, limits, cancel)?;
+    let head = parse_http_headers_from_stream(&mut reader, final_url.host(), limits, cancel)?;
     finish_http_response_body(&mut reader, final_url, head, limits, cancel)
 }
 
@@ -1148,7 +1149,10 @@ fn write_http_request<S: Write + TimeoutControl>(
         return Err(net_error(
             ErrorTier::Medium,
             "NET_TIMEOUT",
-            "HTTP request deadline exceeded before sending request",
+            format!(
+                "HTTP request deadline exceeded before sending request for '{}'",
+                url.host()
+            ),
         ));
     }
     let remaining = deadline
@@ -1220,7 +1224,7 @@ fn write_http_request<S: Write + TimeoutControl>(
             return Err(net_error(
                 ErrorTier::Medium,
                 "NET_TIMEOUT",
-                "HTTP request write timed out",
+                format!("HTTP request write timed out for '{}'", url.host()),
             ));
         }
         return Err(net_error(
@@ -1242,21 +1246,25 @@ struct ParsedHead {
 
 fn parse_http_headers_from_stream<R: Read>(
     reader: &mut R,
+    host: &str,
     limits: &ResourceLimits,
     cancel: Option<&CancellationToken>,
 ) -> Result<ParsedHead, LumenError> {
-    parse_http_headers_from_stream_checked(reader, limits, cancel, false).map_err(|err| match err {
-        ExchangeError::Fatal(e) => e,
-        ExchangeError::StalePooled => net_error(
-            ErrorTier::Medium,
-            "HTTP_MALFORMED_RESPONSE",
-            "unexpected EOF while reading HTTP response headers",
-        ),
+    parse_http_headers_from_stream_checked(reader, host, limits, cancel, false).map_err(|err| {
+        match err {
+            ExchangeError::Fatal(e) => e,
+            ExchangeError::StalePooled => net_error(
+                ErrorTier::Medium,
+                "HTTP_MALFORMED_RESPONSE",
+                "unexpected EOF while reading HTTP response headers",
+            ),
+        }
     })
 }
 
 fn parse_http_headers_from_stream_checked<R: Read>(
     reader: &mut R,
+    host: &str,
     limits: &ResourceLimits,
     cancel: Option<&CancellationToken>,
     retry_on_stale: bool,
@@ -1292,13 +1300,14 @@ fn parse_http_headers_from_stream_checked<R: Read>(
             .min(scratch.len())
             .max(1);
         let n = if retry_on_stale && buf.is_empty() {
-            match read_stream_chunk_quiet(reader, &mut scratch[..to_read], cancel) {
+            match read_stream_chunk_quiet(reader, &mut scratch[..to_read], host, "headers", cancel)
+            {
                 Ok(n) => n,
                 Err(QuietReadErr::Stale) => return Err(ExchangeError::StalePooled),
                 Err(QuietReadErr::Fatal(err)) => return Err(ExchangeError::Fatal(err)),
             }
         } else {
-            read_stream_chunk(reader, &mut scratch[..to_read], cancel)
+            read_stream_chunk(reader, &mut scratch[..to_read], host, "headers", cancel)
                 .map_err(ExchangeError::Fatal)?
         };
         if n == 0 {
@@ -1493,10 +1502,12 @@ fn finish_http_response_body_with_keepalive<R: Read>(
 ) -> Result<(HttpResponse, bool), LumenError> {
     let body_encoding = determine_body_framing(method, head.status, &head.headers, limits)?;
     let framed = !matches!(body_encoding, BodyFraming::UntilEof);
+    let host = final_url.host().to_string();
     let mut body_reader = BufferedBodyReader {
         buf: head.leftover,
         pos: 0,
         reader,
+        host: &host,
         cancel,
     };
 
@@ -1753,6 +1764,7 @@ struct BufferedBodyReader<'a, R> {
     buf: Vec<u8>,
     pos: usize,
     reader: &'a mut R,
+    host: &'a str,
     cancel: Option<&'a CancellationToken>,
 }
 
@@ -1784,7 +1796,13 @@ impl<R: Read> BufferedBodyReader<'_, R> {
         while needed > 0 {
             check_cancelled(self.cancel)?;
             let want = needed.min(scratch.len());
-            let n = read_stream_chunk(self.reader, &mut scratch[..want], self.cancel)?;
+            let n = read_stream_chunk(
+                self.reader,
+                &mut scratch[..want],
+                self.host,
+                "body",
+                self.cancel,
+            )?;
             if n == 0 {
                 return Err(net_error(
                     ErrorTier::Medium,
@@ -1815,7 +1833,13 @@ impl<R: Read> BufferedBodyReader<'_, R> {
         let mut scratch = [0u8; 8192];
         loop {
             check_cancelled(self.cancel)?;
-            let n = read_stream_chunk_eof_ok(self.reader, &mut scratch, self.cancel)?;
+            let n = read_stream_chunk_eof_ok(
+                self.reader,
+                &mut scratch,
+                self.host,
+                "body",
+                self.cancel,
+            )?;
             if n == 0 {
                 break;
             }
@@ -1873,7 +1897,13 @@ impl<R: Read> BufferedBodyReader<'_, R> {
                 .saturating_sub(self.buf.len())
                 .min(scratch.len())
                 .max(1);
-            let n = read_stream_chunk(self.reader, &mut scratch[..max_read], self.cancel)?;
+            let n = read_stream_chunk(
+                self.reader,
+                &mut scratch[..max_read],
+                self.host,
+                "body",
+                self.cancel,
+            )?;
             if n == 0 {
                 return Err(net_error(
                     ErrorTier::Medium,
@@ -1909,6 +1939,8 @@ enum QuietReadErr {
 fn read_stream_chunk_quiet<R: Read>(
     reader: &mut R,
     buf: &mut [u8],
+    host: &str,
+    phase: &str,
     cancel: Option<&CancellationToken>,
 ) -> Result<usize, QuietReadErr> {
     loop {
@@ -1925,7 +1957,7 @@ fn read_stream_chunk_quiet<R: Read>(
                     return Err(QuietReadErr::Fatal(net_error(
                         ErrorTier::Medium,
                         "NET_TIMEOUT",
-                        "HTTP response read timed out",
+                        format!("HTTP response {phase} read timed out for '{host}'"),
                     )));
                 }
                 return Err(QuietReadErr::Stale);
@@ -1939,6 +1971,8 @@ fn read_stream_chunk_quiet<R: Read>(
 fn read_stream_chunk_eof_ok<R: Read>(
     reader: &mut R,
     buf: &mut [u8],
+    host: &str,
+    phase: &str,
     cancel: Option<&CancellationToken>,
 ) -> Result<usize, LumenError> {
     loop {
@@ -1956,13 +1990,13 @@ fn read_stream_chunk_eof_ok<R: Read>(
                     return Err(net_error(
                         ErrorTier::Medium,
                         "NET_TIMEOUT",
-                        "HTTP response read timed out",
+                        format!("HTTP response {phase} read timed out for '{host}'"),
                     ));
                 }
                 return Err(net_error(
                     ErrorTier::Medium,
                     "HTTP_READ_FAILED",
-                    format!("HTTP response stream read failed: {err}"),
+                    format!("HTTP response {phase} stream read failed for '{host}': {err}"),
                 ));
             }
         }
@@ -1972,6 +2006,8 @@ fn read_stream_chunk_eof_ok<R: Read>(
 fn read_stream_chunk<R: Read>(
     reader: &mut R,
     buf: &mut [u8],
+    host: &str,
+    phase: &str,
     cancel: Option<&CancellationToken>,
 ) -> Result<usize, LumenError> {
     loop {
@@ -1988,13 +2024,13 @@ fn read_stream_chunk<R: Read>(
                     return Err(net_error(
                         ErrorTier::Medium,
                         "NET_TIMEOUT",
-                        "HTTP response read timed out",
+                        format!("HTTP response {phase} read timed out for '{host}'"),
                     ));
                 }
                 return Err(net_error(
                     ErrorTier::Medium,
                     "HTTP_READ_FAILED",
-                    format!("HTTP response stream read failed: {err}"),
+                    format!("HTTP response {phase} stream read failed for '{host}': {err}"),
                 ));
             }
         }
@@ -2103,5 +2139,66 @@ mod request_header_tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "CORS_PREFLIGHT_DENIED");
+    }
+
+    #[test]
+    fn response_read_timeout_reports_host_and_phase_without_query() {
+        struct TimeoutReader {
+            prefix: &'static [u8],
+            pos: usize,
+        }
+        impl Read for TimeoutReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos < self.prefix.len() {
+                    let n = (self.prefix.len() - self.pos).min(buf.len());
+                    buf[..n].copy_from_slice(&self.prefix[self.pos..self.pos + n]);
+                    self.pos += n;
+                    return Ok(n);
+                }
+                Err(std::io::Error::new(ErrorKind::TimedOut, "timed out"))
+            }
+        }
+
+        let limits = ResourceLimits::default();
+        let url =
+            ParsedUrl::parse("https://timeout.example/private?token=secret123", &limits).unwrap();
+
+        let err_head = parse_http_response_stream(
+            TimeoutReader {
+                prefix: b"",
+                pos: 0,
+            },
+            url.clone(),
+            &limits,
+        )
+        .unwrap_err();
+        assert_eq!(err_head.code, "NET_TIMEOUT");
+        assert!(err_head.message.contains("headers"), "{}", err_head.message);
+        assert!(
+            err_head.message.contains("timeout.example"),
+            "{}",
+            err_head.message
+        );
+        assert!(!err_head.message.contains("private"));
+        assert!(!err_head.message.contains("secret123"));
+
+        let err_body = parse_http_response_stream(
+            TimeoutReader {
+                prefix: b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc",
+                pos: 0,
+            },
+            url,
+            &limits,
+        )
+        .unwrap_err();
+        assert_eq!(err_body.code, "NET_TIMEOUT");
+        assert!(err_body.message.contains("body"), "{}", err_body.message);
+        assert!(
+            err_body.message.contains("timeout.example"),
+            "{}",
+            err_body.message
+        );
+        assert!(!err_body.message.contains("private"));
+        assert!(!err_body.message.contains("secret123"));
     }
 }

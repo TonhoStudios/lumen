@@ -506,3 +506,24 @@ fn linked_sheets_list_rules_only_of_their_own_origin() {
     ctx.set_location_href("local://document");
     assert_eq!(show(ctx.eval_script(&mut doc, script)), "1.a|SecurityError");
 }
+
+#[test]
+fn template_inner_html_preserves_inert_script_without_executing() {
+    let (mut ctx, mut doc) = page();
+    let out = ctx.eval_script(
+        &mut doc,
+        "window.ran = false; \
+         var t = document.createElement('template'); \
+         t.innerHTML = '<script type=\"application/json\" data-id=\"7\">window.ran = true;</script>'; \
+         var s = t.content.children[0]; \
+         var attrs = Array.from(s.attributes).map(function(a) { return a.name + '=' + a.value; }).sort().join(','); \
+         document.body.appendChild(s); \
+         [s.tagName, attrs, s.innerHTML, window.ran].join('|')",
+    );
+    assert_eq!(
+        show(out),
+        "SCRIPT|data-id=7,type=application/json|window.ran = true;|false"
+    );
+    let ran = ctx.eval_script(&mut doc, "window.ran").unwrap();
+    assert_eq!(ran, ScriptValue::Bool(false));
+}

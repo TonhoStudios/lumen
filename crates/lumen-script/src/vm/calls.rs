@@ -70,6 +70,36 @@ impl ScriptContext {
                 .filter(|_| native_base::reads_contents(*builtin))
                 .and_then(|this| self.native_base(this))
             {
+                if let (
+                    HostBuiltin::ThisMethod(method @ ("then" | "catch" | "finally")),
+                    Some(receiver),
+                ) = (builtin, this_val.as_ref())
+                {
+                    if let Some(pid) = arena_promise_id(&base) {
+                        let fn_arg = |idx: usize| -> Option<usize> {
+                            match args.get(idx) {
+                                Some(ScriptValue::Function(id)) => Some(*id),
+                                _ => None,
+                            }
+                        };
+                        let (on_ful, on_rej, on_fin) = match *method {
+                            "then" => (fn_arg(0), fn_arg(1), None),
+                            "catch" => (None, fn_arg(0), None),
+                            _ => (None, None, fn_arg(0)),
+                        };
+                        return self.promise_reaction_with_species(
+                            doc,
+                            receiver,
+                            pid,
+                            on_ful,
+                            on_rej,
+                            on_fin,
+                            fuel,
+                            call_depth,
+                            event_state,
+                        );
+                    }
+                }
                 let result = self.call_user_fn_with_this(
                     doc,
                     fn_id,
@@ -227,6 +257,23 @@ impl ScriptContext {
                         let err = args.first().cloned().unwrap_or(ScriptValue::Undefined);
                         if !self.promises.get(pid).is_some_and(|entry| entry.locked) {
                             self.settle_promise(pid, false, err)?;
+                        }
+                        Ok(ScriptValue::Undefined)
+                    }
+                    HostBuiltin::PromiseCapabilityCapture(slot) => {
+                        if let Some(entry) = self.promise_capability_captures.get_mut(slot) {
+                            if !matches!(entry.0, ScriptValue::Undefined)
+                                || !matches!(entry.1, ScriptValue::Undefined)
+                            {
+                                return Err(EvalAbort::Lumen(record(
+                                    ErrorTier::Medium,
+                                    Subsystem::Script,
+                                    "SCRIPT_TYPE_ERROR",
+                                    "Promise capability executor already called",
+                                )));
+                            }
+                            entry.0 = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+                            entry.1 = args.get(1).cloned().unwrap_or(ScriptValue::Undefined);
                         }
                         Ok(ScriptValue::Undefined)
                     }
@@ -848,6 +895,27 @@ impl ScriptContext {
                                 return Ok(this_val.unwrap_or(ScriptValue::Undefined));
                             }
                         }
+                        if let Some(ScriptValue::Object(pairs)) = &this_val {
+                            if let (Some(kind), Some((collection, slot))) =
+                                (host_object_tag(pairs), CollectionSlot::of(pairs))
+                            {
+                                if matches!(kind, "map" | "set") {
+                                    let projection = if collection.holds_values() {
+                                        CollectionProjection::Values
+                                    } else {
+                                        CollectionProjection::Entries
+                                    };
+                                    let class = if kind == "map" {
+                                        "map_iterator"
+                                    } else {
+                                        "set_iterator"
+                                    };
+                                    return Ok(
+                                        self.collection_iterator_over(slot, projection, class)
+                                    );
+                                }
+                            }
+                        }
                         let items = match &this_val {
                             Some(value) if self.proxy_id(value).is_some() => {
                                 self.array_like_items(doc, value, fuel, next_depth)?
@@ -887,12 +955,12 @@ impl ScriptContext {
                     // `Date()` without `new` returns the current time as text.
                     HostBuiltin::Date if self.pending_new_target.take().is_none() => {
                         Ok(ScriptValue::String(
-                            (crate::date::format(current_epoch_ms(), "toString")).into(),
+                            (crate::date::format(current_epoch_ms_int(), "toString")).into(),
                         ))
                     }
                     HostBuiltin::Date => {
                         let ms = match args.as_slice() {
-                            [] => current_epoch_ms(),
+                            [] => current_epoch_ms_int(),
                             [ScriptValue::String(text)] => crate::date::parse(text),
                             [value] => crate::date::time_clip(value.to_number()),
                             fields => crate::date::make_date(

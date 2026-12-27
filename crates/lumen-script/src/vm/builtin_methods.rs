@@ -103,7 +103,7 @@ impl ScriptContext {
             other => Err(self.method_type_error(format!(
                 "cannot call method '{}' on non-object value ({})",
                 truncate_chars(method, 64),
-                other.type_of()
+                other.diagnostic_type_name()
             ))),
         }
     }

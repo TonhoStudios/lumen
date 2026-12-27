@@ -510,3 +510,165 @@ fn set_and_map_for_each_follow_live_deletions_and_reinsertions() {
     );
     assert_eq!(value, text("a+c,a+b,a+c+d,a+z"));
 }
+
+#[test]
+fn set_and_map_iterators_visit_entries_added_while_iterating() {
+    // for..of, keys(), values(), entries(), [Symbol.iterator]() and manual next() all read
+    // the collection live, as the specification requires.
+    let value = run("var out = []; \
+         var s = new Set(['a']); \
+         for (var v of s) { out.push(v); if (v === 'a') { s.add('b'); s.add('c'); } } \
+         var s2 = new Set(['a']); var it = s2.values(); var r = it.next(); var seen = [r.value]; \
+         s2.add('b'); while (!(r = it.next()).done) seen.push(r.value); \
+         var s3 = new Set(['a']); var ks = []; for (var k of s3.keys()) { ks.push(k); if (k === 'a') s3.add('b'); } \
+         var s4 = new Set(['a']); var es = []; for (var e of s4.entries()) { es.push(e.join('')); if (e[0] === 'a') s4.add('b'); } \
+         var s5 = new Set(['a']); var si = []; for (var v of s5[Symbol.iterator]()) { si.push(v); if (v === 'a') s5.add('b'); } \
+         var m = new Map([['a', 1]]); var mk = []; for (var k of m.keys()) { mk.push(k); if (k === 'a') m.set('b', 2); } \
+         var m2 = new Map([['a', 1]]); var mv = []; for (var v of m2.values()) { mv.push(v); if (v === 1) m2.set('b', 2); } \
+         var m3 = new Map([['a', 1]]); var me = []; var mit = m3.entries(); var mr; \
+         while (!(mr = mit.next()).done) { me.push(mr.value.join('')); if (mr.value[0] === 'a') m3.set('b', 2); } \
+         var m4 = new Map([['a', 1]]); var mf = []; for (var e of m4) { mf.push(e[0]); if (e[0] === 'a') m4.set('b', 2); } \
+         var m5 = new Map([['a', 1]]); var ms = []; for (var e of m5[Symbol.iterator]()) { ms.push(e[0]); if (e[0] === 'a') m5.set('b', 2); } \
+         [out.join('+'), seen.join('+'), ks.join('+'), es.join('+'), si.join('+'), \
+          mk.join('+'), mv.join('+'), me.join('+'), mf.join('+'), ms.join('+')].join();");
+    assert_eq!(value, text("a+b+c,a+b,a+b,aa+bb,a+b,a+b,1+2,a1+b2,a+b,a+b"));
+}
+
+#[test]
+fn set_and_map_iterators_follow_live_deletions_and_reinsertions() {
+    let value = run("var s = new Set(['a', 'b', 'c']); var seen = []; \
+         for (var v of s.values()) { seen.push(v); if (v === 'a') { s.delete('b'); s.delete('a'); } } \
+         var r = new Set(['a', 'b']); var reseen = []; var rit = r[Symbol.iterator](); var rr; \
+         while (!(rr = rit.next()).done) { reseen.push(rr.value); \
+           if (rr.value === 'a') { r.delete('b'); r.add('b'); } \
+           if (reseen.length > 5) throw new Error('loop'); } \
+         var m = new Map([['a', 1], ['b', 2], ['c', 3]]); var mseen = []; \
+         for (var e of m.entries()) { mseen.push(e[0]); if (e[0] === 'a') { m.delete('a'); m.delete('b'); m.set('d', 4); } } \
+         var c = new Set(['a', 'b']); var cseen = []; \
+         for (var v of c) { cseen.push(v); if (v === 'a') { c.clear(); c.add('z'); } } \
+         var n = new Map([['a', 1], ['b', 2]]); var nseen = []; \
+         for (var k of n.keys()) { nseen.push(k); if (k === 'a') { n.delete('b'); n.set('b', 3); } } \
+         [seen.join('+'), reseen.join('+'), mseen.join('+'), cseen.join('+'), nseen.join('+')].join();");
+    assert_eq!(value, text("a+c,a+b,a+c+d,a+z,a+b"));
+}
+
+#[test]
+fn exhausted_set_and_map_iterators_stay_done_after_additions() {
+    let value = run("var s = new Set(['a']); var it = s.values(); it.next(); \
+         var end = it.next(); s.add('b'); var after = it.next(); \
+         var m = new Map([['a', 1]]); var mit = m.entries(); mit.next(); mit.next(); m.set('b', 2); \
+         var mafter = mit.next(); \
+         var e = new Set(); var eit = e.keys(); var eend = eit.next(); e.add('x'); var eafter = eit.next(); \
+         [end.done, after.done, after.value, mafter.done, eend.done, eafter.done].join();");
+    assert_eq!(value, text("true,true,,true,true,true"));
+}
+
+#[test]
+fn spread_and_array_from_read_sets_and_maps() {
+    let value = run("var s = new Set(['a', 'b']); var m = new Map([['k', 1]]); \
+         var copy = new Set(s); copy.add('c'); var mcopy = new Map(m); \
+         [[...s].join('+'), [...m].map(function (e) { return e.join(''); }).join('+'), \
+          Array.from(s).join('+'), Array.from(m.keys()).join('+'), Array.from(s.entries(), function (e) { return e.join(''); }).join('+'), \
+          [...copy].join('+'), mcopy.get('k'), new Set([...s, 'c']).size, \
+          (function () { var [first, ...rest] = s; return first + ':' + rest.join('+'); })(), \
+          (function* () { yield* m; })().next().value.join('')].join();");
+    assert_eq!(value, text("a+b,k1,a+b,k,aa+bb,a+b+c,1,3,a:b,k1"));
+}
+
+#[test]
+fn live_iterators_keep_their_set_and_map_alive_across_collections() {
+    // Only the iterator refers to the collection; collecting between scripts must not empty it.
+    let limits = ResourceLimits::browsing();
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    ctx.eval_script(
+        &mut doc,
+        "var held; (function () { var s = new Set([{ n: 'first' }, { n: 'second' }]); \
+           held = s.values(); })(); \
+         var heldMap; (function () { var m = new Map([[{ n: 'key' }, { n: 'value' }]]); \
+           heldMap = m.entries(); })(); \
+         held.next();",
+    )
+    .unwrap();
+    for _ in 0..3 {
+        ctx.eval_script(
+            &mut doc,
+            "for (var i = 0; i < 5000; i++) { var tmp = { i: i, list: [i, i] }; }",
+        )
+        .unwrap();
+        let stats = ctx
+            .collect_garbage(&mut doc)
+            .expect("collection between scripts");
+        assert!(stats.objects_freed >= 5000, "{stats:?}");
+    }
+    let value = ctx
+        .eval_script(
+            &mut doc,
+            "var rest = held.next().value; var entry = heldMap.next().value; \
+             [rest.n, entry[0].n, entry[1].n, held.next().done].join();",
+        )
+        .unwrap();
+    assert_eq!(value, text("second,key,value,true"));
+}
+
+#[test]
+fn method_call_on_null_reports_null_not_object() {
+    let value = run(
+        "var msg = ''; try { null.substring(0); } catch (e) { msg = e.name + ':' + e.message; } \
+         typeof null + '|' + msg",
+    );
+    let ScriptValue::String(text) = value else {
+        panic!("expected string, got {value:?}");
+    };
+    assert!(text.starts_with("object|TypeError:"), "{text}");
+    assert!(text.contains("non-object value (null)"), "{text}");
+    assert!(!text.contains("non-object value (object)"), "{text}");
+}
+
+#[test]
+fn date_now_and_new_date_return_integer_milliseconds() {
+    let value = run("var a = Date.now(); var b = new Date().getTime(); \
+         [Number.isInteger(a), Number.isInteger(b), a > 0, b >= a].join(',')");
+    assert_eq!(value, text("true,true,true,true"));
+}
+
+#[test]
+fn promise_then_honors_symbol_species_and_subclasses() {
+    let mut doc = Document::new(ResourceLimits::default());
+    let mut ctx = ScriptContext::new(ResourceLimits::default());
+    ctx.eval_script(
+        &mut doc,
+        "var out = []; \
+         var p = Promise.resolve(1); \
+         var Fake = function(exec) { exec(function() {}, function() {}); }; \
+         (p.constructor = {})[Symbol.species] = Fake; \
+         out.push(p.then(function() {}) instanceof Fake); \
+         class SubP extends Promise {} \
+         var sub = SubP.resolve(2).then(function(v) { return v + 3; }); \
+         out.push(sub instanceof SubP); \
+         sub.then(function(v) { out.push(v); });",
+    )
+    .unwrap();
+    ctx.drain_microtasks(&mut doc).unwrap();
+    let value = ctx.eval_script(&mut doc, "out.join(',')").unwrap();
+    assert_eq!(value, text("true,true,5"));
+}
+
+#[test]
+fn destructuring_null_or_undefined_names_property() {
+    let value = run("var a = '', b = ''; \
+         try { var { userId } = undefined; } catch (e) { a = e.message; } \
+         try { var { token } = null; } catch (e) { b = e.message; } \
+         a + '|' + b");
+    let ScriptValue::String(msg) = value else {
+        panic!("expected string, got {value:?}");
+    };
+    assert!(
+        msg.contains("cannot destructure property 'userId' of undefined"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("cannot destructure property 'token' of null"),
+        "{msg}"
+    );
+}

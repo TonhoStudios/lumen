@@ -424,14 +424,24 @@ impl ScriptContext {
             }
             BindingPattern::Object(props) => {
                 if matches!(val, ScriptValue::Undefined | ScriptValue::Null) {
-                    return Err(self.method_type_error(format!(
-                        "cannot destructure property of {}",
-                        if matches!(val, ScriptValue::Null) {
-                            "null"
-                        } else {
-                            "undefined"
-                        },
-                    )));
+                    let kind = if matches!(val, ScriptValue::Null) {
+                        "null"
+                    } else {
+                        "undefined"
+                    };
+                    let first_key = props.iter().find_map(|p| match p {
+                        ObjectPatternProp::Prop {
+                            key,
+                            computed: None,
+                            ..
+                        } => Some(key.as_str()),
+                        _ => None,
+                    });
+                    let msg = match first_key {
+                        Some(key) => format!("cannot destructure property '{key}' of {kind}"),
+                        None => format!("cannot destructure properties of {kind}"),
+                    };
+                    return Err(self.method_type_error(msg));
                 }
                 let mut consumed = Vec::new();
                 for prop in props {

@@ -100,6 +100,10 @@ impl ScriptContext {
             ScriptValue::Array(items) if items.named_property("@@iterator").is_none() => {
                 Some(ScriptIterator::Array(items.clone(), 0))
             }
+            ScriptValue::Object(pairs) if matches!(host_object_tag(pairs), Some("map" | "set")) => {
+                self.live_collection_iterator(value)
+                    .map(ScriptIterator::Builtin)
+            }
             ScriptValue::Object(pairs) => match host_object_tag(pairs) {
                 Some("iterator") => {
                     host_usize_field(pairs, "__lumen_iter_id").map(ScriptIterator::Builtin)
@@ -143,11 +147,7 @@ impl ScriptContext {
             }
             ScriptIterator::Values(values) => Ok(values.next()),
             ScriptIterator::Builtin(id) => {
-                Ok(self.iterators.get_mut(*id).and_then(|(items, position)| {
-                    let value = items.get(*position).cloned();
-                    *position += 1;
-                    value
-                }))
+                Ok(self.builtin_iterator_next(*id).map_err(EvalAbort::Lumen)?)
             }
             ScriptIterator::Generator(id) => {
                 let (value, done) = self.resume_generator(

@@ -131,6 +131,13 @@ pub(super) fn current_epoch_ms() -> f64 {
         .map_or(0.0, |d| d.as_secs_f64() * 1000.0)
 }
 
+/// Integral UTC epoch milliseconds for `Date.now()` and `new Date()` (ECMA-262 Time Values).
+pub(super) fn current_epoch_ms_int() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_millis() as f64)
+}
+
 pub(super) fn make_date_object(ms: f64) -> ScriptValue {
     ScriptValue::Object(
         (vec![

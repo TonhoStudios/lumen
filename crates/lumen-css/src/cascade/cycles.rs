@@ -89,11 +89,33 @@ pub(super) fn discard_cycles(
     }
     if discarded > 0 && !*logged {
         *logged = true;
+        const MAX_LOGGED_CYCLE_NAMES: usize = 6;
+        const MAX_NAME_CHARS: usize = 64;
+        let mut cyclic: Vec<&str> = names
+            .iter()
+            .copied()
+            .filter(|name| values.get(*name).is_some_and(Option::is_none))
+            .collect();
+        cyclic.sort_unstable();
+        let listed: Vec<String> = cyclic
+            .iter()
+            .take(MAX_LOGGED_CYCLE_NAMES)
+            .map(|name| name.chars().take(MAX_NAME_CHARS).collect())
+            .collect();
+        let suffix = if cyclic.len() > MAX_LOGGED_CYCLE_NAMES {
+            format!(": {}, ...", listed.join(", "))
+        } else if !listed.is_empty() {
+            format!(": {}", listed.join(", "))
+        } else {
+            String::new()
+        };
         let _ = lumen_error::record(
             ErrorTier::Low,
             Subsystem::Css,
             "CSS_VAR_CYCLE",
-            format!("CSS custom property cycle detected (properties in first affected element: {discarded})"),
+            format!(
+                "CSS custom property cycle detected (properties in first affected element: {discarded}{suffix})"
+            ),
         );
     }
 }
@@ -157,8 +179,39 @@ mod tests {
             None
         );
         assert!(logged);
+        let low_log = std::fs::read_to_string(scope.path().join("low.jsonl")).unwrap();
+        assert!(low_log.contains("CSS_VAR_CYCLE"), "{low_log}");
+        assert!(low_log.contains("--a, --b, --self"), "{low_log}");
         assert!(std::fs::read_to_string(scope.path().join("medium.jsonl"))
             .unwrap()
             .contains("CSS_VAR_DEPTH"));
+    }
+
+    #[test]
+    fn css_var_cycle_log_bounds_listed_property_names() {
+        let scope = ScopedThreadLogDir::new_temp("css-var-cycle-bound");
+        let mut values: HashMap<String, Option<String>> = [
+            ("--p1", "var(--p2)"),
+            ("--p2", "var(--p3)"),
+            ("--p3", "var(--p4)"),
+            ("--p4", "var(--p5)"),
+            ("--p5", "var(--p6)"),
+            ("--p6", "var(--p7)"),
+            ("--p7", "var(--p1)"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), Some(v.into())))
+        .collect();
+        discard_cycles(
+            &["--p1", "--p2", "--p3", "--p4", "--p5", "--p6", "--p7"],
+            &mut values,
+            &mut false,
+        );
+        let low_log = std::fs::read_to_string(scope.path().join("low.jsonl")).unwrap();
+        assert!(
+            low_log.contains("--p1, --p2, --p3, --p4, --p5, --p6, ..."),
+            "{low_log}"
+        );
+        assert!(!low_log.contains("--p7"), "{low_log}");
     }
 }

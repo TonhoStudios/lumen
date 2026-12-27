@@ -898,6 +898,7 @@ impl ScriptContext {
             timers: Vec::new(),
             promises: vec![service_worker_ready],
             combinators: Vec::new(),
+            promise_capability_captures: Vec::new(),
             microtasks: VecDeque::new(),
             fetch_resources: HashMap::new(),
             fetch_resolver: HostFetchHook(None),

@@ -9,7 +9,7 @@ impl ScriptContext {
         args: Vec<ScriptValue>,
     ) -> Result<(ScriptValue, Option<ScriptValue>), EvalAbort> {
         match method {
-            "now" => Ok((ScriptValue::Number(current_epoch_ms()), None)),
+            "now" => Ok((ScriptValue::Number(current_epoch_ms_int()), None)),
             "parse" => {
                 let s = args
                     .first()

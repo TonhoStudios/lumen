@@ -15,7 +15,9 @@ use crate::url_api::{
 };
 use crate::vm::live_lists::LiveKind;
 use crate::vm::tree_walker::WalkerMove;
-use crate::vm::{Collection, CollectionSlot, EventRuntimeState, ScriptContext, ScriptValue};
+use crate::vm::{
+    Collection, CollectionProjection, CollectionSlot, EventRuntimeState, ScriptContext, ScriptValue,
+};
 
 mod adjacent;
 pub(crate) mod cssom;
@@ -3197,21 +3199,21 @@ pub(crate) fn call_host_object_method(
                     ctx.map_clear(map_id);
                     Ok(Some(ScriptValue::Undefined))
                 }
-                "keys" => {
-                    let vals = ctx.map_keys(map_id);
-                    ctx.charge_array_bytes(&vals)?;
-                    Ok(Some(ctx.iterator_over(vals, "map_iterator")))
-                }
-                "values" => {
-                    let vals = ctx.map_values(map_id);
-                    ctx.charge_array_bytes(&vals)?;
-                    Ok(Some(ctx.iterator_over(vals, "map_iterator")))
-                }
-                "entries" => {
-                    let vals = ctx.map_entries(map_id);
-                    ctx.charge_array_bytes(&vals)?;
-                    Ok(Some(ctx.iterator_over(vals, "map_iterator")))
-                }
+                "keys" => Ok(Some(ctx.collection_iterator_over(
+                    CollectionSlot::Map(map_id),
+                    CollectionProjection::Keys,
+                    "map_iterator",
+                ))),
+                "values" => Ok(Some(ctx.collection_iterator_over(
+                    CollectionSlot::Map(map_id),
+                    CollectionProjection::Values,
+                    "map_iterator",
+                ))),
+                "entries" => Ok(Some(ctx.collection_iterator_over(
+                    CollectionSlot::Map(map_id),
+                    CollectionProjection::Entries,
+                    "map_iterator",
+                ))),
                 _ => Ok(None),
             }
         }
@@ -3248,20 +3250,16 @@ pub(crate) fn call_host_object_method(
                     ctx.set_clear(set_id);
                     Ok(Some(ScriptValue::Undefined))
                 }
-                "values" | "keys" => {
-                    let vals = ctx.set_values(set_id);
-                    ctx.charge_array_bytes(&vals)?;
-                    Ok(Some(ctx.iterator_over(vals, "set_iterator")))
-                }
-                "entries" => {
-                    let entries: Vec<ScriptValue> = ctx
-                        .set_values(set_id)
-                        .into_iter()
-                        .map(|v| ScriptValue::Array(JsArray::from(vec![v.clone(), v])))
-                        .collect();
-                    ctx.charge_array_bytes(&entries)?;
-                    Ok(Some(ctx.iterator_over(entries, "set_iterator")))
-                }
+                "values" | "keys" => Ok(Some(ctx.collection_iterator_over(
+                    CollectionSlot::Set(set_id),
+                    CollectionProjection::Values,
+                    "set_iterator",
+                ))),
+                "entries" => Ok(Some(ctx.collection_iterator_over(
+                    CollectionSlot::Set(set_id),
+                    CollectionProjection::Entries,
+                    "set_iterator",
+                ))),
                 _ => Ok(None),
             }
         }
@@ -5624,21 +5622,26 @@ fn set_element_inner_html(
             .next()
             .unwrap_or_else(|| frag_doc.root());
 
-        // Iteratively clone parsed fragment children, stripping all <script> subtrees.
-        let mut stack: Vec<(NodeId, NodeId, bool)> = direct_child_nodes(frag_doc, container)
+        // Iteratively clone parsed fragment children. Live-DOM innerHTML strips <script>
+        // subtrees, whereas inert <template> content preserves <script> elements as already
+        // started (matching HTML5 fragment parsing so template loaders can inspect attributes
+        // and text without ever auto-executing them).
+        let target_in_template = ctx.template_content_roots.contains(&node_id);
+        let mut stack: Vec<(NodeId, NodeId, bool, bool)> = direct_child_nodes(frag_doc, container)
             .into_iter()
             .rev()
-            .map(|cid| (cid, node_id, true))
+            .map(|cid| (cid, node_id, true, target_in_template))
             .collect();
 
-        while let Some((src_id, dst_parent, is_top_level)) = stack.pop() {
+        while let Some((src_id, dst_parent, is_top_level, in_template)) = stack.pop() {
             let Some(src_node) = frag_doc.node(src_id) else {
                 continue;
             };
             let new_id = match &src_node.kind {
                 NodeKind::Element(el) => {
                     let tag = frag_doc.tag_name(src_id).unwrap_or("");
-                    if tag.eq_ignore_ascii_case("script") {
+                    let is_script = tag.eq_ignore_ascii_case("script");
+                    if is_script && !in_template {
                         continue;
                     }
                     let attrs: Vec<(&str, &str)> = el
@@ -5647,17 +5650,22 @@ fn set_element_inner_html(
                         .map(|attr| (frag_doc.resolve_atom(attr.name), attr.value.as_str()))
                         .collect();
                     let created = doc.create_element(tag, &attrs)?;
+                    if is_script {
+                        ctx.mark_scripts_started([created]);
+                    }
                     doc.append_child(dst_parent, created)?;
                     // A nested `<template>` keeps its children in its own content fragment,
                     // as the HTML parser does, not as child nodes.
-                    let children_parent = if tag.eq_ignore_ascii_case("template") {
+                    let is_nested_template = tag.eq_ignore_ascii_case("template");
+                    let children_parent = if is_nested_template {
                         template_content(ctx, doc, created)?
                     } else {
                         created
                     };
+                    let child_in_template = in_template || is_nested_template;
                     let children = direct_child_nodes(frag_doc, src_id);
                     for child_id in children.into_iter().rev() {
-                        stack.push((child_id, children_parent, false));
+                        stack.push((child_id, children_parent, false, child_in_template));
                     }
                     created
                 }

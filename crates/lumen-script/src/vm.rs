@@ -265,6 +265,16 @@ impl ScriptValue {
             Self::Function(_) => "function",
         }
     }
+
+    /// Type name for diagnostic messages, distinguishing `null` from `"object"`.
+    #[must_use]
+    pub fn diagnostic_type_name(&self) -> &'static str {
+        if matches!(self, Self::Null) {
+            "null"
+        } else {
+            self.type_of()
+        }
+    }
 }
 
 /// The cell that holds the time of a date object.
@@ -501,6 +511,8 @@ enum HostBuiltin {
     Promise,
     PromiseResolve(usize),
     PromiseReject(usize),
+    /// Executor passed to a `Symbol.species` constructor by `Promise.prototype.then`.
+    PromiseCapabilityCapture(usize),
     /// A settle callback of a `Promise.all`-style combinator: (state, index, mode).
     CombinatorSlot(usize, usize, CombinatorMode),
     SetTimeout,
@@ -827,6 +839,8 @@ pub struct ScriptContext {
     promises: Vec<PromiseEntry>,
     /// Bookkeeping of the pending `Promise.all`/`allSettled`/`any` calls.
     combinators: Vec<PromiseCombinator>,
+    /// Transient `(resolve, reject)` slots captured during `NewPromiseCapability(species)`.
+    promise_capability_captures: Vec<(ScriptValue, ScriptValue)>,
     microtasks: VecDeque<Microtask>,
     fetch_resources: HashMap<String, (u16, String)>,
     fetch_resolver: HostFetchHook,
@@ -866,8 +880,9 @@ pub struct ScriptContext {
     collection_props: HashMap<CollectionSlot, Vec<(String, ScriptValue)>>,
     /// Snapshot cursors backing `createTreeWalker` / `createNodeIterator`.
     walkers: Vec<tree_walker::WalkerState>,
-    /// Snapshot iterators backing `[Symbol.iterator]()` on `Set`, `Map`, `Array`, `String`.
-    iterators: Vec<(Vec<ScriptValue>, usize)>,
+    /// Iterators backing `[Symbol.iterator]()`, `keys()`, `values()` and `entries()` on
+    /// `Array`, `String`, ... (snapshots) and on `Set` and `Map` (live, by insertion serial).
+    iterators: Vec<BuiltinIterator>,
     abort_signals: Vec<AbortSignalState>,
     script_events: Vec<ScriptEventState>,
     cookies: HashMap<String, Vec<(String, String)>>,
@@ -1117,7 +1132,7 @@ mod calls;
 mod classes;
 mod coercion;
 mod collections;
-pub(crate) use collections::{Collection, CollectionSlot};
+pub(crate) use collections::{BuiltinIterator, Collection, CollectionProjection, CollectionSlot};
 mod diagnostics;
 mod dom_support;
 mod dom_text;
@@ -1206,10 +1221,10 @@ use self::errors::{
     CodeOrigin,
 };
 use self::globals::{
-    call_global_builtin, css_supports, current_epoch_ms, dispatches_at_document_root,
-    make_custom_elements_object, make_date_object, make_fn_prototype_object, make_navigator_object,
-    make_node_filter_object, make_performance_object, node_type_constants,
-    MAX_CUSTOM_ELEMENT_DEFINITIONS,
+    call_global_builtin, css_supports, current_epoch_ms, current_epoch_ms_int,
+    dispatches_at_document_root, make_custom_elements_object, make_date_object,
+    make_fn_prototype_object, make_navigator_object, make_node_filter_object,
+    make_performance_object, node_type_constants, MAX_CUSTOM_ELEMENT_DEFINITIONS,
 };
 use self::heap::{array_heap_bytes, estimate_value_bytes};
 use self::natives::{COLLECTION_METHODS, THIS_METHODS};

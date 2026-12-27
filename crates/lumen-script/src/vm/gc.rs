@@ -196,6 +196,18 @@ impl Marker {
         }
     }
 
+    fn map(&mut self, id: usize) {
+        if mark(&mut self.maps, id) {
+            self.work.push(Work::Map(id));
+        }
+    }
+
+    fn set(&mut self, id: usize) {
+        if mark(&mut self.sets, id) {
+            self.work.push(Work::Set(id));
+        }
+    }
+
     fn coroutine(&mut self, id: usize) {
         if mark(&mut self.coroutines, id) {
             self.work.push(Work::Coroutine(id));
@@ -469,6 +481,7 @@ impl ScriptContext {
             timers,
             promises,
             combinators,
+            promise_capability_captures,
             microtasks,
             fetch_resources,
             fetch_resolver: _,
@@ -654,6 +667,10 @@ impl ScriptContext {
             marker.function(timer.fn_id);
             marker.values(&timer.args);
             marker.add(timer.args.iter().map(estimate_value_bytes).sum());
+        }
+        for (resolve, reject) in promise_capability_captures {
+            marker.value(resolve);
+            marker.value(reject);
         }
         for combinator in combinators {
             marker.add(48);
@@ -860,9 +877,17 @@ impl ScriptContext {
                     }
                 }
                 Work::Iterator(id) => {
-                    if let Some((items, _)) = self.iterators.get(id) {
-                        marker.add(48 + array_heap_bytes(items));
-                        marker.values(items);
+                    if let Some(iterator) = self.iterators.get(id) {
+                        if let Some(items) = iterator.snapshot_items() {
+                            marker.add(48 + array_heap_bytes(items));
+                            marker.values(items);
+                        }
+                        // A live iterator keeps its Map or Set alive until it is exhausted.
+                        match iterator.live_collection() {
+                            Some(CollectionSlot::Map(map_id)) => marker.map(map_id),
+                            Some(CollectionSlot::Set(set_id)) => marker.set(set_id),
+                            None => {}
+                        }
                     }
                 }
                 Work::Coroutine(id) => {
@@ -1150,9 +1175,8 @@ impl ScriptContext {
                 }
             }
         }
-        for (id, (items, _)) in self.iterators.iter_mut().enumerate() {
-            if !marker.iterators[id] && items.capacity() > 0 {
-                *items = Vec::new();
+        for (id, iterator) in self.iterators.iter_mut().enumerate() {
+            if !marker.iterators[id] && iterator.release() {
                 stats.others_freed += 1;
             }
         }

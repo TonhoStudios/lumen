@@ -281,43 +281,49 @@ impl ScriptContext {
                             _ => None,
                         }
                     };
+                    let receiver = ScriptValue::Object(pairs.clone());
                     match method {
                         "then" => {
-                            let child_id = self.alloc_promise(PromiseStatus::Pending)?;
-                            self.attach_promise_reaction(
+                            let out = self.promise_reaction_with_species(
+                                doc,
+                                &receiver,
                                 pid,
-                                PromiseReaction {
-                                    on_fulfilled: fn_arg(0),
-                                    on_rejected: fn_arg(1),
-                                    child_promise_id: child_id,
-                                    ..PromiseReaction::default()
-                                },
+                                fn_arg(0),
+                                fn_arg(1),
+                                None,
+                                fuel,
+                                call_depth,
+                                event_state,
                             )?;
-                            return Ok((make_arena_promise_object(child_id), None));
+                            return Ok((out, None));
                         }
                         "catch" => {
-                            let child_id = self.alloc_promise(PromiseStatus::Pending)?;
-                            self.attach_promise_reaction(
+                            let out = self.promise_reaction_with_species(
+                                doc,
+                                &receiver,
                                 pid,
-                                PromiseReaction {
-                                    on_rejected: fn_arg(0),
-                                    child_promise_id: child_id,
-                                    ..PromiseReaction::default()
-                                },
+                                None,
+                                fn_arg(0),
+                                None,
+                                fuel,
+                                call_depth,
+                                event_state,
                             )?;
-                            return Ok((make_arena_promise_object(child_id), None));
+                            return Ok((out, None));
                         }
                         "finally" => {
-                            let child_id = self.alloc_promise(PromiseStatus::Pending)?;
-                            self.attach_promise_reaction(
+                            let out = self.promise_reaction_with_species(
+                                doc,
+                                &receiver,
                                 pid,
-                                PromiseReaction {
-                                    on_finally: fn_arg(0),
-                                    child_promise_id: child_id,
-                                    ..PromiseReaction::default()
-                                },
+                                None,
+                                None,
+                                fn_arg(0),
+                                fuel,
+                                call_depth,
+                                event_state,
                             )?;
-                            return Ok((make_arena_promise_object(child_id), None));
+                            return Ok((out, None));
                         }
                         _ => {}
                     }
@@ -885,6 +891,34 @@ impl ScriptContext {
                 .native_base(&ScriptValue::Object(pairs.clone()))
                 .filter(|base| !matches!(base, ScriptValue::Array(_)))
             {
+                if matches!(method, "then" | "catch" | "finally") {
+                    if let Some(pid) = arena_promise_id(&base) {
+                        let fn_arg = |idx: usize| -> Option<usize> {
+                            match args.get(idx) {
+                                Some(ScriptValue::Function(id)) => Some(*id),
+                                _ => None,
+                            }
+                        };
+                        let receiver = ScriptValue::Object(pairs);
+                        let (on_ful, on_rej, on_fin) = match method {
+                            "then" => (fn_arg(0), fn_arg(1), None),
+                            "catch" => (None, fn_arg(0), None),
+                            _ => (None, None, fn_arg(0)),
+                        };
+                        let out = self.promise_reaction_with_species(
+                            doc,
+                            &receiver,
+                            pid,
+                            on_ful,
+                            on_rej,
+                            on_fin,
+                            fuel,
+                            call_depth,
+                            event_state,
+                        )?;
+                        return Ok((out, None));
+                    }
+                }
                 return self.call_builtin_method(
                     doc,
                     base,
