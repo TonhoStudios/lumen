@@ -1,6 +1,6 @@
 # Lumen WebView
 
-**Prévia experimental 0.16.3** — O [componente Rust](../architecture/webview.md) e os [SDKs do runtime](../architecture/distribution.md) oferecem janelas incorporadas, páginas independentes e quadros fora da tela.
+**Prévia experimental 0.16.4** — O [componente Rust](../architecture/webview.md) e os [SDKs do runtime](../architecture/distribution.md) oferecem janelas incorporadas, páginas independentes e quadros fora da tela.
 
 ## Validação
 
