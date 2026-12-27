@@ -476,3 +476,37 @@ fn arrays_call_what_they_inherit_as_methods() {
           a.toString(), [].constructor === Array].join();");
     assert_eq!(value, text("true,3,true,false,1,2,3,true"));
 }
+
+#[test]
+fn set_and_map_for_each_visit_entries_added_while_iterating() {
+    // Apollo Client expands fragment spreads by adding selections to a Set inside its
+    // forEach; a snapshot would skip them (Twitch side navigation lost ShelfEdge.node).
+    let value = run("var selections = new Set(['spread']); var visited = []; \
+         selections.forEach(function (selection) { \
+           visited.push(selection); \
+           if (selection === 'spread') { selections.add('cursor'); selections.add('node'); } \
+         }); \
+         var m = new Map([['a', 1]]); var keys = []; \
+         m.forEach(function (v, k) { keys.push(k); if (k === 'a') m.set('b', 2); }); \
+         var merged = {}; selections.forEach(function (f) { merged[f] = true; }); \
+         [visited.join('+'), keys.join('+'), Object.keys(merged).join('+')].join();");
+    assert_eq!(value, text("spread+cursor+node,a+b,spread+cursor+node"));
+}
+
+#[test]
+fn set_and_map_for_each_follow_live_deletions_and_reinsertions() {
+    let value = run(
+        "var s = new Set(['a', 'b', 'c']); var seen = []; \
+         s.forEach(function (v) { seen.push(v); if (v === 'a') { s.delete('b'); s.delete('a'); } }); \
+         var r = new Set(['a', 'b']); var reseen = []; \
+         r.forEach(function (v) { reseen.push(v); \
+           if (v === 'a') { r.delete('b'); r.add('b'); } \
+           if (reseen.length > 5) throw new Error('loop'); }); \
+         var m = new Map([['a', 1], ['b', 2], ['c', 3]]); var mseen = []; \
+         m.forEach(function (v, k) { mseen.push(k); if (k === 'a') { m.delete('a'); m.delete('b'); m.set('d', 4); } }); \
+         var c = new Set(['a', 'b']); var cseen = []; \
+         c.forEach(function (v) { cseen.push(v); if (v === 'a') { c.clear(); c.add('z'); } }); \
+         [seen.join('+'), reseen.join('+'), mseen.join('+'), cseen.join('+')].join();",
+    );
+    assert_eq!(value, text("a+c,a+b,a+c+d,a+z"));
+}

@@ -1811,6 +1811,113 @@ mod image_tests {
             "IMAGE_UNSUPPORTED_FORMAT"
         );
     }
+
+    #[test]
+    fn large_svg_viewbox_draws_in_a_small_box_within_the_bitmap_limit() {
+        let _logs = ScopedThreadLogDir::new_temp("svg_large_viewbox");
+        let limits = ResourceLimits::default();
+        let image = decode_image_or_svg(
+            br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8000 8000"><rect width="8000" height="8000" fill="blue"/></svg>"#,
+            &limits,
+        )
+        .expect("large viewBox SVG decodes");
+        assert!(image.width <= limits.max_image_width && image.height <= limits.max_image_height);
+        let pixels = image.rgba_pixels().expect("svg pixels");
+        assert_eq!(
+            pixels.len(),
+            image.width as usize * image.height as usize * 4
+        );
+        assert!(pixels.len() <= limits.max_image_bytes);
+        assert!(pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px == &[0, 0, 255, 255]));
+
+        let options = RenderOptions {
+            width: 240,
+            height: 280,
+            ..RenderOptions::default()
+        };
+        let html = r#"<body style="margin:0;background:white">
+<img style="display:block;width:200px;height:200px" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8000 8000'%3E%3Crect width='8000' height='8000' fill='blue'/%3E%3C/svg%3E">
+<svg style="display:block" viewBox="0 0 8000 8000" width="120" height="60"><rect width="4000" height="8000" fill="red"/></svg>
+</body>"#;
+        let out = crate::render_html_to_png(html, &options).expect("page renders");
+        assert!(
+            out.warnings
+                .iter()
+                .all(|w| w.code != "IMAGE_WIDTH" && w.code != "IMAGE_HEIGHT"),
+            "{:?}",
+            out.warnings
+        );
+        let pixel = |x: usize, y: usize| {
+            let start = (y * 240 + x) * 4;
+            &out.framebuffer.pixels[start..start + 4]
+        };
+        assert_eq!(pixel(10, 10), &[0, 0, 255, 255]);
+        assert_eq!(pixel(190, 190), &[0, 0, 255, 255]);
+        assert_eq!(pixel(210, 10), &[255, 255, 255, 255]);
+        assert_eq!(pixel(40, 210), &[255, 0, 0, 255]);
+        assert_eq!(pixel(100, 210), &[255, 255, 255, 255]);
+
+        let drawn: Vec<(u32, u32, usize)> = out
+            .display_list
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                lumen_display::DisplayItem::DrawImage {
+                    width,
+                    height,
+                    rgba_pixels,
+                    ..
+                } => Some((*width, *height, rgba_pixels.len())),
+                _ => None,
+            })
+            .collect();
+        assert!(drawn.len() >= 2, "{drawn:?}");
+        for (w, h, len) in drawn {
+            assert!(w > 0 && h > 0);
+            assert!(w <= limits.max_image_width && h <= limits.max_image_height);
+            assert_eq!(len, w as usize * h as usize * 4);
+            assert!(len <= limits.max_image_bytes);
+        }
+    }
+
+    #[test]
+    fn degenerate_and_malformed_svg_images_fail_closed_within_limits() {
+        let _logs = ScopedThreadLogDir::new_temp("svg_degenerate");
+        let limits = ResourceLimits::strict_for_tests();
+        for bytes in [
+            &b"<svg"[..],
+            &b"<svg width=\"0\" height=\"0\"><rect width=\"10\" height=\"10\" fill=\"red\"/></svg>"[..],
+            &b"<svg viewBox=\"0 0 0 0\"><rect width=\"10\" height=\"10\" fill=\"red\"/></svg>"[..],
+            &b"<svg width=\"abc\" viewBox=\"x y z\"><path d=\"M\"/></svg>"[..],
+            &b"<svg width=\"100000000\" height=\"100000000\" viewBox=\"0 0 10 10\"><rect width=\"10\" height=\"10\" fill=\"red\"/></svg>"[..],
+        ] {
+            match decode_image_or_svg(bytes, &limits) {
+                Ok(image) => {
+                    assert!(image.width > 0 && image.height > 0, "{bytes:?}");
+                    assert!(
+                        image.width <= limits.max_image_width
+                            && image.height <= limits.max_image_height,
+                        "{bytes:?}: {}x{}",
+                        image.width,
+                        image.height
+                    );
+                    if let Some(pixels) = image.rgba_pixels() {
+                        assert_eq!(
+                            pixels.len(),
+                            image.width as usize * image.height as usize * 4
+                        );
+                    }
+                }
+                Err(error) => assert!(!error.code.is_empty(), "{bytes:?}"),
+            }
+        }
+        let missing = decode_image_or_svg(b"<!-- <svg> -->", &limits).unwrap_err();
+        assert_eq!(missing.code, "SVG_MISSING_ROOT");
+    }
 }
 
 /// The subresource downloads of one page, which share its limits, cookies and request numbers.

@@ -457,13 +457,14 @@ impl ScriptContext {
                 if let (Some(map_id), Some(ScriptValue::Function(fn_id))) =
                     (host_usize_field(&pairs, "__lumen_map_id"), args.first())
                 {
-                    let entries = self
-                        .maps
-                        .get(map_id)
-                        .map(|m| m.to_vec())
-                        .unwrap_or_default();
+                    // Live iteration, as the specification requires: entries added while
+                    // forEach runs are visited, and deleted ones that were not visited yet
+                    // are skipped.
                     let receiver_obj = ScriptValue::Object(pairs);
-                    for (k, v) in entries {
+                    let mut next_serial = 0;
+                    while let Some((serial, k, v)) = self.map_entry_from_serial(map_id, next_serial)
+                    {
+                        next_serial = serial.saturating_add(1);
                         self.step_fuel(fuel)?;
                         let _ = self.call_user_fn(
                             doc,
@@ -481,13 +482,13 @@ impl ScriptContext {
                 if let (Some(set_id), Some(ScriptValue::Function(fn_id))) =
                     (host_usize_field(&pairs, "__lumen_set_id"), args.first())
                 {
-                    let values = self
-                        .sets
-                        .get(set_id)
-                        .map(|s| s.to_vec())
-                        .unwrap_or_default();
+                    // Live iteration, as the specification requires: values added while
+                    // forEach runs are visited (Apollo Client adds fragment selections to a
+                    // Set inside its forEach), and deleted ones not visited yet are skipped.
                     let receiver_obj = ScriptValue::Object(pairs);
-                    for v in values {
+                    let mut next_serial = 0;
+                    while let Some((serial, v)) = self.set_value_from_serial(set_id, next_serial) {
+                        next_serial = serial.saturating_add(1);
                         self.step_fuel(fuel)?;
                         let _ = self.call_user_fn(
                             doc,

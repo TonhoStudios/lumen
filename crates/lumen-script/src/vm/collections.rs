@@ -176,6 +176,7 @@ impl ScriptContext {
                 *slot = val;
             } else {
                 entries.push_entry((key, val));
+                Self::record_serial(&mut self.map_serials, &mut self.map_next_serial, map_id);
             }
         }
         Ok(())
@@ -200,6 +201,11 @@ impl ScriptContext {
         };
         if let Some(idx) = entries.position_of(key) {
             entries.remove_at(idx);
+            if let Some(serials) = self.map_serials.get_mut(map_id) {
+                if idx < serials.len() {
+                    serials.remove(idx);
+                }
+            }
             true
         } else {
             false
@@ -255,6 +261,9 @@ impl ScriptContext {
         if let Some(entries) = self.maps.get_mut(map_id) {
             entries.clear();
         }
+        if let Some(serials) = self.map_serials.get_mut(map_id) {
+            serials.clear();
+        }
     }
 
     pub(crate) fn map_keys(&self, map_id: usize) -> Vec<ScriptValue> {
@@ -292,6 +301,7 @@ impl ScriptContext {
         if let Some(entries) = self.sets.get_mut(set_id) {
             if entries.position_of(&val).is_none() {
                 entries.push_entry(val);
+                Self::record_serial(&mut self.set_serials, &mut self.set_next_serial, set_id);
             }
         }
         Ok(())
@@ -309,6 +319,11 @@ impl ScriptContext {
         };
         if let Some(idx) = entries.position_of(val) {
             entries.remove_at(idx);
+            if let Some(serials) = self.set_serials.get_mut(set_id) {
+                if idx < serials.len() {
+                    serials.remove(idx);
+                }
+            }
             true
         } else {
             false
@@ -319,6 +334,9 @@ impl ScriptContext {
         if let Some(entries) = self.sets.get_mut(set_id) {
             entries.clear();
         }
+        if let Some(serials) = self.set_serials.get_mut(set_id) {
+            serials.clear();
+        }
     }
 
     pub(crate) fn set_values(&self, set_id: usize) -> Vec<ScriptValue> {
@@ -326,6 +344,45 @@ impl ScriptContext {
             .get(set_id)
             .map(|entries| entries.to_vec())
             .unwrap_or_default()
+    }
+
+    /// Notes that an entry was appended to collection id, giving it the next serial.
+    fn record_serial(serials: &mut [Vec<u64>], next: &mut [u64], id: usize) {
+        if let (Some(serials), Some(next)) = (serials.get_mut(id), next.get_mut(id)) {
+            serials.push(*next);
+            *next = next.saturating_add(1);
+        }
+    }
+
+    /// The position of the first entry of collection id whose insertion serial is at least
+    /// from, with that serial. Serials increase with insertion order, so this walks the
+    /// entries a live forEach has not visited yet, including ones added while it runs.
+    fn position_from_serial(serials: &[Vec<u64>], id: usize, from: u64) -> Option<(usize, u64)> {
+        let serials = serials.get(id)?;
+        let at = serials.partition_point(|serial| *serial < from);
+        serials.get(at).map(|serial| (at, *serial))
+    }
+
+    /// The map entry a live forEach visits next: (serial, key, value).
+    pub(super) fn map_entry_from_serial(
+        &self,
+        map_id: usize,
+        from: u64,
+    ) -> Option<(u64, ScriptValue, ScriptValue)> {
+        let (at, serial) = Self::position_from_serial(&self.map_serials, map_id, from)?;
+        let (key, value) = self.maps.get(map_id)?.get(at)?;
+        Some((serial, key.clone(), value.clone()))
+    }
+
+    /// The set value a live forEach visits next: (serial, value).
+    pub(super) fn set_value_from_serial(
+        &self,
+        set_id: usize,
+        from: u64,
+    ) -> Option<(u64, ScriptValue)> {
+        let (at, serial) = Self::position_from_serial(&self.set_serials, set_id, from)?;
+        let value = self.sets.get(set_id)?.get(at)?;
+        Some((serial, value.clone()))
     }
 
     /// A new `Map` (or `WeakMap`, for `kind`) of the `[key, value]` entries `items`.
@@ -337,6 +394,8 @@ impl ScriptContext {
         self.alloc_heap(48)?;
         let map_id = self.maps.len();
         self.maps.push(KeyedList::default());
+        self.map_serials.push(Vec::new());
+        self.map_next_serial.push(0);
         for item in items {
             let ScriptValue::Array(pair) = item else {
                 return Err(record(
@@ -369,6 +428,8 @@ impl ScriptContext {
         self.alloc_heap(48)?;
         let set_id = self.sets.len();
         self.sets.push(KeyedList::default());
+        self.set_serials.push(Vec::new());
+        self.set_next_serial.push(0);
         for item in items {
             if let Some(error) = kind.reject_key(&item) {
                 return Err(error);

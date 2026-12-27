@@ -853,6 +853,14 @@ pub struct ScriptContext {
     instances: Vec<InstanceState>,
     maps: Vec<KeyedList<(ScriptValue, ScriptValue)>>,
     sets: Vec<KeyedList<ScriptValue>>,
+    /// Insertion serial of each entry of the map or set with the same index, parallel to its
+    /// entries. Serials only grow and are never reused, so \`forEach\` can visit entries added
+    /// while it runs and resume correctly after deletions that shift later entries.
+    map_serials: Vec<Vec<u64>>,
+    set_serials: Vec<Vec<u64>>,
+    /// Next insertion serial for the map or set with the same index.
+    map_next_serial: Vec<u64>,
+    set_next_serial: Vec<u64>,
     /// Properties scripts stored on maps and sets (`map.owner = x`, `set.add = wrapper`), by
     /// collection. The objects that stand for a collection are copies, so they cannot hold them.
     collection_props: HashMap<CollectionSlot, Vec<(String, ScriptValue)>>,

@@ -493,6 +493,10 @@ impl ScriptContext {
             instances: _,
             maps: _,
             sets: _,
+            map_serials: _,
+            set_serials: _,
+            map_next_serial: _,
+            set_next_serial: _,
             collection_props: _,
             walkers,
             iterators: _,
@@ -1129,11 +1133,21 @@ impl ScriptContext {
                 *entries = KeyedList::default();
                 stats.others_freed += 1;
             }
+            if !marker.maps[id] {
+                if let Some(serials) = self.map_serials.get_mut(id) {
+                    *serials = Vec::new();
+                }
+            }
         }
         for (id, items) in self.sets.iter_mut().enumerate() {
             if !marker.sets[id] && items.capacity() > 0 {
                 *items = KeyedList::default();
                 stats.others_freed += 1;
+            }
+            if !marker.sets[id] {
+                if let Some(serials) = self.set_serials.get_mut(id) {
+                    *serials = Vec::new();
+                }
             }
         }
         for (id, (items, _)) in self.iterators.iter_mut().enumerate() {
