@@ -16,7 +16,9 @@ use lumen_css::{
 };
 use lumen_dom::Document;
 use lumen_error::LumenError;
+#[cfg(test)]
 use lumen_layout::LayoutTree;
+use lumen_layout::{MeasuredPage, PageInputs};
 use lumen_limits::ResourceLimits;
 
 /// Most layouts run to settle the container sizes of one frame. A page whose
@@ -24,7 +26,34 @@ use lumen_limits::ResourceLimits;
 /// keeps the styles of the last sizes found, as browsers stop at a fixed point.
 pub(crate) const MAX_CONTAINER_PASSES: usize = 3;
 
+/// Whether any element in `styles` establishes a query container.
+pub(crate) fn styles_have_containers(styles: &[ComputedStyle]) -> bool {
+    styles.iter().any(|style| style.container.is_container())
+}
+
+/// The query containers of a [`MeasuredPage`] and their content-box sizes.
+pub(crate) fn measured_containers_from_page(
+    page: &MeasuredPage,
+    styles: &[ComputedStyle],
+) -> ContainerSizes {
+    ContainerSizes::new(
+        page.container_boxes
+            .iter()
+            .filter_map(|&(node, rect)| {
+                let spec = styles.get(node.0 as usize)?.container;
+                spec.is_container().then(|| SizedContainer {
+                    node,
+                    spec,
+                    width: finite(rect.width),
+                    height: finite(rect.height),
+                })
+            })
+            .collect(),
+    )
+}
+
 /// The query containers of a laid-out document and their content-box sizes.
+#[cfg(test)]
 pub(crate) fn measured_containers(tree: &LayoutTree, styles: &[ComputedStyle]) -> ContainerSizes {
     ContainerSizes::new(
         tree.boxes
@@ -58,6 +87,7 @@ fn finite(value: f32) -> f32 {
 /// computed with `css_state`, whose containers this updates; `layout` lays the
 /// document out with a set of styles and the state they were computed with.
 /// `prepared`, made for `sheets`, spares indexing their rules again.
+#[cfg(test)]
 pub(crate) fn settle_styles(
     doc: &Document,
     sheets: &[Stylesheet],
@@ -67,7 +97,9 @@ pub(crate) fn settle_styles(
     limits: &ResourceLimits,
     mut layout: impl FnMut(&[ComputedStyle], &CssInteractionState) -> Result<LayoutTree, LumenError>,
 ) -> Result<Vec<ComputedStyle>, LumenError> {
-    if !sheets_have_container_queries(sheets) {
+    if !sheets_have_container_queries(sheets)
+        || (css_state.containers.is_empty() && !styles_have_containers(&styles))
+    {
         return Ok(styles);
     }
     for _ in 0..MAX_CONTAINER_PASSES {
@@ -103,47 +135,52 @@ pub(crate) fn settle_document_styles(
     doc: &Document,
     sheets: &[Stylesheet],
     css_state: &CssInteractionState,
-    styles: Vec<ComputedStyle>,
+    mut styles: Vec<ComputedStyle>,
     inputs: &LayoutInputs<'_>,
     limits: &ResourceLimits,
 ) -> Result<(Vec<ComputedStyle>, Option<CssInteractionState>), LumenError> {
-    if !sheets_have_container_queries(sheets) {
+    if !sheets_have_container_queries(sheets)
+        || (css_state.containers.is_empty() && !styles_have_containers(&styles))
+    {
         return Ok((styles, None));
     }
     let mut state = css_state.clone();
+    let mut changed = false;
     let prepared = inputs.prepared;
-    let styles = settle_styles(
-        doc,
-        sheets,
-        prepared,
-        &mut state,
-        styles,
-        limits,
-        |styles, state| {
-            let mut layout_state = inputs.layout_state.clone();
-            layout_state.pseudo_styles = match prepared {
-                Some(prepared) => lumen_css::compute_pseudo_styles_prepared(
-                    doc, sheets, prepared, styles, state, limits,
-                )?,
-                None => {
-                    lumen_css::compute_pseudo_styles_with_state(doc, sheets, styles, state, limits)?
-                }
-            };
-            let (tree, _display_list) = lumen_layout::layout_with_state_and_fonts(
+    for _ in 0..MAX_CONTAINER_PASSES {
+        let mut layout_state = inputs.layout_state.clone();
+        layout_state.pseudo_styles = match prepared {
+            Some(prepared) => lumen_css::compute_pseudo_styles_prepared(
+                doc, sheets, prepared, &styles, &state, limits,
+            )?,
+            None => {
+                lumen_css::compute_pseudo_styles_with_state(doc, sheets, &styles, &state, limits)?
+            }
+        };
+        let page = lumen_layout::measure_page(
+            &PageInputs {
                 doc,
-                styles,
-                inputs.fonts,
-                inputs.images,
-                inputs.viewport.0,
-                inputs.viewport.1,
-                inputs.scroll,
-                &layout_state,
+                styles: &styles,
+                fonts: inputs.fonts,
+                images: inputs.images,
                 limits,
-            )?;
-            Ok(tree)
-        },
-    )?;
-    Ok((styles, Some(state)))
+            },
+            inputs.viewport,
+            inputs.scroll,
+            &layout_state,
+        );
+        let sizes = measured_containers_from_page(&page, &styles);
+        if sizes.same_as(&state.containers) {
+            break;
+        }
+        state.containers = sizes;
+        changed = true;
+        styles = match prepared {
+            Some(prepared) => compute_styles_prepared(doc, sheets, prepared, &state, limits)?,
+            None => compute_styles_with_state(doc, sheets, &state, limits)?,
+        };
+    }
+    Ok((styles, changed.then_some(state)))
 }
 
 #[cfg(test)]

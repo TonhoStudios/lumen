@@ -1158,9 +1158,17 @@ fn pseudo_styles_of(
         let parent_style = element_styles
             .get(node_id.0 as usize)
             .unwrap_or(&default_style);
-        let candidates: Vec<Vec<u32>> = indexes
+        let trees = NodeTrees::of(doc, node_id);
+        let candidates: Vec<Vec<u32>> = stylesheets
             .iter()
-            .map(|index| index.selector_candidates(doc, node_id))
+            .zip(indexes)
+            .map(|(sheet, index)| {
+                if sheet_reach(sheet, trees).is_some() {
+                    index.selector_candidates(doc, node_id)
+                } else {
+                    Vec::new()
+                }
+            })
             .collect();
         if candidates.iter().all(Vec::is_empty) {
             continue;
@@ -1168,7 +1176,7 @@ fn pseudo_styles_of(
         let element = PseudoOrigin {
             doc,
             node_id,
-            trees: NodeTrees::of(doc, node_id),
+            trees,
             indexes,
             candidates: &candidates,
             ancestors: ancestors.of(doc, node_id),
@@ -1297,6 +1305,7 @@ impl PseudoCascadeRun {
         } = *element;
         let mut decl_seq = 0_u64;
         let mut matched_decls: Vec<(Priority, &Declaration)> = Vec::new();
+        let mut has_content = false;
         for (index, sheet) in stylesheets.iter().enumerate() {
             let Some(target) = sheet_reach(sheet, trees) else {
                 continue;
@@ -1355,6 +1364,9 @@ impl PseudoCascadeRun {
                     } else {
                         CascadeOrigin::AuthorNormal
                     };
+                    if !has_content && decl.property.eq_ignore_ascii_case("content") {
+                        has_content = true;
+                    }
                     decl_seq += 1;
                     matched_decls.push((
                         Priority {
@@ -1369,6 +1381,13 @@ impl PseudoCascadeRun {
             }
         }
         if matched_decls.is_empty() && !unmatched {
+            return None;
+        }
+        // `::before` and `::after` only generate a box when a matched rule sets `content`.
+        // Skipping custom-property resolution and full style cascade when no matched rule
+        // declares `content` avoids expensive work for universal rules like `*, ::before, ::after`.
+        if !unmatched && matches!(pe, PseudoElement::Before | PseudoElement::After) && !has_content
+        {
             return None;
         }
         if pe == PseudoElement::Placeholder {

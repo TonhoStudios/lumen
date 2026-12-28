@@ -2,6 +2,9 @@
 
 ## Improvements
 
+- Eliminate redundant pseudo-element style cascades and layout passes during `@container` settling and script-triggered layouts: skip container-query settling when no element establishes a query container, measure container boxes directly via `measure_page` without building a throwaway display list, preserve the incremental `pseudo_styles` cache when container sizes do not change, and reuse `ScriptLayout`'s prepared stylesheets, styles, and pseudo-element cache for the final document frame.
+- Short-circuit `::before`/`::after` style resolution in `lumen-css` when no matched rule declares `content` (and skip unreachable shadow-scoped sheets when gathering pseudo-element candidates), avoiding full custom-property and cascade resolution on universal rules such as `*, ::before, ::after`.
+- Allow incremental document-tree restyles in `restyle_prepared_detailed` on pages that also host shadow DOM stylesheets whenever no dirty or newly connected node touches a shadow tree.
 - Run live `fetch()` and async `XMLHttpRequest` requests concurrently on the bounded background worker pool (raised to 12 workers with condition-variable completion wakeups, plus 8 workers for parallel dynamically inserted scripts/stylesheets) during initial page load instead of blocking the document thread serially.
 - Fuse initial subresource loading into two parallel network waves (CSS + scripts together, then fonts + images together) and raise bounded subresource concurrency to 16 workers with a 64-connection / 8-per-host HTTP keep-alive pool.
 - Precompute stylesheet selector reach metadata in `PreparedSheets`, track `appendChild` separately in `DetailedDomChanges`, narrow sibling invalidation to following siblings, and cache incremental `pseudo_styles` plus a revision fast path in `ScriptLayout`, eliminating full-document restyles on `document.head`/`document.body` appends during script execution and interactive frames.

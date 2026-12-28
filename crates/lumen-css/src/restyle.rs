@@ -166,9 +166,12 @@ pub fn restyle_prepared_detailed(
     } else {
         StateReach::OWN
     };
-    // Shadow trees change which sheets reach an element, new container sizes and viewports can
-    // change any rule, and some selectors test elements far from the one that changed.
-    if stylesheets.iter().any(|sheet| sheet.scope.is_some())
+    // New container sizes and viewports can change any rule, some selectors test elements far
+    // from the one that changed, and state changes across shadow-scoped sheets fall back to a
+    // full cascade. Document-tree DOM mutations on pages that also host shadow trees still
+    // restyle incrementally as long as no dirty or new node touches a shadow tree.
+    let has_scoped_sheets = stylesheets.iter().any(|sheet| sheet.scope.is_some());
+    if (has_scoped_sheets && state_changed)
         || prev_state.containers != new_state.containers
         || prev_state.viewport != new_state.viewport
         || reach.anywhere
@@ -406,6 +409,19 @@ pub fn restyle_prepared_detailed(
     }
 
     let order = build_top_down_order(doc, node_count);
+    if has_scoped_sheets {
+        let touches_shadow = |id: NodeId| {
+            DomView::style_scope(doc, id).is_some()
+                || DomView::hosted_scope(doc, id).is_some()
+                || DomView::slotting_scope(doc, id).is_some()
+        };
+        for &id in &order {
+            let idx = id.0 as usize;
+            if idx < node_count && (dirty[idx] || idx >= prev_len) && touches_shadow(id) {
+                return full();
+            }
+        }
+    }
     let mut connected = vec![false; node_count];
     let mut changed = vec![false; node_count];
     let mut computed = Vec::new();
@@ -1640,5 +1656,90 @@ mod tests {
         assert!(!nodes2.contains(&body));
         assert!(!nodes2.contains(&first));
         assert!(!nodes2.contains(&third));
+    }
+
+    #[test]
+    fn incremental_restyle_with_shadow_sheet_for_document_mutation() {
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = Document::new(limits);
+        let root = doc.root();
+        let html = doc.create_element("html", &[]).unwrap();
+        let body = doc.create_element("body", &[]).unwrap();
+        let host = doc.create_element("div", &[]).unwrap();
+        let p = doc.create_element("p", &[]).unwrap();
+        doc.append_child(root, html).unwrap();
+        doc.append_child(html, body).unwrap();
+        doc.append_child(body, host).unwrap();
+        doc.append_child(body, p).unwrap();
+
+        let shadow = doc.attach_shadow(host).unwrap();
+        let inner = doc.create_element("span", &[]).unwrap();
+        doc.append_child(shadow, inner).unwrap();
+
+        let doc_sheet =
+            crate::parse_stylesheet("p { color: red; } p.hi { color: blue; }", &limits).unwrap();
+        let mut shadow_sheet = crate::parse_stylesheet("span { color: green; }", &limits).unwrap();
+        shadow_sheet.scope = Some(shadow.0 as usize);
+        let sheets = vec![doc_sheet, shadow_sheet];
+        let prepared = Arc::new(PreparedSheets::new(&sheets));
+        let state = InteractionState::default();
+        let initial = compute_styles_prepared(&doc, &sheets, &prepared, &state, &limits).unwrap();
+        let _ = doc.take_style_change_details();
+
+        // Mutating an element in the main document tree stays incremental despite the shadow sheet.
+        doc.set_attribute(p, "class", "hi").unwrap();
+        let changes = doc.take_style_change_details();
+        let res = restyle_prepared_detailed(
+            &doc, &sheets, &prepared, initial, &state, &state, &changes, &limits,
+        )
+        .unwrap();
+        assert!(
+            matches!(res.scope, RestyleScope::Nodes(ref n) if n.contains(&p) && !n.contains(&inner))
+        );
+        let full = compute_styles_prepared(&doc, &sheets, &prepared, &state, &limits).unwrap();
+        assert_eq!(res.styles, full);
+
+        // Mutating inside the shadow tree falls back cleanly and matches a full cascade.
+        doc.set_attribute(inner, "data-x", "1").unwrap();
+        let changes2 = doc.take_style_change_details();
+        let res2 = restyle_prepared_detailed(
+            &doc, &sheets, &prepared, res.styles, &state, &state, &changes2, &limits,
+        )
+        .unwrap();
+        let full2 = compute_styles_prepared(&doc, &sheets, &prepared, &state, &limits).unwrap();
+        assert_eq!(res2.styles, full2);
+    }
+
+    #[test]
+    fn pseudo_styles_skip_universal_rules_without_content() {
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = Document::new(limits);
+        let root = doc.root();
+        let html = doc.create_element("html", &[]).unwrap();
+        let body = doc.create_element("body", &[]).unwrap();
+        let plain = doc.create_element("div", &[]).unwrap();
+        let badge = doc.create_element("div", &[("class", "badge")]).unwrap();
+        doc.append_child(root, html).unwrap();
+        doc.append_child(html, body).unwrap();
+        doc.append_child(body, plain).unwrap();
+        doc.append_child(body, badge).unwrap();
+
+        let sheet = crate::parse_stylesheet(
+            "*, ::before, ::after { box-sizing: border-box; --tw-x: 1; } .badge::before { content: \"ok\"; }",
+            &limits,
+        )
+        .unwrap();
+        let sheets = vec![sheet];
+        let prepared = Arc::new(PreparedSheets::new(&sheets));
+        let state = InteractionState::default();
+        let styles = compute_styles_prepared(&doc, &sheets, &prepared, &state, &limits).unwrap();
+        let pseudos = crate::compute_pseudo_styles_prepared(
+            &doc, &sheets, &prepared, &styles, &state, &limits,
+        )
+        .unwrap();
+        assert!(!pseudos.contains_key(&(plain, crate::PseudoElement::Before)));
+        assert!(!pseudos.contains_key(&(plain, crate::PseudoElement::After)));
+        assert!(pseudos.contains_key(&(badge, crate::PseudoElement::Before)));
+        assert!(!pseudos.contains_key(&(badge, crate::PseudoElement::After)));
     }
 }

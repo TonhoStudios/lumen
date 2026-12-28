@@ -24,7 +24,9 @@ use lumen_font::FontRegistry;
 use lumen_layout::{LayoutImage, LayoutInteractionState, PageInputs, ViewportScroll};
 use lumen_limits::ResourceLimits;
 
-use crate::container_queries::{settle_document_styles, LayoutInputs};
+use crate::container_queries::{
+    measured_containers_from_page, styles_have_containers, MAX_CONTAINER_PASSES,
+};
 
 /// The most time a burst of layouts may take.
 const MAX_CREDIT: f64 = 2.0;
@@ -83,6 +85,18 @@ pub(crate) struct ScriptLayoutInputs {
     pub limits: ResourceLimits,
 }
 
+/// Style and sheet state kept by [`ScriptLayout`] that the final document frame can reuse.
+pub(crate) struct CachedScriptStyles {
+    pub sheets: Vec<Stylesheet>,
+    pub sheets_of: (Vec<u64>, (u32, u32)),
+    pub prepared: Arc<PreparedSheets>,
+    pub styles: Vec<ComputedStyle>,
+    pub css_state: CssInteractionState,
+    pub pseudo_styles: Option<HashMap<(NodeId, PseudoElement), ComputedStyle>>,
+    pub last_revision: Option<u64>,
+    pub font_registry: Option<FontRegistry>,
+}
+
 /// Lays the page out when a script measures it.
 #[derive(Debug)]
 pub(crate) struct ScriptLayout {
@@ -119,6 +133,31 @@ impl ScriptLayout {
     /// Replaces what the page is laid out with, keeping what was computed for it.
     pub fn update(&mut self, inputs: ScriptLayoutInputs) {
         self.inputs = inputs;
+    }
+
+    /// Takes the cached sheets, prepared indexes, and computed styles for reuse by the final
+    /// frame after scripts finish.
+    pub fn take_cached_styles(&mut self) -> Option<CachedScriptStyles> {
+        let sheets_of = self.sheets_of.take()?;
+        let prepared = self.prepared.take()?;
+        let (styles, css_state) = self.styled.take()?;
+        let sheets = std::mem::take(&mut self.sheets);
+        let pseudo_styles = self.pseudo_styles.take();
+        let last_revision = self.last_revision.take();
+        let font_registry = match &self.inputs.fonts {
+            PageFonts::Registry(reg) => Some(reg.clone()),
+            PageFonts::Files(_) => None,
+        };
+        Some(CachedScriptStyles {
+            sheets,
+            sheets_of,
+            prepared,
+            styles,
+            css_state,
+            pseudo_styles,
+            last_revision,
+            font_registry,
+        })
     }
 
     fn update_sheets(&mut self, doc: &Document, external: &HashMap<String, String>) {
@@ -208,30 +247,11 @@ impl ScriptLayout {
                 &fallback
             }
         };
-        let (styles, settled) = if matches!(restyle.scope, RestyleScope::None) {
-            (restyle.styles, None)
-        } else {
-            settle_document_styles(
-                doc,
-                &self.sheets,
-                state,
-                restyle.styles,
-                &LayoutInputs {
-                    fonts,
-                    images: &inputs.images,
-                    layout_state: &inputs.layout_state,
-                    viewport: inputs.viewport,
-                    scroll: inputs.scroll,
-                    prepared: Some(&prepared),
-                },
-                limits,
-            )?
-        };
-        let settled_changed = settled.is_some();
-        let state = settled.unwrap_or_else(|| state.clone());
-        let mut pseudo_styles = match (settled_changed, restyle.scope, self.pseudo_styles.take()) {
-            (false, RestyleScope::None, Some(cached)) => cached,
-            (false, RestyleScope::Nodes(nodes), Some(mut cached)) => {
+        let mut styles = restyle.styles;
+        let mut state = state.clone();
+        let mut pseudo_styles = match (restyle.scope, self.pseudo_styles.take()) {
+            (RestyleScope::None, Some(cached)) => cached,
+            (RestyleScope::Nodes(nodes), Some(mut cached)) => {
                 for &node in &nodes {
                     cached.remove(&(node, PseudoElement::Before));
                     cached.remove(&(node, PseudoElement::After));
@@ -258,7 +278,7 @@ impl ScriptLayout {
         };
         let mut layout_state = inputs.layout_state.clone();
         std::mem::swap(&mut layout_state.pseudo_styles, &mut pseudo_styles);
-        let page = lumen_layout::measure_page(
+        let mut page = lumen_layout::measure_page(
             &PageInputs {
                 doc,
                 styles: &styles,
@@ -271,6 +291,46 @@ impl ScriptLayout {
             &layout_state,
         );
         std::mem::swap(&mut layout_state.pseudo_styles, &mut pseudo_styles);
+        if lumen_css::sheets_have_container_queries(&self.sheets)
+            && (!state.containers.is_empty() || styles_have_containers(&styles))
+        {
+            for _ in 0..MAX_CONTAINER_PASSES {
+                let sizes = measured_containers_from_page(&page, &styles);
+                if sizes.same_as(&state.containers) {
+                    break;
+                }
+                state.containers = sizes;
+                styles = lumen_css::compute_styles_prepared(
+                    doc,
+                    &self.sheets,
+                    &prepared,
+                    &state,
+                    limits,
+                )?;
+                pseudo_styles = lumen_css::compute_pseudo_styles_prepared(
+                    doc,
+                    &self.sheets,
+                    &prepared,
+                    &styles,
+                    &state,
+                    limits,
+                )?;
+                std::mem::swap(&mut layout_state.pseudo_styles, &mut pseudo_styles);
+                page = lumen_layout::measure_page(
+                    &PageInputs {
+                        doc,
+                        styles: &styles,
+                        fonts,
+                        images: &inputs.images,
+                        limits,
+                    },
+                    inputs.viewport,
+                    inputs.scroll,
+                    &layout_state,
+                );
+                std::mem::swap(&mut layout_state.pseudo_styles, &mut pseudo_styles);
+            }
+        }
         self.pseudo_styles = Some(pseudo_styles);
         let rev = doc.revision();
         crate::record_layout_rects(doc, &page, rev);
@@ -369,5 +429,44 @@ mod tests {
         let pseudos = layout.pseudo_styles.as_ref().unwrap();
         assert!(pseudos.contains_key(&(p1, PseudoElement::Before)));
         assert!(pseudos.contains_key(&(p2, PseudoElement::Before)));
+    }
+
+    #[test]
+    fn container_query_rules_preserve_pseudo_cache_and_export_cached_styles() {
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = Document::new(limits);
+        let root = doc.root();
+        let html = doc.create_element("html", &[]).unwrap();
+        let style = doc.create_element("style", &[]).unwrap();
+        let css = doc
+            .create_text("@container (min-width: 100px) { p { color: blue; } } p::before { content: \"x\"; }")
+            .unwrap();
+        let body = doc.create_element("body", &[]).unwrap();
+        let p1 = doc.create_element("p", &[]).unwrap();
+        doc.append_child(root, html).unwrap();
+        doc.append_child(html, style).unwrap();
+        doc.append_child(style, css).unwrap();
+        doc.append_child(html, body).unwrap();
+        doc.append_child(body, p1).unwrap();
+
+        let mut layout = ScriptLayout::new(ScriptLayoutInputs {
+            fonts: PageFonts::Files(HashMap::new()),
+            images: HashMap::new(),
+            css_state: CssInteractionState::default(),
+            layout_state: LayoutInteractionState::default(),
+            viewport: (800, 600),
+            scroll: ViewportScroll::default(),
+            limits,
+        });
+        let external = HashMap::new();
+        layout.lay_out(&mut doc, &external).unwrap();
+        let p2 = doc.create_element("p", &[]).unwrap();
+        doc.append_child(body, p2).unwrap();
+        layout.lay_out(&mut doc, &external).unwrap();
+        let cached = layout.take_cached_styles().expect("cached styles");
+        let pseudos = cached.pseudo_styles.expect("cached pseudo styles");
+        assert!(pseudos.contains_key(&(p1, PseudoElement::Before)));
+        assert!(pseudos.contains_key(&(p2, PseudoElement::Before)));
+        assert_eq!(cached.last_revision, Some(doc.revision()));
     }
 }

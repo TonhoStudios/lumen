@@ -384,6 +384,7 @@ fn measuring_gives_the_boxes_and_where_they_show() {
     let MeasuredPage {
         border_boxes,
         transformed_bounds,
+        ..
     } = measure_page(&page.inputs(), VIEWPORT, down(0.0), &page.state);
     let a = page.node("a");
     let of = |rects: &[(NodeId, Rect)]| rects.iter().find(|(node, _)| *node == a).unwrap().1;

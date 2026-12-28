@@ -71,6 +71,8 @@ pub struct MeasuredPage {
     pub border_boxes: Vec<(NodeId, Rect)>,
     /// See [`LayoutTree::transformed_bounds`].
     pub transformed_bounds: Vec<(NodeId, Rect)>,
+    /// Content boxes of query-container elements (`container-type: inline-size | size`).
+    pub container_boxes: Vec<(NodeId, Rect)>,
 }
 
 /// Lays a page out without drawing it, and gives the border box of each element: what
@@ -104,9 +106,23 @@ pub fn measure_page(
         .iter()
         .filter_map(|item| Some((item.node_id?, item.geometry.border_rect)))
         .collect();
+    let container_boxes = tree
+        .boxes
+        .iter()
+        .filter_map(|item| {
+            let node = item.node_id?;
+            inputs
+                .styles
+                .get(node.0 as usize)?
+                .container
+                .is_container()
+                .then_some((node, item.geometry.content_rect))
+        })
+        .collect();
     MeasuredPage {
         border_boxes,
         transformed_bounds: bounding_rects(&tree.boxes, tree.root, &tree.transforms),
+        container_boxes,
     }
 }
 

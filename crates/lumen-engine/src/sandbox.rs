@@ -592,7 +592,7 @@ fn render_worker_display_list(
         None,
         Default::default(),
         "",
-        script_layout,
+        script_layout.map(|l| std::sync::Arc::new(std::sync::Mutex::new(l))),
         false,
         limits,
     );

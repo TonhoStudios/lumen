@@ -321,6 +321,7 @@ pub(crate) fn populate_document_layout_rects(
     let page = MeasuredPage {
         border_boxes,
         transformed_bounds: layout_tree.transformed_bounds(),
+        container_boxes: Vec::new(),
     };
     record_layout_rects(doc, &page, revision);
 }
@@ -634,13 +635,13 @@ pub(crate) fn execute_document_scripts_with_context_and_net(
     http_cache: Option<Arc<Mutex<HttpCache>>>,
     referrer_policy: lumen_net::referrer::ReferrerPolicy,
     document_referrer: &str,
-    script_layout: Option<script_layout::ScriptLayout>,
+    script_layout: Option<Arc<Mutex<script_layout::ScriptLayout>>>,
     interactive_fetch: bool,
     limits: &ResourceLimits,
 ) -> (ScriptContext, Vec<LumenError>) {
     let mut ctx = ScriptContext::new(*limits);
     if let Some(layout) = script_layout {
-        ctx.set_page_layout(Arc::new(Mutex::new(layout)));
+        ctx.set_page_layout(layout);
     }
     if may_have_scripts {
         ctx.set_external_stylesheets(external_stylesheets);
@@ -1111,15 +1112,17 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
                 .windows(7)
                 .any(|w| w.eq_ignore_ascii_case(b"<script"));
             let script_layout = may_have_scripts.then(|| {
-                script_layout::ScriptLayout::new(script_layout::ScriptLayoutInputs {
-                    fonts: script_layout::PageFonts::Files(web_fonts.clone()),
-                    images: images.get().clone(),
-                    css_state: css_state.clone(),
-                    layout_state: layout_state.clone(),
-                    viewport: (vp_width, vp_height),
-                    scroll,
-                    limits: options.limits,
-                })
+                Arc::new(Mutex::new(script_layout::ScriptLayout::new(
+                    script_layout::ScriptLayoutInputs {
+                        fonts: script_layout::PageFonts::Files(web_fonts.clone()),
+                        images: images.get().clone(),
+                        css_state: css_state.clone(),
+                        layout_state: layout_state.clone(),
+                        viewport: (vp_width, vp_height),
+                        scroll,
+                        limits: options.limits,
+                    },
+                )))
             });
 
             let effective_href = location_href.unwrap_or("local://document/");
@@ -1139,7 +1142,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
                 http_cache,
                 referrer_policy,
                 images.referrer(),
-                script_layout,
+                script_layout.clone(),
                 interactive_fetch,
                 &options.limits,
             );
@@ -1155,39 +1158,120 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
             script_ctx.clear_dom_mutated();
 
             let styles_t0 = Instant::now();
-            let (styles, stylesheets) = compute_document_styles(
-                &html_out.document,
-                external_stylesheets,
-                css_state,
-                vp_width,
-                vp_height,
-                &options.limits,
-                &mut warnings,
-            )?;
+            let cached_script_styles = script_layout
+                .and_then(|handle| handle.lock().ok().and_then(|mut l| l.take_cached_styles()));
+            let media = MediaContext::new(vp_width, vp_height);
+            let current_sheet_keys = cached_script_styles
+                .as_ref()
+                .map(|_| stylesheet_source_keys(&html_out.document, external_stylesheets, &media));
+            let reuse = match (cached_script_styles, current_sheet_keys) {
+                (Some(cached), Some(keys))
+                    if cached.sheets_of.0 == keys
+                        && cached.sheets_of.1 == (vp_width, vp_height) =>
+                {
+                    Some(cached)
+                }
+                _ => None,
+            };
+            let (
+                styles,
+                stylesheets,
+                prepared,
+                reused_state,
+                cached_pseudo,
+                cached_fonts,
+                restyle_scope,
+            ) = if let Some(cached) = reuse {
+                let changes = html_out.document.take_layout_change_details();
+                let mut target_state = css_state.clone();
+                if target_state.containers.is_empty() && !cached.css_state.containers.is_empty() {
+                    target_state.containers = cached.css_state.containers.clone();
+                }
+                let restyle = if matches!(changes, lumen_dom::DetailedDomChanges::None)
+                    && cached.last_revision == Some(html_out.document.revision())
+                    && cached.css_state == target_state
+                {
+                    lumen_css::Restyle {
+                        styles: cached.styles,
+                        scope: lumen_css::RestyleScope::None,
+                    }
+                } else {
+                    lumen_css::restyle_prepared_detailed(
+                        &html_out.document,
+                        &cached.sheets,
+                        &cached.prepared,
+                        cached.styles,
+                        &cached.css_state,
+                        &target_state,
+                        &changes,
+                        &options.limits,
+                    )?
+                };
+                (
+                    restyle.styles,
+                    cached.sheets,
+                    cached.prepared,
+                    Some(target_state),
+                    cached.pseudo_styles,
+                    cached.font_registry,
+                    restyle.scope,
+                )
+            } else {
+                let (styles, stylesheets) = compute_document_styles(
+                    &html_out.document,
+                    external_stylesheets,
+                    css_state,
+                    vp_width,
+                    vp_height,
+                    &options.limits,
+                    &mut warnings,
+                )?;
+                let prepared = Arc::new(lumen_css::PreparedSheets::new(&stylesheets));
+                (
+                    styles,
+                    stylesheets,
+                    prepared,
+                    None,
+                    None,
+                    None,
+                    lumen_css::RestyleScope::All,
+                )
+            };
             trace!(
                 "compute_document_styles: {:.1} ms ({} stylesheets)",
                 styles_t0.elapsed().as_secs_f64() * 1000.0,
                 stylesheets.len()
             );
 
-            let font_registry =
-                build_font_registry(&stylesheets, web_fonts, &options.limits, &mut warnings);
-            let (styles, settled_state) = container_queries::settle_document_styles(
-                &html_out.document,
-                &stylesheets,
-                css_state,
-                styles,
-                &container_queries::LayoutInputs {
-                    fonts: &font_registry,
-                    images: images.get(),
-                    layout_state,
-                    viewport: (vp_width, vp_height),
-                    scroll,
-                    prepared: None,
-                },
-                &options.limits,
-            )?;
-            let css_state = settled_state.as_ref().unwrap_or(css_state);
+            let font_registry = match cached_fonts {
+                Some(reg) => reg,
+                None => {
+                    build_font_registry(&stylesheets, web_fonts, &options.limits, &mut warnings)
+                }
+            };
+            let base_css_state = reused_state.as_ref().unwrap_or(css_state);
+            let (styles, settled_state) = if matches!(restyle_scope, lumen_css::RestyleScope::None)
+            {
+                (styles, None)
+            } else {
+                container_queries::settle_document_styles(
+                    &html_out.document,
+                    &stylesheets,
+                    base_css_state,
+                    styles,
+                    &container_queries::LayoutInputs {
+                        fonts: &font_registry,
+                        images: images.get(),
+                        layout_state,
+                        viewport: (vp_width, vp_height),
+                        scroll,
+                        prepared: Some(&prepared),
+                    },
+                    &options.limits,
+                )?
+            };
+            let settled_changed = settled_state.is_some();
+            let css_state = settled_state.as_ref().unwrap_or(base_css_state);
 
             let initial_animated_styles = if stylesheets.iter().all(|s| s.keyframes.is_empty())
                 || !styles.iter().any(|s| !s.animations.is_empty())
@@ -1206,13 +1290,37 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
                 Some(animated)
             };
             let layout_styles = initial_animated_styles.as_deref().unwrap_or(&styles);
-            let pseudo_styles = compute_pseudo_styles_with_state(
-                &html_out.document,
-                &stylesheets,
-                layout_styles,
-                css_state,
-                &options.limits,
-            )?;
+            let pseudo_styles = match (
+                settled_changed || initial_animated_styles.is_some(),
+                restyle_scope,
+                cached_pseudo,
+            ) {
+                (false, lumen_css::RestyleScope::None, Some(cached)) => cached,
+                (false, lumen_css::RestyleScope::Nodes(nodes), Some(mut cached)) => {
+                    for &node in &nodes {
+                        cached.remove(&(node, lumen_css::PseudoElement::Before));
+                        cached.remove(&(node, lumen_css::PseudoElement::After));
+                    }
+                    cached.extend(lumen_css::compute_pseudo_styles_for_nodes_prepared(
+                        &html_out.document,
+                        &stylesheets,
+                        &prepared,
+                        layout_styles,
+                        css_state,
+                        &options.limits,
+                        &nodes,
+                    )?);
+                    cached
+                }
+                _ => lumen_css::compute_pseudo_styles_prepared(
+                    &html_out.document,
+                    &stylesheets,
+                    &prepared,
+                    layout_styles,
+                    css_state,
+                    &options.limits,
+                )?,
+            };
             let mut eff_layout_state = layout_state.clone();
             eff_layout_state.pseudo_styles = pseudo_styles;
 
