@@ -597,7 +597,7 @@ impl ScriptContext {
         if call_depth == 0 && self.active_origins.is_empty() && !self.reporting_exception {
             self.drain_microtasks_and_observers(doc, fuel, &mut micro_budget, event_state)?;
         } else {
-            self.run_queued_microtasks(doc, fuel, &mut micro_budget, event_state)?;
+            self.run_queued_microtasks_without_scripts(doc, fuel, &mut micro_budget, event_state)?;
         }
 
         let default_prevented = self

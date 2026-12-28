@@ -241,13 +241,28 @@
       members.name = element.getAttribute("name") || "";
       members.location = { href: "about:blank", protocol: "about:", host: "", hostname: "", pathname: "blank", search: "", hash: "", origin: "null", reload: nothing, replace: nothing, assign: nothing, toString: function () { return "about:blank"; } };
     }
+    var crossOriginSafe = {
+      window: true, self: true, globalThis: true, frames: true,
+      parent: true, top: true, opener: true, length: true, closed: true,
+      location: true, postMessage: true, focus: true, blur: true, close: true,
+      then: true, toString: true, valueOf: true
+    };
     view = new Proxy(members, {
       get: function (own, name) {
         if (name === "window" || name === "self" || name === "globalThis" || name === "frames") return view;
+        if (!blank) {
+          if (typeof name === "symbol" || crossOriginSafe[name]) {
+            return name in own ? own[name] : undefined;
+          }
+          throw new DOMException("Blocked a frame from accessing a cross-origin frame.", "SecurityError");
+        }
         if (name in own) return own[name];
-        return blank && typeof global[name] === "function" || name === "Math" || name === "JSON" ? global[name] : undefined;
+        return typeof global[name] === "function" || name === "Math" || name === "JSON" ? global[name] : undefined;
       },
-      has: function (own, name) { return name in own || (blank && typeof global[name] === "function"); }
+      has: function (own, name) {
+        if (!blank) return typeof name !== "symbol" && !!crossOriginSafe[name] && name in own;
+        return name in own || typeof global[name] === "function";
+      }
     });
     if (inner) Object.defineProperty(inner, "defaultView", { value: view, configurable: true });
     held = { blank: blank, document: inner, view: view };

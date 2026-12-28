@@ -280,7 +280,12 @@ impl FrameImages<'_> {
                         Ok(image) => {
                             images.insert(src, image);
                         }
-                        Err(err) => warnings.push(err),
+                        Err(err) => {
+                            let label = src
+                                .split_once(',')
+                                .map_or("data:...", |(meta, _)| &meta[..meta.len().min(64)]);
+                            warnings.push(err.with_context(format!("embedded image {label}")));
+                        }
                     }
                 }
             }

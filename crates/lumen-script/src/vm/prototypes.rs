@@ -1377,6 +1377,9 @@ impl ScriptContext {
 
     /// The built-in `Object.prototype` methods other than `toString`.
     pub(crate) fn object_prototype_member(&self, prop: &str) -> ScriptValue {
+        if let Some(value) = self.fn_prototype_raw_property(self.host_fns.object, prop) {
+            return value;
+        }
         let id = match prop {
             "hasOwnProperty" => self.host_fns.obj_has_own_property,
             "propertyIsEnumerable" => self.host_fns.obj_property_is_enumerable,

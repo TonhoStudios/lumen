@@ -110,7 +110,10 @@ fn args_suspend(args: &[CallArg]) -> bool {
 
 fn target_suspends(target: &AssignTarget) -> bool {
     match target {
-        AssignTarget::Ident(_) | AssignTarget::Pattern(_) => false,
+        AssignTarget::Ident(_) | AssignTarget::Pattern(_) | AssignTarget::SuperMember { .. } => {
+            false
+        }
+        AssignTarget::SuperIndex(index) => suspends(index),
         AssignTarget::Member { object, .. } => suspends(object),
         AssignTarget::Index { object, index } => suspends(object) || suspends(index),
     }
@@ -195,6 +198,8 @@ fn target_expr(target: &AssignTarget) -> Expr {
         AssignTarget::Ident(name) => Expr::Ident(name),
         AssignTarget::Member { object, property } => Expr::Member { object, property },
         AssignTarget::Index { object, index } => Expr::Index { object, index },
+        AssignTarget::SuperMember { property } => Expr::SuperMember { property },
+        AssignTarget::SuperIndex(index) => Expr::SuperIndex(index),
         AssignTarget::Pattern(_) => Expr::Undefined,
     }
 }
@@ -829,7 +834,16 @@ impl Lowering {
     /// Lowers an assignment target; `later` tells whether the assigned value suspends.
     fn target(&mut self, target: &AssignTarget, later: bool, out: &mut Out) -> AssignTarget {
         match target {
-            AssignTarget::Ident(_) | AssignTarget::Pattern(_) => target.clone(),
+            AssignTarget::Ident(_)
+            | AssignTarget::Pattern(_)
+            | AssignTarget::SuperMember { .. } => target.clone(),
+            AssignTarget::SuperIndex(index) => {
+                let mut index = self.expr(index, out);
+                if later {
+                    index = self.save(index, out);
+                }
+                AssignTarget::SuperIndex(Box::new(index))
+            }
             AssignTarget::Member { object, property } => AssignTarget::Member {
                 object: Box::new(self.receiver(object, later, out)),
                 property: property.clone(),

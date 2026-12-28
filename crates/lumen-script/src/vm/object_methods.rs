@@ -882,7 +882,13 @@ impl ScriptContext {
                 )));
             }
             if host_property.is_none() && own_property.is_none() {
-                if let ScriptValue::Function(fn_id) = self.object_prototype_member(method) {
+                if let Some(ScriptValue::Function(fn_id)) = self
+                    .fn_prototype_raw_property(self.host_fns.object, method)
+                    .or_else(|| match self.object_prototype_member(method) {
+                        ScriptValue::Undefined => None,
+                        other => Some(other),
+                    })
+                {
                     let res = self.call_user_fn_with_this(
                         doc,
                         fn_id,
@@ -938,6 +944,18 @@ impl ScriptContext {
                 );
             }
             if let Some(ScriptValue::Function(fn_id)) = self.host_class_member(&pairs, method) {
+                let res = self.call_user_fn_with_this(
+                    doc,
+                    fn_id,
+                    args,
+                    Some(ScriptValue::Object(pairs)),
+                    fuel,
+                    call_depth,
+                    event_state,
+                )?;
+                return Ok((res, None));
+            }
+            if let ScriptValue::Function(fn_id) = self.object_prototype_member(method) {
                 let res = self.call_user_fn_with_this(
                     doc,
                     fn_id,

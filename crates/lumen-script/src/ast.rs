@@ -547,6 +547,12 @@ pub(crate) enum AssignTarget {
         object: Box<Expr>,
         index: Box<Expr>,
     },
+    /// `super.prop = value`.
+    SuperMember {
+        property: String,
+    },
+    /// `super[expr] = value`.
+    SuperIndex(Box<Expr>),
     /// `[a, b] = value` or `({ a, b: c } = value)`.
     Pattern(Box<BindingPattern>),
 }

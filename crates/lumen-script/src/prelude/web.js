@@ -431,13 +431,14 @@
       if (this.__lib_stream) return this.__lib_stream;
       var text = this.__lib_body, owner = this;
       if (text === null) return null;
-      return this.__lib_stream = new ReadableStream({
+      var stream = new ReadableStream({
         start(controller) {
-          owner.__lib_used = true;
           if (text.length) controller.enqueue(asBytes(text));
           controller.close();
         }
       });
+      stream.__lib_on_disturb = function () { owner.__lib_used = true; };
+      return this.__lib_stream = stream;
     },
     text() { return takeBody(this).then(asText); },
     json() { return this.text().then(function (text) { return JSON.parse(text); }); },
@@ -509,7 +510,13 @@
     }
     clone() {
       if (this.__lib_used) throw new TypeError("Response body is already used");
-      var copied = new Response(this.__lib_body, { status: this.status, statusText: this.statusText, headers: this.headers });
+      var body = this.__lib_body;
+      if (body === null && this.__lib_stream) {
+        var pair = this.__lib_stream.tee();
+        this.__lib_stream = pair[0];
+        body = pair[1];
+      }
+      var copied = new Response(body, { status: this.status, statusText: this.statusText, headers: this.headers });
       copied.url = this.url; copied.type = this.type; copied.redirected = this.redirected;
       return copied;
     }
@@ -668,6 +675,7 @@
     getReader() {
       if (this.locked) throw new TypeError("ReadableStream is locked");
       this.locked = true;
+      if (this.__lib_on_disturb) { var cb = this.__lib_on_disturb; this.__lib_on_disturb = null; cb(); }
       var stream = this;
       return {
         read() { return stream.__lib_read(); },
@@ -677,6 +685,7 @@
       };
     }
     cancel(reason) {
+      if (this.__lib_on_disturb) { var cb = this.__lib_on_disturb; this.__lib_on_disturb = null; cb(); }
       this.__lib_controller.close();
       this.__lib_queue = [];
       return NativePromise.resolve(this.__lib_source.cancel && this.__lib_source.cancel(reason));
@@ -982,14 +991,71 @@
   if (crypto.subtle === undefined) crypto.subtle = subtle;
 
   // ---- performance, navigator, screen and window -----------------------------------------
-  interfaces("Performance PerformanceEntry PerformanceMark PerformanceMeasure PerformanceNavigationTiming PerformanceResourceTiming PerformanceNavigation CryptoKey SubtleCrypto MessagePort Animation CSSAnimation CSSTransition AnimationEffect IntersectionObserverEntry ResizeObserverEntry MutationRecord MediaError MediaSource MediaStream MediaRecorder RTCPeerConnection ServiceWorker ServiceWorkerContainer ServiceWorkerRegistration ImageBitmap TimeRanges TextMetrics CustomElementRegistry NamedNodeMap WebGLRenderingContext WebGL2RenderingContext CanvasRenderingContext2D CanvasGradient CanvasPattern Geolocation Clipboard Permissions PermissionStatus Plugin PluginArray MimeType MimeTypeArray External BarProp VisualViewport ScreenOrientation TrustedHTML TrustedScript TrustedScriptURL NavigatorUAData Scheduler PushManager PaymentRequest Credential PublicKeyCredential ReadableStreamDefaultReader ReadableStreamDefaultController WritableStreamDefaultWriter NetworkInformation HighlightRegistry");
+  class IntersectionObserver {
+    constructor(callback, options) {
+      if (typeof callback !== "function") throw new TypeError("IntersectionObserver callback must be a function");
+      options = options || {};
+      this.root = options.root || null;
+      this.rootMargin = options.rootMargin || "0px 0px 0px 0px";
+      var t = options.threshold;
+      this.thresholds = Array.isArray(t) ? t.slice() : [t === undefined ? 0 : Number(t)];
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+    takeRecords() { return []; }
+  }
+  class ResizeObserver {
+    constructor(callback) {
+      if (typeof callback !== "function") throw new TypeError("ResizeObserver callback must be a function");
+    }
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+  class PerformanceObserver {
+    constructor(callback) {
+      if (typeof callback !== "function") throw new TypeError("PerformanceObserver callback must be a function");
+    }
+    observe() {}
+    disconnect() {}
+    takeRecords() { return []; }
+  }
+  PerformanceObserver.supportedEntryTypes = [];
+  class ReportingObserver {
+    constructor(callback) {
+      if (typeof callback !== "function") throw new TypeError("ReportingObserver callback must be a function");
+    }
+    observe() {}
+    disconnect() {}
+    takeRecords() { return []; }
+  }
+  expose({
+    IntersectionObserver: IntersectionObserver,
+    ResizeObserver: ResizeObserver,
+    PerformanceObserver: PerformanceObserver,
+    ReportingObserver: ReportingObserver
+  });
+
+  interfaces("Performance PerformanceEntry PerformanceMark PerformanceMeasure PerformanceNavigationTiming PerformanceResourceTiming PerformanceNavigation CryptoKey SubtleCrypto MessagePort CSSAnimation CSSTransition SpeechSynthesisVoice IntersectionObserverEntry ResizeObserverEntry MutationRecord MediaError MediaSource MediaStream MediaRecorder RTCPeerConnection ServiceWorker ServiceWorkerContainer ServiceWorkerRegistration ImageBitmap TimeRanges TextMetrics CustomElementRegistry NamedNodeMap WebGLRenderingContext WebGL2RenderingContext CanvasRenderingContext2D CanvasGradient CanvasPattern Geolocation Clipboard Permissions PermissionStatus Plugin PluginArray MimeType MimeTypeArray External BarProp VisualViewport ScreenOrientation TrustedHTML TrustedScript TrustedScriptURL NavigatorUAData Scheduler PushManager PaymentRequest Credential PublicKeyCredential ReadableStreamDefaultReader ReadableStreamDefaultController WritableStreamDefaultWriter NetworkInformation HighlightRegistry");
   var TaskController = class TaskController extends AbortController {
     constructor(options) { super(); this.signal.priority = (options && options.priority) || "user-visible"; }
     setPriority(priority) { this.signal.priority = String(priority); }
   };
   var SpeechSynthesisUtterance = class SpeechSynthesisUtterance extends EventTarget {
-    constructor(text) { super(); this.text = text === undefined ? "" : String(text); this.lang = ""; this.voice = null; this.volume = 1; this.rate = 1; this.pitch = 1; }
+    constructor(text) { super(); this.text = text === undefined ? "" : String(text); this.lang = ""; this.voice = null; this.volume = 1; this.rate = 1; this.pitch = 1; this.onstart = null; this.onend = null; this.onerror = null; this.onpause = null; this.onresume = null; this.onmark = null; this.onboundary = null; }
   };
+  var SpeechSynthesis = class SpeechSynthesis extends EventTarget {
+    constructor() { super(); this.pending = false; this.speaking = false; this.paused = false; this.onvoiceschanged = null; }
+    getVoices() { return []; }
+    speak() {}
+    cancel() {}
+    pause() {}
+    resume() {}
+    get [Symbol.toStringTag]() { return "SpeechSynthesis"; }
+  };
+  expose({ SpeechSynthesis: SpeechSynthesis });
+  if (global.speechSynthesis === undefined) global.speechSynthesis = new SpeechSynthesis();
   var OffscreenCanvas = class OffscreenCanvas extends EventTarget {
     constructor(width, height) { super(); this.width = Number(width) || 0; this.height = Number(height) || 0; }
     getContext() { return null; }

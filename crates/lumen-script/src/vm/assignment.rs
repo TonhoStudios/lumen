@@ -15,6 +15,9 @@ enum Place<'a> {
         /// Where `object` came from, to store a new version of a host object held by value.
         location: Option<ReceiverLocation<'a>>,
     },
+    SuperProperty {
+        key: String,
+    },
 }
 
 impl ScriptContext {
@@ -49,6 +52,17 @@ impl ScriptContext {
                         _ => Place::Binding(name),
                     },
                 );
+            }
+            AssignTarget::SuperMember { property } => {
+                return Ok(Place::SuperProperty {
+                    key: property.clone(),
+                });
+            }
+            AssignTarget::SuperIndex(index) => {
+                let key = self
+                    .eval_property_key(doc, index, fuel, depth, event)?
+                    .to_js_string();
+                return Ok(Place::SuperProperty { key });
             }
             AssignTarget::Member { object, .. } | AssignTarget::Index { object, .. } => object,
             AssignTarget::Pattern(_) => {
@@ -93,6 +107,7 @@ impl ScriptContext {
             Place::Property { object, key, .. } => {
                 self.read_script_property(doc, object, key, fuel, depth, event)
             }
+            Place::SuperProperty { key } => self.read_super_member(doc, key, fuel, depth, event),
         }
     }
 
@@ -120,6 +135,9 @@ impl ScriptContext {
                     self.call_user_fn_with_this(doc, setter, args, window, fuel, depth, event)?;
                 }
                 return Ok(());
+            }
+            Place::SuperProperty { key } => {
+                return self.write_super_member(doc, &key, value, fuel, depth, event);
             }
             Place::Property {
                 object,

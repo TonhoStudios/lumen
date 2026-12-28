@@ -1059,3 +1059,298 @@ fn mutation_observer_respects_attribute_filter_and_attribute_old_value() {
         text("class:null,class:null,class:null|data-ignored:null,class:null,class:a,class:b,data-style:null,data-style:updated,data-style:updated")
     );
 }
+
+fn html_doc(html: &str) -> lumen_dom::Document {
+    lumen_html::parse_html(html, &ResourceLimits::default())
+        .expect("parse html")
+        .document
+}
+
+#[test]
+fn keyframe_effect_and_animation_constructor_work_with_document_timeline() {
+    let mut doc = html_doc("<!doctype html><div id='box'></div>");
+    let mut ctx = ScriptContext::new(ResourceLimits::strict_for_tests());
+    let out = ctx
+        .eval_script(
+            &mut doc,
+            "var el = document.getElementById('box'); \
+             var eff = new KeyframeEffect(el, [{ opacity: '0' }, { opacity: '1' }], { duration: 100, fill: 'forwards' }); \
+             var copy = new KeyframeEffect(eff); \
+             var anim = new Animation(eff, document.timeline); \
+             anim.play(); \
+             anim.finish(); \
+             [eff instanceof AnimationEffect, eff instanceof KeyframeEffect, copy.target === el, \
+              anim instanceof Animation, document.timeline instanceof DocumentTimeline, \
+              el.style.opacity, eff.getKeyframes().length].join(',');",
+        )
+        .expect("KeyframeEffect and Animation construct cleanly");
+    assert_eq!(out, text("true,true,true,true,true,1,2"));
+}
+
+#[test]
+fn response_body_getter_does_not_mark_body_used_until_disturbed() {
+    let mut doc = html_doc("<!doctype html><p>hi</p>");
+    let mut ctx = ScriptContext::new(ResourceLimits::strict_for_tests());
+    ctx.eval_script(
+        &mut doc,
+        "var res1 = new Response('{\"ok\":true}'); \
+         var hasBody = Boolean(res1.body); \
+         var usedAfterInspect = res1.bodyUsed; \
+         var cloned = res1.clone(); \
+         var out = ''; \
+         res1.json().then(function(j) { return cloned.text().then(function(t) { out = hasBody + ',' + usedAfterInspect + ',' + j.ok + ',' + t.length; }); }); \
+         var res2 = new Response('abc'); \
+         res2.body.getReader(); \
+         var usedAfterReader = res2.bodyUsed;",
+    )
+    .expect("eval Response body test");
+    let out = ctx
+        .eval_script(&mut doc, "out + ',' + usedAfterReader")
+        .expect("read Response body result");
+    assert_eq!(out, text("true,false,true,11,true"));
+}
+
+#[test]
+fn mutation_observer_observe_accepts_document_and_script_backed_documents() {
+    let mut doc = html_doc("<!doctype html><div id='host'></div>");
+    let mut ctx = ScriptContext::new(ResourceLimits::strict_for_tests());
+    let out = ctx
+        .eval_script(
+            &mut doc,
+            "var count = 0; \
+             var obs = new MutationObserver(function(recs) { count += recs.length; }); \
+             obs.observe(document, { childList: true, subtree: true }); \
+             var parsed = new DOMParser().parseFromString('<p>a</p>', 'text/html'); \
+             obs.observe(parsed, { childList: true, subtree: true }); \
+             var frag = document.createDocumentFragment(); \
+             obs.observe(frag, { childList: true }); \
+             var shadow = document.getElementById('host').attachShadow({ mode: 'open' }); \
+             obs.observe(shadow, { childList: true }); \
+             parsed.body.appendChild(parsed.createElement('span')); \
+             'ok';",
+        )
+        .expect("MutationObserver.observe accepts all DOM node targets");
+    assert_eq!(out, text("ok"));
+}
+
+#[test]
+fn window_speech_synthesis_exposes_get_voices_and_controls() {
+    let mut doc = html_doc("<!doctype html><p>hi</p>");
+    let mut ctx = ScriptContext::new(ResourceLimits::strict_for_tests());
+    let out = ctx
+        .eval_script(
+            &mut doc,
+            "var u = new SpeechSynthesisUtterance('hello'); \
+             window.speechSynthesis.speak(u); \
+             window.speechSynthesis.cancel(); \
+             [window.speechSynthesis instanceof SpeechSynthesis, \
+              Array.isArray(window.speechSynthesis.getVoices()), \
+              window.speechSynthesis.getVoices().length, \
+              u.text].join(',');",
+        )
+        .expect("speechSynthesis works");
+    assert_eq!(out, text("true,true,0,hello"));
+}
+
+#[test]
+fn direct_eval_sees_enclosing_lexical_scope_while_indirect_eval_uses_global() {
+    let mut doc = html_doc("<!doctype html><p>hi</p>");
+    let mut ctx = ScriptContext::new(ResourceLimits::strict_for_tests());
+    let out = ctx
+        .eval_script(
+            &mut doc,
+            "function run(__webpack_require__) { \
+               var a = eval('__webpack_require__(20) + 2'); \
+               var b = (0, eval)('typeof __webpack_require__'); \
+               return a + ',' + b; \
+             } \
+             run(function(n) { return n * 2; });",
+        )
+        .expect("direct and indirect eval scopes");
+    assert_eq!(out, text("42,undefined"));
+}
+
+#[test]
+fn non_strict_arguments_callee_returns_current_function_and_is_non_enumerable() {
+    let mut doc = html_doc("<!doctype html><p>hi</p>");
+    let mut ctx = ScriptContext::new(ResourceLimits::strict_for_tests());
+    let out = ctx
+        .eval_script(
+            &mut doc,
+            "function fact(n) { \
+               if (n <= 1) return 1; \
+               return n * arguments.callee(n - 1); \
+             } \
+             function checkEnum(a) { return Object.keys(arguments).join(','); } \
+             function strictCheck() { 'use strict'; return typeof arguments.callee; } \
+             [fact(5), checkEnum('x'), strictCheck()].join('|');",
+        )
+        .expect("arguments.callee works in non-strict functions");
+    assert_eq!(out, text("120|0|undefined"));
+}
+
+#[test]
+fn super_property_assignment_invokes_superclass_setter_without_recursing() {
+    let mut doc = html_doc("<!doctype html><p>hi</p>");
+    let mut ctx = ScriptContext::new(ResourceLimits::strict_for_tests());
+    let out = ctx
+        .eval_script(
+            &mut doc,
+            "class Base { \
+               constructor() { this._speed = 1; } \
+               get speed() { return this._speed; } \
+               set speed(v) { this._speed = v * 2; } \
+             } \
+             class Sub extends Base { \
+               get speed() { return super.speed; } \
+               set speed(v) { super.speed = v; this.resetCalled = true; } \
+             } \
+             var s = new Sub(); \
+             s.speed = 5; \
+             [s.speed, s.resetCalled].join(',');",
+        )
+        .expect("super.speed = v invokes Base setter");
+    assert_eq!(out, text("10,true"));
+}
+
+#[test]
+fn element_attribute_node_ns_methods_and_descriptors_exist() {
+    let mut doc = html_doc("<!doctype html><div id='a'></div>");
+    let mut ctx = ScriptContext::new(ResourceLimits::strict_for_tests());
+    let out = ctx
+        .eval_script(
+            &mut doc,
+            "var d1 = Object.getOwnPropertyDescriptor(Element.prototype, 'setAttributeNode'); \
+             var d2 = Object.getOwnPropertyDescriptor(Element.prototype, 'setAttributeNodeNS'); \
+             var d3 = Object.getOwnPropertyDescriptor(Element.prototype, 'getAttributeNodeNS'); \
+             var el = document.getElementById('a'); \
+             el.setAttribute('data-k', 'v1'); \
+             var attr = el.getAttributeNodeNS(null, 'data-k'); \
+             [d1.configurable, d2.configurable, d3.configurable, attr.value].join(',');",
+        )
+        .expect("Element attribute node NS descriptors");
+    assert_eq!(out, text("true,true,true,v1"));
+}
+
+#[test]
+fn observers_expose_bindable_prototype_methods() {
+    let mut doc = html_doc("<!doctype html><div id='a'></div>");
+    let mut ctx = ScriptContext::new(ResourceLimits::strict_for_tests());
+    let out = ctx
+        .eval_script(
+            &mut doc,
+            "var io = new IntersectionObserver(function() {}); \
+             var ro = new ResizeObserver(function() {}); \
+             var po = new PerformanceObserver(function() {}); \
+             var obsFn = io.observe.bind(io); \
+             obsFn(document.getElementById('a')); \
+             [io instanceof IntersectionObserver, typeof io.observe, typeof ro.observe, \
+              typeof po.disconnect, Array.isArray(io.takeRecords()), \
+              Array.isArray(PerformanceObserver.supportedEntryTypes)].join(',');",
+        )
+        .expect("observer methods are bindable");
+    assert_eq!(out, text("true,function,function,function,true,true"));
+}
+
+#[test]
+fn window_to_string_lookup_accessors_iterator_from_and_string_to_locale_string() {
+    let mut doc = html_doc("<!doctype html><p>hi</p>");
+    let mut ctx = ScriptContext::new(ResourceLimits::strict_for_tests());
+    let out = ctx
+        .eval_script(
+            &mut doc,
+            "var o = {}; \
+             o.__defineGetter__('x', function() { return 7; }); \
+             o.__defineSetter__('x', function(v) { this._v = v; }); \
+             var hasXhrLookup = typeof XMLHttpRequest.prototype.__lookupSetter__ === 'function'; \
+             var xhrRes = XMLHttpRequest.prototype.__lookupSetter__('nonexistent'); \
+             var itVals = Iterator.from([1, 2, 3]).map(function(n) { return n * 10; }).toArray(); \
+             [window.toString(), o.x, typeof o.__lookupGetter__('x'), typeof o.__lookupSetter__('x'), \
+              hasXhrLookup, xhrRes === undefined, itVals.join('-'), 'abc'.toLocaleString()].join('|');",
+        )
+        .expect("standard APIs work");
+    assert_eq!(
+        out,
+        text("[object Window]|7|function|function|true|true|10-20-30|abc")
+    );
+}
+
+#[test]
+fn nested_dispatch_event_does_not_run_inserted_scripts_synchronously() {
+    let mut doc = html_doc("<!doctype html><body></body>");
+    let mut ctx = ScriptContext::new(ResourceLimits::strict_for_tests());
+    let out = ctx
+        .eval_script(
+            &mut doc,
+            "var log = [];              function inject() {                var s = document.createElement('script');                s.textContent = 'log.push(1);';                s.onload = function() { log.push('onload:' + typeof done); };                var done;                document.body.appendChild(s);                window.dispatchEvent(new CustomEvent('script-loadstart'));                done = function() { return 'ok'; };                log.push('after-inject');              }              inject();              log.join(',');",
+        )
+        .expect("inject runs without running inserted script inside dispatchEvent");
+    assert_eq!(out, text("after-inject"));
+    let final_log = ctx
+        .eval_script(&mut doc, "log.join(',');")
+        .expect("inserted script ran after top-level script returned");
+    assert_eq!(final_log, text("after-inject,1"));
+}
+
+#[test]
+fn new_date_clones_date_and_primitive_unknown_methods_throw_type_error() {
+    let mut doc = html_doc("<!doctype html><p>hi</p>");
+    let mut ctx = ScriptContext::new(ResourceLimits::strict_for_tests());
+    let out = ctx
+        .eval_script(
+            &mut doc,
+            "var orig = new Date(1700000000000);              var copy = new Date(orig);              var numErr = false;              try { (123).getTime(); } catch (e) { numErr = e instanceof TypeError; }              var boolErr = false;              try { true.nope(); } catch (e) { boolErr = e instanceof TypeError; }              [copy.getTime() === orig.getTime(), numErr, boolErr].join(',');",
+        )
+        .expect("Date clone and primitive method TypeErrors");
+    assert_eq!(out, text("true,true,true"));
+}
+
+#[test]
+fn error_stack_exposes_sanitized_script_url_without_credentials_or_query() {
+    let mut doc = html_doc("<!doctype html><p>hi</p>");
+    let mut ctx = ScriptContext::new(ResourceLimits::strict_for_tests());
+    ctx.set_location_href("https://example.com/");
+    ctx.set_next_script_name("external script #73 (source deadbeef)".to_string());
+    ctx.set_next_script_source(
+        "https://user:secret@cdn.example.net/web/latest/app.js?token=abc#frag",
+    );
+    let out = ctx
+        .eval_script(
+            &mut doc,
+            "function f() { return new Error('boom').stack; } f();",
+        )
+        .expect("error.stack exposes sanitized URL");
+    let ScriptValue::String(stack) = out else {
+        panic!("expected string stack, got {out:?}");
+    };
+    assert!(stack.contains("https://cdn.example.net/web/latest/app.js"));
+    assert!(!stack.contains("secret"));
+    assert!(!stack.contains("token=abc"));
+    assert!(!stack.contains("#frag"));
+}
+
+#[test]
+fn array_and_string_slice_treat_undefined_end_as_length() {
+    let mut doc = html_doc("<!doctype html><p>hi</p>");
+    let mut ctx = ScriptContext::new(ResourceLimits::strict_for_tests());
+    let out = ctx
+        .eval_script(
+            &mut doc,
+            "function helper(a, b, c) { return Array.prototype.slice.call(a, b, c); }              function bindRest(fn) { return fn.bind.apply(fn, [null].concat(helper(arguments, 1))); }              function isType(t, v) { return typeof v === t; }              var isStr = bindRest(isType, 'string');              [                [10, 20, 30].slice(1, undefined).join('-'),                [10, 20, 30].slice(undefined, 2).join('-'),                'abcdef'.slice(2, undefined),                'abcdef'.slice(undefined, 3),                isStr('.splide')              ].join('|');",
+        )
+        .expect("slice handles undefined bounds");
+    assert_eq!(out, text("20-30|10-20|cdef|abc|true"));
+}
+
+#[test]
+fn media_query_list_methods_are_readable_and_bindable() {
+    let mut doc = html_doc("<!doctype html><p>hi</p>");
+    let mut ctx = ScriptContext::new(ResourceLimits::strict_for_tests());
+    let out = ctx
+        .eval_script(
+            &mut doc,
+            "var mql = window.matchMedia('(min-width: 100px)');              var add = mql.addListener.bind(mql);              var rem = mql.removeListener.bind(mql);              var addEv = mql.addEventListener.bind(mql);              var remEv = mql.removeEventListener.bind(mql);              add(function() {});              rem(function() {});              addEv('change', function() {});              remEv('change', function() {});              [typeof mql.addListener, typeof mql.removeListener, typeof mql.addEventListener, typeof mql.removeEventListener, mql.dispatchEvent(new Event('change'))].join(',');",
+        )
+        .expect("MediaQueryList methods are readable and bindable");
+    assert_eq!(out, text("function,function,function,function,true"));
+}

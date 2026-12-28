@@ -971,7 +971,33 @@ impl ScriptContext {
                         let ms = match args.as_slice() {
                             [] => current_epoch_ms_int(),
                             [ScriptValue::String(text)] => crate::date::parse(text),
-                            [value] => crate::date::time_clip(value.to_number()),
+                            [ScriptValue::Object(pairs)]
+                                if host_object_tag(pairs) == Some("date") =>
+                            {
+                                let epoch = pairs
+                                    .iter()
+                                    .find(|(k, _)| k == "__lumen_epoch_ms")
+                                    .and_then(|(_, v)| match v {
+                                        ScriptValue::Array(arr) => arr.items().first().cloned(),
+                                        _ => None,
+                                    })
+                                    .map_or(f64::NAN, |v| v.to_number());
+                                crate::date::time_clip(epoch)
+                            }
+                            [value] => {
+                                let prim = self.to_primitive(
+                                    doc,
+                                    value.clone(),
+                                    coercion::Hint::Default,
+                                    fuel,
+                                    next_depth,
+                                    event_state,
+                                )?;
+                                match prim {
+                                    ScriptValue::String(text) => crate::date::parse(&text),
+                                    other => crate::date::time_clip(other.to_number()),
+                                }
+                            }
                             fields => crate::date::make_date(
                                 &fields
                                     .iter()
@@ -1447,9 +1473,14 @@ impl ScriptContext {
                 new_target.map_or(ScriptValue::Undefined, ScriptValue::Function),
             );
             if node.uses_arguments {
+                let args_arr = JsArray::of_kind(args.clone(), ArrayKind::Arguments);
+                if !node.is_strict {
+                    args_arr.set_named_property("callee", ScriptValue::Function(fn_id));
+                    args_arr.set_named_enumerable("callee", false);
+                }
                 frame.insert(
                     crate::JsStr::constant("arguments"),
-                    ScriptValue::Array(JsArray::of_kind(args.clone(), ArrayKind::Arguments)),
+                    ScriptValue::Array(args_arr),
                 );
             }
         }

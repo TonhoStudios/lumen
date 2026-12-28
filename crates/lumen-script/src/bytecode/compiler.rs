@@ -1177,7 +1177,9 @@ impl Compiler {
                 let (object, location) = self.receiver(object)?;
                 (object, location, Key::Register(self.key(index)?))
             }
-            AssignTarget::Pattern(_) => return None,
+            AssignTarget::Pattern(_)
+            | AssignTarget::SuperMember { .. }
+            | AssignTarget::SuperIndex(_) => return None,
         };
         let read = if reads {
             Some(Op::Member {
@@ -1250,6 +1252,11 @@ impl Compiler {
     }
 
     fn call(&mut self, callee: &Expr, args: &[CallArg], dst: Reg) -> Option<()> {
+        // Direct `eval(...)` needs access to the enclosing lexical scopes, so leave the
+        // enclosing function to the AST evaluator.
+        if matches!(callee, Expr::Ident(ident) if ident.name().as_str() == "eval") {
+            return None;
+        }
         let op = match callee {
             Expr::Member { object, .. } | Expr::Index { object, .. } => {
                 let label = describe_source(object);

@@ -17,10 +17,31 @@ use lumen_limits::BudgetCounter;
 /// since the array is shared and already changed in place).
 type MethodResult = Result<(ScriptValue, Option<ScriptValue>), EvalAbort>;
 
+fn to_slice_index(value: Option<&ScriptValue>, default: isize, len: isize) -> usize {
+    let raw = match value {
+        None | Some(ScriptValue::Undefined) => default,
+        Some(v) => {
+            let n = v.to_number();
+            if n.is_nan() {
+                0
+            } else if n.is_infinite() {
+                if n.is_sign_positive() {
+                    len
+                } else {
+                    0
+                }
+            } else {
+                n.trunc().clamp(isize::MIN as f64, isize::MAX as f64) as isize
+            }
+        }
+    };
+    resolve_slice_index(raw, len)
+}
+
 fn slice_bounds(args: &[ScriptValue], len: usize) -> (usize, usize) {
     let len = len as isize;
-    let start = resolve_slice_index(args.first().map_or(0, |v| v.to_number() as isize), len);
-    let end = resolve_slice_index(args.get(1).map_or(len, |v| v.to_number() as isize), len);
+    let start = to_slice_index(args.first(), 0, len);
+    let end = to_slice_index(args.get(1), len, len);
     (start, end.max(start))
 }
 

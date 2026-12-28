@@ -343,6 +343,7 @@ impl ScriptContext {
             "normalize",
             "at",
             "toString",
+            "toLocaleString",
             "valueOf",
             // Annex B HTML methods.
             "anchor",

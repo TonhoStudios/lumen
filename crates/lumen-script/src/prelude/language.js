@@ -218,6 +218,57 @@
     find(fn) { var i = 0; for (var v of direct(this)) if (fn(v, i++)) return v; }
   });
 
+  define(Iterator, {
+    from(value) {
+      if (value == null) throw new TypeError("Iterator.from called on null or undefined");
+      var iterator;
+      if (typeof value === "string" || typeof value[Symbol.iterator] === "function") {
+        iterator = value[Symbol.iterator]();
+      } else if (typeof value === "object" && typeof value.next === "function") {
+        iterator = value;
+      } else {
+        throw new TypeError("Iterator.from argument is not iterable or an iterator");
+      }
+      if (iterator instanceof Iterator) return iterator;
+      return Iterator.prototype.map.call(iterator, function (v) { return v; });
+    }
+  });
+
+  define(Object.prototype, {
+    __lookupGetter__(prop) {
+      var cur = Object(this);
+      var key = typeof prop === "symbol" ? prop : String(prop);
+      while (cur !== null) {
+        var desc = Object.getOwnPropertyDescriptor(cur, key);
+        if (desc) return desc.get;
+        cur = Object.getPrototypeOf(cur);
+      }
+      return undefined;
+    },
+    __lookupSetter__(prop) {
+      var cur = Object(this);
+      var key = typeof prop === "symbol" ? prop : String(prop);
+      while (cur !== null) {
+        var desc = Object.getOwnPropertyDescriptor(cur, key);
+        if (desc) return desc.set;
+        cur = Object.getPrototypeOf(cur);
+      }
+      return undefined;
+    },
+    __defineGetter__(prop, fn) {
+      if (typeof fn !== "function") throw new TypeError("Getter must be a function");
+      Object.defineProperty(Object(this), typeof prop === "symbol" ? prop : String(prop), {
+        get: fn, enumerable: true, configurable: true
+      });
+    },
+    __defineSetter__(prop, fn) {
+      if (typeof fn !== "function") throw new TypeError("Setter must be a function");
+      Object.defineProperty(Object(this), typeof prop === "symbol" ? prop : String(prop), {
+        set: fn, enumerable: true, configurable: true
+      });
+    }
+  });
+
   global.escape = function escape(text) {
     return String(text).replace(/[^A-Za-z0-9@*_+\-.\/]/g, function (c) {
       var code = c.charCodeAt(0), hex = code.toString(16).toUpperCase();

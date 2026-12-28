@@ -320,6 +320,20 @@ impl ScriptContext {
         Ok(error)
     }
 
+    /// Returns a sanitized `http(s)://host/path` location for `Error.prototype.stack` frames
+    /// (stripping credentials, query strings, and fragments so secrets never leak), falling back
+    /// to the script's human-readable name when no HTTP(S) source URL is known.
+    fn stack_frame_location(&self, script: u32) -> String {
+        if script != prelude::PRELUDE_SCRIPT {
+            if let Some(source) = self.script_sources.get(script as usize) {
+                if let Some(sanitized) = sanitize_stack_url(&source.url) {
+                    return sanitized;
+                }
+            }
+        }
+        self.script_name(script).to_string()
+    }
+
     /// The text of `error.stack`: the error, then the functions running now.
     pub(super) fn error_stack(&self, name: &str, message: &str) -> String {
         let mut stack = if message.is_empty() {
@@ -330,14 +344,14 @@ impl ScriptContext {
         for origin in self.active_origins.iter().rev().take(10) {
             stack.push_str(&format!(
                 "\n    at {} (byte {})",
-                self.script_name(origin.script),
+                self.stack_frame_location(origin.script),
                 origin.offset
             ));
         }
         if self.active_origins.is_empty() {
             stack.push_str(&format!(
                 "\n    at {}",
-                self.script_name(self.current_script)
+                self.stack_frame_location(self.current_script)
             ));
         }
         stack
@@ -444,4 +458,26 @@ impl ScriptContext {
             ),
         )
     }
+}
+
+/// Sanitizes an HTTP(S) script URL for `Error.prototype.stack` by stripping any userinfo
+/// (`user:pass@`), query string (`?...`), and fragment (`#...`).
+fn sanitize_stack_url(url: &str) -> Option<String> {
+    let scheme_end = url.find("://")?;
+    let scheme = &url[..scheme_end];
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let after_scheme = &url[scheme_end + 3..];
+    let without_qf = after_scheme
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(after_scheme);
+    let authority_end = without_qf.find('/').unwrap_or(without_qf.len());
+    let (authority, path) = without_qf.split_at(authority_end);
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    if host.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}://{host}{path}"))
 }

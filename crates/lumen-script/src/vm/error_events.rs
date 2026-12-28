@@ -15,7 +15,7 @@ const REJECTION_ROUNDS: usize = 8;
 #[derive(Debug, Clone, Default)]
 pub(super) struct ScriptSource {
     /// Its address, or that of the document for inline scripts.
-    url: Arc<str>,
+    pub(super) url: Arc<str>,
     /// Another origin's script: the page may not read what its errors say (HTML Standard,
     /// "muted errors").
     muted: bool,

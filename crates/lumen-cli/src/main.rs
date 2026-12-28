@@ -465,7 +465,8 @@ fn run_render(
         height,
         limits: device_browsing_limits(),
     };
-    let rendered = if settle_ms > 0 && looks_like_url(input) {
+    let error_capture = lumen_error::ScopedErrorCapture::start();
+    let mut rendered = if settle_ms > 0 && looks_like_url(input) {
         render_settled(input, options, settle_ms)?
     } else if looks_like_url(input) {
         render_url_to_png(input, &options)
@@ -487,6 +488,7 @@ fn run_render(
         render_html_to_png(&html, &options)
             .map_err(|err| format!("failed to render '{input}': {err}"))?
     };
+    merge_captured_errors(&mut rendered.warnings, error_capture.finish());
 
     if let Err(err) = fs::write(output, &rendered.png_data) {
         let recorded = record(
@@ -506,6 +508,11 @@ fn run_render(
         "Rendered {input} -> {output} \
          ({width}x{height}, {ms:.3} ms, {nodes} nodes, {boxes} boxes, {png_bytes} bytes)"
     );
+    if nodes >= 100 && boxes <= 10 {
+        println!(
+            "Note: page rendered with {nodes} DOM nodes but only {boxes} layout boxes (possible blank page)"
+        );
+    }
     if !rendered.warnings.is_empty() {
         let mut grouped: Vec<(String, usize)> = Vec::new();
         for w in &rendered.warnings {
@@ -530,6 +537,26 @@ fn run_render(
         }
     }
     Ok(())
+}
+
+/// Merges `medium`+ errors recorded on the render thread (such as `CONSOLE_ERROR`,
+/// `SCRIPT_UNHANDLED_REJECTION`, `SCRIPT_LISTENER_ERROR`, `JSON_SYNTAX_ERROR`, and
+/// `SCRIPT_SYNTAX_ERROR`) into `warnings`, skipping entries already represented there.
+fn merge_captured_errors(warnings: &mut Vec<LumenError>, captured: Vec<LumenError>) {
+    let existing = warnings.clone();
+    for err in captured {
+        let already_present = existing.iter().any(|w| {
+            w.tier == err.tier
+                && w.subsystem == err.subsystem
+                && w.code == err.code
+                && (w.message == err.message
+                    || w.message.starts_with(&err.message)
+                    || w.message.ends_with(&err.message))
+        });
+        if !already_present {
+            warnings.push(err);
+        }
+    }
 }
 
 /// The browsing profile sized to this machine's memory. Benchmarks keep the fixed profile so
@@ -1173,5 +1200,32 @@ mod tests {
         assert!(warnings.is_empty(), "{warnings:?}");
         let pixels = &session.last_output().expect("output").framebuffer.pixels;
         assert_eq!(&pixels[..4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn merge_captured_errors_adds_unseen_medium_and_deduplicates_context() {
+        let mut warnings = vec![LumenError::new(
+            ErrorTier::Medium,
+            Subsystem::Image,
+            "IMAGE_UNSUPPORTED_FORMAT",
+            "unsupported image format (image https://example.com/a.png)",
+        )];
+        let captured = vec![
+            LumenError::new(
+                ErrorTier::Medium,
+                Subsystem::Image,
+                "IMAGE_UNSUPPORTED_FORMAT",
+                "unsupported image format",
+            ),
+            LumenError::new(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                "CONSOLE_ERROR",
+                "ReferenceError: boom",
+            ),
+        ];
+        merge_captured_errors(&mut warnings, captured);
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert_eq!(warnings[1].code, "CONSOLE_ERROR");
     }
 }

@@ -373,10 +373,25 @@ impl ScriptContext {
             }
             "slice" => {
                 let len = self.str_char_len_cached(&s) as isize;
-                let raw_start = args.first().map_or(0, |v| v.to_number() as isize);
-                let raw_end = args.get(1).map_or(len, |v| v.to_number() as isize);
-                let start = resolve_slice_index(raw_start, len);
-                let end = resolve_slice_index(raw_end, len);
+                let to_index = |value: Option<&ScriptValue>, default: isize| match value {
+                    None | Some(ScriptValue::Undefined) => default,
+                    Some(v) => {
+                        let n = v.to_number();
+                        if n.is_nan() {
+                            0
+                        } else if n.is_infinite() {
+                            if n.is_sign_positive() {
+                                len
+                            } else {
+                                0
+                            }
+                        } else {
+                            n.trunc().clamp(isize::MIN as f64, isize::MAX as f64) as isize
+                        }
+                    }
+                };
+                let start = resolve_slice_index(to_index(args.first(), 0), len);
+                let end = resolve_slice_index(to_index(args.get(1), len), len);
                 let res = self.str_slice_chars_cached(&s, start, end);
                 self.ensure_heap_room(res.len())?;
                 Ok((ScriptValue::String(res.into()), None))
@@ -452,7 +467,7 @@ impl ScriptContext {
                 Ok((ScriptValue::Number(cmp), None))
             }
             "isWellFormed" => Ok((ScriptValue::Bool(true), None)),
-            "normalize" | "toString" | "valueOf" | "toWellFormed" => {
+            "normalize" | "toString" | "toLocaleString" | "valueOf" | "toWellFormed" => {
                 Ok((ScriptValue::String(s), None))
             }
             "at" => {
@@ -548,7 +563,10 @@ impl ScriptContext {
                 let s = ScriptValue::Number(n).to_js_string();
                 Ok((ScriptValue::String(s.into()), None))
             }
-            _ => Ok((ScriptValue::Undefined, None)),
+            _ => Err(self.method_type_error(format!(
+                "unknown number method '{}'",
+                truncate_chars(method, 64)
+            ))),
         }
     }
 
@@ -563,7 +581,10 @@ impl ScriptContext {
                 None,
             )),
             "valueOf" => Ok((ScriptValue::Bool(b), None)),
-            _ => Ok((ScriptValue::Undefined, None)),
+            _ => Err(self.method_type_error(format!(
+                "unknown boolean method '{}'",
+                truncate_chars(method, 64)
+            ))),
         }
     }
 }

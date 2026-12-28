@@ -417,6 +417,8 @@ impl HttpClient {
         let mut current_url = url.clone();
         let mut current_opts = opts.clone();
         let mut redirects_followed = 0usize;
+        let mut redirect_cookies = crate::cookies::CookieJar::new();
+        let mut has_redirect_cookies = false;
 
         loop {
             check_cancelled(cancel)?;
@@ -453,14 +455,46 @@ impl HttpClient {
                             self.limits.max_redirects,
                         ));
                     }
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                    for (name, value) in &headers {
+                        if name.eq_ignore_ascii_case("set-cookie")
+                            && redirect_cookies
+                                .set_cookie_header(&current_url, value, now_ms, &self.limits)
+                                .is_ok()
+                        {
+                            has_redirect_cookies = true;
+                        }
+                    }
                     let next_url = current_url.resolve(&location, &self.limits)?;
                     current_url.validate_redirect_target(&next_url)?;
-                    if current_url.origin_string() != next_url.origin_string() {
+                    let cross_origin = current_url.origin_string() != next_url.origin_string();
+                    if cross_origin {
                         current_opts.headers.retain(|(name, _)| {
                             !name.eq_ignore_ascii_case("cookie")
                                 && !name.eq_ignore_ascii_case("authorization")
                                 && !name.eq_ignore_ascii_case("referer")
                         });
+                    }
+                    if has_redirect_cookies {
+                        let next_cookie =
+                            if matches!(current_opts.method, HttpMethod::Get | HttpMethod::Head) {
+                                redirect_cookies.navigation_cookie_header(
+                                    &next_url,
+                                    cross_origin,
+                                    now_ms,
+                                )
+                            } else {
+                                redirect_cookies.request_cookie_header(
+                                    &next_url,
+                                    cross_origin,
+                                    now_ms,
+                                )
+                            };
+                        if let Some(jar_hdr) = next_cookie {
+                            merge_cookie_header(&mut current_opts.headers, &jar_hdr);
+                        }
                     }
                     current_opts.referrer = current_opts.referrer.and_then(|referrer| {
                         referrer.after_redirect(sent_referrer.as_deref(), &headers, &self.limits)
@@ -2055,6 +2089,47 @@ fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a st
         .map(|(_, v)| v.as_str())
 }
 
+fn merge_cookie_header(headers: &mut Vec<(String, String)>, jar_cookies: &str) {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for (name, value) in headers.iter() {
+        if name.eq_ignore_ascii_case("cookie") {
+            for part in value.split(';') {
+                let trimmed = part.trim();
+                if let Some((k, v)) = trimmed.split_once('=') {
+                    let k = k.trim().to_string();
+                    let v = v.trim().to_string();
+                    if let Some(existing) = pairs.iter_mut().find(|(ek, _)| *ek == k) {
+                        existing.1 = v;
+                    } else {
+                        pairs.push((k, v));
+                    }
+                }
+            }
+        }
+    }
+    for part in jar_cookies.split(';') {
+        let trimmed = part.trim();
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let k = k.trim().to_string();
+            let v = v.trim().to_string();
+            if let Some(existing) = pairs.iter_mut().find(|(ek, _)| *ek == k) {
+                existing.1 = v;
+            } else {
+                pairs.push((k, v));
+            }
+        }
+    }
+    headers.retain(|(name, _)| !name.eq_ignore_ascii_case("cookie"));
+    if !pairs.is_empty() {
+        let combined = pairs
+            .into_iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        headers.push(("Cookie".to_string(), combined));
+    }
+}
+
 const fn is_redirect_status(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
 }
@@ -2200,5 +2275,44 @@ mod request_header_tests {
         );
         assert!(!err_body.message.contains("private"));
         assert!(!err_body.message.contains("secret123"));
+    }
+
+    #[test]
+    fn redirect_stores_and_forwards_set_cookie_same_origin() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local test server");
+        let addr = listener.local_addr().expect("local addr");
+        let server = std::thread::spawn(move || {
+            for hop in 0..2 {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).expect("read request");
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if hop == 0 {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nSet-Cookie: security=true; path=/\r\nLocation: http://{addr}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    stream.write_all(resp.as_bytes()).expect("write 302");
+                } else if req.to_ascii_lowercase().contains("cookie: security=true") {
+                    let resp =
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    stream.write_all(resp.as_bytes()).expect("write 200");
+                } else {
+                    let resp = "HTTP/1.1 403 Forbidden\r\nContent-Length: 7\r\nConnection: close\r\n\r\nmissing";
+                    stream.write_all(resp.as_bytes()).expect("write 403");
+                }
+            }
+        });
+
+        let client = HttpClient::new(ResourceLimits::strict_for_tests());
+        let url = format!("http://{addr}/");
+        let resp = client
+            .get(&url)
+            .expect("redirect with Set-Cookie must succeed");
+        server.join().expect("server thread");
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"ok");
     }
 }

@@ -199,6 +199,11 @@ pub(super) const THIS_METHODS: &[&str] = &[
     "toLocaleString",
     "toString",
     "valueOf",
+    "addListener",
+    "removeListener",
+    "addEventListener",
+    "removeEventListener",
+    "dispatchEvent",
 ];
 
 /// Methods of `Map`, `Set`, `WeakMap` and `WeakSet` (`add` is `Set`'s, `get`/`set` are `Map`'s).

@@ -47,6 +47,74 @@ impl ScriptContext {
         self.run_in_global_scope(doc, &source, "eval code", fuel, depth)
     }
 
+    /// Direct `eval(source)`: runs `source` in the caller's lexical scope (with a fresh block
+    /// scope for `let`/`const` declarations) and returns its completion value.
+    pub(super) fn direct_eval(
+        &mut self,
+        doc: &mut Document,
+        source: Option<&ScriptValue>,
+        fuel: &mut BudgetCounter,
+        depth: usize,
+    ) -> Result<ScriptValue, EvalAbort> {
+        let Some(ScriptValue::String(source)) = source else {
+            return Ok(source.cloned().unwrap_or(ScriptValue::Undefined));
+        };
+        let source = source.clone();
+        let next_bytes = self.total_script_bytes.saturating_add(source.len());
+        if let Err(violation) = check_limit(
+            LimitKind::ScriptBytes,
+            next_bytes,
+            self.limits.max_script_bytes,
+        ) {
+            return Err(EvalAbort::Lumen(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                violation.kind.as_str(),
+                violation.to_string(),
+            )));
+        }
+        self.total_script_bytes = next_bytes;
+        let program = tokenize(&source, &self.limits)
+            .and_then(|tokens| {
+                crate::parser::parse_program_with_source(&tokens, &source, &self.limits)
+            })
+            .map_err(|mut err| {
+                enrich_error_line_col(&mut err.message, &source);
+                err.message = format!("{} (in eval code {})", err.message, self.describe_origin());
+                EvalAbort::Lumen(err)
+            })?;
+        let name = format!("eval code #{}", self.script_names.len() + 1);
+        self.inherit_script_source();
+        let script = self.register_script(name, &source);
+        let saved_script = std::mem::replace(&mut self.current_script, script);
+        let saved_origins = std::mem::take(&mut self.active_origins);
+        self.scopes.push(Scope::default());
+        let result = (|| -> Result<ScriptValue, EvalAbort> {
+            crate::ast::visit_var_names(&program.statements, |name| {
+                self.declare_undefined_for_kind(&crate::JsStr::from(name), true)
+            });
+            self.hoist_fn_decls(&program.statements)?;
+            let mut last = ScriptValue::Undefined;
+            for stmt in &program.statements {
+                if matches!(stmt, Stmt::FnDecl(_)) {
+                    continue;
+                }
+                let (cf, val) = self.exec_stmt(doc, stmt, fuel, depth, None, false)?;
+                last = val;
+                match cf {
+                    ControlFlow::None => {}
+                    ControlFlow::Throw(err_val) => return Err(EvalAbort::JsThrow(err_val)),
+                    _ => break,
+                }
+            }
+            Ok(last)
+        })();
+        self.scopes.pop();
+        self.current_script = saved_script;
+        self.active_origins = saved_origins;
+        result
+    }
+
     pub(super) fn run_in_global_scope(
         &mut self,
         doc: &mut Document,

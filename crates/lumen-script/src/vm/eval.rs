@@ -753,7 +753,7 @@ impl ScriptContext {
 
     /// `super.key`: read from the parent class itself in static members (where `this` is a
     /// class), otherwise from its prototype, with getters run on `this`.
-    fn read_super_member(
+    pub(super) fn read_super_member(
         &mut self,
         doc: &mut Document,
         key: &str,
@@ -787,6 +787,62 @@ impl ScriptContext {
             Some((None, _)) => Ok(ScriptValue::Undefined),
             None => Ok(value),
         }
+    }
+
+    /// Writes `super.key = value` or `super[key] = value`: invokes a setter found on the
+    /// superclass prototype (or constructor for static methods) with `this` as receiver;
+    /// otherwise stores an own data property directly on `this` without triggering `this`'s
+    /// own prototype setters.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn write_super_member(
+        &mut self,
+        doc: &mut Document,
+        key: &str,
+        value: ScriptValue,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<(), EvalAbort> {
+        let this = self.lookup_var("this").unwrap_or(ScriptValue::Undefined);
+        if let Some(super_id) = self.active_super_class {
+            let member = if let ScriptValue::Function(_) = this {
+                match self.static_member(super_id, key) {
+                    Some(StaticMember::Getter(getter)) => {
+                        accessors::make_accessor(Some(getter), None)
+                    }
+                    Some(StaticMember::Value(v)) => v,
+                    None => ScriptValue::Undefined,
+                }
+            } else {
+                self.super_member(super_id, key)
+            };
+            if let Some((_, setter)) = accessors::accessor_parts(&member) {
+                if let Some(setter) = setter {
+                    self.call_user_fn_with_this(
+                        doc,
+                        setter,
+                        vec![value],
+                        Some(this),
+                        fuel,
+                        call_depth,
+                        event_state,
+                    )?;
+                }
+                return Ok(());
+            }
+        }
+        if let ScriptValue::ObjectRef(id) = this {
+            if let Some(pairs) = self.plain_objects.get_mut(id) {
+                if let Some((_, slot)) = pairs.iter_mut().find(|(k, _)| k == key) {
+                    *slot = value;
+                } else {
+                    pairs.push((key.to_string(), value));
+                }
+                return Ok(());
+            }
+        }
+        let _ = self.write_property(doc, &this, key, value, fuel, call_depth, event_state)?;
+        Ok(())
     }
 
     /// Keeps an argument list a call has emptied for the next call's arguments.
@@ -1098,6 +1154,16 @@ impl ScriptContext {
                 callee_val.type_of(),
             )));
         };
+        if fn_name == "eval"
+            && matches!(
+                self.functions.get(fn_id),
+                Some(CallableFn::Host(HostBuiltin::GlobalFn("eval")))
+            )
+        {
+            let next_depth = call_depth + 1;
+            self.check_call_depth(next_depth)?;
+            return self.direct_eval(doc, arg_vals.first(), fuel, next_depth);
+        }
         self.call_user_fn(doc, fn_id, arg_vals, fuel, call_depth, event_state)
     }
 

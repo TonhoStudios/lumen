@@ -130,7 +130,31 @@ impl ScriptContext {
         doc: &mut Document,
         fuel: &mut BudgetCounter,
         micro_budget: &mut BudgetCounter,
+        event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<usize, LumenError> {
+        self.run_queued_microtasks_inner(doc, fuel, micro_budget, event_state, true)
+    }
+
+    /// Runs queued microtasks and `MutationObserver` callbacks without executing newly inserted
+    /// `<script>` elements, so nested synchronous `dispatchEvent` calls do not fire a script's
+    /// `load` handler before the inserting caller returns.
+    pub(super) fn run_queued_microtasks_without_scripts(
+        &mut self,
+        doc: &mut Document,
+        fuel: &mut BudgetCounter,
+        micro_budget: &mut BudgetCounter,
+        event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<usize, LumenError> {
+        self.run_queued_microtasks_inner(doc, fuel, micro_budget, event_state, false)
+    }
+
+    fn run_queued_microtasks_inner(
+        &mut self,
+        doc: &mut Document,
+        fuel: &mut BudgetCounter,
+        micro_budget: &mut BudgetCounter,
         mut event_state: Option<&mut EventRuntimeState>,
+        run_scripts: bool,
     ) -> Result<usize, LumenError> {
         let mut count = 0usize;
         loop {
@@ -157,7 +181,7 @@ impl ScriptContext {
                 progressed = true;
                 self.flush_mutation_observers(doc, fuel, event_state.as_deref_mut())?;
             }
-            if self.has_pending_scripts() {
+            if run_scripts && self.has_pending_scripts() {
                 progressed = true;
                 self.run_inserted_scripts(doc);
             }

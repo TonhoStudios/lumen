@@ -2428,14 +2428,8 @@ fn expr_to_assign_target(expr: Expr) -> Option<AssignTarget> {
         Expr::Ident(name) => Some(AssignTarget::Ident(name)),
         Expr::Member { object, property } => Some(AssignTarget::Member { object, property }),
         Expr::Index { object, index } => Some(AssignTarget::Index { object, index }),
-        Expr::SuperMember { property } => Some(AssignTarget::Member {
-            object: Box::new(Expr::This),
-            property,
-        }),
-        Expr::SuperIndex(index) => Some(AssignTarget::Index {
-            object: Box::new(Expr::This),
-            index,
-        }),
+        Expr::SuperMember { property } => Some(AssignTarget::SuperMember { property }),
+        Expr::SuperIndex(index) => Some(AssignTarget::SuperIndex(index)),
         Expr::Array(_) | Expr::Object(_) => {
             expr_to_assign_pattern(expr).map(|pattern| AssignTarget::Pattern(Box::new(pattern)))
         }

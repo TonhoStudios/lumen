@@ -153,9 +153,10 @@ fn frames_of_other_pages_hide_their_document() {
         run(
             "var f = document.createElement('iframe'); f.src = 'https://other.example/'; \
              document.body.appendChild(f); \
-             return [f.contentDocument === null, typeof f.contentWindow.postMessage, f.contentWindow.document];"
+             var errName = ''; try { void f.contentWindow.document; } catch (e) { errName = e.name; } \
+             return [f.contentDocument === null, typeof f.contentWindow.postMessage, errName];"
         ),
-        "true,function,"
+        "true,function,SecurityError"
     );
 }
 

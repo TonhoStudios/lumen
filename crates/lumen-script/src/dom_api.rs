@@ -2908,6 +2908,10 @@ pub(crate) fn call_host_object_method(
             }
             "getComputedStyle" => ctx.get_computed_style(doc, &args).map(Some),
             "getSelection" => Ok(Some(make_selection_object())),
+            "toString" | "toLocaleString" => {
+                Ok(Some(ScriptValue::String("[object Window]".into())))
+            }
+            "valueOf" => Ok(Some(make_window_object())),
             _ => Ok(None),
         },
         "document"
@@ -5292,8 +5296,32 @@ fn call_mutation_observer_method(
         "observe" => {
             let target = match args.first() {
                 Some(ScriptValue::Element(id)) => *id,
-                Some(ScriptValue::Object(pairs)) if host_object_tag(pairs) == Some("document") => {
-                    doc.root()
+                Some(val @ (ScriptValue::Object(_) | ScriptValue::ObjectRef(_))) => {
+                    let resolved = ctx.object_properties(val).and_then(|pairs| {
+                        if host_object_tag(pairs) == Some("document") {
+                            Some(doc.root())
+                        } else {
+                            pairs.iter().find_map(|(k, v)| {
+                                if k == "__lib_holder" {
+                                    if let ScriptValue::Element(id) = v {
+                                        return Some(*id);
+                                    }
+                                }
+                                None
+                            })
+                        }
+                    });
+                    match resolved {
+                        Some(id) => id,
+                        None => {
+                            return Err(record(
+                                ErrorTier::Medium,
+                                Subsystem::Script,
+                                "SCRIPT_TYPE_ERROR",
+                                "MutationObserver.observe expects a DOM node target",
+                            ));
+                        }
+                    }
                 }
                 _ => {
                     return Err(record(

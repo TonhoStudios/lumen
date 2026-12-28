@@ -665,39 +665,145 @@
     };
     return made;
   };
-  var timeline = { currentTime: 0 };
-  Object.defineProperty(timeline, "currentTime", { get() { return performance.now(); } });
+  var DocumentTimeline = class DocumentTimeline {
+    constructor(options) { this.__lib_origin = (options && Number(options.originTime)) || 0; }
+    get currentTime() { return Math.max(0, performance.now() - this.__lib_origin); }
+    get [Symbol.toStringTag]() { return "DocumentTimeline"; }
+  };
+  var timeline = new DocumentTimeline();
+  var normalizeTiming = function (options) {
+    if (typeof options === "number") return { duration: options };
+    return options && typeof options === "object" ? Object.assign({}, options) : {};
+  };
+  var normalizeKeyframes = function (frames) {
+    if (!frames) return [];
+    if (Array.isArray(frames)) return frames.slice();
+    if (typeof frames === "object") {
+      var keys = Object.keys(frames), len = 0;
+      keys.forEach(function (k) { if (Array.isArray(frames[k]) && frames[k].length > len) len = frames[k].length; });
+      if (len === 0) return [Object.assign({}, frames)];
+      var out = [];
+      for (var i = 0; i < len; i++) {
+        var frame = {};
+        keys.forEach(function (k) { var v = frames[k]; frame[k] = Array.isArray(v) ? v[Math.min(i, v.length - 1)] : v; });
+        out.push(frame);
+      }
+      return out;
+    }
+    return [];
+  };
+  var AnimationEffect = class AnimationEffect {
+    getTiming() { return {}; }
+    getComputedTiming() { return {}; }
+    updateTiming() {}
+    get [Symbol.toStringTag]() { return "AnimationEffect"; }
+  };
+  var KeyframeEffect = class KeyframeEffect extends AnimationEffect {
+    constructor(target, frames, options) {
+      super();
+      if (target instanceof KeyframeEffect && frames === undefined) {
+        this.target = target.target;
+        this.pseudoElement = target.pseudoElement;
+        this.composite = target.composite;
+        this.iterationComposite = target.iterationComposite;
+        this.__lib_frames = target.getKeyframes();
+        this.__lib_timing = target.getTiming();
+      } else {
+        this.target = target === undefined ? null : target;
+        var opts = normalizeTiming(options);
+        this.pseudoElement = opts.pseudoElement || null;
+        this.composite = opts.composite || "replace";
+        this.iterationComposite = opts.iterationComposite || "replace";
+        this.__lib_frames = normalizeKeyframes(frames);
+        this.__lib_timing = opts;
+      }
+    }
+    getKeyframes() { return this.__lib_frames.slice(); }
+    setKeyframes(frames) { this.__lib_frames = normalizeKeyframes(frames); }
+    getTiming() { return Object.assign({ delay: 0, direction: "normal", duration: "auto", easing: "linear", endDelay: 0, fill: "auto", iterationStart: 0, iterations: 1 }, this.__lib_timing); }
+    getComputedTiming() {
+      var t = this.getTiming(), dur = typeof t.duration === "number" ? t.duration : 0;
+      return Object.assign({}, t, { activeDuration: dur * (t.iterations || 1), endTime: (t.delay || 0) + dur * (t.iterations || 1) + (t.endDelay || 0), localTime: 0, progress: 1, currentIteration: 0 });
+    }
+    updateTiming(timing) { if (timing && typeof timing === "object") Object.assign(this.__lib_timing, timing); }
+    get [Symbol.toStringTag]() { return "KeyframeEffect"; }
+  };
   // Animations are not run frame by frame: they finish at once, with the styles of the last
   // keyframe when those are kept (`fill: "forwards"`).
-  var animation = function (element, frames, options) {
-    var made = new EventTarget(), fill = options && options.fill;
-    var settled = NativePromise.withResolvers();
-    settled.promise.catch(function () {});
-    Object.assign(made, {
-      effect: { target: element, getKeyframes() { return frames || []; }, getTiming() { return options || {}; }, getComputedTiming() { return options || {}; }, updateTiming() {} },
-      playState: "running", currentTime: 0, startTime: 0, playbackRate: 1, id: options && options.id || "", timeline: timeline, pending: false,
-      onfinish: null, oncancel: null, onremove: null, ready: NativePromise.resolve(made), finished: settled.promise,
-      play() {}, pause() { this.playState = "paused"; }, reverse() {}, updatePlaybackRate() {}, persist() {}, commitStyles() {},
-      cancel() { this.playState = "idle"; if (this.oncancel) this.oncancel(new Event("cancel")); },
-      finish() {
-        if (this.playState === "finished" || this.playState === "idle") return;
-        this.playState = "finished";
-        var last = Array.isArray(frames) ? frames[frames.length - 1] : null;
-        if (last && (fill === "forwards" || fill === "both")) {
-          Object.keys(last).forEach(function (name) { if (!/^(offset|easing|composite)$/.test(name)) element.style[name] = last[name]; });
-        }
-        settled.resolve(made);
-        var event = new Event("finish");
-        if (made.onfinish) made.onfinish(event);
-        made.dispatchEvent(event);
+  var Animation = class Animation extends EventTarget {
+    constructor(effect, tl) {
+      super();
+      var made = this;
+      var settled = NativePromise.withResolvers();
+      settled.promise.catch(function () {});
+      this.__lib_settled = settled;
+      this.effect = effect || null;
+      this.timeline = tl === undefined ? timeline : tl;
+      this.playState = "idle";
+      this.currentTime = 0;
+      this.startTime = null;
+      this.playbackRate = 1;
+      this.id = (effect && effect.__lib_timing && effect.__lib_timing.id) || "";
+      this.pending = false;
+      this.replaceState = "active";
+      this.onfinish = null;
+      this.oncancel = null;
+      this.onremove = null;
+      this.ready = NativePromise.resolve(made);
+      this.finished = settled.promise;
+    }
+    play() {
+      var made = this;
+      this.playState = "running";
+      if (this.startTime === null) this.startTime = this.timeline ? this.timeline.currentTime : 0;
+      setTimeout(function () { if (made.playState === "running") made.finish(); }, 0);
+    }
+    pause() { this.playState = "paused"; }
+    reverse() { this.playbackRate = -this.playbackRate; }
+    updatePlaybackRate(rate) { this.playbackRate = Number(rate); }
+    persist() { this.replaceState = "persisted"; }
+    commitStyles() {
+      var eff = this.effect, el = eff && eff.target, frames = eff && eff.getKeyframes ? eff.getKeyframes() : null;
+      var last = Array.isArray(frames) ? frames[frames.length - 1] : null;
+      if (el && el.style && last) {
+        Object.keys(last).forEach(function (name) { if (!/^(offset|easing|composite)$/.test(name)) el.style[name] = last[name]; });
       }
-    });
-    setTimeout(function () { if (made.playState === "running") made.finish(); }, 0);
-    return made;
+    }
+    cancel() {
+      this.playState = "idle";
+      var event = new Event("cancel");
+      if (this.oncancel) this.oncancel(event);
+      this.dispatchEvent(event);
+    }
+    finish() {
+      if (this.playState === "finished" || this.playState === "idle") return;
+      this.playState = "finished";
+      var eff = this.effect, el = eff && eff.target;
+      var timing = eff && eff.getTiming ? eff.getTiming() : {};
+      var fill = timing && timing.fill;
+      var frames = eff && eff.getKeyframes ? eff.getKeyframes() : null;
+      var last = Array.isArray(frames) ? frames[frames.length - 1] : null;
+      if (el && el.style && last && (fill === "forwards" || fill === "both")) {
+        Object.keys(last).forEach(function (name) { if (!/^(offset|easing|composite)$/.test(name)) el.style[name] = last[name]; });
+      }
+      this.__lib_settled.resolve(this);
+      var event = new Event("finish");
+      if (this.onfinish) this.onfinish(event);
+      this.dispatchEvent(event);
+    }
+    get [Symbol.toStringTag]() { return "Animation"; }
+  };
+  hidden(global, { DocumentTimeline: DocumentTimeline, AnimationEffect: AnimationEffect, KeyframeEffect: KeyframeEffect, Animation: Animation });
+  var animation = function (element, frames, options) {
+    var anim = new Animation(new KeyframeEffect(element, frames, options), timeline);
+    anim.play();
+    return anim;
   };
   hidden(Element.prototype, {
     getAttributeNode(name) { name = String(name).toLowerCase(); return this.hasAttribute(name) ? attributeNode(this, name) : null; },
+    getAttributeNodeNS(ns, name) { return this.getAttributeNode(name); },
     setAttributeNode(node) { var old = this.getAttributeNode(node.name); this.setAttribute(node.name, node.value); return old; },
+    setAttributeNodeNS(node) { return this.setAttributeNode(node); },
     removeAttributeNode(node) { this.removeAttribute(node.name); return node; },
     webkitMatchesSelector(selector) { return this.matches(selector); },
     msMatchesSelector(selector) { return this.matches(selector); },
@@ -894,6 +1000,7 @@
     }
   });
   root("wasDiscarded", function () { return false; });
+  root("timeline", function () { return timeline; });
   hidden(global, { HTMLDocument: Document });
 
   // ---- Fragments, shadow roots and text: what elements do natively -------------------------

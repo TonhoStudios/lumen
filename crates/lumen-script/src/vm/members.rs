@@ -254,6 +254,19 @@ impl ScriptContext {
                         return Ok(ScriptValue::Function(id));
                     }
                 }
+                if matches!(
+                    prop,
+                    "addListener"
+                        | "removeListener"
+                        | "addEventListener"
+                        | "removeEventListener"
+                        | "dispatchEvent"
+                ) && host_object_tag(pairs) == Some("media_query_list")
+                {
+                    if let Some(&id) = self.this_methods.get(prop) {
+                        return Ok(ScriptValue::Function(id));
+                    }
+                }
                 if let Some(value) = self.patched_class_member(doc, pairs, prop) {
                     return Ok(value);
                 }

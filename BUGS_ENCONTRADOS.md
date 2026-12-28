@@ -341,3 +341,164 @@ Ao corrigir cada item abaixo, seguir `AGENTS.MD`:
 - **Merriam-Webster (0 avisos de script; 18 `medium` HTTP 404):** `document.cookie.match` não reproduziu mais; restam 18 imagens com URLs UUID retornando HTTP 404 na raiz do domínio.
 - **B3 (`b3.com.br`):** fechou isolado em `--release` com **0 warnings** em 56,6 ms (timeout anterior ocorreu apenas sob carga paralela do lote).
 - **Observações não-bug (limites/rede externos):** `IMAGE_WIDTH` (4096 px) em `ziglang.org`, `nasa.gov` e `nba.com`; subrecursos HTTP 404/401/403/451 externos em `vite.dev`, `esa.int`, `slack.com`, `reddit.com`, `nba.com`; DNS externo `p.adsymptotic.com` na `samsung.com/br/`; timeout de fetch no `deno.com`.
+
+
+---
+
+## Quarto lote paralelo de 100 sites reais inéditos em `--release` (28/12/2026)
+
+- **Configuração:** 100 sites públicos inéditos (zero sobreposição de URL/domínio com os lotes de 25/12, 27/12 e com o terceiro lote de 100 sites de 28/12; conferido contra `C:\Users\Admin\AppData\Local\Temp\lumen-batch-*`, `BUGS_ENCONTRADOS.md` e `CONTINUAR.md`), 8 workers paralelos, timeout de 65 s por site, `--settle 1500`, binário `target\release\lumen-cli.exe` recompilado às 11:24 (posterior às últimas edições de `ast.rs`). Saída em `C:\Users\Admin\AppData\Local\Temp\lumen-batch-100b-20261228` (`sites.txt`, `summary.json`, `<site>.out.txt`). Tempo total de parede: **171,5 s**.
+- **Resumo do lote (avisos impressos pelo CLI, mesma metodologia do lote anterior):** **93/100** com exit `0` e screenshot (`0` panics, `0 critical`, `0 high`; **52/93** com `0` avisos totais e **60/93** com `0` avisos `medium+`), **6/100** falharam por erro de rede/HTTP (`caixa.gov.br` limite `HTTP_REDIRECTS`, `unesp.br` e `fiocruz.br` timeout de cabeçalhos, `fsf.org` falha de handshake TLS, `kotaku.com` e `etymonline.com` HTTP 403 com desafio Cloudflare) e **1/100** atingiu o timeout de 65 s (`atptour.com`).
+- **Lacuna de diagnóstico encontrada:** uma segunda passada com `LUMEN_LOG_DIR` (165,4 s) mostrou que vários erros `medium` registrados nos `.jsonl` **não aparecem** no resumo `Warnings:` do CLI: `CONSOLE_ERROR` (gravado como `medium`), `SCRIPT_UNHANDLED_REJECTION`, `SCRIPT_LISTENER_ERROR`, `MEDIA_NOT_SUPPORTED`, `JSON_SYNTAX_ERROR`, `SCRIPT_SYNTAX_ERROR`, `SCRIPT_REGEX_LIMIT` e `INSERTED_SCRIPT_HTTP_STATUS` (que às vezes sai como `low`). Por isso páginas totalmente brancas saíram com "0 avisos": `nintendo.com` (11.864 nós, 7 caixas), `rollingstone.com`, `variety.com` e `hollywoodreporter.com` (5–7 caixas). `unesp.br` falhou por timeout na primeira passada e renderizou (exit `0`) na segunda.
+- **Páginas brancas ou quase vazias com exit `0`:** `nintendo.com`, `rollingstone.com`, `variety.com`, `hollywoodreporter.com` (totalmente brancas); `mlb.com` (tela "Application error: a client-side exception has occurred"); `bb.com.br` (página de `<meta http-equiv="refresh" content="0;url=/site">` + desafio Cloudflare; `/site` responde 403); `tomshardware.com` e `pcgamer.com` (tela "Please enable JavaScript / Allow Ads to Continue", 101 nós); `lance.com.br` (o próprio site devolveu "Erro 500").
+
+### Grupos de erros candidatos a causa raiz no motor (prioridade para o próximo ciclo)
+
+| # | Assinatura | Sites | Exemplos | Causa provável / observação |
+| --- | --- | --- | --- | --- |
+| 1 | Página branca: `ReferenceError: KeyframeEffect is not defined` (console) + `reading 'cookies' of t.req` | 1 | Nintendo | `KeyframeEffect` (Web Animations) ausente derruba a hidratação do Next.js; `t.req` indefinido sugere objeto de requisição ausente no runtime do cliente. |
+| 2 | `TypeError: body stream already read` em `fetch` (ATS, `inserted script` de anúncios) | 6 | AdoroCinema, Billboard, Correio Braziliense, MarketWatch, Rolling Stone, Variety | `Response`/`ReadableStream` possivelmente marcado como consumido indevidamente (ou `clone()`/`tee()` incorreto). Coincide com as páginas brancas da PMC (Rolling Stone, Variety). |
+| 3 | `'bt' is not a function (binding type string)` e `reading 'util' of e` no mesmo script inserido | 4 | Billboard, Hollywood Reporter, Rolling Stone, Variety | Mesmo script (`inserted script`, fonte comum) da plataforma PMC; parece ligação incorreta de função/namespace. |
+| 4 | `MutationObserver.observe expects a DOM node target` | 5 | Correio Braziliense, Nintendo, PC Gamer, Smithsonian, Tom's Hardware | Alvo não reconhecido como nó (talvez `Document`, `ShadowRoot` ou nó de outro documento). |
+| 5 | `__webpack_require__ is not defined at the top level of eval code` | 3 | Omelete, PC Gamer, Tom's Hardware | `eval` indireto/direto com escopo de módulo webpack; `devtool: eval` depende do escopo léxico do chamador. |
+| 6 | `cannot call method 'call'/'apply' on non-object value (undefined)` (`x(...)[...].call`) | 3 | Bradesco, Casas Bahia, Correio Braziliense | Método de protótipo ausente ou lookup de propriedade computada retornando `undefined`. |
+| 7 | `cannot call method 'getVoices' on non-object value (undefined)` (x93) | 1 | Americanas | `speechSynthesis` ausente (`window.speechSynthesis` `undefined`). |
+| 8 | `property 'extend' is not a function` (`InteractionType.extend`) | 3 | CBC, GameSpot, Pitchfork | `extend` de biblioteca (provável protótipo/herança) ausente ou sobrescrito. |
+| 9 | `method 'initializeSegments' not found on object` | 5 | MarketWatch, Tom's Hardware, PC Gamer, CNET, ZDNet | Método ausente em instância; aparece também em rejeições não tratadas. |
+| 10 | `new target (undefined) (undefined) is not a constructor` | 2 | Casas Bahia, CBC | `new.target`/`Reflect.construct` com construtor indefinido; diagnóstico pouco claro. |
+| 11 | `unexpected end of JSON input at byte 0 of 0` | 7 | Billboard, CBC, Dictionary, GSMArena, Investopedia, Letras, Olhar Digital | `JSON.parse` de corpo vazio (resposta vazia/bloqueada ou corpo já consumido — ver #2). |
+| 12 | `SCRIPT_CALL_DEPTH` (10.001) / `SCRIPT_TIME` (30 s) | 6 | ATP Tour (86.828 registros de profundidade, timeout de 65 s), Swift, NFL, Billboard, Hollywood Reporter, Variety | Recursão excessiva; ATP Tour também tem `unknown string method 'getAttribute'`. |
+| 13 | `caixa.gov.br`: `HTTP_REDIRECTS` 21 > 20 | 1 | Caixa | O servidor responde 302 para si mesmo com `Set-Cookie: security=true`; com cookie, `curl` conclui em 2 redirecionamentos. Verificar se o cookie é reenviado nos redirecionamentos. |
+| 14 | `unexpected character 'U+FFFD' at byte 0` | 1 | AdoroCinema | Script inserido começando com caractere de substituição: possível problema de decodificação/BOM. |
+| 15 | `PNG_BAD_CRC` em imagem embutida | 1 | Letras | Decodificador PNG rejeita CRC; confirmar se o arquivo é realmente inválido. |
+| 16 | APIs ausentes pontuais | 1 cada | Casas Bahia (`__lookupSetter__`, `window.toString`), UEFA (`Iterator.from`), CBC (`WebAssembly`), FIFA (`String.prototype.toLocaleString`), Itaú (`Class constructor 'Ip' cannot be invoked without 'new'`), Quanta (`arguments.callee`), Scientific American (`reading 'configurable'`) | Verificar caso a caso. |
+| 17 | `IMAGE_UNSUPPORTED_FORMAT` com assinatura `52 30 6c 47` ("R0lG" = base64 de "GIF") | 1 | Shopify | Possível `data:` URL em base64 não decodificada antes da detecção de formato. |
+
+### Mensagens pouco claras (melhorar diagnóstico)
+- O resumo `Warnings:` do CLI omite `medium` que só aparecem em `LUMEN_LOG_DIR` (ver acima); páginas brancas deveriam gerar um aviso explícito.
+- `new target (undefined) (undefined) is not a constructor`: não diz qual expressão foi usada como construtor.
+- `'bt' is not a function (binding type string)` / `'cr' is not a function (binding type boolean)` / `'d' is not a function`: nomes minificados sem indicar o objeto dono.
+- `IMAGE_UNSUPPORTED_FORMAT: unknown signature ...` não informa a URL quando é imagem embutida nem se o conteúdo parece HTML/base64.
+- `cannot call method 'call' on non-object value (undefined)`: não informa a expressão cujo resultado é `undefined`.
+
+### Itens externos / não-bug e limites
+- **HTTP/TLS/anti-bot:** `kotaku.com` e `etymonline.com` 403 (Cloudflare challenge); `fsf.org` `TLS_HANDSHAKE_FAILED`; `bb.com.br` desafio Cloudflare + meta refresh; `unesp.br`/`fiocruz.br` timeout de cabeçalhos (rede).
+- **Subrecursos externos:** HTTP 404/403/451/502/503 em imagens, fontes e scripts (Bradesco, Prisma, Quanta, Lonely Planet, Spiegel, Embraer, Corriere, Variety, Itaú etc.); `INSERTED_SCRIPT_HTTP_STATUS` 403/404/502/503; preflight CORS 403/404.
+- **Limites intencionais:** `IMAGE_WIDTH` 4096 px (NFL, Nubank, R7, Unesp), `WEB_FONTS` 512 (MarketWatch, Smithsonian), `SELECTORS_PER_RULE` 1024 (Ubuntu), `SHADOW_BLUR_PX` 64, `MEDIA_NOT_SUPPORTED` (`play()` sem fonte suportada, 19 sites), Service Workers e IndexedDB não suportados, `pushManager` ausente (IGN).
+- **Erros do próprio site / terceiros:** `lance.com.br` "Erro 500"; `mlb.com` "Application error"; telas anti-adblock de Tom's Hardware/PC Gamer; `smithsonianmag.com` `$ is not defined`; `suno.com.br` `gtag is not defined`; `bradesco` `textobusca`/`Swiper` não definidos; `petrobras` `classList` de `input` nulo; `engadget` `button.addEventListener` em `null`; `spiegel` `_x_teleportBack` em `null`; FIFA/Casas Bahia métodos aleatórios em `iterator` (padrão de anti-bot, como NBA no lote anterior).
+
+## Correções aplicadas — Onda 1 do 4º lote (2026-12-28)
+
+### Bug #34 — Lacuna de visibilidade de erros `medium+` no `lumen-cli` e nota de página branca
+- **Causa raiz:** `lumen-cli` exibia apenas `RenderOutput.warnings`, omitindo erros `medium+` gravados diretamente via `lumen_error::record(...)` (como `CONSOLE_ERROR`, `SCRIPT_UNHANDLED_REJECTION`, `SCRIPT_LISTENER_ERROR`, `SCRIPT_SYNTAX_ERROR`, `JSON_SYNTAX_ERROR` e erros em threads worker).
+- **Correção:** Adicionado `ScopedErrorCapture` em `crates/lumen-error/src/logger.rs` (exportado em `crates/lumen-error/src/lib.rs`), integrado a `run_render` com deduplicação `merge_captured_errors` e nota de possível página em branco (`>= 100` nós DOM e `<= 10` caixas) em `crates/lumen-cli/src/main.rs`, além de contexto sanitizado `embedded image data:...` em `crates/lumen-engine/src/net_loader/live_images.rs`.
+- **Verificação (`--release`):** `variety.com` passou de `Warnings: 3` (ocultando 15 erros `medium` do `.jsonl`) para `Warnings: 18 (16 unique)` + nota explícita de página em branco (`7176 nodes, 7 boxes`).
+
+### Bug #35 — Nintendo: `KeyframeEffect is not defined` / página branca
+- **Causa raiz:** `KeyframeEffect`, `DocumentTimeline` e `document.timeline` não existiam e `Animation`/`AnimationEffect` eram stubs de construtor ilegal em `prelude/web.js`.
+- **Correção:** Implementados `DocumentTimeline`, `AnimationEffect`, `KeyframeEffect` e `Animation` construtíveis em `crates/lumen-script/src/prelude/dom.js` (removendo os stubs de `crates/lumen-script/src/prelude/web.js`) e conectado `Element.prototype.animate`.
+- **Verificação (`--release`):** `nintendo.com` saiu de página em branco (`11.864 nós / 7 caixas`, 10+ `CONSOLE_ERROR` de `KeyframeEffect` e `client-side-exception`) para **página completa renderizada (`12.198 nós / 4.262 caixas`, 12,1 s, 0 erros de `KeyframeEffect`)**.
+
+### Bug #36 — `fetch` / `Response`: `body stream already read` (6 sites)
+- **Causa raiz:** O getter `body` em `crates/lumen-script/src/prelude/web.js` marcava `owner.__lib_used = true` dentro de `start(controller)` ao apenas inspecionar `response.body`, fazendo chamadas subsequentes a `.text()`/`.json()`/`.clone()` rejeitarem.
+- **Correção:** Removido `owner.__lib_used = true` de `get body()`, passando a marcar uso somente quando o stream é efetivamente perturbado (`getReader()` / `cancel()` / `tee()` / `pipeTo()`), e adicionado `tee()` em `Response.prototype.clone()`.
+- **Verificação (`--release`):** `body stream already read` zerado em `variety.com`, `rollingstone.com` e `correiobraziliense.com.br`.
+
+### Bug #37 — `MutationObserver.observe expects a DOM node target` (5 sites)
+- **Causa raiz:** `call_mutation_observer_method` em `crates/lumen-script/src/dom_api.rs` aceitava apenas `ScriptValue::Element` e `ScriptValue::Object` com tag `document`, rejeitando documentos criados por script (`DOMParser`, `createHTMLDocument`, `iframe.contentDocument`) armazenados em `ObjectRef` com `__lib_holder`.
+- **Correção:** Estendido `MutationObserver.observe` para resolver `Object`/`ObjectRef` com tag `document` ou propriedade `__lib_holder`.
+- **Verificação (`--release`):** `MutationObserver.observe expects a DOM node target` zerado em `pcgamer.com`, `correiobraziliense.com.br` e `nintendo.com`.
+
+### Bug #38 — Americanas: `speechSynthesis.getVoices` em `undefined` (×93)
+- **Causa raiz:** `SpeechSynthesisUtterance` existia em `prelude/web.js`, mas `SpeechSynthesis` e `window.speechSynthesis` não estavam expostos.
+- **Correção:** Implementado `SpeechSynthesis` e exposto `window.speechSynthesis` em `crates/lumen-script/src/prelude/web.js`.
+- **Verificação (`--release`):** `americanas.com.br` caiu de **98 avisos (93× `getVoices`)** para **0 avisos** (`793 nós / 330 caixas`, 3,9 s).
+
+### Bug #39 — Caixa (`caixa.gov.br`): `HTTP_REDIRECTS` 21 > 20 com `Set-Cookie: security=true`
+- **Causa raiz:** `HttpClient::request_parsed` em `crates/lumen-net/src/http.rs` descartava cabeçalhos `Set-Cookie` retornados em respostas `30x` durante o laço de redirecionamento.
+- **Correção:** Mantido um `CookieJar` por cadeia de redirecionamento em `HttpClient::request_parsed` que armazena `Set-Cookie` de cada salto `30x` e reenvia os cookies elegíveis no salto seguinte via `merge_cookie_header` (respeitando integralmente regras de domínio, caminho, `Secure`, `SameSite`, origem cruzada e `ResourceLimits`).
+- **Verificação (`--release`):** `caixa.gov.br` saiu de **falha `HTTP_REDIRECTS` (21 > 20)** para **exit `0`, `4.668 nós / 1.299 caixas` em 5,5 s**.
+
+### Bug #40 — Webpack `eval`: `__webpack_require__ is not defined` (3 sites)
+- **Causa raiz:** Toda chamada `eval(...)` em `lumen-script` era despachada como `indirect_eval` (`run_in_global_scope`), ignorando o escopo léxico da função chamadora.
+- **Correção:** Implementado `direct_eval` em `crates/lumen-script/src/vm/scripts.rs`, despachado em `call_named` (`crates/lumen-script/src/vm/eval.rs`) quando `eval(...)` é chamado diretamente, e adicionado bailout no compilador de bytecode (`crates/lumen-script/src/bytecode/compiler.rs`) para funções com `eval(...)` direto.
+- **Verificação (`--release`):** `__webpack_require__ is not defined` zerado em `omelete.com.br` (`4.069 nós / 1.063 caixas`, 0 erros de script) e `pcgamer.com`.
+
+### Nota sobre Shopify (`IMAGE_UNSUPPORTED_FORMAT` `52 30 6c 47`)
+- Confirmado nos logs `.jsonl` que a URL é o endpoint HTTP `https://gtm.shopify.com/_/set_cookie` (não uma `data:` URL): o servidor externo responde com texto base64 cru (`R0lG...`) em vez de bytes GIF binários.
+
+## Correções da Onda 2 (4º lote) — **RESOLVIDAS na árvore de trabalho (`changelog/0.16.5/`)**
+
+### Bug #41 — `arguments.callee` ausente em funções não-estritas (GameSpot, CBC, Pitchfork, Quanta Magazine)
+- **Causa raiz:** `call_user_fn_with_this` em `crates/lumen-script/src/vm/calls.rs` criava `arguments` como `JsArray::of_kind(..., ArrayKind::Arguments)` sem definir `callee`. No Parse.ly (`i.extend = arguments.callee`), `InteractionType.extend` virava `undefined` (`property 'extend' is not a function`); no MathJax (Quanta), `arguments.callee.Init` falhava.
+- **Correção:** Definida a propriedade nomeada não-enumerável `callee` apontando para `fn_id` no objeto `arguments` de funções não-estritas em `crates/lumen-script/src/vm/calls.rs`. Teste `non_strict_arguments_callee_returns_current_function_and_is_non_enumerable`.
+- **Verificação (`--release`):** `pitchfork.com` caiu de **18 medium → 0 avisos** (`2.068 nós / 1.366 caixas`, 4,7 s); `gamespot.com` caiu de **4 → 2 avisos** (`4.267 nós / 1.569 caixas`, `extend` zerado); `cbc.ca` caiu de **33 → 12 avisos** (`extend` zerado); `quantamagazine.org` zerou `arguments.callee.Init`.
+
+### Bug #42 — Atribuição `super.prop = valor` entrava em recursão infinita (`swift.org`)
+- **Causa raiz:** `expr_to_assign_target` em `crates/lumen-script/src/parser.rs` convertia `Expr::SuperMember` / `Expr::SuperIndex` para `AssignTarget::Member { object: Expr::This, ... }`, fazendo `set speed(t) { super.speed = t; }` (anime.js) chamar `this.speed = t` recursivamente até estourar `SCRIPT_CALL_DEPTH` (10.001).
+- **Correção:** Adicionados `AssignTarget::SuperMember` e `AssignTarget::SuperIndex` em `ast.rs`, `parser.rs`, `suspend.rs` e `bytecode/compiler.rs`, `Place::SuperProperty` em `vm/assignment.rs`, e `write_super_member` em `vm/eval.rs` invocando o setter da superclasse com `this` como receptor. Teste `super_property_assignment_invokes_superclass_setter_without_recursing`.
+- **Verificação (`--release`):** `swift.org` caiu de **2 medium (`SCRIPT_CALL_DEPTH`) → 0 avisos** (`1.458 nós / 489 caixas`, 1,17 s).
+
+### Bug #43 — `iframe.contentWindow` cross-origin retornava `undefined` em vez de `SecurityError` (`atptour.com`, timeout + 86.828 erros)
+- **Causa raiz:** Em `crates/lumen-script/src/prelude/documents.js`, o proxy `contentWindow` de um `<iframe>` não-vazio (`!blank`) retornava `undefined` ao ler `.document` em vez de lançar `DOMException("SecurityError")` (HTML Living Standard §7.2.2). No `EnvironmentPurifier` do `atptour.com`, `new e(t.contentWindow.document && t.contentWindow)` recebia `undefined`, caía no default `t = window`, encontrava o mesmo `<iframe>` novamente e recursava 86.828 vezes até estourar o timeout de 35 s.
+- **Correção:** Restringidas as propriedades acessíveis no proxy `contentWindow` cross-origin às permitidas pela especificação HTML §7.2.2, lançando `DOMException("SecurityError")` para propriedades restritas como `document`. Teste atualizado em `document_tests.rs` (`frames_of_other_pages_hide_their_document`).
+- **Verificação (`--release`):** `atptour.com` saiu de **TIMEOUT (>35 s) com 86.828 `SCRIPT_CALL_DEPTH`** para **exit `0` em 6,70 s (`3.500 nós / 704 caixas`, 0 `SCRIPT_CALL_DEPTH`)**.
+
+### Bug #44 — `Element.prototype.setAttributeNodeNS` / `getAttributeNodeNS` ausentes (`scientificamerican.com`)
+- **Causa raiz:** `prelude/dom.js` definia `getAttributeNode`, `setAttributeNode` e `removeAttributeNode`, mas omitia `setAttributeNodeNS` e `getAttributeNodeNS`, fazendo `Object.getOwnPropertyDescriptor(Element.prototype, "setAttributeNodeNS")` retornar `undefined` (`reading 'configurable' of e`).
+- **Correção:** Adicionados `getAttributeNodeNS` e `setAttributeNodeNS` em `crates/lumen-script/src/prelude/dom.js`. Teste `element_attribute_node_ns_methods_and_descriptors_exist`.
+- **Verificação (`--release`):** `reading 'configurable' of e` zerado em `scientificamerican.com`.
+
+### Bug #45 — Métodos de `IntersectionObserver` / `ResizeObserver` / `PerformanceObserver` / `ReportingObserver` ilegíveis como propriedades (`uefa.com`)
+- **Causa raiz:** `HostBuiltin::NoopObserver` retornava um objeto host sem métodos de protótipo legíveis como propriedades, fazendo `u.observe.bind(u)` falhar com `cannot call method 'bind' on non-object value (undefined)`.
+- **Correção:** Substituídos por classes completas em `crates/lumen-script/src/prelude/web.js` com métodos de protótipo `observe`, `unobserve`, `disconnect` e `takeRecords` (além de `PerformanceObserver.supportedEntryTypes`). Teste `observers_expose_bindable_prototype_methods`.
+- **Verificação (`--release`):** `u.observe.bind` zerado em `uefa.com`, e os nós DOM subiram de `4.360` para `7.127`.
+
+### Bug #46 — APIs padrão ausentes (`window.toString`, `__lookupGetter__`/`__lookupSetter__`, `Iterator.from`, `String.prototype.toLocaleString`) e fallback de `Object.prototype` em objetos host
+- **Causa raiz:** (a) `call_host_object_method` para `"window"` em `dom_api.rs` não tratava `toString`/`toLocaleString`/`valueOf`; (b) `prelude/language.js` não expunha `Iterator.from` (ES2025) nem os métodos Annex B `Object.prototype.__lookupGetter__`/`__lookupSetter__`/`__defineGetter__`/`__defineSetter__`; (c) `vm/object_methods.rs` não consultava `object_prototype_member` para `ScriptValue::Object(pairs)` (como `XMLHttpRequest.prototype`); (d) `vm/primitive_methods.rs` e `vm/setup.rs` omitiam `toLocaleString` em `String.prototype`.
+- **Correção:** Implementadas as 4 APIs e o fallback em `dom_api.rs`, `prelude/language.js`, `vm/object_methods.rs`, `vm/primitive_methods.rs` e `vm/setup.rs`. Teste `window_to_string_lookup_accessors_iterator_from_and_string_to_locale_string`.
+- **Verificação (`--release`):** `casasbahia.com.br` caiu de **52 → 25 avisos** (todos os 23 `window.toString` e `XMLHttpRequest.prototype.__lookupSetter__` zerados); `uefa.com` zerou `Iterator.from is not a function`.
+
+### Itens do 4º lote já resolvidos pela Onda 1 ou confirmados como externos / anti-bot
+- **Já resolvidos pela Onda 1 (verificados em `--release`):**
+  - **PMC (`rollingstone.com`, `hollywoodreporter.com`):** saíram de página branca (5–7 caixas) para **`5.799 nós / 1.223 caixas` (0 erros de script)** no Rolling Stone e **`6.846 nós / 1.584 caixas`** no Hollywood Reporter.
+  - **`initializeSegments` (`cnet.com`, `zdnet.com`):** **0 avisos** em ambos (`5.312 nós / 1.327 caixas` no CNET; `3.792 nós / 1.020 caixas` no ZDNet).
+  - **`unexpected end of JSON input` (`dictionary.com`):** **0 avisos** (`1.191 nós / 296 caixas`).
+  - **`nfl.com`:** **0 erros de script** (`2.998 nós / 1.171 caixas`; apenas `IMAGE_WIDTH` > 4096 intencional).
+  - **`adorocinema.com`:** **0 erros de script** (`3.243 nós / 1.460 caixas`; `U+FFFD` não se reproduziu, restando apenas imagem 404 externa e `MEDIA_NOT_SUPPORTED`).
+- **Confirmados como anti-bot externo (Akamai Bot Manager — não contornar):**
+  - `banco.bradesco` (`external script #3`, `28 nós / 2 caixas`), `casasbahia.com.br` (`external scripts #29/#30`), `fifa.com` (`external script #7`, `67 nós / 3 caixas`): todos executam payloads VM ofuscados do Akamai Bot Manager (`calling LH/J7/CR(...)[...].apply/call`).
+- **Confirmado como recurso externo:**
+  - `letras.mus.br` (`PNG_BAD_CRC` em imagem embutida: `expected 0x027e01e5, got 0x43748186`) — CRC corrompido no chunk `IDAT` do PNG servido pela página (além de Akamai bloquear `curl` padrão com 403).
+
+## Correções da Onda 3 (residuais do 4º lote) — **RESOLVIDAS na árvore de trabalho (`changelog/0.16.5/`)**
+
+### Bug #47 — `dispatchEvent()` síncrono aninhado disparava `run_inserted_scripts` antes do retorno do chamador (`scientificamerican.com`)
+- **Causa raiz:** Em `crates/lumen-script/src/vm/events.rs`, o ramo aninhado de `dispatchEvent` (`call_depth > 0 || !active_origins.is_empty()`) chamava `run_queued_microtasks`, que por sua vez chamava `run_inserted_scripts(doc)` em `vm/promises.rs`. No `sciam-C9xNaySQ.js`, `document.body.appendChild(_); G("script-loadstart", u); d = ie(...)` executava o script inserido e disparava `_.onload` (`y()`) dentro de `dispatchEvent`, chamando `d()` antes de `d = ie(...)` ser atribuído.
+- **Correção:** Adicionado `run_queued_microtasks_without_scripts` em `crates/lumen-script/src/vm/promises.rs` e usado no ramo aninhado de `dispatchEvent` em `crates/lumen-script/src/vm/events.rs`. Teste `nested_dispatch_event_does_not_run_inserted_scripts_synchronously`.
+- **Verificação (`--release`):** todos os 6 erros/rejeições de `'d' is not a function` em `scientificamerican.com` foram zerados.
+
+### Bug #48 — `new Date(existingDate)` retornava `NaN` e métodos desconhecidos em `Number`/`Boolean` não lançavam `TypeError` (`scientificamerican.com` / Osano)
+- **Causa raiz:** (a) `HostBuiltin::Date` em `crates/lumen-script/src/vm/calls.rs` convertia `[value]` com `value.to_number()`, fazendo `new Date(existingDate)` retornar `NaN`; (b) `number_method` e `bool_method` em `crates/lumen-script/src/vm/primitive_methods.rs` retornavam `Ok((ScriptValue::Undefined, None))` para métodos desconhecidos em vez de lançar `TypeError`. No Osano (`osano.js`), `try { n = Math.round(e.getTime() / 100) } catch { n = e }` com `e` numérico recebia `undefined` em vez de entrar no `catch`, gerando `NaN` no bitstring TCF (`InvalidBitStringError`).
+- **Correção:** Tratado clone de `Date` e coerção `ToPrimitive` em `HostBuiltin::Date` (`vm/calls.rs`), e alterado `number_method` e `bool_method` (`vm/primitive_methods.rs`) para lançarem `TypeError` em métodos desconhecidos. Teste `new_date_clones_date_and_primitive_unknown_methods_throw_type_error`.
+- **Verificação (`--release`):** `scientificamerican.com` caiu de **12 avisos (8 únicos) → 2 avisos (2 únicos)** (`1.394 nós / 1.013 caixas`, 4,25 s), zerando todos os `InvalidBitStringError` e `'d' is not a function`.
+
+### Bug #49 — `Error.prototype.stack` usava o rótulo redigido em vez da URL sanitizada do script (`itau.com.br` / Parcel HandTalk)
+- **Causa raiz:** `error_stack` em `crates/lumen-script/src/vm/errors.rs` preenchia os quadros com `self.script_name(origin.script)` (`"external script #73 (source ...)"`) em vez da URL do script em `script_sources`. No `handtalk.min.js` (Parcel), `getBundleURL()` analisa `new Error().stack` com regex de URL `https?://...`; sem URL no stack, caía em `"/"`, requisitando `/TranslatorPanel.333332ec.js` e 7 chunks na origem `www.itau.com.br` (retornando 7× HTTP 503).
+- **Correção:** Adicionado `stack_frame_location` + `sanitize_stack_url` em `crates/lumen-script/src/vm/errors.rs` (e tornado `ScriptSource::url` `pub(super)` em `vm/error_events.rs`), expondo apenas `scheme://host/path` (removendo credenciais `user:pass@`, query string e fragmento). Teste `error_stack_exposes_sanitized_script_url_without_credentials_or_query`.
+- **Verificação (`--release`):** `itau.com.br` caiu de **16 avisos (10 únicos) → 1 aviso (1 único)** (`2.954 nós / 704 caixas`, 3,38 s), zerando todos os **7× HTTP 503** e o `Failed to fetch dynamically imported module: /TranslatorPanel.333332ec.js` (restando apenas erro de configuração GTM do próprio site; `Class constructor 'Ip'` não se reproduziu).
+
+### Bug #50 — `Array.prototype.slice` e `String.prototype.slice` tratavam `end = undefined` como `0` em vez de `length` (`atptour.com` / Splide.js)
+- **Causa raiz:** `slice_bounds` em `crates/lumen-script/src/vm/array_methods.rs` e `"slice"` em `crates/lumen-script/src/vm/primitive_methods.rs` usavam `args.get(1).map_or(len, |v| v.to_number() as isize)`. Quando `end` era explicitamente `undefined` (como em `Array.prototype.slice.call(arguments, 1, undefined)` no Splide.js), `Undefined.to_number()` produzia `NaN` → `0`, retornando `[]`/`""`. Isso quebrava `zh = Sh(Ch, "string")` no Splide.js, fazendo `".splide"` chegar a `e.getAttribute("aria-label")`.
+- **Correção:** Tratados `None | Some(ScriptValue::Undefined)` como `0`/`len` e tratados `NaN`/`±Infinity` conforme ECMAScript em `vm/array_methods.rs` e `vm/primitive_methods.rs`. Teste `array_and_string_slice_treat_undefined_end_as_length`.
+
+### Bug #51 — Métodos de `MediaQueryList` não eram legíveis como propriedades para `.bind()` (`atptour.com` / Splide.js)
+- **Causa raiz:** Ao avançar para `this.gallery.mount()` após o Bug #50, o Splide.js executou `mql.removeListener.bind(mql)`. O objeto host `"media_query_list"` despachava `addListener`/`removeListener`/`addEventListener`/`removeEventListener`/`dispatchEvent` em `call_host_object_method`, mas não os expunha na leitura de propriedade em `vm/members.rs`.
+- **Correção:** Adicionados os 5 nomes a `THIS_METHODS` (`crates/lumen-script/src/vm/natives.rs`) e resolvidos para `"media_query_list"` em `crates/lumen-script/src/vm/members.rs`. Teste `media_query_list_methods_are_readable_and_bindable`.
+- **Verificação (`--release`):** `atptour.com` zerou `unknown string method 'getAttribute'` e `t.removeListener.bind`, subiu de **3.489 nós / 701 caixas → 3.913 nós / 964 caixas** (+424 nós, +263 caixas) e caiu de 10,29 s para **7,39 s**.
+
+### Itens da Onda 3 confirmados como comportamento legítimo do site / externo / anti-bot
+- **`variety.com` (`7.620 nós / 15 caixas`, 0 erros de script):** confirmado que o HTML/CSS renderiza **6.249 nós / 1.639 caixas** sem scripts; em visita sem cookies, `atlas-setup-ads.js` (`pmc-adm-v2`) verifica o cookie `pmc_adm_interstitial_ck`, adiciona `body.classList.add("interrupt-ads")` (que ativa a regra CSS `body.interrupt-ads>*{display:none}` de `_static/??-...`), exibe `#pmc-adm-interrupts-container` e inicia um `setInterval(..., 1000)` para remover o intersticial ao fim da contagem. Além disso, `variety_vip.js` retorna HTTP 404 externo e 3 scripts de terceiros retornam HTTP 403/502.
+- **`cbc.ca`:**
+  - `external script #30` (`https://www.cbc.ca/akam/13/1126cbcf`, 26.706 bytes, `new target (undefined) is not a constructor`): confirmado como payload ofuscado do **Akamai Bot Manager** (não contornar).
+  - `external script #11` (`https://api.receptivity.io/v1/publisher/.../connector/p.js`, 24.092 bytes, `WebAssembly is not defined`): loader `wasm-bindgen` que acessa `WebAssembly.instantiateStreaming`/`WebAssembly.instantiate` sem guard `typeof WebAssembly`. Não foi adicionado stub falso de `WebAssembly` porque expor `WebAssembly` sem runtime Wasm quebraria a feature-detection padrão (`typeof WebAssembly === "object"`) de bibliotecas com fallback em JS puro.
