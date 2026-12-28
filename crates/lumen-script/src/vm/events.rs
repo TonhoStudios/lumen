@@ -43,6 +43,9 @@ impl ScriptContext {
         cancelable: bool,
         detail: Option<ScriptValue>,
     ) -> Result<usize, LumenError> {
+        if let Some(ref d) = detail {
+            self.charge_large_string(d)?;
+        }
         self.alloc_heap(
             event_type
                 .len()
@@ -81,7 +84,9 @@ impl ScriptContext {
             return Ok(());
         }
         let bytes = prop.len().saturating_add(estimate_value_bytes(&value));
+        let large_check = value.clone();
         ev.expandos.push((prop.to_string(), value));
+        self.charge_large_string(&large_check)?;
         self.alloc_heap(bytes)
     }
 
@@ -104,6 +109,9 @@ impl ScriptContext {
         };
         if ev.current_target.is_some() {
             return Ok(());
+        }
+        if let Some(ref d) = detail {
+            self.charge_large_string(d)?;
         }
         self.alloc_heap(
             event_type

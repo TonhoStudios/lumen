@@ -72,7 +72,7 @@ impl ScriptContext {
 
         let user_fn = |ctx: &mut Self, m: &ClassMethod| {
             let id = ctx.functions.len();
-            let origin = ctx.code_origin(m.function.offset);
+            let origin = ctx.code_origin(m.function.offset as usize);
             ctx.functions.push(CallableFn::User {
                 node: Arc::clone(&m.function),
                 captured: captured.clone(),
@@ -103,6 +103,7 @@ impl ScriptContext {
             super_class,
             constructor: ctor_fn_id,
             methods: method_entries,
+            non_enumerable_proto: Vec::new(),
             field_init,
         }));
         if let Some(parent) = super_class {
@@ -197,11 +198,21 @@ impl ScriptContext {
                     .insert(key.to_owned(), fn_id);
                 Ok(())
             }
-            (false, ClassMethodKind::Method) => self.set_fn_prototype_property(
-                class_id,
-                key.to_owned(),
-                ScriptValue::Function(fn_id),
-            ),
+            (false, ClassMethodKind::Method) => {
+                if let Some(CallableFn::Class(def)) = self.functions.get_mut(class_id) {
+                    if !def.non_enumerable_proto.iter().any(|k| k == key) {
+                        def.non_enumerable_proto.push(key.to_owned());
+                    }
+                }
+                if let Some(&obj_id) = self.fn_prototype_objects.get(&class_id) {
+                    self.mark_non_enumerable(obj_id, key);
+                }
+                self.set_fn_prototype_property(
+                    class_id,
+                    key.to_owned(),
+                    ScriptValue::Function(fn_id),
+                )
+            }
             (false, kind) => {
                 let existing = self
                     .fn_prototypes
@@ -214,6 +225,14 @@ impl ScriptContext {
                 } else {
                     accessors::make_accessor(existing.0, Some(fn_id))
                 };
+                if let Some(CallableFn::Class(def)) = self.functions.get_mut(class_id) {
+                    if !def.non_enumerable_proto.iter().any(|k| k == key) {
+                        def.non_enumerable_proto.push(key.to_owned());
+                    }
+                }
+                if let Some(&obj_id) = self.fn_prototype_objects.get(&class_id) {
+                    self.mark_non_enumerable(obj_id, key);
+                }
                 self.note_accessor_defined();
                 self.set_fn_prototype_property(class_id, key.to_owned(), accessor)
             }

@@ -1465,7 +1465,7 @@ fn function_to_string_names_builtins_and_marks_only_them_native() {
         value,
         text(
             "function Array() { [native code] }|function String() { [native code] }|\
-             function own(a, b) { }|false|true"
+             function own(a, b) {}|false|true"
         )
     );
 }

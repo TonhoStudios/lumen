@@ -91,6 +91,9 @@ impl ScriptContext {
         let properties =
             self.computed_styles
                 .for_element(doc, *node, pseudo, self.viewport_size())?;
+        for (_, value) in &properties {
+            self.charge_large_string(value)?;
+        }
         let bytes = properties.iter().fold(24usize, |size, (key, value)| {
             size.saturating_add(key.len())
                 .saturating_add(estimate_value_bytes(value))
@@ -176,6 +179,7 @@ impl ScriptContext {
         name: &str,
         val: ScriptValue,
     ) -> Result<(), LumenError> {
+        self.charge_large_string(&val)?;
         self.alloc_heap(name.len().saturating_add(estimate_value_bytes(&val)))?;
         let replaced = self
             .scopes

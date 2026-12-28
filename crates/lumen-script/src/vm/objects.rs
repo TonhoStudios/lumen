@@ -40,6 +40,9 @@ impl ScriptContext {
         &mut self,
         properties: ObjectProperties,
     ) -> Result<ScriptValue, LumenError> {
+        for (_, value) in &properties {
+            self.charge_large_string(value)?;
+        }
         let bytes = properties
             .iter()
             .map(|(key, value)| {
@@ -68,6 +71,7 @@ impl ScriptContext {
         key: &str,
         value: ScriptValue,
     ) -> Result<(), LumenError> {
+        self.charge_large_string(&value)?;
         self.alloc_heap(
             key.len()
                 .saturating_add(estimate_value_bytes(&value))
@@ -87,6 +91,7 @@ impl ScriptContext {
                     .saturating_add(estimate_value_bytes(&old))
                     .saturating_add(24),
             );
+            self.release_replaced_large_string(&old);
         }
         Ok(())
     }
@@ -228,6 +233,7 @@ impl ScriptContext {
                             self.functions.get(id),
                             Some(CallableFn::Class(def))
                                 if def.methods.iter().any(|(name, _)| name == key)
+                                    || def.non_enumerable_proto.iter().any(|name| name == key)
                         )
                     })
             }
@@ -656,6 +662,7 @@ impl ScriptContext {
                 if let Some((_, slot)) = pairs.iter_mut().find(|(name, _)| name == key) {
                     *slot = value;
                 } else {
+                    self.charge_large_string(&value)?;
                     self.alloc_heap(key.len().saturating_add(estimate_value_bytes(&value)))?;
                     pairs.push((key.to_owned(), value));
                 }

@@ -563,6 +563,17 @@ impl ComputedStyles {
                 }
                 .to_string(),
             ),
+            // Standard WebKit-prefixed compatibility aliases exposed by modern engines.
+            ("-webkit-transform", transform(style, layout)),
+            (
+                "-webkit-box-sizing",
+                match style.box_sizing {
+                    BoxSizing::BorderBox => "border-box",
+                    BoxSizing::ContentBox => "content-box",
+                }
+                .to_owned(),
+            ),
+            ("-webkit-appearance", "none".to_owned()),
         ] {
             properties.push((name.to_owned(), ScriptValue::String(value.into())));
         }
@@ -703,6 +714,22 @@ pub(crate) fn read_property(
 ) -> Option<ScriptValue> {
     if property.starts_with("__lumen_") {
         return None;
+    }
+    if property == "length" {
+        let count = pairs
+            .iter()
+            .filter(|(key, _)| !key.starts_with("__lumen_"))
+            .count();
+        return Some(ScriptValue::Number(count as f64));
+    }
+    if !property.is_empty() && property.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(index) = property.parse::<usize>() {
+            return pairs
+                .iter()
+                .filter(|(key, _)| !key.starts_with("__lumen_"))
+                .nth(index)
+                .map(|(key, _)| ScriptValue::String(key.clone().into()));
+        }
     }
     if property.starts_with("--") {
         return pairs

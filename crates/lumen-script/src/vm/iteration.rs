@@ -288,6 +288,7 @@ impl ScriptContext {
             );
             match outcome {
                 Ok(value) => {
+                    self.charge_large_string(&value)?;
                     self.alloc_heap(super::estimate_value_bytes(&value))?;
                     mapped.push(value);
                 }

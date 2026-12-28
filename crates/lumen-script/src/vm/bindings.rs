@@ -171,6 +171,7 @@ impl ScriptContext {
         let (Some(slot), Some(top)) = (ident.slot_hint(), self.scopes.len().checked_sub(1)) else {
             return self.assign_existing_or_global(name, value);
         };
+        self.charge_large_string(&value)?;
         let charged = estimate_value_bytes(&value);
         self.alloc_heap(charged)?;
         let top = &self.scopes[top];
@@ -179,6 +180,7 @@ impl ScriptContext {
                 top.charge(charged, &self.heap_released);
                 let released = top.uncharge(estimate_value_bytes(&old));
                 self.release_heap(released);
+                self.release_replaced_large_string(&old);
                 Ok(())
             }
             Err(value) => {
@@ -229,6 +231,7 @@ impl ScriptContext {
         name: &str,
         mut value: ScriptValue,
     ) -> Result<(), LumenError> {
+        self.charge_large_string(&value)?;
         let charged = estimate_value_bytes(&value);
         self.alloc_heap(charged)?;
         for index in (0..self.scopes.len()).rev() {
@@ -241,6 +244,7 @@ impl ScriptContext {
                     scope.charge(charged, &self.heap_released);
                     let released = scope.uncharge(estimate_value_bytes(&old));
                     self.release_heap(released);
+                    self.release_replaced_large_string(&old);
                     return Ok(());
                 }
                 Err(unassigned) => value = unassigned,
@@ -341,6 +345,7 @@ impl ScriptContext {
 
         match pattern {
             BindingPattern::Ident(name) => {
+                self.charge_large_string(&val)?;
                 let charged = name.len().saturating_add(estimate_value_bytes(&val));
                 self.alloc_heap(charged)?;
                 self.insert_binding_for_kind(name.clone(), val, is_var, charged);

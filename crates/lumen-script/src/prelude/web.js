@@ -982,7 +982,7 @@
   if (crypto.subtle === undefined) crypto.subtle = subtle;
 
   // ---- performance, navigator, screen and window -----------------------------------------
-  interfaces("Performance PerformanceEntry PerformanceMark PerformanceMeasure PerformanceNavigationTiming PerformanceResourceTiming PerformanceNavigation CryptoKey SubtleCrypto MessagePort Animation CSSAnimation CSSTransition AnimationEffect IntersectionObserverEntry ResizeObserverEntry MutationRecord MediaError MediaSource MediaStream MediaRecorder RTCPeerConnection ServiceWorker ServiceWorkerContainer ServiceWorkerRegistration ImageBitmap TimeRanges TextMetrics CustomElementRegistry NamedNodeMap WebGLRenderingContext WebGL2RenderingContext CanvasRenderingContext2D CanvasGradient CanvasPattern Geolocation Clipboard Permissions PermissionStatus Plugin PluginArray MimeType MimeTypeArray External BarProp VisualViewport ScreenOrientation TrustedHTML TrustedScript TrustedScriptURL NavigatorUAData Scheduler PushManager PaymentRequest Credential PublicKeyCredential ReadableStreamDefaultReader ReadableStreamDefaultController WritableStreamDefaultWriter AudioContext webkitAudioContext NetworkInformation HighlightRegistry");
+  interfaces("Performance PerformanceEntry PerformanceMark PerformanceMeasure PerformanceNavigationTiming PerformanceResourceTiming PerformanceNavigation CryptoKey SubtleCrypto MessagePort Animation CSSAnimation CSSTransition AnimationEffect IntersectionObserverEntry ResizeObserverEntry MutationRecord MediaError MediaSource MediaStream MediaRecorder RTCPeerConnection ServiceWorker ServiceWorkerContainer ServiceWorkerRegistration ImageBitmap TimeRanges TextMetrics CustomElementRegistry NamedNodeMap WebGLRenderingContext WebGL2RenderingContext CanvasRenderingContext2D CanvasGradient CanvasPattern Geolocation Clipboard Permissions PermissionStatus Plugin PluginArray MimeType MimeTypeArray External BarProp VisualViewport ScreenOrientation TrustedHTML TrustedScript TrustedScriptURL NavigatorUAData Scheduler PushManager PaymentRequest Credential PublicKeyCredential ReadableStreamDefaultReader ReadableStreamDefaultController WritableStreamDefaultWriter NetworkInformation HighlightRegistry");
   var TaskController = class TaskController extends AbortController {
     constructor(options) { super(); this.signal.priority = (options && options.priority) || "user-visible"; }
     setPriority(priority) { this.signal.priority = String(priority); }
@@ -1051,6 +1051,78 @@
       return res;
     }
   };
+  var makeAudioParam = function (initial) {
+    return {
+      value: initial,
+      defaultValue: initial,
+      minValue: -3.4028235e38,
+      maxValue: 3.4028235e38,
+      setValueAtTime: function (v) { this.value = Number(v); return this; },
+      linearRampToValueAtTime: function (v) { this.value = Number(v); return this; },
+      exponentialRampToValueAtTime: function (v) { this.value = Number(v); return this; },
+      setTargetAtTime: function (v) { this.value = Number(v); return this; },
+      setValueCurveAtTime: function () { return this; },
+      cancelScheduledValues: function () { return this; },
+      cancelAndHoldAtTime: function () { return this; }
+    };
+  };
+  var makeAudioNode = function (ctx, extra) {
+    return Object.assign(new EventTarget(), {
+      context: ctx,
+      numberOfInputs: 1,
+      numberOfOutputs: 1,
+      channelCount: 2,
+      channelCountMode: "max",
+      channelInterpretation: "speakers",
+      connect: function (dest) { return dest; },
+      disconnect: function () {}
+    }, extra || {});
+  };
+  var AudioContext = class AudioContext extends EventTarget {
+    constructor(options) {
+      super();
+      this.state = "suspended";
+      this.sampleRate = (options && Number(options.sampleRate)) || 44100;
+      this.currentTime = 0;
+      this.baseLatency = 0;
+      this.outputLatency = 0;
+      this.destination = makeAudioNode(this, { maxChannelCount: 2 });
+      this.listener = {};
+      this.onstatechange = null;
+    }
+    createGain() { return makeAudioNode(this, { gain: makeAudioParam(1) }); }
+    createOscillator() { return makeAudioNode(this, { type: "sine", frequency: makeAudioParam(440), detune: makeAudioParam(0), start: function () {}, stop: function () {} }); }
+    createBufferSource() { return makeAudioNode(this, { buffer: null, loop: false, loopStart: 0, loopEnd: 0, playbackRate: makeAudioParam(1), detune: makeAudioParam(0), start: function () {}, stop: function () {} }); }
+    createAnalyser() { return makeAudioNode(this, { fftSize: 2048, frequencyBinCount: 1024, minDecibels: -100, maxDecibels: -30, smoothingTimeConstant: 0.8, getByteFrequencyData: function () {}, getByteTimeDomainData: function () {}, getFloatFrequencyData: function () {}, getFloatTimeDomainData: function () {} }); }
+    createBiquadFilter() { return makeAudioNode(this, { type: "lowpass", frequency: makeAudioParam(350), detune: makeAudioParam(0), Q: makeAudioParam(1), gain: makeAudioParam(0) }); }
+    createDynamicsCompressor() { return makeAudioNode(this, { threshold: makeAudioParam(-24), knee: makeAudioParam(30), ratio: makeAudioParam(12), reduction: 0, attack: makeAudioParam(0.003), release: makeAudioParam(0.25) }); }
+    createDelay(maxDelay) { return makeAudioNode(this, { delayTime: makeAudioParam(0), maxDelayTime: Number(maxDelay) || 1 }); }
+    createStereoPanner() { return makeAudioNode(this, { pan: makeAudioParam(0) }); }
+    createMediaElementSource() { return makeAudioNode(this); }
+    createMediaStreamSource() { return makeAudioNode(this); }
+    createMediaStreamDestination() { return makeAudioNode(this, { stream: null }); }
+    createBuffer(channels, length, sampleRate) {
+      var ch = Math.max(1, Number(channels) || 1);
+      var len = Math.max(0, Number(length) || 0);
+      var rate = Number(sampleRate) || this.sampleRate;
+      return { numberOfChannels: ch, length: len, sampleRate: rate, duration: rate > 0 ? len / rate : 0, getChannelData: function () { return new Float32Array(Math.min(len, 65536)); }, copyFromChannel: function () {}, copyToChannel: function () {} };
+    }
+    decodeAudioData(data, onSuccess, onError) {
+      var buf = this.createBuffer(1, 0, this.sampleRate);
+      if (typeof onSuccess === "function") later(function () { onSuccess(buf); });
+      return NativePromise.resolve(buf);
+    }
+    resume() { this.state = "running"; return NativePromise.resolve(); }
+    suspend() { this.state = "suspended"; return NativePromise.resolve(); }
+    close() { this.state = "closed"; return NativePromise.resolve(); }
+  };
+  var OfflineAudioContext = class OfflineAudioContext extends AudioContext {
+    constructor(channels, length, sampleRate) {
+      super(typeof channels === "object" && channels !== null ? channels : { sampleRate: sampleRate });
+      this.length = typeof channels === "object" && channels !== null ? Number(channels.length) || 0 : Number(length) || 0;
+    }
+    startRendering() { return NativePromise.resolve(this.createBuffer(1, this.length, this.sampleRate)); }
+  };
   expose({
     TaskController: TaskController,
     SpeechSynthesisUtterance: SpeechSynthesisUtterance,
@@ -1058,7 +1130,10 @@
     ClipboardItem: ClipboardItem,
     Highlight: Highlight,
     XPathResult: XPathResult,
-    XPathEvaluator: XPathEvaluator
+    XPathEvaluator: XPathEvaluator,
+    AudioContext: AudioContext,
+    webkitAudioContext: AudioContext,
+    OfflineAudioContext: OfflineAudioContext
   });
   if (global.Document && global.Document.prototype && !global.Document.prototype.evaluate) {
     global.Document.prototype.evaluate = function evaluate(expr, ctx, res, type, result) {

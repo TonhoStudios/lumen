@@ -240,11 +240,7 @@ impl Scope {
         if !self.env.has_live_links.load(Ordering::Acquire) {
             return None;
         }
-        let link = self.live_links().get(name).cloned();
-        if let Some((target_scope, target_name)) = link {
-            return target_scope.get_direct(&target_name);
-        }
-        None
+        self.get_live_link(name)
     }
 
     /// Whether `name` is certainly neither bound nor linked here.
@@ -272,11 +268,7 @@ impl Scope {
         if !self.env.has_live_links.load(Ordering::Acquire) {
             return None;
         }
-        let link = self.live_links().get(name).cloned();
-        let (target_scope, target_name) = link?;
-        target_scope
-            .get_direct(&target_name)
-            .map(|value| (None, value))
+        self.get_live_link(name).map(|value| (None, value))
     }
 
     /// [`assign`](Self::assign) to the binding at `slot`, if it is `name` itself.
@@ -299,6 +291,23 @@ impl Scope {
 
     fn get_direct(&self, name: &str) -> Option<ScriptValue> {
         self.bindings().get(name).cloned()
+    }
+
+    fn get_live_link(&self, name: &str) -> Option<ScriptValue> {
+        const MAX_LIVE_LINK_HOPS: usize = 16;
+        let (mut target_scope, mut target_name) = self.live_links().get(name).cloned()?;
+        for _ in 0..MAX_LIVE_LINK_HOPS {
+            if let Some(val) = target_scope.get_direct(&target_name) {
+                return Some(val);
+            }
+            if !target_scope.env.has_live_links.load(Ordering::Acquire) {
+                return None;
+            }
+            let (next_scope, next_name) = target_scope.live_links().get(&target_name).cloned()?;
+            target_scope = next_scope;
+            target_name = next_name;
+        }
+        None
     }
 
     pub(crate) fn insert_live_link(&self, local: String, target_scope: Scope, target_name: String) {

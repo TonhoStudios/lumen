@@ -90,7 +90,7 @@ impl ScriptContext {
                             .map(|node| (*node, false)),
                     );
                 }
-                MutationKind::Attributes { attribute_name } => {
+                MutationKind::Attributes { attribute_name, .. } => {
                     self.queue_attribute_reaction(doc, target, attribute_name);
                 }
                 _ => {}
@@ -113,20 +113,33 @@ impl ScriptContext {
 
         let mut matching_observers = Vec::new();
         for (obs_idx, obs) in self.mutation_observers.iter().enumerate() {
-            let matches = obs.targets.iter().any(|ot| {
+            let mut matched = false;
+            let mut wants_old_value = false;
+            for ot in &obs.targets {
                 let node_matches =
                     ot.target == target || (ot.options.subtree && ancestors.contains(&ot.target));
                 if !node_matches {
-                    return false;
+                    continue;
                 }
-                match &kind {
+                let kind_matches = match &kind {
                     MutationKind::ChildList { .. } => ot.options.child_list,
-                    MutationKind::Attributes { .. } => ot.options.attributes,
+                    MutationKind::Attributes { attribute_name, .. } => {
+                        ot.options.attributes
+                            && ot
+                                .options
+                                .attribute_filter
+                                .as_ref()
+                                .is_none_or(|filter| filter.iter().any(|n| n == attribute_name))
+                    }
                     MutationKind::CharacterData => ot.options.character_data,
+                };
+                if kind_matches {
+                    matched = true;
+                    wants_old_value |= ot.options.attribute_old_value;
                 }
-            });
-            if matches {
-                matching_observers.push(obs_idx);
+            }
+            if matched {
+                matching_observers.push((obs_idx, wants_old_value));
             }
         }
         if matching_observers.is_empty() {
@@ -139,7 +152,7 @@ impl ScriptContext {
             .map(|obs| obs.records.len())
             .sum();
 
-        for obs_idx in matching_observers {
+        for (obs_idx, wants_old_value) in matching_observers {
             if let Err(violation) = check_limit(
                 LimitKind::MutationRecords,
                 total_queued.saturating_add(1),
@@ -157,11 +170,25 @@ impl ScriptContext {
             }
             total_queued = total_queued.saturating_add(1);
             self.alloc_heap(MUTATION_RECORD_HEAP_BYTES)?;
+            let record_kind = match &kind {
+                MutationKind::Attributes {
+                    attribute_name,
+                    old_value,
+                } => MutationKind::Attributes {
+                    attribute_name: attribute_name.clone(),
+                    old_value: if wants_old_value {
+                        old_value.clone()
+                    } else {
+                        None
+                    },
+                },
+                other => other.clone(),
+            };
             self.mutation_observers[obs_idx]
                 .records
                 .push(QueuedMutationRecord {
                     target,
-                    kind: kind.clone(),
+                    kind: record_kind,
                 });
         }
         Ok(())

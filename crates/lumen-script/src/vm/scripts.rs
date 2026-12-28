@@ -70,7 +70,9 @@ impl ScriptContext {
         }
         self.total_script_bytes = next_bytes;
         let program = tokenize(source, &self.limits)
-            .and_then(|tokens| parse_program(&tokens, &self.limits))
+            .and_then(|tokens| {
+                crate::parser::parse_program_with_source(&tokens, source, &self.limits)
+            })
             .map_err(|mut err| {
                 enrich_error_line_col(&mut err.message, source);
                 err.message = format!("{} (in {what} {})", err.message, self.describe_origin());
@@ -218,7 +220,9 @@ impl ScriptContext {
         fuel: &mut BudgetCounter,
     ) -> Result<ScriptValue, EvalAbort> {
         let program = tokenize(source, &self.limits)
-            .and_then(|tokens| parse_program(&tokens, &self.limits))
+            .and_then(|tokens| {
+                crate::parser::parse_program_with_source(&tokens, source, &self.limits)
+            })
             .map_err(|mut err| {
                 enrich_error_line_col(&mut err.message, source);
                 err

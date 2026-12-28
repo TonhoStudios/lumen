@@ -40,12 +40,14 @@ pub(crate) struct SearchParamsState {
 }
 
 /// Options passed to `MutationObserver.observe(target, options)`.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct MutationObserverOptions {
     pub(crate) child_list: bool,
     pub(crate) attributes: bool,
     pub(crate) character_data: bool,
     pub(crate) subtree: bool,
+    pub(crate) attribute_old_value: bool,
+    pub(crate) attribute_filter: Option<Vec<String>>,
 }
 
 /// Registered target + filter options on a `MutationObserver`.
@@ -64,6 +66,7 @@ pub(crate) enum MutationKind {
     },
     Attributes {
         attribute_name: String,
+        old_value: Option<String>,
     },
     CharacterData,
 }
@@ -834,11 +837,22 @@ fn record_attr_mutation(
     node_id: NodeId,
     attr_name: &str,
 ) -> Result<(), LumenError> {
+    record_attr_mutation_with_old(ctx, doc, node_id, attr_name, None)
+}
+
+fn record_attr_mutation_with_old(
+    ctx: &mut ScriptContext,
+    doc: &Document,
+    node_id: NodeId,
+    attr_name: &str,
+    old_value: Option<String>,
+) -> Result<(), LumenError> {
     ctx.record_mutation(
         doc,
         node_id,
         MutationKind::Attributes {
             attribute_name: attr_name.to_string(),
+            old_value,
         },
     )
 }
@@ -1610,19 +1624,21 @@ pub(crate) fn call_element_method(
             if args.len() >= 2 {
                 let name = args[0].to_js_string();
                 let value = args[1].to_js_string();
+                let old_value = doc.get_attribute(node_id, &name).map(str::to_owned);
                 doc.set_attribute(node_id, &name, &value)?;
                 ctx.note_handler_attribute(node_id, &name);
                 ctx.mark_dom_mutated();
-                record_attr_mutation(ctx, doc, node_id, &name)?;
+                record_attr_mutation_with_old(ctx, doc, node_id, &name, old_value)?;
             }
             Ok(ScriptValue::Undefined)
         }
         "removeAttribute" => {
             if let Some(name) = args.first().map(ScriptValue::to_js_string) {
+                let old_value = doc.get_attribute(node_id, &name).map(str::to_owned);
                 if doc.remove_attribute(node_id, &name)? {
                     ctx.note_handler_attribute(node_id, &name);
                     ctx.mark_dom_mutated();
-                    record_attr_mutation(ctx, doc, node_id, &name)?;
+                    record_attr_mutation_with_old(ctx, doc, node_id, &name, old_value)?;
                 }
             }
             Ok(ScriptValue::Undefined)
@@ -2042,6 +2058,11 @@ pub(crate) fn call_element_method(
                 .unwrap_or_default();
             Ok(ScriptValue::Bool(ctx.node_has_own_property(node_id, &key)))
         }
+        "toString" | "toLocaleString" => {
+            let name = ctx.builtin_class_name(doc, &ScriptValue::Element(node_id));
+            Ok(ScriptValue::String(format!("[object {name}]").into()))
+        }
+        "valueOf" => Ok(ScriptValue::Element(node_id)),
         _ => Err(ctx.guarded_record(
             "SCRIPT_TYPE_ERROR",
             "SCRIPT_TYPE_IN_TRY",
@@ -2147,10 +2168,12 @@ pub(crate) fn get_host_object_property(
             ))),
             "fetch" => Ok(Some(ScriptValue::Function(ctx.host_fn_ids().fetch))),
             _ if prop.starts_with("__lumen_") => Ok(Some(ScriptValue::Undefined)),
-            // Globals first, then what scripts put on `EventTarget.prototype` and
-            // `Object.prototype`, which `window` inherits as in browsers.
+            // Globals first, then `Window.prototype` (including `constructor`), then
+            // `EventTarget.prototype` and `Object.prototype`, which `window` inherits as in
+            // browsers.
             _ => Ok(Some(
                 ctx.global_var(prop)
+                    .or_else(|| ctx.host_class_member(pairs, prop))
                     .or_else(|| ctx.fn_prototype_raw_property(ctx.host_fn_ids().event_target, prop))
                     .or_else(|| ctx.fn_prototype_raw_property(ctx.host_fn_ids().object, prop))
                     .unwrap_or(ScriptValue::Undefined),
@@ -2391,7 +2414,13 @@ pub(crate) fn get_host_object_property(
                 "bubbles" => ScriptValue::Bool(ev.bubbles),
                 "cancelable" => ScriptValue::Bool(ev.cancelable),
                 "defaultPrevented" => ScriptValue::Bool(ev.default_prevented),
-                "detail" => ev.detail.clone().unwrap_or(ScriptValue::Undefined),
+                "detail" => ev
+                    .expandos
+                    .iter()
+                    .find(|(name, _)| name == "detail")
+                    .map(|(_, value)| value.clone())
+                    .or_else(|| ev.detail.clone())
+                    .unwrap_or(ScriptValue::Undefined),
                 "target" | "srcElement" => ev
                     .target
                     .map(ScriptValue::Element)
@@ -3029,6 +3058,13 @@ pub(crate) fn call_host_object_method(
                     .unwrap_or_else(|| ScriptValue::String(String::new().into())),
             ))
         }
+        "computed_style" if method == "item" => {
+            let idx = args.first().map_or(0, |v| v.to_number().max(0.0) as usize);
+            Ok(Some(
+                crate::computed_style::read_property(pairs, &idx.to_string())
+                    .unwrap_or_else(|| ScriptValue::String(String::new().into())),
+            ))
+        }
         "math" if !MATH_METHODS.contains(&method) => Ok(None),
         "math" => {
             let val = call_math_method(method, &args);
@@ -3050,14 +3086,22 @@ pub(crate) fn call_host_object_method(
             if let Some(ev_id) = host_usize_field(pairs, "__lumen_event_id") {
                 match method {
                     "preventDefault" => ctx.prevent_script_event_default(ev_id),
-                    "initEvent" | "initCustomEvent" => {
+                    "initEvent" | "initCustomEvent" | "initUIEvent" | "initMouseEvent"
+                    | "initKeyboardEvent" => {
                         let event_type = args
                             .first()
                             .map(ScriptValue::to_js_string)
                             .unwrap_or_default();
                         check_string_bytes_limit(event_type.len(), ctx.limits().max_string_bytes)?;
-                        let detail = (method == "initCustomEvent")
-                            .then(|| args.get(3).cloned().unwrap_or(ScriptValue::Null));
+                        let detail = match method {
+                            "initCustomEvent" => {
+                                Some(args.get(3).cloned().unwrap_or(ScriptValue::Null))
+                            }
+                            "initUIEvent" | "initMouseEvent" => {
+                                Some(args.get(4).cloned().unwrap_or(ScriptValue::Number(0.0)))
+                            }
+                            _ => None,
+                        };
                         ctx.init_script_event(
                             ev_id,
                             event_type,
@@ -5264,11 +5308,31 @@ fn call_mutation_observer_method(
                 .get(1)
                 .and_then(|value| ctx.object_properties(value))
                 .unwrap_or_default();
+            let attribute_old_value = opt_bool(opts_pairs, "attributeOldValue");
+            let attribute_filter = opts_pairs
+                .iter()
+                .find(|(k, _)| k == "attributeFilter")
+                .and_then(|(_, v)| match v {
+                    ScriptValue::Array(arr) => Some(
+                        arr.items()
+                            .iter()
+                            .map(ScriptValue::to_js_string)
+                            .collect::<Vec<_>>(),
+                    ),
+                    _ => None,
+                });
+            let attributes_explicit = opts_pairs.iter().any(|(k, _)| k == "attributes");
             let mut options = MutationObserverOptions {
                 child_list: opt_bool(opts_pairs, "childList"),
-                attributes: opt_bool(opts_pairs, "attributes"),
+                attributes: if attributes_explicit {
+                    opt_bool(opts_pairs, "attributes")
+                } else {
+                    attribute_old_value || attribute_filter.is_some()
+                },
                 character_data: opt_bool(opts_pairs, "characterData"),
                 subtree: opt_bool(opts_pairs, "subtree"),
+                attribute_old_value,
+                attribute_filter,
             };
             if !options.child_list && !options.attributes && !options.character_data {
                 options.child_list = true;
@@ -5301,12 +5365,13 @@ fn call_mutation_observer_method(
 
 /// Converts a queued mutation record into the JS `MutationRecord` object shape.
 pub(crate) fn build_mutation_record_object(rec: QueuedMutationRecord) -> ScriptValue {
-    let (kind_str, attr_name, added, removed) = match rec.kind {
+    let (kind_str, attr_name, old_val, added, removed) = match rec.kind {
         MutationKind::ChildList {
             added_nodes,
             removed_nodes,
         } => (
             "childList",
+            ScriptValue::Null,
             ScriptValue::Null,
             added_nodes.into_iter().map(ScriptValue::Element).collect(),
             removed_nodes
@@ -5314,13 +5379,23 @@ pub(crate) fn build_mutation_record_object(rec: QueuedMutationRecord) -> ScriptV
                 .map(ScriptValue::Element)
                 .collect(),
         ),
-        MutationKind::Attributes { attribute_name } => (
+        MutationKind::Attributes {
+            attribute_name,
+            old_value,
+        } => (
             "attributes",
             ScriptValue::String(attribute_name.into()),
+            old_value.map_or(ScriptValue::Null, |v| ScriptValue::String(v.into())),
             Vec::new(),
             Vec::new(),
         ),
-        MutationKind::CharacterData => ("characterData", ScriptValue::Null, Vec::new(), Vec::new()),
+        MutationKind::CharacterData => (
+            "characterData",
+            ScriptValue::Null,
+            ScriptValue::Null,
+            Vec::new(),
+            Vec::new(),
+        ),
     };
     ScriptValue::Object(
         vec![
@@ -5330,6 +5405,7 @@ pub(crate) fn build_mutation_record_object(rec: QueuedMutationRecord) -> ScriptV
             ),
             ("target".to_string(), ScriptValue::Element(rec.target)),
             ("attributeName".to_string(), attr_name),
+            ("oldValue".to_string(), old_val),
             (
                 "addedNodes".to_string(),
                 ScriptValue::Array(JsArray::from(added)),

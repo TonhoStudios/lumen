@@ -283,6 +283,7 @@ impl ScriptContext {
             Some((from, to)) => ScriptValue::String(chars[*from..*to].iter().collect()),
             None => ScriptValue::Undefined,
         };
+        self.record_regexp_match(chars, input, groups);
         let start = groups
             .first()
             .copied()
@@ -315,6 +316,45 @@ impl ScriptContext {
             array.set_named_property("indices", ScriptValue::Array(indices));
         }
         Ok(ScriptValue::Array(array))
+    }
+
+    /// Updates legacy `RegExp.$1`..`$9` and context statics from a successful match, bounded by
+    /// `max_string_bytes` so untrusted inputs cannot retain unbounded strings.
+    pub(super) fn record_regexp_match(
+        &mut self,
+        chars: &[char],
+        input: &str,
+        groups: &CaptureSpans,
+    ) {
+        let Some(Some((start, end))) = groups.first().copied() else {
+            return;
+        };
+        let limit = self.limits.max_string_bytes;
+        let clamp = |s: String| -> String {
+            if s.len() <= limit {
+                s
+            } else {
+                String::new()
+            }
+        };
+        self.last_regexp_match.input = clamp(input.to_string());
+        self.last_regexp_match.last_match = clamp(chars[start..end].iter().collect());
+        self.last_regexp_match.left_context = clamp(chars[..start].iter().collect());
+        self.last_regexp_match.right_context = clamp(chars[end..].iter().collect());
+        let mut last_paren = String::new();
+        for (slot, dest) in self.last_regexp_match.captures.iter_mut().enumerate() {
+            let cap = groups
+                .get(slot + 1)
+                .copied()
+                .flatten()
+                .map(|(from, to)| clamp(chars[from..to].iter().collect()))
+                .unwrap_or_default();
+            if !cap.is_empty() {
+                last_paren = cap.clone();
+            }
+            *dest = cap;
+        }
+        self.last_regexp_match.last_paren = last_paren;
     }
 
     /// `groups`: an object with every named group, or `undefined` when there is none.

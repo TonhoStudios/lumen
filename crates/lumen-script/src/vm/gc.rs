@@ -98,6 +98,7 @@ struct Marker {
     coroutines: Vec<bool>,
     envs: HashSet<usize>,
     arrays: HashSet<usize>,
+    large_strings: HashSet<usize>,
     work: Vec<Work>,
     nodes: Vec<bool>,
     /// Nodes reached whose trees are still to mark.
@@ -134,6 +135,7 @@ impl Marker {
             coroutines: vec![false; ctx.coroutines.len()],
             envs: HashSet::new(),
             arrays: HashSet::new(),
+            large_strings: HashSet::new(),
             work: Vec::new(),
             nodes: vec![false; doc.node_count()],
             node_work: Vec::new(),
@@ -240,6 +242,11 @@ impl Marker {
             }
             ScriptValue::Function(id) => self.function(*id),
             ScriptValue::Element(id) => self.node(*id),
+            ScriptValue::String(s) if s.len() >= super::heap::LARGE_STRING_THRESHOLD => {
+                if self.large_strings.insert(s.identity()) {
+                    self.add(s.len());
+                }
+            }
             ScriptValue::Array(array) => {
                 if self.arrays.insert(array.identity()) {
                     self.work.push(Work::Array(array.clone()));
@@ -410,6 +417,8 @@ impl ScriptContext {
         let live = marker.live_bytes.saturating_sub(self.prelude_bytes);
         let mut stats = self.sweep(&marker);
         stats.nodes_freed = self.free_nodes(doc, &marker);
+        self.large_strings
+            .retain(|_, (weak, _)| weak.strong_count() > 0);
         let live_nodes = doc.live_node_count();
         let node_limit = self.limits.max_dom_nodes;
         self.gc.next_node_collection = live_nodes
@@ -532,6 +541,7 @@ impl ScriptContext {
             reporting_exception: _,
             failed_script: _,
             telling_rejections: _,
+            last_regexp_match: _,
             module_failure: _,
             late_handled: _,
             loop_labels: _,
@@ -541,6 +551,7 @@ impl ScriptContext {
             total_script_bytes: _,
             heap_bytes_used: _,
             heap_released: _,
+            large_strings: _,
             dom_mutated: _,
             next_event_id: _,
             next_timer_id: _,

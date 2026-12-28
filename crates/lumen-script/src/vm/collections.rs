@@ -205,6 +205,7 @@ impl ScriptContext {
         name: &str,
         value: ScriptValue,
     ) -> Result<(), LumenError> {
+        self.charge_large_string(&value)?;
         self.alloc_heap(
             estimate_value_bytes(&value)
                 .saturating_add(name.len())
@@ -228,6 +229,8 @@ impl ScriptContext {
         key: ScriptValue,
         val: ScriptValue,
     ) -> Result<(), LumenError> {
+        self.charge_large_string(&key)?;
+        self.charge_large_string(&val)?;
         self.alloc_heap(
             estimate_value_bytes(&key)
                 .saturating_add(estimate_value_bytes(&val))
@@ -446,6 +449,7 @@ impl ScriptContext {
     }
 
     pub(crate) fn set_add(&mut self, set_id: usize, val: ScriptValue) -> Result<(), LumenError> {
+        self.charge_large_string(&val)?;
         self.alloc_heap(estimate_value_bytes(&val).saturating_add(16))?;
         if let Some(entries) = self.sets.get_mut(set_id) {
             if entries.position_of(&val).is_none() {

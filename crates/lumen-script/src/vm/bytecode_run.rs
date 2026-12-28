@@ -104,7 +104,11 @@ impl ScriptContext {
         if self.spare_scope_stacks.len() < 64 {
             self.spare_scope_stacks.push(used);
         }
-        self.bc_stack.truncate(base);
+        while self.bc_stack.len() > base {
+            if let Some(val) = self.bc_stack.pop() {
+                self.release_replaced_large_string(&val);
+            }
+        }
         self.release_heap(frame.charged);
         result
     }
@@ -133,6 +137,7 @@ impl ScriptContext {
         reg: Reg,
         value: ScriptValue,
     ) -> Result<(), LumenError> {
+        self.charge_large_string(&value)?;
         let new = estimate_value_bytes(&value);
         let old = estimate_value_bytes(self.reg_ref(frame, reg));
         // A number replacing a number, the common case in a loop, changes no charge.
@@ -142,7 +147,10 @@ impl ScriptContext {
             frame.charged = frame.charged - released + new;
             self.release_heap(released);
         }
-        self.set_reg(frame, reg, value);
+        if let Some(slot) = self.bc_stack.get_mut(frame.base + usize::from(reg)) {
+            let prev = std::mem::replace(slot, value);
+            self.release_replaced_large_string(&prev);
+        }
         Ok(())
     }
 

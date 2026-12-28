@@ -155,6 +155,7 @@ impl ScriptContext {
             return Ok(false);
         };
         let grown = length.saturating_sub(items.len());
+        self.charge_large_string(value)?;
         self.alloc_heap(
             grown
                 .saturating_mul(16)

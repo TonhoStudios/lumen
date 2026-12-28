@@ -22,7 +22,17 @@ impl ScriptContext {
                 .or_else(|| self.list_member(&array, method))
                 .or_else(|| {
                     self.fn_prototype_raw_property(self.host_fns.array, method)
-                        .filter(|v| matches!(v, ScriptValue::Function(id) if !matches!(self.functions.get(*id), Some(CallableFn::Host(HostBuiltin::ArrayMethod(_))))))
+                        .filter(|v| {
+                            matches!(
+                                v,
+                                ScriptValue::Function(id)
+                                    if !matches!(
+                                        self.functions.get(*id),
+                                        Some(CallableFn::Host(HostBuiltin::ArrayMethod(native)))
+                                            if *native == method
+                                    )
+                            )
+                        })
                 });
             if let Some(ScriptValue::Function(fn_id)) = custom {
                 let result = self.call_fn_with_this(

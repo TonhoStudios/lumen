@@ -639,6 +639,9 @@ struct ClassDef {
     super_class: Option<usize>,
     constructor: Option<usize>,
     methods: Vec<(String, usize)>,
+    /// Prototype getters, setters, and computed-name methods declared in the class body
+    /// (all non-enumerable per ES6 ClassDefinitionEvaluation).
+    non_enumerable_proto: Vec<String>,
     /// Function that assigns the class's instance fields on `this` (see `ClassInitializers`).
     field_init: Option<usize>,
 }
@@ -797,6 +800,19 @@ enum ControlFlow {
 
 /// Isolated execution state bound to a single loaded document, enforcing strict byte, step,
 /// recursion-depth, and heap budgets from [`ResourceLimits`].
+/// Snapshot of the most recent successful `RegExp` match for legacy static properties
+/// (`RegExp.$1`..`$9`, `RegExp.input`/`$_`, `RegExp.lastMatch`/`$&`, `RegExp.lastParen`/`$+`,
+/// `RegExp.leftContext`/`$\``, `RegExp.rightContext`/`$'`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RegExpMatchState {
+    pub(crate) input: String,
+    pub(crate) last_match: String,
+    pub(crate) last_paren: String,
+    pub(crate) left_context: String,
+    pub(crate) right_context: String,
+    pub(crate) captures: [String; 9],
+}
+
 #[derive(Debug, Clone)]
 pub struct ScriptContext {
     limits: ResourceLimits,
@@ -917,6 +933,9 @@ pub struct ScriptContext {
     failed_script: Option<u32>,
     /// Whether the page is being told about unhandled rejections.
     telling_rejections: bool,
+    /// Legacy static `RegExp.$1`..`$9` and `input`/`lastMatch`/`leftContext`/`rightContext` state
+    /// from the most recent successful regex match (bounded by `max_string_bytes`).
+    last_regexp_match: RegExpMatchState,
     /// The exception that stopped a module, and the script it left. Lives within one task.
     module_failure: Option<(ScriptValue, u32)>,
     /// Promises the page was told about that got a handler since.
@@ -930,6 +949,9 @@ pub struct ScriptContext {
     heap_bytes_used: usize,
     /// Bytes handed back by lexical environments that nothing references any more.
     heap_released: HeapReleaseSink,
+    /// Shared large strings (`>= LARGE_STRING_THRESHOLD` bytes) whose backing text has already
+    /// been charged to `heap_bytes_used`, keyed by [`JsStr::identity`].
+    large_strings: HashMap<usize, (std::sync::Weak<str>, usize)>,
     /// The sampling profiler `LUMEN_JS_PROFILE` turns on.
     profiler: Option<Box<profiler::Profiler>>,
     /// Emptied scope stacks kept for the next function call, so calls do not allocate one.

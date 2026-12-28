@@ -725,6 +725,13 @@ impl ScriptContext {
                 format!("function {name}() {{ [native code] }}")
             }
             Some(CallableFn::User { node, .. }) => {
+                if let Some(text) = node
+                    .source_slice
+                    .as_deref()
+                    .and_then(crate::ast::SourceSlice::as_str)
+                {
+                    return text.to_owned();
+                }
                 let params: Vec<&str> = node
                     .params
                     .iter()
@@ -764,7 +771,9 @@ impl ScriptContext {
         let mut bound = 0usize;
         for _ in 0..64 {
             match self.functions.get(id) {
-                Some(CallableFn::User { node, .. }) => return node.length.saturating_sub(bound),
+                Some(CallableFn::User { node, .. }) => {
+                    return (node.length as usize).saturating_sub(bound)
+                }
                 Some(CallableFn::Class(ClassDef {
                     constructor: Some(constructor),
                     ..
@@ -966,6 +975,7 @@ impl ScriptContext {
             }
             return Ok(());
         }
+        self.charge_large_string(&value)?;
         self.alloc_heap(
             key.len()
                 .saturating_add(estimate_value_bytes(&value))
@@ -1287,6 +1297,7 @@ impl ScriptContext {
         prop: String,
         val: ScriptValue,
     ) -> Result<(), LumenError> {
+        self.charge_large_string(&val)?;
         self.alloc_heap(prop.len().saturating_add(estimate_value_bytes(&val)))?;
         let fn_id = self.prototype_owner(fn_id);
         if let Some(&obj_id) = self.fn_prototype_objects.get(&fn_id) {
@@ -1312,6 +1323,7 @@ impl ScriptContext {
         };
         if let Some(old) = replaced {
             self.release_heap(prop.len().saturating_add(estimate_value_bytes(&old)));
+            self.release_replaced_large_string(&old);
         }
         Ok(())
     }
@@ -1322,6 +1334,7 @@ impl ScriptContext {
         prop: &str,
         val: ScriptValue,
     ) -> Result<(), LumenError> {
+        self.charge_large_string(&val)?;
         self.alloc_heap(prop.len().saturating_add(estimate_value_bytes(&val)))?;
         let mut replaced = None;
         if let Some(inst) = self.instances.get_mut(inst_id) {
@@ -1337,6 +1350,7 @@ impl ScriptContext {
         }
         if let Some(old) = replaced {
             self.release_heap(prop.len().saturating_add(estimate_value_bytes(&old)));
+            self.release_replaced_large_string(&old);
         }
         Ok(())
     }

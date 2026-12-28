@@ -778,6 +778,7 @@ impl ScriptContext {
                 return Ok((found, None));
             }
             if let Some(value) = intl::call_method(&pairs, method, &args) {
+                self.charge_large_string(&value)?;
                 self.alloc_heap(estimate_value_bytes(&value))?;
                 return Ok((value, None));
             }

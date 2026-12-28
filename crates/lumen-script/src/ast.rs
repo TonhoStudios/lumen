@@ -53,6 +53,20 @@ pub(crate) struct SwitchCase {
 }
 
 /// Code of one function, shared by every closure made from it.
+/// Byte range inside a script's shared source text, used by `Function.prototype.toString()`.
+#[derive(Debug, Clone)]
+pub(crate) struct SourceSlice {
+    pub(crate) source: std::sync::Arc<str>,
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+}
+
+impl SourceSlice {
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        self.source.get(self.start as usize..self.end as usize)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FnNode {
     /// Declared name, or the one its position gives it (`const f = () => {}`).
@@ -62,7 +76,7 @@ pub(crate) struct FnNode {
     /// Parameter names; a rest parameter is written `...name`.
     pub(crate) params: Vec<crate::JsStr>,
     /// Parameters before the first default or rest one: `Function.prototype.length`.
-    pub(crate) length: usize,
+    pub(crate) length: u32,
     pub(crate) body: std::sync::Arc<[Stmt]>,
     /// Names the body declares with `var`, at any block depth.
     pub(crate) vars: Vec<crate::JsStr>,
@@ -76,11 +90,13 @@ pub(crate) struct FnNode {
     pub(crate) is_strict: bool,
     pub(crate) uses_arguments: bool,
     /// Byte offset of the body in its script, for error messages.
-    pub(crate) offset: usize,
+    pub(crate) offset: u32,
     /// The bytecode of the body, when it was worth compiling.
     pub(crate) compiled: crate::bytecode::Compiled,
     /// Calls made before the body was compiled.
     pub(crate) calls: crate::bytecode::CallCount,
+    /// Original source slice for `Function.prototype.toString()`, when parsed from a script.
+    pub(crate) source_slice: Option<Box<SourceSlice>>,
 }
 
 /// Statements of a body that can suspend, with what they declare.

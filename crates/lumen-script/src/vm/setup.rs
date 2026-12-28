@@ -798,6 +798,36 @@ impl ScriptContext {
                 .into(),
             ),
         );
+        for handler in [
+            "onload",
+            "onerror",
+            "onresize",
+            "onscroll",
+            "onhashchange",
+            "onpopstate",
+            "onmessage",
+            "onbeforeunload",
+            "onunload",
+            "onfocus",
+            "onblur",
+            "onclick",
+            "onpageshow",
+            "onpagehide",
+            "ononline",
+            "onoffline",
+            "onstorage",
+            "onunhandledrejection",
+            "onrejectionhandled",
+            "onvisibilitychange",
+            "onkeydown",
+            "onkeyup",
+            "onmousedown",
+            "onmouseup",
+            "onmousemove",
+            "ontouchstart",
+        ] {
+            globals.insert(handler.into(), ScriptValue::Null);
+        }
         globals.insert("Iterator".into(), ScriptValue::Function(host_fns.iterator));
         globals.insert(
             "BigInt".into(),
@@ -971,6 +1001,7 @@ impl ScriptContext {
             reporting_exception: false,
             failed_script: None,
             telling_rejections: false,
+            last_regexp_match: RegExpMatchState::default(),
             module_failure: None,
             late_handled: Vec::new(),
             script_sources: Vec::new(),
@@ -979,6 +1010,7 @@ impl ScriptContext {
             total_script_bytes: 0,
             heap_bytes_used: 0,
             heap_released: HeapReleaseSink::default(),
+            large_strings: HashMap::new(),
             profiler: profiler::Profiler::from_env(),
             spare_scope_stacks: Vec::new(),
             parked_scopes: Vec::new(),

@@ -180,7 +180,9 @@ impl ScriptContext {
         let result = (|| -> Result<ScriptValue, LumenError> {
             // A script that imports this module reports the error: name the module it is in.
             let program = tokenize(source, &self.limits)
-                .and_then(|tokens| crate::parser::parse_module(&tokens, &self.limits))
+                .and_then(|tokens| {
+                    crate::parser::parse_module_with_source(&tokens, source, &self.limits)
+                })
                 .map_err(|mut err| {
                     enrich_error_line_col(&mut err.message, source);
                     let name = module_url.split(['?', '#']).next().unwrap_or(module_url);

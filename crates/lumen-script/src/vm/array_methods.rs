@@ -113,6 +113,7 @@ impl ScriptContext {
                             out.extend(more);
                         }
                         other => {
+                            self.charge_large_string(&other)?;
                             self.alloc_heap(estimate_value_bytes(&other))?;
                             out.push(other);
                         }

@@ -39,22 +39,39 @@ pub(crate) fn parse_program(
     tokens: &[Token],
     limits: &ResourceLimits,
 ) -> Result<Program, LumenError> {
-    parse(tokens, limits, false)
+    parse(tokens, None, limits, false)
+}
+
+/// Like [`parse_program`], keeping a shared reference to `source` so `Function.prototype.toString`
+/// can return each function's original source text.
+pub(crate) fn parse_program_with_source(
+    tokens: &[Token],
+    source: &str,
+    limits: &ResourceLimits,
+) -> Result<Program, LumenError> {
+    parse(tokens, Some(std::sync::Arc::from(source)), limits, false)
 }
 
 /// Like [`parse_program`], for the code of an ES module, which is always strict.
-pub(crate) fn parse_module(
+pub(crate) fn parse_module_with_source(
     tokens: &[Token],
+    source: &str,
     limits: &ResourceLimits,
 ) -> Result<Program, LumenError> {
-    parse(tokens, limits, true)
+    parse(tokens, Some(std::sync::Arc::from(source)), limits, true)
 }
 
-fn parse(tokens: &[Token], limits: &ResourceLimits, strict: bool) -> Result<Program, LumenError> {
+fn parse(
+    tokens: &[Token],
+    source: Option<std::sync::Arc<str>>,
+    limits: &ResourceLimits,
+    strict: bool,
+) -> Result<Program, LumenError> {
     let _names = crate::js_string::NameTable::open();
     let matching_paren = compute_matching_parens(tokens);
     let mut parser = Parser {
         tokens,
+        source,
         matching_paren,
         pos: 0,
         depth: 0,
@@ -90,6 +107,7 @@ struct ClassBody {
 
 struct Parser<'a> {
     tokens: &'a [Token],
+    source: Option<std::sync::Arc<str>>,
     matching_paren: Vec<u32>,
     pos: usize,
     depth: usize,
@@ -506,6 +524,13 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_fn_decl(&mut self, is_async: bool) -> Result<Stmt, LumenError> {
+        let start_offset = if is_async {
+            self.tokens
+                .get(self.pos.saturating_sub(1))
+                .map_or(0, |t| t.offset)
+        } else {
+            self.here()
+        };
         self.advance(); // 'function'
         let is_generator = self.take_star();
         let name = self.expect_ident_name("expected function name")?;
@@ -513,7 +538,9 @@ impl<'a> Parser<'a> {
             is_async,
             is_generator,
         };
-        Ok(Stmt::FnDecl(self.parse_function(name, kind)?.into()))
+        Ok(Stmt::FnDecl(
+            self.parse_function_from(name, kind, start_offset)?.into(),
+        ))
     }
 
     /// Consumes the `*` of a generator, if there is one.
@@ -684,7 +711,7 @@ impl<'a> Parser<'a> {
                 function: FnNode {
                     body: stmts.into(),
                     is_strict: true,
-                    offset: body_offset,
+                    offset: u32::try_from(body_offset).unwrap_or(u32::MAX),
                     ..FnNode::default()
                 }
                 .into(),
@@ -826,8 +853,53 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// Captures a source slice from `start_offset` through the token just consumed.
+    fn make_source_slice(
+        &self,
+        start_offset: usize,
+        ends_with_brace: bool,
+    ) -> Option<Box<crate::ast::SourceSlice>> {
+        let source = self.source.as_ref()?;
+        let mut end = if ends_with_brace {
+            self.tokens
+                .get(self.pos.saturating_sub(1))
+                .map(|t| t.offset.saturating_add(1))?
+        } else {
+            self.tokens.get(self.pos).map_or(source.len(), |t| t.offset)
+        };
+        if end > source.len() {
+            end = source.len();
+        }
+        if !ends_with_brace {
+            if let Some(slice) = source.get(start_offset..end) {
+                end = start_offset + slice.trim_end().len();
+            }
+        }
+        (start_offset <= end
+            && source.is_char_boundary(start_offset)
+            && source.is_char_boundary(end))
+        .then_some(())
+        .and_then(|()| {
+            Some(Box::new(crate::ast::SourceSlice {
+                source: std::sync::Arc::clone(source),
+                start: u32::try_from(start_offset).ok()?,
+                end: u32::try_from(end).ok()?,
+            }))
+        })
+    }
+
     /// Parses `(params) { body }` of a function other than an arrow function.
     fn parse_function(&mut self, name: String, kind: FnKind) -> Result<FnNode, LumenError> {
+        let start_offset = self.here();
+        self.parse_function_from(name, kind, start_offset)
+    }
+
+    fn parse_function_from(
+        &mut self,
+        name: String,
+        kind: FnKind,
+        start_offset: usize,
+    ) -> Result<FnNode, LumenError> {
         let outer_arguments = std::mem::take(&mut self.uses_arguments);
         let outer_strict = self.strict;
         let result = (|| -> Result<_, LumenError> {
@@ -839,11 +911,13 @@ impl<'a> Parser<'a> {
         let is_strict = std::mem::replace(&mut self.strict, outer_strict);
         let uses_arguments = std::mem::replace(&mut self.uses_arguments, outer_arguments);
         let (params, body, offset) = result?;
+        let source_slice = self.make_source_slice(start_offset, true);
         let node = FnNode {
             name,
             is_strict,
             uses_arguments,
-            offset,
+            offset: u32::try_from(offset).unwrap_or(u32::MAX),
+            source_slice,
             ..FnNode::default()
         };
         Ok(self.finish_function(node, params, body, kind))
@@ -877,7 +951,7 @@ impl<'a> Parser<'a> {
             .iter()
             .map(|name| crate::JsStr::name(name))
             .collect();
-        node.length = params.length;
+        node.length = u32::try_from(params.length).unwrap_or(u32::MAX);
         node.is_async = kind.is_async;
         node.is_generator = kind.is_generator;
         crate::ast::visit_var_names(&body, |name| {
@@ -1099,6 +1173,49 @@ impl<'a> Parser<'a> {
             }
         }
         self.pos = saved_pos;
+        self.functions = functions_before;
+
+        // `for (lhs in expr)` and `for (lhs of expr)` where `lhs` is a member/index expression
+        // (e.g. `for (obj.k in src)` or `for (arr[i] of src)`).
+        if !has_decl {
+            self.speculative += 1;
+            let lhs_attempt = self.parse_postfix();
+            self.speculative -= 1;
+            if let Ok(lhs) = lhs_attempt {
+                if matches!(self.peek(), TokenKind::Of | TokenKind::In) {
+                    if let Some(target) = expr_to_assign_target(lhs) {
+                        let is_in = matches!(self.advance(), TokenKind::In);
+                        let iterable = self.parse_expr()?;
+                        self.expect(&TokenKind::RParen, "expected ')' after for..of/in")?;
+                        let body = Box::new(self.parse_stmt()?);
+                        let hidden = "__lumen_for_value".to_string();
+                        let assign = Stmt::Expr(Expr::Assign {
+                            target,
+                            op: AssignOp::Assign,
+                            value: Box::new(Expr::Ident(crate::JsStr::name(&hidden).into())),
+                        });
+                        let pattern = BindingPattern::Ident(crate::JsStr::name(&hidden));
+                        let body = Box::new(Stmt::Block(vec![assign, *body]));
+                        return Ok(if is_in {
+                            Stmt::ForIn {
+                                pattern,
+                                iterable: Box::new(iterable),
+                                body,
+                            }
+                        } else {
+                            Stmt::ForOf {
+                                pattern,
+                                iterable: Box::new(iterable),
+                                body,
+                                is_await,
+                            }
+                        });
+                    }
+                }
+            }
+            self.pos = saved_pos;
+            self.functions = functions_before;
+        }
 
         let has_let = matches!(self.peek(), TokenKind::Let);
         let init = if matches!(self.peek(), TokenKind::Semicolon) {
@@ -2159,6 +2276,11 @@ impl<'a> Parser<'a> {
 
     /// Parses a function expression after its `function` keyword.
     fn parse_fn_expr(&mut self, is_async: bool) -> Result<Expr, LumenError> {
+        let back = if is_async { 2 } else { 1 };
+        let start_offset = self
+            .tokens
+            .get(self.pos.saturating_sub(back))
+            .map_or(0, |t| t.offset);
         let is_generator = self.take_star();
         let name = token_as_ident(self.peek());
         if name.is_some() {
@@ -2169,7 +2291,7 @@ impl<'a> Parser<'a> {
             is_generator,
         };
         let binds_name = name.is_some();
-        let mut node = self.parse_function(name.unwrap_or_default(), kind)?;
+        let mut node = self.parse_function_from(name.unwrap_or_default(), kind, start_offset)?;
         node.binds_name = binds_name;
         Ok(Expr::Function(node.into()))
     }
@@ -2199,6 +2321,7 @@ impl<'a> Parser<'a> {
 
     fn try_parse_arrow_fn(&mut self) -> Result<Option<Expr>, LumenError> {
         let saved = self.pos;
+        let start_offset = self.here();
         let is_async = if matches!(self.peek(), TokenKind::Async) {
             self.advance();
             true
@@ -2215,7 +2338,9 @@ impl<'a> Parser<'a> {
                 prologue: Vec::new(),
                 length: 1,
             };
-            return self.parse_arrow_rest(params, is_async).map(Some);
+            return self
+                .parse_arrow_rest(params, is_async, start_offset)
+                .map(Some);
         }
 
         if matches!(self.peek(), TokenKind::LParen) && self.parens_close_before_arrow() {
@@ -2224,27 +2349,38 @@ impl<'a> Parser<'a> {
                 &TokenKind::Arrow,
                 "expected '=>' after arrow function parameters",
             )?;
-            return self.parse_arrow_rest(params, is_async).map(Some);
+            return self
+                .parse_arrow_rest(params, is_async, start_offset)
+                .map(Some);
         }
         self.pos = saved;
         Ok(None)
     }
 
     /// Parses what follows the `=>` of an arrow function.
-    fn parse_arrow_rest(&mut self, params: Params, is_async: bool) -> Result<Expr, LumenError> {
+    fn parse_arrow_rest(
+        &mut self,
+        params: Params,
+        is_async: bool,
+        start_offset: usize,
+    ) -> Result<Expr, LumenError> {
         let offset = self.here();
         let outer_strict = self.strict;
-        let body = if matches!(self.peek(), TokenKind::LBrace) {
+        let ends_with_brace = matches!(self.peek(), TokenKind::LBrace);
+        let body = if ends_with_brace {
             self.parse_fn_body()
         } else {
             self.parse_assignment()
                 .map(|expr| vec![Stmt::Return(Some(expr))])
         };
         let is_strict = std::mem::replace(&mut self.strict, outer_strict);
+        let body = body?;
+        let source_slice = self.make_source_slice(start_offset, ends_with_brace);
         let node = FnNode {
             is_arrow: true,
             is_strict,
-            offset,
+            offset: u32::try_from(offset).unwrap_or(u32::MAX),
+            source_slice,
             ..FnNode::default()
         };
         let kind = FnKind {
@@ -2252,7 +2388,7 @@ impl<'a> Parser<'a> {
             is_generator: false,
         };
         Ok(Expr::Function(
-            self.finish_function(node, params, body?, kind).into(),
+            self.finish_function(node, params, body, kind).into(),
         ))
     }
 

@@ -42,6 +42,7 @@ impl ScriptContext {
                 let index = index as usize;
                 let len = array.len();
                 if index >= len {
+                    self.charge_large_string(&value)?;
                     self.alloc_heap(
                         (index - len)
                             .saturating_mul(std::mem::size_of::<ScriptValue>())
@@ -56,6 +57,7 @@ impl ScriptContext {
                 return Ok(());
             }
         }
+        self.charge_large_string(&value)?;
         let bytes = key
             .len()
             .saturating_add(estimate_value_bytes(&value))
@@ -148,8 +150,10 @@ impl ScriptContext {
                     .map_or(ScriptValue::Undefined, |value| {
                         value.array_item_value().clone()
                     })),
-                _ => Ok(self
-                    .array_native_method(items, prop)
+                _ => Ok((items.kind() == ArrayKind::Array)
+                    .then(|| self.fn_prototype_raw_property(self.host_fns.array, prop))
+                    .flatten()
+                    .or_else(|| self.array_native_method(items, prop))
                     .unwrap_or(ScriptValue::Undefined)),
             },
             ScriptValue::Binary(value) => self.binary_member(doc, value, prop),
@@ -362,6 +366,59 @@ impl ScriptContext {
             {
                 Ok(ScriptValue::Function(self.symbol_statics[prop]))
             }
+            ScriptValue::Function(fn_id) if *fn_id == self.host_fns.regexp => match prop {
+                "$1" => Ok(ScriptValue::String(
+                    self.last_regexp_match.captures[0].clone().into(),
+                )),
+                "$2" => Ok(ScriptValue::String(
+                    self.last_regexp_match.captures[1].clone().into(),
+                )),
+                "$3" => Ok(ScriptValue::String(
+                    self.last_regexp_match.captures[2].clone().into(),
+                )),
+                "$4" => Ok(ScriptValue::String(
+                    self.last_regexp_match.captures[3].clone().into(),
+                )),
+                "$5" => Ok(ScriptValue::String(
+                    self.last_regexp_match.captures[4].clone().into(),
+                )),
+                "$6" => Ok(ScriptValue::String(
+                    self.last_regexp_match.captures[5].clone().into(),
+                )),
+                "$7" => Ok(ScriptValue::String(
+                    self.last_regexp_match.captures[6].clone().into(),
+                )),
+                "$8" => Ok(ScriptValue::String(
+                    self.last_regexp_match.captures[7].clone().into(),
+                )),
+                "$9" => Ok(ScriptValue::String(
+                    self.last_regexp_match.captures[8].clone().into(),
+                )),
+                "input" | "$_" => Ok(ScriptValue::String(
+                    self.last_regexp_match.input.clone().into(),
+                )),
+                "lastMatch" | "$&" => Ok(ScriptValue::String(
+                    self.last_regexp_match.last_match.clone().into(),
+                )),
+                "lastParen" | "$+" => Ok(ScriptValue::String(
+                    self.last_regexp_match.last_paren.clone().into(),
+                )),
+                "leftContext" | "$`" => Ok(ScriptValue::String(
+                    self.last_regexp_match.left_context.clone().into(),
+                )),
+                "rightContext" | "$'" => Ok(ScriptValue::String(
+                    self.last_regexp_match.right_context.clone().into(),
+                )),
+                "prototype" => Ok(self.fn_prototype_value(*fn_id)),
+                "length" => Ok(ScriptValue::Number(self.function_length(*fn_id) as f64)),
+                "name" => Ok(ScriptValue::String(self.function_name(*fn_id).into())),
+                _ => Ok(self
+                    .function_methods
+                    .get(prop)
+                    .copied()
+                    .map(ScriptValue::Function)
+                    .unwrap_or(ScriptValue::Undefined)),
+            },
             ScriptValue::Function(fn_id) if *fn_id == self.host_fns.symbol => match prop {
                 _ if crate::symbols::WELL_KNOWN.contains(&prop) => {
                     Ok(ScriptValue::String(format!("@@{prop}").into()))

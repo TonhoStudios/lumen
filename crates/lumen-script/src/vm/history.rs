@@ -75,6 +75,7 @@ impl ScriptContext {
                 violation.to_string(),
             ));
         }
+        self.charge_large_string(&state)?;
         self.alloc_heap(
             next_url
                 .len()
@@ -92,6 +93,7 @@ impl ScriptContext {
         state: ScriptValue,
         next_url: String,
     ) -> Result<(), LumenError> {
+        self.charge_large_string(&state)?;
         self.alloc_heap(
             next_url
                 .len()

@@ -772,7 +772,7 @@ impl ScriptContext {
             node: Arc::clone(node),
             captured: captured.into(),
             super_class: self.active_super_class,
-            origin: self.code_origin(node.offset),
+            origin: self.code_origin(node.offset as usize),
         });
         Ok(fn_id)
     }

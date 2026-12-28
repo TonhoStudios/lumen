@@ -158,6 +158,7 @@ impl ScriptContext {
                     if let Some((_, slot)) = pairs.iter_mut().find(|(name, _)| name == key) {
                         *slot = value;
                     } else {
+                        self.charge_large_string(&value)?;
                         self.alloc_heap(key.len().saturating_add(estimate_value_bytes(&value)))?;
                         pairs.push((key.to_owned(), value));
                     }

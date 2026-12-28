@@ -120,6 +120,7 @@ impl ScriptContext {
         name: &str,
         value: ScriptValue,
     ) -> Result<(), LumenError> {
+        self.charge_large_string(&value)?;
         self.alloc_heap(
             name.len()
                 .saturating_add(estimate_value_bytes(&value))

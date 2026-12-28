@@ -22,6 +22,24 @@ impl JsStr {
         &self.0
     }
 
+    /// Allocation identity of this shared string text.
+    #[must_use]
+    pub(crate) fn identity(&self) -> usize {
+        Arc::as_ptr(&self.0) as *const u8 as usize
+    }
+
+    /// Weak handle to this shared string text for releasing heap accounting once unreferenced.
+    #[must_use]
+    pub(crate) fn downgrade(&self) -> std::sync::Weak<str> {
+        Arc::downgrade(&self.0)
+    }
+
+    /// Number of live strong references to this shared string text.
+    #[must_use]
+    pub(crate) fn strong_count(&self) -> usize {
+        Arc::strong_count(&self.0)
+    }
+
     /// The empty string, shared by every empty value.
     #[must_use]
     pub fn empty() -> Self {

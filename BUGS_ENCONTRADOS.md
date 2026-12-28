@@ -236,3 +236,108 @@ Ao corrigir cada item abaixo, seguir `AGENTS.MD`:
 
 ## Observações abertas / não-bug
 - **Observações não-bug (limites/segurança/externos):** `svelte.dev` e `pypi.org` atingiram o limite intencional `IMAGE_WIDTH` (4096 px); `vuejs.org` chamou `new URL('javascript:;', ...)` sem `try/catch` (rejeição intencional de segurança); `dev.to` teve DNS falhando em `assets.dev.to`.
+---
+
+## Terceiro lote paralelo de 100 sites reais em `--release` (28/12/2026)
+
+- **Resumo do lote:** 100 sites públicos diversos (8 workers paralelos, timeout 65s, `--settle 1500`, 251,5s total): **89/100** com exit `0` e screenshot renderizado (`0` panics, `0 critical`, `0 high`; **59/89** com `0` avisos totais e **65/89** com `0` avisos `medium+`), **6/100** falharam por bloqueio HTTP/timeout externo (`economist.com` 403 Cloudflare, `stackoverflow.com` 403 Cloudflare challenge, `tripadvisor.com` 403 DataDome, `nature.com` 503 Varnish, `expedia.com` 429, `gov.br` timeout de cabeçalhos), e **5/100** atingiram o timeout de 65s sob carga paralela (`apnews.com`, `npr.org`, `uol.com.br`, `netlify.com`, `b3.com.br` — requisições sequenciais de rede/anúncios; `uol.com.br` concluiu com exit `0` isolado).
+
+## 19. CoinGecko — `Element.prototype.toString` / `valueOf` ausentes em nós DOM (`1 medium`) — **RESOLVIDO na árvore de trabalho (`changelog/0.16.5/`)**
+
+- **Causa raiz:** `call_element_method` em `crates/lumen-script/src/dom_api.rs` não tratava `toString`, `toLocaleString` nem `valueOf`, lançando `unknown element method 'toString' called on <div>` no script externo `#35` do CoinGecko.
+- **Correção aplicada:** `builtin_class_name` foi exposto como `pub(crate)` em `vm/coercion.rs` e `call_element_method` passou a responder `toString`/`toLocaleString` com `[object <ClassName>]` e `valueOf` com o próprio elemento. Teste `element_to_string_and_value_of_follow_dom_class_names` em `runtime_builtins_tests.rs`.
+- **Verificação (`--release`):** trace do CoinGecko confirmou que o script externo `#35` passou sem erro `toString`.
+
+## 20. Samsung BR — `initUIEvent` ausente em `script_event` (`1 medium`) — **RESOLVIDO na árvore de trabalho (`changelog/0.16.5/`)**
+
+- **Causa raiz:** `call_host_object_method` para `script_event` em `crates/lumen-script/src/dom_api.rs` só tratava `initEvent` e `initCustomEvent`, lançando erro de método ausente para `h.initUIEvent(...)` na Samsung BR.
+- **Correção aplicada:** adicionados `initUIEvent`, `initMouseEvent` e `initKeyboardEvent` em `dom_api.rs`. Teste `legacy_ui_mouse_and_keyboard_event_initializers_work` em `runtime_builtins_tests.rs`.
+- **Verificação (`--release`):** Samsung BR caiu de `2 medium` para `0` avisos de script (restando apenas falha externa de DNS em `p.adsymptotic.com`).
+
+## 21. Lichess — `AudioContext` registrado como construtor ilegal (`1 medium`) — **RESOLVIDO na árvore de trabalho (`changelog/0.16.5/`)**
+
+- **Causa raiz:** `crates/lumen-script/src/prelude/web.js` listava `AudioContext` e `webkitAudioContext` em `interfaces(...)`, que gera construtores que lançam `TypeError: Illegal constructor`; o Lichess chama `new AudioContext({ latencyHint: 'interactive' })`.
+- **Correção aplicada:** removidos de `interfaces(...)` e substituídos por stubs construtíveis de `AudioContext` (com alias `webkitAudioContext`) e `OfflineAudioContext` estendendo `EventTarget`. Teste `audio_context_and_offline_audio_context_are_constructible` em `runtime_builtins_tests.rs`.
+- **Verificação (`--release`):** Lichess caiu de `1 medium` para **0 warnings** (860 nós, 467 caixas, exit `0`).
+
+## 22. Banco Central (BCB) — `window.constructor` retornava `undefined` (`2 medium`) — **RESOLVIDO na árvore de trabalho (`changelog/0.16.5/`)**
+
+- **Causa raiz:** `get_host_object_property` para `"window"` em `crates/lumen-script/src/dom_api.rs` retornava `Ok(Some(...unwrap_or(ScriptValue::Undefined)))` sem consultar `ctx.host_class_member(pairs, prop)`, bloqueando `window.constructor` (`Window`) e `Window.prototype`. No Zone.js/Angular (`polyfills-ZVNQFFHS.js`), `fe.constructor.name` falhava com `TypeError`.
+- **Correção aplicada:** incluído `ctx.host_class_member(pairs, prop)` na cadeia de busca de `"window"` antes de `EventTarget.prototype` e `Object.prototype`. Teste `window_constructor_exposes_window_class_and_prototype_members` em `runtime_builtins_tests.rs`.
+- **Verificação (`--release`):** ambos os erros `reading 'name' of fe.constructor` no BCB desapareceram (o Angular avançou e expôs um item separado de consumo de heap `SCRIPT_HEAP_BYTES` em `polyfills-ZVNQFFHS.js`, documentado abaixo).
+
+## 23. NBA — `for (obj.k in ...)` / `for (arr[i] of ...)` rejeitado pelo parser (`1 medium`) — **RESOLVIDO na árvore de trabalho (`changelog/0.16.5/`)**
+
+- **Causa raiz:** `parse_for` em `crates/lumen-script/src/parser.rs` só aceitava `parse_binding_pattern()` antes de `in`/`of`, falhando em expressões de membro ou índice (`for (obj.prop in x)`) e caindo em `expected ';' in for initializer (found ')')` no script externo `#35` da NBA.
+- **Correção aplicada:** adicionada tentativa especulativa de `parse_postfix()` + `expr_to_assign_target` quando não há declaração `var`/`let`/`const`, dessugarizando para `Stmt::ForIn`/`Stmt::ForOf` com atribuição ao alvo. Teste `for_in_and_for_of_accept_member_and_index_assignment_targets` em `runtime_builtins_tests.rs`.
+- **Verificação (`--release`):** `SCRIPT_SYNTAX_ERROR` na NBA eliminado completamente (avisos caíram de 6 para 5).
+
+## 24. Wikipedia PT — `RegExp.$1` retornava `undefined` (`1 medium`) — **RESOLVIDO na árvore de trabalho (`changelog/0.16.5/`)**
+
+- **Causa raiz:** o construtor `RegExp` em `crates/lumen-script/src/vm/members.rs` não expunha as propriedades estáticas legadas `$1`–`$9`, `input`/`$_`, `lastMatch`/`$&`, `lastParen`/`$+`, `leftContext`/`$\`` e `rightContext`/`$'`, fazendo `RegExp.$1.length` lançar `TypeError` no MediaWiki/Wikipedia PT.
+- **Correção aplicada:** adicionado `RegExpMatchState` em `ScriptContext` (limitado por `max_string_bytes`), atualizado em `vm/regexp.rs::match_array` e exposto em `vm/members.rs`. Teste `regexp_legacy_static_capture_and_context_properties_update_on_match` em `runtime_builtins_tests.rs`.
+- **Verificação (`--release`):** Wikipedia PT caiu de `1 medium` para **0 warnings** (31.854 nós, 12.401 caixas, exit `0`).
+
+## 25. Tecnoblog — `onload` global não definido (`1 medium`) — **RESOLVIDO na árvore de trabalho (`changelog/0.16.5/`)**
+
+- **Causa raiz:** propriedades globais de handlers de eventos de `window` (`onload`, `onerror`, `onresize`, etc.) não eram inicializadas no escopo global em `crates/lumen-script/src/vm/setup.rs`, lançando `ReferenceError: onload is not defined` no script inserido `#1` do Tecnoblog.
+- **Correção aplicada:** inicializados os handlers globais padrão de `window` como `ScriptValue::Null` em `vm/setup.rs`. Teste `global_window_event_handler_identifiers_default_to_null` em `runtime_builtins_tests.rs`.
+- **Verificação (`--release`):** Tecnoblog caiu de `1 medium` para **0 warnings** (3.175 nós, 934 caixas, exit `0`).
+
+## 26. Goodreads — aliases de métodos nativos em `Array.prototype` ignorados (`4 medium`) — **RESOLVIDO na árvore de trabalho (`changelog/0.16.5/`)**
+
+- **Causa raiz:** `array_receiver_method` em `crates/lumen-script/src/vm/primitive_methods.rs` filtrava qualquer `CallableFn::Host(HostBuiltin::ArrayMethod(_))` encontrado em `Array.prototype`, e `get_member_value` em `crates/lumen-script/src/vm/members.rs` não consultava `Array.prototype` para arrays. Quando o Prototype.js criava o alias `Array.prototype._each = Array.prototype.forEach`, `this.responders._each(...)` caía em `unknown array method '_each'`, abortando o script antes de definir `Element.addMethods` e `ReactStores`.
+- **Correção aplicada:** o filtro em `primitive_methods.rs` agora ignora `HostBuiltin::ArrayMethod(native)` apenas quando `*native == method` (evitando recursão sem bloquear aliases), e `members.rs` consulta `fn_prototype_raw_property(self.host_fns.array, prop)` antes do fallback nativo. Teste `array_prototype_aliased_native_methods_and_property_lookup_work` em `runtime_builtins_tests.rs`.
+- **Verificação (`--release`):** Goodreads caiu de `4 medium` para **0 warnings** (1.438 nós, 318 caixas, exit `0`).
+
+## 27. Harvard & Allrecipes — `event.detail` gravado em `Event` comum retornava `undefined` (`1 medium` cada) — **RESOLVIDO na árvore de trabalho (`changelog/0.16.5/`)**
+
+- **Causa raiz:** em `crates/lumen-script/src/dom_api.rs`, `set_host_object_property` para `"script_event"` gravava `"detail"` em `ev.expandos`, mas `get_host_object_property` lia `"detail"` apenas de `ev.detail` (`None` em eventos criados com `document.createEvent("Event")`). No `lazysizes`, `s.detail = i` ficava invisível e `x(e, "lazyunveilread").detail` retornava `undefined` (`reading 'firesLoad' of t/e`).
+- **Correção aplicada:** `get_host_object_property` agora consulta `ev.expandos` para `"detail"` antes de cair em `ev.detail`. Teste `script_event_expando_detail_is_readable_on_plain_event` em `runtime_builtins_tests.rs`.
+- **Verificação (`--release`):** Harvard caiu de `1 medium` para **0 `medium` / 0 avisos de script** (3.323 nós, 1.248 caixas; resta só pixel externo vazio `low`); Allrecipes caiu de `1 medium` para **0 `medium` / 0 avisos de script** (6.259 nós, 1.366 caixas; resta só pixel externo vazio `low`).
+
+## 28. Chess.com — re-exports ESM transitivos falhavam com `ReferenceError` (`3 medium`) — **RESOLVIDO na árvore de trabalho (`changelog/0.16.5/`)**
+
+- **Causa raiz:** `Scope::get` e `Scope::get_slotted` em `crates/lumen-script/src/scope.rs` seguiam apenas 1 salto em `live_links` via `target_scope.get_direct(&target_name)`. Nos bundles ESM Vite/Rolldown do Chess.com (`chunk -> vue.r9wS4AHXHk.js -> web-index / landing-page / navigation-logged-out`), bindings importados e re-exportados em 2 saltos (`We`, `j`, `F`) retornavam `None` (`ReferenceError`).
+- **Correção aplicada:** adicionado `Scope::get_live_link` seguindo `live_links` iterativamente até o limite de 16 saltos (proteção contra ciclos) e usado em `Scope::get` e `Scope::get_slotted`. Teste `esm_transitive_reexports_resolve_through_multiple_live_links` em `runtime_builtins_tests.rs`.
+- **Verificação (`--release`):** Chess.com caiu de `3 medium` (1.424 nós, 201 caixas) para **0 warnings** (1.521 nós, 279 caixas, exit `0`).
+
+## 29. Banco Central (BCB) — contagem multiplicada de `JsStr` compartilhado estourava `SCRIPT_HEAP_BYTES` (`1 medium`) — **RESOLVIDO na árvore de trabalho (`changelog/0.16.5/`)**
+
+- **Causa raiz:** `estimate_value_bytes` em `crates/lumen-script/src/vm/heap.rs` cobrava `s.len()` integralmente a cada referência armazenada de `ScriptValue::String(JsStr)`, embora `JsStr` seja `Arc<str>` imutável e compartilhado. No lexer HTML do Angular (`polyfills-ZVNQFFHS.js`, `Qc.prototype.clone()`), copiar `this.input = e.input` milhares de vezes multiplicava a contabilização para `1,07 GB` (`SCRIPT_HEAP_BYTES`) com apenas `285 MB` de RSS real.
+- **Correção aplicada:** adicionados `JsStr::identity`, `JsStr::downgrade` e `JsStr::strong_count` em `crates/lumen-script/src/js_string.rs`; `ScriptContext` agora rastreia strings grandes (`>= 4096` bytes) uma única vez por identidade de alocação em `large_strings`, libera imediatamente o `Weak<str>` e a cobrança quando uma string única é substituída (evitando retenção do buffer de `ArcInner` em loops `e += ch`), poda entradas mortas sob pressão de heap e deduplica na marcação do GC (`crates/lumen-script/src/vm/gc.rs`). Teste `shared_large_strings_are_charged_once_and_released_on_replacement` em `runtime_builtins_tests.rs`.
+- **Verificação (`--release`):** BCB caiu de `1 medium` (`SCRIPT_HEAP_BYTES`) para **0 warnings** (104 nós, 7 caixas, pico de 444 MB com `--report-memory`, 18,6 s, exit `0`).
+
+## 30. Britannica & Yahoo Finance — `Function.prototype.toString()` retornava assinatura sintética sem o corpo da função (`1 medium` cada) — **RESOLVIDO na árvore de trabalho (`changelog/0.16.5/`)**
+
+- **Causa raiz:** `function_text` em `crates/lumen-script/src/vm/prototypes.rs` não preservava o código-fonte original das funções de script e sintetizava apenas `function name(params) { }`. Nos scripts dinâmicos (Assertive Yield na Britannica e bundle de anúncios no Yahoo Finance), `Un = String(function(){ ... }).replace(...); $n = atob((Un + "==").substr(Un.indexOf("c3")))` produzia `$n = ""` e `Pn = ""`, disparando `unknown string method '' (str len 0) (calling $n[""])`.
+- **Correção aplicada:** adicionado `SourceSlice` em `crates/lumen-script/src/ast.rs` (compartilhando um único `Arc<str>` por script sem duplicação), capturando `start..end` no parser (`crates/lumen-script/src/parser.rs`, `vm/scripts.rs`, `vm/modules.rs`) e retornando o trecho original em `function_text`. Teste `function_to_string_preserves_original_source_text` em `runtime_builtins_tests.rs`.
+- **Verificação (`--release`):** Britannica caiu de `1 medium` para **0 warnings** (2.473 nós, 795 caixas, 14,2 s, exit `0`); Yahoo Finance caiu de `1 medium` para **0 warnings** (4.656 nós, 1.158 caixas, 14,3 s, exit `0`).
+
+## 31. USP (#16) — `getComputedStyle()` sem propriedades indexadas (`length`/`0..N-1`) nem aliases `-webkit-*` (`1 medium`) — **RESOLVIDO na árvore de trabalho (`changelog/0.16.5/`)**
+
+- **Causa raiz:** `computed_style::read_property` em `crates/lumen-script/src/computed_style.rs` não implementava `length`, índices numéricos nem `item(i)`, e `for_element` não expunha aliases padrão com prefixo `-webkit-*`. O detector de prefixo no script externo `#16` da USP (`Array.prototype.slice.call(window.getComputedStyle(document.documentElement, "")).join("").match(/-(moz|webkit|ms)-/)[1]`) recebia array vazio e lia `[1]` de `null`.
+- **Correção aplicada:** adicionados `length`, acesso por índice numérico (`0..N-1`) e aliases padrão `-webkit-transform`, `-webkit-box-sizing` e `-webkit-appearance` em `crates/lumen-script/src/computed_style.rs`, além do método `item(i)` em `crates/lumen-script/src/dom_api.rs`. Teste `get_computed_style_exposes_indexed_names_length_and_webkit_aliases` em `runtime_builtins_tests.rs`.
+- **Verificação (`--release`):** erro do script `#16` eliminado (USP fechou com **0 warnings** junto do bug #32).
+
+## 32. USP (#49) — getters/setters e métodos computados de `class` eram enumeráveis em `for..in` (`1 medium`) — **RESOLVIDO na árvore de trabalho (`changelog/0.16.5/`)**
+
+- **Causa raiz:** `is_enumerable_own` em `crates/lumen-script/src/vm/objects.rs` marcava como não-enumeráveis apenas métodos simples listados em `ClassDef::methods`, deixando de fora getters, setters e métodos com chave computada instalados via `install_class_member` em `crates/lumen-script/src/vm/classes.rs`. Na USP (Elementor `class Frontend extends elementorModules.ViewModule`), `jQuery.each(this, ...)` executado dentro de `super()` enumerava `get Module()`, disparando `this.isEditMode()` antes de `this.config = elementorFrontendConfig` (`reading 'environmentMode' of this.config`).
+- **Correção aplicada:** adicionado `non_enumerable_proto` em `ClassDef` (`crates/lumen-script/src/vm.rs`), preenchido em `install_class_member` (`crates/lumen-script/src/vm/classes.rs`) e consultado em `is_enumerable_own` (`crates/lumen-script/src/vm/objects.rs`). Teste `class_prototype_getters_setters_and_computed_methods_are_non_enumerable` em `runtime_builtins_tests.rs`.
+- **Verificação (`--release`):** USP caiu de `2 medium` para **0 warnings** (3.558 nós, 1.386 caixas, 12,5 s, exit `0`).
+
+## 33. CoinGecko — `MutationObserver` ignorava `attributeFilter` e omitia `oldValue`, causando laço infinito (`4 medium` `SCRIPT_TIME`, 179 s) — **RESOLVIDO na árvore de trabalho (`changelog/0.16.5/`)**
+
+- **Causa raiz:** perfilamento com `LUMEN_JS_PROFILE` (629.248 amostras) revelou >85% do tempo nos `MutationObserver` e `Proxy` traps do Alpine.js (`external script #25`) e no observador `new MutationObserver(() => this.positionPill()).observe(this.$el, { subtree: true, attributes: true, attributeFilter: ["class"] })` (`external script #32`). Como `MutationObserverOptions` em `crates/lumen-script/src/dom_api.rs` e `record_mutation` em `crates/lumen-script/src/vm/mutations.rs` ignoravam `attributeFilter` e não emitiam `MutationRecord.oldValue`, `positionPill()` ao alterar `style` re-disparava a si mesmo em laço infinito de microtasks, estourando `SCRIPT_TIME` (30 s) nos scripts `#35`–`#38`.
+- **Correção aplicada:** implementados `attributeFilter`, `attributeOldValue` e `MutationRecord.oldValue` em `crates/lumen-script/src/dom_api.rs` e `crates/lumen-script/src/vm/mutations.rs`. Teste `mutation_observer_respects_attribute_filter_and_attribute_old_value` em `runtime_builtins_tests.rs`.
+- **Verificação (`--release`):** CoinGecko caiu de `4 medium` (`SCRIPT_TIME`, **179,0 s**) para **0 warnings em 16,2 s** (11× mais rápido; 17.738 nós, 3.845 caixas, exit `0`).
+
+## Itens avaliados e confirmados como externos / não-bug (lote de 100 sites)
+
+- **NASA (`nasa.gov` — 3 erros de script + 1 `IMAGE_WIDTH`):** os scripts de dependência `jquery` (`script #3`) e `wp-i18n-js` (`script #17`) possuem o atributo `defer` no HTML do site, enquanto seus dependentes `wp-i18n-js-after` (inline `#16`), `gravity-config-display.min.js` (`#28`) e `jquery-ui-core-js-before` (inline `#29`) não têm `defer`. Pela especificação HTML5, scripts clássicos sem `defer` executam antes dos `defer`; erro de configuração do próprio site.
+- **InfoMoney (`infomoney.com.br` — `reading 'useLayoutEffect' of E`):** `wp-element-js` (`script #16`) possui `defer` no HTML, mas `wp-compose-js` (`script #21`, que lê `const E = window.wp.element`) não possui `defer`. Mesma má configuração de ordem `defer` do WordPress conforme HTML5.
+- **Poder360 (`poder360.com.br` — `calling list.querySelectorAll` em `null`):** a classe `.tabs-dropdown__list` aparece apenas em regras CSS (`<style>`) e na chamada `document.querySelector('.tabs-dropdown__list')` do script inline `#28`; nenhum elemento no HTML nem nenhum script cria esse nó, e o script do site não checa `if (list)`.
+- **NBA (`nba.com` — `#40`/`#41` Akamai Bot Manager + 403 externo):** os scripts `#40` e `#41` são payloads anti-bot dinamicamente randomizados/ofuscados do Akamai (nomes e hashes mudam a cada requisição; `calling BJ(...).wp` / `j9(...).Yk` em `iterator`), acompanhados de HTTP 403 externo em imagem da CDN.
+- **Merriam-Webster (0 avisos de script; 18 `medium` HTTP 404):** `document.cookie.match` não reproduziu mais; restam 18 imagens com URLs UUID retornando HTTP 404 na raiz do domínio.
+- **B3 (`b3.com.br`):** fechou isolado em `--release` com **0 warnings** em 56,6 ms (timeout anterior ocorreu apenas sob carga paralela do lote).
+- **Observações não-bug (limites/rede externos):** `IMAGE_WIDTH` (4096 px) em `ziglang.org`, `nasa.gov` e `nba.com`; subrecursos HTTP 404/401/403/451 externos em `vite.dev`, `esa.int`, `slack.com`, `reddit.com`, `nba.com`; DNS externo `p.adsymptotic.com` na `samsung.com/br/`; timeout de fetch no `deno.com`.

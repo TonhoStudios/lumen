@@ -784,6 +784,7 @@ impl ScriptContext {
                 {
                     *slot = updated;
                 } else {
+                    self.charge_large_string(&updated)?;
                     self.alloc_heap(
                         property
                             .len()

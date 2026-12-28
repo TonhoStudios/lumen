@@ -400,6 +400,7 @@ impl ScriptContext {
         if accessor_parts(&value).is_some() {
             self.note_accessor_defined();
         }
+        self.charge_large_string(&value)?;
         self.alloc_heap(key.len().saturating_add(estimate_value_bytes(&value)))?;
         self.note_handler_property(doc.root(), key, &value);
         let entries = self.node_properties.entry(doc.root()).or_default();
@@ -430,6 +431,7 @@ impl ScriptContext {
         if accessor_parts(&value).is_none() {
             return set_element_property(self, doc, node, key, value);
         }
+        self.charge_large_string(&value)?;
         self.alloc_heap(key.len().saturating_add(estimate_value_bytes(&value)))?;
         let entries = self.node_properties.entry(node).or_default();
         if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| k == key) {

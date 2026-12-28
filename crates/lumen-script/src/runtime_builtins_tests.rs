@@ -772,3 +772,290 @@ fn typed_array_proto_assignment_enables_prototype_inheritance_and_methods() {
     );
     assert_eq!(value, text("42,function,0"));
 }
+#[test]
+fn element_to_string_and_value_of_follow_dom_class_names() {
+    let value = run(
+        "var d = document.createElement('div'); [d.toString(), d.toLocaleString(), d.valueOf() === d].join(',')",
+    );
+    assert_eq!(
+        value,
+        text("[object HTMLDivElement],[object HTMLDivElement],true")
+    );
+}
+
+#[test]
+fn legacy_ui_mouse_and_keyboard_event_initializers_work() {
+    let value = run(
+        "var u = document.createEvent('UIEvent'); u.initUIEvent('resize', true, false, window, 3); var m = document.createEvent('MouseEvent'); m.initMouseEvent('click', true, true, window, 2); var k = document.createEvent('Event'); k.initKeyboardEvent('keydown', false, true); [u.type, u.bubbles, u.cancelable, u.detail, m.type, m.bubbles, m.cancelable, k.type, k.cancelable].join(',')",
+    );
+    assert_eq!(
+        value,
+        text("resize,true,false,3,click,true,true,keydown,true")
+    );
+}
+
+#[test]
+fn audio_context_and_offline_audio_context_are_constructible() {
+    let value = run(
+        "var ctx = new AudioContext({ latencyHint: 'interactive' }); var g = ctx.createGain(); g.connect(ctx.destination); var w = new webkitAudioContext(); var off = new OfflineAudioContext(2, 128, 48000); [ctx.state, ctx.sampleRate, g.gain.value, typeof w.createOscillator, off.length, off.sampleRate].join(',')",
+    );
+    assert_eq!(value, text("suspended,44100,1,function,128,48000"));
+}
+
+#[test]
+fn window_constructor_exposes_window_class_and_prototype_members() {
+    let value = run(
+        "Window.prototype.customFlag = 'ok'; [window.constructor === Window, window.constructor.name, window.customFlag].join(',')",
+    );
+    assert_eq!(value, text("true,Window,ok"));
+}
+
+#[test]
+fn for_in_and_for_of_accept_member_and_index_assignment_targets() {
+    let value = run(
+        "var box = {}; var keys = []; for (box.k in { a: 1, b: 2 }) { keys.push(box.k); } var arr = [0]; var vals = []; for (arr[0] of [10, 20, 30]) { vals.push(arr[0]); } [keys.join(''), box.k, vals.join('-'), arr[0]].join('|')",
+    );
+    assert_eq!(value, text("ab|b|10-20-30|30"));
+}
+
+#[test]
+fn regexp_legacy_static_capture_and_context_properties_update_on_match() {
+    let value = run(
+        r"var before = [RegExp.$1, RegExp.lastMatch].join(':'); /(foo)-(\d+)/.exec('pre foo-42 post'); [before, RegExp.$1, RegExp.$2, RegExp.$3, RegExp.lastMatch, RegExp.lastParen, RegExp.leftContext, RegExp.rightContext, RegExp.input].join('|')",
+    );
+    assert_eq!(
+        value,
+        text(":|foo|42||foo-42|42|pre | post|pre foo-42 post")
+    );
+}
+
+#[test]
+fn global_window_event_handler_identifiers_default_to_null() {
+    let value =
+        run("[onload === null, onerror === null, onresize === null, typeof onload].join(',')");
+    assert_eq!(value, text("true,true,true,object"));
+}
+
+#[test]
+fn array_prototype_aliased_native_methods_and_property_lookup_work() {
+    let value = run("Array.prototype._each = Array.prototype.forEach; \
+         Array.prototype._reverse = Array.prototype.reverse; \
+         var seen = []; \
+         [10, 20, 30]._each(function (v) { seen.push(v); }); \
+         var rev = [1, 2, 3]._reverse().join(''); \
+         [seen.join('-'), rev, []._each === Array.prototype.forEach].join('|')");
+    assert_eq!(value, text("10-20-30|321|true"));
+}
+
+#[test]
+fn script_event_expando_detail_is_readable_on_plain_event() {
+    let value = run("var e = document.createEvent('Event'); \
+         e.initEvent('lazyunveilread', true, true); \
+         e.detail = { firesLoad: true, tag: 'ok' }; \
+         [e.type, e.detail.firesLoad, e.detail.tag].join(',')");
+    assert_eq!(value, text("lazyunveilread,true,ok"));
+}
+
+#[test]
+fn esm_transitive_reexports_resolve_through_multiple_live_links() {
+    let mut doc = lumen_html::parse_html(
+        "<!doctype html><html><body></body></html>",
+        &ResourceLimits::default(),
+    )
+    .expect("parse html")
+    .document;
+    let mut ctx = ScriptContext::new(ResourceLimits::default());
+    ctx.set_location_href("https://app.example/");
+    ctx.set_fetch_resolver(Some(std::sync::Arc::new(|_origin, request| {
+        let body = match request.url.as_str() {
+            "https://app.example/a.js" => {
+                "export let count = 1; export function bump() { count += 1; } export function tag(x) { return 'ok:' + x; }"
+            }
+            "https://app.example/b.js" => {
+                "import { count as c, bump as b, tag as t } from './a.js'; export { c as midCount, b as midBump, t as midTag };"
+            }
+            other => panic!("unexpected module fetch: {other}"),
+        };
+        Ok(crate::ScriptFetchResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: body.to_owned(),
+            binary_body: None,
+        })
+    })));
+    ctx.eval_module(
+        &mut doc,
+        "import { midCount as n, midBump as inc, midTag as wrap } from './b.js'; \
+         var first = n; inc(); \
+         window.__esmOut = [first, n, wrap('v')].join('|');",
+        Some("https://app.example/entry.js"),
+    )
+    .expect("eval transitive ESM re-export module");
+    let out = ctx
+        .eval_script(&mut doc, "window.__esmOut")
+        .expect("read __esmOut");
+    assert_eq!(out, text("1|2|ok:v"));
+}
+
+#[test]
+fn shared_large_strings_are_charged_once_and_released_on_replacement() {
+    let limits = ResourceLimits {
+        max_script_heap_bytes: 256 * 1024,
+        ..ResourceLimits::default()
+    };
+    let mut doc = lumen_html::parse_html("<!doctype html><html><body></body></html>", &limits)
+        .expect("parse html")
+        .document;
+    let mut ctx = ScriptContext::new(limits);
+
+    let shared_ok = ctx
+        .eval_script(
+            &mut doc,
+            "class Cursor { constructor(s) { this.input = s; } } \
+             var big = 'a'.repeat(4096); \
+             var list = []; \
+             for (var i = 0; i < 200; i++) { list.push(new Cursor(big)); } \
+             list.length + ':' + list[199].input.length",
+        )
+        .expect("shared large string copies should fit easily in 256 KB heap");
+    assert_eq!(shared_ok, text("200:4096"));
+
+    let loop_ok = ctx
+        .eval_script(
+            &mut doc,
+            "var acc = 'x'.repeat(4096); \
+             for (var j = 0; j < 200; j++) { acc = acc.slice(0, 4096) + String(j); } \
+             acc.length > 4096",
+        )
+        .expect("replaced large strings should release promptly");
+    assert_eq!(loop_ok, ScriptValue::Bool(true));
+
+    let distinct_err = ctx
+        .eval_script(
+            &mut doc,
+            "var hold = []; \
+             for (var k = 0; k < 200; k++) { hold.push(String(k) + 'z'.repeat(4096)); } \
+             hold.length",
+        )
+        .expect_err("retaining 200 distinct 4 KB strings must exceed 256 KB heap limit");
+    assert_eq!(distinct_err.code, "SCRIPT_HEAP_BYTES");
+}
+
+#[test]
+fn function_to_string_preserves_original_source_text() {
+    let out = run("function greet(a) { return a + '!'; } \
+         var expr = function() { return 'c3Vic3Ry'; }; \
+         var arrow = (x) => x * 2; \
+         var decoded = atob(String(expr).match(/c3Vic3Ry/)[0]); \
+         [ \
+           greet.toString().includes('return a +'), \
+           String(expr).includes('c3Vic3Ry'), \
+           arrow.toString(), \
+           decoded, \
+           'abcdef'[decoded](1, 3) \
+         ].join('|')");
+    assert_eq!(out, text("true|true|(x) => x * 2|substr|bcd"));
+}
+
+#[test]
+fn get_computed_style_exposes_indexed_names_length_and_webkit_aliases() {
+    let limits = ResourceLimits::default();
+    let mut doc = lumen_html::parse_html("<!doctype html><html><body></body></html>", &limits)
+        .expect("parse html")
+        .document;
+    let mut ctx = ScriptContext::new(limits);
+    let out = ctx
+        .eval_script(
+            &mut doc,
+            "var s = window.getComputedStyle(document.documentElement, ''); \
+             var names = Array.prototype.slice.call(s); \
+             var m = names.join('').match(/-(moz|webkit|ms)-/); \
+             [ \
+               s.length > 10, \
+               names.length === s.length, \
+               typeof s[0] === 'string' && s[0] === s.item(0), \
+               m ? m[1] : 'none' \
+             ].join('|')",
+        )
+        .expect("eval getComputedStyle test");
+    assert_eq!(out, text("true|true|true|webkit"));
+}
+
+#[test]
+fn class_prototype_getters_setters_and_computed_methods_are_non_enumerable() {
+    let out = run("var k = 'comp'; \
+         var getterRanInSuper = false; \
+         class Base { \
+           constructor() { \
+             for (var p in this) { \
+               if (p === 'Module' || p === 'comp' || p === 'helper') { \
+                 getterRanInSuper = true; \
+               } \
+             } \
+           } \
+         } \
+         class Child extends Base { \
+           constructor() { \
+             super(); \
+             this.config = { ok: true }; \
+           } \
+           get Module() { return this.config.ok; } \
+           set Module(v) { this.config.ok = v; } \
+           [k]() { return 42; } \
+           helper() { return 1; } \
+         } \
+         var c = new Child(); \
+         var keys = []; \
+         for (var name in c) keys.push(name); \
+         [ \
+           getterRanInSuper, \
+           keys.join(','), \
+           Object.keys(Child.prototype).length, \
+           c.Module, \
+           c.comp() \
+         ].join('|')");
+    assert_eq!(out, text("false|config|0|true|42"));
+}
+
+#[test]
+fn mutation_observer_respects_attribute_filter_and_attribute_old_value() {
+    let limits = ResourceLimits::default();
+    let mut doc = lumen_html::parse_html(
+        "<!doctype html><html><body><div id='t'></div></body></html>",
+        &limits,
+    )
+    .expect("parse html")
+    .document;
+    let mut ctx = ScriptContext::new(limits);
+    ctx.eval_script(
+        &mut doc,
+        "var filtered = []; \
+         var withOld = []; \
+         var el = document.getElementById('t'); \
+         var o1 = new MutationObserver(function(recs) { \
+           recs.forEach(function(r) { \
+             filtered.push(r.attributeName + ':' + String(r.oldValue)); \
+             el.setAttribute('data-style', 'updated'); \
+           }); \
+         }); \
+         o1.observe(el, { attributes: true, attributeFilter: ['class'] }); \
+         var o2 = new MutationObserver(function(recs) { \
+           recs.forEach(function(r) { \
+             withOld.push(r.attributeName + ':' + (r.oldValue === null ? 'null' : r.oldValue)); \
+           }); \
+         }); \
+         o2.observe(el, { attributes: true, attributeOldValue: true }); \
+         el.setAttribute('data-ignored', '1'); \
+         el.setAttribute('class', 'a'); \
+         el.setAttribute('class', 'b'); \
+         el.removeAttribute('class');",
+    )
+    .expect("eval observer setup");
+    let out = ctx
+        .eval_script(&mut doc, "filtered.join(',') + '|' + withOld.join(',')")
+        .expect("read observer results");
+    assert_eq!(
+        out,
+        text("class:null,class:null,class:null|data-ignored:null,class:null,class:a,class:b,data-style:null,data-style:updated,data-style:updated")
+    );
+}

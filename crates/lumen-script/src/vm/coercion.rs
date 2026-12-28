@@ -366,7 +366,7 @@ impl ScriptContext {
     }
 
     /// The name `Object.prototype.toString` gives a built-in value: `[object <name>]`.
-    pub(super) fn builtin_class_name(&self, doc: &Document, value: &ScriptValue) -> &'static str {
+    pub(crate) fn builtin_class_name(&self, doc: &Document, value: &ScriptValue) -> &'static str {
         match value {
             ScriptValue::Undefined | ScriptValue::ArrayHole => "Undefined",
             ScriptValue::Null => "Null",

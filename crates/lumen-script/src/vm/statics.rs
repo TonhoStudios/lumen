@@ -123,6 +123,7 @@ impl ScriptContext {
                             event_state.as_deref_mut(),
                         )?;
                     }
+                    self.charge_large_string(&value)?;
                     self.alloc_heap(estimate_value_bytes(&value))?;
                     items.push(value);
                 }
