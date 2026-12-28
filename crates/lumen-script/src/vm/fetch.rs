@@ -89,6 +89,45 @@ impl ScriptContext {
         !self.pending_fetches.is_empty() || !self.pending_xhrs.is_empty()
     }
 
+    /// Waits up to `max_wait` for in-flight background `fetch()` and async `XMLHttpRequest`
+    /// jobs to finish, delivering each completed response and draining its microtasks as soon
+    /// as it arrives.
+    pub fn wait_for_pending_fetches(
+        &mut self,
+        doc: &mut Document,
+        max_wait: std::time::Duration,
+    ) -> Result<(), LumenError> {
+        if !self.has_pending_fetches() || max_wait.is_zero() {
+            return Ok(());
+        }
+        let started = std::time::Instant::now();
+        while self.has_pending_fetches() {
+            let seen = crate::background_fetch::completion_generation();
+            let before = self.pending_fetches.len() + self.pending_xhrs.len();
+            self.poll_fetches()?;
+            let after = self.pending_fetches.len() + self.pending_xhrs.len();
+            if after != before || self.pending_microtask_count() > 0 || self.has_pending_scripts() {
+                self.drain_microtasks(doc)?;
+            }
+            if !self.has_pending_fetches() {
+                break;
+            }
+            let Some(remaining) = max_wait.checked_sub(started.elapsed()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            if after == before {
+                let step = remaining.min(std::time::Duration::from_millis(50));
+                lumen_limits::waiting(|| {
+                    let _ = crate::background_fetch::wait_for_any_completion(seen, step);
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn poll_fetches(&mut self) -> Result<(), LumenError> {
         let mut i = 0;
         while i < self.pending_fetches.len() {

@@ -45,7 +45,7 @@ pub use parser::{
     is_known_property, parse_css_color, parse_inline_declarations, parse_radial_gradient,
     parse_stylesheet, parse_stylesheet_with_media,
 };
-pub use restyle::{restyle, restyle_prepared, Restyle, RestyleScope};
+pub use restyle::{restyle, restyle_prepared, restyle_prepared_detailed, Restyle, RestyleScope};
 pub use rule_edit::{
     inner_rule, with_declaration, with_declarations, with_inner_rule, with_prelude,
     without_declaration,

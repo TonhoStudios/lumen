@@ -10,7 +10,7 @@ use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 use crate::interner::{Atom, StringInterner};
 
 mod changes;
-pub use changes::DomChanges;
+pub use changes::{DetailedDomChanges, DomChangeEntry, DomChanges};
 mod collect;
 mod cssom;
 mod shadow;
@@ -464,6 +464,8 @@ pub struct Document {
     changes: DomChanges,
     style_changes: DomChanges,
     layout_changes: DomChanges,
+    style_change_details: DetailedDomChanges,
+    layout_change_details: DetailedDomChanges,
     /// The revision the recorded layout rectangles were computed for.
     laid_out_revision: Option<u64>,
     /// Grows with every change of the tree, its texts and its sheets.
@@ -503,6 +505,8 @@ impl Document {
             changes: DomChanges::None,
             style_changes: DomChanges::None,
             layout_changes: DomChanges::None,
+            style_change_details: DetailedDomChanges::None,
+            layout_change_details: DetailedDomChanges::None,
             laid_out_revision: None,
             revision: 0,
             rule_edits: 0,
@@ -752,7 +756,11 @@ impl Document {
         }
 
         self.detach_from_parent(child);
-        self.note_change(parent);
+        if reference.is_none() {
+            self.note_child_appended(parent, child);
+        } else {
+            self.note_change(parent);
+        }
 
         let previous = match reference {
             Some(id) => self.nodes[id.0 as usize].prev_sibling,

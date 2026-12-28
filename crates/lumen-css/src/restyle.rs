@@ -12,7 +12,7 @@
 //! (`:has()` testing a state, shadow tree sheets, new container sizes, a new root font size)
 //! compute every element again.
 
-use lumen_dom::{Document, DomChanges, NodeId};
+use lumen_dom::{DetailedDomChanges, Document, DomChangeEntry, DomChanges, NodeId};
 use lumen_error::LumenError;
 use lumen_limits::LimitKind;
 use lumen_limits::{check_limit, ResourceLimits};
@@ -92,6 +92,42 @@ pub fn restyle_prepared(
     changes: &DomChanges,
     limits: &ResourceLimits,
 ) -> Result<Restyle, LumenError> {
+    let detailed = match changes {
+        DomChanges::None => DetailedDomChanges::None,
+        DomChanges::Nodes(nodes) => {
+            DetailedDomChanges::Entries(nodes.iter().copied().map(DomChangeEntry::Node).collect())
+        }
+        DomChanges::All => DetailedDomChanges::All,
+    };
+    restyle_prepared_detailed(
+        doc,
+        stylesheets,
+        prepared,
+        prev_styles,
+        prev_state,
+        new_state,
+        &detailed,
+        limits,
+    )
+}
+
+/// Like [`restyle_prepared`], using [`DetailedDomChanges`] so `appendChild` invalidates only
+/// the newly appended subtree and its affected siblings rather than the entire parent subtree.
+///
+/// # Errors
+///
+/// The limit and cascade errors of a full computation.
+#[allow(clippy::too_many_arguments)]
+pub fn restyle_prepared_detailed(
+    doc: &Document,
+    stylesheets: &[Stylesheet],
+    prepared: &Arc<PreparedSheets>,
+    prev_styles: Vec<ComputedStyle>,
+    prev_state: &InteractionState,
+    new_state: &InteractionState,
+    changes: &DetailedDomChanges,
+    limits: &ResourceLimits,
+) -> Result<Restyle, LumenError> {
     let full = || -> Result<Restyle, LumenError> {
         Ok(Restyle {
             styles: compute_styles_prepared(doc, stylesheets, prepared, new_state, limits)?,
@@ -99,16 +135,16 @@ pub fn restyle_prepared(
         })
     };
     let node_count = doc.node_count();
-    let changed_nodes: &[NodeId] = match changes {
-        DomChanges::None => &[],
-        DomChanges::Nodes(nodes) => nodes,
-        DomChanges::All => return full(),
+    let changed_entries: &[DomChangeEntry] = match changes {
+        DetailedDomChanges::None => &[],
+        DetailedDomChanges::Entries(entries) => entries,
+        DetailedDomChanges::All => return full(),
     };
     let state_changed = prev_state != new_state;
     if prev_styles.len() > node_count {
         return full();
     }
-    if !state_changed && changed_nodes.is_empty() && prev_styles.len() == node_count {
+    if !state_changed && changed_entries.is_empty() && prev_styles.len() == node_count {
         return Ok(Restyle {
             styles: prev_styles,
             scope: RestyleScope::None,
@@ -117,16 +153,6 @@ pub fn restyle_prepared(
     if let Err(v) = check_limit(LimitKind::DomNodes, node_count, limits.max_dom_nodes) {
         return Err(crate::cascade::limit_error(v));
     }
-    let any_selector = |test: fn(&Selector) -> bool| {
-        std::iter::once(default_ua_stylesheet())
-            .chain(stylesheets.iter())
-            .any(|sheet| {
-                sheet
-                    .rules
-                    .iter()
-                    .any(|rule| rule.selectors.iter().any(test))
-            })
-    };
     // How far from an element whose state changed the rules may change matches, and the
     // rules that reach its descendants or following siblings.
     let mut triggers = Vec::new();
@@ -149,17 +175,27 @@ pub fn restyle_prepared(
     {
         return full();
     }
-    let mut has_reach = HasReach::default();
-    if !changed_nodes.is_empty() {
-        for sheet in std::iter::once(default_ua_stylesheet()).chain(stylesheets.iter()) {
-            for selector in sheet.rules.iter().flat_map(|rule| &rule.selectors) {
-                has_reach.add(selector, true, uses_sibling_combinator(selector));
-            }
-        }
-        has_reach.anchors.sort_unstable();
-        has_reach.anchors.dedup();
-    }
-    let sibling_rules = !changed_nodes.is_empty() && any_selector(selector_tests_siblings);
+    let owned_info;
+    let info: &RestyleSheetInfo = if changed_entries.is_empty() {
+        static EMPTY: RestyleSheetInfo = RestyleSheetInfo {
+            has_reach: HasReach {
+                any: false,
+                siblings: false,
+                anchors: Vec::new(),
+            },
+            sibling_combinators: false,
+            nth_of_rules: false,
+            reverse_nth_rules: false,
+            last_of_type_rules: false,
+        };
+        &EMPTY
+    } else if let Some(cached) = prepared.restyle_info(stylesheets) {
+        cached
+    } else {
+        owned_info = compute_restyle_info(stylesheets);
+        &owned_info
+    };
+    let has_reach = &info.has_reach;
 
     let prev_len = prev_styles.len();
     let mut styles = prev_styles;
@@ -233,32 +269,100 @@ pub fn restyle_prepared(
     let mut has_marked = vec![false; node_count];
     // Elements whose subtree was already marked for a `:has()` that tests them.
     let mut region_marked = vec![false; node_count];
-    for &node in changed_nodes {
-        // A changed text node changes its element (`:empty`); a changed element may change
-        // what its descendants match and, with sibling selectors, what its siblings match.
-        let element = if doc.is_element(node) {
-            node
-        } else {
-            match DomView::parent(doc, node) {
-                Some(parent) => parent,
-                None => continue,
+    for &entry in changed_entries {
+        let has_seed = match entry {
+            DomChangeEntry::ChildAppended { parent, child } => {
+                // `child` is newly appended at the end of `parent`: mark `child`'s subtree and
+                // `parent` itself (for `:empty`), without marking `parent`'s existing
+                // descendants or `parent`'s siblings.
+                mark(parent);
+                mark(child);
+                for id in DomView::descendants(doc, child) {
+                    mark(id);
+                }
+                if info.reverse_nth_rules || info.nth_of_rules {
+                    for sib in doc.children(parent) {
+                        if sib != child && doc.is_element(sib) {
+                            mark(sib);
+                            for id in DomView::descendants(doc, sib) {
+                                mark(id);
+                            }
+                        }
+                    }
+                } else {
+                    if let Some(prev) = DomView::prev_sibling_element(doc, child) {
+                        mark(prev);
+                        for id in DomView::descendants(doc, prev) {
+                            mark(id);
+                        }
+                    }
+                    if info.last_of_type_rules {
+                        if let Some(tag) = doc.tag_name(child) {
+                            let mut cur = DomView::prev_sibling_element(doc, child);
+                            while let Some(prev) = cur {
+                                if doc
+                                    .tag_name(prev)
+                                    .is_some_and(|t| t.eq_ignore_ascii_case(tag))
+                                {
+                                    mark(prev);
+                                    for id in DomView::descendants(doc, prev) {
+                                        mark(id);
+                                    }
+                                    break;
+                                }
+                                cur = DomView::prev_sibling_element(doc, prev);
+                            }
+                        }
+                    }
+                }
+                if doc.is_element(child) {
+                    child
+                } else {
+                    parent
+                }
+            }
+            DomChangeEntry::Node(node) => {
+                // A changed text node changes its element (`:empty`); a changed element may
+                // change what its descendants match and, with `+`/`~`, its following siblings.
+                let element = if doc.is_element(node) {
+                    node
+                } else {
+                    match DomView::parent(doc, node) {
+                        Some(parent) => parent,
+                        None => continue,
+                    }
+                };
+                if info.nth_of_rules {
+                    let top = DomView::parent(doc, element).unwrap_or(element);
+                    mark(top);
+                    for id in DomView::descendants(doc, top) {
+                        mark(id);
+                    }
+                } else {
+                    mark(element);
+                    for id in DomView::descendants(doc, element) {
+                        mark(id);
+                    }
+                    if info.sibling_combinators {
+                        let mut next = doc.next_sibling_element(element);
+                        while let Some(sib) = next {
+                            mark(sib);
+                            for id in DomView::descendants(doc, sib) {
+                                mark(id);
+                            }
+                            next = doc.next_sibling_element(sib);
+                        }
+                    }
+                }
+                element
             }
         };
-        let top = if sibling_rules {
-            DomView::parent(doc, element).unwrap_or(element)
-        } else {
-            element
-        };
-        mark(top);
-        for id in DomView::descendants(doc, top) {
-            mark(id);
-        }
         if has_reach.any {
             // `:has()` of an element tests its descendants and, with `+` or `~`, its
             // following siblings and theirs: what changed can change the elements above it
             // and the siblings before each of them.
             let mut anchors = Vec::new();
-            let mut cursor = Some(element);
+            let mut cursor = Some(has_seed);
             while let Some(id) = cursor {
                 anchors.push(id);
                 if has_reach.siblings {
@@ -416,8 +520,79 @@ fn state_seeds(doc: &Document, prev: &InteractionState, new: &InteractionState) 
 /// (and the siblings before those) match. When the `:has()` tests the element a selector picks
 /// (`.card:has(img)`), that element is computed again; otherwise (`.card:has(img) .title`) the
 /// elements the selector picks lie below its `:has()` element or after it, and those are.
+/// Precomputed stylesheet-wide selector properties used by incremental restyling.
+#[derive(Debug)]
+pub(crate) struct RestyleSheetInfo {
+    pub(crate) has_reach: HasReach,
+    pub(crate) sibling_combinators: bool,
+    pub(crate) nth_of_rules: bool,
+    pub(crate) reverse_nth_rules: bool,
+    pub(crate) last_of_type_rules: bool,
+}
+
+pub(crate) fn compute_restyle_info(stylesheets: &[Stylesheet]) -> RestyleSheetInfo {
+    let mut has_reach = HasReach::default();
+    let mut sibling_combinators = false;
+    let mut nth_of_rules = false;
+    let mut reverse_nth_rules = false;
+    let mut last_of_type_rules = false;
+    for sheet in std::iter::once(default_ua_stylesheet()).chain(stylesheets.iter()) {
+        for selector in sheet.rules.iter().flat_map(|rule| &rule.selectors) {
+            let uses_sib = uses_sibling_combinator(selector);
+            has_reach.add(selector, true, uses_sib);
+            if uses_sib {
+                sibling_combinators = true;
+            }
+            scan_nth_properties(
+                selector,
+                &mut nth_of_rules,
+                &mut reverse_nth_rules,
+                &mut last_of_type_rules,
+            );
+        }
+    }
+    has_reach.anchors.sort_unstable();
+    has_reach.anchors.dedup();
+    RestyleSheetInfo {
+        has_reach,
+        sibling_combinators,
+        nth_of_rules,
+        reverse_nth_rules,
+        last_of_type_rules,
+    }
+}
+
+fn scan_nth_properties(
+    selector: &Selector,
+    nth_of_rules: &mut bool,
+    reverse_nth_rules: &mut bool,
+    last_of_type_rules: &mut bool,
+) {
+    for part in &selector.parts {
+        for pseudo in &part.compound.pseudo_classes {
+            if let PseudoClass::Nth(nth) = pseudo {
+                if !nth.of.is_empty() {
+                    *nth_of_rules = true;
+                }
+                if nth.from_end {
+                    if nth.a == 0 && nth.b == 1 {
+                        if nth.of_type {
+                            *last_of_type_rules = true;
+                        }
+                    } else {
+                        *reverse_nth_rules = true;
+                    }
+                }
+            }
+            for inner in pseudo.inner() {
+                scan_nth_properties(inner, nth_of_rules, reverse_nth_rules, last_of_type_rules);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
-struct HasReach {
+pub(crate) struct HasReach {
     /// Some selector uses `:has()`.
     any: bool,
     /// Some `:has()` tests following siblings (`:has(+ x)`, `:has(~ x)`).
@@ -755,20 +930,6 @@ fn has_state_reach(relative: &[Selector], changed: ChangedStates) -> StateReach 
         }
     }
     reach
-}
-
-/// Whether `selector` relates an element to its siblings (`+`, `~`, `:nth-child(… of S)`), so a
-/// change to one element can change its siblings.
-fn selector_tests_siblings(selector: &Selector) -> bool {
-    selector.parts.iter().any(|part| {
-        matches!(
-            part.combinator,
-            Some(Combinator::NextSibling | Combinator::SubsequentSibling)
-        ) || part.compound.pseudo_classes.iter().any(|pseudo| {
-            matches!(pseudo, PseudoClass::Nth(nth) if !nth.of.is_empty())
-                || pseudo.inner().iter().any(selector_tests_siblings)
-        })
-    })
 }
 
 #[cfg(test)]
@@ -1403,5 +1564,81 @@ mod tests {
         )
         .unwrap();
         assert_eq!(result.scope, RestyleScope::All);
+    }
+
+    #[test]
+    fn child_appended_restyles_only_new_subtree_parent_and_previous_last_child() {
+        let limits = ResourceLimits::default();
+        let css = "
+            body { color: #111; }
+            div + div { margin-top: 8px; }
+            div:last-child { color: #e11; }
+            div:empty { padding-top: 4px; }
+        ";
+        let sheets = vec![crate::parse_stylesheet(css, &limits).unwrap()];
+        let prepared = Arc::new(PreparedSheets::new(&sheets));
+        let mut doc = Document::new(limits);
+        let root = doc.root();
+        let html = doc.create_element("html", &[]).unwrap();
+        let head = doc.create_element("head", &[]).unwrap();
+        let body = doc.create_element("body", &[]).unwrap();
+        let first = doc.create_element("div", &[]).unwrap();
+        let second = doc.create_element("div", &[]).unwrap();
+        doc.append_child(root, html).unwrap();
+        doc.append_child(html, head).unwrap();
+        doc.append_child(html, body).unwrap();
+        doc.append_child(body, first).unwrap();
+        doc.append_child(body, second).unwrap();
+        let state = InteractionState::default();
+        let initial = compute_styles_prepared(&doc, &sheets, &prepared, &state, &limits).unwrap();
+        doc.take_style_change_details();
+
+        // Appending a third div to body must not restyle `first` (an unrelated earlier sibling),
+        // while still updating `second` (:last-child removed) and `third` (:last-child + div+div).
+        let third = doc.create_element("div", &[]).unwrap();
+        doc.append_child(body, third).unwrap();
+        let changes = doc.take_style_change_details();
+        let result = restyle_prepared_detailed(
+            &doc, &sheets, &prepared, initial, &state, &state, &changes, &limits,
+        )
+        .unwrap();
+        let RestyleScope::Nodes(ref nodes) = result.scope else {
+            panic!(
+                "expected narrow incremental restyle, got {:?}",
+                result.scope
+            );
+        };
+        assert!(nodes.contains(&third));
+        assert!(nodes.contains(&second));
+        assert!(!nodes.contains(&first));
+        assert_eq!(
+            result.styles,
+            compute_styles_prepared(&doc, &sheets, &prepared, &state, &limits).unwrap()
+        );
+
+        // Appending a script to <head> must not invalidate <body> or its children.
+        let script = doc.create_element("script", &[]).unwrap();
+        doc.append_child(head, script).unwrap();
+        let changes = doc.take_style_change_details();
+        let result2 = restyle_prepared_detailed(
+            &doc,
+            &sheets,
+            &prepared,
+            result.styles,
+            &state,
+            &state,
+            &changes,
+            &limits,
+        )
+        .unwrap();
+        let RestyleScope::Nodes(ref nodes2) = result2.scope else {
+            panic!(
+                "expected narrow incremental restyle, got {:?}",
+                result2.scope
+            );
+        };
+        assert!(!nodes2.contains(&body));
+        assert!(!nodes2.contains(&first));
+        assert!(!nodes2.contains(&third));
     }
 }

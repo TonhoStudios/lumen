@@ -10,9 +10,9 @@ use crate::http::TimeoutControl;
 use crate::url::{ParsedUrl, UrlScheme};
 
 /// Maximum idle connections kept across all hosts.
-const MAX_IDLE_TOTAL: usize = 32;
+const MAX_IDLE_TOTAL: usize = 64;
 /// Maximum idle connections kept for any single `(scheme, host, port)`.
-const MAX_IDLE_PER_HOST: usize = 6;
+const MAX_IDLE_PER_HOST: usize = 8;
 /// Idle connections older than this are dropped before reuse.
 const IDLE_TTL: Duration = Duration::from_secs(25);
 

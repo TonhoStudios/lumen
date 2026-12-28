@@ -2,6 +2,9 @@
 
 ## Melhorias
 
+- Executa `fetch()` e `XMLHttpRequest` assíncronos em paralelo no pool limitado de workers em segundo plano (elevado para 12 workers com despertar imediato por variável de condição, além de 8 workers para scripts/folhas inseridos dinamicamente) também durante o carregamento inicial da página, em vez de bloquear a thread do documento em série.
+- Funde o carregamento inicial de subrecursos em duas ondas paralelas de rede (CSS + scripts juntos, depois fontes + imagens juntos) e amplia a concorrência limitada para 16 workers com pool HTTP keep-alive de 64 conexões totais / 8 por host.
+- Pré-computa metadados de alcance de seletores em `PreparedSheets`, rastreia `appendChild` separadamente em `DetailedDomChanges`, restringe a invalidação de irmãos aos irmãos seguintes e faz cache incremental de `pseudo_styles` com caminho rápido por revisão em `ScriptLayout`, eliminando re-estilizações completas do documento em inserções em `document.head`/`document.body` durante scripts e quadros interativos.
 - Reutiliza o pool de folhas de estilo já analisadas entre atualizações de layout disparadas por scripts em `ScriptLayout` e reutiliza o buffer de candidatos com caminho rápido de bucket único no índice de seletores do `lumen-css`, reduzindo o custo de recálculo de estilos em páginas grandes.
 - Melhora os diagnósticos de `TypeError` de receptor inválido em `HTMLSlotElement.prototype.assignedNodes` / `assignedElements` e `Boolean.prototype.valueOf` / `toString`, informando o tipo ou a tag recebida.
 - Omite chaves internas da VM (`__lumen_*`) da prévia `own keys` nos diagnósticos de `TypeError` de método ausente.

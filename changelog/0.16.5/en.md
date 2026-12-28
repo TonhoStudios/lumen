@@ -2,6 +2,9 @@
 
 ## Improvements
 
+- Run live `fetch()` and async `XMLHttpRequest` requests concurrently on the bounded background worker pool (raised to 12 workers with condition-variable completion wakeups, plus 8 workers for parallel dynamically inserted scripts/stylesheets) during initial page load instead of blocking the document thread serially.
+- Fuse initial subresource loading into two parallel network waves (CSS + scripts together, then fonts + images together) and raise bounded subresource concurrency to 16 workers with a 64-connection / 8-per-host HTTP keep-alive pool.
+- Precompute stylesheet selector reach metadata in `PreparedSheets`, track `appendChild` separately in `DetailedDomChanges`, narrow sibling invalidation to following siblings, and cache incremental `pseudo_styles` plus a revision fast path in `ScriptLayout`, eliminating full-document restyles on `document.head`/`document.body` appends during script execution and interactive frames.
 - Reuse the parsed stylesheet pool across script-triggered layout updates in `ScriptLayout` and reuse a scratch candidate buffer with a single-bucket fast path in `lumen-css` selector indexing, reducing repeated style computation overhead on large pages.
 - Improve `HTMLSlotElement.prototype.assignedNodes` / `assignedElements` and `Boolean.prototype.valueOf` / `toString` receiver `TypeError` diagnostics to report the invalid receiver type or tag name.
 - Omit internal VM sentinel keys (`__lumen_*`) from the `own keys` preview in missing-method `TypeError` diagnostics.

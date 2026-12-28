@@ -18,6 +18,47 @@ pub enum DomChanges {
     All,
 }
 
+/// One recorded DOM mutation with enough structure for incremental style invalidation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DomChangeEntry {
+    /// A node whose own attributes, text, or non-append child list changed.
+    Node(NodeId),
+    /// `child` was appended as the new last child of `parent`.
+    ChildAppended { parent: NodeId, child: NodeId },
+}
+
+/// Detailed DOM changes kept alongside [`DomChanges`] so incremental restyling can avoid
+/// invalidating an entire parent subtree on `appendChild`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum DetailedDomChanges {
+    /// Nothing changed.
+    #[default]
+    None,
+    /// Specific mutations since the last take.
+    Entries(Vec<DomChangeEntry>),
+    /// More mutations occurred than are kept: any node may have changed.
+    All,
+}
+
+impl DetailedDomChanges {
+    fn note(&mut self, entry: DomChangeEntry) {
+        match self {
+            Self::All => {}
+            Self::None => *self = Self::Entries(vec![entry]),
+            Self::Entries(entries) => {
+                if entries.last() == Some(&entry) || entries.contains(&entry) {
+                    return;
+                }
+                if entries.len() >= MAX_CHANGED_NODES {
+                    *self = Self::All;
+                } else {
+                    entries.push(entry);
+                }
+            }
+        }
+    }
+}
+
 impl DomChanges {
     fn note(&mut self, node: NodeId) {
         match self {
@@ -54,6 +95,19 @@ impl Document {
         self.changes.note(node);
         self.style_changes.note(node);
         self.layout_changes.note(node);
+        self.style_change_details.note(DomChangeEntry::Node(node));
+        self.layout_change_details.note(DomChangeEntry::Node(node));
+    }
+
+    /// Notes that `child` was appended as the last child of `parent`.
+    pub(super) fn note_child_appended(&mut self, parent: NodeId, child: NodeId) {
+        self.revision += 1;
+        self.changes.note(parent);
+        self.style_changes.note(parent);
+        self.layout_changes.note(parent);
+        let entry = DomChangeEntry::ChildAppended { parent, child };
+        self.style_change_details.note(entry);
+        self.layout_change_details.note(entry);
     }
 
     /// A number that grows whenever the tree, its texts or its sheets change, so what was read
@@ -83,13 +137,28 @@ impl Document {
     /// The nodes that changed since styles were last computed, which starts a new record.
     /// Kept apart from [`Self::take_changes`], so live lists and styles each see every change.
     pub fn take_style_changes(&mut self) -> DomChanges {
+        self.style_change_details = DetailedDomChanges::None;
         std::mem::take(&mut self.style_changes)
+    }
+
+    /// Detailed style changes since the last frame, clearing [`Self::take_style_changes`] too.
+    pub fn take_style_change_details(&mut self) -> DetailedDomChanges {
+        self.style_changes = DomChanges::None;
+        std::mem::take(&mut self.style_change_details)
     }
 
     /// The nodes that changed since the page was last laid out for a script, which starts a new
     /// record. Frames take their own ([`Self::take_style_changes`]).
     pub fn take_layout_changes(&mut self) -> DomChanges {
+        self.layout_change_details = DetailedDomChanges::None;
         std::mem::take(&mut self.layout_changes)
+    }
+
+    /// Detailed layout changes since the last script layout, clearing
+    /// [`Self::take_layout_changes`] too.
+    pub fn take_layout_change_details(&mut self) -> DetailedDomChanges {
+        self.layout_changes = DomChanges::None;
+        std::mem::take(&mut self.layout_change_details)
     }
 }
 
@@ -149,5 +218,43 @@ mod tests {
         doc.take_style_changes();
         doc.attach_shadow(host).unwrap();
         assert!(doc.take_style_changes().includes(host));
+    }
+
+    #[test]
+    fn detailed_changes_distinguish_append_from_attribute_and_insert_before() {
+        let mut doc = Document::new(ResourceLimits::default());
+        let list = doc.create_element("ul", &[]).unwrap();
+        let a = doc.create_element("li", &[]).unwrap();
+        let b = doc.create_element("li", &[]).unwrap();
+        doc.take_style_change_details();
+        doc.take_layout_change_details();
+
+        doc.append_child(list, a).unwrap();
+        assert_eq!(
+            doc.take_style_change_details(),
+            DetailedDomChanges::Entries(vec![DomChangeEntry::ChildAppended {
+                parent: list,
+                child: a,
+            }])
+        );
+        assert_eq!(
+            doc.take_layout_change_details(),
+            DetailedDomChanges::Entries(vec![DomChangeEntry::ChildAppended {
+                parent: list,
+                child: a,
+            }])
+        );
+        assert_eq!(doc.take_style_changes(), DomChanges::None);
+
+        doc.insert_before(list, b, Some(a)).unwrap();
+        assert_eq!(
+            doc.take_style_change_details(),
+            DetailedDomChanges::Entries(vec![DomChangeEntry::Node(list)])
+        );
+        doc.set_attribute(a, "class", "active").unwrap();
+        assert_eq!(
+            doc.take_style_change_details(),
+            DetailedDomChanges::Entries(vec![DomChangeEntry::Node(a)])
+        );
     }
 }

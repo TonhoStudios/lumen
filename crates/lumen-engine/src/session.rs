@@ -2111,7 +2111,7 @@ impl NavigatorSession {
         let dom_changes = self
             .current_doc
             .as_mut()
-            .map(Document::take_style_changes)
+            .map(Document::take_style_change_details)
             .unwrap_or_default();
         let phase_t0 = Instant::now();
         let images_before;
@@ -2136,7 +2136,7 @@ impl NavigatorSession {
             // such as one that only scrolls or advances animations, keeps the base styles of
             // the last frame and the container sizes they were settled with.
             let keep_base = !needs_parse
-                && dom_changes == lumen_dom::DomChanges::None
+                && dom_changes == lumen_dom::DetailedDomChanges::None
                 && !sync_transitions
                 && self.last_computed_styles.len() == doc.node_count()
                 && self.last_css_state.as_ref() == Some(&css_state)
@@ -2164,7 +2164,7 @@ impl NavigatorSession {
                         } else {
                             std::mem::take(&mut self.last_computed_styles)
                         };
-                        lumen_css::restyle_prepared(
+                        lumen_css::restyle_prepared_detailed(
                             doc,
                             sheets,
                             &prepared,

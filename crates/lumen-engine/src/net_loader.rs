@@ -2075,6 +2075,173 @@ impl SubresourceLoader<'_> {
         }
         Ok((loaded, true))
     }
+
+    /// Downloads two independent subresource groups in one shared parallel wave, allocating
+    /// subresource slots to `first` before `second` to preserve priority and limit checks.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn load_pair<A: Send, B: Send>(
+        &mut self,
+        first: Vec<Requested>,
+        kind_a: SubresourceKind,
+        already_a: usize,
+        decode_a: impl Fn(&str, Vec<u8>) -> Result<A, LumenError> + Sync,
+        second: Vec<Requested>,
+        kind_b: SubresourceKind,
+        already_b: usize,
+        decode_b: impl Fn(&str, Vec<u8>) -> Result<B, LumenError> + Sync,
+    ) -> Result<(Vec<(String, A)>, Vec<(String, B)>, bool), LumenError> {
+        enum WaveJob {
+            First(String, ReferrerPolicy, Option<ParsedUrl>, u64),
+            Second(String, ReferrerPolicy, Option<ParsedUrl>, u64),
+        }
+        enum WaveOut<A, B> {
+            First(Option<A>),
+            Second(Option<B>),
+        }
+        let limits = &self.options.limits;
+        let mut jobs = Vec::with_capacity(first.len().saturating_add(second.len()));
+        let mut rem_a = Vec::new();
+        let mut rem_b = Vec::new();
+        let mut may_continue = true;
+        let mut count_a = already_a;
+        let mut iter_a = first.into_iter().peekable();
+        while let Some(req) = iter_a.peek() {
+            let _ = req;
+            if let Some((limit, max)) = kind_a.count {
+                if let Err(violation) = check_limit(limit, count_a + 1, max) {
+                    if count_a == already_a {
+                        self.warnings.push(record(
+                            ErrorTier::Medium,
+                            Subsystem::Engine,
+                            violation.kind.as_str(),
+                            violation.to_string(),
+                        ));
+                    } else {
+                        rem_a.extend(iter_a);
+                    }
+                    break;
+                }
+            }
+            if !consume_subresource_slot(&mut self.started, limits, &mut self.warnings) {
+                may_continue = false;
+                break;
+            }
+            let Some(req) = iter_a.next() else {
+                break;
+            };
+            count_a += 1;
+            let policy = req.referrer_policy.unwrap_or(self.referrer_policy);
+            jobs.push(WaveJob::First(
+                req.url,
+                policy,
+                req.referrer_url,
+                allocate_request_id(self.next_request_id),
+            ));
+        }
+        let mut count_b = already_b;
+        if may_continue {
+            let mut iter_b = second.into_iter().peekable();
+            while let Some(req) = iter_b.peek() {
+                let _ = req;
+                if let Some((limit, max)) = kind_b.count {
+                    if let Err(violation) = check_limit(limit, count_b + 1, max) {
+                        if count_b == already_b {
+                            self.warnings.push(record(
+                                ErrorTier::Medium,
+                                Subsystem::Engine,
+                                violation.kind.as_str(),
+                                violation.to_string(),
+                            ));
+                        } else {
+                            rem_b.extend(iter_b);
+                        }
+                        break;
+                    }
+                }
+                if !consume_subresource_slot(&mut self.started, limits, &mut self.warnings) {
+                    may_continue = false;
+                    break;
+                }
+                let Some(req) = iter_b.next() else {
+                    break;
+                };
+                count_b += 1;
+                let policy = req.referrer_policy.unwrap_or(self.referrer_policy);
+                jobs.push(WaveJob::Second(
+                    req.url,
+                    policy,
+                    req.referrer_url,
+                    allocate_request_id(self.next_request_id),
+                ));
+            }
+        }
+        let (base_url, options) = (self.base_url, self.options);
+        let (cancel, cookie_jar) = (self.cancel, self.cookie_jar);
+        let results = crate::parallel::run_in_parallel(&jobs, |job| {
+            let mut warnings = Vec::new();
+            let (src, referrer_policy, referrer_url, request_id, kind, is_first) = match job {
+                WaveJob::First(s, p, u, id) => (s, *p, u, *id, kind_a, true),
+                WaveJob::Second(s, p, u, id) => (s, *p, u, *id, kind_b, false),
+            };
+            let fetched = if cancel.is_cancelled() {
+                Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Net,
+                    "FETCH_CANCELLED",
+                    "subresource loading cancelled",
+                ))
+            } else {
+                let referrer_source = referrer_url.as_ref().unwrap_or(base_url);
+                fetch_limited_network_bytes(
+                    base_url,
+                    referrer_source,
+                    referrer_policy,
+                    src,
+                    kind.subsystem,
+                    kind.bytes.0,
+                    kind.bytes.1,
+                    cancel,
+                    request_id,
+                    options,
+                    cookie_jar,
+                    &mut warnings,
+                )
+            };
+            let decoded = fetched.map(|bytes| {
+                if is_first {
+                    WaveOut::First(bytes.and_then(|bytes| {
+                        decode_a(src, bytes).map_err(|err| warnings.push(err)).ok()
+                    }))
+                } else {
+                    WaveOut::Second(bytes.and_then(|bytes| {
+                        decode_b(src, bytes).map_err(|err| warnings.push(err)).ok()
+                    }))
+                }
+            });
+            (decoded, warnings)
+        });
+        let mut loaded_a = Vec::new();
+        let mut loaded_b = Vec::new();
+        for (job, (result, warnings)) in jobs.into_iter().zip(results) {
+            self.warnings.extend(warnings);
+            match (job, result?) {
+                (WaveJob::First(src, ..), WaveOut::First(Some(val))) => loaded_a.push((src, val)),
+                (WaveJob::Second(src, ..), WaveOut::Second(Some(val))) => loaded_b.push((src, val)),
+                _ => {}
+            }
+        }
+        if may_continue && !rem_a.is_empty() {
+            let (more_a, cont) = self.load(rem_a, kind_a, already_a + loaded_a.len(), decode_a)?;
+            loaded_a.extend(more_a);
+            may_continue = cont;
+        }
+        if may_continue && !rem_b.is_empty() {
+            let (more_b, cont) = self.load(rem_b, kind_b, already_b + loaded_b.len(), decode_b)?;
+            loaded_b.extend(more_b);
+            may_continue = cont;
+        }
+        Ok((loaded_a, loaded_b, may_continue))
+    }
 }
 
 /// The items of `srcs` without the repeated addresses: the first element with one decides.
@@ -2151,23 +2318,6 @@ fn load_page_resources(
                 StylesheetSource::Inline(_) => None,
             }),
     );
-    let kind = SubresourceKind {
-        subsystem: Subsystem::Css,
-        bytes: (LimitKind::CssBytes, limits.max_css_bytes),
-        count: None,
-    };
-    let (sheets, may_continue) = loader.load(sheets, kind, 0, |href, bytes| {
-        let css = decode_utf8_html(&bytes);
-        Ok(match base_url.resolve(href, limits) {
-            Ok(sheet_url) => rebase_css_urls(&css, &sheet_url, limits),
-            Err(_) => css,
-        })
-    })?;
-    loaded.external_stylesheets.extend(sheets);
-    if !may_continue {
-        return Ok(());
-    }
-
     let scripts = unique(
         parsed
             .document
@@ -2212,15 +2362,33 @@ fn load_page_resources(
             Err(err) => loader.warnings.push(err),
         }
     }
-    let kind = SubresourceKind {
+    let css_kind = SubresourceKind {
+        subsystem: Subsystem::Css,
+        bytes: (LimitKind::CssBytes, limits.max_css_bytes),
+        count: None,
+    };
+    let script_kind = SubresourceKind {
         subsystem: Subsystem::Script,
         bytes: (LimitKind::ScriptBytes, limits.max_script_bytes),
         count: Some((LimitKind::ExternalScripts, limits.max_external_scripts)),
     };
-    let (scripts, may_continue) =
-        loader.load(remote, kind, loaded.external_scripts.len(), |_, bytes| {
-            Ok(decode_utf8_html(&bytes))
-        })?;
+    let (sheets, scripts, may_continue) = loader.load_pair(
+        sheets,
+        css_kind,
+        0,
+        |href, bytes| {
+            let css = decode_utf8_html(&bytes);
+            Ok(match base_url.resolve(href, limits) {
+                Ok(sheet_url) => rebase_css_urls(&css, &sheet_url, limits),
+                Err(_) => css,
+            })
+        },
+        remote,
+        script_kind,
+        loaded.external_scripts.len(),
+        |_, bytes| Ok(decode_utf8_html(&bytes)),
+    )?;
+    loaded.external_stylesheets.extend(sheets);
     loaded.external_scripts.extend(scripts);
     if !may_continue {
         return Ok(());
@@ -2234,17 +2402,11 @@ fn load_page_resources(
         &mut loader.warnings,
     );
     loaded.image_state.style_referrers = style_referrers;
-    let kind = SubresourceKind {
+    let font_kind = SubresourceKind {
         subsystem: Subsystem::Font,
         bytes: (LimitKind::FontBytes, limits.max_font_bytes),
         count: Some((LimitKind::WebFonts, limits.max_web_fonts)),
     };
-    let (fonts, may_continue) = loader.load(fonts, kind, 0, |_, bytes| Ok(bytes))?;
-    loaded.web_fonts.extend(fonts);
-    if !may_continue {
-        return Ok(());
-    }
-
     let media = MediaContext::new(options.width, options.height);
     let shown = doc
         .elements_by_tag_name("img")
@@ -2258,12 +2420,45 @@ fn load_page_resources(
         .image_state
         .remember(images.iter().map(|req| req.url.as_str()), limits);
     if loaded.image_mode == ImageMode::KeepEncoded {
-        let (images, _) = loader.load(images, image_kind(limits), 0, |_, bytes| Ok(bytes))?;
+        let (fonts, images, _) = loader.load_pair(
+            fonts,
+            font_kind,
+            0,
+            |_, bytes| Ok(bytes),
+            images,
+            image_kind(limits),
+            0,
+            |_, bytes| Ok(bytes),
+        )?;
+        loaded.web_fonts.extend(fonts);
         loaded.encoded_images.extend(images);
     } else {
-        loaded
-            .images
-            .extend(load_network_images(loader, images, 0)?);
+        let (fonts, images, _) = loader.load_pair(
+            fonts,
+            font_kind,
+            0,
+            |_, bytes| Ok(bytes),
+            images,
+            image_kind(limits),
+            0,
+            |src, bytes| {
+                decode_image_or_svg(&bytes, limits).map_err(|err| {
+                    let resource = if crate::data_url::is_data_url(src) {
+                        "embedded image".to_string()
+                    } else {
+                        base_url.resolve(src, limits).map_or_else(
+                            |_| "image".to_string(),
+                            |url| resource_label(Subsystem::Image, &url),
+                        )
+                    };
+                    let err = err.with_context(resource);
+                    report_error(&err);
+                    err
+                })
+            },
+        )?;
+        loaded.web_fonts.extend(fonts);
+        loaded.images.extend(images);
     }
     Ok(())
 }

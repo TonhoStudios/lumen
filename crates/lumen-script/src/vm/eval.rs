@@ -292,6 +292,7 @@ impl ScriptContext {
                     && arena_promise_id(&val).is_some()
                     && self.inspect_settled_promise(&val).is_none()
                 {
+                    let seen = crate::background_fetch::completion_generation();
                     self.poll_fetches()?;
                     self.run_queued_microtasks(
                         doc,
@@ -300,7 +301,12 @@ impl ScriptContext {
                         event_state.as_deref_mut(),
                     )?;
                     if self.has_pending_fetches() && self.inspect_settled_promise(&val).is_none() {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        lumen_limits::waiting(|| {
+                            let _ = crate::background_fetch::wait_for_any_completion(
+                                seen,
+                                std::time::Duration::from_millis(25),
+                            );
+                        });
                     }
                 }
                 if let Some((ok, settled)) = self.inspect_settled_promise(&val) {

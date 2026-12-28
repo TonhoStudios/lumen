@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 /// How many jobs run at once, the calling thread included.
-const MAX_WORKERS: usize = 8;
+const MAX_WORKERS: usize = 16;
 
 /// Stack of each worker. Decoding an SVG image walks its tree recursively.
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
@@ -76,7 +76,8 @@ mod tests {
             barrier.wait();
             job * 10
         });
-        assert_eq!(results, [0, 10, 20, 30, 40, 50, 60, 70]);
+        let expected: Vec<usize> = (0..MAX_WORKERS).map(|job| job * 10).collect();
+        assert_eq!(results, expected);
     }
 
     #[test]

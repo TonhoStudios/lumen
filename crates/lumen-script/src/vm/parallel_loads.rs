@@ -16,7 +16,7 @@ use super::{
 };
 
 /// The most requests at once.
-const WORKERS: usize = 4;
+const WORKERS: usize = 8;
 
 /// The most elements whose responses are held in memory before they run.
 pub(super) const BATCH: usize = 16;

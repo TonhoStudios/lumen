@@ -664,7 +664,10 @@ pub(crate) fn execute_document_scripts_with_context_and_net(
         ctx.enable_parallel_loads(|| {
             sandbox::enforce_network_reachable("scripts and style sheets of a page")
         });
-        if interactive_fetch {
+        // Run live `fetch()` and async `XMLHttpRequest` on the bounded background pool during
+        // initial page load too (outside the content sandbox), so independent network requests
+        // overlap instead of blocking the document thread serially.
+        if interactive_fetch || !crate::sandbox::is_content_sandbox_active() {
             ctx.enable_interactive_fetch(|| {
                 sandbox::enforce_network_reachable("interactive script fetch")
             });
@@ -692,7 +695,14 @@ pub(crate) fn execute_document_scripts_with_context_and_net(
     if !crate::sandbox::is_content_sandbox_active() {
         let result = crate::script_thread::run_on_script_stack("the document's scripts", || {
             ctx.set_stack_budget(crate::script_thread::SCRIPT_STACK_BUDGET);
-            let (mut ctx, warnings) = run_script_batch(ctx, doc, sources, external_scripts, limits);
+            let (mut ctx, warnings) = run_script_batch(
+                ctx,
+                doc,
+                sources,
+                external_scripts,
+                interactive_fetch,
+                limits,
+            );
             ctx.reset_stack_budget();
             (ctx, warnings)
         });
@@ -702,7 +712,14 @@ pub(crate) fn execute_document_scripts_with_context_and_net(
     if let Some(budget) = crate::script_thread::remaining_script_stack() {
         ctx.set_stack_budget(budget);
     }
-    let (mut ctx, warnings) = run_script_batch(ctx, doc, sources, external_scripts, limits);
+    let (mut ctx, warnings) = run_script_batch(
+        ctx,
+        doc,
+        sources,
+        external_scripts,
+        interactive_fetch,
+        limits,
+    );
     ctx.reset_stack_budget();
     (ctx, warnings)
 }
@@ -712,6 +729,7 @@ fn run_script_batch(
     doc: &mut Document,
     sources: Vec<(NodeId, ScriptSource)>,
     external_scripts: &HashMap<String, String>,
+    interactive_fetch: bool,
     limits: &ResourceLimits,
 ) -> (ScriptContext, Vec<LumenError>) {
     let mut warnings = Vec::new();
@@ -839,6 +857,21 @@ fn run_script_batch(
     if ctx.pending_microtask_count() > 0 {
         if let Err(err) = ctx.drain_microtasks(doc) {
             warnings.push(err);
+        }
+    }
+    if ctx.has_pending_fetches() {
+        let settle_budget = if interactive_fetch {
+            std::time::Duration::from_millis(300)
+        } else {
+            std::time::Duration::from_millis(2_000)
+        };
+        if let Err(err) = ctx.wait_for_pending_fetches(doc, settle_budget) {
+            warnings.push(err);
+        }
+        if ctx.pending_timer_count() > 0 {
+            if let Err(err) = ctx.tick_timers(doc, 0) {
+                warnings.push(err);
+            }
         }
     }
     (ctx, warnings)

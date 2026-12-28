@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 
 use lumen_css::{
     ComputedStyle, ContainerSizes, InteractionState as CssInteractionState, MediaContext,
-    PreparedSheets, Stylesheet,
+    PreparedSheets, PseudoElement, RestyleScope, Stylesheet,
 };
-use lumen_dom::Document;
+use lumen_dom::{Document, NodeId};
 use lumen_error::LumenError;
 use lumen_font::FontRegistry;
 use lumen_layout::{LayoutImage, LayoutInteractionState, PageInputs, ViewportScroll};
@@ -94,6 +94,10 @@ pub(crate) struct ScriptLayout {
     prepared: Option<Arc<PreparedSheets>>,
     /// The styles of the last layout and the state they were computed with.
     styled: Option<(Vec<ComputedStyle>, CssInteractionState)>,
+    /// Cached pseudo-element styles from the last layout, updated incrementally when possible.
+    pseudo_styles: Option<HashMap<(NodeId, PseudoElement), ComputedStyle>>,
+    /// Document revision of the last completed script layout.
+    last_revision: Option<u64>,
     allowance: Allowance,
 }
 
@@ -106,6 +110,8 @@ impl ScriptLayout {
             sheet_pool: crate::SheetPool::new(),
             prepared: None,
             styled: None,
+            pseudo_styles: None,
+            last_revision: None,
             allowance: Allowance::new(Instant::now()),
         }
     }
@@ -128,6 +134,8 @@ impl ScriptLayout {
         }
         self.styled = None;
         self.prepared = None;
+        self.pseudo_styles = None;
+        self.last_revision = None;
         // The page's own frames report what is wrong with the sheets.
         let mut ignored = Vec::new();
         let limits = &self.inputs.limits;
@@ -153,7 +161,16 @@ impl ScriptLayout {
         external: &HashMap<String, String>,
     ) -> Result<ContainerSizes, LumenError> {
         self.update_sheets(doc, external);
-        let changes = doc.take_layout_changes();
+        let changes = doc.take_layout_change_details();
+        if matches!(changes, lumen_dom::DetailedDomChanges::None)
+            && self.last_revision == Some(doc.revision())
+            && self
+                .styled
+                .as_ref()
+                .is_some_and(|(_, before)| *before == self.inputs.css_state)
+        {
+            return Ok(self.inputs.css_state.containers.clone());
+        }
         let prepared = Arc::clone(
             self.prepared
                 .get_or_insert_with(|| Arc::new(PreparedSheets::new(&self.sheets))),
@@ -161,23 +178,27 @@ impl ScriptLayout {
         let inputs = &self.inputs;
         let limits = &inputs.limits;
         let state = &inputs.css_state;
-        let styles = match self.styled.take() {
-            Some((styles, before)) => {
-                lumen_css::restyle_prepared(
+        let restyle = match self.styled.take() {
+            Some((styles, before)) => lumen_css::restyle_prepared_detailed(
+                doc,
+                &self.sheets,
+                &prepared,
+                styles,
+                &before,
+                state,
+                &changes,
+                limits,
+            )?,
+            None => lumen_css::Restyle {
+                styles: lumen_css::compute_styles_prepared(
                     doc,
                     &self.sheets,
                     &prepared,
-                    styles,
-                    &before,
                     state,
-                    &changes,
                     limits,
-                )?
-                .styles
-            }
-            None => {
-                lumen_css::compute_styles_prepared(doc, &self.sheets, &prepared, state, limits)?
-            }
+                )?,
+                scope: RestyleScope::All,
+            },
         };
         let fallback;
         let fonts = match &inputs.fonts {
@@ -187,31 +208,56 @@ impl ScriptLayout {
                 &fallback
             }
         };
-        let (styles, settled) = settle_document_styles(
-            doc,
-            &self.sheets,
-            state,
-            styles,
-            &LayoutInputs {
-                fonts,
-                images: &inputs.images,
-                layout_state: &inputs.layout_state,
-                viewport: inputs.viewport,
-                scroll: inputs.scroll,
-                prepared: Some(&prepared),
-            },
-            limits,
-        )?;
+        let (styles, settled) = if matches!(restyle.scope, RestyleScope::None) {
+            (restyle.styles, None)
+        } else {
+            settle_document_styles(
+                doc,
+                &self.sheets,
+                state,
+                restyle.styles,
+                &LayoutInputs {
+                    fonts,
+                    images: &inputs.images,
+                    layout_state: &inputs.layout_state,
+                    viewport: inputs.viewport,
+                    scroll: inputs.scroll,
+                    prepared: Some(&prepared),
+                },
+                limits,
+            )?
+        };
+        let settled_changed = settled.is_some();
         let state = settled.unwrap_or_else(|| state.clone());
+        let mut pseudo_styles = match (settled_changed, restyle.scope, self.pseudo_styles.take()) {
+            (false, RestyleScope::None, Some(cached)) => cached,
+            (false, RestyleScope::Nodes(nodes), Some(mut cached)) => {
+                for &node in &nodes {
+                    cached.remove(&(node, PseudoElement::Before));
+                    cached.remove(&(node, PseudoElement::After));
+                }
+                cached.extend(lumen_css::compute_pseudo_styles_for_nodes_prepared(
+                    doc,
+                    &self.sheets,
+                    &prepared,
+                    &styles,
+                    &state,
+                    limits,
+                    &nodes,
+                )?);
+                cached
+            }
+            _ => lumen_css::compute_pseudo_styles_prepared(
+                doc,
+                &self.sheets,
+                &prepared,
+                &styles,
+                &state,
+                limits,
+            )?,
+        };
         let mut layout_state = inputs.layout_state.clone();
-        layout_state.pseudo_styles = lumen_css::compute_pseudo_styles_prepared(
-            doc,
-            &self.sheets,
-            &prepared,
-            &styles,
-            &state,
-            limits,
-        )?;
+        std::mem::swap(&mut layout_state.pseudo_styles, &mut pseudo_styles);
         let page = lumen_layout::measure_page(
             &PageInputs {
                 doc,
@@ -224,7 +270,11 @@ impl ScriptLayout {
             inputs.scroll,
             &layout_state,
         );
-        crate::record_layout_rects(doc, &page, doc.revision());
+        std::mem::swap(&mut layout_state.pseudo_styles, &mut pseudo_styles);
+        self.pseudo_styles = Some(pseudo_styles);
+        let rev = doc.revision();
+        crate::record_layout_rects(doc, &page, rev);
+        self.last_revision = Some(rev);
         let containers = state.containers.clone();
         self.inputs.css_state.containers = containers.clone();
         self.styled = Some((styles, state));
@@ -271,5 +321,53 @@ mod tests {
         assert!(allowance.has_credit(after(10_000)));
         allowance.spend(Duration::from_secs(2));
         assert!(!allowance.has_credit(after(10_000)));
+    }
+
+    #[test]
+    fn script_layout_reuses_pseudo_styles_and_revision_fast_path() {
+        let limits = ResourceLimits::default();
+        let mut doc = Document::new(limits);
+        let root = doc.root();
+        let html = doc.create_element("html", &[]).unwrap();
+        let body = doc.create_element("body", &[]).unwrap();
+        let style = doc.create_element("style", &[]).unwrap();
+        let css = doc
+            .create_text("p::before { content: 'hi'; display: block; width: 20px; }")
+            .unwrap();
+        let p1 = doc.create_element("p", &[]).unwrap();
+        doc.append_child(root, html).unwrap();
+        doc.append_child(html, style).unwrap();
+        doc.append_child(style, css).unwrap();
+        doc.append_child(html, body).unwrap();
+        doc.append_child(body, p1).unwrap();
+
+        let mut layout = ScriptLayout::new(ScriptLayoutInputs {
+            fonts: PageFonts::Files(HashMap::new()),
+            images: HashMap::new(),
+            css_state: CssInteractionState::default(),
+            layout_state: LayoutInteractionState::default(),
+            viewport: (800, 600),
+            scroll: ViewportScroll::default(),
+            limits,
+        });
+        let external = HashMap::new();
+        layout.lay_out(&mut doc, &external).unwrap();
+        assert!(layout
+            .pseudo_styles
+            .as_ref()
+            .is_some_and(|m| m.contains_key(&(p1, PseudoElement::Before))));
+        let rev_after_first = layout.last_revision;
+
+        // Second call with no DOM changes hits the revision fast path.
+        layout.lay_out(&mut doc, &external).unwrap();
+        assert_eq!(layout.last_revision, rev_after_first);
+
+        // Appending a second <p> updates pseudo_styles incrementally for p2 while keeping p1.
+        let p2 = doc.create_element("p", &[]).unwrap();
+        doc.append_child(body, p2).unwrap();
+        layout.lay_out(&mut doc, &external).unwrap();
+        let pseudos = layout.pseudo_styles.as_ref().unwrap();
+        assert!(pseudos.contains_key(&(p1, PseudoElement::Before)));
+        assert!(pseudos.contains_key(&(p2, PseudoElement::Before)));
     }
 }

@@ -542,6 +542,8 @@ pub struct PreparedSheets {
     shape: Vec<(usize, Option<usize>)>,
     /// The indexes of the pseudo-element rules, made when first asked for.
     pseudo: OnceLock<PseudoIndexes>,
+    /// Precomputed selector reach metadata for incremental restyling, made when first asked for.
+    restyle_info: OnceLock<crate::restyle::RestyleSheetInfo>,
 }
 
 impl PreparedSheets {
@@ -558,7 +560,19 @@ impl PreparedSheets {
             registered: registered_in(stylesheets),
             shape: Self::shape_of(stylesheets),
             pseudo: OnceLock::new(),
+            restyle_info: OnceLock::new(),
         }
+    }
+
+    /// Precomputed selector reach metadata for incremental restyling of `stylesheets`.
+    pub(crate) fn restyle_info(
+        &self,
+        stylesheets: &[Stylesheet],
+    ) -> Option<&crate::restyle::RestyleSheetInfo> {
+        self.fits(stylesheets).then(|| {
+            self.restyle_info
+                .get_or_init(|| crate::restyle::compute_restyle_info(stylesheets))
+        })
     }
 
     /// What the pseudo-element cascade reads of `stylesheets`, when this was prepared for
