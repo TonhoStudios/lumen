@@ -46,6 +46,7 @@ pub(super) fn reads_contents(builtin: HostBuiltin) -> bool {
             | HostBuiltin::MakeIterator
             // The other string methods convert `this` first, which a class can override.
             | HostBuiltin::StringMethod("toString" | "valueOf")
+            | HostBuiltin::BooleanMethod(_)
     )
 }
 

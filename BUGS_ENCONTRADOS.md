@@ -133,7 +133,7 @@ Ao corrigir cada item abaixo, seguir `AGENTS.MD`:
 
 ---
 
-## 7. `template.innerHTML` descartava elementos `<script>` inertes (2 erros `medium` — NYTimes) — **RESOLVIDO na `main` (sem commit, `changelog/0.16.4/`)**
+## 7. `template.innerHTML` descartava elementos `<script>` inertes (2 erros `medium` — NYTimes) — **RESOLVIDO na `v0.16.4` (`ef4fd38`, `changelog/0.16.4/`)**
 
 - **Crate:** `lumen-script` (`crates/lumen-script/src/dom_api.rs`)
 - **Sintoma:** `Unhandled Promise Rejection: TypeError: cannot read properties of undefined (reading 'attributes' of e)` em `util-D9lsfsv5.js` no The New York Times (2 ocorrências `medium`).
@@ -154,24 +154,85 @@ Ao corrigir cada item abaixo, seguir `AGENTS.MD`:
 
 - **Resumo do lote:** 30 sites reais (ondas paralelas de 6, timeout 90s, 157,1s total): 27 com exit 0, 2 com exit 1 por resposta HTTP externa (Wikipedia 429 Varnish, StackOverflow 403 Cloudflare challenge), 1 timeout (NYTimes 90s sob carga paralela). Totais de erros: `critical=0`, `high=0`, `medium=83`, `low=10.559`.
 
-## 8. `Date.now()` e `new Date()` retornavam milissegundos fracionários (2 erros `medium` — Linear) — **RESOLVIDO na `main` (sem commit, `changelog/0.16.4/`)**
+## 8. `Date.now()` e `new Date()` retornavam milissegundos fracionários (2 erros `medium` — Linear) — **RESOLVIDO na `v0.16.4` (`ef4fd38`, `changelog/0.16.4/`)**
 
 - **Causa raiz:** `current_epoch_ms()` em `crates/lumen-script/src/vm/globals.rs` retornava `d.as_secs_f64() * 1000.0` (float com fração sub-milissegundo), fazendo `Number.isInteger(Date.now())` retornar `false` em desacordo com ECMA-262 §21.4.1.1 / §21.4.3.1 (e expondo precisão sub-milissegundo em `Date.now()`). Na Linear, o gerador UUIDv7 (`fromFieldsV7`) validava `Number.isInteger(Date.now())`, lançava `RangeError: invalid field value` e quebrava o `import('./BA1sHnex.js')`.
 - **Correção aplicada:** adicionada `current_epoch_ms_int()` (`d.as_millis() as f64`) para `Date.now()`, `Date()` e `new Date()`, mantendo `current_epoch_ms()` para `performance.now()`. Teste determinístico `date_now_and_new_date_return_integer_milliseconds` adicionado em `runtime_builtins_tests.rs`. Re-teste na Linear caiu de `med=2` para `med=0`.
 
-## 9. `Promise.prototype.then`/`catch`/`finally` ignoravam `Symbol.species` (11 erros `medium` — The Verge e G1) — **RESOLVIDO na `main` (sem commit, `changelog/0.16.4/`)**
+## 9. `Promise.prototype.then`/`catch`/`finally` ignoravam `Symbol.species` (11 erros `medium` — The Verge e G1) — **RESOLVIDO na `v0.16.4` (`ef4fd38`, `changelog/0.16.4/`)**
 
 - **Causa raiz:** `Promise.prototype.then` sempre alocava um `arena_promise` nativo sem executar `SpeciesConstructor(this, %Promise%)` (ECMA-262 §27.2.5.4). Com isso, o teste de conformidade do `core-js` (`(t.constructor = {})[Symbol.species] = e; t.then(() => {}) instanceof e`) falhava e o `core-js` substituía `window.Promise` por um polyfill em JS mais lento e sem `Promise.allSettled`, causando `_.allSettled is not a function` (7x no The Verge) e `D.allSettled is not a function` (4x no G1), além de quebrar subclasses `class Sub extends Promise`.
 - **Correção aplicada:** implementado `promise_reaction_with_species` em `crates/lumen-script/src/vm/promises.rs` (com caminho rápido sem alocação extra para `Promise` nativo sem override de `constructor`), captura transitória `HostBuiltin::PromiseCapabilityCapture` rastreada no GC (`vm/gc.rs`) e suporte direto a subclasses em `vm/object_methods.rs` e `vm/calls.rs`. Teste determinístico `promise_then_honors_symbol_species_and_subclasses` adicionado em `runtime_builtins_tests.rs`. Re-teste eliminou todos os erros de `allSettled` no The Verge (`med` 29→23) e no G1 (`med` 11→10).
 
-## Melhoria de diagnóstico: desestruturação de `null`/`undefined` agora nomeia a propriedade — **APLICADA na `main` (sem commit, `changelog/0.16.4/`)**
+## Melhoria de diagnóstico: desestruturação de `null`/`undefined` agora nomeia a propriedade — **APLICADA na `v0.16.4` (`ef4fd38`, `changelog/0.16.4/`)**
 
 - **Antes:** `cannot destructure property of undefined` (230x em `try` no The Verge e 1 `medium` no Reddit) sem informar qual propriedade estava sendo desestruturada.
 - **Depois:** `crates/lumen-script/src/vm/bindings.rs` inclui o primeiro identificador estático do padrão (`cannot destructure property '<chave>' of undefined|null`), sem expor valores de runtime. Teste `destructuring_null_or_undefined_names_property` adicionado em `runtime_builtins_tests.rs`.
 
-## Bugs abertos do lote de 30 sites (próximo ciclo)
+## 10. Reddit — `assignedElements` em `<span>`/`<rpl-tooltip>`, `connectedCallback` de `<auth-flow-sso-buttons>` e `History.prototype.state` — **RESOLVIDO na árvore de trabalho (`changelog/0.16.5/`, com ressalva de limite de profundidade)**
 
-- **10. Reddit — `assignedElements` em `<span>` / `<rpl-tooltip>` (10 `medium`), `SCRIPT_CALL_DEPTH` (2 `medium`) e `connectedCallback` de `<auth-flow-sso-buttons>` (1 `medium`)**: investigar por que o componente Lit recebe `<span>`/`<rpl-tooltip>` em vez de `<slot>` e a profundidade de chamada recursiva.
-- **11. Mercado Livre — `Class constructor 'fe' cannot be invoked without 'new' (calling t.apply)` (2 `medium`)**: no upgrade do custom element `<andes-modal>`, investigar por que o helper de superclasse invocou `t.apply` sobre um construtor `class`.
-- **12. The Verge — `TypeError: Invalid attempt to spread non-iterable instance` (2 `medium`) e NYTimes — timeout de 90s sob carga paralela**: investigar qual objeto falhou na iteração de spread e o gargalo de CPU/rede no NYTimes em carga paralela.
+- **Causas raiz:**
+  1. `assignedNodes` e `assignedElements` estavam em `ELEMENT_PROTOTYPE_METHODS` (`Element.prototype`) em vez de `HTMLSlotElement.prototype`, fazendo `el.assignedElements?.()` / `if (el.assignedElements)` em `<span>` e `<rpl-tooltip>` enxergar uma função e lançar erro ao invocar (10 `medium`).
+  2. `Expr::OptionalCall` em `crates/lumen-script/src/vm/eval.rs` não tratava `Expr::SuperMember` / `Expr::SuperIndex`, chamando `super.connectedCallback?.()` sem `this` (`this === undefined`, 1 `medium` em `<auth-flow-sso-buttons>`).
+  3. `History.prototype` não expunha descritores nativos de acesso (`state`, `length`) nem seus métodos (`pushState`, `replaceState`, `back`, `forward`, `go`), fazendo `Object.getOwnPropertyDescriptor(History.prototype, "state")` retornar `undefined` no polyfill `@virtualstate/navigation`.
+- **Correções aplicadas:** movidos `assignedNodes`/`assignedElements` para `SLOT_PROTOTYPE_METHODS` em `HTMLSlotElement.prototype` (com `TypeError` claro para receptor não-`<slot>`); adicionados descritores nativos de `History.prototype` (`state`/`length` + métodos); adicionado suporte a `super.metodo?.()` e `super[chave]?.()` em `Expr::OptionalCall`. Testes: `slot_assigned_methods_live_on_html_slot_element_prototype_only`, `history_prototype_state_accessor_allows_safe_patching` e `optional_super_method_call_preserves_this` em `runtime_builtins_tests.rs`.
+- **Verificação (`--release`):** Reddit caiu de `16 medium` para `7 medium` (10→0 erros de `assignedElements`, 1→0 erro de `connectedCallback`). Os 2 `SCRIPT_CALL_DEPTH` restantes vêm de um padrão do próprio `@virtualstate/navigation` (`e.originalState ?? n()` quando `history.state === null`, contando em capturar `RangeError` em `try { return e.state } catch {}`), enquanto o Lumen mantém `SCRIPT_CALL_DEPTH` fail-closed como limite de recurso.
 
+## 11. Mercado Livre — `Class constructor 'fe' cannot be invoked without 'new' (calling t.apply)` em `<andes-modal>` (2 erros `medium`) — **RESOLVIDO na árvore de trabalho (`changelog/0.16.5/`)**
+
+- **Causa raiz:** `Boolean.prototype` não tinha `valueOf`/`toString` próprios (herdava `Object.prototype.valueOf`, que devolvia o objeto truthy). Com isso, o teste `_isNativeReflectConstruct` do Babel (`!Boolean.prototype.valueOf.call(Reflect.construct(Boolean, [], function(){}))`) retornava `false` e fazia o helper de superclasse cair em `t.apply(e, n)` sobre a classe ES6 `fe` (`LitElement`). Além disso, `Reflect.construct` não propagava `newTarget` ao construir superclasses `class` de custom elements.
+- **Correção aplicada:** implementados `HostBuiltin::BooleanMethod("valueOf" | "toString")` em `Boolean.prototype` (integrado a `native_base::reads_contents`, com diagnóstico claro para receptor inválido) e propagação de `newTarget` / elemento em upgrade em `vm/reflect.rs`. Teste: `boolean_prototype_value_of_and_reflect_construct_subclass_custom_element`.
+- **Verificação (`--release`):** Mercado Livre caiu de `4 medium` para `2 medium` (0 erros de `<andes-modal>`; restam apenas os 2 erros externos de HTTP 404 em `/gz/bases.min.js`).
+
+## 12. The Verge — `Invalid attempt to spread non-iterable instance` (2 erros `medium`) e NYTimes — performance de estilos — **RESOLVIDO na árvore de trabalho (`changelog/0.16.5/`)**
+
+- **Causas raiz:**
+  1. Em `crates/lumen-script/src/vm/operators.rs`, `has_property` e `BinaryOp::In` para `ScriptValue::Array` (que representa `Array`, `NodeList` e `HTMLCollection`) e `ScriptValue::Binary` (TypedArrays) não consultavam a cadeia de protótipos (`fn_prototype_raw_property`), fazendo `Symbol.iterator in Object(document.querySelectorAll(...))` retornar `false` no `concert-concierge` do The Verge.
+  2. No NYTimes (`LUMEN_TRACE=1`), `ScriptLayout::update_sheets` criava um `SheetPool::new()` vazio a cada `<style>` injetado por scripts e `RuleIndex::selector_candidates` alocava um `Vec<u32>` novo e rodava `sort_unstable`/`dedup` a cada par nó×folha (~235 mil vezes por recálculo).
+- **Correções aplicadas:** `has_property` e `BinaryOp::In` agora consultam `fn_prototype_raw_property` para `Array`/`NodeList`/`HTMLCollection` e `Binary` (teste `in_operator_and_reflect_has_check_array_nodelist_and_typed_array_prototypes`); `ScriptLayout` agora mantém seu `SheetPool` persistente; e `RuleIndex::selector_candidates_into` reutiliza buffer scratch com caminho rápido sem ordenação quando no máximo um bucket contribui.
+- **Verificação (`--release`):** The Verge caiu de `23 medium` (47,6 s) para `21 medium` (34,1 s) com 0 erros de spread; NYTimes isolado caiu de `83,6 s` para `67,8 s` (~19% mais rápido, exit 0).
+
+---
+
+## Segundo lote paralelo de 30 novos sites em `--release` (27/12/2026)
+
+- **Resumo do lote:** 30 sites reais inéditos em relação ao primeiro lote (ondas paralelas de 6, timeout 90s, `--settle 2000`, 170,5s total): **21/30** com exit `0` e screenshot renderizado (`0 critical`, `0 high`; 12 sites com `0` avisos), **5/30** falharam por bloqueio HTTP/DNS externo (`arstechnica.com` 405 AWS ELB, `tabnews.com.br` 403 Cloudflare, `magazineluiza.com.br` 403, `ebay.com` 403 Akamai, `www.folha.uol.com.br` DNS), e **4/30** deram timeout de 90s sob carga paralela (`cnbc.com`, `aljazeera.com`, `estadao.com.br`, `tecmundo.com.br`).
+
+## 13. Kubernetes — `false == null` avaliava como `true` na igualdade frouxa (`1 medium`) — **RESOLVIDO na árvore de trabalho (`changelog/0.16.5/`)**
+
+- **Causa raiz:** `loose_eq` em `crates/lumen-script/src/vm/operators.rs` caía no braço `(ScriptValue::Bool(_), _)` antes de descartar `Null`/`Undefined`, convertendo ambos para número (`0.0 == 0.0`) e fazendo `false == null` retornar `true`. No Bootstrap 5 (`Gr = e => e == null ? String(e) : ...`), `Gr(false)` devolvia `"false"` em vez de `"boolean"`, lançando `TypeError: TOOLTIP: Option "html" provided type "false" but expected type "boolean"`.
+- **Correção aplicada:** adicionada guarda ECMA-262 no topo de `loose_eq` para que `Null`/`Undefined`/`ArrayHole` só coincidam entre si. Teste determinístico `loose_equality_null_and_undefined_never_equal_booleans_or_numbers` em `runtime_builtins_tests.rs`.
+- **Verificação (`--release`):** Kubernetes caiu de `1 medium` para `0 warnings` (2,6 s, exit `0`).
+
+## 14. Wired — `Object.getPrototypeOf` retornava `Object.prototype` para `Map`/`Set` e demais objetos host (`1 medium`) — **RESOLVIDO na árvore de trabalho (`changelog/0.16.5/`)**
+
+- **Causa raiz:** `prototype_of` em `crates/lumen-script/src/vm/prototypes.rs` só consultava `host_class` para `"boxed" | "iterator" | "generator" | "async_generator"`, devolvendo `Object.prototype` para `Map`, `Set`, `Date`, `RegExp`, `URL`, etc. No `@hapi/hoek` (`clone()`), `new (Object.getPrototypeOf(map).constructor)()` criava `{}` em vez de `Map`, falhando em `c.set(...)` (e expondo a chave interna `__lumen_proto_fn_id` em `own keys`).
+- **Correção aplicada:** `prototype_of` agora consulta `host_class` para todos os objetos host (mantendo `Object.prototype` para `Math` e `JSON` e respeitando `__lumen_proto_fn_id`); `Object.getPrototypeOf` em `object_statics.rs` passou a cobrir `Boolean` e `Symbol` via `boxed_class`; e `object_methods.rs` filtra chaves internas `__lumen_*` da prévia `own keys` nos diagnósticos. Teste `get_prototype_of_returns_builtin_prototypes_for_host_objects_and_primitives`.
+- **Verificação (`--release`):** Wired caiu de `1 medium` (65,0 s, 2820 nós) para `0 warnings` (31,0 s, 5446 nós, exit `0`).
+
+## 15. Steam — `PNG_TRUNCATED` em PNG válido com bytes após `IEND` (`1 medium`) — **RESOLVIDO na árvore de trabalho (`changelog/0.16.5/`)**
+
+- **Causa raiz:** `decode_png` em `crates/lumen-image/src/png.rs` continuava lendo chunks após encontrar um `IEND` vazio válido; o `header_logo.png` da Steam possui 26 bytes extras após o `IEND` (aceito por todos os navegadores), disparando `PNG_TRUNCATED`.
+- **Correção aplicada:** encerrado o loop de leitura de chunks imediatamente ao validar `IEND` vazio (`break`). Teste `decodes_valid_png_with_trailing_bytes_after_iend` em `crates/lumen-image/src/png.rs`.
+- **Verificação (`--release`):** Steam caiu de `1 medium` para `0 warnings` (31,0 s, exit `0`).
+
+## 16. KaBuM — `delete document.createElement` não removia propriedade própria de `document` (`9 medium`) — **RESOLVIDO na árvore de trabalho (`changelog/0.16.5/`)**
+
+- **Causa raiz:** `delete_property` em `crates/lumen-script/src/vm/property_ops.rs` não tratava `Some("document")` (nem singletons host `history`, `performance`, `custom_elements`, `math`, `json`), caindo no braço genérico por valor e retornando `true` sem remover a entrada em `self.node_properties[doc.root()]`. No KaBuM, o GoAdopt (`adoptScript64`) sobrescrevia temporariamente `document.createElement` com um stub que retornava `<meta>` e tentava restaurá-lo com `delete document.createElement`; como a remoção era no-op, o Stitches recebia `<meta>.sheet === undefined` (`reading 'cssRules' of l`, 1 `medium`) e o GTM recebia `<meta>.pathname === undefined` (`reading '0' of d`, 8 `medium`).
+- **Correção aplicada:** `delete_property` agora remove propriedades próprias de `document` em `self.node_properties[doc.root()]` (limpando também `onreadystatechange` e event handlers) e remove propriedades próprias de `history`, `performance`, `custom_elements`, `math` e `json` em `self.fn_prototypes`. Teste `delete_own_property_on_document_and_host_singletons_restores_prototype_methods` em `runtime_builtins_tests.rs`.
+- **Verificação (`--release`):** KaBuM caiu de `9 medium` (773 nós, 380 caixas) para `0 medium` / `0 script warnings` (1.153 nós, 458 caixas, exit `0`).
+
+## 17. Airbnb — `atob` rejeitava base64 sem padding `=` (`12 medium`) — **RESOLVIDO na árvore de trabalho (`changelog/0.16.5/`)**
+
+- **Causa raiz:** `decode_base64_bounded` em `crates/lumen-script/src/vm/encoding.rs` exigia `cleaned.len() % 4 == 0`, fazendo `atob("Y2VpbA")` retornar `""` em vez de `"ceil"`. No `tags.js` do Airbnb, todas as chamadas `a(...)` passavam base64 sem padding, provocando 11x `method '' not found on object (receiver host object 'math')` e impedindo a inicialização de `wt` (`'wt' is not a function`).
+- **Correção aplicada:** implementada decodificação WHATWG forgiving-base64 em `decode_base64_bounded` (aceitando `len % 4` igual a 2 ou 3 sem `=` e limitando o buffer limpo a `max_body_bytes`), além de melhorar o diagnóstico em `method_calls.rs` para formatar método vazio como `label[""]` em vez de `label.`. Testes `atob_decodes_unpadded_forgiving_base64_and_rejects_invalid_length` e `empty_method_name_diagnostic_uses_bracket_notation` em `runtime_builtins_tests.rs`.
+- **Verificação (`--release`):** Airbnb caiu de `12 medium` (14,6 s) para `0 warnings` (3,72 s, exit `0`).
+
+## 18. Al Jazeera (e carga paralela) — `TypedArray.__proto__` falhava e desligava `TYPED_ARRAY_SUPPORT` (`SCRIPT_TIME` 30 s / timeout de 90 s) — **RESOLVIDO na árvore de trabalho (`changelog/0.16.5/`)**
+
+- **Causa raiz:** `write_property` em `crates/lumen-script/src/vm/property_ops.rs` omitia `ScriptValue::Binary(_)` na guarda de `key == "__proto__"`, fazendo `new Uint8Array(1).__proto__ = ...` gravar uma propriedade comum em vez de chamar `set_binary_prototype`. Com isso, o polyfill `buffer` do Webpack avaliava `u.TYPED_ARRAY_SUPPORT = false` e caía em um loop JS lento que atingia o limite `SCRIPT_TIME` (30.000 ms) no Al Jazeera.
+- **Correção aplicada:** incluído `ScriptValue::Binary(_)` na atribuição de `__proto__` em `property_ops.rs`. Teste `typed_array_proto_assignment_enables_prototype_inheritance_and_methods` em `runtime_builtins_tests.rs`.
+- **Verificação (`--release`):** Al Jazeera caiu de `34,01 s` isolado / `1 medium` (`SCRIPT_TIME` 30.066 ms; timeout 90 s em lote paralelo) para `7,58 s` e `0 warnings` (~4,5x mais rápido, 1.968 nós, exit `0`). Nos demais sites lentos isolados, `estadao.com.br` completou em 10,58 s, `tecmundo.com.br` em 11,82 s e `cnbc.com` em 27,54 s (maior parte do tempo em requisições de rede sequenciais de scripts: 67 requisições / 9,9 s no CNBC).
+
+## Observações abertas / não-bug
+- **Observações não-bug (limites/segurança/externos):** `svelte.dev` e `pypi.org` atingiram o limite intencional `IMAGE_WIDTH` (4096 px); `vuejs.org` chamou `new URL('javascript:;', ...)` sem `try/catch` (rejeição intencional de segurança); `dev.to` teve DNS falhando em `assets.dev.to`.

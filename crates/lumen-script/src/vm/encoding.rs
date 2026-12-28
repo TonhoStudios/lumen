@@ -139,72 +139,98 @@ fn decode_percent_bounded(
     Ok(out)
 }
 
+fn base64_sextet(c: u8) -> Result<u8, (&'static str, String)> {
+    match c {
+        b'A'..=b'Z' => Ok(c - b'A'),
+        b'a'..=b'z' => Ok(c - b'a' + 26),
+        b'0'..=b'9' => Ok(c - b'0' + 52),
+        b'+' | b'-' => Ok(62),
+        b'/' | b'_' => Ok(63),
+        b'=' => Err((
+            "FETCH_INVALID_DATA_URL",
+            "unexpected base64 character after padding".to_owned(),
+        )),
+        _ => Err((
+            "FETCH_INVALID_DATA_URL",
+            "invalid base64 character in data: URL".to_owned(),
+        )),
+    }
+}
+
+/// WHATWG forgiving-base64 decode (accepts omitted trailing `=` padding when `len % 4` is 2 or 3).
 pub(super) fn decode_base64_bounded(
     input: &str,
     max_body_bytes: usize,
 ) -> Result<Vec<u8>, (&'static str, String)> {
+    // Bound the cleaned buffer so untrusted base64 cannot allocate past `max_body_bytes`.
+    let max_cleaned = (max_body_bytes / 3).saturating_add(2).saturating_mul(4);
     let mut cleaned = Vec::new();
     for &b in input.as_bytes() {
         if !b.is_ascii_whitespace() {
+            if cleaned.len() >= max_cleaned {
+                let violation = LimitViolation {
+                    kind: LimitKind::HttpBodyBytes,
+                    limit: max_body_bytes,
+                    attempted: max_body_bytes.saturating_add(1),
+                };
+                return Err((LimitKind::HttpBodyBytes.as_str(), violation.to_string()));
+            }
             cleaned.push(b);
         }
     }
-    if cleaned.len() % 4 != 0 {
+    // Per WHATWG Infra forgiving-base64: if length % 4 == 0, strip at most two trailing `=`.
+    if cleaned.len().is_multiple_of(4) {
+        let mut stripped = 0usize;
+        while stripped < 2 && cleaned.last() == Some(&b'=') {
+            cleaned.pop();
+            stripped += 1;
+        }
+    }
+    if cleaned.len() % 4 == 1 {
         return Err((
             "FETCH_INVALID_DATA_URL",
             "invalid base64 padding length in data: URL".to_owned(),
         ));
     }
-    let mut out = Vec::with_capacity((cleaned.len() / 4 * 3).min(max_body_bytes));
-    for chunk in cleaned.as_chunks::<4>().0 {
-        let mut vals = [0u8; 4];
-        let mut pad = 0usize;
-        for (i, &c) in chunk.iter().enumerate() {
-            if c == b'=' {
-                pad += 1;
-                vals[i] = 0;
-            } else if pad > 0 {
-                return Err((
-                    "FETCH_INVALID_DATA_URL",
-                    "unexpected base64 character after padding".to_owned(),
-                ));
-            } else {
-                vals[i] = match c {
-                    b'A'..=b'Z' => c - b'A',
-                    b'a'..=b'z' => c - b'a' + 26,
-                    b'0'..=b'9' => c - b'0' + 52,
-                    b'+' | b'-' => 62,
-                    b'/' | b'_' => 63,
-                    _ => {
-                        return Err((
-                            "FETCH_INVALID_DATA_URL",
-                            "invalid base64 character in data: URL".to_owned(),
-                        ))
-                    }
-                };
-            }
+    let expected_bytes = (cleaned.len() / 4) * 3
+        + match cleaned.len() % 4 {
+            2 => 1,
+            3 => 2,
+            _ => 0,
+        };
+    if expected_bytes > max_body_bytes {
+        let violation = LimitViolation {
+            kind: LimitKind::HttpBodyBytes,
+            limit: max_body_bytes,
+            attempted: expected_bytes,
+        };
+        return Err((LimitKind::HttpBodyBytes.as_str(), violation.to_string()));
+    }
+    let mut out = Vec::with_capacity(expected_bytes);
+    let (chunks, rem) = cleaned.as_chunks::<4>();
+    for chunk in chunks {
+        let v0 = base64_sextet(chunk[0])?;
+        let v1 = base64_sextet(chunk[1])?;
+        let v2 = base64_sextet(chunk[2])?;
+        let v3 = base64_sextet(chunk[3])?;
+        out.push((v0 << 2) | (v1 >> 4));
+        out.push((v1 << 4) | (v2 >> 2));
+        out.push((v2 << 6) | v3);
+    }
+    match rem {
+        [a, b] => {
+            let v0 = base64_sextet(*a)?;
+            let v1 = base64_sextet(*b)?;
+            out.push((v0 << 2) | (v1 >> 4));
         }
-        if pad > 2 {
-            return Err((
-                "FETCH_INVALID_DATA_URL",
-                "invalid base64 padding count in data: URL".to_owned(),
-            ));
+        [a, b, c] => {
+            let v0 = base64_sextet(*a)?;
+            let v1 = base64_sextet(*b)?;
+            let v2 = base64_sextet(*c)?;
+            out.push((v0 << 2) | (v1 >> 4));
+            out.push((v1 << 4) | (v2 >> 2));
         }
-        let emitted = [
-            (vals[0] << 2) | (vals[1] >> 4),
-            (vals[1] << 4) | (vals[2] >> 2),
-            (vals[2] << 6) | vals[3],
-        ];
-        let keep = 3 - pad;
-        if out.len().saturating_add(keep) > max_body_bytes {
-            let violation = LimitViolation {
-                kind: LimitKind::HttpBodyBytes,
-                limit: max_body_bytes,
-                attempted: out.len().saturating_add(keep),
-            };
-            return Err((LimitKind::HttpBodyBytes.as_str(), violation.to_string()));
-        }
-        out.extend_from_slice(&emitted[..keep]);
+        _ => {}
     }
     Ok(out)
 }

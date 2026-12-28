@@ -3291,8 +3291,6 @@ pub(crate) const ELEMENT_PROTOTYPE_METHODS: &[&str] = &[
     "replaceChild",
     "getRootNode",
     "attachShadow",
-    "assignedNodes",
-    "assignedElements",
     "dispatchEvent",
     "focus",
     "blur",
@@ -3314,6 +3312,9 @@ pub(crate) const ELEMENT_PROTOTYPE_METHODS: &[&str] = &[
     "scrollBy",
     "scrollIntoView",
 ];
+
+/// Slot methods that belong on `HTMLSlotElement.prototype` rather than `Element.prototype`.
+pub(crate) const SLOT_PROTOTYPE_METHODS: &[&str] = &["assignedNodes", "assignedElements"];
 
 /// Document methods that can be read as function values from `Document.prototype`.
 pub(crate) const DOCUMENT_PROTOTYPE_METHODS: &[&str] = &[

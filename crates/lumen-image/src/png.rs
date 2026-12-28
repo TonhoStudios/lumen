@@ -175,13 +175,6 @@ pub(crate) fn decode_png(
             continue;
         };
 
-        if seen_iend {
-            return Err(image_error(
-                "PNG_TRAILING_DATA",
-                "unexpected PNG chunk after IEND",
-            ));
-        }
-
         match &chunk_type {
             b"IHDR" => {
                 return Err(image_error("PNG_INVALID_IHDR", "duplicate IHDR chunk"));
@@ -321,11 +314,11 @@ pub(crate) fn decode_png(
                 }
             }
             b"IEND" => {
-                prev_was_idat = false;
                 if !data.is_empty() {
                     return Err(image_error("PNG_CORRUPT_IEND", "IEND chunk must be empty"));
                 }
                 seen_iend = true;
+                break;
             }
             other => {
                 prev_was_idat = false;
@@ -1119,5 +1112,16 @@ mod tests {
                 assert_eq!(image.rgba_pixels[at], value(x, y), "pixel ({x}, {y})");
             }
         }
+    }
+
+    #[test]
+    fn decodes_valid_png_with_trailing_bytes_after_iend() {
+        let limits = ResourceLimits::default();
+        let mut png = build_custom_png(1, 1, 8, 2, 0, &[], &[0, 0x12, 0x34, 0x56]);
+        png.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05]);
+        let image = decode_png(&png, &limits).expect("PNG with trailing bytes after IEND");
+        assert_eq!(image.width, 1);
+        assert_eq!(image.height, 1);
+        assert_eq!(&image.rgba_pixels, &[0x12, 0x34, 0x56, 0xFF]);
     }
 }

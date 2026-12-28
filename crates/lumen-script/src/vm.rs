@@ -618,6 +618,7 @@ enum HostBuiltin {
     ErrorToString,
     CryptoRandomUuid,
     BigInt,
+    BooleanMethod(&'static str),
     ObjHasOwnProperty,
     ObjToString,
     ObjPropertyIsEnumerable,

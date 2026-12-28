@@ -179,8 +179,9 @@ impl ScriptContext {
             .into_iter()
             .map(|name| (name, reg_host(HostBuiltin::NodeMethod(name))))
             .collect();
-        let dom_methods = crate::dom_api::ELEMENT_PROTOTYPE_METHODS
+        let dom_methods: NameTable = crate::dom_api::ELEMENT_PROTOTYPE_METHODS
             .iter()
+            .chain(crate::dom_api::SLOT_PROTOTYPE_METHODS.iter())
             .chain(crate::dom_api::DOCUMENT_PROTOTYPE_METHODS.iter())
             .chain(media::METHODS.iter())
             .map(|&name| (name, reg_host(HostBuiltin::DomMethod(name))))
@@ -862,6 +863,26 @@ impl ScriptContext {
                     .entry(*id)
                     .or_default()
                     .insert(name, method);
+            }
+        }
+        if let Some(ScriptValue::Function(slot_id)) = globals.get("HTMLSlotElement") {
+            let slot_methods = host_class_methods.entry(*slot_id).or_default();
+            for &name in crate::dom_api::SLOT_PROTOTYPE_METHODS {
+                if let Some(&method) = dom_methods.get(name) {
+                    slot_methods.insert(name, method);
+                }
+            }
+        }
+        if let Some(ScriptValue::Function(history_id)) = globals.get("History") {
+            let entry = host_class_methods.entry(*history_id).or_default();
+            for &(name, method) in &history_methods {
+                entry.insert(name, method);
+            }
+        }
+        {
+            let entry = host_class_methods.entry(boolean_class).or_default();
+            for name in ["valueOf", "toString"] {
+                entry.insert(name, reg_host(HostBuiltin::BooleanMethod(name)));
             }
         }
         Self {

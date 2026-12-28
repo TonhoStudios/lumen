@@ -81,6 +81,9 @@ impl ScriptContext {
     /// (`getAttribute`, `matches`, ...) belong to elements only: a polyfill that checks
     /// `fragment.getAttribute` before calling it must see `undefined` on fragments and text.
     pub(crate) fn interface_native_method(&self, fn_id: usize, name: &str) -> Option<ScriptValue> {
+        if let Some(native) = self.host_class_method(fn_id, name) {
+            return Some(native);
+        }
         if let Some(native) = self.native_node_method(name) {
             return Some(native);
         }

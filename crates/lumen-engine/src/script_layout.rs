@@ -90,6 +90,7 @@ pub(crate) struct ScriptLayout {
     sheets: Vec<Stylesheet>,
     /// The key of each source of `sheets`, and the viewport they were parsed for.
     sheets_of: Option<(Vec<u64>, (u32, u32))>,
+    sheet_pool: crate::SheetPool,
     prepared: Option<Arc<PreparedSheets>>,
     /// The styles of the last layout and the state they were computed with.
     styled: Option<(Vec<ComputedStyle>, CssInteractionState)>,
@@ -102,6 +103,7 @@ impl ScriptLayout {
             inputs,
             sheets: Vec::new(),
             sheets_of: None,
+            sheet_pool: crate::SheetPool::new(),
             prepared: None,
             styled: None,
             allowance: Allowance::new(Instant::now()),
@@ -135,7 +137,7 @@ impl ScriptLayout {
             &media,
             limits,
             &mut ignored,
-            &mut crate::SheetPool::new(),
+            &mut self.sheet_pool,
         );
         self.sheets = parsed.sheets;
         self.sheets_of = Some((parsed.keys, viewport));

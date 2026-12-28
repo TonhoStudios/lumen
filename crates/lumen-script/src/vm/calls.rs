@@ -684,6 +684,15 @@ impl ScriptContext {
                                 let root = doc.root();
                                 get_element_property(self, doc, root, name)?
                             }
+                            Some(ScriptValue::Object(pairs))
+                                if host_object_tag(&pairs) == Some("history") =>
+                            {
+                                match name {
+                                    "length" => ScriptValue::Number(self.history_length() as f64),
+                                    "state" => self.history_state().clone(),
+                                    _ => ScriptValue::Undefined,
+                                }
+                            }
                             _ => ScriptValue::Undefined,
                         };
                         Ok(value)
@@ -1329,6 +1338,23 @@ impl ScriptContext {
                         Ok(ScriptValue::String(crate::vm::random::random_uuid().into()))
                     }
                     HostBuiltin::BigInt => self.make_bigint(args.first()),
+                    HostBuiltin::BooleanMethod(name) => {
+                        let this = this_val.as_ref().unwrap_or(&ScriptValue::Undefined);
+                        let raw = boxed::primitive_of(this).unwrap_or(this);
+                        let ScriptValue::Bool(flag) = raw else {
+                            return Err(self.method_type_error(format!(
+                                "Boolean.prototype.{name} requires that 'this' be a Boolean (got {})",
+                                this.diagnostic_type_name()
+                            )));
+                        };
+                        Ok(match name {
+                            "valueOf" => ScriptValue::Bool(*flag),
+                            "toString" => {
+                                ScriptValue::String((if *flag { "true" } else { "false" }).into())
+                            }
+                            _ => ScriptValue::Undefined,
+                        })
+                    }
                 };
             }
             CallableFn::Class(def) => {

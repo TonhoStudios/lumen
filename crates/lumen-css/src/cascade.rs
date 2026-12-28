@@ -1510,6 +1510,7 @@ fn collect_all_matched_decls<'a, D: DomView>(
         layers,
     } = author;
     let mut matched = MatchedDecls::default();
+    let mut candidates_buf = Vec::new();
     collect_stylesheet_declarations(
         dom,
         node_id,
@@ -1523,6 +1524,7 @@ fn collect_all_matched_decls<'a, D: DomView>(
             ancestors,
         },
         state,
+        &mut candidates_buf,
         &mut matched,
     );
     // Presentational hints: author origin, zero specificity, before every author rule.
@@ -1552,6 +1554,7 @@ fn collect_all_matched_decls<'a, D: DomView>(
                 ancestors,
             },
             state,
+            &mut candidates_buf,
             &mut matched,
         );
     }
@@ -2302,6 +2305,7 @@ fn ua_rule_index() -> &'static RuleIndex {
     INDEX.get_or_init(|| RuleIndex::new(default_ua_stylesheet()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_stylesheet_declarations<'a, D: DomView>(
     dom: &D,
     node_id: D::Id,
@@ -2309,6 +2313,7 @@ fn collect_stylesheet_declarations<'a, D: DomView>(
     index: &RuleIndex,
     usage: SheetUse<'_>,
     state: &InteractionState,
+    candidates_buf: &mut Vec<u32>,
     out: &mut MatchedDecls<'a>,
 ) {
     let (normal_origin, important_origin) = if usage.is_ua {
@@ -2322,7 +2327,8 @@ fn collect_stylesheet_declarations<'a, D: DomView>(
     let mut matched_rules: Vec<(usize, Specificity)> = Vec::new();
     // The rule being matched, and whether its `@container` query holds once asked.
     let mut current: Option<(usize, Option<bool>)> = None;
-    for position in index.selector_candidates(dom, node_id) {
+    index.selector_candidates_into(dom, node_id, candidates_buf);
+    for &position in candidates_buf.iter() {
         let Some(entry) = index.entry(position) else {
             continue;
         };

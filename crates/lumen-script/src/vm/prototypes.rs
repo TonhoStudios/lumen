@@ -444,14 +444,6 @@ impl ScriptContext {
             }
             Some(ScriptValue::Binary(value)) => self.binary_prototype(value),
             Some(ScriptValue::Array(array)) => self.fn_prototype_value(self.array_class(array)),
-            Some(ScriptValue::Object(pairs))
-                if matches!(
-                    host_object_tag(pairs),
-                    Some("boxed" | "iterator" | "generator" | "async_generator")
-                ) =>
-            {
-                self.fn_prototype_value(self.host_class(pairs).unwrap_or(self.host_fns.object))
-            }
             Some(ScriptValue::Element(node)) => {
                 self.fn_prototype_value(self.node_class(doc, *node))
             }
@@ -481,10 +473,14 @@ impl ScriptContext {
                 )
             }
             Some(obj @ (ScriptValue::ObjectRef(_) | ScriptValue::Object(_))) => {
-                let parent = self
-                    .object_properties(obj)
-                    .and_then(|pairs| host_usize_field(pairs, "__lumen_proto_fn_id"));
-                make_fn_prototype_object(parent.unwrap_or(self.host_fns.object))
+                let parent = self.object_properties(obj).and_then(|pairs| {
+                    host_usize_field(pairs, "__lumen_proto_fn_id").or_else(|| {
+                        (!matches!(host_object_tag(pairs), Some("math" | "json")))
+                            .then(|| self.host_class(pairs))
+                            .flatten()
+                    })
+                });
+                self.fn_prototype_value(parent.unwrap_or(self.host_fns.object))
             }
             _ => ScriptValue::Null,
         }

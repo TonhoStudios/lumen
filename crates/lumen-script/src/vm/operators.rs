@@ -55,6 +55,9 @@ impl ScriptContext {
                     || array_has_key(&items.items(), key)
                     || items.named_property(key).is_some()
                     || self.array_native_method(items, key).is_some()
+                    || self
+                        .fn_prototype_raw_property(self.array_class(items), key)
+                        .is_some()
             }
             ScriptValue::Binary(value) => Self::binary_has_own(value, key) || has_member(),
             ScriptValue::Function(id) => {
@@ -124,8 +127,20 @@ impl ScriptContext {
                         self.stored_property(&right, &key).is_some()
                             || self.inherited_key_exists(&right, &key)
                     }
-                    ScriptValue::Array(items) => array_has_key(&items.items(), &key),
-                    ScriptValue::Binary(value) => Self::binary_has_own(value, &key),
+                    ScriptValue::Array(items) => {
+                        array_has_key(&items.items(), &key)
+                            || items.named_property(&key).is_some()
+                            || self.array_native_method(items, &key).is_some()
+                            || self
+                                .fn_prototype_raw_property(self.array_class(items), &key)
+                                .is_some()
+                    }
+                    ScriptValue::Binary(value) => {
+                        Self::binary_has_own(value, &key)
+                            || self
+                                .fn_prototype_raw_property(self.binary_class(value), &key)
+                                .is_some()
+                    }
                     _ => false,
                 };
                 Ok(ScriptValue::Bool(found))
@@ -377,8 +392,12 @@ pub(super) fn strict_eq(left: &ScriptValue, right: &ScriptValue) -> bool {
 
 fn loose_eq(left: &ScriptValue, right: &ScriptValue) -> bool {
     match (left, right) {
-        (ScriptValue::Null, ScriptValue::Undefined)
-        | (ScriptValue::Undefined, ScriptValue::Null) => true,
+        (
+            ScriptValue::Null | ScriptValue::Undefined | ScriptValue::ArrayHole,
+            ScriptValue::Null | ScriptValue::Undefined | ScriptValue::ArrayHole,
+        ) => true,
+        (ScriptValue::Null | ScriptValue::Undefined | ScriptValue::ArrayHole, _)
+        | (_, ScriptValue::Null | ScriptValue::Undefined | ScriptValue::ArrayHole) => false,
         (
             ScriptValue::BigInt(_),
             ScriptValue::Number(_) | ScriptValue::String(_) | ScriptValue::Bool(_),

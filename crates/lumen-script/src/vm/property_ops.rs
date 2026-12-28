@@ -77,7 +77,10 @@ impl ScriptContext {
         if key == "__proto__"
             && matches!(
                 object,
-                ScriptValue::Object(_) | ScriptValue::ObjectRef(_) | ScriptValue::Function(_)
+                ScriptValue::Object(_)
+                    | ScriptValue::ObjectRef(_)
+                    | ScriptValue::Function(_)
+                    | ScriptValue::Binary(_)
             )
             && self.set_object_prototype(object, &value)?
         {
@@ -322,6 +325,31 @@ impl ScriptContext {
                         .and_then(|id| self.instances.get_mut(id))
                     {
                         instance.fields.retain(|(name, _)| name != key);
+                    }
+                }
+                Some("document") => {
+                    if !crate::dom_api::is_inert_document(pairs) {
+                        if key == "onreadystatechange" {
+                            self.set_change_handler(ScriptValue::Undefined);
+                        }
+                        self.note_handler_property(doc.root(), key, &ScriptValue::Undefined);
+                        if let Some(entries) = self.node_properties.get_mut(&doc.root()) {
+                            entries.retain(|(name, _)| name != key);
+                        }
+                    } else {
+                        let mut pairs = pairs.clone();
+                        let before = pairs.len();
+                        pairs.retain(|(name, _)| name != key);
+                        if pairs.len() != before {
+                            return Ok((true, Some(ScriptValue::Object(pairs))));
+                        }
+                    }
+                }
+                Some("history" | "performance" | "custom_elements" | "math" | "json") => {
+                    if let Some(class) = self.single_object_class(pairs) {
+                        if let Some(properties) = self.fn_prototypes.get_mut(&class) {
+                            properties.retain(|(name, _)| name != key);
+                        }
                     }
                 }
                 Some("dataset" | "storage" | "style") => {

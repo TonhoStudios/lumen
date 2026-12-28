@@ -94,7 +94,18 @@ pub(super) fn shadow_method(
             };
             root_node(doc, node_id, composed)
         }
-        "assignedNodes" | "assignedElements" if doc.tag_name(node_id) == Some("slot") => {
+        "assignedNodes" | "assignedElements" => {
+            if doc.tag_name(node_id) != Some("slot") {
+                let tag = doc.tag_name(node_id).unwrap_or("node");
+                return Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "SCRIPT_TYPE_ERROR",
+                    format!(
+                        "HTMLSlotElement.prototype.{method} called on a non-<slot> element (<{tag}>)"
+                    ),
+                ));
+            }
             let flatten = match args.first() {
                 Some(options @ (ScriptValue::Object(_) | ScriptValue::ObjectRef(_))) => {
                     ctx.get_member_value(doc, options, "flatten")?.is_truthy()

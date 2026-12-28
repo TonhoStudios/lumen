@@ -267,9 +267,10 @@ impl ScriptContext {
             }
             "getPrototypeOf" => match self.proxy_target_handler(&first) {
                 Some((target, _)) => self.prototype_of(doc, &target),
-                None => match first {
-                    ScriptValue::String(_) => make_fn_prototype_object(self.host_fns.string),
-                    ScriptValue::Number(_) => make_fn_prototype_object(self.host_fns.number),
+                None => match &first {
+                    ScriptValue::String(_) | ScriptValue::Number(_) | ScriptValue::Bool(_) => {
+                        self.fn_prototype_value(self.boxed_class(&first))
+                    }
                     _ => self.prototype_of(doc, &first),
                 },
             },

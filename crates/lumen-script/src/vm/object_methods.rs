@@ -174,7 +174,14 @@ impl ScriptContext {
                 let keys: Vec<&str> = self
                     .plain_objects
                     .get(id)
-                    .map(|props| props.iter().take(5).map(|(k, _)| k.as_str()).collect())
+                    .map(|props| {
+                        props
+                            .iter()
+                            .filter(|(k, _)| !k.starts_with("__lumen_"))
+                            .take(5)
+                            .map(|(k, _)| k.as_str())
+                            .collect()
+                    })
                     .unwrap_or_default();
                 format!("; own keys: [{}]", keys.join(", "))
             } else {

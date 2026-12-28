@@ -672,3 +672,103 @@ fn destructuring_null_or_undefined_names_property() {
         "{msg}"
     );
 }
+
+#[test]
+fn slot_assigned_methods_live_on_html_slot_element_prototype_only() {
+    let value = run(
+        "var host = document.createElement('div');          var light = document.createElement('span');          host.appendChild(light);          var shadow = host.attachShadow({ mode: 'open' });          var slot = document.createElement('slot');          shadow.appendChild(slot);          var err = '';          try { HTMLSlotElement.prototype.assignedElements.call(light); } catch (e) { err = e.message; }          [typeof light.assignedElements, typeof light.assignedNodes,           light.assignedElements?.(), typeof slot.assignedElements,           slot.assignedElements().length,           typeof Element.prototype.assignedElements,           typeof HTMLSlotElement.prototype.assignedElements,           err.indexOf('non-<slot>') >= 0].join(',')",
+    );
+    assert_eq!(
+        value,
+        text("undefined,undefined,,function,1,undefined,function,true")
+    );
+}
+
+#[test]
+fn history_prototype_state_accessor_allows_safe_patching() {
+    let value = run(
+        "history.replaceState({ k: 42 }, '', '/start');          var desc = Object.getOwnPropertyDescriptor(History.prototype, 'state');          var hasGetter = !!(desc && typeof desc.get === 'function');          Object.defineProperty(history, 'originalState', { ...desc });          Object.defineProperty(history, 'state', {            ...desc,            get: function () {              var orig = this.originalState;              return orig ? { wrapped: orig.k } : null;            }          });          [hasGetter, history.originalState.k, history.state.wrapped,           typeof Object.getOwnPropertyDescriptor(History.prototype, 'pushState').value].join(',')",
+    );
+    assert_eq!(value, text("true,42,42,function"));
+}
+
+#[test]
+fn optional_super_method_call_preserves_this() {
+    let value = run(
+        "var log = [];          class A {            connectedCallback() { log.push('A:' + this.tag); }          }          class B extends A {            connectedCallback() { super.connectedCallback(); log.push('B:' + this.tag); }          }          class C extends B {            connectedCallback() {              super.connectedCallback?.();              var missing = super.noSuchMethod?.();              log.push('C:' + this.tag + ':' + missing);            }          }          var c = new C(); c.tag = 'ok'; c.connectedCallback();          log.join('|')",
+    );
+    assert_eq!(value, text("A:ok|B:ok|C:ok:undefined"));
+}
+
+#[test]
+fn boolean_prototype_value_of_and_reflect_construct_subclass_custom_element() {
+    let value = run(
+        "var babelCheck = false;          try {            babelCheck = !Boolean.prototype.valueOf.call(Reflect.construct(Boolean, [], function () {}));          } catch (e) {}          var badErr = '';          try { Boolean.prototype.valueOf.call({}); } catch (e) { badErr = e.message; }          class BaseEl extends HTMLElement {            constructor() { super(); this.fromBase = 1; }          }          function ModalEl() {            var self = Reflect.construct(BaseEl, [], ModalEl);            self.fromModal = 2;            return self;          }          Object.setPrototypeOf(ModalEl.prototype, BaseEl.prototype);          Object.setPrototypeOf(ModalEl, BaseEl);          customElements.define('x-andes-modal', ModalEl);          var body = document.createElement('body'); document.appendChild(body);          var el = document.createElement('x-andes-modal'); body.appendChild(el);          [babelCheck, Boolean.prototype.toString.call(new Boolean(true)),           badErr.indexOf('Boolean') >= 0, el.fromBase, el.fromModal, el.tagName].join(',')",
+    );
+    assert_eq!(value, text("true,true,true,1,2,X-ANDES-MODAL"));
+}
+
+#[test]
+fn in_operator_and_reflect_has_check_array_nodelist_and_typed_array_prototypes() {
+    let value = run(
+        "var div = document.createElement('div');          var span = document.createElement('span');          div.appendChild(span);          var nl = div.querySelectorAll('span');          var hc = div.children;          var ta = new Uint8Array(2);          [Symbol.iterator in Object(nl),           Symbol.iterator in Object(hc),           Symbol.iterator in [],           Symbol.iterator in ta,           'item' in nl,           Reflect.has(nl, Symbol.iterator),           Reflect.has(ta, 'subarray')].join(',')",
+    );
+    assert_eq!(value, text("true,true,true,true,true,true,true"));
+}
+
+#[test]
+fn loose_equality_null_and_undefined_never_equal_booleans_or_numbers() {
+    let value = run(
+        "var toType = function (e) {            return e == null ? String(e) : Object.prototype.toString.call(e).match(/\\s([a-z]+)/i)[1].toLowerCase();          };          [false == null, null == false, false == undefined, undefined == false,           true == null, 0 == null, '' == null, [] == null,           null == undefined, undefined == null, null == null, undefined == undefined,           false == 0, true == 1, false == '',           toType(false), toType(true), toType(null), toType(undefined)].join(',')",
+    );
+    assert_eq!(
+        value,
+        text("false,false,false,false,false,false,false,false,true,true,true,true,true,true,true,boolean,boolean,null,undefined")
+    );
+}
+
+#[test]
+fn get_prototype_of_returns_builtin_prototypes_for_host_objects_and_primitives() {
+    let value = run(
+        "var m = new Map([['k', 1]]);          var mp = Object.getPrototypeOf(m);          var m2 = new mp.constructor(); m2.set('a', 7);          var s = new Set([1]);          var sp = Object.getPrototypeOf(s);          var s2 = new sp.constructor(); s2.add(9);          var o = {}; Object.setPrototypeOf(o, Object.prototype);          var err = '';          try { o.missingMethod(); } catch (e) { err = e.message; }          [mp === Map.prototype, mp.constructor === Map, m2.get('a'),           sp === Set.prototype, s2.has(9),           Object.getPrototypeOf(new Date()) === Date.prototype,           Object.getPrototypeOf(/a/) === RegExp.prototype,           Object.getPrototypeOf(new URL('https://example.com/')) === URL.prototype,           Object.getPrototypeOf(Math) === Object.prototype,           Object.getPrototypeOf(JSON) === Object.prototype,           Object.getPrototypeOf(false) === Boolean.prototype,           Object.getPrototypeOf(Symbol('x')) === Symbol.prototype,           err.indexOf('__lumen_') === -1].join(',')",
+    );
+    assert_eq!(
+        value,
+        text("true,true,7,true,true,true,true,true,true,true,true,true,true")
+    );
+}
+#[test]
+fn delete_own_property_on_document_and_host_singletons_restores_prototype_methods() {
+    let value = run(
+        "document.createElement = function () { return { tagName: 'FAKE' }; };          var patched = document.createElement('a').tagName;          var deleted = delete document.createElement;          var restored = document.createElement('a');          restored.href = 'https://example.test/shop';          history.customTemp = 7;          var beforeDel = history.customTemp;          delete history.customTemp;          [patched, deleted, restored.tagName, restored.pathname, beforeDel, typeof history.customTemp].join(',')",
+    );
+    assert_eq!(value, text("FAKE,true,A,/shop,7,undefined"));
+}
+
+#[test]
+fn atob_decodes_unpadded_forgiving_base64_and_rejects_invalid_length() {
+    let value = run(
+        "[atob('Y2VpbA'), atob('YnRvYQ'), atob('Y2VpbA=='), atob(' Y2Vp bA '), atob('YQ'), atob('a')].join('|')",
+    );
+    assert_eq!(value, text("ceil|btoa|ceil|ceil|a|"));
+}
+
+#[test]
+fn empty_method_name_diagnostic_uses_bracket_notation() {
+    let value = run("var msg = ''; try { Math[''](); } catch (e) { msg = e.message; } msg");
+    let ScriptValue::String(msg) = value else {
+        panic!("expected string, got {value:?}");
+    };
+    assert!(
+        msg.contains(r#"(calling Math[""])"#),
+        "expected bracket notation for empty method name, got: {msg}"
+    );
+}
+
+#[test]
+fn typed_array_proto_assignment_enables_prototype_inheritance_and_methods() {
+    let value = run(
+        "var t = new Uint8Array(1);          t.__proto__ = { __proto__: Uint8Array.prototype, foo: function () { return 42; } };          [t.foo(), typeof t.subarray, t.subarray(1, 1).byteLength].join(',')",
+    );
+    assert_eq!(value, text("42,function,0"));
+}

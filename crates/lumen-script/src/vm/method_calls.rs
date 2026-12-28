@@ -438,12 +438,16 @@ impl ScriptContext {
             match self.call_method(doc, receiver, property, args, fuel, call_depth, event_state) {
                 Ok(res) => res,
                 Err(EvalAbort::Lumen(mut err)) if err.code == "SCRIPT_TYPE_ERROR" => {
-                    err.message = format!(
-                        "{} (calling {}.{})",
-                        err.message,
-                        describe_expr(object, 4),
-                        truncate_chars(property, 64)
-                    );
+                    let label = describe_expr(object, 4);
+                    err.message = if property.is_empty() {
+                        format!("{} (calling {label}[\"\"])", err.message)
+                    } else {
+                        format!(
+                            "{} (calling {label}.{})",
+                            err.message,
+                            truncate_chars(property, 64)
+                        )
+                    };
                     return Err(EvalAbort::Lumen(err));
                 }
                 Err(err) => return Err(err),
@@ -575,11 +579,15 @@ impl ScriptContext {
         match self.call_method(doc, receiver, property, args, fuel, call_depth, event_state) {
             Ok((result, updated)) => Ok((result, updated, location)),
             Err(EvalAbort::Lumen(mut err)) if err.code == "SCRIPT_TYPE_ERROR" => {
-                err.message = format!(
-                    "{} (calling {label}.{})",
-                    err.message,
-                    truncate_chars(property, 64)
-                );
+                err.message = if property.is_empty() {
+                    format!("{} (calling {label}[\"\"])", err.message)
+                } else {
+                    format!(
+                        "{} (calling {label}.{})",
+                        err.message,
+                        truncate_chars(property, 64)
+                    )
+                };
                 Err(EvalAbort::Lumen(err))
             }
             Err(err) => Err(err),

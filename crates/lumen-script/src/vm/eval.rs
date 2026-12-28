@@ -388,6 +388,33 @@ impl ScriptContext {
                         event_state,
                     );
                 }
+                if matches!(&**callee, Expr::SuperMember { .. } | Expr::SuperIndex(_)) {
+                    let method =
+                        self.eval_expr(doc, callee, fuel, call_depth, event_state.as_deref_mut())?;
+                    if nullish_kind(&method).is_some() {
+                        return Ok(ScriptValue::Undefined);
+                    }
+                    let arg_vals = self.eval_call_args(
+                        doc,
+                        args,
+                        fuel,
+                        call_depth,
+                        event_state.as_deref_mut(),
+                    )?;
+                    let ScriptValue::Function(method_fn_id) = method else {
+                        return Err(self.not_a_function(callee, &method));
+                    };
+                    let this_val = self.lookup_var("this");
+                    return self.call_user_fn_with_this(
+                        doc,
+                        method_fn_id,
+                        arg_vals,
+                        this_val,
+                        fuel,
+                        call_depth,
+                        event_state,
+                    );
+                }
                 let callee_val =
                     self.eval_expr(doc, callee, fuel, call_depth, event_state.as_deref_mut())?;
                 if nullish_kind(&callee_val).is_some() {

@@ -52,6 +52,7 @@ pub(super) const HTML_ELEMENT_ACCESSORS: &[(&str, bool)] = &[
     ("tabIndex", true),
 ];
 pub(super) const CHARACTER_DATA_ACCESSORS: &[(&str, bool)] = &[("data", true), ("length", false)];
+pub(super) const HISTORY_ACCESSORS: &[(&str, bool)] = &[("length", false), ("state", false)];
 pub(super) const DOCUMENT_ACCESSORS: &[(&str, bool)] = &[
     ("activeElement", false),
     ("body", false),
@@ -179,6 +180,7 @@ pub(super) fn builtin_name(builtin: HostBuiltin) -> &'static str {
         HostBuiltin::IsBinaryView => "isView",
         HostBuiltin::CryptoGetRandomValues => "getRandomValues",
         HostBuiltin::CryptoRandomUuid => "randomUUID",
+        HostBuiltin::BooleanMethod(name) => name,
         HostBuiltin::ErrorToString | HostBuiltin::ObjToString => "toString",
         HostBuiltin::ObjHasOwnProperty => "hasOwnProperty",
         HostBuiltin::ObjPropertyIsEnumerable => "propertyIsEnumerable",
@@ -684,7 +686,11 @@ impl ScriptContext {
             return owned(&["querySelector", "querySelectorAll"]);
         }
         if let Some(methods) = self.host_class_methods.get(&owner) {
-            return keys(methods);
+            let mut names = keys(methods);
+            if self.tag_classes.get("history") == Some(&owner) {
+                names.extend(accessors(HISTORY_ACCESSORS));
+            }
+            return names;
         }
         self.binary_prototype_names(owner)
     }

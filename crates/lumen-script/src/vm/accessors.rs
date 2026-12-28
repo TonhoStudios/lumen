@@ -365,6 +365,8 @@ impl ScriptContext {
             super::native_names::CHARACTER_DATA_ACCESSORS
         } else if owner == self.host_fns.document {
             super::native_names::DOCUMENT_ACCESSORS
+        } else if self.tag_classes.get("history") == Some(&owner) {
+            super::native_names::HISTORY_ACCESSORS
         } else {
             &[]
         };

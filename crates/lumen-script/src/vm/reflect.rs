@@ -105,14 +105,56 @@ impl ScriptContext {
                     Some(list) => self.array_like_items(doc, list, fuel, depth)?,
                     None => Vec::new(),
                 };
-                let created = self.construct_function(
+                if let Some(ScriptValue::Function(new_target)) = args.get(2) {
+                    if matches!(self.functions.get(fn_id), Some(CallableFn::Class(_)))
+                        && self.custom_element_names.contains_key(new_target)
+                    {
+                        if let Some(element) = self.element_for_new_target(
+                            doc,
+                            self.host_fns.html_element,
+                            *new_target,
+                        )? {
+                            let prev_target = self.pending_new_target.replace(*new_target);
+                            let res = self.call_class_constructor(
+                                doc,
+                                fn_id,
+                                element.clone(),
+                                values,
+                                fuel,
+                                depth,
+                                event_state,
+                            );
+                            self.pending_new_target = prev_target;
+                            let constructed = res?;
+                            return Ok(if constructed.is_object() {
+                                constructed
+                            } else {
+                                element
+                            });
+                        }
+                    }
+                }
+                let prev_target = match args.get(2) {
+                    Some(ScriptValue::Function(new_target)) => {
+                        self.pending_new_target.replace(*new_target)
+                    }
+                    _ => None,
+                };
+                let created_res = self.construct_function(
                     doc,
                     fn_id,
                     values,
                     fuel,
                     depth,
                     event_state.as_deref_mut(),
-                )?;
+                );
+                if args
+                    .get(2)
+                    .is_some_and(|v| matches!(v, ScriptValue::Function(_)))
+                {
+                    self.pending_new_target = prev_target;
+                }
+                let created = created_res?;
                 // A different `newTarget` gives the object that constructor's prototype.
                 if let Some(ScriptValue::Function(new_target)) = args.get(2) {
                     let is_class = matches!(

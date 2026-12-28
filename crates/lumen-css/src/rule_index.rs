@@ -140,13 +140,33 @@ impl RuleIndex {
 
     /// The positions of the selectors that may match `node`, in the order of the sheet.
     pub(crate) fn selector_candidates<D: DomView>(&self, dom: &D, node: D::Id) -> Vec<u32> {
-        let mut found = self.others.clone();
+        let mut found = Vec::new();
+        self.selector_candidates_into(dom, node, &mut found);
+        found
+    }
+
+    /// Fills `found` with sorted, unique candidate entry positions for `node`, reusing its
+    /// allocation and skipping sorting when at most one index bucket contributed.
+    pub(crate) fn selector_candidates_into<D: DomView>(
+        &self,
+        dom: &D,
+        node: D::Id,
+        found: &mut Vec<u32>,
+    ) {
+        found.clear();
+        let mut buckets = 0usize;
+        if !self.others.is_empty() {
+            found.extend_from_slice(&self.others);
+            buckets += 1;
+        }
         if let Some(rules) = dom.element_id(node).and_then(|id| self.by_id.get(id)) {
             found.extend_from_slice(rules);
+            buckets += 1;
         }
         for class in dom.classes(node) {
             if let Some(rules) = self.by_class.get(class) {
                 found.extend_from_slice(rules);
+                buckets += 1;
             }
         }
         if let Some(rules) = dom
@@ -154,17 +174,20 @@ impl RuleIndex {
             .and_then(|tag| self.by_tag.get(folded(tag).as_ref()))
         {
             found.extend_from_slice(rules);
+            buckets += 1;
         }
         if !self.by_attr.is_empty() {
             dom.for_each_attr_name(node, &mut |name| {
                 if let Some(rules) = self.by_attr.get(folded(name).as_ref()) {
                     found.extend_from_slice(rules);
+                    buckets += 1;
                 }
             });
         }
-        found.sort_unstable();
-        found.dedup();
-        found
+        if buckets > 1 {
+            found.sort_unstable();
+            found.dedup();
+        }
     }
 
     /// The positions of the rules that may match `node`, in the order of the sheet.
