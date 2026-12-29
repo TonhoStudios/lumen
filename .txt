@@ -1,0 +1,8 @@
+[lumen-trace] parse_html: 980 bytes, 0 stylesheets, 9 nodes
+[lumen-trace] exec inline script #1 (899 bytes)
+[lumen-trace] done inline script #1 in 20.4 ms (ok=true)
+[lumen-trace] scripts total: 21.5 ms (0 warnings)
+[lumen-trace] compute_document_styles: 0.5 ms (0 stylesheets)
+[lumen-trace] layout (laid out): 3 boxes, 19 items in 0.3 ms
+[lumen-trace] display list transfer: 33327 bytes in 0.3 ms
+[lumen-trace] paint: 19 items in 0.7 ms

@@ -153,7 +153,7 @@ pub(super) fn resolve(
         }
         Some((_, GridTracksValue::Tracks(tracks))) => {
             style.grid_template_columns = sizes(tracks);
-            style.grid_auto_repeat.clone_from(&tracks.repeat);
+            style.grid_auto_repeat = tracks.repeat.clone().map(std::sync::Arc::new);
             style.grid_column_names = line_names(tracks);
         }
         None => {}

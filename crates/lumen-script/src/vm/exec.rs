@@ -3,7 +3,7 @@
 use super::coroutines::{loop_flow, LoopFlow};
 use super::iteration::ScriptIterator;
 use super::*;
-use crate::ast::{FnNode, SwitchCase};
+use crate::ast::{FnNode, LoopBinding, SwitchCase};
 
 /// How a statement ended, with its completion value.
 type Completion = (ControlFlow, ScriptValue);
@@ -228,6 +228,7 @@ impl ScriptContext {
             }
             Stmt::ForIn {
                 pattern,
+                binding,
                 iterable,
                 body,
             } => {
@@ -240,7 +241,7 @@ impl ScriptContext {
                     .collect();
                 self.run_each(
                     doc,
-                    (pattern, body, &labels),
+                    (pattern, *binding, body, &labels),
                     ScriptIterator::Values(keys.into_iter()),
                     fuel,
                     call_depth,
@@ -250,6 +251,7 @@ impl ScriptContext {
             }
             Stmt::ForOf {
                 pattern,
+                binding,
                 iterable,
                 body,
                 ..
@@ -260,7 +262,7 @@ impl ScriptContext {
                     self.open_iterator(doc, &value, fuel, call_depth, event_state.as_deref_mut())?;
                 self.run_each(
                     doc,
-                    (pattern, body, &labels),
+                    (pattern, *binding, body, &labels),
                     iterator,
                     fuel,
                     call_depth,
@@ -669,13 +671,14 @@ impl ScriptContext {
         }
     }
 
-    /// Runs the body of `for...of` or `for...in`, given as `(pattern, body, labels)`, once per
-    /// value of `iterator`.
+    /// Runs the body of `for...of` or `for...in`, given as `(pattern, binding, body, labels)`,
+    /// once per value of `iterator`. Each iteration gets a scope of its own, where `let` and
+    /// `const` bind the value; `var` binds it in the function and a bare head assigns it.
     #[allow(clippy::too_many_arguments)]
     fn run_each(
         &mut self,
         doc: &mut Document,
-        (pattern, body, labels): (&BindingPattern, &Stmt, &[String]),
+        (pattern, binding, body, labels): (&BindingPattern, LoopBinding, &Stmt, &[String]),
         mut iterator: ScriptIterator,
         fuel: &mut BudgetCounter,
         call_depth: usize,
@@ -694,10 +697,11 @@ impl ScriptContext {
             self.step_fuel(fuel)?;
             self.scopes.push(Scope::default());
             let result = self
-                .bind_pattern_in_current_scope(
+                .bind_pattern_in_scope(
                     doc,
                     pattern,
                     item,
+                    binding == LoopBinding::Var,
                     fuel,
                     call_depth,
                     event_state.as_deref_mut(),

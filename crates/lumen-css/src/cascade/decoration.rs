@@ -163,6 +163,9 @@ pub(super) fn resolve(
         -font * 0.8,
         -font * 0.3,
     ];
+    let color = style
+        .decoration_color
+        .unwrap_or_else(|| style.text_paint_color());
     for ((slot, enabled), offset) in style
         .decorations
         .iter_mut()
@@ -171,7 +174,7 @@ pub(super) fn resolve(
     {
         if enabled {
             *slot = Some(crate::TextDecoration {
-                color: style.decoration_color.unwrap_or(style.color),
+                color,
                 thickness,
                 offset,
             });

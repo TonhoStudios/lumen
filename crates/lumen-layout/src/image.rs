@@ -290,6 +290,40 @@ impl LayoutImage {
         }
     }
 
+    /// The largest size of the pixels the image keeps: its natural size, or for an encoded
+    /// image wider or taller than the limits allow, the reduction of it that fits them.
+    #[must_use]
+    pub fn pixel_size(&self) -> (u32, u32) {
+        match &self.pixels.source {
+            Some(source) => self.kept_size(source, self.width, self.height),
+            None => (self.width, self.height),
+        }
+    }
+
+    /// The pixels of [`Self::pixel_size`], decoding them when they are not kept.
+    #[must_use]
+    pub fn full_pixels(&self) -> Option<SharedPixels> {
+        let (width, height) = self.pixel_size();
+        self.pixels_for(width, height)
+            .filter(|(w, h, _)| (*w, *h) == (width, height))
+            .map(|(_, _, pixels)| pixels)
+    }
+
+    fn kept_size(&self, source: &EncodedImage, need_w: u32, need_h: u32) -> (u32, u32) {
+        let (max_w, max_h) = (
+            source.limits.max_image_width,
+            source.limits.max_image_height,
+        );
+        if self.width <= max_w && self.height <= max_h {
+            return reduced_size(self.width, self.height, need_w, need_h);
+        }
+        let (mut w, mut h) = (self.width, self.height);
+        while (w > max_w || h > max_h) && (w > 1 || h > 1) {
+            (w, h) = ((w / 2).max(1), (h / 2).max(1));
+        }
+        reduced_size(w, h, need_w, need_h)
+    }
+
     /// Pixels of the natural size, decoding them when they are not kept.
     #[must_use]
     pub fn rgba_pixels(&self) -> Option<SharedPixels> {
@@ -315,7 +349,7 @@ impl LayoutImage {
                 .as_ref()
                 .map(|kept| (kept.width, kept.height, kept.pixels.clone()));
         };
-        let (target_w, target_h) = reduced_size(self.width, self.height, need_width, need_height);
+        let (target_w, target_h) = self.kept_size(source, need_width, need_height);
         // A decode started ahead of this frame: its pixels, once it finishes.
         if let Some(pending) = state.pending.take() {
             if let Some(pixels) = pending.wait() {
@@ -365,7 +399,7 @@ impl LayoutImage {
         let Some(source) = &self.pixels.source else {
             return;
         };
-        let (target_w, target_h) = reduced_size(self.width, self.height, need_width, need_height);
+        let (target_w, target_h) = self.kept_size(source, need_width, need_height);
         let covered = |w: u32, h: u32| w >= target_w && h >= target_h;
         if state
             .kept
@@ -715,6 +749,21 @@ mod tests {
         let image = photo_with(panics);
         image.prefetch(64, 32);
         assert!(image.pixels_for(64, 32).is_none());
+    }
+
+    #[test]
+    fn images_past_the_side_limits_keep_reduced_pixels() {
+        let limits = ResourceLimits {
+            max_image_width: 40,
+            ..ResourceLimits::default()
+        };
+        let image =
+            LayoutImage::encoded(64, 32, Arc::from(&b"img"[..]), decode_halves, &limits, None);
+        assert_eq!((image.width, image.height), (64, 32));
+        assert_eq!(image.pixel_size(), (32, 16));
+        let (w, h, pixels) = image.pixels_for(64, 32).unwrap();
+        assert_eq!((w, h, pixels.len()), (32, 16, 32 * 16 * 4));
+        assert_eq!(image.full_pixels().unwrap().len(), 32 * 16 * 4);
     }
 
     #[test]

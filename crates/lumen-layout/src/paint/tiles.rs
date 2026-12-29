@@ -97,11 +97,12 @@ pub(super) fn emit(
         );
         return Ok(());
     };
-    let Some(len) = validate_raster_buffer(ctx.limits, image.width, image.height) else {
+    let size = image.pixel_size();
+    let Some(len) = validate_raster_buffer(ctx.limits, size.0, size.1) else {
         return Ok(());
     };
-    // Tiles sample the image at its natural size.
-    let image_pixels = image.rgba_pixels();
+    // Tiles sample the image at its largest size.
+    let image_pixels = image.full_pixels();
     let Some(image_pixels) = image_pixels.filter(|px| len != 0 && px.len() == len) else {
         let _ = lumen_error::record(
             ErrorTier::Medium,
@@ -176,7 +177,6 @@ pub(super) fn emit(
             .floats(&[left - tile.x, start - tile.y, tile.width, tile.height])
             .floats(&[band.width, band.height])
             .build();
-        let size = (image.width, image.height);
         let pixels = ctx.cache.get_or_compute(key, || {
             Some(sample(
                 &image_pixels,

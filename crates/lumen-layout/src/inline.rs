@@ -207,6 +207,8 @@ struct PositionedLine {
     line_width: f32,
     line_height: f32,
     band: LineBand,
+    /// Whether the lines after this one were clamped away.
+    clamped: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -363,6 +365,29 @@ impl LineBand {
     }
 }
 
+/// Drops the lines past the `-webkit-line-clamp` of `style`.
+fn clamp_lines(lines: &mut Vec<PositionedLine>, style: &ComputedStyle) {
+    let Some(max) = style.clamped_lines() else {
+        return;
+    };
+    if lines.len() <= max {
+        return;
+    }
+    let dropped = lines.split_off(max);
+    if let Some(last) = lines.last_mut() {
+        last.clamped = dropped.iter().any(|line| line.line_height > 0.0);
+        // Positioned boxes past the clamp are still laid out.
+        let x_rel = last.line_width;
+        last.items.extend(
+            dropped
+                .into_iter()
+                .flat_map(|line| line.items)
+                .filter(|item| item.atom.is_out_of_flow_atom())
+                .map(|item| PositionedItem { x_rel, ..item }),
+        );
+    }
+}
+
 /// Measures the total height required by an inline run inside `avail_width`.
 pub(crate) fn measure_inline_run_height(
     ctx: &LayoutReadCtx<'_>,
@@ -398,7 +423,7 @@ pub(crate) fn measure_inline_nodes_height(
 ) -> f32 {
     let mut collector = InlineCollector::new(ctx, avail_width, true, budget);
     collector.collect_nodes(nodes);
-    let lines = break_lines(
+    let mut lines = break_lines(
         &collector.atoms,
         container_style,
         indent,
@@ -410,6 +435,7 @@ pub(crate) fn measure_inline_nodes_height(
         },
         floats,
     );
+    clamp_lines(&mut lines, container_style);
     lines
         .last()
         .map_or(0.0, |line| line.band.y - origin_y + line.line_height)
@@ -465,7 +491,7 @@ pub(crate) fn layout_inline_nodes_commit(
     collector.collect_nodes(nodes);
 
     let mut spans = collector.spans;
-    let lines = break_lines(
+    let mut lines = break_lines(
         &collector.atoms,
         container_style,
         indent,
@@ -477,6 +503,7 @@ pub(crate) fn layout_inline_nodes_commit(
         },
         floats,
     );
+    clamp_lines(&mut lines, container_style);
 
     // Pre-allocate span LayoutBoxes before inline-block children so ancestor spans
     // precede descendant inline-blocks in paint/hit-test box order.
@@ -887,7 +914,11 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
         let padding = resolve_padding(style, ref_w);
         let ml = resolve_dimension(style.margin.left, ref_w).unwrap_or(0.0);
         let mr = resolve_dimension(style.margin.right, ref_w).unwrap_or(0.0);
-        let bg_color = to_display_color(style.background_color);
+        let bg_color = if style.background_clip_text() {
+            Color::TRANSPARENT
+        } else {
+            to_display_color(style.background_color)
+        };
         let border_colors = style.border_colors.map(to_display_color);
         let opacity = if style.opacity.is_finite() {
             style.opacity.clamp(0.0, 1.0)
@@ -1006,7 +1037,7 @@ impl<'a, 'b> InlineCollector<'a, 'b> {
     fn push_text(&mut self, text: &str, style: &ComputedStyle) {
         let font_size = sanitize_font_size(style.font_size);
         let line_height = sanitize_line_height(style);
-        let color = to_display_color(style.color);
+        let color = to_display_color(style.text_paint_color());
         let font = &self.ctx.font_for_style(style);
         let white_space = style.white_space;
         let spacing = Spacing::from(style);
@@ -1446,6 +1477,7 @@ fn finalize_line(
         items,
         line_width,
         line_height,
+        clamped: false,
     }
 }
 
@@ -1652,7 +1684,7 @@ fn emit_line_commands(
     }
 
     // 2. Emit merged text runs and inline-blocks in left-to-right order.
-    let mut marker = ellipsis::Ellipsis::for_line(ctx, container_style, line, baseline_y);
+    let mut marker = ellipsis::Ellipsis::for_line(ctx, container_style, line, line_x, baseline_y);
     let mut flush_text_run = |pending: &mut Option<PendingTextRun>,
                               commands: &mut Vec<LineCommand>| {
         if let Some(run) = pending.take() {
@@ -1915,6 +1947,9 @@ fn emit_line_commands(
         }
     }
     flush_text_run(&mut pending_run, &mut commands);
+    if let Some(ellipsis) = marker {
+        ellipsis.finish(&mut commands);
+    }
     layers::route(tree, layer, &mut commands, start);
 
     commands

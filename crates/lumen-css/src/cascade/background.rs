@@ -8,12 +8,33 @@ use crate::parser::{
     parse_color, parse_length, split_top_level_commas, split_top_level_whitespace, ColorContext,
     ColorValue,
 };
-use crate::types::ColorRgba;
+use crate::types::{ColorRgba, ComputedStyle, GradientLayer};
+use lumen_limits::ResourceLimits;
 
-pub(super) fn apply_background(val: &str, priority: Priority, winners: &mut CascadeWinners) {
+/// The most gradient layers of one background that are painted.
+const MAX_GRADIENT_LAYERS: usize = 8;
+
+pub(super) fn apply_background(
+    val: &str,
+    priority: Priority,
+    winners: &mut CascadeWinners,
+    limits: &ResourceLimits,
+) {
     let Some((color, gradient)) = parse_background(val) else {
         return;
     };
+    let gradient = bounded_layers(gradient, limits);
+    let clip_text = split_top_level_commas(val).into_iter().all(|layer| {
+        split_top_level_whitespace(layer)
+            .into_iter()
+            .any(|token| token.eq_ignore_ascii_case("text"))
+    });
+    set_winner(
+        &mut winners.props,
+        PropertyId::BackgroundClip,
+        priority,
+        CascadedValue::BackgroundClipText(clip_text),
+    );
     apply_url(val, priority, winners, true);
     set_winner(
         &mut winners.props,
@@ -24,7 +45,12 @@ pub(super) fn apply_background(val: &str, priority: Priority, winners: &mut Casc
     set_background_gradient_winner(&mut winners.background_gradient, priority, gradient);
 }
 
-pub(super) fn apply_background_image(val: &str, priority: Priority, winners: &mut CascadeWinners) {
+pub(super) fn apply_background_image(
+    val: &str,
+    priority: Priority,
+    winners: &mut CascadeWinners,
+    limits: &ResourceLimits,
+) {
     let images: Option<Vec<_>> = split_top_level_commas(val)
         .into_iter()
         .map(|layer| parse_image(layer.trim()))
@@ -34,7 +60,7 @@ pub(super) fn apply_background_image(val: &str, priority: Priority, winners: &mu
         set_background_gradient_winner(
             &mut winners.background_gradient,
             priority,
-            first_gradient(images),
+            bounded_layers(gradient_layers(images), limits),
         );
     }
 }
@@ -127,16 +153,70 @@ fn parse_background(val: &str) -> Option<(ColorValue, BackgroundGradientValue)> 
     }
     Some((
         color.unwrap_or(ColorValue::Rgba(ColorRgba::TRANSPARENT)),
-        first_gradient(images),
+        gradient_layers(images),
     ))
 }
 
-/// The gradient that is drawn out of the layers of a background.
-fn first_gradient(images: Vec<BackgroundGradientValue>) -> BackgroundGradientValue {
-    images
+/// The gradients that are drawn out of the layers of a background.
+fn gradient_layers(images: Vec<BackgroundGradientValue>) -> BackgroundGradientValue {
+    let mut layers: Vec<_> = images
         .into_iter()
-        .find(|image| *image != BackgroundGradientValue::None)
-        .unwrap_or(BackgroundGradientValue::None)
+        .filter(|image| *image != BackgroundGradientValue::None)
+        .collect();
+    match layers.len() {
+        0 => BackgroundGradientValue::None,
+        1 => layers.swap_remove(0),
+        _ => BackgroundGradientValue::Layers(layers),
+    }
+}
+
+/// Keeps the topmost layers and the bottom one, which usually fills the box.
+fn bounded_layers(
+    value: BackgroundGradientValue,
+    limits: &ResourceLimits,
+) -> BackgroundGradientValue {
+    let BackgroundGradientValue::Layers(mut layers) = value else {
+        return value;
+    };
+    let max = MAX_GRADIENT_LAYERS.min(limits.max_display_items).max(2);
+    if layers.len() > max {
+        super::warnings::unsupported(
+            "CSS_BACKGROUND_LAYERS_LIMIT",
+            format!("only {max} gradient layers of a background are painted"),
+        );
+        let bottom = layers.pop();
+        layers.truncate(max - 1);
+        layers.extend(bottom);
+    }
+    BackgroundGradientValue::Layers(layers)
+}
+
+/// Sets the topmost gradient of several layers in the usual fields and returns the rest below it.
+pub(super) fn resolve_layers(
+    style: &mut ComputedStyle,
+    layers: &[BackgroundGradientValue],
+    colors: ColorContext,
+) -> Option<std::sync::Arc<[GradientLayer]>> {
+    let mut parsed = layers.iter().filter_map(|layer| match layer {
+        BackgroundGradientValue::Linear(raw) => {
+            parse_linear_gradient(raw, colors).map(GradientLayer::Linear)
+        }
+        BackgroundGradientValue::Radial(raw) => {
+            parse_radial_gradient_with_color(raw, colors).map(GradientLayer::Radial)
+        }
+        _ => None,
+    });
+    style.background_gradient = None;
+    style.background_radial_gradient = None;
+    match parsed.next() {
+        Some(GradientLayer::Linear(gradient)) => style.background_gradient = Some(gradient),
+        Some(GradientLayer::Radial(gradient)) => {
+            style.background_radial_gradient = Some(gradient);
+        }
+        None => {}
+    }
+    let under: Vec<_> = parsed.collect();
+    (!under.is_empty()).then(|| under.into())
 }
 
 /// An `<image>` or `none`. Images that are not drawn yet count as `none`.
@@ -230,6 +310,49 @@ mod tests {
         let (_, gradient) =
             parse_background("url(a.png), linear-gradient(red, blue), none").unwrap();
         assert!(matches!(gradient, BackgroundGradientValue::Linear(_)));
+    }
+
+    #[test]
+    fn every_gradient_layer_is_kept_in_order() {
+        let (_, gradient) = parse_background(
+            "radial-gradient(white, transparent), url(a.png), linear-gradient(red, blue)",
+        )
+        .unwrap();
+        let BackgroundGradientValue::Layers(layers) = gradient else {
+            panic!("layers expected");
+        };
+        assert!(matches!(
+            layers[..],
+            [
+                BackgroundGradientValue::Radial(_),
+                BackgroundGradientValue::Linear(_)
+            ]
+        ));
+        let mut style = ComputedStyle::default();
+        let under = resolve_layers(&mut style, &layers, ColorContext::light(ColorRgba::BLACK));
+        assert!(style.background_radial_gradient.is_some());
+        assert!(style.background_gradient.is_none());
+        let under = under.unwrap();
+        assert!(matches!(under[..], [GradientLayer::Linear(_)]));
+    }
+
+    #[test]
+    fn too_many_gradient_layers_keep_the_bottom_one() {
+        let _logs = lumen_error::ScopedThreadLogDir::new_temp("css_gradient_layers");
+        let mut layers = vec![BackgroundGradientValue::Linear("a".into()); 20];
+        layers.push(BackgroundGradientValue::Radial("b".into()));
+        let value = bounded_layers(
+            BackgroundGradientValue::Layers(layers),
+            &ResourceLimits::strict_for_tests(),
+        );
+        let BackgroundGradientValue::Layers(kept) = value else {
+            panic!("layers expected");
+        };
+        assert_eq!(kept.len(), MAX_GRADIENT_LAYERS);
+        assert_eq!(
+            kept.last(),
+            Some(&BackgroundGradientValue::Radial("b".into()))
+        );
     }
 
     #[test]

@@ -1070,3 +1070,68 @@ fn indexed_array_calls_read_inherited_items() {
         [call(list, 0), call(list, 1), call(list, 3), typeof list[3]].join();";
     assert_eq!(compiled(source), "1,2,3,function");
 }
+
+/// Runs `source` both ways, checks they agree, and gives the result (compiling is not required).
+#[track_caller]
+fn agreed(source: &str) -> String {
+    let (walked, _) = run(source, limits(), true);
+    let (result, _) = run(source, limits(), false);
+    assert_eq!(result, walked, "{source}");
+    result
+}
+
+#[test]
+fn lexical_for_in_and_for_of_heads_shadow_outer_bindings() {
+    for (body, expected) in [
+        ("function f(o, a) { for (let o in a) {} return o; }", "outer"),
+        ("function f(o, a) { for (const o in a) {} return o; }", "outer"),
+        ("function f(o, a) { for (let o of [1, 2]) {} return o; }", "outer"),
+        ("function f(o, a) { for (const o of [1, 2]) {} return o; }", "outer"),
+        ("function f(o, a) { for (let [o] of [[1], [2]]) {} return o; }", "outer"),
+        ("function f(o, a) { for (const { o } of [{ o: 1 }]) {} return o; }", "outer"),
+        ("function f(o, a) { var seen = []; for (let o in a) seen.push(o); return o + ':' + seen.join(); }", "outer:k,m"),
+        ("function f(o, a) { var t = ''; for (let o in a) { for (let o of [5]) t += o; t += o; } return t + o; }", "5k5mouter"),
+        ("function f(o, a) { let x = 'x'; { for (let x in a) {} } return x + o; }", "xouter"),
+        ("function f(o, a) { var fs = []; for (let o of [1, 2]) fs.push(() => o); return fs.map(function (g) { return g(); }).join() + o; }", "1,2outer"),
+        // `var` and a bare name assign the binding outside the loop.
+        ("function f(o, a) { for (o in a) {} return o; }", "m"),
+        ("function f(o, a) { for (var o in a) {} return o; }", "m"),
+        ("function f(o, a) { for (o of [1, 2]) {} return o; }", "2"),
+        ("function f(o, a) { for ([o] of [[1], [2]]) {} return o; }", "2"),
+        ("function f(o, a) { for ({ o } of [{ o: 3 }]) {} return o; }", "3"),
+    ] {
+        let source = format!("{body} f('outer', {{ k: 1, m: 2 }}); f('outer', {{ k: 1, m: 2 }});");
+        assert_eq!(agreed(&source), expected, "{body}");
+    }
+    // A loop function called often enough runs as bytecode.
+    compiled("function f(o, a) { for (let o in a) {} return o; } f(1, { k: 1 }); f(2, { k: 1 });");
+    compiled("function f(o, a) { for (const o of a) {} return o; } f(1, [3]); f(2, [3]);");
+    compiled("function f(o, a) { for (let [o] of a) {} return o; } f(1, [[3]]); f(2, [[3]]);");
+}
+
+#[test]
+fn tailwind_merge_configs_keep_the_extend_parameter() {
+    // tailwind-merge's `mergeConfigs`: the `for (let o in a)` must not overwrite the `o`
+    // parameter that the next loop reads.
+    let source = r#"
+        function mergeConfigProperties(e, t) {
+            if (t) for (let n in t) { let r = t[n]; void 0 !== r && (e[n] = (e[n] || []).concat(r)); }
+        }
+        function mergeConfigs(e, { extend: o = {}, override: a = {} }) {
+            for (let o in a) e[o] = a[o];
+            for (let t in o) mergeConfigProperties(e[t], o[t]);
+            return e;
+        }
+        function make() {
+            return mergeConfigs({ classGroups: { x: ['a'] }, theme: {} },
+                { override: { theme: { c: ['z'] } }, extend: { classGroups: { x: ['b'], y: ['c'] } } });
+        }
+        var out = [];
+        for (var i = 0; i < 12; i++) out.push(JSON.stringify(make()));
+        out[0] === out[11] ? out[11] : out.join('|');
+    "#;
+    assert_eq!(
+        agreed(source),
+        r#"{"classGroups":{"x":["a","b"],"y":["c"]},"theme":{"c":["z"]}}"#
+    );
+}

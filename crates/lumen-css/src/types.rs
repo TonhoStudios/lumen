@@ -693,6 +693,49 @@ pub struct RadialGradient {
     pub stops: Vec<GradientStop>,
 }
 
+/// One gradient layer of a background.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GradientLayer {
+    Linear(LinearGradient),
+    Radial(RadialGradient),
+}
+
+impl GradientLayer {
+    /// The color stops of the gradient.
+    #[must_use]
+    pub fn stops(&self) -> &[GradientStop] {
+        match self {
+            Self::Linear(gradient) => &gradient.stops,
+            Self::Radial(gradient) => &gradient.stops,
+        }
+    }
+}
+
+/// The legacy `-webkit-box` properties that clamp text to a number of lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LineClamp {
+    /// Whether the box is a `-webkit-box` or `-webkit-inline-box`.
+    pub webkit_box: bool,
+    /// Whether `-webkit-box-orient` is `vertical`.
+    pub vertical: bool,
+    /// `-webkit-line-clamp`; 0 is `none`.
+    pub lines: u32,
+}
+
+/// Rarely used style values, shared by the styles that have them so that the others stay small.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct CompatStyle {
+    /// The gradient layers below the first one, topmost first.
+    pub under_gradients: Option<std::sync::Arc<[GradientLayer]>>,
+    /// Whether `background-clip: text` clips the background to the text.
+    pub background_clip_text: bool,
+    /// The color text takes inside a `background-clip: text` box when its own is transparent.
+    pub clip_text_color: Option<ColorRgba>,
+    /// Inherited `-webkit-text-fill-color`; `None` is `currentcolor`.
+    pub text_fill_color: Option<ColorRgba>,
+    pub line_clamp: LineClamp,
+}
+
 /// A parsed CSS `transition` specification for a single property.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CssTransitionSpec {
@@ -823,6 +866,8 @@ pub struct ComputedStyle {
     pub background_tile: TilePlacement,
     pub mask_tile: TilePlacement,
     pub background_radial_gradient: Option<RadialGradient>,
+    /// Further gradient layers, text fill and clipping, and line clamping, when any is set.
+    pub compat: Option<std::sync::Arc<CompatStyle>>,
     pub color: ColorRgba,
     pub opacity: f32,
     pub overflow: Overflow,
@@ -901,7 +946,7 @@ pub struct ComputedStyle {
     pub grid_auto_columns: Vec<GridTrack>,
     pub grid_auto_rows: Vec<GridTrack>,
     /// The tracks of `grid_template_columns` that repeat to fill the container.
-    pub grid_auto_repeat: Option<GridAutoRepeat>,
+    pub grid_auto_repeat: Option<std::sync::Arc<GridAutoRepeat>>,
     pub grid_template_areas: Option<std::sync::Arc<GridAreas>>,
     pub grid_auto_flow: GridAutoFlow,
     pub grid_column: GridPlacement,
@@ -939,6 +984,59 @@ impl ComputedStyle {
     #[must_use]
     pub fn is_transformed(&self) -> bool {
         !self.transform.is_none() || !self.individual_transforms.is_none()
+    }
+
+    /// The gradient layers below the first one, topmost first.
+    #[must_use]
+    pub fn background_under_gradients(&self) -> Option<&std::sync::Arc<[GradientLayer]>> {
+        self.compat.as_deref()?.under_gradients.as_ref()
+    }
+
+    /// Whether `background-clip: text` clips the background to the text.
+    #[must_use]
+    pub fn background_clip_text(&self) -> bool {
+        self.compat
+            .as_deref()
+            .is_some_and(|compat| compat.background_clip_text)
+    }
+
+    /// The `-webkit-box` properties that clamp lines.
+    #[must_use]
+    pub fn line_clamp(&self) -> LineClamp {
+        self.compat
+            .as_deref()
+            .map_or_else(LineClamp::default, |compat| compat.line_clamp)
+    }
+
+    /// The color the glyphs of the text are filled with.
+    #[must_use]
+    pub fn text_paint_color(&self) -> ColorRgba {
+        let Some(compat) = self.compat.as_deref() else {
+            return self.color;
+        };
+        let fill = compat.text_fill_color.unwrap_or(self.color);
+        match compat.clip_text_color {
+            Some(fallback) if fill.a == 0 => {
+                if fallback.a > 0 {
+                    fallback
+                } else {
+                    self.color
+                }
+            }
+            _ => fill,
+        }
+    }
+
+    /// The most lines the inline content of the box shows, when it clamps them.
+    #[must_use]
+    pub fn clamped_lines(&self) -> Option<usize> {
+        let clamp = self.line_clamp();
+        (clamp.webkit_box
+            && clamp.vertical
+            && clamp.lines > 0
+            && self.overflow != Overflow::Visible
+            && matches!(self.display, Display::Block | Display::InlineBlock))
+        .then_some(clamp.lines as usize)
     }
 
     /// The light and dark values of `color`.
@@ -990,6 +1088,7 @@ impl Default for ComputedStyle {
             background_tile: TilePlacement::default(),
             mask_tile: TilePlacement::default(),
             background_radial_gradient: None,
+            compat: None,
             color: ColorRgba::BLACK,
             opacity: 1.0,
             overflow: Overflow::Visible,

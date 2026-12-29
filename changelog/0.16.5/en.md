@@ -1,7 +1,15 @@
 # 0.16.5
 
+## New features
+
+- Support `-webkit-line-clamp`, `-webkit-box-orient` and `display: -webkit-inline-box`, clamping the text of a clipped vertical `-webkit-box` to the given number of lines and ending the last one with an ellipsis.
+- Support the inherited `-webkit-text-fill-color` when painting text, and draw text inside `background-clip: text` boxes in a color of their background instead of painting the background over the whole box.
+
 ## Improvements
 
+- Paint every gradient layer of a background, from the bottom up, keeping at most eight layers.
+- Show bitmap images whose width or height is up to twice the image side limit, within the same memory limit, drawing them from pixels reduced to fit that side limit.
+- Name base64 text of an image in `IMAGE_UNSUPPORTED_FORMAT` errors.
 - Decode each web font file once per page and only when text uses it, skipping unused families, weights and fallback fonts and reporting a broken font once.
 - Skip inline style writes that change nothing, keeping the current layout instead of laying the page out again.
 - Report the whole time of loading and settling when `lumen-cli` runs with `--settle`, and note a possible blank page when every pixel of the image has the same color.
@@ -33,6 +41,10 @@
 
 ## Fixes
 
+- Give `let` and `const` in the head of `for...in` and `for...of` a new binding in compiled JavaScript, so `for (let o in a)` no longer overwrites a parameter or variable `o` outside the loop, and make a `for...in` or `for...of` head without a declaration, such as `for ([a, b] of pairs)`, assign to the existing variables.
+- Close an open `<svg>` or `<math>` element when an HTML tag such as `<div>`, `<p>`, `<span>` or `<table>` (or `<font>` with `color`, `face` or `size`) appears inside it, or a `</p>` or `</br>` end tag, as the HTML parsing rules for foreign content require, while keeping HTML inside `<foreignObject>`, `<desc>`, `<title>` and MathML text elements.
+- Accept grid placements with a span on both sides, such as `grid-column: span 12 / span 12`, and ignore the end span.
+- Style one-shot renders with the style sheets that scripts insert while the page loads.
 - Make the built-in `Function.prototype[Symbol.hasInstance]` do the ordinary `instanceof` test, so copying it onto another constructor no longer recurses without end.
 - Keep `<script>` elements created by `innerHTML`, `outerHTML` and `insertAdjacentHTML` in the DOM without ever running them.
 - Make `Object.prototype.isPrototypeOf` find a function on the prototype chain of its argument, such as a base class for the classes that extend it.

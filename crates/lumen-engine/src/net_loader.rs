@@ -1617,8 +1617,9 @@ pub(crate) fn decode_image_or_svg(
     }
     // Decoding now checks the image and finds its size; layout decodes it again, at the size
     // it is drawn at, when a frame draws it. Small images keep their pixels.
-    let (decoded, _memory) = decode_image_reserved(bytes, limits)?;
-    let keep = (decoded.rgba_pixels.len() <= KEEP_DECODED_IMAGE_BYTES)
+    let (decoded, _memory) = decode_image_reserved(bytes, &bitmap_decode_limits(limits))?;
+    let fits = decoded.width <= limits.max_image_width && decoded.height <= limits.max_image_height;
+    let keep = (fits && decoded.rgba_pixels.len() <= KEEP_DECODED_IMAGE_BYTES)
         .then(|| lumen_layout::SharedPixels::new(decoded.rgba_pixels));
     Ok(LayoutImage::encoded(
         decoded.width,
@@ -1634,12 +1635,23 @@ pub(crate) fn decode_image_or_svg(
 /// arrived: decoding them again would cost more than it saves.
 const KEEP_DECODED_IMAGE_BYTES: usize = 256 * 1024;
 
+/// The limits a bitmap of a page is decoded with: sides up to twice `max_image_width` and
+/// `max_image_height`, within the same `max_image_bytes`. Layout keeps the natural size of
+/// such an image but only pixels reduced to fit the side limits.
+fn bitmap_decode_limits(limits: &ResourceLimits) -> ResourceLimits {
+    ResourceLimits {
+        max_image_width: limits.max_image_width.saturating_mul(2),
+        max_image_height: limits.max_image_height.saturating_mul(2),
+        ..*limits
+    }
+}
+
 /// The decoder layout uses to decode a bitmap image again.
 fn decode_bitmap(
     bytes: &[u8],
     limits: &ResourceLimits,
 ) -> Result<lumen_layout::DecodedPixels, LumenError> {
-    let (image, memory) = decode_image_reserved(bytes, limits)?;
+    let (image, memory) = decode_image_reserved(bytes, &bitmap_decode_limits(limits))?;
     Ok(lumen_layout::DecodedPixels {
         width: image.width,
         height: image.height,
@@ -1782,6 +1794,40 @@ mod image_tests {
             large_vb.width <= limits.max_image_width && large_vb.height <= limits.max_image_height
         );
         assert_eq!(large_vb.width, large_vb.height);
+    }
+
+    #[test]
+    fn bitmaps_a_little_too_wide_are_drawn_reduced() {
+        let _logs = ScopedThreadLogDir::new_temp("wide_bitmap");
+        let limits = ResourceLimits {
+            max_image_width: 16,
+            max_image_height: 16,
+            ..ResourceLimits::strict_for_tests()
+        };
+        let png = |w: u32, h: u32| {
+            lumen_image::encode_test_png_fixed_huffman(
+                w,
+                h,
+                &[255, 0, 0, 255].repeat((w * h) as usize),
+            )
+        };
+        let image = decode_image_or_svg(&png(24, 8), &limits).unwrap();
+        assert_eq!((image.width, image.height), (24, 8));
+        let (w, h, pixels) = image.pixels_for(24, 8).unwrap();
+        assert_eq!((w, h), (12, 4));
+        assert_eq!(&pixels[..4], &[255, 0, 0, 255]);
+        assert_eq!(
+            decode_image_or_svg(&png(33, 1), &limits).unwrap_err().code,
+            "IMAGE_WIDTH"
+        );
+        let tight = ResourceLimits {
+            max_image_bytes: 24 * 8 * 4 - 1,
+            ..limits
+        };
+        assert_eq!(
+            decode_image_or_svg(&png(24, 8), &tight).unwrap_err().code,
+            "IMAGE_BYTES"
+        );
     }
 
     #[test]

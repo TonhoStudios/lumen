@@ -18,6 +18,14 @@ enum InsertionMode {
     InBody,
 }
 
+/// The namespace of an open element, which decides how the tokens inside it are parsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Namespace {
+    Html,
+    Svg,
+    MathMl,
+}
+
 enum StepOutcome {
     Done,
     Reprocess,
@@ -65,6 +73,9 @@ struct TreeBuilder {
     head_id: Option<NodeId>,
     body_id: Option<NodeId>,
     open_elements: Vec<NodeId>,
+    /// The namespace of each of `open_elements`, by the same index. Elements opened outside
+    /// the body are HTML ones, so a missing entry means HTML.
+    namespaces: Vec<Namespace>,
     halted: bool,
     /// Set right after a `<pre>`, `<listing>` or `<textarea>` start tag: a newline that
     /// immediately follows it is dropped (HTML "in body" insertion mode).
@@ -81,6 +92,7 @@ impl TreeBuilder {
             head_id: None,
             body_id: None,
             open_elements: Vec::new(),
+            namespaces: Vec::new(),
             halted: false,
             skip_leading_newline: false,
         }
@@ -295,6 +307,19 @@ impl TreeBuilder {
     }
 
     fn step_in_body(&mut self, token: &Token) -> StepOutcome {
+        self.namespaces.truncate(self.open_elements.len());
+        if self.breaks_out_of_foreign(token) {
+            // HTML "rules for parsing tokens in foreign content": an HTML tag closes the SVG
+            // or MathML elements around it and is parsed again where they were.
+            while let Some(index) = self.open_elements.len().checked_sub(1) {
+                if self.namespace_at(index) == Namespace::Html || self.is_integration_point(index) {
+                    break;
+                }
+                self.open_elements.pop();
+            }
+            self.namespaces.truncate(self.open_elements.len());
+            return StepOutcome::Reprocess;
+        }
         match token {
             Token::Doctype => StepOutcome::Done,
             Token::Comment(text) => {
@@ -331,13 +356,19 @@ impl TreeBuilder {
                     self.close_options_if_open(name == "optgroup");
                 }
 
+                self.namespaces.truncate(self.open_elements.len());
+                let namespace = self.namespace_for(name);
                 let parent = self.current_parent();
                 let inserted = self.insert_element(parent, name, attrs, *attr_limit_exceeded);
                 let Some(el) = inserted else {
                     return StepOutcome::Done;
                 };
-                let closed = is_void_element(name) || (*self_closing && self.is_foreign(name));
+                let foreign = namespace != Namespace::Html || is_svg_element(name);
+                let closed = is_void_element(name) || (*self_closing && foreign);
                 if !closed {
+                    self.namespaces
+                        .resize(self.open_elements.len(), Namespace::Html);
+                    self.namespaces.push(namespace);
                     self.open_elements.push(el);
                 }
                 self.skip_leading_newline = matches!(name.as_str(), "pre" | "listing" | "textarea");
@@ -405,16 +436,91 @@ impl TreeBuilder {
             .unwrap_or_else(|| self.document.root())
     }
 
-    /// Whether an element called `name` would be an SVG or MathML one if it opened here.
-    fn is_foreign(&self, name: &str) -> bool {
-        is_svg_element(name)
-            || self
-                .open_elements
-                .iter()
-                .rev()
-                .filter_map(|id| self.document.tag_name(*id))
-                .find(|tag| matches!(*tag, "svg" | "math" | "foreignobject"))
-                .is_some_and(|tag| tag != "foreignobject")
+    fn namespace_at(&self, index: usize) -> Namespace {
+        self.namespaces
+            .get(index)
+            .copied()
+            .unwrap_or(Namespace::Html)
+    }
+
+    /// Whether the open element at `index` is a MathML text integration point or an HTML
+    /// integration point, where HTML content may start inside SVG or MathML.
+    fn is_integration_point(&self, index: usize) -> bool {
+        let Some(&id) = self.open_elements.get(index) else {
+            return false;
+        };
+        let tag = self.document.tag_name(id).unwrap_or_default();
+        match self.namespace_at(index) {
+            Namespace::Html => false,
+            Namespace::Svg => matches!(tag, "foreignobject" | "desc" | "title"),
+            Namespace::MathMl => {
+                is_mathml_text_integration_point(tag)
+                    || (tag == "annotation-xml"
+                        && self
+                            .document
+                            .get_attribute(id, "encoding")
+                            .is_some_and(|encoding| {
+                                encoding.eq_ignore_ascii_case("text/html")
+                                    || encoding.eq_ignore_ascii_case("application/xhtml+xml")
+                            }))
+            }
+        }
+    }
+
+    /// The namespace of an element called `name` opened in the current element.
+    fn namespace_for(&self, name: &str) -> Namespace {
+        let Some(index) = self.open_elements.len().checked_sub(1) else {
+            return Namespace::Html;
+        };
+        let current = self.namespace_at(index);
+        let html_rules = match current {
+            Namespace::Html => true,
+            Namespace::Svg => self.is_integration_point(index),
+            Namespace::MathMl => {
+                let tag = self
+                    .document
+                    .tag_name(self.open_elements[index])
+                    .unwrap_or_default();
+                if is_mathml_text_integration_point(tag) {
+                    !matches!(name, "mglyph" | "malignmark")
+                } else {
+                    self.is_integration_point(index) || (tag == "annotation-xml" && name == "svg")
+                }
+            }
+        };
+        if !html_rules {
+            return current;
+        }
+        match name {
+            "svg" => Namespace::Svg,
+            "math" => Namespace::MathMl,
+            _ => Namespace::Html,
+        }
+    }
+
+    /// Whether `token` is an HTML tag that ends the SVG or MathML content it appears in.
+    fn breaks_out_of_foreign(&self, token: &Token) -> bool {
+        let Some(index) = self.open_elements.len().checked_sub(1) else {
+            return false;
+        };
+        let current = self.namespace_at(index);
+        if current == Namespace::Html {
+            return false;
+        }
+        match token {
+            Token::StartTag { name, attrs, .. } => {
+                let breaks = is_foreign_breakout_tag(name)
+                    || (name == "font"
+                        && attrs
+                            .iter()
+                            .any(|(attr, _)| matches!(attr.as_str(), "color" | "face" | "size")));
+                breaks && self.namespace_for(name) != Namespace::Html
+            }
+            Token::EndTag { name } => {
+                matches!(name.as_str(), "br" | "p") && !self.is_integration_point(index)
+            }
+            _ => false,
+        }
     }
 
     fn pop_head_from_stack(&mut self) {
@@ -759,6 +865,61 @@ fn is_svg_element(tag: &str) -> bool {
             | "symbol"
             | "use"
     )
+}
+
+/// Start tags that end SVG or MathML content (HTML "rules for parsing tokens in foreign
+/// content").
+fn is_foreign_breakout_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "b" | "big"
+            | "blockquote"
+            | "body"
+            | "br"
+            | "center"
+            | "code"
+            | "dd"
+            | "div"
+            | "dl"
+            | "dt"
+            | "em"
+            | "embed"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "head"
+            | "hr"
+            | "i"
+            | "img"
+            | "li"
+            | "listing"
+            | "menu"
+            | "meta"
+            | "nobr"
+            | "ol"
+            | "p"
+            | "pre"
+            | "ruby"
+            | "s"
+            | "small"
+            | "span"
+            | "strong"
+            | "strike"
+            | "sub"
+            | "sup"
+            | "table"
+            | "tt"
+            | "u"
+            | "ul"
+            | "var"
+    )
+}
+
+fn is_mathml_text_integration_point(tag: &str) -> bool {
+    matches!(tag, "mi" | "mo" | "mn" | "ms" | "mtext")
 }
 
 fn is_structural_or_br_end(tag: &str) -> bool {

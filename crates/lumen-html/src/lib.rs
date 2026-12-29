@@ -489,4 +489,73 @@ mod tests {
             assert!(out.document.children(shape_id).is_empty());
         }
     }
+
+    /// The tag names of the element children of `id`.
+    fn child_tags(doc: &lumen_dom::Document, id: lumen_dom::NodeId) -> Vec<&str> {
+        doc.children(id)
+            .iter()
+            .filter_map(|child| doc.tag_name(*child))
+            .collect()
+    }
+
+    #[test]
+    fn html_tags_break_out_of_an_unclosed_svg() {
+        let html = concat!(
+            "<body><svg style=\"visibility:hidden\"><symbol id=\"a\"><path d=\"M0 0\"/>",
+            "</symbol><div id=\"app\">Hello</div><p>after</p>",
+        );
+        let out = parse_html(html, &ResourceLimits::default()).expect("parse");
+        let doc = &out.document;
+        let body = doc.elements_by_tag_name("body")[0];
+        assert_eq!(child_tags(doc, body), ["svg", "div", "p"]);
+        let svg = doc.elements_by_tag_name("svg")[0];
+        assert_eq!(child_tags(doc, svg), ["symbol"]);
+        let app = doc.elements_by_tag_name("div")[0];
+        assert_eq!(doc.parent_element(app), Some(body));
+        assert_eq!(doc.text_content(app), "Hello");
+    }
+
+    #[test]
+    fn html_integration_points_keep_html_inside_svg() {
+        let html = concat!(
+            "<svg><foreignObject><div>Inside</div><span>too</span></foreignObject>",
+            "<desc><b>name</b></desc></svg>",
+            "<math><mi><b>bold</b></mi><mrow><p>out</p></mrow></math>",
+        );
+        let out = parse_html(html, &ResourceLimits::default()).expect("parse");
+        let doc = &out.document;
+        let foreign = doc.elements_by_tag_name("foreignobject")[0];
+        assert_eq!(child_tags(doc, foreign), ["div", "span"]);
+        let desc = doc.elements_by_tag_name("desc")[0];
+        assert_eq!(child_tags(doc, desc), ["b"]);
+        let mi = doc.elements_by_tag_name("mi")[0];
+        assert_eq!(child_tags(doc, mi), ["b"]);
+        // A `<p>` in MathML outside a text integration point closes the `<math>`.
+        let body = doc.elements_by_tag_name("body")[0];
+        assert_eq!(child_tags(doc, body), ["svg", "math", "p"]);
+    }
+
+    #[test]
+    fn nested_svg_stays_svg_and_only_html_tags_break_out() {
+        let html = concat!(
+            "<div id=\"outer\"><svg><g><path d=\"M0 0\"/><a href=\"#x\"><use href=\"#a\"/></a>",
+            "<svg><circle/><font>kept</font><font size=\"2\">out</font></svg></g></svg>",
+            "<svg><g></p>end</div>",
+        );
+        let out = parse_html(html, &ResourceLimits::default()).expect("parse");
+        let doc = &out.document;
+        let outer = doc.elements_by_tag_name("div")[0];
+        let g = doc.elements_by_tag_name("g")[0];
+        assert_eq!(child_tags(doc, g), ["path", "a", "svg"]);
+        let inner = doc.elements_by_tag_name("svg")[1];
+        // `<font>` without color, face or size is an SVG element.
+        assert_eq!(child_tags(doc, inner), ["circle", "font"]);
+        let fonts = doc.elements_by_tag_name("font");
+        assert_eq!(doc.parent_element(fonts[1]), Some(outer));
+        // `</p>` ends the SVG.
+        let last_svg = doc.elements_by_tag_name("svg")[2];
+        assert_eq!(doc.parent_element(last_svg), Some(outer));
+        assert!(doc.text_content(last_svg).is_empty());
+        assert!(doc.text_content(outer).ends_with("end"));
+    }
 }

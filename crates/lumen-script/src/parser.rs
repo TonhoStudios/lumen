@@ -8,8 +8,8 @@ use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 use crate::ast::{
     AccessorKey, ArrayItem, ArrayPatternElem, AssignOp, AssignTarget, BinaryOp, BindingPattern,
     CallArg, ClassDecl, ClassExpr, ClassInitializers, ClassMethod, ClassMethodKind,
-    ExportSpecifier, Expr, FnNode, ImportSpecifier, LogicalOp, ObjectPatternProp, ObjectProp,
-    Program, Stmt, SwitchCase, TemplateStrings, UnaryOp, UpdateOp,
+    ExportSpecifier, Expr, FnNode, ImportSpecifier, LogicalOp, LoopBinding, ObjectPatternProp,
+    ObjectProp, Program, Stmt, SwitchCase, TemplateStrings, UnaryOp, UpdateOp,
 };
 use crate::lexer::{Token, TokenKind};
 
@@ -1112,11 +1112,13 @@ impl<'a> Parser<'a> {
 
         // Check `for (let|const|var pattern of|in expr)` and `for (ident of|in expr)` with backtrack.
         let saved_pos = self.pos;
-        let has_decl = matches!(
-            self.peek(),
-            TokenKind::Let | TokenKind::Const | TokenKind::Var
-        );
-        let is_var_decl = matches!(self.peek(), TokenKind::Var);
+        let binding = match self.peek() {
+            TokenKind::Let => LoopBinding::Let,
+            TokenKind::Const => LoopBinding::Const,
+            TokenKind::Var => LoopBinding::Var,
+            _ => LoopBinding::Assign,
+        };
+        let has_decl = binding != LoopBinding::Assign;
         if has_decl {
             self.advance();
         }
@@ -1129,50 +1131,13 @@ impl<'a> Parser<'a> {
                 let iterable = self.parse_expr()?;
                 self.expect(&TokenKind::RParen, "expected ')' after for..of/in")?;
                 let body = Box::new(self.parse_stmt()?);
-                // `var x` and a bare `x` name a variable outside the loop: each value goes
-                // through a per-iteration binding and is then assigned to it, so it keeps the
-                // last value after the loop (`for (var k in o); use(k)`).
-                let (pattern, body) = match pattern {
-                    pattern if is_var_decl => {
-                        let hidden = "__lumen_for_value".to_string();
-                        let assign = Stmt::VarDecl {
-                            pattern,
-                            init: Some(Box::new(Expr::Ident(crate::JsStr::name(&hidden).into()))),
-                            is_var: true,
-                        };
-                        (
-                            BindingPattern::Ident(crate::JsStr::name(&hidden)),
-                            Box::new(Stmt::Block(vec![assign, *body])),
-                        )
-                    }
-                    BindingPattern::Ident(name) if !has_decl => {
-                        let hidden = "__lumen_for_value".to_string();
-                        let assign = Stmt::Expr(Expr::Assign {
-                            target: AssignTarget::Ident(crate::JsStr::name(&name).into()),
-                            op: AssignOp::Assign,
-                            value: Box::new(Expr::Ident(crate::JsStr::name(&hidden).into())),
-                        });
-                        (
-                            BindingPattern::Ident(crate::JsStr::name(&hidden)),
-                            Box::new(Stmt::Block(vec![assign, *body])),
-                        )
-                    }
-                    pattern => (pattern, body),
-                };
-                return Ok(if is_in {
-                    Stmt::ForIn {
-                        pattern,
-                        iterable: Box::new(iterable),
-                        body,
-                    }
+                // `for (k in o)` and `for ([a, b] of pairs)` assign to existing variables.
+                let pattern = if has_decl {
+                    pattern
                 } else {
-                    Stmt::ForOf {
-                        pattern,
-                        iterable: Box::new(iterable),
-                        body,
-                        is_await,
-                    }
-                });
+                    assignment_pattern(pattern)
+                };
+                return Ok(each_loop(is_in, is_await, pattern, binding, iterable, body));
             }
         }
         self.pos = saved_pos;
@@ -1191,28 +1156,8 @@ impl<'a> Parser<'a> {
                         let iterable = self.parse_expr()?;
                         self.expect(&TokenKind::RParen, "expected ')' after for..of/in")?;
                         let body = Box::new(self.parse_stmt()?);
-                        let hidden = "__lumen_for_value".to_string();
-                        let assign = Stmt::Expr(Expr::Assign {
-                            target,
-                            op: AssignOp::Assign,
-                            value: Box::new(Expr::Ident(crate::JsStr::name(&hidden).into())),
-                        });
-                        let pattern = BindingPattern::Ident(crate::JsStr::name(&hidden));
-                        let body = Box::new(Stmt::Block(vec![assign, *body]));
-                        return Ok(if is_in {
-                            Stmt::ForIn {
-                                pattern,
-                                iterable: Box::new(iterable),
-                                body,
-                            }
-                        } else {
-                            Stmt::ForOf {
-                                pattern,
-                                iterable: Box::new(iterable),
-                                body,
-                                is_await,
-                            }
-                        });
+                        let pattern = assign_target_pattern(target);
+                        return Ok(each_loop(is_in, is_await, pattern, binding, iterable, body));
                     }
                 }
             }
@@ -2619,6 +2564,81 @@ fn assign_target_pattern(target: AssignTarget) -> BindingPattern {
     match target {
         AssignTarget::Pattern(pattern) => *pattern,
         other => BindingPattern::Target(Box::new(other)),
+    }
+}
+
+/// A `for...in` or `for...of` statement.
+fn each_loop(
+    is_in: bool,
+    is_await: bool,
+    pattern: BindingPattern,
+    binding: LoopBinding,
+    iterable: Expr,
+    body: Box<Stmt>,
+) -> Stmt {
+    let iterable = Box::new(iterable);
+    if is_in {
+        Stmt::ForIn {
+            pattern,
+            binding,
+            iterable,
+            body,
+        }
+    } else {
+        Stmt::ForOf {
+            pattern,
+            binding,
+            iterable,
+            body,
+            is_await,
+        }
+    }
+}
+
+/// The same pattern assigning to the variables it names instead of declaring them.
+fn assignment_pattern(pattern: BindingPattern) -> BindingPattern {
+    match pattern {
+        BindingPattern::Ident(name) => {
+            BindingPattern::Target(Box::new(AssignTarget::Ident(name.into())))
+        }
+        BindingPattern::Array(elems) => BindingPattern::Array(
+            elems
+                .into_iter()
+                .map(|elem| match elem {
+                    ArrayPatternElem::Hole => ArrayPatternElem::Hole,
+                    ArrayPatternElem::Rest(rest) => {
+                        ArrayPatternElem::Rest(Box::new(assignment_pattern(*rest)))
+                    }
+                    ArrayPatternElem::Elem { pattern, default } => ArrayPatternElem::Elem {
+                        pattern: assignment_pattern(pattern),
+                        default,
+                    },
+                })
+                .collect(),
+        ),
+        BindingPattern::Object(props) => BindingPattern::Object(
+            props
+                .into_iter()
+                .map(|prop| match prop {
+                    ObjectPatternProp::Rest(name) => {
+                        ObjectPatternProp::RestTarget(Box::new(AssignTarget::Ident(name.into())))
+                    }
+                    ObjectPatternProp::RestTarget(target) => ObjectPatternProp::RestTarget(target),
+                    ObjectPatternProp::Prop {
+                        key,
+                        computed,
+                        pattern,
+                        default,
+                    } => ObjectPatternProp::Prop {
+                        key,
+                        computed,
+                        pattern: assignment_pattern(pattern),
+                        default,
+                    },
+                })
+                .collect(),
+        ),
+        target @ BindingPattern::Target(_) => target,
     }
 }
 

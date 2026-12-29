@@ -671,6 +671,32 @@ fn paint_box_chrome_and_clip(
             }
         }
         if box_in_viewport {
+            if let Some(ref under) = paint.background_under_gradients {
+                for layer in under.iter().rev() {
+                    match layer {
+                        lumen_css::GradientLayer::Linear(grad) => {
+                            emit_linear_gradient_item(
+                                ctx,
+                                grad,
+                                border_rect,
+                                paint.border_radii,
+                                list,
+                            )?;
+                        }
+                        lumen_css::GradientLayer::Radial(rg) => {
+                            emit_radial_gradient_item(
+                                ctx,
+                                rg,
+                                fragment,
+                                paint.border_radii,
+                                eff_scroll_x,
+                                eff_scroll_y,
+                                list,
+                            )?;
+                        }
+                    }
+                }
+            }
             if let Some(ref grad) = paint.background_gradient {
                 emit_linear_gradient_item(ctx, grad, border_rect, paint.border_radii, list)?;
             }

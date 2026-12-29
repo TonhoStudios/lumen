@@ -10,7 +10,7 @@ use super::{Code, Key, Location, ObjectEntry, Op, Reg, Site, TryHandler, THIS};
 use super::{MAX_CODE_OPS, MAX_COMPILE_DEPTH, MAX_FRAME_REGISTERS};
 use crate::ast::{
     ArrayItem, AssignOp, AssignTarget, BinaryOp, BindingPattern, CallArg, Expr, FnNode, LogicalOp,
-    ObjectPatternProp, ObjectProp, Stmt, SwitchCase, UnaryOp, UpdateOp,
+    LoopBinding, ObjectPatternProp, ObjectProp, Stmt, SwitchCase, UnaryOp, UpdateOp,
 };
 use crate::bigint::BigInt;
 use crate::ident::Ident;
@@ -220,8 +220,21 @@ fn visit_lexical(stmts: &[Stmt], visit: &mut impl FnMut(&JsStr)) -> bool {
                 pending.extend(init.as_deref());
                 pending.push(body);
             }
-            Stmt::ForIn { pattern, body, .. } | Stmt::ForOf { pattern, body, .. } => {
-                visit_pattern_idents(pattern, visit);
+            Stmt::ForIn {
+                pattern,
+                binding,
+                body,
+                ..
+            }
+            | Stmt::ForOf {
+                pattern,
+                binding,
+                body,
+                ..
+            } => {
+                if matches!(binding, LoopBinding::Let | LoopBinding::Const) {
+                    visit_pattern_idents(pattern, visit);
+                }
                 pending.push(body);
             }
             Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::Labeled { body, .. } => {
@@ -519,15 +532,17 @@ impl Compiler {
             }
             Stmt::ForIn {
                 pattern,
+                binding,
                 iterable,
                 body,
-            } => self.for_in_stmt(pattern, iterable, body)?,
+            } => self.for_in_stmt((pattern, *binding), iterable, body)?,
             Stmt::ForOf {
                 pattern,
+                binding,
                 iterable,
                 body,
                 is_await: false,
-            } => self.for_of_stmt(pattern, iterable, body)?,
+            } => self.for_of_stmt((pattern, *binding), iterable, body)?,
             Stmt::Switch {
                 discriminant,
                 cases,
@@ -678,7 +693,7 @@ impl Compiler {
 
     fn for_in_stmt(
         &mut self,
-        pattern: &BindingPattern,
+        head: (&BindingPattern, LoopBinding),
         iterable: &Expr,
         body: &Stmt,
     ) -> Option<()> {
@@ -726,15 +741,7 @@ impl Compiler {
         })?;
 
         self.enter_scope()?;
-        match pattern {
-            BindingPattern::Ident(name) => {
-                let is_var = self.local(name).is_some();
-                self.bind_ident(name, item, is_var)?;
-            }
-            BindingPattern::Object(_) | BindingPattern::Array(_) | BindingPattern::Target(_) => {
-                self.bind_pattern(pattern, item, false)?
-            }
-        }
+        self.bind_loop_head(head, item)?;
         self.breakables.push(Breakable {
             break_cleanups: self.cleanups.len(),
             continue_cleanups: self.cleanups.len(),
@@ -768,14 +775,11 @@ impl Compiler {
 
     fn for_of_stmt(
         &mut self,
-        pattern: &BindingPattern,
+        head: (&BindingPattern, LoopBinding),
         iterable: &Expr,
         body: &Stmt,
     ) -> Option<()> {
         let labels = std::mem::take(&mut self.pending_labels);
-        if matches!(pattern, BindingPattern::Target(_)) {
-            return None;
-        }
         let object = self.value(iterable)?;
         let item = self.temp()?;
         let iterator = self.iterator_count;
@@ -795,11 +799,7 @@ impl Compiler {
         self.active_iterators.push(iterator);
         self.cleanups.push(control::Cleanup::Iterator(iterator));
         self.enter_scope()?;
-        // Each iteration binds the loop variable in a fresh scope.
-        match pattern {
-            BindingPattern::Ident(name) => self.declare_loop_item(name, item)?,
-            _ => self.bind_pattern(pattern, item, false)?,
-        }
+        self.bind_loop_head(head, item)?;
         self.breakables.push(Breakable {
             is_loop: true,
             labels,
@@ -828,6 +828,26 @@ impl Compiler {
             self.patch_here(jump)?;
         }
         Some(())
+    }
+
+    /// Takes the value of one iteration of `for...in` or `for...of` into the head. `let` and
+    /// `const` bind it in the fresh scope of the iteration, shadowing a parameter or variable
+    /// of the same name outside the loop (`for (let o in a)` leaves the outer `o` alone);
+    /// `var` sets the variable of the function and a bare head assigns its targets.
+    fn bind_loop_head(
+        &mut self,
+        (pattern, binding): (&BindingPattern, LoopBinding),
+        item: Reg,
+    ) -> Option<()> {
+        match (pattern, binding) {
+            (BindingPattern::Ident(name), LoopBinding::Let | LoopBinding::Const) => {
+                self.declare_loop_item(name, item)
+            }
+            (_, LoopBinding::Let | LoopBinding::Const | LoopBinding::Assign) => {
+                self.bind_pattern(pattern, item, false)
+            }
+            (_, LoopBinding::Var) => self.bind_pattern(pattern, item, true),
+        }
     }
 
     fn declare_loop_item(&mut self, name: &JsStr, item: Reg) -> Option<()> {

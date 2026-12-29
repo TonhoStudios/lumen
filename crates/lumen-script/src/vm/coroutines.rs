@@ -889,10 +889,11 @@ impl ScriptContext {
                     return Ok(Step::Flow(ControlFlow::None));
                 };
                 self.scopes.push(Scope::default());
-                self.bind_pattern_in_current_scope(
+                self.bind_pattern_in_scope(
                     doc,
                     &node.pattern,
                     value,
+                    node.binding == crate::ast::LoopBinding::Var,
                     fuel,
                     depth,
                     event,

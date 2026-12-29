@@ -75,6 +75,12 @@ fn describe_payload(bytes: &[u8]) -> String {
         "ICO".to_string()
     } else if head.starts_with(b"BM") {
         "BMP".to_string()
+    } else if head.starts_with(b"R0lGOD") {
+        "base64 text of a GIF instead of its bytes".to_string()
+    } else if head.starts_with(b"iVBORw0KGgo") {
+        "base64 text of a PNG instead of its bytes".to_string()
+    } else if head.starts_with(b"/9j/") {
+        "base64 text of a JPEG instead of its bytes".to_string()
     } else if text.starts_with("<!doctype html") || text.starts_with("<html") {
         "an HTML page instead of an image".to_string()
     } else if text.starts_with("<svg") || (text.starts_with('<') && text.contains("<svg")) {
@@ -188,6 +194,18 @@ pub(crate) fn limit_to_image_error(violation: LimitViolation) -> LumenError {
 mod tests {
     use super::*;
     use lumen_error::ScopedThreadLogDir;
+
+    #[test]
+    fn base64_text_is_named_but_not_decoded() {
+        let _logs = ScopedThreadLogDir::new_temp("image_base64_text");
+        let text = b"R0lGODlhAQABAAAAACw=";
+        assert_eq!(
+            describe_payload(text),
+            "base64 text of a GIF instead of its bytes"
+        );
+        let error = decode_image(text, &ResourceLimits::strict_for_tests()).unwrap_err();
+        assert_eq!(error.code, "IMAGE_UNSUPPORTED_FORMAT");
+    }
 
     #[test]
     fn detect_format_identifies_png_jpeg_and_unknown() {

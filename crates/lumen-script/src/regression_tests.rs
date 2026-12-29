@@ -2059,3 +2059,11 @@ fn only_template_objects_have_raw_strings() {
         text("display:flex;gap:4px;color:red,margin:1px,a\\n|b2,undefined,false,undefined")
     );
 }
+
+#[test]
+fn lexical_for_in_heads_shadow_parameters_in_generators_and_async_functions() {
+    let value = run("function* g(o) { for (let o in { k: 1 }) yield o; for (const o of [2]) yield o; return o; } \
+        var it = g('outer'), out = []; for (var s = it.next(); ; s = it.next()) { out.push(s.value); if (s.done) break; } \
+        out.join();");
+    assert_eq!(value, text("k,2,outer"));
+}

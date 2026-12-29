@@ -1,7 +1,15 @@
 # 0.16.5
 
+## Novas funcionalidades
+
+- Suporta `-webkit-line-clamp`, `-webkit-box-orient` e `display: -webkit-inline-box`, limitando o texto de um `-webkit-box` vertical com recorte ao número de linhas informado e terminando a última com reticências.
+- Suporta a propriedade herdada `-webkit-text-fill-color` ao pintar texto e desenha o texto dentro de caixas com `background-clip: text` em uma cor do fundo delas, em vez de pintar o fundo sobre a caixa inteira.
+
 ## Melhorias
 
+- Pinta todas as camadas de gradiente de um fundo, de baixo para cima, mantendo no máximo oito camadas.
+- Mostra imagens bitmap cuja largura ou altura chega a até o dobro do limite de lado de imagem, dentro do mesmo limite de memória, desenhando-as a partir de pixels reduzidos para caber nesse limite de lado.
+- Identifica texto base64 de uma imagem nos erros `IMAGE_UNSUPPORTED_FORMAT`.
 - Decodifica cada arquivo de fonte web uma vez por página e apenas quando o texto o usa, pulando famílias, pesos e fontes de reserva não usados e informando uma fonte quebrada uma única vez.
 - Ignora escritas de estilo inline que não mudam nada, mantendo o layout atual em vez de refazer o layout da página.
 - Informa o tempo total de carregamento e assentamento quando o `lumen-cli` roda com `--settle`, e avisa de uma possível página em branco quando todos os pixels da imagem têm a mesma cor.
@@ -33,6 +41,10 @@
 
 ## Correções
 
+- Dá a `let` e `const` no cabeçalho de `for...in` e `for...of` um binding novo no JavaScript compilado, para que `for (let o in a)` não sobrescreva mais um parâmetro ou variável `o` de fora do laço, e faz um cabeçalho de `for...in` ou `for...of` sem declaração, como `for ([a, b] of pairs)`, atribuir às variáveis existentes.
+- Fecha um elemento `<svg>` ou `<math>` aberto quando aparece dentro dele uma tag HTML como `<div>`, `<p>`, `<span>` ou `<table>` (ou `<font>` com `color`, `face` ou `size`), ou uma tag de fechamento `</p>` ou `</br>`, como exigem as regras de parsing de conteúdo estrangeiro do HTML, mantendo o HTML dentro de `<foreignObject>`, `<desc>`, `<title>` e dos elementos de texto do MathML.
+- Aceita posicionamentos de grid com span dos dois lados, como `grid-column: span 12 / span 12`, e ignora o span final.
+- Estiliza renderizações únicas com as folhas de estilo que os scripts inserem enquanto a página carrega.
 - Faz o `Function.prototype[Symbol.hasInstance]` nativo executar o teste comum de `instanceof`, para que copiá-lo para outro construtor não entre mais em recursão infinita.
 - Mantém no DOM os elementos `<script>` criados por `innerHTML`, `outerHTML` e `insertAdjacentHTML` sem nunca executá-los.
 - Faz `Object.prototype.isPrototypeOf` encontrar uma função na cadeia de protótipos do argumento, como uma classe base para as classes que a estendem.

@@ -63,15 +63,15 @@ pub use transform::{
 };
 pub use types::{
     AlignItems, AnimationDirection, AnimationIterationCount, AspectRatio, AutoEdges, BoxShadowSpec,
-    BoxSizing, Clear, ColorRgba, ColorScheme, ComputedStyle, ContainerQuery, CornerRadii,
-    CssAnimationSpec, CssTransitionSpec, Declaration, Dimension, Display, Edges, FlexDirection,
-    FlexWrap, Float, FontFaceRule, GradientStop, GridArea, GridAreas, GridAutoFlow, GridAutoRepeat,
-    GridLine, GridLineNames, GridNamedLines, GridPlacement, GridTrack, GridTrackSize,
-    JustifyContent, KeyframeStop, KeyframesRule, LinearGradient, ListStyleType, MediaContext,
-    ObjectFit, Outline, OutlineStyle, Overflow, OverflowWrap, Position, RadialGradient, Rule,
-    Spacing, Specificity, Stylesheet, TextAlign, TextDecoration, TextIndent, TextShadowSpec,
-    TextTransform, TilePlacement, TileSize, VerticalAlign, Visibility, WhiteSpace, WordBreak,
-    FOCUS_RING_COLOR,
+    BoxSizing, Clear, ColorRgba, ColorScheme, CompatStyle, ComputedStyle, ContainerQuery,
+    CornerRadii, CssAnimationSpec, CssTransitionSpec, Declaration, Dimension, Display, Edges,
+    FlexDirection, FlexWrap, Float, FontFaceRule, GradientLayer, GradientStop, GridArea, GridAreas,
+    GridAutoFlow, GridAutoRepeat, GridLine, GridLineNames, GridNamedLines, GridPlacement,
+    GridTrack, GridTrackSize, JustifyContent, KeyframeStop, KeyframesRule, LineClamp,
+    LinearGradient, ListStyleType, MediaContext, ObjectFit, Outline, OutlineStyle, Overflow,
+    OverflowWrap, Position, RadialGradient, Rule, Spacing, Specificity, Stylesheet, TextAlign,
+    TextDecoration, TextIndent, TextShadowSpec, TextTransform, TilePlacement, TileSize,
+    VerticalAlign, Visibility, WhiteSpace, WordBreak, FOCUS_RING_COLOR,
 };
 pub use ua::{default_ua_stylesheet, DEFAULT_UA_CSS};
 

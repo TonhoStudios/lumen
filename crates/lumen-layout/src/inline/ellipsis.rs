@@ -6,6 +6,8 @@ pub(super) struct Ellipsis {
     marker: Option<PendingTextRun>,
     limit: f32,
     has_content: bool,
+    /// Where the text painted so far ends, when the marker closes a clamped line.
+    clamped_end: Option<f32>,
 }
 
 impl Ellipsis {
@@ -13,12 +15,13 @@ impl Ellipsis {
         ctx: &LayoutReadCtx<'_>,
         style: &ComputedStyle,
         line: &PositionedLine,
+        line_x: f32,
         baseline_y: f32,
     ) -> Option<Self> {
-        if !style.text_overflow_ellipsis
-            || style.overflow != lumen_css::Overflow::Hidden
-            || line.line_width <= line.band.width + 1e-3
-        {
+        let overflows = style.text_overflow_ellipsis
+            && style.overflow == lumen_css::Overflow::Hidden
+            && line.line_width > line.band.width + 1e-3;
+        if !overflows && !line.clamped {
             return None;
         }
         let font = ctx.font_for_style(style);
@@ -33,12 +36,14 @@ impl Ellipsis {
         // A leading icon can stay in place. If an atomic box itself crosses
         // the marker area, keep normal clipping rather than paint over it.
         let mut has_content = false;
+        let mut boxes_end = line.band.x;
         for item in &line.items {
             if item.atom.is_inline_block() {
                 if item.x_rel + item.atom.width() > line.band.width - width {
                     return None;
                 }
                 has_content |= item.atom.width() > 0.0;
+                boxes_end = boxes_end.max(line_x + item.x_rel + item.atom.width());
             }
         }
         Some(Self {
@@ -50,12 +55,13 @@ impl Ellipsis {
                 baseline_y,
                 text: text.to_owned(),
                 font_size,
-                color: to_display_color(style.color),
+                color: to_display_color(style.text_paint_color()),
                 opacity: 1.0,
                 font,
             }),
             limit: line.band.x + line.band.width - width,
             has_content,
+            clamped_end: line.clamped.then_some(boxes_end.max(line_x)),
         })
     }
 
@@ -65,6 +71,9 @@ impl Ellipsis {
         }
         if run.x + run.width <= self.limit + 1e-3 {
             self.has_content |= !run.text.is_empty();
+            if let Some(end) = self.clamped_end.as_mut() {
+                *end = end.max(run.x + run.width);
+            }
             emit_text_run(run, commands);
             return;
         }
@@ -94,6 +103,16 @@ impl Ellipsis {
         }
         if marker.x <= self.limit + 1e-3 {
             emit_text_run(marker, commands);
+        }
+    }
+
+    /// Closes a clamped line whose text left room for the marker.
+    pub(super) fn finish(self, commands: &mut Vec<LineCommand>) {
+        if let (Some(end), Some(mut marker)) = (self.clamped_end, self.marker) {
+            if end <= self.limit + 1e-3 {
+                marker.x = end;
+                emit_text_run(marker, commands);
+            }
         }
     }
 }

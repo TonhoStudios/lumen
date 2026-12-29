@@ -420,6 +420,7 @@ impl Lowering {
             }
             Stmt::ForOf {
                 pattern,
+                binding,
                 iterable,
                 body,
                 is_await,
@@ -429,6 +430,7 @@ impl Lowering {
                 out.push(CoStmt::Each(Arc::new(CoEach {
                     labels,
                     pattern: pattern.clone(),
+                    binding: *binding,
                     iterable,
                     body,
                     is_await: *is_await,
@@ -437,6 +439,7 @@ impl Lowering {
             }
             Stmt::ForIn {
                 pattern,
+                binding,
                 iterable,
                 body,
             } => {
@@ -445,6 +448,7 @@ impl Lowering {
                 out.push(CoStmt::Each(Arc::new(CoEach {
                     labels,
                     pattern: pattern.clone(),
+                    binding: *binding,
                     iterable,
                     body,
                     is_await: false,

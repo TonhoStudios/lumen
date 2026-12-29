@@ -279,6 +279,13 @@ fn supports_declaration_value(decl: &Declaration) -> bool {
         | "flood-color"
         | "lighting-color"
         | "-webkit-text-fill-color" => is_css_wide_keyword(value) || parse_color(value).is_some(),
+        "-webkit-line-clamp" => {
+            is_css_wide_keyword(value) || crate::cascade::compat::parse_line_clamp(value).is_some()
+        }
+        "-webkit-box-orient" => {
+            is_css_wide_keyword(value)
+                || crate::cascade::compat::parse_box_orient(&value.to_ascii_lowercase()).is_some()
+        }
         "border-color" => {
             is_css_wide_keyword(value) || {
                 let sides = split_top_level_whitespace(value);
@@ -909,6 +916,9 @@ pub fn is_known_property(name: &str) -> bool {
                 | "overflow"
                 | "vertical-align"
                 | "text-overflow"
+                | "-webkit-line-clamp"
+                | "-webkit-box-orient"
+                | "-webkit-text-fill-color"
                 | "overflow-x"
                 | "overflow-y"
                 | "appearance"

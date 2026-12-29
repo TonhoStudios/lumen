@@ -1857,6 +1857,7 @@ impl NavigatorSession {
         )?;
         css_state.containers = res.containers.clone();
         self.container_sizes = res.containers;
+        entry.external_stylesheets.extend(res.inserted_stylesheets);
         let output = res.output;
         let mut doc = res.document;
         self.frame_revision = doc.revision();

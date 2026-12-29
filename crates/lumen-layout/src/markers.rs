@@ -32,10 +32,10 @@ pub(crate) fn images<'a>(
         }
         let image = checked.entry(src).or_insert_with(|| {
             let image = images.get(src)?;
-            crate::paint::validate_raster_buffer(limits, image.width, image.height)?;
-            let pixels = image.rgba_pixels()?;
-            crate::paint::validate_raw_image_pixels(image.width, image.height, &pixels)
-                .then_some(image)
+            let (width, height) = image.pixel_size();
+            crate::paint::validate_raster_buffer(limits, width, height)?;
+            let pixels = image.full_pixels()?;
+            crate::paint::validate_raw_image_pixels(width, height, &pixels).then_some(image)
         });
         if let Some(img) = *image {
             selected.insert(NodeId(idx as u32), img);
@@ -168,7 +168,7 @@ pub(crate) fn outside(ctx: &LayoutReadCtx<'_>, id: NodeId, x: f32, y: f32) -> Bo
     let style = ctx.style_of(id);
     let font_size = sanitize_font_size(style.font_size);
     let font = ctx.font_for_style(style);
-    let color = to_display_color(style.color);
+    let color = to_display_color(style.text_paint_color());
     let center = y + height(ctx, id) * 0.5;
     let right = x - font_size * 0.5;
     let cmd = if let Some(img) = ctx.marker_images.get(&id) {

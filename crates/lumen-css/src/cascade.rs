@@ -4,6 +4,7 @@
 
 mod background;
 mod clipping;
+pub(crate) mod compat;
 mod content;
 mod cycles;
 mod grid_lines;
@@ -57,7 +58,7 @@ use crate::types::{
 };
 use crate::ua::default_ua_stylesheet;
 
-const PROP_COUNT: usize = PropertyId::ContainerName as usize + 1;
+const PROP_COUNT: usize = PropertyId::BackgroundClip as usize + 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum CascadeOrigin {
@@ -178,6 +179,10 @@ enum PropertyId {
     AspectRatio,
     ContainerType,
     ContainerName,
+    LineClamp,
+    BoxOrient,
+    TextFillColor,
+    BackgroundClip,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,6 +231,11 @@ enum CascadedValue {
     OverflowWrap(OverflowWrap),
     ListItem,
     FlowRoot,
+    /// `-webkit-box` or `-webkit-inline-box`, laid out as the block it holds.
+    WebkitBox(Display),
+    LineClamp(u32),
+    BoxOrient(bool),
+    BackgroundClipText(bool),
     ListStyleType(crate::ListStyleType),
     ListStyleInside(bool),
     WordBreak(WordBreak),
@@ -273,6 +283,8 @@ enum BackgroundGradientValue {
     None,
     Linear(String),
     Radial(String),
+    /// Several gradients, topmost first.
+    Layers(Vec<BackgroundGradientValue>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1472,6 +1484,7 @@ pub(crate) fn inherit_text_style(styles: &mut [ComputedStyle], idx: usize, p_idx
     };
     text.color = parent.color;
     text.color_alt = parent.color_alt;
+    text.compat = compat::inherited(parent);
     text.font_size = parent.font_size;
     text.line_height = parent.line_height;
     text.line_height_spec = parent.line_height_spec;
@@ -2868,7 +2881,12 @@ fn resolve_element_style(
         Some((_, CascadedValue::Inherit)) => parent.display,
         Some((_, CascadedValue::Initial)) => default.display,
         Some((_, CascadedValue::ListItem | CascadedValue::FlowRoot)) => Display::Block,
-        Some((_, CascadedValue::Display(v) | CascadedValue::InlineDisplay(v))) => v,
+        Some((
+            _,
+            CascadedValue::Display(v)
+            | CascadedValue::InlineDisplay(v)
+            | CascadedValue::WebkitBox(v),
+        )) => v,
         _ => default.display,
     };
     lists::resolve(winners, &mut style, parent);
@@ -3132,10 +3150,15 @@ fn resolve_element_style(
         Some((_, ImageSource::Url(url))) => Some(url.clone()),
         _ => None,
     };
+    let mut under_gradients = None;
     match &cascade_winners.background_gradient {
         Some((_, BackgroundGradientValue::Inherit)) => {
             style.background_gradient = parent.background_gradient.clone();
             style.background_radial_gradient = parent.background_radial_gradient.clone();
+            under_gradients = parent.background_under_gradients().cloned();
+        }
+        Some((_, BackgroundGradientValue::Layers(layers))) => {
+            under_gradients = background::resolve_layers(&mut style, layers, colors);
         }
         Some((_, BackgroundGradientValue::Initial | BackgroundGradientValue::None)) | None => {
             style.background_gradient = None;
@@ -3422,6 +3445,7 @@ fn resolve_element_style(
         Some((_, ContentValue::Text(txt))) => Some(txt.clone()),
     };
 
+    compat::resolve(&mut style, parent, cascade_winners, under_gradients);
     decoration::resolve(&mut style, parent, cascade_winners, root_font_size);
     style.line_height_spec = lh_spec;
     (style, lh_spec)
@@ -3941,7 +3965,20 @@ fn apply_declaration(
                     );
                     return;
                 }
-                "-webkit-box" => Some(Display::Block),
+                "-webkit-box" | "-webkit-inline-box" => {
+                    let shown = if lower == "-webkit-box" {
+                        Display::Block
+                    } else {
+                        Display::InlineBlock
+                    };
+                    set_winner(
+                        winners,
+                        PropertyId::Display,
+                        priority,
+                        CascadedValue::WebkitBox(shown),
+                    );
+                    return;
+                }
                 "-webkit-flex" => Some(Display::Flex),
                 _ => None,
             };
@@ -4299,7 +4336,7 @@ fn apply_declaration(
             }
         }
         "background-image" => {
-            background::apply_background_image(val, priority, cascade_winners);
+            background::apply_background_image(val, priority, cascade_winners, limits);
         }
         "background-size" | "background-position" | "background-repeat" => {
             cascade_winners.background_tile.apply(prop, val, priority);
@@ -4331,7 +4368,7 @@ fn apply_declaration(
             };
             set_slot_winner(&mut cascade_winners.mask_image, priority, mask);
         }
-        "background" => background::apply_background(val, priority, cascade_winners),
+        "background" => background::apply_background(val, priority, cascade_winners, limits),
         "color" => {
             if let Some(c) = parse_color(val) {
                 set_winner(
@@ -4394,6 +4431,13 @@ fn apply_declaration(
                 priority,
                 CascadedValue::VerticalAlign(align),
             );
+        }
+        "-webkit-line-clamp"
+        | "-webkit-box-orient"
+        | "-webkit-text-fill-color"
+        | "background-clip"
+        | "-webkit-background-clip" => {
+            compat::apply(prop, &lower, priority, cascade_winners);
         }
         "text-overflow" => {
             let ellipsis = match lower.as_str() {
@@ -5103,6 +5147,7 @@ fn is_inherited_property(prop: &str) -> bool {
             | "text-align"
             | "text-indent"
             | "text-shadow"
+            | "-webkit-text-fill-color"
             | "text-underline-offset"
             | "letter-spacing"
             | "word-spacing"
@@ -5319,6 +5364,7 @@ fn apply_keyword_to_property(
         }
         "background" => {
             set_winner(winners, PropertyId::BackgroundColor, priority, kw);
+            set_winner(winners, PropertyId::BackgroundClip, priority, kw);
             let bg_grad = match kw {
                 CascadedValue::Inherit => BackgroundGradientValue::Inherit,
                 _ => BackgroundGradientValue::Initial,
@@ -5355,6 +5401,14 @@ fn apply_keyword_to_property(
         "opacity" => set_winner(winners, PropertyId::Opacity, priority, kw),
         "vertical-align" => set_winner(winners, PropertyId::VerticalAlign, priority, kw),
         "text-overflow" => set_winner(winners, PropertyId::TextOverflow, priority, kw),
+        "-webkit-line-clamp" => set_winner(winners, PropertyId::LineClamp, priority, kw),
+        "-webkit-box-orient" => set_winner(winners, PropertyId::BoxOrient, priority, kw),
+        "-webkit-text-fill-color" => {
+            set_winner(winners, PropertyId::TextFillColor, priority, kw);
+        }
+        "background-clip" | "-webkit-background-clip" => {
+            set_winner(winners, PropertyId::BackgroundClip, priority, kw);
+        }
         "overflow" | "overflow-x" | "overflow-y" => {
             set_winner(winners, PropertyId::Overflow, priority, kw);
         }

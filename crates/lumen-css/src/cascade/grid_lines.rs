@@ -126,10 +126,6 @@ fn parse(val: &str, count: usize, max_span: u16) -> Option<Vec<Side>> {
     if sides.len() > count {
         return None;
     }
-    let is_span = |side: &Side| matches!(side, Side::Line(GridLine::Span(_)));
-    if count == 2 && sides.len() == 2 && sides.iter().all(is_span) {
-        return None;
-    }
     while sides.len() < count {
         // Of the four sides of an area, the column's start follows the row's, and the ends
         // follow the starts.
@@ -220,16 +216,19 @@ mod tests {
     }
 
     #[test]
+    fn spans_on_both_sides_are_valid() {
+        // CSS Grid keeps both; layout ignores the end span.
+        let span = |n| Side::Line(GridLine::Span(n));
+        assert_eq!(
+            parse("span 12/span 12", 2, 16),
+            Some(vec![span(12), span(12)])
+        );
+        assert_eq!(parse("span 1 / span 2", 2, 9), Some(vec![span(1), span(2)]));
+    }
+
+    #[test]
     fn malformed_sides_are_not_valid() {
-        for text in [
-            "",
-            "0",
-            "1 / 2 / 3",
-            "span 0",
-            "span 1 / span 2",
-            "a b",
-            "1 /",
-        ] {
+        for text in ["", "0", "1 / 2 / 3", "span 0", "a b", "1 /"] {
             assert!(parse(text, 2, 9).is_none(), "{text}");
         }
         assert_eq!(parse_span("99999999999", 9), Some(9));

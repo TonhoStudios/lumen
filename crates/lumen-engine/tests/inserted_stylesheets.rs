@@ -109,3 +109,56 @@ fn inserted_stylesheets_load_style_the_page_and_fire_their_events() {
         ]
     );
 }
+
+#[test]
+fn inserted_stylesheets_style_a_one_shot_render() {
+    let _logs = ScopedThreadLogDir::new_temp("inserted_stylesheets_one_shot");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut lines = BufReader::new(&stream).lines();
+            let line = lines.next().unwrap().unwrap();
+            let path = line.split_ascii_whitespace().nth(1).unwrap().to_owned();
+            for header in lines {
+                if header.unwrap().is_empty() {
+                    break;
+                }
+            }
+            let (mime, body) = match path.as_str() {
+                "/" => (
+                    "text/html",
+                    r#"<body style="margin:0"><div class="box"></div><script>
+                      var link = document.createElement('link');
+                      link.rel = 'stylesheet';
+                      link.href = 'late.css';
+                      document.head.appendChild(link);
+                    </script>"#,
+                ),
+                "/late.css" => ("text/css", ".box{width:20px;height:20px;background:red}"),
+                _ => panic!("unexpected request {path}"),
+            };
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let out = lumen_engine::render_url_to_png(
+        &url,
+        &RenderOptions {
+            width: 64,
+            height: 40,
+            ..RenderOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(pixel(&out, 10, 10), &[255, 0, 0, 255]);
+    server.join().unwrap();
+}

@@ -1032,6 +1032,8 @@ pub(crate) struct PipelineRenderResult {
     pub styles: Vec<ComputedStyle>,
     pub stylesheets: Vec<Stylesheet>,
     pub font_registry: FontRegistry,
+    /// The sheets that scripts inserted while the page loaded, which styled it.
+    pub inserted_stylesheets: Vec<(String, String)>,
 }
 
 #[allow(dead_code, clippy::too_many_arguments)]
@@ -1098,6 +1100,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
     let start = Instant::now();
     validate_render_options(options)?;
 
+    let mut inserted_stylesheets = Vec::new();
     let (parsed_doc, script_ctx, frame, styles, stylesheets, font_registry, containers) =
         with_content_os_ipc_pair(options.limits, |host, content| {
             host.send(&HostToContent::LoadDocument {
@@ -1185,6 +1188,22 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
             script_ctx.clear_dom_mutated();
 
             let styles_t0 = Instant::now();
+            for (href, css) in script_ctx.take_inserted_stylesheets() {
+                let css = images.rebase_inserted_sheet(&href, css, effective_href, &options.limits);
+                inserted_stylesheets.push((href, css));
+            }
+            let with_inserted;
+            let external_stylesheets = if inserted_stylesheets.is_empty() {
+                external_stylesheets
+            } else {
+                with_inserted = external_stylesheets
+                    .iter()
+                    .map(|(href, css)| (href.clone(), css.clone()))
+                    .chain(inserted_stylesheets.iter().cloned())
+                    .collect::<HashMap<_, _>>();
+                script_ctx.set_external_stylesheets(&with_inserted);
+                &with_inserted
+            };
             let cached_script_styles = script_layout
                 .and_then(|handle| handle.lock().ok().and_then(|mut l| l.take_cached_styles()));
             let media = MediaContext::new(vp_width, vp_height);
@@ -1409,6 +1428,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
         styles,
         stylesheets,
         font_registry,
+        inserted_stylesheets,
     })
 }
 

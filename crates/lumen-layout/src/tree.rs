@@ -287,6 +287,7 @@ pub(crate) struct PaintStyle {
     pub background_tile: lumen_css::TilePlacement,
     pub mask_tile: lumen_css::TilePlacement,
     pub background_radial_gradient: Option<lumen_css::RadialGradient>,
+    pub background_under_gradients: Option<std::sync::Arc<[lumen_css::GradientLayer]>>,
     pub object_fit: lumen_css::ObjectFit,
     /// Border colors in CSS side order: top, right, bottom, left.
     pub border_colors: [Color; 4],
@@ -334,6 +335,7 @@ impl Default for PaintStyle {
             background_tile: Default::default(),
             mask_tile: Default::default(),
             background_radial_gradient: None,
+            background_under_gradients: None,
             object_fit: lumen_css::ObjectFit::Fill,
             border_colors: [Color::BLACK; 4],
             border_widths: BorderWidths::ZERO,
@@ -496,13 +498,30 @@ impl PaintStyle {
         Self {
             is_html,
             is_body,
-            background_color: to_display_color(style.background_color),
-            background_gradient: style.background_gradient.clone(),
+            background_color: if style.background_clip_text() {
+                Color::TRANSPARENT
+            } else {
+                to_display_color(style.background_color)
+            },
+            background_gradient: style
+                .background_gradient
+                .clone()
+                .filter(|_| !style.background_clip_text()),
             mask_image: style.mask_image.clone(),
-            background_url: style.background_url.clone(),
+            background_url: style
+                .background_url
+                .clone()
+                .filter(|_| !style.background_clip_text()),
             background_tile: style.background_tile,
             mask_tile: style.mask_tile,
-            background_radial_gradient: style.background_radial_gradient.clone(),
+            background_radial_gradient: style
+                .background_radial_gradient
+                .clone()
+                .filter(|_| !style.background_clip_text()),
+            background_under_gradients: style
+                .background_under_gradients()
+                .cloned()
+                .filter(|_| !style.background_clip_text()),
             object_fit: style.object_fit,
             border_colors: style.border_colors.map(to_display_color),
             border_widths: BorderWidths {
@@ -1665,7 +1684,7 @@ fn placeholder_color(ctx: &LayoutReadCtx<'_>, node_id: NodeId) -> Color {
     {
         return Color::TRANSPARENT;
     }
-    let mut color = to_display_color(style.color);
+    let mut color = to_display_color(style.text_paint_color());
     color.a = (f32::from(color.a) * style.opacity.clamp(0.0, 1.0)).round() as u8;
     color
 }
@@ -1677,7 +1696,7 @@ fn build_form_control_paint(
     budget: &mut BudgetTracker,
 ) -> FormControlPaint {
     let (font_size, line_height) = form_control_font_metrics(style);
-    let text_color = to_display_color(style.color);
+    let text_color = to_display_color(style.text_paint_color());
 
     if is_checkbox_input(ctx.doc, node_id) {
         let checked = checkbox_is_checked(ctx.doc, node_id, ctx.state);

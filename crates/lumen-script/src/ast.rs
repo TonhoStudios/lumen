@@ -159,11 +159,26 @@ pub(crate) struct CoLoop {
     pub(crate) fresh_scope: bool,
 }
 
+/// How the head of `for...in` or `for...of` takes each value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoopBinding {
+    /// `let`: a new binding of its own in each iteration.
+    Let,
+    /// `const`: a new binding of its own in each iteration.
+    Const,
+    /// `var`: the function-scoped variable.
+    Var,
+    /// No declaration: assigns to existing variables or properties, so every leaf of the
+    /// pattern is a [`BindingPattern::Target`] or an [`ObjectPatternProp::RestTarget`].
+    Assign,
+}
+
 /// `for...of`, `for await...of` and `for...in`.
 #[derive(Debug, Clone)]
 pub(crate) struct CoEach {
     pub(crate) labels: Vec<String>,
     pub(crate) pattern: BindingPattern,
+    pub(crate) binding: LoopBinding,
     pub(crate) iterable: Expr,
     pub(crate) body: std::sync::Arc<CoList>,
     pub(crate) is_await: bool,
@@ -324,12 +339,14 @@ pub(crate) enum Stmt {
     },
     ForOf {
         pattern: BindingPattern,
+        binding: LoopBinding,
         iterable: Box<Expr>,
         body: Box<Stmt>,
         is_await: bool,
     },
     ForIn {
         pattern: BindingPattern,
+        binding: LoopBinding,
         iterable: Box<Expr>,
         body: Box<Stmt>,
     },
@@ -420,9 +437,24 @@ pub(crate) fn visit_var_names(stmts: &[Stmt], mut visit: impl FnMut(&str)) {
             Stmt::While { body, .. }
             | Stmt::With { body, .. }
             | Stmt::DoWhile { body, .. }
-            | Stmt::Labeled { body, .. }
-            | Stmt::ForOf { body, .. }
-            | Stmt::ForIn { body, .. } => pending.push(body),
+            | Stmt::Labeled { body, .. } => pending.push(body),
+            Stmt::ForOf {
+                pattern,
+                binding,
+                body,
+                ..
+            }
+            | Stmt::ForIn {
+                pattern,
+                binding,
+                body,
+                ..
+            } => {
+                if *binding == LoopBinding::Var {
+                    pattern.visit_names(&mut visit);
+                }
+                pending.push(body);
+            }
             Stmt::Try {
                 try_block,
                 catch_block,

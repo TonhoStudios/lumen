@@ -292,29 +292,6 @@ impl ScriptContext {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn bind_pattern_in_current_scope(
-        &mut self,
-        doc: &mut Document,
-        pattern: &BindingPattern,
-        val: ScriptValue,
-        fuel: &mut BudgetCounter,
-        call_depth: usize,
-        event_state: Option<&mut EventRuntimeState>,
-        depth: usize,
-    ) -> Result<(), EvalAbort> {
-        self.bind_pattern_in_scope(
-            doc,
-            pattern,
-            val,
-            false,
-            fuel,
-            call_depth,
-            event_state,
-            depth,
-        )
-    }
-
     pub(super) fn declare_undefined_for_kind(&self, name: &crate::JsStr, is_var: bool) {
         let target = if is_var {
             self.scopes

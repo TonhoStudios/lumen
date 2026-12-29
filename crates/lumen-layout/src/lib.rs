@@ -31,6 +31,8 @@ mod tree;
 #[cfg(test)]
 mod alignment_tests;
 #[cfg(test)]
+mod compat_tests;
+#[cfg(test)]
 mod control_tests;
 #[cfg(test)]
 mod test_page;

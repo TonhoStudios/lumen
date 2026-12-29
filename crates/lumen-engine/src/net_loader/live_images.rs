@@ -163,6 +163,30 @@ impl FrameImages<'_> {
         }
     }
 
+    /// Makes the `url()`s of a sheet that a script inserted absolute, as the loader does for
+    /// the sheets of the page.
+    pub(crate) fn rebase_inserted_sheet(
+        &mut self,
+        href: &str,
+        css: String,
+        location_href: &str,
+        limits: &ResourceLimits,
+    ) -> String {
+        if !has_http_scheme(location_href) {
+            return css;
+        }
+        let Ok(sheet_url) =
+            ParsedUrl::parse(location_href, limits).and_then(|base| base.resolve(href, limits))
+        else {
+            return css;
+        };
+        let rebased = crate::css_urls::rebase_css_urls(&css, &sheet_url, limits);
+        if let Self::Live { state, .. } = self {
+            state.remember_style_referrers(&rebased, &sheet_url, limits);
+        }
+        rebased
+    }
+
     pub(crate) fn refresh(
         &mut self,
         doc: &Document,
