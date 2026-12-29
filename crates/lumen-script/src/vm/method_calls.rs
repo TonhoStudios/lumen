@@ -333,7 +333,17 @@ impl ScriptContext {
                 computed = value.to_js_string();
                 if let ScriptValue::Array(items) = &receiver {
                     if let Ok(i) = computed.parse::<usize>() {
-                        let function = items.items().get(i).cloned();
+                        let function = self.read_array_item(
+                            doc,
+                            items,
+                            i,
+                            fuel,
+                            call_depth,
+                            event_state.as_deref_mut(),
+                        )?;
+                        if optional_call && nullish_kind(&function).is_some() {
+                            return Ok(ScriptValue::Undefined);
+                        }
                         let values = self.eval_call_args(
                             doc,
                             args,
@@ -341,23 +351,15 @@ impl ScriptContext {
                             call_depth,
                             event_state.as_deref_mut(),
                         )?;
-                        if let Some(ScriptValue::Function(id)) = function {
-                            return self.call_user_fn_with_this(
-                                doc,
-                                id,
-                                values,
-                                Some(receiver),
-                                fuel,
-                                call_depth,
-                                event_state,
-                            );
-                        }
-                        return Err(EvalAbort::Lumen(record(
-                            ErrorTier::Medium,
-                            Subsystem::Script,
-                            "SCRIPT_TYPE_ERROR",
-                            "array item is not callable",
-                        )));
+                        return self.call_array_item(
+                            doc,
+                            receiver,
+                            function,
+                            values,
+                            fuel,
+                            call_depth,
+                            event_state,
+                        );
                     }
                 }
                 computed.as_str()
@@ -537,24 +539,17 @@ impl ScriptContext {
         if let (true, ScriptValue::Array(items), Ok(index)) =
             (indexed, &receiver, property.parse::<usize>())
         {
-            let function = items.items().get(index).cloned();
-            let Some(ScriptValue::Function(id)) = function else {
-                return Err(EvalAbort::Lumen(record(
-                    ErrorTier::Medium,
-                    Subsystem::Script,
-                    "SCRIPT_TYPE_ERROR",
-                    "array item is not callable",
-                )));
-            };
-            let result = self.call_user_fn_with_this(
+            let mut event_state = event_state;
+            let function = self.read_array_item(
                 doc,
-                id,
-                args,
-                Some(receiver),
+                items,
+                index,
                 fuel,
                 call_depth,
-                event_state,
+                event_state.as_deref_mut(),
             )?;
+            let result =
+                self.call_array_item(doc, receiver, function, args, fuel, call_depth, event_state)?;
             return Ok((result, None, location));
         }
         if let Some(name) = self
@@ -592,6 +587,63 @@ impl ScriptContext {
             }
             Err(err) => Err(err),
         }
+    }
+
+    /// The callee of `list[index](...)`, read as any other property of the list.
+    fn read_array_item(
+        &mut self,
+        doc: &mut Document,
+        items: &JsArray,
+        index: usize,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        if let Some(ScriptValue::Function(id)) = items.items().get(index) {
+            return Ok(ScriptValue::Function(*id));
+        }
+        let list = ScriptValue::Array(items.clone());
+        self.read_script_property(
+            doc,
+            &list,
+            &ReceiverKey::Indexed(ScriptValue::Number(index as f64)),
+            fuel,
+            call_depth,
+            event_state,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_array_item(
+        &mut self,
+        doc: &mut Document,
+        list: ScriptValue,
+        callee: ScriptValue,
+        args: Vec<ScriptValue>,
+        fuel: &mut BudgetCounter,
+        call_depth: usize,
+        event_state: Option<&mut EventRuntimeState>,
+    ) -> Result<ScriptValue, EvalAbort> {
+        if let ScriptValue::Function(id) = callee {
+            return self.call_user_fn_with_this(
+                doc,
+                id,
+                args,
+                Some(list),
+                fuel,
+                call_depth,
+                event_state,
+            );
+        }
+        if let Some(proxy) = self.proxy_id(&callee) {
+            return self.proxy_apply(doc, proxy, args, Some(list), fuel, call_depth, event_state);
+        }
+        Err(EvalAbort::Lumen(record(
+            ErrorTier::Medium,
+            Subsystem::Script,
+            "SCRIPT_TYPE_ERROR",
+            "array item is not callable",
+        )))
     }
 
     #[allow(clippy::too_many_arguments)]

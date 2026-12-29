@@ -11,7 +11,9 @@ const LISTENERS: &str = "__lumen_listeners";
 pub(super) fn can_listen(target: &ScriptValue) -> bool {
     match target {
         ScriptValue::ObjectRef(_) => true,
-        ScriptValue::Object(pairs) => host_object_tag(pairs) == Some("instance"),
+        ScriptValue::Object(pairs) => {
+            matches!(host_object_tag(pairs), Some("instance" | "performance"))
+        }
         _ => false,
     }
 }
@@ -83,6 +85,14 @@ impl ScriptContext {
     fn object_listeners(&self, target: &ScriptValue) -> Option<JsArray> {
         let pairs = match target {
             ScriptValue::ObjectRef(id) => self.plain_objects.get(*id)?.as_slice(),
+            // `performance` is held by value: its prototype keeps its listeners, hidden.
+            ScriptValue::Object(pairs) if host_object_tag(pairs) == Some("performance") => {
+                let class = self.host_class(pairs)?;
+                return match self.fn_prototype_raw_property(class, LISTENERS)? {
+                    ScriptValue::Array(list) => Some(list),
+                    _ => None,
+                };
+            }
             ScriptValue::Object(pairs) => {
                 self.instance_fields(host_usize_field(pairs, "__lumen_instance_id")?)?
             }
@@ -149,6 +159,11 @@ impl ScriptContext {
                 let held = ScriptValue::Array(list.clone());
                 match target {
                     ScriptValue::ObjectRef(id) => self.set_plain_property(*id, LISTENERS, held)?,
+                    ScriptValue::Object(pairs) if host_object_tag(pairs) == Some("performance") => {
+                        if let Some(class) = self.host_class(pairs) {
+                            self.set_fn_prototype_property(class, LISTENERS.to_string(), held)?;
+                        }
+                    }
                     ScriptValue::Object(pairs) => {
                         if let Some(id) = host_usize_field(pairs, "__lumen_instance_id") {
                             self.set_instance_field(id, LISTENERS, held)?;

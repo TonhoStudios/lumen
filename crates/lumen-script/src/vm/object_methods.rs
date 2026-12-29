@@ -561,6 +561,15 @@ impl ScriptContext {
                 };
             }
             if host_object_tag(&pairs) == Some("performance") {
+                if matches!(
+                    method,
+                    "addEventListener" | "removeEventListener" | "dispatchEvent"
+                ) {
+                    let target = ScriptValue::Object(pairs);
+                    let result =
+                        self.object_event_method(doc, &target, method, &args, fuel, call_depth)?;
+                    return Ok((result, None));
+                }
                 return match method {
                     "now" => {
                         let origin = pairs

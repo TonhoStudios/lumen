@@ -25,6 +25,7 @@ impl NavigatorSession {
     /// Notes that the user clicked or typed: the page may load others again.
     pub(super) fn note_user_input(&mut self) {
         self.script_navigations = 0;
+        self.failed_script_navigations.clear();
         self.page_had_input = true;
     }
 
@@ -175,7 +176,27 @@ impl NavigatorSession {
             self.render_current_internal(include_png, true)?;
             return Ok(true);
         }
+        let target = match &navigation {
+            PageNavigation::Link { href, url, .. } | PageNavigation::Location { href, url, .. } => {
+                Some(url.as_ref().unwrap_or(href).clone())
+            }
+            PageNavigation::Form(form) if form.body.is_none() => Some(form.url.clone()),
+            PageNavigation::Form(_) | PageNavigation::Fragment(_) => None,
+        };
         if !by_user {
+            // The page that stayed would only fail again at the same address.
+            if target
+                .as_ref()
+                .is_some_and(|target| self.failed_script_navigations.contains(target))
+            {
+                self.warn(record(
+                    ErrorTier::Low,
+                    Subsystem::Engine,
+                    "SCRIPT_NAVIGATION_REPEATED",
+                    "a script asked again for a page that failed to load; it was not loaded",
+                ));
+                return Ok(focused);
+            }
             if self.script_navigations >= MAX_SCRIPT_NAVIGATIONS {
                 self.warn(record(
                     ErrorTier::Medium,
@@ -222,6 +243,9 @@ impl NavigatorSession {
             }
             Err(err) if by_user => Err(err),
             Err(err) => {
+                if let Some(target) = target {
+                    self.failed_script_navigations.push(target);
+                }
                 self.warn(err);
                 Ok(focused)
             }

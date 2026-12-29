@@ -30,6 +30,16 @@
       hidden(global, { [name]: type });
     });
   };
+  // Read-only Web IDL attributes, kept in `__lib_<name>` of each object.
+  var attributes = function (type, names) {
+    names.split(" ").forEach(function (name) {
+      var slot = "__lib_" + name;
+      Object.defineProperty(type.prototype, name, {
+        configurable: true, enumerable: true,
+        get() { return this[slot]; }
+      });
+    });
+  };
   var later = function (callback) { setTimeout(callback, 0); };
   // An `on<type>` property that runs after the listeners, as a listener of its own.
   var handlers = function (type, names) {
@@ -471,7 +481,7 @@
       this.url = this.__lib_url = /^\s*data:/i.test(address) ? address.trim() : new URL(address, document.baseURI).href;
       this.method = String(init.method || from.method || "GET").toUpperCase();
       this.headers = new Headers(init.headers || from.headers);
-      this.signal = init.signal || from.signal || new AbortController().signal;
+      this.__lib_signal = init.signal || from.__lib_signal || new AbortController().signal;
       var self = this;
       Object.entries({ mode: "cors", credentials: "same-origin", cache: "default", redirect: "follow", integrity: "", keepalive: false, priority: "auto", destination: "", duplex: "half" }).forEach(function (pair) {
         self[pair[0]] = init[pair[0]] !== undefined ? init[pair[0]] : from[pair[0]] !== undefined ? from[pair[0]] : pair[1];
@@ -529,13 +539,14 @@
     static redirect(url, status) { return new Response(null, { status: status || 302, headers: { location: url } }); }
     get [Symbol.toStringTag]() { return "Response"; }
   };
+  attributes(Request, "signal");
   hidden(Request.prototype, readable);
   hidden(Response.prototype, readable);
   var nativeFetch = global.fetch, NativeController = global.AbortController;
   var fetch = function fetch(input) {
     var init = arguments[1];
     return new NativePromise(function (resolve, reject) {
-      var request = new Request(input, init), signal = request.signal;
+      var request = new Request(input, init), signal = request.__lib_signal;
       if (signal.aborted) return reject(signal.reason);
       // What the request was built with: pages may redefine `request.url`.
       var url = request.__lib_url, running = new NativeController();
@@ -1038,6 +1049,7 @@
   });
 
   interfaces("Performance PerformanceEntry PerformanceMark PerformanceMeasure PerformanceNavigationTiming PerformanceResourceTiming PerformanceNavigation CryptoKey SubtleCrypto MessagePort CSSAnimation CSSTransition SpeechSynthesisVoice IntersectionObserverEntry ResizeObserverEntry MutationRecord MediaError MediaSource MediaStream MediaRecorder RTCPeerConnection ServiceWorker ServiceWorkerContainer ServiceWorkerRegistration ImageBitmap TimeRanges TextMetrics CustomElementRegistry NamedNodeMap WebGLRenderingContext WebGL2RenderingContext CanvasRenderingContext2D CanvasGradient CanvasPattern Geolocation Clipboard Permissions PermissionStatus Plugin PluginArray MimeType MimeTypeArray External BarProp VisualViewport ScreenOrientation TrustedHTML TrustedScript TrustedScriptURL NavigatorUAData Scheduler PushManager PaymentRequest Credential PublicKeyCredential ReadableStreamDefaultReader ReadableStreamDefaultController WritableStreamDefaultWriter NetworkInformation HighlightRegistry");
+  attributes(global.IntersectionObserverEntry, "time rootBounds boundingClientRect intersectionRect isIntersecting intersectionRatio target");
   var TaskController = class TaskController extends AbortController {
     constructor(options) { super(); this.signal.priority = (options && options.priority) || "user-visible"; }
     setPriority(priority) { this.signal.priority = String(priority); }

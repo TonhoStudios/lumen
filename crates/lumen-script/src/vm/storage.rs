@@ -19,6 +19,20 @@ impl ScriptContext {
         self.local_storage = snapshot;
     }
 
+    /// Returns a cloned origin-partitioned snapshot of `sessionStorage` entries.
+    #[must_use]
+    pub fn session_storage_snapshot(&self) -> HashMap<String, Vec<(String, String)>> {
+        self.session_storage.clone()
+    }
+
+    /// Restores `sessionStorage` entries from a previously captured origin-partitioned snapshot.
+    pub fn set_session_storage_snapshot(
+        &mut self,
+        snapshot: HashMap<String, Vec<(String, String)>>,
+    ) {
+        self.session_storage = snapshot;
+    }
+
     pub(super) fn storage_map(&self, is_local: bool) -> &HashMap<String, Vec<(String, String)>> {
         if is_local {
             &self.local_storage

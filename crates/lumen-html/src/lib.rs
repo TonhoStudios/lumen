@@ -38,6 +38,16 @@ pub struct HtmlParseOutput {
 /// logs a `Medium` warning into [`HtmlParseOutput::warnings`] and returns a cleanly
 /// truncated DOM without panicking.
 pub fn parse_html(html: &str, limits: &ResourceLimits) -> Result<HtmlParseOutput, LumenError> {
+    parse_html_with_scripting(html, limits, false)
+}
+
+/// [`parse_html`] with the HTML scripting flag: when `scripting_enabled`, the content of a
+/// `<noscript>` element is one raw text node instead of markup.
+pub fn parse_html_with_scripting(
+    html: &str,
+    limits: &ResourceLimits,
+    scripting_enabled: bool,
+) -> Result<HtmlParseOutput, LumenError> {
     if let Err(violation) = check_limit(LimitKind::HtmlBytes, html.len(), limits.max_html_bytes) {
         return Err(lumen_error::record(
             ErrorTier::Medium,
@@ -47,13 +57,40 @@ pub fn parse_html(html: &str, limits: &ResourceLimits) -> Result<HtmlParseOutput
         ));
     }
 
-    Ok(tree_builder::build_tree(html, limits))
+    Ok(tree_builder::build_tree(html, limits, scripting_enabled))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use lumen_dom::NodeKind;
+
+    #[test]
+    fn noscript_is_raw_text_when_scripting_is_enabled() {
+        let html = "<html><head><noscript><style>p{}</style></noscript></head>\
+                    <body><noscript><p>a &amp; b</p></NOSCRIPT><i>after</i></body></html>";
+        let limits = ResourceLimits::default();
+        let out = parse_html_with_scripting(html, &limits, true).expect("parse");
+        let doc = &out.document;
+        let found = doc.elements_by_tag_name("noscript");
+        assert_eq!(found.len(), 2);
+        for (node, text) in found
+            .into_iter()
+            .zip(["<style>p{}</style>", "<p>a &amp; b</p>"])
+        {
+            let children = doc.children(node);
+            assert_eq!(children.len(), 1);
+            assert!(matches!(
+                doc.node(children[0]).map(|n| &n.kind),
+                Some(NodeKind::Text(held)) if held == text
+            ));
+        }
+        assert!(out.stylesheets.is_empty());
+        assert_eq!(doc.elements_by_tag_name("i").len(), 1);
+
+        let plain = parse_html(html, &limits).expect("parse");
+        assert_eq!(plain.document.elements_by_tag_name("p").len(), 1);
+    }
 
     #[test]
     fn parses_full_document_with_styles_inline_style_and_entities() {

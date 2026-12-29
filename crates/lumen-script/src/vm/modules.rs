@@ -11,6 +11,11 @@ pub(super) struct RunningModule {
     pub(super) url: String,
 }
 
+/// JSON modules are kept apart from scripts of the same URL.
+fn json_module_key(url: &str) -> String {
+    format!("json {url}")
+}
+
 /// Whether `stmt` names another module, which runs first.
 const fn requests_module(stmt: &Stmt) -> bool {
     matches!(
@@ -34,6 +39,7 @@ fn split_export(stmt: Stmt) -> Vec<Stmt> {
             let export = Stmt::ExportNamed {
                 specifiers: names,
                 source: None,
+                module_type: None,
             };
             if matches!(*stmt, Stmt::FnDecl(_)) {
                 vec![export]
@@ -53,6 +59,7 @@ fn split_export(stmt: Stmt) -> Vec<Stmt> {
                     exported: "default".to_string(),
                 }],
                 source: None,
+                module_type: None,
             },
         ],
         other => vec![other],
@@ -271,6 +278,7 @@ impl ScriptContext {
             | Stmt::ExportNamed {
                 specifiers: names,
                 source: None,
+                ..
             }) = stmt
             else {
                 continue;
@@ -415,13 +423,86 @@ impl ScriptContext {
         ))
     }
 
+    /// The specifier and the module type of `import(specifier, options)`.
+    pub(super) fn import_request(
+        &mut self,
+        doc: &mut Document,
+        specifier: ScriptValue,
+        options: ScriptValue,
+        fuel: &mut BudgetCounter,
+        depth: usize,
+        mut event: Option<&mut EventRuntimeState>,
+    ) -> Result<(String, Option<String>), EvalAbort> {
+        let specifier = self.to_text(doc, specifier, fuel, depth, event.as_deref_mut())?;
+        if matches!(options, ScriptValue::Undefined) {
+            return Ok((specifier, None));
+        }
+        if !options.is_object() {
+            return Err(self.method_type_error("import() options must be an object".into()));
+        }
+        let mut attributes = ScriptValue::Undefined;
+        for name in ["with", "assert"] {
+            attributes = self.read_script_property(
+                doc,
+                &options,
+                &ReceiverKey::Named(name),
+                fuel,
+                depth,
+                event.as_deref_mut(),
+            )?;
+            if !matches!(attributes, ScriptValue::Undefined) {
+                break;
+            }
+        }
+        if matches!(attributes, ScriptValue::Undefined) {
+            return Ok((specifier, None));
+        }
+        if !attributes.is_object() {
+            return Err(self.method_type_error("import() attributes must be an object".into()));
+        }
+        let module_type = self.read_script_property(
+            doc,
+            &attributes,
+            &ReceiverKey::Named("type"),
+            fuel,
+            depth,
+            event,
+        )?;
+        match module_type {
+            ScriptValue::Undefined => Ok((specifier, None)),
+            ScriptValue::String(text) => Ok((specifier, Some(text.to_string()))),
+            _ => Err(self.method_type_error("import() attribute 'type' must be a string".into())),
+        }
+    }
+
     pub(super) fn load_module_by_specifier(
         &mut self,
         doc: &mut Document,
         specifier: &str,
+        module_type: Option<&str>,
     ) -> Result<ScriptValue, LumenError> {
+        let json = match module_type {
+            None => false,
+            Some("json") => true,
+            Some(other) => {
+                return Err(record(
+                    ErrorTier::Medium,
+                    Subsystem::Script,
+                    "MODULE_TYPE_UNSUPPORTED",
+                    format!(
+                        "module type '{}' is not supported",
+                        truncate_chars(other, 64)
+                    ),
+                ));
+            }
+        };
         let resolved_url = self.resolve_module_url(specifier)?;
-        if let Some(cached) = self.modules.get(&resolved_url).cloned() {
+        let key = if json {
+            json_module_key(&resolved_url)
+        } else {
+            resolved_url.clone()
+        };
+        if let Some(cached) = self.modules.get(&key).cloned() {
             return Ok(cached);
         }
         if resolved_url
@@ -432,7 +513,7 @@ impl ScriptContext {
                 decode_fetch_data_url(&resolved_url, self.limits.max_script_bytes).map_err(
                     |(code, msg)| record(ErrorTier::Medium, Subsystem::Script, code, msg),
                 )?;
-            return self.eval_module_inner(doc, &body, &resolved_url);
+            return self.eval_typed_module(doc, &body, &resolved_url, json);
         }
         if let Some((status, body)) = self.fetch_resources.get(&resolved_url).cloned() {
             if status >= 400 {
@@ -443,7 +524,7 @@ impl ScriptContext {
                     format!("module '{resolved_url}' returned HTTP {status}"),
                 ));
             }
-            return self.eval_module_inner(doc, &body, &resolved_url);
+            return self.eval_typed_module(doc, &body, &resolved_url, json);
         }
         let Some(resolver) = self.fetch_resolver.0.clone() else {
             return Err(record(
@@ -471,7 +552,41 @@ impl ScriptContext {
                 format!("module '{resolved_url}' returned HTTP {}", resp.status),
             ));
         }
-        self.eval_module_inner(doc, &resp.body, &resolved_url)
+        self.eval_typed_module(doc, &resp.body, &resolved_url, json)
+    }
+
+    fn eval_typed_module(
+        &mut self,
+        doc: &mut Document,
+        source: &str,
+        module_url: &str,
+        json: bool,
+    ) -> Result<ScriptValue, LumenError> {
+        if !json {
+            return self.eval_module_inner(doc, source, module_url);
+        }
+        let next_bytes = self.total_script_bytes.saturating_add(source.len());
+        if let Err(violation) = check_limit(
+            LimitKind::ScriptBytes,
+            next_bytes,
+            self.limits.max_script_bytes,
+        ) {
+            return Err(record(
+                ErrorTier::Medium,
+                Subsystem::Script,
+                violation.kind.as_str(),
+                violation.to_string(),
+            ));
+        }
+        self.total_script_bytes = next_bytes;
+        let value = crate::dom_api::parse_json_value(self, source).map_err(|err| {
+            let name = module_url.split(['?', '#']).next().unwrap_or(module_url);
+            err.with_context(format!("JSON module {name}"))
+        })?;
+        let namespace = self.alloc_plain_object(vec![("default".to_string(), value)])?;
+        self.modules
+            .insert(json_module_key(module_url), namespace.clone());
+        Ok(namespace)
     }
 
     pub(super) fn set_active_module_export(

@@ -28,7 +28,7 @@ use lumen_css::{
 };
 use lumen_display::PaintBackend;
 use lumen_error::{record, set_sandbox_log_sink_enabled, ErrorTier, LumenError, Subsystem};
-use lumen_html::parse_html;
+use lumen_html::parse_html_with_scripting;
 use lumen_ipc::{
     read_lipc_frame, write_lipc_frame, ContentToHost, HostToContent, IpcChannel, IpcMessage,
     OsIpcChannel,
@@ -551,7 +551,7 @@ fn render_worker_display_list(
         ));
     }
 
-    let mut html_out = parse_html(html, limits)?;
+    let mut html_out = parse_html_with_scripting(html, limits, true)?;
     let mut warnings = html_out.warnings;
 
     let empty_ext = std::collections::HashMap::new();
@@ -566,8 +566,9 @@ fn render_worker_display_list(
         .as_bytes()
         .windows(7)
         .any(|w| w.eq_ignore_ascii_case(b"<script"));
+    let font_cache = lumen_font::FontDecodeCache::new(limits);
     let script_layout = may_have_scripts.then(|| {
-        ScriptLayout::new(ScriptLayoutInputs {
+        let mut layout = ScriptLayout::new(ScriptLayoutInputs {
             fonts: PageFonts::Files(empty_ext_fonts.clone()),
             images: empty_images.clone(),
             css_state: css_state.clone(),
@@ -575,7 +576,9 @@ fn render_worker_display_list(
             viewport: (vp_width, vp_height),
             scroll,
             limits: *limits,
-        })
+        });
+        layout.set_font_cache(font_cache.clone());
+        layout
     });
 
     let (_script_ctx, script_warnings) = crate::execute_document_scripts_with_context_and_net(
@@ -607,8 +610,13 @@ fn render_worker_display_list(
         &mut warnings,
     );
     let styles = compute_styles_with_state(&html_out.document, &stylesheets, &css_state, limits)?;
-    let font_registry =
-        crate::build_font_registry(&stylesheets, &empty_ext_fonts, limits, &mut warnings);
+    let font_registry = crate::build_page_font_registry(
+        &stylesheets,
+        &empty_ext_fonts,
+        limits,
+        &mut warnings,
+        &font_cache,
+    );
     let (mut styles, settled_state) = crate::container_queries::settle_document_styles(
         &html_out.document,
         &stylesheets,
@@ -655,6 +663,7 @@ fn render_worker_display_list(
         &layout_state,
         limits,
     )?;
+    crate::web_fonts::take_font_failures(&font_registry, &mut warnings);
     let revision = html_out.document.revision();
     crate::populate_document_layout_rects(&mut html_out.document, &layout_tree, revision);
 

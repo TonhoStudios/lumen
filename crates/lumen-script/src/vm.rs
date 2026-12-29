@@ -1157,6 +1157,7 @@ mod builtin_methods;
 mod bytecode_closures;
 mod bytecode_destructure;
 mod bytecode_iter;
+mod bytecode_methods;
 mod bytecode_run;
 mod calls;
 mod classes;
@@ -1244,9 +1245,11 @@ pub(crate) fn describe_source(expr: &Expr) -> String {
     describe_expr(expr, 4)
 }
 
+pub(crate) use self::errors::describe_constructor;
+
 use self::encoding::{
-    decode_base64_bounded, decode_fetch_data_url, encode_base64, percent_decode_uri,
-    percent_encode_uri,
+    decode_base64_bounded, decode_data_url_bytes, decode_fetch_data_url, encode_base64,
+    percent_decode_uri, percent_encode_uri,
 };
 use self::errors::{
     abort_to_lumen_error, catchable_error_name, describe_expr, enrich_error_line_col,

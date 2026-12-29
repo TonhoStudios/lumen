@@ -106,9 +106,14 @@ impl ScriptContext {
                     None => Vec::new(),
                 };
                 if let Some(ScriptValue::Function(new_target)) = args.get(2) {
-                    if matches!(self.functions.get(fn_id), Some(CallableFn::Class(_)))
-                        && self.custom_element_names.contains_key(new_target)
-                    {
+                    // A user function that descends from an element interface is an adapter of
+                    // `HTMLElement`, as when the ES5 adapter is installed more than once.
+                    let base = match self.functions.get(fn_id) {
+                        Some(CallableFn::Class(_)) => true,
+                        Some(CallableFn::User { .. }) => self.descends_from_element(fn_id),
+                        _ => false,
+                    };
+                    if base && self.custom_element_names.contains_key(new_target) {
                         if let Some(element) = self.element_for_new_target(
                             doc,
                             self.host_fns.html_element,

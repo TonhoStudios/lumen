@@ -17,6 +17,8 @@ mod binding_map;
 mod bytecode;
 #[cfg(test)]
 mod bytecode_bench;
+#[cfg(test)]
+mod compat_tests;
 mod computed_style;
 #[cfg(test)]
 mod conformance_tests;
@@ -2227,16 +2229,18 @@ mod tests {
             .expect("innerHTML and CustomEvent/dispatchEvent must succeed");
 
         assert!(ctx.dom_mutated());
+        let injected = doc.elements_by_tag_name("script");
+        assert_eq!(injected.len(), 1, "injected <script> via innerHTML stays");
         assert!(
-            doc.collect_script_texts().is_empty(),
-            "injected <script> via innerHTML must be stripped"
+            ctx.is_script_started(injected[0]),
+            "injected <script> via innerHTML is marked as already started"
         );
         assert_eq!(
             res,
             ScriptValue::Array(JsArray::from(vec![
                 ScriptValue::Bool(false),
                 ScriptValue::String(
-                    ("<div id=\"card\" data-x=\"1\"><b>Hi</b><br></div><p>End &amp; Done</p>"
+                    ("<div id=\"card\" data-x=\"1\"><b>Hi</b><script>scriptExecuted = true;</script><br></div><p>End &amp; Done</p>"
                         .to_string())
                     .into()
                 ),

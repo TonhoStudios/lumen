@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use lumen_error::{ErrorTier, LumenError, Subsystem};
 use lumen_limits::ResourceLimits;
 
+use crate::deferred::{DeferredFamily, FontDecodeCache, FontSource, LazyFamily, LazyTail};
 use crate::ttf::font_error;
 use crate::variations::WGHT;
 use crate::{Font, FontLink};
@@ -61,14 +62,14 @@ impl Default for FaceDescriptors {
 }
 
 #[derive(Debug, Clone)]
-struct Face {
-    font: Font,
-    weights: RangeInclusive<u16>,
-    italic: bool,
-    ranges: Arc<[RangeInclusive<u32>]>,
+pub(crate) struct Face<F = Font> {
+    pub(crate) font: F,
+    pub(crate) weights: RangeInclusive<u16>,
+    pub(crate) italic: bool,
+    pub(crate) ranges: Arc<[RangeInclusive<u32>]>,
 }
 
-impl Face {
+impl<F> Face<F> {
     /// How far the face is from `wanted`, smaller being better, in the order of CSS Fonts 4
     /// §5.2: the weight itself, then the direction the standard searches first.
     fn weight_distance(&self, wanted: u16) -> (u8, u16) {
@@ -93,8 +94,10 @@ impl Face {
         };
         (rank, distance)
     }
+}
 
-    fn link(&self, request: &FontRequest<'_>) -> FontLink {
+impl Face {
+    pub(crate) fn link(&self, request: &FontRequest<'_>) -> FontLink {
         let primary = self.font.primary();
         // A variable font is drawn at the weight asked for, within what the rule and the
         // `wght` axis cover (CSS Fonts 4 §7.2).
@@ -129,6 +132,9 @@ struct ResolvedKey {
 pub struct FontRegistry {
     fallback: Font,
     families: HashMap<String, Vec<Face>>,
+    /// Families whose files are decoded when a request needs them.
+    deferred: HashMap<String, Arc<DeferredFamily>>,
+    cache: Option<FontDecodeCache>,
     resolved: Mutex<HashMap<ResolvedKey, Font>>,
 }
 
@@ -137,6 +143,8 @@ impl Clone for FontRegistry {
         Self {
             fallback: self.fallback.clone(),
             families: self.families.clone(),
+            deferred: self.deferred.clone(),
+            cache: self.cache.clone(),
             resolved: Mutex::default(),
         }
     }
@@ -149,6 +157,8 @@ impl FontRegistry {
         Self {
             fallback,
             families: HashMap::new(),
+            deferred: HashMap::new(),
+            cache: None,
             resolved: Mutex::default(),
         }
     }
@@ -177,6 +187,59 @@ impl FontRegistry {
         descriptors: &FaceDescriptors,
         limits: &ResourceLimits,
     ) -> Result<(), LumenError> {
+        self.check_room(family, limits)?;
+        let font = Font::from_ttf_bytes(bytes, limits)?;
+        self.add_face(family, font, descriptors);
+        Ok(())
+    }
+
+    /// Registers a face of `family` whose file is decoded now, unless `source` already was.
+    pub fn register_source(
+        &mut self,
+        family: &str,
+        source: &FontSource,
+        descriptors: &FaceDescriptors,
+        limits: &ResourceLimits,
+    ) -> Result<(), LumenError> {
+        self.check_room(family, limits)?;
+        let font = source.decode().clone()?;
+        self.add_face(family, font, descriptors);
+        Ok(())
+    }
+
+    /// Registers a face of `family` whose file is decoded only when a request picks it.
+    pub fn defer_face(
+        &mut self,
+        family: &str,
+        source: Arc<FontSource>,
+        descriptors: &FaceDescriptors,
+        limits: &ResourceLimits,
+    ) -> Result<(), LumenError> {
+        self.check_room(family, limits)?;
+        let faces = self
+            .deferred
+            .entry(normalize_font_family_key(family))
+            .or_default();
+        Arc::make_mut(faces).push(source, descriptors);
+        self.resolved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        Ok(())
+    }
+
+    /// Keeps the cache the files of this registry come from, for the next registry of the page.
+    pub fn set_decode_cache(&mut self, cache: FontDecodeCache) {
+        self.cache = Some(cache);
+    }
+
+    /// The cache given to [`Self::set_decode_cache`].
+    #[must_use]
+    pub const fn decode_cache(&self) -> Option<&FontDecodeCache> {
+        self.cache.as_ref()
+    }
+
+    fn check_room(&self, family: &str, limits: &ResourceLimits) -> Result<(), LumenError> {
         if normalize_font_family_key(family).is_empty() {
             return Err(font_error(
                 "INVALID_FONT_FAMILY",
@@ -195,8 +258,6 @@ impl FontRegistry {
                 violation.to_string(),
             ));
         }
-        let font = Font::from_ttf_bytes(bytes, limits)?;
-        self.add_face(family, font, descriptors);
         Ok(())
     }
 
@@ -240,9 +301,22 @@ impl FontRegistry {
             return font.clone();
         }
         let mut chain: Vec<FontLink> = Vec::new();
+        let mut later: Vec<LazyFamily> = Vec::new();
         for part in key.family.split(',') {
-            if let Some(faces) = self.families.get(&normalize_font_family_key(part)) {
+            let name = normalize_font_family_key(part);
+            if let Some(faces) = self.families.get(&name) {
+                // Families kept for later must come before this one.
+                for family in later.drain(..) {
+                    chain.extend(family.into_links());
+                }
                 chain.extend(best_faces(faces, request).map(|face| face.link(request)));
+            }
+            if let Some(family) = self.deferred.get(&name) {
+                if chain.is_empty() {
+                    chain.extend(family.links(request));
+                } else {
+                    later.push(LazyFamily::new(Arc::clone(family), request));
+                }
             }
         }
         let synthetic = request.weight >= BOLD || request.italic;
@@ -250,14 +324,25 @@ impl FontRegistry {
             self.fallback.clone()
         } else {
             let built_in = self.fallback.primary();
-            chain.push(FontLink {
+            let last = FontLink {
                 inner: Arc::clone(&built_in.inner),
                 ranges: Arc::from([]),
                 bold: request.weight >= BOLD,
                 oblique: request.italic,
                 instance: None,
-            });
-            Font::from_chain(chain)
+            };
+            if later.is_empty() {
+                chain.push(last);
+                Font::from_chain(chain)
+            } else {
+                Font::from_chain_with_tail(
+                    chain,
+                    LazyTail {
+                        families: later,
+                        last,
+                    },
+                )
+            }
         };
         if resolved.len() >= MAX_RESOLVED {
             resolved.clear();
@@ -275,22 +360,28 @@ impl FontRegistry {
     /// Returns the number of registered web font faces.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.families.values().map(Vec::len).sum()
+        let ready: usize = self.families.values().map(Vec::len).sum();
+        ready
+            + self
+                .deferred
+                .values()
+                .map(|family| family.len())
+                .sum::<usize>()
     }
 
     /// Returns `true` when no custom web fonts are registered.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.families.is_empty()
+        self.families.is_empty() && self.deferred.is_empty()
     }
 }
 
 /// The faces of one family that match `request` best: those of the wanted slope when there are
 /// any, then those of the nearest weight. Later rules come first.
-fn best_faces<'a>(
-    faces: &'a [Face],
+pub(crate) fn best_faces<'a, F>(
+    faces: &'a [Face<F>],
     request: &FontRequest<'_>,
-) -> impl Iterator<Item = &'a Face> + use<'a> {
+) -> impl Iterator<Item = &'a Face<F>> + use<'a, F> {
     let italic = if faces.iter().any(|face| face.italic == request.italic) {
         request.italic
     } else {

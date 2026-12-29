@@ -57,6 +57,11 @@ impl ScriptContext {
         self.started_scripts.extend(nodes);
     }
 
+    /// Whether the script element `node` has started, or never will.
+    pub(crate) fn is_script_started(&self, node: NodeId) -> bool {
+        self.started_scripts.contains(&node)
+    }
+
     /// Errors of inserted scripts not yet handed to the host.
     pub(super) fn take_inserted_script_errors(&mut self) -> Vec<LumenError> {
         std::mem::take(&mut self.inserted_script_errors)

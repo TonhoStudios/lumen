@@ -72,6 +72,21 @@ pub(super) fn decode_fetch_data_url(
     url: &str,
     max_body_bytes: usize,
 ) -> Result<(u16, String), (&'static str, String)> {
+    let decoded = decode_data_url_bytes(url, max_body_bytes)?;
+    let text = String::from_utf8(decoded).map_err(|_| {
+        (
+            "FETCH_INVALID_DATA_URL",
+            "data: URL payload is not valid UTF-8".to_owned(),
+        )
+    })?;
+    Ok((200, text))
+}
+
+/// The bytes a `data:` URL holds.
+pub(super) fn decode_data_url_bytes(
+    url: &str,
+    max_body_bytes: usize,
+) -> Result<Vec<u8>, (&'static str, String)> {
     let rest = url.get(5..).ok_or((
         "FETCH_INVALID_DATA_URL",
         "malformed data: URL prefix".to_owned(),
@@ -83,18 +98,11 @@ pub(super) fn decode_fetch_data_url(
     let is_base64 = meta
         .split(';')
         .any(|part| part.trim().eq_ignore_ascii_case("base64"));
-    let decoded = if is_base64 {
-        decode_base64_bounded(payload, max_body_bytes)?
+    if is_base64 {
+        decode_base64_bounded(payload, max_body_bytes)
     } else {
-        decode_percent_bounded(payload, max_body_bytes)?
-    };
-    let text = String::from_utf8(decoded).map_err(|_| {
-        (
-            "FETCH_INVALID_DATA_URL",
-            "data: URL payload is not valid UTF-8".to_owned(),
-        )
-    })?;
-    Ok((200, text))
+        decode_percent_bounded(payload, max_body_bytes)
+    }
 }
 
 fn decode_percent_bounded(

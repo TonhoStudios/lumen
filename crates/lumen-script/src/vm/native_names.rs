@@ -543,10 +543,7 @@ impl ScriptContext {
     fn native_function_names(&self, id: usize) -> Vec<String> {
         let mut names = owned(&["length", "name"]);
         let has_prototype = match self.functions.get(id) {
-            Some(CallableFn::User { node, .. }) => {
-                !node.is_arrow && (!node.is_async || node.is_generator)
-            }
-            Some(CallableFn::Class(_)) => true,
+            Some(CallableFn::User { .. } | CallableFn::Class(_)) => self.has_prototype_property(id),
             Some(CallableFn::Host(_)) => {
                 self.fn_prototype_objects.contains_key(&id)
                     || self.fn_prototypes.contains_key(&id)

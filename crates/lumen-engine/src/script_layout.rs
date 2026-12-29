@@ -20,7 +20,7 @@ use lumen_css::{
 };
 use lumen_dom::{Document, NodeId};
 use lumen_error::LumenError;
-use lumen_font::FontRegistry;
+use lumen_font::{FontDecodeCache, FontRegistry};
 use lumen_layout::{LayoutImage, LayoutInteractionState, PageInputs, ViewportScroll};
 use lumen_limits::ResourceLimits;
 
@@ -113,11 +113,13 @@ pub(crate) struct ScriptLayout {
     /// Document revision of the last completed script layout.
     last_revision: Option<u64>,
     allowance: Allowance,
+    font_cache: FontDecodeCache,
 }
 
 impl ScriptLayout {
     pub fn new(inputs: ScriptLayoutInputs) -> Self {
         Self {
+            font_cache: FontDecodeCache::new(&inputs.limits),
             inputs,
             sheets: Vec::new(),
             sheets_of: None,
@@ -128,6 +130,11 @@ impl ScriptLayout {
             last_revision: None,
             allowance: Allowance::new(Instant::now()),
         }
+    }
+
+    /// Shares the decoded fonts of the page with `cache`.
+    pub fn set_font_cache(&mut self, cache: FontDecodeCache) {
+        self.font_cache = cache;
     }
 
     /// Replaces what the page is laid out with, keeping what was computed for it.
@@ -189,7 +196,13 @@ impl ScriptLayout {
         self.sheets = parsed.sheets;
         self.sheets_of = Some((parsed.keys, viewport));
         if let PageFonts::Files(files) = &self.inputs.fonts {
-            let registry = crate::build_font_registry(&self.sheets, files, limits, &mut ignored);
+            let registry = crate::build_page_font_registry(
+                &self.sheets,
+                files,
+                limits,
+                &mut ignored,
+                &self.font_cache,
+            );
             self.inputs.fonts = PageFonts::Registry(registry);
         }
     }

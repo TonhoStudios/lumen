@@ -87,6 +87,8 @@ pub(crate) struct FnNode {
     pub(crate) is_generator: bool,
     /// Arrow functions use the `this` and `arguments` around them.
     pub(crate) is_arrow: bool,
+    /// A method, getter or setter of an object literal or a class: it is not a constructor.
+    pub(crate) is_method: bool,
     pub(crate) is_strict: bool,
     pub(crate) uses_arguments: bool,
     /// Byte offset of the body in its script, for error messages.
@@ -350,6 +352,8 @@ pub(crate) enum Stmt {
     ImportDecl {
         specifiers: Vec<ImportSpecifier>,
         source: String,
+        /// The `type` of the import attributes (`with { type: "json" }`).
+        module_type: Option<Box<str>>,
     },
     ExportDecl {
         stmt: Box<Stmt>,
@@ -359,10 +363,12 @@ pub(crate) enum Stmt {
     ExportNamed {
         specifiers: Vec<ExportSpecifier>,
         source: Option<String>,
+        module_type: Option<Box<str>>,
     },
     ExportAll {
         source: String,
         alias: Option<String>,
+        module_type: Option<Box<str>>,
     },
 }
 
@@ -666,7 +672,8 @@ pub(crate) enum Expr {
     /// `new.target`: the constructor `new` was applied to, or `undefined` in a plain call.
     NewTarget,
     ImportMeta,
-    ImportCall(Box<Expr>),
+    /// `import(specifier, options)`.
+    ImportCall(Box<Expr>, Option<Box<Expr>>),
     SuperMember {
         property: String,
     },

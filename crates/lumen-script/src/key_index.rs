@@ -237,6 +237,11 @@ impl<T: Keyed> KeyedList<T> {
         self.entries.get_mut(at)
     }
 
+    /// The entry at a position already looked up: its key must stay the same.
+    pub(crate) fn entry_mut_at(&mut self, at: usize) -> Option<&mut T> {
+        self.entries.get_mut(at)
+    }
+
     /// Adds an entry whose key the list does not hold yet.
     pub(crate) fn push_entry(&mut self, entry: T) {
         if let Some(index) = self.index.get_mut() {

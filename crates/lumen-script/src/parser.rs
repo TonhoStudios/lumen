@@ -710,6 +710,7 @@ impl<'a> Parser<'a> {
                 name: String::new(),
                 function: FnNode {
                     body: stmts.into(),
+                    is_method: true,
                     is_strict: true,
                     offset: u32::try_from(body_offset).unwrap_or(u32::MAX),
                     ..FnNode::default()
@@ -888,10 +889,12 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// Parses `(params) { body }` of a function other than an arrow function.
+    /// Parses `(params) { body }` of a method of an object literal or a class.
     fn parse_function(&mut self, name: String, kind: FnKind) -> Result<FnNode, LumenError> {
         let start_offset = self.here();
-        self.parse_function_from(name, kind, start_offset)
+        let mut node = self.parse_function_from(name, kind, start_offset)?;
+        node.is_method = true;
+        Ok(node)
     }
 
     fn parse_function_from(
@@ -1610,14 +1613,18 @@ impl<'a> Parser<'a> {
             self.advance(); // 'import'
             self.expect(&TokenKind::LParen, "expected '(' after 'import'")?;
             let spec = self.parse_assignment()?;
+            let mut options = None;
             if matches!(self.peek(), TokenKind::Comma) {
                 self.advance();
                 if !matches!(self.peek(), TokenKind::RParen) {
-                    let _options = self.parse_assignment()?;
+                    options = Some(Box::new(self.parse_assignment()?));
+                    if matches!(self.peek(), TokenKind::Comma) {
+                        self.advance();
+                    }
                 }
             }
             self.expect(&TokenKind::RParen, "expected ')' after import specifier")?;
-            Expr::ImportCall(Box::new(spec))
+            Expr::ImportCall(Box::new(spec), options)
         } else if matches!(self.peek(), TokenKind::New) {
             self.parse_new()?
         } else {
@@ -1767,13 +1774,63 @@ impl<'a> Parser<'a> {
             )
     }
 
+    /// The `with { type: "json" }` (or older `assert { ... }`) after a module specifier: the
+    /// `type` it gives.
+    fn parse_import_attributes(&mut self) -> Result<Option<Box<str>>, LumenError> {
+        let opens = match self.peek() {
+            TokenKind::Ident(kw) if kw == "with" => true,
+            TokenKind::Ident(kw) if kw == "assert" => !self.at_new_line(),
+            _ => false,
+        };
+        if !opens || !matches!(self.peek_at(1), Some(TokenKind::LBrace)) {
+            return Ok(None);
+        }
+        self.advance(); // 'with' or 'assert'
+        self.advance(); // '{'
+        let mut seen: Vec<String> = Vec::new();
+        let mut module_type = None;
+        while !self.at_eof() && !matches!(self.peek(), TokenKind::RBrace) {
+            let key = match self.advance() {
+                TokenKind::Number(_) | TokenKind::BigInt(_) | TokenKind::PrivateName(_) => None,
+                token => token_to_prop_name(token),
+            }
+            .ok_or_else(|| self.syntax_err("expected import attribute name"))?;
+            if seen.contains(&key) {
+                return Err(self.syntax_err("duplicate import attribute"));
+            }
+            self.expect(
+                &TokenKind::Colon,
+                "expected ':' after import attribute name",
+            )?;
+            let TokenKind::Str(value) = self.advance() else {
+                return Err(self.syntax_err("expected string value for import attribute"));
+            };
+            if key == "type" {
+                module_type = Some(value.into_boxed_str());
+            }
+            seen.push(key);
+            if matches!(self.peek(), TokenKind::Comma) {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        self.expect(&TokenKind::RBrace, "expected '}' after import attributes")?;
+        Ok(module_type)
+    }
+
     fn parse_import_decl(&mut self) -> Result<Stmt, LumenError> {
         self.advance(); // 'import'
         let mut specifiers = Vec::new();
         if let TokenKind::Str(source) = self.peek().clone() {
             self.advance();
+            let module_type = self.parse_import_attributes()?;
             self.consume_semi_optional();
-            return Ok(Stmt::ImportDecl { specifiers, source });
+            return Ok(Stmt::ImportDecl {
+                specifiers,
+                source,
+                module_type,
+            });
         }
         // Optional default import binding.
         if let Some(local) = token_as_ident(self.peek()) {
@@ -1815,8 +1872,13 @@ impl<'a> Parser<'a> {
             TokenKind::Str(s) => s,
             _ => return Err(self.syntax_err("expected module specifier string after 'from'")),
         };
+        let module_type = self.parse_import_attributes()?;
         self.consume_semi_optional();
-        Ok(Stmt::ImportDecl { specifiers, source })
+        Ok(Stmt::ImportDecl {
+            specifiers,
+            source,
+            module_type,
+        })
     }
 
     fn parse_export_decl(&mut self) -> Result<Stmt, LumenError> {
@@ -1848,8 +1910,13 @@ impl<'a> Parser<'a> {
                     TokenKind::Str(s) => s,
                     _ => return Err(self.syntax_err("expected module specifier string")),
                 };
+                let module_type = self.parse_import_attributes()?;
                 self.consume_semi_optional();
-                Ok(Stmt::ExportAll { source, alias })
+                Ok(Stmt::ExportAll {
+                    source,
+                    alias,
+                    module_type,
+                })
             }
             TokenKind::LBrace => {
                 self.advance();
@@ -1882,8 +1949,17 @@ impl<'a> Parser<'a> {
                 } else {
                     None
                 };
+                let module_type = if source.is_some() {
+                    self.parse_import_attributes()?
+                } else {
+                    None
+                };
                 self.consume_semi_optional();
-                Ok(Stmt::ExportNamed { specifiers, source })
+                Ok(Stmt::ExportNamed {
+                    specifiers,
+                    source,
+                    module_type,
+                })
             }
             TokenKind::Var | TokenKind::Let | TokenKind::Const => {
                 let is_var = matches!(self.peek(), TokenKind::Var);

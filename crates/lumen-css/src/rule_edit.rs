@@ -232,6 +232,30 @@ pub fn with_declarations(rule: &str, text: &str) -> Option<String> {
     Some(join(rule.prelude, &new))
 }
 
+/// The declarations of an inline `style` block as `cssText` gives them: `name: value;`, one
+/// after the other. Those that are not well formed are left out; the others stay as they
+/// would in the `style` attribute.
+#[must_use]
+pub fn declaration_block(text: &str) -> String {
+    let text = strip_css_comments(text);
+    let mut block = String::new();
+    for found in split_declarations(&text) {
+        if !is_property_name(&found.name) || !is_value(&found.name, &found.value) {
+            continue;
+        }
+        if !block.is_empty() {
+            block.push(' ');
+        }
+        block.push_str(&declaration_text(
+            &found.name,
+            &found.value,
+            found.important,
+        ));
+        block.push(';');
+    }
+    block
+}
+
 /// `rule` with another selector list, which the caller has parsed. `None` when it would not
 /// end where the rule's body starts.
 #[must_use]

@@ -421,6 +421,7 @@ fn render_settled(
     options: RenderOptions,
     settle_ms: u64,
 ) -> Result<lumen_engine::RenderOutput, String> {
+    let started = Instant::now();
     let mut session = NavigatorSession::new(options);
     session.enable_interactive_fetch();
     let mut warnings = session
@@ -450,7 +451,38 @@ fn render_settled(
         .cloned()
         .ok_or_else(|| format!("failed to render '{input}': no output after settling"))?;
     rendered.warnings = warnings;
+    // The last frame's own time leaves out loading and every frame before it.
+    report_settled_time(&mut rendered.metrics, started.elapsed());
     Ok(rendered)
+}
+
+/// Whether every RGBA pixel of `pixels` has the same color.
+fn is_uniform_image(pixels: &[u8]) -> bool {
+    let (pixels, rest) = pixels.as_chunks::<4>();
+    let Some(first) = pixels.first() else {
+        return false;
+    };
+    rest.is_empty() && pixels.iter().all(|pixel| pixel == first)
+}
+
+/// The note for a page that may have come out blank.
+fn blank_page_note(nodes: usize, boxes: usize, pixels: &[u8]) -> Option<String> {
+    if nodes >= 100 && boxes <= 10 {
+        Some(format!(
+            "Note: page rendered with {nodes} DOM nodes but only {boxes} layout boxes (possible blank page)"
+        ))
+    } else if is_uniform_image(pixels) {
+        Some(format!(
+            "Note: page rendered with {nodes} DOM nodes and {boxes} layout boxes but every pixel has the same color (possible blank page)"
+        ))
+    } else {
+        None
+    }
+}
+
+/// Makes the metrics of a settled render hold the time of loading and of every frame.
+fn report_settled_time(metrics: &mut lumen_engine::RenderMetrics, total: Duration) {
+    metrics.elapsed_micros = total.as_micros();
 }
 
 fn run_render(
@@ -508,10 +540,8 @@ fn run_render(
         "Rendered {input} -> {output} \
          ({width}x{height}, {ms:.3} ms, {nodes} nodes, {boxes} boxes, {png_bytes} bytes)"
     );
-    if nodes >= 100 && boxes <= 10 {
-        println!(
-            "Note: page rendered with {nodes} DOM nodes but only {boxes} layout boxes (possible blank page)"
-        );
+    if let Some(note) = blank_page_note(nodes, boxes, &rendered.framebuffer.pixels) {
+        println!("{note}");
     }
     if !rendered.warnings.is_empty() {
         let mut grouped: Vec<(String, usize)> = Vec::new();
@@ -1176,6 +1206,28 @@ mod tests {
         let out = render_html_to_png(&html, &RenderOptions::default()).expect("bench fixture");
         assert!(out.warnings.is_empty());
         assert!(!out.png_data.is_empty());
+    }
+
+    #[test]
+    fn a_uniform_image_is_noted_as_a_possible_blank_page() {
+        let mut pixels = [250u8, 251, 252, 255].repeat(16);
+        let note = blank_page_note(2000, 1092, &pixels).expect("uniform image");
+        assert!(note.contains("possible blank page"), "{note}");
+        pixels[20] = 0;
+        assert_eq!(blank_page_note(2000, 1092, &pixels), None);
+        assert_eq!(blank_page_note(2000, 1092, &[]), None);
+        let few = blank_page_note(200, 3, &pixels).expect("few boxes");
+        assert!(few.contains("only 3 layout boxes"), "{few}");
+    }
+
+    #[test]
+    fn settled_renders_report_the_whole_elapsed_time() {
+        let mut metrics = lumen_engine::RenderMetrics {
+            elapsed_micros: 1_800,
+            ..Default::default()
+        };
+        report_settled_time(&mut metrics, Duration::from_millis(2_500));
+        assert_eq!(metrics.elapsed_micros, 2_500_000);
     }
 
     #[test]

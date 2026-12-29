@@ -128,6 +128,90 @@ pub(super) fn describe_expr(expr: &Expr, depth: usize) -> String {
     }
 }
 
+/// The callee of a `new` expression as its error message shows it, quoted.
+pub(crate) fn describe_constructor(expr: &Expr) -> String {
+    format!("'{}'", truncate_chars(&describe_callee(expr, 5), 160))
+}
+
+fn describe_callee(expr: &Expr, depth: usize) -> String {
+    if depth == 0 {
+        return "...".to_string();
+    }
+    let inner = |expr: &Expr| describe_callee(expr, depth - 1);
+    match expr {
+        Expr::Ident(name) => truncate_chars(name, 64),
+        Expr::This => "this".to_string(),
+        Expr::NewTarget => "new.target".to_string(),
+        Expr::ImportMeta => "import.meta".to_string(),
+        Expr::Undefined => "undefined".to_string(),
+        Expr::Null => "null".to_string(),
+        Expr::Bool(value) => value.to_string(),
+        Expr::Number(value) => value.to_string(),
+        Expr::Str(text) => format!("\"{}\"", truncate_chars(text, 32)),
+        Expr::SuperMember { property } => format!("super.{}", truncate_chars(property, 64)),
+        Expr::SuperIndex(index) => format!("super[{}]", inner(index)),
+        Expr::Member { object, property } => {
+            format!("{}.{}", inner(object), truncate_chars(property, 64))
+        }
+        Expr::OptionalMember { object, property } => {
+            format!("{}?.{}", inner(object), truncate_chars(property, 64))
+        }
+        Expr::Index { object, index } => format!("{}[{}]", inner(object), inner(index)),
+        Expr::OptionalIndex { object, index } => format!("{}?.[{}]", inner(object), inner(index)),
+        Expr::Call { callee, .. } => format!("{}(...)", inner(callee)),
+        Expr::OptionalCall { callee, .. } => format!("{}?.(...)", inner(callee)),
+        Expr::New { callee, .. } => format!("new {}(...)", inner(callee)),
+        Expr::Sequence(items) => items.last().map_or_else(
+            || "(...)".to_string(),
+            |last| format!("(..., {})", inner(last)),
+        ),
+        Expr::Logical { op, left, right } => {
+            let op = match op {
+                LogicalOp::And => "&&",
+                LogicalOp::Or => "||",
+                LogicalOp::Nullish => "??",
+            };
+            format!("({} {op} {})", inner(left), inner(right))
+        }
+        Expr::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => format!(
+            "({} ? {} : {})",
+            inner(cond),
+            inner(then_expr),
+            inner(else_expr)
+        ),
+        Expr::Binary { left, right, .. } => format!("({} <op> {})", inner(left), inner(right)),
+        Expr::Unary { op, expr } => match op {
+            UnaryOp::Void => format!("(void {})", inner(expr)),
+            UnaryOp::Typeof => format!("(typeof {})", inner(expr)),
+            UnaryOp::Not => format!("(!{})", inner(expr)),
+            _ => format!("(<unary> {})", inner(expr)),
+        },
+        Expr::Assign { target, value, .. } => {
+            let target = match target {
+                AssignTarget::Ident(name) => truncate_chars(name, 64),
+                AssignTarget::Member { object, property } => {
+                    format!("{}.{}", inner(object), truncate_chars(property, 64))
+                }
+                AssignTarget::Index { object, index } => {
+                    format!("{}[{}]", inner(object), inner(index))
+                }
+                _ => "...".to_string(),
+            };
+            format!("({target} = {})", inner(value))
+        }
+        Expr::Await(value) => format!("(await {})", inner(value)),
+        Expr::Array(_) => "[...]".to_string(),
+        Expr::Object(_) => "{...}".to_string(),
+        Expr::Template { .. } => "a template string".to_string(),
+        Expr::Regex { .. } => "a regular expression".to_string(),
+        _ => describe_expr(expr, depth),
+    }
+}
+
 /// The first `max` characters of `text`, marked with an ellipsis when cut. Keys computed from
 /// page data are shortened like this before they reach the error log.
 pub(super) fn truncate_chars(text: &str, max: usize) -> String {

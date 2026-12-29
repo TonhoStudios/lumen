@@ -14,7 +14,7 @@ use std::time::Instant;
 use lumen_css::{parse_stylesheet_with_media, MediaContext};
 use lumen_dom::{Document, NodeId, ScriptSource, StylesheetSource};
 use lumen_error::{record, report_error, ErrorTier, LumenError, Subsystem};
-use lumen_html::parse_html;
+use lumen_html::{parse_html, parse_html_with_scripting};
 use lumen_image::decode_image_reserved;
 use lumen_ipc::{
     os_ipc_pair, FetchReferrer, HostToNet, IpcChannel, NetToHost, OsIpcChannel, OsIpcPair,
@@ -2265,7 +2265,7 @@ fn load_network_subresources(
 ) -> Result<LoadedSubresources, LumenError> {
     let mut loaded = LoadedSubresources::new(image_mode);
     loaded.image_state.header_policy = header_policy;
-    let Ok(parsed) = parse_html(html, &options.limits) else {
+    let Ok(parsed) = parse_html_with_scripting(html, &options.limits, true) else {
         return Ok(loaded);
     };
     let mut loader = SubresourceLoader {
@@ -2510,7 +2510,7 @@ fn load_local_subresources(
     let Some(base) = base_dir else {
         return Ok(loaded);
     };
-    let Ok(parsed) = parse_html(html, &options.limits) else {
+    let Ok(parsed) = parse_html_with_scripting(html, &options.limits, true) else {
         return Ok(loaded);
     };
 
@@ -2711,7 +2711,7 @@ pub(super) fn render_inline(
             .windows(5)
             .any(|s| s.eq_ignore_ascii_case(b"data:"))
     {
-        let parsed = parse_html(html, &options.limits)?;
+        let parsed = parse_html_with_scripting(html, &options.limits, true)?;
         let (_, style_images, _) = collect_style_resources(
             &parsed.document,
             None,

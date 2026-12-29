@@ -61,7 +61,8 @@ impl ScriptContext {
             }
             ScriptValue::Binary(value) => Self::binary_has_own(value, key) || has_member(),
             ScriptValue::Function(id) => {
-                matches!(key, "prototype" | "name" | "length")
+                matches!(key, "name" | "length")
+                    || (key == "prototype" && self.has_prototype_property(*id))
                     || self.static_member(*id, key).is_some()
                     || has_member()
             }
@@ -258,7 +259,13 @@ impl ScriptContext {
                         if *fid == self.host_fns.event_target {
                             matches!(
                                 host_object_tag(pairs),
-                                Some("window" | "document" | "abort_signal" | "media_query_list")
+                                Some(
+                                    "window"
+                                        | "document"
+                                        | "abort_signal"
+                                        | "media_query_list"
+                                        | "performance"
+                                )
                             )
                         } else if *fid == self.host_fns.date {
                             host_object_tag(pairs) == Some("date")

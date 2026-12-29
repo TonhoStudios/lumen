@@ -369,8 +369,12 @@ impl ScriptContext {
             Stmt::Continue(label) => {
                 Ok((ControlFlow::Continue(label.clone()), ScriptValue::Undefined))
             }
-            Stmt::ImportDecl { specifiers, source } => {
-                let ns_val = self.load_module_by_specifier(doc, source)?;
+            Stmt::ImportDecl {
+                specifiers,
+                source,
+                module_type,
+            } => {
+                let ns_val = self.load_module_by_specifier(doc, source, module_type.as_deref())?;
                 for spec in specifiers {
                     match spec {
                         ImportSpecifier::Namespace(local) => {
@@ -433,9 +437,13 @@ impl ScriptContext {
                 self.set_active_module_export("default", value)?;
                 Ok(DONE)
             }
-            Stmt::ExportNamed { specifiers, source } => {
+            Stmt::ExportNamed {
+                specifiers,
+                source,
+                module_type,
+            } => {
                 if let Some(src) = source {
-                    let ns_val = self.load_module_by_specifier(doc, src)?;
+                    let ns_val = self.load_module_by_specifier(doc, src, module_type.as_deref())?;
                     for ExportSpecifier { local, exported } in specifiers {
                         let val = self.read_module_export(&ns_val, local);
                         self.set_active_module_export(exported, val)?;
@@ -457,8 +465,12 @@ impl ScriptContext {
                 }
                 Ok(DONE)
             }
-            Stmt::ExportAll { source, alias } => {
-                let ns_val = self.load_module_by_specifier(doc, source)?;
+            Stmt::ExportAll {
+                source,
+                alias,
+                module_type,
+            } => {
+                let ns_val = self.load_module_by_specifier(doc, source, module_type.as_deref())?;
                 if let Some(alias_name) = alias {
                     self.set_active_module_export(alias_name, ns_val)?;
                 } else if let ScriptValue::ObjectRef(id) = ns_val {
@@ -729,6 +741,15 @@ impl ScriptContext {
     /// inherits, unless shadowed.
     pub(super) fn enumerable_keys(&self, object: &ScriptValue) -> Vec<String> {
         let mut keys = self.own_enumerable_keys(object);
+        // Web IDL operations are enumerable: `for (var name in observer)` finds `observe`.
+        if let ScriptValue::Object(pairs) = object {
+            let operations = host_object_tag(pairs).map_or(&[][..], setup::web_idl_operations);
+            for &operation in operations {
+                if !keys.iter().any(|key| key == operation) {
+                    keys.push(operation.to_string());
+                }
+            }
+        }
         // The next object of the prototype chain: an `Object.create` link, or the prototype
         // object of the constructor the object comes from (`M.prototype.bind = ...`).
         let link = |value: &ScriptValue| match value {

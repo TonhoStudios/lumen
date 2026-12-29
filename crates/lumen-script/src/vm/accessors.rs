@@ -221,6 +221,11 @@ impl ScriptContext {
         key: &str,
     ) -> Result<Option<ScriptValue>, LumenError> {
         let Some(value) = self.own_value(object, key) else {
+            if let ScriptValue::Function(id) = object {
+                if key == "prototype" && !self.has_prototype_property(*id) {
+                    return Ok(None);
+                }
+            }
             if matches!(object, ScriptValue::Function(_))
                 && matches!(key, "prototype" | "name" | "length")
             {

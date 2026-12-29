@@ -1276,6 +1276,11 @@ impl ScriptContext {
                             _ => None,
                         };
                         let target = args.first().cloned().unwrap_or(ScriptValue::Undefined);
+                        if let Some(&ScriptValue::Function(fid)) = this_val.as_ref() {
+                            return Ok(ScriptValue::Bool(
+                                self.function_on_prototype_chain(doc, &target, fid),
+                            ));
+                        }
                         if let Some(proto) = this_val.as_ref().filter(|p| self.is_data_prototype(p))
                         {
                             return Ok(ScriptValue::Bool(

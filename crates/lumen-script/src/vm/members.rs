@@ -145,10 +145,8 @@ impl ScriptContext {
                 "constructor" => Ok(ScriptValue::Function(self.array_class(items))),
                 _ if prop.as_bytes().first().is_some_and(u8::is_ascii_digit) => Ok(prop
                     .parse::<usize>()
-                    .ok()
-                    .and_then(|index| items.items().get(index).cloned())
-                    .map_or(ScriptValue::Undefined, |value| {
-                        value.array_item_value().clone()
+                    .map_or(ScriptValue::Undefined, |index| {
+                        self.array_index_value(items, index)
                     })),
                 _ => Ok((items.kind() == ArrayKind::Array)
                     .then(|| self.fn_prototype_raw_property(self.host_fns.array, prop))
@@ -442,7 +440,9 @@ impl ScriptContext {
                 _ => Ok(ScriptValue::Undefined),
             },
             ScriptValue::Function(fn_id) => match prop {
-                "prototype" => Ok(self.fn_prototype_value(*fn_id)),
+                "prototype" if self.has_prototype_property(*fn_id) => {
+                    Ok(self.fn_prototype_value(*fn_id))
+                }
                 "length" => Ok(ScriptValue::Number(self.function_length(*fn_id) as f64)),
                 "name" => Ok(ScriptValue::String(self.function_name(*fn_id).into())),
                 _ => Ok(self
@@ -457,6 +457,21 @@ impl ScriptContext {
             },
             _ => Ok(ScriptValue::Undefined),
         }
+    }
+
+    /// `items[index]`: a missing item is looked up on the prototype of the list.
+    fn array_index_value(&self, items: &JsArray, index: usize) -> ScriptValue {
+        if let Some(value) = items.items().get(index) {
+            if !value.is_array_hole() {
+                return value.clone();
+            }
+        }
+        let class = self.array_class(items);
+        if class == self.host_fns.object {
+            return ScriptValue::Undefined;
+        }
+        self.fn_prototype_raw_property(class, &index.to_string())
+            .unwrap_or(ScriptValue::Undefined)
     }
 
     pub(super) fn get_index_value(
@@ -475,12 +490,7 @@ impl ScriptContext {
             ScriptValue::Array(items) => {
                 let n = idx_val.to_number();
                 if n >= 0.0 && n.is_finite() {
-                    Ok(items
-                        .items()
-                        .get(n as usize)
-                        .map_or(ScriptValue::Undefined, |value| {
-                            value.array_item_value().clone()
-                        }))
+                    Ok(self.array_index_value(items, n as usize))
                 } else {
                     Ok(ScriptValue::Undefined)
                 }

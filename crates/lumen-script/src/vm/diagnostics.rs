@@ -155,6 +155,86 @@ impl ScriptContext {
         self.stack_budget = stack_guard::DEFAULT_STACK_BUDGET;
     }
 
+    /// The error of a call stack that grew too deep: where it happened, the functions that
+    /// repeat most on the stack and the innermost ones. Error messages are short, so the
+    /// frames are written compactly.
+    fn call_depth_message(&self, message: &str) -> String {
+        const TOP: usize = 4;
+        const REPEATED: usize = 3;
+        let Some(innermost) = self.active_origins.last().copied() else {
+            return format!("{message} {}", self.describe_origin());
+        };
+        let top: Vec<CodeOrigin> = self
+            .active_origins
+            .iter()
+            .rev()
+            .take(TOP)
+            .copied()
+            .collect();
+        let mut counts: HashMap<CodeOrigin, usize> = HashMap::new();
+        for origin in &self.active_origins {
+            *counts.entry(*origin).or_default() += 1;
+        }
+        let mut repeated: Vec<(CodeOrigin, usize)> =
+            counts.into_iter().filter(|(_, count)| *count > 1).collect();
+        repeated.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then(a.0.script.cmp(&b.0.script))
+                .then(a.0.offset.cmp(&b.0.offset))
+        });
+        repeated.truncate(REPEATED);
+
+        let mut names: HashMap<CodeOrigin, &str> = HashMap::new();
+        for origin in top.iter().chain(repeated.iter().map(|(origin, _)| origin)) {
+            names.insert(*origin, "");
+        }
+        for function in &self.functions {
+            if let CallableFn::User { node, origin, .. } = function {
+                if let Some(name) = names.get_mut(origin) {
+                    if name.is_empty() && !node.name.is_empty() {
+                        *name = node.name.as_str();
+                    }
+                }
+            }
+        }
+        let frame = |origin: &CodeOrigin| {
+            let name = match names.get(origin) {
+                Some(name) if !name.is_empty() => truncate_chars(name, 32),
+                _ => "<anonymous>".to_string(),
+            };
+            if origin.script == innermost.script {
+                format!("{name}@{}", origin.offset)
+            } else {
+                format!(
+                    "{name}@{} of {}",
+                    origin.offset,
+                    truncate_chars(self.script_name(origin.script), 40)
+                )
+            }
+        };
+        let mut out = format!(
+            "{message} in the function whose body starts at byte {} of {}",
+            innermost.offset,
+            truncate_chars(self.script_name(innermost.script), 60)
+        );
+        if !repeated.is_empty() {
+            out.push_str("; repeating: ");
+            out.push_str(
+                &repeated
+                    .iter()
+                    .map(|(origin, count)| format!("{} x{count}", frame(origin)))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+        }
+        out.push_str("; call stack: ");
+        out.push_str(&top.iter().map(frame).collect::<Vec<_>>().join(" <- "));
+        if self.active_origins.len() > TOP {
+            out.push_str(&format!(" <- {} more", self.active_origins.len() - TOP));
+        }
+        out
+    }
+
     /// Checks a call at depth `next_depth` against the call depth limit and the stack budget.
     pub(super) fn check_call_depth(&mut self, next_depth: usize) -> Result<(), EvalAbort> {
         let message = match check_limit(
@@ -180,7 +260,7 @@ impl ScriptContext {
             ErrorTier::Medium,
             Subsystem::Script,
             LimitKind::ScriptCallDepth.as_str(),
-            format!("{message} {}", self.describe_origin()),
+            self.call_depth_message(&message),
         )))
     }
 

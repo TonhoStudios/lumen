@@ -182,6 +182,8 @@ pub struct NavigatorSession {
     next_request_id: u64,
     /// Pages that scripts loaded since the last click or key of the user.
     script_navigations: u32,
+    /// Addresses scripts asked for and that failed to load since the last input of the user.
+    failed_script_navigations: Vec<String>,
     /// Whether the user clicked or typed in this page.
     page_had_input: bool,
     /// Guards against recursive `follow_page_requests` when a loaded page immediately redirects.
@@ -266,6 +268,7 @@ impl NavigatorSession {
             active_cancel: CancellationToken::new(),
             next_request_id: 1,
             script_navigations: 0,
+            failed_script_navigations: Vec::new(),
             page_had_input: false,
             following_page_requests: false,
             interactive_fetch: false,
@@ -1820,6 +1823,10 @@ impl NavigatorSession {
             scroll_offsets: entry.container_scrolls.clone(),
             pseudo_styles: HashMap::new(),
         };
+        let session_storage = self
+            .script_ctx
+            .as_ref()
+            .map(ScriptContext::session_storage_snapshot);
         let res = render_document_pipeline_with_backend_and_storage_and_net(
             &entry.html,
             &entry.external_stylesheets,
@@ -1837,7 +1844,10 @@ impl NavigatorSession {
             &layout_state,
             Some(origin.as_str()),
             Some(location_href.as_str()),
-            Some(&self.local_storage_snapshot),
+            Some(crate::WebStorage {
+                local: &self.local_storage_snapshot,
+                session: session_storage.as_ref(),
+            }),
             Some(Arc::clone(&self.cookie_jar)),
             Some(Arc::clone(&self.http_cache)),
             &self.options,
@@ -2080,12 +2090,18 @@ impl NavigatorSession {
             self.keyframes_by_name = collect_keyframes_by_name(&sheets);
             let mut font_warnings = Vec::new();
             let mut failed_fonts = std::collections::HashSet::new();
-            let reg = crate::web_fonts::build_font_registry_tracking_failures(
+            let cache = crate::web_fonts::decode_cache_after(
+                self.web_font_registry.as_ref(),
+                &self.options.limits,
+            );
+            let reg = crate::web_fonts::build_cached_font_registry(
                 &sheets,
                 &self.web_fonts,
                 &self.options.limits,
                 &mut font_warnings,
                 &mut failed_fonts,
+                &cache,
+                crate::web_fonts::FontLoading::OnDemand,
             );
             for src in failed_fonts {
                 self.web_fonts.remove(&src);

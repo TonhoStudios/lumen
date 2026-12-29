@@ -14,7 +14,7 @@ use crate::ast::{
 };
 use crate::bigint::BigInt;
 use crate::ident::Ident;
-use crate::vm::describe_source;
+use crate::vm::{describe_constructor, describe_source};
 use crate::JsStr;
 
 /// Whether a body has a loop, so that compiling it pays off in its first call.
@@ -1218,11 +1218,7 @@ impl Compiler {
             }
             Expr::Call { callee, args } => return self.call(callee, args, dst),
             Expr::New { callee, args } => {
-                let label = match &**callee {
-                    Expr::Ident(ident) => format!("'{}'", ident.name().as_str()),
-                    Expr::Member { property, .. } => format!("'.{property}'"),
-                    _ => String::new(),
-                };
+                let label = describe_constructor(callee);
                 let callee = self.value(callee)?;
                 let args = self.arguments(args)?;
                 let site =

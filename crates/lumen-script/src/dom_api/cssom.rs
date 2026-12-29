@@ -630,7 +630,7 @@ pub(crate) fn style_property(
 }
 
 /// What a script writes as the value of a property. `null` is no value, which removes it.
-fn written_text(value: Option<&ScriptValue>) -> String {
+pub(super) fn written_text(value: Option<&ScriptValue>) -> String {
     match value {
         None | Some(ScriptValue::Null) => String::new(),
         Some(value) => value.to_js_string(),

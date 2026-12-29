@@ -266,6 +266,25 @@ impl ScriptContext {
         Ok(Some(ScriptValue::Element(node)))
     }
 
+    /// Whether `function` or one of its parents is an element interface.
+    pub(super) fn descends_from_element(&self, function: usize) -> bool {
+        let mut current = Some(function);
+        for _ in 0..64 {
+            let Some(id) = current else {
+                return false;
+            };
+            let owner = self.prototype_owner(id);
+            if owner == self.host_fns.html_element
+                || owner == self.host_fns.element
+                || self.node_interfaces.contains(&owner)
+            {
+                return true;
+            }
+            current = self.prototype_parent(id);
+        }
+        false
+    }
+
     /// `new Class()` on a custom element constructor: creates the element under the name the
     /// class was defined with and runs the constructor on it, as the DOM does. Exceptions of
     /// the constructor reach the caller of `new`.

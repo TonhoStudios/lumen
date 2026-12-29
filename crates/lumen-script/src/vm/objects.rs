@@ -825,6 +825,29 @@ impl ScriptContext {
                 .into_iter()
                 .filter_map(|key| self.own_value(val, &key).map(|v| (key, v)))
                 .collect(),
+            // The properties of a function's `prototype` live in `fn_prototypes`.
+            ScriptValue::Object(pairs) if host_object_tag(pairs) == Some("fn_prototype") => {
+                let class = host_usize_field(pairs, "__lumen_fn_id")
+                    .and_then(|id| self.functions.get(id))
+                    .and_then(|function| match function {
+                        CallableFn::Class(def) => Some(def),
+                        _ => None,
+                    });
+                self.own_property_entries(val)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|(key, _)| {
+                        if key.starts_with("@@") {
+                            class.is_none_or(|def| {
+                                !def.methods.iter().any(|(name, _)| name == key)
+                                    && !def.non_enumerable_proto.iter().any(|name| name == key)
+                            })
+                        } else {
+                            self.is_enumerable_own(val, key)
+                        }
+                    })
+                    .collect()
+            }
             ScriptValue::Object(pairs) => {
                 if host_object_tag(pairs) == Some("instance") {
                     let mut out = self

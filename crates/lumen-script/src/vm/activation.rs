@@ -629,6 +629,24 @@ impl ScriptContext {
             _ => None,
         };
         match text(0).unwrap_or_default().as_str() {
+            "hasInstance" => {
+                let value = args.get(1).cloned().unwrap_or(ScriptValue::Undefined);
+                let Some(&ScriptValue::Function(fid)) = args.get(2) else {
+                    return Ok(ScriptValue::Bool(false));
+                };
+                if let ScriptValue::Element(node) = value {
+                    return Ok(ScriptValue::Bool(self.node_is_instance_of(doc, node, fid)));
+                }
+                let on_chain = self.prototype_chain_has(doc, &value, fid);
+                if on_chain || self.linked_prototypes.contains_key(&fid) {
+                    return Ok(ScriptValue::Bool(on_chain));
+                }
+                return self.eval_binary(
+                    crate::ast::BinaryOp::Instanceof,
+                    value,
+                    ScriptValue::Function(fid),
+                );
+            }
             "isDisabled" => {
                 return Ok(ScriptValue::Bool(
                     node.is_some_and(|node| forms::is_disabled(doc, node)),

@@ -176,7 +176,10 @@ impl ScriptContext {
     ) -> Result<ScriptValue, LumenError> {
         check_limit(
             LimitKind::HttpBodyBytes,
-            response.body.len(),
+            response
+                .binary_body
+                .as_ref()
+                .map_or(response.body.len(), Vec::len),
             self.limits.max_http_body_bytes,
         )
         .map_err(|v| {
@@ -419,13 +422,12 @@ impl ScriptContext {
         }
 
         let resolved_resp: Result<ScriptFetchResponse, LumenError> = if lower.starts_with("data:") {
-            match decode_fetch_data_url(trimmed, self.limits.max_http_body_bytes) {
-                Ok((status, body)) => Ok(ScriptFetchResponse {
-                    status,
-                    headers: vec![("content-type".to_string(), data_url_media_type(trimmed))],
-                    body,
-                    binary_body: None,
-                }),
+            match decode_data_url_bytes(trimmed, self.limits.max_http_body_bytes) {
+                Ok(bytes) => Ok(ScriptFetchResponse::from_bytes(
+                    200,
+                    vec![("content-type".to_string(), data_url_media_type(trimmed))],
+                    bytes,
+                )),
                 Err((code, msg)) => {
                     let err = record(ErrorTier::Medium, Subsystem::Script, code, msg);
                     if code == LimitKind::HttpBodyBytes.as_str() {

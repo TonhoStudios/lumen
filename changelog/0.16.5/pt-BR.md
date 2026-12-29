@@ -2,6 +2,12 @@
 
 ## Melhorias
 
+- Decodifica cada arquivo de fonte web uma vez por página e apenas quando o texto o usa, pulando famílias, pesos e fontes de reserva não usados e informando uma fonte quebrada uma única vez.
+- Ignora escritas de estilo inline que não mudam nada, mantendo o layout atual em vez de refazer o layout da página.
+- Informa o tempo total de carregamento e assentamento quando o `lumen-cli` roda com `--settle`, e avisa de uma possível página em branco quando todos os pixels da imagem têm a mesma cor.
+- Inclui as funções em execução e as que se repetem nos erros `SCRIPT_CALL_DEPTH`, e a expressão chamada no erro de `new` sobre um valor que não é um construtor.
+- Restringe a invalidação por seletores relacionais e de irmãos usando seletores de atributos e alternativas de seletores lógicos, evitando recalcular regiões não relacionadas do documento; o recálculo incremental agora também abrange elementos com shadow trees e o conteúdo dessas árvores.
+- Acelera chamadas de métodos em JavaScript compilado em objetos simples e instâncias de classes, e escritas em propriedades existentes de objetos simples, com posições de propriedades em cache.
 - Restringe o recálculo incremental de estilos em seletores relacionais aos elementos que cada regra pode selecionar, considerando separadamente os irmãos anteriores e posteriores.
 - Acelera leituras e escritas de campos de instâncias de classes, leituras de propriedades herdadas de protótipos e leituras com chaves de texto calculadas em JavaScript compilado.
 - Compila para bytecode as funções JavaScript que usam `arguments`, incluindo `arguments.callee` e as funções arrow e closures que capturam os argumentos da função externa.
@@ -27,6 +33,12 @@
 
 ## Correções
 
+- Faz o `Function.prototype[Symbol.hasInstance]` nativo executar o teste comum de `instanceof`, para que copiá-lo para outro construtor não entre mais em recursão infinita.
+- Mantém no DOM os elementos `<script>` criados por `innerHTML`, `outerHTML` e `insertAdjacentHTML` sem nunca executá-los.
+- Faz `Object.prototype.isPrototypeOf` encontrar uma função na cadeia de protótipos do argumento, como uma classe base para as classes que a estendem.
+- Copia e lista as propriedades dos objetos `prototype` de funções em `Object.assign`, spread de objetos, desestruturação com rest, `Object.entries` e `Object.values`.
+- Não cria a propriedade `prototype` em arrow functions, métodos, funções async e funções vinculadas com `bind`.
+- Interpreta o conteúdo de `<noscript>` como texto bruto quando o scripting está ativo, como os navegadores fazem.
 - Move `assignedNodes` e `assignedElements` de `Element.prototype` para `HTMLSlotElement.prototype`, fazendo verificações de recurso e chamadas opcionais em elementos que não são `<slot>` (como `el.assignedElements?.()`) resultarem em `undefined` em vez de lançar erro.
 - Expõe os descritores nativos de acesso `state` e `length` e os métodos nativos em `History.prototype`, para que scripts que consultam `Object.getOwnPropertyDescriptor(History.prototype, "state")` recebam o getter nativo.
 - Preserva `this` em chamadas opcionais de métodos de `super` (`super.metodo?.()` e `super[chave]?.()`) no `lumen-script`.
@@ -70,3 +82,11 @@
 - Expõe URLs sanitizadas `http(s)://host/path` (removendo credenciais, query string e fragmento) nos quadros de `Error.prototype.stack` (`vm/errors.rs`, `vm/error_events.rs`), corrigindo bundlers como Parcel (`getBundleURL()`) que resolvem chunks dinâmicos a partir de `Error().stack`.
 - Trata `undefined` explícito como `0`/`length` (e trata `NaN`/`Infinity` conforme ECMAScript) em `Array.prototype.slice` e `String.prototype.slice` (`vm/array_methods.rs`, `vm/primitive_methods.rs`), corrigindo `Array.prototype.slice.call(arguments, 1, undefined)` em bibliotecas como Splide.js.
 - Expõe `addListener`, `removeListener`, `addEventListener`, `removeEventListener` e `dispatchEvent` como métodos legíveis e compatíveis com `.bind()` em objetos `MediaQueryList` (`vm/natives.rs`, `vm/members.rs`).
+- Faz `element.style.cssText` ler e substituir todo o bloco de estilo inline e remove uma propriedade de estilo inline quando recebe `null` ou `""` (também via `setProperty`) em vez de gravar `null`.
+- Mantém o elemento DOM como `this` quando custom elements são construídos por um adaptador ES5 de `HTMLElement` instalado mais de uma vez, e faz `for...in` enumerar operações Web IDL como `MutationObserver.prototype.observe`.
+- Resolve métodos DOM nativos herdados via `super` e protótipos de subclasses de custom elements (como `super.getAttribute()`), e implementa `EventTarget` (`addEventListener`, `removeEventListener`, `dispatchEvent`) em `performance`.
+- Converte especificadores de `import()` dinâmico com `ToString`, para que `import(new URL(...))` funcione, e suporta atributos de importação (`with { type: "json" }` e `assert { ... }`) com módulos JSON.
+- Chama itens indexados de arrays pela busca normal de propriedades, incluindo itens herdados, proxies e chamadas opcionais como `list[i]?.()`.
+- Preserva os bytes brutos de URLs `data:` binárias em `fetch()` e `XMLHttpRequest`, decodificando-os com substituição apenas quando lidos como texto.
+- Expõe `Request.prototype.signal` e os atributos de `IntersectionObserverEntry.prototype` (`intersectionRatio`, `isIntersecting` e outros) como getters no protótipo para detecção de recursos.
+- Preserva o `sessionStorage` entre navegações de uma sessão e ignora navegações repetidas de scripts para um endereço que já falhou ao carregar.

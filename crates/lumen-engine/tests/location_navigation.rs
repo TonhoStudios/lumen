@@ -72,9 +72,14 @@ fn answer(mut stream: TcpStream, routes: &Routes, log: &Log) {
     let path = head[0].split(' ').nth(1).unwrap_or_default().to_owned();
     log.lock().unwrap().push((path.clone(), head));
     let body = routes(&path);
+    let status = if path.starts_with("/missing") {
+        "404 Not Found"
+    } else {
+        "200 OK"
+    };
     let _ = write!(
         stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
 }
@@ -151,4 +156,33 @@ fn location_href_assign_and_replace_load_target_pages() {
     assert_eq!(eval_string(&mut session, "location.pathname"), "/replaced");
     assert!(session.back().unwrap());
     assert_eq!(eval_string(&mut session, "location.pathname"), "/home");
+}
+
+#[test]
+fn session_storage_survives_reloads_and_failed_targets_are_not_retried() {
+    let _logs = ScopedThreadLogDir::new_temp("location_navigation_session");
+    let site = Server::start(Box::new(|path| match path {
+        "/app" => r#"<script>
+            var loads = Number(sessionStorage.getItem('loads') || 0) + 1;
+            sessionStorage.setItem('loads', String(loads));
+            if (loads < 3) {
+                location.href = '/missing';
+                setTimeout(function () { location.reload(); }, 10);
+            }
+        </script>"#
+            .to_owned(),
+        _ => String::new(),
+    }));
+    let mut session = NavigatorSession::new(RenderOptions::default());
+    session.load_url(&format!("{}/app", site.origin)).unwrap();
+    session.settle_timers(500, 10).unwrap();
+    assert_eq!(eval_string(&mut session, "location.pathname"), "/app");
+    assert_eq!(
+        eval_string(&mut session, "String(sessionStorage.getItem('loads'))"),
+        "3"
+    );
+    let seen = site.seen.lock().unwrap();
+    let count = |path: &str| seen.iter().filter(|(p, _)| p == path).count();
+    assert_eq!(count("/missing"), 1, "{seen:?}");
+    assert_eq!(count("/app"), 3, "{seen:?}");
 }

@@ -23,8 +23,13 @@ enum StepOutcome {
     Reprocess,
 }
 
-pub(crate) fn build_tree(html: &str, limits: &ResourceLimits) -> HtmlParseOutput {
-    let mut tokenizer = Tokenizer::new(html, limits.max_attributes_per_element);
+pub(crate) fn build_tree(
+    html: &str,
+    limits: &ResourceLimits,
+    scripting_enabled: bool,
+) -> HtmlParseOutput {
+    let mut tokenizer =
+        Tokenizer::new(html, limits.max_attributes_per_element).with_scripting(scripting_enabled);
     let mut builder = TreeBuilder::new(*limits);
 
     while !builder.halted {

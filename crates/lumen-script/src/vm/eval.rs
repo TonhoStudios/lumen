@@ -482,10 +482,33 @@ impl ScriptContext {
                     ScriptValue::String(url.into()),
                 )])?)
             }
-            Expr::ImportCall(spec_expr) => {
-                let spec_val = self.eval_expr(doc, spec_expr, fuel, call_depth, event_state)?;
-                let spec = spec_val.to_js_string();
-                match self.load_module_by_specifier(doc, &spec) {
+            Expr::ImportCall(spec_expr, options_expr) => {
+                let mut event_state = event_state;
+                let spec_val =
+                    self.eval_expr(doc, spec_expr, fuel, call_depth, event_state.as_deref_mut())?;
+                let options = match options_expr {
+                    Some(expr) => {
+                        self.eval_expr(doc, expr, fuel, call_depth, event_state.as_deref_mut())?
+                    }
+                    None => ScriptValue::Undefined,
+                };
+                let request =
+                    self.import_request(doc, spec_val, options, fuel, call_depth, event_state);
+                let (spec, module_type) = match request {
+                    Ok(request) => request,
+                    Err(abort) => {
+                        let reason = match abort {
+                            EvalAbort::JsThrow(value) => value,
+                            EvalAbort::Lumen(err) => match self.caught_error(&err) {
+                                Some(value) => value,
+                                None => return Err(EvalAbort::Lumen(err)),
+                            },
+                        };
+                        let pid = self.alloc_promise(PromiseStatus::Rejected(reason))?;
+                        return Ok(make_arena_promise_object(pid));
+                    }
+                };
+                match self.load_module_by_specifier(doc, &spec, module_type.as_deref()) {
                     Ok(ns_val) => {
                         if std::env::var_os("LUMEN_DUMP_BODY").is_some() {
                             if let ScriptValue::ObjectRef(id) = ns_val {
@@ -920,12 +943,7 @@ impl ScriptContext {
         let arg_vals =
             self.eval_call_args(doc, args, fuel, call_depth, event_state.as_deref_mut())?;
         let ScriptValue::Function(fn_id) = callee_val else {
-            let label = match callee {
-                Expr::Ident(name) => format!("'{name}'"),
-                Expr::Member { property, .. } => format!("'.{property}'"),
-                _ => String::new(),
-            };
-            return Err(self.not_a_constructor(&label, &callee_val));
+            return Err(self.not_a_constructor(&describe_constructor(callee), &callee_val));
         };
         self.construct_function(doc, fn_id, arg_vals, fuel, call_depth, event_state)
     }
@@ -1088,7 +1106,9 @@ impl ScriptContext {
         if let (BinaryOp::Instanceof, ScriptValue::Function(fid)) = (op, &rv) {
             if !matches!(self.functions.get(*fid), Some(CallableFn::Host(_))) {
                 let test = self.static_member(*fid, "@@hasInstance");
-                if let Some(StaticMember::Value(ScriptValue::Function(test))) = test {
+                if let Some(StaticMember::Value(ScriptValue::Function(test))) =
+                    test.filter(|test| !self.is_ordinary_has_instance(test))
+                {
                     let result = self.call_user_fn_with_this(
                         doc,
                         test,
@@ -1173,13 +1193,12 @@ impl ScriptContext {
         self.call_user_fn(doc, fn_id, arg_vals, fuel, call_depth, event_state)
     }
 
-    /// The error of `new` on a value that is not a function; `label` is empty for a callee
-    /// that has no name.
+    /// The error of `new` on a value that is not a function; `label` describes the callee.
     pub(super) fn not_a_constructor(&self, label: &str, value: &ScriptValue) -> EvalAbort {
         let label = if label.is_empty() {
-            format!("({})", value.type_of())
+            "an expression"
         } else {
-            label.to_string()
+            label
         };
         EvalAbort::Lumen(record(
             ErrorTier::Medium,

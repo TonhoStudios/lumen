@@ -11,7 +11,7 @@ use lumen_error::{record, report_error, ErrorTier, LumenError, Subsystem};
 use lumen_limits::{check_limit, BudgetCounter, LimitKind};
 
 use super::{
-    decode_fetch_data_url, resolve_relative_http_url, truncate_chars, EvalAbort, FetchResolver,
+    decode_data_url_bytes, resolve_relative_http_url, truncate_chars, EvalAbort, FetchResolver,
     ScheduledTimer, ScriptContext, ScriptFetchKind, ScriptFetchRequest, ScriptFetchResponse,
     ScriptValue,
 };
@@ -617,19 +617,15 @@ impl ScriptContext {
         let trimmed = url.trim();
         let lower = trimmed.to_ascii_lowercase();
         if lower.starts_with("data:") {
-            let (status, body) = decode_fetch_data_url(trimmed, self.limits.max_http_body_bytes)
-                .map_err(|(code, message)| {
+            let bytes = decode_data_url_bytes(trimmed, self.limits.max_http_body_bytes).map_err(
+                |(code, message)| {
                     LumenError::new(ErrorTier::Medium, Subsystem::Script, code, message)
-                })?;
+                },
+            )?;
             let headers = vec![("content-type".to_string(), "text/plain".to_string())];
             return Ok((
                 trimmed.to_string(),
-                ScriptFetchResponse {
-                    status,
-                    headers,
-                    body,
-                    binary_body: None,
-                },
+                ScriptFetchResponse::from_bytes(200, headers, bytes),
             ));
         }
         if let Some((status, body)) = self.fetch_resources.get(trimmed) {

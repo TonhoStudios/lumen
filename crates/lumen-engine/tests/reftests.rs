@@ -1768,7 +1768,7 @@ fn reftest_21_svg_transforms_transitions_web_storage_and_dom_geometry() {
         net_session
             .eval_script("document.getElementById('out').textContent")
             .expect("read same-origin storage"),
-        lumen_engine::ScriptValue::String("alpha-1|null".into())
+        lumen_engine::ScriptValue::String("alpha-1|p1".into())
     );
     net_session
         .load_url(&format!("{origin_b}/other.html"))

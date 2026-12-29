@@ -373,7 +373,7 @@ fn insert_adjacent_places_markup_elements_and_text() {
              box.textContent + ' ' + typeof window.ran;",
         )
         .unwrap();
-    assert_eq!(order, text("123p45 undefined"));
+    assert_eq!(order, text("123window.ran = 1p45 undefined"));
     assert!(ctx
         .eval_script(&mut doc, "p.insertAdjacentHTML('inside', 'x')")
         .is_err());

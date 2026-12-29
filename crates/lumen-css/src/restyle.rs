@@ -168,8 +168,8 @@ pub fn restyle_prepared_detailed(
     };
     // New container sizes and viewports can change any rule, some selectors test elements far
     // from the one that changed, and state changes across shadow-scoped sheets fall back to a
-    // full cascade. Document-tree DOM mutations on pages that also host shadow trees still
-    // restyle incrementally as long as no dirty or new node touches a shadow tree.
+    // full cascade. DOM mutations restyle incrementally across the composed tree, including
+    // shadow hosts and the elements inside their shadow trees.
     let has_scoped_sheets = stylesheets.iter().any(|sheet| sheet.scope.is_some());
     if (has_scoped_sheets && state_changed)
         || prev_state.containers != new_state.containers
@@ -187,9 +187,12 @@ pub fn restyle_prepared_detailed(
                 anchors: Vec::new(),
             },
             sibling_combinators: false,
+            sibling_rules: Vec::new(),
             nth_of_rules: false,
             reverse_nth_rules: false,
             last_of_type_rules: false,
+            slotted_rules: false,
+            part_rules: false,
         };
         &EMPTY
     } else if let Some(cached) = prepared.restyle_info(stylesheets) {
@@ -347,14 +350,42 @@ pub fn restyle_prepared_detailed(
                     for id in DomView::descendants(doc, element) {
                         mark(id);
                     }
-                    if info.sibling_combinators {
-                        let mut next = doc.next_sibling_element(element);
-                        while let Some(sib) = next {
-                            mark(sib);
-                            for id in DomView::descendants(doc, sib) {
-                                mark(id);
+                    if info.sibling_combinators && !info.sibling_rules.is_empty() {
+                        let parent = DomView::parent(doc, element);
+                        let active: Vec<&ElementFilter> = info
+                            .sibling_rules
+                            .iter()
+                            .filter(|rule| match &rule.parents {
+                                None => true,
+                                Some(parents) => parent.is_some_and(|parent| {
+                                    parents.iter().any(|filter| filter.may_match(doc, parent))
+                                }),
+                            })
+                            .map(|rule| &rule.target)
+                            .collect();
+                        if !active.is_empty() {
+                            let universal = active.iter().any(|target| target.is_empty());
+                            let mut next = doc.next_sibling_element(element);
+                            while let Some(sib) = next {
+                                if universal {
+                                    mark(sib);
+                                    for id in DomView::descendants(doc, sib) {
+                                        mark(id);
+                                    }
+                                } else {
+                                    if active.iter().any(|target| target.may_match(doc, sib)) {
+                                        mark(sib);
+                                    }
+                                    for id in DomView::descendants(doc, sib) {
+                                        if doc.is_element(id)
+                                            && active.iter().any(|target| target.may_match(doc, id))
+                                        {
+                                            mark(id);
+                                        }
+                                    }
+                                }
+                                next = doc.next_sibling_element(sib);
                             }
-                            next = doc.next_sibling_element(sib);
                         }
                     }
                 }
@@ -425,17 +456,24 @@ pub fn restyle_prepared_detailed(
     }
 
     let order = build_top_down_order(doc, node_count);
-    if has_scoped_sheets {
-        let touches_shadow = |id: NodeId| {
-            DomView::style_scope(doc, id).is_some()
-                || DomView::hosted_scope(doc, id).is_some()
-                || DomView::slotting_scope(doc, id).is_some()
+    // The cascade already follows the composed tree, so hosts and their shadow trees can be
+    // restyled incrementally. Only slots and parts look across that tree in other directions.
+    if has_scoped_sheets && doc.has_shadow_roots() {
+        let cross = if changed_entries.is_empty() && prev_len < node_count {
+            prepared
+                .restyle_info(stylesheets)
+                .map(|cached| (cached.slotted_rules, cached.part_rules))
+                .unwrap_or_else(|| {
+                    let computed = compute_restyle_info(stylesheets);
+                    (computed.slotted_rules, computed.part_rules)
+                })
+        } else {
+            (info.slotted_rules, info.part_rules)
         };
-        for &id in &order {
-            let idx = id.0 as usize;
-            if idx < node_count && (dirty[idx] || idx >= prev_len) && touches_shadow(id) {
-                return full();
-            }
+        if (cross.0 || cross.1)
+            && !expand_shadow_invalidation(doc, &order, &mut dirty, prev_len, cross.0, cross.1)
+        {
+            return full();
         }
     }
     let mut connected = vec![false; node_count];
@@ -557,14 +595,19 @@ fn state_seeds(doc: &Document, prev: &InteractionState, new: &InteractionState) 
 pub(crate) struct RestyleSheetInfo {
     pub(crate) has_reach: HasReach,
     pub(crate) sibling_combinators: bool,
+    /// Elements that selectors with sibling combinators can pick. An empty filter means any.
+    sibling_rules: Vec<SiblingRule>,
     pub(crate) nth_of_rules: bool,
     pub(crate) reverse_nth_rules: bool,
     pub(crate) last_of_type_rules: bool,
+    slotted_rules: bool,
+    part_rules: bool,
 }
 
 pub(crate) fn compute_restyle_info(stylesheets: &[Stylesheet]) -> RestyleSheetInfo {
     let mut has_reach = HasReach::default();
     let mut sibling_combinators = false;
+    let mut sibling_rules: Vec<SiblingRule> = Vec::new();
     let mut nth_of_rules = false;
     let mut reverse_nth_rules = false;
     let mut last_of_type_rules = false;
@@ -575,13 +618,25 @@ pub(crate) fn compute_restyle_info(stylesheets: &[Stylesheet]) -> RestyleSheetIn
                 .parts
                 .iter()
                 .any(|part| part.compound.slotted.is_some() || part.compound.part.is_some());
-            let target = match selector.parts.last() {
-                Some(part) if !opaque => ElementFilter::of(&part.compound),
-                _ => ElementFilter::default(),
+            let targets = match selector.parts.last() {
+                Some(part) if !opaque => ElementFilter::alternatives(&part.compound, 0),
+                _ => vec![ElementFilter::default()],
             };
-            has_reach.add(selector, true, false, &target);
+            for target in &targets {
+                has_reach.add(selector, true, false, target);
+            }
             if uses_sib {
                 sibling_combinators = true;
+                if sibling_affects_subject(selector) {
+                    collect_sibling_rules(selector, &targets, 0, &mut sibling_rules);
+                    if sibling_rules.len() > 128 {
+                        sibling_rules.clear();
+                        sibling_rules.push(SiblingRule {
+                            parents: None,
+                            target: ElementFilter::default(),
+                        });
+                    }
+                }
             }
             scan_nth_properties(
                 selector,
@@ -593,13 +648,140 @@ pub(crate) fn compute_restyle_info(stylesheets: &[Stylesheet]) -> RestyleSheetIn
     }
     has_reach.anchors.sort_unstable();
     has_reach.anchors.dedup();
+    let mut slotted_rules = false;
+    let mut part_rules = false;
+    for sheet in std::iter::once(default_ua_stylesheet()).chain(stylesheets.iter()) {
+        for selector in sheet.rules.iter().flat_map(|rule| &rule.selectors) {
+            shadow_cross_rules(selector, &mut slotted_rules, &mut part_rules);
+        }
+    }
     RestyleSheetInfo {
         has_reach,
         sibling_combinators,
+        sibling_rules,
         nth_of_rules,
         reverse_nth_rules,
         last_of_type_rules,
+        slotted_rules,
+        part_rules,
     }
+}
+
+fn shadow_cross_compound(compound: &CompoundSelector, slotted: &mut bool, parts: &mut bool) {
+    if let Some(list) = &compound.slotted {
+        *slotted = true;
+        for inner in list {
+            shadow_cross_rules(inner, slotted, parts);
+        }
+    }
+    if compound.part.is_some() {
+        *parts = true;
+    }
+    if let Some(states) = &compound.part_states {
+        shadow_cross_compound(states, slotted, parts);
+    }
+    for pseudo in &compound.pseudo_classes {
+        for inner in pseudo.inner() {
+            shadow_cross_rules(inner, slotted, parts);
+        }
+    }
+}
+
+fn shadow_cross_rules(selector: &Selector, slotted: &mut bool, parts: &mut bool) {
+    if *slotted && *parts {
+        return;
+    }
+    for part in &selector.parts {
+        shadow_cross_compound(&part.compound, slotted, parts);
+    }
+}
+
+/// Extends invalidation to light children whose slot changed and to parts whose host changed.
+/// Returns false when the dependencies do not settle within a small number of passes.
+fn expand_shadow_invalidation(
+    doc: &Document,
+    order: &[NodeId],
+    dirty: &mut [bool],
+    prev_len: usize,
+    slotted: bool,
+    parts: bool,
+) -> bool {
+    let node_count = dirty.len();
+    let parent_of = |id: NodeId| {
+        DomView::parent(doc, id)
+            .map(|p| p.0 as usize)
+            .filter(|&p| p < node_count)
+    };
+    // The host of the shadow tree each node belongs to.
+    let mut owners: Vec<Option<usize>> = vec![None; node_count];
+    if slotted {
+        for &id in order {
+            let idx = id.0 as usize;
+            if idx >= node_count {
+                continue;
+            }
+            owners[idx] = match doc.shadow_host(id) {
+                Some(host) if (host.0 as usize) < node_count => Some(host.0 as usize),
+                Some(_) => None,
+                None => parent_of(id).and_then(|p| owners[p]),
+            };
+        }
+    }
+    for _ in 0..8 {
+        let mut added = false;
+        if slotted {
+            let mut affected = vec![false; node_count];
+            for &id in order {
+                let idx = id.0 as usize;
+                if idx < node_count && (dirty[idx] || idx >= prev_len) {
+                    if let Some(host) = owners[idx] {
+                        affected[host] = true;
+                    }
+                    if doc.is_shadow_host(id) {
+                        affected[idx] = true;
+                    }
+                }
+            }
+            for &id in order {
+                let idx = id.0 as usize;
+                if idx >= node_count || dirty[idx] || doc.is_shadow_root(id) {
+                    continue;
+                }
+                if let Some(parent) = parent_of(id) {
+                    // Light children share the composed tree of their host; a shadow root
+                    // begins another one.
+                    if affected[parent] && owners[idx] == owners[parent] {
+                        dirty[idx] = true;
+                        added = true;
+                    }
+                }
+            }
+        }
+        if parts {
+            let mut spread = vec![false; node_count];
+            for &id in order {
+                let idx = id.0 as usize;
+                if idx >= node_count {
+                    continue;
+                }
+                let inherited = parent_of(id).is_some_and(|p| spread[p]);
+                if inherited
+                    && !dirty[idx]
+                    && doc.is_element(id)
+                    && DomView::attr_value(doc, id, "part").is_some()
+                {
+                    dirty[idx] = true;
+                    added = true;
+                }
+                spread[idx] =
+                    inherited || ((dirty[idx] || idx >= prev_len) && doc.is_shadow_host(id));
+            }
+        }
+        if !added {
+            return true;
+        }
+    }
+    false
 }
 
 fn scan_nth_properties(
@@ -647,6 +829,7 @@ struct ElementFilter {
     tag: Option<String>,
     ids: Vec<String>,
     classes: Vec<String>,
+    attributes: Vec<String>,
 }
 
 impl ElementFilter {
@@ -655,11 +838,58 @@ impl ElementFilter {
             tag: compound.tag.clone().filter(|tag| tag != "*"),
             ids: compound.ids.clone(),
             classes: compound.classes.clone(),
+            attributes: compound
+                .attributes
+                .iter()
+                .map(|attribute| attribute.name.clone())
+                .collect(),
         }
     }
 
+    /// Alternatives of which the element must satisfy one, also looking into logical selectors.
+    fn alternatives(compound: &CompoundSelector, depth: usize) -> Vec<Self> {
+        let own = Self::of(compound);
+        if !own.is_empty() || depth >= 4 {
+            return vec![own];
+        }
+        let mut best: Option<Vec<Self>> = None;
+        for pseudo in &compound.pseudo_classes {
+            let (PseudoClass::Is(list) | PseudoClass::Where(list)) = pseudo else {
+                continue;
+            };
+            let mut group = Vec::new();
+            let mut restricted = !list.is_empty();
+            for selector in list {
+                let Some(last) = selector.parts.last() else {
+                    restricted = false;
+                    break;
+                };
+                if selector
+                    .parts
+                    .iter()
+                    .any(|part| part.compound.slotted.is_some() || part.compound.part.is_some())
+                {
+                    restricted = false;
+                    break;
+                }
+                group.extend(Self::alternatives(&last.compound, depth + 1));
+                if group.len() > 16 || group.iter().any(Self::is_empty) {
+                    restricted = false;
+                    break;
+                }
+            }
+            if restricted && best.as_ref().is_none_or(|old| group.len() < old.len()) {
+                best = Some(group);
+            }
+        }
+        best.unwrap_or_else(|| vec![own])
+    }
+
     fn is_empty(&self) -> bool {
-        self.tag.is_none() && self.ids.is_empty() && self.classes.is_empty()
+        self.tag.is_none()
+            && self.ids.is_empty()
+            && self.classes.is_empty()
+            && self.attributes.is_empty()
     }
 
     fn may_match(&self, doc: &Document, id: NodeId) -> bool {
@@ -673,6 +903,10 @@ impl ElementFilter {
                 .classes
                 .iter()
                 .all(|class| DomView::has_class(doc, id, class))
+            && self
+                .attributes
+                .iter()
+                .all(|name| DomView::attr_value(doc, id, name).is_some())
     }
 }
 
@@ -741,6 +975,120 @@ impl HasReach {
             }
         }
     }
+}
+
+/// How a changed element reaches its following siblings through one selector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SiblingRule {
+    /// The common parent of the siblings, when the selector names it; none means any parent.
+    parents: Option<Vec<ElementFilter>>,
+    target: ElementFilter,
+}
+
+fn is_sibling_combinator(combinator: Option<Combinator>) -> bool {
+    matches!(
+        combinator,
+        Some(Combinator::NextSibling | Combinator::SubsequentSibling)
+    )
+}
+
+/// Records the siblings a selector can change. Universal sibling selectors may still be
+/// limited to the children of a particular parent.
+fn collect_sibling_rules(
+    selector: &Selector,
+    targets: &[ElementFilter],
+    depth: usize,
+    out: &mut Vec<SiblingRule>,
+) {
+    if out
+        .iter()
+        .any(|rule| rule.parents.is_none() && rule.target.is_empty())
+    {
+        return;
+    }
+    for i in 1..selector.parts.len() {
+        if !is_sibling_combinator(selector.parts[i].combinator) {
+            continue;
+        }
+        let mut left = i - 1;
+        while left > 0 && is_sibling_combinator(selector.parts[left].combinator) {
+            left -= 1;
+        }
+        let parents = if left > 0 && selector.parts[left].combinator == Some(Combinator::Child) {
+            let parent = &selector.parts[left - 1].compound;
+            let filters = ElementFilter::alternatives(parent, 0);
+            if parent.slotted.is_none()
+                && parent.part.is_none()
+                && !filters.iter().any(ElementFilter::is_empty)
+            {
+                Some(filters)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        add_sibling_rule(targets, parents, out);
+    }
+    for part in &selector.parts {
+        for pseudo in &part.compound.pseudo_classes {
+            if matches!(pseudo, PseudoClass::Has(_)) {
+                continue;
+            }
+            for inner in pseudo.inner() {
+                if sibling_affects_subject(inner) {
+                    if depth >= 8 {
+                        add_sibling_rule(targets, None, out);
+                    } else {
+                        collect_sibling_rules(inner, targets, depth + 1, out);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn add_sibling_rule(
+    targets: &[ElementFilter],
+    parents: Option<Vec<ElementFilter>>,
+    out: &mut Vec<SiblingRule>,
+) {
+    for target in targets {
+        if let Some(rule) = out.iter_mut().find(|rule| rule.target == *target) {
+            match (&mut rule.parents, &parents) {
+                (None, _) => {}
+                (Some(_), None) => rule.parents = None,
+                (Some(known), Some(more)) => {
+                    for parent in more {
+                        if !known.contains(parent) {
+                            known.push(parent.clone());
+                        }
+                    }
+                    if known.len() > 256 {
+                        rule.parents = None;
+                    }
+                }
+            }
+        } else {
+            out.push(SiblingRule {
+                parents: parents.clone(),
+                target: target.clone(),
+            });
+        }
+    }
+}
+
+/// Whether a preceding sibling can change the elements this selector picks.
+fn sibling_affects_subject(selector: &Selector) -> bool {
+    selector.parts.iter().any(|part| {
+        matches!(
+            part.combinator,
+            Some(Combinator::NextSibling | Combinator::SubsequentSibling)
+        ) || part.compound.pseudo_classes.iter().any(|pseudo| {
+            !matches!(pseudo, PseudoClass::Has(_))
+                && pseudo.inner().iter().any(sibling_affects_subject)
+        })
+    })
 }
 
 /// Whether `selector`, or one inside it, uses `+` or `~`.
@@ -1900,5 +2248,190 @@ mod tests {
         assert!(!pseudos.contains_key(&(plain, crate::PseudoElement::After)));
         assert!(pseudos.contains_key(&(badge, crate::PseudoElement::Before)));
         assert!(!pseudos.contains_key(&(badge, crate::PseudoElement::After)));
+    }
+    #[test]
+    fn incremental_restyle_follows_shadow_hosts_slots_and_parts() {
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = lumen_html::parse_html(
+            "<html><body><span id=trigger>x</span>\
+             <div id=host data-panel><b id=light>light</b></div>\
+             <p id=unrelated>unrelated</p></body></html>",
+            &limits,
+        )
+        .unwrap()
+        .document;
+        let trigger = doc.get_element_by_id("trigger").unwrap();
+        let host = doc.get_element_by_id("host").unwrap();
+        let light = doc.get_element_by_id("light").unwrap();
+        let unrelated = doc.get_element_by_id("unrelated").unwrap();
+        let shadow = doc.attach_shadow(host).unwrap();
+        let wrapper = doc.create_element("div", &[]).unwrap();
+        let slot = doc.create_element("slot", &[]).unwrap();
+        let inner = doc.create_element("i", &[("part", "title")]).unwrap();
+        doc.append_child(shadow, wrapper).unwrap();
+        doc.append_child(wrapper, slot).unwrap();
+        doc.append_child(wrapper, inner).unwrap();
+
+        let doc_sheet = parse_stylesheet(
+            "body:has([data-open]) [data-panel] { margin-top: 5px }
+             div.active::part(title) { color: red }
+             .active > * { color: blue }",
+            &limits,
+        )
+        .unwrap();
+        let mut shadow_sheet = parse_stylesheet(
+            ":host(.active) i { padding-left: 3px }
+             .changed slot::slotted(b) { color: green }
+             ::slotted(b[slot=named]) { margin-left: 4px }
+             slot[name=named]::slotted(b) { padding-top: 6px }",
+            &limits,
+        )
+        .unwrap();
+        shadow_sheet.scope = Some(shadow.0 as usize);
+        let sheets = vec![doc_sheet, shadow_sheet];
+        let prepared = Arc::new(PreparedSheets::new(&sheets));
+        let state = InteractionState::default();
+        let mut styles =
+            compute_styles_prepared(&doc, &sheets, &prepared, &state, &limits).unwrap();
+        let _ = doc.take_style_change_details();
+
+        type Change = Box<dyn FnOnce(&mut Document)>;
+        let changes: Vec<Change> = vec![
+            Box::new(move |d| d.set_attribute(trigger, "data-open", "").unwrap()),
+            Box::new(move |d| d.set_attribute(wrapper, "class", "changed").unwrap()),
+            Box::new(move |d| d.set_attribute(light, "slot", "named").unwrap()),
+            Box::new(move |d| d.set_attribute(slot, "name", "named").unwrap()),
+            Box::new(move |d| d.set_attribute(host, "class", "active").unwrap()),
+            Box::new(move |d| {
+                d.remove_child(wrapper, slot).unwrap();
+            }),
+            Box::new(move |d| {
+                let replacement = d.create_element("slot", &[("name", "named")]).unwrap();
+                d.append_child(wrapper, replacement).unwrap();
+            }),
+            Box::new(move |d| {
+                d.remove_attribute(trigger, "data-open").unwrap();
+                d.remove_attribute(inner, "part").unwrap();
+            }),
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            change(&mut doc);
+            let details = doc.take_style_change_details();
+            let result = restyle_prepared_detailed(
+                &doc, &sheets, &prepared, styles, &state, &state, &details, &limits,
+            )
+            .unwrap();
+            assert_eq!(
+                result.styles,
+                compute_styles_prepared(&doc, &sheets, &prepared, &state, &limits).unwrap(),
+                "step {index}"
+            );
+            let RestyleScope::Nodes(nodes) = result.scope else {
+                panic!(
+                    "step {index}: expected incremental restyle, got {:?}",
+                    result.scope
+                );
+            };
+            assert!(!nodes.contains(&unrelated), "step {index}");
+            styles = result.styles;
+        }
+    }
+
+    #[test]
+    fn body_relational_attribute_and_logical_targets_keep_unrelated_shadow_trees() {
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = lumen_html::parse_html(
+            "<html><head id=h></head><body>\
+             <div id=area><span id=trigger>x</span></div>\
+             <p id=target data-panel>target</p>\
+             <p id=other data-other>other</p>\
+             <div id=host></div>\
+             <section id=plain>plain</section>\
+             </body></html>",
+            &limits,
+        )
+        .unwrap()
+        .document;
+        let id = |doc: &Document, name: &str| doc.get_element_by_id(name).unwrap();
+        let host = id(&doc, "host");
+        let shadow = doc.attach_shadow(host).unwrap();
+        let inner = doc.create_element("span", &[]).unwrap();
+        doc.append_child(shadow, inner).unwrap();
+
+        let doc_sheet = parse_stylesheet(
+            "body:has([data-open]) [data-panel] { color: red }
+             body:has(.active) :is([data-other], .selected) { margin-left: 7px }
+             head[data-x] + body .selected { padding-left: 3px }
+             #area[data-x] ~ :where([data-other]) { margin-top: 4px }
+             .stack > :not([hidden]) ~ :not([hidden]) { margin-bottom: 2px }",
+            &limits,
+        )
+        .unwrap();
+        let mut shadow_sheet = parse_stylesheet("span { color: green }", &limits).unwrap();
+        shadow_sheet.scope = Some(shadow.0 as usize);
+        let sheets = vec![doc_sheet, shadow_sheet];
+        let prepared = Arc::new(PreparedSheets::new(&sheets));
+        let state = InteractionState::default();
+        let mut styles =
+            compute_styles_prepared(&doc, &sheets, &prepared, &state, &limits).unwrap();
+        let _ = doc.take_style_change_details();
+
+        let trigger = id(&doc, "trigger");
+        let target = id(&doc, "target");
+        let other = id(&doc, "other");
+        let head = id(&doc, "h");
+        let area = id(&doc, "area");
+        let plain = id(&doc, "plain");
+        type Change = Box<dyn FnOnce(&mut Document)>;
+        let changes: Vec<Change> = vec![
+            Box::new(move |d| d.set_attribute(trigger, "data-open", "").unwrap()),
+            Box::new(move |d| d.set_attribute(trigger, "class", "active").unwrap()),
+            Box::new(move |d| d.set_attribute(target, "class", "selected").unwrap()),
+            Box::new(move |d| d.set_attribute(head, "data-x", "1").unwrap()),
+            Box::new(move |d| d.set_attribute(area, "data-x", "1").unwrap()),
+            Box::new(move |d| {
+                d.remove_attribute(trigger, "data-open").unwrap();
+            }),
+            Box::new(move |d| {
+                d.remove_attribute(target, "data-panel").unwrap();
+            }),
+            Box::new(move |d| d.set_attribute(target, "data-panel", "").unwrap()),
+            Box::new(move |d| {
+                d.remove_attribute(head, "data-x").unwrap();
+                d.remove_attribute(area, "data-x").unwrap();
+            }),
+            Box::new(move |d| {
+                d.remove_child(area, trigger).unwrap();
+            }),
+        ];
+        for (index, change) in changes.into_iter().enumerate() {
+            change(&mut doc);
+            let details = doc.take_style_change_details();
+            let result = restyle_prepared_detailed(
+                &doc, &sheets, &prepared, styles, &state, &state, &details, &limits,
+            )
+            .unwrap();
+            assert_eq!(
+                result.styles,
+                compute_styles_prepared(&doc, &sheets, &prepared, &state, &limits).unwrap(),
+                "step {index}"
+            );
+            let RestyleScope::Nodes(nodes) = result.scope else {
+                panic!(
+                    "step {index}: expected incremental restyle, got {:?}",
+                    result.scope
+                );
+            };
+            assert!(!nodes.contains(&inner), "step {index}");
+            assert!(!nodes.contains(&plain), "step {index}");
+            if index == 0 {
+                assert!(nodes.contains(&target));
+                assert!(!nodes.contains(&host));
+            }
+            if index == 1 {
+                assert!(nodes.contains(&other));
+            }
+            styles = result.styles;
+        }
     }
 }

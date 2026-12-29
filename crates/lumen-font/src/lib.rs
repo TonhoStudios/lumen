@@ -8,6 +8,7 @@ mod cff;
 #[cfg(test)]
 mod cff_tests;
 mod color;
+mod deferred;
 mod outline;
 mod rasterizer;
 mod registry;
@@ -27,6 +28,7 @@ use lumen_error::{ErrorTier, LumenError, Subsystem};
 use lumen_limits::ResourceLimits;
 
 use crate::builtin_font::lumen_test_sans_bytes;
+pub use crate::deferred::{FontDecodeCache, FontSource};
 use crate::rasterizer::{embolden, rasterize_contours};
 pub use crate::registry::{normalize_font_family_key, FaceDescriptors, FontRegistry, FontRequest};
 pub use crate::system_fallback::{
@@ -311,6 +313,8 @@ impl FontLink {
 #[derive(Debug, Clone)]
 pub struct Font {
     chain: Arc<[FontLink]>,
+    /// Fallback families decoded on demand after `chain`.
+    tail: Option<Arc<deferred::LazyTail>>,
 }
 
 /// Fonts are equal when they are clones of the same one.
@@ -344,6 +348,15 @@ impl Font {
     fn from_chain(chain: Vec<FontLink>) -> Self {
         Self {
             chain: chain.into(),
+            tail: None,
+        }
+    }
+
+    /// `chain` must not be empty.
+    fn from_chain_with_tail(chain: Vec<FontLink>, tail: deferred::LazyTail) -> Self {
+        Self {
+            chain: chain.into(),
+            tail: Some(Arc::new(tail)),
         }
     }
 
@@ -354,6 +367,7 @@ impl Font {
         Self::from_chain(
             self.chain
                 .iter()
+                .chain(self.tail.iter().flat_map(|tail| tail.links()))
                 .map(|link| FontLink {
                     instance: link.inner.instance(settings),
                     ..link.clone()
@@ -365,6 +379,13 @@ impl Font {
     /// The file that gives line metrics: the first one that may draw a space.
     fn primary(&self) -> &FontLink {
         let spacing = self.chain.iter().find(|link| link.allows(' '));
+        if spacing.is_none() {
+            if let Some(tail) = &self.tail {
+                if let Some(link) = tail.links().find(|link| link.allows(' ')) {
+                    return link;
+                }
+            }
+        }
         spacing.unwrap_or(&self.chain[0])
     }
 
@@ -380,6 +401,15 @@ impl Font {
                 return (link, glyph_id);
             }
             last = Some((link, 0));
+        }
+        if let Some(tail) = &self.tail {
+            for link in tail.links().filter(|link| link.allows(ch)) {
+                let glyph_id = link.glyph_id(ch);
+                if glyph_id != 0 {
+                    return (link, glyph_id);
+                }
+                last = Some((link, 0));
+            }
         }
         if !ch.is_whitespace() && !ch.is_control() {
             if let Some(found) = system_fallback::active_glyph_for(ch) {

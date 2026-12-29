@@ -153,6 +153,10 @@ impl ScriptContext {
         self.reg(frame, reg)
     }
 
+    pub(super) fn bytecode_reg_ref(&self, frame: &Frame<'_>, reg: Reg) -> &ScriptValue {
+        self.reg_ref(frame, reg)
+    }
+
     fn reg_ref(&self, frame: &Frame<'_>, reg: Reg) -> &ScriptValue {
         self.bc_stack
             .get(frame.base + usize::from(reg))
@@ -595,14 +599,11 @@ impl ScriptContext {
                     return None;
                 };
                 if *n >= 0.0 && n.is_finite() && n.fract() == 0.0 {
-                    Some(
-                        items
-                            .items()
-                            .get(*n as usize)
-                            .map_or(ScriptValue::Undefined, |value| {
-                                value.array_item_value().clone()
-                            }),
-                    )
+                    items
+                        .items()
+                        .get(*n as usize)
+                        .filter(|value| !value.is_array_hole())
+                        .cloned()
                 } else {
                     None
                 }
@@ -822,7 +823,9 @@ impl ScriptContext {
                 value,
                 site,
             } => {
-                if self.fast_instance_write(frame, object, value, site)? {
+                if self.fast_instance_write(frame, object, value, site)?
+                    || self.fast_plain_write(frame, object, value, site)?
+                {
                     if doc.has_changes() {
                         self.sync_live_lists(doc);
                     }
@@ -1058,6 +1061,18 @@ impl ScriptContext {
         depth: usize,
         event_state: Option<&mut EventRuntimeState>,
     ) -> Result<ScriptValue, EvalAbort> {
+        let mut event_state = event_state;
+        if let Some(value) = self.fast_method_call(
+            doc,
+            frame,
+            object,
+            site,
+            fuel,
+            depth,
+            event_state.as_deref_mut(),
+        )? {
+            return Ok(value);
+        }
         let Site::Call {
             args,
             method: Some(method),
@@ -1095,6 +1110,14 @@ impl ScriptContext {
             self.store_at(doc, frame, location, updated)?;
         }
         Ok(result)
+    }
+
+    pub(super) fn bytecode_collect_args(
+        &mut self,
+        frame: &Frame<'_>,
+        args: &[(Reg, bool)],
+    ) -> Vec<ScriptValue> {
+        self.collect_args(frame, args)
     }
 
     fn collect_args(&mut self, frame: &Frame<'_>, args: &[(Reg, bool)]) -> Vec<ScriptValue> {
@@ -1176,7 +1199,7 @@ impl ScriptContext {
 
 /// The table index of a class instance.
 #[inline]
-fn instance_id(pairs: &[(String, ScriptValue)]) -> Option<usize> {
+pub(super) fn instance_id(pairs: &[(String, ScriptValue)]) -> Option<usize> {
     // Canonical instances keep their tag and index first; other layouts use the general
     // lookup so that every representation keeps its meaning.
     if let [(tag_key, ScriptValue::String(tag)), (id_key, ScriptValue::Number(id)), ..] = pairs {

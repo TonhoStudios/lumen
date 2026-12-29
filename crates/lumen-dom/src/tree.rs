@@ -1588,6 +1588,8 @@ impl Document {
         let val_trimmed = value.trim();
         let mut pairs: Vec<(String, String)> = Vec::new();
         let mut replaced = false;
+        let mut found = 0usize;
+        let mut same = false;
 
         if let Some(raw_style) = data.inline_style.as_deref() {
             for decl in raw_style.split(';') {
@@ -1600,6 +1602,8 @@ impl Document {
                     continue;
                 }
                 if k_trim.eq_ignore_ascii_case(&target) {
+                    found += 1;
+                    same = v_trim == val_trimmed;
                     if !val_trimmed.is_empty() && !replaced {
                         pairs.push((target.clone(), val_trimmed.to_owned()));
                         replaced = true;
@@ -1609,12 +1613,20 @@ impl Document {
                 }
             }
         }
+        // A write that changes nothing leaves the document as it is, so its layout stays
+        // current: clearing an absent property or setting the value it already has.
+        if (found == 0 && val_trimmed.is_empty()) || (found == 1 && same && !val_trimmed.is_empty())
+        {
+            return Ok(());
+        }
         if !replaced && !val_trimmed.is_empty() {
             pairs.push((target, val_trimmed.to_owned()));
         }
 
         if pairs.is_empty() {
-            let _ = self.remove_attribute(id, "style")?;
+            if self.get_attribute(id, "style").is_some() {
+                let _ = self.remove_attribute(id, "style")?;
+            }
             return Ok(());
         }
         let mut out = String::new();
@@ -1625,6 +1637,9 @@ impl Document {
             out.push_str(&k);
             out.push_str(": ");
             out.push_str(&v);
+        }
+        if self.get_attribute(id, "style") == Some(out.as_str()) {
+            return Ok(());
         }
         self.set_attribute(id, "style", &out)
     }
@@ -2387,6 +2402,44 @@ mod tests {
                 "footer.webp".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn unchanged_inline_style_writes_keep_the_revision() {
+        let mut doc = Document::new(ResourceLimits::strict_for_tests());
+        let el = doc.create_element("div", &[]).expect("div");
+        doc.append_child(doc.root(), el).expect("append");
+        let start = doc.revision();
+        doc.set_laid_out_revision(start);
+        doc.set_inline_style_property(el, "transition", "")
+            .expect("clear absent");
+        assert_eq!(doc.revision(), start);
+        assert!(doc.is_layout_current());
+        assert_eq!(doc.get_attribute(el, "style"), None);
+
+        doc.set_inline_style_property(el, "color", "red")
+            .expect("set color");
+        let styled = doc.revision();
+        assert!(styled > start);
+        doc.set_laid_out_revision(styled);
+        doc.set_inline_style_property(el, "color", " red ")
+            .expect("same color");
+        doc.set_inline_style_property(el, "transform", "")
+            .expect("clear other");
+        assert_eq!(doc.revision(), styled);
+        assert!(doc.is_layout_current());
+
+        doc.set_attribute(el, "style", "color:red;")
+            .expect("raw style");
+        let raw = doc.revision();
+        doc.set_inline_style_property(el, "color", "red")
+            .expect("same raw color");
+        assert_eq!(doc.revision(), raw);
+
+        doc.set_inline_style_property(el, "color", "")
+            .expect("clear color");
+        assert!(doc.revision() > raw);
+        assert_eq!(doc.get_attribute(el, "style"), None);
     }
 
     #[test]

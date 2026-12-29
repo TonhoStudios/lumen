@@ -47,8 +47,8 @@ pub use parser::{
 };
 pub use restyle::{restyle, restyle_prepared, restyle_prepared_detailed, Restyle, RestyleScope};
 pub use rule_edit::{
-    inner_rule, with_declaration, with_declarations, with_inner_rule, with_prelude,
-    without_declaration,
+    declaration_block, inner_rule, with_declaration, with_declarations, with_inner_rule,
+    with_prelude, without_declaration,
 };
 pub use rule_text::{split_declarations, split_rules, DeclarationText, RuleText};
 pub use selectors::{

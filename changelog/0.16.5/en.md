@@ -2,6 +2,12 @@
 
 ## Improvements
 
+- Decode each web font file once per page and only when text uses it, skipping unused families, weights and fallback fonts and reporting a broken font once.
+- Skip inline style writes that change nothing, keeping the current layout instead of laying the page out again.
+- Report the whole time of loading and settling when `lumen-cli` runs with `--settle`, and note a possible blank page when every pixel of the image has the same color.
+- Include the running and repeating functions in `SCRIPT_CALL_DEPTH` errors, and the callee expression in the error of `new` on a value that is not a constructor.
+- Narrow relational and sibling invalidation using attribute selectors and logical selector alternatives, keeping unrelated document regions out of incremental restyles, which now also cover shadow hosts and their shadow trees.
+- Speed up compiled JavaScript method calls on plain objects and class instances, and writes to existing properties of plain objects, with cached property positions.
 - Narrow incremental restyling for relational selectors by checking which elements each rule can select and whether it reaches preceding or following siblings.
 - Speed up compiled JavaScript reads and writes of class instance fields, reads through object prototypes, and reads with computed string keys.
 - Compile JavaScript functions that use `arguments` to bytecode, including `arguments.callee` and arrows and closures that capture the enclosing arguments.
@@ -27,6 +33,12 @@
 
 ## Fixes
 
+- Make the built-in `Function.prototype[Symbol.hasInstance]` do the ordinary `instanceof` test, so copying it onto another constructor no longer recurses without end.
+- Keep `<script>` elements created by `innerHTML`, `outerHTML` and `insertAdjacentHTML` in the DOM without ever running them.
+- Make `Object.prototype.isPrototypeOf` find a function on the prototype chain of its argument, such as a base class for the classes that extend it.
+- Copy and list the properties of function `prototype` objects in `Object.assign`, object spread, rest destructuring, `Object.entries` and `Object.values`.
+- Give no `prototype` property to arrow functions, methods, async functions and bound functions.
+- Parse the content of `<noscript>` as raw text when scripting is enabled, as browsers do.
 - Move `assignedNodes` and `assignedElements` off `Element.prototype` onto `HTMLSlotElement.prototype` so feature checks and optional calls on non-`<slot>` elements (such as `el.assignedElements?.()`) evaluate to `undefined` instead of throwing.
 - Expose native `state` and `length` accessor descriptors and methods on `History.prototype` so scripts inspecting `Object.getOwnPropertyDescriptor(History.prototype, "state")` receive the native getter.
 - Preserve `this` in optional `super` method calls (`super.method?.()` and `super[key]?.()`) in `lumen-script`.
@@ -70,3 +82,11 @@
 - Expose sanitized `http(s)://host/path` script URLs (stripping userinfo, query strings, and fragments) in `Error.prototype.stack` frames (`vm/errors.rs`, `vm/error_events.rs`), fixing bundlers such as Parcel (`getBundleURL()`) that resolve dynamic chunk paths from `Error().stack`.
 - Treat explicit `undefined` bounds as `0`/`length` (and handle `NaN`/`Infinity` per ECMAScript) in `Array.prototype.slice` and `String.prototype.slice` (`vm/array_methods.rs`, `vm/primitive_methods.rs`), fixing `Array.prototype.slice.call(arguments, 1, undefined)` in libraries such as Splide.js.
 - Expose `addListener`, `removeListener`, `addEventListener`, `removeEventListener`, and `dispatchEvent` as readable/bindable methods on `MediaQueryList` host objects (`vm/natives.rs`, `vm/members.rs`).
+- Make `element.style.cssText` read and replace the whole inline style block, and remove an inline style property when it is set to `null` or `""` (also through `setProperty`) instead of writing `null`.
+- Keep the DOM element as `this` when custom elements are constructed through an ES5 `HTMLElement` adapter installed more than once, and let `for...in` enumerate Web IDL operations such as `MutationObserver.prototype.observe`.
+- Resolve inherited native DOM methods through `super` and class prototypes of custom element subclasses (such as `super.getAttribute()`), and implement `EventTarget` (`addEventListener`, `removeEventListener`, `dispatchEvent`) on `performance`.
+- Convert dynamic `import()` specifiers with `ToString`, so `import(new URL(...))` works, and support import attributes (`with { type: "json" }` and `assert { ... }`) with JSON modules.
+- Call indexed array items through normal property lookup, including inherited items, proxies, and optional calls such as `list[i]?.()`.
+- Keep the raw bytes of binary `data:` URLs in `fetch()` and `XMLHttpRequest`, decoding them lossily only when read as text.
+- Expose `Request.prototype.signal` and the `IntersectionObserverEntry.prototype` attributes (`intersectionRatio`, `isIntersecting`, and others) as prototype getters for feature detection.
+- Preserve `sessionStorage` across page navigations in a session and skip repeated script navigations to an address that already failed to load.

@@ -84,8 +84,11 @@
 
   // ---- Functions ---------------------------------------------------------------------------
   Object.defineProperty(Function.prototype, "name", { value: "", configurable: true });
+  // The ordinary test, which does not ask for Symbol.hasInstance again: pages copy this
+  // function onto constructors of their own.
+  var request = global.__lib_host.request;
   Object.defineProperty(Function.prototype, Symbol.hasInstance, {
-    value: function (value) { return typeof this === "function" && isObject(value) && value instanceof this; }
+    value: global.__lib_host.hasInstance = function (value) { return typeof this === "function" && isObject(value) && request("hasInstance", value, this); }
   });
 
   // ---- Methods that work on any receiver ---------------------------------------------------

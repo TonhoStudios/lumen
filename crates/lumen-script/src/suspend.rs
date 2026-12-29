@@ -142,9 +142,10 @@ fn suspends(expr: &Expr) -> bool {
         | Expr::Call { callee, args }
         | Expr::New { callee, args } => suspends(callee) || args_suspend(args),
         Expr::SuperCall(args) => args_suspend(args),
-        Expr::ImportCall(expr) | Expr::SuperIndex(expr) | Expr::Unary { expr, .. } => {
-            suspends(expr)
+        Expr::ImportCall(expr, options) => {
+            suspends(expr) || options.as_deref().is_some_and(suspends)
         }
+        Expr::SuperIndex(expr) | Expr::Unary { expr, .. } => suspends(expr),
         Expr::Update { target, .. } => target_suspends(target),
         Expr::Binary { left, right, .. } | Expr::Logical { left, right, .. } => {
             suspends(left) || suspends(right)
@@ -749,7 +750,16 @@ impl Lowering {
                 }
             }
             Expr::SuperCall(args) => Expr::SuperCall(self.args(args, out)),
-            Expr::ImportCall(expr) => Expr::ImportCall(Box::new(self.expr(expr, out))),
+            Expr::ImportCall(expr, options) => {
+                let mut specifier = self.expr(expr, out);
+                if options.as_deref().is_some_and(suspends) && !is_stable(&specifier) {
+                    specifier = self.save(specifier, out);
+                }
+                let options = options
+                    .as_deref()
+                    .map(|options| Box::new(self.expr(options, out)));
+                Expr::ImportCall(Box::new(specifier), options)
+            }
             Expr::SuperIndex(expr) => Expr::SuperIndex(Box::new(self.expr(expr, out))),
             Expr::Unary { op, expr } => Expr::Unary {
                 op: *op,

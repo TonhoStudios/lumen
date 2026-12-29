@@ -1370,6 +1370,7 @@ pub(crate) fn set_element_property(
                         | "iframe"
                         | "noembed"
                         | "noframes"
+                        | "noscript"
                 )
             ) =>
         {
@@ -1518,6 +1519,14 @@ fn clone_dom_node(
     };
     if ctx.is_fragment(node_id) {
         ctx.register_document_fragment(cloned)?;
+    }
+    // The clone of a started script is started too.
+    if ctx.is_script_started(node_id)
+        && doc
+            .tag_name(node_id)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case("script"))
+    {
+        ctx.mark_scripts_started([cloned]);
     }
     let source = ctx
         .template_contents
@@ -2471,6 +2480,11 @@ pub(crate) fn get_host_object_property(
                 let len = inline_style_property_names(doc, pairs).len();
                 return Ok(Some(ScriptValue::Number(len as f64)));
             }
+            if prop == "cssText" {
+                let raw = doc.get_attribute(node_id, "style").unwrap_or_default();
+                let text = lumen_css::declaration_block(raw);
+                return Ok(Some(ScriptValue::String(text.into())));
+            }
             if let Ok(index) = prop.parse::<usize>() {
                 let names = inline_style_property_names(doc, pairs);
                 return Ok(Some(
@@ -2722,10 +2736,14 @@ pub(crate) fn set_host_object_property(
             let Some(node_id) = host_node_id(pairs) else {
                 return Ok(true);
             };
-            let s = val.to_js_string();
-            doc.set_inline_style_property(node_id, prop, &s)?;
-            ctx.mark_dom_mutated();
-            record_attr_mutation(ctx, doc, node_id, "style")?;
+            let s = cssom::written_text(Some(&val));
+            let before = doc.revision();
+            if prop == "cssText" {
+                set_inline_css_text(ctx, doc, node_id, &s)?;
+            } else {
+                doc.set_inline_style_property(node_id, prop, &s)?;
+            }
+            note_style_change(ctx, doc, node_id, before)?;
             Ok(true)
         }
         "dataset" => {
@@ -3821,6 +3839,53 @@ fn class_tokens(doc: &Document, node_id: NodeId) -> Vec<String> {
     tokens
 }
 
+/// Replaces the whole inline `style` of `node_id` with the declarations of `text`.
+fn set_inline_css_text(
+    ctx: &ScriptContext,
+    doc: &mut Document,
+    node_id: NodeId,
+    text: &str,
+) -> Result<(), LumenError> {
+    if let Err(violation) = check_limit(
+        LimitKind::StringBytes,
+        text.len(),
+        ctx.limits().max_string_bytes,
+    ) {
+        return Err(record(
+            ErrorTier::Medium,
+            Subsystem::Script,
+            violation.kind.as_str(),
+            violation.to_string(),
+        ));
+    }
+    let block = lumen_css::declaration_block(text);
+    let current = doc.get_attribute(node_id, "style");
+    if block.is_empty() {
+        if current.is_some() {
+            let _ = doc.remove_attribute(node_id, "style")?;
+        }
+        return Ok(());
+    }
+    if current == Some(block.as_str()) {
+        return Ok(());
+    }
+    doc.set_attribute(node_id, "style", &block)
+}
+
+/// Records a write to an inline style when it changed the document since revision `before`.
+fn note_style_change(
+    ctx: &mut ScriptContext,
+    doc: &Document,
+    node_id: NodeId,
+    before: u64,
+) -> Result<(), LumenError> {
+    if doc.revision() == before {
+        return Ok(());
+    }
+    ctx.mark_dom_mutated();
+    record_attr_mutation(ctx, doc, node_id, "style")
+}
+
 fn call_style_method(
     ctx: &mut ScriptContext,
     doc: &mut Document,
@@ -3831,13 +3896,23 @@ fn call_style_method(
     match method {
         "setProperty" => {
             if args.len() >= 2 {
-                doc.set_inline_style_property(
-                    node_id,
-                    &args[0].to_js_string(),
-                    &args[1].to_js_string(),
-                )?;
-                ctx.mark_dom_mutated();
-                record_attr_mutation(ctx, doc, node_id, "style")?;
+                let mut value = cssom::written_text(args.get(1));
+                let important = match args.get(2) {
+                    None | Some(ScriptValue::Undefined | ScriptValue::Null) => false,
+                    Some(priority) => {
+                        let priority = priority.to_js_string();
+                        if !priority.is_empty() && !priority.eq_ignore_ascii_case("important") {
+                            return Ok(ScriptValue::Undefined);
+                        }
+                        !priority.is_empty()
+                    }
+                };
+                if important && !value.trim().is_empty() {
+                    value = format!("{} !important", value.trim());
+                }
+                let before = doc.revision();
+                doc.set_inline_style_property(node_id, &args[0].to_js_string(), &value)?;
+                note_style_change(ctx, doc, node_id, before)?;
             }
             Ok(ScriptValue::Undefined)
         }
@@ -3860,9 +3935,9 @@ fn call_style_method(
             let prev = doc
                 .get_inline_style_property(node_id, &prop)
                 .unwrap_or_default();
+            let before = doc.revision();
             doc.set_inline_style_property(node_id, &prop, "")?;
-            ctx.mark_dom_mutated();
-            record_attr_mutation(ctx, doc, node_id, "style")?;
+            note_style_change(ctx, doc, node_id, before)?;
             Ok(ScriptValue::String(prev.into()))
         }
         _ => Ok(ScriptValue::Undefined),
@@ -5567,7 +5642,15 @@ fn serialize_inner_html(
                         let raw = node.parent.and_then(|parent| doc.tag_name(parent));
                         if matches!(
                             raw,
-                            Some("script" | "style" | "xmp" | "iframe" | "noembed" | "noframes")
+                            Some(
+                                "script"
+                                    | "style"
+                                    | "xmp"
+                                    | "iframe"
+                                    | "noembed"
+                                    | "noframes"
+                                    | "noscript"
+                            )
                         ) {
                             out.push_str(text);
                         } else {
@@ -5640,12 +5723,12 @@ fn document_write(
         return Ok(());
     };
     let wrapped = format!("<!DOCTYPE html><html><body>{html}</body></html>");
-    let parsed = lumen_html::parse_html(&wrapped, ctx.limits())?;
+    let parsed = lumen_html::parse_html_with_scripting(&wrapped, ctx.limits(), true)?;
     let frag_doc = &parsed.document;
     let mut added = Vec::new();
     // The markup without its scripts, parsed as `innerHTML` does.
     let holder = doc.create_element("div", &[])?;
-    set_element_inner_html(ctx, doc, holder, html)?;
+    parse_element_inner_html(ctx, doc, holder, html, true)?;
     for node in doc.children(holder) {
         doc.insert_before(parent, node, before)?;
         added.push(node);
@@ -5685,6 +5768,19 @@ fn set_element_inner_html(
     node_id: NodeId,
     frag: &str,
 ) -> Result<(), LumenError> {
+    parse_element_inner_html(ctx, doc, node_id, frag, false)
+}
+
+/// Replaces the children of `node_id` with the parsed `frag`. `<script>` elements are kept
+/// and marked as already started, so they never run; with `drop_scripts` the ones outside a
+/// `<template>` are left out, for `document.write`, which makes its own.
+fn parse_element_inner_html(
+    ctx: &mut ScriptContext,
+    doc: &mut Document,
+    node_id: NodeId,
+    frag: &str,
+    drop_scripts: bool,
+) -> Result<(), LumenError> {
     if let Err(violation) = check_limit(
         LimitKind::StringBytes,
         frag.len(),
@@ -5713,16 +5809,17 @@ fn set_element_inner_html(
     let mut added_nodes = Vec::new();
     if !frag.is_empty() {
         let wrapped = format!("<!DOCTYPE html><html><body>{frag}</body></html>");
-        let parsed = lumen_html::parse_html(&wrapped, ctx.limits())?;
+        // Template contents belong to an inert document, where scripting is off.
+        let scripting = !ctx.in_template_content(doc, node_id);
+        let parsed = lumen_html::parse_html_with_scripting(&wrapped, ctx.limits(), scripting)?;
         let frag_doc = &parsed.document;
         let container = frag_doc
             .first_document_element(lumen_dom::DocumentElement::Body)
             .unwrap_or_else(|| frag_doc.root());
 
-        // Iteratively clone parsed fragment children. Live-DOM innerHTML strips <script>
-        // subtrees, whereas inert <template> content preserves <script> elements as already
-        // started (matching HTML5 fragment parsing so template loaders can inspect attributes
-        // and text without ever auto-executing them).
+        // Iteratively clone parsed fragment children. As in HTML fragment parsing, <script>
+        // elements stay in the tree marked as already started: they never run, even when
+        // moved into the document later.
         let target_in_template = ctx.template_content_roots.contains(&node_id);
         let mut stack: Vec<(NodeId, NodeId, bool, bool)> = direct_child_nodes(frag_doc, container)
             .into_iter()
@@ -5738,7 +5835,7 @@ fn set_element_inner_html(
                 NodeKind::Element(el) => {
                     let tag = frag_doc.tag_name(src_id).unwrap_or("");
                     let is_script = tag.eq_ignore_ascii_case("script");
-                    if is_script && !in_template {
+                    if is_script && drop_scripts && !in_template {
                         continue;
                     }
                     let attrs: Vec<(&str, &str)> = el

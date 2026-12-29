@@ -58,6 +58,13 @@ impl ScriptContext {
         }
     }
 
+    /// Whether `test` is the built-in `Function.prototype[Symbol.hasInstance]`, which does
+    /// what `instanceof` does without a custom one.
+    pub(super) fn is_ordinary_has_instance(&self, test: &StaticMember) -> bool {
+        matches!(test, StaticMember::Value(ScriptValue::Function(id))
+            if self.library_function("hasInstance") == Some(*id))
+    }
+
     /// Calls a function of the built-in library. `undefined` when the library failed to load.
     pub(super) fn call_library(
         &mut self,

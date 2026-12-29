@@ -851,6 +851,36 @@ impl ScriptContext {
         }
     }
 
+    /// Whether the function `fid` itself is on the `[[Prototype]]` chain of `value`, as a
+    /// base class is for the classes that extend it.
+    pub(super) fn function_on_prototype_chain(
+        &self,
+        doc: &Document,
+        value: &ScriptValue,
+        fid: usize,
+    ) -> bool {
+        let mut current = value.clone();
+        // `setPrototypeOf` on functions may make a cycle: bound the walk.
+        for _ in 0..=self.limits.max_script_call_depth {
+            let next = match self.proxy_target_handler(&current) {
+                Some((target, _)) => self.prototype_of(doc, &target),
+                None => self.prototype_of(doc, &current),
+            };
+            current = match next {
+                ScriptValue::Null => return false,
+                ScriptValue::Function(id) if id == fid => return true,
+                ScriptValue::Object(ref pairs)
+                    if host_object_tag(pairs) == Some("fn_prototype") =>
+                {
+                    host_usize_field(pairs, "__lumen_fn_id")
+                        .map_or_else(|| next.clone(), |owner| self.table_prototype_value(owner))
+                }
+                other => other,
+            };
+        }
+        false
+    }
+
     /// Whether `fid.prototype` is on the prototype chain of `value`, link by link.
     pub(super) fn prototype_chain_has(
         &self,
@@ -890,7 +920,7 @@ impl ScriptContext {
         key: &str,
         value: ScriptValue,
     ) -> Result<(), LumenError> {
-        if key == "prototype" {
+        if key == "prototype" && self.has_prototype_property(id) {
             if self.link_prototype(id, &value)? {
                 return Ok(());
             }
@@ -1001,6 +1031,19 @@ impl ScriptContext {
             }
         }
         owner
+    }
+
+    /// Whether function `fn_id` has a built-in `prototype` property. Arrows, methods, async
+    /// functions and bound functions have none; generators keep theirs. Native functions are
+    /// left as they are.
+    pub(super) fn has_prototype_property(&self, fn_id: usize) -> bool {
+        match self.functions.get(fn_id) {
+            Some(CallableFn::User { node, .. }) => {
+                node.is_generator || !(node.is_arrow || node.is_method || node.is_async)
+            }
+            Some(CallableFn::Bound { .. }) => false,
+            _ => true,
+        }
     }
 
     pub(crate) fn fn_prototype_value(&self, fn_id: usize) -> ScriptValue {
@@ -1168,10 +1211,18 @@ impl ScriptContext {
     /// `super.prop` in a class that extends `parent`: a member of `parent.prototype` as it is
     /// now, also when a script replaced it with another object.
     pub(super) fn super_member(&self, parent: usize, prop: &str) -> ScriptValue {
-        self.linked_prototypes
-            .get(&parent)
-            .and_then(|link| self.raw_property_through(link, prop, 1))
-            .unwrap_or_else(|| self.fn_prototype_property(parent, prop))
+        if let Some(link) = self.linked_prototypes.get(&parent) {
+            if let Some(value) = self.raw_property_through(link, prop, 1) {
+                return value;
+            }
+            if let Some(value) = self
+                .object_class(link)
+                .and_then(|class| self.native_class_member(class, prop))
+            {
+                return value;
+            }
+        }
+        self.fn_prototype_property(parent, prop)
     }
 
     pub(crate) fn fn_prototype_property(&self, fn_id: usize, prop: &str) -> ScriptValue {
@@ -1185,6 +1236,18 @@ impl ScriptContext {
         if matches!(self.functions.get(fn_id), Some(CallableFn::Class(_))) {
             if let Some(method) = self.find_class_method(fn_id, prop) {
                 return ScriptValue::Function(method);
+            }
+        }
+        // Native methods of the built-in constructor a class descends from
+        // (`super.getAttribute` in a subclass of a custom element base class).
+        if matches!(
+            self.functions.get(fn_id),
+            Some(CallableFn::Class(_) | CallableFn::User { .. })
+        ) && !self.prototype_ends_early(fn_id)
+        {
+            let owner = self.prototype_owner(fn_id);
+            if let Some(value) = self.native_class_member(owner, prop) {
+                return value;
             }
         }
         if fn_id == self.host_fns.array {

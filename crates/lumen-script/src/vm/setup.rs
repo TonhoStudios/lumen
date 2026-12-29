@@ -82,6 +82,17 @@ const HOST_CLASS_METHODS: &[(&str, &[&str])] = &[
     ("TextDecoder", &["decode"]),
 ];
 
+/// The operations of the Web IDL interface of host objects tagged `tag`.
+pub(super) fn web_idl_operations(tag: &str) -> &'static [&'static str] {
+    let Some((_, class)) = HOST_CLASSES.iter().find(|(known, _)| *known == tag) else {
+        return &[];
+    };
+    HOST_CLASS_METHODS
+        .iter()
+        .find(|(known, _)| known == class)
+        .map_or(&[], |(_, methods)| *methods)
+}
+
 impl ScriptContext {
     /// Creates an empty sandboxed scripting context initialized with built-in globals (`window`,
     /// `document`, `location`, `history`, `console`, `Math`, `JSON`, `localStorage`,

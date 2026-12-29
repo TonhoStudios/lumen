@@ -10,7 +10,7 @@ mod net_loader;
 mod view_loader;
 mod web_fonts;
 pub use view_loader::ViewLoader;
-use web_fonts::build_font_registry;
+use web_fonts::build_page_font_registry;
 mod parallel;
 pub mod sandbox;
 mod script_layout;
@@ -33,7 +33,9 @@ use lumen_display::{DisplayList, Framebuffer, PaintBackend};
 use lumen_dom::{Document, NodeId, NodeKind, ScriptSource, StylesheetSource};
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_font::{Font, FontRegistry};
+#[cfg(test)]
 use lumen_html::parse_html;
+use lumen_html::parse_html_with_scripting;
 use lumen_ipc::{os_ipc_pair, ContentToHost, HostToContent, IpcChannel, OsIpcChannel, OsIpcPair};
 use lumen_layout::{LayoutImage, LayoutInteractionState, LayoutTree, MeasuredPage, ViewportScroll};
 use lumen_limits::{check_limit, LimitKind, ResourceLimits};
@@ -586,6 +588,25 @@ pub(crate) fn apply_initial_keyframes_in_place(
     }
 }
 
+/// Entries of `localStorage` or `sessionStorage`, by origin.
+type StorageSnapshot = HashMap<String, Vec<(String, String)>>;
+
+/// The web storage a session carries from one page to the next.
+#[derive(Clone, Copy)]
+pub(crate) struct WebStorage<'a> {
+    pub(crate) local: &'a StorageSnapshot,
+    pub(crate) session: Option<&'a StorageSnapshot>,
+}
+
+impl<'a> WebStorage<'a> {
+    const fn local(local: &'a StorageSnapshot) -> Self {
+        Self {
+            local,
+            session: None,
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_document_scripts_with_context(
@@ -609,7 +630,7 @@ pub(crate) fn execute_document_scripts_with_context(
         vp_height,
         location_href,
         origin,
-        local_storage,
+        local_storage.map(WebStorage::local),
         None,
         None,
         Default::default(),
@@ -630,7 +651,7 @@ pub(crate) fn execute_document_scripts_with_context_and_net(
     vp_height: u32,
     location_href: &str,
     origin: Option<&str>,
-    local_storage: Option<&HashMap<String, Vec<(String, String)>>>,
+    storage: Option<WebStorage<'_>>,
     cookie_jar: Option<Arc<Mutex<CookieJar>>>,
     http_cache: Option<Arc<Mutex<HttpCache>>>,
     referrer_policy: lumen_net::referrer::ReferrerPolicy,
@@ -648,8 +669,11 @@ pub(crate) fn execute_document_scripts_with_context_and_net(
     }
     let effective_origin = origin.unwrap_or("local://document");
     ctx.set_origin(effective_origin);
-    if let Some(snap) = local_storage {
-        ctx.set_local_storage_snapshot(snap.clone());
+    if let Some(storage) = storage {
+        ctx.set_local_storage_snapshot(storage.local.clone());
+        if let Some(session) = storage.session {
+            ctx.set_session_storage_snapshot(session.clone());
+        }
     }
     if crate::sandbox::network_reachable() {
         let jar = cookie_jar.unwrap_or_else(|| Arc::new(Mutex::new(CookieJar::new())));
@@ -907,7 +931,7 @@ fn layout_and_transfer_display_list_with_styles(
     styles: &[ComputedStyle],
     font_registry: &FontRegistry,
     images: &HashMap<String, LayoutImage>,
-    warnings: Vec<LumenError>,
+    mut warnings: Vec<LumenError>,
     scroll: ViewportScroll,
     layout_state: &LayoutInteractionState,
     vp_width: u32,
@@ -927,6 +951,7 @@ fn layout_and_transfer_display_list_with_styles(
     };
     let (layout_tree, display_list, work) =
         frame_layout::lay_out(&inputs, (vp_width, vp_height), scroll, layout_state, kept)?;
+    web_fonts::take_font_failures(font_registry, &mut warnings);
     trace!(
         "layout ({}): {} boxes, {} items in {:.1} ms",
         match work {
@@ -1039,7 +1064,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage<B: PaintBackend>
         layout_state,
         origin,
         location_href,
-        local_storage,
+        local_storage.map(WebStorage::local),
         None,
         None,
         options,
@@ -1062,7 +1087,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
     layout_state: &LayoutInteractionState,
     origin: Option<&str>,
     location_href: Option<&str>,
-    local_storage: Option<&HashMap<String, Vec<(String, String)>>>,
+    storage: Option<WebStorage<'_>>,
     cookie_jar: Option<Arc<Mutex<CookieJar>>>,
     http_cache: Option<Arc<Mutex<HttpCache>>>,
     options: &RenderOptions,
@@ -1097,7 +1122,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
                 }
             };
 
-            let mut html_out = parse_html(&doc_html, &options.limits)?;
+            let mut html_out = parse_html_with_scripting(&doc_html, &options.limits, true)?;
             trace!(
                 "parse_html: {} bytes, {} stylesheets, {} nodes",
                 doc_html.len(),
@@ -1111,9 +1136,10 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
                 .as_bytes()
                 .windows(7)
                 .any(|w| w.eq_ignore_ascii_case(b"<script"));
+            let font_cache = lumen_font::FontDecodeCache::new(&options.limits);
             let script_layout = may_have_scripts.then(|| {
-                Arc::new(Mutex::new(script_layout::ScriptLayout::new(
-                    script_layout::ScriptLayoutInputs {
+                let mut layout =
+                    script_layout::ScriptLayout::new(script_layout::ScriptLayoutInputs {
                         fonts: script_layout::PageFonts::Files(web_fonts.clone()),
                         images: images.get().clone(),
                         css_state: css_state.clone(),
@@ -1121,8 +1147,9 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
                         viewport: (vp_width, vp_height),
                         scroll,
                         limits: options.limits,
-                    },
-                )))
+                    });
+                layout.set_font_cache(font_cache.clone());
+                Arc::new(Mutex::new(layout))
             });
 
             let effective_href = location_href.unwrap_or("local://document/");
@@ -1137,7 +1164,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
                 vp_height,
                 effective_href,
                 origin,
-                local_storage,
+                storage,
                 cookie_jar.clone(),
                 http_cache,
                 referrer_policy,
@@ -1245,9 +1272,13 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
 
             let font_registry = match cached_fonts {
                 Some(reg) => reg,
-                None => {
-                    build_font_registry(&stylesheets, web_fonts, &options.limits, &mut warnings)
-                }
+                None => build_page_font_registry(
+                    &stylesheets,
+                    web_fonts,
+                    &options.limits,
+                    &mut warnings,
+                    &font_cache,
+                ),
             };
             let base_css_state = reused_state.as_ref().unwrap_or(css_state);
             let (styles, settled_state) = if matches!(restyle_scope, lumen_css::RestyleScope::None)
@@ -1347,7 +1378,7 @@ pub(crate) fn render_document_pipeline_with_backend_and_storage_and_net<B: Paint
                 host,
                 None,
             )?;
-            if may_have_scripts || local_storage.is_some() {
+            if may_have_scripts || storage.is_some() {
                 let revision = html_out.document.revision();
                 populate_document_layout_rects(
                     &mut html_out.document,
@@ -1443,8 +1474,13 @@ pub(crate) fn render_existing_document_with_backend<B: PaintBackend>(
         &mut warnings,
     )?;
     let empty_fonts = HashMap::new();
-    let font_registry =
-        build_font_registry(&stylesheets, &empty_fonts, &options.limits, &mut warnings);
+    let font_registry = build_page_font_registry(
+        &stylesheets,
+        &empty_fonts,
+        &options.limits,
+        &mut warnings,
+        &lumen_font::FontDecodeCache::new(&options.limits),
+    );
     let mut eff_layout_state = layout_state.clone();
     eff_layout_state.pseudo_styles =
         compute_pseudo_styles_with_state(doc, &stylesheets, &styles, css_state, &options.limits)?;

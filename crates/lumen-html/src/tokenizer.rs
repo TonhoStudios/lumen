@@ -36,6 +36,7 @@ pub(crate) struct Tokenizer<'a> {
     pos: usize,
     mode: TokenizerMode,
     max_attributes: usize,
+    scripting_enabled: bool,
 }
 
 impl<'a> Tokenizer<'a> {
@@ -46,7 +47,14 @@ impl<'a> Tokenizer<'a> {
             pos: 0,
             mode: TokenizerMode::Data,
             max_attributes,
+            scripting_enabled: false,
         }
+    }
+
+    /// With scripting enabled, `<noscript>` holds raw text.
+    pub(crate) fn with_scripting(mut self, enabled: bool) -> Self {
+        self.scripting_enabled = enabled;
+        self
     }
 
     pub(crate) fn next_token(&mut self) -> Option<Token> {
@@ -306,6 +314,7 @@ impl<'a> Tokenizer<'a> {
         self.mode = match name.as_str() {
             "style" => TokenizerMode::RawText("style"),
             "script" => TokenizerMode::RawText("script"),
+            "noscript" if self.scripting_enabled => TokenizerMode::RawText("noscript"),
             "title" => TokenizerMode::RcData("title"),
             "textarea" => TokenizerMode::RcData("textarea"),
             _ => TokenizerMode::Data,

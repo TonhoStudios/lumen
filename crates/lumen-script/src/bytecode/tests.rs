@@ -966,3 +966,107 @@ fn class_instance_fields_and_inherited_data_match_the_tree_walker() {
     "#;
     compiled(inherited);
 }
+
+#[test]
+fn cached_method_calls_follow_own_and_inherited_changes() {
+    let result = compiled(
+        r#"
+      var proto = { run: function (x) { return this.n + x; } };
+      var own = { n: 2, run: function (x, y) { return this.n + x + (y || 0); } };
+      var inherited = Object.create(proto);
+      inherited.n = 5;
+      class Base { run(x) { return this.n + x + 10; } }
+      class Derived extends Base { constructor() { super(); this.n = 1; } }
+      var instance = new Derived();
+      var plain = new Base(); plain.n = 3;
+      var gets = 0;
+      var getter = { get run() { gets++; return function (x) { return 100 + x; }; } };
+      var traps = 0;
+      var proxy = new Proxy(own, {
+        get: function (target, key) { traps++; return target[key]; }
+      });
+      function call(o, x) { return o.run(x); }
+      function dynamic(o, k, x) { return o[k](...[x, 1]); }
+      var out = [];
+      for (var i = 0; i < 3; i++) {
+        out.push(call(own, i), call(inherited, i), call(instance, i), call(plain, i));
+      }
+      proto.run = function (x) { return 50 + x; };
+      out.push(call(inherited, 1));
+      Base.prototype.run = function (x) { return 70 + x; };
+      out.push(call(plain, 1), call(instance, 2));
+      delete own.n;
+      out.push(dynamic(own, 'run', 4));
+      own.run = function (x) { return 80 + x; };
+      out.push(call(own, 2), call(getter, 1), call(proxy, 3));
+      inherited.run = 4;
+      try { call(inherited, 0); } catch (e) { out.push('error'); }
+      out.push(gets, traps);
+      out.join(',');
+    "#,
+    );
+    assert_eq!(
+        result,
+        "2,5,11,13,3,6,12,14,4,7,13,15,51,71,72,NaN,82,101,83,error,1,1"
+    );
+}
+
+#[test]
+fn cached_plain_object_writes_preserve_accessors_and_restrictions() {
+    let result = compiled(
+        r#"
+      var log = [];
+      var a = { first: 0, x: 1 };
+      var b = { x: 2 };
+      var accessor = {
+        get x() { return 30; },
+        set x(v) { log.push('set' + v); }
+      };
+      var inherited = Object.create(accessor);
+      var frozen = Object.freeze({ x: 4 });
+      var readonly = {};
+      Object.defineProperty(readonly, 'x', { value: 5, writable: false });
+      var proxy = new Proxy({ x: 6 }, {
+        set: function (target, key, value) { log.push('proxy' + value); target[key] = value; return true; }
+      });
+      function write(o, v) { o.x = v; }
+      function dynamic(o, k, v) { o[k] = v; }
+      for (var i = 0; i < 3; i++) {
+        write(a, i); write(b, i + 10); dynamic(a, 'first', i + 20);
+      }
+      write(accessor, 7); write(inherited, 8);
+      try { write(frozen, 9); } catch (e) { log.push('frozen'); }
+      try { write(readonly, 9); } catch (e) { log.push('readonly'); }
+      write(proxy, 11);
+      delete a.x;
+      write(a, 12);
+      var child = { x: 1 };
+      var parent = { label: 'parent' };
+      function proto(o, p) { o.__proto__ = p; }
+      proto(child, parent);
+      var array = [1, 2, 3];
+      function size(o, n) { o.length = n; }
+      size(array, 1);
+      var text = Object.create(null);
+      text.x = '';
+      write(text, 'unchanged');
+      dynamic(a, 'new', 3);
+      [a.x, a.first, a['new'], b.x, accessor.x, frozen.x, readonly.x,
+       child.label, array.length, text.x, log.join('|')].join(',');
+    "#,
+    );
+    assert_eq!(
+        result,
+        "12,22,3,12,30,4,5,parent,1,unchanged,set7|set8|proxy11"
+    );
+}
+
+#[test]
+fn indexed_array_calls_read_inherited_items() {
+    let source = "function call(list, i) { return list[i](); } \
+        var list = [function () { return 1; }, Math.floor.bind(null, 2.5)]; \
+        Array.prototype[3] = function () { return 3; }; \
+        call(list, 0); call(list, 0); \
+        [call(list, 0), call(list, 1), call(list, 3), typeof list[3]].join();";
+    assert_eq!(compiled(source), "1,2,3,function");
+}

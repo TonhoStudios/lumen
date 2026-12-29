@@ -57,9 +57,16 @@ impl ScriptContext {
                 // Not an array method: what the array inherits (`list.constructor(n)`, as
                 // lodash's deep clone does, or a method of `Object.prototype`).
                 let receiver = ScriptValue::Array(array.clone());
-                if let ScriptValue::Function(fn_id) =
-                    self.get_member_value(doc, &receiver, method)?
-                {
+                let mut event_state = event_state;
+                let found = self.read_script_property(
+                    doc,
+                    &receiver,
+                    &ReceiverKey::Named(method),
+                    fuel,
+                    call_depth,
+                    event_state.as_deref_mut(),
+                )?;
+                if let ScriptValue::Function(fn_id) = found {
                     let result = self.call_fn_with_this(
                         doc,
                         fn_id,
@@ -71,6 +78,27 @@ impl ScriptContext {
                     )?;
                     return Ok((result, None));
                 }
+                if let Some(proxy) = self.proxy_id(&found) {
+                    let result = self.proxy_apply(
+                        doc,
+                        proxy,
+                        args,
+                        Some(receiver),
+                        fuel,
+                        call_depth,
+                        event_state,
+                    )?;
+                    return Ok((result, None));
+                }
+                return self.call_array_method(
+                    doc,
+                    array,
+                    method,
+                    args,
+                    fuel,
+                    call_depth,
+                    event_state,
+                );
             }
             self.call_array_method(doc, array, method, args, fuel, call_depth, event_state)
         }
