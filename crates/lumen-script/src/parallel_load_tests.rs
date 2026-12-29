@@ -111,3 +111,105 @@ fn waiting_for_the_network_is_not_script_time() {
         ScriptValue::String("late5000".into())
     );
 }
+
+#[test]
+fn nested_inserted_scripts_start_loading_before_earlier_elements_finish() {
+    let _logs = ScopedThreadLogDir::new_temp("parallel_loads_nested");
+    let limits = ResourceLimits::default();
+    let mut doc = parse_html("<body></body>", &limits).unwrap().document;
+    let mut ctx = ScriptContext::new(limits);
+    let later_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let seen = Arc::clone(&later_started);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&requests);
+
+    ctx.set_fetch_resolver(Some(Arc::new(move |_, request| {
+        let name = request
+            .url
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        log.lock().unwrap().push(name.clone());
+        if name == "later" {
+            seen.store(true, Ordering::SeqCst);
+        }
+        Ok(answer(&format!("ran += '{name};';")))
+    })));
+    ctx.enable_parallel_loads(|| Ok(()));
+
+    // The first script inserts another one. The second script of the first batch runs before
+    // that nested one, and by then the nested download must already have started.
+    ctx.eval_script(
+        &mut doc,
+        r#"
+        var ran = '';
+        var first = document.createElement('script');
+        first.src = 'https://example.test/first';
+        first.onload = function () {
+            var later = document.createElement('script');
+            later.src = 'https://example.test/later';
+            document.body.appendChild(later);
+        };
+        var second = document.createElement('script');
+        second.src = 'https://example.test/second';
+        document.body.appendChild(first);
+        document.body.appendChild(second);
+        "#,
+    )
+    .unwrap();
+
+    assert_eq!(
+        ctx.eval_script(&mut doc, "ran").unwrap(),
+        ScriptValue::String("first;second;later;".into())
+    );
+    assert!(later_started.load(Ordering::SeqCst));
+    let mut requested = requests.lock().unwrap().clone();
+    requested.sort();
+    assert_eq!(requested, vec!["first", "later", "second"]);
+}
+
+#[test]
+fn changed_source_of_an_inserted_script_does_not_use_the_earlier_download() {
+    let _logs = ScopedThreadLogDir::new_temp("parallel_loads_changed");
+    let limits = ResourceLimits::default();
+    let mut doc = parse_html("<body></body>", &limits).unwrap().document;
+    let mut ctx = ScriptContext::new(limits);
+    ctx.set_fetch_resolver(Some(Arc::new(|_, request| {
+        let name = request.url.rsplit('/').next().unwrap_or_default();
+        if name == "broken" {
+            return Ok(ScriptFetchResponse {
+                status: 404,
+                headers: Vec::new(),
+                body: String::new(),
+                binary_body: None,
+            });
+        }
+        Ok(answer(&format!("ran += '{name};';")))
+    })));
+    ctx.enable_parallel_loads(|| Ok(()));
+    ctx.eval_script(
+        &mut doc,
+        r#"
+        var ran = '';
+        for (var i = 0; i < 20; i++) {
+            var s = document.createElement('script');
+            s.src = 'https://example.test/s' + i;
+            document.body.appendChild(s);
+            if (i === 0) { s.setAttribute('src', 'https://example.test/changed'); }
+        }
+        var bad = document.createElement('script');
+        bad.src = 'https://example.test/broken';
+        bad.onerror = function () { ran += 'error;'; };
+        document.body.appendChild(bad);
+        "#,
+    )
+    .unwrap();
+    let ran = ctx.eval_script(&mut doc, "ran").unwrap().to_js_string();
+    let mut expected = String::from("changed;");
+    for i in 1..20 {
+        expected.push_str(&format!("s{i};"));
+    }
+    expected.push_str("error;");
+    assert_eq!(ran, expected);
+}

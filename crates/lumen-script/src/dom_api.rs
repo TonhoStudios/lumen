@@ -2237,21 +2237,15 @@ pub(crate) fn get_host_object_property(
         }
         "document" => match prop {
             "body" => Ok(Some(
-                doc.elements_by_tag_name("body")
-                    .into_iter()
-                    .next()
+                doc.first_document_element(lumen_dom::DocumentElement::Body)
                     .map_or(ScriptValue::Null, ScriptValue::Element),
             )),
             "head" => Ok(Some(
-                doc.elements_by_tag_name("head")
-                    .into_iter()
-                    .next()
+                doc.first_document_element(lumen_dom::DocumentElement::Head)
                     .map_or(ScriptValue::Null, ScriptValue::Element),
             )),
             "documentElement" => Ok(Some(
-                doc.elements_by_tag_name("html")
-                    .into_iter()
-                    .next()
+                doc.first_document_element(lumen_dom::DocumentElement::Html)
                     .map_or(ScriptValue::Null, ScriptValue::Element),
             )),
             "title" => {
@@ -2285,9 +2279,7 @@ pub(crate) fn get_host_object_property(
             "nodeType" => Ok(Some(ScriptValue::Number(9.0))),
             "nodeName" => Ok(Some(ScriptValue::String("#document".into()))),
             "activeElement" => Ok(Some(
-                doc.elements_by_tag_name("body")
-                    .into_iter()
-                    .next()
+                doc.first_document_element(lumen_dom::DocumentElement::Body)
                     .map_or(ScriptValue::Null, ScriptValue::Element),
             )),
             "currentScript" => Ok(Some(
@@ -2709,7 +2701,8 @@ pub(crate) fn set_host_object_property(
             let title_text = val.to_js_string();
             if let Some(tid) = doc.elements_by_tag_name("title").into_iter().next() {
                 doc.set_text_content(tid, &title_text)?;
-            } else if let Some(head) = doc.elements_by_tag_name("head").into_iter().next() {
+            } else if let Some(head) = doc.first_document_element(lumen_dom::DocumentElement::Head)
+            {
                 let tid = doc.create_element("title", &[])?;
                 doc.append_child(head, tid)?;
                 doc.set_text_content(tid, &title_text)?;
@@ -5641,7 +5634,8 @@ fn document_write(
         },
         None => (None, None),
     };
-    let Some(parent) = parent.or_else(|| doc.elements_by_tag_name("body").into_iter().next())
+    let Some(parent) =
+        parent.or_else(|| doc.first_document_element(lumen_dom::DocumentElement::Body))
     else {
         return Ok(());
     };
@@ -5722,9 +5716,7 @@ fn set_element_inner_html(
         let parsed = lumen_html::parse_html(&wrapped, ctx.limits())?;
         let frag_doc = &parsed.document;
         let container = frag_doc
-            .elements_by_tag_name("body")
-            .into_iter()
-            .next()
+            .first_document_element(lumen_dom::DocumentElement::Body)
             .unwrap_or_else(|| frag_doc.root());
 
         // Iteratively clone parsed fragment children. Live-DOM innerHTML strips <script>

@@ -26,6 +26,28 @@ pub(crate) struct ComputedStyles {
     stale: bool,
     /// The query containers as the page's layout sized them.
     containers: lumen_css::ContainerSizes,
+    snapshots: HashMap<(NodeId, Option<PseudoElement>), Snapshot>,
+    snapshot_bytes: usize,
+    snapshot_state: Option<(u64, (u32, u32))>,
+}
+
+/// Bounds on the serialized styles kept between calls to getComputedStyle.
+const MAX_SNAPSHOTS: usize = 128;
+const MAX_SNAPSHOT_BYTES: usize = 2 * 1024 * 1024;
+
+type RectBits = Option<[u32; 4]>;
+
+#[derive(Debug, Clone)]
+struct Snapshot {
+    properties: crate::ObjectPairs,
+    layout: RectBits,
+    parent_layout: (Option<NodeId>, RectBits),
+    bytes: usize,
+    stored: usize,
+}
+
+fn rect_bits(rect: Option<(f32, f32, f32, f32)>) -> RectBits {
+    rect.map(|(x, y, w, h)| [x.to_bits(), y.to_bits(), w.to_bits(), h.to_bits()])
 }
 
 impl ComputedStyles {
@@ -46,10 +68,19 @@ impl ComputedStyles {
 
     pub(crate) fn invalidate(&mut self) {
         self.stale = true;
+        self.clear_snapshots();
+    }
+
+    fn clear_snapshots(&mut self) {
+        self.snapshots.clear();
+        self.snapshot_bytes = 0;
     }
 
     /// Answers `@container` rules with `containers`, the sizes the page's layout found.
     pub(crate) fn set_containers(&mut self, containers: lumen_css::ContainerSizes) {
+        if self.containers != containers {
+            self.clear_snapshots();
+        }
         if let Some(styles) = self.cached.as_mut() {
             styles.set_containers(&containers);
         }
@@ -94,7 +125,69 @@ impl ComputedStyles {
         Ok(())
     }
 
-    pub(crate) fn for_element(
+    /// The host object of getComputedStyle and the bytes it charges to the script heap.
+    /// Repeated reads of an unchanged element share the serialized properties.
+    pub(crate) fn object_for_element(
+        &mut self,
+        doc: &Document,
+        node: NodeId,
+        pseudo: Option<PseudoElement>,
+        viewport: (u32, u32),
+    ) -> Result<(crate::ObjectPairs, usize, bool), LumenError> {
+        let state = (doc.revision(), viewport);
+        if self.stale || self.snapshot_state != Some(state) {
+            self.clear_snapshots();
+            self.snapshot_state = Some(state);
+        }
+        let layout = rect_bits(doc.layout_rect(node));
+        let parent = doc.parent_element(node);
+        let parent_layout = (parent, parent.and_then(|p| rect_bits(doc.layout_rect(p))));
+        let key = (node, pseudo);
+        if let Some(snapshot) = self.snapshots.get(&key) {
+            if snapshot.layout == layout && snapshot.parent_layout == parent_layout {
+                return Ok((snapshot.properties.distinct(), snapshot.bytes, true));
+            }
+        }
+        let properties = self.serialize_element(doc, node, pseudo, viewport)?;
+        let bytes = properties.iter().fold(24usize, |size, (key, value)| {
+            size.saturating_add(key.len())
+                .saturating_add(crate::vm::style_value_bytes(value))
+        });
+        let properties = crate::ObjectPairs::from(properties);
+        if let Some(old) = self.snapshots.remove(&key) {
+            self.snapshot_bytes = self.snapshot_bytes.saturating_sub(old.stored);
+        }
+        // Long strings own more memory than their estimated script charge.
+        let stored = properties
+            .iter()
+            .fold(bytes, |size, (_, value)| match value {
+                ScriptValue::String(text) if text.len() >= crate::vm::STYLE_LARGE_STRING => {
+                    size.saturating_add(text.len())
+                }
+                _ => size,
+            });
+        if stored <= MAX_SNAPSHOT_BYTES {
+            if self.snapshots.len() >= MAX_SNAPSHOTS
+                || self.snapshot_bytes.saturating_add(stored) > MAX_SNAPSHOT_BYTES
+            {
+                self.clear_snapshots();
+            }
+            self.snapshots.insert(
+                key,
+                Snapshot {
+                    properties: properties.clone(),
+                    layout,
+                    parent_layout,
+                    bytes,
+                    stored,
+                },
+            );
+            self.snapshot_bytes = self.snapshot_bytes.saturating_add(stored);
+        }
+        Ok((properties, bytes, false))
+    }
+
+    fn serialize_element(
         &mut self,
         doc: &Document,
         node: NodeId,

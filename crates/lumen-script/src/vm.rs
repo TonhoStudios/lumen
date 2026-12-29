@@ -966,6 +966,10 @@ pub struct ScriptContext {
     spare_frames: Vec<Scope>,
     /// The registers of the compiled functions that are running: see `vm::bytecode_run`.
     bc_stack: Vec<ScriptValue>,
+    /// Environments of running compiled functions that create closures.
+    bc_closures: Vec<Vec<Option<Scope>>>,
+    /// Iterators of the for...of loops of running compiled functions.
+    bc_iterators: Vec<Vec<Option<iteration::ScriptIterator>>>,
     /// Runs every function in the tree walker, to compare it with the bytecode.
     #[cfg(test)]
     pub(crate) tree_walking_only: bool,
@@ -1150,6 +1154,9 @@ mod binaries;
 mod bindings;
 mod boxed;
 mod builtin_methods;
+mod bytecode_closures;
+mod bytecode_destructure;
+mod bytecode_iter;
 mod bytecode_run;
 mod calls;
 mod classes;
@@ -1172,6 +1179,9 @@ mod fetch;
 mod gc;
 mod globals;
 mod heap;
+pub(crate) use heap::{
+    estimate_value_bytes as style_value_bytes, LARGE_STRING_THRESHOLD as STYLE_LARGE_STRING,
+};
 mod history;
 mod members;
 mod method_calls;

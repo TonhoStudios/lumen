@@ -385,7 +385,23 @@ pub(super) fn strict_eq(left: &ScriptValue, right: &ScriptValue) -> bool {
         (ScriptValue::ObjectRef(a), ScriptValue::ObjectRef(b)) => a == b,
         (ScriptValue::Array(a), ScriptValue::Array(b)) => a.same_array(b),
         (ScriptValue::Binary(a), ScriptValue::Binary(b)) => a.same(b),
-        (ScriptValue::Object(a), ScriptValue::Object(b)) => host_object_identity_eq(a, b),
+        (ScriptValue::Object(a), ScriptValue::Object(b)) => {
+            if a.distinct_identity().is_some() || b.distinct_identity().is_some() {
+                let identity = |pairs: &crate::ObjectPairs| {
+                    pairs.distinct_identity().cloned().or_else(|| {
+                        pairs
+                            .iter()
+                            .find(|(key, _)| key == "__lumen_identity")
+                            .map(|(_, value)| value.clone())
+                    })
+                };
+                host_object_tag(a) == host_object_tag(b)
+                    && identity(a).is_some()
+                    && identity(a) == identity(b)
+            } else {
+                host_object_identity_eq(a, b)
+            }
+        }
         _ => false,
     }
 }

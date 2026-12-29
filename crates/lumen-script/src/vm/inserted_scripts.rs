@@ -74,6 +74,9 @@ impl ScriptContext {
                 });
                 if is_script_or_link && self.started_scripts.insert(node) {
                     self.pending_scripts.push(node);
+                    if self.parallel_loads.is_some() {
+                        self.load_early(doc, &[node]);
+                    }
                 }
             }
         }
@@ -90,12 +93,17 @@ impl ScriptContext {
         }
         self.running_inserted_scripts = true;
         while !self.pending_scripts.is_empty() {
-            for batch in std::mem::take(&mut self.pending_scripts).chunks(BATCH) {
-                self.load_early(doc, batch);
-                for &node in batch {
-                    self.run_inserted_script(doc, node);
+            let queued = std::mem::take(&mut self.pending_scripts);
+            for (index, &node) in queued.iter().enumerate() {
+                // Top up the bounded set of downloads ahead.
+                if self.parallel_loads.is_some()
+                    && (index % BATCH == 0 || self.early_responses.len() < BATCH / 2)
+                {
+                    let end = (index + BATCH).min(queued.len());
+                    self.load_early(doc, &queued[index..end]);
                 }
-                self.early_responses.clear();
+                self.run_inserted_script(doc, node);
+                self.discard_early_response(node);
             }
         }
         self.running_inserted_scripts = false;

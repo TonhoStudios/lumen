@@ -139,7 +139,7 @@ fn handler_event(name: &str) -> Option<&str> {
 }
 
 fn body_of(doc: &Document) -> Option<NodeId> {
-    doc.elements_by_tag_name("body").into_iter().next()
+    doc.first_document_element(lumen_dom::DocumentElement::Body)
 }
 
 impl ScriptContext {

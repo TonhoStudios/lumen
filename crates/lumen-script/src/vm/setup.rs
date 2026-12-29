@@ -1017,6 +1017,8 @@ impl ScriptContext {
             parked_scopes: Vec::new(),
             spare_arg_lists: Vec::new(),
             bc_stack: Vec::new(),
+            bc_closures: Vec::new(),
+            bc_iterators: Vec::new(),
             #[cfg(test)]
             tree_walking_only: false,
             #[cfg(test)]

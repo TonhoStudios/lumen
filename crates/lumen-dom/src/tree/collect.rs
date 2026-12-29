@@ -59,6 +59,9 @@ impl Document {
             self.freed[index] = true;
             freed += 1;
         }
+        if freed > 0 {
+            self.document_elements.clear();
+        }
         self.freed_count += freed;
         freed
     }

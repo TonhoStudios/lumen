@@ -57,7 +57,7 @@ mod suspend;
 mod symbols;
 mod text_eq;
 mod url_api;
-mod vm;
+pub(crate) mod vm;
 #[cfg(test)]
 mod web_api_tests;
 

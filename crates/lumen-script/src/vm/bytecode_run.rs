@@ -11,10 +11,13 @@ use crate::bytecode::{Code, Key, Location, Op, Reg, Site, MAX_STACK_REGISTERS, T
 use crate::ident::Ident;
 
 /// A running frame: where its registers start and what its variables are charged.
-struct Frame<'c> {
-    code: &'c Code,
-    base: usize,
+pub(super) struct Frame<'c> {
+    pub(super) code: &'c Code,
+    pub(super) base: usize,
     charged: usize,
+    pub(super) closures: Option<usize>,
+    pub(super) new_target: Option<usize>,
+    pub(super) iterators: Option<usize>,
 }
 
 impl ScriptContext {
@@ -50,6 +53,7 @@ impl ScriptContext {
         args: Vec<ScriptValue>,
         this: ScriptValue,
         super_class: Option<usize>,
+        fn_id: usize,
         fuel: &mut BudgetCounter,
         depth: usize,
         event_state: Option<&mut EventRuntimeState>,
@@ -65,8 +69,30 @@ impl ScriptContext {
             code,
             base,
             charged: 0,
+            closures: None,
+            new_target: None,
+            iterators: None,
         };
+        if code.iterator_count > 0 {
+            frame.iterators = Some(self.bc_iterators.len());
+            let mut slots = Vec::with_capacity(usize::from(code.iterator_count));
+            slots.resize_with(usize::from(code.iterator_count), || None);
+            self.bc_iterators.push(slots);
+        }
+        if code.closure_info.is_some() {
+            frame.closures = Some(self.bc_closures.len());
+            frame.new_target = self.pending_new_target.take();
+            self.bc_closures.push(Vec::new());
+        }
         self.set_reg(&frame, THIS, this);
+        if let Some(binding) = code.arguments {
+            let object = JsArray::of_kind(args.clone(), ArrayKind::Arguments);
+            if binding.callee {
+                object.set_named_property("callee", ScriptValue::Function(fn_id));
+                object.set_named_enumerable("callee", false);
+            }
+            self.set_reg(&frame, binding.reg, ScriptValue::Array(object));
+        }
         let mut args = args;
         let mut given = args.drain(..);
         for &(reg, rest) in &code.params {
@@ -98,6 +124,12 @@ impl ScriptContext {
         }
 
         self.active_super_class = previous_super;
+        if let Some(index) = frame.closures {
+            self.bc_closures.truncate(index);
+        }
+        if let Some(index) = frame.iterators {
+            self.bc_iterators.truncate(index);
+        }
         let caller_scopes = self.parked_scopes.pop().unwrap_or_default();
         let mut used = std::mem::replace(&mut self.scopes, caller_scopes);
         used.clear();
@@ -111,6 +143,14 @@ impl ScriptContext {
         }
         self.release_heap(frame.charged);
         result
+    }
+
+    pub(super) fn bytecode_set_reg(&mut self, frame: &Frame<'_>, reg: Reg, value: ScriptValue) {
+        self.set_reg(frame, reg, value);
+    }
+
+    pub(super) fn bytecode_reg(&self, frame: &Frame<'_>, reg: Reg) -> ScriptValue {
+        self.reg(frame, reg)
     }
 
     fn reg_ref(&self, frame: &Frame<'_>, reg: Reg) -> &ScriptValue {
@@ -138,6 +178,9 @@ impl ScriptContext {
         value: ScriptValue,
     ) -> Result<(), LumenError> {
         self.charge_large_string(&value)?;
+        if frame.closures.is_some() {
+            self.store_shared_local(frame, reg, &value)?;
+        }
         let new = estimate_value_bytes(&value);
         let old = estimate_value_bytes(self.reg_ref(frame, reg));
         // A number replacing a number, the common case in a loop, changes no charge.
@@ -160,10 +203,20 @@ impl ScriptContext {
         frame: &mut Frame<'_>,
         fuel: &mut BudgetCounter,
         depth: usize,
-        event_state: Option<&mut EventRuntimeState>,
+        mut event_state: Option<&mut EventRuntimeState>,
     ) -> Result<ScriptValue, EvalAbort> {
         let prev_in_try = self.inside_try_catch;
-        let result = self.run_ops_loop(doc, frame, fuel, depth, event_state, prev_in_try);
+        let result = self.run_ops_loop(
+            doc,
+            frame,
+            fuel,
+            depth,
+            event_state.as_deref_mut(),
+            prev_in_try,
+        );
+        if result.is_err() && frame.iterators.is_some() {
+            self.unwind_bytecode_iterators(doc, frame, None, fuel, depth, event_state);
+        }
         self.inside_try_catch = prev_in_try;
         result
     }
@@ -175,12 +228,7 @@ impl ScriptContext {
         pc: u32,
         abort: EvalAbort,
     ) -> Result<usize, EvalAbort> {
-        let Some(handler) = code
-            .handlers
-            .iter()
-            .filter(|h| pc >= h.start && pc < h.end)
-            .min_by_key(|h| h.end - h.start)
-        else {
+        let Some(handler) = code.handler_at(pc) else {
             return Err(abort);
         };
         let caught = match &abort {
@@ -216,7 +264,7 @@ impl ScriptContext {
                     || code
                         .handlers
                         .iter()
-                        .any(|h| op_pc >= h.start && op_pc < h.end);
+                        .any(|h| h.catches && op_pc >= h.start && op_pc < h.end);
             }
             let Some(&op) = code.ops.get(at) else {
                 return Ok(ScriptValue::Undefined);
@@ -231,6 +279,10 @@ impl ScriptContext {
                 Op::Undefined { dst } => self.set_reg(frame, dst, ScriptValue::Undefined),
                 Op::Move { dst, src } => {
                     let value = self.reg(frame, src);
+                    self.set_reg(frame, dst, value);
+                }
+                Op::LoadLocal { dst, src } => {
+                    let value = self.load_shared_local(frame, src);
                     self.set_reg(frame, dst, value);
                 }
                 Op::SetLocal { dst, src } => {
@@ -265,6 +317,16 @@ impl ScriptContext {
                             ) {
                                 Ok(v) => v,
                                 Err(abort) if has_handlers => {
+                                    if frame.iterators.is_some() {
+                                        self.unwind_bytecode_iterators(
+                                            doc,
+                                            frame,
+                                            Some(op_pc),
+                                            fuel,
+                                            depth,
+                                            event_state.as_deref_mut(),
+                                        );
+                                    }
                                     at = self.catch_bytecode_abort(code, frame, op_pc, abort)?;
                                     continue;
                                 }
@@ -275,6 +337,36 @@ impl ScriptContext {
                     self.set_reg(frame, dst, value);
                 }
                 Op::Jump { to } => at = to as usize,
+                Op::IterNext {
+                    iterator,
+                    dst,
+                    done,
+                } => {
+                    match self.next_bytecode_iterator(
+                        doc,
+                        frame,
+                        iterator,
+                        dst,
+                        fuel,
+                        depth,
+                        event_state.as_deref_mut(),
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => at = done as usize,
+                        Err(abort) if has_handlers => {
+                            self.unwind_bytecode_iterators(
+                                doc,
+                                frame,
+                                Some(op_pc),
+                                fuel,
+                                depth,
+                                event_state.as_deref_mut(),
+                            );
+                            at = self.catch_bytecode_abort(code, frame, op_pc, abort)?;
+                        }
+                        Err(abort) => return Err(abort),
+                    }
+                }
                 Op::Loop { to } => {
                     at = to as usize;
                     self.relieve_heap_pressure(doc);
@@ -304,21 +396,73 @@ impl ScriptContext {
                         at = to as usize;
                     }
                 }
+                Op::EndFinally { resume } => {
+                    let ScriptValue::Number(back) = *self.reg_ref(frame, resume) else {
+                        return Err(Self::bad_code());
+                    };
+                    if !(back >= 0.0 && back < code.ops.len() as f64 && back.fract() == 0.0) {
+                        return Err(Self::bad_code());
+                    }
+                    at = back as usize;
+                }
                 Op::Return { src } => return Ok(self.reg(frame, src)),
                 Op::ReturnUndefined => return Ok(ScriptValue::Undefined),
                 Op::Throw { src } => {
                     let abort = EvalAbort::JsThrow(self.reg(frame, src));
                     if has_handlers {
+                        if frame.iterators.is_some() {
+                            self.unwind_bytecode_iterators(
+                                doc,
+                                frame,
+                                Some(op_pc),
+                                fuel,
+                                depth,
+                                event_state.as_deref_mut(),
+                            );
+                        }
                         at = self.catch_bytecode_abort(code, frame, op_pc, abort)?;
                         continue;
                     }
                     return Err(abort);
+                }
+                Op::Member { dst, object, site } => {
+                    if let Some(value) = self.fast_member(frame, object, site) {
+                        self.set_reg(frame, dst, value);
+                    } else if let Err(abort) =
+                        self.run_op(doc, frame, op, fuel, depth, event_state.as_deref_mut())
+                    {
+                        if has_handlers {
+                            if frame.iterators.is_some() {
+                                self.unwind_bytecode_iterators(
+                                    doc,
+                                    frame,
+                                    Some(op_pc),
+                                    fuel,
+                                    depth,
+                                    event_state.as_deref_mut(),
+                                );
+                            }
+                            at = self.catch_bytecode_abort(code, frame, op_pc, abort)?;
+                            continue;
+                        }
+                        return Err(abort);
+                    }
                 }
                 other => {
                     if let Err(abort) =
                         self.run_op(doc, frame, other, fuel, depth, event_state.as_deref_mut())
                     {
                         if has_handlers {
+                            if frame.iterators.is_some() {
+                                self.unwind_bytecode_iterators(
+                                    doc,
+                                    frame,
+                                    Some(op_pc),
+                                    fuel,
+                                    depth,
+                                    event_state.as_deref_mut(),
+                                );
+                            }
                             at = self.catch_bytecode_abort(code, frame, op_pc, abort)?;
                             continue;
                         }
@@ -327,6 +471,216 @@ impl ScriptContext {
                 }
             }
         }
+    }
+
+    /// Own data properties of plain objects, and the length and numbered items of arrays, read
+    /// without the general member lookup. Everything else (getters, inherited properties,
+    /// module exports) returns None and takes the general path.
+    #[inline]
+    fn fast_member(&self, frame: &Frame<'_>, object: Reg, site: u16) -> Option<ScriptValue> {
+        let receiver = self.reg_ref(frame, object);
+        if !matches!(
+            receiver,
+            ScriptValue::ObjectRef(_) | ScriptValue::Array(_) | ScriptValue::Object(_)
+        ) {
+            return None;
+        }
+        let Site::Read { key, .. } = frame.code.sites.get(usize::from(site))? else {
+            return None;
+        };
+        match (receiver, key) {
+            (ScriptValue::Object(pairs), Key::Named(name)) => {
+                let name: &str = name;
+                let id = instance_id(pairs)?;
+                if name == "__proto__" || self.tag_classes.contains_key("instance") {
+                    return None;
+                }
+                let fields = &self.instances.get(id)?.fields;
+                let hint = frame.code.read_hints.get(usize::from(site))?;
+                let hinted = hint.load(std::sync::atomic::Ordering::Relaxed) as usize;
+                let at = match fields.get(hinted) {
+                    Some((stored, _)) if crate::text_eq::same_key(stored, name) => hinted,
+                    _ => {
+                        let found = fields
+                            .iter()
+                            .position(|(stored, _)| crate::text_eq::same_key(stored, name))?;
+                        if let Ok(found) = u32::try_from(found) {
+                            hint.store(found, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        found
+                    }
+                };
+                let value = &fields[at].1;
+                if self.accessors_defined && accessors::accessor_parts(value).is_some() {
+                    return None;
+                }
+                if matches!(value, ScriptValue::Undefined) && self.instances.get(id)?.base.is_some()
+                {
+                    return None;
+                }
+                Some(value.clone())
+            }
+            (ScriptValue::ObjectRef(id), Key::Register(index)) => {
+                let ScriptValue::String(name) = self.reg_ref(frame, *index) else {
+                    return None;
+                };
+                let name = name.as_str();
+                if name == "__proto__"
+                    || (!self.module_live_exports.is_empty()
+                        && self
+                            .module_live_exports
+                            .get(id)
+                            .is_some_and(|exports| exports.contains_key(name)))
+                {
+                    return None;
+                }
+                let (_, value) = self.plain_objects.get(*id)?.find_entry(name)?;
+                if self.accessors_defined && accessors::accessor_parts(value).is_some() {
+                    return None;
+                }
+                Some(value.clone())
+            }
+            (ScriptValue::ObjectRef(id), Key::Named(name)) => {
+                let name: &str = name;
+                if name == "__proto__"
+                    || (!self.module_live_exports.is_empty()
+                        && self
+                            .module_live_exports
+                            .get(id)
+                            .is_some_and(|exports| exports.contains_key(name)))
+                {
+                    return None;
+                }
+                let properties = self.plain_objects.get(*id)?;
+                let hint = frame.code.read_hints.get(usize::from(site))?;
+                let at = hint.load(std::sync::atomic::Ordering::Relaxed) as usize;
+                let value = match properties.get(at) {
+                    Some((stored, value)) if crate::text_eq::same_key(stored, name) => value,
+                    _ => {
+                        let Some(found) = properties.position_of(name) else {
+                            // A data property on the immediate plain prototype, when the
+                            // object has no class that would take precedence over it.
+                            let ScriptValue::ObjectRef(proto) = self.object_prototypes.get(id)?
+                            else {
+                                return None;
+                            };
+                            if self.object_class(receiver).is_some() {
+                                return None;
+                            }
+                            let (_, inherited) =
+                                self.plain_objects.get(*proto)?.find_entry(name)?;
+                            if self.accessors_defined
+                                && accessors::accessor_parts(inherited).is_some()
+                            {
+                                return None;
+                            }
+                            return Some(inherited.clone());
+                        };
+                        if let Ok(found) = u32::try_from(found) {
+                            hint.store(found, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        &properties[found].1
+                    }
+                };
+                if self.accessors_defined && accessors::accessor_parts(value).is_some() {
+                    return None;
+                }
+                Some(value.clone())
+            }
+            (ScriptValue::Array(items), Key::Named(name)) if name.as_ref() == "length" => {
+                Some(ScriptValue::Number(items.len() as f64))
+            }
+            (ScriptValue::Array(items), Key::Register(index)) => {
+                let ScriptValue::Number(n) = self.reg_ref(frame, *index) else {
+                    return None;
+                };
+                if *n >= 0.0 && n.is_finite() && n.fract() == 0.0 {
+                    Some(
+                        items
+                            .items()
+                            .get(*n as usize)
+                            .map_or(ScriptValue::Undefined, |value| {
+                                value.array_item_value().clone()
+                            }),
+                    )
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Overwrites an existing data field of a class instance, using the position last seen
+    /// at this instruction. Setters, subclasses of built-ins and new fields take the general
+    /// path.
+    fn fast_instance_write(
+        &mut self,
+        frame: &Frame<'_>,
+        object: Reg,
+        value: Reg,
+        site: u16,
+    ) -> Result<bool, EvalAbort> {
+        let ScriptValue::Object(pairs) = self.reg_ref(frame, object) else {
+            return Ok(false);
+        };
+        let Some(id) = instance_id(pairs) else {
+            return Ok(false);
+        };
+        let Some(Site::Write {
+            key: Key::Named(name),
+            ..
+        }) = frame.code.sites.get(usize::from(site))
+        else {
+            return Ok(false);
+        };
+        let name: &str = name;
+        if name == "__proto__" || name.starts_with("__lumen_") {
+            return Ok(false);
+        }
+        let Some(inst) = self.instances.get(id) else {
+            return Ok(false);
+        };
+        if inst.base.is_some() {
+            return Ok(false);
+        }
+        let Some(hint) = frame.code.read_hints.get(usize::from(site)) else {
+            return Ok(false);
+        };
+        let hinted = hint.load(std::sync::atomic::Ordering::Relaxed) as usize;
+        let at = match inst.fields.get(hinted) {
+            Some((stored, _)) if crate::text_eq::same_key(stored, name) => hinted,
+            _ => {
+                let Some(found) = inst
+                    .fields
+                    .iter()
+                    .position(|(stored, _)| crate::text_eq::same_key(stored, name))
+                else {
+                    return Ok(false);
+                };
+                if let Ok(found) = u32::try_from(found) {
+                    hint.store(found, std::sync::atomic::Ordering::Relaxed);
+                }
+                found
+            }
+        };
+        if accessors::accessor_parts(&inst.fields[at].1).is_some() {
+            return Ok(false);
+        }
+        let new = self.reg(frame, value);
+        self.charge_large_string(&new)?;
+        self.alloc_heap(name.len().saturating_add(estimate_value_bytes(&new)))?;
+        let mut old = ScriptValue::Undefined;
+        if let Some((_, slot)) = self
+            .instances
+            .get_mut(id)
+            .and_then(|inst| inst.fields.get_mut(at))
+        {
+            old = std::mem::replace(slot, new);
+        }
+        self.release_heap(name.len().saturating_add(estimate_value_bytes(&old)));
+        self.release_replaced_large_string(&old);
+        Ok(true)
     }
 
     /// The instructions that do more than move values. Kept out of the loop so that the loop's
@@ -468,6 +822,12 @@ impl ScriptContext {
                 value,
                 site,
             } => {
+                if self.fast_instance_write(frame, object, value, site)? {
+                    if doc.has_changes() {
+                        self.sync_live_lists(doc);
+                    }
+                    return Ok(());
+                }
                 let Site::Write { key, location } = self.code_site(code, site)? else {
                     return Err(Self::bad_code());
                 };
@@ -661,6 +1021,25 @@ impl ScriptContext {
                 self.ensure_heap_room(text.len())?;
                 self.set_reg(frame, dst, ScriptValue::String(text.into()));
             }
+            Op::Closure { dst, site } => {
+                let value = self.make_bytecode_closure(frame, site)?;
+                self.set_reg(frame, dst, value);
+            }
+            Op::IterOpen { iterator, src } => {
+                self.open_bytecode_iterator(doc, frame, iterator, src, fuel, depth, event_state)?;
+            }
+            Op::IterClose { iterator } => {
+                self.close_bytecode_iterator(doc, frame, iterator, fuel, depth, event_state)?;
+            }
+            Op::ResetClosureScope { scope } => self.reset_closure_scope(frame, scope, false)?,
+            Op::RefreshClosureScope { scope } => self.reset_closure_scope(frame, scope, true)?,
+            Op::CheckObject { .. }
+            | Op::DestructGet { .. }
+            | Op::ObjectRest { .. }
+            | Op::DestructNext { .. }
+            | Op::DestructRest { .. } => {
+                self.run_destructure_op(doc, frame, op, fuel, depth, event_state)?;
+            }
             // The loop runs the others itself.
             _ => return Err(Self::bad_code()),
         }
@@ -781,6 +1160,10 @@ impl ScriptContext {
 
     /// An instruction that does not fit its tables: a compiler bug, reported instead of a
     /// panic.
+    pub(super) fn bytecode_error() -> EvalAbort {
+        Self::bad_code()
+    }
+
     fn bad_code() -> EvalAbort {
         EvalAbort::Lumen(record(
             ErrorTier::High,
@@ -789,4 +1172,22 @@ impl ScriptContext {
             "compiled function is inconsistent",
         ))
     }
+}
+
+/// The table index of a class instance.
+#[inline]
+fn instance_id(pairs: &[(String, ScriptValue)]) -> Option<usize> {
+    // Canonical instances keep their tag and index first; other layouts use the general
+    // lookup so that every representation keeps its meaning.
+    if let [(tag_key, ScriptValue::String(tag)), (id_key, ScriptValue::Number(id)), ..] = pairs {
+        if tag_key == crate::dom_api::TAG_KEY
+            && tag.as_str() == "instance"
+            && id_key == "__lumen_instance_id"
+            && *id >= 0.0
+            && id.is_finite()
+        {
+            return Some(*id as usize);
+        }
+    }
+    None
 }

@@ -39,7 +39,7 @@ pub(crate) const MAX_STACK_REGISTERS: usize = 64 * 1024;
 const MAX_COMPILE_DEPTH: usize = 64;
 /// Calls of a function without a loop before it is compiled. Code that runs a few times is
 /// not worth the time of compiling it or the memory of a second form of it.
-pub(crate) const CALLS_BEFORE_COMPILING: u8 = 32;
+pub(crate) const CALLS_BEFORE_COMPILING: u8 = 8;
 
 /// One instruction. Operands are registers; `u16` names and sites index the tables of `Code`.
 #[derive(Debug, Clone, Copy)]
@@ -210,6 +210,65 @@ pub(crate) enum Op {
     Throw {
         src: Reg,
     },
+    /// Reads a variable that a closure may share.
+    LoadLocal {
+        dst: Reg,
+        src: Reg,
+    },
+    Closure {
+        dst: Reg,
+        site: u16,
+    },
+    /// Opens the iterator of a for...of loop.
+    IterOpen {
+        iterator: u16,
+        src: Reg,
+    },
+    IterNext {
+        iterator: u16,
+        dst: Reg,
+        done: u32,
+    },
+    IterClose {
+        iterator: u16,
+    },
+    /// Starts a new lexical scope: closures of an earlier one keep the old binding.
+    ResetClosureScope {
+        scope: u16,
+    },
+    /// Gives the next iteration of a for loop its own copy of the loop variables.
+    RefreshClosureScope {
+        scope: u16,
+    },
+    /// Resumes after a shared finally block.
+    EndFinally {
+        resume: Reg,
+    },
+    /// Throws when an object destructuring reads null or undefined.
+    CheckObject {
+        src: Reg,
+        site: u16,
+    },
+    /// A computed property of an object pattern, read by the string form of its key.
+    DestructGet {
+        dst: Reg,
+        object: Reg,
+        key: Reg,
+    },
+    ObjectRest {
+        dst: Reg,
+        object: Reg,
+        site: u16,
+    },
+    /// The next value of an array pattern, or undefined once its iterator is done.
+    DestructNext {
+        iterator: u16,
+        dst: Reg,
+    },
+    DestructRest {
+        iterator: u16,
+        dst: Reg,
+    },
 }
 
 /// One property entry in an object literal compiled to bytecode.
@@ -275,6 +334,16 @@ pub(crate) enum Site {
         strings: Box<[String]>,
         parts: Box<[Reg]>,
     },
+    ObjectRest {
+        excluded: Box<[Key]>,
+    },
+    CheckObject {
+        first_key: Option<Box<str>>,
+    },
+    Closure {
+        function: Arc<FnNode>,
+        scopes: Box<[u16]>,
+    },
 }
 
 /// An exception handler covering `[start, end)` in `Code::ops`.
@@ -284,6 +353,56 @@ pub(crate) struct TryHandler {
     pub(crate) end: u32,
     pub(crate) catch_pc: u32,
     pub(crate) catch_reg: Option<Reg>,
+    /// False for a handler that only runs a finally block before rethrowing.
+    pub(crate) catches: bool,
+    /// Inner handlers have the higher value.
+    pub(crate) priority: u32,
+}
+
+impl Code {
+    /// The innermost handler covering the given instruction.
+    pub(crate) fn handler_at(&self, pc: u32) -> Option<TryHandler> {
+        self.handlers
+            .iter()
+            .filter(|h| pc >= h.start && pc < h.end)
+            .max_by_key(|h| h.priority)
+            .copied()
+    }
+}
+
+/// A variable of a compiled function that creates closures.
+#[derive(Debug)]
+pub(crate) struct ClosureBinding {
+    pub(crate) name: JsStr,
+    pub(crate) scope: u16,
+}
+
+/// Environments shared with the closures of a compiled function.
+#[derive(Debug, Default)]
+pub(crate) struct ClosureInfo {
+    /// By register; None for temporaries.
+    pub(crate) bindings: Box<[Option<ClosureBinding>]>,
+    pub(crate) scopes: u16,
+    /// Whether register 0 (this) and new.target belong to this function.
+    pub(crate) own_this: bool,
+}
+
+/// Instructions during which a for...of iterator must be closed if an exception leaves it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct IteratorRange {
+    pub(crate) iterator: u16,
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+    /// Array destructuring abandons its iterator on an exception without closing it.
+    pub(crate) discard: bool,
+}
+
+/// The arguments object a compiled function creates on entry.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ArgumentsBinding {
+    pub(crate) reg: Reg,
+    /// Non-strict functions expose themselves as arguments.callee.
+    pub(crate) callee: bool,
 }
 
 /// A compiled function body.
@@ -291,6 +410,8 @@ pub(crate) struct TryHandler {
 pub(crate) struct Code {
     pub(crate) ops: Box<[Op]>,
     pub(crate) sites: Box<[Site]>,
+    /// For each site, the position at which a plain object last held the property read there.
+    pub(crate) read_hints: Box<[std::sync::atomic::AtomicU32]>,
     pub(crate) handlers: Box<[TryHandler]>,
     pub(crate) names: Box<[Ident]>,
     pub(crate) strings: Box<[JsStr]>,
@@ -298,6 +419,10 @@ pub(crate) struct Code {
     /// The register of each parameter, in order; the flag marks a rest parameter.
     pub(crate) params: Box<[(Reg, bool)]>,
     pub(crate) registers: u16,
+    pub(crate) closure_info: Option<Box<ClosureInfo>>,
+    pub(crate) arguments: Option<ArgumentsBinding>,
+    pub(crate) iterator_count: u16,
+    pub(crate) iterator_ranges: Box<[IteratorRange]>,
 }
 
 /// How often a function was called while it had no bytecode. A field of its own so that it

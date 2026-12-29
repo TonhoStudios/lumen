@@ -1423,7 +1423,9 @@ impl ScriptContext {
         };
 
         if let Some(code) = self.compiled_code(&node, &captured) {
-            self.pending_new_target = None;
+            if code.closure_info.is_none() {
+                self.pending_new_target = None;
+            }
             let this = if node.is_arrow {
                 captured
                     .iter()
@@ -1446,6 +1448,7 @@ impl ScriptContext {
                 args,
                 this,
                 fn_super_class,
+                fn_id,
                 fuel,
                 next_depth,
                 event_state,

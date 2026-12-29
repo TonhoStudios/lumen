@@ -272,6 +272,7 @@ pub fn restyle_prepared_detailed(
     let mut has_marked = vec![false; node_count];
     // Elements whose subtree was already marked for a `:has()` that tests them.
     let mut region_marked = vec![false; node_count];
+    let mut filtered_regions = std::collections::HashSet::new();
     for &entry in changed_entries {
         let has_seed = match entry {
             DomChangeEntry::ChildAppended { parent, child } => {
@@ -367,11 +368,13 @@ pub fn restyle_prepared_detailed(
             let mut anchors = Vec::new();
             let mut cursor = Some(has_seed);
             while let Some(id) = cursor {
-                anchors.push(id);
+                // True for the changed element and its ancestors; false for a preceding
+                // sibling, which only a relational selector testing following siblings sees.
+                anchors.push((id, true));
                 if has_reach.siblings {
                     let mut sibling = DomView::prev_sibling_element(doc, id);
                     while let Some(before) = sibling {
-                        anchors.push(before);
+                        anchors.push((before, false));
                         sibling = DomView::prev_sibling_element(doc, before);
                     }
                 }
@@ -383,24 +386,37 @@ pub fn restyle_prepared_detailed(
                     has_marked[parent.0 as usize] = true;
                 }
             }
-            for anchor in anchors {
+            for (anchor, direct) in anchors {
                 mark(anchor);
-                // The elements a selector picks lie below its `:has()` element or after it.
-                for found in has_reach
-                    .anchors
-                    .iter()
-                    .filter(|a| a.may_match(doc, anchor))
-                {
+                // The elements a selector picks lie below its relational element or after it.
+                for (index, found) in has_reach.anchors.iter().enumerate() {
+                    if (!direct && !found.siblings) || !found.anchor.may_match(doc, anchor) {
+                        continue;
+                    }
                     let top = if found.wide {
                         DomView::parent(doc, anchor).unwrap_or(anchor)
                     } else {
                         anchor
                     };
-                    if !region_marked[top.0 as usize] {
+                    if region_marked[top.0 as usize] {
+                        continue;
+                    }
+                    if found.target.is_empty() {
                         region_marked[top.0 as usize] = true;
                         mark(top);
                         for id in DomView::descendants(doc, top) {
                             mark(id);
+                        }
+                    } else if filtered_regions.insert((top.0, index)) {
+                        // Only elements the rule can pick need their own cascade. Their
+                        // descendants follow when that cascade changes an inherited style.
+                        if found.wide && doc.is_element(top) && found.target.may_match(doc, top) {
+                            mark(top);
+                        }
+                        for id in DomView::descendants(doc, top) {
+                            if doc.is_element(id) && found.target.may_match(doc, id) {
+                                mark(id);
+                            }
                         }
                     }
                 }
@@ -555,7 +571,15 @@ pub(crate) fn compute_restyle_info(stylesheets: &[Stylesheet]) -> RestyleSheetIn
     for sheet in std::iter::once(default_ua_stylesheet()).chain(stylesheets.iter()) {
         for selector in sheet.rules.iter().flat_map(|rule| &rule.selectors) {
             let uses_sib = uses_sibling_combinator(selector);
-            has_reach.add(selector, true, uses_sib);
+            let opaque = selector
+                .parts
+                .iter()
+                .any(|part| part.compound.slotted.is_some() || part.compound.part.is_some());
+            let target = match selector.parts.last() {
+                Some(part) if !opaque => ElementFilter::of(&part.compound),
+                _ => ElementFilter::default(),
+            };
+            has_reach.add(selector, true, false, &target);
             if uses_sib {
                 sibling_combinators = true;
             }
@@ -617,18 +641,27 @@ pub(crate) struct HasReach {
     anchors: Vec<HasAnchor>,
 }
 
-/// What an element must be for a `:has()` that does not test the element its selector picks
-/// to test it: the tag, ids and classes of its compound (more elements than match it).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct HasAnchor {
+/// A necessary set of tag, id and class tests of an element.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct ElementFilter {
     tag: Option<String>,
     ids: Vec<String>,
     classes: Vec<String>,
-    /// The selector also picks elements after it (it uses `+` or `~`, or `:nth-child(… of S)`).
-    wide: bool,
 }
 
-impl HasAnchor {
+impl ElementFilter {
+    fn of(compound: &CompoundSelector) -> Self {
+        Self {
+            tag: compound.tag.clone().filter(|tag| tag != "*"),
+            ids: compound.ids.clone(),
+            classes: compound.classes.clone(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.tag.is_none() && self.ids.is_empty() && self.classes.is_empty()
+    }
+
     fn may_match(&self, doc: &Document, id: NodeId) -> bool {
         self.tag.as_ref().is_none_or(|tag| {
             DomView::tag_name(doc, id).is_some_and(|name| name.eq_ignore_ascii_case(tag))
@@ -643,38 +676,65 @@ impl HasAnchor {
     }
 }
 
+/// What an element must be for a selective relational condition to test it, and what the
+/// elements picked by that selector must be.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct HasAnchor {
+    anchor: ElementFilter,
+    /// Empty when every element of the region may be picked.
+    target: ElementFilter,
+    /// The selector also picks elements after it.
+    wide: bool,
+    /// This relational condition tests following siblings.
+    siblings: bool,
+}
+
 impl HasReach {
-    /// Adds the `:has()` of `selector`, whose last compound tests the element picked by the
-    /// rule when `subject`, and that picks elements after the ones it tests when `wide`.
-    fn add(&mut self, selector: &Selector, subject: bool, wide: bool) {
+    /// Adds the relational conditions of a selector. The target describes the elements the
+    /// outermost selector picks; an empty target means any element.
+    fn add(&mut self, selector: &Selector, subject: bool, wide: bool, target: &ElementFilter) {
         let last = selector.parts.len().saturating_sub(1);
         for (i, part) in selector.parts.iter().enumerate() {
             let subject = subject && i == last;
+            // Only what follows this compound can pick elements after the one it tests.
+            let following_siblings = selector.parts[i + 1..].iter().any(|next| {
+                matches!(
+                    next.combinator,
+                    Some(Combinator::NextSibling | Combinator::SubsequentSibling)
+                ) || next
+                    .compound
+                    .pseudo_classes
+                    .iter()
+                    .any(|pseudo| pseudo.inner().iter().any(uses_sibling_combinator))
+            });
+            let logical_siblings = part.compound.pseudo_classes.iter().any(|pseudo| {
+                !matches!(pseudo, PseudoClass::Has(_))
+                    && pseudo.inner().iter().any(uses_sibling_combinator)
+            });
+            let wide = wide || following_siblings || logical_siblings;
             for pseudo in &part.compound.pseudo_classes {
                 match pseudo {
                     PseudoClass::Has(list) => {
                         self.any = true;
-                        self.siblings |= list.iter().any(uses_sibling_combinator);
+                        let siblings = list.iter().any(uses_sibling_combinator);
+                        self.siblings |= siblings;
                         if !subject {
-                            let compound = &part.compound;
                             self.anchors.push(HasAnchor {
-                                tag: compound.tag.clone().filter(|tag| tag != "*"),
-                                ids: compound.ids.clone(),
-                                classes: compound.classes.clone(),
+                                anchor: ElementFilter::of(&part.compound),
+                                target: target.clone(),
                                 wide,
+                                siblings,
                             });
                         }
-                        // A `:has()` inside the argument tests elements below this one or
-                        // after it: the ones this `:has()` tests.
                     }
                     PseudoClass::Not(list) | PseudoClass::Is(list) | PseudoClass::Where(list) => {
                         for inner in list {
-                            self.add(inner, subject, wide);
+                            self.add(inner, subject, wide, target);
                         }
                     }
                     other => {
                         for inner in other.inner() {
-                            self.add(inner, false, true);
+                            self.add(inner, false, true, &ElementFilter::default());
                         }
                     }
                 }
@@ -1295,6 +1355,105 @@ mod tests {
             let span = *d.children(p).last().unwrap();
             d.remove_class(span, "on").unwrap();
         });
+    }
+
+    #[test]
+    fn relational_selectors_restyle_only_the_elements_they_can_pick() {
+        let limits = ResourceLimits::default();
+        let sheets = vec![parse_stylesheet(
+            "nav + div .unrelated { margin-left: 1px }
+             :has(.open) .picked { color: red }
+             .card:has(~ .menu .busy) li { padding-left: 3px }
+             .card:has(.open) + .menu { color: green }
+             :is(body :has(.wide)) .small { font-size: 21px }",
+            &limits,
+        )
+        .unwrap()];
+        let mut doc = page();
+        let state0 = InteractionState::default();
+
+        let mut state = state0;
+        doc.take_style_changes();
+        let a = doc.get_element_by_id("a").unwrap();
+        let b = doc.get_element_by_id("b").unwrap();
+        let link = doc.get_element_by_id("link").unwrap();
+
+        // A selector restricted to the elements it picks.
+        let restricted = vec![parse_stylesheet(
+            "h2 + ul { margin-top: 2px }
+             :has(.open) .picked { color: red }
+             .menu:has(+ .nothing) a { padding-top: 2px }",
+            &limits,
+        )
+        .unwrap()];
+        let mut doc2 = page();
+        let mut styles2 = compute_styles_with_state(&doc2, &restricted, &state, &limits).unwrap();
+        let mut state2 = state.clone();
+        doc2.take_style_changes();
+        let a2 = doc2.get_element_by_id("a").unwrap();
+        let link2 = doc2.get_element_by_id("link").unwrap();
+        doc2.add_class(link2, "picked").unwrap();
+        let changes = doc2.take_style_changes();
+        let same = state2.clone();
+        let result = restyle(
+            &doc2,
+            &restricted,
+            styles2,
+            &state2,
+            &same,
+            &changes,
+            &limits,
+        )
+        .unwrap();
+        styles2 = result.styles;
+        let title2 = doc2.children(a2)[0];
+        let scope = check_step(
+            &mut doc2,
+            &restricted,
+            &mut styles2,
+            &mut state2,
+            same,
+            |d| {
+                d.add_class(title2, "open").unwrap();
+            },
+        );
+        let RestyleScope::Nodes(nodes) = scope else {
+            panic!("expected a local restyle, got {scope:?}");
+        };
+        assert!(nodes.contains(&link2), "the picked element is restyled");
+        let menu2 = doc2.get_element_by_id("m").unwrap();
+        assert!(
+            !nodes.contains(&menu2),
+            "unrelated elements keep their styles"
+        );
+        let same = state2.clone();
+        check_step(
+            &mut doc2,
+            &restricted,
+            &mut styles2,
+            &mut state2,
+            same,
+            |d| {
+                d.remove_class(title2, "open").unwrap();
+            },
+        );
+
+        doc.add_class(link, "picked").unwrap();
+        let _ = doc.take_style_changes();
+        let mut styles = compute_styles_with_state(&doc, &sheets, &state, &limits).unwrap();
+        let title = doc.children(a)[0];
+        let m = doc.get_element_by_id("m").unwrap();
+        let span = doc.children(m)[0];
+        for (target, class) in [(title, "open"), (span, "busy"), (b, "wide")] {
+            let same = state.clone();
+            check_step(&mut doc, &sheets, &mut styles, &mut state, same, |d| {
+                d.add_class(target, class).unwrap();
+            });
+            let same = state.clone();
+            check_step(&mut doc, &sheets, &mut styles, &mut state, same, |d| {
+                d.remove_class(target, class).unwrap();
+            });
+        }
     }
 
     #[test]

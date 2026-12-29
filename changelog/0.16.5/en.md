@@ -2,6 +2,16 @@
 
 ## Improvements
 
+- Narrow incremental restyling for relational selectors by checking which elements each rule can select and whether it reaches preceding or following siblings.
+- Speed up compiled JavaScript reads and writes of class instance fields, reads through object prototypes, and reads with computed string keys.
+- Compile JavaScript functions that use `arguments` to bytecode, including `arguments.callee` and arrows and closures that capture the enclosing arguments.
+- Compile `try`/`finally` and `try`/`catch`/`finally` to bytecode, running finalizers for every completion and preserving iterator cleanup.
+- Compile object and array destructuring declarations and assignments to bytecode, including default values, nested patterns, computed keys, rest elements, and declaration lists.
+- Compile JavaScript functions that create closures, labeled statements, and for...of loops to bytecode, and compile repeated functions sooner, preserving closure semantics and iterator cleanup.
+- Speed up getComputedStyle by reusing bounded cached results while styles and layout are unchanged, and cache the document style and link elements to avoid scanning the whole document after unrelated changes.
+- Start downloading dynamically inserted scripts and style sheets in the background as soon as the elements are inserted, with bounded prefetching, and run each element as soon as its own download is ready instead of waiting for the whole batch.
+- Speed up JavaScript execution with inline caches for bytecode reads of object properties and arrays, cached lookups of variables in enclosing scopes, and cached lookups across scripts that name the same variable.
+- Cache the document's first html, head and body elements, stopping the search at the first match and invalidating the cache only when a tree change can affect those elements.
 - Eliminate redundant pseudo-element style cascades and layout passes during `@container` settling and script-triggered layouts: skip container-query settling when no element establishes a query container, measure container boxes directly via `measure_page` without building a throwaway display list, preserve the incremental `pseudo_styles` cache when container sizes do not change, and reuse `ScriptLayout`'s prepared stylesheets, styles, and pseudo-element cache for the final document frame.
 - Short-circuit `::before`/`::after` style resolution in `lumen-css` when no matched rule declares `content` (and skip unreachable shadow-scoped sheets when gathering pseudo-element candidates), avoiding full custom-property and cascade resolution on universal rules such as `*, ::before, ::after`.
 - Allow incremental document-tree restyles in `restyle_prepared_detailed` on pages that also host shadow DOM stylesheets whenever no dirty or newly connected node touches a shadow tree.

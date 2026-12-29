@@ -982,6 +982,50 @@ fn get_computed_style_exposes_indexed_names_length_and_webkit_aliases() {
 }
 
 #[test]
+fn get_computed_style_reads_live_dom_inline_styles_and_stylesheets() {
+    let limits = ResourceLimits::default();
+    let mut doc = lumen_html::parse_html(
+        "<!doctype html><html><head><style id=\"s\">#x { color: red; --v: one; } .b { display: none; }</style></head><body><div id=\"x\"></div></body></html>",
+        &limits,
+    )
+    .expect("parse html")
+    .document;
+    let mut ctx = ScriptContext::new(limits);
+    let out = ctx
+        .eval_script(
+            &mut doc,
+            r#"
+            var x = document.getElementById('x');
+            var out = [];
+            var first = getComputedStyle(x);
+            var second = getComputedStyle(x);
+            out.push(first.color, second.color, first === second, first === first);
+            x.style.color = 'blue';
+            out.push(getComputedStyle(x).color, first.color);
+            x.setAttribute('class', 'b');
+            out.push(getComputedStyle(x).display);
+            x.removeAttribute('class');
+            out.push(getComputedStyle(x).display);
+            document.getElementById('s').textContent = '#x { --v: two; }';
+            x.style.color = '';
+            out.push(getComputedStyle(x).getPropertyValue('--v'));
+            var extra = document.createElement('style');
+            extra.textContent = '#x { --v: three; }';
+            document.head.appendChild(extra);
+            out.push(getComputedStyle(x).getPropertyValue('--v'), getComputedStyle(x).getPropertyValue('--v'));
+            document.head.removeChild(extra);
+            out.push(getComputedStyle(x).getPropertyValue('--v'));
+            out.join('|');
+            "#,
+        )
+        .expect("eval getComputedStyle test");
+    assert_eq!(
+        out.to_js_string(),
+        "rgb(255, 0, 0)|rgb(255, 0, 0)|false|true|rgb(0, 0, 255)|rgb(255, 0, 0)|none|block|two|three|three|two"
+    );
+}
+
+#[test]
 fn class_prototype_getters_setters_and_computed_methods_are_non_enumerable() {
     let out = run("var k = 'comp'; \
          var getterRanInSuper = false; \

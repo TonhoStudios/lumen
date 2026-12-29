@@ -37,15 +37,42 @@ impl ScriptContext {
                 return Some(value);
             }
         }
+        if let Some(value) = self.outer_binding(ident, false) {
+            return Some(value);
+        }
         for (index, scope) in self.scopes.iter().enumerate().rev() {
             if let Some((slot, value)) = scope.get_slotted(name) {
-                if let (true, Some(slot)) = (index == top, slot) {
-                    ident.remember_slot(slot);
+                if let Some(slot) = slot {
+                    if index == top {
+                        ident.remember_slot(slot);
+                    } else {
+                        ident.remember_outer(top - index, slot);
+                    }
                 }
                 return Some(value);
             }
         }
         None
+    }
+
+    /// The value in the enclosing environment where the last lookup found this name, when no
+    /// environment between it and the innermost one can hold the name (or, for resolution,
+    /// can be a with environment).
+    #[inline]
+    fn outer_binding(&self, ident: &crate::ident::Ident, check_with: bool) -> Option<ScriptValue> {
+        let (depth, slot) = ident.outer_hint()?;
+        let top = self.scopes.len().checked_sub(1)?;
+        let target = top.checked_sub(depth)?;
+        let name: &str = ident.name();
+        for scope in self.scopes[target + 1..=top].iter().rev() {
+            if !scope.lacks(name) || (check_with && scope.is_with()) {
+                return None;
+            }
+        }
+        if check_with && self.scopes[target].is_with() {
+            return None;
+        }
+        self.scopes[target].get_at(slot, name)
     }
 
     /// The value of `ident` if the innermost environment holds it where it was last found.
@@ -76,6 +103,9 @@ impl ScriptContext {
                 return Ok(NameRef::Binding(value));
             }
         }
+        if let Some(value) = self.outer_binding(ident, true) {
+            return Ok(NameRef::Binding(value));
+        }
         for index in (0..self.scopes.len()).rev() {
             if self.scopes[index].is_with() {
                 if let Some(object) = self.scopes[index].with_target() {
@@ -92,8 +122,12 @@ impl ScriptContext {
                 }
             }
             if let Some((slot, value)) = self.scopes[index].get_slotted(name) {
-                if let (true, Some(slot)) = (index == top, slot) {
-                    ident.remember_slot(slot);
+                if let Some(slot) = slot {
+                    if index == top {
+                        ident.remember_slot(slot);
+                    } else {
+                        ident.remember_outer(top - index, slot);
+                    }
                 }
                 return Ok(NameRef::Binding(value));
             }

@@ -4,7 +4,7 @@ use super::*;
 
 /// Strings at or above this byte length are charged once per shared `Arc<str>` allocation rather
 /// than once per reference stored in objects, instances, arrays, or scopes.
-pub(super) const LARGE_STRING_THRESHOLD: usize = 4096;
+pub(crate) const LARGE_STRING_THRESHOLD: usize = 4096;
 
 impl ScriptContext {
     pub(crate) fn charge_array_bytes(&mut self, items: &[ScriptValue]) -> Result<(), LumenError> {
@@ -138,7 +138,7 @@ impl ScriptContext {
     }
 }
 
-pub(super) fn estimate_value_bytes(val: &ScriptValue) -> usize {
+pub(crate) fn estimate_value_bytes(val: &ScriptValue) -> usize {
     match val {
         ScriptValue::String(s) if s.len() >= LARGE_STRING_THRESHOLD => 24,
         ScriptValue::String(s) => s.len().saturating_add(24),

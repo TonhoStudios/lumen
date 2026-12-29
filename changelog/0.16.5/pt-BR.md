@@ -2,6 +2,16 @@
 
 ## Melhorias
 
+- Restringe o recálculo incremental de estilos em seletores relacionais aos elementos que cada regra pode selecionar, considerando separadamente os irmãos anteriores e posteriores.
+- Acelera leituras e escritas de campos de instâncias de classes, leituras de propriedades herdadas de protótipos e leituras com chaves de texto calculadas em JavaScript compilado.
+- Compila para bytecode as funções JavaScript que usam `arguments`, incluindo `arguments.callee` e as funções arrow e closures que capturam os argumentos da função externa.
+- Compila `try`/`finally` e `try`/`catch`/`finally` para bytecode, executando os blocos finais em todos os tipos de conclusão e preservando o fechamento dos iteradores.
+- Compila para bytecode as declarações e atribuições com desestruturação de objetos e arrays, incluindo valores padrão, padrões aninhados, chaves calculadas, elementos rest e listas de declarações.
+- Compile para bytecode as funções JavaScript que criam closures, usam instruções com rótulos e laços for...of, e compile mais cedo as funções chamadas repetidamente, preservando a semântica das closures e o fechamento dos iteradores.
+- Acelere getComputedStyle reutilizando resultados em um cache limitado enquanto os estilos e o layout não mudam, e armazene em cache os elementos de estilo e link do documento para evitar percorrê-lo inteiro após alterações não relacionadas.
+- Iniciar em segundo plano o download de scripts e folhas de estilo inseridos dinamicamente assim que os elementos são inseridos, com pré-carregamento limitado, e executar cada elemento assim que seu próprio download estiver pronto, sem esperar o lote inteiro.
+- Acelerar a execução de JavaScript com caches inline para leituras de propriedades de objetos e arrays em bytecode, cache de busca de variáveis em escopos externos e aproveitamento desse cache entre scripts que usam o mesmo nome de variável.
+- Manter em cache os primeiros elementos html, head e body do documento, interrompendo a busca na primeira ocorrência e invalidando o cache somente quando uma mudança na árvore puder afetar esses elementos.
 - Elimina cascatas redundantes de pseudo-elementos e passagens duplicadas de layout durante a estabilização de `@container` e layouts disparados por scripts: pula a estabilização quando nenhum elemento estabelece contêiner de consulta, mede as caixas de contêiner diretamente via `measure_page` sem construir display list descartável, preserva o cache incremental de `pseudo_styles` quando os tamanhos dos contêineres não mudam e reutiliza `PreparedSheets`, estilos e `pseudo_styles` do `ScriptLayout` no quadro final do documento.
 - Encerra cedo a resolução de `::before`/`::after` no `lumen-css` quando nenhuma regra casada declara `content` (e ignora folhas de Shadow DOM inalcançáveis ao coletar candidatos de pseudo-elementos), evitando resolução completa de propriedades customizadas e cascata em regras universais como `*, ::before, ::after`.
 - Permite re-estilização incremental no documento principal em `restyle_prepared_detailed` mesmo em páginas com folhas de estilo de Shadow DOM, sempre que nenhum nó sujo ou recém-conectado tocar uma árvore shadow.

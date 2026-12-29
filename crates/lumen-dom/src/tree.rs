@@ -10,7 +10,9 @@ use lumen_limits::{check_limit, LimitKind, ResourceLimits};
 use crate::interner::{Atom, StringInterner};
 
 mod changes;
+mod document_elements;
 pub use changes::{DetailedDomChanges, DomChangeEntry, DomChanges};
+pub use document_elements::DocumentElement;
 mod collect;
 mod cssom;
 mod shadow;
@@ -464,6 +466,8 @@ pub struct Document {
     changes: DomChanges,
     style_changes: DomChanges,
     layout_changes: DomChanges,
+    /// First html, head and body of the document, kept across changes that cannot alter them.
+    document_elements: document_elements::DocumentElements,
     style_change_details: DetailedDomChanges,
     layout_change_details: DetailedDomChanges,
     /// The revision the recorded layout rectangles were computed for.
@@ -505,6 +509,7 @@ impl Document {
             changes: DomChanges::None,
             style_changes: DomChanges::None,
             layout_changes: DomChanges::None,
+            document_elements: Default::default(),
             style_change_details: DetailedDomChanges::None,
             layout_change_details: DetailedDomChanges::None,
             laid_out_revision: None,
@@ -756,6 +761,7 @@ impl Document {
         }
 
         self.detach_from_parent(child);
+        self.invalidate_document_elements(child);
         if reference.is_none() {
             self.note_child_appended(parent, child);
         } else {
@@ -803,6 +809,7 @@ impl Document {
             return None;
         }
         self.note_change(id);
+        self.document_elements.clear();
         self.nodes.get_mut(id.0 as usize)
     }
 
@@ -1043,14 +1050,33 @@ impl Document {
         out
     }
 
-    /// Inline `<style>` blocks and stylesheet links below `root` (not entering shadow trees).
+    /// Inline <style> blocks and stylesheet links below root (not entering shadow trees).
     fn stylesheet_sources_below(
         &self,
         root: NodeId,
         matches: &impl Fn(&str) -> bool,
     ) -> Vec<StylesheetSource> {
+        let ids: std::sync::Arc<[NodeId]> = match self.document_elements.sheet_nodes() {
+            Some(ids) if root == self.root => ids,
+            _ => {
+                let ids: std::sync::Arc<[NodeId]> = self
+                    .active_descendants(root)
+                    .into_iter()
+                    .filter(|&id| {
+                        self.tag_name(id).is_some_and(|tag| {
+                            tag.eq_ignore_ascii_case("style") || tag.eq_ignore_ascii_case("link")
+                        })
+                    })
+                    .collect();
+                if root == self.root {
+                    self.document_elements
+                        .set_sheets(std::sync::Arc::clone(&ids));
+                }
+                ids
+            }
+        };
         let mut sources = Vec::new();
-        for id in self.active_descendants(root) {
+        for &id in ids.iter() {
             let Some(Node {
                 kind: NodeKind::Element(data),
                 ..
@@ -1731,6 +1757,7 @@ impl Document {
         let prev = child_node.prev_sibling;
         let next = child_node.next_sibling;
         self.note_change(old_parent);
+        self.invalidate_document_elements(child);
 
         if let Some(prev_id) = prev {
             self.nodes[prev_id.0 as usize].next_sibling = next;

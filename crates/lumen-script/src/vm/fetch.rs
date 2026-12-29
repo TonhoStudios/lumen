@@ -73,6 +73,7 @@ impl ScriptContext {
 
     /// Installs or clears a host-supplied resolver for live `http://`/`https://` `fetch()` calls.
     pub fn set_fetch_resolver(&mut self, resolver: Option<FetchResolver>) {
+        self.early_responses.clear();
         // The script waits while the host answers, which is no work of its own.
         self.fetch_resolver = HostFetchHook(resolver.map(|resolver| -> FetchResolver {
             Arc::new(move |origin, request| lumen_limits::waiting(|| resolver(origin, request)))

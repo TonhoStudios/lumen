@@ -140,7 +140,8 @@ impl BindingMap {
     /// allocation, as names shared by one parse are.
     pub(crate) fn value_at(&self, at: usize, name: &str) -> Option<&ScriptValue> {
         let (key, value) = self.entries.get(at)?;
-        (key.as_ptr() == name.as_ptr() && key.len() == name.len()).then_some(value)
+        // Names from another script or from the globals are other allocations of the same text.
+        crate::text_eq::same_key(key, name).then_some(value)
     }
 
     /// [`value_at`](Self::value_at), mutably.

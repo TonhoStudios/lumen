@@ -1,5 +1,8 @@
 //! Compiles a function body to `Code`, resolving its variables to registers.
 
+mod control;
+mod destructure;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -19,10 +22,13 @@ pub(super) fn has_loop(stmts: &[Stmt]) -> bool {
     let mut pending: Vec<&Stmt> = stmts.iter().collect();
     while let Some(stmt) = pending.pop() {
         match stmt {
-            Stmt::While { .. } | Stmt::DoWhile { .. } | Stmt::For { .. } | Stmt::ForIn { .. } => {
-                return true
-            }
+            Stmt::While { .. }
+            | Stmt::DoWhile { .. }
+            | Stmt::For { .. }
+            | Stmt::ForIn { .. }
+            | Stmt::ForOf { .. } => return true,
             Stmt::Block(list) => pending.extend(list),
+            Stmt::Labeled { body, .. } => pending.push(body),
             Stmt::If {
                 then_branch,
                 else_branch,
@@ -34,13 +40,12 @@ pub(super) fn has_loop(stmts: &[Stmt]) -> bool {
             Stmt::Try {
                 try_block,
                 catch_block,
-                finally_block: None,
+                finally_block,
                 ..
             } => {
                 pending.extend(try_block);
-                if let Some(catch_block) = catch_block {
-                    pending.extend(catch_block);
-                }
+                pending.extend(catch_block.iter().flatten());
+                pending.extend(finally_block.iter().flatten());
             }
             _ => {}
         }
@@ -52,11 +57,33 @@ pub(super) fn has_loop(stmts: &[Stmt]) -> bool {
 /// or classes, uses `arguments`, `eval`, `with`, `try`, labels, `for-in`, `for-of`,
 /// destructuring or another construct not listed here, or is too large.
 pub(super) fn compile(node: &FnNode) -> Option<Code> {
-    if node.suspendable.is_some() || node.is_generator || node.uses_arguments {
+    let mut needs_closures = false;
+    let code = compile_mode(node, false, &mut needs_closures);
+    if needs_closures {
+        compile_mode(node, true, &mut needs_closures)
+    } else {
+        code
+    }
+}
+
+fn compile_mode(node: &FnNode, closure_mode: bool, needs_closures: &mut bool) -> Option<Code> {
+    if node.suspendable.is_some() || node.is_generator {
         return None;
     }
-    let mut compiler = Compiler::default();
+    let mut compiler = Compiler {
+        closure_mode,
+        closure_own_this: !node.is_arrow,
+        inherit_arguments: node.is_arrow,
+        ..Compiler::default()
+    };
     compiler.scopes.push(HashMap::new());
+    if closure_mode {
+        compiler.scope_ids.push(0);
+        compiler.closure_scope_count = 1;
+        if !node.is_arrow {
+            compiler.record_binding(THIS, &JsStr::from("this"))?;
+        }
+    }
     // `this` is always the first register.
     compiler.reserve(1)?;
     let mut params = Vec::with_capacity(node.params.len());
@@ -70,21 +97,57 @@ pub(super) fn compile(node: &FnNode) -> Option<Code> {
     for name in &node.vars {
         compiler.declare(name)?;
     }
+    // Only a function that names arguments gets the object; arrows read the enclosing one.
+    let arguments = if node.uses_arguments && !node.is_arrow {
+        let name = JsStr::constant("arguments");
+        let reg = compiler.temp()?;
+        compiler.scopes.first_mut()?.insert(name.clone(), reg);
+        compiler.record_binding(reg, &name)?;
+        Some(super::ArgumentsBinding {
+            reg,
+            callee: !node.is_strict,
+        })
+    } else {
+        None
+    };
     // `let` and `const` get their registers up front too: variables come before temporaries.
     let mut declarations = 0usize;
     let lexical = &mut compiler.lexical;
-    visit_lexical(&node.body, &mut |name| {
+    let has_finally = visit_lexical(&node.body, &mut |name| {
         declarations = declarations.saturating_add(1);
         lexical.insert(name.clone());
     });
+    if has_finally {
+        // A return keeps its value here while finally blocks run.
+        compiler.return_save = Some(compiler.temp()?);
+    }
     compiler.next_lexical = compiler.top;
     compiler.reserve(declarations)?;
     for stmt in node.body.iter() {
-        compiler.stmt(stmt)?;
+        if compiler.stmt(stmt).is_none() {
+            *needs_closures = compiler.found_closure && !closure_mode;
+            return None;
+        }
     }
     compiler.emit(Op::ReturnUndefined)?;
+    let closure_info = closure_mode.then(|| {
+        Box::new(super::ClosureInfo {
+            bindings: std::mem::take(&mut compiler.closure_bindings).into_boxed_slice(),
+            scopes: compiler.closure_scope_count,
+            own_this: compiler.closure_own_this,
+        })
+    });
     Some(Code {
+        iterator_count: compiler.iterator_count,
+        iterator_ranges: compiler.iterator_ranges.into_boxed_slice(),
+        closure_info,
+        arguments,
         ops: compiler.ops.into_boxed_slice(),
+        read_hints: compiler
+            .sites
+            .iter()
+            .map(|_| std::sync::atomic::AtomicU32::new(u32::MAX))
+            .collect(),
         sites: compiler.sites.into_boxed_slice(),
         handlers: compiler.handlers.into_boxed_slice(),
         names: compiler.names.into_boxed_slice(),
@@ -101,18 +164,36 @@ fn visit_pattern_idents(pattern: &BindingPattern, visit: &mut impl FnMut(&JsStr)
         BindingPattern::Ident(name) => visit(name),
         BindingPattern::Object(props) => {
             for prop in props {
-                if let ObjectPatternProp::Prop { pattern, .. } = prop {
-                    visit_pattern_idents(pattern, visit);
+                match prop {
+                    ObjectPatternProp::Prop { pattern, .. } => {
+                        visit_pattern_idents(pattern, visit);
+                    }
+                    ObjectPatternProp::Rest(name) => visit(&JsStr::name(name)),
+                    ObjectPatternProp::RestTarget(_) => {}
                 }
             }
         }
-        BindingPattern::Array(_) | BindingPattern::Target(_) => {}
+        BindingPattern::Array(items) => {
+            for item in items {
+                match item {
+                    crate::ast::ArrayPatternElem::Hole => {}
+                    crate::ast::ArrayPatternElem::Elem { pattern, .. } => {
+                        visit_pattern_idents(pattern, visit);
+                    }
+                    crate::ast::ArrayPatternElem::Rest(pattern) => {
+                        visit_pattern_idents(pattern, visit);
+                    }
+                }
+            }
+        }
+        BindingPattern::Target(_) => {}
     }
 }
 
 /// Calls `visit` for every `let` and `const` declaration in the statements the compiler
 /// supports.
-fn visit_lexical(stmts: &[Stmt], visit: &mut impl FnMut(&JsStr)) {
+fn visit_lexical(stmts: &[Stmt], visit: &mut impl FnMut(&JsStr)) -> bool {
+    let mut has_finally = false;
     let mut pending: Vec<&Stmt> = stmts.iter().collect();
     while let Some(stmt) = pending.pop() {
         match stmt {
@@ -139,16 +220,18 @@ fn visit_lexical(stmts: &[Stmt], visit: &mut impl FnMut(&JsStr)) {
                 pending.extend(init.as_deref());
                 pending.push(body);
             }
-            Stmt::ForIn { pattern, body, .. } => {
+            Stmt::ForIn { pattern, body, .. } | Stmt::ForOf { pattern, body, .. } => {
                 visit_pattern_idents(pattern, visit);
                 pending.push(body);
             }
-            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } => pending.push(body),
+            Stmt::While { body, .. } | Stmt::DoWhile { body, .. } | Stmt::Labeled { body, .. } => {
+                pending.push(body)
+            }
             Stmt::Try {
                 try_block,
                 catch_param,
                 catch_block,
-                finally_block: None,
+                finally_block,
             } => {
                 pending.extend(try_block);
                 if let Some(param) = catch_param {
@@ -157,18 +240,26 @@ fn visit_lexical(stmts: &[Stmt], visit: &mut impl FnMut(&JsStr)) {
                 if let Some(catch_block) = catch_block {
                     pending.extend(catch_block);
                 }
+                if let Some(finally_block) = finally_block {
+                    has_finally = true;
+                    pending.extend(finally_block);
+                }
             }
             _ => {}
         }
     }
+    has_finally
 }
 
 /// The jumps out of one loop or `switch`, patched once its end is known.
 #[derive(Default)]
 struct Breakable {
+    break_cleanups: usize,
+    continue_cleanups: usize,
     breaks: Vec<usize>,
     continues: Vec<usize>,
     is_loop: bool,
+    labels: Vec<String>,
 }
 
 #[derive(Default)]
@@ -189,6 +280,22 @@ struct Compiler {
     most: usize,
     depth: usize,
     breakables: Vec<Breakable>,
+    pending_labels: Vec<String>,
+    closure_mode: bool,
+    found_closure: bool,
+    closure_own_this: bool,
+    scope_ids: Vec<u16>,
+    closure_scope_count: u16,
+    closure_bindings: Vec<Option<super::ClosureBinding>>,
+    refresh_scope: Option<u16>,
+    active_iterators: Vec<u16>,
+    cleanups: Vec<control::Cleanup>,
+    guards: Vec<control::Guard>,
+    finalizers: Vec<control::Finalizer>,
+    return_save: Option<Reg>,
+    inherit_arguments: bool,
+    iterator_count: u16,
+    iterator_ranges: Vec<super::IteratorRange>,
 }
 
 impl Compiler {
@@ -214,10 +321,61 @@ impl Compiler {
         }
         let reg = self.temp()?;
         self.scopes.first_mut()?.insert(name.clone(), reg);
+        if self.closure_mode {
+            self.record_binding(reg, name)?;
+        }
         Some(reg)
     }
 
     /// The register of `name`, or `None` for a name the body does not declare.
+    fn enter_scope(&mut self) -> Option<()> {
+        self.scopes.push(HashMap::new());
+        if self.closure_mode {
+            let id = self.closure_scope_count;
+            self.closure_scope_count = id.checked_add(1)?;
+            self.scope_ids.push(id);
+            self.emit(Op::ResetClosureScope { scope: id })?;
+        }
+        Some(())
+    }
+
+    fn leave_scope(&mut self) {
+        self.scopes.pop();
+        if self.closure_mode {
+            self.scope_ids.pop();
+        }
+    }
+
+    fn record_binding(&mut self, reg: Reg, name: &JsStr) -> Option<()> {
+        if !self.closure_mode {
+            return Some(());
+        }
+        let scope = *self.scope_ids.last()?;
+        let index = usize::from(reg);
+        if self.closure_bindings.len() <= index {
+            self.closure_bindings.resize_with(index + 1, || None);
+        }
+        self.closure_bindings[index] = Some(super::ClosureBinding {
+            name: name.clone(),
+            scope,
+        });
+        Some(())
+    }
+
+    fn declare_scope_binding(&mut self, name: &JsStr, reg: Reg) -> Option<()> {
+        self.record_binding(reg, name)?;
+        self.scopes.last_mut()?.insert(name.clone(), reg);
+        Some(())
+    }
+
+    fn read_local(&self, dst: Reg, src: Reg) -> Op {
+        if self.closure_mode {
+            Op::LoadLocal { dst, src }
+        } else {
+            Op::Move { dst, src }
+        }
+    }
+
     fn local(&self, name: &str) -> Option<Reg> {
         self.scopes
             .iter()
@@ -228,7 +386,8 @@ impl Compiler {
     /// The table entry of a name looked up in the environments. A `let` used outside its
     /// block or before it is declared is left to the tree walker.
     fn name(&mut self, name: &JsStr) -> Option<u16> {
-        if self.lexical.contains(name) || is_reserved(name) {
+        let inherited = self.inherit_arguments && name.as_ref() == "arguments";
+        if self.lexical.contains(name) || (is_reserved(name) && !inherited) {
             return None;
         }
         if let Some(&id) = self.name_ids.get(name) {
@@ -267,7 +426,8 @@ impl Compiler {
             | Op::JumpIfTrue { to: target, .. }
             | Op::JumpIfNullish { to: target, .. }
             | Op::JumpIfNotNullish { to: target, .. }
-            | Op::JumpIfStrictEq { to: target, .. },
+            | Op::JumpIfStrictEq { to: target, .. }
+            | Op::IterNext { done: target, .. },
         ) = self.ops.get_mut(at)
         {
             *target = to;
@@ -313,11 +473,11 @@ impl Compiler {
                 }
             }
             Stmt::Block(list) => {
-                self.scopes.push(HashMap::new());
+                self.enter_scope()?;
                 for stmt in list {
                     self.stmt(stmt)?;
                 }
-                self.scopes.pop();
+                self.leave_scope();
             }
             Stmt::If {
                 cond,
@@ -343,42 +503,121 @@ impl Compiler {
                 cond,
                 update,
                 body,
-                ..
+                fresh_scope,
             } => {
-                self.scopes.push(HashMap::new());
+                self.enter_scope()?;
+                let labels = std::mem::take(&mut self.pending_labels);
                 if let Some(init) = init {
                     self.stmt(init)?;
                 }
+                self.pending_labels = labels;
+                if self.closure_mode && *fresh_scope {
+                    self.refresh_scope = self.scope_ids.last().copied();
+                }
                 self.loop_stmt(cond.as_deref(), update.as_deref(), body, false)?;
-                self.scopes.pop();
+                self.leave_scope();
             }
             Stmt::ForIn {
                 pattern,
                 iterable,
                 body,
             } => self.for_in_stmt(pattern, iterable, body)?,
+            Stmt::ForOf {
+                pattern,
+                iterable,
+                body,
+                is_await: false,
+            } => self.for_of_stmt(pattern, iterable, body)?,
             Stmt::Switch {
                 discriminant,
                 cases,
             } => self.switch(discriminant, cases)?,
-            Stmt::Break(None) => {
-                let jump = self.emit(Op::Jump { to: 0 })?;
-                self.breakables.last_mut()?.breaks.push(jump);
+            Stmt::Labeled { label, body } => {
+                let mut target: &Stmt = body;
+                let mut depth = 0;
+                while let Stmt::Labeled { body, .. } = target {
+                    depth += 1;
+                    if depth > MAX_COMPILE_DEPTH {
+                        return None;
+                    }
+                    target = body;
+                }
+                if matches!(
+                    target,
+                    Stmt::While { .. }
+                        | Stmt::DoWhile { .. }
+                        | Stmt::For { .. }
+                        | Stmt::ForIn { .. }
+                        | Stmt::ForOf { .. }
+                ) {
+                    self.pending_labels.push(label.clone());
+                    self.stmt(body)?;
+                } else {
+                    self.breakables.push(Breakable {
+                        break_cleanups: self.cleanups.len(),
+                        continue_cleanups: self.cleanups.len(),
+                        labels: vec![label.clone()],
+                        ..Breakable::default()
+                    });
+                    self.stmt(body)?;
+                    for jump in self.breakables.pop()?.breaks {
+                        self.patch_here(jump)?;
+                    }
+                }
             }
-            Stmt::Continue(None) => {
+            Stmt::Break(label) => {
+                let index = match label {
+                    Some(label) => self
+                        .breakables
+                        .iter()
+                        .rposition(|b| b.labels.iter().any(|l| l == label))?,
+                    None => self.breakables.len().checked_sub(1)?,
+                };
+                let keep = self.breakables[index].break_cleanups;
+                self.unwind(keep)?;
                 let jump = self.emit(Op::Jump { to: 0 })?;
-                self.breakables
-                    .iter_mut()
-                    .rev()
-                    .find(|breakable| breakable.is_loop)?
-                    .continues
-                    .push(jump);
+                self.breakables[index].breaks.push(jump);
+            }
+            Stmt::Continue(label) => {
+                let index = match label {
+                    Some(label) => self
+                        .breakables
+                        .iter()
+                        .rposition(|b| b.is_loop && b.labels.iter().any(|l| l == label))?,
+                    None => self.breakables.iter().rposition(|b| b.is_loop)?,
+                };
+                let keep = self.breakables[index].continue_cleanups;
+                self.unwind(keep)?;
+                let jump = self.emit(Op::Jump { to: 0 })?;
+                self.breakables[index].continues.push(jump);
+            }
+            Stmt::Return(None) if self.has_active_finally() => {
+                let saved = self.return_save?;
+                self.emit(Op::Undefined { dst: saved })?;
+                self.unwind(0)?;
+                self.emit(Op::Return { src: saved })?;
+            }
+            Stmt::Return(Some(expr)) if self.has_active_finally() => {
+                let saved = self.return_save?;
+                let value = self.value(expr)?;
+                self.emit(Op::Move {
+                    dst: saved,
+                    src: value,
+                })?;
+                self.unwind(0)?;
+                self.emit(Op::Return { src: saved })?;
             }
             Stmt::Return(None) => {
+                self.close_iterators(0)?;
                 self.emit(Op::ReturnUndefined)?;
             }
             Stmt::Return(Some(expr)) => {
-                let src = self.operand(expr)?;
+                let src = if self.active_iterators.is_empty() {
+                    self.operand(expr)?
+                } else {
+                    self.value(expr)?
+                };
+                self.close_iterators(0)?;
                 self.emit(Op::Return { src })?;
             }
             Stmt::Throw(expr) => {
@@ -388,44 +627,14 @@ impl Compiler {
             Stmt::Try {
                 try_block,
                 catch_param,
-                catch_block: Some(catch_block),
-                finally_block: None,
-            } => {
-                let start = self.here()?;
-                self.scopes.push(HashMap::new());
-                for stmt in try_block {
-                    self.stmt(stmt)?;
-                }
-                self.scopes.pop();
-                let end = self.here()?;
-                let skip_catch = self.emit(Op::Jump { to: 0 })?;
-                let catch_pc = self.here()?;
-                self.scopes.push(HashMap::new());
-                let catch_reg = match catch_param {
-                    Some(name) => {
-                        if is_reserved(name) {
-                            self.scopes.pop();
-                            return None;
-                        }
-                        let reg = Reg::try_from(self.next_lexical).ok()?;
-                        self.next_lexical += 1;
-                        self.scopes.last_mut()?.insert(name.clone(), reg);
-                        Some(reg)
-                    }
-                    None => None,
-                };
-                self.handlers.push(TryHandler {
-                    start,
-                    end,
-                    catch_pc,
-                    catch_reg,
-                });
-                for stmt in catch_block {
-                    self.stmt(stmt)?;
-                }
-                self.scopes.pop();
-                self.patch_here(skip_catch)?;
-            }
+                catch_block,
+                finally_block,
+            } => self.try_stmt(
+                try_block,
+                catch_param.as_ref(),
+                catch_block.as_deref(),
+                finally_block.as_deref(),
+            )?,
             _ => return None,
         }
         Some(())
@@ -439,11 +648,11 @@ impl Compiler {
     ) -> Option<()> {
         match pattern {
             BindingPattern::Ident(name) => self.var_decl(name, init, is_var),
-            BindingPattern::Object(_) => {
+            BindingPattern::Object(_) | BindingPattern::Array(_) => {
                 let src = self.value(init?)?;
                 self.bind_pattern(pattern, src, is_var)
             }
-            BindingPattern::Array(_) | BindingPattern::Target(_) => None,
+            BindingPattern::Target(_) => None,
         }
     }
 
@@ -459,62 +668,12 @@ impl Compiler {
                 None => {
                     let reg = Reg::try_from(self.next_lexical).ok()?;
                     self.next_lexical += 1;
-                    self.scopes.last_mut()?.insert(name.clone(), reg);
+                    self.declare_scope_binding(name, reg)?;
                     reg
                 }
             }
         };
         self.emit(Op::SetLocal { dst, src }).map(drop)
-    }
-
-    fn bind_pattern(&mut self, pattern: &BindingPattern, src: Reg, is_var: bool) -> Option<()> {
-        match pattern {
-            BindingPattern::Ident(name) => self.bind_ident(name, src, is_var),
-            BindingPattern::Object(props) if !props.is_empty() => {
-                for prop in props {
-                    let ObjectPatternProp::Prop {
-                        key,
-                        computed,
-                        pattern,
-                        default,
-                    } = prop
-                    else {
-                        return None;
-                    };
-                    let prop_key = match computed {
-                        Some(expr) => Key::Register(self.key(expr)?),
-                        None => Key::Named(key.as_str().into()),
-                    };
-                    let val = self.temp()?;
-                    let site = self.read_site(prop_key, None)?;
-                    self.emit(Op::Member {
-                        dst: val,
-                        object: src,
-                        site,
-                    })?;
-                    if let Some(def) = default {
-                        let undef = self.temp()?;
-                        self.emit(Op::Undefined { dst: undef })?;
-                        let use_default = self.emit(Op::JumpIfStrictEq {
-                            left: val,
-                            right: undef,
-                            to: 0,
-                        })?;
-                        let done = self.emit(Op::Jump { to: 0 })?;
-                        self.patch_here(use_default)?;
-                        self.expr_into(def, val)?;
-                        self.patch_here(done)?;
-                    }
-                    self.bind_pattern(pattern, val, is_var)?;
-                }
-                Some(())
-            }
-            BindingPattern::Target(target) => {
-                let (_, store) = self.place(target, src, src, false)?;
-                self.emit(store).map(drop)
-            }
-            _ => None,
-        }
     }
 
     fn for_in_stmt(
@@ -523,6 +682,7 @@ impl Compiler {
         iterable: &Expr,
         body: &Stmt,
     ) -> Option<()> {
+        let labels = std::mem::take(&mut self.pending_labels);
         let obj = self.operand(iterable)?;
         let keys = self.temp()?;
         self.emit(Op::ForInKeys {
@@ -565,24 +725,25 @@ impl Compiler {
             site: item_site,
         })?;
 
-        self.scopes.push(HashMap::new());
+        self.enter_scope()?;
         match pattern {
             BindingPattern::Ident(name) => {
                 let is_var = self.local(name).is_some();
                 self.bind_ident(name, item, is_var)?;
             }
-            BindingPattern::Target(_) => self.bind_pattern(pattern, item, false)?,
-            _ => {
-                self.scopes.pop();
-                return None;
+            BindingPattern::Object(_) | BindingPattern::Array(_) | BindingPattern::Target(_) => {
+                self.bind_pattern(pattern, item, false)?
             }
         }
         self.breakables.push(Breakable {
+            break_cleanups: self.cleanups.len(),
+            continue_cleanups: self.cleanups.len(),
             is_loop: true,
+            labels,
             ..Breakable::default()
         });
         self.stmt(body)?;
-        self.scopes.pop();
+        self.leave_scope();
         let breakable = self.breakables.pop()?;
         for jump in breakable.continues {
             self.patch_here(jump)?;
@@ -599,6 +760,88 @@ impl Compiler {
             self.patch_here(jump)?;
         }
         Some(())
+    }
+
+    fn close_iterators(&mut self, keep: usize) -> Option<()> {
+        self.unwind(keep)
+    }
+
+    fn for_of_stmt(
+        &mut self,
+        pattern: &BindingPattern,
+        iterable: &Expr,
+        body: &Stmt,
+    ) -> Option<()> {
+        let labels = std::mem::take(&mut self.pending_labels);
+        if matches!(pattern, BindingPattern::Target(_)) {
+            return None;
+        }
+        let object = self.value(iterable)?;
+        let item = self.temp()?;
+        let iterator = self.iterator_count;
+        self.iterator_count = iterator.checked_add(1)?;
+        self.emit(Op::IterOpen {
+            iterator,
+            src: object,
+        })?;
+        let start = self.here()?;
+        let exit = self.emit(Op::IterNext {
+            iterator,
+            dst: item,
+            done: 0,
+        })?;
+        let body_start = self.here()?;
+        let outer = self.cleanups.len();
+        self.active_iterators.push(iterator);
+        self.cleanups.push(control::Cleanup::Iterator(iterator));
+        self.enter_scope()?;
+        // Each iteration binds the loop variable in a fresh scope.
+        match pattern {
+            BindingPattern::Ident(name) => self.declare_loop_item(name, item)?,
+            _ => self.bind_pattern(pattern, item, false)?,
+        }
+        self.breakables.push(Breakable {
+            is_loop: true,
+            labels,
+            break_cleanups: outer,
+            continue_cleanups: outer + 1,
+            ..Breakable::default()
+        });
+        self.stmt(body)?;
+        self.leave_scope();
+        let body_end = self.here()?;
+        self.iterator_ranges.push(super::IteratorRange {
+            iterator,
+            start: body_start,
+            end: body_end,
+            discard: false,
+        });
+        self.active_iterators.pop();
+        self.cleanups.pop();
+        let breakable = self.breakables.pop()?;
+        for jump in breakable.continues {
+            self.patch(jump, body_end);
+        }
+        self.emit(Op::Loop { to: start })?;
+        self.patch_here(exit)?;
+        for jump in breakable.breaks {
+            self.patch_here(jump)?;
+        }
+        Some(())
+    }
+
+    fn declare_loop_item(&mut self, name: &JsStr, item: Reg) -> Option<()> {
+        if is_reserved(name) {
+            return None;
+        }
+        let reg = Reg::try_from(self.next_lexical).ok()?;
+        self.next_lexical += 1;
+        self.declare_scope_binding(name, reg)?;
+        self.emit(Op::SetLocal {
+            dst: reg,
+            src: item,
+        })
+        .map(drop)
     }
 
     fn var_decl(&mut self, name: &JsStr, init: Option<&Expr>, is_var: bool) -> Option<()> {
@@ -622,7 +865,7 @@ impl Compiler {
                 None => {
                     let reg = Reg::try_from(self.next_lexical).ok()?;
                     self.next_lexical += 1;
-                    self.scopes.last_mut()?.insert(name.clone(), reg);
+                    self.declare_scope_binding(name, reg)?;
                     reg
                 }
             }
@@ -638,6 +881,7 @@ impl Compiler {
         body_first: bool,
     ) -> Option<()> {
         // `do ... while` jumps over its first test.
+        let refresh = self.refresh_scope.take();
         let enter = if body_first {
             Some(self.emit(Op::Jump { to: 0 })?)
         } else {
@@ -657,7 +901,10 @@ impl Compiler {
             self.patch_here(enter)?;
         }
         self.breakables.push(Breakable {
+            break_cleanups: self.cleanups.len(),
+            continue_cleanups: self.cleanups.len(),
             is_loop: true,
+            labels: std::mem::take(&mut self.pending_labels),
             ..Breakable::default()
         });
         self.stmt(body)?;
@@ -665,6 +912,9 @@ impl Compiler {
         let next = self.here()?;
         for jump in breakable.continues {
             self.patch(jump, next);
+        }
+        if let Some(scope) = refresh {
+            self.emit(Op::RefreshClosureScope { scope })?;
         }
         if let Some(update) = update {
             let mark = self.top;
@@ -683,7 +933,7 @@ impl Compiler {
 
     fn switch(&mut self, discriminant: &Expr, cases: &[SwitchCase]) -> Option<()> {
         let value = self.value(discriminant)?;
-        self.scopes.push(HashMap::new());
+        self.enter_scope()?;
         let mut tests = Vec::with_capacity(cases.len());
         for case in cases {
             tests.push(match &case.test {
@@ -701,7 +951,11 @@ impl Compiler {
             });
         }
         let otherwise = self.emit(Op::Jump { to: 0 })?;
-        self.breakables.push(Breakable::default());
+        self.breakables.push(Breakable {
+            break_cleanups: self.cleanups.len(),
+            continue_cleanups: self.cleanups.len(),
+            ..Breakable::default()
+        });
         let mut has_default = false;
         for (case, test) in cases.iter().zip(tests) {
             match test {
@@ -721,7 +975,7 @@ impl Compiler {
         for jump in self.breakables.pop()?.breaks {
             self.patch_here(jump)?;
         }
-        self.scopes.pop();
+        self.leave_scope();
         Some(())
     }
 
@@ -741,10 +995,7 @@ impl Compiler {
             } if self.local(ident.name()).is_some() => {
                 let reg = self.local(ident.name())?;
                 let value = self.temp()?;
-                self.emit(Op::Move {
-                    dst: value,
-                    src: reg,
-                })?;
+                self.emit(self.read_local(value, reg))?;
                 let dst = self.temp()?;
                 self.emit(Op::Step {
                     dst,
@@ -765,7 +1016,9 @@ impl Compiler {
     fn operand(&mut self, expr: &Expr) -> Option<Reg> {
         if let Expr::Ident(ident) = expr {
             if let Some(reg) = self.local(ident.name()) {
-                return Some(reg);
+                if !self.closure_mode {
+                    return Some(reg);
+                }
             }
         }
         self.value(expr)
@@ -814,9 +1067,22 @@ impl Compiler {
                 self.bigints.push(Arc::clone(value));
                 Op::BigInt { dst, value: id }
             }
-            Expr::This => Op::Move { dst, src: THIS },
+            Expr::This => self.read_local(dst, THIS),
+            Expr::Function(function) => {
+                if !self.closure_mode {
+                    self.found_closure = true;
+                    return None;
+                }
+                Op::Closure {
+                    dst,
+                    site: self.site(Site::Closure {
+                        function: Arc::clone(function),
+                        scopes: self.scope_ids.clone().into_boxed_slice(),
+                    })?,
+                }
+            }
             Expr::Ident(ident) => match self.local(ident.name()) {
-                Some(src) => Op::Move { dst, src },
+                Some(src) => self.read_local(dst, src),
                 None => Op::LoadName {
                     dst,
                     name: self.name(ident.name())?,
@@ -1109,6 +1375,13 @@ impl Compiler {
         value: &Expr,
         dst: Reg,
     ) -> Option<()> {
+        if let AssignTarget::Pattern(pattern) = target {
+            if op != AssignOp::Assign {
+                return None;
+            }
+            self.expr_into(value, dst)?;
+            return self.bind_pattern(pattern, dst, false);
+        }
         // How the target is read into `dst`, and how `dst` is stored in it.
         let (read, store) = self.place(target, dst, dst, op != AssignOp::Assign)?;
         if let Some(read) = read {
@@ -1151,10 +1424,7 @@ impl Compiler {
             AssignTarget::Ident(ident) => {
                 return Some(match self.local(ident.name()) {
                     Some(reg) => (
-                        reads.then_some(Op::Move {
-                            dst: into,
-                            src: reg,
-                        }),
+                        reads.then_some(self.read_local(into, reg)),
                         Op::SetLocal {
                             dst: reg,
                             src: from,
@@ -1283,7 +1553,7 @@ impl Compiler {
             Expr::Ident(ident) => {
                 let reg = self.temp()?;
                 let load = match self.local(ident.name()) {
-                    Some(src) => Op::Move { dst: reg, src },
+                    Some(src) => self.read_local(reg, src),
                     None => Op::LoadCallee {
                         dst: reg,
                         name: self.name(ident.name())?,

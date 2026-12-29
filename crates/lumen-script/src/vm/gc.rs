@@ -640,6 +640,8 @@ impl ScriptContext {
             spare_arg_lists: _,
             spare_frames: _,
             bc_stack,
+            bc_closures,
+            bc_iterators,
             #[cfg(test)]
                 tree_walking_only: _,
             #[cfg(test)]
@@ -649,6 +651,24 @@ impl ScriptContext {
         } = self;
 
         marker.values(bc_stack);
+        for iterator in bc_iterators.iter().flatten().flatten() {
+            match iterator {
+                super::iteration::ScriptIterator::Array(array, _) => {
+                    marker.value(&ScriptValue::Array(array.clone()));
+                }
+                super::iteration::ScriptIterator::Values(values) => {
+                    for value in values.as_slice() {
+                        marker.value(value);
+                    }
+                }
+                super::iteration::ScriptIterator::Script(object) => marker.value(object),
+                super::iteration::ScriptIterator::Builtin(id) => marker.iterator(*id),
+                super::iteration::ScriptIterator::Generator(id) => marker.coroutine(*id),
+            }
+        }
+        for scope in bc_closures.iter().flatten().flatten() {
+            marker.env(scope);
+        }
         marker.node(doc.root());
         for scope in scopes.iter().chain(parked_scopes.iter().flatten()) {
             marker.env(scope);

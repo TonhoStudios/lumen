@@ -88,18 +88,18 @@ impl ScriptContext {
             _ => None,
         };
         self.settle_layout(doc, *node);
-        let properties =
+        let (properties, bytes, cached) =
             self.computed_styles
-                .for_element(doc, *node, pseudo, self.viewport_size())?;
-        for (_, value) in &properties {
-            self.charge_large_string(value)?;
+                .object_for_element(doc, *node, pseudo, self.viewport_size())?;
+        for (_, value) in properties.iter() {
+            if !cached
+                || matches!(value, ScriptValue::String(text) if text.len() >= heap::LARGE_STRING_THRESHOLD)
+            {
+                self.charge_large_string(value)?;
+            }
         }
-        let bytes = properties.iter().fold(24usize, |size, (key, value)| {
-            size.saturating_add(key.len())
-                .saturating_add(estimate_value_bytes(value))
-        });
         self.alloc_heap(bytes)?;
-        Ok(ScriptValue::Object(properties.into()))
+        Ok(ScriptValue::Object(properties))
     }
 
     /// Returns the layout viewport dimensions `(width, height)` in CSS pixels.

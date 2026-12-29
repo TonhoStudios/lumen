@@ -16,6 +16,9 @@ const NO_HINT: u32 = u32::MAX;
 pub(crate) struct Ident {
     name: JsStr,
     slot_hint: AtomicU32,
+    /// Distance from the innermost environment (8 bits) and position (24 bits) at which the
+    /// last lookup found this name in an enclosing environment.
+    outer_hint: AtomicU32,
 }
 
 impl Ident {
@@ -23,6 +26,7 @@ impl Ident {
         Self {
             name,
             slot_hint: AtomicU32::new(NO_HINT),
+            outer_hint: AtomicU32::new(NO_HINT),
         }
     }
 
@@ -45,6 +49,23 @@ impl Ident {
             }
         }
     }
+
+    #[inline]
+    pub(crate) fn outer_hint(&self) -> Option<(usize, usize)> {
+        match self.outer_hint.load(Ordering::Relaxed) {
+            NO_HINT => None,
+            hint => Some(((hint >> 24) as usize, (hint & 0x00ff_ffff) as usize)),
+        }
+    }
+
+    pub(crate) fn remember_outer(&self, depth: usize, slot: usize) {
+        if (1..255).contains(&depth) && slot < 0x00ff_ffff {
+            let hint = ((depth as u32) << 24) | slot as u32;
+            if self.outer_hint.load(Ordering::Relaxed) != hint {
+                self.outer_hint.store(hint, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 impl Clone for Ident {
@@ -52,6 +73,7 @@ impl Clone for Ident {
         Self {
             name: self.name.clone(),
             slot_hint: AtomicU32::new(self.slot_hint.load(Ordering::Relaxed)),
+            outer_hint: AtomicU32::new(self.outer_hint.load(Ordering::Relaxed)),
         }
     }
 }

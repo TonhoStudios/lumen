@@ -189,6 +189,18 @@ fn run_worker_loop(pool: &WorkerPool) {
     }
 }
 
+/// Starts a download ahead of the script or style sheet element that needs it.
+/// None when the pool is full: the element then loads when it runs.
+pub(crate) fn start_prefetch(
+    resolver: FetchResolver,
+    origin: String,
+    request: ScriptFetchRequest,
+    queued: usize,
+    limit: usize,
+) -> Option<Arc<OnceLock<Result<ScriptFetchResponse, LumenError>>>> {
+    spawn_worker(resolver, origin, request, queued, limit).ok()
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct PendingFetch {
     pub promise: usize,

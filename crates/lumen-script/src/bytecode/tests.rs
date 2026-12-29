@@ -171,15 +171,7 @@ fn errors_read_the_same() {
 
 #[test]
 fn unsupported_constructs_stay_in_the_tree_walker() {
-    for body in [
-        "return arguments.length;",
-        "return eval('1 + 1');",
-        "class A {} return typeof A;",
-        "try { return 1; } finally {}",
-        "var v, s = 0; for (v of [1, 2]) { s += v; } return s;",
-        "var [a, b] = [1, 2]; return a + b;",
-        "outer: for (;;) { break outer; } return 1;",
-    ] {
+    for body in ["return eval('1 + 1');", "class A {} return typeof A;"] {
         walked(&format!("function f() {{ {body} }} f(); f();"));
     }
     walked("var w = { v: 1 }, f; with (w) { f = function () { return v; }; } f(); f();");
@@ -189,6 +181,8 @@ fn unsupported_constructs_stay_in_the_tree_walker() {
 #[test]
 fn delete_object_spread_computed_keys_and_optional_calls_compile() {
     for body in [
+        "outer: for (;;) { break outer; } return 1;",
+        "var v, s = 0; for (v of [1, 2]) { s += v; } return s;",
         "var o = { a: 1, b: 2 }; delete o.a; delete o['b']; return ('a' in o) + ',' + ('b' in o);",
         "var k = 'x'; var o = { ...{ a: 1, x: 0 }, [k]: 9 }; return o.a + ':' + o.x;",
         "var h = { inc(v) { return v + 1; } }; var n = null; return String(h?.inc(4)) + ':' + String(n?.inc(4));",
@@ -204,12 +198,12 @@ fn delete_object_spread_computed_keys_and_optional_calls_compile() {
 }
 
 #[test]
-fn a_function_that_makes_closures_is_walked_and_its_leaves_compile() {
+fn a_function_that_makes_closures_compiles_with_its_leaves() {
     let source = "function f() { var v = 2; var g = () => v++; g(); g(); return v; } f(); f();";
     let (result, calls) = run(source, limits(), false);
     assert_eq!(result, "4");
-    // The arrow's second call of each closure site, never `f`.
-    assert_eq!(calls, 3);
+    // The second call of f and the second call of each inner arrow.
+    assert_eq!(calls, 4);
 }
 
 #[test]
@@ -312,4 +306,663 @@ fn compiled_functions_add_little_to_the_syntax_tree() {
     if cfg!(target_pointer_width = "64") {
         assert!(std::mem::size_of::<crate::ast::FnNode>() <= 136);
     }
+}
+
+#[test]
+fn cached_property_reads_follow_changed_shapes_getters_and_prototypes() {
+    let result = compiled(
+        r#"
+        function read(o) { return o.b; }
+        function len(a) { return a.length; }
+        function at(a, i) { return a[i]; }
+        var out = [];
+        var objects = [
+            {a: 1, b: 2},
+            {b: 3, a: 4},
+            {a: 5, c: 6, b: 7},
+            Object.create({b: 8}),
+            {get b() { return 9; }},
+            {a: 10}
+        ];
+        for (var round = 0; round < 3; round++) {
+            for (var i = 0; i < objects.length; i++) {
+                out.push(String(read(objects[i])));
+            }
+        }
+        var changed = {b: 11, a: 12};
+        out.push(read(changed));
+        delete changed.b;
+        out.push(String(read(changed)));
+        changed.b = 13;
+        out.push(read(changed));
+        var proxy = new Proxy({b: 14}, {get: function() { return 15; }});
+        out.push(read(proxy));
+        var arr = [1, , 3];
+        out.push(len(arr), at(arr, 0), at(arr, 1), at(arr, 5), at(arr, -1));
+        var proto = {b: 20};
+        out.push(read(proto));
+        function protoOf(o) { return o.__proto__.b; }
+        out.push(protoOf(Object.create(proto)), protoOf(Object.create(proto)), protoOf(Object.create(proto)));
+        out.join(",");
+        "#,
+    );
+    assert_eq!(
+        result,
+        "2,3,7,8,9,undefined,2,3,7,8,9,undefined,2,3,7,8,9,undefined,11,undefined,13,15,3,1,,,,20,20,20,20"
+    );
+}
+
+#[test]
+fn cached_outer_scope_reads_respect_shadowing_and_with() {
+    let result = compiled(
+        r#"
+        var shared = "global";
+        function outer() {
+            var out = [];
+            function read() {
+                return readInner();
+                function readInner() { return shared; }
+            }
+            function direct() { return shared + shared; }
+            for (var i = 0; i < 4; i++) out.push(direct());
+            for (var i = 0; i < 4; i++) out.push(read());
+            shared = "changed";
+            out.push(direct());
+            with ({shared: "with"}) {
+                out.push(shared);
+            }
+            {
+                let shared = "block";
+                out.push(shared);
+            }
+            out.push(direct());
+            return out.join(",");
+        }
+        outer();
+        "#,
+    );
+    assert_eq!(
+        result,
+        "globalglobal,globalglobal,globalglobal,globalglobal,global,global,global,global,changedchanged,with,block,changedchanged"
+    );
+}
+
+#[test]
+fn outer_scope_reads_see_new_and_deleted_global_bindings() {
+    let limits = limits();
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    let value = ctx.eval_script(
+        &mut doc,
+        r#"
+            globalThis.dynamicName = 1;
+            function lookup() { return dynamicName; }
+            var seen = [];
+            for (var i = 0; i < 40; i++) { lookup(); }
+            seen.push(lookup());
+            delete globalThis.dynamicName;
+            globalThis.dynamicName = 2;
+            seen.push(lookup());
+            "#,
+    );
+    assert!(value.is_ok(), "{value:?}");
+    let other = ctx
+        .eval_script(
+            &mut doc,
+            "function again() { return dynamicName + dynamicName; } again() + again() + again()",
+        )
+        .unwrap();
+    assert_eq!(other.to_js_string(), "12");
+}
+
+#[test]
+fn compiled_functions_share_live_bindings_with_closures() {
+    let result = compiled(
+        r#"
+        function make(start) {
+            var count = start;
+            var readers = [];
+            for (let i = 0; i < 3; i++) {
+                let block = i * 10;
+                readers.push(() => i + ':' + block);
+                block++;
+            }
+            try { throw 7; } catch (e) { readers.push(function () { return e; }); }
+            var add = function (n) { count += n; return count; };
+            var get = () => count;
+            add(2);
+            count += 3;
+            return [get(), add(1), readers.map(function (r) { return r(); }).join(',')].join('|');
+        }
+        make(1); make(1);
+        "#,
+    );
+    assert_eq!(result, "6|7|0:1,1:11,2:21,7");
+    compiled(
+        r#"
+        var obj = {
+            v: 4,
+            read: function () {
+                var local = this.v;
+                var get = () => this.v + local;
+                return get() + (function named(n) { return n <= 0 ? 0 : 1 + named(n - 1); })(3);
+            },
+            outer: function () { return (() => { var x = 1; return () => this.v + x; })()(); }
+        };
+        obj.read(); obj.read(); obj.outer(); obj.outer();
+        [obj.read(), obj.outer()].join(',');
+        "#,
+    );
+    compiled(
+        r#"
+        function C(v) { var get = () => new.target === C; this.ok = get(); this.v = v; }
+        new C(1); var c = new C(2); c.ok + ':' + c.v;
+        "#,
+    );
+    compiled(
+        r#"
+        function f() {
+            var x = { a: 1 };
+            var change = function () { x = { a: 2 }; };
+            var before = x;
+            var values = [x.a, (change(), x.a), before.a];
+            var y = 1;
+            var inc = () => ++y;
+            return [values.join(','), y + inc(), inc(), y].join('|');
+        }
+        f(); f();
+        "#,
+    );
+}
+
+#[test]
+fn compiled_labels_and_for_of_preserve_control_flow() {
+    let result = compiled(
+        r#"
+        function f(items) {
+            var out = [];
+            outer: for (const a of items) {
+                for (var b = 0; b < 3; b++) {
+                    if (b === 1 && a === 2) continue outer;
+                    if (a === 4) break outer;
+                    out.push(a * 10 + b);
+                }
+            }
+            done: {
+                switch (items.length) {
+                    case 4: out.push('four'); break done;
+                    default: out.push('other');
+                }
+                out.push('unreachable');
+            }
+            var seen = 0;
+            for (var c of 'ab') seen++;
+            for (let e of new Set([5, 6])) seen += e;
+            return out.join(',') + '|' + seen;
+        }
+        f([1, 2, 3, 4]); f([1, 2, 3, 4]);
+        "#,
+    );
+    assert_eq!(result, "10,11,12,20,30,31,32,four|13");
+    compiled(
+        r#"
+        function iterable(log, name, values) {
+            var o = {};
+            o[Symbol.iterator] = function () {
+                var i = 0;
+                return {
+                    next: function () { return i < values.length ? { value: values[i++], done: false } : { done: true }; },
+                    return: function () { log.push('close ' + name); return { done: true }; }
+                };
+            };
+            return o;
+        }
+        function f(log, mode) {
+            outer: for (var a of iterable(log, 'a', [1, 2])) {
+                for (var b of iterable(log, 'b', [3, 4])) {
+                    if (mode === 1) return a + b;
+                    if (mode === 2) break outer;
+                    if (mode === 3) continue outer;
+                    try {
+                        if (mode === 4) throw 'inner';
+                        if (mode === 5) throw b;
+                    } catch (e) {
+                        if (e === 'inner') log.push('caught');
+                        else throw e;
+                    }
+                    if (mode === 6) return a * b;
+                }
+            }
+            return 'end';
+        }
+        var log = [];
+        function all() {
+            for (var mode = 0; mode <= 6; mode++) {
+                try { log.push(String(f(log, mode))); } catch (e) { log.push('error ' + e); }
+            }
+            return log.join(',');
+        }
+        all();
+        "#,
+    );
+    compiled(
+        r#"
+        function collect() {
+            var fs = [];
+            for (let x of [1, 2, 3]) fs.push(() => x);
+            return fs.map(function (f) { return f(); }).join('');
+        }
+        collect(); collect();
+        "#,
+    );
+}
+
+#[test]
+fn arguments_objects_compile() {
+    let regular = compiled(
+        r#"
+        function f(a) {
+            var copy = Array.prototype.slice.call(arguments);
+            return [arguments.length, arguments[0], arguments[1], arguments[5],
+                arguments.callee === f, Array.isArray(arguments), copy.join('+')].join('|');
+        }
+        f(); f(1, 2, 3);
+        "#,
+    );
+    assert_eq!(regular, "3|1|2||true|false|1+2+3");
+    compiled(
+        r#"
+        function f() {
+            'use strict';
+            try { return String(arguments.callee) + ':' + arguments.length; }
+            catch (e) { return e.name + ':' + arguments.length; }
+        }
+        function g() { 'use strict'; return String(arguments.callee) + arguments.length; }
+        f(); g(); f(); g();
+        "#,
+    );
+    compiled(
+        r#"
+        function f() {
+            arguments[0] = 7;
+            var a = arguments.length;
+            arguments = [1, 2];
+            return a + ':' + arguments.join();
+        }
+        function rest(a, ...more) { return arguments.length + ':' + more.length; }
+        f(1); rest(1, 2, 3); f(1) + '|' + rest(1, 2);
+        "#,
+    );
+}
+
+#[test]
+fn arrows_and_closures_capture_arguments() {
+    let result = compiled(
+        r#"
+        function f() {
+            var arrow = () => arguments.length + ':' + arguments[0];
+            var inner = function () { return arguments.length; };
+            arrow(); inner();
+            return arrow() + '|' + inner(9);
+        }
+        f('x', 'y'); f('x', 'y');
+        "#,
+    );
+    assert_eq!(result, "2:x|1");
+    let captured = compiled(
+        r#"
+        function make() {
+            var get = () => arguments;
+            return get;
+        }
+        function collect(n) {
+            var first = make(n, n + 1);
+            var second = make(n + 2);
+            return [first() === first(), Array.prototype.join.call(first(), '+'), Array.prototype.join.call(second(), '+')].join('|');
+        }
+        collect(1); collect(1);
+        "#,
+    );
+    assert_eq!(captured, "true|1+2|3");
+    compiled(
+        r#"
+        var saved = [];
+        function f() {
+            saved.push(() => { arguments[0] = arguments[0] + 1; return arguments[0]; });
+            return saved.length;
+        }
+        f(4); f(8);
+        [saved[0](), saved[0](), saved[1]()].join();
+        "#,
+    );
+    compiled(
+        r#"
+        function C(a) {
+            this.values = Array.prototype.slice.call(arguments);
+        }
+        function f() { return new C(1, 2).values.join(); }
+        f(); f();
+        "#,
+    );
+    walked("function f(arguments) { return arguments; } f(1); f(1);");
+}
+
+#[test]
+fn finally_runs_on_every_completion() {
+    let result = compiled(
+        r#"
+        var log = [];
+        function f(mode) {
+            var x = 1;
+            try {
+                log.push('try');
+                if (mode === 1) return x;
+                if (mode === 2) throw 'try error';
+                if (mode === 3) return;
+                if (mode === 4) return null.x;
+            } catch (e) {
+                log.push('catch ' + (typeof e === 'string' ? e : e.name));
+                if (mode === 2 || mode === 4) return 'caught';
+            } finally {
+                x = 9;
+                log.push('finally');
+            }
+            return 'end ' + x;
+        }
+        function all(mode) { log = []; return f(mode) + ':' + log.join(','); }
+        var out = [];
+        for (var i = 0; i < 5; i++) out.push(all(i));
+        for (var j = 0; j < 5; j++) all(j);
+        [all(0), all(1), all(2), all(3), all(4)].join(' ; ');
+        "#,
+    );
+    assert_eq!(
+        result,
+        "end 9:try,finally ; 1:try,finally ; caught:try,catch try error,finally ; undefined:try,finally ; caught:try,catch TypeError,finally"
+    );
+    compiled(
+        r#"
+        var log = [];
+        function g(mode) {
+            try {
+                try {
+                    if (mode === 0) throw 'a';
+                    if (mode === 1) return 'b';
+                    return 'c';
+                } finally {
+                    log.push('inner');
+                    if (mode === 2) return 'override';
+                }
+            } catch (e) {
+                log.push(e);
+                throw 'd';
+            } finally {
+                log.push('outer');
+            }
+        }
+        function f() {
+            var out = [];
+            for (var m = 0; m < 3; m++) {
+                try { out.push(g(m)); } catch (e) { out.push('error ' + e); }
+            }
+            return out.join(',');
+        }
+        f(); log = []; f() + '|' + log.join(',');
+        "#,
+    );
+}
+
+#[test]
+fn finally_overrides_and_rethrows() {
+    for body in [
+        "try { throw 'a'; } finally { log.push('f'); }",
+        "try { throw 'a'; } catch (e) { throw e + 'b'; } finally { log.push('f'); }",
+        "try { return 'a'; } finally { throw 'f'; }",
+        "try { throw 'a'; } finally { return 'f'; }",
+        "try { throw 'a'; } catch { return 'c'; } finally { log.push('f'); }",
+        "try { try { throw 'a'; } catch (e) { return 'c'; } finally { throw 'inner'; } } catch (e) { log.push(e); return 'outer'; }",
+        "try { return 'a'; } finally { try { return 'b'; } finally { log.push('nested'); } }",
+        "try { null.x; } finally { log.push('f'); }",
+    ] {
+        let script = format!(
+            "var log = []; function f() {{ {body} }} function run() {{ try {{ return f(); }} catch (e) {{ return 'caught:' + (e && e.name ? e.name : e); }} }} run(); run(); log = []; run() + '|' + log.join(',');"
+        );
+        compiled(&script);
+    }
+}
+
+#[test]
+fn finally_with_labeled_breaks_continues_and_iterators() {
+    compiled(
+        r#"
+        function iterable(log, name, values) {
+            var o = {};
+            o[Symbol.iterator] = function () {
+                var i = 0;
+                return {
+                    next: function () { return i < values.length ? { value: values[i++], done: false } : { done: true }; },
+                    return: function () { log.push('close ' + name); return { done: true }; }
+                };
+            };
+            return o;
+        }
+        function f(log, mode) {
+            try {
+                outer: for (var a of iterable(log, 'a', [1, 2, 3])) {
+                    try {
+                        for (var b of iterable(log, 'b', [4, 5])) {
+                            try {
+                                if (mode === 1) break;
+                                if (mode === 2) continue;
+                                if (mode === 3) break outer;
+                                if (mode === 4) continue outer;
+                                if (mode === 5) return a + b;
+                                if (mode === 6) throw 'x';
+                                log.push(a + b);
+                            } finally {
+                                log.push('inner finally');
+                            }
+                        }
+                    } finally {
+                        log.push('loop finally');
+                    }
+                }
+            } catch (e) {
+                log.push('caught ' + e);
+            } finally {
+                log.push('outer finally');
+            }
+            return log.join(',');
+        }
+        var out = [];
+        for (var round = 0; round < 2; round++) {
+            out = [];
+            for (var mode = 0; mode <= 6; mode++) out.push(f([], mode));
+        }
+        out.join(' | ');
+        "#,
+    );
+    compiled(
+        r#"
+        function f() {
+            var out = [];
+            block: {
+                for (let i = 0; i < 4; i++) {
+                    try {
+                        if (i === 1) continue;
+                        if (i === 3) break block;
+                        out.push(i);
+                    } finally {
+                        if (i === 2) continue;
+                        out.push('f' + i);
+                    }
+                }
+                out.push('unreachable');
+            }
+            for (var j = 0; j < 2; j++) {
+                try { throw j; } finally { break; }
+            }
+            switch (1) {
+                case 1:
+                    try { break; } finally { out.push('switch'); }
+                default:
+                    out.push('after');
+            }
+            return out.join(',');
+        }
+        f(); f();
+        "#,
+    );
+    compiled(
+        r#"
+        function f() {
+            var fs = [];
+            for (var i = 0; i < 3; i++) {
+                try {
+                    let v = i;
+                    fs.push(() => v);
+                    continue;
+                } finally {
+                    let w = i * 10;
+                    fs.push(() => w);
+                }
+            }
+            return fs.map(function (g) { return g(); }).join(',');
+        }
+        f(); f();
+        "#,
+    );
+}
+
+#[test]
+fn destructuring_declarations_and_assignments_compile() {
+    let result = compiled(
+        r#"
+        function f(obj, arr) {
+            var a = 1, {b, c = 2} = obj, [d, ...e] = arr;
+            const {nested: {x, [a + 2]: y = 5} = {}, list: [first, , third = 3] = [], ...others} = obj;
+            return [a, b, c, d, e.join('+'), x, y, first, third, Object.keys(others).join('+')].join('|');
+        }
+        var obj = {b: 10, nested: {x: 4}, list: [7], extra: 1};
+        f(obj, [1]); f(obj, [1, 2, 3]);
+        "#,
+    );
+    assert_eq!(result, "1|10|2|1|2+3|4|5|7|3|b+extra");
+    compiled(
+        r#"
+        var g = 0;
+        function f(input) {
+            let a = 1, b = 2;
+            var target = {};
+            [a, b] = [b, a];
+            var rhs = ({x: target.x, y: [target.y = 8] = [], ...targetRest} = input);
+            ({z: g = 6} = input);
+            let {} = "text";
+            var n = 0;
+            for (const [k, v] of [[1, 2], [3, 4]]) n += k * v;
+            for (var {q} of [{q: 1}, {q: 2}]) n += q;
+            return [a, b, target.x, target.y, Object.keys(targetRest).join('+'), g, rhs === input, n].join('|');
+        }
+        f({x: 3}); f({x: 3, z: 9, more: 1});
+        "#,
+    );
+    compiled(
+        r#"
+        function f(n) {
+            var a, b, c;
+            var key = {toString: function () { return 'b'; }};
+            [a, ...[b, c]] = [1, 2];
+            [a = 1, b = 2, c = 3] = [a, undefined];
+            var nothing = 0;
+            var chars = '';
+            const [p, ...q] = 'abc';
+            chars += p + q.join('');
+            const [] = [];
+            var { [key]: fromKey, ...rest } = {a: 1, b: 2, c: 3};
+            return [a, b, c, chars, fromKey, Object.keys(rest).join(), typeof nothing].join('|');
+        }
+        f(1); f(1);
+        "#,
+    );
+    for input in ["null", "undefined", "5"] {
+        compiled(&format!(
+            "function f(v) {{ try {{ const {{}} = v; const [q] = v; return String(q); }} catch (e) {{ return e.name + ':' + e.message; }} }} f({input}); f({input});"
+        ));
+        compiled(&format!(
+            "function f(v) {{ const {{x}} = v; return x; }} try {{ f({input}); }} catch (e) {{}} try {{ f({input}); }} catch (e) {{ String(e.message); }}"
+        ));
+    }
+    compiled(
+        r#"
+        var log = [];
+        function make() {
+            var o = {};
+            o[Symbol.iterator] = function () {
+                var i = 0;
+                return {
+                    next: function () { i++; return { value: i, done: i > 3 }; },
+                    return: function () { log.push('close'); return { done: true }; }
+                };
+            };
+            return o;
+        }
+        function f(mode) {
+            try {
+                const [a, b = 9] = make();
+                if (mode === 1) {
+                    const [x = (() => { throw 'default'; })()] = [undefined];
+                    return x;
+                }
+                return a + b;
+            } catch (e) {
+                return 'caught ' + e;
+            }
+        }
+        f(0); f(0);
+        [f(0), f(1), log.join(',')].join('|');
+        "#,
+    );
+}
+
+#[test]
+fn class_instance_fields_and_inherited_data_match_the_tree_walker() {
+    let source = r#"
+      class Fiber {
+        constructor(n) { this.first = n; this.second = n + 1; this.empty = undefined; }
+      }
+      function touch(o, i) {
+        o.second = o.second + o.first + i;
+        return [o.first, o.second, String(o.empty)].join(':');
+      }
+      var a = new Fiber(1), b = { second: 8, first: 3 };
+      var c = new Fiber(4);
+      delete c.first;
+      c.first = 9;
+      var log = 0;
+      Object.defineProperty(a, 'watched', {
+        get: function () { return log; },
+        set: function (v) { log += v; },
+        configurable: true
+      });
+      function watch(o, v) { o.watched = v; return o.watched; }
+      class List extends Array {}
+      var list = new List();
+      function grow(o) { o.length = 2; return o.length; }
+      [touch(a, 1), touch(b, 2), touch(c, 3), touch(a, 4), watch(a, 5), grow(list)]
+        .join('|');
+    "#;
+    compiled(source);
+    let inherited = r#"
+      var proto = { shared: 4, get twice() { return this.own * 2; } };
+      var obj = Object.create(proto);
+      obj.own = 3;
+      function read(o, k) { return [o.shared, o.twice, o[k]].join(','); }
+      var out = [read(obj, 'own'), read(obj, 'shared')];
+      proto.shared = 6;
+      out.push(read(obj, 'own'));
+      obj.shared = 10;
+      out.push(read(obj, 'shared'));
+      [out.join('|'), read({ x: 7 }, 'x')].join(';');
+    "#;
+    compiled(inherited);
 }
