@@ -2356,6 +2356,13 @@ pub(crate) fn get_host_object_property(
             }
         }
         "iterator" | "generator" | "async_generator" => {
+            if tag == "iterator" {
+                if let Some(id) = host_usize_field(pairs, "__lumen_iter_id") {
+                    if let Some(own) = ctx.iterator_property(id, prop) {
+                        return Ok(Some(own));
+                    }
+                }
+            }
             let own_key = if tag == "async_generator" {
                 "@@asyncIterator"
             } else {
@@ -2659,6 +2666,15 @@ pub(crate) fn set_host_object_property(
         "map" | "set" | "weak_map" | "weak_set" => {
             if let Some((_, slot)) = CollectionSlot::of(pairs) {
                 ctx.set_collection_property(slot, prop, val)?;
+            }
+            Ok(true)
+        }
+        "iterator" => {
+            if prop.starts_with("__lumen_") {
+                return Ok(true);
+            }
+            if let Some(id) = host_usize_field(pairs, "__lumen_iter_id") {
+                ctx.set_iterator_property(id, prop, val)?;
             }
             Ok(true)
         }
@@ -3189,6 +3205,9 @@ pub(crate) fn call_host_object_method(
             let Some(iter_id) = host_usize_field(pairs, "__lumen_iter_id") else {
                 return Ok(Some(ScriptValue::Undefined));
             };
+            if ctx.iterator_property(iter_id, method).is_some() {
+                return Ok(None);
+            }
             match method {
                 "next" => Ok(Some(ctx.iterator_next(iter_id)?)),
                 "return" => Ok(Some(ctx.alloc_plain_object(vec![
@@ -5808,13 +5827,25 @@ fn parse_element_inner_html(
 
     let mut added_nodes = Vec::new();
     if !frag.is_empty() {
-        let wrapped = format!("<!DOCTYPE html><html><body>{frag}</body></html>");
+        let is_html_context = doc
+            .tag_name(node_id)
+            .is_some_and(|tag| tag.eq_ignore_ascii_case("html"));
+        let wrapped = if is_html_context {
+            format!("<!DOCTYPE html><html>{frag}</html>")
+        } else {
+            format!("<!DOCTYPE html><html><body>{frag}</body></html>")
+        };
         // Template contents belong to an inert document, where scripting is off.
         let scripting = !ctx.in_template_content(doc, node_id);
         let parsed = lumen_html::parse_html_with_scripting(&wrapped, ctx.limits(), scripting)?;
         let frag_doc = &parsed.document;
+        let target_element = if is_html_context {
+            lumen_dom::DocumentElement::Html
+        } else {
+            lumen_dom::DocumentElement::Body
+        };
         let container = frag_doc
-            .first_document_element(lumen_dom::DocumentElement::Body)
+            .first_document_element(target_element)
             .unwrap_or_else(|| frag_doc.root());
 
         // Iteratively clone parsed fragment children. As in HTML fragment parsing, <script>

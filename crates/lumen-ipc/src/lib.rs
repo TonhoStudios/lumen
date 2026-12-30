@@ -422,4 +422,40 @@ mod tests {
         assert_eq!(err_closed.tier, ErrorTier::High);
         assert_eq!(err_closed.code, "IPC_CHANNEL_CLOSED");
     }
+
+    #[test]
+    fn dropping_os_ipc_channel_mid_payload_does_not_log_corrupt_frame() {
+        use std::io::Write;
+        use std::net::{TcpListener, TcpStream};
+
+        let scope = ScopedThreadLogDir::new_temp("os_ipc_drop_mid_payload");
+        let limits = ResourceLimits::strict_for_tests();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut peer = TcpStream::connect(addr).unwrap();
+        let (server_stream, _) = listener.accept().unwrap();
+
+        let channel: OsIpcChannel<HostToContent, ContentToHost> =
+            OsIpcChannel::from_tcp_stream(server_stream, limits).unwrap();
+
+        // Send a valid LIPC header declaring a 1024-byte payload, plus only 4 payload bytes,
+        // so the reader thread blocks mid-payload inside read_exact.
+        let mut partial = Vec::from(*b"LIPC");
+        partial.extend_from_slice(&1024u32.to_le_bytes());
+        partial.extend_from_slice(&[1, 2, 3, 4]);
+        peer.write_all(&partial).unwrap();
+        peer.flush().unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        // Dropping the channel shuts down the socket intentionally; it must not log IPC_CORRUPT_FRAME.
+        drop(channel);
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        drop(peer);
+
+        assert!(
+            !scope.path().join("high.jsonl").exists(),
+            "dropping OsIpcChannel during an in-flight payload read must not log IPC_CORRUPT_FRAME"
+        );
+    }
 }

@@ -806,6 +806,21 @@ impl ScriptContext {
                                 };
                                 call_element_method(self, doc, holder, name, args)?
                             }
+                            // WebIDL §3.7.4.1: `EventTarget` is inherited by `[Global]` `Window`,
+                            // so `null` / `undefined` receivers default to `window` even in strict
+                            // mode (`EventTarget.prototype.addEventListener.call(undefined, ...)`).
+                            None | Some(ScriptValue::Undefined | ScriptValue::Null)
+                                if matches!(
+                                    name,
+                                    "addEventListener" | "removeEventListener" | "dispatchEvent"
+                                ) =>
+                            {
+                                let ScriptValue::Object(pairs) = make_window_object() else {
+                                    unreachable!()
+                                };
+                                call_host_object_method(self, doc, &pairs, name, args, event_state)?
+                                    .unwrap_or(ScriptValue::Undefined)
+                            }
                             // `EventTarget.prototype.addEventListener.call(window, ...)`.
                             Some(ScriptValue::Object(pairs))
                                 if matches!(
@@ -1046,6 +1061,32 @@ impl ScriptContext {
                         .construct_function_from_source(doc, &args, true, true, fuel, next_depth),
                     HostBuiltin::Object if fn_id == self.host_fns.object => {
                         Ok(self.object_from(args.into_iter().next())?)
+                    }
+                    // DOM Living Standard §4.7 `new DocumentFragment()`, §4.11 `new Text(data)`,
+                    // §4.12 `new Comment(data)`.
+                    HostBuiltin::Object if fn_id == self.host_fns.document_fragment => {
+                        let id = doc.create_element("div", &[])?;
+                        self.register_document_fragment(id)?;
+                        Ok(ScriptValue::Element(id))
+                    }
+                    HostBuiltin::Object if self.text_interface == Some(fn_id) => {
+                        let text = args
+                            .first()
+                            .filter(|v| !matches!(v, ScriptValue::Undefined))
+                            .map(ScriptValue::to_js_string)
+                            .unwrap_or_default();
+                        let id = doc.create_text(&text)?;
+                        self.mark_dom_mutated();
+                        Ok(ScriptValue::Element(id))
+                    }
+                    HostBuiltin::Object if self.comment_interface == Some(fn_id) => {
+                        let data = args
+                            .first()
+                            .filter(|v| !matches!(v, ScriptValue::Undefined))
+                            .map(ScriptValue::to_js_string)
+                            .unwrap_or_default();
+                        let id = doc.create_comment(&data)?;
+                        Ok(ScriptValue::Element(id))
                     }
                     // Only classes that extend `Iterator` make one.
                     HostBuiltin::Object if fn_id == self.host_fns.iterator => {

@@ -401,8 +401,11 @@ impl ResourceLimits {
             max_subresources_per_document: 2_048,
             max_images_per_document: 1_024,
             // Generated stylesheets group many selectors in one rule (Wikipedia's skin has
-            // rules of more than 64) and animations with dozens of stops (WhatsApp Web).
-            max_selectors_per_rule: 1_024,
+            // rules of more than 64, utility frameworks exceed 1,024) and animations with
+            // dozens of stops (WhatsApp Web). Shadow blur is analytical O(1) per pixel and
+            // clipped to the viewport; real pages use 70-200px blurs.
+            max_selectors_per_rule: 4_096,
+            max_shadow_blur_px: 256,
             max_keyframes_stops: 256,
             max_active_animations: 1_024,
             max_active_transitions: 1_024,
@@ -1121,7 +1124,9 @@ mod tests {
         // Measured on real pages: Discord loads 33+ scripts before drawing, Wikipedia's skin
         // has a rule of 65 selectors, WhatsApp Web an animation of 17 stops.
         assert!(browsing.max_external_scripts > 33);
-        assert!(browsing.max_selectors_per_rule > 65);
+        assert!(browsing.max_selectors_per_rule > 1_024);
+        assert!(browsing.max_shadow_blur_px > 200);
+        assert!(browsing.max_shadow_blur_px > default.max_shadow_blur_px);
         assert!(browsing.max_keyframes_stops > 17);
         assert!(browsing.max_subresources_per_document >= browsing.max_external_scripts);
         assert!(browsing.max_redirects >= 20);

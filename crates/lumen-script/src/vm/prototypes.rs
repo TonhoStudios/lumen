@@ -149,6 +149,13 @@ impl ScriptContext {
                 return Some(own);
             }
         }
+        if host_object_tag(pairs) == Some("iterator") {
+            if let Some(id) = host_usize_field(pairs, "__lumen_iter_id") {
+                if let Some(own) = self.iterator_property(id, prop) {
+                    return Some(own);
+                }
+            }
+        }
         if host_object_tag(pairs) == Some("window") {
             if let Some(global) = self.replaced_global(prop) {
                 return Some(global);

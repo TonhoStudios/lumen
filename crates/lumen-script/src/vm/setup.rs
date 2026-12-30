@@ -993,6 +993,7 @@ impl ScriptContext {
             collection_props: HashMap::new(),
             walkers: Vec::new(),
             iterators: Vec::new(),
+            iterator_props: HashMap::new(),
             abort_signals: Vec::new(),
             script_events: Vec::new(),
             cookies: HashMap::new(),

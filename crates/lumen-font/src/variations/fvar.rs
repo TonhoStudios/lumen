@@ -90,7 +90,11 @@ fn read_segment_maps(table: &[u8], axis_count: usize) -> Option<Vec<SegmentMap>>
             .iter()
             .map(|pair| Some((i16_at(pair, 0)?, i16_at(pair, 2)?)))
             .collect::<Option<_>>()?;
-        if map.windows(2).any(|w| w[1].0 <= w[0].0 || w[1].1 < w[0].1) {
+        // Piecewise-linear interpolation only requires strictly increasing `fromCoordinate`.
+        // Some real-world variable fonts (e.g. AdelleSansClarin-VF) contain non-monotonic
+        // `toCoordinate` entries on unused axis segments; HarfBuzz, FreeType and skrifa
+        // accept them and clamp mapped coordinates to [-1.0, 1.0].
+        if map.windows(2).any(|w| w[1].0 <= w[0].0) {
             return None;
         }
         offset = end;
@@ -101,7 +105,7 @@ fn read_segment_maps(table: &[u8], axis_count: usize) -> Option<Vec<SegmentMap>>
 
 pub(super) fn apply_avar(map: &[(i16, i16)], coord: i16) -> i16 {
     let after = map.partition_point(|&(from, _)| from < coord);
-    match (
+    let mapped = match (
         after.checked_sub(1).and_then(|i| map.get(i)),
         map.get(after),
     ) {
@@ -113,5 +117,6 @@ pub(super) fn apply_avar(map: &[(i16, i16)], coord: i16) -> i16 {
             (f32::from(to0) + rise * t / span).round() as i16
         }
         _ => coord,
-    }
+    };
+    mapped.clamp(-16384, 16384)
 }

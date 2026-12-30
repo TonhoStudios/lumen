@@ -253,6 +253,18 @@ fn fvar_axes_are_read_and_coordinates_normalized() {
     assert_eq!(bent.normalize(&[(*b"wght", 550.0)]), [4096]);
     assert_eq!(bent.normalize(&[(*b"wght", 375.0)]), [2048]);
     assert_eq!(bent.normalize(&[(*b"wght", 900.0)]), [16384]);
+
+    // Non-monotonic `toCoordinate` (seen on unused negative segments in real fonts) is accepted
+    // as long as `fromCoordinate` is strictly increasing, and mapped outputs stay in [-1, 1].
+    let non_mono_to = words(&[1, 0, 0, 1, 3, -16384, 1638, 0, 0, 16384, 20000]);
+    let relaxed = parse(Some(&non_mono_to));
+    assert_eq!(relaxed.normalize(&[(*b"wght", 200.0)]), [0]);
+    assert_eq!(relaxed.normalize(&[(*b"wght", 900.0)]), [16384]);
+
+    // Non-increasing `fromCoordinate` is still rejected (falls back to identity mapping).
+    let bad_from = words(&[1, 0, 0, 1, 2, 0, 0, 0, 8192]);
+    let fallback = parse(Some(&bad_from));
+    assert_eq!(fallback.normalize(&[(*b"wght", 550.0)]), [8192]);
 }
 
 #[test]

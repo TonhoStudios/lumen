@@ -198,6 +198,43 @@ impl ScriptContext {
             .map(|(_, value)| value.clone())
     }
 
+    /// A property a script stored on the built-in iterator `id`.
+    pub(crate) fn iterator_property(&self, id: usize, name: &str) -> Option<ScriptValue> {
+        self.iterator_props
+            .get(&id)?
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+    }
+
+    /// Stores the property `name` on the built-in iterator `id`.
+    pub(crate) fn set_iterator_property(
+        &mut self,
+        id: usize,
+        name: &str,
+        value: ScriptValue,
+    ) -> Result<(), LumenError> {
+        self.charge_large_string(&value)?;
+        self.alloc_heap(
+            estimate_value_bytes(&value)
+                .saturating_add(name.len())
+                .saturating_add(16),
+        )?;
+        let props = self.iterator_props.entry(id).or_default();
+        match props.iter_mut().find(|(key, _)| key == name) {
+            Some((_, held)) => *held = value,
+            None => props.push((name.to_owned(), value)),
+        }
+        Ok(())
+    }
+
+    /// Removes a property a script stored on the built-in iterator `id`.
+    pub(crate) fn delete_iterator_property(&mut self, id: usize, name: &str) {
+        if let Some(props) = self.iterator_props.get_mut(&id) {
+            props.retain(|(key, _)| key != name);
+        }
+    }
+
     /// Stores the property `name` on the collection `slot`.
     pub(crate) fn set_collection_property(
         &mut self,

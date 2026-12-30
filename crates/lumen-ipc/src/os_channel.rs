@@ -8,7 +8,8 @@
 use std::io::{self, Read, Write};
 use std::marker::PhantomData;
 use std::net::{Shutdown, TcpStream};
-use std::sync::{mpsc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
 use lumen_error::{record, ErrorTier, LumenError, Subsystem};
@@ -45,7 +46,7 @@ pub fn read_lipc_frame<R: Read>(
     reader: &mut R,
     limits: &ResourceLimits,
 ) -> Result<Vec<u8>, LumenError> {
-    match read_lipc_frame_inner(reader, limits, false)? {
+    match read_lipc_frame_inner(reader, limits, false, None)? {
         Some(frame) => Ok(frame),
         None => Err(record(
             ErrorTier::High,
@@ -60,13 +61,18 @@ fn read_lipc_frame_inner<R: Read>(
     reader: &mut R,
     limits: &ResourceLimits,
     allow_clean_eof: bool,
+    shutting_down: Option<&AtomicBool>,
 ) -> Result<Option<Vec<u8>>, LumenError> {
+    let is_shutting_down = || shutting_down.is_some_and(|flag| flag.load(Ordering::Acquire));
     let mut header = [0u8; LIPC_HEADER_BYTES];
     let mut header_read = 0usize;
 
     while header_read < LIPC_HEADER_BYTES {
         match reader.read(&mut header[header_read..]) {
             Ok(0) => {
+                if is_shutting_down() {
+                    return Ok(None);
+                }
                 if header_read == 0 {
                     if allow_clean_eof {
                         return Ok(None);
@@ -87,6 +93,7 @@ fn read_lipc_frame_inner<R: Read>(
             }
             Ok(n) => header_read += n,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) if is_shutting_down() => return Ok(None),
             Err(err)
                 if allow_clean_eof
                     && header_read == 0
@@ -148,6 +155,9 @@ fn read_lipc_frame_inner<R: Read>(
     let mut frame = vec![0u8; total_len];
     frame[..LIPC_HEADER_BYTES].copy_from_slice(&header);
     if let Err(err) = reader.read_exact(&mut frame[LIPC_HEADER_BYTES..]) {
+        if is_shutting_down() {
+            return Ok(None);
+        }
         return Err(record(
             ErrorTier::High,
             Subsystem::Ipc,
@@ -164,6 +174,7 @@ fn read_lipc_frame_inner<R: Read>(
 pub struct OsIpcChannel<SendMsg, RecvMsg> {
     writer: Mutex<Box<dyn Write + Send>>,
     rx: Mutex<mpsc::Receiver<Result<Vec<u8>, LumenError>>>,
+    shutting_down: Arc<AtomicBool>,
     shutdown_hook: Option<Box<dyn FnMut() + Send>>,
     limits: ResourceLimits,
     _marker: PhantomData<fn(SendMsg) -> RecvMsg>,
@@ -171,6 +182,7 @@ pub struct OsIpcChannel<SendMsg, RecvMsg> {
 
 impl<SendMsg, RecvMsg> Drop for OsIpcChannel<SendMsg, RecvMsg> {
     fn drop(&mut self) {
+        self.shutting_down.store(true, Ordering::Release);
         if let Some(mut hook) = self.shutdown_hook.take() {
             hook();
         }
@@ -263,13 +275,20 @@ impl<SendMsg, RecvMsg> OsIpcChannel<SendMsg, RecvMsg> {
         W: Write + Send + 'static,
     {
         let (tx, rx) = mpsc::channel();
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let reader_shutting_down = Arc::clone(&shutting_down);
         let thread_limits = limits;
         let _ = thread::Builder::new()
             .name("lumen-os-ipc-rx".to_string())
             .spawn(move || {
                 let mut reader = reader;
                 loop {
-                    match read_lipc_frame_inner(&mut reader, &thread_limits, true) {
+                    match read_lipc_frame_inner(
+                        &mut reader,
+                        &thread_limits,
+                        true,
+                        Some(&reader_shutting_down),
+                    ) {
                         Ok(Some(frame)) => {
                             if tx.send(Ok(frame)).is_err() {
                                 break;
@@ -287,6 +306,7 @@ impl<SendMsg, RecvMsg> OsIpcChannel<SendMsg, RecvMsg> {
         Self {
             writer: Mutex::new(Box::new(writer)),
             rx: Mutex::new(rx),
+            shutting_down,
             shutdown_hook,
             limits,
             _marker: PhantomData,

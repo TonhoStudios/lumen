@@ -407,6 +407,38 @@ fn http_200_content_length_chunked_deflate_and_gzip() {
     assert_eq!(err_isize.tier, ErrorTier::Medium);
     assert_eq!(err_isize.code, "GZIP_ISIZE_MISMATCH");
 
+    // 5b. Z_SYNC_FLUSH-terminated gzip without trailer and concatenated gzip members decode cleanly
+    let mut sync_gzip = vec![0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0x03];
+    sync_gzip.push(0x00);
+    sync_gzip.extend_from_slice(&5u16.to_le_bytes());
+    sync_gzip.extend_from_slice(&(!5u16).to_le_bytes());
+    sync_gzip.extend_from_slice(b"hello");
+    sync_gzip.push(0x00);
+    sync_gzip.extend_from_slice(&[0x00, 0x00, 0xFF, 0xFF]);
+    assert_eq!(
+        decode_gzip_bounded(&sync_gzip, 1024).expect("sync-flush gzip"),
+        b"hello"
+    );
+
+    let mut concat_gzip = gzip_bytes.clone();
+    concat_gzip.extend_from_slice(&gzip_bytes);
+    let mut expected_concat = plain.to_vec();
+    expected_concat.extend_from_slice(plain);
+    assert_eq!(
+        decode_gzip_bounded(&concat_gzip, 1024).expect("concatenated gzip members"),
+        expected_concat
+    );
+
+    // 5c. Unknown Content-Encoding tokens (e.g. CDN `base64` on raw bytes) pass through as identity
+    let url_unknown_enc = ParsedUrl::parse("http://127.0.0.1/img.jpg", &limits).unwrap();
+    let resp_unknown_enc = parse_http_response_bytes(
+        b"HTTP/1.1 200 OK\r\nContent-Encoding: base64\r\nContent-Length: 4\r\n\r\n\xFF\xD8\xFF\xE0",
+        url_unknown_enc,
+        &limits,
+    )
+    .expect("unknown Content-Encoding passes through");
+    assert_eq!(resp_unknown_enc.body, b"\xFF\xD8\xFF\xE0");
+
     // 6. 204 No Content returns empty body even with Content-Encoding: gzip
     let url_204 = ParsedUrl::parse("http://127.0.0.1/no-content", &limits).unwrap();
     let resp_204 = parse_http_response_bytes(

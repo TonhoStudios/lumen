@@ -326,6 +326,7 @@ impl ScriptContext {
                         .and_then(|id| self.instances.get_mut(id))
                     {
                         instance.fields.retain(|(name, _)| name != key);
+                        instance.non_enumerable.retain(|name| name != key);
                     }
                 }
                 Some("document") => {
@@ -344,6 +345,11 @@ impl ScriptContext {
                         if pairs.len() != before {
                             return Ok((true, Some(ScriptValue::Object(pairs))));
                         }
+                    }
+                }
+                Some("iterator") => {
+                    if let Some(id) = host_usize_field(pairs, "__lumen_iter_id") {
+                        self.delete_iterator_property(id, key);
                     }
                 }
                 Some("history" | "performance" | "custom_elements" | "math" | "json") => {

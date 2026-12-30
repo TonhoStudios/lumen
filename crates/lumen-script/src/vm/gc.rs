@@ -522,6 +522,7 @@ impl ScriptContext {
             collection_props: _,
             walkers,
             iterators: _,
+            iterator_props: _,
             abort_signals,
             script_events,
             cookies,
@@ -880,6 +881,9 @@ impl ScriptContext {
                         marker.add(48);
                         marker.function(instance.class_fn_id);
                         marker.pairs(&instance.fields);
+                        for key in &instance.non_enumerable {
+                            marker.add(key.len().saturating_add(24));
+                        }
                         if let Some(base) = &instance.base {
                             marker.value(base);
                         }
@@ -908,6 +912,9 @@ impl ScriptContext {
                     }
                 }
                 Work::Iterator(id) => {
+                    if let Some(props) = self.iterator_props.get(&id) {
+                        marker.pairs(props);
+                    }
                     if let Some(iterator) = self.iterators.get(id) {
                         if let Some(items) = iterator.snapshot_items() {
                             marker.add(48 + array_heap_bytes(items));
@@ -1173,9 +1180,13 @@ impl ScriptContext {
             stats.functions_freed += 1;
         }
         for (id, instance) in self.instances.iter_mut().enumerate() {
-            if !marker.instances[id] && (instance.fields.capacity() > 0 || instance.base.is_some())
+            if !marker.instances[id]
+                && (instance.fields.capacity() > 0
+                    || instance.non_enumerable.capacity() > 0
+                    || instance.base.is_some())
             {
                 instance.fields = Vec::new();
+                instance.non_enumerable = Vec::new();
                 instance.base = None;
                 stats.others_freed += 1;
             }
@@ -1184,6 +1195,8 @@ impl ScriptContext {
             CollectionSlot::Map(id) => marker.maps.get(id).copied().unwrap_or(false),
             CollectionSlot::Set(id) => marker.sets.get(id).copied().unwrap_or(false),
         });
+        self.iterator_props
+            .retain(|&id, _| marker.iterators.get(id).copied().unwrap_or(false));
         for (id, entries) in self.maps.iter_mut().enumerate() {
             if !marker.maps[id] && entries.capacity() > 0 {
                 *entries = KeyedList::default();

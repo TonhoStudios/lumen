@@ -364,6 +364,7 @@ impl ScriptContext {
                 self.instances.push(InstanceState {
                     class_fn_id: fn_id,
                     fields: Vec::new(),
+                    non_enumerable: Vec::new(),
                     base: None,
                 });
                 let this_val = make_instance_object(inst_id);
@@ -399,6 +400,7 @@ impl ScriptContext {
                         self.instances.push(InstanceState {
                             class_fn_id: fn_id,
                             fields: Vec::new(),
+                            non_enumerable: Vec::new(),
                             base: None,
                         });
                         make_instance_object(inst_id)

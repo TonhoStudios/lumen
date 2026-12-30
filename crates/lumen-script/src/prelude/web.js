@@ -1048,7 +1048,7 @@
     ReportingObserver: ReportingObserver
   });
 
-  interfaces("Performance PerformanceEntry PerformanceMark PerformanceMeasure PerformanceNavigationTiming PerformanceResourceTiming PerformanceNavigation CryptoKey SubtleCrypto MessagePort CSSAnimation CSSTransition SpeechSynthesisVoice IntersectionObserverEntry ResizeObserverEntry MutationRecord MediaError MediaSource MediaStream MediaRecorder RTCPeerConnection ServiceWorker ServiceWorkerContainer ServiceWorkerRegistration ImageBitmap TimeRanges TextMetrics CustomElementRegistry NamedNodeMap WebGLRenderingContext WebGL2RenderingContext CanvasRenderingContext2D CanvasGradient CanvasPattern Geolocation Clipboard Permissions PermissionStatus Plugin PluginArray MimeType MimeTypeArray External BarProp VisualViewport ScreenOrientation TrustedHTML TrustedScript TrustedScriptURL NavigatorUAData Scheduler PushManager PaymentRequest Credential PublicKeyCredential ReadableStreamDefaultReader ReadableStreamDefaultController WritableStreamDefaultWriter NetworkInformation HighlightRegistry");
+  interfaces("Performance PerformanceEntry PerformanceMark PerformanceMeasure PerformanceNavigationTiming PerformanceResourceTiming PerformanceNavigation CryptoKey SubtleCrypto MessagePort CSSAnimation CSSTransition SpeechSynthesisVoice IntersectionObserverEntry ResizeObserverEntry MutationRecord MediaError MediaSource MediaStream MediaRecorder RTCPeerConnection ServiceWorker ServiceWorkerContainer ServiceWorkerRegistration TimeRanges TextMetrics CustomElementRegistry NamedNodeMap WebGLRenderingContext WebGL2RenderingContext CanvasRenderingContext2D CanvasGradient CanvasPattern Geolocation Clipboard Permissions PermissionStatus Plugin PluginArray MimeType MimeTypeArray External BarProp VisualViewport ScreenOrientation TrustedHTML TrustedScript TrustedScriptURL NavigatorUAData Scheduler PushManager PaymentRequest Credential PublicKeyCredential ReadableStreamDefaultReader ReadableStreamDefaultController WritableStreamDefaultWriter NetworkInformation HighlightRegistry");
   attributes(global.IntersectionObserverEntry, "time rootBounds boundingClientRect intersectionRect isIntersecting intersectionRatio target");
   var TaskController = class TaskController extends AbortController {
     constructor(options) { super(); this.signal.priority = (options && options.priority) || "user-visible"; }
@@ -1068,10 +1068,60 @@
   };
   expose({ SpeechSynthesis: SpeechSynthesis });
   if (global.speechSynthesis === undefined) global.speechSynthesis = new SpeechSynthesis();
+  var ImageBitmap = class ImageBitmap {
+    constructor(width, height) {
+      this.__lib_width = Number(width) || 0;
+      this.__lib_height = Number(height) || 0;
+      this.__lib_closed = false;
+    }
+    get width() { return this.__lib_closed ? 0 : this.__lib_width; }
+    get height() { return this.__lib_closed ? 0 : this.__lib_height; }
+    close() { this.__lib_closed = true; }
+    get [Symbol.toStringTag]() { return "ImageBitmap"; }
+  };
   var OffscreenCanvas = class OffscreenCanvas extends EventTarget {
-    constructor(width, height) { super(); this.width = Number(width) || 0; this.height = Number(height) || 0; }
-    getContext() { return null; }
+    constructor(width, height) {
+      super();
+      this.__lib_width = Number(width) || 0;
+      this.__lib_height = Number(height) || 0;
+      this.__lib_canvas = null;
+    }
+    get width() { return this.__lib_canvas ? this.__lib_canvas.width : this.__lib_width; }
+    set width(v) {
+      var n = Number(v) || 0;
+      this.__lib_width = n;
+      if (this.__lib_canvas) this.__lib_canvas.width = n;
+    }
+    get height() { return this.__lib_canvas ? this.__lib_canvas.height : this.__lib_height; }
+    set height(v) {
+      var n = Number(v) || 0;
+      this.__lib_height = n;
+      if (this.__lib_canvas) this.__lib_canvas.height = n;
+    }
+    getContext(type, options) {
+      if (String(type || "").toLowerCase() === "2d" && global.document && typeof global.document.createElement === "function") {
+        if (!this.__lib_canvas) {
+          var c = global.document.createElement("canvas");
+          c.width = this.__lib_width;
+          c.height = this.__lib_height;
+          this.__lib_canvas = c;
+        }
+        return this.__lib_canvas.getContext("2d", options);
+      }
+      return null;
+    }
     convertToBlob() { return NativePromise.resolve(new Blob([], { type: "image/png" })); }
+    transferToImageBitmap() {
+      var w = this.width;
+      var h = this.height;
+      if (this.__lib_canvas) {
+        var ctx = this.__lib_canvas.getContext("2d");
+        if (ctx && typeof ctx.clearRect === "function") {
+          ctx.clearRect(0, 0, w, h);
+        }
+      }
+      return new ImageBitmap(w, h);
+    }
   };
   var ClipboardItem = class ClipboardItem {
     constructor(items, options) {
@@ -1204,6 +1254,7 @@
   expose({
     TaskController: TaskController,
     SpeechSynthesisUtterance: SpeechSynthesisUtterance,
+    ImageBitmap: ImageBitmap,
     OffscreenCanvas: OffscreenCanvas,
     ClipboardItem: ClipboardItem,
     Highlight: Highlight,

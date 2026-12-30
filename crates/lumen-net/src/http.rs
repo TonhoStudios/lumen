@@ -717,148 +717,200 @@ pub fn parse_http_response_bytes(
     parse_http_response_stream(bytes, final_url, limits)
 }
 
-/// Decompresses an RFC 1952 gzip payload while enforcing `max_output` against gzip bombs.
+/// Decompresses an RFC 1952 gzip payload (including concatenated members and
+/// `Z_SYNC_FLUSH`-terminated HTTP responses) while enforcing `max_output` against gzip bombs.
 pub fn decode_gzip_bounded(compressed: &[u8], max_output: usize) -> Result<Vec<u8>, LumenError> {
-    if compressed.len() < 18 {
-        return Err(net_error(
-            ErrorTier::Medium,
-            "GZIP_INVALID",
-            "gzip stream is shorter than minimum 18-byte RFC 1952 envelope",
-        ));
-    }
-    if compressed[0] != 0x1F || compressed[1] != 0x8B {
-        return Err(net_error(
-            ErrorTier::Medium,
-            "GZIP_INVALID",
-            "invalid gzip magic header bytes",
-        ));
-    }
-    if compressed[2] != 8 {
-        return Err(net_error(
-            ErrorTier::Medium,
-            "GZIP_INVALID",
-            format!("unsupported gzip compression method {}", compressed[2]),
-        ));
-    }
+    let mut output = Vec::new();
+    let mut member_start = 0usize;
 
-    let flags = compressed[3];
-    if (flags & GZIP_FLAG_RESERVED_MASK) != 0 {
-        return Err(net_error(
-            ErrorTier::Medium,
-            "GZIP_INVALID",
-            "invalid reserved gzip header flags set",
-        ));
-    }
-
-    let _ftext = (flags & GZIP_FLAG_FTEXT) != 0;
-    let trailer_start = compressed.len() - 8;
-    let mut pos = 10usize;
-
-    if (flags & GZIP_FLAG_FEXTRA) != 0 {
-        if pos + 2 > trailer_start {
+    loop {
+        let member = &compressed[member_start..];
+        let ends_with_sync_flush =
+            member.len() >= 15 && member.ends_with(&[0x00, 0x00, 0xFF, 0xFF]);
+        if member.len() < 18 && !ends_with_sync_flush {
             return Err(net_error(
                 ErrorTier::Medium,
                 "GZIP_INVALID",
-                "truncated gzip FEXTRA length",
+                "gzip stream is shorter than minimum 18-byte RFC 1952 envelope",
             ));
         }
-        let xlen = u16::from_le_bytes([compressed[pos], compressed[pos + 1]]) as usize;
-        pos += 2;
-        let Some(next) = pos.checked_add(xlen) else {
+        if member[0] != 0x1F || member[1] != 0x8B {
             return Err(net_error(
                 ErrorTier::Medium,
                 "GZIP_INVALID",
-                "gzip FEXTRA length overflow",
-            ));
-        };
-        if next > trailer_start {
-            return Err(net_error(
-                ErrorTier::Medium,
-                "GZIP_INVALID",
-                "truncated gzip FEXTRA payload",
+                "invalid gzip magic header bytes",
             ));
         }
-        pos = next;
-    }
-
-    if (flags & GZIP_FLAG_FNAME) != 0 {
-        pos = skip_gzip_c_string(compressed, pos, trailer_start, "FNAME")?;
-    }
-
-    if (flags & GZIP_FLAG_FCOMMENT) != 0 {
-        pos = skip_gzip_c_string(compressed, pos, trailer_start, "FCOMMENT")?;
-    }
-
-    if (flags & GZIP_FLAG_FHCRC) != 0 {
-        if pos + 2 > trailer_start {
+        if member[2] != 8 {
             return Err(net_error(
                 ErrorTier::Medium,
                 "GZIP_INVALID",
-                "truncated gzip FHCRC field",
+                format!("unsupported gzip compression method {}", member[2]),
             ));
         }
-        let expected_hcrc = u16::from_le_bytes([compressed[pos], compressed[pos + 1]]);
-        let actual_hcrc = (ieee_crc32(&compressed[..pos]) & 0xFFFF) as u16;
-        if actual_hcrc != expected_hcrc {
+
+        let flags = member[3];
+        if (flags & GZIP_FLAG_RESERVED_MASK) != 0 {
             return Err(net_error(
                 ErrorTier::Medium,
                 "GZIP_INVALID",
-                format!(
-                    "gzip header CRC16 mismatch: expected 0x{expected_hcrc:04x}, got 0x{actual_hcrc:04x}"
-                ),
+                "invalid reserved gzip header flags set",
             ));
         }
-        pos += 2;
-    }
 
-    let deflate_payload = &compressed[pos..trailer_start];
-    let decompressed = inflate_raw_deflate_bounded(deflate_payload, max_output).map_err(|err| {
-        if err.code == "DEFLATE_BOMB_GUARD" {
-            net_error(
-                ErrorTier::Medium,
-                LimitKind::HttpBodyBytes.as_str(),
-                format!("decompressed gzip body exceeds HTTP body limit ({max_output} bytes)"),
-            )
+        let _ftext = (flags & GZIP_FLAG_FTEXT) != 0;
+        let header_limit = if ends_with_sync_flush {
+            member.len()
         } else {
-            net_error(
-                ErrorTier::Medium,
-                "GZIP_DEFLATE_FAILED",
-                format!("gzip DEFLATE stream failed: {}", err.message),
-            )
+            member.len() - 8
+        };
+        let mut pos = 10usize;
+
+        if (flags & GZIP_FLAG_FEXTRA) != 0 {
+            if pos + 2 > header_limit {
+                return Err(net_error(
+                    ErrorTier::Medium,
+                    "GZIP_INVALID",
+                    "truncated gzip FEXTRA length",
+                ));
+            }
+            let xlen = u16::from_le_bytes([member[pos], member[pos + 1]]) as usize;
+            pos += 2;
+            let Some(next) = pos.checked_add(xlen) else {
+                return Err(net_error(
+                    ErrorTier::Medium,
+                    "GZIP_INVALID",
+                    "gzip FEXTRA length overflow",
+                ));
+            };
+            if next > header_limit {
+                return Err(net_error(
+                    ErrorTier::Medium,
+                    "GZIP_INVALID",
+                    "truncated gzip FEXTRA payload",
+                ));
+            }
+            pos = next;
         }
-    })?;
 
-    let expected_crc = u32::from_le_bytes([
-        compressed[trailer_start],
-        compressed[trailer_start + 1],
-        compressed[trailer_start + 2],
-        compressed[trailer_start + 3],
-    ]);
-    let actual_crc = ieee_crc32(&decompressed);
-    if actual_crc != expected_crc {
-        return Err(net_error(
-            ErrorTier::Medium,
-            "GZIP_CRC_MISMATCH",
-            format!("gzip CRC32 mismatch: expected 0x{expected_crc:08x}, got 0x{actual_crc:08x}"),
-        ));
+        if (flags & GZIP_FLAG_FNAME) != 0 {
+            pos = skip_gzip_c_string(member, pos, header_limit, "FNAME")?;
+        }
+
+        if (flags & GZIP_FLAG_FCOMMENT) != 0 {
+            pos = skip_gzip_c_string(member, pos, header_limit, "FCOMMENT")?;
+        }
+
+        if (flags & GZIP_FLAG_FHCRC) != 0 {
+            if pos + 2 > header_limit {
+                return Err(net_error(
+                    ErrorTier::Medium,
+                    "GZIP_INVALID",
+                    "truncated gzip FHCRC field",
+                ));
+            }
+            let expected_hcrc = u16::from_le_bytes([member[pos], member[pos + 1]]);
+            let actual_hcrc = (ieee_crc32(&member[..pos]) & 0xFFFF) as u16;
+            if actual_hcrc != expected_hcrc {
+                return Err(net_error(
+                    ErrorTier::Medium,
+                    "GZIP_INVALID",
+                    format!(
+                        "gzip header CRC16 mismatch: expected 0x{expected_hcrc:04x}, got 0x{actual_hcrc:04x}"
+                    ),
+                ));
+            }
+            pos += 2;
+        }
+
+        let remaining_output = max_output.saturating_sub(output.len());
+        let outcome = lumen_compress::deflate::decompress_deflate_gzip_stream(
+            &member[pos..],
+            remaining_output,
+        )
+        .map_err(|err| {
+            if err.code == "DEFLATE_BOMB_GUARD" {
+                net_error(
+                    ErrorTier::Medium,
+                    LimitKind::HttpBodyBytes.as_str(),
+                    format!("decompressed gzip body exceeds HTTP body limit ({max_output} bytes)"),
+                )
+            } else {
+                net_error(
+                    ErrorTier::Medium,
+                    "GZIP_DEFLATE_FAILED",
+                    format!("gzip DEFLATE stream failed: {}", err.message),
+                )
+            }
+        })?;
+
+        match outcome {
+            lumen_compress::deflate::DeflateStreamOutcome::Finished { data, consumed } => {
+                let trailer_start = pos + consumed;
+                if trailer_start.saturating_add(8) > member.len() {
+                    return Err(net_error(
+                        ErrorTier::Medium,
+                        "GZIP_INVALID",
+                        "truncated gzip CRC32/ISIZE trailer",
+                    ));
+                }
+                let expected_crc = u32::from_le_bytes([
+                    member[trailer_start],
+                    member[trailer_start + 1],
+                    member[trailer_start + 2],
+                    member[trailer_start + 3],
+                ]);
+                let actual_crc = ieee_crc32(&data);
+                if actual_crc != expected_crc {
+                    return Err(net_error(
+                        ErrorTier::Medium,
+                        "GZIP_CRC_MISMATCH",
+                        format!(
+                            "gzip CRC32 mismatch: expected 0x{expected_crc:08x}, got 0x{actual_crc:08x}"
+                        ),
+                    ));
+                }
+
+                let expected_isize = u32::from_le_bytes([
+                    member[trailer_start + 4],
+                    member[trailer_start + 5],
+                    member[trailer_start + 6],
+                    member[trailer_start + 7],
+                ]);
+                let actual_isize = (data.len() & 0xFFFF_FFFF) as u32;
+                if actual_isize != expected_isize {
+                    return Err(net_error(
+                        ErrorTier::Medium,
+                        "GZIP_ISIZE_MISMATCH",
+                        format!(
+                            "gzip ISIZE mismatch: expected {expected_isize}, got {actual_isize}"
+                        ),
+                    ));
+                }
+
+                if output.is_empty() {
+                    output = data;
+                } else {
+                    output.extend_from_slice(&data);
+                }
+
+                member_start += trailer_start + 8;
+                if member_start == compressed.len() {
+                    break;
+                }
+            }
+            lumen_compress::deflate::DeflateStreamOutcome::SyncFlushEof { data } => {
+                if output.is_empty() {
+                    output = data;
+                } else {
+                    output.extend_from_slice(&data);
+                }
+                break;
+            }
+        }
     }
 
-    let expected_isize = u32::from_le_bytes([
-        compressed[trailer_start + 4],
-        compressed[trailer_start + 5],
-        compressed[trailer_start + 6],
-        compressed[trailer_start + 7],
-    ]);
-    let actual_isize = (decompressed.len() & 0xFFFF_FFFF) as u32;
-    if actual_isize != expected_isize {
-        return Err(net_error(
-            ErrorTier::Medium,
-            "GZIP_ISIZE_MISMATCH",
-            format!("gzip ISIZE mismatch: expected {expected_isize}, got {actual_isize}"),
-        ));
-    }
-
-    Ok(decompressed)
+    Ok(output)
 }
 
 fn skip_gzip_c_string(
@@ -1781,13 +1833,10 @@ fn apply_content_encoding(
             "gzip" | "x-gzip" => decode_gzip_bounded(&data, max_body_bytes)?,
             "deflate" => decode_deflate_bounded(&data, max_body_bytes)?,
             "br" => decode_brotli_bounded(&data, max_body_bytes)?,
-            other => {
-                return Err(net_error(
-                    ErrorTier::Medium,
-                    "UNSUPPORTED_CONTENT_ENCODING",
-                    format!("unsupported Content-Encoding '{other}'"),
-                ));
-            }
+            // Per Fetch / browser behavior, unknown Content-Encoding tokens that were not
+            // advertised in Accept-Encoding (for example CDNs sending `Content-Encoding: base64`
+            // on raw JPEG bytes) are ignored and passed through as identity.
+            _ => data,
         };
     }
 

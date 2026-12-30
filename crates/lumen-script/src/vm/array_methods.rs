@@ -38,11 +38,19 @@ fn to_slice_index(value: Option<&ScriptValue>, default: isize, len: isize) -> us
     resolve_slice_index(raw, len)
 }
 
-fn slice_bounds(args: &[ScriptValue], len: usize) -> (usize, usize) {
+pub(super) fn slice_bounds_refs(
+    start: Option<&ScriptValue>,
+    end: Option<&ScriptValue>,
+    len: usize,
+) -> (usize, usize) {
     let len = len as isize;
-    let start = to_slice_index(args.first(), 0, len);
-    let end = to_slice_index(args.get(1), len, len);
+    let start = to_slice_index(start, 0, len);
+    let end = to_slice_index(end, len, len);
     (start, end.max(start))
+}
+
+fn slice_bounds(args: &[ScriptValue], len: usize) -> (usize, usize) {
+    slice_bounds_refs(args.first(), args.get(1), len)
 }
 
 impl ScriptContext {

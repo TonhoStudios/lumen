@@ -528,3 +528,224 @@ fn template_inner_html_preserves_inert_script_without_executing() {
     let ran = ctx.eval_script(&mut doc, "window.ran").unwrap();
     assert_eq!(ran, ScriptValue::Bool(false));
 }
+
+#[test]
+fn instance_non_enumerable_properties_are_hidden_and_prevent_observer_recursion() {
+    let (mut ctx, mut doc) = page();
+    let out = ctx.eval_script(
+        &mut doc,
+        "class Boxed { constructor() { this.a = 1; } } \
+         function Legacy() { this.b = 2; } \
+         var c = new Boxed(), l = new Legacy(); \
+         Object.defineProperty(c, '__ob__', { value: 99, enumerable: false, writable: true, configurable: true }); \
+         Object.defineProperty(c, 'implicitHidden', { value: 7 }); \
+         Object.defineProperty(l, '__ob__', { value: 88, enumerable: false, writable: true, configurable: true }); \
+         var forInC = []; for (var k in c) { if (Object.prototype.hasOwnProperty.call(c, k)) forInC.push(k); } \
+         var spreadC = Object.keys({ ...c }); \
+         var assignC = Object.keys(Object.assign({}, c)); \
+         var jsonC = JSON.stringify(c); \
+         var descC = Object.getOwnPropertyDescriptor(c, '__ob__'); \
+         delete c.__ob__; c.__ob__ = 123; \
+         var afterDelete = Object.keys(c); \
+         var depth = 0; \
+         function Observer(obj) { \
+           depth++; \
+           Object.defineProperty(obj, '__ob__', { value: this, enumerable: false, writable: true, configurable: true }); \
+           this.value = obj; \
+           var keys = Object.keys(obj); \
+           for (var i = 0; i < keys.length; i++) { observe(obj[keys[i]]); } \
+         } \
+         function observe(v) { \
+           if (!v || typeof v !== 'object') return; \
+           if (Object.prototype.hasOwnProperty.call(v, '__ob__') && v.__ob__ instanceof Observer) return v.__ob__; \
+           return new Observer(v); \
+         } \
+         var root = new Boxed(); root.self = root; \
+         observe(root); \
+         [ \
+           forInC.join(','), \
+           spreadC.join(','), \
+           assignC.join(','), \
+           jsonC, \
+           String(descC && descC.enumerable), \
+           String(l.propertyIsEnumerable('__ob__')), \
+           Object.keys(l).join(','), \
+           afterDelete.join(','), \
+           String(depth) \
+         ].join('|')",
+    );
+    assert_eq!(show(out), "a|a|a|{\"a\":1}|false|false|b|a,__ob__|1");
+}
+
+#[test]
+fn iframe_content_document_html_inner_html_preserves_head_and_body() {
+    let (mut ctx, mut doc) = page();
+    let out = ctx.eval_script(
+        &mut doc,
+        "var f = document.createElement('iframe'); \
+         document.body.appendChild(f); \
+         var same = f.contentWindow.document === f.contentDocument; \
+         f.contentDocument.documentElement.innerHTML = '<!DOCTYPE html>\\n<html lang=\"en\"><head></head><body><p id=\"inside\">ok</p></body></html>'; \
+         var s = f.contentDocument.createElement('script'); \
+         s.id = 'injected'; \
+         f.contentDocument.head.appendChild(s); \
+         [ \
+           String(same), \
+           f.contentDocument.head ? f.contentDocument.head.tagName : 'null', \
+           f.contentDocument.body ? f.contentDocument.body.tagName : 'null', \
+           f.contentDocument.head.querySelector('#injected') ? 'yes' : 'no', \
+           f.contentDocument.body.querySelector('#inside') ? f.contentDocument.body.querySelector('#inside').textContent : 'null', \
+           document.querySelector('#injected') ? 'leaked' : 'isolated' \
+         ].join('|')",
+    );
+    assert_eq!(show(out), "true|HEAD|BODY|yes|ok|isolated");
+}
+
+#[test]
+fn dom_constructors_document_fragment_text_and_comment() {
+    let (mut ctx, mut doc) = page();
+    let out = ctx.eval_script(
+        &mut doc,
+        "var f = new DocumentFragment(); \
+         var span = document.createElement('span'); \
+         var t = new Text('hello'); \
+         var tEmpty = new Text(); \
+         var c = new Comment('note'); \
+         var cEmpty = new Comment(); \
+         span.appendChild(t); \
+         f.appendChild(span); \
+         f.appendChild(c); \
+         var host = document.createElement('div'); \
+         host.appendChild(f); \
+         [ \
+           String(f instanceof DocumentFragment), \
+           String(f instanceof Node), \
+           String(f.nodeType), \
+           String(t instanceof Text), \
+           String(t.nodeType), \
+           t.data, \
+           String(tEmpty.data.length), \
+           String(c instanceof Comment), \
+           String(c.nodeType), \
+           c.data, \
+           String(cEmpty.data.length), \
+           host.textContent, \
+           String(host.childNodes.length) \
+         ].join('|')",
+    );
+    assert_eq!(
+        show(out),
+        "true|true|11|true|3|hello|0|true|8|note|0|hello|2"
+    );
+}
+
+#[test]
+fn event_target_methods_default_null_and_undefined_receiver_to_window() {
+    let (mut ctx, mut doc) = page();
+    let out = ctx.eval_script(
+        &mut doc,
+        "'use strict'; \
+         var fn = function () {}; \
+         EventTarget.prototype.addEventListener.call(undefined, 'w7ping', fn); \
+         var dispatchedNull = EventTarget.prototype.dispatchEvent.call(null, new Event('w7ping')); \
+         EventTarget.prototype.removeEventListener.call(undefined, 'w7ping', fn); \
+         var dispatchedUndef = EventTarget.prototype.dispatchEvent.call(undefined, new Event('w7ping')); \
+         var bad = 'no-error'; \
+         try { EventTarget.prototype.addEventListener.call(42, 'w7ping', fn); } catch (e) { bad = e.name; } \
+         [String(dispatchedNull), String(dispatchedUndef), bad].join('|')",
+    );
+    assert_eq!(show(out), "true|true|TypeError");
+}
+
+#[test]
+fn offscreen_canvas_get_context_2d_returns_working_context() {
+    let (mut ctx, mut doc) = page();
+    let out = ctx.eval_script(
+        &mut doc,
+        "var oc = new OffscreenCanvas(120, 40); \
+         var before = oc.width + 'x' + oc.height; \
+         var g = oc.getContext('2d'); \
+         var gUpper = oc.getContext('2D'); \
+         var webgl = oc.getContext('webgl'); \
+         g.fillStyle = '#ff0000'; \
+         g.fillRect(0, 0, 10, 10); \
+         oc.width = 64; \
+         [ \
+           before, \
+           String(g !== null && typeof g === 'object'), \
+           String(gUpper !== null && typeof gUpper === 'object'), \
+           String(webgl === null), \
+           String(oc.width) \
+         ].join('|')",
+    );
+    assert_eq!(show(out), "120x40|true|true|true|64");
+}
+
+#[test]
+fn offscreen_canvas_transfer_to_image_bitmap_returns_image_bitmap() {
+    let (mut ctx, mut doc) = page();
+    let out = ctx.eval_script(
+        &mut doc,
+        "var oc = new OffscreenCanvas(120, 40); \
+         var g = oc.getContext('2d'); \
+         g.fillStyle = '#00ff00'; \
+         g.fillRect(0, 0, 12, 12); \
+         var bm = oc.transferToImageBitmap(); \
+         var before = [bm instanceof ImageBitmap, Object.prototype.toString.call(bm), bm.width, bm.height].join(','); \
+         bm.close(); \
+         before + '|' + bm.width + 'x' + bm.height",
+    );
+    assert_eq!(show(out), "true,[object ImageBitmap],120,40|0x0");
+}
+
+#[test]
+fn iterator_own_properties_persist_across_calls_and_aliases() {
+    let (mut ctx, mut doc) = page();
+    let out = ctx.eval_script(
+        &mut doc,
+        "function makeIter() { var it = [].entries(); makeIter = function() { return it; }; return it; } \
+         makeIter().tag = 'ok'; \
+         makeIter().k0 = function(x) { return this.tag + ':' + x; }; \
+         var alias = makeIter(); \
+         var r1 = makeIter().k0(42); \
+         var r2 = alias.k0(7); \
+         Object.defineProperty(makeIter(), 'def', { value: function() { return 'defined'; } }); \
+         var r3 = alias.def(); \
+         delete makeIter().tag; \
+         var r4 = String(alias.tag); \
+         var it2 = [10, 20].values(); \
+         it2.next = function() { return { value: 99, done: false }; }; \
+         var r5 = it2.next().value; \
+         [r1, r2, r3, r4, r5].join('|')",
+    );
+    assert_eq!(show(out), "ok:42|ok:7|defined|undefined|99");
+}
+
+#[test]
+fn compiled_builtin_map_set_array_methods_preserve_semantics_and_patching() {
+    let (mut ctx, mut doc) = page();
+    let out = ctx.eval_script(
+        &mut doc,
+        "var m = new Map(); var s = new Set(); var base = [10, 20, 30, 40]; \
+         function work(i) { \
+           m.set('k' + i, i * 3); \
+           s.add('k' + i); \
+           var hit = m.has('k' + i) && s.has('k' + i) ? m.get('k' + i) : -1; \
+           var sl = base.slice(1, 3); \
+           sl.push(hit); \
+           var popped = sl.pop(); \
+           var delM = m.delete('k' + i); \
+           var delS = s.delete('k' + i); \
+           return popped + (delM && delS ? 1 : 0); \
+         } \
+         var sum = 0; \
+         for (var i = 0; i < 20; i++) sum += work(i); \
+         var m2 = new Map([['a', 1]]); \
+         m2.get = function() { return 777; }; \
+         function readM(x) { return x.get('a'); } \
+         var patched = 0; \
+         for (var j = 0; j < 12; j++) patched = readM(m2); \
+         sum + '|' + patched",
+    );
+    assert_eq!(show(out), "590|777");
+}

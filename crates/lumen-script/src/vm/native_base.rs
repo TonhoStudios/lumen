@@ -100,6 +100,7 @@ impl ScriptContext {
         self.instances.push(InstanceState {
             class_fn_id,
             fields: Vec::new(),
+            non_enumerable: Vec::new(),
             base: Some(base),
         });
         Ok(make_instance_object(id))

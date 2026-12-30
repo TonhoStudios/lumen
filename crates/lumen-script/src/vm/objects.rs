@@ -243,12 +243,20 @@ impl ScriptContext {
                 .get(id)
                 .and_then(|getters| getters.get(key))
                 .is_some_and(|&(_, enumerable, _)| !enumerable),
-            // What `super(message)` stored on an instance of a class that extends `Error`.
+            // Own properties of class / constructor instances: `Error` fields and anything
+            // defined with `enumerable: false` are hidden from `Object.keys`, `for...in`, etc.
             ScriptValue::Object(pairs)
-                if matches!(key, "message" | "stack" | "cause")
-                    && host_object_tag(pairs) == Some("instance") =>
+                if matches!(
+                    host_object_tag(pairs),
+                    Some("instance" | "iterator" | "map" | "set" | "weak_map" | "weak_set")
+                ) =>
             {
-                !self.is_error(object)
+                if matches!(key, "message" | "stack" | "cause") && self.is_error(object) {
+                    return false;
+                }
+                !host_usize_field(pairs, "__lumen_instance_id")
+                    .and_then(|id| self.instances.get(id))
+                    .is_some_and(|instance| instance.non_enumerable.iter().any(|name| name == key))
             }
             _ => true,
         }
@@ -545,6 +553,35 @@ impl ScriptContext {
             .object_properties(descriptor)
             .and_then(|pairs| pairs.iter().find(|(name, _)| name == "enumerable"))
             .map(|(_, value)| value.is_truthy());
+        if let ScriptValue::Object(pairs) = target {
+            if host_object_tag(pairs) == Some("instance") {
+                if let Some(inst_id) = host_usize_field(pairs, "__lumen_instance_id") {
+                    let needs_mark = self.instances.get(inst_id).is_some_and(|instance| {
+                        let existed = instance.fields.iter().any(|(k, _)| k == key);
+                        let already = instance.non_enumerable.iter().any(|name| name == key);
+                        !already
+                            && (enumerable_flag == Some(false)
+                                || (enumerable_flag.is_none() && !existed))
+                    });
+                    if needs_mark {
+                        self.alloc_heap(key.len().saturating_add(24))?;
+                    }
+                    if let Some(instance) = self.instances.get_mut(inst_id) {
+                        let existed = instance.fields.iter().any(|(k, _)| k == key);
+                        match enumerable_flag {
+                            Some(true) => instance.non_enumerable.retain(|name| name != key),
+                            Some(false) | None
+                                if (enumerable_flag == Some(false) || !existed)
+                                    && !instance.non_enumerable.iter().any(|name| name == key) =>
+                            {
+                                instance.non_enumerable.push(key.to_owned());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
         let maybe_value = self
             .object_properties(descriptor)
             .and_then(|pairs| pairs.iter().find(|(name, _)| name == "value"))
@@ -638,7 +675,12 @@ impl ScriptContext {
                 set_host_object_property(self, doc, pairs, key, value)?;
             }
             ScriptValue::ObjectRef(id) => self.set_plain_property(*id, key, value)?,
-            ScriptValue::Object(pairs) if host_object_tag(pairs) == Some("instance") => {
+            ScriptValue::Object(pairs)
+                if matches!(
+                    host_object_tag(pairs),
+                    Some("instance" | "iterator" | "map" | "set" | "weak_map" | "weak_set")
+                ) =>
+            {
                 set_host_object_property(self, doc, pairs, key, value)?;
             }
             ScriptValue::Object(pairs)
@@ -859,6 +901,7 @@ impl ScriptContext {
                             .and_then(|id| self.instance_fields(id))
                             .into_iter()
                             .flatten()
+                            .filter(|(key, _)| self.is_enumerable_own(val, key))
                             .cloned(),
                     );
                     out

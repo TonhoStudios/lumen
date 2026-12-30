@@ -730,6 +730,8 @@ pub(crate) struct HostFnIds {
 pub(crate) struct InstanceState {
     pub(crate) class_fn_id: usize,
     pub(crate) fields: Vec<(String, ScriptValue)>,
+    /// Own property names defined with `enumerable: false` on this instance.
+    pub(crate) non_enumerable: Vec<String>,
     /// The built-in object an instance of a class that extends `Map`, `Array`, `Promise`...
     /// keeps its contents in.
     pub(crate) base: Option<ScriptValue>,
@@ -900,6 +902,9 @@ pub struct ScriptContext {
     /// Iterators backing `[Symbol.iterator]()`, `keys()`, `values()` and `entries()` on
     /// `Array`, `String`, ... (snapshots) and on `Set` and `Map` (live, by insertion serial).
     iterators: Vec<BuiltinIterator>,
+    /// Properties scripts stored on built-in iterators (`[].keys().foo = fn`), by iterator id.
+    /// The objects that stand for an iterator are copies, so they cannot hold them.
+    iterator_props: HashMap<usize, Vec<(String, ScriptValue)>>,
     abort_signals: Vec<AbortSignalState>,
     script_events: Vec<ScriptEventState>,
     cookies: HashMap<String, Vec<(String, String)>>,

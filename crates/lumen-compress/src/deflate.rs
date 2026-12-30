@@ -431,6 +431,84 @@ pub fn decompress_deflate_raw(
     )
 }
 
+/// Outcome of decoding one DEFLATE stream inside an HTTP `gzip` member.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeflateStreamOutcome {
+    /// Reached a final (`BFINAL=1`) DEFLATE block after consuming `consumed` bytes.
+    Finished { data: Vec<u8>, consumed: usize },
+    /// Reached exact EOF immediately after a `Z_SYNC_FLUSH` empty stored block
+    /// (`00 00 FF FF`), as emitted by some CDNs that omit the final empty block and
+    /// gzip trailer.
+    SyncFlushEof { data: Vec<u8> },
+}
+
+/// Decompresses a DEFLATE stream inside a gzip member, returning the exact byte
+/// position after `BFINAL=1` (so the caller can validate the 8-byte gzip trailer
+/// and any concatenated gzip members) or `SyncFlushEof` when the stream ends
+/// cleanly on a `Z_SYNC_FLUSH` boundary at exact EOF.
+pub fn decompress_deflate_gzip_stream(
+    deflate_bytes: &[u8],
+    max_decompressed_bytes: usize,
+) -> Result<DeflateStreamOutcome, LumenError> {
+    let initial_cap = deflate_bytes
+        .len()
+        .saturating_mul(2)
+        .min(max_decompressed_bytes)
+        .min(64 * 1024);
+    let mut out = Vec::with_capacity(initial_cap);
+    let mut reader = BitReader::new(deflate_bytes);
+
+    loop {
+        let is_final = reader.read_bits(1)? == 1;
+        let btype = reader.read_bits(2)?;
+
+        let mut is_empty_stored = false;
+        match btype {
+            0 => {
+                let block_len = decode_stored_block(&mut reader, &mut out, max_decompressed_bytes)?;
+                is_empty_stored = block_len == 0;
+            }
+            1 => {
+                let fixed = fixed_trees();
+                decode_huffman_block(
+                    &mut reader,
+                    &fixed.lit,
+                    Some(&fixed.dist),
+                    &mut out,
+                    max_decompressed_bytes,
+                )?;
+            }
+            2 => {
+                let (lit_tree, dist_tree) = read_dynamic_trees(&mut reader)?;
+                decode_huffman_block(
+                    &mut reader,
+                    &lit_tree,
+                    dist_tree.as_ref(),
+                    &mut out,
+                    max_decompressed_bytes,
+                )?;
+            }
+            _ => {
+                return Err(compress_error(
+                    "DEFLATE_INVALID_BTYPE",
+                    format!("invalid DEFLATE block type {btype}"),
+                ));
+            }
+        }
+
+        if is_final {
+            return Ok(DeflateStreamOutcome::Finished {
+                data: out,
+                consumed: reader.aligned_position(),
+            });
+        }
+
+        if is_empty_stored && reader.aligned_position() == deflate_bytes.len() {
+            return Ok(DeflateStreamOutcome::SyncFlushEof { data: out });
+        }
+    }
+}
+
 /// Decompresses into `out`, which starts empty.
 fn decompress_deflate_into(
     deflate_bytes: &[u8],
@@ -444,7 +522,9 @@ fn decompress_deflate_into(
         let btype = reader.read_bits(2)?;
 
         match btype {
-            0 => decode_stored_block(&mut reader, &mut out, max_decompressed_bytes)?,
+            0 => {
+                decode_stored_block(&mut reader, &mut out, max_decompressed_bytes)?;
+            }
             1 => {
                 let fixed = fixed_trees();
                 decode_huffman_block(
@@ -492,7 +572,7 @@ fn decode_stored_block(
     reader: &mut BitReader<'_>,
     out: &mut Vec<u8>,
     max_decompressed_bytes: usize,
-) -> Result<(), LumenError> {
+) -> Result<usize, LumenError> {
     reader.align_to_byte();
     let header = reader.read_aligned_bytes(4)?;
     let len = u16::from_le_bytes([header[0], header[1]]);
@@ -515,7 +595,7 @@ fn decode_stored_block(
     }
     let payload = reader.read_aligned_bytes(block_len)?;
     out.extend_from_slice(payload);
-    Ok(())
+    Ok(block_len)
 }
 
 fn read_dynamic_trees(
@@ -1306,5 +1386,48 @@ mod tests {
             let out = decompress_zlib(&compressed, 1024).expect("decode dynamic small");
             assert_eq!(out, sample);
         }
+    }
+
+    #[test]
+    fn gzip_deflate_stream_reports_consumed_and_handles_sync_flush_eof() {
+        // Non-final stored block ("hello") + Z_SYNC_FLUSH empty stored block (00 00 FF FF).
+        let mut sync_stream = Vec::new();
+        sync_stream.push(0x00);
+        sync_stream.extend_from_slice(&5u16.to_le_bytes());
+        sync_stream.extend_from_slice(&(!5u16).to_le_bytes());
+        sync_stream.extend_from_slice(b"hello");
+        sync_stream.push(0x00);
+        sync_stream.extend_from_slice(&[0x00, 0x00, 0xFF, 0xFF]);
+
+        let outcome = decompress_deflate_gzip_stream(&sync_stream, 64).expect("sync flush eof");
+        assert_eq!(
+            outcome,
+            DeflateStreamOutcome::SyncFlushEof {
+                data: b"hello".to_vec()
+            }
+        );
+
+        // Truncating before the sync flush marker still fails closed.
+        let err = decompress_deflate_gzip_stream(&sync_stream[..sync_stream.len() - 2], 64)
+            .expect_err("truncated stream must fail");
+        assert_eq!(err.code, "DEFLATE_TRUNCATED");
+
+        // Final block followed by trailing trailer bytes reports exact consumed offset.
+        let mut final_with_trailer = Vec::new();
+        final_with_trailer.push(0x01);
+        final_with_trailer.extend_from_slice(&2u16.to_le_bytes());
+        final_with_trailer.extend_from_slice(&(!2u16).to_le_bytes());
+        final_with_trailer.extend_from_slice(b"ok");
+        let deflate_len = final_with_trailer.len();
+        final_with_trailer.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 2, 0, 0, 0]);
+        let outcome =
+            decompress_deflate_gzip_stream(&final_with_trailer, 64).expect("finished with trailer");
+        assert_eq!(
+            outcome,
+            DeflateStreamOutcome::Finished {
+                data: b"ok".to_vec(),
+                consumed: deflate_len,
+            }
+        );
     }
 }
