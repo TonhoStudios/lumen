@@ -78,17 +78,38 @@ impl ScriptContext {
     ) -> MethodResult {
         match method {
             "push" => {
+                if array.is_length_readonly()
+                    || array.restriction() >= 3
+                    || (!args.is_empty() && array.restriction() >= 1)
+                {
+                    return Err(self.method_type_error(
+                        "Cannot assign to read only property 'length' of object '[object Array]'"
+                            .to_string(),
+                    ));
+                }
                 self.charge_array_bytes(&args)?;
                 let mut items = array.items();
                 items.extend(args);
                 Ok((ScriptValue::Number(items.len() as f64), None))
             }
             "pop" => {
+                if array.is_length_readonly() || array.restriction() >= 3 {
+                    return Err(self.method_type_error(
+                        "Cannot assign to read only property 'length' of object '[object Array]'"
+                            .to_string(),
+                    ));
+                }
                 let popped = array.items().pop();
                 let value = popped.map_or(ScriptValue::Undefined, |v| v.array_item_value().clone());
                 Ok((value, None))
             }
             "shift" => {
+                if array.is_length_readonly() || array.restriction() >= 3 {
+                    return Err(self.method_type_error(
+                        "Cannot assign to read only property 'length' of object '[object Array]'"
+                            .to_string(),
+                    ));
+                }
                 let mut items = array.items();
                 let value = if items.is_empty() {
                     ScriptValue::Undefined
@@ -98,6 +119,15 @@ impl ScriptContext {
                 Ok((value, None))
             }
             "unshift" => {
+                if array.is_length_readonly()
+                    || array.restriction() >= 3
+                    || (!args.is_empty() && array.restriction() >= 1)
+                {
+                    return Err(self.method_type_error(
+                        "Cannot assign to read only property 'length' of object '[object Array]'"
+                            .to_string(),
+                    ));
+                }
                 self.charge_array_bytes(&args)?;
                 let mut items = array.items();
                 items.splice(0..0, args);
@@ -113,6 +143,12 @@ impl ScriptContext {
                 Ok((ScriptValue::Array(out.into()), None))
             }
             "splice" => {
+                if array.is_length_readonly() || array.restriction() >= 3 {
+                    return Err(self.method_type_error(
+                        "Cannot assign to read only property 'length' of object '[object Array]'"
+                            .to_string(),
+                    ));
+                }
                 let insert_items: Vec<ScriptValue> = args.iter().skip(2).cloned().collect();
                 self.charge_array_bytes(&insert_items)?;
                 let mut items = array.items();
@@ -226,18 +262,46 @@ impl ScriptContext {
             }
             "lastIndexOf" => {
                 let target = args.first().cloned().unwrap_or(ScriptValue::Undefined);
-                let found = array
-                    .items()
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find(|(_, item)| strict_eq(item, &target))
-                    .map_or(-1.0, |(i, _)| i as f64);
+                let items = array.items();
+                let len = items.len();
+                let found = if len == 0 {
+                    -1.0
+                } else {
+                    let start = match args.get(1) {
+                        None => Some(len - 1),
+                        Some(v) => {
+                            let n = v.to_number();
+                            if n.is_nan() {
+                                Some(0)
+                            } else if n >= 0.0 {
+                                Some((n.trunc() as usize).min(len - 1))
+                            } else {
+                                let k = (len as f64) + n.trunc();
+                                if k < 0.0 {
+                                    None
+                                } else {
+                                    Some((k as usize).min(len - 1))
+                                }
+                            }
+                        }
+                    };
+                    match start {
+                        None => -1.0,
+                        Some(last) => items[..=last]
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .find(|(_, item)| !item.is_array_hole() && strict_eq(item, &target))
+                            .map_or(-1.0, |(i, _)| i as f64),
+                    }
+                };
                 Ok((ScriptValue::Number(found), None))
             }
             "includes" => {
                 let target = args.first().cloned().unwrap_or(ScriptValue::Undefined);
-                let found = array.items().iter().any(|item| {
+                let items = array.items();
+                let from = resolve_from_index(args.get(1), items.len());
+                let found = items.iter().skip(from).any(|item| {
                     let item = item.array_item_value();
                     let both_nan = |a: &ScriptValue, b: &ScriptValue| {
                         matches!((a, b), (ScriptValue::Number(a), ScriptValue::Number(b))
@@ -627,6 +691,30 @@ fn flatten_into(array: &JsArray, depth: f64, nesting: usize, out: &mut Vec<Scrip
             }
             ScriptValue::ArrayHole => {}
             other => out.push(other),
+        }
+    }
+}
+
+/// Resolves the `fromIndex` argument of `Array.prototype.includes` / `indexOf` (ECMA-262).
+pub(super) fn resolve_from_index(arg: Option<&ScriptValue>, len: usize) -> usize {
+    match arg {
+        None | Some(ScriptValue::Undefined) => 0,
+        Some(v) => {
+            let n = v.to_number();
+            if n.is_nan() {
+                0
+            } else if n >= len as f64 {
+                len
+            } else if n < 0.0 {
+                let k = (len as f64) + n.trunc();
+                if k <= 0.0 {
+                    0
+                } else {
+                    k as usize
+                }
+            } else {
+                n.trunc() as usize
+            }
         }
     }
 }

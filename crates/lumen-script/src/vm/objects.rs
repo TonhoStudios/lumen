@@ -549,6 +549,31 @@ impl ScriptContext {
                 }
             }
         }
+        if let ScriptValue::Array(array) = target {
+            if key == "length" {
+                let (maybe_val, make_readonly) = self
+                    .object_properties(descriptor)
+                    .map(|pairs| {
+                        let val = pairs
+                            .iter()
+                            .find(|(name, _)| name == "value")
+                            .map(|(_, v)| v.clone());
+                        let readonly = pairs
+                            .iter()
+                            .find(|(name, _)| name == "writable")
+                            .is_some_and(|(_, v)| !v.is_truthy());
+                        (val, readonly)
+                    })
+                    .unwrap_or((None, false));
+                if let Some(val) = maybe_val {
+                    self.set_array_length(array, &val)?;
+                }
+                if make_readonly {
+                    array.set_length_readonly();
+                }
+                return Ok(());
+            }
+        }
         let enumerable_flag = self
             .object_properties(descriptor)
             .and_then(|pairs| pairs.iter().find(|(name, _)| name == "enumerable"))

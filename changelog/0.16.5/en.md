@@ -7,6 +7,8 @@
 
 ## Improvements
 
+- Folds constant non-numeric string bracket keys (`obj["prop"]`, `obj["prop"] = v`, `obj["method"]()`) into `Key::Named` during bytecode compilation so reads, writes and method calls hit inline caches and built-in fast paths, and adds compiled-bytecode fast paths in `fast_builtin_method_call` for hot `String.prototype` (`charCodeAt`, `charAt`, `indexOf`, `slice`, `substring`, `startsWith`, `endsWith`, `includes`) and `Array.prototype` (`indexOf`, `includes`) methods with full prototype-override guards.
+
 - Paint every gradient layer of a background, from the bottom up, keeping at most eight layers.
 - Show bitmap images whose width or height is up to twice the image side limit, within the same memory limit, drawing them from pixels reduced to fit that side limit.
 - Name base64 text of an image in `IMAGE_UNSUPPORTED_FORMAT` errors.
@@ -40,6 +42,9 @@
 - Capture and surface all `medium`+ errors recorded during `lumen-cli render` (including `CONSOLE_ERROR`, `SCRIPT_UNHANDLED_REJECTION`, `SCRIPT_LISTENER_ERROR`, `SCRIPT_SYNTAX_ERROR`, `JSON_SYNTAX_ERROR`, and worker-thread errors) via `ScopedErrorCapture`, emit a blank-page diagnostic note when a page has `>= 100` DOM nodes and `<= 10` layout boxes, and attach sanitized `data:` media-type context to embedded image decode errors.
 
 ## Fixes
+
+- Implements ECMA-262 `Array.prototype.push` on generic array-like objects using `ToLength` up to `2^53 - 1` in O(args) time without materializing `0..length`, and tracks non-writable array `length` via `Object.defineProperty(arr, "length", { writable: false })` so mutating array methods throw `TypeError` as specified (avoiding unnecessary `core-js` polyfill overrides on sites like `scmp.com`).
+- Fixes `Array.prototype.includes` and `Array.prototype.lastIndexOf` to honor their `fromIndex` argument (including negative offsets and sparse array holes) per ECMA-262.
 
 - Give `let` and `const` in the head of `for...in` and `for...of` a new binding in compiled JavaScript, so `for (let o in a)` no longer overwrites a parameter or variable `o` outside the loop, and make a `for...in` or `for...of` head without a declaration, such as `for ([a, b] of pairs)`, assign to the existing variables.
 - Close an open `<svg>` or `<math>` element when an HTML tag such as `<div>`, `<p>`, `<span>` or `<table>` (or `<font>` with `color`, `face` or `size`) appears inside it, or a `</p>` or `</br>` end tag, as the HTML parsing rules for foreign content require, while keeping HTML inside `<foreignObject>`, `<desc>`, `<title>` and MathML text elements.

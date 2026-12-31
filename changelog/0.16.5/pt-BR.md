@@ -7,6 +7,8 @@
 
 ## Melhorias
 
+- Converte chaves literais de string não numéricas em acessos por colchetes (`obj["prop"]`, `obj["prop"] = v`, `obj["method"]()`) para `Key::Named` durante a compilação para bytecode, permitindo que leituras, escritas e chamadas de método usem os caches inline e caminhos rápidos de built-ins, e adiciona caminhos rápidos no bytecode em `fast_builtin_method_call` para métodos quentes de `String.prototype` (`charCodeAt`, `charAt`, `indexOf`, `slice`, `substring`, `startsWith`, `endsWith`, `includes`) e `Array.prototype` (`indexOf`, `includes`) preservando guardas de sobrescrita no protótipo.
+
 - Pinta todas as camadas de gradiente de um fundo, de baixo para cima, mantendo no máximo oito camadas.
 - Mostra imagens bitmap cuja largura ou altura chega a até o dobro do limite de lado de imagem, dentro do mesmo limite de memória, desenhando-as a partir de pixels reduzidos para caber nesse limite de lado.
 - Identifica texto base64 de uma imagem nos erros `IMAGE_UNSUPPORTED_FORMAT`.
@@ -40,6 +42,9 @@
 - Captura e exibe todos os erros `medium`+ registrados durante `lumen-cli render` (incluindo `CONSOLE_ERROR`, `SCRIPT_UNHANDLED_REJECTION`, `SCRIPT_LISTENER_ERROR`, `SCRIPT_SYNTAX_ERROR`, `JSON_SYNTAX_ERROR` e erros de threads worker) via `ScopedErrorCapture`, emite nota diagnóstica de possível página em branco quando há `>= 100` nós DOM e `<= 10` caixas de layout, e anexa contexto sanitizado de tipo `data:` em erros de decodificação de imagens embutidas.
 
 ## Correções
+
+- Implementa `Array.prototype.push` conforme ECMA-262 em objetos array-like genéricos usando `ToLength` até `2^53 - 1` em tempo O(args) sem materializar `0..length`, e rastreia `length` não gravável em arrays via `Object.defineProperty(arr, "length", { writable: false })` para que métodos mutadores lancem `TypeError` conforme a especificação (evitando sobrescritas desnecessárias de polyfills do `core-js` em sites como `scmp.com`).
+- Corrige `Array.prototype.includes` e `Array.prototype.lastIndexOf` para respeitar o argumento `fromIndex` (incluindo índices negativos e lacunas de arrays esparsos) conforme ECMA-262.
 
 - Dá a `let` e `const` no cabeçalho de `for...in` e `for...of` um binding novo no JavaScript compilado, para que `for (let o in a)` não sobrescreva mais um parâmetro ou variável `o` de fora do laço, e faz um cabeçalho de `for...in` ou `for...of` sem declaração, como `for ([a, b] of pairs)`, atribuir às variáveis existentes.
 - Fecha um elemento `<svg>` ou `<math>` aberto quando aparece dentro dele uma tag HTML como `<div>`, `<p>`, `<span>` ou `<table>` (ou `<font>` com `color`, `face` ou `size`), ou uma tag de fechamento `</p>` ou `</br>`, como exigem as regras de parsing de conteúdo estrangeiro do HTML, mantendo o HTML dentro de `<foreignObject>`, `<desc>`, `<title>` e dos elementos de texto do MathML.

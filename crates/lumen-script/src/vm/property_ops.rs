@@ -659,7 +659,8 @@ impl ScriptContext {
             }
             ScriptValue::Array(items) => {
                 let level = items.restriction();
-                (level < 3, level < 2 && key != "length")
+                let writable = level < 3 && (key != "length" || !items.is_length_readonly());
+                (writable, level < 2 && key != "length")
             }
             ScriptValue::String(_) => (false, false),
             _ => (true, true),

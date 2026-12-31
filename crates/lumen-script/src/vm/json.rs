@@ -413,6 +413,50 @@ impl ScriptContext {
         fuel: &mut BudgetCounter,
         depth: usize,
     ) -> Result<ScriptValue, EvalAbort> {
+        // ECMA-262 23.1.3.20 Array.prototype.push on non-Array objects uses ToLength (up to
+        // 2^53 - 1) and writes only the appended indices and new `length`, without materializing
+        // 0..length (e.g. `[].push.call({ length: 0x100000000 }, 1) === 0x100000001`).
+        if name == "push" {
+            const MAX_SAFE_LEN: u64 = 9_007_199_254_740_991; // 2^53 - 1
+            let raw_len = self.read_script_property(
+                doc,
+                proxy,
+                &ReceiverKey::Named("length"),
+                fuel,
+                depth,
+                None,
+            )?;
+            let n = raw_len.to_number();
+            let len: u64 = if n.is_nan() || n <= 0.0 {
+                0
+            } else if n.is_infinite() || n >= MAX_SAFE_LEN as f64 {
+                MAX_SAFE_LEN
+            } else {
+                n.trunc() as u64
+            };
+            let arg_count = args.len() as u64;
+            if len.saturating_add(arg_count) > MAX_SAFE_LEN {
+                return Err(self.method_type_error(
+                    "Array.prototype.push: length exceeds 2^53 - 1".to_string(),
+                ));
+            }
+            for (i, arg) in args.into_iter().enumerate() {
+                self.step_fuel(fuel)?;
+                let key = (len + i as u64).to_string();
+                self.write_property(doc, proxy, &key, arg, fuel, depth, None)?;
+            }
+            let new_len = len + arg_count;
+            self.write_property(
+                doc,
+                proxy,
+                "length",
+                ScriptValue::Number(new_len as f64),
+                fuel,
+                depth,
+                None,
+            )?;
+            return Ok(ScriptValue::Number(new_len as f64));
+        }
         let before = self.array_like_items(doc, proxy, fuel, depth)?;
         let copy = JsArray::from(before.clone());
         let (result, _) =

@@ -491,6 +491,25 @@ impl ScriptContext {
         key: &str,
         descriptor: &ScriptValue,
     ) -> bool {
+        if let ScriptValue::Array(array) = target {
+            if key == "length" && (array.is_length_readonly() || array.restriction() >= 3) {
+                let changes = self
+                    .object_properties(descriptor)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|(name, wanted)| match name.as_str() {
+                        "writable" => wanted.is_truthy(),
+                        "value" => {
+                            let n = wanted.to_number();
+                            !(n.is_finite() && n == array.len() as f64)
+                        }
+                        "get" | "set" => true,
+                        _ => false,
+                    });
+                return !changes;
+            }
+            return true;
+        }
         let ScriptValue::ObjectRef(id) = target else {
             return true;
         };

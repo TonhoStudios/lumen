@@ -5,7 +5,7 @@
 //! [`JsArray`] gives `lumen-script` that behaviour while keeping the VM `Send`.
 
 use std::fmt;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 
 use lumen_error::{record, ErrorTier, Subsystem};
@@ -43,6 +43,8 @@ struct ArrayCell {
     hidden: Mutex<Vec<String>>,
     /// 1 after `Object.preventExtensions`, 2 after `Object.seal`, 3 after `Object.freeze`.
     restriction: AtomicU8,
+    /// `true` after `Object.defineProperty(arr, "length", { writable: false })`.
+    length_readonly: AtomicBool,
     kind: ArrayKind,
 }
 
@@ -61,6 +63,7 @@ impl JsArray {
             named: Mutex::new(Vec::new()),
             hidden: Mutex::new(Vec::new()),
             restriction: AtomicU8::new(0),
+            length_readonly: AtomicBool::new(false),
             kind,
         }))
     }
@@ -127,8 +130,21 @@ impl JsArray {
         self.0.restriction.fetch_max(level, Ordering::Relaxed);
     }
 
-    /// Whether writing `key` is refused: always when frozen, otherwise for new properties.
+    /// Whether `length` was marked non-writable via `Object.defineProperty`.
+    pub(crate) fn is_length_readonly(&self) -> bool {
+        self.0.length_readonly.load(Ordering::Relaxed)
+    }
+
+    /// Marks `length` non-writable; this is never undone (array `length` is non-configurable).
+    pub(crate) fn set_length_readonly(&self) {
+        self.0.length_readonly.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether writing `key` is refused: always when frozen, for non-writable `length`, or for new properties when sealed/non-extensible.
     pub(crate) fn is_restricted(&self, key: &str) -> bool {
+        if key == "length" && self.is_length_readonly() {
+            return true;
+        }
         match self.restriction() {
             0 => false,
             3 => true,

@@ -1398,3 +1398,106 @@ fn media_query_list_methods_are_readable_and_bindable() {
         .expect("MediaQueryList methods are readable and bindable");
     assert_eq!(out, text("function,function,function,function,true"));
 }
+
+#[test]
+fn array_push_generic_to_length_and_readonly_length() {
+    let mut doc = Document::new(ResourceLimits::default());
+    let mut ctx = ScriptContext::new(ResourceLimits::default());
+    let value = ctx.eval_script(
+        &mut doc,
+        r#"
+        var obj = { length: 0x100000000 };
+        var r1 = [].push.call(obj, "x");
+        var r2 = obj[4294967296] + ":" + obj.length;
+        var a = Object.defineProperty([], "length", { writable: false });
+        var threw = false;
+        try { a.push(); } catch (e) { threw = e instanceof TypeError; }
+        var desc = Object.getOwnPropertyDescriptor(a, "length");
+        var overflow = false;
+        try { [].push.call({ length: 9007199254740991 }, 1); } catch (e) { overflow = e instanceof TypeError; }
+        r1 + "|" + r2 + "|" + threw + "|" + desc.writable + "|" + overflow;
+        "#,
+    )
+    .expect("eval");
+    assert_eq!(
+        value,
+        ScriptValue::String("4294967297|x:4294967297|true|false|true".into())
+    );
+}
+
+#[test]
+fn array_includes_and_last_index_of_respect_from_index() {
+    let mut doc = Document::new(ResourceLimits::default());
+    let mut ctx = ScriptContext::new(ResourceLimits::default());
+    let value = ctx
+        .eval_script(
+            &mut doc,
+            r#"
+        function run() {
+            var a = [, 1, 2, NaN, 1];
+            return [
+                [,].includes(),
+                [, 1].includes(undefined, 1),
+                a.includes(undefined, 0),
+                a.includes(undefined, 1),
+                a.includes(NaN, 3),
+                a.includes(NaN, 4),
+                a.includes(1, -1),
+                a.includes(2, -2),
+                a.lastIndexOf(1, 2),
+                a.lastIndexOf(1, -2),
+                a.lastIndexOf(1, -10)
+            ].join(",");
+        }
+        run();
+        "#,
+        )
+        .expect("eval");
+    assert_eq!(
+        value,
+        ScriptValue::String("true,false,true,false,true,false,true,false,1,1,-1".into())
+    );
+}
+
+#[test]
+fn compiled_string_fast_paths_and_constant_bracket_folding_respect_overrides() {
+    let mut doc = Document::new(ResourceLimits::default());
+    let mut ctx = ScriptContext::new(ResourceLimits::default());
+    let value = ctx
+        .eval_script(
+            &mut doc,
+            r#"
+        function run() {
+            var s = "hello world";
+            var o = { a: 10, b: 20 };
+            o["a"] = o["a"] + o["b"];
+            var r1 = [
+                s.charCodeAt(0),
+                s["charCodeAt"](6),
+                s.charCodeAt(99),
+                s.charAt(1),
+                s.indexOf("world"),
+                s.indexOf("o", 5),
+                s.slice(6, 11),
+                s.slice(-5),
+                s.substring(5, 0),
+                s.startsWith("hello"),
+                s.endsWith("world"),
+                s.includes("lo wo"),
+                o["a"]
+            ].join(",");
+            var orig = String.prototype.charCodeAt;
+            String.prototype.charCodeAt = function() { return 999; };
+            var patched = s.charCodeAt(0);
+            String.prototype.charCodeAt = orig;
+            return r1 + "|" + patched;
+        }
+        run();
+        "#,
+        )
+        .expect("eval");
+    assert_eq!(
+        value,
+        ScriptValue::String("104,119,NaN,e,6,7,world,world,hello,true,true,true,30|999".into())
+    );
+}

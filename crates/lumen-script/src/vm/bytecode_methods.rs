@@ -324,8 +324,155 @@ impl ScriptContext {
                 }
                 _ => Ok(None),
             },
+            ScriptValue::String(s) => {
+                if !matches!(
+                    name,
+                    "charCodeAt"
+                        | "charAt"
+                        | "indexOf"
+                        | "slice"
+                        | "substring"
+                        | "startsWith"
+                        | "endsWith"
+                        | "includes"
+                ) || !self.is_unpatched_builtin_method(self.host_fns.string, name)
+                {
+                    return Ok(None);
+                }
+                match name {
+                    "charCodeAt" => {
+                        let idx = args.first().map_or(0usize, |&(r, _)| {
+                            self.bytecode_reg_ref(frame, r).to_number().max(0.0) as usize
+                        });
+                        let code = if s.is_ascii() {
+                            s.as_bytes().get(idx).map_or(f64::NAN, |&b| f64::from(b))
+                        } else {
+                            let s = s.clone();
+                            self.str_char_at_cached(&s, idx)
+                                .map_or(f64::NAN, |c| f64::from(c as u32))
+                        };
+                        Ok(Some(ScriptValue::Number(code)))
+                    }
+                    "charAt" => {
+                        let idx = args.first().map_or(0usize, |&(r, _)| {
+                            self.bytecode_reg_ref(frame, r).to_number().max(0.0) as usize
+                        });
+                        let ch = if s.is_ascii() {
+                            s.as_bytes()
+                                .get(idx)
+                                .map_or_else(String::new, |&b| String::from(char::from(b)))
+                        } else {
+                            let s = s.clone();
+                            self.str_char_at_cached(&s, idx)
+                                .map_or_else(String::new, |c| c.to_string())
+                        };
+                        Ok(Some(ScriptValue::String(ch.into())))
+                    }
+                    "indexOf" => {
+                        if !s.is_ascii() {
+                            return Ok(None);
+                        }
+                        let needle_cow: std::borrow::Cow<'_, str> = match args.first() {
+                            None => std::borrow::Cow::Borrowed("undefined"),
+                            Some(&(r, _)) => match self.bytecode_reg_ref(frame, r) {
+                                ScriptValue::String(n) => std::borrow::Cow::Borrowed(n.as_str()),
+                                other => std::borrow::Cow::Owned(other.to_js_string()),
+                            },
+                        };
+                        if !needle_cow.is_ascii() {
+                            return Ok(None);
+                        }
+                        let from = args.get(1).map_or(0usize, |&(r, _)| {
+                            self.bytecode_reg_ref(frame, r).to_number().max(0.0) as usize
+                        });
+                        let start = from.min(s.len());
+                        let pos = s[start..]
+                            .find(needle_cow.as_ref())
+                            .map_or(-1.0, |i| (start + i) as f64);
+                        Ok(Some(ScriptValue::Number(pos)))
+                    }
+                    "slice" => {
+                        if !s.is_ascii() {
+                            return Ok(None);
+                        }
+                        let len = s.len() as isize;
+                        let to_idx = |reg: Option<&(Reg, bool)>, default: isize| match reg {
+                            None => default,
+                            Some(&(r, _)) => match self.bytecode_reg_ref(frame, r) {
+                                ScriptValue::Undefined => default,
+                                v => {
+                                    let n = v.to_number();
+                                    if n.is_nan() {
+                                        0
+                                    } else if n.is_infinite() {
+                                        if n.is_sign_positive() {
+                                            len
+                                        } else {
+                                            0
+                                        }
+                                    } else {
+                                        n.trunc().clamp(isize::MIN as f64, isize::MAX as f64)
+                                            as isize
+                                    }
+                                }
+                            },
+                        };
+                        let start = resolve_slice_index(to_idx(args.first(), 0), len);
+                        let end = resolve_slice_index(to_idx(args.get(1), len), len);
+                        let res = if start < end {
+                            s[start..end].to_owned()
+                        } else {
+                            String::new()
+                        };
+                        self.ensure_heap_room(res.len())?;
+                        Ok(Some(ScriptValue::String(res.into())))
+                    }
+                    "substring" => {
+                        if !s.is_ascii() {
+                            return Ok(None);
+                        }
+                        let len = s.len();
+                        let a = args
+                            .first()
+                            .map_or(0usize, |&(r, _)| {
+                                self.bytecode_reg_ref(frame, r).to_number().max(0.0) as usize
+                            })
+                            .min(len);
+                        let b = args
+                            .get(1)
+                            .map_or(len, |&(r, _)| match self.bytecode_reg_ref(frame, r) {
+                                ScriptValue::Undefined => len,
+                                v => v.to_number().max(0.0) as usize,
+                            })
+                            .min(len);
+                        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                        let res = s[lo..hi].to_owned();
+                        self.ensure_heap_room(res.len())?;
+                        Ok(Some(ScriptValue::String(res.into())))
+                    }
+                    "startsWith" | "endsWith" | "includes" => {
+                        if args.len() > 1 {
+                            return Ok(None);
+                        }
+                        let needle = match args.first() {
+                            None => "undefined",
+                            Some(&(r, _)) => match self.bytecode_reg_ref(frame, r) {
+                                ScriptValue::String(n) => n.as_str(),
+                                _ => return Ok(None),
+                            },
+                        };
+                        let matched = match name {
+                            "startsWith" => s.starts_with(needle),
+                            "endsWith" => s.ends_with(needle),
+                            _ => s.contains(needle),
+                        };
+                        Ok(Some(ScriptValue::Bool(matched)))
+                    }
+                    _ => Ok(None),
+                }
+            }
             ScriptValue::Array(array) => {
-                if !matches!(name, "push" | "pop" | "slice")
+                if !matches!(name, "push" | "pop" | "slice" | "indexOf" | "includes")
                     || array.kind() != ArrayKind::Array
                     || array.named_property(name).is_some()
                     || !self.is_unpatched_builtin_method(self.host_fns.array, name)
@@ -335,6 +482,12 @@ impl ScriptContext {
                 let array = array.clone();
                 match name {
                     "push" => {
+                        if array.is_length_readonly()
+                            || array.restriction() >= 3
+                            || (!args.is_empty() && array.restriction() >= 1)
+                        {
+                            return Ok(None);
+                        }
                         if args.len() == 1 {
                             let v = self.bytecode_reg_ref(frame, args[0].0).clone();
                             self.charge_large_string(&v)?;
@@ -362,6 +515,9 @@ impl ScriptContext {
                         Ok(Some(ScriptValue::Number(items.len() as f64)))
                     }
                     "pop" => {
+                        if array.is_length_readonly() || array.restriction() >= 3 {
+                            return Ok(None);
+                        }
                         let popped = array.items().pop();
                         let value =
                             popped.map_or(ScriptValue::Undefined, |v| v.array_item_value().clone());
@@ -381,6 +537,39 @@ impl ScriptContext {
                         };
                         self.charge_array_bytes(&out)?;
                         Ok(Some(ScriptValue::Array(out.into())))
+                    }
+                    "indexOf" => {
+                        let target = args.first().map_or(&ScriptValue::Undefined, |&(r, _)| {
+                            self.bytecode_reg_ref(frame, r)
+                        });
+                        let from_arg = args.get(1).map(|&(r, _)| self.bytecode_reg_ref(frame, r));
+                        let items = array.items();
+                        let from = super::array_methods::resolve_from_index(from_arg, items.len());
+                        let found = items
+                            .iter()
+                            .enumerate()
+                            .skip(from)
+                            .find(|(_, item)| !item.is_array_hole() && strict_eq(item, target))
+                            .map_or(-1.0, |(i, _)| i as f64);
+                        Ok(Some(ScriptValue::Number(found)))
+                    }
+                    "includes" => {
+                        let target = args.first().map_or(&ScriptValue::Undefined, |&(r, _)| {
+                            self.bytecode_reg_ref(frame, r)
+                        });
+                        let from_arg = args.get(1).map(|&(r, _)| self.bytecode_reg_ref(frame, r));
+                        let items = array.items();
+                        let from = super::array_methods::resolve_from_index(from_arg, items.len());
+                        let found = items.iter().skip(from).any(|item| {
+                            let item = item.array_item_value();
+                            let both_nan = matches!(
+                                (item, target),
+                                (ScriptValue::Number(a), ScriptValue::Number(b))
+                                    if a.is_nan() && b.is_nan()
+                            );
+                            strict_eq(item, target) || both_nan
+                        });
+                        Ok(Some(ScriptValue::Bool(found)))
                     }
                     _ => Ok(None),
                 }

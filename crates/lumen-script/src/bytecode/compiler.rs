@@ -1163,7 +1163,7 @@ impl Compiler {
                 }
                 (UnaryOp::Delete, Expr::Index { object, index }) => {
                     let (receiver, location) = self.receiver(object)?;
-                    let key = Key::Register(self.key(index)?);
+                    let key = self.index_key(index)?;
                     let site = self.site(Site::Write { key, location })?;
                     Op::DeleteMember {
                         dst,
@@ -1205,7 +1205,7 @@ impl Compiler {
                 } else {
                     self.operand(object)?
                 };
-                let key = Key::Register(self.key(index)?);
+                let key = self.index_key(index)?;
                 Op::Member {
                     dst,
                     object,
@@ -1341,6 +1341,17 @@ impl Compiler {
         self.site(Site::Read { key, object })
     }
 
+    /// Compiles a bracket key: constant non-numeric string keys fold directly into
+    /// `Key::Named` so reads, writes and method calls hit inline caches and built-in fast paths.
+    fn index_key(&mut self, index: &Expr) -> Option<Key> {
+        if let Expr::Str(text) = index {
+            if !text.is_empty() && !text.bytes().all(|b| b.is_ascii_digit()) {
+                return Some(Key::Named(text.as_str().into()));
+            }
+        }
+        Some(Key::Register(self.key(index)?))
+    }
+
     /// The object of a property that is written or called, and where it came from.
     fn receiver(&mut self, expr: &Expr) -> Option<(Reg, Location)> {
         let (object, key) = match expr {
@@ -1354,7 +1365,7 @@ impl Compiler {
         let (owner, outer) = self.nested(|compiler| compiler.receiver(object))?;
         let key = match (key, expr) {
             (Some(property), _) => Key::Named(property.as_str().into()),
-            (None, Expr::Index { index, .. }) => Key::Register(self.key(index)?),
+            (None, Expr::Index { index, .. }) => self.index_key(index)?,
             _ => return None,
         };
         let dst = self.temp()?;
@@ -1461,7 +1472,7 @@ impl Compiler {
             }
             AssignTarget::Index { object, index } => {
                 let (object, location) = self.receiver(object)?;
-                (object, location, Key::Register(self.key(index)?))
+                (object, location, self.index_key(index)?)
             }
             AssignTarget::Pattern(_)
             | AssignTarget::SuperMember { .. }
@@ -1555,7 +1566,7 @@ impl Compiler {
                 let (receiver, location) = self.receiver(object)?;
                 let key = match callee {
                     Expr::Member { property, .. } => Key::Named(property.as_str().into()),
-                    Expr::Index { index, .. } => Key::Register(self.key(index)?),
+                    Expr::Index { index, .. } => self.index_key(index)?,
                     _ => return None,
                 };
                 let args = self.arguments(args)?;
@@ -1601,7 +1612,7 @@ impl Compiler {
                 })?;
                 let key = match callee {
                     Expr::OptionalMember { property, .. } => Key::Named(property.as_str().into()),
-                    Expr::OptionalIndex { index, .. } => Key::Register(self.key(index)?),
+                    Expr::OptionalIndex { index, .. } => self.index_key(index)?,
                     _ => return None,
                 };
                 let args = self.arguments(args)?;
