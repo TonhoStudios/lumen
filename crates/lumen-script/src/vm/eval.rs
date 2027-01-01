@@ -1200,15 +1200,14 @@ impl ScriptContext {
         } else {
             label
         };
-        EvalAbort::Lumen(record(
-            ErrorTier::Medium,
-            Subsystem::Script,
+        self.guarded_error(
             "SCRIPT_TYPE_ERROR",
+            "SCRIPT_TYPE_IN_TRY",
             format!(
                 "new target {label} ({}) is not a constructor {}",
                 value.type_of(),
                 self.describe_origin()
             ),
-        ))
+        )
     }
 }

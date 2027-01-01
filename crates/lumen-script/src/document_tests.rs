@@ -27,6 +27,62 @@ fn show(result: Result<ScriptValue, lumen_error::LumenError>) -> String {
     }
 }
 
+#[test]
+fn outer_html_uses_the_native_tree_without_cloning_or_running_page_hooks() {
+    let (mut ctx, mut doc) = page();
+    ctx.eval_script(
+        &mut doc,
+        r#"
+        var box = document.createElement('section');
+        box.innerHTML = '<template><b>ok</b></template><!--c--><br>';
+        box.setAttribute('title', 'a&b');
+        var calls = 0;
+        box.cloneNode = function() { calls++; return this.outerHTML; };
+        var saved = Object.getOwnPropertyDescriptor(Element.prototype, 'outerHTML').get;
+    "#,
+    )
+    .unwrap();
+    let count = doc.node_count();
+    let html = r#"<section title="a&amp;b"><template><b>ok</b></template><!--c--><br></section>"#;
+    assert_eq!(
+        show(ctx.eval_script(
+            &mut doc,
+            "for(let i=0;i<50;i++) box.outerHTML; box.outerHTML"
+        )),
+        html
+    );
+    assert_eq!(show(ctx.eval_script(&mut doc, "saved.call(box)")), html);
+    assert_eq!(show(ctx.eval_script(&mut doc, "String(calls)")), "0");
+    assert_eq!(doc.node_count(), count);
+}
+
+#[test]
+fn outer_html_checks_escaped_bytes_and_rejects_cyclic_template_content() {
+    let _logs = lumen_error::ScopedThreadLogDir::new_temp("outer_html_limits");
+    let mut limits = ResourceLimits::strict_for_tests();
+    limits.max_inner_html_bytes = Some(24);
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    for setup in ["el.textContent = '&&&&';", "el.setAttribute('a', '&&&&');"] {
+        let source = format!("var el = document.createElement('div'); {setup} el.outerHTML;");
+        assert_eq!(
+            ctx.eval_script(&mut doc, &source).unwrap_err().code,
+            "STRING_BYTES"
+        );
+    }
+    let (mut ctx, mut doc) = page();
+    let node = doc.create_element("template", &[]).unwrap();
+    let fragment = doc.create_element("div", &[]).unwrap();
+    doc.append_child(fragment, node).unwrap();
+    ctx.template_contents.insert(node, fragment);
+    assert_eq!(
+        crate::dom_api::outer_html(&ctx, &doc, node)
+            .unwrap_err()
+            .code,
+        "DOM_CYCLE"
+    );
+}
+
 /// The value of `body`, the body of a function, as text.
 fn run(body: &str) -> String {
     let (mut ctx, mut doc) = page();

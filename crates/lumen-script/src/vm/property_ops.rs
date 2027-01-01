@@ -51,6 +51,17 @@ pub(super) fn array_index(key: &str) -> Option<usize> {
 }
 
 impl ScriptContext {
+    /// An own property shadows a proxy in the prototype slot. Do not invoke its
+    /// traps while checking whether the receiver has that property.
+    pub(super) fn inherited_proxy(&self, receiver: &ScriptValue, key: &str) -> Option<ScriptValue> {
+        let ScriptValue::ObjectRef(id) = receiver else {
+            return None;
+        };
+        let proto = self.object_prototypes.get(id)?;
+        self.proxy_id(proto)?;
+        (!self.owns_plain_property(*id, key)).then(|| proto.clone())
+    }
+
     /// `object.key = value`.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn write_property(
@@ -73,6 +84,35 @@ impl ScriptContext {
                         Written::Refused
                     }
                 });
+        }
+        if !self.proxies.is_empty() {
+            if let Some((target, handler)) = self
+                .inherited_proxy(object, key)
+                .and_then(|p| self.proxy_target_handler(&p))
+            {
+                let next = depth.saturating_add(1);
+                self.check_call_depth(next)?;
+                if let Some(result) = self.proxy_trap(
+                    doc,
+                    &handler,
+                    "set",
+                    vec![
+                        target,
+                        ScriptValue::String(key.to_owned().into()),
+                        value.clone(),
+                        object.clone(),
+                    ],
+                    fuel,
+                    next,
+                    event.as_deref_mut(),
+                )? {
+                    return Ok(if result.is_truthy() {
+                        Written::Done
+                    } else {
+                        Written::Refused
+                    });
+                }
+            }
         }
         if key == "__proto__"
             && matches!(
@@ -203,7 +243,7 @@ impl ScriptContext {
     }
 
     /// Whether plain object `id` lets scripts change or add `key`.
-    fn accepts_write(&self, id: usize, key: &str) -> bool {
+    pub(super) fn accepts_write(&self, id: usize, key: &str) -> bool {
         let Some(limits) = self.restrictions.get(&id) else {
             return true;
         };
@@ -415,6 +455,18 @@ impl ScriptContext {
                 object.type_of(),
                 self.describe_origin()
             )));
+        }
+        if !self.proxies.is_empty() {
+            if let Some(proxy) = self.inherited_proxy(object, key) {
+                return self.contains_property(
+                    doc,
+                    &proxy,
+                    key,
+                    fuel,
+                    depth.saturating_add(1),
+                    event,
+                );
+            }
         }
         Ok(self.has_property(doc, object, key))
     }

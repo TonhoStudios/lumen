@@ -7,6 +7,14 @@
 
 ## Melhorias
 
+- Os caminhos rápidos de strings no bytecode compilado (`charCodeAt`, `charAt`, `indexOf`, `slice`, `substring`) agora reutilizam a verificação ASCII O(1) do `StringIndexCache` (com movimentação para a frente no acerto) em vez de reescanear strings longas a cada chamada, e o `fast_member` agora atende `String.prototype.length` diretamente.
+- O loop principal da VM de bytecode agora executa `Op::Step` numérico (`++`/`--`) e `Op::Unary` primitivo (`!`, `-`, `+`, `~`, `void`, `typeof`) inline, sem desviar para o fallback fora de linha `run_op`.
+- A janela nativa exibe o primeiro quadro da sessão sem manter uma segunda cópia da página na memória.
+- A leitura de propriedades de instâncias comuns em JavaScript evita verificações de outros tipos de objeto e preserva os getters e a busca no protótipo.
+- O `render --settle` reutiliza uma thread de script entre os quadros virtuais de cada etapa. Cada avanço do relógio mantém seu próprio orçamento de execução.
+- As substituições de texto literal em JavaScript evitam vetores temporários de caracteres e registros por ocorrência. Buscas sem correspondência reutilizam a string original, e substituições que aumentam o texto verificam o orçamento de memória antes de alocar o resultado.
+- O log de erros identifica o primeiro callback de temporizador que leva pelo menos um segundo por contexto de script e avisa quando o tempo de layout síncrono se esgota e as consultas de geometria podem devolver medidas desatualizadas.
+- O `render --settle` transfere o quadro final sem copiar os buffers de pixels. O log registra possíveis telas vazias com o código `CLI_POSSIBLE_BLANK_FRAME` e as contagens de itens de desenho, glifos e grupos com opacidade zero.
 - Converte chaves literais de string não numéricas em acessos por colchetes (`obj["prop"]`, `obj["prop"] = v`, `obj["method"]()`) para `Key::Named` durante a compilação para bytecode, permitindo que leituras, escritas e chamadas de método usem os caches inline e caminhos rápidos de built-ins, e adiciona caminhos rápidos no bytecode em `fast_builtin_method_call` para métodos quentes de `String.prototype` (`charCodeAt`, `charAt`, `indexOf`, `slice`, `substring`, `startsWith`, `endsWith`, `includes`) e `Array.prototype` (`indexOf`, `includes`) preservando guardas de sobrescrita no protótipo.
 
 - Pinta todas as camadas de gradiente de um fundo, de baixo para cima, mantendo no máximo oito camadas.
@@ -43,6 +51,11 @@
 
 ## Correções
 
+- Limpa `document.currentScript` assim que o corpo de um script termina de executar, garantindo que microtasks, observadores, scripts inseridos e ouvintes de evento `load` vejam `null` conforme o HTML Living Standard.
+- Encaminha erros de `new` em valores não construtores (`not_a_constructor` e funções nativas não construtíveis) por `guarded_error` para que `TypeError`s capturados em blocos `try`/`catch` não emitam diagnósticos de nível médio `SCRIPT_TYPE_ERROR`, e alinha o tratamento de índices negativos e não finitos em `charCodeAt`/`charAt` compilados à ECMA-262.
+- O `Reflect.construct` agora usa o protótipo solicitado durante a inicialização de funções comuns e classes JavaScript e preserva os objetos retornados explicitamente pelos construtores. Componentes podem encaminhar leituras, escritas e chamadas de métodos por um proxy usado como protótipo direto.
+- Elementos do DOM podem chamar métodos retornados por getters JavaScript.
+- A leitura de `outerHTML` serializa o elemento diretamente, evitando nós temporários no DOM e recursão quando a página sobrescreve `cloneNode`.
 - Implementa `Array.prototype.push` conforme ECMA-262 em objetos array-like genéricos usando `ToLength` até `2^53 - 1` em tempo O(args) sem materializar `0..length`, e rastreia `length` não gravável em arrays via `Object.defineProperty(arr, "length", { writable: false })` para que métodos mutadores lancem `TypeError` conforme a especificação (evitando sobrescritas desnecessárias de polyfills do `core-js` em sites como `scmp.com`).
 - Corrige `Array.prototype.includes` e `Array.prototype.lastIndexOf` para respeitar o argumento `fromIndex` (incluindo índices negativos e lacunas de arrays esparsos) conforme ECMA-262.
 

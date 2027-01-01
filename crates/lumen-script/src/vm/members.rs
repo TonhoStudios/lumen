@@ -21,6 +21,15 @@ impl ScriptContext {
         {
             return Ok(self.prototype_of(doc, obj));
         }
+        // Canonical instances can skip dispatch through unrelated host types.
+        // Keep the general route for patched host classes and unusual layouts.
+        if let ScriptValue::Object(pairs) = obj {
+            if let Some(id) = bytecode_run::instance_id(pairs) {
+                if !self.tag_classes.contains_key("instance") {
+                    return self.instance_member(doc, id, prop);
+                }
+            }
+        }
         let value = self.own_or_builtin_member(doc, obj, prop)?;
         if matches!(value, ScriptValue::Undefined) && matches!(obj, ScriptValue::Function(_)) {
             // Functions inherit from `Function.prototype`, then from `Object.prototype`
@@ -556,6 +565,43 @@ impl ScriptContext {
                     self.prepare_handler_read(doc, *node, name, fuel, depth);
                 }
                 ReceiverKey::Indexed(_) => {}
+            }
+        }
+        if !self.proxies.is_empty()
+            && matches!(obj, ScriptValue::ObjectRef(_))
+            && !self.object_prototypes.is_empty()
+        {
+            let computed;
+            let name = match key {
+                ReceiverKey::Named(n) => *n,
+                ReceiverKey::Indexed(v) => {
+                    computed = v.to_js_string();
+                    &computed
+                }
+            };
+            if let Some((target, handler)) = self
+                .inherited_proxy(obj, name)
+                .and_then(|p| self.proxy_target_handler(&p))
+            {
+                let next = depth.saturating_add(1);
+                self.check_call_depth(next)?;
+                let mut event = event;
+                if let Some(value) = self.proxy_trap(
+                    doc,
+                    &handler,
+                    "get",
+                    vec![
+                        target.clone(),
+                        ScriptValue::String(name.to_owned().into()),
+                        obj.clone(),
+                    ],
+                    fuel,
+                    next,
+                    event.as_deref_mut(),
+                )? {
+                    return Ok(value);
+                }
+                return self.read_script_property(doc, &target, key, fuel, next, event);
             }
         }
         if self.proxy_id(obj).is_some() {

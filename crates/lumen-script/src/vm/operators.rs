@@ -357,7 +357,7 @@ pub(super) fn number_binary(op: BinaryOp, left: f64, right: f64) -> Option<Scrip
 
 /// `ToInt32` of a number.
 #[inline]
-fn f64_to_i32(value: f64) -> i32 {
+pub(super) fn f64_to_i32(value: f64) -> i32 {
     let truncated = value as i32;
     if f64::from(truncated) == value {
         return truncated;

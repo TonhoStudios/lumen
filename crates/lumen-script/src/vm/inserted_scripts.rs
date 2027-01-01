@@ -241,7 +241,9 @@ impl ScriptContext {
             }
         }
         if src.is_some() {
+            let prev = self.current_script_element.take();
             self.fire_script_event(doc, node, "load");
+            self.current_script_element = prev;
         }
     }
 

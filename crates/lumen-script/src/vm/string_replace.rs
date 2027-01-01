@@ -11,7 +11,52 @@ use lumen_dom::Document;
 use lumen_error::{record, ErrorTier, Subsystem};
 use lumen_limits::BudgetCounter;
 
+pub(super) fn is_literal(search: &str, replacement: &str) -> bool {
+    !replacement.contains('$')
+        && !crate::symbols::is_symbol(search)
+        && !crate::symbols::is_symbol(replacement)
+}
+
 impl ScriptContext {
+    /// Literal substitutions need neither character vectors nor per-match captures.
+    /// Count expanding matches before allocating, charging the usual step per match.
+    pub(super) fn replace_literal(
+        &mut self,
+        subject: crate::JsStr,
+        needle: &str,
+        replacement: &str,
+        all: bool,
+        fuel: &mut BudgetCounter,
+    ) -> Result<ScriptValue, EvalAbort> {
+        let mut matches = subject.match_indices(needle);
+        let Some((first, _)) = matches.next() else {
+            return Ok(ScriptValue::String(subject));
+        };
+        self.step_fuel(fuel)?;
+        let end = first + needle.len();
+        let mut size = (subject.len() - needle.len()).saturating_add(replacement.len());
+        if all {
+            for _ in matches.clone() {
+                self.step_fuel(fuel)?;
+                size = (size - needle.len()).saturating_add(replacement.len());
+            }
+        }
+        self.ensure_heap_room(size)?;
+        let mut out = String::with_capacity(size);
+        out.push_str(&subject[..first]);
+        out.push_str(replacement);
+        let mut cursor = end;
+        if all {
+            for (start, _) in matches {
+                out.push_str(&subject[cursor..start]);
+                out.push_str(replacement);
+                cursor = start + needle.len();
+            }
+        }
+        out.push_str(&subject[cursor..]);
+        Ok(ScriptValue::String(out.into()))
+    }
+
     /// `text.replace(pattern, ...)`, `match`, `split`, ...: an object that implements the
     /// protocol `symbol` handles the call. Returns `None` for other patterns.
     #[allow(clippy::too_many_arguments)]

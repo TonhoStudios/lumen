@@ -686,6 +686,109 @@ fn heap_limit_errors_say_where_the_script_was() {
 }
 
 #[test]
+fn literal_replacement_respects_heap_and_step_limits() {
+    let _logs = lumen_error::ScopedThreadLogDir::new_temp("replace_limits");
+    for (source, code) in [
+        (
+            "'a'.repeat(1024).replaceAll('a', 'x'.repeat(512))",
+            "SCRIPT_HEAP_BYTES",
+        ),
+        ("'a'.repeat(5000).replaceAll('a', '')", "SCRIPT_STEPS"),
+    ] {
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = Document::new(limits);
+        let mut ctx = ScriptContext::new(limits);
+        assert_eq!(ctx.eval_script(&mut doc, source).unwrap_err().code, code);
+    }
+}
+
+#[test]
+fn instance_reads_preserve_getters_and_inheritance_after_field_changes() {
+    let value = run(
+        "function A() { this.x = 2; } A.prototype.x = 7; const a = new A(); \
+         const seen = [a.x, a['x'], a.__proto__ === A.prototype]; \
+         Object.defineProperty(a, 'y', { get() { return this.x + 1; } }); \
+         seen.push(a.y); delete a.x; seen.push(a.x, a.y, typeof a.absent); seen.join();",
+    );
+    assert_eq!(value, text("2,2,true,3,7,8,undefined"));
+}
+
+#[test]
+fn inherited_proxy_methods_and_forwarded_sets_keep_the_receiver() {
+    let value = run(r#"
+        const parent = { read() { return this.x; } };
+        let writes = 0;
+        const proxy = new Proxy(parent, {
+            get(t,k,r) { return t[k]; },
+            set(t,k,v,r) { writes++; return Reflect.set(t,k,v,r); }
+        });
+        const obj = {};
+        Object.setPrototypeOf(obj, proxy);
+        obj.x = 7;
+        obj.x++;
+        let caught = false;
+        const bad = Object.create(new Proxy({}, { get() { throw new Error("bad"); } }));
+        try { bad.key; } catch (e) { caught = e.message === "bad"; }
+        [obj.read(), writes, Object.hasOwn(obj, 'x'), 'x' in parent, caught].join();
+    "#);
+    assert_eq!(value, text("8,1,true,false,true"));
+}
+
+#[test]
+fn custom_element_getter_can_return_a_method() {
+    let value = run(r#"
+        class Widget extends HTMLElement {
+            get label() { return function() { return this.tagName; }; }
+        }
+        customElements.define('x-widget', Widget);
+        document.createElement('x-widget').label();
+    "#);
+    assert_eq!(value, text("X-WIDGET"));
+}
+
+#[test]
+fn reflect_construct_uses_new_target_during_initialization() {
+    let value = run(r#"
+        class Base { constructor(n) { this.total = n + this.start; this.target = new.target; } }
+        class Derived extends Base { constructor(n) { super(n); this.total++; } }
+        function Other() {}
+        Other.prototype.start = 7;
+        const obj = Reflect.construct(Derived, [4], Other);
+        const replacement = {};
+        function Returns() { return replacement; }
+        const result = Reflect.construct(Returns, [], Other);
+        let rejected = false;
+        try { Reflect.construct(Base, [], null); } catch (e) { rejected = e instanceof TypeError; }
+        [obj.total, obj.target === Other, obj instanceof Other, result === replacement,
+         Object.getPrototypeOf(result) === Object.prototype, rejected].join();
+    "#);
+    assert_eq!(value, text("12,true,true,true,true,true"));
+}
+
+#[test]
+fn proxy_prototype_observes_constructor_reads_and_writes() {
+    let value = run(r#"
+        const host = { start: 7 };
+        let reader, writer;
+        function Adapter() {}
+        const proxy = new Proxy(host, {
+            get(t,k,r) { reader = r; return t[k]; },
+            set(t,k,v,r) { writer = r; t[k] = v; return true; },
+            has(t,k) { return k === 'virtual' || k in t; }
+        });
+        Adapter.prototype = proxy;
+        class Init { constructor() { this.answer = this.start + 1; } }
+        let instance = Reflect.construct(Init, [], Adapter);
+        let direct = new Adapter();
+        direct.x = 12;
+        [host.answer, reader === instance, writer === direct, host.x,
+         Object.getPrototypeOf(instance) === proxy, 'virtual' in instance,
+         Object.hasOwn(instance, 'answer')].join();
+    "#);
+    assert_eq!(value, text("8,true,true,12,true,true,false"));
+}
+
+#[test]
 fn reflect_runs_the_matching_language_operations() {
     let value = run("function Point(x, y) { this.x = x; this.y = y; } \
         Point.prototype.sum = function () { return this.x + this.y; }; \

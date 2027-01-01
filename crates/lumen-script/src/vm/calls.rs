@@ -672,6 +672,9 @@ impl ScriptContext {
                     }
                     HostBuiltin::DomGetter(name) => {
                         let value = match this_val {
+                            Some(ScriptValue::Element(node)) if name == "outerHTML" => {
+                                crate::dom_api::outer_html(self, doc, node)?
+                            }
                             Some(ScriptValue::Element(node)) => {
                                 if crate::dom_api::is_geometry_property(name) {
                                     self.settle_layout(doc, node);

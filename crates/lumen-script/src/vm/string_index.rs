@@ -50,7 +50,10 @@ impl StringIndexCache {
             .iter()
             .position(|e| e.byte_len == byte_len && e.sample_hash == sample_hash)
         {
-            return &self.entries[pos];
+            if pos > 0 {
+                self.entries.swap(0, pos);
+            }
+            return &self.entries[0];
         }
 
         let is_ascii = s.is_ascii();
@@ -92,6 +95,13 @@ impl StringIndexCache {
 }
 
 impl ScriptContext {
+    pub(super) fn str_is_ascii_cached(&self, s: &str) -> bool {
+        if s.len() < STRING_CACHE_MIN_BYTES {
+            return s.is_ascii();
+        }
+        self.string_cache.borrow_mut().get_or_build(s).is_ascii
+    }
+
     pub(super) fn str_char_len_cached(&self, s: &str) -> usize {
         if s.len() < STRING_CACHE_MIN_BYTES {
             return str_char_len(s);

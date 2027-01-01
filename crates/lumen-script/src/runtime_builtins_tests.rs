@@ -1501,3 +1501,90 @@ fn compiled_string_fast_paths_and_constant_bracket_folding_respect_overrides() {
         ScriptValue::String("104,119,NaN,e,6,7,world,world,hello,true,true,true,30|999".into())
     );
 }
+
+#[test]
+fn bytecode_char_code_at_long_string_and_negative_index() {
+    let mut doc = lumen_dom::Document::new(lumen_limits::ResourceLimits::default());
+    let mut ctx = ScriptContext::new(lumen_limits::ResourceLimits::default());
+    let value = ctx
+        .eval_script(
+            &mut doc,
+            r#"
+        function run() {
+            var s = "0123456789abcdef".repeat(20);
+            var sum = 0;
+            for (var i = 0; i < s.length; ++i) sum += s.charCodeAt(i);
+            return [
+                sum,
+                s.charCodeAt(-1),
+                s.charCodeAt(NaN),
+                s.charCodeAt(Infinity),
+                s.charAt(-1) === "",
+                s.charAt(NaN),
+                s.indexOf("abcdef", 16),
+                s.slice(0, 4),
+                s.substring(10, 14)
+            ].join(",");
+        }
+        run();
+        "#,
+        )
+        .expect("eval");
+    assert_eq!(
+        value,
+        ScriptValue::String("22440,NaN,48,NaN,true,0,26,0123,abcd".into())
+    );
+}
+
+#[test]
+fn current_script_is_null_in_microtasks() {
+    let mut doc = lumen_html::parse_html(
+        r#"<!doctype html><script id="s1"></script>"#,
+        &lumen_limits::ResourceLimits::default(),
+    )
+    .expect("parse")
+    .document;
+    let script_el = doc.elements_by_tag_name("script")[0];
+    let mut ctx = ScriptContext::new(lumen_limits::ResourceLimits::default());
+    ctx.set_current_script_element(Some(script_el));
+    ctx.eval_script(
+        &mut doc,
+        r#"
+        window.__sync = document.currentScript && document.currentScript.id;
+        window.__micro = "unset";
+        Promise.resolve().then(function() {
+            window.__micro = document.currentScript === null ? "null" : "set";
+        });
+        "#,
+    )
+    .expect("eval");
+    ctx.set_current_script_element(None);
+    let res = ctx
+        .eval_script(&mut doc, "window.__sync + ':' + window.__micro")
+        .expect("read");
+    assert_eq!(res, ScriptValue::String("s1:null".into()));
+}
+
+#[test]
+fn not_a_constructor_in_try_catch_throws_type_error_without_medium_error() {
+    let mut doc = lumen_dom::Document::new(lumen_limits::ResourceLimits::default());
+    let mut ctx = ScriptContext::new(lumen_limits::ResourceLimits::default());
+    let val = ctx
+        .eval_script(
+            &mut doc,
+            r#"
+        function run() {
+            var missing = undefined;
+            try {
+                new missing();
+                return "no-throw";
+            } catch (e) {
+                return e.name;
+            }
+        }
+        run();
+        "#,
+        )
+        .expect("eval");
+    assert_eq!(val, ScriptValue::String("TypeError".into()));
+}

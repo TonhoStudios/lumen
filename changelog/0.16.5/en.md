@@ -7,6 +7,14 @@
 
 ## Improvements
 
+- Compiled-bytecode string fast paths (`charCodeAt`, `charAt`, `indexOf`, `slice`, `substring`) now reuse the O(1) `StringIndexCache` ASCII check (with move-to-front caching) instead of rescanning long strings on every call, and `fast_member` now serves `String.prototype.length` directly.
+- The bytecode VM dispatch loop now executes numeric `Op::Step` (`++`/`--`) and primitive `Op::Unary` (`!`, `-`, `+`, `~`, `void`, `typeof`) inline without branching into the out-of-line `run_op` fallback.
+- The native viewer displays the session's first frame without keeping a second copy of the page in memory.
+- Reading properties on ordinary JavaScript instances skips unrelated host object checks while preserving getters and prototype lookup.
+- `render --settle` reuses one script thread across virtual frames within each settling stage. Each tick retains its own execution budget.
+- JavaScript literal string replacements avoid temporary character arrays and per-match records. Unmatched searches reuse the original string, and expanding replacements check the heap budget before allocating the result.
+- The error log now identifies the first timer callback taking at least one second per script context and warns when synchronous layout runs out of time and geometry queries may return stale measurements.
+- Settled CLI renders transfer the final frame without copying its pixel buffers. Possible blank frames are logged as `CLI_POSSIBLE_BLANK_FRAME` with counts of display items, glyphs and zero-opacity groups.
 - Folds constant non-numeric string bracket keys (`obj["prop"]`, `obj["prop"] = v`, `obj["method"]()`) into `Key::Named` during bytecode compilation so reads, writes and method calls hit inline caches and built-in fast paths, and adds compiled-bytecode fast paths in `fast_builtin_method_call` for hot `String.prototype` (`charCodeAt`, `charAt`, `indexOf`, `slice`, `substring`, `startsWith`, `endsWith`, `includes`) and `Array.prototype` (`indexOf`, `includes`) methods with full prototype-override guards.
 
 - Paint every gradient layer of a background, from the bottom up, keeping at most eight layers.
@@ -43,6 +51,11 @@
 
 ## Fixes
 
+- Clears `document.currentScript` once a script body finishes executing so microtasks, observers, inserted scripts and script `load` event listeners see `null` per the HTML Living Standard.
+- Routes non-constructor `new` errors (`not_a_constructor` and non-constructible built-ins) through `guarded_error` so `TypeError`s caught inside `try`/`catch` blocks do not emit medium-tier `SCRIPT_TYPE_ERROR` diagnostics, and aligns compiled `charCodeAt`/`charAt` negative and non-finite index handling with ECMA-262.
+- `Reflect.construct` now uses the requested prototype while initializing ordinary JavaScript functions and classes and preserves objects explicitly returned by constructors. Components can forward reads, writes and method calls through a proxy used as their direct prototype.
+- DOM elements can call methods returned by JavaScript getters.
+- Reading `outerHTML` serializes the element directly, avoiding temporary DOM nodes and recursion through page overrides of `cloneNode`.
 - Implements ECMA-262 `Array.prototype.push` on generic array-like objects using `ToLength` up to `2^53 - 1` in O(args) time without materializing `0..length`, and tracks non-writable array `length` via `Object.defineProperty(arr, "length", { writable: false })` so mutating array methods throw `TypeError` as specified (avoiding unnecessary `core-js` polyfill overrides on sites like `scmp.com`).
 - Fixes `Array.prototype.includes` and `Array.prototype.lastIndexOf` to honor their `fromIndex` argument (including negative offsets and sparse array holes) per ECMA-262.
 

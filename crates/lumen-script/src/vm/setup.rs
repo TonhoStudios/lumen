@@ -1042,6 +1042,7 @@ impl ScriptContext {
             next_event_id: 1,
             next_timer_id: 1,
             timer_nesting: 0,
+            reported_slow_timer: false,
             next_symbol_id: 1,
             plain_objects: Vec::new(),
             node_properties: HashMap::new(),

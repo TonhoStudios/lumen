@@ -49,6 +49,43 @@ fn a_new_element_is_measured_in_the_script_that_makes_it() {
 }
 
 #[test]
+fn consuming_the_session_preserves_the_final_pixel_buffers() {
+    let _logs = ScopedThreadLogDir::new_temp("transfer_last_frame");
+    assert!(NavigatorSession::new(RenderOptions::default())
+        .into_last_output()
+        .is_none());
+    let session = load("<p>last frame</p>");
+    let previous = session.last_output().unwrap();
+    let pixels = previous.framebuffer.pixels.as_ptr();
+    let png = previous.png_data.as_ptr();
+    let output = session.into_last_output().unwrap();
+    assert_eq!(output.framebuffer.pixels.as_ptr(), pixels);
+    assert_eq!(output.png_data.as_ptr(), png);
+    assert!(!output.png_data.is_empty());
+}
+
+#[test]
+fn settling_keeps_frame_order_microtasks_and_partial_final_steps() {
+    let _logs = ScopedThreadLogDir::new_temp("settle_frames");
+    let mut session = load(
+        r#"<script>
+        var order = [];
+        requestAnimationFrame(t => {
+            order.push(t);
+            Promise.resolve().then(() => order.push('micro'));
+            requestAnimationFrame(t => order.push(t));
+        });
+        setTimeout(() => order.push('last'), 35);
+        setTimeout(() => order.push('later'), 36);
+    </script>"#,
+    );
+    assert!(session.settle_timers(35, 16).unwrap().is_empty());
+    assert_eq!(eval(&mut session, "order.join()"), "16,micro,32,last");
+    session.settle_timers(1, 0).unwrap();
+    assert_eq!(eval(&mut session, "order.join()"), "16,micro,32,last,later");
+}
+
+#[test]
 fn timers_events_and_new_rules_measure_the_page_as_it_is() {
     let _logs = ScopedThreadLogDir::new_temp("script_layout_later");
     let mut session = load(

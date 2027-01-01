@@ -678,6 +678,21 @@ impl NavigatorSession {
         total_ms: u64,
         step_ms: u64,
     ) -> Result<Vec<LumenError>, LumenError> {
+        // Share the large script stack across virtual frames and fetch polls. Each
+        // tick still enters its own task with a fresh fuel and stack budget.
+        if total_ms > step_ms.max(1) && crate::script_thread::remaining_script_stack().is_none() {
+            return crate::script_thread::run_on_script_stack("settling page timers", || {
+                self.settle_on_current_thread(total_ms, step_ms)
+            })?;
+        }
+        self.settle_on_current_thread(total_ms, step_ms)
+    }
+
+    fn settle_on_current_thread(
+        &mut self,
+        total_ms: u64,
+        step_ms: u64,
+    ) -> Result<Vec<LumenError>, LumenError> {
         let mut origin = self.document_origin(self.base_url.as_ref());
         if self.current_doc.is_none() || self.script_ctx.is_none() {
             return Err(record(
@@ -1380,6 +1395,13 @@ impl NavigatorSession {
     #[must_use]
     pub fn last_output(&self) -> Option<&RenderOutput> {
         self.last_output.as_ref()
+    }
+
+    /// Ends the session and transfers its final frame without copying the layout,
+    /// display list, framebuffer or encoded image.
+    #[must_use]
+    pub fn into_last_output(self) -> Option<RenderOutput> {
+        self.last_output
     }
 
     /// Returns the active scroll offset.

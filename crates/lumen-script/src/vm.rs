@@ -988,6 +988,7 @@ pub struct ScriptContext {
     next_event_id: usize,
     next_timer_id: usize,
     timer_nesting: u8,
+    reported_slow_timer: bool,
     next_symbol_id: usize,
     plain_objects: Vec<KeyedList<(String, ScriptValue)>>,
     node_properties: HashMap<NodeId, ObjectProperties>,

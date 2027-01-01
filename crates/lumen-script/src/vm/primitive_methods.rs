@@ -242,6 +242,20 @@ impl ScriptContext {
                 Ok((ScriptValue::Array(JsArray::from(parts)), None))
             }
             "replace" | "replaceAll" => {
+                if let [ScriptValue::String(search), ScriptValue::String(replacement), ..] =
+                    args.as_slice()
+                {
+                    if super::string_replace::is_literal(search, replacement) {
+                        let out = self.replace_literal(
+                            s,
+                            search,
+                            replacement,
+                            method == "replaceAll",
+                            fuel,
+                        )?;
+                        return Ok((out, None));
+                    }
+                }
                 let out = self.string_replace(
                     doc,
                     &s,
@@ -326,11 +340,19 @@ impl ScriptContext {
                 )
             }
             "indexOf" => {
-                let needle = self.text_argument(doc, &args, 0, fuel, call_depth, event_state)?;
+                let converted;
+                let needle: &str = match args.first() {
+                    Some(ScriptValue::String(text)) => text,
+                    _ => {
+                        converted =
+                            self.text_argument(doc, &args, 0, fuel, call_depth, event_state)?;
+                        &converted
+                    }
+                };
                 let from = args
                     .get(1)
                     .map_or(0usize, |v| v.to_number().max(0.0) as usize);
-                Ok((ScriptValue::Number(str_index_of(&s, &needle, from)), None))
+                Ok((ScriptValue::Number(str_index_of(&s, needle, from)), None))
             }
             "lastIndexOf" => {
                 let needle = self.text_argument(doc, &args, 0, fuel, call_depth, event_state)?;

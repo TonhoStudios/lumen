@@ -268,16 +268,26 @@ impl ScriptContext {
                     .err(),
             ),
         };
+        // Per HTML Living Standard, document.currentScript is null once the script body has
+        // finished executing (during microtasks, observers, inserted scripts and load events).
+        let saved_current_script = self.current_script_element.take();
         if let Some(abort) = thrown {
             let error = abort_to_lumen_error(self, abort);
             // What the script queued before it stopped still runs, but not once it ran out of
             // a budget.
             if error.code == "SCRIPT_UNCAUGHT_THROW" || catchable_error_name(&error).is_some() {
-                self.drain_microtasks_and_observers(doc, &mut fuel, &mut micro_budget, None)?;
+                let drain =
+                    self.drain_microtasks_and_observers(doc, &mut fuel, &mut micro_budget, None);
+                self.current_script_element = saved_current_script;
+                drain?;
+            } else {
+                self.current_script_element = saved_current_script;
             }
             return Err(error);
         }
-        let _ = self.drain_microtasks_and_observers(doc, &mut fuel, &mut micro_budget, None)?;
+        let drain = self.drain_microtasks_and_observers(doc, &mut fuel, &mut micro_budget, None);
+        self.current_script_element = saved_current_script;
+        let _ = drain?;
         Ok(value)
     }
 

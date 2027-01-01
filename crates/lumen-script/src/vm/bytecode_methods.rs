@@ -152,7 +152,7 @@ impl ScriptContext {
             return Ok(None);
         };
         if let Key::Named(name) = method {
-            if let Some(value) = self.fast_builtin_method_call(frame, object, name, args)? {
+            if let Some(value) = self.fast_builtin_method_call(frame, object, name, args, fuel)? {
                 return Ok(Some(value));
             }
         }
@@ -223,7 +223,7 @@ impl ScriptContext {
                 .is_none_or(|props| props.iter().all(|(k, _)| k != name))
     }
 
-    /// Direct fast path for unpatched `Map`, `Set`, and `Array` hot methods in compiled code.
+    /// Direct fast path for unpatched collection and string methods in compiled code.
     /// Avoids cloning the receiver and allocating an argument `Vec` on every call.
     fn fast_builtin_method_call(
         &mut self,
@@ -231,6 +231,7 @@ impl ScriptContext {
         object: Reg,
         name: &str,
         args: &[(Reg, bool)],
+        fuel: &mut BudgetCounter,
     ) -> Result<Option<ScriptValue>, EvalAbort> {
         if self.native_receiver_call || args.iter().any(|&(_, spread)| spread) {
             return Ok(None);
@@ -330,6 +331,8 @@ impl ScriptContext {
                     "charCodeAt"
                         | "charAt"
                         | "indexOf"
+                        | "replace"
+                        | "replaceAll"
                         | "slice"
                         | "substring"
                         | "startsWith"
@@ -340,36 +343,77 @@ impl ScriptContext {
                     return Ok(None);
                 }
                 match name {
+                    "replace" | "replaceAll" => {
+                        let [(search, _), (replacement, _), ..] = args else {
+                            return Ok(None);
+                        };
+                        let (ScriptValue::String(search), ScriptValue::String(replacement)) = (
+                            self.bytecode_reg_ref(frame, *search),
+                            self.bytecode_reg_ref(frame, *replacement),
+                        ) else {
+                            return Ok(None);
+                        };
+                        if crate::symbols::is_symbol(s)
+                            || !super::string_replace::is_literal(search, replacement)
+                        {
+                            return Ok(None);
+                        }
+                        let (s, search, replacement) =
+                            (s.clone(), search.clone(), replacement.clone());
+                        self.replace_literal(s, &search, &replacement, name == "replaceAll", fuel)
+                            .map(Some)
+                    }
                     "charCodeAt" => {
-                        let idx = args.first().map_or(0usize, |&(r, _)| {
-                            self.bytecode_reg_ref(frame, r).to_number().max(0.0) as usize
-                        });
-                        let code = if s.is_ascii() {
-                            s.as_bytes().get(idx).map_or(f64::NAN, |&b| f64::from(b))
+                        let raw_idx = args
+                            .first()
+                            .map_or(0.0, |&(r, _)| self.bytecode_reg_ref(frame, r).to_number());
+                        let idx = if raw_idx.is_nan() {
+                            Some(0usize)
+                        } else if raw_idx < 0.0 || !raw_idx.is_finite() {
+                            None
                         } else {
-                            let s = s.clone();
-                            self.str_char_at_cached(&s, idx)
-                                .map_or(f64::NAN, |c| f64::from(c as u32))
+                            Some(raw_idx.trunc() as usize)
+                        };
+                        let code = match idx {
+                            None => f64::NAN,
+                            Some(idx) if self.str_is_ascii_cached(s) => {
+                                s.as_bytes().get(idx).map_or(f64::NAN, |&b| f64::from(b))
+                            }
+                            Some(idx) => {
+                                let s = s.clone();
+                                self.str_char_at_cached(&s, idx)
+                                    .map_or(f64::NAN, |c| f64::from(c as u32))
+                            }
                         };
                         Ok(Some(ScriptValue::Number(code)))
                     }
                     "charAt" => {
-                        let idx = args.first().map_or(0usize, |&(r, _)| {
-                            self.bytecode_reg_ref(frame, r).to_number().max(0.0) as usize
-                        });
-                        let ch = if s.is_ascii() {
-                            s.as_bytes()
-                                .get(idx)
-                                .map_or_else(String::new, |&b| String::from(char::from(b)))
+                        let raw_idx = args
+                            .first()
+                            .map_or(0.0, |&(r, _)| self.bytecode_reg_ref(frame, r).to_number());
+                        let idx = if raw_idx.is_nan() {
+                            Some(0usize)
+                        } else if raw_idx < 0.0 || !raw_idx.is_finite() {
+                            None
                         } else {
-                            let s = s.clone();
-                            self.str_char_at_cached(&s, idx)
-                                .map_or_else(String::new, |c| c.to_string())
+                            Some(raw_idx.trunc() as usize)
+                        };
+                        let ch = match idx {
+                            None => String::new(),
+                            Some(idx) if self.str_is_ascii_cached(s) => s
+                                .as_bytes()
+                                .get(idx)
+                                .map_or_else(String::new, |&b| String::from(char::from(b))),
+                            Some(idx) => {
+                                let s = s.clone();
+                                self.str_char_at_cached(&s, idx)
+                                    .map_or_else(String::new, |c| c.to_string())
+                            }
                         };
                         Ok(Some(ScriptValue::String(ch.into())))
                     }
                     "indexOf" => {
-                        if !s.is_ascii() {
+                        if !self.str_is_ascii_cached(s) {
                             return Ok(None);
                         }
                         let needle_cow: std::borrow::Cow<'_, str> = match args.first() {
@@ -379,7 +423,7 @@ impl ScriptContext {
                                 other => std::borrow::Cow::Owned(other.to_js_string()),
                             },
                         };
-                        if !needle_cow.is_ascii() {
+                        if !self.str_is_ascii_cached(needle_cow.as_ref()) {
                             return Ok(None);
                         }
                         let from = args.get(1).map_or(0usize, |&(r, _)| {
@@ -392,7 +436,7 @@ impl ScriptContext {
                         Ok(Some(ScriptValue::Number(pos)))
                     }
                     "slice" => {
-                        if !s.is_ascii() {
+                        if !self.str_is_ascii_cached(s) {
                             return Ok(None);
                         }
                         let len = s.len() as isize;
@@ -428,7 +472,7 @@ impl ScriptContext {
                         Ok(Some(ScriptValue::String(res.into())))
                     }
                     "substring" => {
-                        if !s.is_ascii() {
+                        if !self.str_is_ascii_cached(s) {
                             return Ok(None);
                         }
                         let len = s.len();

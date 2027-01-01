@@ -346,15 +346,14 @@ impl ScriptContext {
                         self.call_user_fn(doc, fn_id, arg_vals, fuel, call_depth, event_state)?;
                     Ok(boxed::boxed(self, value)?)
                 }
-                other => Err(EvalAbort::Lumen(record(
-                    ErrorTier::Medium,
-                    Subsystem::Script,
+                other => Err(self.guarded_error(
                     "SCRIPT_TYPE_ERROR",
+                    "SCRIPT_TYPE_IN_TRY",
                     format!(
                         "builtin function '{other:?}' is not a constructor {}",
                         self.describe_origin()
                     ),
-                ))),
+                )),
             },
             Some(CallableFn::Class(_)) => {
                 let next_depth = call_depth.saturating_add(1);

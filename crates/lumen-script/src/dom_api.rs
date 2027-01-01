@@ -1067,12 +1067,10 @@ pub(crate) fn get_element_property(
         }
         "nodeValue" => Ok(ScriptValue::Null),
         "innerHTML" => {
-            let html = serialize_inner_html(
+            let html = serialize_html(
                 doc,
-                ctx.template_contents
-                    .get(&node_id)
-                    .copied()
-                    .unwrap_or(node_id),
+                node_id,
+                false,
                 &ctx.template_contents,
                 ctx.limits().inner_html_limit(),
             )?;
@@ -2320,13 +2318,7 @@ pub(crate) fn get_host_object_property(
             let Some(inst_id) = host_usize_field(pairs, "__lumen_instance_id") else {
                 return Ok(Some(ScriptValue::Undefined));
             };
-            let value = ctx.instance_property(inst_id, prop);
-            if matches!(value, ScriptValue::Undefined) {
-                if let Some(base) = ctx.instance_base(inst_id) {
-                    return ctx.get_member_value(doc, &base, prop).map(Some);
-                }
-            }
-            Ok(Some(value))
+            ctx.instance_member(doc, inst_id, prop).map(Some)
         }
         "map" | "set" | "weak_map" | "weak_set" => {
             let Some(kind) = Collection::from_tag(tag) else {
@@ -5625,34 +5617,93 @@ fn push_html_escaped_attr(input: &str, out: &mut String) {
     }
 }
 
-/// Serializes the children of `node_id`; a `<template>` is written with the children of its
-/// content fragment (`template_contents`), as browsers do.
-fn serialize_inner_html(
+pub(crate) fn outer_html(
+    ctx: &ScriptContext,
+    doc: &Document,
+    node: NodeId,
+) -> Result<ScriptValue, LumenError> {
+    let html = serialize_html(
+        doc,
+        node,
+        true,
+        &ctx.template_contents,
+        ctx.limits().inner_html_limit(),
+    )?;
+    Ok(ScriptValue::String(html.into()))
+}
+
+/// Check the actual expanded length only when the worst case would not fit.
+fn check_escaped_length(
+    text: &str,
+    attribute: bool,
+    used: usize,
+    limit: usize,
+) -> Result<(), LumenError> {
+    if text.len() <= limit.saturating_sub(used) / 6 {
+        return Ok(());
+    }
+    let size = text.bytes().fold(used, |count, b| {
+        count.saturating_add(match b {
+            b'&' => 5,
+            b'<' | b'>' => 4,
+            b'"' if attribute => 6,
+            _ => 1,
+        })
+    });
+    check_string_bytes_limit(size, limit)
+}
+
+/// Serialize a subtree or just its children without invoking any script-visible
+/// DOM methods. A template's children come from its content fragment.
+fn serialize_html(
     doc: &Document,
     node_id: NodeId,
+    include_root: bool,
     template_contents: &std::collections::HashMap<NodeId, NodeId>,
     max_string_bytes: usize,
 ) -> Result<String, LumenError> {
     enum Frame {
         Node(NodeId),
-        CloseTag(String),
+        CloseTag(NodeId),
     }
 
     let mut out = String::new();
-    let mut stack: Vec<Frame> = direct_child_nodes(doc, node_id)
-        .into_iter()
-        .rev()
-        .map(Frame::Node)
-        .collect();
+    let mut stack = if include_root {
+        vec![Frame::Node(node_id)]
+    } else {
+        let source = template_contents.get(&node_id).copied().unwrap_or(node_id);
+        direct_child_nodes(doc, source)
+            .into_iter()
+            .rev()
+            .map(Frame::Node)
+            .collect()
+    };
+    // Template content links are separate from the DOM parent chain. Even a
+    // malformed cycle must not enqueue more nodes than the arena contains.
+    let mut remaining = doc.node_count();
 
     while let Some(frame) = stack.pop() {
         match frame {
-            Frame::CloseTag(tag) => {
+            Frame::CloseTag(id) => {
+                let tag = doc.tag_name(id).unwrap_or_default();
+                check_string_bytes_limit(
+                    out.len().saturating_add(tag.len()).saturating_add(3),
+                    max_string_bytes,
+                )?;
                 out.push_str("</");
-                out.push_str(&tag);
+                out.push_str(tag);
                 out.push('>');
             }
             Frame::Node(id) => {
+                let Some(rest) = remaining.checked_sub(1) else {
+                    return Err(record(
+                        ErrorTier::Medium,
+                        Subsystem::Script,
+                        "DOM_CYCLE",
+                        "cyclic template content during HTML serialization",
+                    ));
+                };
+                remaining = rest;
                 let Some(node) = doc.node(id) else {
                     continue;
                 };
@@ -5671,32 +5722,59 @@ fn serialize_inner_html(
                                     | "noscript"
                             )
                         ) {
+                            check_string_bytes_limit(
+                                out.len().saturating_add(text.len()),
+                                max_string_bytes,
+                            )?;
                             out.push_str(text);
                         } else {
+                            check_escaped_length(text, false, out.len(), max_string_bytes)?;
                             push_html_escaped_text(text, &mut out);
                         }
                     }
                     NodeKind::Comment(comment) => {
+                        check_string_bytes_limit(
+                            out.len().saturating_add(comment.len()).saturating_add(7),
+                            max_string_bytes,
+                        )?;
                         out.push_str("<!--");
                         out.push_str(comment);
                         out.push_str("-->");
                     }
                     NodeKind::Element(el) => {
                         let tag = doc.tag_name(id).unwrap_or("");
+                        check_string_bytes_limit(
+                            out.len().saturating_add(tag.len()).saturating_add(2),
+                            max_string_bytes,
+                        )?;
                         out.push('<');
                         out.push_str(tag);
                         for attr in &el.attributes {
+                            let name = doc.resolve_atom(attr.name);
+                            let used = out.len().saturating_add(name.len()).saturating_add(5);
+                            check_string_bytes_limit(used, max_string_bytes)?;
+                            check_escaped_length(&attr.value, true, used, max_string_bytes)?;
                             out.push(' ');
-                            out.push_str(doc.resolve_atom(attr.name));
+                            out.push_str(name);
                             out.push_str("=\"");
                             push_html_escaped_attr(&attr.value, &mut out);
                             out.push('"');
                         }
                         out.push('>');
                         if !is_void_html_tag(tag) {
-                            stack.push(Frame::CloseTag(tag.to_owned()));
+                            stack.push(Frame::CloseTag(id));
                             let source = template_contents.get(&id).copied().unwrap_or(id);
                             let children = direct_child_nodes(doc, source);
+                            if children.len() > remaining
+                                || stack.len().saturating_add(children.len()) > doc.node_count()
+                            {
+                                return Err(record(
+                                    ErrorTier::Medium,
+                                    Subsystem::Script,
+                                    "DOM_CYCLE",
+                                    "cyclic template content during HTML serialization",
+                                ));
+                            }
                             for child_id in children.into_iter().rev() {
                                 stack.push(Frame::Node(child_id));
                             }

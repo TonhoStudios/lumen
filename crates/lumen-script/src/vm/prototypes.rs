@@ -11,6 +11,21 @@ impl ScriptContext {
         self.instances.get(inst_id).map(|i| i.fields.as_slice())
     }
 
+    pub(crate) fn instance_member(
+        &self,
+        doc: &Document,
+        id: usize,
+        prop: &str,
+    ) -> Result<ScriptValue, LumenError> {
+        let value = self.instance_property(id, prop);
+        if matches!(value, ScriptValue::Undefined) {
+            if let Some(base) = self.instance_base(id) {
+                return self.get_member_value(doc, &base, prop);
+            }
+        }
+        Ok(value)
+    }
+
     pub(crate) fn instance_property(&self, inst_id: usize, prop: &str) -> ScriptValue {
         let Some(inst) = self.instances.get(inst_id) else {
             return ScriptValue::Undefined;
@@ -290,7 +305,7 @@ impl ScriptContext {
                 !self.fn_prototype_objects.values().any(|oid| oid == obj_id)
             }
             ScriptValue::Array(_) => true,
-            ScriptValue::Object(pairs) => host_object_tag(pairs).is_none(),
+            ScriptValue::Object(pairs) => matches!(host_object_tag(pairs), None | Some("proxy")),
             _ => false,
         }
     }
@@ -833,7 +848,9 @@ impl ScriptContext {
         }
         let made_instances = self.constructed.contains(&id);
         let link = match value {
-            ScriptValue::Object(pairs) => host_object_tag(pairs) == Some("instance"),
+            ScriptValue::Object(pairs) => {
+                matches!(host_object_tag(pairs), Some("instance" | "proxy"))
+            }
             ScriptValue::ObjectRef(object) => {
                 made_instances && self.fn_prototype_objects.get(&id) != Some(object)
             }
@@ -844,7 +861,7 @@ impl ScriptContext {
             self.alloc_heap(32)?;
             self.linked_prototypes.insert(id, value.clone());
         }
-        Ok(link && made_instances)
+        Ok(link && (made_instances || self.proxy_id(value).is_some()))
     }
 
     /// The object `new F` starts with when the prototype of `F` is linked as a value.

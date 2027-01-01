@@ -16,6 +16,17 @@ entrada comecem quando o conteúdo aparece. `--report-memory` mostra o pico de m
 como `Peak memory: N bytes` (o pico do working set no Windows, `VmHWM` no Linux), ou
 `Peak memory: unknown` onde o sistema não o informa.
 
+### Investigando travamentos e conteúdo ausente
+
+Consulte dois diagnósticos em `medium.jsonl` quando uma página para de atualizar ou posiciona elementos incorretamente.
+
+- `SCRIPT_SLOW_TIMER` registra o primeiro callback por contexto de script que leva pelo menos um segundo de tempo real, incluindo as microtarefas e os observadores seguintes. Quando disponível, o número do script corresponde ao prefixo numérico em `LUMEN_DUMP_SCRIPTS`. O deslocamento em bytes localiza o corpo da função. O tempo pode incluir a espera por recursos.
+- `SCRIPT_LAYOUT_BUDGET` registra o primeiro layout síncrono pulado por contexto de layout. Os scripts podem ler retângulos desatualizados temporariamente. O cálculo volta a ocorrer conforme o orçamento de tempo se recupera.
+
+Se a tela parecer vazia, procure `CLI_POSSIBLE_BLANK_FRAME` em `low.jsonl`. Uma contagem de zero itens de desenho indica que o quadro ficou sem comandos de desenho. Quando há comandos, as contagens de glifos e de grupos com opacidade zero ajudam a identificar conteúdo oculto. Essas contagens sozinhas não confirmam a causa.
+
+Use `LUMEN_TRACE` para comparar os quadros. Um PNG gerado com sucesso pode mostrar só a estrutura vazia da aplicação. Confira a imagem e verifique se houve falhas HTTP antes de atribuir a falta de conteúdo ao layout.
+
 ## Variáveis
 
 | Variável | Efeito |

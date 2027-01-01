@@ -44,6 +44,19 @@ impl ScriptContext {
         };
         let own_method = match &receiver {
             _ if from_getter.is_some() => from_getter,
+            ScriptValue::ObjectRef(_)
+                if !self.proxies.is_empty()
+                    && self.inherited_proxy(&receiver, method).is_some() =>
+            {
+                Some(self.read_script_property(
+                    doc,
+                    &receiver,
+                    &ReceiverKey::Named(method),
+                    fuel,
+                    call_depth,
+                    event_state.as_deref_mut(),
+                )?)
+            }
             // A method of a callable proxy comes from its `get` trap or its target. The
             // methods every function has act on the proxy itself, below.
             ScriptValue::Function(_) if self.proxy_id(&receiver).is_some() => {
@@ -95,7 +108,18 @@ impl ScriptContext {
                             .flatten()
                     })
             }
-            ScriptValue::Element(node_id) => self.node_script_property(doc, *node_id, method),
+            ScriptValue::Element(node_id) => match self.node_script_property(doc, *node_id, method)
+            {
+                Some(value) if self.accessors_defined => Some(self.resolve_accessor_read(
+                    doc,
+                    &receiver,
+                    value,
+                    fuel,
+                    call_depth,
+                    event_state.as_deref_mut(),
+                )?),
+                property => property,
+            },
             ScriptValue::String(_) | ScriptValue::Number(_) => {
                 self.primitive_prototype_method(&receiver, method)
             }

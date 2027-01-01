@@ -429,6 +429,74 @@ impl ScriptContext {
                     }
                     return Err(abort);
                 }
+                Op::Step {
+                    dst,
+                    value,
+                    decrement,
+                } => {
+                    if let ScriptValue::Number(n) = *self.reg_ref(frame, value) {
+                        let next = if decrement { n - 1.0 } else { n + 1.0 };
+                        self.set_reg(frame, dst, ScriptValue::Number(next));
+                    } else if let Err(abort) =
+                        self.run_op(doc, frame, op, fuel, depth, event_state.as_deref_mut())
+                    {
+                        if has_handlers {
+                            if frame.iterators.is_some() {
+                                self.unwind_bytecode_iterators(
+                                    doc,
+                                    frame,
+                                    Some(op_pc),
+                                    fuel,
+                                    depth,
+                                    event_state.as_deref_mut(),
+                                );
+                            }
+                            at = self.catch_bytecode_abort(code, frame, op_pc, abort)?;
+                            continue;
+                        }
+                        return Err(abort);
+                    }
+                }
+                Op::Unary {
+                    op: unary_op,
+                    dst,
+                    src,
+                } => {
+                    let fast = match (unary_op, self.reg_ref(frame, src)) {
+                        (UnaryOp::Not, v) => Some(ScriptValue::Bool(!v.is_truthy())),
+                        (UnaryOp::Void, _) => Some(ScriptValue::Undefined),
+                        (UnaryOp::Typeof, v) => {
+                            Some(ScriptValue::String(crate::JsStr::constant(v.type_of())))
+                        }
+                        (UnaryOp::Neg, ScriptValue::Number(n)) => Some(ScriptValue::Number(-*n)),
+                        (UnaryOp::Pos, ScriptValue::Number(n)) => Some(ScriptValue::Number(*n)),
+                        (UnaryOp::BitNot, ScriptValue::Number(n)) => {
+                            Some(ScriptValue::Number(f64::from(!operators::f64_to_i32(*n))))
+                        }
+                        _ => None,
+                    };
+                    if let Some(value) = fast {
+                        self.set_reg(frame, dst, value);
+                    } else if let Err(abort) =
+                        self.run_op(doc, frame, op, fuel, depth, event_state.as_deref_mut())
+                    {
+                        if has_handlers {
+                            if frame.iterators.is_some() {
+                                self.unwind_bytecode_iterators(
+                                    doc,
+                                    frame,
+                                    Some(op_pc),
+                                    fuel,
+                                    depth,
+                                    event_state.as_deref_mut(),
+                                );
+                            }
+                            at = self.catch_bytecode_abort(code, frame, op_pc, abort)?;
+                            continue;
+                        }
+                        return Err(abort);
+                    }
+                }
                 Op::Member { dst, object, site } => {
                     if let Some(value) = self.fast_member(frame, object, site) {
                         self.set_reg(frame, dst, value);
@@ -485,7 +553,10 @@ impl ScriptContext {
         let receiver = self.reg_ref(frame, object);
         if !matches!(
             receiver,
-            ScriptValue::ObjectRef(_) | ScriptValue::Array(_) | ScriptValue::Object(_)
+            ScriptValue::ObjectRef(_)
+                | ScriptValue::Array(_)
+                | ScriptValue::Object(_)
+                | ScriptValue::String(_)
         ) {
             return None;
         }
@@ -590,6 +661,9 @@ impl ScriptContext {
                     return None;
                 }
                 Some(value.clone())
+            }
+            (ScriptValue::String(s), Key::Named(name)) if name.as_ref() == "length" => {
+                Some(ScriptValue::Number(self.str_char_len_cached(s) as f64))
             }
             (ScriptValue::Array(items), Key::Named(name)) if name.as_ref() == "length" => {
                 Some(ScriptValue::Number(items.len() as f64))

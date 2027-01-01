@@ -641,7 +641,7 @@
     holder.content.appendChild(node.cloneNode(true));
     return holder.innerHTML;
   };
-  accessor(Element, "outerHTML", function () { return markup(this); }, function (value) {
+  accessor(Element, "outerHTML", Object.getOwnPropertyDescriptor(Element.prototype, "outerHTML").get, function (value) {
     var parent = this.parentNode;
     if (!parent) return;
     var holder = document.createElement("template");

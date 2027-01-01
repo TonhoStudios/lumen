@@ -88,6 +88,7 @@ impl ScriptContext {
             };
             let previous = std::mem::replace(&mut self.timer_nesting, timer.nesting);
             let script = self.function_script(timer.fn_id);
+            let started = (!self.reported_slow_timer).then(std::time::Instant::now);
             let outcome =
                 match self.call_user_fn(doc, timer.fn_id, call_args, &mut fuel, 0, None) {
                     Ok(_) => Ok(()),
@@ -98,12 +99,39 @@ impl ScriptContext {
                     self.drain_microtasks_and_observers(doc, &mut fuel, &mut micro_budget, None)
                 });
             self.timer_nesting = previous;
+            if let Some(started) = started {
+                self.report_slow_timer(timer.fn_id, started.elapsed());
+            }
             outcome?;
             fired += 1;
         }
 
         let _ = self.drain_microtasks_and_observers(doc, &mut fuel, &mut micro_budget, None)?;
         Ok(fired)
+    }
+
+    /// Report the first stall per context. Only numeric locations from the script
+    /// dump are recorded, never source text, URLs or callback arguments.
+    fn report_slow_timer(&mut self, id: usize, elapsed: std::time::Duration) {
+        if elapsed.as_millis() < 1000 || self.reported_slow_timer {
+            return;
+        }
+        self.reported_slow_timer = true;
+        let location = match self.function_origin(id) {
+            Some(origin) => {
+                format!(" in script #{:04} at byte {}", origin.script, origin.offset)
+            }
+            _ => String::new(),
+        };
+        let _ = record(
+            ErrorTier::Medium,
+            Subsystem::Script,
+            "SCRIPT_SLOW_TIMER",
+            format!(
+                "timer callback{location} and its microtasks took {} ms",
+                elapsed.as_millis()
+            ),
+        );
     }
 
     /// The `timeRemaining` function of `requestIdleCallback` deadlines.
@@ -221,5 +249,33 @@ impl ScriptContext {
             self.timers.retain(|t| t.id != target_id);
         }
         ScriptValue::Undefined
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn slow_timer_is_logged_once_without_source_or_arguments() {
+        let logs = lumen_error::ScopedThreadLogDir::new_temp("slow_timer");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut ctx = ScriptContext::new(limits);
+        let mut doc = Document::new(limits);
+        ctx.eval_script(
+            &mut doc,
+            "setTimeout(function privateName(){}.bind(null), 5, 'privateArg')",
+        )
+        .unwrap();
+        let id = ctx.timers[0].fn_id;
+        ctx.report_slow_timer(id, Duration::from_millis(999));
+        assert!(!ctx.reported_slow_timer);
+        ctx.report_slow_timer(id, Duration::from_secs(1));
+        ctx.report_slow_timer(id, Duration::from_secs(2));
+        let log = std::fs::read_to_string(logs.path().join("medium.jsonl")).unwrap();
+        assert_eq!(log.matches("SCRIPT_SLOW_TIMER").count(), 1);
+        assert!(log.contains("at byte") && log.contains("1000 ms"));
+        assert!(!log.contains("private"));
     }
 }

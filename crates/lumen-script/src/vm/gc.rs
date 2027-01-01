@@ -557,6 +557,7 @@ impl ScriptContext {
             next_event_id: _,
             next_timer_id: _,
             timer_nesting: _,
+            reported_slow_timer: _,
             next_symbol_id: _,
             plain_objects: _,
             // Expandos and prototypes of nodes are traced with their nodes.

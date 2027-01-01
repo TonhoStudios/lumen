@@ -96,6 +96,18 @@ impl ScriptContext {
                         ),
                     ));
                 };
+                if args
+                    .get(2)
+                    .is_some_and(|v| !matches!(v, ScriptValue::Function(_)))
+                {
+                    return Err(type_error(
+                        self,
+                        format!(
+                            "Reflect.construct: newTarget is not a constructor {}",
+                            self.describe_origin()
+                        ),
+                    ));
+                }
                 if let Some(ScriptValue::Function(new_target)) = args.get(2) {
                     if let Some(element) = self.element_for_new_target(doc, fn_id, *new_target)? {
                         return Ok(element);
@@ -137,6 +149,43 @@ impl ScriptContext {
                                 element
                             });
                         }
+                    }
+                }
+                // OrdinaryCreateFromConstructor uses newTarget before any initializer
+                // executes. A replacement returned by the constructor keeps its own prototype.
+                if let Some(ScriptValue::Function(new_target)) = args.get(2) {
+                    if *new_target != fn_id
+                        && matches!(
+                            self.functions.get(fn_id),
+                            Some(CallableFn::Class(_) | CallableFn::User { .. })
+                        )
+                    {
+                        let prototype = self.read_script_property(
+                            doc,
+                            &ScriptValue::Function(*new_target),
+                            &ReceiverKey::Named("prototype"),
+                            fuel,
+                            depth,
+                            event_state.as_deref_mut(),
+                        )?;
+                        let receiver = if prototype.is_object() {
+                            self.create_with_prototype(&prototype)?
+                        } else {
+                            self.alloc_plain_object(Vec::new())?
+                        };
+                        let previous = self.pending_new_target.replace(*new_target);
+                        let result = self.call_class_constructor(
+                            doc,
+                            fn_id,
+                            receiver.clone(),
+                            values,
+                            fuel,
+                            depth,
+                            event_state,
+                        );
+                        self.pending_new_target = previous;
+                        let result = result?;
+                        return Ok(if result.is_object() { result } else { receiver });
                     }
                 }
                 let prev_target = match args.get(2) {
@@ -236,6 +285,44 @@ impl ScriptContext {
                 .map(ScriptValue::Bool),
             "set" => {
                 let value = args.get(2).cloned().unwrap_or(ScriptValue::Undefined);
+                // A proxy's set trap may forward the original receiver to Reflect.set.
+                // Defining a data property on that receiver must not enter the trap again.
+                if let (
+                    ScriptValue::ObjectRef(target_id),
+                    Some(receiver @ ScriptValue::ObjectRef(id)),
+                ) = (&target, args.get(3))
+                {
+                    let key = key();
+                    if id != target_id && self.inherited_proxy(receiver, &key).is_some() {
+                        if let Some((_, setter)) = self
+                            .own_value(&target, &key)
+                            .as_ref()
+                            .and_then(super::accessors::accessor_parts)
+                        {
+                            let Some(setter) = setter else {
+                                return Ok(ScriptValue::Bool(false));
+                            };
+                            self.call_user_fn_with_this(
+                                doc,
+                                setter,
+                                vec![value],
+                                Some(receiver.clone()),
+                                fuel,
+                                depth,
+                                event_state,
+                            )?;
+                        } else {
+                            if !self.accepts_write(*id, &key)
+                                || (self.own_value(&target, &key).is_some()
+                                    && !self.accepts_write(*target_id, &key))
+                            {
+                                return Ok(ScriptValue::Bool(false));
+                            }
+                            self.set_plain_property(*id, &key, value)?;
+                        }
+                        return Ok(ScriptValue::Bool(true));
+                    }
+                }
                 // Another receiver gets the property. A proxy stands for its target, which is
                 // what a `set` trap that passes its receiver on means.
                 let holder = match args.get(3) {

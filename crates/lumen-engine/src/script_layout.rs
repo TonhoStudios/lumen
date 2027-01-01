@@ -19,7 +19,7 @@ use lumen_css::{
     PreparedSheets, PseudoElement, RestyleScope, Stylesheet,
 };
 use lumen_dom::{Document, NodeId};
-use lumen_error::LumenError;
+use lumen_error::{record, ErrorTier, LumenError, Subsystem};
 use lumen_font::{FontDecodeCache, FontRegistry};
 use lumen_layout::{LayoutImage, LayoutInteractionState, PageInputs, ViewportScroll};
 use lumen_limits::ResourceLimits;
@@ -113,6 +113,7 @@ pub(crate) struct ScriptLayout {
     /// Document revision of the last completed script layout.
     last_revision: Option<u64>,
     allowance: Allowance,
+    reported_stale_geometry: bool,
     font_cache: FontDecodeCache,
 }
 
@@ -129,6 +130,7 @@ impl ScriptLayout {
             pseudo_styles: None,
             last_revision: None,
             allowance: Allowance::new(Instant::now()),
+            reported_stale_geometry: false,
         }
     }
 
@@ -363,6 +365,15 @@ impl lumen_script::PageLayout for ScriptLayout {
     ) -> Option<ContainerSizes> {
         let started = Instant::now();
         if !self.allowance.has_credit(started) {
+            if !self.reported_stale_geometry {
+                self.reported_stale_geometry = true;
+                let _ = record(
+                    ErrorTier::Medium,
+                    Subsystem::Layout,
+                    "SCRIPT_LAYOUT_BUDGET",
+                    "synchronous layout budget exhausted; script geometry queries may use stale rectangles",
+                );
+            }
             return None;
         }
         let result = Self::lay_out(self, doc, external_stylesheets);
@@ -379,6 +390,31 @@ impl lumen_script::PageLayout for ScriptLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_geometry_is_reported_once_and_layout_can_resume() {
+        let logs = lumen_error::ScopedThreadLogDir::new_temp("stale_geometry");
+        let limits = ResourceLimits::strict_for_tests();
+        let mut doc = Document::new(limits);
+        let mut layout = ScriptLayout::new(ScriptLayoutInputs {
+            fonts: PageFonts::Files(HashMap::new()),
+            images: HashMap::new(),
+            css_state: CssInteractionState::default(),
+            layout_state: LayoutInteractionState::default(),
+            viewport: (800, 600),
+            scroll: ViewportScroll::default(),
+            limits,
+        });
+        let sheets = HashMap::new();
+        layout.allowance.spend(Duration::from_secs(60));
+        for _ in 0..3 {
+            assert!(lumen_script::PageLayout::lay_out(&mut layout, &mut doc, &sheets).is_none());
+        }
+        let log = std::fs::read_to_string(logs.path().join("medium.jsonl")).unwrap();
+        assert_eq!(log.matches("SCRIPT_LAYOUT_BUDGET").count(), 1);
+        layout.allowance = Allowance::new(Instant::now());
+        assert!(lumen_script::PageLayout::lay_out(&mut layout, &mut doc, &sheets).is_some());
+    }
 
     #[test]
     fn layouts_use_up_a_credit_that_comes_back_with_time() {

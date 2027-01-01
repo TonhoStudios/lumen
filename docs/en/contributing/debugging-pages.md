@@ -16,6 +16,17 @@ start when their content appears. `--report-memory` prints the peak memory of th
 `Peak memory: N bytes` (the peak working set on Windows, `VmHWM` on Linux), or
 `Peak memory: unknown` where the system does not report it.
 
+### Interpreting stalls and missing content
+
+Check `medium.jsonl` for two diagnostics when a page stops updating or positions elements incorrectly.
+
+- `SCRIPT_SLOW_TIMER` records the first callback per script context that takes at least one second of wall time, including the following microtasks and observers. When available, the script number matches the numeric prefix in `LUMEN_DUMP_SCRIPTS`. The byte offset locates the function body. The elapsed time can include waiting for resources.
+- `SCRIPT_LAYOUT_BUDGET` records the first skipped synchronous layout per layout context. Scripts may temporarily read old rectangles. Layout resumes as the time allowance recovers.
+
+For a possibly blank frame, check `CLI_POSSIBLE_BLANK_FRAME` in `low.jsonl`. A count of zero display items means the frame had no drawing commands. When there are commands, the glyph and zero-opacity group counts can help identify hidden content. These counts alone cannot confirm the cause.
+
+Use `LUMEN_TRACE` to compare individual frames. A completed PNG can still contain an empty app shell. Inspect the image and check for HTTP failures before attributing missing content to layout.
+
 ## Variables
 
 | Variable | Effect |

@@ -447,8 +447,7 @@ fn render_settled(
         }
     }
     let mut rendered = session
-        .last_output()
-        .cloned()
+        .into_last_output()
         .ok_or_else(|| format!("failed to render '{input}': no output after settling"))?;
     rendered.warnings = warnings;
     // The last frame's own time leaves out loading and every frame before it.
@@ -478,6 +477,24 @@ fn blank_page_note(nodes: usize, boxes: usize, pixels: &[u8]) -> Option<String> 
     } else {
         None
     }
+}
+
+/// Distinguish a page without any drawing commands from one that painted a
+/// uniform surface. Never persist DOM text, URLs or the contents of the pixels.
+fn report_blank_frame(note: &str, display: &lumen_display::DisplayList) -> LumenError {
+    let transparent = display.items.iter().filter(|item| {
+        matches!(item, lumen_display::DisplayItem::PushOpacity { opacity } if *opacity == 0.0)
+    }).count();
+    record(
+        ErrorTier::Low,
+        Subsystem::Cli,
+        "CLI_POSSIBLE_BLANK_FRAME",
+        format!(
+            "{note} ({} display items, {} glyphs, {transparent} zero-opacity groups)",
+            display.items.len(),
+            display.glyphs.len()
+        ),
+    )
 }
 
 /// Makes the metrics of a settled render hold the time of loading and of every frame.
@@ -541,7 +558,8 @@ fn run_render(
          ({width}x{height}, {ms:.3} ms, {nodes} nodes, {boxes} boxes, {png_bytes} bytes)"
     );
     if let Some(note) = blank_page_note(nodes, boxes, &rendered.framebuffer.pixels) {
-        println!("{note}");
+        let diagnostic = report_blank_frame(&note, &rendered.display_list);
+        println!("{}", diagnostic.message);
     }
     if !rendered.warnings.is_empty() {
         let mut grouped: Vec<(String, usize)> = Vec::new();
@@ -595,6 +613,21 @@ fn device_browsing_limits() -> ResourceLimits {
     ResourceLimits::browsing_for_device(lumen_window::physical_memory_bytes())
 }
 
+/// The window borrows the session's initial frame only for presentation.
+fn initial_window_output(
+    session: &NavigatorSession,
+) -> Result<&lumen_engine::RenderOutput, String> {
+    session.last_output().ok_or_else(|| {
+        record(
+            ErrorTier::High,
+            Subsystem::Cli,
+            "CLI_MISSING_INITIAL_FRAME",
+            "no frame available after loading the page",
+        )
+        .message
+    })
+}
+
 fn run_open(input: &str, width: u32, height: u32) -> Result<(), String> {
     let limits = device_browsing_limits();
     let options = RenderOptions {
@@ -603,17 +636,13 @@ fn run_open(input: &str, width: u32, height: u32) -> Result<(), String> {
         limits,
     };
     let mut session = NavigatorSession::new(options);
-    let initial = if looks_like_url(input) {
-        session
-            .load_url(input)
-            .map_err(|err| format!("failed to open '{input}': {err}"))?
-            .clone()
+    if looks_like_url(input) {
+        session.load_url(input)
     } else {
-        session
-            .load_file(input)
-            .map_err(|err| format!("failed to open '{input}': {err}"))?
-            .clone()
-    };
+        session.load_file(input)
+    }
+    .map_err(|err| format!("failed to open '{input}': {err}"))?;
+    let initial = initial_window_output(&session)?;
 
     let mut window = NativeWindow::open(WindowConfig {
         title: format!("Lumen — {}", session.current_label()),
@@ -1221,6 +1250,25 @@ mod tests {
     }
 
     #[test]
+    fn blank_frame_log_distinguishes_empty_and_transparent_display_lists() {
+        let logs = ScopedThreadLogDir::new_temp("blank_frame");
+        let mut display = render_html_to_png("<body></body>", &RenderOptions::default())
+            .unwrap()
+            .display_list;
+        display.items.clear();
+        let empty = report_blank_frame("possible blank page", &display);
+        assert!(empty.message.contains("0 display items"));
+        display
+            .items
+            .push(lumen_display::DisplayItem::PushOpacity { opacity: 0.0 });
+        display.items.push(lumen_display::DisplayItem::PopOpacity);
+        let transparent = report_blank_frame("possible blank page", &display);
+        assert!(transparent.message.contains("1 zero-opacity"));
+        let log = fs::read_to_string(logs.path().join("low.jsonl")).unwrap();
+        assert_eq!(log.matches("CLI_POSSIBLE_BLANK_FRAME").count(), 2);
+    }
+
+    #[test]
     fn settled_renders_report_the_whole_elapsed_time() {
         let mut metrics = lumen_engine::RenderMetrics {
             elapsed_micros: 1_800,
@@ -1228,6 +1276,23 @@ mod tests {
         };
         report_settled_time(&mut metrics, Duration::from_millis(2_500));
         assert_eq!(metrics.elapsed_micros, 2_500_000);
+    }
+
+    #[test]
+    fn window_borrows_the_loaded_frame_and_reports_missing_output() {
+        let logs = ScopedThreadLogDir::new_temp("cli_window_frame");
+        let mut session = NavigatorSession::new(RenderOptions::default());
+        assert!(initial_window_output(&session).is_err());
+        let log = fs::read_to_string(logs.path().join("high.jsonl")).unwrap();
+        assert!(log.contains("CLI_MISSING_INITIAL_FRAME"));
+        let pixels = session
+            .load_html_with_images("<p>page</p>", std::collections::HashMap::new())
+            .unwrap()
+            .framebuffer
+            .pixels
+            .as_ptr();
+        let initial = initial_window_output(&session).unwrap();
+        assert_eq!(initial.framebuffer.pixels.as_ptr(), pixels);
     }
 
     #[test]

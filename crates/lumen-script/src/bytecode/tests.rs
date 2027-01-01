@@ -38,6 +38,23 @@ fn compiled(source: &str) -> String {
     result
 }
 
+#[test]
+fn literal_string_substitutions_match_the_tree_walker() {
+    assert_eq!(
+        compiled(
+            r#"
+            function f(s) {
+                return [s.replace('aa','b'), s.replaceAll('aa','b'), s.replace('z',''),
+                    'é'.replaceAll('', '-'), 'éé'.replaceAll('é', ''),
+                    s.replace('a','[$&]'), s.indexOf('a', 1)].join('|');
+            }
+            f('aaaa'); f('aaaa');
+        "#
+        ),
+        "baa|bb|aaaa|-é-||[a]aaa|1"
+    );
+}
+
 /// Runs `source` both ways and checks that the functions in it were left to the tree walker.
 #[track_caller]
 fn walked(source: &str) -> String {
@@ -1134,4 +1151,19 @@ fn tailwind_merge_configs_keep_the_extend_parameter() {
         agreed(source),
         r#"{"classGroups":{"x":["a","b"],"y":["c"]},"theme":{"c":["z"]}}"#
     );
+}
+
+#[test]
+fn inline_step_unary_and_string_length_agree() {
+    let source = r#"
+        function run() {
+            var n = 10, a = ++n, b = n--, c = --n;
+            var s = "a".repeat(200) + "bc";
+            var u = "é".repeat(150);
+            var bits = (~5) + (-3) + (+7) + (typeof s === "string" ? 1 : 0) + (!0 ? 2 : 0) + (void 0 === undefined ? 4 : 0);
+            return [a, b, c, n, s.length, u.length, bits].join(",");
+        }
+        run();
+    "#;
+    assert_eq!(agreed(source), "11,11,9,9,202,150,5");
 }

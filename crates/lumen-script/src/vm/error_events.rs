@@ -134,10 +134,14 @@ impl ScriptContext {
 
     /// The script a function was written in.
     pub(super) fn function_script(&self, function: usize) -> Option<u32> {
+        self.function_origin(function).map(|origin| origin.script)
+    }
+
+    pub(super) fn function_origin(&self, function: usize) -> Option<CodeOrigin> {
         let mut id = function;
         for _ in 0..16 {
             match self.functions.get(id)? {
-                CallableFn::User { origin, .. } => return Some(origin.script),
+                CallableFn::User { origin, .. } => return Some(*origin),
                 CallableFn::Bound { target, .. } => id = *target,
                 CallableFn::Class(def) => id = def.constructor?,
                 CallableFn::Host(_) => return None,
