@@ -6,6 +6,7 @@
 //! clipping & scrolling, form controls, and focus outlines.
 
 mod bands;
+mod blur;
 mod box_shadow;
 mod cache;
 use box_shadow::emit_box_shadow;
@@ -223,6 +224,7 @@ pub(crate) fn creates_stacking_context(paint: &PaintStyle) -> bool {
         || paint.inset.is_some()
         || paint.overflow_clips
         || paint.opacity < 1.0 - 1e-6
+        || paint.filter_blur > 0.0
         || !paint.transform.is_none()
 }
 
@@ -578,6 +580,7 @@ fn paint_box_chrome_and_clip(
     let border_rect = translate_rect(geom.border_rect, eff_scroll_x, eff_scroll_y);
 
     if paint.overflow_clips
+        && paint.filter_blur == 0.0
         && !ctx.shows(border_rect)
         && !outline_stroke(paint, border_rect).is_some_and(|(rect, _, _)| ctx.shows(rect))
     {
@@ -638,13 +641,17 @@ fn paint_box_chrome_and_clip(
             )?;
         }
 
-        if box_in_viewport
-            && paint.background_color.a > 0
+        if paint.background_color.a > 0
+            && (box_in_viewport || paint.filter_blur > 0.0)
             && (paint.mask_image.is_some() || !is_redundant_canvas_fill(paint, ctx.canvas_bg))
         {
-            if let Some(src) = &paint.mask_image {
-                tiles::emit(ctx, src, paint, fragment, eff_scroll, true, list)?;
-            } else {
+            if paint.filter_blur >= 0.25 && paint.mask_image.is_none() {
+                blur::emit(ctx, paint, border_rect, list)?;
+            } else if let Some(src) = &paint.mask_image {
+                if box_in_viewport {
+                    tiles::emit(ctx, src, paint, fragment, eff_scroll, true, list)?;
+                }
+            } else if box_in_viewport {
                 list.push_item(
                     DisplayItem::FillRect {
                         rect: border_rect,

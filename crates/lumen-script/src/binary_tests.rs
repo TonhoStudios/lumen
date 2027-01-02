@@ -27,6 +27,111 @@ fn run(source: &str) -> String {
 }
 
 #[test]
+fn typed_searches_use_only_the_view_and_resolve_offsets_before_reading() {
+    let value = run(r#"
+        let data = new Uint8Array([9,3,1,3,7,9]);
+        let v = data.subarray(1,5);
+        let from = {valueOf() { data[2] = 8; return 1 }};
+        [v.indexOf(9), v.lastIndexOf(9), v.includes(9), v.indexOf(3,1),
+         v.indexOf(3,-0.5), v.indexOf(3,-2), v.lastIndexOf(3,-2),
+         v.lastIndexOf(3,-5), v.lastIndexOf(3,undefined), v.indexOf(3,Infinity),
+         v.lastIndexOf(3,Infinity), v.lastIndexOf(3,-Infinity), v.includes(3,-Infinity),
+         v.includes('3'), v.indexOf(259), v.indexOf(3.2), v.indexOf(8,from),
+         v.subarray(1,1).includes(8), v.lastIndexOf(3,NaN)].join()
+    "#);
+    assert_eq!(
+        value,
+        "-1,-1,false,2,0,2,2,-1,0,-1,2,-1,true,false,-1,-1,1,false,0"
+    );
+}
+
+#[test]
+fn typed_searches_preserve_numeric_equality_across_blocks() {
+    let value = run(r#"
+        let floats = new Float32Array(200);
+        floats[64] = -0; floats[65] = NaN; floats[134] = 0.1;
+        let wide = new Float64Array([1, NaN, -0, Infinity]);
+        let ints = new BigInt64Array([-1n, 1n]);
+        let unsigned = new BigUint64Array(ints.buffer);
+        [floats.includes(NaN), floats.indexOf(NaN), floats.lastIndexOf(NaN),
+         floats.indexOf(0,64), floats.indexOf(0.1), floats.indexOf(floats[134]),
+         floats.lastIndexOf(floats[134]), wide.includes(NaN), wide.lastIndexOf(0),
+         wide.indexOf(Infinity), ints.indexOf(-1n), ints.indexOf(1),
+         unsigned.includes(-1n), unsigned.indexOf(2n**64n-1n), ints.indexOf(2n**64n+1n),
+         new Int8Array([-1]).indexOf(-1), new Uint8ClampedArray([256]).includes(256)].join()
+    "#);
+    assert_eq!(
+        value,
+        "true,-1,-1,64,-1,134,134,true,2,3,0,-1,false,0,-1,0,false"
+    );
+}
+
+#[test]
+fn typed_slices_are_independent_and_invalid_views_fail_cleanly() {
+    let value = run(r#"
+        let data = new Uint16Array([9,10,11,12,13]);
+        let v = data.subarray(1,4), a = v.slice(1,-1);
+        let b = new Uint16Array(data.buffer.slice(4,6));
+        data[2] = 0;
+        function error(f) { try { f(); return 'none' } catch(e) { return e.name; } }
+        let out = [a.length, a[0], b[0], v.slice(2,0).length,
+                   error(()=>v.indexOf(10,1n)), error(()=>v.includes(11,Symbol()))];
+        data.buffer.resize(2);
+        out.push(error(()=>v.slice()),error(()=>v.lastIndexOf(0)));
+        out.join()
+    "#);
+    assert_eq!(value, "1,11,11,0,TypeError,TypeError,TypeError,TypeError");
+}
+
+#[test]
+fn searching_many_records_in_one_chunk_keeps_a_bounded_heap() {
+    let limits = ResourceLimits {
+        max_script_heap_bytes: 128 * 1024,
+        max_script_steps: 100_000,
+        ..ResourceLimits::strict_for_tests()
+    };
+    let mut ctx = ScriptContext::new(limits);
+    let mut doc = Document::new(limits);
+    let value = ctx
+        .eval_script(
+            &mut doc,
+            r#"
+        let bytes = new Uint8Array(65536);
+        for (let i=255; i<bytes.length; i+=256) bytes[i]=10;
+        let n=0;
+        for (let i=0; i<bytes.length;) {
+            let next=bytes.indexOf(10,i);
+            if (next<0) break;
+            n++; i=next+1;
+        }
+        n
+    "#,
+        )
+        .unwrap();
+    assert_eq!(value, ScriptValue::Number(256.0));
+    assert!(ctx.heap_bytes_used() < 96 * 1024);
+}
+
+#[test]
+fn typed_array_scans_charge_only_blocks_actually_examined() {
+    let _logs = lumen_error::ScopedThreadLogDir::new_temp("typed_search_limit");
+    let limits = ResourceLimits {
+        max_script_heap_bytes: 512 * 1024,
+        max_script_steps: 128,
+        ..ResourceLimits::strict_for_tests()
+    };
+    let mut ctx = ScriptContext::new(limits);
+    let mut doc = Document::new(limits);
+    assert_eq!(
+        ctx.eval_script(&mut doc, "var a = new Uint8Array(131072); a.indexOf(0)")
+            .unwrap(),
+        ScriptValue::Number(0.0)
+    );
+    let err = ctx.eval_script(&mut doc, "a.includes(1)").unwrap_err();
+    assert_eq!(err.code, "SCRIPT_STEPS");
+}
+
+#[test]
 fn views_share_the_bytes_of_their_buffer() {
     let value = run(
         "var b = new ArrayBuffer(8), bytes = new Uint8Array(b), words = new Uint16Array(b, 2, 2); \

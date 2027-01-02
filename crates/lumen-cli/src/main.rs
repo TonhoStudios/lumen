@@ -480,19 +480,31 @@ fn blank_page_note(nodes: usize, boxes: usize, pixels: &[u8]) -> Option<String> 
 
 /// Distinguish a page without any drawing commands from one that painted a
 /// uniform surface. Never persist DOM text, URLs or the contents of the pixels.
-fn report_blank_frame(note: &str, display: &lumen_display::DisplayList) -> LumenError {
+fn report_blank_frame(
+    note: &str,
+    display: &lumen_display::DisplayList,
+    guarded: &std::collections::BTreeMap<&'static str, u32>,
+) -> LumenError {
     let transparent = display.items.iter().filter(|item| {
         matches!(item, lumen_display::DisplayItem::PushOpacity { opacity } if *opacity == 0.0)
     }).count();
+    let mut detail = format!(
+        "{note} ({} display items, {} glyphs, {transparent} zero-opacity groups)",
+        display.items.len(),
+        display.glyphs.len()
+    );
+    if !guarded.is_empty() {
+        use std::fmt::Write;
+        detail.push_str(" Diagnostics inside try blocks (may include feature probes):");
+        for (code, count) in guarded {
+            let _ = write!(detail, " {code}={count}");
+        }
+    }
     record(
         ErrorTier::Low,
         Subsystem::Cli,
         "CLI_POSSIBLE_BLANK_FRAME",
-        format!(
-            "{note} ({} display items, {} glyphs, {transparent} zero-opacity groups)",
-            display.items.len(),
-            display.glyphs.len()
-        ),
+        detail,
     )
 }
 
@@ -536,7 +548,8 @@ fn run_render(
         render_html_to_png(&html, &options)
             .map_err(|err| format!("failed to render '{input}': {err}"))?
     };
-    merge_captured_errors(&mut rendered.warnings, error_capture.finish());
+    let (captured, guarded) = error_capture.finish_with_guarded_counts();
+    merge_captured_errors(&mut rendered.warnings, captured);
 
     if let Err(err) = fs::write(output, &rendered.png_data) {
         let recorded = record(
@@ -557,7 +570,7 @@ fn run_render(
          ({width}x{height}, {ms:.3} ms, {nodes} nodes, {boxes} boxes, {png_bytes} bytes)"
     );
     if let Some(note) = blank_page_note(nodes, boxes, &rendered.framebuffer.pixels) {
-        let diagnostic = report_blank_frame(&note, &rendered.display_list);
+        let diagnostic = report_blank_frame(&note, &rendered.display_list, &guarded);
         println!("{}", diagnostic.message);
     }
     if !rendered.warnings.is_empty() {
@@ -1246,16 +1259,20 @@ mod tests {
             .unwrap()
             .display_list;
         display.items.clear();
-        let empty = report_blank_frame("possible blank page", &display);
+        let empty = report_blank_frame("possible blank page", &display, &Default::default());
         assert!(empty.message.contains("0 display items"));
+        assert!(!empty.message.contains("try blocks"));
         display
             .items
             .push(lumen_display::DisplayItem::PushOpacity { opacity: 0.0 });
         display.items.push(lumen_display::DisplayItem::PopOpacity);
-        let transparent = report_blank_frame("possible blank page", &display);
+        let guarded = std::collections::BTreeMap::from([("SCRIPT_TYPE_IN_TRY", 27)]);
+        let transparent = report_blank_frame("possible blank page", &display, &guarded);
         assert!(transparent.message.contains("1 zero-opacity"));
+        assert!(transparent.message.contains("SCRIPT_TYPE_IN_TRY=27"));
         let log = fs::read_to_string(logs.path().join("low.jsonl")).unwrap();
         assert_eq!(log.matches("CLI_POSSIBLE_BLANK_FRAME").count(), 2);
+        assert_eq!(log.matches("SCRIPT_TYPE_IN_TRY=27").count(), 1);
     }
 
     #[test]

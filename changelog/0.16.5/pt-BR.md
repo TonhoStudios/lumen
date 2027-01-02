@@ -2,6 +2,7 @@
 
 ## Novas funcionalidades
 
+- O filtro CSS `blur()` usado sozinho agora desfoca fundos de cor sólida, inclusive com cantos arredondados e nos pseudo-elementos `::before` e `::after`.
 - `IntersectionObserver` agora entrega registros assíncronos dos elementos observados no layout inicial e ao cruzar os limites configurados. Acompanha alterações na página, redimensionamento e rolagem da janela, com margens da raiz em pixels ou porcentagens.
 - Objetos `DataTransfer` criados por scripts agora expõem coleções `DataTransferItemList` e `FileList` que acompanham as mudanças dos itens. Os scripts podem adicionar, ler e remover textos ou arquivos e usar `DataTransferItem.getAsString()` de forma assíncrona.
 - Suporta `-webkit-line-clamp`, `-webkit-box-orient` e `display: -webkit-inline-box`, limitando o texto de um `-webkit-box` vertical com recorte ao número de linhas informado e terminando a última com reticências.
@@ -9,6 +10,8 @@
 
 ## Melhorias
 
+- O aviso de possível tela vazia no `lumen-cli render` agora mostra contagens de diagnósticos de script dentro de blocos `try`. O resumo inclui apenas códigos e contagens e mantém verificações de recursos separadas de erros não tratados.
+- Buscas em arrays tipados leem diretamente o intervalo solicitado. O método `slice` de `ArrayBuffer` e de arrays tipados agora copia apenas os bytes selecionados.
 - O JavaScript compilado inicializa campos de instâncias diretamente após verificar se há acessores herdados. Construtores comuns evitam uma busca repetida no protótipo.
 - Expressões regulares reaproveitam a varredura de uma linha em verificações antecipadas que independem de capturas, como `(?=.*palavra)`. Repetições gulosas de um caractere percorrem um intervalo de posições ao retroceder, sem alocar uma lista. Assim, buscas comuns cabem nos limites de execução existentes.
 - A janela nativa continua processando eventos enquanto uma única thread executa os scripts, a navegação e o layout da página. O primeiro quadro que continua pendente após um segundo gera o diagnóstico `WINDOW_SLOW_FRAME`.
@@ -56,6 +59,7 @@
 
 ## Correções
 
+- Chamadas repetidas de `indexOf`, `lastIndexOf` e `includes` em arrays tipados deixaram de esgotar a memória do JavaScript com a criação de um array completo a cada busca. Isso permite ler muitos registros de um mesmo bloco de resposta.
 - Reconhece escapes octais legados em expressões regulares JavaScript, inclusive em intervalos de caracteres. Referências válidas a capturas mantêm a prioridade, e o modo Unicode rejeita escapes legados.
 - Iframes vazios agora têm um `navigator` próprio com informações básicas do navegador e do idioma. Frames com restrição de origem continuam bloqueando esse acesso.
 - Protótipos de funções respeitam o atributo `enumerable` definido por `Object.defineProperty`. Os métodos antigos de acesso a getters e setters de `Object.prototype` deixam de aparecer em `Object.keys(Object.prototype)`.

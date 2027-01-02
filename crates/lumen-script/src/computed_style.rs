@@ -357,6 +357,14 @@ impl ComputedStyles {
             ("display", display.to_owned()),
             ("position", position.to_owned()),
             ("opacity", style.opacity.to_string()),
+            (
+                "filter",
+                if style.filter_blur() > 0.0 {
+                    format!("blur({}px)", style.filter_blur())
+                } else {
+                    "none".to_owned()
+                },
+            ),
             ("transform", transform(style, layout)),
             (
                 "translate",

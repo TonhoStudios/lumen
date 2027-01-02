@@ -2,6 +2,7 @@
 
 ## New features
 
+- A single CSS `blur()` filter now softens solid backgrounds, including rounded corners and backgrounds on `::before` and `::after`.
 - `IntersectionObserver` now delivers asynchronous entries for observed elements on initial layout and threshold changes. It tracks page mutations, viewport resizing and scrolling, with pixel and percentage root margins.
 - Script-created `DataTransfer` objects now expose live `DataTransferItemList` and `FileList` collections. Scripts can add, read and remove text or files and use `DataTransferItem.getAsString()` asynchronously.
 - Support `-webkit-line-clamp`, `-webkit-box-orient` and `display: -webkit-inline-box`, clamping the text of a clipped vertical `-webkit-box` to the given number of lines and ending the last one with an ellipsis.
@@ -9,6 +10,8 @@
 
 ## Improvements
 
+- Possible blank frames in `lumen-cli render` now show counts of script diagnostics inside `try` blocks. The summary contains only diagnostic codes and counts, so feature checks remain separate from unhandled errors.
+- Typed array searches read the requested range directly. Slicing an `ArrayBuffer` or typed array now copies only the selected bytes.
 - Compiled JavaScript initializes ordinary instance fields directly after checking for inherited accessors. Ordinary constructors skip a redundant prototype search.
 - Regular expressions reuse line scans for capture-independent lookaheads such as `(?=.*word)`. Greedy single-character repetitions backtrack over a range of offsets without allocating a list. This keeps ordinary searches within the existing execution limits.
 - The native viewer keeps polling window events while scripts, navigation and layout run on a single page worker. The first frame still pending after one second is logged as `WINDOW_SLOW_FRAME`.
@@ -56,6 +59,7 @@
 
 ## Fixes
 
+- Repeated `indexOf`, `lastIndexOf` and `includes` calls on typed arrays no longer exhaust the script heap by materializing an entire JavaScript array for each search. This lets scripts read many records from a single response chunk.
 - Recognize legacy octal escapes in JavaScript regular expressions, including character ranges. Valid capture references still take precedence, and Unicode mode rejects legacy escapes.
 - Blank iframes now have a separate `navigator` with basic browser and language information. Restricted frames still block access to it.
 - Function prototypes respect the `enumerable` flag set by `Object.defineProperty`. The legacy getter and setter helpers on `Object.prototype` no longer appear in `Object.keys(Object.prototype)`.

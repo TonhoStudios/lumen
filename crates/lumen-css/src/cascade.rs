@@ -182,6 +182,7 @@ enum PropertyId {
     LineClamp,
     BoxOrient,
     TextFillColor,
+    FilterBlur,
     BackgroundClip,
 }
 
@@ -3445,7 +3446,15 @@ fn resolve_element_style(
         Some((_, ContentValue::Text(txt))) => Some(txt.clone()),
     };
 
-    compat::resolve(&mut style, parent, cascade_winners, under_gradients);
+    let blur = match winners[PropertyId::FilterBlur as usize] {
+        Some((_, CascadedValue::Inherit)) => parent.filter_blur(),
+        Some((_, CascadedValue::Length(length))) => {
+            let px = length.resolve_px(self_fs, root_font_size).unwrap_or(0.0);
+            clamp_shadow_blur(px, limits, Some(shadow_blur_limit_logged))
+        }
+        _ => 0.0,
+    };
+    compat::resolve(&mut style, parent, cascade_winners, under_gradients, blur);
     decoration::resolve(&mut style, parent, cascade_winners, root_font_size);
     style.line_height_spec = lh_spec;
     (style, lh_spec)
@@ -4432,6 +4441,25 @@ fn apply_declaration(
                 CascadedValue::VerticalAlign(align),
             );
         }
+        "filter" => {
+            let value = if matches!(lower.as_str(), "none" | "blur()") {
+                Some(CascadedValue::Initial)
+            } else {
+                lower
+                    .strip_prefix("blur(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .and_then(|s| parse_non_negative_px_length(s.trim()))
+                    .map(CascadedValue::Length)
+            };
+            if let Some(value) = value {
+                set_winner(winners, PropertyId::FilterBlur, priority, value);
+            } else {
+                warnings::unsupported(
+                    "CSS_FILTER_UNSUPPORTED",
+                    "invalid or unsupported CSS filter",
+                );
+            }
+        }
         "-webkit-line-clamp"
         | "-webkit-box-orient"
         | "-webkit-text-fill-color"
@@ -5399,6 +5427,7 @@ fn apply_keyword_to_property(
         }
         "color" => set_winner(winners, PropertyId::Color, priority, kw),
         "opacity" => set_winner(winners, PropertyId::Opacity, priority, kw),
+        "filter" => set_winner(winners, PropertyId::FilterBlur, priority, kw),
         "vertical-align" => set_winner(winners, PropertyId::VerticalAlign, priority, kw),
         "text-overflow" => set_winner(winners, PropertyId::TextOverflow, priority, kw),
         "-webkit-line-clamp" => set_winner(winners, PropertyId::LineClamp, priority, kw),

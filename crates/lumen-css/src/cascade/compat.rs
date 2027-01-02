@@ -133,6 +133,7 @@ pub(super) fn resolve(
     parent: &ComputedStyle,
     cascade: &CascadeWinners,
     under_gradients: Layers,
+    filter_blur: f32,
 ) {
     let winners = &cascade.props;
     let none = CompatStyle::default();
@@ -180,6 +181,7 @@ pub(super) fn resolve(
     style.compat = share(
         CompatStyle {
             under_gradients,
+            filter_blur,
             background_clip_text,
             clip_text_color,
             text_fill_color,

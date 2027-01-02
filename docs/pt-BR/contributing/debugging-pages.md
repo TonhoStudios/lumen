@@ -27,9 +27,17 @@ Consulte dois diagnósticos em `medium.jsonl` quando uma página para de atualiz
 
 Se a tela parecer vazia, procure `CLI_POSSIBLE_BLANK_FRAME` em `low.jsonl`. Uma contagem de zero itens de desenho indica que o quadro ficou sem comandos de desenho. Quando há comandos, as contagens de glifos e de grupos com opacidade zero ajudam a identificar conteúdo oculto. Essas contagens sozinhas não confirmam a causa.
 
+O mesmo aviso lista contagens como `SCRIPT_TYPE_IN_TRY=12` quando um script gerou diagnósticos em um bloco `try`. Procure o código no registro de nível baixo da mesma renderização. A página pode provocar esses erros de propósito ao verificar recursos do navegador. As contagens abrangem as threads da renderização atual e não aumentam o total de avisos.
+
 Use `LUMEN_TRACE` para comparar os quadros. Um PNG gerado com sucesso pode mostrar só a estrutura vazia da aplicação. Confira a imagem e verifique se houve falhas HTTP antes de atribuir a falta de conteúdo ao layout.
 
+### Como verificar fundos desfocados
+
+Consulte `getComputedStyle(element, '::after').filter` quando uma forma decorativa cobrir o texto. Um único `blur()` afeta o fundo de cor sólida de uma caixa sem máscara, inclusive os cantos arredondados. A implementação ainda não abrange texto, imagens, descendentes ou sequências de filtros. O motor usa uma resolução menor para desfoques amplos e limita o buffer à área visível com a margem do filtro. Também aplica os limites de bytes de imagem e de quadro. Se o raio ultrapassar `max_shadow_blur_px`, o motor reduz o valor ao limite e registra `SHADOW_BLUR_PX`. Consulte `CSS_FILTER_UNSUPPORTED` para identificar filtros inválidos ou sem suporte.
+
 ### Como reproduzir falhas de script
+
+Para reproduzir `SCRIPT_HEAP_BYTES` durante a leitura de um fluxo, preserve o tamanho do bloco, o deslocamento da visão e a quantidade de registros no teste local. Um script que procura cada separador com `Uint8Array.indexOf` deve reutilizar o mesmo buffer. A busca consome um passo de script por bloco de até 256 bytes examinados. Uma busca longa pode atingir `SCRIPT_STEPS` mesmo com baixo uso de memória. O contador de memória do JavaScript e o pico do processo informado por `--report-memory` medem coisas diferentes.
 
 Se o conteúdo aparece por meio de `IntersectionObserver`, aguarde um avanço dos temporizadores para medir o layout e outro para executar o callback. Chamar `takeRecords()` antes disso esvazia a fila. O motor compara o retângulo do elemento com a área visível da janela ou com uma raiz explícita, incluindo `rootMargin`. Recortes de contêineres intermediários e oclusão ainda não são considerados. O limite de observadores de interseção ativos usa o valor de `max_mutation_observers`, com contagem independente. Exceder esse limite gera `SCRIPT_INTERSECTION_LIMIT`.
 

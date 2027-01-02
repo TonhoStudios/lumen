@@ -4,6 +4,8 @@
 use super::*;
 use crate::binary::{Binary, BinaryKind, ElementKind};
 
+mod search;
+
 /// Where a view keeps a prototype set with `Object.setPrototypeOf` (subclasses written as
 /// functions, such as the `Buffer` of bundled Node libraries).
 const PROTOTYPE_KEY: &str = "__lumen_prototype";
@@ -622,6 +624,27 @@ impl ScriptContext {
         }
     }
 
+    /// Copy just the selected range. Resolve arguments before locking the
+    /// backing store, and charge the result before allocating it.
+    fn binary_slice(
+        &mut self,
+        target: &Binary,
+        args: &[ScriptValue],
+        size: usize,
+    ) -> Result<Vec<u8>, EvalAbort> {
+        let len = target.byte_len();
+        let (start, end) = bounds(args, len / size);
+        let storage = target.storage();
+        let bytes = target
+            .offset()
+            .checked_add(len)
+            .and_then(|limit| storage.get(target.offset()..limit))
+            .and_then(|view| view.get(start * size..end * size))
+            .ok_or_else(|| type_error(self, "Slice is outside its buffer".into()))?;
+        self.alloc_heap(bytes.len().saturating_add(64))?;
+        Ok(bytes.to_vec())
+    }
+
     fn buffer_method(
         &mut self,
         target: &Binary,
@@ -629,10 +652,8 @@ impl ScriptContext {
         args: &[ScriptValue],
     ) -> Result<ScriptValue, EvalAbort> {
         let bytes = if name == "slice" {
-            let mut bytes = target.to_bytes();
-            let (start, end) = bounds(args, bytes.len());
-            bytes.truncate(end);
-            bytes.split_off(start)
+            let bytes = self.binary_slice(target, args, 1)?;
+            return Ok(self.charged(Binary::buffer(bytes)));
         } else {
             let length = match args.first() {
                 None | Some(ScriptValue::Undefined) => target.byte_len(),
@@ -704,6 +725,9 @@ impl ScriptContext {
         event: Option<&mut EventRuntimeState>,
     ) -> Result<ScriptValue, EvalAbort> {
         match name {
+            "includes" | "indexOf" | "lastIndexOf" => {
+                return self.search_view(doc, target, kind, name, &args, fuel, depth, event);
+            }
             "reduce" | "reduceRight" => {
                 return self.reduce_indexed(
                     doc,
@@ -730,11 +754,7 @@ impl ScriptContext {
                 )));
             }
             "slice" => {
-                let mut bytes = target.to_bytes();
-                let (start, end) = bounds(&args, bytes.len() / kind.size());
-                bytes.truncate(end * kind.size());
-                let bytes = bytes.split_off(start * kind.size());
-                self.alloc_heap(bytes.len().saturating_add(64))?;
+                let bytes = self.binary_slice(target, &args, kind.size())?;
                 return Ok(self.charged(Binary::typed(kind, bytes)));
             }
             "fill" => {

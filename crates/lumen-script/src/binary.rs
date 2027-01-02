@@ -116,7 +116,7 @@ impl ElementKind {
     }
 
     /// The value of the little-endian bytes of one element.
-    fn decode(self, bytes: &[u8]) -> ScriptValue {
+    pub(crate) fn decode(self, bytes: &[u8]) -> ScriptValue {
         let mut wide = [0u8; 8];
         let size = self.size().min(bytes.len());
         wide[..size].copy_from_slice(&bytes[..size]);

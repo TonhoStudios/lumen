@@ -33,56 +33,11 @@ pub fn is_sandbox_log_sink_enabled() -> bool {
     SANDBOX_LOG_SINK_ENABLED.load(Ordering::SeqCst)
 }
 
-const MAX_CAPTURED_ERRORS: usize = 2048;
-static GLOBAL_ERROR_CAPTURE: Mutex<Option<Vec<LumenError>>> = Mutex::new(None);
+mod capture;
+pub use capture::ScopedErrorCapture;
 
 thread_local! {
     static THREAD_LOG_DIR_OVERRIDE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-}
-
-/// Captures `medium` and higher [`LumenError`]s passed to [`report_error`] across all threads
-/// in the process (including render worker threads) until [`Self::finish`] (or drop).
-pub struct ScopedErrorCapture {
-    prev: Option<Vec<LumenError>>,
-    finished: bool,
-}
-
-impl ScopedErrorCapture {
-    /// Starts capturing `medium`+ errors across the process.
-    #[must_use]
-    pub fn start() -> Self {
-        let prev = GLOBAL_ERROR_CAPTURE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replace(Vec::new());
-        Self {
-            prev,
-            finished: false,
-        }
-    }
-
-    /// Stops capturing and returns the collected `medium`+ errors.
-    #[must_use]
-    pub fn finish(mut self) -> Vec<LumenError> {
-        self.finished = true;
-        let prev = self.prev.take();
-        let mut guard = GLOBAL_ERROR_CAPTURE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        std::mem::replace(&mut *guard, prev).unwrap_or_default()
-    }
-}
-
-impl Drop for ScopedErrorCapture {
-    fn drop(&mut self) {
-        if !self.finished {
-            let prev = self.prev.take();
-            let mut guard = GLOBAL_ERROR_CAPTURE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            *guard = prev;
-        }
-    }
 }
 
 /// A single structured log record written to `<tier>.jsonl`.
@@ -283,18 +238,7 @@ fn resolve_active_log_dir() -> PathBuf {
 
 /// Persists an existing [`LumenError`] through the active logger without panicking on I/O errors.
 pub fn report_error(err: &LumenError) {
-    if matches!(
-        err.tier,
-        ErrorTier::Critical | ErrorTier::High | ErrorTier::Medium
-    ) {
-        if let Ok(mut guard) = GLOBAL_ERROR_CAPTURE.lock() {
-            if let Some(buf) = guard.as_mut() {
-                if buf.len() < MAX_CAPTURED_ERRORS {
-                    buf.push(err.clone());
-                }
-            }
-        }
-    }
+    capture::observe(err);
     if !is_sandbox_log_sink_enabled() {
         return;
     }
@@ -491,6 +435,49 @@ mod tests {
         let line = entry.to_json_line();
         assert!(line.contains(r#"\"table\""#));
         assert!(line.contains(r#"C:\\fonts\\bad.ttf"#));
+    }
+
+    #[test]
+    fn guarded_counts_are_bounded_and_isolated_from_warnings_and_other_captures() {
+        let _sync = SINK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let outer = ScopedErrorCapture::start();
+        let probe = LumenError::new(
+            ErrorTier::Low,
+            Subsystem::Script,
+            "SCRIPT_TYPE_IN_TRY",
+            "probe detail",
+        );
+        for _ in 0..3000 {
+            capture::observe(&probe);
+        }
+        {
+            let _nested = ScopedErrorCapture::start();
+            capture::observe(&probe);
+        }
+        capture::observe(&LumenError::new(
+            ErrorTier::Low,
+            Subsystem::Script,
+            "UNRELATED_IN_TRY",
+            "unrelated",
+        ));
+        std::thread::spawn(move || capture::observe(&probe))
+            .join()
+            .unwrap();
+        capture::observe(&LumenError::new(
+            ErrorTier::Medium,
+            Subsystem::Script,
+            "SCRIPT_TYPE_ERROR",
+            "warning",
+        ));
+        let (errors, counts) = outer.finish_with_guarded_counts();
+        assert_eq!(counts.len(), 1);
+        assert_eq!(counts["SCRIPT_TYPE_IN_TRY"], 3001);
+        assert!(!errors.iter().any(|e| e.tier == ErrorTier::Low));
+        assert!(errors.iter().any(|e| e.code == "SCRIPT_TYPE_ERROR"));
+        assert!(ScopedErrorCapture::start()
+            .finish_with_guarded_counts()
+            .1
+            .is_empty());
     }
 
     #[test]

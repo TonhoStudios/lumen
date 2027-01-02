@@ -27,9 +27,17 @@ Check `medium.jsonl` for two diagnostics when a page stops updating or positions
 
 For a possibly blank frame, check `CLI_POSSIBLE_BLANK_FRAME` in `low.jsonl`. A count of zero display items means the frame had no drawing commands. When there are commands, the glyph and zero-opacity group counts can help identify hidden content. These counts alone cannot confirm the cause.
 
+The same note lists counts such as `SCRIPT_TYPE_IN_TRY=12` when a script raised diagnostics inside a `try` block. Look up that code in the low-tier log for the same render. A page can deliberately trigger these errors while checking for browser features. The counts cover the current render across worker threads and do not raise the warning total.
+
 Use `LUMEN_TRACE` to compare individual frames. A completed PNG can still contain an empty app shell. Inspect the image and check for HTTP failures before attributing missing content to layout.
 
+### Checking blurred backgrounds
+
+Inspect `getComputedStyle(element, '::after').filter` when a decorative shape obscures text. A single `blur()` affects the solid background of an unmasked box, including rounded corners. Text, images, descendants and filter chains are outside this implementation. The renderer samples large blurs at a lower resolution and bounds the buffer by the viewport plus the filter margin. It applies the image and frame byte limits. A radius over `max_shadow_blur_px` is capped and produces `SHADOW_BLUR_PX`. Check `CSS_FILTER_UNSUPPORTED` for invalid or unsupported filters.
+
 ### Reproducing script failures
+
+For `SCRIPT_HEAP_BYTES` during stream processing, preserve the chunk size, view offset and number of records in a local test. A script that searches for each separator with `Uint8Array.indexOf` should reuse the same buffer. The search consumes one script step per block of up to 256 bytes examined. A long scan can reach `SCRIPT_STEPS` even when heap use stays low. The script heap counter and the process peak reported by `--report-memory` measure different things.
 
 For content revealed by `IntersectionObserver`, allow one tick to sample layout and a second to run the callback. Calling `takeRecords()` first drains the queue. The engine compares the target's rectangle with the viewport or an explicit root, including `rootMargin`. Intermediate clipping containers and occlusion are not modeled. The limit on active intersection observers is the value of `max_mutation_observers`, counted separately. Exceeding it records `SCRIPT_INTERSECTION_LIMIT`.
 

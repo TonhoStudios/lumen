@@ -296,6 +296,7 @@ pub(crate) struct PaintStyle {
     /// Radii given as percentages of the border box, resolved once its size is known.
     pub border_radii_percent: BorderRadii,
     pub opacity: f32,
+    pub filter_blur: f32,
     pub visibility: lumen_css::Visibility,
     pub overflow_clips: bool,
     pub clip: Option<std::sync::Arc<lumen_css::AutoEdges>>,
@@ -342,6 +343,7 @@ impl Default for PaintStyle {
             border_radii: BorderRadii::ZERO,
             border_radii_percent: BorderRadii::ZERO,
             opacity: 1.0,
+            filter_blur: 0.0,
             visibility: lumen_css::Visibility::Visible,
             overflow_clips: false,
             clip: None,
@@ -533,6 +535,7 @@ impl PaintStyle {
             border_radii: radii,
             border_radii_percent: percent_radii(style),
             opacity,
+            filter_blur: style.filter_blur(),
             visibility: style.visibility,
             overflow_clips,
             clip: if matches!(style.position, Position::Absolute | Position::Fixed) {

@@ -20,6 +20,7 @@ pub(super) enum RasterKind {
     LinearGradient,
     RadialGradient,
     Shadow,
+    BlurredFill,
     Tiles,
 }
 

@@ -725,6 +725,8 @@ pub struct LineClamp {
 /// Rarely used style values, shared by the styles that have them so that the others stay small.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CompatStyle {
+    /// Standard deviation of a single CSS blur filter, in CSS pixels.
+    pub filter_blur: f32,
     /// The gradient layers below the first one, topmost first.
     pub under_gradients: Option<std::sync::Arc<[GradientLayer]>>,
     /// Whether `background-clip: text` clips the background to the text.
@@ -973,6 +975,11 @@ pub struct ComputedStyle {
 }
 
 impl ComputedStyle {
+    #[must_use]
+    pub fn filter_blur(&self) -> f32 {
+        self.compat.as_deref().map_or(0.0, |rare| rare.filter_blur)
+    }
+
     /// Every function that moves, turns or sizes the box: those of `translate`, `rotate` and
     /// `scale`, then those of `transform`.
     #[must_use]
