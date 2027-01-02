@@ -204,6 +204,17 @@ fn blank_frames_have_a_document_of_their_own() {
 }
 
 #[test]
+fn blank_frame_navigator_is_separate_and_restricted_after_navigation() {
+    assert_eq!(run(
+        "var f = document.createElement('iframe'); document.body.appendChild(f); \
+         var n = f.contentWindow.navigator; n.extra = 1; \
+         var same = n === f.contentWindow.navigator; f.src = 'https://other.example/'; \
+         var error = ''; try { void f.contentWindow.navigator; } catch(e) { error = e.name; } \
+         return [same, n !== navigator, n.userAgent === navigator.userAgent, navigator.extra, error].join('|');"
+    ), "true|true|true||SecurityError");
+}
+
+#[test]
 fn frames_of_other_pages_hide_their_document() {
     assert_eq!(
         run(

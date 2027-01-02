@@ -10,7 +10,6 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use lumen_engine::{
@@ -656,20 +655,11 @@ fn run_open(input: &str, width: u32, height: u32) -> Result<(), String> {
         .present(&initial.framebuffer)
         .map_err(|err| format!("failed to present initial frame: {err}"))?;
 
-    while window.is_open() && !session.close_requested() {
-        match session.drive_window(&mut window) {
-            Ok(0) => thread::sleep(Duration::from_millis(8)),
-            Ok(_) => {}
-            Err(err) => {
-                if err.subsystem == Subsystem::Window {
-                    return Err(format!("window error: {err}"));
-                }
-                eprintln!("warning: navigation/render error: {err}");
-            }
-        }
-    }
-
-    Ok(())
+    session
+        .run_window(window, |err| {
+            eprintln!("warning: navigation/render error: {err}")
+        })
+        .map_err(|err| format!("window error: {err}"))
 }
 
 fn run_bench(iterations: usize, width: u32, height: u32) -> Result<(), String> {

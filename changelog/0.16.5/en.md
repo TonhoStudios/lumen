@@ -2,11 +2,16 @@
 
 ## New features
 
+- `IntersectionObserver` now delivers asynchronous entries for observed elements on initial layout and threshold changes. It tracks page mutations, viewport resizing and scrolling, with pixel and percentage root margins.
+- Script-created `DataTransfer` objects now expose live `DataTransferItemList` and `FileList` collections. Scripts can add, read and remove text or files and use `DataTransferItem.getAsString()` asynchronously.
 - Support `-webkit-line-clamp`, `-webkit-box-orient` and `display: -webkit-inline-box`, clamping the text of a clipped vertical `-webkit-box` to the given number of lines and ending the last one with an ellipsis.
 - Support the inherited `-webkit-text-fill-color` when painting text, and draw text inside `background-clip: text` boxes in a color of their background instead of painting the background over the whole box.
 
 ## Improvements
 
+- Compiled JavaScript initializes ordinary instance fields directly after checking for inherited accessors. Ordinary constructors skip a redundant prototype search.
+- Regular expressions reuse line scans for capture-independent lookaheads such as `(?=.*word)`. Greedy single-character repetitions backtrack over a range of offsets without allocating a list. This keeps ordinary searches within the existing execution limits.
+- The native viewer keeps polling window events while scripts, navigation and layout run on a single page worker. The first frame still pending after one second is logged as `WINDOW_SLOW_FRAME`.
 - Compiled-bytecode string fast paths (`charCodeAt`, `charAt`, `indexOf`, `slice`, `substring`) now reuse the O(1) `StringIndexCache` ASCII check (with move-to-front caching) instead of rescanning long strings on every call, and `fast_member` now serves `String.prototype.length` directly.
 - The bytecode VM dispatch loop now executes numeric `Op::Step` (`++`/`--`) and primitive `Op::Unary` (`!`, `-`, `+`, `~`, `void`, `typeof`) inline without branching into the out-of-line `run_op` fallback.
 - The native viewer displays the session's first frame without keeping a second copy of the page in memory.
@@ -51,6 +56,9 @@
 
 ## Fixes
 
+- Recognize legacy octal escapes in JavaScript regular expressions, including character ranges. Valid capture references still take precedence, and Unicode mode rejects legacy escapes.
+- Blank iframes now have a separate `navigator` with basic browser and language information. Restricted frames still block access to it.
+- Function prototypes respect the `enumerable` flag set by `Object.defineProperty`. The legacy getter and setter helpers on `Object.prototype` no longer appear in `Object.keys(Object.prototype)`.
 - Clears `document.currentScript` once a script body finishes executing so microtasks, observers, inserted scripts and script `load` event listeners see `null` per the HTML Living Standard.
 - Routes non-constructor `new` errors (`not_a_constructor` and non-constructible built-ins) through `guarded_error` so `TypeError`s caught inside `try`/`catch` blocks do not emit medium-tier `SCRIPT_TYPE_ERROR` diagnostics, and aligns compiled `charCodeAt`/`charAt` negative and non-finite index handling with ECMA-262.
 - `Reflect.construct` now uses the requested prototype while initializing ordinary JavaScript functions and classes and preserves objects explicitly returned by constructors. Components can forward reads, writes and method calls through a proxy used as their direct prototype.

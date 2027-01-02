@@ -39,6 +39,40 @@ fn global_and_sticky_regexps_advance_last_index() {
 }
 
 #[test]
+fn prototype_descriptors_control_enumeration_and_survive_redefinition() {
+    let value = run_long(
+        "function C() {} let p = C.prototype; \
+         Object.defineProperty(p, 'quiet', {value: 1, configurable: true}); \
+         p.publicKey = 2; let a = new C(); let seen = []; \
+         for (let key in a) seen.push(key); \
+         let out = [Object.keys(Object.prototype).length, seen.join(), \
+             Object.getOwnPropertyDescriptor(Object.prototype, '__lookupGetter__').enumerable, \
+             Object.keys(p).join(), a.quiet]; \
+         Object.defineProperty(p, 'quiet', {value: 3}); \
+         out.push(Object.keys({...p}).join()); \
+         Object.defineProperty(p, 'quiet', {enumerable: true}); \
+         out.push(Object.keys(p).length); \
+         Object.defineProperty(p, 'publicKey', {enumerable: false}); \
+         out.push(Object.keys(p).join()); delete p.publicKey; p.publicKey = 4; \
+         out.push(Object.keys(p).length); out.join('|');",
+    );
+    assert_eq!(
+        value,
+        text("0|publicKey|false|publicKey|1|publicKey|2|quiet|2")
+    );
+}
+
+#[test]
+fn repeated_lookaheads_do_not_exhaust_the_match_budget_on_short_text() {
+    let value = run_long(
+        r"let r = /(?=.*\balpha\b)(?=.*\bomega\b)|(?=.*\bcopper\b)(?=.*\bgreen\b)|(?=.*\bwinter\b)(?=.*\bstorm\b)|(?=.*\bblue\b)(?=.*\bstone\b)|(?=.*\bnorth\b)(?=.*\bsouth\b)|(?=.*\bwest\b)(?=.*\beast\b)/i;
+        let s = 'prefix '.repeat(18);
+        [r.test(s), r.test(s+'NORTH south'), r.test(s+'north\nsouth')].join();",
+    );
+    assert_eq!(value, text("false,true,false"));
+}
+
+#[test]
 fn regexps_support_lookahead_and_backreferences() {
     let value = run(
         "[/foo(?=bar)/.test('foobar'), /foo(?!bar)/.test('foobar'), \
@@ -700,6 +734,60 @@ fn literal_replacement_respects_heap_and_step_limits() {
         let mut ctx = ScriptContext::new(limits);
         assert_eq!(ctx.eval_script(&mut doc, source).unwrap_err().code, code);
     }
+}
+
+#[test]
+fn new_instance_fields_recheck_inherited_descriptors_and_keep_field_order() {
+    let value = run_long(
+        r#"
+        function Box(v) {
+            if (v % 2) this.first = v;
+            this.item = v;
+            this.last = this.item;
+        }
+        for (let i = 0; i < 100; i++) new Box(i);
+        const old = new Box(3);
+        Object.defineProperty(Box.prototype, 'item', {
+            configurable: true,
+            get() { return this.saved + 1; },
+            set(v) { this.saved = v * 2; }
+        });
+        const viaSetter = new Box(4);
+        Object.defineProperty(Box.prototype, 'item', {
+            configurable: true, get() { return 12; }, set: undefined
+        });
+        const viaGetter = new Box(5);
+        delete Box.prototype.item;
+        const own = new Box(6);
+        function update(o, v) { o.item = v; }
+        update(own, 8);
+        delete own.item;
+        update(own, 9);
+        [old.item, viaSetter.saved, viaSetter.last, viaGetter.last,
+         Object.keys(viaGetter).join('/'), Object.keys(own).join('/'), own.item].join(',')
+    "#,
+    );
+    assert_eq!(value, text("3,8,9,12,first/last,last/item,9"));
+}
+
+#[test]
+fn constructor_field_initialization_cannot_bypass_the_script_heap_limit() {
+    let _logs = lumen_error::ScopedThreadLogDir::new_temp("instance_write_limit");
+    let limits = ResourceLimits {
+        max_script_steps: 100_000,
+        max_script_heap_bytes: 32 * 1024,
+        ..ResourceLimits::strict_for_tests()
+    };
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    let error = ctx
+        .eval_script(
+            &mut doc,
+            "function Row(n) { this.index = n; this.label = 'row' + n; }
+         const rows = []; for (let i = 0; i < 2000; i++) rows.push(new Row(i));",
+        )
+        .unwrap_err();
+    assert_eq!(error.code, "SCRIPT_HEAP_BYTES");
 }
 
 #[test]

@@ -18,6 +18,8 @@ start when their content appears. `--report-memory` prints the peak memory of th
 
 ### Interpreting stalls and missing content
 
+In `lumen-cli open`, the native window polls for input while a worker processes each page update. Input waits for the next update, so a responsive window may still show the previous frame. In `medium.jsonl`, `WINDOW_SLOW_FRAME` marks the first update still pending after one second. `WINDOW_INPUT_LIMIT` means a backlog filled the input buffer and excess events were dropped. Close requests take priority even when the buffer is full.
+
 Check `medium.jsonl` for two diagnostics when a page stops updating or positions elements incorrectly.
 
 - `SCRIPT_SLOW_TIMER` records the first callback per script context that takes at least one second of wall time, including the following microtasks and observers. When available, the script number matches the numeric prefix in `LUMEN_DUMP_SCRIPTS`. The byte offset locates the function body. The elapsed time can include waiting for resources.
@@ -26,6 +28,14 @@ Check `medium.jsonl` for two diagnostics when a page stops updating or positions
 For a possibly blank frame, check `CLI_POSSIBLE_BLANK_FRAME` in `low.jsonl`. A count of zero display items means the frame had no drawing commands. When there are commands, the glyph and zero-opacity group counts can help identify hidden content. These counts alone cannot confirm the cause.
 
 Use `LUMEN_TRACE` to compare individual frames. A completed PNG can still contain an empty app shell. Inspect the image and check for HTTP failures before attributing missing content to layout.
+
+### Reproducing script failures
+
+For content revealed by `IntersectionObserver`, allow one tick to sample layout and a second to run the callback. Calling `takeRecords()` first drains the queue. The engine compares the target's rectangle with the viewport or an explicit root, including `rootMargin`. Intermediate clipping containers and occlusion are not modeled. The limit on active intersection observers is the value of `max_mutation_observers`, counted separately. Exceeding it records `SCRIPT_INTERSECTION_LIMIT`.
+
+For `SCRIPT_REGEX_LIMIT`, keep the original flags and line breaks when reducing a failing input. A greedy lookahead such as `(?=.*word)` can reuse the last matching position on the current line. With the `s` flag the scan can span lines. Captures and backreferences use the general matcher. The per-match step limit still applies.
+
+To test a script that inspects drag data, create a `DataTransfer` in the page. Both `items` and `files` update when entries change. Allow a timer tick for `getAsString()`. This exercises script-created data only and does not test dragging a file from the operating system.
 
 ## Variables
 

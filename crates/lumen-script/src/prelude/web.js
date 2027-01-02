@@ -1002,20 +1002,6 @@
   if (crypto.subtle === undefined) crypto.subtle = subtle;
 
   // ---- performance, navigator, screen and window -----------------------------------------
-  class IntersectionObserver {
-    constructor(callback, options) {
-      if (typeof callback !== "function") throw new TypeError("IntersectionObserver callback must be a function");
-      options = options || {};
-      this.root = options.root || null;
-      this.rootMargin = options.rootMargin || "0px 0px 0px 0px";
-      var t = options.threshold;
-      this.thresholds = Array.isArray(t) ? t.slice() : [t === undefined ? 0 : Number(t)];
-    }
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-    takeRecords() { return []; }
-  }
   class ResizeObserver {
     constructor(callback) {
       if (typeof callback !== "function") throw new TypeError("ResizeObserver callback must be a function");
@@ -1042,7 +1028,6 @@
     takeRecords() { return []; }
   }
   expose({
-    IntersectionObserver: IntersectionObserver,
     ResizeObserver: ResizeObserver,
     PerformanceObserver: PerformanceObserver,
     ReportingObserver: ReportingObserver

@@ -238,6 +238,14 @@
     };
     if (blank) {
       members.document = inner;
+      // A blank frame has its own Navigator. Do not expose parent expandos or
+      // copy this object into the restricted view of another origin.
+      members.navigator = Object.create(global.Navigator.prototype);
+      ["userAgent", "appName", "appVersion", "platform", "language", "onLine",
+       "cookieEnabled", "hardwareConcurrency", "maxTouchPoints", "vendor"].forEach(function (key) {
+        if (key in global.navigator) members.navigator[key] = global.navigator[key];
+      });
+      if (global.navigator.languages) members.navigator.languages = Array.from(global.navigator.languages);
       members.name = element.getAttribute("name") || "";
       members.location = { href: "about:blank", protocol: "about:", host: "", hostname: "", pathname: "blank", search: "", hash: "", origin: "null", reload: nothing, replace: nothing, assign: nothing, toString: function () { return "about:blank"; } };
     }

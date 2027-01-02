@@ -506,6 +506,9 @@ impl ScriptContext {
             module_referrer: _,
             viewport_width: _,
             viewport_height: _,
+            intersection_active: _,
+            intersection_pending: _,
+            intersection_scroll: _,
             history_entries,
             history_index: _,
             urls,
@@ -586,6 +589,7 @@ impl ScriptContext {
             binary_classes: _,
             host_fn_names: _,
             fn_prototypes: _,
+            prototype_enumerability: _,
             fn_prototype_objects: _,
             native_prototype_owners: _,
             linked_prototypes: _,
@@ -1113,6 +1117,11 @@ impl ScriptContext {
         if let Some(prototype) = self.fn_prototypes.get(&id) {
             marker.pairs(prototype);
         }
+        if let Some(flags) = self.prototype_enumerability.get(&id) {
+            for name in flags.keys() {
+                marker.add(name.len().saturating_add(48));
+            }
+        }
         if let Some(&obj_id) = self.fn_prototype_objects.get(&id) {
             marker.value(&ScriptValue::ObjectRef(obj_id));
         }
@@ -1169,6 +1178,7 @@ impl ScriptContext {
             self.functions[id] = CallableFn::Host(HostBuiltin::Collected);
             self.function_properties.remove(&id);
             self.fn_prototypes.remove(&id);
+            self.prototype_enumerability.remove(&id);
             self.fn_prototype_objects.remove(&id);
             self.linked_prototypes.remove(&id);
             self.constructed.remove(&id);

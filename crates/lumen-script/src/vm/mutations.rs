@@ -251,6 +251,7 @@ impl ScriptContext {
 
     pub(crate) fn mark_dom_mutated(&mut self) {
         self.dom_mutated = true;
+        self.intersection_pending = self.intersection_active;
         self.computed_styles.invalidate();
     }
 }

@@ -686,9 +686,8 @@ impl ScriptContext {
         }
     }
 
-    /// Overwrites an existing data field of a class instance, using the position last seen
-    /// at this instruction. Setters, subclasses of built-ins and new fields take the general
-    /// path.
+    /// Writes a data field of a class instance, using the position last seen
+    /// at this instruction. Accessors and native bases take the general path.
     fn fast_instance_write(
         &mut self,
         frame: &Frame<'_>,
@@ -726,33 +725,37 @@ impl ScriptContext {
         let at = match inst.fields.get(hinted) {
             Some((stored, _)) if crate::text_eq::same_key(stored, name) => hinted,
             _ => {
-                let Some(found) = inst
+                let found = inst
                     .fields
                     .iter()
                     .position(|(stored, _)| crate::text_eq::same_key(stored, name))
-                else {
-                    return Ok(false);
-                };
+                    .unwrap_or(inst.fields.len());
                 if let Ok(found) = u32::try_from(found) {
                     hint.store(found, std::sync::atomic::Ordering::Relaxed);
                 }
                 found
             }
         };
-        if accessors::accessor_parts(&inst.fields[at].1).is_some() {
-            return Ok(false);
+        // A hint identifies a position, never permission to write. An
+        // inherited setter can appear between two calls to the constructor.
+        if self.accessors_defined {
+            let descriptor = match inst.fields.get(at) {
+                Some((_, value)) => accessors::accessor_parts(value),
+                None => accessors::accessor_parts(&self.inherited_instance_property(inst, name)),
+            };
+            if descriptor.is_some() {
+                return Ok(false);
+            }
         }
         let new = self.reg(frame, value);
         self.charge_large_string(&new)?;
         self.alloc_heap(name.len().saturating_add(estimate_value_bytes(&new)))?;
-        let mut old = ScriptValue::Undefined;
-        if let Some((_, slot)) = self
-            .instances
-            .get_mut(id)
-            .and_then(|inst| inst.fields.get_mut(at))
-        {
-            old = std::mem::replace(slot, new);
-        }
+        let fields = &mut self.instances[id].fields;
+        let Some((_, slot)) = fields.get_mut(at) else {
+            fields.push((name.to_owned(), new));
+            return Ok(true);
+        };
+        let old = std::mem::replace(slot, new);
         self.release_heap(name.len().saturating_add(estimate_value_bytes(&old)));
         self.release_replaced_large_string(&old);
         Ok(true)

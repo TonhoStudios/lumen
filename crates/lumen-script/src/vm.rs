@@ -877,6 +877,9 @@ pub struct ScriptContext {
     module_referrer: ScriptReferrer,
     viewport_width: u32,
     viewport_height: u32,
+    intersection_active: bool,
+    intersection_pending: bool,
+    intersection_scroll: (f32, f32),
     history_entries: Vec<(String, ScriptValue)>,
     history_index: usize,
     urls: Vec<UrlState>,
@@ -1030,6 +1033,8 @@ pub struct ScriptContext {
     tag_classes: NameTable,
     binary_classes: binaries::BinaryClasses,
     fn_prototypes: IdMap<ObjectProperties>,
+    /// Descriptor overrides on table-backed prototypes, keyed by their owning function.
+    prototype_enumerability: IdMap<std::collections::HashMap<String, bool>>,
     /// Live `ObjectRef` prototypes assigned via `F.prototype = obj`.
     fn_prototype_objects: IdMap<usize>,
     /// The built-in constructor each of those objects stands for, for the built-in ones.

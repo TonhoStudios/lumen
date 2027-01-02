@@ -43,6 +43,22 @@ pub(crate) const SCRIPT_STACK_BYTES: usize = 256 * 1024 * 1024;
 /// of the engine and for the native code a script call reaches (parsing, layout queries).
 pub(crate) const SCRIPT_STACK_BUDGET: usize = SCRIPT_STACK_BYTES - 32 * 1024 * 1024;
 
+/// Start a script worker outside the sandbox, inheriting the caller's log directory.
+pub(crate) fn spawn_worker<'scope, 'env: 'scope, T: Send + 'scope>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    work: impl FnOnce() -> T + Send + 'scope,
+) -> std::io::Result<std::thread::ScopedJoinHandle<'scope, T>> {
+    let log_dir = lumen_error::thread_log_dir_override();
+    std::thread::Builder::new()
+        .name("lumen-scripts".into())
+        .stack_size(SCRIPT_STACK_BYTES)
+        .spawn_scoped(scope, move || {
+            lumen_error::set_thread_log_dir_override(log_dir);
+            SCRIPT_STACK_TOP.set(Some(stack_position()));
+            work()
+        })
+}
+
 /// Runs `work` on a thread with a large stack and returns its result. `what` names the work
 /// in the error written when the thread cannot run it.
 pub(crate) fn run_on_script_stack<T, F>(what: &str, work: F) -> Result<T, LumenError>
@@ -53,17 +69,8 @@ where
     if crate::sandbox::is_content_sandbox_active() {
         return Ok(work());
     }
-    // Errors written on the worker go where the caller's errors go.
-    let log_dir = lumen_error::thread_log_dir_override();
     std::thread::scope(|scope| {
-        let worker = std::thread::Builder::new()
-            .name("lumen-scripts".into())
-            .stack_size(SCRIPT_STACK_BYTES)
-            .spawn_scoped(scope, move || {
-                lumen_error::set_thread_log_dir_override(log_dir);
-                SCRIPT_STACK_TOP.set(Some(stack_position()));
-                work()
-            });
+        let worker = spawn_worker(scope, work);
         let failure = match worker {
             Ok(handle) => match handle.join() {
                 Ok(result) => return Ok(result),

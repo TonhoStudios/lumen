@@ -977,6 +977,9 @@ impl ScriptContext {
             module_referrer: ScriptReferrer::default(),
             viewport_width: 800,
             viewport_height: 600,
+            intersection_active: false,
+            intersection_pending: false,
+            intersection_scroll: (0.0, 0.0),
             history_entries: vec![(initial_href, ScriptValue::Null)],
             history_index: 0,
             urls: Vec::new(),
@@ -1073,6 +1076,7 @@ impl ScriptContext {
                 .chain(error_prototypes)
                 .collect(),
             fn_prototype_objects: Default::default(),
+            prototype_enumerability: Default::default(),
             native_prototype_owners: Default::default(),
             linked_prototypes: Default::default(),
             constructed: Default::default(),

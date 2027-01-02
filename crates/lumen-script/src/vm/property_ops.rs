@@ -355,10 +355,16 @@ impl ScriptContext {
                     }
                 }
                 Some("fn_prototype") => {
-                    if let Some(properties) = host_usize_field(pairs, "__lumen_fn_id")
-                        .and_then(|id| self.fn_prototypes.get_mut(&id))
-                    {
-                        properties.retain(|(name, _)| name != key);
+                    if let Some(id) = host_usize_field(pairs, "__lumen_fn_id") {
+                        if let Some(properties) = self.fn_prototypes.get_mut(&id) {
+                            properties.retain(|(name, _)| name != key);
+                        }
+                        if let Some(flags) = self.prototype_enumerability.get_mut(&id) {
+                            flags.remove(key);
+                            if flags.is_empty() {
+                                self.prototype_enumerability.remove(&id);
+                            }
+                        }
                     }
                 }
                 Some("instance") => {

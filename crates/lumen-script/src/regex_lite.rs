@@ -13,10 +13,15 @@ use std::rc::Rc;
 
 use crate::regex_unicode::UnicodeProperty;
 
+#[cfg(test)]
+mod tests;
+
 /// Groups nested deeper than this are refused.
 const MAX_GROUP_NESTING: usize = 64;
 /// Compiled patterns kept for reuse; the cache is emptied when it is full.
 const MAX_CACHED_PATTERNS: usize = 512;
+/// At most sixteen independently reusable line scans per match operation.
+const MAX_LOOK_SCANS: u8 = 16;
 /// Subjects at least this long (in bytes) are kept decoded between calls on the same text.
 const MIN_CACHED_SUBJECT: usize = 64;
 
@@ -119,6 +124,7 @@ enum Atom {
         branches: Vec<Vec<Node>>,
         ahead: bool,
         negated: bool,
+        scan: Option<u8>,
     },
     /// `\1`, `\k<name>`: the text the group with this slot last matched.
     Backref(usize),
@@ -146,6 +152,8 @@ struct Parser {
     chars: Vec<char>,
     pos: usize,
     groups: usize,
+    total_groups: usize,
+    scans: u8,
     /// Names of `(?<name>...)` groups with the capture slot each one fills.
     group_names: Vec<(String, usize)>,
     flags: Flags,
@@ -156,11 +164,13 @@ struct Parser {
 impl Parser {
     fn new(pattern: &str, flags: Flags) -> Self {
         let chars: Vec<char> = pattern.chars().collect();
-        let group_names = scan_group_names(&chars);
+        let (group_names, total_groups) = scan_groups(&chars, flags.unicode_sets);
         Self {
             chars,
             pos: 0,
             groups: 0,
+            total_groups,
+            scans: 0,
             group_names,
             flags,
             error: None,
@@ -193,6 +203,32 @@ impl Parser {
             branches.push(self.parse_sequence(depth)?);
         }
         Ok(branches)
+    }
+
+    /// A greedy dot-star followed by fixed, capture-independent tests can reuse
+    /// its last successful suffix position as the unanchored search advances.
+    fn look_scan(&mut self, branches: &[Vec<Node>]) -> Option<u8> {
+        let [branch] = branches else { return None };
+        let [Node {
+            atom: Atom::Char(CharMatcher::Any),
+            min: 0,
+            max: None,
+            lazy: false,
+        }, tail @ ..] = branch.as_slice()
+        else {
+            return None;
+        };
+        if self.scans >= MAX_LOOK_SCANS
+            || tail.is_empty()
+            || !tail
+                .iter()
+                .all(|n| n.min == 1 && n.max == Some(1) && n.atom.is_simple())
+        {
+            return None;
+        }
+        let slot = self.scans;
+        self.scans += 1;
+        Some(slot)
     }
 
     fn parse_sequence(&mut self, depth: usize) -> Result<Vec<Node>, ()> {
@@ -257,6 +293,7 @@ impl Parser {
                     }
                     match look {
                         Some((ahead, negated)) => Atom::Look {
+                            scan: if ahead { self.look_scan(&inner) } else { None },
                             branches: inner,
                             ahead,
                             negated,
@@ -303,14 +340,20 @@ impl Parser {
             't' => Atom::Char(CharMatcher::Literal('\t')),
             'f' => Atom::Char(CharMatcher::Literal('\x0C')),
             'v' => Atom::Char(CharMatcher::Literal('\x0B')),
-            '0' => Atom::Char(CharMatcher::Literal('\0')),
+            '0' => Atom::Char(CharMatcher::Literal(self.numeric_escape(ch)?)),
             '1'..='9' => {
+                let after_first = self.pos;
                 let mut slot = ch.to_digit(10).unwrap_or(0) as usize;
                 while let Some(d) = self.peek().and_then(|c| c.to_digit(10)) {
                     self.next();
                     slot = slot.saturating_mul(10).saturating_add(d as usize);
                 }
-                Atom::Backref(slot)
+                if slot <= self.total_groups {
+                    Atom::Backref(slot)
+                } else {
+                    self.pos = after_first;
+                    Atom::Char(CharMatcher::Literal(self.numeric_escape(ch)?))
+                }
             }
             'k' if self.peek() == Some('<') => {
                 self.next();
@@ -342,6 +385,29 @@ impl Parser {
             },
             other => Atom::Char(CharMatcher::Literal(other)),
         })
+    }
+
+    /// Annex B numeric escapes in classes and outside them when no capture
+    /// corresponds to the decimal number. Consume at most one byte of octal.
+    fn numeric_escape(&mut self, first: char) -> Result<char, ()> {
+        if self.flags.unicode {
+            if first == '0' && !self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                return Ok('\0');
+            }
+            return self.fail("Invalid decimal escape");
+        }
+        let Some(mut code) = first.to_digit(8) else {
+            return Ok(first);
+        };
+        let remaining = if code < 4 { 2 } else { 1 };
+        for _ in 0..remaining {
+            let Some(digit) = self.peek().and_then(|c| c.to_digit(8)) else {
+                break;
+            };
+            self.next();
+            code = code * 8 + digit;
+        }
+        Ok(char::from(code as u8))
     }
 
     /// Reads `count` hexadecimal digits at the cursor, or leaves it in place.
@@ -472,7 +538,7 @@ impl Parser {
             'f' => ClassItem::Single('\x0C'),
             'v' => ClassItem::Single('\x0B'),
             'b' => ClassItem::Single('\x08'),
-            '0' => ClassItem::Single('\0'),
+            '0'..='9' => ClassItem::Single(self.numeric_escape(esc)?),
             'p' | 'P' if self.flags.unicode => match self.parse_property() {
                 Some(property) => ClassItem::Property(property, esc == 'P'),
                 None => return self.fail("Invalid property name in character class"),
@@ -655,12 +721,20 @@ fn matches_char_matcher(matcher: &CharMatcher, ch: char, flags: &Flags) -> bool 
     }
 }
 
+#[derive(Clone, Copy)]
+struct LookScan {
+    start: usize,
+    end: usize,
+    last_hit: Option<usize>,
+}
+
 struct Matcher<'a> {
     text: &'a [char],
     flags: Flags,
     steps_left: usize,
     // Each successful group appends one entry. Backtracking needs only a checkpoint.
     captures: Vec<(usize, usize, usize)>,
+    scans: Vec<Option<LookScan>>,
 }
 
 impl<'a> Matcher<'a> {
@@ -744,12 +818,12 @@ impl<'a> Matcher<'a> {
         if !node.atom.is_simple() {
             return self.repeat_k(node, pos, 0, 0, k);
         }
-        // A single-character or zero-width atom: its repetitions never need backtracking
-        // inside, so the reachable ends are collected without recursion.
+        // Every consuming simple atom advances exactly one character. All
+        // reachable ends form a contiguous range, even on non-ASCII text.
         let max_reps = node
             .max
             .unwrap_or(self.text.len() - pos.min(self.text.len()) + 1);
-        let mut ends = Vec::new();
+        let mut first = None;
         let mut cur = pos;
         for rep in 0..=max_reps {
             if rep >= node.min {
@@ -760,7 +834,7 @@ impl<'a> Matcher<'a> {
                     }
                     self.captures.truncate(checkpoint);
                 } else {
-                    ends.push(cur);
+                    first.get_or_insert(cur);
                 }
             }
             if rep == max_reps {
@@ -771,14 +845,15 @@ impl<'a> Matcher<'a> {
             };
             if next == cur {
                 // Zero-width: more repetitions reach nothing new.
-                if rep + 1 >= node.min && !node.lazy && !ends.contains(&cur) {
-                    ends.push(cur);
+                if rep + 1 >= node.min && !node.lazy {
+                    first.get_or_insert(cur);
                 }
                 break;
             }
             cur = next;
         }
-        for end in ends.into_iter().rev() {
+        let Some(first) = first else { return Ok(None) };
+        for end in (first..=cur).rev() {
             let checkpoint = self.captures.len();
             if let Some(found) = k(self, end)? {
                 return Ok(Some(found));
@@ -868,6 +943,43 @@ impl<'a> Matcher<'a> {
         Ok(None)
     }
 
+    /// For (?=.*suffix), moving the starting position within the same line
+    /// removes candidates only on the left. A suffix may itself cross a line
+    /// break, so cache its start rather than the end of the match.
+    fn scan_lookahead(&mut self, slot: u8, nodes: &[Node], pos: usize) -> Result<bool, ()> {
+        let slot = usize::from(slot);
+        if let Some(Some(scan)) = self.scans.get(slot) {
+            if (scan.start..=scan.end).contains(&pos) {
+                return Ok(scan.last_hit.is_some_and(|hit| hit >= pos));
+            }
+        }
+        let mut end = pos;
+        while let Some(next) = self.match_simple(&nodes[0].atom, end)? {
+            end = next;
+        }
+        let mut last_hit = None;
+        'candidate: for start in (pos..=end).rev() {
+            let mut at = start;
+            for node in &nodes[1..] {
+                let Some(next) = self.match_simple(&node.atom, at)? else {
+                    continue 'candidate;
+                };
+                at = next;
+            }
+            last_hit = Some(start);
+            break;
+        }
+        if slot >= self.scans.len() {
+            self.scans.resize(slot + 1, None);
+        }
+        self.scans[slot] = Some(LookScan {
+            start: pos,
+            end,
+            last_hit,
+        });
+        Ok(last_hit.is_some())
+    }
+
     fn match_atom_k(
         &mut self,
         atom: &Atom,
@@ -893,9 +1005,12 @@ impl<'a> Matcher<'a> {
                 branches,
                 ahead,
                 negated,
+                scan,
             } => {
                 let checkpoint = self.captures.len();
-                let matched = if *ahead {
+                let matched = if let Some(slot) = scan {
+                    self.scan_lookahead(*slot, &branches[0], pos)?
+                } else if *ahead {
                     self.match_branches(branches, pos)?.is_some()
                 } else {
                     let mut found = false;
@@ -1140,18 +1255,18 @@ pub(crate) fn regex_group_names(pattern: &str, flags: &str) -> GroupNames {
         .unwrap_or_default()
 }
 
-/// Collects `(?<name>` groups with their numbers before parsing, so `\k<name>` may come first.
-fn scan_group_names(chars: &[char]) -> GroupNames {
+/// Count captures before parsing so even forward references take precedence over octal.
+fn scan_groups(chars: &[char], unicode_sets: bool) -> (GroupNames, usize) {
     let mut names = Vec::new();
     let mut groups = 0usize;
-    let mut in_class = false;
+    let mut depth = 0usize;
     let mut at = 0usize;
     while let Some(&ch) = chars.get(at) {
         match ch {
             '\\' => at += 1,
-            '[' => in_class = true,
-            ']' => in_class = false,
-            '(' if !in_class => {
+            '[' if depth == 0 || unicode_sets => depth += 1,
+            ']' => depth = depth.saturating_sub(1),
+            '(' if depth == 0 => {
                 if chars.get(at + 1) != Some(&'?') {
                     groups += 1;
                 } else if chars.get(at + 2) == Some(&'<')
@@ -1170,7 +1285,7 @@ fn scan_group_names(chars: &[char]) -> GroupNames {
         }
         at += 1;
     }
-    names
+    (names, groups)
 }
 
 /// The code point a class item stands for, when it can bound a range.
@@ -1328,6 +1443,7 @@ pub(crate) fn regex_captures_at(
         flags: compiled.flags.clone(),
         steps_left: scaled_budget(max_steps, pattern.len(), text.len()),
         captures: Vec::new(),
+        scans: Vec::new(),
     };
     Ok(search(&compiled, &mut matcher, start_char)
         .map_err(|()| RegexError::Budget)?
@@ -1352,6 +1468,7 @@ pub(crate) fn regex_find_matches(
         flags: compiled.flags.clone(),
         steps_left: scaled_budget(max_steps, pattern.len(), text.len()),
         captures: Vec::new(),
+        scans: Vec::new(),
     };
     let mut matches = Vec::new();
     let mut cursor = from;

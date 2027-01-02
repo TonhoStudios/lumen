@@ -9,10 +9,15 @@ use crate::ast::Program;
 use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
 
-const SOURCES: [(&str, &str); 6] = [
+const SOURCES: [(&str, &str); 8] = [
     ("language.js", include_str!("../prelude/language.js")),
     ("web.js", include_str!("../prelude/web.js")),
     ("dom.js", include_str!("../prelude/dom.js")),
+    ("transfer.js", include_str!("../prelude/transfer.js")),
+    (
+        "intersection.js",
+        include_str!("../prelude/intersection.js"),
+    ),
     ("traversal.js", include_str!("../prelude/traversal.js")),
     ("documents.js", include_str!("../prelude/documents.js")),
     ("conformance.js", include_str!("../prelude/conformance.js")),

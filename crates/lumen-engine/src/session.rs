@@ -8,6 +8,7 @@ mod embedded;
 mod image_events;
 mod retained;
 mod text_area;
+mod window_loop;
 use crate::script_layout::{PageFonts, ScriptLayout, ScriptLayoutInputs};
 use crate::script_thread::with_script_stack;
 use crate::text_edit::Selection;
@@ -588,6 +589,15 @@ impl NavigatorSession {
             .map_or(0, ScriptContext::pending_timer_count)
     }
 
+    fn pending_frame_work(&self) -> bool {
+        self.pending_timer_count() > 0
+            || self.has_pending_fetches()
+            || self
+                .script_ctx
+                .as_ref()
+                .is_some_and(ScriptContext::has_pending_intersections)
+    }
+
     /// Runs `fetch()` and async `XMLHttpRequest` on bounded background workers instead of
     /// blocking script execution.
     pub fn enable_interactive_fetch(&mut self) {
@@ -638,7 +648,7 @@ impl NavigatorSession {
             ));
         }
 
-        if self.pending_timer_count() > 0 {
+        if self.pending_frame_work() {
             self.ensure_layout_rects_synced();
         }
         let transition_progressed =
@@ -714,7 +724,7 @@ impl NavigatorSession {
             elapsed += delta;
 
             let frame_started = Instant::now();
-            let has_pending = self.pending_timer_count() > 0 || self.has_pending_fetches();
+            let has_pending = self.pending_frame_work();
             if has_pending {
                 self.ensure_layout_rects_synced();
             }
@@ -978,14 +988,28 @@ impl NavigatorSession {
     /// active CSS transitions, active `@keyframes` animations, and timers by `16 ms`, and
     /// presents updated frames back to `window`. Returns the number of events handled.
     pub fn drive_window<W: WindowBackend>(&mut self, window: &mut W) -> Result<usize, LumenError> {
+        let events = window.poll_events()?;
+        let handled = events.len();
+        let (dirty, cursor_changed) = self.window_step(events)?;
+        self.present_changes(window, dirty, cursor_changed)?;
+        Ok(handled)
+    }
+
+    fn window_step(&mut self, events: Vec<WindowEvent>) -> Result<(bool, bool), LumenError> {
         if let Some(ctx) = self.script_ctx.as_mut() {
             ctx.enable_interactive_fetch(|| {
                 crate::sandbox::enforce_network_reachable("interactive script fetch")
             });
         }
-        let events = window.poll_events()?;
-        let handled = events.len();
-        let (dirty, cursor_changed) = self.process_events(events, 16)?;
+        self.process_events(events, 16)
+    }
+
+    fn present_changes(
+        &self,
+        window: &mut impl WindowBackend,
+        dirty: bool,
+        cursor_changed: bool,
+    ) -> Result<(), LumenError> {
         if dirty {
             if let Some(output) = &self.last_output {
                 window.present(&output.framebuffer)?;
@@ -995,7 +1019,7 @@ impl NavigatorSession {
         if cursor_changed {
             window.set_cursor(self.cursor)?;
         }
-        Ok(handled)
+        Ok(())
     }
 
     fn process_events(
@@ -1003,13 +1027,7 @@ impl NavigatorSession {
         events: Vec<WindowEvent>,
         delta_ms: u64,
     ) -> Result<(bool, bool), LumenError> {
-        if events.is_empty()
-            && self.active_transitions.is_empty()
-            && self.active_animation_count() == 0
-            && self.pending_timer_count() == 0
-            && !self.has_pending_fetches()
-            && !self.has_page_requests()
-        {
+        if events.is_empty() && self.window_idle() {
             return Ok((false, false));
         }
 
@@ -1310,7 +1328,10 @@ impl NavigatorSession {
             }
         }
 
-        if self.pending_timer_count() > 0 || self.has_pending_fetches() {
+        if let Some(ctx) = self.script_ctx.as_mut() {
+            ctx.set_intersection_scroll(self.scroll.scroll_x, self.scroll.scroll_y);
+        }
+        if self.pending_frame_work() {
             self.ensure_layout_rects_synced();
             let origin = self.document_origin(self.base_url.as_ref());
             if let (Some(doc), Some(ctx)) = (self.current_doc.as_mut(), self.script_ctx.as_mut()) {
@@ -1514,6 +1535,9 @@ impl NavigatorSession {
         let max_y = self.max_scroll_y();
         self.scroll.scroll_x = self.scroll.scroll_x.clamp(0.0, max_x);
         self.scroll.scroll_y = self.scroll.scroll_y.clamp(0.0, max_y);
+        if let Some(ctx) = self.script_ctx.as_mut() {
+            ctx.set_intersection_scroll(self.scroll.scroll_x, self.scroll.scroll_y);
+        }
     }
 
     /// The origin of the current page, as the starter of a navigation.

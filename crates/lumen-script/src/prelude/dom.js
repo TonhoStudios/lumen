@@ -1307,16 +1307,8 @@
     XMLSerializer: class XMLSerializer {
       serializeToString(node) { return node.nodeType === 9 ? "<!DOCTYPE html>" + node.documentElement.outerHTML : node.nodeType === 1 ? node.outerHTML : markup(node); }
     },
-    DataTransfer: class DataTransfer {
-      constructor() { this.__lib_data = new Map(); this.dropEffect = "none"; this.effectAllowed = "none"; this.files = []; this.items = []; }
-      get types() { return [...this.__lib_data.keys()]; }
-      getData(type) { return this.__lib_data.get(type) || ""; }
-      setData(type, value) { this.__lib_data.set(type, String(value)); }
-      clearData(type) { if (type === undefined) this.__lib_data.clear(); else this.__lib_data.delete(type); }
-      setDragImage() {}
-    },
     CSSStyleValue: class CSSStyleValue {},
-    ValidityState: class ValidityState {}, FileList: class FileList {}, HTMLAllCollection: class HTMLAllCollection {},
+    ValidityState: class ValidityState {}, HTMLAllCollection: class HTMLAllCollection {},
     TreeWalker: class TreeWalker {}, NodeIterator: class NodeIterator {}
   });
 })(globalThis);

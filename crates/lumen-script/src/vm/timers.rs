@@ -107,6 +107,21 @@ impl ScriptContext {
         }
 
         let _ = self.drain_microtasks_and_observers(doc, &mut fuel, &mut micro_budget, None)?;
+        if std::mem::take(&mut self.intersection_pending) {
+            let (x, y) = self.intersection_scroll;
+            self.call_library(
+                doc,
+                "sampleIntersections",
+                vec![
+                    ScriptValue::Number(f64::from(x)),
+                    ScriptValue::Number(f64::from(y)),
+                    ScriptValue::Number(self.virtual_time_ms as f64),
+                ],
+                &mut fuel,
+                0,
+            )
+            .map_err(|abort| abort_to_lumen_error(self, abort))?;
+        }
         Ok(fired)
     }
 

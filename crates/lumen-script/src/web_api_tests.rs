@@ -25,6 +25,65 @@ fn run(source: &str) -> String {
 }
 
 #[test]
+fn data_transfer_keeps_text_and_file_lists_in_sync() {
+    let value = run(
+        r#"const d = new DataTransfer(), list = d.items, files = d.files;
+        d.setData('Text', 'first');
+        const item = list[0], f = new File(['a'], 'a.txt', {type:'text/plain'});
+        const added = list.add(f);
+        d.setData('TEXT/PLAIN', 'second');
+        let out = [list instanceof DataTransferItemList, item instanceof DataTransferItem,
+          files instanceof FileList, d.types.join('/'), d.getData('text'), item.getAsFile(),
+          added.kind, added.type, added.getAsFile() === f, files[0] === f, files.item(1) === null];
+        d.clearData();
+        out.push(d.types.join(), list.length, list[0] === added, files.item(0) === f, item.kind);
+        list.remove(40);
+        list.remove(0);
+        out.push(files.length, list.length, added.getAsFile() === null);
+        out.join('|');"#,
+    );
+    assert_eq!(value, "true|true|true|text/plain/Files|second||file|text/plain|true|true|true|Files|1|true|true||0|0|true");
+}
+
+#[test]
+fn data_transfer_rejects_invalid_items_and_reads_uri_lists() {
+    let value = run(r#"let d = new DataTransfer(), out = [];
+        d.setData('url', '#comment\r\nhttps://example.org/a\r\nhttps://example.org/b');
+        out.push(d.getData('URL'), d.types[0]);
+        try { d.items.add('other', 'TEXT/URI-LIST'); } catch (e) { out.push(e.name); }
+        try { d.items.add('no type'); } catch (e) { out.push(e.name); }
+        try { new DataTransferItem(); } catch (e) { out.push(e.name); }
+        out.push(d.items.length);
+        d.items.clear(); out.push(d.items.length, d.types.length);
+        out.join('|');"#);
+    assert_eq!(
+        value,
+        "https://example.org/a|text/uri-list|NotSupportedError|TypeError|TypeError|1|0|0"
+    );
+}
+
+#[test]
+fn data_transfer_text_callback_runs_as_a_task_with_a_snapshot() {
+    let limits = ResourceLimits::browsing();
+    let mut doc = Document::new(limits);
+    let mut ctx = ScriptContext::new(limits);
+    let value = ctx
+        .eval_script(
+            &mut doc,
+            "var result = 'pending'; const d = new DataTransfer(); \
+         d.items.add('message', 'text/plain').getAsString(s => result = s); \
+         d.items.clear(); result;",
+        )
+        .unwrap();
+    assert_eq!(value, ScriptValue::String("pending".into()));
+    ctx.tick_timers(&mut doc, 16).unwrap();
+    assert_eq!(
+        ctx.eval_script(&mut doc, "result").unwrap(),
+        ScriptValue::String("message".into())
+    );
+}
+
+#[test]
 fn instances_keep_the_prototype_they_were_made_with() {
     // The `Object.create` of old libraries: one function, a new prototype for each object.
     let value = run(

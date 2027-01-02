@@ -152,7 +152,8 @@ pub struct ResourceLimits {
     pub max_active_animations: usize,
     /// Maximum blur radius in pixels permitted for CSS `box-shadow` and `text-shadow`.
     pub max_shadow_blur_px: u32,
-    /// Maximum live `MutationObserver` instances registered per scripting context.
+    /// Maximum registered mutation observers and, independently, active intersection
+    /// observers per scripting context.
     pub max_mutation_observers: usize,
     /// Maximum queued `MutationRecord` entries across active observers.
     pub max_mutation_records: usize,

@@ -37,11 +37,28 @@ impl ScriptContext {
         {
             return val.clone();
         }
+        self.inherited_instance_property(inst, prop)
+    }
+
+    /// The caller has already ruled out an own field. Writes need the same
+    /// prototype lookup as reads, including setters added after construction.
+    pub(super) fn inherited_instance_property(
+        &self,
+        inst: &InstanceState,
+        prop: &str,
+    ) -> ScriptValue {
         if let Some(val) = self.fn_prototype_raw_property(inst.class_fn_id, prop) {
             return val;
         }
-        if let Some(method_id) = self.find_class_method(inst.class_fn_id, prop) {
-            return ScriptValue::Function(method_id);
+        // find_class_method would repeat the same lookup and stop immediately
+        // for ordinary functions. Only classes have a method table.
+        if matches!(
+            self.functions.get(inst.class_fn_id),
+            Some(CallableFn::Class(_))
+        ) {
+            if let Some(method_id) = self.find_class_method(inst.class_fn_id, prop) {
+                return ScriptValue::Function(method_id);
+            }
         }
         if prop == "constructor" {
             return ScriptValue::Function(inst.class_fn_id);
@@ -962,6 +979,7 @@ impl ScriptContext {
                     self.fn_prototype_parents.remove(&id);
                 }
                 self.fn_prototypes.remove(&id);
+                self.prototype_enumerability.remove(&id);
                 self.fn_prototype_objects.insert(id, obj_id);
                 if matches!(self.functions.get(id), Some(CallableFn::Host(_))) {
                     self.native_prototype_owners.insert(obj_id, id);
@@ -1026,6 +1044,7 @@ impl ScriptContext {
                 }
                 self.alloc_heap(properties.len().saturating_mul(24))?;
                 self.fn_prototypes.insert(id, properties);
+                self.prototype_enumerability.remove(&id);
             }
             return Ok(());
         }

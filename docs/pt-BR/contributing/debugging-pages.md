@@ -18,6 +18,8 @@ como `Peak memory: N bytes` (o pico do working set no Windows, `VmHWM` no Linux)
 
 ### Investigando travamentos e conteúdo ausente
 
+No `lumen-cli open`, a janela nativa coleta eventos enquanto outra thread processa cada atualização da página. Os eventos aguardam a próxima atualização, então uma janela que responde pode continuar mostrando o quadro anterior. Em `medium.jsonl`, `WINDOW_SLOW_FRAME` identifica a primeira atualização ainda pendente após um segundo. `WINDOW_INPUT_LIMIT` indica que a fila de entrada encheu e os eventos excedentes foram descartados. Pedidos de fechamento têm prioridade mesmo com a fila cheia.
+
 Consulte dois diagnósticos em `medium.jsonl` quando uma página para de atualizar ou posiciona elementos incorretamente.
 
 - `SCRIPT_SLOW_TIMER` registra o primeiro callback por contexto de script que leva pelo menos um segundo de tempo real, incluindo as microtarefas e os observadores seguintes. Quando disponível, o número do script corresponde ao prefixo numérico em `LUMEN_DUMP_SCRIPTS`. O deslocamento em bytes localiza o corpo da função. O tempo pode incluir a espera por recursos.
@@ -26,6 +28,14 @@ Consulte dois diagnósticos em `medium.jsonl` quando uma página para de atualiz
 Se a tela parecer vazia, procure `CLI_POSSIBLE_BLANK_FRAME` em `low.jsonl`. Uma contagem de zero itens de desenho indica que o quadro ficou sem comandos de desenho. Quando há comandos, as contagens de glifos e de grupos com opacidade zero ajudam a identificar conteúdo oculto. Essas contagens sozinhas não confirmam a causa.
 
 Use `LUMEN_TRACE` para comparar os quadros. Um PNG gerado com sucesso pode mostrar só a estrutura vazia da aplicação. Confira a imagem e verifique se houve falhas HTTP antes de atribuir a falta de conteúdo ao layout.
+
+### Como reproduzir falhas de script
+
+Se o conteúdo aparece por meio de `IntersectionObserver`, aguarde um avanço dos temporizadores para medir o layout e outro para executar o callback. Chamar `takeRecords()` antes disso esvazia a fila. O motor compara o retângulo do elemento com a área visível da janela ou com uma raiz explícita, incluindo `rootMargin`. Recortes de contêineres intermediários e oclusão ainda não são considerados. O limite de observadores de interseção ativos usa o valor de `max_mutation_observers`, com contagem independente. Exceder esse limite gera `SCRIPT_INTERSECTION_LIMIT`.
+
+Ao reduzir uma entrada que gera `SCRIPT_REGEX_LIMIT`, mantenha as opções da expressão e as quebras de linha originais. Uma verificação antecipada gulosa como `(?=.*palavra)` pode reaproveitar a última posição correspondente na linha atual. Com a opção `s`, a varredura pode atravessar linhas. Capturas e referências a grupos usam o algoritmo geral. O limite de passos por busca continua valendo.
+
+Para testar um script que consulta dados de arrastar e soltar, crie um `DataTransfer` na página. As coleções `items` e `files` acompanham as mudanças dos itens. Aguarde um avanço dos temporizadores para `getAsString()`. Isso testa apenas dados criados pelo script e não cobre o arraste de arquivos do sistema operacional.
 
 ## Variáveis
 

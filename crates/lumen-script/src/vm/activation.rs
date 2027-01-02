@@ -629,6 +629,32 @@ impl ScriptContext {
             _ => None,
         };
         match text(0).unwrap_or_default().as_str() {
+            "observeViewport" => {
+                let Some(ScriptValue::Number(count)) = args.get(1) else {
+                    return Ok(ScriptValue::Bool(false));
+                };
+                if !count.is_finite()
+                    || *count < 0.0
+                    || *count > self.limits.max_mutation_observers as f64
+                {
+                    let _ = record(
+                        ErrorTier::Medium,
+                        Subsystem::Script,
+                        "SCRIPT_INTERSECTION_LIMIT",
+                        "active intersection observer limit exceeded",
+                    );
+                    return Ok(ScriptValue::Bool(false));
+                }
+                self.intersection_active = *count > 0.0;
+                self.intersection_pending = self.intersection_active;
+                return Ok(ScriptValue::Bool(true));
+            }
+            "hasLayoutBox" => {
+                return Ok(ScriptValue::Bool(node.is_some_and(|node| {
+                    doc.is_connected(node)
+                        && (!doc.is_layout_current() || doc.layout_rect(node).is_some())
+                })));
+            }
             "hasInstance" => {
                 let value = args.get(1).cloned().unwrap_or(ScriptValue::Undefined);
                 let Some(&ScriptValue::Function(fid)) = args.get(2) else {

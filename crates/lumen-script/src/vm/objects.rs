@@ -227,15 +227,23 @@ impl ScriptContext {
             }
             // Methods written in a `class` body are not enumerable, nor is `constructor`.
             ScriptValue::Object(pairs) if host_object_tag(pairs) == Some("fn_prototype") => {
+                let Some(id) = host_usize_field(pairs, "__lumen_fn_id") else {
+                    return key != "constructor";
+                };
+                if let Some(flag) = self
+                    .prototype_enumerability
+                    .get(&id)
+                    .and_then(|p| p.get(key))
+                {
+                    return *flag;
+                }
                 key != "constructor"
-                    && host_usize_field(pairs, "__lumen_fn_id").is_none_or(|id| {
-                        !matches!(
-                            self.functions.get(id),
-                            Some(CallableFn::Class(def))
-                                if def.methods.iter().any(|(name, _)| name == key)
-                                    || def.non_enumerable_proto.iter().any(|name| name == key)
-                        )
-                    })
+                    && !matches!(
+                        self.functions.get(id),
+                        Some(CallableFn::Class(def))
+                            if def.methods.iter().any(|(name, _)| name == key)
+                                || def.non_enumerable_proto.iter().any(|name| name == key)
+                    )
             }
             ScriptValue::Array(items) => key != "length" && items.is_named_enumerable(key),
             ScriptValue::Function(id) => !self
@@ -491,6 +499,37 @@ impl ScriptContext {
         )
     }
 
+    fn define_prototype_enumerability(
+        &mut self,
+        target: &ScriptValue,
+        id: usize,
+        key: &str,
+        flag: Option<bool>,
+    ) -> Result<(), LumenError> {
+        // Missing flags preserve existing descriptors but default to false for new keys.
+        let Some(flag) = flag.or_else(|| (!self.prototype_has_own(id, key)).then_some(false))
+        else {
+            return Ok(());
+        };
+        if key.starts_with("@@") || self.is_enumerable_own(target, key) == flag {
+            return Ok(());
+        }
+        if let Some(old) = self
+            .prototype_enumerability
+            .get_mut(&id)
+            .and_then(|p| p.get_mut(key))
+        {
+            *old = flag;
+        } else {
+            self.alloc_heap(key.len().saturating_add(48))?;
+            self.prototype_enumerability
+                .entry(id)
+                .or_default()
+                .insert(key.to_owned(), flag);
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_property_descriptor(
         &mut self,
@@ -578,7 +617,12 @@ impl ScriptContext {
             .object_properties(descriptor)
             .and_then(|pairs| pairs.iter().find(|(name, _)| name == "enumerable"))
             .map(|(_, value)| value.is_truthy());
-        if let ScriptValue::Object(pairs) = target {
+        if let ScriptValue::Object(pairs) = &*target {
+            if host_object_tag(pairs) == Some("fn_prototype") {
+                if let Some(id) = host_usize_field(pairs, "__lumen_fn_id") {
+                    self.define_prototype_enumerability(target, id, key, enumerable_flag)?;
+                }
+            }
             if host_object_tag(pairs) == Some("instance") {
                 if let Some(inst_id) = host_usize_field(pairs, "__lumen_instance_id") {
                     let needs_mark = self.instances.get(inst_id).is_some_and(|instance| {

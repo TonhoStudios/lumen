@@ -2712,7 +2712,7 @@ mod tests {
                 const img = new Image(100, 50);
                 const xhr = new XMLHttpRequest();
                 const io = new IntersectionObserver(() => {});
-                io.observe(document);
+                io.observe(document.documentElement);
                 const u8 = new Uint8Array(3);
 
                 `${reHit}|${reMiss}|${matches}|${replaced}|${parts}|${searchIdx}|${dMs === dPlus}|${nowOk}|${keys}|${fromE.x}|${isArr}|${arrFrom}|${te.name}|${wm.get(wk)}|${dec}|${img.width}|${xhr.readyState}|${u8.length}|${navigator.onLine}|${globalThis === window}`;

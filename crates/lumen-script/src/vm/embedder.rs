@@ -8,9 +8,24 @@ impl ScriptContext {
     pub fn set_viewport_size(&mut self, width: u32, height: u32) {
         if self.viewport_size() != (width, height) {
             self.computed_styles.invalidate();
+            self.intersection_pending = self.intersection_active;
         }
         self.viewport_width = width;
         self.viewport_height = height;
+    }
+
+    /// Document rectangles are measured before the root viewport is scrolled.
+    pub fn set_intersection_scroll(&mut self, x: f32, y: f32) {
+        if self.intersection_scroll != (x, y) {
+            self.intersection_scroll = (x, y);
+            self.intersection_pending = self.intersection_active;
+        }
+    }
+
+    /// Whether an observer needs a layout sample on the next frame.
+    #[must_use]
+    pub fn has_pending_intersections(&self) -> bool {
+        self.intersection_pending
     }
 
     /// Supplies the query containers of the page as its last layout sized them, which
